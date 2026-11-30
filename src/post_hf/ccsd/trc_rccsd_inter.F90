@@ -111,6 +111,7 @@ module trc_rccsd_inter
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
+   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq
 
    type :: trc_rccsd_amps_t
       !! The amplitudes t1(i,a), t2(i,j,a,b) on host and device
@@ -373,6 +374,25 @@ contains
       this%nv = 0
       this%stamp = 0
    end subroutine scratch_release
+
+   subroutine rccsd_inter_drop_lq(scr)
+      !! Frees `lq` on both sides. For a caller that lends an o^2 v^2 buffer of its own (mapped) as `lq` around
+      !! rccsd_inter_one_particle, refilled by rccsd_inter_pack_lq first: `lq` is read by Fvv alone and is a pack of
+      !! `lov`, so it need not be kept between calls
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (allocated(scr%lq)) then
+         !$acc exit data delete(scr%lq)
+         deallocate (scr%lq)
+      end if
+   end subroutine rccsd_inter_drop_lq
+
+   subroutine rccsd_inter_pack_lq(scr)
+      !! lq(k,l,d,c) = lov(k,c,l,d) again, on the device, into whatever `scr%lq` holds now (o^2 v^2, mapped)
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      call kernel_pack_lq(scr%no, scr%nv, scr%lov, scr%lq)
+   end subroutine rccsd_inter_pack_lq
 
    function ready_inter(ints, inter, scr) result(ok)
       !! True when ints, inter and scr are built and agree on (no, nv); else `scr%status` says so

@@ -652,17 +652,6 @@ contains
       ladder = opts%ladder
       if (is_multi(opts)) call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
-      call work%upd%init(state%ints, ladder)
-      if (work%upd%status%has_error()) then
-         call refuse(state%result, work%upd%status%get_message())
-         return
-      end if
-      if (is_multi(opts)) call share_set(opts, state, work)
-      if (state%result%refused) return
-      ! the step is named for the form that ran, which the options may have left to the selector
-      state%steps%names(RCCSD_ST_LADDER) = merge("ladder, assembled", "ladder, direct   ", &
-                                               work%upd%ls%form == RCCSD_LADDER_ASSEMBLED)
-      if (work%upd%ls%form == RCCSD_LADDER_HALF) state%steps%names(RCCSD_ST_LADDER) = "ladder, half"
       if (use_start) then
          if (.not. allocated(state%amps%t1) .or. .not. allocated(state%amps%t2) .or. state%amps%no /= no .or. &
              state%amps%nv /= nv) then
@@ -690,6 +679,19 @@ contains
          call refuse(state%result, work%newamps%status%get_message())
          return
       end if
+      ! The update's work arrays after the amplitudes and newamps, which every run holds: what `upd%init` sizes from the
+      ! free device memory (the ladder's form under AUTO) then sees them already taken, not memory it will lose to them.
+      call work%upd%init(state%ints, ladder)
+      if (work%upd%status%has_error()) then
+         call refuse(state%result, work%upd%status%get_message())
+         return
+      end if
+      if (is_multi(opts)) call share_set(opts, state, work)
+      if (state%result%refused) return
+      ! the step is named for the form that ran, which the options may have left to the selector
+      state%steps%names(RCCSD_ST_LADDER) = merge("ladder, assembled", "ladder, direct   ", &
+                                               work%upd%ls%form == RCCSD_LADDER_ASSEMBLED)
+      if (work%upd%ls%form == RCCSD_LADDER_HALF) state%steps%names(RCCSD_ST_LADDER) = "ladder, half"
       ! the history keeps half of t2 exactly when the amplitudes have the pair symmetry the ladder was told about
       ! the history on the host when it does not fit in DIIS_FREE_FRACTION of the free device memory, or when asked
       need = rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric)

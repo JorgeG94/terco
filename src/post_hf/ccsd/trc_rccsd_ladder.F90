@@ -124,6 +124,9 @@
 !   when v > 2 naux o^2 / (naux + o^2), about 2 o^2 for naux >> o^2. Otherwise AUTO
 !   takes the half form when one d of it (16 v^3 + 16 o^2 v bytes) fits its budget, else
 !   the assembled one. The direct threshold was not re-measured against the half form.
+!   AUTO also leaves the direct form for the assembled one when the direct form's work
+!   arrays (2 o^2 v^2 per auxiliary function of a pass, one at least) are more than half
+!   the free device memory: 14.3 GB against 5.0 at (H2O)6 aug-cc-pVQZ (o = 24, v = 1002).
 !   `options%form` forces any of the three.
 !
 !   The dressing (`rccsd_ladder_dressing`, and the build of the assembled and direct forms) is O(o^3 v^3):
@@ -227,7 +230,8 @@ module trc_rccsd_ladder
    use trc_step_table, only: step_table_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
+   use pic_logger, only: global_logger
    implicit none
    private
 
@@ -246,6 +250,8 @@ module trc_rccsd_ladder
    ! On GH200 (no 20, nv 265, naux 705, 299 MB per d) one dressed build with adaptive passes took 0.161 / 0.152 /
    ! 0.153 s at d_batch 4 / 8 / 14: 2.5 GiB gives d_batch 8 there, as fast as 14 in half the memory.
    integer(int64), parameter :: DEFAULT_HALF_BUDGET = 2684354560_int64
+   ! AUTO keeps the direct form only while its work arrays are at most this share of the free device memory
+   real(dp), parameter :: DIRECT_FREE_FRACTION = 0.5_dp
 
    public :: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
@@ -253,6 +259,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
+   public :: rccsd_ladder_drop_taut
 
    type :: trc_rccsd_ladder_options_t
       !! What `init` of the scratch needs to know besides the integrals. Plain values only. A zero is "choose".
@@ -457,6 +464,23 @@ contains
       else
          this%p_batch = plan_batch(opts%p_batch, budget, 2_int64*no2*nv2, naux)
       end if
+      ! AUTO's direct choice is by operation count alone, and one pass of it holds 2 o^2 v^2 doubles per auxiliary
+      ! function on top of taut: where that is more than DIRECT_FREE_FRACTION of the free device memory the assembled
+      ! form is taken instead (same energy, a v^2 cd_batch batch), rather than refusing a run that fits. The fraction
+      ! leaves room for what is mapped after the ladder (the DIIS history's device slots); a forced form is left as asked.
+      if (opts%form == RCCSD_LADDER_AUTO .and. this%form == RCCSD_LADDER_DIRECT .and. this%p_batch >= 1) then
+         if (device_memory_free_bytes() > 0 .and. &
+             real(work_bytes(this), dp) > DIRECT_FREE_FRACTION*real(device_memory_free_bytes(), dp)) then
+            call global_logger%info("  rccsd: the direct ladder's work arrays ("// &
+                                    to_string(real(work_bytes(this), dp)/1.0e9_dp, "f0.1")//" GB) are more than "// &
+                                    to_string(nint(100*DIRECT_FREE_FRACTION))//"% of the free device memory ("// &
+                                    to_string(real(device_memory_free_bytes(), dp)/1.0e9_dp, "f0.1")// &
+                                    " GB): the assembled form instead")
+            this%form = RCCSD_LADDER_ASSEMBLED
+            this%p_batch = 0
+            this%cd_batch = plan_batch(opts%cd_batch, budget, nv2, int(nv2))
+         end if
+      end if
       if (this%virtual_batch < 1 .or. (this%form == RCCSD_LADDER_ASSEMBLED .and. this%cd_batch < 1) .or. &
           (this%form == RCCSD_LADDER_DIRECT .and. this%p_batch < 1) .or. &
           (this%form == RCCSD_LADDER_HALF .and. this%d_batch < 1)) then
@@ -608,6 +632,17 @@ contains
       this%flops_pp = 0_int64
       this%flops_dressing = 0_int64
    end subroutine lscratch_release
+
+   subroutine rccsd_ladder_drop_taut(ls)
+      !! Frees `taut` on both sides. For a caller that lends an o^2 v^2 buffer of its own (mapped) as `taut` around
+      !! each ladder routine: `taut` is per-call scratch, written before it is read in every form
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+
+      if (allocated(ls%taut)) then
+         !$acc exit data delete(ls%taut)
+         deallocate (ls%taut)
+      end if
+   end subroutine rccsd_ladder_drop_taut
 
    pure function rccsd_ladder_macs(form, no, nv, naux) result(macs)
       !! ---------------------------------------------------------------------
