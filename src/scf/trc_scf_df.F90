@@ -768,6 +768,9 @@ contains
       !! V100) took every free byte for `tens` and failed allocating `tsph` with 0.5 GB free.
       integer, intent(in) :: n, naux
       logical, intent(in) :: spherical
+#ifdef TRC_DEVICE
+      integer(int64), parameter :: SETUP_TENSOR_CAP = 2_int64*1024*1024*1024  ! bytes of a block's dense tensors
+#endif
       integer(int64) :: free, per_q, fixed
       ! Through the one free-memory query, so the test hook (`device_memory_set_cap`) drives it on the host; unknown
       ! (no device) means it fits.
@@ -776,6 +779,14 @@ contains
       per_q = 8_int64*int(n, int64)*int(n, int64)*merge(2_int64, 1_int64, spherical)
       fixed = 512_int64*1024*1024
       ablk = int(min(int(max(naux/4, 1), int64), max(1_int64, (free - fixed)/max(per_q, 1_int64))))
+#ifdef TRC_DEVICE
+      ! A block's dense tensors (the Cartesian one and, for a spherical auxiliary basis, its fold) are freed after every
+      ! pass, but NVHPC's OpenACC memory manager (26.11, GH200) keeps the freed blocks and does not return them to
+      ! CUDA, so they stay counted as used for the rest of the process: 31 GB of the two at (H2O)6 aug-cc-pVQZ (n 1290,
+      ! ablk 670), the memory the RI-CCSD that follows then lacked (NV_ACC_MEM_MANAGE=0 gives it back). Capped at
+      ! SETUP_TENSOR_CAP so that at most that much is kept; the setup takes more passes of the same total work.
+      ablk = int(min(int(ablk, int64), max(1_int64, SETUP_TENSOR_CAP/max(per_q, 1_int64))))
+#endif
       ablk = max(1, min(ablk, naux))
    end function scf_df_choose_setup_block
 
