@@ -27,7 +27,7 @@
 !   wX(jbkc)  = U + sum_dl (jd|lb) t1(k,d) t1(l,c) + sum_l (lb|jk) t1(l,c) - sum_d (jd|cb) t1(k,d)
 !   wovvo(j,b,k,c)   = 2 wOV + wX        (pyscf's wvOOv + 2 wVOov)
 !   wovvo_x(j,b,k,c) = wX                (pyscf's wvOOv)
-!   woovo(i,j,k,c)   : pyscf's wvooo(c,k,i,j); the nine terms are listed at `build_woovo`
+!   woovo(i,j,k,c)   : pyscf's wvooo(c,j,i,k); the nine terms are listed at `build_woovo`
 !   w3(j,b)          = sum_kc w_both(kcjb) t1(k,c) + v5(b,j) + sum_c v1(b,c) t1(j,c) - sum_k v2(k,j) t1(k,b)
 !                      + (eps_v(b) - eps_o(j)) t1(j,b),
 !       v5(b,j) = sum_kc v4(k,c) t1(k,b) t1(j,c) - sum_klc lam(k,j,l,c) t2(klbc) + sum_kcd (kd|bc) theta(jkcd)
