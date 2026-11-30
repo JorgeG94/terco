@@ -18,13 +18,15 @@
 !
 !     E_corr = sum_pp gamma(pp) eps(p) + 1/2 [ g3_oo . b_oo + 2 g3_ov . b_ov + g3_vv . b_vv ]
 !
-! at converged t and l. The auxiliary index P is that of `ints%b_*` (the Cholesky factor of the metric), so a
-! consumer that wants densities over the raw auxiliary functions transforms with that factor.
+! at converged t and l. The auxiliary index P is that of `ints%b_*`: with L the Cholesky factor of the metric,
+! trc_rccsd_ints forms b(pq,P) = sum_Q (pq|Q) L^-T(Q,P), so the density over the raw auxiliary functions Q is
+! g3 L^-1. `trc_rccsd_ints_t` does not keep L: a gradient has to keep it or rebuild it.
 !
 ! NOTHING ELSE OF THE TWO-PARTICLE DENSITY IS NEEDED LATER. The orbital Lagrangian of a gradient is
 ! X(t,p) = ... + sum_qrs (tq|rs) Gamma(pqrs) = ... + sum_qP b(tq,P) g3(pq,P) for any t (frozen orbitals
 ! included; p, q active), and the three- and two-centre derivative densities are g3 transformed to the AO and
-! auxiliary bases and contracted with the fit. Gamma itself is never required, and is not kept.
+! auxiliary bases and contracted with the fit. Gamma itself is never required, and is not kept. `ints` holds the
+! active orbitals only, so a gradient has to build b(tq,P) for a frozen t itself.
 !
 ! BLOCKS. pyscf's names, with Gamma assembled as pyscf's `_make_rdm2` does and then symmetrised: dovov, doooo,
 ! doovv, dovvo and dooov are formed (they are o^2 v^2 at the largest) and contracted with b; dovvv and dvvvv
@@ -977,12 +979,12 @@ contains
       call kernel_symmetrise_pairs(nv, naux, den%g3_vv)
    end subroutine step_vvvv
 
+   ! ---------------------------------------------------------------------
+   ! the kernels. Each takes its arrays as explicit-shape dummies and runs one
+   ! `do concurrent` over ONE flattened index. The pure reorderings are
+   ! trc_contract's `contract_permute`.
+   ! ---------------------------------------------------------------------
    subroutine kernel_zero(n, x)
-      !! ---------------------------------------------------------------------
-      !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
-      !! `do concurrent` over ONE flattened index. The pure reorderings are
-      !! trc_contract's `contract_permute`.
-      !! ---------------------------------------------------------------------
       !! x = 0
       integer, intent(in) :: n
       real(dp), intent(out) :: x(n)
