@@ -477,7 +477,8 @@ contains
       call check(error, .not. status%has_error(), "an empty permutation is not an error")
       if (allocated(error)) return
 
-      ! NaN beta: direct GEMM, batch, reordered C, empty sum, and the permutation
+      ! NaN beta: direct GEMM, batch, reordered C, empty sum, and the permutation. The batch case guards the
+      ! module's own NaN test only on a GPU: reference BLAS carries a NaN beta through, cuBLAS batched does not.
       call check_beta("ak,kb->ab", [3, 2], [2, 4], 12, error)
       if (allocated(error)) return
       call check_beta("kd,cdP->kcP", [3, 4], [5, 4, 6], 90, error)
@@ -495,15 +496,18 @@ contains
       call check(error, all(ieee_is_nan(destination)), "NaN beta, permutation")
    end subroutine test_edges
 
-   subroutine expect_refusal(spec, extent_a, extent_b, error)
-      character(len=*), intent(in) :: spec
+   subroutine expect_refusal(spec, extent_a, extent_b, message, error)
+      !! `build` refused, and for the stated reason
+      character(len=*), intent(in) :: spec, message
       integer, intent(in) :: extent_a(:), extent_b(:)
       type(error_type), allocatable, intent(out) :: error
       type(trc_contract_plan_t) :: plan
       type(error_t) :: status
 
       call plan%build(spec, extent_a, extent_b, status)
-      call check(error, status%has_error() .and. .not. plan%ready, "refusal of "//spec)
+      call check(error, status%get_code() == ERROR_VALIDATION .and. .not. plan%ready, "refusal of "//spec)
+      if (allocated(error)) return
+      call check(error, index(status%get_message(), message) > 0, "refusal of "//spec//" should say: "//message)
    end subroutine expect_refusal
 
    subroutine test_refusals(error)
@@ -517,24 +521,24 @@ contains
                                                  "ab ,bc->ac", "ab, bc->ac", "ab,bc ->ac", "ab,bc-> ac", "aB,bc->ac"]
 
       do i = 1, size(BAD)
-         call expect_refusal(trim(BAD(i)), [2, 2], [2, 2], error)
+         call expect_refusal(trim(BAD(i)), [2, 2], [2, 2], "not a supported pairwise contraction", error)
          if (allocated(error)) return
       end do
-      call expect_refusal("ab,bc->ac", [2, 3], [4, 5], error)   ! b has two extents
+      call expect_refusal("ab,bc->ac", [2, 3], [4, 5], "has two extents", error)   ! b has two extents
       if (allocated(error)) return
-      call expect_refusal("ab,bc->ac", [2, 3, 1], [3, 5], error)  ! rank
+      call expect_refusal("ab,bc->ac", [2, 3, 1], [3, 5], "operand ranks do not match", error)  ! rank
       if (allocated(error)) return
-      call expect_refusal("ab,bc->ac", [2, -1], [-1, 5], error)   ! negative
+      call expect_refusal("ab,bc->ac", [2, -1], [-1, 5], "a negative extent", error)   ! negative
       if (allocated(error)) return
       ! 65536^4 = 2^64 wraps to 0 in int64
-      call expect_refusal("abcd,d->abc", [65536, 65536, 65536, 65536], [65536], error)
+      call expect_refusal("abcd,d->abc", [65536, 65536, 65536, 65536], [65536], "more than 2^31-1 elements", error)
       if (allocated(error)) return
-      call expect_refusal("d,abcd->abc", [65536], [65536, 65536, 65536, 65536], error)
+      call expect_refusal("d,abcd->abc", [65536], [65536, 65536, 65536, 65536], "more than 2^31-1 elements", error)
       if (allocated(error)) return
       ! an empty contracted index does not excuse a C of 2^64 elements
-      call expect_refusal("abe,cde->abcd", [65536, 65536, 0], [65536, 65536, 0], error)
+      call expect_refusal("abe,cde->abcd", [65536, 65536, 0], [65536, 65536, 0], "more than 2^31-1 elements", error)
       if (allocated(error)) return
-      call expect_refusal("ab,cd->abcd", [1000, 1000], [1000, 1000], error)  ! C above 2^31-1
+      call expect_refusal("ab,cd->abcd", [1000, 1000], [1000, 1000], "more than 2^31-1 elements", error)  ! C above 2^31-1
       if (allocated(error)) return
 
       ! trailing blanks are no part of a spec
