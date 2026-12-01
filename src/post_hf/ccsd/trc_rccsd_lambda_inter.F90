@@ -67,7 +67,9 @@
 !
 ! RESIDENCY. As in trc_rccsd_w: every array of the types exists on host and device, `build` writes the device
 ! copies, `pull` brings them back; kernels take explicit-shape dummies and never name `x%name`. `build` reads
-! the device copies of the amplitudes.
+! the device copies of the amplitudes. Unlike trc_rccsd_w, `init` zeroes the device copies only: the host copies
+! hold nothing until `pull`. Nothing in a solve reads them, and writing them is a page fault per 4 KiB page:
+! 0.23 s for these arrays on adenine cc-pVDZ (no 25, nv 130), more than twice the build itself.
 !
 ! Failures are reported in `im%status`, and none stops. Arguments, plans and memory are checked before the first
 ! write. A later failure (the one-particle scratch's status, or a plan or permutation refusing to run, which the
@@ -158,7 +160,8 @@ module trc_rccsd_lambda_inter
 contains
 
    subroutine lambda_init(this, no, nv)
-      !! The result arrays on host and device, zeroed; a refusal leaves `status` and the type empty
+      !! The result arrays on host and device, the device copies zeroed and the host copies not written until `pull`
+      !! (module header, RESIDENCY); a refusal leaves `status` and the type empty
       class(trc_rccsd_lambda_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
@@ -182,14 +185,14 @@ contains
       this%nv = nv
       allocate (this%woooo(no, no, no, no), this%w_both(no, nv, no, nv), this%w_diff(no, nv, no, nv))
       allocate (this%wovvo(no, nv, no, nv), this%wovvo_x(no, nv, no, nv), this%woovo(no, no, no, nv), this%w3(no, nv))
-      this%woooo = 0.0_dp
-      this%w_both = 0.0_dp
-      this%w_diff = 0.0_dp
-      this%wovvo = 0.0_dp
-      this%wovvo_x = 0.0_dp
-      this%woovo = 0.0_dp
-      this%w3 = 0.0_dp
-      !$acc enter data copyin(this%woooo, this%w_both, this%w_diff, this%wovvo, this%wovvo_x, this%woovo, this%w3)
+      !$acc enter data create(this%woooo, this%w_both, this%w_diff, this%wovvo, this%wovvo_x, this%woovo, this%w3)
+      call kernel_zero(no*no*no*no, this%woooo)
+      call kernel_zero(no*nv*no*nv, this%w_both)
+      call kernel_zero(no*nv*no*nv, this%w_diff)
+      call kernel_zero(no*nv*no*nv, this%wovvo)
+      call kernel_zero(no*nv*no*nv, this%wovvo_x)
+      call kernel_zero(no*no*no*nv, this%woovo)
+      call kernel_zero(no*nv, this%w3)
    end subroutine lambda_init
 
    subroutine lambda_release(this)
@@ -666,6 +669,17 @@ contains
                                              rccsd_steps_gemm_flops(shape%m, shape%n, shape%k, shape%count)
       end do
    end subroutine build_woovo_ovvv
+
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
 
    subroutine kernel_axpby(n, a, x, b, y)
       !! y = a x + b y; y is not read when b = 0
