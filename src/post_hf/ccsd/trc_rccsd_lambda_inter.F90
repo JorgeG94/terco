@@ -69,7 +69,9 @@
 ! copies, `pull` brings them back; kernels take explicit-shape dummies and never name `x%name`. `build` reads
 ! the device copies of the amplitudes.
 !
-! Failures are reported in `im%status`; every check is made before the first write, and none stops. No MPI call.
+! Failures are reported in `im%status`, and none stops. Arguments, plans and memory are checked before the first
+! write. A later failure (the one-particle scratch's status, or a plan or permutation refusing to run, which the
+! pre-built plans should not) leaves `inter` written, `im` partly written and `built` false. No MPI call.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_lambda_inter
@@ -219,8 +221,9 @@ contains
    subroutine rccsd_lambda_inter_build(ints, amps, inter, scr, im, la, options, stab)
       !! tau, v1, v2, v4 into `inter` and the Lambda intermediates into `im` (module header), for the amplitudes
       !! `amps` as they are on the device. `inter` and `scr` are initialised for these integrals (`scr` after the
-      !! last `ints%build`), `im` by `init(no, nv)`. A refusal sets `im%status` and writes neither `im`'s arrays
-      !! nor `inter`. `stab`, if given, has the rows RCCSD_LAMBDA_STEP_NAME.
+      !! last `ints%build`), `im` by `init(no, nv)`. A refusal for the arguments, a plan or memory sets `im%status`
+      !! and writes neither `im`'s arrays nor `inter`; a failure after the work has started leaves them partly
+      !! written, with `im%built` false (module header). `stab`, if given, has the rows RCCSD_LAMBDA_STEP_NAME.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(inout) :: inter

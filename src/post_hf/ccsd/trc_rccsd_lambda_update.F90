@@ -657,12 +657,12 @@ contains
               rccsd_steps_gemm_flops(no2, no2, nv2) + rccsd_steps_gemm_flops(no, nv, o3)
    end subroutine l1_last
 
+   ! ---------------------------------------------------------------------
+   ! the kernels. Each takes its arrays as explicit-shape dummies and runs one
+   ! `do concurrent` over ONE flattened index. The pure reorderings are
+   ! trc_contract's `contract_permute`.
+   ! ---------------------------------------------------------------------
    subroutine kernel_axpby(n, a, x, b, y)
-      !! ---------------------------------------------------------------------
-      !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
-      !! `do concurrent` over ONE flattened index. The pure reorderings are
-      !! trc_contract's `contract_permute`.
-      !! ---------------------------------------------------------------------
       !! y = a x + b y; y is not read when b = 0
       integer, intent(in) :: n
       real(dp), intent(in) :: a, b
