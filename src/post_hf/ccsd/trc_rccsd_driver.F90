@@ -999,12 +999,12 @@ contains
       type(trc_rccsd_job_rate_t) :: job
       character(len=300) :: line
 
+      if (state%result%refused) return
       n = size(state%rank_seconds, 2)
       its = real(max(state%result%iterations, 1), dp)
       allocate (lo(n), hi(n))
       call rccsd_share_ranges(state%result%no, state%result%nv, state%result%naux, n, lo, hi)
       all_flops = rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, 1, state%result%nv)
-      if (state%result%refused) return
       do r = 1, n
          write (line, "(a,i0,a,i0,a,i0,a,f6.1,a,f8.3,a,3f8.3,a)") "  rccsd: rank ", r - 1, ": ladder d = ", lo(r), "..", hi(r), &
             " (", 100.0_dp*rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, lo(r), hi(r))/ &
@@ -1014,7 +1014,6 @@ contains
                                  si_string(rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r)), "FLOP/s"))
       end do
       job = rccsd_report_job(state%rank_seconds(5, :), state%result%seconds(RCCSD_TIME_TOTAL))
-      if (state%result%refused) return
       write (line, "(a,i0,a,f10.3,a)") "  rccsd: all ", n, " ranks: ", job%seconds, " s wall, "
       call global_logger%performance(trim(line)//" "//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
                                      ", "//si_string(job%per_rank, "FLOP/s")//" per GPU")

@@ -101,8 +101,8 @@ transfers or the wait), then one line gives the whole job: the work of all ranks
 seconds, and the mean per GPU (one rank per GPU):
 
 ```
-  rccsd: rank 0: ladder d = 1..51 ( 14.8 % of its flops) ...; 1.54 PFLOP at 17.80 TFLOP/s
-  rccsd: rank 1: ladder d = 52..163 ( 28.4 % of its flops) ...; 1.50 PFLOP at 17.00 TFLOP/s
+  rccsd: rank 0: ladder d = 1..51 (  14.8 % of its flops) ...; 1.54 PFLOP at 17.80 TFLOP/s
+  rccsd: rank 1: ladder d = 52..163 (  28.4 % of its flops) ...; 1.50 PFLOP at 17.00 TFLOP/s
   rccsd: all 4 ranks:     97.011 s wall, 6.10 PFLOP at 62.90 TFLOP/s, 15.73 TFLOP/s per GPU
 ```
 
