@@ -650,8 +650,9 @@ contains
             arrays = arrays + 1
          end if
          if (trial%batch /= "") then
-            ! no tiebreak on arrays here: where batched layouts that reorder one array and two tie on elements,
-            ! an unbatched or a smaller batched layout reorders no more, so neither of the tied ones is chosen
+            ! no tiebreak on arrays here: for positive extents, where batched layouts that reorder one array and two tie
+            ! on elements, an unbatched or a smaller batched layout reorders no more, so neither of the tied ones is
+            ! chosen (with an extent of 0 the reordered arrays are empty, a tie can stand, and the result is the same)
             if (elements < batched_elements) then
                batched_elements = elements
                batched = trial
