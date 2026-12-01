@@ -229,6 +229,8 @@ block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...)
 `--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none), and with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
 whose default is decided from the system (the charge, the guess, ...)
 appear in `"input"` only when the run was given one explicitly.
+`--riccsd --grad` adds the gradient keys, with `"gradient of": "scf energy +
+ri-ccsd correlation"`; an RI-CCSD that did not converge has none.
 
 ### `"symmetry"`
 

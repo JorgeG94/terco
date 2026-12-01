@@ -26,7 +26,8 @@ across hardware, since in theory, it should be portable.
   VV10; restricted and unrestricted. Every kernel is checked against libxc
   -- see {doc}`functionals` for the full, generated list.
 - **Correlation**: RI-MP2, and double-hybrid DFT energies; closed-shell
-  RI-CCSD and RI-CCSD(T) energies (RHF reference, no gradients), on one GPU or
+  RI-CCSD and RI-CCSD(T) energies (RHF reference; an analytic gradient for
+  RI-CCSD without the triples, one rank), on one GPU or
   over several with one MPI rank per GPU. See {doc}`theory` for the method and
   its limits, and {doc}`cli` for the options.
 - **Solvation**: C-PCM and IEF-PCM SCF energies, RKS and UKS, any
@@ -64,7 +65,8 @@ it does not scale. Open issue: implement diag free approaches, I welcome pull re
 - **g functions** need `TERCO_LMAX=4` and are for energies only (range-
   separated hybrids included): the non-symmetric Fock build and gradients
   refuse a g basis, and the multipole integrals stop at d.
-- **RI-CCSD(T)** is closed-shell and RHF only, energies only, with no point-group
+- **RI-CCSD(T)** is closed-shell and RHF only, energies only (RI-CCSD without (T)
+  also has a gradient), with no point-group
   symmetry (a named group is refused), no effective core potential and an aufbau
   reference; its size is bounded by the memory of one GPU ({doc}`theory`).
 - `trc_basis_maxl` lets a host code check the highest angular momentum in a

@@ -311,6 +311,12 @@ set_tests_properties(
   PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG
              ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 
+# The same gradient through the C ABI (trc_run_gradient after trc_run_rccsd, trc_check_rccsd_gradient): the same
+# references, and the refusals the context decides.
+terco_add_check(check_capi_rccsd_grad check_capi_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_capi_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_capi_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 terco_add_check(check_ccsd_grad_fd check_ccsd_grad_fd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_fd PRIVATE test-drive::test-drive terco_ccsd_grad_support)
 # LONG: 144 SCF and RI-CCSD(T) runs, about 40 s on the host; the nightly run keeps it,
@@ -1380,7 +1386,7 @@ if(TERCO_BUILD_APP)
   set(_cli_rccsd_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_rccsd_work)
   terco_add_check(check_cli_rccsd check_cli_rccsd.F90 NEEDS_PYSCF_REF
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_rccsd_workdir})
-  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_ccsd_grad_support)
   set_tests_properties(terco/check_cli_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
   unset(_cli_rccsd_workdir)
   # The symmetry keywords through the CLI (--symmetry, --symmetry-tol,

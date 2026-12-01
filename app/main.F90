@@ -28,6 +28,7 @@ program trc_main
                        trc_run_gradient, trc_gradient, trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
+                       trc_check_rccsd_gradient, &
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
                        TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO
    use trc_api, only: trc_bind_device, trc_bind_device_env
@@ -224,7 +225,9 @@ program trc_main
    call r%cli%add_flag("riccsd", "closed-shell RI-CCSD correlation energy after the SCF (RHF, no ECP; "// &
                        "the ladder of the iterations and the (T) are shared over MPI ranks; "// &
                        "also reports the RI-MP2 correlation; cannot be combined "// &
-                       "with --rimp2, a functional, --uhf or --grad/--hessian/--opt)")
+                       "with --rimp2, a functional, --uhf or --hessian/--opt; --grad adds the "// &
+                       "analytic RHF + RI-CCSD gradient, on one rank, not with --riccsd-t, --pcm, "// &
+                       "--df or --restart)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
    call r%cli%add_option("cc-tconv", "--riccsd amplitude convergence: the largest amplitude change (1e-6)")
@@ -301,6 +304,7 @@ program trc_main
                        "gradient, and with a double-hybrid --func (b2plyp, b2gp-plyp, mpw2plyp) its "// &
                        "KS + c RI-MP2 gradient (four-centre or --df reference, restricted, one rank); "// &
                        "refused for --rimp2/a double hybrid over an unrestricted or --pcm reference; "// &
+                       "with --riccsd, the RHF + RI-CCSD gradient (see --riccsd); "// &
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("hessian", "finite-difference Cartesian Hessian (central differences of the "// &
                        "analytic gradient) after the SCF, then harmonic vibrational analysis and RRHO "// &
@@ -1390,6 +1394,8 @@ program trc_main
       end if
       if (r%rimp2) call run_api(r, trc_set_rimp2(r%h, int(nfrozen, c_int), int(aux_block, c_int)))
       if (r%cc) call run_cc_configure(r, nfrozen, aux_block)
+      ! Before any SCF: the references and basis ceilings the RI-CCSD gradient does not take are known now.
+      if (r%cc .and. r%grad) call run_api(r, trc_check_rccsd_gradient(r%h))
    end if
    if (r%tddft) then
       call run_tddft_configure(r)
@@ -1630,7 +1636,9 @@ program trc_main
    if (r%rimp2 .and. r%conv /= 0) call run_api(r, trc_run_rimp2(r%h))
    if (r%cc .and. r%conv /= 0) call run_cc_execute(r)
    if (r%tddft .and. r%conv /= 0) call run_tddft_execute(r)
-   if (r%grad .and. r%conv /= 0) then
+   ! After an RI-CCSD that did not converge trc_run_gradient would give the SCF's gradient, which is not what
+   ! --riccsd --grad asked for: none is computed.
+   if (r%grad .and. r%conv /= 0 .and. (.not. r%cc .or. r%cc_converged)) then
       ! trc_run_gradient's own refusals (an unrestricted RI-MP2 or
       ! double-hybrid reference, PCM) come
       ! back through `api`, which prints the library's own message and
@@ -1735,7 +1743,9 @@ program trc_main
    if (r%rank0 .and. r%sym_ran) call run_symmetry_summary(r)
    if (r%rank0) call run_summary(r)
    if (r%rank0 .and. r%tddft_ran) call run_tddft_summary(r)
-   if (r%rank0 .and. r%grad .and. r%conv /= 0) call run_gradient_summary(r)
+   if (r%rank0 .and. allocated(r%gradient)) then
+      if (r%grad .and. r%conv /= 0) call run_gradient_summary(r)
+   end if
    if (r%rank0 .and. (r%want_hirshfeld .or. r%want_chelpg) .and. r%conv /= 0) call run_charges_summary(r)
    if (r%rank0 .and. len(r%fukui) > 0 .and. r%conv /= 0) call run_fukui_summary(r)
    if (r%rank0 .and. r%opt) call run_opt_summary(r)

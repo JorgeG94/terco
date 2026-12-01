@@ -187,9 +187,13 @@ that fails after a converged RI-CCSD keeps the RI-CCSD energies in the summary
 and the JSON and ends the run with exit status 1.
 
 RI-CCSD is closed-shell Hartree-Fock only (over several ranks the ladder of every iteration and the (T) are shared), with no effective core
-potential and no gradient. It is refused with `[scf] functional`, `[molecule]
-unpaired`, `[driver]` `gradient`, `hessian` or `optimize`, and with `method =
-"rimp2"` (it reports the RI-MP2 correlation energy itself). A basis in which
+potential. It is refused with `[scf] functional`, `[molecule]
+unpaired`, `[driver]` `hessian` or `optimize`, and with `method =
+"rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
+= true` with `method = "ri-ccsd"` is the analytic gradient of E_RHF +
+E_RI-CCSD (`--grad`; one rank, no `solvation.model`, `scf.density_fitted` or
+`scf.restart`, and not with `"ri-ccsd(t)"`); `amplitude_tol`, `max_iterations`
+and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
 the method needs every orbital: lower the threshold (0 drops none). See
 `docs/sphinx/cli.md` for the memory it needs and what has been measured.
