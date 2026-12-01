@@ -29,6 +29,7 @@ module check_contract_suite
    !!
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan, ieee_is_nan
    use pic_types, only: dp, int64
+   use pic_logger, only: global_logger, verbose_level
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_contract, only: trc_contract_plan_t, contract_permute
    use trc_linalg, only: trc_linalg_t
@@ -642,6 +643,9 @@ contains
          call plan%apply(la, a, b, c, work(1:0))
          call expect_untouched(plan, c, "shorter than work_size", error)
          if (allocated(error)) exit body
+         ! a caller that does not look at `status` still has the log
+         call check_refusal_is_logged(plan, a, b, c, work, error)
+         if (allocated(error)) exit body
 
          ! a good call clears the refusal
          call plan%apply(la, a, b, c, work)
@@ -660,6 +664,35 @@ contains
       end block body
       !$acc exit data delete(a, b, c, work)
    end subroutine test_apply_refusals
+
+   subroutine check_refusal_is_logged(plan, a, b, c, work, error)
+      !! A refused `apply` writes its reason to the log. `plan` needs more than 119 doubles of scratch.
+      type(trc_contract_plan_t), intent(inout) :: plan
+      real(dp), intent(in) :: a(:), b(:)
+      real(dp), intent(inout) :: c(:)
+      real(dp), intent(inout), contiguous :: work(:)
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: LOG_FILE = "check_contract_refusal.log"
+      character(len=256) :: line
+      logical :: found
+      integer :: unit, ios
+
+      open (newunit=unit, file=LOG_FILE, status="replace")
+      close (unit)
+      call global_logger%configure_file_output(LOG_FILE, level=verbose_level)
+      call plan%apply(la, a, b, c, work(1:119))
+      call global_logger%close_log_file()
+
+      found = .false.
+      open (newunit=unit, file=LOG_FILE, status="old", action="read")
+      do
+         read (unit, "(a)", iostat=ios) line
+         if (ios /= 0) exit
+         found = found .or. index(line, "shorter than work_size") > 0
+      end do
+      close (unit, status="delete")
+      call check(error, found, "a refused apply is logged")
+   end subroutine check_refusal_is_logged
 
 end module check_contract_suite
 

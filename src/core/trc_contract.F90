@@ -627,13 +627,12 @@ contains
       integer(int64), intent(in) :: extra_work_limit
       type(layout_t) :: best
       type(layout_t) :: trial, batched
-      integer(int64) :: elements, arrays, best_elements, best_arrays, batched_elements, batched_arrays, flops
+      integer(int64) :: elements, arrays, best_elements, best_arrays, batched_elements, flops
       integer :: choice, i
 
       best_elements = huge(best_elements)
       best_arrays = 0
       batched_elements = huge(batched_elements)
-      batched_arrays = 0
       do choice = 0, 31
          if (.not. candidate_layout(choice, given, trial)) cycle
          elements = 0
@@ -651,9 +650,10 @@ contains
             arrays = arrays + 1
          end if
          if (trial%batch /= "") then
-            if (elements < batched_elements .or. (elements == batched_elements .and. arrays < batched_arrays)) then
+            ! no tiebreak on arrays here: where batched layouts that reorder one array and two tie on elements,
+            ! an unbatched or a smaller batched layout reorders no more, so neither of the tied ones is chosen
+            if (elements < batched_elements) then
                batched_elements = elements
-               batched_arrays = arrays
                batched = trial
             end if
          else if (elements < best_elements .or. (elements == best_elements .and. arrays < best_arrays)) then
