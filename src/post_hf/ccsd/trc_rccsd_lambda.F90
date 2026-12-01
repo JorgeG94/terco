@@ -267,7 +267,7 @@ contains
          call refuse(state%result, state%l%status%get_message())
          return
       end if
-      call work%lnew%init(no, nv)
+      call work%lnew%init_device(no, nv)
       if (work%lnew%status%has_error()) then
          call refuse(state%result, work%lnew%status%get_message())
          return
