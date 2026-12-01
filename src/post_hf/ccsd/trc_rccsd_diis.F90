@@ -107,22 +107,26 @@ module trc_rccsd_diis
    use trc_device_memory, only: device_memory_fits
    use pic_blas_interfaces, only: pic_gemv
    use pic_logger, only: global_logger
-   use iso_c_binding, only: c_ptr, c_loc, c_size_t, c_int
+   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_size_t, c_int
    implicit none
    private
 
 #ifdef TRC_DEVICE
    ! The host ring is page-locked (HOST HISTORY, PINNED in the header); libterco links libcudart already
    interface
-      integer(c_int) function cuda_host_register(p, bytes, flags) bind(c, name="cudaHostRegister")
+      function cuda_host_register(p, bytes, flags) bind(c, name="cudaHostRegister") result(ierr)
          import :: c_ptr, c_size_t, c_int
+         implicit none
          type(c_ptr), value :: p
          integer(c_size_t), value :: bytes
          integer(c_int), value :: flags
+         integer(c_int) :: ierr
       end function cuda_host_register
-      integer(c_int) function cuda_host_unregister(p) bind(c, name="cudaHostUnregister")
+      function cuda_host_unregister(p) bind(c, name="cudaHostUnregister") result(ierr)
          import :: c_ptr, c_int
+         implicit none
          type(c_ptr), value :: p
+         integer(c_int) :: ierr
       end function cuda_host_unregister
    end interface
 #endif
@@ -144,7 +148,7 @@ module trc_rccsd_diis
       integer(int64) :: nfull = 0  !! length of the full vector, o v + o^2 v^2
       logical :: packed = .false.  !! t2 kept as the unique half (pair-symmetric amplitudes only, see the header)
       logical :: host = .false.   !! the history lives on the host, a slot on the device only while used (header)
-      logical :: pinned = .false. !! err, vec and comb of the host ring are page-locked (cudaHostRegister)
+      logical :: pinned = .false.  !! err, vec and comb of the host ring are page-locked (cudaHostRegister)
       integer :: size = 0         !! history length asked for; below 2 there is no extrapolation
       integer :: nstored = 0      !! entries in the history
       integer :: newest = 0       !! slot of the newest entry
