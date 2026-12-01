@@ -43,6 +43,12 @@ module trc_rimp2_grad
    !! gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) fills those two from its
    !! own densities and calls the same routines.
    !!
+   !! DEVICE MEMORY. With the exact operator the Z-vector step asks, before it
+   !! maps anything, whether the largest set of arrays of the stages from there
+   !! on fits (stage_bytes), and refuses with a message when it does not. The
+   !! fitted reference's blocks, a KS reference's XC work and trc_rimp2_relax's
+   !! own arrays are not counted.
+   !!
    !! THE ASSEMBLY (MO quantities over every orbital, AO in the Cartesian space
    !! the kernels run in; C_cart = T C_sph for a spherical basis, exact):
    !!
@@ -98,9 +104,10 @@ module trc_rimp2_grad
    !! caller refuses the rest (trc_capi.F90's gradient_capability_check: an
    !! unrestricted reference, PCM, a spin-component-scaled double hybrid).
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
+   use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_integrals, only: trc_1e_gradient
    use trc_eri, only: trc_eri_t, trc_fock_options_t, eri_lmax_refusal
@@ -121,6 +128,7 @@ module trc_rimp2_grad
    use trc_xc_grad_potential, only: xc_grad_potential_add
    use trc_dft_grid, only: dft_grid_t, dft_grid_build, DEFAULT_GRID_LEVEL
    use trc_error, only: error_t
+   use trc_device_memory, only: device_memory_fits
    use trc_scf_grad_df, only: scf_grad_df_bilinear, scf_grad_df_bilinear_t
    use trc_scf_grad, only: scf_grad_nuclear_repulsion
    use trc_rimp2_driver, only: trc_rimp2_options_t
@@ -573,7 +581,9 @@ contains
       !! blocks, df_rotation_t). A KS reference's are its KS operator:
       !! trc_cpks_solve_rks exact, trc_cpks_fitted_t fitted (the same MO
       !! blocks at K scale a_x, plus the XC kernel on the grid). Sets
-      !! job%res%message on non-convergence.
+      !! job%res%message on non-convergence, and with `eri` when this and the
+      !! later stages do not fit in the free device memory (the module header).
+      !! Either way nothing of `w` is then left mapped.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rimp2_grad_t), intent(inout) :: job
@@ -584,6 +594,7 @@ contains
       type(trc_cpks_fitted_t) :: cpks
       type(trc_cphf_options_t) :: copts
       type(trc_cphf_result_t) :: cres
+      type(error_t) :: status
       integer :: n, nmo, nocc, nv, nvp, i, a
 
       n = w%n
@@ -591,6 +602,15 @@ contains
       nocc = w%nocc
       nv = w%nv
       nvp = n - nocc
+      if (present(eri)) then
+         if (.not. device_memory_fits(status, "the Z-vector and derivative step (nao "//to_string(n)//", occupied "// &
+                                      to_string(nocc)//")", stage_bytes(w, eri), &
+                                      "use a smaller basis or a device with more memory")) then
+            job%res%message = status%get_message()
+            !$acc exit data delete(w%ccart)
+            return
+         end if
+      end if
       allocate (w%pao(n, n), half(n, nocc), xvo(nv, nocc))
       !$acc enter data copyin(w%dm1mo) create(w%pao, half, xvo)
       call ao_from_mo(la, n, nmo, w%ccart, w%dm1mo, w%pao)
@@ -688,6 +708,31 @@ contains
       w%dm1mo(nocc + 1:nmo, 1:nocc) = w%dm1mo(nocc + 1:nmo, 1:nocc) + u(1:nv, :, 1)
       w%dm1mo(1:nocc, nocc + 1:nmo) = w%dm1mo(1:nocc, nocc + 1:nmo) + transpose(u(1:nv, :, 1))
    end subroutine rimp2_grad_z_vector
+
+   pure function stage_bytes(w, eri) result(bytes)
+      !! The most device memory the exact-operator stages map beyond what is
+      !! resident when the Z-vector starts (orbitals, engine): the largest of
+      !! the CG solve, the relaxed densities and the four-centre derivative.
+      !! The engine's own scratch is one Fock build's three working matrices
+      !! and its gradient's (eri%gradient_work_bytes).
+      type(rimp2_grad_work_t), intent(in) :: w
+      type(trc_eri_t), intent(in) :: eri
+      integer(int64) :: bytes
+      integer(int64) :: n, nmo, no, nvp, fock, solve, relaxed, derivative
+
+      n = w%n
+      nmo = w%nmo
+      no = w%nocc
+      nvp = n - no
+      fock = eri%fock_work_size(1)
+      ! cpad, pao, d_u, d_ut, g_u; two (n, nocc); b, u, r, z, p, ap, diag
+      solve = 8_int64*(5_int64*n*n + 2_int64*n*no + 7_int64*nvp*no + fock)
+      ! seven (n, n); half; dm1mo, imat, zw; small; then G[P] with its Fock build
+      relaxed = 8_int64*(7_int64*n*n + n*no + 3_int64*nmo*nmo + no*no + max(n*nmo, n*n + fock))
+      ! pao, wao, dhf, then the engine's
+      derivative = 8_int64*3_int64*n*n + eri%gradient_work_bytes(1)
+      bytes = max(solve, relaxed, derivative)
+   end function stage_bytes
 
    subroutine rimp2_grad_relaxed_densities(b, la, w, eri, dfjk)
       !! w%pao := P = C dm1mo C^T (relaxed), w%dhf := D_HF and w%wao := W,
