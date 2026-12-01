@@ -124,7 +124,8 @@
 !   when v > 2 naux o^2 / (naux + o^2), about 2 o^2 for naux >> o^2. Otherwise AUTO
 !   takes the half form when it fits, else the assembled one (`rccsd_ladder_auto_form`). It fits when one d of it
 !   (16 v^3 + 16 o^2 v bytes) is within the half form's budget; with the default budget (not the caller's), also when
-!   the half form's whole working set at d_batch 1 (`work_bytes`) is at most DIRECT_FREE_FRACTION of the free device
+!   the half form's whole working set (`work_bytes`, d_batch 1 unless the caller asks for more; 14.3 GB at
+!   o 24, v 660, naux 1452) is at most DIRECT_FREE_FRACTION of the free device
 !   memory, d_batch then being 1. The default budget only sizes d_batch (the GEMMs need n = v d_batch in the
 !   thousands, above) and is no reason to refuse the half form on a large device. Measured on one A100 80 GB, water
 !   cluster o = 24 active, v = 660, naux = 1452, 14 CCSD iterations, the same energies to all digits: with the
@@ -457,7 +458,8 @@ contains
       this%naux = naux
       this%form = opts%form
       if (this%form == RCCSD_LADDER_AUTO) then
-         this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes())
+         this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
+                                           opts%d_batch, opts%virtual_batch)
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
@@ -504,17 +506,24 @@ contains
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
 
-   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes) result(form)
+   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch) result(form)
       !! The form AUTO takes: direct where the counts say so, else the half form when it fits, else the assembled one.
       !! `budget_bytes` is the caller's (0: none, the defaults), `free_bytes` the free device memory (0 or less:
-      !! unknown, as on the host build, and only the budget decides).
+      !! unknown, as on the host build, and only the budget decides). `d_batch` and `virtual_batch` are the caller's
+      !! requested batches (0: planned), so the fit is tested on the plan `lscratch_init` will allocate.
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: budget_bytes, free_bytes
+      integer, intent(in), optional :: d_batch, virtual_batch
       integer :: form
 
       type(trc_rccsd_lscratch_t) :: plan
       integer(int64) :: no2, nv2, half_item
+      integer :: req_d, req_v
 
+      req_d = 0
+      req_v = 0
+      if (present(d_batch)) req_d = d_batch
+      if (present(virtual_batch)) req_v = virtual_batch
       if (rccsd_ladder_prefers_direct(no, nv, naux)) then
          form = RCCSD_LADDER_DIRECT
          return
@@ -527,13 +536,13 @@ contains
          form = RCCSD_LADDER_HALF
       else if (budget_bytes <= 0 .and. free_bytes > 0) then
          ! One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against 2.5 GiB) but may fit the device:
-         ! the whole working set at d_batch 1, in the plan `lscratch_init` makes.
+         ! the whole working set of the plan `lscratch_init` makes (d_batch 1 unless the caller asked for more).
          plan%no = no
          plan%nv = nv
          plan%naux = naux
          plan%form = RCCSD_LADDER_HALF
-         plan%d_batch = 1
-         plan%virtual_batch = plan_batch(0, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
+         plan%d_batch = plan_batch(req_d, DEFAULT_HALF_BUDGET, half_item, nv)
+         plan%virtual_batch = plan_batch(req_v, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
          if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) form = RCCSD_LADDER_HALF
       end if
    end function rccsd_ladder_auto_form

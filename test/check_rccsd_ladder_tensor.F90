@@ -223,10 +223,14 @@ contains
       integer(int64) :: bt_flops
 
       call ensure_fixture()
+      if (.not. supported) return
       opts%form = RCCSD_LADDER_HALF
       call ls%init(ints, opts)
       call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call ls%release()
+         return
+      end if
       call lad%init(ints%no, ints%nv)
       call inter%init(ints%no, ints%nv)
       inter%tau = t
@@ -239,22 +243,39 @@ contains
       ls%d_hi = max(1, ints%nv/2)
       call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
       call check(error, .not. ls%status%has_error(), "partial: "//ls%status%get_message())
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
       call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == bt_flops, &
                  "a follower's dressing row is bt's GEMM: "//to_string(tab%fl(RCCSD_ST_DRESSING)%get())//" against "// &
                  to_string(bt_flops))
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
       call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
       call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == 2_int64*bt_flops, "bt's flops are added once per call")
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
 
       ! a rank whose share is empty runs no bt
       call tab%reset()
       ls%d_lo = 2
       ls%d_hi = 1
       call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call check(error, .not. ls%status%has_error(), "an empty share is not refused: "//ls%status%get_message())
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
       call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == 0_int64, "an empty share records no bt flops")
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
 
       ! one rank: partial + correct is the whole dressing
       call tab%reset()
@@ -265,12 +286,21 @@ contains
       call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == ls%flops_dressing, &
                  "partial + correct record ls%flops_dressing: "//to_string(tab%fl(RCCSD_ST_DRESSING)%get())//" against "// &
                  to_string(ls%flops_dressing))
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
       call check(error, ls%flops_dressing == bt_flops + rccsd_ladder_correction_flops(ints%no, ints%nv), &
                  "the dressing is bt's GEMM plus the correction's three")
-      call inter%release()
-      call lad%release()
-      call ls%release()
+      call cleanup()
+
+   contains
+
+      subroutine cleanup()
+         call inter%release()
+         call lad%release()
+         call ls%release()
+      end subroutine cleanup
    end subroutine test_dressed_flops
 
    subroutine refuse_symmetric(error, form, lad)

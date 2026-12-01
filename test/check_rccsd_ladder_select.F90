@@ -1,10 +1,12 @@
 module check_rccsd_ladder_select_suite
    !!
-   !! AUTO's choice of ladder form (`rccsd_ladder_auto_form`, and `init` through the free-memory test hook
-   !! `device_memory_set_cap`) at the A100 case that was measured: o = 24, v = 660, naux = 1452, where one d of the half
-   !! form is 4.6 GB, more than the 2.5 GiB d_batch sizing value. The half form is taken when its working set fits
-   !! half the free device memory, not when one d fits the sizing value; the host (free memory unknown) keeps the
-   !! sizing value as the rule, and a caller's budget is not reinterpreted.
+   !! AUTO's choice of ladder form: `rccsd_ladder_auto_form`, the pure function `init` calls, at the measured A100
+   !! case o = 24, v = 660, naux = 1452, where one d of the half form is 4.6 GB, more than the 2.5 GiB d_batch sizing
+   !! value. The half form is taken when its working set (the caller's d_batch included) fits half the free device
+   !! memory, not when one d fits the sizing value; the host (free memory unknown) keeps the sizing value as the
+   !! rule, and a caller's budget is not reinterpreted. `init` itself is not driven through the free-memory test
+   !! hook (`device_memory_set_cap`): the rule fires only when one d is above 2.5 GiB (v of about 560 or more) and
+   !! `init` would then allocate GBs of work arrays on the host.
    !!
    use pic_types, only: int64
    use testdrive, only: new_unittest, unittest_type, error_type, check
@@ -25,6 +27,7 @@ contains
                    new_unittest("free memory unknown (host): the sizing value decides", test_unknown), &
                    new_unittest("explicit budget keeps its meaning", test_budget), &
                    new_unittest("small system: half on any device", test_small_system), &
+                   new_unittest("requested d_batch is part of the plan", test_requested_batch), &
                    new_unittest("direct where the counts say so", test_direct)]
    end subroutine collect_check_rccsd_ladder_select
 
@@ -36,7 +39,7 @@ contains
 
    subroutine test_small_device(error)
       type(error_type), allocatable, intent(out) :: error
-      ! the working set at d_batch 1 is about 13 GB here: 24 GB free is too little for the half-of-free rule
+      ! the working set at d_batch 1 is 14.3 GB here (it fits up to 28.6 GB free): 24 GB free is too little for the half-of-free rule
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, 24_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
                  "24 GB free is too small for the half form's working set: assembled")
    end subroutine test_small_device
@@ -61,6 +64,29 @@ contains
       call check(error, rccsd_ladder_auto_form(20, 265, 705, 0_int64, -1_int64) == RCCSD_LADDER_HALF, &
                  "GH200 case (o 20, v 265): half with the sizing value alone")
    end subroutine test_small_system
+
+   subroutine test_requested_batch(error)
+      !! The plan `init` allocates has the caller's batches (d_batch is capped at 3 here by the default-integer index:
+      !! 2^31/(2 v^3 + 2 o^2 v)): at 40 GB free, half of it is 20 GB, and the working set is 14.3 GB at d_batch 1,
+      !! 18.9 GB at 2, 23.5 GB at 3 and 8 (capped to 3), and about 31 GB with virtual_batch 200
+      type(error_type), allocatable, intent(out) :: error
+      integer(int64), parameter :: FREE = 40_int64*GB
+
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=0) == RCCSD_LADDER_HALF, &
+                 "d_batch 0 (planned): half")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=2) == RCCSD_LADDER_HALF, &
+                 "d_batch 2 (18.9 GB) still fits half of 40 GB")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=3) == RCCSD_LADDER_ASSEMBLED, &
+                 "d_batch 3 (23.5 GB) is over half of 40 GB: assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=8) == RCCSD_LADDER_ASSEMBLED, &
+                 "d_batch 8 (capped to 3): assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, virtual_batch=200) == RCCSD_LADDER_ASSEMBLED, &
+                 "virtual_batch 200 (about 31 GB): assembled")
+   end subroutine test_requested_batch
 
    subroutine test_direct(error)
       type(error_type), allocatable, intent(out) :: error
