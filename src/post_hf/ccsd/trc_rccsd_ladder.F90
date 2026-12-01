@@ -1279,7 +1279,8 @@ contains
    subroutine rccsd_ladder_correct(ints, amps, inter, lad, ls, la, stab, tau_symmetric)
       !! The second half of the dressed build: subtracts the t1 t1 ovov correction from the summed ladder in `lad%h`
       !! (it uses only tau and t1, so it is done once, on the rank that holds the sum). Needs
-      !! `rccsd_ladder_partial` of the same amplitudes (it leaves bt's flops in `ls%flops_dressing`, closed here).
+      !! `rccsd_ladder_partial` of the same amplitudes (it leaves bt's flops in `ls%flops_dressing`, recorded
+      !! by `dressed_partial`; only the correction's are recorded here).
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
@@ -1345,8 +1346,9 @@ contains
          call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ls%bt, nv)
          ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(nv, nv*naux, no)
       end if
-      ! its flops go with the correction's at the close of `dressed_correction`
-      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc)
+      ! bt's flops are recorded here, where the GEMM runs: a follower never calls `dressed_correction` and would
+      ! otherwise leave its bt out of its tally (`ls%flops_dressing` keeps counting on from here)
+      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, ls%flops_dressing)
       call rccsd_steps_open(stab, la, RCCSD_ST_LADDER, tc)
       call kernel_zero(no2*nv2, lad%h)
       call ladder_half(ints, tau, lad, ls, la, tau_symmetric, ls%bt)
@@ -1367,11 +1369,13 @@ contains
       type(trc_gemm_batch_t) :: shape
       type(timer_type) :: tc
       integer :: no, nv, no2, nv2
+      integer(int64) :: flops_bt
 
       no = ints%no
       nv = ints%nv
       no2 = no*no
       nv2 = nv*nv
+      flops_bt = ls%flops_dressing   ! bt's, recorded by `dressed_partial`: not twice
       call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       ! Y(ij; k,l) = sum_cd tau(ij; cd) ovov(k,c,l,d); G(ij,k; b) = sum_l Y(ij,k; l) t1(l,b);
       ! X(ij; a, b) = sum_k G(ij; k, b) t1(k, a), one item per b, into taut (free once the passes are done)
@@ -1388,7 +1392,7 @@ contains
       else
          call kernel_sub_x(no2*nv2, ls%taut, lad%h)
       end if
-      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, ls%flops_dressing)
+      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, ls%flops_dressing - flops_bt)
    end subroutine dressed_correction
 
    subroutine kernel_zero(n, h)

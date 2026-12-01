@@ -90,9 +90,28 @@ the T1 and T2 equations) shows a rate below the card's matrix-product rate by
 the share of its time those take. The ladder and the ring terms are nearly all
 matrix products. Each step is also an NVTX range (`rccsd: <name>`) in a build
 with `TERCO_NVTX`. The (T) correction reports its own timings. Over several ranks (`mpiexec -n N`)
-the table is rank 0's, the total row ends `rank 0 of N`, the step table gains the three transfer rows
+the table is rank 0's own share of the work, not the job's: the total row ends `rank 0's share of N`,
+the step table gains the three transfer rows
 (`amplitudes to ranks`, `ladder wait (idle)`, `ladder to first rank`) and the energy box says
 `ladder and (T) shared by N ranks` ({doc}`cli`).
+
+The job's throughput is in the lines after the table. Each rank's line ends with the work it counted
+and its rate over the seconds it computed (the integral build and the iteration stages, not the
+transfers or the wait), then one line gives the whole job: the work of all ranks over the wall
+seconds, and the mean per GPU (one rank per GPU):
+
+```
+  rccsd: rank 0: ladder d = 1..51 ( 14.8 % of its flops) ...; 1.54 PFLOP at 17.80 TFLOP/s
+  rccsd: rank 1: ladder d = 52..163 ( 28.4 % of its flops) ...; 1.50 PFLOP at 17.00 TFLOP/s
+  rccsd: all 4 ranks:     97.011 s wall, 6.10 PFLOP at 62.90 TFLOP/s, 15.73 TFLOP/s per GPU
+```
+
+The (T) does the same: each `rank r: M triples, S s` line gains `, W FLOP at R FLOP/s` (its GEMM work over
+its own seconds) and `all N ranks: S s wall, ... per GPU` follows, with the slowest rank's seconds as the
+wall time. The job's work is the FLOP the hardware executed: what every rank does in full, the
+integral build, is counted once per rank, so the total is N times that of the integrals and not the
+work of a one-rank run. The counts are the matrix products of each rank's own step table, as
+in the table above.
 
 ## A symmetric run
 

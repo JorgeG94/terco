@@ -5,12 +5,16 @@ module trc_rccsd_report
    !! the job's throughput when it is one rank's share of it. The report adds each rank's counted work and rate, and one
    !! line for the job: the work of all ranks over the wall seconds, and the mean per GPU (one rank per GPU).
    !!
+   !! WHAT THE JOB'S WORK IS. The FLOP the hardware executed over the wall seconds. Work every rank does in full (the
+   !! integral build, here) is counted once per rank, N times in the job's total, which is not the work of one
+   !! single-rank run.
+   !!
    !! WHERE THE WORK COMES FROM. Each rank counts its own GEMMs in its step table (a follower's ladder passes included,
    !! `rccsd_ladder_partial` records into the table it is given), so `rccsd_report_counted_flops` is exactly what
    !! the table prints as the rank's total, and the ranks' counts are gathered, not derived on rank 0 from the d ranges:
    !! a formula there would be exact only while the ranges, the pair symmetry and the iteration count are rederived the
    !! way the ranks used them. In the (T) each rank's counted GEMM flops come back from the routine itself.
-   use pic_types, only: dp, int64
+   use pic_types, only: dp
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_ST_INTEGRALS, RCCSD_ST_INTER, RCCSD_ST_ENERGY
    implicit none
@@ -29,7 +33,7 @@ module trc_rccsd_report
 
 contains
 
-   pure elemental function rccsd_report_rate(flops, seconds) result(rate)
+   elemental function rccsd_report_rate(flops, seconds) result(rate)
       !! flops/seconds in FLOP/s; 0 for no seconds
       real(dp), intent(in) :: flops, seconds
       real(dp) :: rate
@@ -56,12 +60,7 @@ contains
       type(step_table_t), intent(in) :: stab
       real(dp) :: flops
 
-      integer :: k
-
-      flops = 0.0_dp
-      do k = 1, stab%n
-         if (.not. stab%is_bytes(k)) flops = flops + real(stab%fl(k)%get(), dp)
-      end do
+      flops = stab%total_flops()
    end function rccsd_report_counted_flops
 
    pure function rccsd_report_compute_seconds(t) result(seconds)

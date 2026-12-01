@@ -61,6 +61,7 @@ module trc_step_table
       procedure :: add_flop => step_table_add_flop
       procedure :: add_bytes => step_table_add_bytes
       procedure :: reduce => step_table_reduce
+      procedure :: total_flops => step_table_total_flops
       procedure :: report => step_table_report
       procedure :: reset => step_table_reset
    end type step_table_t
@@ -215,14 +216,27 @@ contains
       this%nranks_reduced = comm%size()
    end subroutine step_table_reduce
 
-   subroutine step_table_report(this, t_total, rank, nranks, subtotal_mask, subtotal_label)
+   function step_table_total_flops(this) result(flops)
+      !! The operations of every flop row (a bytes row counts bytes): what the "total" row of `report` prints
+      class(step_table_t), intent(in) :: this
+      real(dp) :: flops
+      integer :: k
+
+      flops = 0.0_dp
+      do k = 1, this%n
+         if (.not. this%is_bytes(k)) flops = flops + real(this%fl(k)%get(), dp)
+      end do
+   end function step_table_total_flops
+
+   subroutine step_table_report(this, t_total, rank, nranks, subtotal_mask, subtotal_label, rank_share)
       !!
       !! One line per step: device time, operations (or bytes) executed and the
       !! rate, each count printed with the SI prefix that keeps it under 1000
       !! (trc_si); then, when `subtotal_mask` is given, one more line summing
       !! the time and flops of the masked steps under `subtotal_label` (RI-MP2's
       !! "all dense algebra" row); then a total, which says whose numbers these
-      !! are: "all N ranks" after `reduce`, else "rank r of N" (one rank) or "rank r's share of N" (several).
+      !! are: "all N ranks" after `reduce`, else "rank r of N", or with `rank_share` "rank r's share of N" (a table
+      !! of work the ranks split, so that it is not read as the job's).
       !!
       !! A table where no step counted any operations or bytes (the XC gradient,
       !! the RI-MP2 gradient's own step list) prints the time column alone: a
@@ -234,12 +248,15 @@ contains
       integer, intent(in) :: rank, nranks
       logical, intent(in), optional :: subtotal_mask(:)
       character(len=*), intent(in), optional :: subtotal_label
+      logical, intent(in), optional :: rank_share
       integer, parameter :: TIME_W = 12, WORK_W = 15, RATE_W = 16
       integer :: k
       real(dp) :: tg, fg, fa
       character(len=:), allocatable :: whose, dash_work, dash_rate
-      logical :: counted
+      logical :: counted, rank_share_on
       counted = .false.
+      rank_share_on = .false.
+      if (present(rank_share)) rank_share_on = rank_share
       do k = 1, this%n
          if (this%is_bytes(k)) then
             counted = counted .or. this%bytes(k) > 0
@@ -257,8 +274,8 @@ contains
       if (this%nranks_reduced > 0) then
          whose = "   all "//to_string(this%nranks_reduced)//" ranks"
       else
-         ! over several ranks the table is one rank's: say so, it is not the job's work or rate
-         if (nranks > 1) then
+         ! a table of work the ranks split is one rank's: say so, it is not the job's work or rate
+         if (nranks > 1 .and. rank_share_on) then
             whose = "   rank "//to_string(rank)//"'s share of "//to_string(nranks)
          else
             whose = "   rank "//to_string(rank)//" of "//to_string(nranks)
@@ -302,10 +319,7 @@ contains
       end if
       ! The whole table's work over its whole wall time (setup, transfers and
       ! untimed host work included): the rate the run actually achieved.
-      fa = 0.0_dp
-      do k = 1, this%n
-         if (.not. this%is_bytes(k)) fa = fa + real(this%fl(k)%get(), dp)
-      end do
+      fa = this%total_flops()
       if (fa > 0.0_dp .and. t_total > 0.0_dp) then
          call row(label("total"), t_total, si_string(fa, "FLOP", WORK_W), si_string(fa/t_total, "FLOP/s", RATE_W), &
                   whose)

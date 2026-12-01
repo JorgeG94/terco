@@ -425,7 +425,7 @@ contains
       end do
       job = rccsd_report_job(share(2*nranks + 1:3*nranks), maxval(share(nranks + 1:2*nranks)))
       write (line, "(a,i0,a,f9.2,a)") "    all ", nranks, " ranks: ", job%seconds, " s wall, "
-      call global_logger%performance(trim(line)//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
+      call global_logger%performance(trim(line)//" "//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
                                      ", "//si_string(job%per_rank, "FLOP/s")//" per GPU")
    end subroutine log_ranks
 

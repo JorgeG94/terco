@@ -9,7 +9,8 @@ module check_rccsd_report_suite
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
                                rccsd_report_compute_seconds
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
-   use trc_rccsd_steps, only: RCCSD_NSTEP_MULTI, RCCSD_ST_INTEGRALS, RCCSD_ST_INTER, RCCSD_ST_ENERGY, RCCSD_ST_BCAST, &
+   use trc_rccsd_steps, only: RCCSD_NSTEP_MULTI, RCCSD_ST_INTEGRALS, RCCSD_ST_METRIC, RCCSD_ST_BLOCKS, &
+                              RCCSD_ST_INTER, RCCSD_ST_ENERGY, RCCSD_ST_BCAST, &
                               RCCSD_ST_WAIT, RCCSD_ST_REDUCE
    implicit none
    private
@@ -92,8 +93,8 @@ contains
       t(RCCSD_ST_BCAST) = 100.0_dp
       t(RCCSD_ST_WAIT) = 100.0_dp
       t(RCCSD_ST_REDUCE) = 100.0_dp
-      ! the rows under the integrals row (2..7) are inside it
-      t(2:7) = 50.0_dp
+      ! the rows under the integrals row are inside it
+      t(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS) = 50.0_dp
       expected = 2.0_dp + 3.0_dp + 5.0_dp + 0.25_dp*real(RCCSD_ST_ENERGY - RCCSD_ST_INTER - 1, dp)
       call check(error, abs(rccsd_report_compute_seconds(t) - expected) < 1.0e-12_dp, "integrals plus the iteration stages only")
    end subroutine test_compute_seconds
