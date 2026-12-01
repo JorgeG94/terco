@@ -38,6 +38,11 @@ module trc_rimp2_grad
    !!                              relaxed and energy-weighted densities, and
    !!                              the assembly.
    !!
+   !! The Z-vector, relaxed_densities and the separable two-electron derivative
+   !! see the correlation only through w%dm1mo and w%imat, so the RI-CCSD
+   !! gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) fills those two from its
+   !! own densities and calls the same routines.
+   !!
    !! THE ASSEMBLY (MO quantities over every orbital, AO in the Cartesian space
    !! the kernels run in; C_cart = T C_sph for a spherical basis, exact):
    !!
@@ -125,6 +130,9 @@ module trc_rimp2_grad
 
    public :: trc_rimp2_gradient, trc_rimp2_grad_options_t, trc_rimp2_grad_result_t, trc_rimp2_grad_t
    public :: rimp2_grad_reference_refusal
+   public :: rimp2_grad_work_t, rimp2_grad_refusal, rimp2_grad_cartesian_orbitals, rimp2_grad_z_vector, &
+             rimp2_grad_relaxed_densities, rimp2_grad_separable_two_electron
+   ! The line above is the relaxation and assembly the RI-CCSD gradient shares (trc_rccsd_grad).
 
    real(dp), parameter :: PAD_EPS = 1.0e6_dp
    !! The orbital energy of a zero-coefficient pad column. This path hands the
@@ -217,7 +225,7 @@ module trc_rimp2_grad
       !! (3, natm), Eh/Bohr: d(E_RHF + E_RI-MP2)/dR.
    end type trc_rimp2_grad_t
 
-   type :: grad_work_t
+   type :: rimp2_grad_work_t
       !! One gradient's dimensions and its MO/AO arrays. Each array is mapped
       !! on its own, never the object (see trc_rimp2_relax's relax_work_t).
       integer :: n = 0, nmo = 0, nocc = 0, nfz = 0, nv = 0, natm = 0
@@ -240,7 +248,7 @@ module trc_rimp2_grad
       type(dft_grid_t) :: grid               !! the KS reference's grid
       type(trc_xc_grid_t) :: xg              !! the same, batched, on the device
       real(dp), allocatable :: dref(:, :)    !! (n, n) the reference density D, host, kept past w%dhf's D + P
-   end type grad_work_t
+   end type rimp2_grad_work_t
 
 contains
 
@@ -302,7 +310,7 @@ contains
       type(df_jk_t), intent(inout), optional :: dfjk
       type(trc_basis_t), intent(inout), optional :: jkaux
 
-      type(grad_work_t) :: w
+      type(rimp2_grad_work_t) :: w
       type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
       type(trc_rimp2_relax_t) :: relax
@@ -342,7 +350,7 @@ contains
       call b%to_device()
       call aux%to_device()
       if (fitted) call jkaux%to_device()
-      call cartesian_orbitals(b, job%opts, cmo, eps, w)
+      call rimp2_grad_cartesian_orbitals(b, job%opts, cmo, eps, w)
       call pl%build(b, job%opts%pair_threshold)
       call pl%to_device()
       if (.not. fitted) then
@@ -379,20 +387,21 @@ contains
       call tbl%step_on(la, ST_ZVEC, tc)
       call unrelaxed_density(relax, w)
       if (fitted) then
-         call z_vector(b, la, job, w, dfjk=dfjk)
+         call rimp2_grad_z_vector(b, la, job, w, dfjk=dfjk)
       else
-         call z_vector(b, la, job, w, eri=eri)
+         call rimp2_grad_z_vector(b, la, job, w, eri=eri)
       end if
       call tbl%step_off(la, ST_ZVEC, tc)
       if (len_trim(job%res%message) > 0) then
+         job%res%message = "trc_rimp2_gradient: "//job%res%message
          call release_all(pl, eri, fitted, w)
          return
       end if
       call tbl%step_on(la, ST_DENSITY, tc)
       if (fitted) then
-         call relaxed_densities(b, la, w, dfjk=dfjk)
+         call rimp2_grad_relaxed_densities(b, la, w, dfjk=dfjk)
       else
-         call relaxed_densities(b, la, w, eri=eri)
+         call rimp2_grad_relaxed_densities(b, la, w, eri=eri)
       end if
       call tbl%step_off(la, ST_DENSITY, tc)
 
@@ -402,7 +411,7 @@ contains
       if (fitted) then
          call fitted_two_electron(b, jkaux, pl, dfjk, la, w, job%grad)
       else
-         call separable_two_electron(b, eri, w, job%grad)
+         call rimp2_grad_separable_two_electron(b, eri, w, job%grad)
       end if
       call tbl%step_off(la, ST_GRAD4C, tc)
       call tbl%step_on(la, ST_GRAD1E, tc)
@@ -487,7 +496,7 @@ contains
       if (len(why) == 0 .and. len_trim(opts%func%name) > 0) why = trim(cpks_refuse_reason(opts%func))
    end function rimp2_grad_refusal
 
-   subroutine cartesian_orbitals(b, opts, cmo, eps, w)
+   subroutine rimp2_grad_cartesian_orbitals(b, opts, cmo, eps, w)
       !! w's dimensions, and C in the Cartesian AO space: T C_sph for a
       !! spherical basis (exact: the derivative kernels contract T X T^T),
       !! C itself otherwise. Leaves w%ccart device-resident.
@@ -495,7 +504,7 @@ contains
       type(trc_rimp2_grad_options_t), intent(in) :: opts
       real(dp), intent(in) :: cmo(merge(b%nao_sph, b%nao, b%spherical), merge(b%nao_sph, b%nao, b%spherical))
       real(dp), intent(in) :: eps(merge(b%nao_sph, b%nao, b%spherical))
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       real(dp), allocatable :: csph(:, :)
       w%n = b%nao
       w%nmo = merge(b%nao_sph, b%nao, b%spherical)
@@ -523,7 +532,7 @@ contains
          w%ccart = cmo
          !$acc enter data copyin(w%ccart)
       end if
-   end subroutine cartesian_orbitals
+   end subroutine rimp2_grad_cartesian_orbitals
 
    subroutine unrelaxed_density(relax, w)
       !! dm1mo and imat before the Z-vector, host (mqc's layout): the
@@ -534,7 +543,7 @@ contains
       !! the Z-vector's right-hand side, which responds to all of dm1mo.
       !! Everything is scaled by w%scale here, once (this module's header).
       type(trc_rimp2_relax_t), intent(in) :: relax
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       integer :: nmo, nocc, nfz, i, p
       nmo = w%nmo
       nocc = w%nocc
@@ -554,7 +563,7 @@ contains
       end do
    end subroutine unrelaxed_density
 
-   subroutine z_vector(b, la, job, w, eri, dfjk)
+   subroutine rimp2_grad_z_vector(b, la, job, w, eri, dfjk)
       !! Solve (e_a - e_i) z_ai + [A z]_ai = -X_ai for the virtual-occupied
       !! block of the relaxed density, X = 2 C_v^T G[P_unrelaxed] C_o +
       !! imat(i, a)^T - imat(a, i) (mqc's right-hand side), and add z (and
@@ -568,7 +577,7 @@ contains
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rimp2_grad_t), intent(inout) :: job
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       type(trc_eri_t), intent(inout), optional :: eri
       type(df_jk_t), intent(inout), optional :: dfjk
       real(dp), allocatable :: half(:, :), xvo(:, :), cpad(:, :), epad(:), bvec(:, :, :), u(:, :, :)
@@ -663,7 +672,7 @@ contains
       !$acc exit data delete(bvec, u)
       job%res%cphf_iterations = cres%iterations(1)
       if (.not. cres%converged) then
-         job%res%message = "trc_rimp2_gradient: the Z-vector did not converge -- "//trim(cres%message)
+         job%res%message = "the Z-vector did not converge -- "//trim(cres%message)
          if (allocated(w%goo)) then
             !$acc exit data delete(w%goo)
          end if
@@ -678,16 +687,16 @@ contains
       end if
       w%dm1mo(nocc + 1:nmo, 1:nocc) = w%dm1mo(nocc + 1:nmo, 1:nocc) + u(1:nv, :, 1)
       w%dm1mo(1:nocc, nocc + 1:nmo) = w%dm1mo(1:nocc, nocc + 1:nmo) + transpose(u(1:nv, :, 1))
-   end subroutine z_vector
+   end subroutine rimp2_grad_z_vector
 
-   subroutine relaxed_densities(b, la, w, eri, dfjk)
+   subroutine rimp2_grad_relaxed_densities(b, la, w, eri, dfjk)
       !! w%pao := P = C dm1mo C^T (relaxed), w%dhf := D_HF and w%wao := W,
       !! the total energy-weighted density of this module's header, G the
       !! reference's own operator (`eri`, or with `dfjk` the C_o^T G[P] C_o
       !! z_vector left in w%goo). On the device; w%pao stays mapped.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       type(trc_eri_t), intent(inout), optional :: eri
       type(df_jk_t), intent(inout), optional :: dfjk
       real(dp), allocatable :: zw(:, :), im1(:, :), im1_t(:, :), gp(:, :), half(:, :), small(:, :), work(:, :)
@@ -738,9 +747,9 @@ contains
       call la%density(w%ccart, nocc, 2.0_dp, w%dhf)
       !$acc exit data delete(w%dm1mo, w%imat, zw, small, im1, im1_t, gp, half, work)
       deallocate (zw, small, im1, im1_t, gp, half, work)
-   end subroutine relaxed_densities
+   end subroutine rimp2_grad_relaxed_densities
 
-   subroutine separable_two_electron(b, eri, w, grad)
+   subroutine rimp2_grad_separable_two_electron(b, eri, w, grad)
       !! grad := 1/2 d[Tr D G(D)] + d[Tr P G(D)], the four-centre integral
       !! derivatives at the reference density D and the relaxed P, as
       !! 1/2 [Q(D + P) - Q(P)] with Q(X) = eri%gradient(X) = d[Tr X G(X)], G at
@@ -748,7 +757,7 @@ contains
       !! Then w%dhf := D + P, the density the one-electron term contracts.
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       real(dp), intent(out) :: grad(3, b%natm)
       real(dp), allocatable :: density(:, :, :), grad_p(:, :)
       allocate (density(w%n, w%n, 1), grad_p(3, b%natm))
@@ -761,7 +770,7 @@ contains
       grad = 0.5_dp*(grad - grad_p)
       !$acc update device(w%dhf)
       deallocate (density, grad_p)
-   end subroutine separable_two_electron
+   end subroutine rimp2_grad_separable_two_electron
 
    subroutine fitted_two_electron(b, jkaux, pl, dfjk, la, w, grad)
       !! grad := 1/2 d[Tr D G_fit(D)] + d[Tr P G_fit(D)] = d[Tr (D/2 + P)
@@ -773,7 +782,7 @@ contains
       type(trc_pairlist_t), intent(in) :: pl
       type(df_jk_t), intent(in) :: dfjk
       type(trc_linalg_t), intent(inout) :: la
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       real(dp), intent(out) :: grad(3, b%natm)
       real(dp), allocatable :: xmat(:, :)
       type(scf_grad_df_bilinear_t) :: bil
@@ -798,7 +807,7 @@ contains
       !! reference's grid). Every array device-resident.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
-      type(grad_work_t), intent(in) :: w
+      type(rimp2_grad_work_t), intent(in) :: w
       real(dp), intent(in) :: d(:, :)
       real(dp), intent(inout) :: gco(:, :)
       type(trc_eri_t), intent(inout) :: eri
@@ -827,7 +836,7 @@ contains
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rimp2_grad_options_t), intent(in) :: opts
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       type(error_t) :: err
       integer, allocatable :: at_elem(:)
       allocate (at_elem(b%natm), source=b%at_elem)
@@ -850,7 +859,7 @@ contains
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rimp2_grad_options_t), intent(in) :: opts
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       real(dp), intent(inout) :: grad(3, b%natm)
       type(xc_grad_options_t) :: xopts
       type(step_table_t) :: timing
@@ -889,7 +898,7 @@ contains
       type(trc_pairlist_t), intent(inout) :: pl
       type(trc_eri_t), intent(inout) :: eri
       logical, intent(in) :: fitted
-      type(grad_work_t), intent(inout) :: w
+      type(rimp2_grad_work_t), intent(inout) :: w
       if (.not. fitted) call eri%release()
       call pl%release()
       if (w%kohn_sham) then
