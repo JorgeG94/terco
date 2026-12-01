@@ -2,8 +2,8 @@
 ! The unrelaxed correlation densities of closed-shell, density-fitted CCSD, from the converged amplitudes and
 ! Lambda multipliers, in the active MO space: the one-particle density and the three-index two-particle density.
 ! What pyscf/cc/ccsd_rdm.py `_gamma1_intermediates` and `_gamma2_outcore` define (REAL orbitals, spatial, no
-! reference part), without ever forming an o v^3 or v^4 array. Orbital relaxation, the gradient and (T) are not
-! here.
+! reference part), without ever forming an o v^3 or v^4 array. Orbital relaxation and the gradient are
+! trc_rccsd_grad's; (T) is not here.
 !
 ! WHAT IS COMPUTED. With i, j active occupied, a, b virtual, p, q either, and gamma and Gamma the correlation
 ! one- and two-particle densities symmetrised so that E_corr = sum_pq gamma(pq) f(pq) + 1/2 sum_pqrs Gamma(pqrs)
@@ -20,13 +20,13 @@
 !
 ! at converged t and l. The auxiliary index P is that of `ints%b_*`: with L the Cholesky factor of the metric,
 ! trc_rccsd_ints forms b(pq,P) = sum_Q (pq|Q) L^-T(Q,P), so the density over the raw auxiliary functions Q is
-! g3 L^-1. `trc_rccsd_ints_t` does not keep L: a gradient has to keep it or rebuild it.
+! g3 L^-1. `trc_rccsd_ints_t` does not keep L: the gradient rebuilds it (trc_rccsd_grad_fitted).
 !
 ! NOTHING ELSE OF THE TWO-PARTICLE DENSITY IS NEEDED LATER. The orbital Lagrangian of a gradient is
 ! X(t,p) = ... + sum_qrs (tq|rs) Gamma(pqrs) = ... + sum_qP b(tq,P) g3(pq,P) for any t (frozen orbitals
 ! included; p, q active), and the three- and two-centre derivative densities are g3 transformed to the AO and
 ! auxiliary bases and contracted with the fit. Gamma itself is never required, and is not kept. `ints` holds the
-! active orbitals only, so a gradient has to build b(tq,P) for a frozen t itself.
+! active orbitals only, so the gradient takes a frozen t from the raw (mu nu|Q) (trc_rccsd_grad_fitted).
 !
 ! BLOCKS. pyscf's names, with Gamma assembled as pyscf's `_make_rdm2` does and then symmetrised: dovov, doooo,
 ! doovv, dovvo and dooov are formed (they are o^2 v^2 at the largest) and contracted with b; dovvv and dvvvv

@@ -299,6 +299,18 @@ set_tests_properties(
   PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
              "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_CCDENS_D_CHUNK=1")
 
+# The analytic RI-CCSD gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) against the same references' GRAD (read, not
+# on their "# files:" lines), against finite differences of terco's energy (degenerate and two-frozen-orbital cases)
+# and its refusals. One finite-difference coordinate a case; the LONG entry does all of them.
+terco_add_check(check_rccsd_grad check_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_grad_long COMMAND check_rccsd_grad long)
+set_tests_properties(
+  terco/check_rccsd_grad_long
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG
+             ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+
 terco_add_check(check_ccsd_grad_fd check_ccsd_grad_fd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_fd PRIVATE test-drive::test-drive terco_ccsd_grad_support)
 # LONG: 144 SCF and RI-CCSD(T) runs, about 40 s on the host; the nightly run keeps it,
