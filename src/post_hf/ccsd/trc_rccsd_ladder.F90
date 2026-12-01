@@ -286,6 +286,7 @@ module trc_rccsd_ladder
       real(dp), allocatable :: h(:, :, :, :)  !! h(i,j,a,b), zeroed by `init`
    contains
       procedure :: init => ladder_init
+      procedure :: init_device => ladder_init_device
       procedure :: release => ladder_release
       procedure :: push => ladder_push
       procedure :: pull => ladder_pull
@@ -338,6 +339,24 @@ contains
       class(trc_rccsd_ladder_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call ladder_make(this, no, nv, .true.)
+   end subroutine ladder_init
+
+   subroutine ladder_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call ladder_make(this, no, nv, .false.)
+   end subroutine ladder_init_device
+
+   subroutine ladder_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (no < 0 .or. nv < 0) then
@@ -353,9 +372,14 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%h(no, no, nv, nv))
-      this%h = 0.0_dp
-      !$acc enter data copyin(this%h)
-   end subroutine ladder_init
+      if (host_zero) then
+         this%h = 0.0_dp
+         !$acc enter data copyin(this%h)
+      else
+         !$acc enter data create(this%h)
+         call kernel_zero(no*no*nv*nv, this%h)
+      end if
+   end subroutine ladder_make
 
    subroutine ladder_release(this)
       !! Frees both copies; safe on an empty type
@@ -1276,7 +1300,7 @@ contains
          ls%bytes = ls%bytes + 8_int64*int(nv2, int64)*naux
       end if
       ! bT(:,:,P) = b_vv(:,:,P) - B_P^T t1 with B_P(k,a) = b_ov(k,a;P), one item per P, t1 shared
-      call kernel_copy(nv2*naux, ints%b_vv, ls%bt)
+      call kernel_copy(int(nv2, int64)*naux, ints%b_vv, ls%bt)
       per_p = trc_gemm_batch(nv, nv, no, naux, lda=no, ldb=no, ldc=nv, sa=int(no, int64)*nv, sb=0_int64, &
                              sc=int(nv2, int64), transa="T", transb="N")
       call la%gemm_batched(per_p, ints%b_ov, amps%t1, ls%bt, -1.0_dp, 1.0_dp)
@@ -1401,7 +1425,7 @@ contains
       call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       ! (a rank whose share is empty runs no pass and has no use for bt)
       if (ls%d_hi >= ls%d_lo) then
-         call kernel_copy(nv2*naux, ints%b_vv, ls%bt)
+         call kernel_copy(int(nv2, int64)*naux, ints%b_vv, ls%bt)
          call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ls%bt, nv)
          ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(nv, nv*naux, no)
       end if
@@ -1531,13 +1555,13 @@ contains
    end subroutine kernel_half_general
 
    subroutine kernel_copy(n, x, y)
-      !! y = x
-      integer, intent(in) :: n
+      !! y = x. 64-bit count: v^2 naux can pass 2^31-1 while every o^2 v^2 array is still in range
+      integer(int64), intent(in) :: n
       real(dp), intent(in) :: x(n)
       real(dp), intent(out) :: y(n)
-      integer :: t
+      integer(int64) :: t
 
-      do concurrent(t=1:n)
+      do concurrent(t=1_int64:n)
          y(t) = x(t)
       end do
    end subroutine kernel_copy

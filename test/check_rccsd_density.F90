@@ -348,6 +348,8 @@ contains
       do k = 1, 4
          opts = trc_rccsd_density_options_t()
          if (k <= 3) opts%slab_batch = k
+         ! case 4 only runs the option: at these extents no plan picks another layout for it (the limit matters only
+         ! to a contraction above trc_contract's flops-per-saved-element rule, which needs far larger ones)
          if (k == 4) opts%extra_work_limit = 0_int64
          if (k == 4) opts%slab_batch = 17
          want = merge(k, 4, k <= 3)

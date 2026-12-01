@@ -22,6 +22,8 @@
 ! held 5.0 GB (sampled), 2.6 GB of it the half ladder's work arrays at their default budget
 ! (`options%ladder%budget_bytes`). From the array sizes, integrals and amplitudes included: about 10 GB at
 ! (20, 265, 705) and 37 GB at (30, 400, 1100), of which the DIIS history is 9 GB; neither was run.
+! A forced assembled or direct ladder also allocates v^2 naux at its first call, after the history has been sized
+! (about 1.4 GB at (v 400, naux 1100)); the default half form does not.
 !
 ! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (25, 130, 630), nvfortran 26.9: 0.140 s an iteration
 ! against 0.183 s for a CCSD iteration of the same run, 11 iterations; the intermediates 0.097 s. With the DIIS
@@ -265,7 +267,7 @@ contains
          call refuse(state%result, state%l%status%get_message())
          return
       end if
-      call work%lnew%init(no, nv)
+      call work%lnew%init_device(no, nv)
       if (work%lnew%status%has_error()) then
          call refuse(state%result, work%lnew%status%get_message())
          return
