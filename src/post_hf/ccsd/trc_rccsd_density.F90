@@ -18,7 +18,8 @@
 !
 !     E_corr = sum_pp gamma(pp) eps(p) + 1/2 [ g3_oo . b_oo + 2 g3_ov . b_ov + g3_vv . b_vv ]
 !
-! at converged t and l. The auxiliary index P is that of `ints%b_*`: with L the Cholesky factor of the metric,
+! at converged t. The densities give the Lagrangian E(t) + <l, residual(t)>, so the energy needs t converged and
+! not l; l has to be converged for what a gradient does with them. The auxiliary index P is that of `ints%b_*`: with L the Cholesky factor of the metric,
 ! trc_rccsd_ints forms b(pq,P) = sum_Q (pq|Q) L^-T(Q,P), so the density over the raw auxiliary functions Q is
 ! g3 L^-1. `trc_rccsd_ints_t` does not keep L: a gradient has to keep it or rebuild it.
 !

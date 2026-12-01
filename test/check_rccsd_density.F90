@@ -358,6 +358,10 @@ contains
          call check(error, other%slab_batch <= want .and. other%slab_batch >= 1, &
                     "slab "//to_string(k)//": took "//to_string(other%slab_batch)//" virtuals a slab")
          if (allocated(error)) return
+         ! case 4 takes the baseline's slab, so it must differ in the contraction scratch to test anything
+         if (k == 4) call check(error, other%work_doubles /= den%work_doubles, &
+                                "extra_work_limit 0 did not change the scratch: "//to_string(other%work_doubles))
+         if (allocated(error)) return
          call other%pull()
          d = max(maxval(abs(other%g3_oo - den%g3_oo)), maxval(abs(other%g3_ov - den%g3_ov)), &
                  maxval(abs(other%g3_vv - den%g3_vv)), maxval(abs(other%gamma_ov - den%gamma_ov)))
