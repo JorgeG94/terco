@@ -42,7 +42,7 @@
 # and np 3 to CC_TOL (measured 7e-15; the check prints the spread it finds), with the ladder of every iteration and the (T) shared. What
 # only a CLI run over ranks shows is checked too: rank 0's energy box says
 # "ladder and (T) shared by N ranks" (and a one-rank run does not), the step
-# table carries "rank 0 of N", the result is printed once; and the options
+# table carries "rank 0's share of N" ("rank 0 of 1" for one rank), the result is printed once; and the options
 # refused over ranks (an explicit reference or tiled (T) routine, rejected by
 # the CLI before any work; an explicit assembled ladder, refused by the
 # library after the SCF on every rank) end the whole run with a non-zero exit
@@ -189,7 +189,7 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the note '{shared}' is "
                       f"{'missing' if np > 1 else 'printed on one rank'}")
                 ok = False
-            table = f"rank 0 of {np}"
+            table = f"rank 0's share of {np}" if np > 1 else "rank 0 of 1"
             if table not in p.stdout:
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the step table does not say '{table}'")
                 ok = False

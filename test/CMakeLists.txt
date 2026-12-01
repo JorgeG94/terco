@@ -160,6 +160,11 @@ target_link_libraries(check_exchange_screen PRIVATE test-drive::test-drive)
 terco_add_check(check_si check_si.F90)
 target_link_libraries(check_si PRIVATE test-drive::test-drive)
 
+# The work, rate and per-GPU arithmetic of the multi-rank RI-CCSD(T) report (src/post_hf/ccsd/trc_rccsd_report.F90):
+# the job's work is the sum over every rank, not rank 0's.
+terco_add_check(check_rccsd_report check_rccsd_report.F90)
+target_link_libraries(check_rccsd_report PRIVATE test-drive::test-drive)
+
 # The fitted integral blocks of RI-CCSD(T) (src/post_hf/ccsd/trc_rccsd_ints.F90)
 # against pyscf's DF-RCCSD integrals, as sign-invariant dipole probes of each
 # block (test/pyscf_refs/rccsd_ints_*.ref, generate.py's gen_rccsd_ints), plus

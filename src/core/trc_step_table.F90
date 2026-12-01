@@ -222,7 +222,7 @@ contains
       !! (trc_si); then, when `subtotal_mask` is given, one more line summing
       !! the time and flops of the masked steps under `subtotal_label` (RI-MP2's
       !! "all dense algebra" row); then a total, which says whose numbers these
-      !! are: "all N ranks" after `reduce`, else "rank r of N", one rank's share.
+      !! are: "all N ranks" after `reduce`, else "rank r of N" (one rank) or "rank r's share of N" (several).
       !!
       !! A table where no step counted any operations or bytes (the XC gradient,
       !! the RI-MP2 gradient's own step list) prints the time column alone: a
@@ -257,7 +257,12 @@ contains
       if (this%nranks_reduced > 0) then
          whose = "   all "//to_string(this%nranks_reduced)//" ranks"
       else
-         whose = "   rank "//to_string(rank)//" of "//to_string(nranks)
+         ! over several ranks the table is one rank's: say so, it is not the job's work or rate
+         if (nranks > 1) then
+            whose = "   rank "//to_string(rank)//"'s share of "//to_string(nranks)
+         else
+            whose = "   rank "//to_string(rank)//" of "//to_string(nranks)
+         end if
       end if
       if (counted) then
          call global_logger%performance("  "//this%prefix//": step"//repeat(" ", 3 + NAME_LEN - 4) &

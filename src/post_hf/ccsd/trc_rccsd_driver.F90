@@ -103,9 +103,10 @@ module trc_rccsd_driver
    !!     packet of doubles, then t1 and t2 through the host (trc_rccsd_mpi) into every rank's host arrays, which each rank
    !!     copies to its device as `amps%init` mapped them (the followers' copies were one iteration stale): afterwards
    !!     every rank holds the same result and the same amplitudes, converged or not. Each rank's ladder seconds are
-   !!     gathered then (`state%ladder_seconds`). `verbose` output comes from rank 0 only: the step table (it labels itself
-   !!     "rank 0 of N", with the three rows of the distributed ladder) and one line per rank with its range and ladder
-   !!     seconds.
+   !!     gathered then (`state%rank_seconds`). `verbose` output comes from rank 0 only: the step table (it labels itself
+   !!     "rank 0's share of N", with the three rows of the distributed ladder), one line per rank with its range, ladder
+   !!     seconds, counted work and rate, and one line for the job (the work of all ranks over the wall seconds, and per
+   !!     GPU; trc_rccsd_report).
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use trc_step_table, only: step_table_t
@@ -121,6 +122,9 @@ module trc_rccsd_driver
                             rccsd_mpi_gather_values
    use trc_rccsd_dist, only: rccsd_dist_start, rccsd_dist_follow, rccsd_dist_word
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
+   use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
+                               rccsd_report_compute_seconds
+   use trc_si, only: si_string
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
@@ -212,7 +216,9 @@ module trc_rccsd_driver
       real(dp), allocatable :: rank_seconds(:, :)
       !! over several ranks, rank_seconds(:, r + 1) of rank r, on every rank after the run (not allocated for a one-rank
       !! run): the seconds of the ladder (its passes, bt, the correction), of everything computed in the iterations (the
-      !! rows tau to energy), of the two transfers, and of the wait at the ladder's agreement
+      !! rows tau to energy), of the two transfers, and of the wait at the ladder's agreement; then the work rank r
+      !! counted in its own step table (FLOP, what its table's total row sums) and the seconds it computed (the
+      !! integrals and the iterations' stages, not transfers or waiting)
       logical :: use_start = .false.   !! start from `amps`, sized and filled on the host by the caller; the run clears it
    contains
       procedure :: release => state_release
@@ -403,8 +409,9 @@ contains
 
    subroutine share_outcome(comm, rank, state, use_start)
       !! Collective. Rank 0's `state%result` and amplitudes to every rank (module header, RANKS), and every rank's
-      !! ladder seconds to every rank. A refused result ends here, with the other ranks' blocks and amplitudes given
-      !! back as rank 0's were.
+      !! ladder seconds, counted work and computing seconds to every rank (the work is each rank's own tally, gathered
+      !! in the same statement as the seconds: a follower's is not derived on rank 0). A refused result ends here, with
+      !! the other ranks' blocks and amplitudes given back as rank 0's were.
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: rank
       type(trc_rccsd_state_t), intent(inout) :: state
@@ -412,11 +419,13 @@ contains
 
       real(dp) :: packet(PACKET_LEN)
 
-      allocate (state%rank_seconds(4, comm%size()))
+      allocate (state%rank_seconds(6, comm%size()))
       state%rank_seconds = rccsd_mpi_gather_values(comm, [state%result%seconds(RCCSD_TIME_LADDER), &
                                                           sum(state%steps%t(RCCSD_ST_INTER:RCCSD_ST_ENERGY)), &
                                                           state%steps%t(RCCSD_ST_BCAST) + state%steps%t(RCCSD_ST_REDUCE), &
-                                                          state%steps%t(RCCSD_ST_WAIT)])
+                                                          state%steps%t(RCCSD_ST_WAIT), &
+                                                          rccsd_report_counted_flops(state%steps), &
+                                                          rccsd_report_compute_seconds(state%steps%t)])
       if (rank == 0) call result_to_packet(state%result, packet)
       call bcast(comm, packet, int(PACKET_LEN), 0)
       if (rank /= 0) call packet_to_result(packet, state%result)
@@ -950,7 +959,8 @@ contains
 
    subroutine log_summary(res, stab, nranks)
       !! The result, then the step table and the mean time of an iteration. Over several ranks the table is rank 0's
-      !! (it labels itself "rank 0 of N"); no other rank prints one.
+      !! (it labels itself "rank 0's share of N": its work and rate are rank 0's own, not the job's, which `log_ranks`
+      !! prints); no other rank prints one.
       type(trc_rccsd_result_t), intent(in) :: res
       type(step_table_t), intent(in) :: stab
       integer, intent(in) :: nranks
@@ -976,14 +986,18 @@ contains
 
    subroutine log_ranks(state)
       !! Over several ranks, one line per rank: its d range of the ladder and its share of the ladder's flops, the
-      !! seconds of its ladder in all, and per iteration the seconds it computed, transferred and waited (the rows
-      !! tau to energy; `RCCSD_ST_BCAST` and `_REDUCE`; `_WAIT`). The ranges are those of trc_rccsd_share, recomputed.
+      !! seconds of its ladder in all, per iteration the seconds it computed, transferred and waited (the rows
+      !! tau to energy; `RCCSD_ST_BCAST` and `_REDUCE`; `_WAIT`), and the work it counted with its rate over its
+      !! computing seconds. The ranges are those of trc_rccsd_share, recomputed. Then one line for the job: the work of
+      !! all ranks over the CCSD wall seconds, and the mean per GPU. Rank 0's work is its whole table; the work of every
+      !! rank is the tally of its own step table, gathered (`share_outcome`), so a follower's is exact by construction.
       type(trc_rccsd_state_t), intent(in) :: state
 
       integer, allocatable :: lo(:), hi(:)
       integer :: r, n
       real(dp) :: all_flops, its
-      character(len=220) :: line
+      type(trc_rccsd_job_rate_t) :: job
+      character(len=300) :: line
 
       n = size(state%rank_seconds, 2)
       its = real(max(state%result%iterations, 1), dp)
@@ -995,8 +1009,13 @@ contains
             " (", 100.0_dp*rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, lo(r), hi(r))/ &
             max(all_flops, 1.0_dp), " % of its flops) ", state%rank_seconds(1, r), " s in all; per iteration compute, "// &
             "transfer, wait:", state%rank_seconds(2:4, r)/its, " s"
-         call global_logger%info(trim(line))
+         call global_logger%info(trim(line)//"; "//si_string(state%rank_seconds(5, r), "FLOP")//" at "// &
+                                 si_string(rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r)), "FLOP/s"))
       end do
+      job = rccsd_report_job(state%rank_seconds(5, :), state%result%seconds(RCCSD_TIME_TOTAL))
+      write (line, "(a,i0,a,f10.3,a)") "  rccsd: all ", n, " ranks: ", job%seconds, " s wall, "
+      call global_logger%performance(trim(line)//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
+                                     ", "//si_string(job%per_rank, "FLOP/s")//" per GPU")
    end subroutine log_ranks
 
 end module trc_rccsd_driver
