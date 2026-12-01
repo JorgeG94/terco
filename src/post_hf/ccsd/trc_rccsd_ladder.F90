@@ -286,6 +286,7 @@ module trc_rccsd_ladder
       real(dp), allocatable :: h(:, :, :, :)  !! h(i,j,a,b), zeroed by `init`
    contains
       procedure :: init => ladder_init
+      procedure :: init_device => ladder_init_device
       procedure :: release => ladder_release
       procedure :: push => ladder_push
       procedure :: pull => ladder_pull
@@ -338,6 +339,24 @@ contains
       class(trc_rccsd_ladder_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call ladder_make(this, no, nv, .true.)
+   end subroutine ladder_init
+
+   subroutine ladder_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call ladder_make(this, no, nv, .false.)
+   end subroutine ladder_init_device
+
+   subroutine ladder_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (no < 0 .or. nv < 0) then
@@ -353,9 +372,14 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%h(no, no, nv, nv))
-      this%h = 0.0_dp
-      !$acc enter data copyin(this%h)
-   end subroutine ladder_init
+      if (host_zero) then
+         this%h = 0.0_dp
+         !$acc enter data copyin(this%h)
+      else
+         !$acc enter data create(this%h)
+         call kernel_zero(no*no*nv*nv, this%h)
+      end if
+   end subroutine ladder_make
 
    subroutine ladder_release(this)
       !! Frees both copies; safe on an empty type

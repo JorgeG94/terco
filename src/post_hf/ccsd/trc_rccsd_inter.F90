@@ -121,6 +121,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
    contains
       procedure :: init => amps_init
+      procedure :: init_device => amps_init_device
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
@@ -139,6 +140,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: lvv(:, :)        !! Lvv(a,c), without the diagonal eps_v
    contains
       procedure :: init => inter_init
+      procedure :: init_device => inter_init_device
       procedure :: release => inter_release
       procedure :: pull => inter_pull
    end type trc_rccsd_inter_t
@@ -166,13 +168,31 @@ module trc_rccsd_inter
 
 contains
 
+   ! ---------------------------------------------------------------------
+   ! the types
+   ! ---------------------------------------------------------------------
    subroutine amps_init(this, no, nv)
-      !! ---------------------------------------------------------------------
-      !! the types
-      !! ---------------------------------------------------------------------
       !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is allocated)
       class(trc_rccsd_amps_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+
+      call amps_make(this, no, nv, .true.)
+   end subroutine amps_init
+
+   subroutine amps_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`. For work arrays,
+      !! whose host copy is not read: writing it is a page fault per 4 KiB page (54 ms for 85 MB, measured)
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call amps_make(this, no, nv, .false.)
+   end subroutine amps_init_device
+
+   subroutine amps_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
 
       call this%release()
       call this%status%clear()
@@ -181,10 +201,16 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%t1(no, nv), this%t2(no, no, nv, nv))
-      this%t1 = 0.0_dp
-      this%t2 = 0.0_dp
-      !$acc enter data copyin(this%t1, this%t2)
-   end subroutine amps_init
+      if (host_zero) then
+         this%t1 = 0.0_dp
+         this%t2 = 0.0_dp
+         !$acc enter data copyin(this%t1, this%t2)
+      else
+         !$acc enter data create(this%t1, this%t2)
+         call kernel_zero(no*nv, this%t1)
+         call kernel_zero(no*no*nv*nv, this%t2)
+      end if
+   end subroutine amps_make
 
    subroutine amps_release(this)
       !! Frees both copies; safe on an empty type
@@ -223,6 +249,24 @@ contains
       class(trc_rccsd_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call inter_make(this, no, nv, .true.)
+   end subroutine inter_init
+
+   subroutine inter_init_device(this, no, nv)
+      !! As `init`, but only the device copies are zeroed: the host copies hold nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call inter_make(this, no, nv, .false.)
+   end subroutine inter_init_device
+
+   subroutine inter_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: tau and the one-particle intermediates (o "//to_string(no)// &
@@ -232,14 +276,24 @@ contains
       this%nv = nv
       allocate (this%tau(no, no, nv, nv), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
       allocate (this%loo(no, no), this%lvv(nv, nv))
-      this%tau = 0.0_dp
-      this%foo = 0.0_dp
-      this%fvv = 0.0_dp
-      this%fov = 0.0_dp
-      this%loo = 0.0_dp
-      this%lvv = 0.0_dp
-      !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
-   end subroutine inter_init
+      if (host_zero) then
+         this%tau = 0.0_dp
+         this%foo = 0.0_dp
+         this%fvv = 0.0_dp
+         this%fov = 0.0_dp
+         this%loo = 0.0_dp
+         this%lvv = 0.0_dp
+         !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+      else
+         !$acc enter data create(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+         call kernel_zero(no*no*nv*nv, this%tau)
+         call kernel_zero(no*no, this%foo)
+         call kernel_zero(nv*nv, this%fvv)
+         call kernel_zero(no*nv, this%fov)
+         call kernel_zero(no*no, this%loo)
+         call kernel_zero(nv*nv, this%lvv)
+      end if
+   end subroutine inter_make
 
    subroutine inter_release(this)
       !! Frees both copies; safe on an empty type
@@ -674,6 +728,17 @@ contains
       !$acc update self(amps%t1, amps%t2)
       call rccsd_inter_energy(amps, scr, e_singles, e_mp2)
    end subroutine rccsd_inter_mp2_guess
+
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
 
    subroutine kernel_lov(no, nv, ovov, lov)
       !! ---------------------------------------------------------------------

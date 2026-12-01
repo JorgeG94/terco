@@ -53,7 +53,8 @@
 ! flops come from the ladder's correction-free path, the woooo term, the two rings and N, A.
 !
 ! RESIDENCY. As in trc_rccsd_update: the arrays exist on host and device, the kernels read and write the device
-! copies, `step` leaves `lnew` on the device.
+! copies, `step` leaves `lnew` on the device. The host copies of `inter`, `im` and `lad` are not written by `init`
+! (`init_device`): they hold nothing until pulled.
 !
 ! Failures are reported in `status`; none stops. No MPI call: one rank, the whole ladder.
 #include "inc/trc_dc_index.inc"
@@ -153,7 +154,7 @@ contains
       opts = trc_rccsd_lambda_update_options_t()
       if (present(options)) opts = options
       if (.not. init_ready(this, ints, amps)) return
-      call this%inter%init(ints%no, ints%nv)
+      call this%inter%init_device(ints%no, ints%nv)
       if (this%inter%status%has_error()) call fail(this, this%inter%status)
       if (this%status%has_error()) return
       call this%scr%init(ints)
@@ -166,7 +167,7 @@ contains
       call rccsd_lambda_inter_build(ints, amps, this%inter, this%scr, this%im, la, opts%inter, stab)
       if (this%im%status%has_error()) call fail(this, this%im%status)
       if (this%status%has_error()) return
-      call this%lad%init(ints%no, ints%nv)
+      call this%lad%init_device(ints%no, ints%nv)
       if (this%lad%status%has_error()) call fail(this, this%lad%status)
       if (this%status%has_error()) return
       ! rccsd_ladder_transposed never runs the dressing, whose packs the plan allocates all the same
