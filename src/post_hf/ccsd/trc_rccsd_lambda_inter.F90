@@ -67,9 +67,13 @@
 !
 ! RESIDENCY. As in trc_rccsd_w: every array of the types exists on host and device, `build` writes the device
 ! copies, `pull` brings them back; kernels take explicit-shape dummies and never name `x%name`. `build` reads
-! the device copies of the amplitudes.
+! the device copies of the amplitudes. Unlike trc_rccsd_w, `init` zeroes the device copies only: the host copies
+! hold nothing until `pull`. Nothing in a solve reads them, and writing them is a page fault per 4 KiB page:
+! 0.23 s for these arrays on adenine cc-pVDZ (no 25, nv 130), more than twice the build itself.
 !
-! Failures are reported in `im%status`; every check is made before the first write, and none stops. No MPI call.
+! Failures are reported in `im%status`, and none stops. Arguments, plans and memory are checked before the first
+! write. A later failure (the one-particle scratch's status, or a plan or permutation refusing to run, which the
+! pre-built plans should not) leaves `inter` written, `im` partly written and `built` false. No MPI call.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_lambda_inter
@@ -156,7 +160,8 @@ module trc_rccsd_lambda_inter
 contains
 
    subroutine lambda_init(this, no, nv)
-      !! The result arrays on host and device, zeroed; a refusal leaves `status` and the type empty
+      !! The result arrays on host and device, the device copies zeroed and the host copies not written until `pull`
+      !! (module header, RESIDENCY); a refusal leaves `status` and the type empty
       class(trc_rccsd_lambda_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
@@ -180,14 +185,14 @@ contains
       this%nv = nv
       allocate (this%woooo(no, no, no, no), this%w_both(no, nv, no, nv), this%w_diff(no, nv, no, nv))
       allocate (this%wovvo(no, nv, no, nv), this%wovvo_x(no, nv, no, nv), this%woovo(no, no, no, nv), this%w3(no, nv))
-      this%woooo = 0.0_dp
-      this%w_both = 0.0_dp
-      this%w_diff = 0.0_dp
-      this%wovvo = 0.0_dp
-      this%wovvo_x = 0.0_dp
-      this%woovo = 0.0_dp
-      this%w3 = 0.0_dp
-      !$acc enter data copyin(this%woooo, this%w_both, this%w_diff, this%wovvo, this%wovvo_x, this%woovo, this%w3)
+      !$acc enter data create(this%woooo, this%w_both, this%w_diff, this%wovvo, this%wovvo_x, this%woovo, this%w3)
+      call kernel_zero(no*no*no*no, this%woooo)
+      call kernel_zero(no*nv*no*nv, this%w_both)
+      call kernel_zero(no*nv*no*nv, this%w_diff)
+      call kernel_zero(no*nv*no*nv, this%wovvo)
+      call kernel_zero(no*nv*no*nv, this%wovvo_x)
+      call kernel_zero(no*no*no*nv, this%woovo)
+      call kernel_zero(no*nv, this%w3)
    end subroutine lambda_init
 
    subroutine lambda_release(this)
@@ -219,8 +224,9 @@ contains
    subroutine rccsd_lambda_inter_build(ints, amps, inter, scr, im, la, options, stab)
       !! tau, v1, v2, v4 into `inter` and the Lambda intermediates into `im` (module header), for the amplitudes
       !! `amps` as they are on the device. `inter` and `scr` are initialised for these integrals (`scr` after the
-      !! last `ints%build`), `im` by `init(no, nv)`. A refusal sets `im%status` and writes neither `im`'s arrays
-      !! nor `inter`. `stab`, if given, has the rows RCCSD_LAMBDA_STEP_NAME.
+      !! last `ints%build`), `im` by `init(no, nv)`. A refusal for the arguments, a plan or memory sets `im%status`
+      !! and writes neither `im`'s arrays nor `inter`; a failure after the work has started leaves them partly
+      !! written, with `im%built` false (module header). `stab`, if given, has the rows RCCSD_LAMBDA_STEP_NAME.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(inout) :: inter
@@ -663,6 +669,17 @@ contains
                                              rccsd_steps_gemm_flops(shape%m, shape%n, shape%k, shape%count)
       end do
    end subroutine build_woovo_ovvv
+
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
 
    subroutine kernel_axpby(n, a, x, b, y)
       !! y = a x + b y; y is not read when b = 0

@@ -46,9 +46,10 @@ module trc_rccsd_grad
    !! Kohn-Sham or density-fitted reference (the caller says which, `opts`: the orbitals do not), a CCSD that was
    !! refused, did not converge, was released or ran over several ranks, a Lambda solve that did not converge,
    !! orbitals or an auxiliary basis that are not the CCSD's, a frozen orbital degenerate with a correlated one, a
-   !! basis above the derivative kernels, a ghost shell, and device memory that does not fit (checked by the Lambda,
-   !! density and three-index stages before they allocate; the Z-vector and four-centre stages are the RI-MP2
-   !! gradient's). One rank: no MPI call is made. A CCSD over several ranks is refused on every one of them.
+   !! basis above the derivative kernels, a ghost shell, and device memory that does not fit. The Lambda, density and
+   !! three-index stages check before they allocate; then the four-centre engine's build is checked here (engine_bytes)
+   !! and the Z-vector and derivative stages in trc_rimp2_grad. The orbitals' Cartesian copy (nao^2 doubles) is not
+   !! checked. One rank: no MPI call is made. A CCSD over several ranks is refused on every one of them.
    !!
    !! The CCSD state is read only; its integrals and amplitudes stay resident through the whole gradient.
    use pic_types, only: dp, int64
@@ -61,7 +62,8 @@ module trc_rccsd_grad
    use trc_decontract, only: trc_decontract_options_t, decontract_options_for_exchange
    use trc_linalg, only: trc_linalg_t
    use trc_step_table, only: step_table_t
-   use trc_device_memory, only: device_memory_set_cap
+   use trc_device_memory, only: device_memory_set_cap, device_memory_fits
+   use trc_error, only: error_t
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_scf_grad, only: scf_grad_nuclear_repulsion
@@ -115,6 +117,8 @@ module trc_rccsd_grad
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK, as trc_rccsd_options_t's: above 0, the free device memory every size check of the stages sees
       !! (`lambda` and `density` keep their own when set)
+      integer(int64) :: relax_free_cap = 0_int64
+      !! TEST HOOK: above 0, what the four-centre stages' checks see instead of `device_free_cap`
       logical :: verbose = .false.  !! the step tables
    end type trc_rccsd_grad_options_t
 
@@ -466,8 +470,21 @@ contains
       type(trc_eri_t) :: eri
       type(trc_rimp2_grad_t) :: zjob
       type(timer_type) :: tc
+      type(error_t) :: status
 
       call unrelaxed_density(job, w, corr)
+      if (job%opts%relax_free_cap > 0) then
+         call device_memory_set_cap(job%opts%relax_free_cap)
+      else
+         call device_memory_set_cap(job%opts%device_free_cap)
+      end if
+      if (.not. device_memory_fits(status, "the four-centre engine of the Z-vector", engine_bytes(b), &
+                                   "use a smaller basis or a device with more memory")) then
+         call device_memory_set_cap(0_int64)
+         !$acc exit data delete(w%ccart)
+         call fail(job, status%get_message())
+         return
+      end if
       call job%steps%step_on(la, ST_ZVEC, tc)
       call eri%build(b, job%opts%eri_threshold, &
                      decontract=decontract_options_for_exchange(job%opts%decontract, w%exx, 0.0_dp))
@@ -475,6 +492,7 @@ contains
       zjob%opts%cphf_max_iteration = job%opts%cphf_max_iteration
       zjob%opts%verbose = job%opts%verbose
       call rimp2_grad_z_vector(b, la, zjob, w, eri=eri)
+      call device_memory_set_cap(0_int64)
       call job%steps%step_off(la, ST_ZVEC, tc)
       job%res%cphf_iterations = zjob%res%cphf_iterations
       if (len_trim(zjob%res%message) > 0) then
@@ -501,5 +519,17 @@ contains
       job%grad = job%grad + corr%fit%grad
       call eri%release()
    end subroutine relax_and_assemble
+
+   pure function engine_bytes(b) result(bytes)
+      !! A bound on the device memory of the four-centre engine's primitive pairs over `b`, from its primitive
+      !! count P before any screening: 11 doubles for each of the P^2 ordered pairs and 12 for each of the
+      !! bins' P^2/2
+      type(trc_basis_t), intent(in) :: b
+      integer(int64) :: bytes
+      integer(int64) :: nprim
+
+      nprim = sum(int(b%sh_np(1:b%nshell), int64))
+      bytes = 8_int64*17_int64*nprim*nprim
+   end function engine_bytes
 
 end module trc_rccsd_grad

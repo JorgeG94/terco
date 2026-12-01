@@ -445,6 +445,10 @@ contains
          job%opts%density%device_free_cap = huge(0_int64)
          call refused(error, f, job, "the three-index gradient terms")
          if (allocated(error)) return
+         ! every earlier stage given room: the four-centre engine refuses before it is built
+         job%opts%relax_free_cap = 1000_int64
+         call refused(error, f, job, "the four-centre engine")
+         if (allocated(error)) return
          job%opts%cphf_max_iteration = 1
          call refused(error, f, job, "the Z-vector did not converge")
          if (allocated(error)) return
