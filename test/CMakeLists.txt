@@ -211,6 +211,11 @@ terco_add_check(check_rccsd_ladder_tensor check_rccsd_ladder_tensor.F90 NEEDS_BA
 target_link_libraries(check_rccsd_ladder_tensor PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ladder_tensor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
+# form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
+terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)
+target_link_libraries(check_rccsd_ladder_select PRIVATE test-drive::test-drive)
+
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
 # _driver.F90) against pyscf's update_amps, the converged DF-CCSD energy and amplitudes of the same references,
 # plus an independent host implementation of update_amps and DIIS on a linear problem. Same SKIP guard.

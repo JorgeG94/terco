@@ -122,8 +122,19 @@
 !   The choice is mqc's between direct and the rest: on counted MACs, (naux + o^2) v^4
 !   against 2 naux o^2 v^3 (`rccsd_ladder_prefers_direct`, unchanged), so direct wins
 !   when v > 2 naux o^2 / (naux + o^2), about 2 o^2 for naux >> o^2. Otherwise AUTO
-!   takes the half form when one d of it (16 v^3 + 16 o^2 v bytes) fits its budget, else
-!   the assembled one. The direct threshold was not re-measured against the half form.
+!   takes the half form when it fits, else the assembled one (`rccsd_ladder_auto_form`). It fits when one d of it
+!   (16 v^3 + 16 o^2 v bytes) is within the half form's budget; with the default budget (not the caller's), also when
+!   the half form's whole working set at d_batch 1 (`work_bytes`) is at most DIRECT_FREE_FRACTION of the free device
+!   memory, d_batch then being 1. The default budget only sizes d_batch (the GEMMs need n = v d_batch in the
+!   thousands, above) and is no reason to refuse the half form on a large device. Measured on one A100 80 GB, water
+!   cluster o = 24 active, v = 660, naux = 1452, 14 CCSD iterations, the same energies to all digits: with the
+!   2.5 GiB budget one d (4.6 GB) did not fit, AUTO took the assembled form and the ladder took
+!   716.6 s (10.77 PFLOP, 15.03 TFLOP/s), its dressing 51.1 s (784 TFLOP), 816.7 s in all, 57.97 s per iteration.
+!   On four A100 (several ranks force the half form) rank 0 ran the half form in 46.1 s (801 TFLOP, 17.37 TFLOP/s)
+!   for 14.8% of the ladder, so about 5.4 PFLOP in all, half the assembled count, and its dressing 0.50 s
+!   (4.65 TFLOP): 6.55 s per iteration, with 4.6 GB per d on each device.
+!   The direct threshold was not re-measured against the half form, and `rccsd_ladder_prefers_direct` still compares
+!   direct with the assembled MAC count while the half form (half the MACs) is the alternative: a follow-up.
 !   AUTO also leaves the direct form for the assembled one when the direct form's work
 !   arrays (2 o^2 v^2 per auxiliary function of a pass, one at least) are more than half
 !   the free device memory: 14.3 GB against 5.0 at (H2O)6 aug-cc-pVQZ (o = 24, v = 1002).
@@ -257,7 +268,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
    public :: rccsd_ladder_tensor
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
-   public :: rccsd_ladder_prefers_direct, rccsd_ladder_macs, rccsd_ladder_flops
+   public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_drop_taut
 
@@ -446,15 +457,7 @@ contains
       this%naux = naux
       this%form = opts%form
       if (this%form == RCCSD_LADDER_AUTO) then
-         ! Where the counts do not favour the direct form, the half one (measured 2.2 x faster than the assembled one
-         ! on GH200, module header) when one d of it fits the budget; the assembled one when it does not.
-         if (rccsd_ladder_prefers_direct(no, nv, naux)) then
-            this%form = RCCSD_LADDER_DIRECT
-         else if (8_int64*half_item <= half_budget) then
-            this%form = RCCSD_LADDER_HALF
-         else
-            this%form = RCCSD_LADDER_ASSEMBLED
-         end if
+         this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes())
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
@@ -500,6 +503,40 @@ contains
       ! The dressed build's correction reads ovov as ((k,l);(c,d)): it depends on the integrals only, so once here.
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
+
+   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes) result(form)
+      !! The form AUTO takes: direct where the counts say so, else the half form when it fits, else the assembled one.
+      !! `budget_bytes` is the caller's (0: none, the defaults), `free_bytes` the free device memory (0 or less:
+      !! unknown, as on the host build, and only the budget decides).
+      integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in) :: budget_bytes, free_bytes
+      integer :: form
+
+      type(trc_rccsd_lscratch_t) :: plan
+      integer(int64) :: no2, nv2, half_item
+
+      if (rccsd_ladder_prefers_direct(no, nv, naux)) then
+         form = RCCSD_LADDER_DIRECT
+         return
+      end if
+      no2 = int(no, int64)*no
+      nv2 = int(nv, int64)*nv
+      half_item = 2_int64*nv2*nv + 2_int64*no2*nv  ! as in `lscratch_init`
+      form = RCCSD_LADDER_ASSEMBLED
+      if (8_int64*half_item <= merge(budget_bytes, DEFAULT_HALF_BUDGET, budget_bytes > 0)) then
+         form = RCCSD_LADDER_HALF
+      else if (budget_bytes <= 0 .and. free_bytes > 0) then
+         ! One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against 2.5 GiB) but may fit the device:
+         ! the whole working set at d_batch 1, in the plan `lscratch_init` makes.
+         plan%no = no
+         plan%nv = nv
+         plan%naux = naux
+         plan%form = RCCSD_LADDER_HALF
+         plan%d_batch = 1
+         plan%virtual_batch = plan_batch(0, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
+         if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) form = RCCSD_LADDER_HALF
+      end if
+   end function rccsd_ladder_auto_form
 
    pure function work_bytes(this) result(bytes)
       !! Bytes of the work arrays of the plan in `this`, host and device each
