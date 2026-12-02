@@ -116,7 +116,7 @@ module trc_rccsd_diis
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
    public :: trc_rccsd_diis_t
-   public :: rccsd_diis_history_bytes, rccsd_diis_solve, rccsd_diis_pin, rccsd_diis_unpin
+   public :: rccsd_diis_history_bytes, rccsd_diis_solve
 
    real(dp), parameter, public :: RCCSD_DIIS_FREE_FRACTION = 0.7_dp
    !! a driver keeps the DIIS history on the device when it takes at most this share of the free device memory at its
@@ -508,34 +508,6 @@ contains
       if (done(3) .and. allocated(this%comb)) call device_memory_unpin(this%comb)
       this%pinned = .false.
    end subroutine unpin_ring
-
-   function rccsd_diis_pin(x, n) result(locked)
-      !! Page-locks the n doubles from x(1) (cudaHostRegister), as `init` does for its own host ring (header, PINNED);
-      !! false when it failed (nothing is then registered) and on the host build. For the open-shell history
-      !! (trc_uccsd_diis), whose ring is laid out differently
-      real(dp), intent(inout), target :: x(*)
-      integer(int64), intent(in) :: n
-      logical :: locked
-#ifdef TRC_DEVICE
-      integer(c_int) :: st
-#endif
-
-      locked = .false.
-#ifdef TRC_DEVICE
-      st = cuda_host_register(c_loc(x(1)), int(8_int64*n, c_size_t), 0_c_int)
-      locked = st == 0
-#endif
-   end function rccsd_diis_pin
-
-   subroutine rccsd_diis_unpin(x)
-      !! Undoes a successful `rccsd_diis_pin` of the array starting at x(1)
-      real(dp), intent(inout), target :: x(*)
-#ifdef TRC_DEVICE
-      integer(c_int) :: st
-
-      st = cuda_host_unregister(c_loc(x(1)))
-#endif
-   end subroutine rccsd_diis_unpin
 
    pure function slot_of_age(this, age) result(slot)
       !! Slot of the age-th oldest entry, age = 1 .. nstored (the history is a ring, nothing is shifted)

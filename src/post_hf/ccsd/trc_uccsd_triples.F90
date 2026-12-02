@@ -193,14 +193,14 @@ contains
       end if
    end function reference_refusal
 
-   subroutine fill_ovvv(no, nv, nv2, naux, b_ov, b_vv, blk)
+   subroutine fill_ovvv(no, nv, nv2, naux, b_ov, b_vv, ovvv)
       !! (ia|bc) = sum_P b_ov(i,a;P) b_vv(b,c;P), the b_vv of the same spin or the other (nv2 its virtual count), by the
-      !! host BLAS (no array intrinsic: nvfortran -stdpar may offload one); `blk` is (no, nv, nv2, nv2) in the caller
+      !! host BLAS (no array intrinsic: nvfortran -stdpar may offload one); `ovvv` is (no, nv, nv2, nv2) in the caller
       integer, intent(in) :: no, nv, nv2, naux
       real(dp), intent(in) :: b_ov(no*nv, naux), b_vv(nv2*nv2, naux)
-      real(dp), intent(out) :: blk(no*nv, nv2*nv2)
+      real(dp), intent(out) :: ovvv(no*nv, nv2*nv2)
 
-      call pic_gemm_x("N", "T", no*nv, nv2*nv2, naux, 1.0_dp, b_ov, no*nv, b_vv, nv2*nv2, 0.0_dp, blk, no*nv)
+      call pic_gemm_x("N", "T", no*nv, nv2*nv2, naux, 1.0_dp, b_ov, no*nv, b_vv, nv2*nv2, 0.0_dp, ovvv, no*nv)
    end subroutine fill_ovvv
 
    subroutine ref_same(no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, beta_form, et, ierr)

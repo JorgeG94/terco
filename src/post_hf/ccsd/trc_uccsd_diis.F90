@@ -30,7 +30,7 @@
 ! 2^31-1 is refused by `init`.
 !
 ! HOST HISTORY (`init(..., host=.true.)`, size >= 2), trc_rccsd_diis's scheme on this vector: `vec`, `err` and
-! `comb` live on the host, page-locked (`rccsd_diis_pin`), and a column is on the device only while it is used. A
+! `comb` live on the host, page-locked (`device_memory_pin`), and a column is on the device only while it is used. A
 ! push maps the next slot's error and vector columns, computes the step and the packed new amplitudes into them
 ! with the same kernels, copies them up and unmaps them; each older error column comes down in turn for its dot
 ! with the new one. The extrapolation is one host GEMV over the contiguous columns into `comb`, which goes down and
@@ -44,12 +44,12 @@
 module trc_uccsd_diis
    use pic_types, only: dp, int64
    use trc_uccsd_inter, only: trc_uccsd_amps_t
-   use trc_rccsd_diis, only: rccsd_diis_solve, rccsd_diis_pin, rccsd_diis_unpin
+   use trc_rccsd_diis, only: rccsd_diis_solve
    use pic_blas_interfaces, only: pic_gemv
    use pic_logger, only: global_logger
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_pin, device_memory_unpin
    use pic_strings, only: to_string
    implicit none
    private
@@ -139,7 +139,9 @@ contains
 
       integer(int64) :: n, nmax
       integer :: nslot
+      integer :: lock_code(3)
       logical :: on_host
+      logical :: locked(3)
 
       call this%release()
       call this%status%clear()
@@ -184,19 +186,22 @@ contains
          this%overlap = 0.0_dp
          this%part = 0.0_dp
          this%coef = 0.0_dp
-         this%pinned = rccsd_diis_pin(this%err, n*size)
-         if (this%pinned) then
-            this%pinned = rccsd_diis_pin(this%vec, n*size)
-            if (this%pinned) then
-               this%pinned = rccsd_diis_pin(this%comb, n)
-               if (.not. this%pinned) call rccsd_diis_unpin(this%vec)
+         ! all three or none; a host or HIP build has nothing to lock (code 0) and says nothing
+         lock_code = 0
+         locked = .false.
+         call device_memory_pin(this%err, n*size, locked(1), lock_code(1))
+         if (locked(1)) call device_memory_pin(this%vec, n*size, locked(2), lock_code(2))
+         if (locked(2)) call device_memory_pin(this%comb, n, locked(3), lock_code(3))
+         this%pinned = all(locked)
+         if (.not. this%pinned) then
+            if (locked(2)) call device_memory_unpin(this%vec)
+            if (locked(1)) call device_memory_unpin(this%err)
+            if (any(lock_code /= 0)) then
+               call global_logger%warning("trc_uccsd_diis: page-locking the host DIIS history failed (status "// &
+                                          to_string(maxval(abs(lock_code)))// &
+                                          "); it stays pageable, and its copies can be slow")
             end if
-            if (.not. this%pinned) call rccsd_diis_unpin(this%err)
          end if
-#ifdef TRC_DEVICE
-         if (.not. this%pinned) call global_logger%warning("trc_uccsd_diis: page-locking the host DIIS history "// &
-                                                           "failed; it stays pageable, and its copies can be slow")
-#endif
          ! nothing on the device is read before a kernel or a copy writes it: created, not copied
          !$acc enter data create(this%part, this%coef)
          return
@@ -226,9 +231,9 @@ contains
       if (this%host) then
          ! nothing of the ring is mapped between calls
          if (this%pinned) then
-            call rccsd_diis_unpin(this%err)
-            call rccsd_diis_unpin(this%vec)
-            call rccsd_diis_unpin(this%comb)
+            call device_memory_unpin(this%err)
+            call device_memory_unpin(this%vec)
+            call device_memory_unpin(this%comb)
          end if
          !$acc exit data delete(this%part, this%coef)
          deallocate (this%err, this%vec, this%comb, this%overlap, this%part, this%coef)

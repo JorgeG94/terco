@@ -369,14 +369,14 @@ contains
       end associate
    end subroutine build_x
 
-   subroutine dressed_oovv(occ, sv, vir_t1, dst, tmp, la, flops)
+   subroutine dressed_oovv(occ, sv, vir_t1, dst, spare, la, flops)
       !! dst(k,j,b,c) = (kj|bc)~ = sum_P btoo(kj,P) B~(bc,P), k, j of the spin of `occ` and b, c of the spin of `sv`
-      !! (whose singles are `vir_t1`): btoo b_vv^T, less sum_l t(l,b) [btoo b_ov^T](kj,l,c), batched over c, `tmp`
+      !! (whose singles are `vir_t1`): btoo b_vv^T, less sum_l t(l,b) [btoo b_ov^T](kj,l,c), batched over c, `spare`
       !! holding the bracket
       type(trc_uccsd_dspin_t), intent(in) :: occ
       type(trc_uccsd_spin_t), intent(in) :: sv
       real(dp), intent(in) :: vir_t1(sv%no, sv%nv)
-      real(dp), intent(inout) :: dst(*), tmp(*)
+      real(dp), intent(inout) :: dst(*), spare(*)
       type(trc_linalg_t), intent(in) :: la
       integer(int64), intent(inout) :: flops
       !! 2 m n k of the three products is added to it
@@ -390,11 +390,11 @@ contains
       np = occ%naux
       call la%gemm("N", "T", oo2, v*v, np, 1.0_dp, occ%btoo, oo2, sv%b_vv, v*v, 0.0_dp, dst, oo2)
       flops = flops + rccsd_steps_gemm_flops(oo2, v*v, np)
-      call la%gemm("N", "T", oo2, o*v, np, 1.0_dp, occ%btoo, oo2, sv%b_ov, o*v, 0.0_dp, tmp, oo2)
+      call la%gemm("N", "T", oo2, o*v, np, 1.0_dp, occ%btoo, oo2, sv%b_ov, o*v, 0.0_dp, spare, oo2)
       flops = flops + rccsd_steps_gemm_flops(oo2, o*v, np)
       g = trc_gemm_batch(oo2, v, o, v, lda=oo2, ldb=o, ldc=oo2, sa=int(oo2, int64)*o, sb=0_int64, &
                          sc=int(oo2, int64)*v)
-      call la%gemm_batched(g, tmp, vir_t1, dst, alpha=-1.0_dp, beta=1.0_dp)
+      call la%gemm_batched(g, spare, vir_t1, dst, alpha=-1.0_dp, beta=1.0_dp)
       flops = flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
    end subroutine dressed_oovv
 

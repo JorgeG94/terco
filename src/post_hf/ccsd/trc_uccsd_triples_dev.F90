@@ -687,7 +687,7 @@ contains
       type(trc_uccsd_triples_stats_t), intent(inout) :: st
       type(error_t), intent(inout) :: status
 
-      real(dp), allocatable :: b1(:), a3(:), a2(:), gp(:), gk(:), tmp(:), bo(:), q1(:), q2(:), l1(:), l3(:), r1(:), r3(:)
+      real(dp), allocatable :: b1(:), a3(:), a2(:), gp(:), gk(:), spare(:), bo(:), q1(:), q2(:), l1(:), l3(:), r1(:), r3(:)
       real(dp), allocatable :: vmm(:), vpc(:), vtp(:), vts(:), part(:), col(:), etrip(:), e3(:, :, :)
       integer, allocatable :: trip(:, :), pslot_orb(:), sslot_orb(:)
       integer(int64) :: sp, sk, npair, ncap, nrun, other, avail, need, per_q, per_t, np_fit, la1, lb3
@@ -731,7 +731,7 @@ contains
                                    hint="lower the (T) tile budget or the slice cache")) return
 
       allocate (b1(int(nvp + nop, int64)*nvs*nos*nop), a3(int(nvp, int64)*(nvs + nos)*nop*nos), &
-                a2(npair*nvp*(nvp + nop)), gp(nslot_p*sp), gk(nslot_s*sk), tmp(per_q), &
+                a2(npair*nvp*(nvp + nop)), gp(nslot_p*sp), gk(nslot_s*sk), spare(per_q), &
                 bo(int(max(nvp, nvs), int64)*naux), q1(per_q*ncap), q2(per_q*ncap), l1(2_int64*la1), l3(2_int64*lb3), &
                 r1(2_int64*(nvp + nop)*nvs*nrun), r3(2_int64*(nvs + nos)*nvp*nrun))
       allocate (vmm(int(nvp, int64)*nvp*ncap), vpc(2_int64*nvp*nvs*ncap), vtp(2_int64*nvp*ncap), vts(nvs*ncap), &
@@ -742,7 +742,7 @@ contains
       pslot_orb = 0
       sslot_orb = 0
       e3 = 0.0_dp
-      !$acc enter data create(b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
+      !$acc enter data create(b1, a3, a2, gp, gk, spare, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
       st%bytes(icase) = need
       st%ncap(icase) = ncap
       st%nslot(icase) = nslot_p + nslot_s
@@ -778,7 +778,7 @@ contains
                   pos = k0 - sblock_first(kb) + 1
                   if (sslot_orb(pos) == k0) cycle
                   call build_single_slice(nop, nvp, nos, nvs, naux, k0, b_vv_p, b_ov_s, n1, n2, n3, n4, t2ab, swap, bo, &
-                                          tmp, gk(1 + (pos - 1)*sk), la)
+                                          spare, gk(1 + (pos - 1)*sk), la)
                   sslot_orb(pos) = k0
                   st%nslices(icase) = st%nslices(icase) + 1
                end do
@@ -833,8 +833,8 @@ contains
          end do
       end do
       st%energy(icase) = 0.25_dp*e
-      !$acc exit data delete(b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
-      deallocate (b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip, &
+      !$acc exit data delete(b1, a3, a2, gp, gk, spare, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
+      deallocate (b1, a3, a2, gp, gk, spare, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip, &
                   pslot_orb, sslot_orb, e3)
       call la%sync()
       st%seconds(icase) = whole%get_elapsed_time()
@@ -931,21 +931,21 @@ contains
       call kernel_slice_t2_pair(nop, nvp, nos, nvs, orb, t2pp, n1, n2, n3, n4, t2ab, swap, g)
    end subroutine build_pair_slice
 
-   subroutine build_single_slice(nop, nvp, nos, nvs, naux, kor, b_vv_p, b_ov_s, n1, n2, n3, n4, t2ab, swap, bo, tmp, g, la)
+   subroutine build_single_slice(nop, nvp, nos, nvs, naux, kor, b_vv_p, b_ov_s, n1, n2, n3, n4, t2ab, swap, bo, spare, g, la)
       !! The single slot of single-spin orbital `kor`: B2_K^T((b,C),K') = [(eb|KC) | t2m(m,K,b,C)], the integral block
-      !! one GEMM into `tmp` ((e,b),C), then one kernel that transposes it beside the t2 columns
+      !! one GEMM into `spare` ((e,b),C), then one kernel that transposes it beside the t2 columns
       integer, intent(in) :: nop, nvp, nos, nvs, naux, kor, n1, n2, n3, n4
       real(dp), intent(in) :: b_vv_p(int(nvp, int64)*nvp*naux), b_ov_s(int(nos, int64)*nvs*naux)
       real(dp), intent(in) :: t2ab(int(n1, int64)*n2*n3*n4)
       logical, intent(in) :: swap
       real(dp), intent(inout) :: bo(*)
-      real(dp), intent(inout) :: tmp(int(nvp, int64)*nvp*nvs)
+      real(dp), intent(inout) :: spare(int(nvp, int64)*nvp*nvs)
       real(dp), intent(inout) :: g(int(nvp + nop, int64)*nvp*nvs)
       type(trc_linalg_t), intent(in) :: la
 
       call kernel_gather_bo(nos, nvs, naux, kor, b_ov_s, bo)
-      call la%gemm("N", "T", nvp*nvp, nvs, naux, 1.0_dp, b_vv_p, nvp*nvp, bo, nvs, 0.0_dp, tmp, nvp*nvp)
-      call kernel_slice_single(nop, nvp, nos, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap, g)
+      call la%gemm("N", "T", nvp*nvp, nvs, naux, 1.0_dp, b_vv_p, nvp*nvp, bo, nvs, 0.0_dp, spare, nvp*nvp)
+      call kernel_slice_single(nop, nvp, nos, nvs, kor, spare, n1, n2, n3, n4, t2ab, swap, g)
    end subroutine build_single_slice
 
    subroutine mixed_products(nop, nvp, nos, nvs, i, j, k0, n, nt, b1, a3, a2, gk, sk, l1, l3, r1, r3, sk0, q1, q2, la, st, &
@@ -1222,17 +1222,17 @@ contains
       end do
    end subroutine kernel_slice_t2_pair
 
-   subroutine kernel_slice_single(nop, nvp, nos, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap, g)
-      !! B2(b,C,K') = tmp(e,b,C) for K' = e <= nvp, t2m(m,K,b,C) for K' = nvp + m
+   subroutine kernel_slice_single(nop, nvp, nos, nvs, kor, spare, n1, n2, n3, n4, t2ab, swap, g)
+      !! B2(b,C,K') = spare(e,b,C) for K' = e <= nvp, t2m(m,K,b,C) for K' = nvp + m
       integer, intent(in) :: nop, nvp, nos, nvs, kor, n1, n2, n3, n4
-      real(dp), intent(in) :: tmp(int(nvp, int64)*nvp*nvs), t2ab(n1, n2, n3, n4)
+      real(dp), intent(in) :: spare(int(nvp, int64)*nvp*nvs), t2ab(n1, n2, n3, n4)
       logical, intent(in) :: swap
       real(dp), intent(out) :: g(int(nvp + nop, int64)*nvp*nvs)
       integer(int64) :: t, n
 
       n = int(nvp + nop, int64)*nvp*nvs
       do concurrent(t=1:n)
-         g(t) = slice_single_item(TRC_DC_INDEX(t), nop, nvp, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap)
+         g(t) = slice_single_item(TRC_DC_INDEX(t), nop, nvp, nvs, kor, spare, n1, n2, n3, n4, t2ab, swap)
       end do
    end subroutine kernel_slice_single
 
@@ -1648,19 +1648,19 @@ contains
       v = t2m_at(orb, m, b, c, n1, n2, n3, n4, t2ab, swap)
    end function slice_b3_item
 
-   pure function slice_single_item(t, nop, nvp, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap) result(v)
-      !! B2(b,C,K') at position t of (nvp, nvs, nvp + nop): tmp(e,b,C) at K' = e, t2m(m,K,b,C) at K' = nvp + m
+   pure function slice_single_item(t, nop, nvp, nvs, kor, spare, n1, n2, n3, n4, t2ab, swap) result(v)
+      !! B2(b,C,K') at position t of (nvp, nvs, nvp + nop): spare(e,b,C) at K' = e, t2m(m,K,b,C) at K' = nvp + m
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: nop, nvp, nvs, kor, n1, n2, n3, n4
-      real(dp), intent(in) :: tmp(int(nvp, int64)*nvp*nvs), t2ab(n1, n2, n3, n4)
+      real(dp), intent(in) :: spare(int(nvp, int64)*nvp*nvs), t2ab(n1, n2, n3, n4)
       logical, intent(in) :: swap
       real(dp) :: v
       integer :: kp, b, c
 
       call split3(t, nvp, nvs, b, c, kp)
       if (kp <= nvp) then
-         v = tmp(kp + int(nvp, int64)*(b - 1) + int(nvp, int64)*nvp*(c - 1))
+         v = spare(kp + int(nvp, int64)*(b - 1) + int(nvp, int64)*nvp*(c - 1))
       else
          v = t2m_at(kp - nvp, kor, b, c, n1, n2, n3, n4, t2ab, swap)
       end if

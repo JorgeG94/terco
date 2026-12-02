@@ -13,7 +13,7 @@
 !
 ! BLOCKS. The virtual range of the contracted index is cut into chunks of `nch` (the last may be shorter). For a
 ! block of a row chunk c0..c0+nc-1 and a column chunk d0..d0+nd-1:
-!   1. each chunk's dressed factor, buf(a,c',P) = B~(a,c0+c'-1,P), is a copy of its b_vv columns and ONE strided
+!   1. each chunk's dressed factor, store(a,c',P) = B~(a,c0+c'-1,P), is a copy of its b_vv columns and ONE strided
 !      batched GEMM over P (m = v, n = nc, k = o): never more than a chunk of B~ exists;
 !   2. C((a,c'),(b,d')) = sum_P B~(a,c,P) B~(b,d,P): ONE GEMM (m = v nc, n = v' nd, k = naux);
 !   3. one kernel re-sorts C into W, one gathers the amplitudes of the block's (c,d) columns into taus;
@@ -172,13 +172,13 @@ contains
       this%stamp = 0
    end subroutine ladder_release
 
-   subroutine dress_chunk(lad, sp, t1, c0, nc, buf, la)
-      !! buf(a,c',P) = B~(a, c0+c'-1, P) = b_vv(a,c,P) - sum_k t(k,a) b_ov(k,c,P), c' = 1..nc
+   subroutine dress_chunk(lad, sp, t1, c0, nc, store, la)
+      !! store(a,c',P) = B~(a, c0+c'-1, P) = b_vv(a,c,P) - sum_k t(k,a) b_ov(k,c,P), c' = 1..nc
       type(trc_uccsd_ladder_t), intent(inout) :: lad
       type(trc_uccsd_spin_t), intent(in) :: sp
       real(dp), intent(in) :: t1(sp%no, sp%nv)
       integer, intent(in) :: c0, nc
-      real(dp), intent(inout) :: buf(*)
+      real(dp), intent(inout) :: store(*)
       type(trc_linalg_t), intent(in) :: la
 
       type(trc_gemm_batch_t) :: g
@@ -187,11 +187,11 @@ contains
       o = sp%no
       v = sp%nv
       np = size(sp%b_vv, 2)
-      call kernel_chunk_copy(v, nc, c0, np, sp%b_vv, buf)
+      call kernel_chunk_copy(v, nc, c0, np, sp%b_vv, store)
       ! per P: buf_P(a; c') -= t1^T(a; k) b_ov_P(k; c0..c0+nc-1)
       g = trc_gemm_batch(v, nc, o, np, lda=o, ldb=o, ldc=v, sa=0_int64, sb=int(o, int64)*v, sc=int(v, int64)*nc, &
                          transa="T")
-      call la%gemm_batched(g, t1, sp%b_ov(o*(c0 - 1) + 1, 1), buf, alpha=-1.0_dp, beta=1.0_dp)
+      call la%gemm_batched(g, t1, sp%b_ov(o*(c0 - 1) + 1, 1), store, alpha=-1.0_dp, beta=1.0_dp)
       lad%flops = lad%flops + rccsd_steps_gemm_flops(v, nc, o, np)
    end subroutine dress_chunk
 
@@ -294,15 +294,15 @@ contains
       end do
    end subroutine kernel_zero
 
-   subroutine kernel_chunk_copy(nv, nc, c0, naux, b_vv, buf)
-      !! buf(a,c',P) = b_vv(a + nv (c0 + c' - 2), P)
+   subroutine kernel_chunk_copy(nv, nc, c0, naux, b_vv, store)
+      !! store(a,c',P) = b_vv(a + nv (c0 + c' - 2), P)
       integer, intent(in) :: nv, nc, c0, naux
       real(dp), intent(in) :: b_vv(nv*nv, naux)
-      real(dp), intent(out) :: buf(nv*nc*naux)
+      real(dp), intent(out) :: store(nv*nc*naux)
       integer :: t
 
       do concurrent(t=1:nv*nc*naux)
-         buf(t) = chunk_item(TRC_DC_INDEX(t), nv, nc, c0, naux, b_vv)
+         store(t) = chunk_item(TRC_DC_INDEX(t), nv, nc, c0, naux, b_vv)
       end do
    end subroutine kernel_chunk_copy
 

@@ -34,7 +34,7 @@ module trc_uccsd_ints
    !! against pyscf). The four o^2 v^2 blocks left out are 4 of the 7 the type would hold: at luciferin cc-pVDZ
    !! (o 46, v 228 per spin, naux 1160) 3.5 GB of 8.2.
    !!
-   !! PIPELINE. trc_rccsd_ints's `cc_ints_fit` with both spins: the metric, its Cholesky factor and every
+   !! PIPELINE. trc_rccsd_ints's `rccsd_ints_fit` with both spins: the metric, its Cholesky factor and every
    !! block of (mu nu|P) are made once, the half transform takes the active orbitals of both spins side
    !! by side (alpha columns first), and each spin's three factors come out of it by its own strided
    !! batches, then one triangular solve per factor. Every dense block is then one GEMM of two factors on
@@ -59,8 +59,8 @@ module trc_uccsd_ints
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use trc_rccsd_steps, only: RCCSD_ST_METRIC, RCCSD_ST_BLOCKS, rccsd_steps_gemm_flops
-   use trc_rccsd_ints, only: cc_ints_fit, cc_ints_active_cart, cc_ints_fit_peak_bytes, cc_ints_piece_on, &
-                             cc_ints_piece_off, cc_ints_next_stamp
+   use trc_rccsd_ints, only: rccsd_ints_fit, rccsd_ints_active_cart, rccsd_ints_fit_peak_bytes, rccsd_ints_piece_on, &
+                             rccsd_ints_piece_off, rccsd_ints_next_stamp
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_linalg, only: trc_linalg_t
@@ -407,10 +407,10 @@ contains
          ints%spin(UCCSD_ALPHA)%nv = nva
          ints%spin(UCCSD_BETA)%no = nob
          ints%spin(UCCSD_BETA)%nv = nvb
-         ints%stamp = cc_ints_next_stamp()
+         ints%stamp = rccsd_ints_next_stamp()
          return
       end if
-      ! The largest set of arrays the build holds at once (cc_ints_fit_peak_bytes' stages) with both spins: their
+      ! The largest set of arrays the build holds at once (rccsd_ints_fit_peak_bytes' stages) with both spins: their
       ! orbital energies, both spins' factors, both spins' active orbitals side by side, then every dense block.
       fixed = 8_int64*(nacta + nactb)
       factors = 8_int64*naux*(int(noa, int64)*noa + int(noa, int64)*nva + int(nva, int64)*nva + &
@@ -420,7 +420,7 @@ contains
       if (.not. device_memory_fits(ints%status, "trc_uccsd_ints: the fitted integral blocks (alpha o "// &
                                    to_string(noa)//" v "//to_string(nva)//", beta o "//to_string(nob)//" v "// &
                                    to_string(nvb)//", "//to_string(naux)//" auxiliary functions)", &
-                                   cc_ints_fit_peak_bytes(b, aux, nblk, nacta + nactb, fixed, factors, blocks))) return
+                                   rccsd_ints_fit_peak_bytes(b, aux, nblk, nacta + nactb, fixed, factors, blocks))) return
 
       ! Nothing below can return early: every `enter data` has its `exit data` before the routine ends (or in
       ! `release`, for the components). The kernels and library calls stop the program on their own failures.
@@ -434,15 +434,15 @@ contains
       allocate (cin(nmo, nacta + nactb), cact(b%nao, nacta + nactb))
       cin(:, 1:nacta) = cmo(:, nfz + 1:nmo, 1)
       cin(:, nacta + 1:nacta + nactb) = cmo(:, nfz + 1:nmo, 2)
-      call cc_ints_active_cart(b, nacta + nactb, cin, cact)
+      call rccsd_ints_active_cart(b, nacta + nactb, cin, cact)
       deallocate (cin)
-      call cc_ints_fit(b, aux, pl, la, nblk, nacta + nactb, cact, "uccsd", ints%seconds, ints%flops, &
+      call rccsd_ints_fit(b, aux, pl, la, nblk, nacta + nactb, cact, "uccsd", ints%seconds, ints%flops, &
                        noa, nva, ints%spin(UCCSD_ALPHA)%b_oo, ints%spin(UCCSD_ALPHA)%b_ov, ints%spin(UCCSD_ALPHA)%b_vv, &
                        nob, nvb, ints%spin(UCCSD_BETA)%b_oo, ints%spin(UCCSD_BETA)%b_ov, ints%spin(UCCSD_BETA)%b_vv)
       !$acc exit data delete(cact)
       deallocate (cact)
 
-      call cc_ints_piece_on(la, "uccsd", RCCSD_ST_BLOCKS, tc)
+      call rccsd_ints_piece_on(la, "uccsd", RCCSD_ST_BLOCKS, tc)
       call spin_blocks(ints%spin(UCCSD_ALPHA), naux, la, opts%all_blocks)
       call spin_blocks(ints%spin(UCCSD_BETA), naux, la, opts%all_blocks)
       call mixed_blocks(ints, la, opts%all_blocks)
@@ -451,10 +451,10 @@ contains
           rccsd_steps_gemm_flops(noa*nva, nob*nvb, naux)
       if (opts%all_blocks) f = f + rccsd_steps_gemm_flops(noa*noa, nob*nob, naux) + &
                                rccsd_steps_gemm_flops(noa*noa, nvb*nvb, naux) + rccsd_steps_gemm_flops(nob*nob, nva*nva, naux)
-      call cc_ints_piece_off(ints%seconds, ints%flops, la, "uccsd", RCCSD_ST_BLOCKS, tc, f)
+      call rccsd_ints_piece_off(ints%seconds, ints%flops, la, "uccsd", RCCSD_ST_BLOCKS, tc, f)
       call spin_pull(ints%spin(UCCSD_ALPHA))
       call spin_pull(ints%spin(UCCSD_BETA))
-      ints%stamp = cc_ints_next_stamp()
+      ints%stamp = rccsd_ints_next_stamp()
    end subroutine uccsd_ints_build
 
    subroutine mixed_blocks(ints, la, all_blocks)
