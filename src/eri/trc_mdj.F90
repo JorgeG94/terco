@@ -1,3 +1,4 @@
+#include "inc/trc_dc_index.inc"
 module trc_mdj
    !!
    !! The McMurchie-Davidson J engine: the Coulomb matrix without a quartet.
@@ -101,15 +102,27 @@ module trc_mdj
    use pic_profiler, only: profiler_start, profiler_stop
    implicit none
    private
-   public :: trc_mdj_t, mdj_skeleton_bra_available
+   public :: trc_mdj_t, mdj_skeleton_bra_available, chunk_length, grad_chunk_length, MDJ_LAUNCH_MAX
 
    integer, parameter :: MDJ_THREADS_TARGET = 262144
    !! Threads a Hermite launch aims for: past a V100's 80 SMs x 2048 resident
    !! threads, and an A100's 108 x 2048. One thread per bra primitive pair
    !! gave a heavy class 128 threads, each walking every ket pair: 27 ms
    !! for (dd|ss) on w20 cc-pVDZ, against 2 ms for all of L = 6 in HGP.
+   integer(int64), parameter :: MDJ_LAUNCH_MAX = 2_int64**30
+   !! Most threads (bra pairs x ket chunks) one Hermite launch may have; see
+   !! fit_launch.
    integer, parameter :: MDJ_QLEN_MIN = 32
    !! Fewest kets per chunk: each chunk ends in one atomic per Hermite slot.
+   integer, parameter :: MDJG_QLEN_MAX = 256
+   !! Most kets per chunk in the gradient's Hermite stage. Its threads hold
+   !! more registers than the energy's, so MDJ_THREADS_TARGET leaves a GH200
+   !! a few long waves: olestra (453 atoms, def2-SVP, thresh 1e-11), the
+   !! two-electron gradient 3.64 s at chunk_length's own choice, 3.51 s at
+   !! 4096 kets, 3.41 s at 1024, 3.38 s at 256, 3.39 s at 128, 3.46 s at 32;
+   !! ubiquitin (1231 atoms, def2-SVP, where fit_launch lengthens the
+   !! largest blocks' chunks) 75.9 s at this cap, 75.7 s at 1024, 76.4 s at
+   !! 4096, 77.7 s at 16384.
 
    real(dp), parameter :: MDJ_MARGIN_DEFAULT = 1.0e-3_dp
    !! The (P, Q) cut sits this far below the screening threshold: a
@@ -170,6 +183,9 @@ module trc_mdj
       !! per lp block: first slot of gjt, less one
       real(dp), allocatable :: mp_gip(:), gjt(:)
       !! the derivative pair distribution's bound I'_P (geometry) and Jt' (each call)
+      real(dp), allocatable :: mp_gipd(:)
+      !! I'_P weighted by its shell pair's density, the bound the Hermite stage
+      !! screens with (each call, `density_weight_bound`)
       !
       ! The skeleton Fock build's bra. Built only
       ! when `build` is given the pair orbit weights. The orbit
@@ -443,8 +459,9 @@ contains
          this%gcl_hb(lp) = this%ngt
          this%ngt = this%ngt + this%cl_nk(lp)*nherm(lp + 1)
       end do
-      allocate (this%gjt(max(this%ngt, 1)), this%mp_gip(max(this%nhp_all, 1)))
-      !$acc enter data create(this%mp_gip, this%gjt)
+      allocate (this%gjt(max(this%ngt, 1)), this%mp_gip(max(this%nhp_all, 1)), &
+                this%mp_gipd(max(this%nhp_all, 1)))
+      !$acc enter data create(this%mp_gip, this%mp_gipd, this%gjt)
       this%grad_ready = .true.
       do t = 1, this%ntype
          if (this%ty_nk(t) == 0) cycle
@@ -455,7 +472,68 @@ contains
       !$acc wait
    end subroutine prepare_gradient
 
-   subroutine mdj_gradient(this, nao, dmat, natm, grad, rank, nranks)
+   subroutine density_weight_bound(this, nao, dmat, dscreen)
+      !! mp_gipd = I'_P min(1, 2 max|D'_ab|) over each primitive pair's shell
+      !! pair block, D' = D_ab + D_ba off the diagonal as the gradient bra
+      !! weights it; mp_gipd = I'_P when not dscreen. dmat is on the device.
+      type(trc_mdj_t), intent(inout) :: this
+      integer,  intent(in) :: nao
+      real(dp), intent(in) :: dmat(nao, nao)
+      logical,  intent(in) :: dscreen
+      integer :: t, na, nb
+      do t = 1, this%ntype
+         if (this%ty_nk(t) == 0) cycle
+         na = (this%ty_la(t) + 1)*(this%ty_la(t) + 2)/2
+         nb = (this%ty_lb(t) + 1)*(this%ty_lb(t) + 2)/2
+         call weight_launch(this%ty_k0(t), this%ty_nk(t), na, nb, dscreen, this%nhp_all, this%nsp, &
+                            this%mp_gip, this%mp_sp, this%sp_ao1, this%sp_ao2, nao, dmat, this%mp_gipd)
+      end do
+   end subroutine density_weight_bound
+
+   subroutine weight_launch(k0, nk, na, nb, dscreen, nhp, nsp, gip, mp_sp, sp_ao1, sp_ao2, nao, dmat, gipd)
+      !! One shell-pair type's primitive pairs k0+1..k0+nk (all on the device).
+      integer,  intent(in) :: k0, nk, na, nb, nhp, nsp, nao
+      logical,  intent(in) :: dscreen
+      real(dp), intent(in) :: gip(nhp), dmat(nao, nao)
+      integer,  intent(in) :: mp_sp(nhp), sp_ao1(nsp), sp_ao2(nsp)
+      real(dp), intent(inout) :: gipd(nhp)
+      integer :: k
+      if (dscreen) then
+         do concurrent(k = k0 + 1:k0 + nk)
+            call weight_item(TRC_DC_INDEX(k), na, nb, nhp, nsp, gip, mp_sp, sp_ao1, sp_ao2, nao, dmat, gipd)
+         end do
+      else
+         do concurrent(k = k0 + 1:k0 + nk)
+            gipd(k) = gip(k)
+         end do
+      end if
+   end subroutine weight_launch
+
+   pure subroutine weight_item(k, na, nb, nhp, nsp, gip, mp_sp, sp_ao1, sp_ao2, nao, dmat, gipd)
+      !! gipd(k) for one primitive pair: the max over its shell pair's block.
+      !$acc routine seq
+      integer,  intent(in) :: k, na, nb, nhp, nsp, nao
+      real(dp), intent(in) :: gip(nhp), dmat(nao, nao)
+      integer,  intent(in) :: mp_sp(nhp), sp_ao1(nsp), sp_ao2(nsp)
+      real(dp), intent(inout) :: gipd(nhp)
+      integer :: s, mu0, nu0, x1, x2
+      real(dp) :: offd, dmax
+      s = mp_sp(k)
+      mu0 = sp_ao1(s) - 1
+      nu0 = sp_ao2(s) - 1
+      ! One shell pair stands for both orders off the diagonal, as in the bra.
+      offd = 1.0_dp
+      if (mu0 == nu0) offd = 0.0_dp
+      dmax = 0.0_dp
+      do x2 = 1, nb
+         do x1 = 1, na
+            dmax = max(dmax, abs(dmat(mu0 + x1, nu0 + x2) + offd*dmat(nu0 + x2, mu0 + x1)))
+         end do
+      end do
+      gipd(k) = gip(k)*min(1.0_dp, 2.0_dp*dmax)
+   end subroutine weight_item
+
+   subroutine mdj_gradient(this, nao, dmat, natm, grad, rank, nranks, density_screen)
       !! grad += d/dX Tr(D J[D]) for the density `dmat` (the TOTAL density, both
       !! spins summed on an open shell), the Coulomb part of the two-electron
       !! gradient in the convention of eri%gradient's jfac = 1: twice the
@@ -475,10 +553,19 @@ contains
       !! shells of the pair), of that norm. By Cauchy-Schwarz in the Coulomb
       !! metric one (P, Q)'s share of one component of one atom's gradient is at
       !! most 2 |D'_ab| I'_P ||rho_Q|| per component pair (the 2 of the weight
-      !! 2 D'); the screen is density-free and the cut carries the energy
-      !! engine's 1e-3 margin, as for J. The energy's I_P would not do: a
-      !! derivative of a tight Gaussian pair is larger than the pair by about
-      !! its exponent's square root.
+      !! 2 D'); the cut carries the energy engine's 1e-3 margin, as for J. The
+      !! energy's I_P would not do: a derivative of a tight Gaussian pair is
+      !! larger than the pair by about its exponent's square root.
+      !!
+      !! With `density_screen` (the default) the bra side is weighted by the
+      !! density as well: I'_P times w_P = min(1, 2 max|D'_ab|) over P's shell
+      !! pair block (`density_weight_bound`). The cap at 1 keeps every skipped
+      !! (P, Q) within the density-free screen's own bound, 2 |D'_ab| I'_P
+      !! ||rho_Q|| <= max(1, 2 |D'_ab|) cut, so this only ever drops terms that
+      !! bound says are below the cut. It pays where bra pairs span distant
+      !! atoms: olestra (453 atoms, def2-SVP, thresh 1e-11) on a GH200, the
+      !! raised-bra Hermite kernels 1822 -> 1589 ms, the gradient unchanged to
+      !! 1e-8 Eh/Bohr.
       !!
       !! With rank and nranks, this rank's ket chunks only; the caller sums the
       !! ranks' grad (the bra stage is linear in Jt'). Needs the plain pair list
@@ -488,8 +575,11 @@ contains
       real(dp), intent(in)    :: dmat(nao, nao)
       real(dp), intent(inout) :: grad(3, natm)
       integer,  intent(in), optional :: rank, nranks
+      logical,  intent(in), optional :: density_screen
+      !! weight the bra bound by the density (see SCREENING); default .true.
 
       integer :: t, lp, lq, lpt, qfix, c0, cstep
+      logical :: dscreen
 
       if (.not. this%gradient_available()) then
          error stop "terco: the MD J gradient has no kernels for this pair list (check gradient_available first)"
@@ -505,6 +595,9 @@ contains
       end if
       call zero_device(this%ngt, this%gjt)
       call ket_stage(this, nao, dmat)
+      dscreen = .true.
+      if (present(density_screen)) dscreen = density_screen
+      call density_weight_bound(this, nao, dmat, dscreen)
       call profiler_start("mdj: gradient hermite", nvtx_only=.true.)
       do lp = 0, MDJ_LPMAX
          if (this%cl_nk(lp) == 0) cycle
@@ -512,10 +605,10 @@ contains
             if (this%cl_nk(lq) == 0) cycle
             call mdjg_hermite(lp + 1, lq, this%cl_nk(lp), this%cl_k0(lp), this%gcl_hb(lp), &
                               this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
-                              chunk_length(this%cl_nk(lp), this%cl_nk(lq), .false., qfix, cstep), &
+                              grad_chunk_length(this%cl_nk(lp), this%cl_nk(lq), qfix, cstep), &
                               c0, cstep, this%nhp_all, &
                               this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
-                              this%mp_gip, this%mp_nq, this%ndt, this%dt, this%ngt, this%gjt, this%cut)
+                              this%mp_gipd, this%mp_nq, this%ndt, this%dt, this%ngt, this%gjt, this%cut)
             this%npq = this%npq + int(this%cl_nk(lp), int64)*this%cl_nk(lq)
          end do
       end do
@@ -806,15 +899,37 @@ contains
       integer, intent(in) :: np, nq, qfix, nshare
       logical, intent(in) :: half
       integer :: nchunk, nk
-      if (qfix > 0) then
-         qlen = qfix
-         return
-      end if
       nk = nq
       if (half) nk = nq/2 + 1
+      if (qfix > 0) then
+         qlen = fit_launch(np, nk, qfix)
+         return
+      end if
       nchunk = max(1, (MDJ_THREADS_TARGET*nshare + np - 1)/np)
-      qlen = max(MDJ_QLEN_MIN, (nk + nchunk - 1)/nchunk)
+      qlen = fit_launch(np, nk, max(MDJ_QLEN_MIN, (nk + nchunk - 1)/nchunk))
    end function chunk_length
+
+   pure integer function fit_launch(np, nk, q) result(qlen)
+      !! q, raised as far as needed for the launch's np x ceil(nk/qlen)
+      !! threads to stay within MDJ_LAUNCH_MAX: the kernels count them in a
+      !! default integer, and an overflow there skips work without a sign
+      !! (ubiquitin, 1231 atoms, def2-SVP: 256-ket gradient chunks gave a
+      !! gradient component of 17.7 Eh/Bohr where the right one is 0.045).
+      integer, intent(in) :: np, nk, q
+      integer(int64) :: nmax
+      qlen = max(1, q)
+      nmax = max(1_int64, MDJ_LAUNCH_MAX/max(1, np))
+      if ((int(nk, int64) + qlen - 1)/qlen > nmax) qlen = int((int(nk, int64) + nmax - 1)/nmax)
+   end function fit_launch
+
+   pure integer function grad_chunk_length(np, nq, qfix, nshare) result(qlen)
+      !! Kets per thread for the gradient's raised-bra Hermite launch:
+      !! chunk_length's, capped at MDJG_QLEN_MAX. TRC_MDJ_QLEN (qfix) still
+      !! overrides it.
+      integer, intent(in) :: np, nq, qfix, nshare
+      qlen = chunk_length(np, nq, .false., qfix, nshare)
+      if (qfix <= 0) qlen = fit_launch(np, nq, min(qlen, MDJG_QLEN_MAX))
+   end function grad_chunk_length
 
    integer function qlen_override() result(res)
       !! TRC_MDJ_QLEN fixes the kets per chunk for every launch, for sweeping
@@ -893,7 +1008,7 @@ contains
    subroutine mdj_release(this)
       class(trc_mdj_t), intent(inout) :: this
       if (this%grad_ready) then
-         !$acc exit data delete(this%mp_gip, this%gjt)
+         !$acc exit data delete(this%mp_gip, this%mp_gipd, this%gjt)
          this%grad_ready = .false.
       end if
       if (this%on_device) then
@@ -912,6 +1027,7 @@ contains
                                             this%mp_bx, this%mp_by, this%mp_bz, this%mp_c, this%mp_sp)
       if (allocated(this%mp_ea)) deallocate (this%mp_ea)
       if (allocated(this%mp_gip)) deallocate (this%mp_gip)
+      if (allocated(this%mp_gipd)) deallocate (this%mp_gipd)
       if (allocated(this%gjt)) deallocate (this%gjt)
       if (allocated(this%sp_at1)) deallocate (this%sp_at1, this%sp_at2)
       if (allocated(this%sp_ao1)) deallocate (this%sp_ao1, this%sp_ao2, this%sp_k0, this%sp_nk, &

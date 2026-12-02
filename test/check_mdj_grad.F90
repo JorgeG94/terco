@@ -24,6 +24,7 @@ module check_mdj_grad_suite
    use trc_eri, only: trc_eri_t, trc_fock_options_t, TRC_J_ENGINE_MDJ, TRC_J_ENGINE_BINS, eri_mdj_grad_force_of, &
                       eri_mdj_grad_pays, MDJ_GRAD_MIN_NAO
    use trc_decontract, only: trc_decontract_options_t
+   use trc_mdj, only: chunk_length, grad_chunk_length, MDJ_LAUNCH_MAX
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_error, only: error_t
    use trc_test_basis, only: read_xyz
@@ -72,7 +73,8 @@ contains
                   new_unittest("MD J gradient matches a finite difference of the J energy", test_fd), &
                   new_unittest("TRC_MDJ_GRAD parser accepts only 0 and 1", test_env_parse), &
                   new_unittest("default route: MD without exchange, by size with it", test_size_rule), &
-                 new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares) &
+                 new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares), &
+                 new_unittest("Hermite launches stay within MDJ_LAUNCH_MAX threads", test_launch_size) &
                   ]
    end subroutine collect_mdj_grad_tests
 
@@ -573,6 +575,43 @@ contains
       call eri%release()
       call bas%release()
    end subroutine test_fd
+
+   subroutine test_launch_size(error)
+      !! A launch is np x ceil(nk/qlen) threads, counted in a default integer
+      !! by the kernels: an overflow skips work silently. Blocks of
+      !! ubiquitin's size (1231 atoms, def2-SVP: a few million primitive
+      !! pairs) with the gradient's short chunks, a short TRC_MDJ_QLEN and a
+      !! symmetric half block must all stay within MDJ_LAUNCH_MAX; small
+      !! blocks keep the gradient's cap.
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: NS(4) = [10, 100000, 3000000, 200000000]
+      integer, parameter :: QF(3) = [0, 1, 32]
+      integer :: a, b, c, q, nk
+      do a = 1, size(NS) - 1
+         do b = 1, size(NS)
+            do c = 1, size(QF)
+               q = grad_chunk_length(NS(a), NS(b), QF(c), 1)
+               call check(error, q >= 1 .and. launch(NS(a), NS(b), q) <= MDJ_LAUNCH_MAX, &
+                          "gradient np "//to_string(NS(a))//" nq "//to_string(NS(b))//" qfix "//to_string(QF(c))// &
+                          ": "//to_string(launch(NS(a), NS(b), q))//" threads")
+               if (allocated(error)) return
+               nk = NS(a)/2 + 1
+               q = chunk_length(NS(a), NS(a), .true., QF(c), 1)
+               call check(error, q >= 1 .and. launch(NS(a), nk, q) <= MDJ_LAUNCH_MAX, &
+                          "symmetric np "//to_string(NS(a))//" qfix "//to_string(QF(c))//": "// &
+                          to_string(launch(NS(a), nk, q))//" threads")
+               if (allocated(error)) return
+            end do
+         end do
+      end do
+      call check(error, grad_chunk_length(1000, 100000, 0, 1) <= 256, "a small block lost the gradient's chunk cap")
+   end subroutine test_launch_size
+
+   pure integer(int64) function launch(np, nk, q)
+      !! Threads of an np x nk Hermite launch at q kets per chunk.
+      integer, intent(in) :: np, nk, q
+      launch = int(np, int64)*((int(nk, int64) + q - 1)/q)
+   end function launch
 
 end module check_mdj_grad_suite
 

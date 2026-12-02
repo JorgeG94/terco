@@ -1711,7 +1711,8 @@ contains
          if (ndens == 2) dtot = dtot + dwork(2, :, :)
          gmd = 0.0_dp
          !$acc enter data copyin(dtot, gmd)
-         call this%md%gradient(nw, dtot, b%natm, gmd, this%rank, this%nranks)
+         call this%md%gradient(nw, dtot, b%natm, gmd, this%rank, this%nranks, &
+                                 density_screen=this%grad_density_screen)
          !$acc update self(gmd)
          !$acc exit data delete(dtot, gmd)
          grad = jfac*gmd
