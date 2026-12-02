@@ -465,7 +465,7 @@ contains
       if (present(taut_lent)) this%taut_lent = taut_lent
       if (this%form == RCCSD_LADDER_AUTO) then
          this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
-                                           opts%d_batch, opts%virtual_batch, taut_lent=this%taut_lent)
+                                           opts%d_batch, opts%virtual_batch)
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
@@ -485,8 +485,7 @@ contains
              real(work_bytes(this), dp) > DIRECT_FREE_FRACTION*real(device_memory_free_bytes(), dp)) then
             direct_bytes = work_bytes(this)
             this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
-                                               opts%d_batch, opts%virtual_batch, no_direct=.true., &
-                                               taut_lent=this%taut_lent)
+                                               opts%d_batch, opts%virtual_batch, no_direct=.true.)
             call global_logger%info("  rccsd: the direct ladder's work arrays ("// &
                                     to_string(real(direct_bytes, dp)/1.0e9_dp, "f0.1")//" GB) are more than "// &
                                     to_string(nint(100*DIRECT_FREE_FRACTION))//"% of the free device memory ("// &
@@ -521,18 +520,19 @@ contains
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
 
-   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch, no_direct, &
-                                        taut_lent) result(form)
+   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch, no_direct) &
+      result(form)
       !! The form AUTO takes: direct where the counts say so, else the half form when it fits, else the assembled one.
       !! `budget_bytes` is the caller's (0: none, the defaults), `free_bytes` the free device memory (0 or less:
       !! unknown, as on the host build, and only the budget decides). `d_batch` and `virtual_batch` are the caller's
       !! requested batches (0: planned), so the fit is tested on the plan `lscratch_init` will allocate.
       !! `no_direct` (default false) leaves the direct form out: the choice `lscratch_init` makes when the direct
-      !! form's work arrays do not fit. `taut_lent` (default false) is `lscratch_init`'s: the plan has no `taut`.
+      !! form's work arrays do not fit. The plan counts `taut` whether `lscratch_init` is lent it or not: one
+      !! o^2 v^2 array on the safe side of a rule that asks for half the free memory.
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: budget_bytes, free_bytes
       integer, intent(in), optional :: d_batch, virtual_batch
-      logical, intent(in), optional :: no_direct, taut_lent
+      logical, intent(in), optional :: no_direct
       integer :: form
 
       type(trc_rccsd_lscratch_t) :: plan
@@ -559,7 +559,6 @@ contains
       plan%nv = nv
       plan%naux = naux
       plan%form = RCCSD_LADDER_HALF
-      if (present(taut_lent)) plan%taut_lent = taut_lent
       plan%d_batch = plan_batch(req_d, merge(budget_bytes, DEFAULT_HALF_BUDGET, budget_bytes > 0), half_item, nv)
       plan%virtual_batch = plan_batch(req_v, merge(budget_bytes, DEFAULT_BUDGET, budget_bytes > 0), &
                                       int(no, int64)*nv2 + no2*no + no2*nv, nv)
