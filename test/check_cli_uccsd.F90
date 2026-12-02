@@ -19,12 +19,16 @@ module check_cli_uccsd_suite
    !!   - --cc-triples reference gives the (T) of auto, every spin case to 1e-12;
    !!   - --cc-iterations 2: exit status 2, NOT CONVERGED, the library's message, no totals or (T) in the JSON;
    !!   - a (T) that refuses after a converged RI-CCSD (--cc-triples-budget 1e-9 GiB, one byte, below one triple of
-   !!     the device routine; in a host build auto is the reference, which has no budget and gives (T)): exit 1, the
-   !!     RI-CCSD kept, "(T) FAILED", the reason in the JSON and on the error stream;
+   !!     the GEMM routine that auto runs in every build): the warning before the iterations, exit 1, the RI-CCSD kept,
+   !!     "(T) FAILED", the reason in the JSON and on the error stream;
    !!   - refusals, each by its message: --cc-ladder assembled / direct, --cc-triples tiled / ijk, --frozen leaving the
-   !!     beta spin empty, --frozen leaving nothing, a functional (UKS), --grad; the hydrogen atom (no beta electron),
-   !!     whose refusal comes from the library with the frozen core counted by element (-1), passed on by the CLI.
+   !!     beta spin of a quartet empty while the alpha spin keeps three, --frozen leaving nothing, a functional (UKS),
+   !!     --grad, triplet H2 (no beta electron, two alpha ones), and the frozen core counted by element (-1) larger
+   !!     than a spin's occupied count (Li, --uhf 3); every one of them before the SCF (no SCF iteration printed).
    !!     More than one rank is refused too, but this check runs one process and does not exercise it;
+   !!   - fewer than two correlated electrons: the hydrogen atom, and Li with its 1s frozen (by element, the default),
+   !!     run, exit 0 and report every correlation energy exactly 0 (MP2 and its parts, CCSD, (T) and its cases), the
+   !!     totals equal to the SCF energy, converged in 0 iterations, with the log line that says why;
    !!   - closed-shell continuity: water --riccsd-t has none of the open-shell keys and pyscf's DF-CCSD(T) energy.
    !!
    !! Arguments: the terco executable and a scratch directory. A build whose density-fitting ceilings are below the
@@ -35,7 +39,6 @@ module check_cli_uccsd_suite
    use json_module, only: json_file
    use testdrive, only: new_unittest, unittest_type, error_type, test_failed, check
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
-   use trc_uccsd_triples, only: trc_uccsd_triples_options_t
    use uccsd_ref_energies, only: uccsd_refs_t, read_uccsd_refs
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
@@ -72,6 +75,7 @@ contains
                   new_unittest("a (T) that refuses after a converged RI-CCSD keeps the RI-CCSD and exits 1", &
                                test_triples_failed), &
                   new_unittest("the open-shell refusals, each by its message", test_refusals), &
+                  new_unittest("H atom and frozen-core Li: exactly zero correlation, exit 0", test_uncorrelated), &
                   new_unittest("closed-shell water has no open-shell keys and the restricted energy", test_closed) &
                   ]
    end subroutine collect_cli_uccsd
@@ -89,6 +93,8 @@ contains
       call run('cp -f hirshfeld_water.xyz '//work_dir//'/case/water.xyz', rc)
       call run('cp -f basis_sets/cc-pvdz.json basis_sets/cc-pvdz-rifit.json '//work_dir//'/case/basis_sets/', rc)
       call run('printf "1\nhydrogen atom\nH 0.0 0.0 0.0\n" > '//work_dir//'/case/h.xyz', rc)
+      call run('printf "1\nlithium atom\nLi 0.0 0.0 0.0\n" > '//work_dir//'/case/li.xyz', rc)
+      call run('printf "2\nhydrogen molecule\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n" > '//work_dir//'/case/h2.xyz', rc)
    end subroutine setup
 
    subroutine run(cmd, rc)
@@ -408,7 +414,6 @@ contains
 
    subroutine test_triples_failed(error)
       type(error_type), allocatable, intent(out) :: error
-      type(trc_uccsd_triples_options_t) :: default_triples
       type(uccsd_refs_t) :: refs
       character(len=:), allocatable :: reason
       real(dp) :: v
@@ -420,12 +425,11 @@ contains
       call read_uccsd_refs("uccsd_ints_nh2.ref", refs)
       ! 1e-9 GiB is 1 byte
       call terco(NH2//' --riccsd-t --cc-triples-budget 1e-9'//TIGHT, 't_failed', rc)
-      if (.not. default_triples%use_device) then
-         ! a host build: auto is the reference, which has no budget
-         call check(error, rc == 0, "host build: a budget with the reference routine exited "//to_string(rc))
-         return
-      end if
       call check(error, rc == 1, "a refused (T) exited "//to_string(rc)//", not 1 (case/t_failed.out)")
+      if (allocated(error)) return
+      ! said before the iterations, not only after them (trc_run_rccsd's budget warning)
+      call check(error, has_text('t_failed', "does not hold one triple of the open-shell GEMM routine"), &
+                 "no warning before the iterations that the (T) budget holds no triple (case/t_failed.out)")
       if (allocated(error)) return
       call json_real('t_failed', "ri-ccsd correlation energy", v, found)
       call near(error, "after the (T) refusal: E_CCSD", v, refs%e_ccsd_corr, TOL_CORR, found)
@@ -473,16 +477,75 @@ contains
       call refused(error, NH2//' --riccsd --cc-ladder direct', 'r_ladder2', "are closed-shell ladders")
       call refused(error, NH2//' --riccsd-t --cc-triples tiled', 'r_tiled', &
                    "--cc-triples ([riccsd] triples) tiled and ijk are closed-shell routines; an open shell (--uhf 1) "// &
-                   "has auto (the device routine) and reference")
+                   "has auto (its GEMM routine) and reference")
       call refused(error, NH2//' --riccsd-t --cc-triples ijk', 'r_ijk', "tiled and ijk are closed-shell routines")
-      call refused(error, NH2//' --riccsd --frozen 4', 'r_frozen_beta', &
-                   "--frozen 4 leaves the beta spin of this open shell no correlated orbital (it has 4 occupied)")
+      ! NH2 quartet: 6 alpha, 3 beta electrons; 3 frozen leave the beta spin empty and three alpha ones
+      call refused(error, NH2//' --uhf 3 --riccsd --frozen 3', 'r_frozen_beta', &
+                   "--frozen 3 leaves the beta spin of this open shell no correlated orbital (it has 3 occupied) "// &
+                   "while the alpha spin keeps 3")
       call refused(error, NH2//' --riccsd --frozen 5', 'r_frozen', "--frozen 5 leaves no correlated orbital")
       call refused(error, NH2//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
       call refused(error, NH2//' --riccsd --grad', 'r_grad', "has no gradient")
-      ! the library's refusal, the frozen core counted by element (none for H): one alpha electron and no beta one
-      call refused(error, ' h.xyz'//BASIS//' --riccsd', 'r_h_atom', "the beta spin has no active occupied orbital")
+      ! triplet H2: two alpha electrons, no beta one
+      call refused(error, ' h2.xyz'//BASIS//' --uhf 2 --riccsd', 'r_h2_triplet', &
+                   "this open shell (--uhf 2) has no beta electron and 2 correlated alpha ones; a spin without an "// &
+                   "active occupied orbital is not supported yet")
+      ! the frozen core counted by element (-1, the default: 1 for Li) resolved before the SCF: Li with all three
+      ! electrons alpha has no beta orbital to freeze
+      call refused(error, ' li.xyz'//BASIS//' --uhf 3 --riccsd', 'r_li_quartet', &
+                   "the frozen core by element (1 orbitals) is more than the 0 occupied orbitals of the beta spin")
+      if (allocated(error)) return
+      call check(error, .not. has_text('r_h2_triplet', "E(total)") .and. .not. has_text('r_li_quartet', "E(total)") &
+                 .and. .not. has_text('r_frozen_beta', "E(total)"), "a refusal came after an SCF iteration")
    end subroutine test_refusals
+
+   subroutine test_uncorrelated(error)
+      !! The H atom (one electron) and Li with its 1s frozen by element (one correlated electron): exit 0, every
+      !! correlation energy exactly 0, the totals the SCF energy, 0 iterations, and the log line
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: ZERO_KEYS(11) = [character(len=26) :: "ri-mp2 correlation energy", &
+                                                      "ri-mp2 alpha-alpha energy", "ri-mp2 beta-beta energy", &
+                                                      "ri-mp2 alpha-beta energy", "ri-ccsd correlation energy", &
+                                                      "ri-ccsd triples correction", "ri-ccsd triples aaa", &
+                                                      "ri-ccsd triples bbb", "ri-ccsd triples aab", &
+                                                      "ri-ccsd triples abb", "ri-ccsd t1 diagnostic"]
+      character(len=*), parameter :: NAMES(2) = [character(len=2) :: "h ", "li"]
+      real(dp) :: v, e_scf, e_tot
+      logical :: ok, found, found2
+      integer :: k, m, n
+
+      if (.not. supported()) return
+      call setup()
+      do m = 1, 2
+         call require_run(error, ' '//trim(NAMES(m))//'.xyz'//BASIS//' --riccsd-t', 'u_'//trim(NAMES(m)), ok)
+         if (.not. ok) return
+         call check(error, has_text('u_'//trim(NAMES(m)), "fewer than two correlated electrons"), &
+                    trim(NAMES(m))//": no log line saying why the correlation is zero (case/u_"//trim(NAMES(m))//".out)")
+         if (allocated(error)) return
+         do k = 1, size(ZERO_KEYS)
+            call json_real('u_'//trim(NAMES(m)), trim(ZERO_KEYS(k)), v, found)
+            call check(error, found .and. v == 0.0_dp, trim(NAMES(m))//': "'//trim(ZERO_KEYS(k))//'" is '// &
+                       to_string(v, "es12.4")//" (found "//merge("T", "F", found)//"), not exactly 0")
+            if (allocated(error)) return
+         end do
+         call json_logical('u_'//trim(NAMES(m)), "ri-ccsd converged", ok, found)
+         call json_int('u_'//trim(NAMES(m)), "ri-ccsd iterations", n, found2)
+         call check(error, found .and. found2 .and. ok .and. n == 0, trim(NAMES(m))//": converged "// &
+                    merge("T", "F", ok)//", "// &
+                    to_string(n)//" iterations")
+         if (allocated(error)) return
+         call json_real('u_'//trim(NAMES(m)), "total energy", e_scf, found)
+         call json_real('u_'//trim(NAMES(m)), "ri-ccsd triples total energy", e_tot, ok)
+         call check(error, found .and. ok .and. e_tot == e_scf, trim(NAMES(m))//": the CCSD(T) total "// &
+                    to_string(e_tot, "f20.12")//" is not the SCF energy "//to_string(e_scf, "f20.12"))
+         if (allocated(error)) return
+         call json_int('u_'//trim(NAMES(m)), "ri-ccsd active occupied alpha", n, found)
+         call json_int('u_'//trim(NAMES(m)), "ri-ccsd active occupied beta", k, ok)
+         call check(error, found .and. ok .and. n == 1 .and. k == 0, trim(NAMES(m))//": active occupied alpha "// &
+                    to_string(n)//", beta "//to_string(k)//", not 1 and 0")
+         if (allocated(error)) return
+      end do
+   end subroutine test_uncorrelated
 
    subroutine test_closed(error)
       type(error_type), allocatable, intent(out) :: error

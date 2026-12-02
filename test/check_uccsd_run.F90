@@ -21,9 +21,24 @@ module check_uccsd_run_suite
    !!   - the three ladders against host loops over the directly dressed b_vv, at chunks 0 (default), 1 and 5;
    !!   - the iteration cap and a NaN start, each reported as not converged;
    !!   - the refusals under the capped free-memory hook, at the amplitudes and at the update;
-   !!   - the bytes the update and the DIIS history ask the device for are those of the arrays they map, and the
-   !!     DIIS history on the host (forced, and chosen by the driver under a cap the device history does not fit)
-   !!     converges to the device history's energy in as many iterations.
+   !!   - the bytes the update and the DIIS history ask the device for are those of the arrays they map (for the host
+   !!     history: what is present on the device after `init`, the partials and the weights only, plus the two columns
+   !!     of the allocated ring a push maps), and the DIIS history on the host (forced, and chosen by the driver under
+   !!     a cap the device history does not fit) converges to the device history's energy in as many iterations;
+   !!   - a restart from the converged amplitudes (`use_start`) converges in at most two iterations to the same energy,
+   !!     DIIS from iteration 4 (`diis_start`) reaches the same fixed point, and a refusal with `use_start` leaves the
+   !!     caller's amplitudes bit for bit, still mapped, and the same state then runs from them;
+   !!   - under a free-memory cap just below the default chunk's ladder blocks (an explicit full chunk is refused
+   !!     there), the automatic chunk is capped at half the free memory: smaller, and the same converged energy;
+   !!   - SPIN SWAP: the integrals from NH2's orbitals with alpha and beta exchanged (4 alpha, 5 beta: nob > noa, the
+   !!     only place it is exercised) give the MP2 parts swapped, the same converged E_CCSD with the amplitudes
+   !!     swapped, the same E(T) with aaa <-> bbb and aab <-> abb, and the host reference agreeing case by case;
+   !!   - one correlated electron (NH2 with 4 frozen per spin): converged at once, every energy exactly 0, no
+   !!     amplitude made, and E(T) exactly 0 from both (T) routines;
+   !!   - an explicit (T) budget of one byte below uccsd_triples_triple_bytes is refused by the GEMM routine and one
+   !!     of exactly that size runs (the figure trc_run_rccsd warns with before the iterations).
+   !! And, with no molecule, the size guards: the update refuses an o^4 block past 2^31-1 (o 216, v 1, where the o^2 v^2
+   !! buffers are small) and the ladder a taus block past it (o 4635, v 10, chunk 10), before any allocation.
    !! And water (closed shell) through the unrestricted types with the RHF orbitals for both spins: one update
    !! from the MP2 guess and a nonzero t1 equals the restricted update (t2ab = t2, t1a = t1b = t1,
    !! t2aa = t2bb = t2 - t2(i,j,b,a)), and the converged energy equals the restricted one.
@@ -43,9 +58,14 @@ module check_uccsd_run_suite
    use trc_uccsd_update, only: trc_uccsd_update_t, uccsd_update_bytes
    use trc_uccsd_diis, only: trc_uccsd_diis_t, uccsd_diis_history_bytes
    use trc_uccsd_dress, only: trc_uccsd_dspin_t
-   use trc_uccsd_ladder, only: trc_uccsd_ladder_t, uccsd_ladder_same, uccsd_ladder_mixed
+   use trc_uccsd_ladder, only: trc_uccsd_ladder_t, uccsd_ladder_same, uccsd_ladder_mixed, uccsd_ladder_bytes
    use trc_uccsd_driver, only: trc_uccsd_options_t, trc_uccsd_state_t, trc_uccsd_solve
-   use trc_uccsd_triples, only: uccsd_triples_run
+   use trc_uccsd_triples, only: uccsd_triples_run, trc_uccsd_triples_options_t, uccsd_triples_triple_bytes
+   use trc_uccsd_triples_dev, only: UCCSD_T_AAA, UCCSD_T_BBB, UCCSD_T_AAB, UCCSD_T_ABB, UCCSD_T_NCASE
+   use trc_device_memory, only: device_memory_set_cap
+#ifdef _OPENACC
+   use openacc, only: acc_is_present
+#endif
    use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: TOL_PROBE, PROBE_FLOOR, load_molecule, run_scf, mo_dipoles
@@ -68,13 +88,24 @@ module check_uccsd_run_suite
    !! E(T) at the converged amplitudes against pyscf's: check_rccsd_triples' TOL_PYSCF_CONV
    real(dp), parameter :: TOL_T_TOTAL = 3.0e-11_dp
    !! the CCSD(T) total energy against pyscf's: check_rccsd_triples' TOL_PYSCF_TOTAL
+   ! The spin swap runs the same arithmetic with the spins' roles exchanged (GEMM shapes and the fit's column order
+   ! differ), so its differences are round-off: measured on a GH200 build 6e-17 (MP2 parts), 5e-17 (converged
+   ! amplitudes, both runs 21 iterations), 2e-18 (E(T) and its cases). The gates leave room for a threaded host BLAS.
+   real(dp), parameter :: TOL_SWAP_MP2 = 1.0e-13_dp
+   !! spin swap: an MP2 part against its exchanged twin
+   real(dp), parameter :: TOL_SWAP_AMP = 1.0e-11_dp
+   !! spin swap: converged amplitudes against their exchanged twins
+   real(dp), parameter :: TOL_SWAP_T = 1.0e-13_dp
+   !! spin swap: E(T), its cases exchanged, and the reference against the GEMM routine on the swapped amplitudes
 
    logical :: computed = .false.
    logical :: ok_case(NCASE, NUMOL)
    character(len=700) :: msg_case(NCASE, NUMOL)
    logical :: ok_dress = .false., ok_ladder = .false., ok_fail = .false., ok_memory = .false., ok_closed = .false.
-   logical :: ok_host = .false.
-   character(len=900) :: msg_host = "not run"
+   logical :: ok_host = .false., ok_restart = .false., ok_cap = .false., ok_swap = .false., ok_uncorr = .false.
+   logical :: ok_budget = .false., ok_guard = .false.
+   character(len=900) :: msg_host = "not run", msg_restart = "not run", msg_cap = "not run", msg_swap = "not run"
+   character(len=900) :: msg_uncorr = "not run", msg_budget = "not run", msg_guard = "not run"
    character(len=700) :: msg_dress = "not run", msg_ladder = "not run", msg_fail = "not run", msg_memory = "not run", &
                          msg_closed = "not run"
 
@@ -103,6 +134,12 @@ contains
                   new_unittest("nh2: iteration cap and NaN start are not converged", failures), &
                   new_unittest("nh2: refusals under the free-memory cap", memory), &
                   new_unittest("nh2: memory formulas and the DIIS history on the host", host_diis), &
+                  new_unittest("nh2: restart from converged amplitudes, diis_start 4, refusal keeps them", restart), &
+                  new_unittest("nh2: the automatic ladder chunk is capped by the free memory", ladder_cap), &
+                  new_unittest("nh2 spin swap (nob > noa): the same energies, the spin parts exchanged", spin_swap), &
+                  new_unittest("nh2, one correlated electron: exactly zero, nothing made", uncorrelated), &
+                  new_unittest("nh2: the (T) per-triple bytes are the GEMM routine's own", triple_budget), &
+                  new_unittest("size guards: o^4 and taus past 2^31-1 refused before any allocation", guards), &
                   new_unittest("water closed shell: unrestricted = restricted", closed_shell) &
                   ]
    end subroutine collect_check_uccsd_run
@@ -213,6 +250,42 @@ contains
       call check(error, ok_host, trim(msg_host))
    end subroutine host_diis
 
+   subroutine restart(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_restart, trim(msg_restart))
+   end subroutine restart
+
+   subroutine ladder_cap(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_cap, trim(msg_cap))
+   end subroutine ladder_cap
+
+   subroutine spin_swap(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_swap, trim(msg_swap))
+   end subroutine spin_swap
+
+   subroutine uncorrelated(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_uncorr, trim(msg_uncorr))
+   end subroutine uncorrelated
+
+   subroutine triple_budget(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_budget, trim(msg_budget))
+   end subroutine triple_budget
+
+   subroutine guards(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_guard, trim(msg_guard))
+   end subroutine guards
+
    subroutine closed_shell(error)
       type(error_type), allocatable, intent(out) :: error
       call ensure_computed()
@@ -236,6 +309,7 @@ contains
          call compute_molecule(im)
       end do
       call compute_closed_shell()
+      call guards_case()
       computed = .true.
    end subroutine ensure_computed
 
@@ -497,6 +571,11 @@ contains
          call failure_case(ints, la, st_diis)
          call memory_case(ints, la)
          call host_diis_case(ints, la, st_diis%result%e_ccsd, st_diis%result%iterations)
+         call restart_case(ints, la, st_diis)
+         call ladder_cap_case(ints, la, st_diis%result%e_ccsd)
+         call spin_swap_case(bas, aux, pl, res, nalpha, nbeta, nfz, ints, la, st_diis)
+         call uncorrelated_case(bas, aux, pl, res, nbeta, la)
+         call budget_case(ints, st_diis)
       end if
       call st_diis%release()
       call amps%release()
@@ -761,9 +840,16 @@ contains
                size(dh%part, kind=int64) + size(dh%coef, kind=int64)
       ok_dev = 8_int64*mapped == uccsd_diis_history_bytes(oa, va, ob, vb, 8) .and. .not. dh%host
       call dh%init(oa, va, ob, vb, 8, host=.true.)
-      mapped = 2_int64*dh%n + size(dh%part, kind=int64) + size(dh%coef, kind=int64)
+      ! measured, not restated: between pushes only the partials and the weights are on the device, and a push maps
+      ! one column of the allocated error ring and one of the vector ring (push_host)
+      mapped = size(dh%err, 1, kind=int64) + size(dh%vec, 1, kind=int64) + size(dh%part, kind=int64) + &
+               size(dh%coef, kind=int64)
       ok_hst = 8_int64*mapped == uccsd_diis_history_bytes(oa, va, ob, vb, 8, host=.true.) .and. dh%host .and. &
-               size(dh%vec, 2) == 8
+               size(dh%vec, 2) == 8 .and. size(dh%err, 2) == 8 .and. size(dh%comb, kind=int64) == size(dh%vec, 1, kind=int64)
+#ifdef _OPENACC
+      ok_hst = ok_hst .and. acc_is_present(dh%part) .and. acc_is_present(dh%coef) .and. .not. acc_is_present(dh%err) &
+               .and. .not. acc_is_present(dh%vec) .and. .not. acc_is_present(dh%comb) .and. dh%pinned
+#endif
       call dh%release()
 
       ! forced onto the host
@@ -853,6 +939,319 @@ contains
                    merge("T", "F", ok_after)
       call say(ok_memory, trim(msg_memory))
    end subroutine memory_case
+
+   subroutine copy_amps(src, dst)
+      !! dst sized like src and given its host values
+      type(trc_uccsd_amps_t), intent(in) :: src
+      type(trc_uccsd_amps_t), intent(inout) :: dst
+      call dst%init(src%noa, src%nob, src%nva, src%nvb)
+      dst%t1a = src%t1a
+      dst%t1b = src%t1b
+      dst%t2aa = src%t2aa
+      dst%t2ab = src%t2ab
+      dst%t2bb = src%t2bb
+   end subroutine copy_amps
+
+   function same_amps(a, b) result(same)
+      !! Bit for bit
+      type(trc_uccsd_amps_t), intent(in) :: a, b
+      logical :: same
+      same = all(a%t1a == b%t1a) .and. all(a%t1b == b%t1b) .and. all(a%t2aa == b%t2aa) .and. all(a%t2ab == b%t2ab) &
+             .and. all(a%t2bb == b%t2bb)
+   end function same_amps
+
+   subroutine restart_case(ints, la, conv)
+      !! A start from the converged amplitudes `conv`, DIIS from iteration 4, and a refusal with `use_start`
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_uccsd_state_t), intent(in) :: conv
+
+      type(trc_uccsd_state_t) :: st
+      type(trc_uccsd_options_t) :: opts
+      integer(int64) :: oa, ob, va, vb, amps_bytes
+      logical :: ok_start, ok_dstart, ok_keep
+      character(len=:), allocatable :: m_start, m_dstart, m_keep
+      real(dp) :: de
+
+      ! a healthy restart: one or two iterations to the same energy
+      opts = tight_options()
+      call copy_amps(conv%amps, st%amps)
+      st%use_start = .true.
+      call trc_uccsd_solve(ints, opts, la, st)
+      de = abs(st%result%e_ccsd - conv%result%e_ccsd)
+      ok_start = st%result%converged .and. st%result%iterations <= 2 .and. de < TOL_DIIS_ENERGY
+      m_start = "restart from the converged amplitudes: converged "//merge("T", "F", st%result%converged)//" in "// &
+                to_string(st%result%iterations)//" iterations, E minus the converged "//to_string(de, "es9.2")
+      call st%release()
+      ! DIIS from iteration 4: the same fixed point
+      opts = tight_options()
+      opts%diis_start = 4
+      call trc_uccsd_solve(ints, opts, la, st)
+      de = abs(st%result%e_ccsd - conv%result%e_ccsd)
+      ok_dstart = st%result%converged .and. de < TOL_DIIS_ENERGY
+      m_dstart = "diis_start 4: converged "//merge("T", "F", st%result%converged)//" in "// &
+                 to_string(st%result%iterations)//" iterations (diis_start 1: "//to_string(conv%result%iterations)// &
+                 "), E minus diis_start 1 "//to_string(de, "es9.2")
+      call st%release()
+      ! a refusal with use_start (the cap holds one amplitude set, the update's buffers do not): the caller's
+      ! amplitudes come back bit for bit and still mapped, and the same state then runs from them
+      oa = conv%amps%noa
+      ob = conv%amps%nob
+      va = conv%amps%nva
+      vb = conv%amps%nvb
+      amps_bytes = 8_int64*(oa*va + ob*vb + oa*oa*va*va + oa*ob*va*vb + ob*ob*vb*vb)
+      call copy_amps(conv%amps, st%amps)
+      st%use_start = .true.
+      opts = tight_options()
+      opts%device_free_cap = amps_bytes + 8_int64
+      call trc_uccsd_solve(ints, opts, la, st)
+      ok_keep = st%result%refused .and. index(st%result%message, "trc_uccsd_update") > 0 .and. &
+                allocated(st%amps%t1a) .and. .not. st%use_start
+      if (ok_keep) ok_keep = same_amps(st%amps, conv%amps)
+#ifdef _OPENACC
+      if (ok_keep) ok_keep = acc_is_present(st%amps%t1a) .and. acc_is_present(st%amps%t2ab) .and. &
+                             acc_is_present(st%amps%t2bb)
+#endif
+      m_keep = "refused with use_start ("//trim(st%result%message)//"): amplitudes kept "//merge("T", "F", ok_keep)
+      st%use_start = .true.
+      opts%device_free_cap = 0_int64
+      call trc_uccsd_solve(ints, opts, la, st)
+      de = abs(st%result%e_ccsd - conv%result%e_ccsd)
+      ok_keep = ok_keep .and. st%result%converged .and. st%result%iterations <= 2 .and. de < TOL_DIIS_ENERGY
+      m_keep = m_keep//", then from them uncapped: "//to_string(st%result%iterations)//" iterations, E minus the "// &
+               "converged "//to_string(de, "es9.2")
+      call st%release()
+      ok_restart = ok_start .and. ok_dstart .and. ok_keep
+      msg_restart = "nh2: "//m_start//" | "//m_dstart//" | "//m_keep
+      call say(ok_restart, trim(msg_restart))
+   end subroutine restart_case
+
+   subroutine ladder_cap_case(ints, la, e_device)
+      !! A free-memory cap just below the ladder blocks of the default (full) chunk: asked for explicitly that chunk is
+      !! refused; the automatic chunk is capped at half the free memory and gives the converged energy `e_device`
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: e_device
+
+      type(trc_uccsd_state_t) :: st
+      type(trc_uccsd_options_t) :: opts
+      integer :: oa, va, ob, vb, np, vmax, nch
+      integer(int64) :: full, cap
+      logical :: ok_old, ok_new
+      real(dp) :: de
+
+      oa = ints%spin(UCCSD_ALPHA)%no
+      va = ints%spin(UCCSD_ALPHA)%nv
+      ob = ints%spin(UCCSD_BETA)%no
+      vb = ints%spin(UCCSD_BETA)%nv
+      np = ints%naux
+      vmax = max(va, vb)
+      full = uccsd_ladder_bytes(oa, va, ob, vb, np, vmax)
+      cap = full - 8_int64
+      ! what the default chunk (vmax: its blocks are far below the 2.5 GiB default budget) did before the cap
+      opts = tight_options()
+      opts%device_free_cap = cap
+      opts%ladder_chunk = vmax
+      call trc_uccsd_solve(ints, opts, la, st)
+      ok_old = st%result%refused .and. index(st%result%message, "trc_uccsd_ladder") > 0
+      call st%release()
+      opts = tight_options()
+      opts%device_free_cap = cap
+      call trc_uccsd_solve(ints, opts, la, st)
+      nch = st%result%ladder_chunk
+      de = abs(st%result%e_ccsd - e_device)
+      ok_new = .not. st%result%refused .and. st%result%converged .and. nch >= 1 .and. nch < vmax .and. &
+               de < TOL_HOST
+      if (ok_new) ok_new = 2_int64*uccsd_ladder_bytes(oa, va, ob, vb, np, nch) <= cap
+      ok_cap = ok_old .and. ok_new
+      msg_cap = "nh2: cap "//to_string(cap)//" bytes (the full chunk "//to_string(vmax)//" needs "//to_string(full)// &
+                "): chunk "//to_string(vmax)//" refused "//merge("T", "F", ok_old)//"; automatic chunk "// &
+                to_string(nch)//", converged "//merge("T", "F", st%result%converged)//", E minus uncapped "// &
+                to_string(de, "es9.2")//" "//trim(st%result%message)
+      call st%release()
+      call say(ok_cap, trim(msg_cap))
+   end subroutine ladder_cap_case
+
+   subroutine spin_swap_case(bas, aux, pl, res, nalpha, nbeta, nfz, ints, la, conv)
+      !! NH2's UHF orbitals with the spins exchanged (nalpha = 4, nbeta = 5): the energies of `ints` / `conv` with the
+      !! spin parts exchanged
+      type(trc_basis_t), intent(in) :: bas, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_scf_result_t), intent(in) :: res
+      integer, intent(in) :: nalpha, nbeta, nfz
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_uccsd_state_t), intent(in) :: conv
+
+      type(trc_uccsd_ints_t) :: sw
+      type(trc_uccsd_ints_options_t) :: bopts
+      type(trc_uccsd_state_t) :: st
+      type(trc_uccsd_triples_options_t) :: topts
+      type(error_t) :: e0, e1, e2
+      real(dp), allocatable :: cmo_s(:, :, :), eps_s(:, :)
+      real(dp) :: aa, bb, ab, saa, sbb, sab, et0, et1, et2, c0(UCCSD_T_NCASE), c1(UCCSD_T_NCASE), c2(UCCSD_T_NCASE)
+      real(dp) :: d_mp2, d_cc, d_t, d_case, d_ref, d_amp
+      integer :: oa, ob, va, vb
+
+      allocate (cmo_s, source=res%cmo)
+      allocate (eps_s, source=res%eps)
+      cmo_s(:, :, 1) = res%cmo(:, :, 2)
+      cmo_s(:, :, 2) = res%cmo(:, :, 1)
+      eps_s(:, 1) = res%eps(:, 2)
+      eps_s(:, 2) = res%eps(:, 1)
+      bopts%nalpha = nbeta
+      bopts%nbeta = nalpha
+      bopts%nfrozen = nfz
+      call sw%build(bas, aux, pl, cmo_s, eps_s, la, bopts)
+      if (sw%status%has_error()) then
+         ok_swap = .false.
+         msg_swap = "nh2 spin swap: the build refused: "//sw%status%get_message()
+         call say(ok_swap, trim(msg_swap))
+         return
+      end if
+      call ints%mp2_energy(aa, bb, ab)
+      call sw%mp2_energy(saa, sbb, sab)
+      d_mp2 = max(abs(saa - bb), abs(sbb - aa), abs(sab - ab))
+      call trc_uccsd_solve(sw, tight_options(), la, st)
+      d_cc = abs(st%result%e_ccsd - conv%result%e_ccsd)
+      oa = conv%amps%noa
+      ob = conv%amps%nob
+      va = conv%amps%nva
+      vb = conv%amps%nvb
+      d_amp = huge(1.0_dp)
+      if (allocated(st%amps%t1a)) then
+         d_amp = max(maxval(abs(st%amps%t1a - conv%amps%t1b)), maxval(abs(st%amps%t1b - conv%amps%t1a)), &
+                     maxval(abs(st%amps%t2aa - conv%amps%t2bb)), maxval(abs(st%amps%t2bb - conv%amps%t2aa)), &
+                     maxval(abs(st%amps%t2ab - reshape(conv%amps%t2ab, [ob, oa, vb, va], order=[2, 1, 4, 3]))))
+      end if
+      call uccsd_triples_run(ints, conv%amps, et0, e0, e_case=c0)
+      call uccsd_triples_run(sw, st%amps, et1, e1, e_case=c1)
+      topts%use_device = .false.
+      call uccsd_triples_run(sw, st%amps, et2, e2, topts, e_case=c2)
+      d_t = abs(et1 - et0)
+      d_case = max(abs(c1(UCCSD_T_AAA) - c0(UCCSD_T_BBB)), abs(c1(UCCSD_T_BBB) - c0(UCCSD_T_AAA)), &
+                   abs(c1(UCCSD_T_AAB) - c0(UCCSD_T_ABB)), abs(c1(UCCSD_T_ABB) - c0(UCCSD_T_AAB)))
+      d_ref = maxval(abs(c2 - c1))
+      ok_swap = st%result%converged .and. .not. e0%has_error() .and. .not. e1%has_error() .and. .not. e2%has_error() &
+                .and. sw%spin(UCCSD_ALPHA)%no == ints%spin(UCCSD_BETA)%no .and. &
+                sw%spin(UCCSD_BETA)%no == ints%spin(UCCSD_ALPHA)%no .and. sw%spin(UCCSD_BETA)%no > sw%spin(UCCSD_ALPHA)%no &
+                .and. d_mp2 < TOL_SWAP_MP2 .and. d_cc < TOL_DIIS_ENERGY .and. d_amp < TOL_SWAP_AMP .and. &
+                d_t < TOL_SWAP_T .and. d_case < TOL_SWAP_T .and. d_ref < TOL_SWAP_T .and. abs(c0(UCCSD_T_AAB)) > 1.0e-6_dp
+      msg_swap = "nh2 spin swap (noa "//to_string(sw%spin(UCCSD_ALPHA)%no)//", nob "// &
+                 to_string(sw%spin(UCCSD_BETA)%no)//"): MP2 parts exchanged, max diff "//to_string(d_mp2, "es9.2")// &
+                 "; E_CCSD "//to_string(st%result%e_ccsd, "f20.14")//" minus unswapped "//to_string(d_cc, "es9.2")// &
+                 " ("//to_string(st%result%iterations)//" vs "//to_string(conv%result%iterations)// &
+                 " iterations); amplitudes exchanged, max diff "//to_string(d_amp, "es9.2")//"; E(T) minus unswapped "// &
+                 to_string(d_t, "es9.2")//", cases aaa<->bbb aab<->abb max diff "//to_string(d_case, "es9.2")// &
+                 ", reference minus default per case "//to_string(d_ref, "es9.2")
+      if (e1%has_error()) msg_swap = trim(msg_swap)//" | (T) refused: "//e1%get_message()
+      if (e2%has_error()) msg_swap = trim(msg_swap)//" | reference refused: "//e2%get_message()
+      call say(ok_swap, trim(msg_swap))
+      call st%release()
+      call sw%release()
+   end subroutine spin_swap_case
+
+   subroutine uncorrelated_case(bas, aux, pl, res, nbeta, la)
+      !! NH2 with nbeta frozen per spin: one correlated (alpha) electron. Built empty, the solver converged at once
+      !! with every energy exactly 0 and no amplitude, E(T) exactly 0 from both routines
+      type(trc_basis_t), intent(in) :: bas, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_scf_result_t), intent(in) :: res
+      integer, intent(in) :: nbeta
+      type(trc_linalg_t), intent(inout) :: la
+
+      type(trc_uccsd_ints_t) :: un
+      type(trc_uccsd_ints_options_t) :: bopts
+      type(trc_uccsd_state_t) :: st
+      type(trc_uccsd_triples_options_t) :: topts
+      type(error_t) :: e1, e2
+      real(dp) :: et1, et2
+
+      bopts%nalpha = nbeta + 1
+      bopts%nbeta = nbeta
+      bopts%nfrozen = nbeta
+      call un%build(bas, aux, pl, res%cmo, res%eps, la, bopts)
+      call trc_uccsd_solve(un, tight_options(), la, st)
+      call uccsd_triples_run(un, st%amps, et1, e1)
+      topts%use_device = .false.
+      call uccsd_triples_run(un, st%amps, et2, e2, topts)
+      ok_uncorr = .not. un%status%has_error() .and. un%uncorrelated() .and. .not. allocated(un%spin(1)%b_ov) .and. &
+                  st%result%converged .and. .not. st%result%refused .and. st%result%iterations == 0 .and. &
+                  st%result%e_ccsd == 0.0_dp .and. st%result%e_mp2 == 0.0_dp .and. st%result%e_singles == 0.0_dp .and. &
+                  st%result%e_doubles == 0.0_dp .and. .not. allocated(st%amps%t1a) .and. &
+                  index(st%result%message, "fewer than two correlated electrons") > 0 .and. .not. e1%has_error() .and. &
+                  .not. e2%has_error() .and. et1 == 0.0_dp .and. et2 == 0.0_dp
+      msg_uncorr = "nh2, "//to_string(nbeta)//" frozen per spin (alpha "//to_string(un%spin(1)%no)//", beta "// &
+                   to_string(un%spin(2)%no)//" correlated): "//trim(st%result%message)//"; iterations "// &
+                   to_string(st%result%iterations)//", E_CCSD "//to_string(st%result%e_ccsd, "es9.2")//", E(T) "// &
+                   to_string(et1, "es9.2")//" / reference "//to_string(et2, "es9.2")
+      if (un%status%has_error()) msg_uncorr = trim(msg_uncorr)//" | build: "//un%status%get_message()
+      call say(ok_uncorr, trim(msg_uncorr))
+      call st%release()
+      call un%release()
+   end subroutine uncorrelated_case
+
+   subroutine budget_case(ints, conv)
+      !! uccsd_triples_triple_bytes against the GEMM routine: a budget one byte short of it refused, exactly it runs
+      !! and gives the default budget's E(T)
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_uccsd_state_t), intent(in) :: conv
+
+      type(trc_uccsd_triples_options_t) :: topts
+      type(error_t) :: e0, e1, e2
+      real(dp) :: et0, et1, et2
+      integer(int64) :: per
+
+      per = uccsd_triples_triple_bytes(ints%spin(1)%no, ints%spin(1)%nv, ints%spin(2)%no, ints%spin(2)%nv)
+      call uccsd_triples_run(ints, conv%amps, et0, e0)
+      topts%device%budget_bytes = per - 1_int64
+      call uccsd_triples_run(ints, conv%amps, et1, e1, topts)
+      topts%device%budget_bytes = per
+      call uccsd_triples_run(ints, conv%amps, et2, e2, topts)
+      ok_budget = per > 0 .and. .not. e0%has_error() .and. e1%has_error() .and. .not. e2%has_error() .and. &
+                  abs(et2 - et0) < 1.0e-12_dp
+      if (ok_budget) ok_budget = index(e1%get_message(), "does not hold one occupied triple") > 0
+      msg_budget = "nh2: one triple "//to_string(per)//" bytes; a budget of one byte less refused "// &
+                   merge("T", "F", e1%has_error())//", exactly it runs "//merge("T", "F", .not. e2%has_error())// &
+                   " with E(T) minus the default budget's "//to_string(abs(et2 - et0), "es9.2")
+      if (e1%has_error()) msg_budget = trim(msg_budget)//" ("//e1%get_message()//")"
+      call say(ok_budget, trim(msg_budget))
+   end subroutine budget_case
+
+   subroutine guards_case()
+      !! The size guards of the update (o^4) and the ladder (taus, omax^2 nch^2) on integrals that only carry their
+      !! sizes: refused with the 2^31-1 message and nothing allocated. A free-memory cap of 1 kB is set so that a
+      !! missing guard is caught by the memory check (another message) instead of allocating.
+      type(trc_uccsd_ints_t) :: fake
+      type(trc_uccsd_update_t) :: upd
+      type(trc_uccsd_ladder_t) :: lad
+      logical :: ok_upd, ok_lad
+
+      fake%stamp = 1
+      fake%naux = 1
+      fake%spin(UCCSD_ALPHA)%no = 216
+      fake%spin(UCCSD_ALPHA)%nv = 1
+      fake%spin(UCCSD_BETA)%no = 216
+      fake%spin(UCCSD_BETA)%nv = 1
+      call device_memory_set_cap(1024_int64)
+      ! 216^4 = 2176782336 past 2^31-1, the o^2 v^2 buffers 216^3 = 1e7 elements
+      call upd%init(fake, 1, 0_int64)
+      ok_upd = upd%status%has_error() .and. .not. allocated(upd%s1) .and. .not. allocated(upd%wo1)
+      if (ok_upd) ok_upd = index(upd%status%get_message(), "o^4 block") > 0
+      msg_guard = "update o 216 v 1: "//upd%status%get_message()
+      ! 4635^2 10^2 = 2148322500 past 2^31-1, vmax^2 nch^2 = 1e4
+      fake%spin(UCCSD_ALPHA)%no = 4635
+      fake%spin(UCCSD_ALPHA)%nv = 10
+      fake%spin(UCCSD_BETA)%no = 4635
+      fake%spin(UCCSD_BETA)%nv = 10
+      call lad%init(fake, 10, 0_int64)
+      ok_lad = lad%status%has_error() .and. .not. allocated(lad%taus) .and. .not. allocated(lad%rowf)
+      if (ok_lad) ok_lad = index(lad%status%get_message(), "2^31-1") > 0
+      call device_memory_set_cap(0_int64)
+      ok_guard = ok_upd .and. ok_lad
+      msg_guard = trim(msg_guard)//" | ladder o 4635 v 10 chunk 10: "//lad%status%get_message()
+      call say(ok_guard, trim(msg_guard))
+   end subroutine guards_case
 
    subroutine compute_closed_shell()
       !! Water's RHF orbitals given to the unrestricted types as both spins: one update from the MP2 guess and a

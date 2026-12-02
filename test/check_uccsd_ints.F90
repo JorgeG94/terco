@@ -15,7 +15,8 @@ module check_uccsd_ints_suite
    !! (alpha = beta = restricted blocks, mixed = same-spin, UMP2 = RMP2, the energy functional at
    !! nonzero t1); NH2 with and without a frozen core (the frozen-core blocks are sub-blocks); NH2 built with
    !! the default options (only the blocks the solver and the (T) read, the same numbers, the rest never
-   !! allocated); and every refusal, each by its message.
+   !! allocated); every refusal, each by its message; and fewer than two correlated electrons (NH2's orbitals with one
+   !! active electron of either spin), built with no array at all and a UMP2 energy of exactly zero.
    !!
    use pic_types, only: dp
    use pic_strings, only: to_string
@@ -496,7 +497,8 @@ contains
          type(trc_uccsd_amps_t) :: ra
          character(len=600) :: why
          real(dp), allocatable :: cshort(:, :, :), eshort(:, :)
-         real(dp) :: es, ed
+         real(dp) :: es, ed, e3
+         integer :: k
 
          why = ""
          ro = good_options()
@@ -511,13 +513,15 @@ contains
          ro%nfrozen = nbeta + 1
          call r%build(bas, aux, pl, res%cmo, res%eps, la, ro)
          call note_refusal("more frozen orbitals than beta electrons", "frozen-core count", r, why)
+         ! a spin emptied while the other keeps two correlated electrons (one would be the uncorrelated case below)
          ro = good_options()
+         ro%nalpha = nbeta + 2
          ro%nfrozen = nbeta
          call r%build(bas, aux, pl, res%cmo, res%eps, la, ro)
          call note_refusal("no active beta occupied orbital", "beta spin has no active occupied", r, why)
          ro = good_options()
          ro%nalpha = nbeta
-         ro%nbeta = nalpha
+         ro%nbeta = nbeta + 2
          ro%nfrozen = nbeta
          call r%build(bas, aux, pl, res%cmo, res%eps, la, ro)
          call note_refusal("no active alpha occupied orbital", "alpha spin has no active occupied", r, why)
@@ -532,6 +536,24 @@ contains
          call note_refusal("orbitals of the wrong size", "sized by the basis", r, why)
          call r%build(bas, aux, pl, res%cmo(:, :, 1:1), res%eps(:, 1:1), la, good_options())
          call note_refusal("one spin's orbitals only", "sized by the basis", r, why)
+         ! one correlated electron (alpha), and one (beta) with the spins' counts exchanged: not a refusal, the spaces
+         ! and the stamp only, no array, and an MP2 energy of exactly zero
+         do k = 1, 2
+            ro = good_options()
+            ro%nalpha = merge(nbeta + 1, nbeta, k == 1)
+            ro%nbeta = merge(nbeta, nbeta + 1, k == 1)
+            ro%nfrozen = nbeta
+            call r%build(bas, aux, pl, res%cmo, res%eps, la, ro)
+            call r%mp2_energy(es, ed, e3)
+            if (r%status%has_error() .or. r%stamp == 0 .or. .not. r%uncorrelated() .or. &
+                allocated(r%spin(1)%ovov) .or. allocated(r%spin(2)%b_vv) .or. allocated(r%spin(1)%eps_o) .or. &
+                allocated(r%spin(2)%eps_o) .or. allocated(r%ovov_ab) .or. r%spin(1)%no /= merge(1, 0, k == 1) .or. &
+                r%spin(2)%no /= merge(0, 1, k == 1) .or. r%spin(1)%nv /= nmo - ro%nalpha .or. &
+                es /= 0.0_dp .or. ed /= 0.0_dp .or. e3 /= 0.0_dp) then
+               why = trim(why)//" [one correlated electron (case "//to_string(k)//") not built empty with zero MP2: "// &
+                     r%status%get_message()//"]"
+            end if
+         end do
          call r%release()
          ! the energy and the guess refuse integrals that were never built, and amplitudes of other sizes
          call ra%init(noa, nob, nva, nvb)

@@ -17,11 +17,17 @@ module check_capi_uccsd_suite
    !!   - triplet O2: the energies above;
    !!   - the (T) host reference (triples_routine 1) and the default routine agree on E(T) and every spin case (1e-12);
    !!   - max_iterations 2: TRC_ERR_NOCONV, converged = 0, the MP2 parts present, no (T) and trc_energy the SCF energy;
-   !!   - the (T) refusing after a converged RI-CCSD (a budget of 1e-6 MiB, below one triple): TRC_ERR_UNSUPPORTED with
-   !!     "(T) failed", has_triples = 0, the CCSD kept and trc_energy its total;
+   !!   - the (T) refusing after a converged RI-CCSD (a budget of 1e-6 MiB, below one triple of the GEMM routine, the
+   !!     default in every build): TRC_ERR_UNSUPPORTED with "(T) failed", has_triples = 0, the CCSD kept and
+   !!     trc_energy its total;
    !!   - the refusals of an unrestricted reference, each by its status and message: the closed-shell ladder forms,
-   !!     the closed-shell (T) routines, a frozen core that leaves the beta spin no occupied orbital (the integrals'
-   !!     message), every occupied orbital frozen, a Kohn-Sham (UKS) reference. More than one rank is refused too, but
+   !!     the closed-shell (T) routines, every occupied orbital frozen, a Kohn-Sham (UKS) reference; on triplet O2 a
+   !!     frozen core that empties the beta spin while two alpha electrons stay correlated, and one larger than the
+   !!     beta spin's occupied count (both TRC_ERR_BADARG, as every occupied orbital frozen is);
+   !!   - fewer than two correlated electrons succeed with exactly zero: NH2 with 4 frozen orbitals per spin (one
+   !!     alpha electron left) gives TRC_OK, E_MP2 = E_CCSD = E(T) = 0 and every spin part 0, converged in 0
+   !!     iterations, has_triples 1, trc_energy the SCF energy; triplet H2 (no beta electron, two alpha) is still
+   !!     refused (TRC_ERR_UNSUPPORTED) with the integrals' message. More than one rank is refused too, but
    !!     needs an MPI build and a communicator, which a single-process check does not have: it is not exercised here.
    !!   - closed-shell continuity: RHF water still runs the restricted solver (open_shell 0) with pyscf's DF-CCSD(T)
    !!     numbers (test/pyscf_refs/rccsd_ints_w1.ref), and the same water forced unrestricted runs the open-shell solver
@@ -73,6 +79,7 @@ contains
                   new_unittest("max_iterations 2: NOCONV, the last energies, no (T)", test_noconv), &
                   new_unittest("(T) refused after a converged RI-CCSD: the CCSD result stands", test_triples_refused), &
                   new_unittest("the refusals of an unrestricted reference, each by its message", test_refusals), &
+                  new_unittest("one correlated electron gives exactly zero; triplet H2 is refused", test_uncorrelated), &
                   new_unittest("closed shell: RHF runs restricted, forced UHF gives the same energies", test_closed) &
                   ]
    end subroutine collect_capi_uccsd
@@ -230,6 +237,15 @@ contains
       call check(error, rc == TRC_OK, "o2: trc_run_rccsd returned "//to_string(int(rc))//": "//message(h))
       if (allocated(error)) return
       call energies_vs_pyscf(error, h, O2_REF, "o2 triplet")
+      if (allocated(error)) return
+      ! the frozen core against a triplet's spins (9 alpha, 7 beta electrons): 7 frozen leave the beta spin empty and
+      ! two alpha ones, 8 are more than the beta spin has; both TRC_ERR_BADARG, as every occupied orbital frozen is
+      rc = trc_set_rccsd(h, 0_c_int, 7_c_int, 0_c_int)
+      call expect(error, "o2, nfrozen 7", trc_run_rccsd(h), TRC_ERR_BADARG, h, &
+                  "leaves the beta spin without an active occupied orbital while the other keeps 2")
+      rc = trc_set_rccsd(h, 0_c_int, 8_c_int, 0_c_int)
+      call expect(error, "o2, nfrozen 8", trc_run_rccsd(h), TRC_ERR_BADARG, h, &
+                  "the frozen core of 8 orbitals per spin is more than the 7 occupied orbitals of the beta spin")
       rc = trc_destroy(h)
    end subroutine test_o2
 
@@ -305,37 +321,30 @@ contains
       real(c_double) :: e_mp2, e_ccsd, e_t, t1, e_total
       integer(c_int) :: rc, iterations, converged, has_triples
       type(trc_uccsd_triples_options_t) :: default_triples
-      !! its `use_device` says what triples_routine 0 runs in this build: the device routine or the host reference
+      !! its `use_device` is what triples_routine 0 runs: the GEMM routine, in every build
 
       if (.not. supported()) return
       call radical_handle(error, h, "nh2.xyz", 2, 1, -1)
       if (allocated(error)) return
       call read_uccsd_refs(NH2_REF, refs)
-      ! 1e-6 MiB is 1 byte: below one triple of the device routine, which triples_routine 0 runs in a device build;
-      ! the host reference, the default of a host build, has no budget
+      ! 1e-6 MiB is 1 byte: below one triple of the GEMM routine, which triples_routine 0 runs in every build (a host
+      ! build too: the reference, with no budget, is never the default)
+      call check(error, default_triples%use_device, "triples_routine 0 is not the GEMM routine in this build")
+      if (allocated(error)) return
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, 1.0e-6_c_double)
       call check(error, rc == TRC_OK, "a budget of 1e-6 MiB was refused by the setter")
       if (allocated(error)) return
-      if (default_triples%use_device) then
-         call expect(error, "a (T) budget of one byte", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "(T) failed")
-         if (allocated(error)) return
-         rc = trc_rccsd_energy(h, e_mp2, e_ccsd, e_t, t1, iterations, converged, has_triples)
-         call check(error, rc == TRC_OK .and. converged == 1 .and. has_triples == 0 .and. e_t == 0.0_c_double, &
-                    "after the (T) refusal: converged "//to_string(int(converged))//", has_triples "// &
-                    to_string(int(has_triples)))
-         if (allocated(error)) return
-         call compare(error, "after the (T) refusal: E_CCSD", e_ccsd, refs%e_ccsd_corr, TOL_CORR)
-         rc = trc_energy(h, e_total)
-         call compare(error, "after the (T) refusal: trc_energy (the CCSD total)", e_total, refs%e_scf + refs%e_ccsd_corr, &
-                      TOL_TOTAL)
-      else
-         ! A host build's default (T) routine is the reference, which has no budget: the run gives (T)
-         rc = trc_run_rccsd(h)
-         call check(error, rc == TRC_OK, "host build, budget 1e-6 MiB: "//message(h))
-         if (allocated(error)) return
-         rc = trc_rccsd_energy(h, e_mp2, e_ccsd, e_t, t1, iterations, converged, has_triples)
-         call compare(error, "host build, budget 1e-6 MiB: E(T)", e_t, refs%e_t, TOL_T)
-      end if
+      call expect(error, "a (T) budget of one byte", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "(T) failed")
+      if (allocated(error)) return
+      rc = trc_rccsd_energy(h, e_mp2, e_ccsd, e_t, t1, iterations, converged, has_triples)
+      call check(error, rc == TRC_OK .and. converged == 1 .and. has_triples == 0 .and. e_t == 0.0_c_double, &
+                 "after the (T) refusal: converged "//to_string(int(converged))//", has_triples "// &
+                 to_string(int(has_triples)))
+      if (allocated(error)) return
+      call compare(error, "after the (T) refusal: E_CCSD", e_ccsd, refs%e_ccsd_corr, TOL_CORR)
+      rc = trc_energy(h, e_total)
+      call compare(error, "after the (T) refusal: trc_energy (the CCSD total)", e_total, refs%e_scf + refs%e_ccsd_corr, &
+                   TOL_TOTAL)
       rc = trc_destroy(h)
    end subroutine test_triples_refused
 
@@ -363,10 +372,7 @@ contains
       rc = trc_set_rccsd_convergence(h, 1.0e-12_c_double, 1.0e-10_c_double, 2_c_int, 0_c_int)
       call expect(error, "triples_routine 3 without (T)", trc_run_rccsd(h), TRC_ERR_NOCONV, h, "")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, 0.0_c_double)
-      ! NH2 has 5 alpha and 4 beta electrons: 4 frozen leave the beta spin empty, 5 leave nothing
-      rc = trc_set_rccsd(h, 0_c_int, 4_c_int, 0_c_int)
-      call expect(error, "nfrozen 4 (no active beta occupied)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
-                  "the beta spin has no active occupied orbital")
+      ! NH2 has 5 alpha and 4 beta electrons: 5 frozen leave nothing (4 leave one correlated electron: test_uncorrelated)
       rc = trc_set_rccsd(h, 0_c_int, 5_c_int, 0_c_int)
       call expect(error, "nfrozen 5", trc_run_rccsd(h), TRC_ERR_BADARG, h, "every occupied orbital is frozen")
       rc = trc_destroy(h)
@@ -382,6 +388,57 @@ contains
       call expect(error, "a UKS reference", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "needs a Hartree-Fock reference")
       rc = trc_destroy(h)
    end subroutine test_refusals
+
+   subroutine test_uncorrelated(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: h
+      real(c_double) :: e_mp2, e_ccsd, e_t, t1, e_total, e_scf, maa, mbb, mab, taaa, tbbb, taab, tabb
+      integer(c_int) :: rc, iterations, converged, has_triples, open_shell
+      integer :: natm
+      real(dp), allocatable :: charges(:), coords(:)
+
+      if (.not. supported()) return
+      call radical_handle(error, h, "nh2.xyz", 2, 1, 4)
+      if (allocated(error)) return
+      rc = trc_energy(h, e_scf)
+      call expect(error, "nh2, nfrozen 4 (one correlated alpha electron)", trc_run_rccsd(h), TRC_OK, h, &
+                  "fewer than two correlated electrons")
+      if (allocated(error)) return
+      rc = trc_rccsd_energy(h, e_mp2, e_ccsd, e_t, t1, iterations, converged, has_triples)
+      call check(error, rc == TRC_OK .and. converged == 1 .and. has_triples == 1 .and. iterations == 0, &
+                 "one correlated electron: converged "//to_string(int(converged))//", has_triples "// &
+                 to_string(int(has_triples))//", iterations "//to_string(int(iterations)))
+      if (allocated(error)) return
+      call check(error, e_mp2 == 0.0_c_double .and. e_ccsd == 0.0_c_double .and. e_t == 0.0_c_double .and. &
+                 t1 == 0.0_c_double, "one correlated electron: E_MP2 "//to_string(e_mp2, "es10.2")//", E_CCSD "// &
+                 to_string(e_ccsd, "es10.2")//", E(T) "//to_string(e_t, "es10.2")//", not exactly 0")
+      if (allocated(error)) return
+      rc = trc_rccsd_spin_energies(h, open_shell, maa, mbb, mab, taaa, tbbb, taab, tabb)
+      call check(error, rc == TRC_OK .and. open_shell == 1 .and. all([maa, mbb, mab, taaa, tbbb, taab, tabb] == &
+                 0.0_c_double), "one correlated electron: a spin part is not exactly 0")
+      if (allocated(error)) return
+      rc = trc_energy(h, e_total)
+      call check(error, rc == TRC_OK .and. e_total == e_scf, "one correlated electron: trc_energy "// &
+                 to_string(e_total, "f20.12")//" is not the SCF energy "//to_string(e_scf, "f20.12"))
+      rc = trc_destroy(h)
+      if (allocated(error)) return
+      ! triplet H2: two alpha electrons and no beta one, still refused with the integrals' message
+      natm = 2
+      charges = [1.0_dp, 1.0_dp]
+      coords = [0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.4_dp]
+      rc = trc_create(h)
+      if (rc == TRC_OK) rc = trc_set_molecule(h, int(natm, c_int), real(charges, c_double), real(coords, c_double), &
+                                              0_c_int, 3_c_int)
+      if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/cc-pvdz.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_aux_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_rccsd(h, 0_c_int, -1_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_run_scf(h)
+      call check(error, rc == TRC_OK, "triplet H2: the UHF failed: "//message(h))
+      if (allocated(error)) return
+      call expect(error, "triplet H2", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
+                  "the beta spin has no active occupied orbital; a spin without one is not supported yet")
+      rc = trc_destroy(h)
+   end subroutine test_uncorrelated
 
    subroutine water_handle(error, h, unrestricted)
       !! check_capi_rccsd's water (hirshfeld_water.xyz through trc_test_basis's reader, the geometry of its anchor),
