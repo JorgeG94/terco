@@ -154,7 +154,7 @@ contains
       on_host = .false.
       if (present(host)) on_host = host .and. size >= 2
       if (.not. device_memory_fits(this%status, "trc_uccsd_diis: the DIIS history ("//to_string(size)//" entries"// &
-                                   trim(merge(", on the host", "            ", on_host))//")", &
+                                   trim(merge(", on the host", "             ", on_host))//")", &
                                    uccsd_diis_history_bytes(noa, nva, nob, nvb, size, on_host), &
                                    hint="ask for a shorter DIIS history (diis_size)")) return
       this%noa = noa
