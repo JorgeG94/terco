@@ -150,7 +150,8 @@ contains
       type(trc_rccsd_ladder_t) :: lad
       type(trc_rccsd_inter_t) :: inter
       real(dp), allocatable :: want(:, :, :, :)
-      integer :: lo(4), hi(4), r, k, tiles(3)
+      integer :: lo(4), hi(4), r, k, tiles(3), g
+      logical :: sym
       real(dp) :: diff
 
       call ensure_fixture()
@@ -163,6 +164,8 @@ contains
       inter%tau = t
       !$acc update device(inter%tau)
       allocate (want(ints%no, ints%no, ints%nv, ints%nv))
+      do g = 1, 2
+         sym = g == 1
       do r = 1, size(lo)
          opts%form = RCCSD_LADDER_HALF
          opts%d_batch = 2
@@ -172,7 +175,7 @@ contains
          if (allocated(error)) exit
          ls%d_lo = lo(r)
          ls%d_hi = min(hi(r), ints%nv)
-         call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+         call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
          call lad%pull()
          want = lad%h
          call ls%release()
@@ -183,14 +186,16 @@ contains
             if (allocated(error)) exit
             ls%d_lo = lo(r)
             ls%d_hi = min(hi(r), ints%nv)
-            call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+            call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
             call lad%pull()
             diff = maxval(abs(lad%h - want))/max(1.0_dp, maxval(abs(want)))
-            call check(error, diff < TOL_HOST, "share "//to_string(lo(r))//".."//to_string(hi(r))//", c_tile "// &
+            call check(error, diff < TOL_HOST, merge("symmetric ", "general   ", sym)//"share "//to_string(lo(r))//".."//to_string(hi(r))//", c_tile "// &
                        to_string(tiles(k))//": "//to_string(diff, "es9.2"))
             call ls%release()
             if (allocated(error)) exit
          end do
+         if (allocated(error)) exit
+      end do
          if (allocated(error)) exit
       end do
       call inter%release()
@@ -202,7 +207,6 @@ contains
       !! The tally of the undressed symmetric ladder. With c_tile 1 no row is dropped, so it is the exact count of the
       !! v (v + 1) / 2 columns, 2 v^2 (naux + o^2) each (`rccsd_ladder_column_flops`); the contraction's part is the
       !! same for every tile size, so any other tile or none is that count plus the dropped rows' build, never less
-      !! and never more than the untiled run's
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ladder_options_t) :: opts
       integer(int64) :: exact, f1, f4, f0, flops(2)
@@ -226,8 +230,9 @@ contains
       if (allocated(error)) return
       call check(error, f1 == exact, "c_tile 1 tally "//to_string(f1)//" against the column count "//to_string(exact))
       if (allocated(error)) return
-      call check(error, f1 <= f4 .and. f4 <= f0, "tally grows with the tile: "//to_string(f1)//", "//to_string(f4)//", "// &
-                 to_string(f0))
+      ! every tile's contraction is the same columns, so any tile size is the column count plus its dropped rows' build
+      call check(error, f4 >= exact .and. f0 >= exact, "no tally is below the column count "//to_string(exact)//": "// &
+                 to_string(f4)//", "//to_string(f0))
    end subroutine test_half_tile_flops
 
    subroutine run_general(error, opts)

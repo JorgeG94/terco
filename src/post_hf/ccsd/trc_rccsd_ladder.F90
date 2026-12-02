@@ -109,6 +109,12 @@
 !              d fits the half budget or, with the free memory known, the device) the code is the single tile
 !              c0 = d0. A tile drops fewer rows than the untiled pass (only the c < d inside it), so the GEMM tally
 !              falls with the tile and is exactly the column count at c_tile 1.
+!              The tile size trades the contraction's k (<= c_tile d_batch; each tile rereads all of N) against memory,
+!              and is unmeasured on a GPU. With the free device memory known (default budget) it is the largest whose
+!              working set is at most DIRECT_FREE_FRACTION of it, never below what the half budget holds; with an
+!              explicit budget, or the memory unknown, it is what the budget holds. AUTO with an explicit budget still
+!              takes the half form only when one whole d fits the budget (unchanged); the half form forced with a
+!              budget below one d now tiles to fit it, where it used to overrun it.
 !   DRESSED BUILD (`rccsd_ladder_build` with the half form). With the dressed factor
 !                bt(a,c;P) = b_vv(a,c;P) - sum_k t1(k,a) b_ov(k,c;P)
 !              sum_P bt(a,c;P) bt(b,d;P) = Wvvvv(a,b,c,d) + sum_kl t1(k,a) t1(l,b) ovov(k,c,l,d)
@@ -277,6 +283,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
    public :: rccsd_ladder_tensor
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
+   public :: rccsd_ladder_half_plan
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_drop_taut
@@ -556,6 +563,16 @@ contains
       end if
    end function rccsd_ladder_auto_form
 
+   pure subroutine rccsd_ladder_half_plan(no, nv, naux, free_bytes, ct, db)
+      !! The default-options plan of `half_plan` (tile rows and d per pass) at `free_bytes` of free device memory,
+      !! for the tests and for callers that size a run
+      integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in) :: free_bytes
+      integer, intent(out) :: ct, db
+
+      call half_plan(no, nv, naux, trc_rccsd_ladder_options_t(), free_bytes, ct, db)
+   end subroutine rccsd_ladder_half_plan
+
    pure function half_budget_of(budget_bytes) result(b)
       !! The half form's C + W2 budget in bytes: the caller's, else DEFAULT_HALF_BUDGET
       integer(int64), intent(in) :: budget_bytes
@@ -576,16 +593,20 @@ contains
    pure subroutine half_plan(no, nv, naux, opts, free_bytes, ct, db)
       !! The half form's tile and pass plan: `ct` rows c per tile and `db` virtuals d per pass. One pass holds C and W2 of
       !! v^2 ct db doubles each: untiled (ct = v) when the caller asked for a d_batch, when one d fits the half budget,
-      !! or (default budget, free device memory known) when the untiled working set is at most DIRECT_FREE_FRACTION of
-      !! it; otherwise the tile is the most rows c one d of the half budget holds, so v 1002 costs 2 v^2 ct instead of
-      !! 2 v^3 per d. A caller's c_tile wins over all of it.
+      !! or (default budget, free device memory known) when the untiled working set is a plan that can be built and is at
+      !! most DIRECT_FREE_FRACTION of it; otherwise the tile is the most rows c one d of the half budget holds, or with the
+      !! free memory known the most rows whose whole working set is at most that share of it (never fewer), so v 1002
+      !! costs 2 v^2 ct instead of 2 v^3 per d. A caller's c_tile wins over all of it. An explicit budget smaller than one
+      !! d tiles to fit it (it used to be overrun). Each rank plans from its own free memory, and a follower holds less
+      !! than rank 0, so ranks may tile differently: the sum over tiles regroups, round-off only.
       integer, intent(in) :: no, nv, naux
       type(trc_rccsd_ladder_options_t), intent(in) :: opts
       integer(int64), intent(in) :: free_bytes
       integer, intent(out) :: ct, db
 
       type(trc_rccsd_lscratch_t) :: plan
-      integer(int64) :: item_c, half_budget, no2, nv2
+      integer(int64) :: item_c, half_budget, no2, nv2, w1, rows
+      real(dp) :: limit
 
       no2 = int(no, int64)*no
       nv2 = int(nv, int64)*nv
@@ -602,10 +623,28 @@ contains
             plan%nv = nv
             plan%naux = naux
             plan%form = RCCSD_LADDER_HALF
-            plan%c_tile = nv
             plan%d_batch = plan_batch(opts%d_batch, half_budget, item_c*nv, nv)
             plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
-            if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) ct = nv
+            limit = DIRECT_FREE_FRACTION*real(free_bytes, dp)
+            plan%c_tile = nv
+            ! d_batch 0 is a plan that cannot be built (item above the default-integer index): it is not a fit,
+            ! work_bytes of it counts no C and W2
+            if (plan%d_batch >= 1 .and. real(work_bytes(plan), dp) <= limit) then
+               ct = nv
+            else
+               ! The working set is linear in the tile, 8 item_c bytes per row at d_batch 1: the most rows that fit
+               ! the same share of the free memory, never fewer than the default budget's and never beyond what a
+               ! default-integer index addresses. A tile's contraction has k = ncol <= c_tile d_batch and rereads all
+               ! of N once, so a larger tile means fewer rereads; the trade is unmeasured on a GPU.
+               plan%c_tile = 1
+               plan%d_batch = 1
+               w1 = work_bytes(plan)
+               if (real(w1, dp) <= limit) then
+                  rows = 1_int64 + int((limit - real(w1, dp))/real(8_int64*item_c, dp), int64)
+                  rows = min(rows, int(nv, int64), int(huge(0_int32), int64)/item_c)
+                  ct = int(max(int(ct, int64), rows))
+               end if
+            end if
          end if
       end if
       db = plan_batch(opts%d_batch, half_budget, item_c*ct, nv)

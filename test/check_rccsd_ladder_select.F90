@@ -15,8 +15,9 @@ module check_rccsd_ladder_select_suite
    !! naux = 3000 the fixed arrays (bt, taut, ovov pack) alone are over half of 80 GB: still assembled.
    !!
    use pic_types, only: int64
+   use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
-   use trc_rccsd_ladder, only: rccsd_ladder_auto_form, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
+   use trc_rccsd_ladder, only: rccsd_ladder_auto_form, rccsd_ladder_half_plan, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    implicit none
    private
    public :: collect_check_rccsd_ladder_select
@@ -97,6 +98,7 @@ contains
 
    subroutine test_tiled(error)
       type(error_type), allocatable, intent(out) :: error
+      integer :: ct, db
       call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
                  "o 28, v 1002, naux 2300 on 80 GB: half with the c tile (34.4 GB; 47.8 GB untiled)")
       if (allocated(error)) return
@@ -105,6 +107,18 @@ contains
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB, c_tile=1002) == RCCSD_LADDER_ASSEMBLED, &
                  "c_tile = v is untiled again (47.8 GB): assembled")
+      if (allocated(error)) return
+      ! (2 v^2 + 2 o^2) v is above 2^31 - 1 from v 1024 at o 28: the untiled plan has no d_batch, and must not "fit"
+      call check(error, rccsd_ladder_auto_form(28, 1030, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
+                 "o 28, v 1030, naux 2300 on 80 GB: half, tiled")
+      if (allocated(error)) return
+      call rccsd_ladder_half_plan(28, 1030, 2300, 80_int64*GB, ct, db)
+      call check(error, ct < 1030 .and. ct >= 1 .and. db >= 1, "v 1030 plans a tile and a d_batch: "//to_string(ct)//", "// &
+                 to_string(db))
+      if (allocated(error)) return
+      call rccsd_ladder_half_plan(28, 1002, 2300, 80_int64*GB, ct, db)
+      call check(error, ct > 167 .and. ct < 1002 .and. db >= 1, &
+                 "v 1002 on 80 GB: a tile above the default budget's 167 rows, from the free memory: "//to_string(ct))
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(24, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
                  "o 24, v 1002, naux 2300: direct on the counts")
