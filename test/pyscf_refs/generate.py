@@ -5673,7 +5673,7 @@ def gen_rccsd_ints():
 
 
 def gen_uccsd_ints():
-    """test/check_uccsd_ints.F90's pyscf side, pure pyscf: DF-UCCSD(T) on a UHF reference with the RIFIT
+    """test/check_uccsd_ints.F90's and check_uccsd_run.F90's pyscf side, pure pyscf: DF-UCCSD(T) on a UHF reference with the RIFIT
     auxiliary set, spherical, cc-pVDZ, frozen core. gen_rccsd_ints's recipe for an open shell.
 
     Molecules. The probes below are invariant to the sign of each orbital, NOT to a rotation inside a set of
@@ -5707,7 +5707,8 @@ def gen_uccsd_ints():
     # (name, xyz, nalpha - nbeta, frozen per spin, probes written)
     cases = [("nh2", "nh2.xyz", 1, 1, True), ("ho2", "ho2.xyz", 1, 2, True), ("o2", "o2.xyz", 2, 2, False)]
     basis, aux_basis = "cc-pvdz", "cc-pvdz-rifit"
-    test_files = [TEST / "check_uccsd_ints.F90", TEST / "uccsd_test_support.F90", TEST / "rccsd_test_support.F90"]
+    test_files = [TEST / "check_uccsd_ints.F90", TEST / "check_uccsd_run.F90", TEST / "uccsd_oracle.F90",
+                  TEST / "uccsd_test_support.F90", TEST / "rccsd_test_support.F90"]
     files = sorted({TEST / c[1] for c in cases}
                    | {TEST / "basis_sets" / (basis + ".json"), TEST / "basis_sets" / (aux_basis + ".json")}
                    | set(test_files))
