@@ -39,7 +39,7 @@ typedef void* trc_handle_t;
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 36
+#define TRC_ABI_MINOR 37
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -874,10 +874,10 @@ int trc_set_verbose(trc_handle_t handle, int level);
 int trc_set_rimp2(trc_handle_t handle, int nfrozen, int aux_block);
 
 /**
- * Closed-shell RI-CCSD, and with `triples` 1 the perturbative (T), for
- * trc_run_rccsd; the auxiliary basis is trc_set_aux_json's, the one
- * RI-MP2 reads. `nfrozen` is the number of frozen core orbitals; -1
- * counts the core from the elements, as trc_set_rimp2 does. `aux_block`
+ * RI-CCSD, and with `triples` 1 the perturbative (T), for
+ * trc_run_rccsd (closed-shell or, on a UHF reference, open-shell); the auxiliary basis is trc_set_aux_json's,
+ * the one RI-MP2 reads. `nfrozen` is the number of frozen core orbitals (of each spin for an unrestricted
+ * reference); -1 counts the core from the elements, as trc_set_rimp2 does. `aux_block`
  * is the auxiliary functions per three-index block while the integrals
  * are built; 0 is the whole auxiliary basis at once, and the energy
  * does not depend on it. These are this method's own settings: RI-MP2's
@@ -930,6 +930,10 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * nor more than 2 o; in a host build, or when the free memory is
  * unknown, 16 GiB under the same clamp. A
  * negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
+ * An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
+ * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its device routine (the host reference in a host
+ * build), 1 its host reference, and the budget is the device routine's Q tile (2048 MiB by default, raised to
+ * one triple; an explicit budget below one triple makes the (T) refuse as above).
  * Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
@@ -1408,15 +1412,19 @@ int trc_tddft_energy(trc_handle_t handle, double* energy);
 int trc_run_rimp2(trc_handle_t handle);
 
 /**
- * Closed-shell RI-CCSD, and (T) when trc_set_rccsd asked for it, on the
- * converged restricted Hartree-Fock reference in the context, with the
- * auxiliary basis trc_set_aux_json set. The equations are those of the
- * DF-CCSD and (T) of PySCF's rccsd/ccsd_t.
+ * RI-CCSD, and (T) when trc_set_rccsd asked for it, on the converged
+ * Hartree-Fock reference in the context, with the auxiliary basis
+ * trc_set_aux_json set. A restricted (RHF) reference runs the
+ * closed-shell solver, whose equations are those of the DF-CCSD and (T)
+ * of PySCF's rccsd/ccsd_t. An unrestricted (UHF) one, open-shell or a
+ * closed shell forced unrestricted (trc_set_unrestricted), runs the
+ * open-shell solver (PySCF's uccsd/uccsd_t, canonical UHF orbitals), on
+ * one rank; trc_rccsd_spin_energies and trc_rccsd_spin_dimensions give its
+ * spin parts and spaces (ABI 1.37: refused before).
  *
  * Refused, with TRC_ERR_STATE: no SCF has run, it did not converge, or
  * no auxiliary basis was set. Refused, with TRC_ERR_UNSUPPORTED, each
- * with its reason in trc_message: an unrestricted or open-shell
- * reference, a Kohn-Sham one, an effective core potential, linearly
+ * with its reason in trc_message: a Kohn-Sham reference, an effective core potential, linearly
  * dependent functions dropped (the message names trc_set_lindep), a
  * non-aufbau reference (an occupation kept by mom or reached by gdm, as
  * for trc_run_rimp2), the (T) routine over several ranks (above), a basis
@@ -1424,7 +1432,13 @@ int trc_run_rimp2(trc_handle_t handle);
  * TERCO_DF_LMAX_AUX). A frozen core that leaves no
  * occupied orbital is TRC_ERR_BADARG. A continuum solvent is not
  * refused, as for RI-MP2: the correlation is computed on the orbitals of
- * the solvated SCF without a solvent response of its own.
+ * the solvated SCF without a solvent response of its own. For an
+ * unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
+ * the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
+ * the closed-shell (T) routines (triples_routine 2 or 3, with (T)), and a
+ * frozen core that leaves the beta spin without an active occupied
+ * orbital (the integrals' message, passed on), as well as the open-shell
+ * solver's own refusals (device memory, with the sizes).
  *
  * RI-MP2 and RI-CCSD share trc_energy, and the later run wins: a
  * successful trc_run_rccsd drops a stored RI-MP2 result, and
@@ -1457,7 +1471,9 @@ int trc_run_rimp2(trc_handle_t handle);
  * does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
  * TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
  * energies. After a converged run trc_run_gradient, trc_run_hessian and
- * trc_run_polarizability refuse.
+ * trc_run_polarizability refuse. The device memory of the open-shell
+ * solver and of its (T) is set out in trc_uccsd_driver's and
+ * trc_uccsd_triples_dev's headers.
  *
  * On a handle with trc_set_df the call releases the SCF's density fit
  * before the solve, converged or not (the solver fits its own integrals
@@ -1476,7 +1492,9 @@ int trc_run_rccsd(trc_handle_t handle);
  * iterate when `converged` is 0), `e_t` the (T) correction (0 unless
  * `has_triples` is 1). Add trc_energy's SCF part for totals: after a
  * converged run trc_energy is already the CCSD (or CCSD(T)) total.
- * `t1_diagnostic` is sqrt(|t1|^2 / (2 o)); `iterations` the CCSD
+ * `t1_diagnostic` is sqrt(|t1|^2 / (2 o)) (for an unrestricted reference
+ * sqrt((|t1a|^2 + |t1b|^2) / (2 (oa + ob))), the closed-shell one when the
+ * spins are equal); `iterations` the CCSD
  * iterations run. TRC_ERR_STATE when no run has left a result.
  */
 int trc_rccsd_energy(trc_handle_t handle, double* e_mp2, double* e_ccsd, double* e_t, double* t1_diagnostic, int* iterations, int* converged, int* has_triples);
@@ -1489,7 +1507,9 @@ int trc_rccsd_energy(trc_handle_t handle, double* e_mp2, double* e_ccsd, double*
  * gives, and `e_singles` is sum L t1(i,a) t1(j,b), the t1 t1 part. Their
  * sum is trc_rccsd_energy's `e_ccsd`. There is no f_ov t1 term: the
  * reference is canonical Hartree-Fock. (T) is not in either;
- * trc_rccsd_energy reports it. TRC_ERR_STATE when no run has left a
+ * trc_rccsd_energy reports it. For an unrestricted reference the two are
+ * the t2 and the t1 t1 parts of the spin-orbital functional, summed over
+ * the spin blocks (trc_uccsd_inter). TRC_ERR_STATE when no run has left a
  * result. (ABI 1.29.)
  */
 int trc_rccsd_energy_parts(trc_handle_t handle, double* e_singles, double* e_doubles);
@@ -1499,9 +1519,29 @@ int trc_rccsd_energy_parts(trc_handle_t handle, double* e_singles, double* e_dou
  * `nfrozen` the frozen core orbitals actually used (the elements' own
  * count when trc_set_rccsd asked for -1), `nactive_occ` the correlated
  * occupied orbitals, `nvirtual` the virtual orbitals and `naux` the
- * auxiliary functions. TRC_ERR_STATE when no run has left a result.
+ * auxiliary functions. After an unrestricted run `nfrozen` is per spin and
+ * `nactive_occ` and `nvirtual` are the ALPHA spaces
+ * (trc_rccsd_spin_dimensions has both). TRC_ERR_STATE when no run has left a result.
  */
 int trc_rccsd_dimensions(trc_handle_t handle, int* nfrozen, int* nactive_occ, int* nvirtual, int* naux);
+
+/**
+ * The spin parts of the last trc_run_rccsd, converged or not, in Hartree. `open_shell` is 1 when the run took
+ * the unrestricted solver (a UHF reference), 0 for the closed-shell one, whose parts are all reported as 0.
+ * `e_mp2_aa`, `e_mp2_bb` and `e_mp2_ab` are the alpha-alpha, beta-beta and alpha-beta parts of the RI-MP2
+ * correlation energy (their sum is trc_rccsd_energy's `e_mp2`); `e_t_aaa`, `e_t_bbb`, `e_t_aab` and `e_t_abb`
+ * the four spin cases of (T), each with the 1/4 of its sum already in it (their sum is `e_t`; all 0 unless
+ * trc_rccsd_energy reports `has_triples` 1). TRC_ERR_STATE when no run has left a result. (ABI 1.37.)
+ */
+int trc_rccsd_spin_energies(trc_handle_t handle, int* open_shell, double* e_mp2_aa, double* e_mp2_bb, double* e_mp2_ab, double* e_t_aaa, double* e_t_bbb, double* e_t_aab, double* e_t_abb);
+
+/**
+ * The orbital spaces of each spin of the last trc_run_rccsd, converged or not: the correlated occupied and the
+ * virtual orbitals of the alpha and of the beta spin (the frozen core, the same count in each spin, and the
+ * auxiliary functions are trc_rccsd_dimensions'). A closed-shell run reports its spaces for both spins.
+ * TRC_ERR_STATE when no run has left a result. (ABI 1.37.)
+ */
+int trc_rccsd_spin_dimensions(trc_handle_t handle, int* nactive_occ_alpha, int* nactive_occ_beta, int* nvirtual_alpha, int* nvirtual_beta);
 
 /**
  * Write the context's SCF result -- orbitals, orbital energies,

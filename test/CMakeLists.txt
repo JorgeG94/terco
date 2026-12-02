@@ -63,6 +63,12 @@ target_compile_definitions(terco_rccsd_ref_energies PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(terco_rccsd_ref_energies PUBLIC ${main_lib} terco_pyscf_ref_io)
 set_target_properties(terco_rccsd_ref_energies PROPERTIES Fortran_MODULE_DIRECTORY
                                                          ${CMAKE_BINARY_DIR}/modules)
+# ... and of the open-shell ones (uccsd_ints_*.ref), with the radicals' CODATA geometry reader.
+add_library(terco_uccsd_ref_energies STATIC uccsd_ref_energies.F90)
+target_compile_definitions(terco_uccsd_ref_energies PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(terco_uccsd_ref_energies PUBLIC ${main_lib} terco_pyscf_ref_io)
+set_target_properties(terco_uccsd_ref_energies PROPERTIES Fortran_MODULE_DIRECTORY
+                                                         ${CMAKE_BINARY_DIR}/modules)
 
 #
 # The library's definitions are PRIVATE -- TRC_FOCK6 is an
@@ -273,6 +279,14 @@ set_tests_properties(terco/check_rccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSIO
 terco_add_check(check_capi_rccsd check_capi_rccsd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_capi_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_c_interfaces)
 set_tests_properties(terco/check_capi_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The open-shell RI-CCSD(T) through the same C ABI on a UHF reference: NH2 and triplet O2 against pyscf's
+# DF-UCCSD(T) (uccsd_ints_*.ref), the spin parts, the refusals an unrestricted reference adds, a run that does not
+# converge, and closed-shell water still on the restricted solver. Same SKIP guard.
+terco_add_check(check_capi_uccsd check_capi_uccsd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_capi_uccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_uccsd_ref_energies
+                      terco_c_interfaces)
+set_tests_properties(terco/check_capi_uccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 # The RI-CCSD and RI-CCSD(T) gradient references (pyscf_refs/ccsd_grad_water_*.ref, generate.py's gen_ccsd_grad): water
 # distorted to C1, STO-3G and cc-pVDZ, frozen core 0 and 1. check_ccsd_grad_ref anchors their energies to terco's own

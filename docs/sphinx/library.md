@@ -123,9 +123,10 @@ A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` 
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28
-(`TRC_ABI_MINOR`); the Fortran facade `trc_api` does not carry them. They run on
-the converged restricted Hartree-Fock reference in the handle, with the auxiliary
-basis of `trc_set_aux_json` (the one RI-MP2 reads). Six entry points, documented in
+(`TRC_ABI_MINOR`), open-shell since 1.37; the Fortran facade `trc_api` does not carry them. They run on
+the converged Hartree-Fock reference in the handle, with the auxiliary
+basis of `trc_set_aux_json` (the one RI-MP2 reads): a restricted one through the closed-shell solver, an
+unrestricted one (UHF, open-shell or not) through the open-shell solver, on one rank. The entry points, documented in
 `include/terco.h` (and in {doc}`api`):
 
 | Call | What it does |
@@ -136,7 +137,9 @@ basis of `trc_set_aux_json` (the one RI-MP2 reads). Six entry points, documented
 | `trc_run_rccsd(h)` | the CCSD and, if asked, the (T) |
 | `trc_rccsd_energy(h, ...)` | `e_mp2`, `e_ccsd`, `e_t`, the T1 diagnostic, the iteration count, `converged` and `has_triples`, all energies being correlation energies |
 | `trc_rccsd_energy_parts(h, e_singles, e_doubles)` | `e_ccsd` as its two parts: what `t2` alone gives, and the `t1 t1` part (ABI 1.29) |
-| `trc_rccsd_dimensions(h, ...)` | the frozen, active occupied, virtual and auxiliary counts of the last run |
+| `trc_rccsd_dimensions(h, ...)` | the frozen, active occupied, virtual and auxiliary counts of the last run (the alpha ones for an open shell) |
+| `trc_rccsd_spin_energies(h, open_shell, ...)` | whether the run was open-shell, the RI-MP2 parts aa, bb, ab and the (T) spin cases aaa, bbb, aab, abb (zeros for a closed shell; ABI 1.37) |
+| `trc_rccsd_spin_dimensions(h, ...)` | the active occupied and virtual counts of each spin (ABI 1.37) |
 
 ```c
 double e_mp2, e_ccsd, e_t, t1_diag, e_total;
