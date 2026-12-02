@@ -39,6 +39,7 @@ module trc_uccsd_triples
    use trc_uccsd_ints, only: trc_uccsd_ints_t, UCCSD_ALPHA, UCCSD_BETA
    use trc_uccsd_inter, only: trc_uccsd_amps_t
    use trc_uccsd_triples_dev, only: trc_uccsd_triples_dev_options_t, trc_uccsd_triples_stats_t, uccsd_triples_dev_run, &
+                                    uccsd_triples_dev_triple_bytes, &
                                     UCCSD_T_AAA, UCCSD_T_BBB, UCCSD_T_AAB, UCCSD_T_ABB, UCCSD_T_NCASE
    implicit none
    private
@@ -377,22 +378,19 @@ contains
    end subroutine ref_mixed
 
    pure function uccsd_triples_triple_bytes(noa, nva, nob, nvb) result(bytes)
-      !! Bytes of one occupied triple in the tile of the GEMM routine (trc_uccsd_triples_dev: 8 nv^3 for a same-spin
-      !! case, 8 nvp^2 nvs for a mixed one), the largest over the cases that run (three active occupied orbitals of a
-      !! spin; two of the pair spin and one of the other); 0 when none runs. An explicit budget below it refuses the
+      !! Bytes of one occupied triple in the tile budget of the GEMM routine (uccsd_triples_dev_triple_bytes, the
+      !! routine's own figure per spin case), the largest over the cases that run (three active occupied orbitals of
+      !! a spin; two of the pair spin and one of the other); 0 when none runs. An explicit budget below it refuses the
       !! (T): trc_run_rccsd warns of that before the iterations, and check_uccsd_run checks this figure against the
       !! routine's own refusal.
       integer, intent(in) :: noa, nva, nob, nvb
       integer(int64) :: bytes
-      integer(int64) :: va, vb
 
-      va = nva
-      vb = nvb
       bytes = 0_int64
-      if (noa >= 3) bytes = max(bytes, 8_int64*va**3)
-      if (nob >= 3) bytes = max(bytes, 8_int64*vb**3)
-      if (noa >= 2 .and. nob >= 1) bytes = max(bytes, 8_int64*va*va*vb)
-      if (nob >= 2 .and. noa >= 1) bytes = max(bytes, 8_int64*vb*vb*va)
+      if (noa >= 3) bytes = max(bytes, uccsd_triples_dev_triple_bytes(UCCSD_T_AAA, nva, nvb))
+      if (nob >= 3) bytes = max(bytes, uccsd_triples_dev_triple_bytes(UCCSD_T_BBB, nva, nvb))
+      if (noa >= 2 .and. nob >= 1) bytes = max(bytes, uccsd_triples_dev_triple_bytes(UCCSD_T_AAB, nva, nvb))
+      if (nob >= 2 .and. noa >= 1) bytes = max(bytes, uccsd_triples_dev_triple_bytes(UCCSD_T_ABB, nva, nvb))
    end function uccsd_triples_triple_bytes
 
 end module trc_uccsd_triples

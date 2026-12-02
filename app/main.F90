@@ -245,7 +245,8 @@ program trc_main
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
                          "orbitals), defaults to 2 GiB and raises that to one triple; an open shell's GEMM routine "// &
-                         "likewise, at about 8 v^3 bytes a triple (v the larger virtual count of the two spins); "// &
+                         "likewise, at about 16 v^3 bytes a triple (v the larger virtual count of the two spins"// &
+                         ": the two frames of a mixed-spin tile); "// &
                          "a budget below one triple of the routine that runs is warned of before the iterations; "// &
                          "no effect on the reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &

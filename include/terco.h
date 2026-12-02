@@ -933,8 +933,9 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
  * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
  * device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
- * GEMM routine's Q tile (2048 MiB by default, raised to one triple; a triple takes about 8 v^3 bytes, v the larger
- * virtual count of the two spins). An explicit budget below one triple makes the (T) refuse as above, and
+ * GEMM routine's tile (2048 MiB by default, raised to one triple; a triple takes about 16 v^3 bytes, v the larger
+ * virtual count of the two spins: the two frames of a mixed-spin tile). An explicit budget below one triple makes
+ * the (T) refuse as above, and
  * trc_run_rccsd warns of it before the iterations.
  * Clears a stored RI-CCSD result.
  */
