@@ -29,7 +29,7 @@ module trc_rccsd_dist
    use trc_rccsd_mpi, only: rccsd_mpi_control
    use trc_rccsd_xfer, only: rccsd_xfer_amps_down, rccsd_xfer_amps_bytes
    use trc_rccsd_diis, only: trc_rccsd_diis_t
-   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next
+   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
    use pic_types, only: int64
    implicit none
    private
@@ -117,6 +117,7 @@ contains
             ! the finiteness is the same on every rank: they all gather, or none does (the first rank stops the run)
             if (diis%finite) call rccsd_ddiis_next(comm, dd, diis, la, amps, extrapolated)
             call rccsd_steps_close(stab, la, RCCSD_ST_DIIS, tc)
+            call rccsd_ddiis_account(dd, stab)
          end if
       end do
    end subroutine rccsd_dist_follow

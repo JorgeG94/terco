@@ -25,12 +25,27 @@ module trc_rccsd_ddiis
    !! each, and `full`, N + N (N + 1)/2 doubles (the first rank packs into it, every rank gathers into it: the whole
    !! vector, once). The staging and `full` go with the slabs of the next steps.
    !!
+   !! WHAT THE RANKS SHARE. The history length and the first iteration of the history are rank 0's (they travel with the
+   !! decision to distribute, trc_rccsd_driver): a rank's own options would give the allreduce of the inner products
+   !! different counts. Whether the history sits on the device or the host is each rank's own choice from its own memory.
+   !!
+   !! MEMORY. `full` (the whole vector) and the two staged segments are device buffers, not zeroed (the host copy of
+   !! np doubles is never touched): they are written before they are read. If any rank cannot hold them or its segment,
+   !! the driver agrees on it and every rank goes back to the first rank's history (a warning, not a refusal).
+   !!
+   !! COMMUNICATION IS TRANSFER. The seconds the scatters, the allreduces and the allgather take, and the bytes this rank
+   !! sent in them, are moved by `rccsd_ddiis_account` from the DIIS row to the transfer row of the step table, so the
+   !! per-rank report does not count them as compute.
+   !!
    !! FAILURE. Nothing in an iteration's DIIS fails on one rank: the sizes are checked in `init`, which the caller
    !! agrees, and every status the exchanges can return is a function of arguments the ranks share, set before a
    !! message. A step that is not finite is known to every rank from the same allreduced number; none of them then
    !! gathers, and the caller stops the run the way the first rank always has. No call returns between two collective
    !! calls. No internal procedures (NVHPC 26.5 + HPC-X): these are module procedures.
    use pic_types, only: dp, int64, int32
+   use pic_timer, only: timer_type
+   use trc_step_table, only: step_table_t
+   use trc_rccsd_steps, only: RCCSD_ST_BCAST, RCCSD_ST_DIIS
    use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
@@ -43,7 +58,7 @@ module trc_rccsd_ddiis
    implicit none
    private
 
-   public :: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next
+   public :: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
 
    type :: trc_rccsd_ddiis_t
       !! The exchanges and the whole-vector buffer of the distributed history; the history itself is a segmented
@@ -57,6 +72,8 @@ module trc_rccsd_ddiis
       integer(int64) :: seg_len = 0           !! this rank's segment, for `trc_rccsd_diis_t%init(seg_len=)`
       integer :: no = 0
       integer :: nv = 0
+      real(dp) :: comm_seconds = 0.0_dp        !! seconds spent in the DIIS's communication since `rccsd_ddiis_account`
+      integer(int64) :: comm_bytes = 0        !! bytes this rank sent in it since `rccsd_ddiis_account`
    contains
       procedure :: init => ddiis_init
       procedure :: release => ddiis_release
@@ -104,9 +121,11 @@ contains
          call this%release()
          return
       end if
-      this%full = 0.0_dp
+      ! `full` is written before it is read (the first rank packs it, the allgather fills every position) and is not
+      ! zeroed: the host copy of np doubles is never touched
       this%unit = 1.0_dp
-      !$acc enter data copyin(this%full, this%unit)
+      !$acc enter data create(this%full)
+      !$acc enter data copyin(this%unit)
       this%no = no
       this%nv = nv
       this%diis_start = diis_start
@@ -132,6 +151,8 @@ contains
       this%seg_len = 0
       this%no = 0
       this%nv = 0
+      this%comm_seconds = 0.0_dp
+      this%comm_bytes = 0
    end subroutine ddiis_release
 
    subroutine rccsd_ddiis_push(comm, dd, diis, la, old, new, keep)
@@ -147,26 +168,46 @@ contains
       logical, intent(in) :: keep
 
       type(error_t) :: st_e, st_v
+      type(timer_type) :: tc
       real(dp) :: smax
       logical :: lead
+      integer(int64) :: total
 
       lead = comm%rank() == 0
       call dd%status%clear()
       smax = 0.0_dp
+      total = dd%ex%lay%diis_total()
       if (lead) then
          smax = diis%step_of(old, new)
          call rccsd_diis_pack_err(dd%no, dd%nv, old%t1, old%t2, new%t1, new%t2, dd%full)
       end if
+      ! the communication is timed apart from the arithmetic around it (rccsd_ddiis_account moves it to the transfer row)
+      call la%sync()
+      call tc%start()
       call rccsd_exch_scatter_segments(comm, dd%ex, 0, RCCSD_EXCH_SEG_DIIS, dd%full, diis%se, st_e)
+      call la%sync()
+      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
       if (lead) call rccsd_diis_pack(dd%no, dd%nv, new%t1, new%t2, dd%full)
+      call la%sync()
+      call tc%start()
       call rccsd_exch_scatter_segments(comm, dd%ex, 0, RCCSD_EXCH_SEG_DIIS, dd%full, diis%sv, st_v)
+      call la%sync()
+      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
+      if (lead) dd%comm_bytes = dd%comm_bytes + 16_int64*(total - dd%ex%lay%diis_len(0))
       call diis%seg_partial(la, keep)
+      call tc%start()
       ! each collective call in a statement of its own
       call allreduce(comm, diis%red)
       call allreduce(comm, smax, op=MPI_MAX)
+      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
+      dd%comm_bytes = dd%comm_bytes + 8_int64*(size(diis%red) + 1)
       call diis%seg_commit(keep, smax)
       if (st_e%has_error() .or. st_v%has_error()) then
-         call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//merge(st_e%get_message(), st_v%get_message(), st_e%has_error()))
+         if (st_e%has_error()) then
+            call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_e%get_message())
+         else
+            call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_v%get_message())
+         end if
          diis%finite = .false.
       end if
    end subroutine rccsd_ddiis_push
@@ -182,11 +223,35 @@ contains
       logical, intent(out) :: extrapolated
 
       type(error_t) :: st
+      type(timer_type) :: tc
 
       call diis%seg_next(la, extrapolated)
+      call la%sync()
+      call tc%start()
       call rccsd_exch_allgather_segments(comm, dd%ex, RCCSD_EXCH_SEG_DIIS, diis%sv, dd%full, st)
+      call la%sync()
+      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
+      ! the ring forwards every segment but the one it receives last, that of rank + 1
+      dd%comm_bytes = dd%comm_bytes + 8_int64*(dd%ex%lay%diis_total() - &
+                                               dd%ex%lay%diis_len(mod(comm%rank() + 1, comm%size())))
       if (st%has_error()) call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st%get_message())
       call rccsd_diis_unpack(dd%no, dd%nv, dd%full, dd%unit, amps%t1, amps%t2)
    end subroutine rccsd_ddiis_next
+
+   subroutine rccsd_ddiis_account(dd, stab)
+      !! After the DIIS step of the table has closed: the seconds the DIIS spent in communication move from its row to the
+      !! transfer row RCCSD_ST_BCAST (the amplitudes' row, which the distributed DIIS replaces after iteration 1), with
+      !! the bytes this rank sent, so the per-rank report counts them as transfer and not as compute. Local.
+      type(trc_rccsd_ddiis_t), intent(inout) :: dd
+      type(step_table_t), intent(inout) :: stab
+
+      if (stab%n >= RCCSD_ST_BCAST) then
+         call stab%add_time(RCCSD_ST_BCAST, dd%comm_seconds)
+         call stab%add_time(RCCSD_ST_DIIS, -dd%comm_seconds)
+         call stab%add_bytes(RCCSD_ST_BCAST, dd%comm_bytes)
+      end if
+      dd%comm_seconds = 0.0_dp
+      dd%comm_bytes = 0
+   end subroutine rccsd_ddiis_account
 
 end module trc_rccsd_ddiis

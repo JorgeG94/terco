@@ -95,7 +95,11 @@ module trc_rccsd_driver
    !!          allgathered, and every rank unpacks the next amplitudes. So the amplitudes are NOT sent down after the
    !!          first iteration (step 2 happens in iteration 1 only), each rank holds a share of the history rank 0 held alone, and a
    !!          run whose amplitudes lack the symmetry, or without a history, keeps the old scheme (rank 0 alone, the
-   !!          amplitudes sent down every iteration). The decision travels from rank 0 to the ranks after the setup.
+   !!          amplitudes sent down every iteration). The decision, the history length and the first
+   !!          iteration of the history travel from rank 0 with it (a rank's own `diis_size` and `diis_start` are not used
+   !!          over ranks). A rank that cannot set up its segment and buffers (device memory) makes every rank fall back,
+   !!          agreed, to the old scheme with a warning, instead of refusing the run. The communication of the DIIS is in
+   !!          the transfer row "amplitudes to ranks", with its bytes.
    !!     Transfers per iteration (without the distributed DIIS): the amplitudes down to each follower and each follower's
    !!     ladder up, o^2 v^2 doubles (half of it when pair symmetric) each. Only the half form can be cut: AUTO becomes
    !!     the half form over several ranks, and an explicit assembled or direct form is refused with a message (all
@@ -127,9 +131,9 @@ module trc_rccsd_driver
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_control, &
-                            rccsd_mpi_gather_values
+                            rccsd_mpi_control_words, rccsd_mpi_gather_values, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_start, rccsd_dist_follow, rccsd_dist_word
-   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next
+   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
                                rccsd_report_compute_seconds
@@ -179,6 +183,10 @@ module trc_rccsd_driver
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory every size check of the run sees, in bytes (trc_device_memory); 0
       !! asks the device. Lets a host build reach each refusal a device that is too small gives
+      integer(int64) :: dd_free_cap = 0_int64
+      !! TEST HOOK: above 0, the free device memory the setup of the DISTRIBUTED DIIS sees on this rank, in bytes (as
+      !! `device_free_cap`, for these checks only): a rank that cannot set it up sends every rank back to the first rank's
+      !! history, which is what a real shortage does
       integer :: aux_block = 0            !! auxiliary functions per (mu nu|P) block; 0 means all at once
       type(trc_rccsd_ladder_options_t) :: ladder  !! form and batch sizes of the particle ladder, passed through
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)
@@ -716,7 +724,7 @@ contains
       if (work%upd%ls%form == RCCSD_LADDER_HALF) state%steps%names(RCCSD_ST_LADDER) = "ladder, half"
       ! the distributed history is set up on every rank after the setup is agreed (`dd_setup`), whole history or not
       if (.not. dd_wanted(opts, work%upd%tau_symmetric)) then
-         call diis_setup(opts, state, work, no, nv, .false.)
+         call diis_setup(opts, state, work, no, nv)
          if (state%result%refused) return
       end if
 
@@ -742,41 +750,41 @@ contains
       end if
    end subroutine stages_setup
 
-   subroutine diis_setup(opts, state, work, no, nv, distributed)
-      !! The DIIS history of this rank: the whole history on the first rank of a run that keeps one there, or, with
-      !! `distributed`, the rank's segment of the distributed one (`work%dd` is set up). The history keeps half of t2
-      !! exactly when the amplitudes have the pair symmetry the ladder was told about; it goes to the host when it does not
-      !! fit in DIIS_FREE_FRACTION of the free device memory, or when asked. A refusal is in `state%result`.
+   function diis_on_host(opts, need) result(host)
+      !! The history goes to the host when asked, or when `need` bytes do not fit in DIIS_FREE_FRACTION of the free device
+      !! memory (with a warning)
       type(trc_rccsd_options_t), intent(in) :: opts
-      type(trc_rccsd_state_t), intent(inout) :: state
-      type(run_work_t), intent(inout) :: work
-      integer, intent(in) :: no, nv
-      logical, intent(in) :: distributed
+      integer(int64), intent(in) :: need
+      logical :: host
 
-      logical :: diis_host
-      integer(int64) :: need, free
+      integer(int64) :: free
 
-      if (distributed) then
-         need = rccsd_diis_history_bytes(no, nv, opts%diis_size, .true., work%dd%seg_len)
-      else
-         need = rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric)
-      end if
       free = device_memory_free_bytes()
-      diis_host = opts%diis_host
-      if (.not. diis_host .and. free > 0 .and. need > 0) then
+      host = opts%diis_host
+      if (.not. host .and. free > 0 .and. need > 0) then
          if (real(need, dp) > DIIS_FREE_FRACTION*real(free, dp)) then
-            diis_host = .true.
+            host = .true.
             call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
                                        " GB) does not fit in "//to_string(nint(100*DIIS_FREE_FRACTION))// &
                                        "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
                                        " GB): kept on the host, about 2% slower an iteration")
          end if
       end if
-      if (distributed) then
-         call work%diis%init(no, nv, opts%diis_size, packed=.true., host=diis_host, seg_len=work%dd%seg_len)
-      else
-         call work%diis%init(no, nv, opts%diis_size, packed=work%upd%tau_symmetric, host=diis_host)
-      end if
+   end function diis_on_host
+
+   subroutine diis_setup(opts, state, work, no, nv)
+      !! The whole DIIS history of the first rank (or of a one-rank run). The history keeps half of t2 exactly when the
+      !! amplitudes have the pair symmetry the ladder was told about; it goes to the host when it does not fit in
+      !! DIIS_FREE_FRACTION of the free device memory, or when asked. A refusal is in `state%result`.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      integer, intent(in) :: no, nv
+
+      logical :: diis_host
+
+      diis_host = diis_on_host(opts, rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric))
+      call work%diis%init(no, nv, opts%diis_size, packed=work%upd%tau_symmetric, host=diis_host)
       if (work%diis%status%has_error()) call refuse(state%result, work%diis%status%get_message())
    end subroutine diis_setup
 
@@ -790,21 +798,42 @@ contains
       want = is_multi(opts) .and. tau_symmetric .and. opts%diis_size >= 2
    end function dd_wanted
 
-   subroutine dd_setup(opts, state, work)
-      !! On every rank, when `dd_wanted`: the exchanges and buffers of the distributed history, then this rank's segment
-      !! of it. A refusal is in `state%result`; the caller agrees it.
+   subroutine dd_setup(opts, state, work, dsize, dstart, why, failed)
+      !! On every rank, when the first rank said `dd_wanted`: the exchanges and buffers of the distributed history, then
+      !! this rank's segment of it, with the first rank's history length `dsize` and first iteration `dstart`. Not a
+      !! refusal: `failed` (this rank could not, `why` says so) is agreed by the caller, which then takes every rank back to
+      !! the first rank's history. The staging segments count in the choice of device or host for the history.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       type(run_work_t), intent(inout) :: work
+      integer, intent(in) :: dsize, dstart
+      character(len=*), intent(out) :: why
+      logical, intent(out) :: failed
 
-      logical :: ok
+      logical :: ok, diis_host
+      integer(int64) :: need
+      integer :: no, nv
 
-      call work%dd%init(opts%comm, state%ints%no, state%ints%nv, opts%diis_start, ok)
+      failed = .false.
+      why = ""
+      no = state%ints%no
+      nv = state%ints%nv
+      if (opts%dd_free_cap > 0) call device_memory_set_cap(opts%dd_free_cap)
+      call work%dd%init(opts%comm, no, nv, dstart, ok)
       if (.not. ok) then
-         call refuse(state%result, work%dd%status%get_message())
-         return
+         failed = .true.
+         why = "rank "//to_string(opts%comm%rank())//": "//work%dd%status%get_message()
+      else
+         ! the history, and the two staged segments that are on the device either way
+         need = rccsd_diis_history_bytes(no, nv, dsize, .true., work%dd%seg_len) + 16_int64*work%dd%seg_len
+         diis_host = diis_on_host(opts, need)
+         call work%diis%init(no, nv, dsize, packed=.true., host=diis_host, seg_len=work%dd%seg_len)
+         if (work%diis%status%has_error()) then
+            failed = .true.
+            why = "rank "//to_string(opts%comm%rank())//": "//work%diis%status%get_message()
+         end if
       end if
-      call diis_setup(opts, state, work, state%ints%no, state%ints%nv, .true.)
+      if (opts%dd_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
    end subroutine dd_setup
 
    function is_multi(opts) result(multi)
@@ -857,9 +886,11 @@ contains
       type(run_work_t), intent(inout) :: work
       logical, intent(in) :: use_start
 
-      logical :: go, lead
+      logical :: go, lead, dd_failed, anyone
       integer :: word
+      integer :: words(3)
       real(dp) :: e_start
+      character(len=RCCSD_MPI_TEXT_LEN) :: text
 
       lead = opts%comm%rank() == 0
       go = .false.
@@ -870,13 +901,27 @@ contains
       end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
-      ! whether the DIIS history is distributed is the first rank's to say (it knows whether the starting amplitudes have
-      ! the pair symmetry); every rank sets up its segment, and one agreement makes a refusal of any rank the refusal of all
-      word = 0
-      if (lead) word = merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric))
-      ! the collective call in a statement of its own
-      word = rccsd_mpi_control(opts%comm, word)
-      if (word == 1) call dd_setup(opts, state, work)
+      ! whether the DIIS history is distributed, its length and its first iteration are the first rank's to say (it knows
+      ! whether the starting amplitudes have the pair symmetry; a rank's own options would give different counts to the
+      ! allreduce of the inner products): one collective call, in a statement of its own
+      words = 0
+      if (lead) words = [merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric)), opts%diis_size, opts%diis_start]
+      words = rccsd_mpi_control_words(opts%comm, words)
+      if (words(1) == 1) then
+         call dd_setup(opts, state, work, words(2), words(3), text, dd_failed)
+         ! a rank that could not (memory) sends every rank back to the old scheme, agreed
+         anyone = rccsd_mpi_agree_text(opts%comm, text, dd_failed)
+         if (anyone) then
+            call work%diis%release()
+            call work%dd%release()
+            call work%dd%status%clear()
+            if (lead) then
+               call global_logger%warning("trc_rccsd: the distributed DIIS could not be set up ("//trim(text)// &
+                                          "); the first rank keeps the whole history")
+               call diis_setup(opts, state, work, state%ints%no, state%ints%nv)
+            end if
+         end if
+      end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
       if (.not. lead) then
@@ -965,22 +1010,30 @@ contains
             state%result%finite = .false.
             state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
                                    work%dd%status%get_message()
-            call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
+            call step_off_diis(la, work, state, tc)
             exit
          end if
          if (.not. work%diis%finite) then
             state%result%finite = .false.
             state%result%message = "trc_rccsd: the amplitude step is NaN or infinite at iteration "//to_string(it)// &
                                    "; stopped, not converged"
-            call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
+            call step_off_diis(la, work, state, tc)
             exit
          end if
          if (work%dd%active) then
             call rccsd_ddiis_next(opts%comm, work%dd, work%diis, la, state%amps, extrapolated)
+            ! the gather's refusal, like the push's, is the same on every rank (a status before any message)
+            if (work%dd%status%has_error()) then
+               state%result%finite = .false.
+               state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
+                                      work%dd%status%get_message()
+               call step_off_diis(la, work, state, tc)
+               exit
+            end if
          else
             call work%diis%next(la, work%newamps, state%amps, extrapolated)
          end if
-         call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
+         call step_off_diis(la, work, state, tc)
          if (work%diis%restarts > restarts_seen) then
             restarts_seen = work%diis%restarts
             call global_logger%warning("trc_rccsd: iteration "//to_string(it)//": "//work%diis%status%get_message())
@@ -1016,6 +1069,17 @@ contains
       end if
       if (.not. converged) call global_logger%warning(trim(state%result%message))
    end subroutine run_iterations
+
+   subroutine step_off_diis(la, work, state, tc)
+      !! Closes the DIIS step; the distributed history's communication moves to the transfer row (trc_rccsd_ddiis)
+      type(trc_linalg_t), intent(in) :: la
+      type(run_work_t), intent(inout) :: work
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(timer_type), intent(inout) :: tc
+
+      call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
+      if (work%dd%active) call rccsd_ddiis_account(work%dd, state%steps)
+   end subroutine step_off_diis
 
    subroutine log_header(res, opts)
       !! The size of the problem, before the first iteration

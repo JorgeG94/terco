@@ -57,6 +57,7 @@ module trc_rccsd_steps
    integer, parameter, public :: RCCSD_ST_ENERGY = 16    !! the energy of the new amplitudes
    integer, parameter, public :: RCCSD_NSTEP = 16
    integer, parameter, public :: RCCSD_ST_BCAST = 17     !! several ranks only: the amplitudes to the other ranks, once an iteration
+   !! (with the communication of the distributed DIIS, trc_rccsd_ddiis)
    integer, parameter, public :: RCCSD_ST_WAIT = 18      !! several ranks only: the ranks arriving at the end of the ladder's passes
    integer, parameter, public :: RCCSD_ST_REDUCE = 19    !! several ranks only: the partial ladders to the first rank
    integer, parameter, public :: RCCSD_NSTEP_MULTI = 19  !! rows of the table of a run over several ranks

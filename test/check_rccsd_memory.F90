@@ -37,7 +37,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_scratch_t, rccsd_inter_build_tau
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
-   use trc_rccsd_diis, only: trc_rccsd_diis_t
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_packed_len
    use trc_rccsd_update, only: trc_rccsd_update_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
@@ -63,6 +63,7 @@ contains
                   new_unittest("solve refused: the integral blocks do not fit", test_solve_refused), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
+                  new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
                   new_unittest("update: refused, every part released", test_update), &
                   new_unittest("follower: tau-only scratch, same tau", test_follower_scratch), &
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
@@ -193,6 +194,52 @@ contains
                        size(scr%n1, kind=int64) + size(scr%n1p, kind=int64) + size(scr%bovp, kind=int64) + &
                        size(scr%u, kind=int64))
    end function scr_bytes
+
+   subroutine test_diis_segment(error)
+      !! A segment of the distributed history asks for its history AND the two staged segments (se, sv): the device
+      !! request is err + vec + part + coef + se + sv, one byte less is refused; the host ring's is its two columns, the
+      !! partials, the weights and the staging
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_diis_t) :: diis
+      type(trc_rccsd_ints_t) :: ints
+      integer(int64) :: need, stage, seg
+      integer :: no, nv, k
+
+      call ensure_computed()
+      call build_ints(ints)
+      no = ints%no
+      nv = ints%nv
+      call ints%release()
+      seg = rccsd_diis_packed_len(no, nv)/3
+      do k = 1, 2
+         call diis%init(no, nv, 8, packed=.true., host=k == 2, seg_len=seg)
+         call check(error, .not. diis%status%has_error() .and. allocated(diis%se), "the segmented history initialises")
+         if (allocated(error)) return
+         stage = size(diis%se, kind=int64) + size(diis%sv, kind=int64)
+         if (k == 1) then
+            need = 8_int64*(size(diis%err, kind=int64) + size(diis%vec, kind=int64) + size(diis%part, kind=int64) + &
+                            size(diis%coef, kind=int64) + stage)
+         else
+            need = 8_int64*(2_int64*diis%n + diis%npart + 8 + 1 + stage)
+         end if
+         call check(error, stage == 2_int64*seg, "the staging is two segments")
+         call diis%release()
+         if (allocated(error)) return
+         call device_memory_set_cap(need - 1)
+         call diis%init(no, nv, 8, packed=.true., host=k == 2, seg_len=seg)
+         call device_memory_set_cap(0_int64)
+         call check(error, diis%status%has_error() .and. .not. allocated(diis%se), "one byte short of the history and its "// &
+                    "staging is refused (k = "//to_string(k)//")")
+         if (allocated(error)) return
+         call device_memory_set_cap(need)
+         call diis%init(no, nv, 8, packed=.true., host=k == 2, seg_len=seg)
+         call device_memory_set_cap(0_int64)
+         call check(error, .not. diis%status%has_error() .and. allocated(diis%se), "the exact size with the staging is "// &
+                    "accepted (k = "//to_string(k)//")")
+         call diis%release()
+         if (allocated(error)) return
+      end do
+   end subroutine test_diis_segment
 
    subroutine test_amps_diis(error)
       type(error_type), allocatable, intent(out) :: error

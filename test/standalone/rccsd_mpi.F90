@@ -211,7 +211,7 @@ contains
       end if
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
-             state%result%diis_distributed .eqv. (comm%size() > 1) .and. &
+             (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
              abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR .and. abs(state%result%e_t - refs%e_t) < TOL_T .and. &
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
@@ -362,18 +362,38 @@ contains
       call bas%release()
    end subroutine prefix_case
 
+   subroutine check_restarted(comm, restarts, ok)
+      !! The one-rank run of a history that must restart did restart (rank 0 reports; every rank agrees on `ok`)
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: restarts
+      logical, intent(inout) :: ok
+
+      if (restarts < 1) then
+         if (comm%rank() == 0) print "(a)", "rccsd_mpi: FAILED: the history of 12 did not restart, the restart count is not tested"
+         ok = .false.
+      end if
+   end subroutine check_restarted
+
    subroutine diis_case(comm, im, ok)
       !! The distributed DIIS against one rank for histories the default run does not take: length 2 (the shortest that
       !! extrapolates), length 3 with the first push at iteration 4, the history on the host ring, and length 1 (no
-      !! history: the amplitudes go down every iteration, nothing is distributed). Same iterations, same restarts, E_CCSD
-      !! and the last step within the one-rank tolerances; `diis_distributed` where the history has two entries or more.
+      !! history: the amplitudes go down every iteration, nothing is distributed), a history of 12 (a real DIIS restart
+      !! in the one-rank run, the same on every rank), ranks after the first with OTHER history options (the run uses the
+      !! first rank's, else the allreduce of the inner products would have different counts), and a rank without the device
+      !! memory for the distributed history (every rank goes back to the first rank's, agreed, and the run matches). Same
+      !! iterations, same restarts, E_CCSD and the last step within the one-rank tolerances; `diis_distributed` where the
+      !! history has two entries or more and no rank lacked the memory.
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 4
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1], VAR_START(NVAR) = [1, 4, 1, 1]
-      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false.]
+      integer, parameter :: NVAR = 8
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1]
+      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false.]
+      !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
+      !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
+      !! distributed DIIS; 3 the first rank has
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -395,6 +415,12 @@ contains
          opts%diis_size = VAR_SIZE(k)
          opts%diis_start = VAR_START(k)
          opts%diis_host = VAR_HOST(k)
+         opts%dd_free_cap = 0_int64
+         if (VAR_SIZE(k) == 12) then
+            ! a history this long restarts on water when the iterations go on to a tight energy: stop after 30
+            opts%conv_energy = 1.0e-15_dp
+            opts%max_iterations = 30
+         end if
          one = 0.0_dp
          if (rank == 0) then
             opts%has_comm = .false.
@@ -405,12 +431,21 @@ contains
             opts%has_comm = .true.
          end if
          call bcast(comm, one, 4, 0)
+         ! restarts really happen in the history of 12 (the check would be 0 = 0 otherwise)
+         if (VAR_SIZE(k) == 12) call check_restarted(comm, nint(one(4)), ok)
+         if (VAR_ODD(k) == 1 .and. rank > 0) then
+            opts%diis_size = 3
+            opts%diis_start = 5
+            opts%diis_host = .true.
+         end if
+         if (VAR_ODD(k) == 2 .and. rank == comm%size() - 1) opts%dd_free_cap = 1000_int64
+         if (VAR_ODD(k) == 3 .and. rank == 0) opts%dd_free_cap = 1000_int64
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          gap = abs(state%result%e_ccsd - one(1))
-         good = state%result%converged .and. gap <= TOL_ONE_RANK_E .and. state%result%iterations == nint(one(3)) .and. &
+         good = (state%result%converged .or. VAR_SIZE(k) == 12) .and. gap <= TOL_ONE_RANK_E .and. state%result%iterations == nint(one(3)) .and. &
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
-                state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2)
+                (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. VAR_ODD(k) < 2))
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good

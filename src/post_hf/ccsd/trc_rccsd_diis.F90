@@ -651,11 +651,9 @@ contains
 
       if (.not. this%segmented) return
       allocate (this%se(this%n), this%sv(this%n), this%red(this%size + 1))
-      this%se = 0.0_dp
-      this%sv = 0.0_dp
       this%red = 0.0_dp
+      ! the staging is written by the scatter before anything reads it: not zeroed, the host copy is never touched
       !$acc enter data create(this%se, this%sv)
-      !$acc update device(this%se, this%sv)
    end subroutine alloc_segment_staging
 
    function diis_step_of(this, old, new) result(smax)

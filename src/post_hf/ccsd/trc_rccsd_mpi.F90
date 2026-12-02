@@ -12,7 +12,7 @@ module trc_rccsd_mpi
    private
 
    public :: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
-   public :: rccsd_mpi_control, rccsd_mpi_gather_values
+   public :: rccsd_mpi_control, rccsd_mpi_control_words, rccsd_mpi_gather_values
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
    integer, parameter :: BCAST_CHUNK = 33554432  !! doubles per broadcast call: 256 MiB, far below the 2^31-1 count limit
@@ -114,6 +114,20 @@ contains
       call bcast(comm, w, 1_int32, 0_int32)
       received = int(w)
    end function rccsd_mpi_control
+
+   function rccsd_mpi_control_words(comm, words) result(received)
+      !! The first rank's few integers to every rank (carried as doubles, exact for any count here): what the other
+      !! ranks must take from rank 0 and not from their own options. Collective; `words` is read on rank 0 only.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: words(:)
+      integer :: received(size(words))
+
+      real(dp) :: x(size(words))
+
+      x = real(words, dp)
+      call bcast(comm, x, int(size(words), int32), 0_int32)
+      received = nint(x)
+   end function rccsd_mpi_control_words
 
    function rccsd_mpi_gather_values(comm, value) result(values)
       !! A few numbers per rank, values(:, r + 1) of rank r, on every rank: each rank writes its own column of a zero
