@@ -12,6 +12,9 @@ module check_rccsd_diis_suite
    !!   - the stored vector: (new1, (t2(s) + t2(r))/2) at its packed place;
    !!   - the step maxima and ||e||_2 over the full vector;
    !!   - after two pushes, `next`'s t2 is sum_m coef(m) vec(k,m) at BOTH (i,j,a,b) and (j,i,b,a) for every element.
+   !!   - the public whole-vector kernels the distributed history is made of: `rccsd_diis_pack_err` is the error `push` stored
+   !!     and `rccsd_diis_unpack` of `rccsd_diis_pack` is the pair average (t1 as it was), both bitwise, and the vector
+   !!     length is 64-bit at the production class (o 24, v 2300: o v = 55200, which overflows 32 bits);
    !! Tolerance 1e-14 (a sum of two pushed vectors with weights of O(1)); the first two are exact copies of the loops'
    !! arithmetic and are compared to 1e-15.
    !!
@@ -20,7 +23,8 @@ module check_rccsd_diis_suite
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
-   use trc_rccsd_diis, only: trc_rccsd_diis_t
+   use pic_types, only: int64
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
    implicit none
    private
    public :: collect_rccsd_diis
@@ -32,7 +36,9 @@ contains
 
    subroutine collect_rccsd_diis(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
-      testsuite = [new_unittest("packed push and next against plain loops", test_packed)]
+      testsuite = [new_unittest("packed push and next against plain loops", test_packed), &
+                   new_unittest("public pack, error pack and unpack against push", test_wrappers), &
+                   new_unittest("the packed length is 64-bit", test_packed_len)]
    end subroutine collect_rccsd_diis
 
    subroutine make_amps(amps, seed)
@@ -60,6 +66,73 @@ contains
                                               amps%t2(j, i, b, a), i=1, NO), j=1, NO), a=1, NV), b=1, NV)], shape(amps%t2)))
       !$acc update device(amps%t1, amps%t2)
    end subroutine make_amps
+
+   subroutine test_packed_len(error)
+      !! o v = 55200 (o 24, v 2300): o v (o v + 1) = 3.05e9 does not fit 32 bits; the length is 55200 + 55200 55201/2
+      type(error_type), allocatable, intent(out) :: error
+      integer(int64) :: want
+
+      want = 55200_int64 + (55200_int64*55201_int64)/2
+      call check(error, rccsd_diis_packed_len(24, 2300) == want, "packed length of (24, 2300) is "// &
+                 to_string(rccsd_diis_packed_len(24, 2300))//", want "//to_string(want))
+      if (allocated(error)) return
+      ! the same number written out, so a 32-bit evaluation of either side is caught
+      call check(error, want == 1523602800_int64, "the reference length "//to_string(want))
+      if (allocated(error)) return
+      call check(error, rccsd_diis_packed_len(NO, NV) == NO*NV + (NO*NV)*(NO*NV + 1)/2, "small packed length")
+   end subroutine test_packed_len
+
+   subroutine test_wrappers(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_diis_t) :: diis
+      type(trc_rccsd_amps_t) :: old, new, out
+      real(dp), allocatable :: e(:), v(:), unit(:), x1(:), x2(:)
+      integer :: np, i, j, a, b
+      real(dp) :: d_t1, d_t2
+
+      call make_amps(old, 0.1_dp)
+      call make_amps(new, 0.9_dp)
+      call out%init(NO, NV)
+      call la%init(2)
+      call diis%init(NO, NV, 4, packed=.true.)
+      call diis%push(la, old, new, .true.)
+      np = int(rccsd_diis_packed_len(NO, NV))
+      allocate (e(np), v(np), unit(1), x1(NO*NV), x2(NO*NO*NV*NV))
+      unit = 1.0_dp
+      !$acc enter data create(e, v) copyin(unit)
+      call rccsd_diis_pack_err(NO, NV, old%t1, old%t2, new%t1, new%t2, e)
+      call rccsd_diis_pack(NO, NV, new%t1, new%t2, v)
+      !$acc update self(e, v, diis%err, diis%vec)
+      call check(error, all(e == diis%err(:, 1)), "the public error pack is not the error `push` stored")
+      if (.not. allocated(error)) call check(error, all(v == diis%vec(:, 1)), "the public pack is not the vector `push` stored")
+      ! unpack: t1 as it was, t2 the pair average, bitwise (one vector of weight 1)
+      if (.not. allocated(error)) then
+         !$acc enter data copyin(v)
+         call rccsd_diis_unpack(NO, NV, v, unit, out%t1, out%t2)
+         !$acc update self(out%t1, out%t2)
+         d_t1 = maxval(abs(out%t1 - new%t1))
+         d_t2 = 0.0_dp
+         do b = 1, NV
+            do a = 1, NV
+               do j = 1, NO
+                  do i = 1, NO
+                     d_t2 = max(d_t2, abs(out%t2(i, j, a, b) - 0.5_dp*(new%t2(i, j, a, b) + new%t2(j, i, b, a))))
+                  end do
+               end do
+            end do
+         end do
+         call check(error, d_t1 == 0.0_dp, "unpack: t1 differs by "//to_string(d_t1, "es9.2"))
+         if (.not. allocated(error)) call check(error, d_t2 == 0.0_dp, "unpack: t2 is not the pair average, off by "// &
+                                                to_string(d_t2, "es9.2"))
+      end if
+      !$acc exit data delete(e, v, unit)
+      call diis%release()
+      call la%release()
+      call old%release()
+      call new%release()
+      call out%release()
+   end subroutine test_wrappers
 
    subroutine test_packed(error)
       !! Owns every resource, so each early return of `run_packed` still releases them

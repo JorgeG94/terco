@@ -10,13 +10,17 @@ module check_rccsd_layout_suite
    !! every packed position must lie in the segment of the owner of the b it came from, every position in exactly one.
    !! The same for the DIIS packing (trc_rccsd_diis, lower triangle, t1 first), packed by the real `rccsd_diis_pack`, t1
    !! prefix included: its positions 1 .. o v belong to rank 0's first segment.
+   !! At the production sizes, (o, v) = (24, 1002) and (24, 2300) (o v = 55200, o v (o v + 1) overflows 32 bits), the
+   !! 2N DIIS blocks taken in block order are contiguous from position 1 to the whole vector's length (the DIIS's own
+   !! `rccsd_diis_packed_len`), and each rank's segment fits a 32-bit count.
    !! The kernels run on the device in a GPU build, so the arrays given to the real packs are mapped here.
    !!
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pic_types, only: dp, int32, int64
+   use pic_strings, only: to_string
    use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
    use trc_rccsd_xfer, only: rccsd_xfer_pack
-   use trc_rccsd_diis, only: rccsd_diis_pack
+   use trc_rccsd_diis, only: rccsd_diis_pack, rccsd_diis_packed_len
    implicit none
    private
    public :: collect_rccsd_layout
@@ -35,6 +39,7 @@ contains
                   new_unittest("ladder columns and packed lengths balance within the bound", test_balance), &
                   new_unittest("packed segments are the positions kernel_pack writes", test_segments_vs_pack), &
                   new_unittest("DIIS segments are the positions the real DIIS pack writes, t1 on rank 0", test_diis_segments), &
+                  new_unittest("DIIS segments at the production sizes (o v above 46340): 64-bit, contiguous", test_diis_production), &
                   new_unittest("the worked example of the module header", test_worked_example), &
                   new_unittest("ring holder and refused sizes", test_misc) &
                   ]
@@ -271,6 +276,42 @@ contains
          end do
       end do
    end subroutine test_segments_vs_pack
+
+   subroutine test_diis_production(error)
+      !! The 2N blocks in block order tile 1 .. total exactly; sizes beyond 32 bits are the point
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer, parameter :: OS(*) = [24, 24, 24], VS(*) = [1002, 2300, 2300], NS(*) = [4, 4, 8]
+      integer :: ic, j, r, k
+      integer(int64) :: next, total, f, l, longest
+
+      do ic = 1, size(OS)
+         call make(lay, OS(ic), VS(ic), NS(ic))
+         total = rccsd_diis_packed_len(OS(ic), VS(ic))
+         call check(error, lay%diis_total() == total, "diis_total equals the DIIS's packed length at (24, "// &
+                    to_string(VS(ic))//")")
+         if (allocated(error)) return
+         next = 1
+         longest = 0
+         do j = 0, 2*NS(ic) - 1
+            r = min(j, 2*NS(ic) - 1 - j)
+            k = merge(1, 2, j == r)
+            f = lay%diis_first(r, k)
+            l = lay%diis_last(r, k)
+            call check(error, f == next, "block "//to_string(j)//" starts where the one before ended (24, "// &
+                       to_string(VS(ic))//", ranks "//to_string(NS(ic))//")")
+            if (allocated(error)) return
+            next = l + 1
+         end do
+         call check(error, next == total + 1, "the blocks end at the end of the vector")
+         if (allocated(error)) return
+         do r = 0, NS(ic) - 1
+            longest = max(longest, lay%diis_len(r))
+         end do
+         call check(error, longest < int(huge(0_int32), int64), "a segment fits a 32-bit count")
+         if (allocated(error)) return
+      end do
+   end subroutine test_diis_production
 
    subroutine test_diis_segments(error)
       type(error_type), allocatable, intent(out) :: error

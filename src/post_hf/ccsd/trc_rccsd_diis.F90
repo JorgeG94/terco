@@ -136,7 +136,7 @@ module trc_rccsd_diis
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
    public :: trc_rccsd_diis_t
-   public :: rccsd_diis_history_bytes, rccsd_diis_pack
+   public :: rccsd_diis_history_bytes, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
 
 
    type :: trc_rccsd_diis_t
@@ -742,16 +742,83 @@ contains
       end do
    end subroutine kernel_step_packed
 
+   pure function rccsd_diis_packed_len(no, nv) result(n)
+      !! The length of the packed vector, o v + o v (o v + 1)/2, in 64 bits: o v (o v + 1) overflows 32 bits at
+      !! o v > 46340, and the production class (o 24, v 2300) has o v = 55200
+      integer, intent(in) :: no, nv
+      integer(int64) :: n
+      integer(int64) :: nov
+
+      nov = int(no, int64)*nv
+      n = nov + nov*(nov + 1)/2
+   end function rccsd_diis_packed_len
+
+   subroutine kernel_copy_t1(n, v, t1)
+      !! t1 = the first n elements of v
+      integer, intent(in) :: n
+      real(dp), intent(in) :: v(n)
+      real(dp), intent(out) :: t1(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         t1(t) = v(t)
+      end do
+   end subroutine kernel_copy_t1
+
    subroutine rccsd_diis_pack(no, nv, a1, a2, v)
       !! The packed history vector of the amplitudes (a1, a2) as `push` stores it: a1, then the lower triangle of the
-      !! pair-averaged t2. For the layout's DIIS segments to be tested against the real packing. A kernel: on a device
-      !! build the arrays must be device-present.
+      !! pair-averaged t2. For the layout's DIIS segments to be tested against the real packing, and for the first rank
+      !! of a distributed history to pack the vector it scatters. A kernel: on a device build the arrays must be
+      !! device-present. The sizes are 64-bit (o v o v overflows 32 bits at o v > 46340); a vector of more than 2^31-1
+      !! elements stops the program.
       integer, intent(in) :: no, nv
-      real(dp), intent(in) :: a1(no*nv), a2(no*no*nv*nv)
-      real(dp), intent(out) :: v(no*nv + (no*nv)*(no*nv + 1)/2)
+      real(dp), intent(in) :: a1(no*nv), a2(int(no, int64)*no*nv*nv)
+      real(dp), intent(out) :: v(rccsd_diis_packed_len(no, nv))
 
-      call kernel_pack_amps(no, nv, int(no, int64)*no*nv*nv, no*nv + (no*nv)*(no*nv + 1)/2, a1, a2, v)
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_pack: the packed vector exceeds 2^31-1 elements"
+      call kernel_pack_amps(no, nv, nov*nov, int(np), a1, a2, v)
    end subroutine rccsd_diis_pack
+
+   subroutine rccsd_diis_pack_err(no, nv, old1, old2, new1, new2, e)
+      !! The packed ERROR vector of the step new - old as `push` stores it: new1 - old1, then the lower triangle of the
+      !! pair-averaged t2 step, times sqrt(2) off the diagonal. 64-bit sizes as `rccsd_diis_pack`; a kernel.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: old1(no*nv), new1(no*nv)
+      real(dp), intent(in) :: old2(int(no, int64)*no*nv*nv), new2(int(no, int64)*no*nv*nv)
+      real(dp), intent(out) :: e(rccsd_diis_packed_len(no, nv))
+
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_pack_err: the packed vector exceeds 2^31-1 elements"
+      call kernel_step_packed(no, nv, nov*nov, int(np), old1, old2, new1, new2, e)
+   end subroutine rccsd_diis_pack_err
+
+   subroutine rccsd_diis_unpack(no, nv, v, unit, t1, t2)
+      !! The amplitudes of a packed history vector `v`, as `next` writes them: t1 = the first o v elements and
+      !! t2(i,j,a,b) = t2(j,i,b,a) = the packed element of the pair, exactly (one vector of weight 1, which is how the
+      !! host history's extrapolation is written out). `unit` is one element holding 1.0, device-present on a device
+      !! build (the history's `unit` of a host ring, or any mapped scalar of that value). A kernel; 64-bit sizes as
+      !! `rccsd_diis_pack`.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: v(rccsd_diis_packed_len(no, nv))
+      real(dp), intent(in) :: unit(1)
+      real(dp), intent(out) :: t1(no*nv)
+      real(dp), intent(inout) :: t2(int(no, int64)*no*nv*nv)
+
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_unpack: the packed vector exceeds 2^31-1 elements"
+      call kernel_copy_t1(no*nv, v, t1)
+      call kernel_extrapolate_unpack(no, nv, nov*nov, int(np), 1, v, unit, t2)
+   end subroutine rccsd_diis_unpack
 
    subroutine kernel_pack_amps(no, nv, n2, nstore, a1, a2, v)
       !! v = (a1, the packed half of (a2(i,j,a,b) + a2(j,i,b,a))/2)

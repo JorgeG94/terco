@@ -9,7 +9,8 @@ module trc_rccsd_exch
    !!   rccsd_exch_ring_shift       a slab to rank + 1, the slab of rank - 1 in (RI-MP2's ring pass)
    !!   rccsd_exch_transpose        the pair transpose of a slab: T(i,j,a,b) = S(j,i,b,a) for the rank's own b
    !!   rccsd_exch_packed_reduce    each owner gets the sum over ranks of its own packed segments (a reduce-scatter)
-   !!   rccsd_exch_packed_allgather every rank gets the whole packed vector
+   !!   rccsd_exch_packed_allgather every rank gets the whole packed vector (xfer packing, segments in place)
+   !!   rccsd_exch_allgather_segments  every rank's COMPACT segment (either packing) to the whole vector on every rank
    !!   rccsd_exch_packed_to_slab   local: the whole packed vector to this rank's slab (the p > q elements from the
    !!   rccsd_exch_slab_to_packed   pair), and the inverse for the p <= q elements of its own segments
    !!
@@ -21,6 +22,11 @@ module trc_rccsd_exch
    !! buffers are mapped by `init`), the host array itself in a host build, where the directives do nothing. `init` takes
    !! an optional `direct` that forces the choice: a host build has no device, but the direct branch (the explicit-count
    !! pic-mpi calls, which pass the buffer without a temporary) runs on host arrays there, which is how the tests cover it.
+   !!
+   !! THE RING'S VISITING BUFFER. `rccsd_exch_ring_shift` sends from `vis(:, cur)` at the next step. On the host path
+   !! the copy it sends is the HOST copy that the previous step's receive left (the receive goes through the host array
+   !! and then updates the device), and it does not `update self` again. So `vis` must not be modified between the steps
+   !! of a pass, neither on the device nor on the host: a consumer reads the visiting slab and leaves it alone.
    !!
    !! SCHEDULES. Every exchange step posts its send non-blocking, then receives, then waits, so no order of ranks can
    !! deadlock (RI-MP2's ring_shift pattern). The pairwise steps d = 1 .. N-1 send to (rank + d) mod N and receive from
@@ -68,7 +74,7 @@ module trc_rccsd_exch
    public :: trc_rccsd_exch_t
    public :: rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_allgather
    public :: rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed
-   public :: rccsd_exch_scatter_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab
+   public :: rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab
    public :: rccsd_exch_upper_seg_to_slab
    public :: RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
 
@@ -468,12 +474,57 @@ contains
       real(dp), intent(inout), contiguous, target :: packed(:)
       type(error_t), intent(out) :: status
 
+      if (.not. usable(ex, comm, status)) return
+      call require_length(size(packed, kind=int64), ex%lay%nhalf(), "the packed vector (o v (o v + 1)/2)")
+      call gather_ring(comm, ex, RCCSD_EXCH_SEG_UPPER, packed)
+   end subroutine rccsd_exch_packed_allgather
+
+   subroutine rccsd_exch_allgather_segments(comm, ex, kind, seg, full, status)
+      !! The inverse of `rccsd_exch_scatter_segments`, to every rank: each rank's COMPACT segment `seg` (the positions of
+      !! its two blocks, block 1 then block 2; `kind` is `RCCSD_EXCH_SEG_UPPER` or `RCCSD_EXCH_SEG_DIIS`, whose rank 0
+      !! first block carries the t1 block) is placed at its positions of `full`, the whole vector of that packing, and
+      !! the ring of `rccsd_exch_packed_allgather` hands every rank the others' blocks, so `full` holds the whole vector
+      !! on return, on every rank. `full` is written everywhere (its previous content is not read). Collective at
+      !! N > 1; the ring moves (N - 1)/N of the vector per rank.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind
+      real(dp), intent(in), contiguous :: seg(:)
+      real(dp), intent(inout), contiguous, target :: full(:)
+      type(error_t), intent(out) :: status
+
+      integer :: k
+      integer(int64) :: f, l, n, c0
+
+      if (.not. usable(ex, comm, status)) return
+      if (kind /= RCCSD_EXCH_SEG_UPPER .and. kind /= RCCSD_EXCH_SEG_DIIS) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: unknown segment packing "//to_string(kind))
+         return
+      end if
+      call require_length(size(seg, kind=int64), seg_len(ex, kind, ex%rank), "the compact segment")
+      call require_length(size(full, kind=int64), seg_total(ex, kind), "the whole vector")
+      do k = 1, 2
+         f = seg_first(ex, kind, ex%rank, k)
+         l = seg_last(ex, kind, ex%rank, k)
+         n = l - f + 1
+         if (n <= 0) cycle
+         c0 = f + seg_off(ex, kind, ex%rank, k)
+         call kernel_copy(n, seg(c0:c0 + n - 1), full(f:l))
+      end do
+      call gather_ring(comm, ex, kind, full)
+   end subroutine rccsd_exch_allgather_segments
+
+   subroutine gather_ring(comm, ex, kind, full)
+      !! The ring of the allgathers: the rank's own blocks are already in place in `full` (device copy); no checks
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind
+      real(dp), intent(inout), contiguous, target :: full(:)
+
       type(request_t), allocatable :: reqs1(:), reqs2(:)
       integer :: nranks, rank, s, hold, from, k, left, right, nreq1, nreq2
       integer(int64) :: fs(2), ls(2), fr(2), lr(2)
 
-      if (.not. usable(ex, comm, status)) return
-      call require_length(size(packed, kind=int64), ex%lay%nhalf(), "the packed vector (o v (o v + 1)/2)")
       nranks = ex%lay%nranks
       rank = ex%rank
       right = mod(rank + 1, nranks)
@@ -482,35 +533,35 @@ contains
          hold = rccsd_layout_ring_holder(rank, nranks, s)
          from = rccsd_layout_ring_holder(rank, nranks, s + 1)
          do k = 1, 2
-            fs(k) = ex%lay%packed_first(hold, k)
-            ls(k) = ex%lay%packed_last(hold, k)
-            fr(k) = ex%lay%packed_first(from, k)
-            lr(k) = ex%lay%packed_last(from, k)
+            fs(k) = seg_first(ex, kind, hold, k)
+            ls(k) = seg_last(ex, kind, hold, k)
+            fr(k) = seg_first(ex, kind, from, k)
+            lr(k) = seg_last(ex, kind, from, k)
          end do
          ! at step 0 the rank's own segments are the device's; after that they came in through rccsd_xfer_recv_array, which on the
          ! host path leaves the host copy current too
          if (.not. ex%direct .and. s == 0) then
             if (ls(1) >= fs(1)) then
-               !$acc update self(packed(fs(1):ls(1)))
+               !$acc update self(full(fs(1):ls(1)))
             end if
             if (ls(2) >= fs(2)) then
-               !$acc update self(packed(fs(2):ls(2)))
+               !$acc update self(full(fs(2):ls(2)))
             end if
          end if
          nreq1 = 0
          nreq2 = 0
-         if (ls(1) >= fs(1)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(1) - fs(1) + 1), packed(fs(1):ls(1)), right, &
+         if (ls(1) >= fs(1)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(1) - fs(1) + 1), full(fs(1):ls(1)), right, &
                                              TAG_GATHER + 1, reqs1, nreq1)
-         if (ls(2) >= fs(2)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(2) - fs(2) + 1), packed(fs(2):ls(2)), right, &
+         if (ls(2) >= fs(2)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(2) - fs(2) + 1), full(fs(2):ls(2)), right, &
                                              TAG_GATHER + 2, reqs2, nreq2)
          do k = 1, 2
-            if (lr(k) >= fr(k)) call rccsd_xfer_recv_array(comm, ex%direct, int(lr(k) - fr(k) + 1), packed(fr(k):lr(k)), left, &
+            if (lr(k) >= fr(k)) call rccsd_xfer_recv_array(comm, ex%direct, int(lr(k) - fr(k) + 1), full(fr(k):lr(k)), left, &
                                                 TAG_GATHER + k)
          end do
          if (nreq1 > 0) call rccsd_xfer_wait_array(reqs1, nreq1)
          if (nreq2 > 0) call rccsd_xfer_wait_array(reqs2, nreq2)
       end do
-   end subroutine rccsd_exch_packed_allgather
+   end subroutine gather_ring
 
    subroutine rccsd_exch_packed_to_slab(ex, packed, slab, status)
       !! Local. The whole packed vector (after `rccsd_exch_packed_allgather`) to this rank's slab: slab(i,j,a,b) for its

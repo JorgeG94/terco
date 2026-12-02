@@ -18,6 +18,9 @@ module rccsd_exch_cases
    !!                 (`rccsd_diis_pack`) at the rank's positions, t2 part; diis_seg_to_slab (diagonal 1/2) plus its
    !!                 transpose rebuilds the pair average 0.5 (x + x'), bitwise; and a scattered upper segment with
    !!                 upper_seg_to_slab plus the transpose rebuilds a symmetric tensor from its own segment alone
+   !!   seg allgather every rank's COMPACT segment, a pure function of (rank, position), in either packing, gathered into
+   !!                 the whole vector on every rank: bitwise the function at every position (rank 0's t1 block included);
+   !!                 after a scatter of root's vector, a gather gives root's vector back everywhere
    !!   refusals      a bad step, a bad root and a bad packing come back as a status on every rank with no message
    !!                 sent; they run FIRST, so every healthy exchange after them shows the ranks stayed in step. (A slab or
    !!                 vector of the wrong shape is an `error stop`, not testable here.)
@@ -37,7 +40,7 @@ module rccsd_exch_cases
    use trc_rccsd_layout, only: rccsd_layout_ring_holder
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, &
                              rccsd_exch_packed_allgather, rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed, &
-                             rccsd_exch_scatter_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, &
+                             rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, &
                              rccsd_exch_upper_seg_to_slab, RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
    use trc_rccsd_xfer, only: rccsd_xfer_pack
    use trc_rccsd_diis, only: rccsd_diis_pack
@@ -139,6 +142,7 @@ contains
       call gather_case(comm, ex, nbad)
       call scatter_case(comm, ex, 0, nbad)
       call scatter_case(comm, ex, comm%size() - 1, nbad)
+      call gather_seg_case(comm, ex, nbad)
       call diis_case(comm, ex, nbad)
       call ex%release()
    end subroutine one_size
@@ -395,6 +399,76 @@ contains
          deallocate (vec, seg)
       end do
    end subroutine scatter_case
+
+   subroutine gather_seg_case(comm, ex, nbad)
+      !! `rccsd_exch_allgather_segments` in both packings: segments that are a pure function of (rank, position), and a
+      !! scatter followed by a gather
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      integer(int32), intent(inout) :: nbad
+
+      real(dp), allocatable :: seg(:), full(:), want(:), vec(:)
+      integer :: kind, k, q, r
+      integer(int64) :: pos, f, l, c, nvec
+      type(error_t) :: st
+      logical :: good
+
+      r = ex%rank
+      do kind = RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
+         nvec = merge(ex%lay%nhalf(), ex%lay%diis_total(), kind == RCCSD_EXCH_SEG_UPPER)
+         allocate (full(nvec), want(nvec), vec(nvec))
+         ! what every rank must end with: position pos of rank q's block is val(q, pos)
+         want = -5.0_dp
+         do q = 0, ex%lay%nranks - 1
+            do k = 1, 2
+               f = merge(ex%lay%packed_first(q, k), ex%lay%diis_first(q, k), kind == RCCSD_EXCH_SEG_UPPER)
+               l = merge(ex%lay%packed_last(q, k), ex%lay%diis_last(q, k), kind == RCCSD_EXCH_SEG_UPPER)
+               do pos = f, l
+                  want(pos) = val(q, int(pos), SALT_GATH + 10*kind)
+               end do
+            end do
+         end do
+         allocate (seg(merge(ex%lay%packed_len(r), ex%lay%diis_len(r), kind == RCCSD_EXCH_SEG_UPPER)))
+         c = 0
+         do k = 1, 2
+            f = merge(ex%lay%packed_first(r, k), ex%lay%diis_first(r, k), kind == RCCSD_EXCH_SEG_UPPER)
+            l = merge(ex%lay%packed_last(r, k), ex%lay%diis_last(r, k), kind == RCCSD_EXCH_SEG_UPPER)
+            do pos = f, l
+               c = c + 1
+               seg(c) = val(r, int(pos), SALT_GATH + 10*kind)
+            end do
+         end do
+         full = -7.0_dp
+         !$acc enter data copyin(seg, full)
+         call rccsd_exch_allgather_segments(comm, ex, kind, seg, full, st)
+         call report(comm, "allgather_segments status", .not. st%has_error(), nbad)
+         !$acc update self(full)
+         call report(comm, "allgather_segments: every rank holds every rank's compact segment in place, kind "// &
+                     to_string(kind)//", bitwise", all(full == want), nbad)
+         !$acc exit data delete(seg, full)
+         deallocate (seg)
+         ! a scatter of root's vector and a gather of the segments it made: the vector back, on every rank
+         call fill_n(int(nvec), 0, SALT_GATH + 100 + kind, vec)
+         allocate (seg(merge(ex%lay%packed_len(r), ex%lay%diis_len(r), kind == RCCSD_EXCH_SEG_UPPER)))
+         seg = -8.0_dp
+         full = -6.0_dp
+         if (r == 0) full = vec
+         !$acc enter data copyin(seg, full)
+         call rccsd_exch_scatter_segments(comm, ex, 0, kind, full, seg, st)
+         call report(comm, "scatter before the gather: status", .not. st%has_error(), nbad)
+         !$acc exit data delete(full)
+         full = -6.0_dp
+         !$acc enter data copyin(full)
+         call rccsd_exch_allgather_segments(comm, ex, kind, seg, full, st)
+         call report(comm, "scatter then allgather: status", .not. st%has_error(), nbad)
+         !$acc update self(full)
+         good = all(full == vec)
+         call report(comm, "scatter then allgather gives root's vector back on every rank, kind "//to_string(kind)//", bitwise", &
+                     good, nbad)
+         !$acc exit data delete(seg, full)
+         deallocate (seg, full, want, vec)
+      end do
+   end subroutine gather_seg_case
 
    subroutine diis_case(comm, ex, nbad)
       type(comm_t), intent(in) :: comm
