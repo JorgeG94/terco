@@ -17,7 +17,8 @@ module check_rccsd_ladder_select_suite
    use pic_types, only: int64
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
-   use trc_rccsd_ladder, only: rccsd_ladder_auto_form, rccsd_ladder_half_plan, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
+   use trc_rccsd_ladder, only: rccsd_ladder_auto_form, rccsd_ladder_half_plan, RCCSD_LADDER_ASSEMBLED, &
+                               RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
    implicit none
    private
    public :: collect_check_rccsd_ladder_select
@@ -112,13 +113,32 @@ contains
       call check(error, rccsd_ladder_auto_form(28, 1030, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
                  "o 28, v 1030, naux 2300 on 80 GB: half, tiled")
       if (allocated(error)) return
+      ! a requested d_batch, an explicit budget of one whole d, and a forced half form with a budget just under one d
+      ! at v 1100 used to plan a tile above what an index holds per d (d_batch 0): they tile
+      ! (d_batch requested: untiled up to the index cap, 1010 rows, 50 GB: over half of 80 GB, so assembled, not a
+      ! half plan that `init` refuses)
+      call check(error, rccsd_ladder_auto_form(28, 1030, 2300, 0_int64, 80_int64*GB, d_batch=1) == RCCSD_LADDER_ASSEMBLED, &
+                 "o 28, v 1030, d_batch 1 requested: its working set is over half of 80 GB: assembled")
+      if (allocated(error)) return
+      call rccsd_ladder_plan_with(28, 1030, 2300, 0_int64, 1, 80_int64*GB, ct, db)
+      call check(error, ct < 1030 .and. db >= 1, "d_batch 1 at v 1030 tiles: "//to_string(ct)//", "//to_string(db))
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(28, 1030, 2300, 40_int64*GB, 0_int64) == RCCSD_LADDER_HALF, &
+                 "o 28, v 1030, a 40 GB budget holds one d: half")
+      if (allocated(error)) return
+      call rccsd_ladder_plan_with(28, 1030, 2300, 40_int64*GB, 0, 0_int64, ct, db)
+      call check(error, ct < 1030 .and. db >= 1, "a 40 GB budget at v 1030 tiles: "//to_string(ct)//", "//to_string(db))
+      if (allocated(error)) return
+      call rccsd_ladder_plan_with(28, 1100, 2300, 21_int64*GB, 0, 0_int64, ct, db)
+      call check(error, ct < 1100 .and. db >= 1, "a 21 GB budget at v 1100 tiles: "//to_string(ct)//", "//to_string(db))
+      if (allocated(error)) return
       call rccsd_ladder_half_plan(28, 1030, 2300, 80_int64*GB, ct, db)
       call check(error, ct < 1030 .and. ct >= 1 .and. db >= 1, "v 1030 plans a tile and a d_batch: "//to_string(ct)//", "// &
                  to_string(db))
       if (allocated(error)) return
       call rccsd_ladder_half_plan(28, 1002, 2300, 80_int64*GB, ct, db)
-      call check(error, ct > 167 .and. ct < 1002 .and. db >= 1, &
-                 "v 1002 on 80 GB: a tile above the default budget's 167 rows, from the free memory: "//to_string(ct))
+      call check(error, ct > 166 .and. ct < 1002 .and. db >= 1, &
+                 "v 1002 on 80 GB: a tile above the default budget's 166 rows, from the free memory: "//to_string(ct))
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(24, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
                  "o 24, v 1002, naux 2300: direct on the counts")
@@ -126,6 +146,19 @@ contains
       call check(error, rccsd_ladder_auto_form(40, 1200, 3000, 0_int64, 80_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
                  "o 40, v 1200, naux 3000 on 80 GB: the fixed arrays alone are over half: assembled")
    end subroutine test_tiled
+
+   subroutine rccsd_ladder_plan_with(no, nv, naux, budget, d_batch, free, ct, db)
+      !! The half plan with the caller's budget and d_batch
+      use trc_rccsd_ladder, only: rccsd_ladder_half_plan_options
+      integer, intent(in) :: no, nv, naux, d_batch
+      integer(int64), intent(in) :: budget, free
+      integer, intent(out) :: ct, db
+      type(trc_rccsd_ladder_options_t) :: opts
+
+      opts%budget_bytes = budget
+      opts%d_batch = d_batch
+      call rccsd_ladder_half_plan_options(no, nv, naux, opts, free, ct, db)
+   end subroutine rccsd_ladder_plan_with
 
    subroutine test_direct(error)
       type(error_type), allocatable, intent(out) :: error

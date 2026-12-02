@@ -113,8 +113,8 @@
 !              and is unmeasured on a GPU. With the free device memory known (default budget) it is the largest whose
 !              working set is at most DIRECT_FREE_FRACTION of it, never below what the half budget holds; with an
 !              explicit budget, or the memory unknown, it is what the budget holds. AUTO with an explicit budget still
-!              takes the half form only when one whole d fits the budget (unchanged); the half form forced with a
-!              budget below one d now tiles to fit it, where it used to overrun it.
+!              takes the half form only when one whole d fits the budget (unchanged); a forced half form with a budget
+!              below one d tiles to fit it. No tile is above what a default-integer index holds per d.
 !   DRESSED BUILD (`rccsd_ladder_build` with the half form). With the dressed factor
 !                bt(a,c;P) = b_vv(a,c;P) - sum_k t1(k,a) b_ov(k,c;P)
 !              sum_P bt(a,c;P) bt(b,d;P) = Wvvvv(a,b,c,d) + sum_kl t1(k,a) t1(l,b) ovov(k,c,l,d)
@@ -283,7 +283,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
    public :: rccsd_ladder_tensor
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
-   public :: rccsd_ladder_half_plan
+   public :: rccsd_ladder_half_plan, rccsd_ladder_half_plan_options
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_drop_taut
@@ -559,7 +559,9 @@ contains
          plan%form = RCCSD_LADDER_HALF
          call half_plan(no, nv, naux, opts, free_bytes, plan%c_tile, plan%d_batch)
          plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
-         if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) form = RCCSD_LADDER_HALF
+         if (plan%d_batch >= 1 .and. real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) then
+            form = RCCSD_LADDER_HALF
+         end if
       end if
    end function rccsd_ladder_auto_form
 
@@ -572,6 +574,16 @@ contains
 
       call half_plan(no, nv, naux, trc_rccsd_ladder_options_t(), free_bytes, ct, db)
    end subroutine rccsd_ladder_half_plan
+
+   pure subroutine rccsd_ladder_half_plan_options(no, nv, naux, opts, free_bytes, ct, db)
+      !! `rccsd_ladder_half_plan` with the caller's options (budget, d_batch, c_tile)
+      integer, intent(in) :: no, nv, naux
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer(int64), intent(in) :: free_bytes
+      integer, intent(out) :: ct, db
+
+      call half_plan(no, nv, naux, opts, free_bytes, ct, db)
+   end subroutine rccsd_ladder_half_plan_options
 
    pure function half_budget_of(budget_bytes) result(b)
       !! The half form's C + W2 budget in bytes: the caller's, else DEFAULT_HALF_BUDGET
@@ -596,9 +608,9 @@ contains
       !! or (default budget, free device memory known) when the untiled working set is a plan that can be built and is at
       !! most DIRECT_FREE_FRACTION of it; otherwise the tile is the most rows c one d of the half budget holds, or with the
       !! free memory known the most rows whose whole working set is at most that share of it (never fewer), so v 1002
-      !! costs 2 v^2 ct instead of 2 v^3 per d. A caller's c_tile wins over all of it. An explicit budget smaller than one
-      !! d tiles to fit it (it used to be overrun). Each rank plans from its own free memory, and a follower holds less
-      !! than rank 0, so ranks may tile differently: the sum over tiles regroups, round-off only.
+      !! costs 2 v^2 ct instead of 2 v^3 per d. A caller's c_tile wins over all of it, and no tile exceeds what a
+      !! default-integer index holds per d. Each rank plans from its own free memory, and a follower holds less than
+      !! rank 0, so ranks may tile differently: the sum over tiles regroups, round-off only.
       integer, intent(in) :: no, nv, naux
       type(trc_rccsd_ladder_options_t), intent(in) :: opts
       integer(int64), intent(in) :: free_bytes
@@ -647,6 +659,8 @@ contains
             end if
          end if
       end if
+      ! a tile of more than 2^31 - 1 elements per d has no d_batch: whatever asked for it (a d_batch, a budget, a c_tile)
+      ct = int(max(1_int64, min(int(ct, int64), int(huge(0_int32), int64)/item_c)))
       db = plan_batch(opts%d_batch, half_budget, item_c*ct, nv)
    end subroutine half_plan
 

@@ -166,21 +166,10 @@ contains
       allocate (want(ints%no, ints%no, ints%nv, ints%nv))
       do g = 1, 2
          sym = g == 1
-      do r = 1, size(lo)
-         opts%form = RCCSD_LADDER_HALF
-         opts%d_batch = 2
-         opts%c_tile = 0
-         call ls%init(ints, opts)
-         call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
-         if (allocated(error)) exit
-         ls%d_lo = lo(r)
-         ls%d_hi = min(hi(r), ints%nv)
-         call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
-         call lad%pull()
-         want = lad%h
-         call ls%release()
-         do k = 1, size(tiles)
-            opts%c_tile = tiles(k)
+         do r = 1, size(lo)
+            opts%form = RCCSD_LADDER_HALF
+            opts%d_batch = 2
+            opts%c_tile = 0
             call ls%init(ints, opts)
             call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
             if (allocated(error)) exit
@@ -188,14 +177,25 @@ contains
             ls%d_hi = min(hi(r), ints%nv)
             call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
             call lad%pull()
-            diff = maxval(abs(lad%h - want))/max(1.0_dp, maxval(abs(want)))
-            call check(error, diff < TOL_HOST, merge("symmetric ", "general   ", sym)//"share "//to_string(lo(r))//".."//to_string(hi(r))//", c_tile "// &
-                       to_string(tiles(k))//": "//to_string(diff, "es9.2"))
+            want = lad%h
             call ls%release()
+            do k = 1, size(tiles)
+               opts%c_tile = tiles(k)
+               call ls%init(ints, opts)
+               call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+               if (allocated(error)) exit
+               ls%d_lo = lo(r)
+               ls%d_hi = min(hi(r), ints%nv)
+               call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
+               call lad%pull()
+               diff = maxval(abs(lad%h - want))/max(1.0_dp, maxval(abs(want)))
+               call check(error, diff < TOL_HOST, merge("symmetric ", "general   ", sym)//"share "//to_string(lo(r))//".."// &
+                          to_string(hi(r))//", c_tile "//to_string(tiles(k))//": "//to_string(diff, "es9.2"))
+               call ls%release()
+               if (allocated(error)) exit
+            end do
             if (allocated(error)) exit
          end do
-         if (allocated(error)) exit
-      end do
          if (allocated(error)) exit
       end do
       call inter%release()
