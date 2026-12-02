@@ -23,6 +23,7 @@ module check_rccsd_grad_suite
    use trc_scf_driver, only: trc_scf_result_t
    use trc_basis_json, only: trc_basis_from_json
    use trc_error, only: error_t
+   use trc_device_memory, only: device_memory_set_cap, device_memory_cap
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_gradient
@@ -66,7 +67,8 @@ contains
                    new_unittest("smallest auxiliary block and the active rotations: the same gradient", test_variants), &
                    new_unittest("methane, degenerate orbitals: finite differences", test_methane), &
                    new_unittest("H2O2, two frozen orbitals: finite differences", test_peroxide), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("a device memory cap set by the caller survives", test_caller_cap)]
    end subroutine collect_check_rccsd_grad
 
    subroutine setup()
@@ -401,6 +403,33 @@ contains
       call check(error, .not. allocated(job%grad), "a refused gradient left a gradient allocated: "//fragment)
       call tight(job)
    end subroutine refused
+
+   subroutine test_caller_cap(error)
+      !! The gradient sets a cap only when its options give one and puts the caller's back afterwards, on success
+      !! and on a refusal. The caller's cap here is large, so it also lets the gradient run.
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: IC = 2
+      integer(int64), parameter :: CALLER = 40000000000_int64
+      type(trc_rccsd_grad_t) :: job
+
+      call ensure_case(IC, error)
+      if (allocated(error)) return
+      call device_memory_set_cap(CALLER)
+      call tight(job)
+      call differentiate(fix(IC), job)
+      call check(error, device_memory_cap() == CALLER .and. job%res%ok, &
+                 "after a gradient the caller's cap is "//to_string(device_memory_cap())//": "//trim(job%res%message))
+      if (allocated(error)) then
+         call device_memory_set_cap(0_int64)
+         return
+      end if
+      job%opts%device_free_cap = 1000_int64
+      call differentiate(fix(IC), job)
+      call check(error, device_memory_cap() == CALLER .and. .not. job%res%ok, &
+                 "after a refused gradient the caller's cap is "//to_string(device_memory_cap()))
+      call device_memory_set_cap(0_int64)
+   end subroutine test_caller_cap
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error

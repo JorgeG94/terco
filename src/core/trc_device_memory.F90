@@ -22,7 +22,7 @@ module trc_device_memory
    implicit none
    private
 
-   public :: device_memory_free_bytes, device_memory_fits, device_memory_set_cap
+   public :: device_memory_free_bytes, device_memory_fits, device_memory_set_cap, device_memory_cap
 
    integer(int64), save :: free_cap = 0_int64  !! the test hook's answer, 0 for none
 
@@ -34,6 +34,13 @@ contains
 
       free_cap = max(bytes, 0_int64)
    end subroutine device_memory_set_cap
+
+   function device_memory_cap() result(bytes)
+      !! The cap now in force, 0 for none, so a caller that sets its own can put the previous one back
+      integer(int64) :: bytes
+
+      bytes = free_cap
+   end function device_memory_cap
 
    function device_memory_free_bytes() result(bytes)
       !! The free device memory now; -1 on the host build or when the query gives nothing (no device to fit).
