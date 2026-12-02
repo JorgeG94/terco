@@ -10,7 +10,10 @@ module check_rccsd_ladder_tensor_suite
    !! that takes t(j,i,d,c) for t(i,j,c,d) is invisible on t alone. The half form's one-contraction path runs on t,
    !! and on t0, where it must give the ladder of t; its GEMM tally is compared with the general path's, since on t
    !! the two give the same numbers. Each undressed against L and dressed against L + D, with the default batches and
-   !! with small ones (which start GEMMs and gathers inside t).
+   !! with small ones (which start GEMMs and gathers inside t). The half form is also run in tiles of c_tile rows c
+   !! (1, 3, 7, nv - 1: none divides nv = 19, and all but nv - 1 split the diagonal region of a pass), on both paths
+   !! against the host loops, on a sub-range of d (a rank's share) against the untiled run of the same share, and
+   !! with its GEMM tally: a tile of one row has no dropped rows, so its tally is the exact column count.
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -21,6 +24,7 @@ module check_rccsd_ladder_tensor_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_tensor, &
                                rccsd_ladder_partial, rccsd_ladder_correct, rccsd_ladder_correction_flops, &
+                               rccsd_ladder_column_flops, &
                                RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_ST_DRESSING, rccsd_steps_gemm_flops
    use trc_step_table, only: step_table_t
@@ -54,6 +58,9 @@ contains
                    new_unittest("direct", test_direct), &
                    new_unittest("half, one contraction", test_half_symmetric), &
                    new_unittest("half, two contractions", test_half_general), &
+                   new_unittest("half, c tiles", test_half_tiles), &
+                   new_unittest("half, c tiles on a share of d", test_half_tiles_share), &
+                   new_unittest("half, c tile GEMM tally", test_half_tile_flops), &
                    new_unittest("refusals", test_refusals), &
                    new_unittest("dressed flops tally", test_dressed_flops)]
    end subroutine collect_check_rccsd_ladder_tensor
@@ -101,6 +108,127 @@ contains
       opts%d_batch = 2
       call run_symmetric(error, opts)
    end subroutine test_half_symmetric
+
+   subroutine test_half_tiles(error)
+      !! c tiles of 1, 3, 7 and nv - 1 rows, alone and with d_batch 1 and 2, on both paths, against the host loops
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      integer :: k, m, tiles(4), batches(3)
+      character(len=:), allocatable :: msg
+
+      call ensure_fixture()
+      if (.not. supported) return
+      tiles = [1, 3, 7, ints%nv - 1]
+      batches = [0, 1, 2]
+      opts%form = RCCSD_LADDER_HALF
+      do k = 1, size(tiles)
+         do m = 1, size(batches)
+            opts%c_tile = tiles(k)
+            opts%d_batch = batches(m)
+            call run_general(error, opts)
+            if (allocated(error)) then
+               msg = "c_tile "//to_string(tiles(k))//", d_batch "//to_string(batches(m))//": "//error%message
+               call check(error, .false., msg)
+               return
+            end if
+            call run_symmetric(error, opts)
+            if (allocated(error)) then
+               msg = "c_tile "//to_string(tiles(k))//", d_batch "//to_string(batches(m))//": "//error%message
+               call check(error, .false., msg)
+               return
+            end if
+         end do
+      end do
+   end subroutine test_half_tiles
+
+   subroutine test_half_tiles_share(error)
+      !! A rank's share d_lo..d_hi: the dressed partial of a sub-range, tiled, is the untiled partial of the same range
+      !! (round-off), for ranges that start and end inside a tile, one d, and an empty one
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+      type(trc_rccsd_inter_t) :: inter
+      real(dp), allocatable :: want(:, :, :, :)
+      integer :: lo(4), hi(4), r, k, tiles(3)
+      real(dp) :: diff
+
+      call ensure_fixture()
+      if (.not. supported) return
+      lo = [3, 1, 12, 9]
+      hi = [11, 7, 19, 8]
+      tiles = [1, 4, 6]
+      call lad%init(ints%no, ints%nv)
+      call inter%init(ints%no, ints%nv)
+      inter%tau = t
+      !$acc update device(inter%tau)
+      allocate (want(ints%no, ints%no, ints%nv, ints%nv))
+      do r = 1, size(lo)
+         opts%form = RCCSD_LADDER_HALF
+         opts%d_batch = 2
+         opts%c_tile = 0
+         call ls%init(ints, opts)
+         call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+         if (allocated(error)) exit
+         ls%d_lo = lo(r)
+         ls%d_hi = min(hi(r), ints%nv)
+         call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+         call lad%pull()
+         want = lad%h
+         call ls%release()
+         do k = 1, size(tiles)
+            opts%c_tile = tiles(k)
+            call ls%init(ints, opts)
+            call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+            if (allocated(error)) exit
+            ls%d_lo = lo(r)
+            ls%d_hi = min(hi(r), ints%nv)
+            call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+            call lad%pull()
+            diff = maxval(abs(lad%h - want))/max(1.0_dp, maxval(abs(want)))
+            call check(error, diff < TOL_HOST, "share "//to_string(lo(r))//".."//to_string(hi(r))//", c_tile "// &
+                       to_string(tiles(k))//": "//to_string(diff, "es9.2"))
+            call ls%release()
+            if (allocated(error)) exit
+         end do
+         if (allocated(error)) exit
+      end do
+      call inter%release()
+      call lad%release()
+      call ls%release()
+   end subroutine test_half_tiles_share
+
+   subroutine test_half_tile_flops(error)
+      !! The tally of the undressed symmetric ladder. With c_tile 1 no row is dropped, so it is the exact count of the
+      !! v (v + 1) / 2 columns, 2 v^2 (naux + o^2) each (`rccsd_ladder_column_flops`); the contraction's part is the
+      !! same for every tile size, so any other tile or none is that count plus the dropped rows' build, never less
+      !! and never more than the untiled run's
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      integer(int64) :: exact, f1, f4, f0, flops(2)
+
+      call ensure_fixture()
+      if (.not. supported) return
+      exact = nint(rccsd_ladder_column_flops(ints%no, ints%nv, ints%naux), int64)*(int(ints%nv, int64)*(ints%nv + 1)/2)
+      opts%form = RCCSD_LADDER_HALF
+      opts%d_batch = 3
+      opts%c_tile = 1
+      call run_form(error, opts, t, .true., ref_l, ref_w, flops)
+      f1 = flops(1)
+      if (allocated(error)) return
+      opts%c_tile = 4
+      call run_form(error, opts, t, .true., ref_l, ref_w, flops)
+      f4 = flops(1)
+      if (allocated(error)) return
+      opts%c_tile = 0
+      call run_form(error, opts, t, .true., ref_l, ref_w, flops)
+      f0 = flops(1)
+      if (allocated(error)) return
+      call check(error, f1 == exact, "c_tile 1 tally "//to_string(f1)//" against the column count "//to_string(exact))
+      if (allocated(error)) return
+      call check(error, f1 <= f4 .and. f4 <= f0, "tally grows with the tile: "//to_string(f1)//", "//to_string(f4)//", "// &
+                 to_string(f0))
+   end subroutine test_half_tile_flops
 
    subroutine run_general(error, opts)
       !! One plan without `tau_symmetric`, on the symmetric tensor and on the one without symmetry

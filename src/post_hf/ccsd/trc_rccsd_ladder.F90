@@ -101,6 +101,14 @@
 !              through the tail (fewer, larger GEMMs; more dropped rows in the tail).
 !              d_batch comes from its own default budget, 2.5 GiB, because the GEMMs
 !              need n = v d_batch in the thousands (measurements at DEFAULT_HALF_BUDGET).
+!              C and W2 are v^3 d_batch each at v 1002 (16 GB for the one d), so a pass is also cut in TILES of
+!              c_tile rows c: for c0 = d0, d0 + c_tile, ... the tile c = c0..c1 repeats steps 1-3 on its rows with
+!              the d <= c1 of the pass (the other d have no column in it), into the same N. The columns (c,d) of
+!              different tiles are disjoint, so the tiles only regroup the sum over (c,d): round-off, as for a change
+!              of d_batch. C and W2 are then v^2 c_tile d_batch (`half_plan`). Untiled (c_tile = v, the plan wherever one
+!              d fits the half budget or, with the free memory known, the device) the code is the single tile
+!              c0 = d0. A tile drops fewer rows than the untiled pass (only the c < d inside it), so the GEMM tally
+!              falls with the tile and is exactly the column count at c_tile 1.
 !   DRESSED BUILD (`rccsd_ladder_build` with the half form). With the dressed factor
 !                bt(a,c;P) = b_vv(a,c;P) - sum_k t1(k,a) b_ov(k,c;P)
 !              sum_P bt(a,c;P) bt(b,d;P) = Wvvvv(a,b,c,d) + sum_kl t1(k,a) t1(l,b) ovov(k,c,l,d)
@@ -278,6 +286,8 @@ module trc_rccsd_ladder
       integer :: form = RCCSD_LADDER_AUTO  !! RCCSD_LADDER_AUTO, _ASSEMBLED, _DIRECT or _HALF
       integer :: cd_batch = 0              !! compound (cd) columns per pass of the assembled form
       integer :: d_batch = 0               !! virtuals d per pass of the half form
+      integer :: c_tile = 0                !! rows c per tile of a half-form pass (0: all of them when one d fits the
+                                           !! budget or the device, else as many as the half budget holds)
       integer :: p_batch = 0               !! auxiliary functions per pass of the direct form
       integer :: virtual_batch = 0         !! virtuals per pass of the dressing
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
@@ -307,6 +317,7 @@ module trc_rccsd_ladder
       integer :: form = 0           !! the form in use: RCCSD_LADDER_ASSEMBLED, _DIRECT or _HALF (never AUTO after `init`)
       integer :: cd_batch = 0       !! columns per pass, assembled form
       integer :: d_batch = 0        !! virtuals d per pass, half form
+      integer :: c_tile = 0         !! rows c per tile of a half-form pass (nv: untiled)
       integer :: p_batch = 0        !! auxiliary functions per pass, direct form
       integer :: virtual_batch = 0  !! virtuals per pass, dressing
       integer :: d_lo = 1           !! the half form runs the passes over d = d_lo..d_hi: this rank's SHARE of the ladder
@@ -321,8 +332,8 @@ module trc_rccsd_ladder
       real(dp), allocatable :: wbatch(:)  !! v^2 cd_batch, (ac|bd) per column (assembled only)
       real(dp), allocatable :: gtau(:)    !! o^2 v^2 p_batch, Y(a, d ij; P) (direct only)
       real(dp), allocatable :: gpack(:)   !! o^2 v^2 p_batch, Y2(ij, a, d, P) (direct only)
-      real(dp), allocatable :: cbuf(:)    !! v^3 d_batch, C(a,c',b,d') = (ac|bd) for c >= d0 (half only)
-      real(dp), allocatable :: w2(:)      !! v^2 ncol, w_cd (ac|bd) on the c >= d columns of a pass (half only)
+      real(dp), allocatable :: cbuf(:)    !! v^2 c_tile d_batch, C(a,c',b,d') = (ac|bd) for one tile of c (half only)
+      real(dp), allocatable :: w2(:)      !! v^2 ncol, w_cd (ac|bd) on the c >= d columns of a tile (half only)
       real(dp), allocatable :: taus(:)    !! o^2 ncol, tau gathered on the same columns (half only)
       real(dp), allocatable :: taus2(:)   !! o^2 ncol, tau(i,j,d,c) on the same columns, general tau (half only)
       real(dp), allocatable :: bt(:)      !! v^2 naux, the t1-dressed factor bt(a,c;P) of the half form's build
@@ -419,7 +430,7 @@ contains
 
       type(trc_rccsd_ladder_options_t) :: opts
       integer :: no, nv, naux
-      integer(int64) :: budget, half_budget, half_item, no2, nv2
+      integer(int64) :: budget, no2, nv2
 
       call this%release()
       call this%status%clear()
@@ -430,7 +441,7 @@ contains
       opts = trc_rccsd_ladder_options_t()
       if (present(options)) opts = options
       if (opts%form < RCCSD_LADDER_AUTO .or. opts%form > RCCSD_LADDER_HALF .or. opts%cd_batch < 0 .or. &
-          opts%p_batch < 0 .or. opts%d_batch < 0 .or. opts%virtual_batch < 0 .or. opts%budget_bytes < 0) then
+          opts%p_batch < 0 .or. opts%d_batch < 0 .or. opts%c_tile < 0 .or. opts%virtual_batch < 0 .or. opts%budget_bytes < 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an unknown form or a negative batch size or budget")
          return
       end if
@@ -450,22 +461,19 @@ contains
          return
       end if
       budget = merge(opts%budget_bytes, DEFAULT_BUDGET, opts%budget_bytes > 0)
-      half_budget = merge(opts%budget_bytes, DEFAULT_HALF_BUDGET, opts%budget_bytes > 0)
-      ! per d of the half form: C (v^3 at d0 = 1, the largest pass) + W2 (at most v^3) + the two tau gathers
-      half_item = 2_int64*nv2*nv + 2_int64*no2*nv
       this%no = no
       this%nv = nv
       this%naux = naux
       this%form = opts%form
       if (this%form == RCCSD_LADDER_AUTO) then
          this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
-                                           opts%d_batch, opts%virtual_batch)
+                                           opts%d_batch, opts%virtual_batch, opts%c_tile)
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
          this%cd_batch = plan_batch(opts%cd_batch, budget, nv2, int(nv2))
       else if (this%form == RCCSD_LADDER_HALF) then
-         this%d_batch = plan_batch(opts%d_batch, half_budget, half_item, nv)
+         call half_plan(no, nv, naux, opts, device_memory_free_bytes(), this%c_tile, this%d_batch)
       else
          this%p_batch = plan_batch(opts%p_batch, budget, 2_int64*no2*nv2, naux)
       end if
@@ -488,7 +496,7 @@ contains
       end if
       if (this%virtual_batch < 1 .or. (this%form == RCCSD_LADDER_ASSEMBLED .and. this%cd_batch < 1) .or. &
           (this%form == RCCSD_LADDER_DIRECT .and. this%p_batch < 1) .or. &
-          (this%form == RCCSD_LADDER_HALF .and. this%d_batch < 1)) then
+          (this%form == RCCSD_LADDER_HALF .and. (this%d_batch < 1 .or. this%c_tile < 1))) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: not even one batch item fits in a default integer index")
          call this%release()
          return
@@ -506,46 +514,102 @@ contains
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
 
-   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch) result(form)
+   pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch, c_tile) &
+      result(form)
       !! The form AUTO takes: direct where the counts say so, else the half form when it fits, else the assembled one.
       !! `budget_bytes` is the caller's (0: none, the defaults), `free_bytes` the free device memory (0 or less:
-      !! unknown, as on the host build, and only the budget decides). `d_batch` and `virtual_batch` are the caller's
-      !! requested batches (0: planned), so the fit is tested on the plan `lscratch_init` will allocate.
+      !! unknown, as on the host build, and only the budget decides). `d_batch`, `virtual_batch` and `c_tile` are the
+      !! caller's requested batches (0: planned), so the fit is tested on the plan `lscratch_init` will allocate.
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: budget_bytes, free_bytes
-      integer, intent(in), optional :: d_batch, virtual_batch
+      integer, intent(in), optional :: d_batch, virtual_batch, c_tile
       integer :: form
 
       type(trc_rccsd_lscratch_t) :: plan
-      integer(int64) :: no2, nv2, half_item
-      integer :: req_d, req_v
+      type(trc_rccsd_ladder_options_t) :: opts
+      integer(int64) :: no2, nv2
 
-      req_d = 0
-      req_v = 0
-      if (present(d_batch)) req_d = d_batch
-      if (present(virtual_batch)) req_v = virtual_batch
+      opts%budget_bytes = budget_bytes
+      if (present(d_batch)) opts%d_batch = d_batch
+      if (present(virtual_batch)) opts%virtual_batch = virtual_batch
+      if (present(c_tile)) opts%c_tile = c_tile
       if (rccsd_ladder_prefers_direct(no, nv, naux)) then
          form = RCCSD_LADDER_DIRECT
          return
       end if
       no2 = int(no, int64)*no
       nv2 = int(nv, int64)*nv
-      half_item = 2_int64*nv2*nv + 2_int64*no2*nv  ! as in `lscratch_init`
       form = RCCSD_LADDER_ASSEMBLED
-      if (8_int64*half_item <= merge(budget_bytes, DEFAULT_HALF_BUDGET, budget_bytes > 0)) then
+      if (8_int64*half_item_per_c(no, nv)*nv <= half_budget_of(budget_bytes)) then
          form = RCCSD_LADDER_HALF
       else if (budget_bytes <= 0 .and. free_bytes > 0) then
-         ! One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against 2.5 GiB) but may fit the device:
-         ! the whole working set of the plan `lscratch_init` makes (d_batch 1 unless the caller asked for more).
+         ! One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against 2.5 GiB) but may fit the device,
+         ! and a c tile lets v 1002 fit it as well: the whole working set of the plan `lscratch_init` makes
+         ! (d_batch 1 unless the caller asked for more, tiled only where the untiled plan does not fit).
          plan%no = no
          plan%nv = nv
          plan%naux = naux
          plan%form = RCCSD_LADDER_HALF
-         plan%d_batch = plan_batch(req_d, DEFAULT_HALF_BUDGET, half_item, nv)
-         plan%virtual_batch = plan_batch(req_v, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
+         call half_plan(no, nv, naux, opts, free_bytes, plan%c_tile, plan%d_batch)
+         plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
          if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) form = RCCSD_LADDER_HALF
       end if
    end function rccsd_ladder_auto_form
+
+   pure function half_budget_of(budget_bytes) result(b)
+      !! The half form's C + W2 budget in bytes: the caller's, else DEFAULT_HALF_BUDGET
+      integer(int64), intent(in) :: budget_bytes
+      integer(int64) :: b
+
+      b = merge(budget_bytes, DEFAULT_HALF_BUDGET, budget_bytes > 0)
+   end function half_budget_of
+
+   pure function half_item_per_c(no, nv) result(n)
+      !! Doubles per (row c, virtual d) of a half-form pass: C and W2 (v^2 each, at most) and the two tau gathers
+      !! (o^2 each); the half budget holds c_tile d_batch of them
+      integer, intent(in) :: no, nv
+      integer(int64) :: n
+
+      n = 2_int64*nv*nv + 2_int64*no*no
+   end function half_item_per_c
+
+   pure subroutine half_plan(no, nv, naux, opts, free_bytes, ct, db)
+      !! The half form's tile and pass plan: `ct` rows c per tile and `db` virtuals d per pass. One pass holds C and W2 of
+      !! v^2 ct db doubles each: untiled (ct = v) when the caller asked for a d_batch, when one d fits the half budget,
+      !! or (default budget, free device memory known) when the untiled working set is at most DIRECT_FREE_FRACTION of
+      !! it; otherwise the tile is the most rows c one d of the half budget holds, so v 1002 costs 2 v^2 ct instead of
+      !! 2 v^3 per d. A caller's c_tile wins over all of it.
+      integer, intent(in) :: no, nv, naux
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer(int64), intent(in) :: free_bytes
+      integer, intent(out) :: ct, db
+
+      type(trc_rccsd_lscratch_t) :: plan
+      integer(int64) :: item_c, half_budget, no2, nv2
+
+      no2 = int(no, int64)*no
+      nv2 = int(nv, int64)*nv
+      item_c = half_item_per_c(no, nv)
+      half_budget = half_budget_of(opts%budget_bytes)
+      if (opts%c_tile > 0) then
+         ct = min(opts%c_tile, nv)
+      else if (opts%d_batch > 0 .or. 8_int64*item_c*nv <= half_budget) then
+         ct = nv
+      else
+         ct = int(max(1_int64, min(int(nv, int64), half_budget/(8_int64*item_c))))
+         if (opts%budget_bytes <= 0 .and. free_bytes > 0) then
+            plan%no = no
+            plan%nv = nv
+            plan%naux = naux
+            plan%form = RCCSD_LADDER_HALF
+            plan%c_tile = nv
+            plan%d_batch = plan_batch(opts%d_batch, half_budget, item_c*nv, nv)
+            plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
+            if (real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) ct = nv
+         end if
+      end if
+      db = plan_batch(opts%d_batch, half_budget, item_c*ct, nv)
+   end subroutine half_plan
 
    pure function work_bytes(this) result(bytes)
       !! Bytes of the work arrays of the plan in `this`, host and device each
@@ -562,8 +626,8 @@ contains
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
          bytes = bytes + 8_int64*nv2*this%cd_batch
       else if (this%form == RCCSD_LADDER_HALF) then
-         ncol = half_ncol(this%d_batch, this%nv, 1)
-         bytes = bytes + 8_int64*(nv2*nv*this%d_batch + (nv2 + 2_int64*no2)*ncol + nv2*this%naux + &
+         ncol = w2_columns(this%d_batch, this%c_tile, this%nv)
+         bytes = bytes + 8_int64*(nv2*this%c_tile*this%d_batch + (nv2 + 2_int64*no2)*ncol + nv2*this%naux + &
                                   no2*nv2 + no2*no2 + no2*no*nv)
       else
          bytes = bytes + 16_int64*no2*nv2*this%p_batch
@@ -589,8 +653,8 @@ contains
          allocate (this%wbatch(nv2*this%cd_batch))
          !$acc enter data create(this%wbatch)
       else if (this%form == RCCSD_LADDER_HALF) then
-         ncol = half_ncol(this%d_batch, this%nv, 1)
-         allocate (this%cbuf(nv2*nv*this%d_batch), this%w2(nv2*ncol), this%taus(no2*ncol), this%taus2(no2*ncol))
+         ncol = w2_columns(this%d_batch, this%c_tile, this%nv)
+         allocate (this%cbuf(nv2*this%c_tile*this%d_batch), this%w2(nv2*ncol), this%taus(no2*ncol), this%taus2(no2*ncol))
          allocate (this%bt(nv2*this%naux), this%ovovp(no2*nv2), this%ymat(no2*no2), this%gmat(no2*no*nv))
          !$acc enter data create(this%cbuf, this%w2, this%taus, this%taus2, this%bt, this%ovovp, this%ymat, this%gmat)
       else
@@ -670,6 +734,7 @@ contains
       this%form = 0
       this%cd_batch = 0
       this%d_batch = 0
+      this%c_tile = 0
       this%p_batch = 0
       this%virtual_batch = 0
       this%d_lo = 1
@@ -757,21 +822,39 @@ contains
               rccsd_steps_gemm_flops(no*no, nv, no, nv)
    end function rccsd_ladder_correction_flops
 
-   pure function half_pass_size(d_batch, nv, d0) result(nd)
+   pure function half_pass_size(d_batch, c_tile, nv, d0) result(nd)
       !! Virtuals d in the half-form pass starting at d0: as many as the buffers planned for d_batch passes from d0 = 1
-      !! hold. C of a pass is v^2 (v - d0 + 1) nd and W2 v^2 half_ncol, so a later pass, with fewer c rows, takes more
-      !! d and the contraction's k stays near v d_batch through the tail instead of shrinking with the c rows.
-      integer, intent(in) :: d_batch, nv, d0
+      !! hold. A tile of the pass has nct = min(c_tile, v - d0 + 1) rows c at most, its C holds v^2 nct nd and its
+      !! W2 `w2_columns`, so a later pass, with fewer c rows, takes more d and the contraction's k stays near
+      !! v d_batch through the tail instead of shrinking with the c rows. Untiled (c_tile = v) the W2 columns of the
+      !! pass are the triangle of `half_ncol`, which caps nd as well; tiled, nd nct <= c_tile d_batch caps both.
+      integer, intent(in) :: d_batch, c_tile, nv, d0
       integer :: nd
-      integer :: nvc
+      integer :: nvc, nct
 
       nvc = nv - d0 + 1
-      nd = int(min(int(nvc, int64), (int(nv, int64)*d_batch)/nvc))
-      do while (nd > 1 .and. half_ncol(nd, nv, d0) > half_ncol(d_batch, nv, 1))
-         nd = nd - 1
-      end do
+      nct = min(c_tile, nvc)
+      nd = int(min(int(nvc, int64), (int(c_tile, int64)*d_batch)/nct))
+      if (c_tile >= nv) then
+         do while (nd > 1 .and. half_ncol(nd, nv, d0) > half_ncol(d_batch, nv, 1))
+            nd = nd - 1
+         end do
+      end if
       nd = max(nd, 1)
    end function half_pass_size
+
+   pure function w2_columns(d_batch, c_tile, nv) result(n)
+      !! Columns of the largest W2 of a pass planned for d_batch and c_tile: the triangle of the first pass untiled, and
+      !! c_tile d_batch (a tile of nd <= d_batch d past the diagonal, c_tile rows each) when tiled
+      integer, intent(in) :: d_batch, c_tile, nv
+      integer(int64) :: n
+
+      if (c_tile >= nv) then
+         n = half_ncol(d_batch, nv, 1)
+      else
+         n = int(c_tile, int64)*d_batch
+      end if
+   end function w2_columns
 
    pure function half_ncol(nd, nv, d0) result(n)
       !! Columns (c,d) with c >= d of a half-form pass over d = d0..d0+nd-1: the sum over those d of nv - d + 1
@@ -780,6 +863,17 @@ contains
 
       n = int(nd, int64)*(nv - d0 + 1) - (int(nd, int64)*(nd - 1))/2
    end function half_ncol
+
+   pure function tile_ncol(nd, c0, c1, d0) result(n)
+      !! Columns (c,d) with c >= d of the tile c = c0..c1, d = d0..d0+nd-1 (nd <= c1 - d0 + 1, c0 >= d0): each d has
+      !! c1 - c0 + 1 of them, less one more for each d past c0 (c runs from d there)
+      integer, intent(in) :: nd, c0, c1, d0
+      integer(int64) :: n
+      integer(int64) :: k2
+
+      k2 = max(0, d0 + nd - c0)
+      n = int(nd, int64)*(c1 - c0 + 1) - (k2*(k2 - 1))/2
+   end function tile_ncol
 
    pure function rccsd_ladder_prefers_direct(no, nv, naux) result(direct)
       !! Whether the direct form needs fewer multiply-adds than the assembled one (mqc's rule: counts only,
@@ -883,10 +977,10 @@ contains
          ok = allocated(ls%gtau) .and. allocated(ls%gpack)
          if (ok) ok = size(ls%gtau, kind=int64) == no2*nv2*ls%p_batch .and. size(ls%gpack, kind=int64) == no2*nv2*ls%p_batch
       else if (ls%form == RCCSD_LADDER_HALF) then
-         ncol = half_ncol(ls%d_batch, ls%nv, 1)
+         ncol = w2_columns(ls%d_batch, ls%c_tile, ls%nv)
          ok = allocated(ls%cbuf) .and. allocated(ls%w2) .and. allocated(ls%taus) .and. allocated(ls%taus2) .and. &
               allocated(ls%bt) .and. allocated(ls%ovovp) .and. allocated(ls%ymat) .and. allocated(ls%gmat)
-         if (ok) ok = size(ls%cbuf, kind=int64) == nv2*ls%nv*ls%d_batch .and. size(ls%w2, kind=int64) == nv2*ncol .and. &
+         if (ok) ok = size(ls%cbuf, kind=int64) == nv2*ls%c_tile*ls%d_batch .and. size(ls%w2, kind=int64) == nv2*ncol .and. &
                       size(ls%taus, kind=int64) == no2*ncol .and. size(ls%taus2, kind=int64) == no2*ncol .and. &
                       size(ls%bt, kind=int64) == nv2*ls%naux .and. size(ls%ovovp, kind=int64) == no2*nv2 .and. &
                       size(ls%ymat, kind=int64) == no2*no2 .and. size(ls%gmat, kind=int64) == no2*no*ls%nv
@@ -1039,7 +1133,7 @@ contains
       logical, intent(in) :: tau_symmetric
       real(dp), intent(in) :: fac(ints%nv*ints%nv, ints%naux)
 
-      integer :: no, nv, naux, no2, nv2, d0, nd, nvc, ncol
+      integer :: no, nv, naux, no2, nv2, d0, nd, c0, c1, nct, ndt, ncol
 
       no = ints%no
       nv = ints%nv
@@ -1051,27 +1145,36 @@ contains
       call kernel_zero(no2*nv2, ls%taut)
       d0 = ls%d_lo
       do while (d0 <= ls%d_hi)
-         nvc = nv - d0 + 1
          ! a pass never reaches past the end of this rank's share
-         nd = min(half_pass_size(ls%d_batch, nv, d0), ls%d_hi - d0 + 1)
-         ncol = int(half_ncol(nd, nv, d0))
-         ! C((a,c'),(b,d')) = sum_P b_vv((a,c),P) b_vv((b,d),P), c = d0..nv, d = d0..d0+nd-1: both operands are
-         ! contiguous row ranges of b_vv, read in place. The rows d0 <= c < d are computed and dropped below.
-         call la%gemm("N", "T", nv*nvc, nv*nd, naux, 1.0_dp, fac((d0 - 1)*nv + 1, 1), nv2, &
-                      fac((d0 - 1)*nv + 1, 1), nv2, 0.0_dp, ls%cbuf, nv*nvc)
-         ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(nv*nvc, nv*nd, naux)
-         call kernel_half_resort(nv, nvc, nd, d0, ncol, ls%cbuf, ls%w2)
-         if (tau_symmetric) then
-            call kernel_half_gather(no, nv, nvc, nd, d0, ncol, HALF_TAU_SYM, tau, ls%taus)
-            call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus, no2, ls%w2, nv2, 1.0_dp, ls%taut, no2)
-            ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(no2, nv2, ncol)
-         else
-            call kernel_half_gather(no, nv, nvc, nd, d0, ncol, HALF_TAU_CD, tau, ls%taus)
-            call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus, no2, ls%w2, nv2, 1.0_dp, lad%h, no2)
-            call kernel_half_gather(no, nv, nvc, nd, d0, ncol, HALF_TAU_DC, tau, ls%taus2)
-            call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus2, no2, ls%w2, nv2, 1.0_dp, ls%taut, no2)
-            ls%flops_pp = ls%flops_pp + 2_int64*rccsd_steps_gemm_flops(no2, nv2, ncol)
-         end if
+         nd = min(half_pass_size(ls%d_batch, ls%c_tile, nv, d0), ls%d_hi - d0 + 1)
+         ! The pass in tiles of c_tile rows c: the columns (c,d) of different tiles are disjoint and N sums over them,
+         ! so the tiles only regroup the contraction (round-off). A tile whose rows end before the pass's last d
+         ! has no column for the d past them.
+         c0 = d0
+         do while (c0 <= nv)
+            c1 = min(c0 + ls%c_tile - 1, nv)
+            nct = c1 - c0 + 1
+            ndt = min(nd, c1 - d0 + 1)
+            ncol = int(tile_ncol(ndt, c0, c1, d0))
+            ! C((a,c'),(b,d')) = sum_P b_vv((a,c),P) b_vv((b,d),P), c = c0..c1, d = d0..d0+ndt-1: both operands are
+            ! contiguous row ranges of b_vv, read in place. The rows c < d are computed and dropped below.
+            call la%gemm("N", "T", nv*nct, nv*ndt, naux, 1.0_dp, fac((c0 - 1)*nv + 1, 1), nv2, &
+                         fac((d0 - 1)*nv + 1, 1), nv2, 0.0_dp, ls%cbuf, nv*nct)
+            ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(nv*nct, nv*ndt, naux)
+            call kernel_half_resort(nv, nct, ndt, c0, d0, c1, ncol, ls%cbuf, ls%w2)
+            if (tau_symmetric) then
+               call kernel_half_gather(no, nv, nct, ndt, c0, d0, c1, ncol, HALF_TAU_SYM, tau, ls%taus)
+               call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus, no2, ls%w2, nv2, 1.0_dp, ls%taut, no2)
+               ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(no2, nv2, ncol)
+            else
+               call kernel_half_gather(no, nv, nct, ndt, c0, d0, c1, ncol, HALF_TAU_CD, tau, ls%taus)
+               call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus, no2, ls%w2, nv2, 1.0_dp, lad%h, no2)
+               call kernel_half_gather(no, nv, nct, ndt, c0, d0, c1, ncol, HALF_TAU_DC, tau, ls%taus2)
+               call la%gemm("N", "T", no2, nv2, ncol, 1.0_dp, ls%taus2, no2, ls%w2, nv2, 1.0_dp, ls%taut, no2)
+               ls%flops_pp = ls%flops_pp + 2_int64*rccsd_steps_gemm_flops(no2, nv2, ncol)
+            end if
+            c0 = c1 + 1
+         end do
          d0 = d0 + nd
       end do
       if (tau_symmetric) then
@@ -1469,30 +1572,32 @@ contains
       end do
    end subroutine kernel_pack_taut
 
-   subroutine kernel_half_resort(nv, nvc, nd, d0, ncol, cbuf, w2)
-      !! w2(a,b,col(c,d)) = w_cd cbuf(a,c',b,d') for c >= d (w_cd = 1/2 on c = d, else 1); the rows c < d are skipped
-      integer, intent(in) :: nv, nvc, nd, d0, ncol
-      real(dp), intent(in) :: cbuf(nv*nvc*nv*nd)
+   subroutine kernel_half_resort(nv, nct, nd, c0, d0, c1, ncol, cbuf, w2)
+      !! w2(a,b,col(c,d)) = w_cd cbuf(a,c',b,d') for c >= d (w_cd = 1/2 on c = d, else 1); the rows c < d are skipped.
+      !! The tile is c = c0..c1 (nct rows), d = d0..d0+nd-1
+      integer, intent(in) :: nv, nct, nd, c0, d0, c1, ncol
+      real(dp), intent(in) :: cbuf(nv*nct*nv*nd)
       real(dp), intent(out) :: w2(nv*nv*ncol)
       integer :: t, dest
 
-      do concurrent(t=1:nv*nvc*nv*nd) local(dest)
-         dest = resort_dest(TRC_DC_INDEX(t), nv, nvc, d0)
+      do concurrent(t=1:nv*nct*nv*nd) local(dest)
+         dest = resort_dest(TRC_DC_INDEX(t), nv, nct, c0, d0, c1)
          if (dest > 0) w2(dest) = cbuf(t)
          if (dest < 0) w2(-dest) = 0.5_dp*cbuf(t)
       end do
    end subroutine kernel_half_resort
 
-   subroutine kernel_half_gather(no, nv, nvc, nd, d0, ncol, mode, tau, taus)
+   subroutine kernel_half_gather(no, nv, nct, nd, c0, d0, c1, ncol, mode, tau, taus)
       !! taus(ij,col(c,d)) = tau(i,j,c,d), tau(i,j,d,c) or (tau(i,j,c,d) + tau(j,i,d,c))/2 by `mode`, for c >= d
-      integer, intent(in) :: no, nv, nvc, nd, d0, ncol, mode
+      !! on the tile c = c0..c1 (nct rows), d = d0..d0+nd-1
+      integer, intent(in) :: no, nv, nct, nd, c0, d0, c1, ncol, mode
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp), intent(out) :: taus(no*no*ncol)
       integer :: t, dest
 
-      do concurrent(t=1:no*no*nvc*nd) local(dest)
-         dest = gather_dest(TRC_DC_INDEX(t), no, nv, nvc, d0)
-         if (dest > 0) taus(dest) = gather_value(TRC_DC_INDEX(t), no, nv, nvc, d0, mode, tau)
+      do concurrent(t=1:no*no*nct*nd) local(dest)
+         dest = gather_dest(TRC_DC_INDEX(t), no, nct, c0, d0, c1)
+         if (dest > 0) taus(dest) = gather_value(TRC_DC_INDEX(t), no, nv, nct, c0, d0, mode, tau)
       end do
    end subroutine kernel_half_gather
 
@@ -1653,58 +1758,64 @@ contains
       v = tau(i, j, c, d)
    end function taut_item
 
-   pure function half_col(c, d, d0, nv) result(col)
-      !! Column of (c,d), c >= d, in a half-form pass from d0: the blocks of d0..d-1 (nv - d'' + 1 columns each), then c - d + 1
+   pure function half_col(c, d, c0, c1, d0) result(col)
+      !! Column of (c,d), c >= d, in the tile c0..c1 of a half-form pass from d0 (c0 >= d0): the blocks of d0..d-1
+      !! (c1 - c0 + 1 columns each while d'' < c0, c1 - d'' + 1 after), then c - max(c0, d) + 1
       !$acc routine seq
-      integer, intent(in) :: c, d, d0, nv
+      integer, intent(in) :: c, d, c0, c1, d0
       integer :: col
-      integer :: k
+      integer :: k1, k2
 
-      k = d - d0
-      col = k*(nv - d0 + 1) - (k*(k - 1))/2 + (c - d) + 1
+      k1 = min(d, c0) - d0
+      k2 = max(0, d - c0)
+      col = (k1 + k2)*(c1 - c0 + 1) - (k2*(k2 - 1))/2 + (c - max(c0, d)) + 1
    end function half_col
 
-   pure function resort_dest(t, nv, nvc, d0) result(dest)
-      !! Position in w2(nv, nv, ncol) of cbuf position t of (nv[a], nvc[c - d0 + 1], nv[b], nd[d - d0 + 1]); 0 for
+   pure function resort_dest(t, nv, nct, c0, d0, c1) result(dest)
+      !! Position in w2(nv, nv, ncol) of cbuf position t of (nv[a], nct[c - c0 + 1], nv[b], nd[d - d0 + 1]); 0 for
       !! c < d, negated for c = d (the columns of weight 1/2)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: nv, nvc, d0
+      integer, intent(in) :: nv, nct, c0, d0, c1
       integer :: dest
-      integer :: a, cp, b, dq
+      integer :: a, cp, b, dq, c, d
 
-      call split4(t, nv, nvc, nv, a, cp, b, dq)
+      call split4(t, nv, nct, nv, a, cp, b, dq)
+      c = c0 + cp - 1
+      d = d0 + dq - 1
       dest = 0
-      if (cp < dq) return
-      dest = a + nv*(b - 1) + nv*nv*(half_col(d0 + cp - 1, d0 + dq - 1, d0, nv) - 1)
-      if (cp == dq) dest = -dest
+      if (c < d) return
+      dest = a + nv*(b - 1) + nv*nv*(half_col(c, d, c0, c1, d0) - 1)
+      if (c == d) dest = -dest
    end function resort_dest
 
-   pure function gather_dest(t, no, nv, nvc, d0) result(dest)
-      !! Position in taus(no*no, ncol) of position t of (no[i], no[j], nvc[c - d0 + 1], nd[d - d0 + 1]); 0 for c < d
+   pure function gather_dest(t, no, nct, c0, d0, c1) result(dest)
+      !! Position in taus(no*no, ncol) of position t of (no[i], no[j], nct[c - c0 + 1], nd[d - d0 + 1]); 0 for c < d
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, nvc, d0
+      integer, intent(in) :: no, nct, c0, d0, c1
       integer :: dest
-      integer :: i, j, cp, dq
+      integer :: i, j, cp, dq, c, d
 
-      call split4(t, no, no, nvc, i, j, cp, dq)
+      call split4(t, no, no, nct, i, j, cp, dq)
+      c = c0 + cp - 1
+      d = d0 + dq - 1
       dest = 0
-      if (cp < dq) return
-      dest = i + no*(j - 1) + no*no*(half_col(d0 + cp - 1, d0 + dq - 1, d0, nv) - 1)
+      if (c < d) return
+      dest = i + no*(j - 1) + no*no*(half_col(c, d, c0, c1, d0) - 1)
    end function gather_dest
 
-   pure function gather_value(t, no, nv, nvc, d0, mode, tau) result(v)
-      !! The tau value `kernel_half_gather` stores for position t of (no[i], no[j], nvc[c - d0 + 1], nd[d - d0 + 1])
+   pure function gather_value(t, no, nv, nct, c0, d0, mode, tau) result(v)
+      !! The tau value `kernel_half_gather` stores for position t of (no[i], no[j], nct[c - c0 + 1], nd[d - d0 + 1])
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, nvc, d0, mode
+      integer, intent(in) :: no, nv, nct, c0, d0, mode
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
       integer :: i, j, cp, dq, c, d
 
-      call split4(t, no, no, nvc, i, j, cp, dq)
-      c = d0 + cp - 1
+      call split4(t, no, no, nct, i, j, cp, dq)
+      c = c0 + cp - 1
       d = d0 + dq - 1
       if (mode == HALF_TAU_CD) then
          v = tau(i, j, c, d)

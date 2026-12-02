@@ -104,7 +104,8 @@
 !   scr%lq   <- ws%b2 around rccsd_inter_one_particle, refilled from lov by rccsd_inter_pack_lq (W has not run yet,
 !               and b2's last reader was the previous step's rings)
 !   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
-! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch and keeps both.
+! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch; its `scr` is made `tau_only` (nothing
+! allocated: it builds tau and never reads lov, pack1 or lq), so it keeps neither.
 !
 ! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
 ! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`
@@ -223,7 +224,8 @@ contains
       end if
       no = ints%no
       nv = ints%nv
-      call this%scr%init(ints)
+      ! a follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads
+      call this%scr%init(ints, tau_only=only_ladder)
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
       if (.not. only_ladder) then

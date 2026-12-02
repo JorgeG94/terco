@@ -35,7 +35,7 @@ module check_rccsd_memory_suite
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_scratch_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_scratch_t, rccsd_inter_build_tau
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_rccsd_update, only: trc_rccsd_update_t
@@ -64,6 +64,7 @@ contains
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
                   new_unittest("update: refused, every part released", test_update), &
+                  new_unittest("follower: tau-only scratch, same tau", test_follower_scratch), &
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
    end subroutine collect_check_rccsd_memory
@@ -301,6 +302,50 @@ contains
       call upd%release()
       call ints%release()
    end subroutine test_update
+
+   subroutine test_follower_scratch(error)
+      !! A follower's intermediates scratch holds none of the arrays it never reads (lov, pack1, lq, lam, the o v naux
+      !! packs: 3 o^2 v^2 and more), yet builds the same tau as a full update's, and the stamp still guards it
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_update_t) :: full, follower
+      type(trc_rccsd_amps_t) :: amps
+      real(dp), allocatable :: tau_full(:, :, :, :)
+      real(dp) :: diff
+
+      call ensure_computed()
+      call build_ints(ints)
+      call full%init(ints)
+      call follower%init(ints, follower=.true.)
+      call check(error, .not. full%status%has_error() .and. .not. follower%status%has_error(), "both updates build")
+      if (allocated(error)) return
+      call check(error, .not. allocated(follower%scr%lov) .and. .not. allocated(follower%scr%pack1) .and. &
+                 .not. allocated(follower%scr%lq) .and. .not. allocated(follower%scr%lam) .and. &
+                 .not. allocated(follower%scr%n1) .and. .not. allocated(follower%scr%bovp) .and. &
+                 follower%scr%stamp == ints%stamp, "a follower's scratch allocates nothing and keeps the stamp")
+      if (allocated(error)) return
+      call amps%init(ints%no, ints%nv)
+      call random_number(amps%t1)
+      call random_number(amps%t2)
+      call amps%push()
+      call rccsd_inter_build_tau(ints, amps, full%inter, full%scr)
+      call full%inter%pull()
+      tau_full = full%inter%tau
+      call rccsd_inter_build_tau(ints, amps, follower%inter, follower%scr)
+      call check(error, .not. follower%scr%status%has_error(), "tau on a follower: "//follower%scr%status%get_message())
+      if (allocated(error)) return
+      call follower%inter%pull()
+      diff = maxval(abs(follower%inter%tau - tau_full))
+      call check(error, diff == 0.0_dp, "the follower's tau is the full update's, difference "//to_string(diff, "es9.2"))
+      if (allocated(error)) return
+      follower%scr%stamp = ints%stamp + 1
+      call rccsd_inter_build_tau(ints, amps, follower%inter, follower%scr)
+      call check(error, follower%scr%status%has_error(), "a stale stamp is still refused")
+      call amps%release()
+      call follower%release()
+      call full%release()
+      call ints%release()
+   end subroutine test_follower_scratch
 
    subroutine test_triples(error)
       type(error_type), allocatable, intent(out) :: error

@@ -282,10 +282,13 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints)
-      !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`.
+   subroutine scratch_init(this, ints, tau_only)
+      !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
+      !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
+      !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
+      logical, intent(in), optional :: tau_only
 
       integer :: no, nv, naux
 
@@ -299,6 +302,14 @@ contains
       no = ints%no
       nv = ints%nv
       naux = ints%naux
+      if (present(tau_only)) then
+         if (tau_only) then
+            this%no = no
+            this%nv = nv
+            this%stamp = ints%stamp
+            return
+         end if
+      end if
       ! the kernels index o^2 v^2, o^3 v and o v naux arrays with default integers
       if (int(no, int64)*no*nv*nv > int(huge(0_int32), int64) .or. int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. &
           int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
@@ -422,6 +433,37 @@ contains
       ok = .true.
    end function ready_inter
 
+   function ready_tau(ints, amps, inter, scr) result(ok)
+      !! `ready` for `rccsd_inter_build_tau`, which reads none of the scratch's arrays: the sizes and the stamp only,
+      !! so a scratch made with `tau_only` passes
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(in) :: inter
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      logical :: ok
+
+      ok = .false.
+      if (scr%stamp == 0 .or. .not. allocated(ints%ovov)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the scratch or the integrals are not initialised")
+         return
+      end if
+      if (.not. allocated(amps%t1) .or. .not. allocated(inter%tau)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the amplitudes or the intermediates are not initialised")
+         return
+      end if
+      if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. inter%no /= ints%no .or. inter%nv /= ints%nv .or. &
+          scr%no /= ints%no .or. scr%nv /= ints%nv) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: (no, nv) differ between integrals, amplitudes, "// &
+                             "intermediates and scratch")
+         return
+      end if
+      if (scr%stamp /= ints%stamp) then
+         call scr%status%set(ERROR_VALIDATION, STALE_MSG)
+         return
+      end if
+      ok = .true.
+   end function ready_tau
+
    function ready(ints, amps, inter, scr) result(ok)
       !! True when the four agree on (no, nv) and are built; else `scr%status` says which not
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -468,7 +510,7 @@ contains
       type(trc_rccsd_scratch_t), intent(inout) :: scr
 
       call scr%status%clear()
-      if (.not. ready(ints, amps, inter, scr)) return
+      if (.not. ready_tau(ints, amps, inter, scr)) return
       call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
    end subroutine rccsd_inter_build_tau
 

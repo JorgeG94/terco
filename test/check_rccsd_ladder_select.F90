@@ -8,6 +8,12 @@ module check_rccsd_ladder_select_suite
    !! hook (`device_memory_set_cap`): the rule fires only when one d is above 2.5 GiB (v of about 560 or more) and
    !! `init` would then allocate GBs of work arrays on the host.
    !!
+   !! The c tile: at o = 28, v = 1002, naux = 2300 one d is 16.1 GB (C + W2) and the untiled working set 47.8 GB, over
+   !! half of an 80 GB device, so the half form was refused there. Tiled, C + W2 hold v^2 c_tile d_batch, 2.7 GB at
+   !! the half budget (c_tile 166), and the working set is 34.4 GB: AUTO takes the half form. (o 24 at that v and
+   !! naux is the direct form on the counts, v above 2 naux o^2 / (naux + o^2) = 921.) At o = 40, v = 1200,
+   !! naux = 3000 the fixed arrays (bt, taut, ovov pack) alone are over half of 80 GB: still assembled.
+   !!
    use pic_types, only: int64
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_rccsd_ladder, only: rccsd_ladder_auto_form, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
@@ -28,6 +34,7 @@ contains
                    new_unittest("explicit budget keeps its meaning", test_budget), &
                    new_unittest("small system: half on any device", test_small_system), &
                    new_unittest("requested d_batch is part of the plan", test_requested_batch), &
+                   new_unittest("c tile lets the half form fit at v 1002", test_tiled), &
                    new_unittest("direct where the counts say so", test_direct)]
    end subroutine collect_check_rccsd_ladder_select
 
@@ -87,6 +94,24 @@ contains
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, virtual_batch=200) == RCCSD_LADDER_ASSEMBLED, &
                  "virtual_batch 200 (about 31 GB): assembled")
    end subroutine test_requested_batch
+
+   subroutine test_tiled(error)
+      type(error_type), allocatable, intent(out) :: error
+      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
+                 "o 28, v 1002, naux 2300 on 80 GB: half with the c tile (34.4 GB; 47.8 GB untiled)")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 60_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
+                 "o 28, v 1002, naux 2300 on 60 GB: 34.4 GB is over half: assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB, c_tile=1002) == RCCSD_LADDER_ASSEMBLED, &
+                 "c_tile = v is untiled again (47.8 GB): assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(24, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
+                 "o 24, v 1002, naux 2300: direct on the counts")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(40, 1200, 3000, 0_int64, 80_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
+                 "o 40, v 1200, naux 3000 on 80 GB: the fixed arrays alone are over half: assembled")
+   end subroutine test_tiled
 
    subroutine test_direct(error)
       type(error_type), allocatable, intent(out) :: error
