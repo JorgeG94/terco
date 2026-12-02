@@ -1,0 +1,331 @@
+module check_rccsd_layout_suite
+   !!
+   !! The split of the RI-CCSD amplitudes by virtual index over the ranks (trc_rccsd_layout), as a test-drive suite, in
+   !! one process (no MPI): the 2N blocks cover 1 .. v exactly once and are disjoint, the owner and the local column of
+   !! every virtual agree with the ranges and round-trip, v < 2N leaves empty blocks without a gap, N = 1 is the whole
+   !! range in order (slab = full, one packed vector), the ladder columns and the packed lengths balance across ranks
+   !! within a stated bound (measured over v < 400, N <= 16, o in 1, 2, 3, 5, 24: ladder spread at most 1.25 (v + 1),
+   !! packed spread at most o^2 v; the bounds asserted are 2 (v + 1) and 2 o^2 v) and sum to the whole, and the packed segments are
+   !! the positions the REAL pack of trc_rccsd_xfer writes: an array whose element holds its own (i,j,a,b) is packed and
+   !! every packed position must lie in the segment of the owner of the b it came from, every position in exactly one.
+   !!
+   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use pic_types, only: dp, int32, int64
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
+   use trc_rccsd_xfer, only: rccsd_xfer_pack
+   implicit none
+   private
+   public :: collect_rccsd_layout
+
+   integer, parameter :: NV_LIST(*) = [1, 2, 3, 4, 7, 8, 11, 20, 33, 64]
+   integer, parameter :: NR_LIST(*) = [1, 2, 3, 4, 5, 8]
+
+contains
+
+   subroutine collect_rccsd_layout(testsuite)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      testsuite = [ &
+                  new_unittest("blocks cover 1..v once, owners and local columns agree", test_cover), &
+                  new_unittest("v < 2N: empty blocks, no gap", test_small_v), &
+                  new_unittest("one rank: the slab is the whole range, the segment the whole vector", test_one_rank), &
+                  new_unittest("ladder columns and packed lengths balance within the bound", test_balance), &
+                  new_unittest("packed segments are the positions kernel_pack writes", test_segments_vs_pack), &
+                  new_unittest("the worked example of the module header", test_worked_example), &
+                  new_unittest("ring holder and refused sizes", test_misc) &
+                  ]
+   end subroutine collect_rccsd_layout
+
+   subroutine make(lay, o, v, n)
+      type(trc_rccsd_layout_t), intent(out) :: lay
+      integer, intent(in) :: o, v, n
+      logical :: ok
+
+      call lay%init(o, v, n, ok)
+      if (.not. ok) error stop "check_rccsd_layout: layout refused a valid size"
+   end subroutine make
+
+   subroutine test_cover(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: iv, in, v, n, r, k, b, b0, b1, cnt(0:200), nbsum, c
+
+      do iv = 1, size(NV_LIST)
+         do in = 1, size(NR_LIST)
+            v = NV_LIST(iv)
+            n = NR_LIST(in)
+            call make(lay, 2, v, n)
+            cnt = 0
+            nbsum = 0
+            do r = 0, n - 1
+               nbsum = nbsum + lay%nb(r)
+               c = 0
+               do k = 1, 2
+                  call lay%range(r, k, b0, b1)
+                  call check(error, b1 >= b0 - 1, "a range has a non-negative width")
+                  if (allocated(error)) return
+                  call check(error, abs(b1 - b0 + 1 - v/(2*n)) <= 1, "block widths are floor or ceil of v / 2N")
+                  if (allocated(error)) return
+                  do b = b0, b1
+                     cnt(b) = cnt(b) + 1
+                     call check(error, lay%owner(b) == r, "owner(b) is the rank whose range holds b")
+                     if (allocated(error)) return
+                     c = c + 1
+                     call check(error, lay%local_col(b) == c, "local columns count up through the blocks in order")
+                     if (allocated(error)) return
+                     call check(error, lay%global_col(r, c) == b, "global_col inverts local_col")
+                     if (allocated(error)) return
+                  end do
+               end do
+               call check(error, c == lay%nb(r), "nb is the number of owned virtuals")
+               if (allocated(error)) return
+            end do
+            call check(error, all(cnt(1:v) == 1) .and. cnt(0) == 0 .and. all(cnt(v + 1:200) == 0), &
+                       "every virtual in exactly one block of one rank")
+            if (allocated(error)) return
+            call check(error, nbsum == v, "the slabs add up to v columns")
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine test_cover
+
+   subroutine test_small_v(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: r, k, b0, b1, nempty, last
+
+      ! v = 3 over N = 4 ranks: eight blocks, three of width one, five empty
+      call make(lay, 3, 3, 4)
+      nempty = 0
+      last = 0
+      do k = 0, 7
+         call check(error, lay%edge(k + 1) >= lay%edge(k), "the edges do not decrease")
+         if (allocated(error)) return
+      end do
+      do r = 0, 3
+         do k = 1, 2
+            call lay%range(r, k, b0, b1)
+            if (b1 < b0) nempty = nempty + 1
+         end do
+      end do
+      call check(error, nempty == 5, "five of the eight blocks are empty at v = 3, N = 4")
+      if (allocated(error)) return
+      call check(error, lay%owner(1) >= 0 .and. lay%owner(2) >= 0 .and. lay%owner(3) >= 0, "every virtual is owned")
+      if (allocated(error)) return
+      do r = 0, 3
+         call check(error, lay%slab_elems(r) == int(9, int64)*3*lay%nb(r), "slab_elems is o o v nb")
+         if (allocated(error)) return
+         last = last + lay%nb(r)
+      end do
+      call check(error, last == 3, "the columns add up to v")
+      if (allocated(error)) return
+      ! v = 0: nothing owned anywhere
+      call make(lay, 2, 0, 3)
+      call check(error, lay%nb(0) == 0 .and. lay%nb(2) == 0 .and. lay%packed_len(1) == 0, "v = 0: empty everywhere")
+   end subroutine test_small_v
+
+   subroutine test_one_rank(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: v, b, b0, b1, c0, c1, o
+
+      do v = 1, 9
+         o = 3
+         call make(lay, o, v, 1)
+         call lay%range(0, 1, b0, b1)
+         call lay%range(0, 2, c0, c1)
+         call check(error, b0 == 1 .and. c1 == v .and. c0 == b1 + 1, "the two blocks are 1 .. v in order")
+         if (allocated(error)) return
+         call check(error, lay%nb(0) == v, "the slab has every column")
+         if (allocated(error)) return
+         do b = 1, v
+            call check(error, lay%local_col(b) == b .and. lay%owner(b) == 0, "local column = global column")
+            if (allocated(error)) return
+         end do
+         call check(error, lay%packed_first(0, 1) == 1 .and. lay%packed_last(0, 2) == lay%nhalf(), &
+                    "the segments span the whole packed vector")
+         if (allocated(error)) return
+         call check(error, lay%packed_last(0, 1) + 1 == lay%packed_first(0, 2), "the two segments are adjacent")
+         if (allocated(error)) return
+         call check(error, lay%slab_elems(0) == int(o*o*v*v, int64) .and. lay%block_slab_offset(0, 1) == 0 .and. &
+                    lay%block_slab_offset(0, 2) == int(o*o*v*(b1), int64), "slab = the full o o v v array")
+         if (allocated(error)) return
+         call check(error, lay%ladder_cols(0) == int(v, int64)*(v + 1)/2, "all the ladder columns")
+         if (allocated(error)) return
+      end do
+   end subroutine test_one_rank
+
+   subroutine test_balance(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: iv, in, io, v, n, o, r
+      integer(int64) :: lmin, lmax, pmin, pmax, lsum, psum
+      integer, parameter :: VS(*) = [20, 60, 133, 400, 1002]
+      integer, parameter :: NS(*) = [1, 2, 3, 4, 7, 8, 16]
+      integer, parameter :: OS(*) = [1, 5, 24]
+
+      do iv = 1, size(VS)
+         do in = 1, size(NS)
+            do io = 1, size(OS)
+               v = VS(iv)
+               n = NS(in)
+               o = OS(io)
+               call make(lay, o, v, n)
+               lmin = huge(0_int64)
+               lmax = 0
+               pmin = huge(0_int64)
+               pmax = 0
+               lsum = 0
+               psum = 0
+               do r = 0, n - 1
+                  lmin = min(lmin, lay%ladder_cols(r))
+                  lmax = max(lmax, lay%ladder_cols(r))
+                  pmin = min(pmin, lay%packed_len(r))
+                  pmax = max(pmax, lay%packed_len(r))
+                  lsum = lsum + lay%ladder_cols(r)
+                  psum = psum + lay%packed_len(r)
+               end do
+               call check(error, lsum == int(v, int64)*(v + 1)/2, "the ladder columns of the ranks add up to v (v + 1)/2")
+               if (allocated(error)) return
+               call check(error, psum == lay%nhalf(), "the packed lengths add up to the whole vector")
+               if (allocated(error)) return
+               call check(error, lmax - lmin <= 2_int64*(v + 1), "ladder columns per rank within 2 (v + 1) of each other")
+               if (allocated(error)) return
+               call check(error, pmax - pmin <= 2_int64*o*o*v, "packed length per rank within 2 o^2 v of each other")
+               if (allocated(error)) return
+            end do
+         end do
+      end do
+      ! at a production size the spread is a fraction of a percent
+      call make(lay, 24, 1002, 4)
+      lmax = maxval([(lay%ladder_cols(r), r=0, 3)])
+      lmin = minval([(lay%ladder_cols(r), r=0, 3)])
+      call check(error, real(lmax - lmin, dp) < 0.01_dp*real(lmax, dp), "ladder balance under 1% at (24, 1002), N = 4")
+      if (allocated(error)) return
+      pmax = maxval([(lay%packed_len(r), r=0, 3)])
+      pmin = minval([(lay%packed_len(r), r=0, 3)])
+      call check(error, real(pmax - pmin, dp) < 0.01_dp*real(pmax, dp), "packed balance under 1% at (24, 1002), N = 4")
+   end subroutine test_balance
+
+   subroutine test_segments_vs_pack(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: o, v, n, r, k, i, j, a, b, t, iv, in
+      integer(int64) :: nhalf, kk, f, l
+      real(dp), allocatable :: x(:), packed(:)
+      integer, allocatable :: seen(:), who(:)
+      integer, parameter :: VS(*) = [1, 2, 5, 7, 12]
+      integer, parameter :: NS(*) = [1, 2, 3, 4, 7]
+
+      o = 3
+      do iv = 1, size(VS)
+         do in = 1, size(NS)
+            v = VS(iv)
+            n = NS(in)
+            call make(lay, o, v, n)
+            nhalf = lay%nhalf()
+            allocate (x(o*o*v*v), packed(nhalf), seen(nhalf), who(nhalf))
+            ! element t holds its own flat index
+            do t = 1, o*o*v*v
+               x(t) = real(t, dp)
+            end do
+            packed = -1.0_dp
+            call rccsd_xfer_pack(o, v, x, packed)
+            seen = 0
+            who = -1
+            do r = 0, n - 1
+               do k = 1, 2
+                  f = lay%packed_first(r, k)
+                  l = lay%packed_last(r, k)
+                  do kk = f, l
+                     seen(kk) = seen(kk) + 1
+                     who(kk) = r
+                  end do
+               end do
+            end do
+            call check(error, all(seen == 1), "every packed position is in exactly one segment")
+            if (allocated(error)) return
+            do kk = 1, nhalf
+               t = nint(packed(kk))
+               call check(error, t >= 1, "kernel_pack wrote every packed position")
+               if (allocated(error)) return
+               ! t = i + o (j - 1) + o^2 (a - 1) + o^2 v (b - 1)
+               i = mod(t - 1, o) + 1
+               j = mod((t - 1)/o, o) + 1
+               a = mod((t - 1)/(o*o), v) + 1
+               b = (t - 1)/(o*o*v) + 1
+               call check(error, lay%owner(b) == who(kk), "the position holds an element of a column b of the segment's owner")
+               if (allocated(error)) return
+               ! and it is a p <= q element of column q = (j, b)
+               call check(error, i + o*(a - 1) <= j + o*(b - 1), "the position is a p <= q element")
+               if (allocated(error)) return
+            end do
+            deallocate (x, packed, seen, who)
+         end do
+      end do
+   end subroutine test_segments_vs_pack
+
+   subroutine test_worked_example(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: b0, b1, r
+
+      call make(lay, 2, 20, 3)
+      call check(error, all([(lay%edge(r), r=0, 6)] == [0, 3, 6, 10, 13, 16, 20]), "edges 0 3 6 10 13 16 20")
+      if (allocated(error)) return
+      call lay%range(0, 2, b0, b1)
+      call check(error, b0 == 17 .and. b1 == 20, "rank 0's second block is 17..20")
+      if (allocated(error)) return
+      call check(error, lay%nb(0) == 7 .and. lay%nb(1) == 6 .and. lay%nb(2) == 7, "slab widths 7 6 7")
+      if (allocated(error)) return
+      call check(error, lay%owner(15) == 1 .and. lay%local_col(15) == 5, "b = 15: rank 1, column 5")
+      if (allocated(error)) return
+      call check(error, lay%owner(19) == 0 .and. lay%local_col(19) == 6, "b = 19: rank 0, column 6")
+      if (allocated(error)) return
+      call check(error, lay%packed_first(0, 2) == 529 .and. lay%packed_last(0, 2) == 820, "rank 0's second segment 529..820")
+      if (allocated(error)) return
+      call check(error, lay%packed_first(1, 1) == 22 .and. lay%packed_last(1, 1) == 78, "rank 1's first segment 22..78")
+      if (allocated(error)) return
+      call check(error, lay%packed_len(0) == 313 .and. lay%packed_len(1) == 234 .and. lay%packed_len(2) == 273, &
+                 "packed lengths 313 234 273")
+      if (allocated(error)) return
+      call check(error, lay%ladder_cols(0) == 67 .and. lay%ladder_cols(1) == 66 .and. lay%ladder_cols(2) == 77, &
+                 "ladder columns 67 66 77")
+   end subroutine test_worked_example
+
+   subroutine test_misc(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      logical :: ok
+
+      call check(error, rccsd_layout_ring_holder(0, 4, 1) == 3 .and. rccsd_layout_ring_holder(2, 4, 0) == 2 .and. &
+                 rccsd_layout_ring_holder(1, 4, 3) == 2, "ring holder is rank - step modulo N")
+      if (allocated(error)) return
+      call lay%init(0, 5, 2, ok)
+      call check(error, .not. ok, "no < 1 refused")
+      if (allocated(error)) return
+      call lay%init(2, 5, 0, ok)
+      call check(error, .not. ok, "nranks < 1 refused")
+      if (allocated(error)) return
+      call lay%init(2, -1, 2, ok)
+      call check(error, .not. ok, "nv < 0 refused")
+      if (allocated(error)) return
+      call make(lay, 2, 5, 2)
+      call check(error, lay%owner(0) == -1 .and. lay%owner(6) == -1 .and. lay%local_col(6) == 0 .and. lay%global_col(0, 99) == 0, &
+                 "queries outside the range answer -1 / 0")
+   end subroutine test_misc
+
+end module check_rccsd_layout_suite
+
+program check_rccsd_layout
+   use, intrinsic :: iso_fortran_env, only: error_unit
+   use testdrive, only: run_testsuite
+   use check_rccsd_layout_suite, only: collect_rccsd_layout
+   implicit none
+   integer :: stat
+   stat = 0
+   call run_testsuite(collect_rccsd_layout, error_unit, stat, parallel=.false.)
+   if (stat > 0) then
+      write (error_unit, "(i0, a)") stat, " test(s) failed"
+      error stop 1
+   end if
+end program check_rccsd_layout

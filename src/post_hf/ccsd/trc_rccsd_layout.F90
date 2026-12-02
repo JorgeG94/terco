@@ -1,0 +1,285 @@
+module trc_rccsd_layout
+   !!
+   !! How the amplitudes of RI-CCSD are split over the ranks of a run by their last virtual index b (design:
+   !! .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, section 2). Pure: no MPI, no device, no state beyond three integers, so
+   !! every rank computes the same answer and the tests can check it in one process.
+   !!
+   !! THE BLOCKS. With N ranks the virtuals 1..v are cut into 2N contiguous blocks. Block j (j = 0 .. 2N-1) holds
+   !! b = edge(j) + 1 .. edge(j+1), where edge(j) = floor(j v / (2N)) (the products are 64-bit). The blocks cover 1..v exactly
+   !! once, in order; their widths are floor(v / 2N) or ceil(v / 2N); with v < 2N some are empty (width 0, edge(j) =
+   !! edge(j+1)). Rank r (0-based) owns blocks r and 2N - 1 - r ("first" and "second", k = 1 and 2): the zig-zag, so a
+   !! cost that grows with b (the ladder's columns c >= d, the packed DIIS columns) is the same on every rank to within
+   !! the rounding of the block edges.
+   !!
+   !! THE SLAB of rank r is x(o, o, v, nb_r), nb_r the width of its two blocks, the columns in LOCAL order: the first
+   !! block's, then the second's. At N = 1 the blocks are 0 and 1, which together are 1..v in order, so the slab is the
+   !! whole array.
+   !!
+   !! THE PACKED SEGMENTS. The packed (upper triangle) vector of trc_rccsd_xfer and trc_rccsd_diis puts the pair
+   !! p = (i,a), q = (j,b) (each as i + o (a - 1), N = o v of them) with p <= q at position p + q (q - 1) / 2: column q
+   !! holds q elements, starting after the q (q - 1) / 2 of the columns before it. The columns of one b are the o
+   !! consecutive q = o (b - 1) + 1 .. o b, so a block of b = b0 .. b1 is the CONTIGUOUS range of packed positions
+   !! Q0 (Q0 + 1) / 2 + 1 .. Q1 (Q1 + 1) / 2, with Q0 = o (b0 - 1) and Q1 = o b1. Rank r's segment is its two ranges.
+   !!
+   !! WORKED EXAMPLE, v = 20, N = 3 (2N = 6 blocks, edge(j) = floor(20 j / 6) = 0 3 6 10 13 16 20):
+   !!   block 0 = 1..3   block 1 = 4..6   block 2 = 7..10   block 3 = 11..13   block 4 = 14..16   block 5 = 17..20
+   !!   rank 0: blocks 0 and 5 = 1..3 and 17..20 (nb 7)   rank 1: 4..6 and 14..16 (nb 6)   rank 2: 7..10 and 11..13 (nb 7)
+   !!   owner(15) = 1, local_col(15) = 3 + 2 = 5; owner(19) = 0, local_col(19) = 3 + 3 = 6.
+   !!   With o = 2 (columns q = 2 (b - 1) + 1 .. 2 b, N = o v = 40, 820 packed positions in all):
+   !!     rank 0: 1..21 and 529..820 (313 positions)   rank 1: 22..78 and 352..528 (234)   rank 2: 79..210 and 211..351 (273)
+   !!   (rank 2's two ranges happen to be adjacent: blocks 2 and 3 are neighbours). The ladder columns (c >= d, d owned) are
+   !!   67, 66 and 77 on the three ranks. v = 20 is far too small for the zig-zag to balance; the test pins the bound
+   !!   (about v + 1 columns, o v positions per block edge) and shows it holds, and shrinks in relative terms, at large v.
+   !!
+   use pic_types, only: int32, int64
+   implicit none
+   private
+
+   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder
+
+   type :: trc_rccsd_layout_t
+      !! The three numbers every query is a function of
+      integer :: no = 0      !! occupied orbitals o (the packed columns come o per virtual)
+      integer :: nv = 0      !! virtual orbitals v
+      integer :: nranks = 1  !! ranks N, one slab each
+   contains
+      procedure :: init => layout_init
+      procedure :: edge => layout_edge
+      procedure :: block_of => layout_block_of
+      procedure :: block_index => layout_block_index
+      procedure :: range => layout_range
+      procedure :: width => layout_width
+      procedure :: nb => layout_nb
+      procedure :: owner => layout_owner
+      procedure :: local_col => layout_local_col
+      procedure :: global_col => layout_global_col
+      procedure :: slab_elems => layout_slab_elems
+      procedure :: block_slab_offset => layout_block_slab_offset
+      procedure :: nhalf => layout_nhalf
+      procedure :: packed_first => layout_packed_first
+      procedure :: packed_last => layout_packed_last
+      procedure :: packed_len => layout_packed_len
+      procedure :: ladder_cols => layout_ladder_cols
+   end type trc_rccsd_layout_t
+
+contains
+
+   pure subroutine layout_init(this, no, nv, nranks, ok)
+      !! Sets the layout; `ok` false (and the layout empty) for no < 1, nv < 0, nranks < 1, or an o v whose packed
+      !! triangle o v (o v + 1) / 2 would not fit 64 bits' index arithmetic with 32-bit o v
+      class(trc_rccsd_layout_t), intent(inout) :: this
+      integer, intent(in) :: no, nv, nranks
+      logical, intent(out) :: ok
+
+      this%no = 0
+      this%nv = 0
+      this%nranks = 1
+      ok = no >= 1 .and. nv >= 0 .and. nranks >= 1
+      if (ok) ok = int(no, int64)*nv <= int(huge(0_int32), int64)
+      if (.not. ok) return
+      this%no = no
+      this%nv = nv
+      this%nranks = nranks
+   end subroutine layout_init
+
+   pure function layout_edge(this, j) result(e)
+      !! floor(j v / 2N): the last virtual of blocks before j (j = 0 .. 2N)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: j
+      integer :: e
+
+      e = int((int(j, int64)*this%nv)/(2_int64*this%nranks))
+   end function layout_edge
+
+   pure function layout_block_of(this, b) result(j)
+      !! The block holding virtual b (1 .. v), 0-based; -1 outside 1 .. v
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: b
+      integer :: j
+
+      j = -1
+      if (b < 1 .or. b > this%nv) return
+      ! edge(j) < b <= edge(j + 1)  <=>  j + 1 >= ceil(b 2N / v), the smallest such j
+      j = int((int(b, int64)*2_int64*this%nranks + this%nv - 1)/this%nv) - 1
+   end function layout_block_of
+
+   pure function layout_block_index(this, r, k) result(j)
+      !! The block rank r owns as its k-th (k = 1: block r, k = 2: block 2N - 1 - r)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer :: j
+
+      j = merge(r, 2*this%nranks - 1 - r, k == 1)
+   end function layout_block_index
+
+   pure subroutine layout_range(this, r, k, b0, b1)
+      !! b0 .. b1, the virtuals of rank r's k-th block; b1 = b0 - 1 when it is empty
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer, intent(out) :: b0, b1
+      integer :: j
+
+      j = this%block_index(r, k)
+      b0 = this%edge(j) + 1
+      b1 = this%edge(j + 1)
+   end subroutine layout_range
+
+   pure function layout_width(this, r, k) result(w)
+      !! The number of virtuals in rank r's k-th block
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer :: w
+      integer :: j
+
+      j = this%block_index(r, k)
+      w = this%edge(j + 1) - this%edge(j)
+   end function layout_width
+
+   pure function layout_nb(this, r) result(n)
+      !! The columns of rank r's slab
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      integer :: n
+
+      n = this%width(r, 1) + this%width(r, 2)
+   end function layout_nb
+
+   pure function layout_owner(this, b) result(r)
+      !! The rank that owns virtual b; -1 outside 1 .. v
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: b
+      integer :: r
+      integer :: j
+
+      j = this%block_of(b)
+      r = -1
+      if (j >= 0) r = min(j, 2*this%nranks - 1 - j)
+   end function layout_owner
+
+   pure function layout_local_col(this, b) result(c)
+      !! The column of virtual b in its owner's slab (1 .. nb); 0 outside 1 .. v
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: b
+      integer :: c
+      integer :: j, r
+
+      c = 0
+      j = this%block_of(b)
+      if (j < 0) return
+      r = min(j, 2*this%nranks - 1 - j)
+      c = b - this%edge(j)
+      if (j /= r) c = c + this%width(r, 1)
+   end function layout_local_col
+
+   pure function layout_global_col(this, r, c) result(b)
+      !! The virtual in column c of rank r's slab; 0 outside 1 .. nb_r
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, c
+      integer :: b
+      integer :: w1
+
+      b = 0
+      if (c < 1 .or. c > this%nb(r)) return
+      w1 = this%width(r, 1)
+      if (c <= w1) then
+         b = this%edge(r) + c
+      else
+         b = this%edge(this%block_index(r, 2)) + (c - w1)
+      end if
+   end function layout_global_col
+
+   pure function layout_slab_elems(this, r) result(n)
+      !! o o v nb_r doubles in rank r's slab
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      integer(int64) :: n
+
+      n = int(this%no, int64)*this%no*this%nv*this%nb(r)
+   end function layout_slab_elems
+
+   pure function layout_block_slab_offset(this, r, k) result(off)
+      !! The number of elements before the k-th block's first column in rank r's slab
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer(int64) :: off
+
+      off = 0
+      if (k == 2) off = int(this%no, int64)*this%no*this%nv*this%width(r, 1)
+   end function layout_block_slab_offset
+
+   pure function layout_nhalf(this) result(n)
+      !! The length of the whole packed vector, N (N + 1) / 2 with N = o v
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer(int64) :: n
+      integer(int64) :: m
+
+      m = int(this%no, int64)*this%nv
+      n = m*(m + 1)/2
+   end function layout_nhalf
+
+   pure function layout_packed_first(this, r, k) result(p)
+      !! The first packed position of rank r's k-th block (the one after the last when the block is empty)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer(int64) :: p
+      integer :: b0, b1
+      integer(int64) :: q0
+
+      call this%range(r, k, b0, b1)
+      q0 = int(this%no, int64)*(b0 - 1)
+      p = q0*(q0 + 1)/2 + 1
+   end function layout_packed_first
+
+   pure function layout_packed_last(this, r, k) result(p)
+      !! The last packed position of rank r's k-th block (first - 1 when the block is empty)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer(int64) :: p
+      integer :: b0, b1
+      integer(int64) :: q1
+
+      call this%range(r, k, b0, b1)
+      q1 = int(this%no, int64)*b1
+      p = q1*(q1 + 1)/2
+   end function layout_packed_last
+
+   pure function layout_packed_len(this, r) result(n)
+      !! The packed positions of both of rank r's blocks
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      integer(int64) :: n
+      integer :: k
+
+      n = 0
+      do k = 1, 2
+         n = n + this%packed_last(r, k) - this%packed_first(r, k) + 1
+      end do
+   end function layout_packed_len
+
+   pure function layout_ladder_cols(this, r) result(n)
+      !! The columns (c, d) with c >= d and d in rank r's blocks, the count the half-form ladder's cost grows with:
+      !! sum over d of v - d + 1
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      integer(int64) :: n
+      integer :: k, b0, b1
+      integer(int64) :: w
+
+      n = 0
+      do k = 1, 2
+         call this%range(r, k, b0, b1)
+         w = b1 - b0 + 1
+         if (w > 0) n = n + w*(this%nv + 1) - w*(int(b0, int64) + b1)/2
+      end do
+   end function layout_ladder_cols
+
+   pure function rccsd_layout_ring_holder(rank, nranks, step) result(r)
+      !! The rank whose slab a rank holds after `step` shifts of the ring (a shift passes the held slab to rank + 1 and
+      !! takes one from rank - 1): rank - step, modulo N. Step 0 is its own.
+      integer, intent(in) :: rank, nranks, step
+      integer :: r
+
+      r = modulo(rank - step, nranks)
+   end function rccsd_layout_ring_holder
+
+end module trc_rccsd_layout

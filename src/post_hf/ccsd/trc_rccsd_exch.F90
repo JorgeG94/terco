@@ -1,0 +1,691 @@
+#include "inc/trc_dc_index.inc"
+
+module trc_rccsd_exch
+   !!
+   !! The communication a distributed RI-CCSD iteration needs on top of trc_rccsd_layout's split of the amplitudes by
+   !! their last virtual index (design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, step 2). Nothing in the iteration calls
+   !! it yet; each primitive is checked on its own (test/standalone/rccsd_exch_mpi.F90).
+   !!
+   !!   rccsd_exch_ring_shift       a slab to rank + 1, the slab of rank - 1 in (RI-MP2's ring pass)
+   !!   rccsd_exch_transpose        the pair transpose of a slab: T(i,j,a,b) = S(j,i,b,a) for the rank's own b
+   !!   rccsd_exch_packed_reduce    each owner gets the sum over ranks of its own packed segments (a reduce-scatter)
+   !!   rccsd_exch_packed_allgather every rank gets the whole packed vector
+   !!   rccsd_exch_packed_to_slab   local: the whole packed vector to this rank's slab (the p > q elements from the
+   !!   rccsd_exch_slab_to_packed   pair), and the inverse for the p <= q elements of its own segments
+   !!
+   !! THE TWO PATHS. As in trc_rccsd_xfer, whose message layer (`rccsd_xfer_post_array`, `rccsd_xfer_recv_array`, in
+   !! MSG_CHUNK pieces) this uses:
+   !! `direct` (trc_mpi_device_direct, TERCO_MPI_DEVICE; read once by `init`) hands MPI the device addresses inside
+   !! `host_data use_device`; otherwise a send is preceded by `update self` and a receive followed by `update device`.
+   !! Every array handed to a primitive is a DEVICE array in a GPU build (mapped by the caller; the exchange's own
+   !! buffers are mapped by `init`), the host array itself in a host build, where the directives do nothing. `init` takes
+   !! an optional `direct` that forces the choice: a host build has no device, but the direct branch (the explicit-count
+   !! pic-mpi calls, which pass the buffer without a temporary) runs on host arrays there, which is how the tests cover it.
+   !!
+   !! SCHEDULES. Every exchange step posts its send non-blocking, then receives, then waits, so no order of ranks can
+   !! deadlock (RI-MP2's ring_shift pattern). The pairwise steps d = 1 .. N-1 send to (rank + d) mod N and receive from
+   !! (rank - d) mod N. A message that would be empty is neither sent nor expected: both ends know its size from the
+   !! layout.
+   !!
+   !! ORDER OF A SUM. The reduce adds the contributions in ring order: the rank's own first, then those of rank - 1,
+   !! rank - 2, ... (modulo N), so the result differs between owners at round-off, not on one owner between runs. A test
+   !! reference reproduces the order exactly, so it can be compared bitwise.
+   !!
+   !! FAILURES AND AGREEMENT. Every primitive returns `status`. A primitive validates its arguments (shapes against the
+   !! layout, the step) BEFORE its first message and, on a violation, returns with `status` set having made no
+   !! collective call; inside, it never returns between two collective calls (no early return, no `stop`, no branch on
+   !! data), so the ranks stay in step. Rank-dependent failures (an allocation, the device memory, a size above the
+   !! 32-bit message count) can therefore only arise in `init`, which makes no collective call itself: its `ok` and
+   !! `status` must be AGREED by the caller (trc_rccsd_mpi's `rccsd_mpi_agree_text`) before the first primitive, and no
+   !! primitive is called when any rank refused. The argument checks of a primitive are properties of the layout and
+   !! the arrays, identical on every rank unless the caller has a bug; a rank that returns early on one leaves the others
+   !! waiting, which is why they are not left to the data. No primitive has an internal procedure (a `contains` in a
+   !! procedure that calls MPI breaks under NVHPC 26.5 + HPC-X): these are module procedures.
+   !!
+   use pic_types, only: dp, int32, int64
+   use pic_mpi_lib, only: comm_t, request_t
+   use trc_error, only: error_t, ERROR_VALIDATION
+   use trc_device_memory, only: device_memory_fits
+   use trc_mpi_device, only: trc_mpi_device_direct
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
+   use trc_rccsd_xfer, only: rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array
+   use pic_strings, only: to_string
+   implicit none
+   private
+
+   public :: trc_rccsd_exch_t
+   public :: rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_allgather
+   public :: rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed
+
+   integer, parameter :: TAG_RING = 51, TAG_TRANS = 52, TAG_REDUCE = 53, TAG_GATHER = 55  !! the last two take + k
+
+   type :: trc_rccsd_exch_t
+      !! The layout, the path and the buffers of the exchanges of one rank
+      type(error_t) :: status                 !! set by `init` when it refuses (`ok` is then false)
+      type(trc_rccsd_layout_t) :: lay
+      integer :: rank = 0
+      logical :: direct = .false.             !! MPI is handed device addresses (module header)
+      integer(int64) :: max_slab = 0          !! the largest slab, o o v nb_r, over the ranks
+      real(dp), allocatable :: sbuf(:)        !! the sub-slab a transpose step sends
+      real(dp), allocatable :: rbuf(:)        !! what a transpose step or a reduce step receives
+   contains
+      procedure :: init => exch_init
+      procedure :: release => exch_release
+   end type trc_rccsd_exch_t
+
+contains
+
+   subroutine exch_init(this, comm, no, nv, ok, direct)
+      !! Sets up the exchanges of rank `comm%rank()` of `comm%size()` for (no, nv): the layout, the path, and the two
+      !! buffers (one transpose step's sub-slab; one transpose step's receive or one packed block's, whichever is the
+      !! larger). `ok` false, with `status` saying why, when the sizes are invalid, a message of a multi-rank run would
+      !! exceed the 32-bit count of one message (a slab, a sub-slab, a packed block), the buffers do not fit the free
+      !! device memory, or the allocation failed (nothing is left allocated). Makes no MPI call; the caller agrees the
+      !! outcome across ranks (module header). `direct` forces the path (a test on the host build).
+      class(trc_rccsd_exch_t), intent(inout) :: this
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: no, nv
+      logical, intent(out) :: ok
+      logical, intent(in), optional :: direct
+
+      integer :: n, r, q, k, stat
+      integer(int64) :: nsub, nblk, lim
+      logical :: lay_ok
+
+      call this%release()
+      call this%status%clear()
+      ok = .false.
+      n = comm%size()
+      call this%lay%init(no, nv, n, lay_ok)
+      if (.not. lay_ok) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_exch: invalid sizes (o "//to_string(no)//", v "//to_string(nv)// &
+                              ", ranks "//to_string(n)//")")
+         return
+      end if
+      this%rank = comm%rank()
+      this%direct = trc_mpi_device_direct()
+      if (present(direct)) this%direct = direct
+      lim = int(huge(0_int32), int64)
+      nsub = 0
+      nblk = 0
+      do r = 0, n - 1
+         this%max_slab = max(this%max_slab, this%lay%slab_elems(r))
+         do k = 1, 2
+            nblk = max(nblk, this%lay%packed_last(r, k) - this%lay%packed_first(r, k) + 1)
+         end do
+         do q = 0, n - 1
+            nsub = max(nsub, int(no, int64)*no*this%lay%nb(r)*this%lay%nb(q))
+         end do
+      end do
+      if (n > 1) then
+         ! one message is one 32-bit count (rccsd_xfer_post_array chunks above MSG_CHUNK, but the buffers are indexed by it)
+         if (max(this%max_slab, nsub, nblk) > lim) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_exch: a slab, sub-slab or packed block of (o "//to_string(no)// &
+                                 ", v "//to_string(nv)//") on "//to_string(n)//" ranks exceeds 2^31 - 1 elements: use more ranks")
+            call this%release()
+            return
+         end if
+      else
+         nsub = 0
+         nblk = 0
+      end if
+      if (.not. device_memory_fits(this%status, "trc_rccsd_exch: the exchange buffers (o "//to_string(no)//", v "// &
+                                   to_string(nv)//", ranks "//to_string(n)//")", 8_int64*(nsub + max(nsub, nblk)))) then
+         call this%release()
+         return
+      end if
+      allocate (this%sbuf(nsub), stat=stat)
+      if (stat == 0) allocate (this%rbuf(max(nsub, nblk)), stat=stat)
+      if (stat /= 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_exch: the exchange buffers could not be allocated")
+         call this%release()
+         return
+      end if
+      !$acc enter data create(this%sbuf, this%rbuf)
+      ok = .true.
+   end subroutine exch_init
+
+   subroutine exch_release(this)
+      !! Frees the buffers; safe on an empty type
+      class(trc_rccsd_exch_t), intent(inout) :: this
+
+      if (allocated(this%sbuf)) then
+         !$acc exit data delete(this%sbuf)
+         deallocate (this%sbuf)
+      end if
+      if (allocated(this%rbuf)) then
+         !$acc exit data delete(this%rbuf)
+         deallocate (this%rbuf)
+      end if
+      this%max_slab = 0
+      this%lay%nranks = 1
+      this%lay%no = 0
+      this%lay%nv = 0
+   end subroutine exch_release
+
+   function usable(ex, comm, status) result(ok)
+      !! The checks every primitive starts with: `init` ran and the communicator is the one it was set up for
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      type(comm_t), intent(in) :: comm
+      type(error_t), intent(inout) :: status
+      logical :: ok
+
+      ok = .false.
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+      else if (comm%size() /= ex%lay%nranks .or. comm%rank() /= ex%rank) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the communicator is not the one init was given")
+      else
+         ok = .true.
+      end if
+   end function usable
+
+   function slab_shape_ok(ex, x, status, what) result(ok)
+      !! x is a slab of this rank: (o, o, v, nb_r)
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in) :: x(:, :, :, :)
+      type(error_t), intent(inout) :: status
+      character(len=*), intent(in) :: what
+      logical :: ok
+
+      ok = all(shape(x) == [ex%lay%no, ex%lay%no, ex%lay%nv, ex%lay%nb(ex%rank)])
+      if (.not. ok) call status%set(ERROR_VALIDATION, "trc_rccsd_exch: "//what//" is not a slab (o, o, v, nb_rank)")
+   end function slab_shape_ok
+
+   subroutine rccsd_exch_ring_shift(comm, ex, xr, vis, cur, step, status)
+      !! One shift of the ring: the slab held (the rank's own `xr` at step 0, else the visiting buffer vis(:, cur)) goes
+      !! to rank + 1 and the held slab of rank - 1 arrives in the other buffer, which becomes `cur`. After `step + 1`
+      !! shifts vis(1:slab_elems(h), cur) holds the slab of rank h = `rccsd_layout_ring_holder(rank, N, step + 1)`, in
+      !! that rank's own column order; a full pass is step = 0 .. N - 2 and sees every other rank's slab once. `vis`
+      !! is (max_slab, 2). At N = 1 the shift is a local copy of the own slab (nothing is sent). Collective at N > 1.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      real(dp), intent(inout), contiguous, target :: xr(:, :, :, :)
+      real(dp), intent(inout), contiguous, target :: vis(:, :)
+      integer, intent(inout) :: cur
+      integer, intent(in) :: step
+      type(error_t), intent(out) :: status
+
+      type(request_t), allocatable :: reqs(:)
+      integer :: nranks, nxt, nreq, left, right
+      integer(int64) :: nsend, nrecv
+
+      if (.not. usable(ex, comm, status)) return
+      nranks = ex%lay%nranks
+      if (.not. slab_shape_ok(ex, xr, status, "xr")) return
+      if (size(vis, 1, int64) < ex%max_slab .or. size(vis, 2) /= 2) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: vis is not (max_slab, 2)")
+         return
+      end if
+      if (step < 0 .or. step > max(nranks - 2, 0)) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: ring step "//to_string(step)//" out of 0 .. N - 2")
+         return
+      end if
+      if (step > 0) then
+         if (cur < 1 .or. cur > 2) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_exch: cur is not 1 or 2")
+            return
+         end if
+      end if
+      nsend = ex%lay%slab_elems(rccsd_layout_ring_holder(ex%rank, nranks, step))
+      nrecv = ex%lay%slab_elems(rccsd_layout_ring_holder(ex%rank, nranks, step + 1))
+      nxt = merge(1, 3 - cur, step == 0)
+      if (nranks == 1) then
+         call kernel_copy(nsend, xr, vis(:, nxt))
+         cur = nxt
+         return
+      end if
+      right = mod(ex%rank + 1, nranks)
+      left = mod(ex%rank - 1 + nranks, nranks)
+      if (step == 0) then
+         if (.not. ex%direct) then
+            !$acc update self(xr)
+         end if
+         call rccsd_xfer_post_array(comm, ex%direct, int(nsend), xr, right, TAG_RING, reqs, nreq)
+      else
+         if (.not. ex%direct) then
+            !$acc update self(vis(1:nsend, cur))
+         end if
+         call rccsd_xfer_post_array(comm, ex%direct, int(nsend), vis(1:nsend, cur), right, TAG_RING, reqs, nreq)
+      end if
+      if (nrecv > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nrecv), vis(1:nrecv, nxt), left, TAG_RING)
+      call rccsd_xfer_wait_array(reqs, nreq)
+      cur = nxt
+   end subroutine rccsd_exch_ring_shift
+
+   subroutine rccsd_exch_transpose(comm, ex, s, t, status)
+      !! The pair transpose of a distributed slab. `s` is this rank's slab S(i,j,a,b), b in its columns, a over 1 .. v.
+      !! On return t(i,j,a,bl) = S(j,i,b,a) for every a in 1 .. v and every column bl (virtual b) of this rank, where
+      !! S(j,i,b,a) is element (j,i,b,al) of the slab of owner(a): rank q sends S_q(:,:,B_r,B_q) to r, the sub-slab of its
+      !! slab whose third index runs over r's columns and whose fourth over its own, and r transposes the occupied pair
+      !! and puts it at a = its columns of q. So t is again a slab of this rank; S + t is symmetric under
+      !! (i,j,a,b) <-> (j,i,b,a). `s` and `t` must be different arrays. At N = 1 it is a local transpose. Collective at
+      !! N > 1: N - 1 pairwise steps, ~o^2 nb_r nb_q doubles each.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      real(dp), intent(inout), contiguous, target :: s(:, :, :, :)
+      real(dp), intent(inout), contiguous, target :: t(:, :, :, :)
+      type(error_t), intent(out) :: status
+
+      type(request_t), allocatable :: reqs(:)
+      integer :: nranks, rank, d, dest, src, k, kk, nreq, no, nv, nbr
+      integer(int64) :: ns, nr, no8, nv8, nbr8
+
+      if (.not. usable(ex, comm, status)) return
+      if (.not. slab_shape_ok(ex, s, status, "s")) return
+      if (.not. slab_shape_ok(ex, t, status, "t")) return
+      nranks = ex%lay%nranks
+      rank = ex%rank
+      no = ex%lay%no
+      nv = ex%lay%nv
+      nbr = ex%lay%nb(rank)
+      no8 = no
+      nv8 = nv
+      nbr8 = nbr
+      ! the own block pairs: a and b both in this rank's columns
+      do k = 1, 2
+         do kk = 1, 2
+            call kernel_transpose_self(no8, nv8, nbr8, int(ex%lay%width(rank, k), int64), &
+                                       int(ex%lay%edge(ex%lay%block_index(rank, k)), int64), col0(ex, rank, k), &
+                                       int(ex%lay%width(rank, kk), int64), &
+                                       int(ex%lay%edge(ex%lay%block_index(rank, kk)), int64), col0(ex, rank, kk), s, t)
+         end do
+      end do
+      do d = 1, nranks - 1
+         dest = mod(rank + d, nranks)
+         src = mod(rank - d + nranks, nranks)
+         ! S(:,:,B_dest,B_rank) to dest; local layout (o o, nb_dest, nb_rank)
+         do k = 1, 2
+            call kernel_pack_block(no8*no8, nv8, nbr8, int(ex%lay%nb(dest), int64), int(ex%lay%width(dest, k), int64), &
+                                 int(ex%lay%edge(ex%lay%block_index(dest, k)), int64), col0(ex, dest, k), s, ex%sbuf)
+         end do
+         ns = no8*no8*ex%lay%nb(dest)*nbr8
+         nr = no8*no8*nbr8*ex%lay%nb(src)
+         if (.not. ex%direct .and. ns > 0) then
+            !$acc update self(ex%sbuf(1:ns))
+         end if
+         if (ns > 0) then
+            call rccsd_xfer_post_array(comm, ex%direct, int(ns), ex%sbuf, dest, TAG_TRANS, reqs, nreq)
+         else
+            nreq = 0
+         end if
+         if (nr > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nr), ex%rbuf, src, TAG_TRANS)
+         do k = 1, 2
+            call kernel_scatter_block(no8, nv8, nbr8, int(ex%lay%nb(src), int64), int(ex%lay%width(src, k), int64), &
+                                    int(ex%lay%edge(ex%lay%block_index(src, k)), int64), col0(ex, src, k), ex%rbuf, t)
+         end do
+         if (nreq > 0) call rccsd_xfer_wait_array(reqs, nreq)
+      end do
+   end subroutine rccsd_exch_transpose
+
+   function col0(ex, r, k) result(c)
+      !! The local column (1-based) of the first virtual of rank r's k-th block
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: r, k
+      integer(int64) :: c
+
+      c = 1
+      if (k == 2) c = 1 + ex%lay%width(r, 1)
+   end function col0
+
+   subroutine rccsd_exch_packed_reduce(comm, ex, part, status)
+      !! Reduce-scatter of a packed vector by owned segment. Every rank holds a FULL-length packed partial `part`
+      !! (nhalf = N (N + 1)/2 doubles, N = o v). On return the positions of this rank's two blocks (layout
+      !! `packed_first/last`) of `part` hold, in ring order (module header), the sum over all ranks of the partials'
+      !! values there; the other positions are left unspecified (they still hold the rank's partial). Collective at
+      !! N > 1: N - 1 pairwise steps of the owner's two segments, ~nhalf / N doubles each.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      real(dp), intent(inout), contiguous, target :: part(:)
+      type(error_t), intent(out) :: status
+
+      type(request_t), allocatable :: reqs1(:), reqs2(:)
+      integer :: nranks, rank, d, dest, src, k, nreq1, nreq2
+      integer(int64) :: nhalf
+      integer(int64) :: f(2), l(2), fd(2), ld(2)
+
+      if (.not. usable(ex, comm, status)) return
+      nhalf = ex%lay%nhalf()
+      if (size(part, kind=int64) /= nhalf) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed partial is not o v (o v + 1)/2 long")
+         return
+      end if
+      nranks = ex%lay%nranks
+      rank = ex%rank
+      do k = 1, 2
+         f(k) = ex%lay%packed_first(rank, k)
+         l(k) = ex%lay%packed_last(rank, k)
+      end do
+      do d = 1, nranks - 1
+         dest = mod(rank + d, nranks)
+         src = mod(rank - d + nranks, nranks)
+         do k = 1, 2
+            fd(k) = ex%lay%packed_first(dest, k)
+            ld(k) = ex%lay%packed_last(dest, k)
+         end do
+         if (.not. ex%direct) then
+            if (ld(1) >= fd(1)) then
+               !$acc update self(part(fd(1):ld(1)))
+            end if
+            if (ld(2) >= fd(2)) then
+               !$acc update self(part(fd(2):ld(2)))
+            end if
+         end if
+         nreq1 = 0
+         nreq2 = 0
+         if (ld(1) >= fd(1)) then
+            call rccsd_xfer_post_array(comm, ex%direct, int(ld(1) - fd(1) + 1), part(fd(1):ld(1)), dest, &
+                                       TAG_REDUCE + 1, reqs1, nreq1)
+         end if
+         if (ld(2) >= fd(2)) then
+            call rccsd_xfer_post_array(comm, ex%direct, int(ld(2) - fd(2) + 1), part(fd(2):ld(2)), dest, &
+                                       TAG_REDUCE + 2, reqs2, nreq2)
+         end if
+         do k = 1, 2
+            if (l(k) < f(k)) cycle
+            call rccsd_xfer_recv_array(comm, ex%direct, int(l(k) - f(k) + 1), ex%rbuf, src, TAG_REDUCE + k)
+            call kernel_add_seg(l(k) - f(k) + 1, f(k), nhalf, ex%rbuf, part)
+         end do
+         if (nreq1 > 0) call rccsd_xfer_wait_array(reqs1, nreq1)
+         if (nreq2 > 0) call rccsd_xfer_wait_array(reqs2, nreq2)
+      end do
+   end subroutine rccsd_exch_packed_reduce
+
+   subroutine rccsd_exch_packed_allgather(comm, ex, packed, status)
+      !! Every rank's two packed segments (positions of its blocks, in place in `packed`, nhalf doubles) to every other
+      !! rank's `packed`, which on return holds the whole vector. A ring of N - 1 steps: step s passes the segments of
+      !! rank - s on to rank + 1 and takes those of rank - s - 1 from rank - 1, straight into their place, so no buffer
+      !! and (N - 1)/N of the vector per rank. Collective at N > 1.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      real(dp), intent(inout), contiguous, target :: packed(:)
+      type(error_t), intent(out) :: status
+
+      type(request_t), allocatable :: reqs1(:), reqs2(:)
+      integer :: nranks, rank, s, hold, from, k, left, right, nreq1, nreq2
+      integer(int64) :: fs(2), ls(2), fr(2), lr(2)
+
+      if (.not. usable(ex, comm, status)) return
+      if (size(packed, kind=int64) /= ex%lay%nhalf()) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
+         return
+      end if
+      nranks = ex%lay%nranks
+      rank = ex%rank
+      right = mod(rank + 1, nranks)
+      left = mod(rank - 1 + nranks, nranks)
+      do s = 0, nranks - 2
+         hold = rccsd_layout_ring_holder(rank, nranks, s)
+         from = rccsd_layout_ring_holder(rank, nranks, s + 1)
+         do k = 1, 2
+            fs(k) = ex%lay%packed_first(hold, k)
+            ls(k) = ex%lay%packed_last(hold, k)
+            fr(k) = ex%lay%packed_first(from, k)
+            lr(k) = ex%lay%packed_last(from, k)
+         end do
+         ! at step 0 the rank's own segments are the device's; after that they came in through rccsd_xfer_recv_array, which on the
+         ! host path leaves the host copy current too
+         if (.not. ex%direct .and. s == 0) then
+            if (ls(1) >= fs(1)) then
+               !$acc update self(packed(fs(1):ls(1)))
+            end if
+            if (ls(2) >= fs(2)) then
+               !$acc update self(packed(fs(2):ls(2)))
+            end if
+         end if
+         nreq1 = 0
+         nreq2 = 0
+         if (ls(1) >= fs(1)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(1) - fs(1) + 1), packed(fs(1):ls(1)), right, &
+                                             TAG_GATHER + 1, reqs1, nreq1)
+         if (ls(2) >= fs(2)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(2) - fs(2) + 1), packed(fs(2):ls(2)), right, &
+                                             TAG_GATHER + 2, reqs2, nreq2)
+         do k = 1, 2
+            if (lr(k) >= fr(k)) call rccsd_xfer_recv_array(comm, ex%direct, int(lr(k) - fr(k) + 1), packed(fr(k):lr(k)), left, &
+                                                TAG_GATHER + k)
+         end do
+         if (nreq1 > 0) call rccsd_xfer_wait_array(reqs1, nreq1)
+         if (nreq2 > 0) call rccsd_xfer_wait_array(reqs2, nreq2)
+      end do
+   end subroutine rccsd_exch_packed_allgather
+
+   subroutine rccsd_exch_packed_to_slab(ex, packed, slab, status)
+      !! Local. The whole packed vector (after `rccsd_exch_packed_allgather`) to this rank's slab: slab(i,j,a,b) for its
+      !! columns b is the packed value of the pair p = (i,a), q = (j,b), at p + q (q - 1)/2 when p <= q and else the pair
+      !! (q, p) -- the element of the owner of a. So a pair-symmetric t2 comes back whole from its packed half.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in) :: packed(:)
+      real(dp), intent(inout), contiguous :: slab(:, :, :, :)
+      type(error_t), intent(out) :: status
+
+      integer :: k
+      integer(int64) :: nhalf
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      nhalf = ex%lay%nhalf()
+      if (.not. slab_shape_ok(ex, slab, status, "slab")) return
+      if (size(packed, kind=int64) /= nhalf) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
+         return
+      end if
+      do k = 1, 2
+         call kernel_packed_to_slab(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
+                                    int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
+                                    int(ex%lay%nb(ex%rank), int64), nhalf, packed, slab)
+      end do
+   end subroutine rccsd_exch_packed_to_slab
+
+   subroutine rccsd_exch_slab_to_packed(ex, slab, packed, status)
+      !! Local. This rank's slab to its two packed segments: packed(p + q (q - 1)/2) = slab(i,j,a,b) for p = (i,a) <=
+      !! q = (j,b), b in its columns (the positions `packed_first/last` of its blocks, every one of them). The other
+      !! positions of `packed` are not touched.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in) :: slab(:, :, :, :)
+      real(dp), intent(inout), contiguous :: packed(:)
+      type(error_t), intent(out) :: status
+
+      integer :: k
+      integer(int64) :: nhalf
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      nhalf = ex%lay%nhalf()
+      if (.not. slab_shape_ok(ex, slab, status, "slab")) return
+      if (size(packed, kind=int64) /= nhalf) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
+         return
+      end if
+      do k = 1, 2
+         call kernel_slab_to_packed(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
+                                    int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
+                                    int(ex%lay%nb(ex%rank), int64), nhalf, slab, packed)
+      end do
+   end subroutine rccsd_exch_slab_to_packed
+
+   !
+   ! the kernels: one flattened index each, items are pure `routine seq` with explicit-shape dummies
+   !
+
+   subroutine kernel_copy(n, x, y)
+      !! y(1:n) = x(1:n)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         y(t) = x(t)
+      end do
+   end subroutine kernel_copy
+
+   subroutine kernel_pack_block(o2, v, nbr, nbd, w, g0, lc0, s, sbuf)
+      !! sbuf(ij, lc0 + y - 1, al) = s(ij, g0 + y, al), y = 1 .. w: the third-index block b = g0 + 1 .. g0 + w of the
+      !! slab s (o2, v, nbr) into columns lc0 .. of the (o2, nbd, nbr) send buffer
+      integer(int64), intent(in) :: o2, v, nbr, nbd, w, g0, lc0
+      real(dp), intent(in) :: s(o2*v*nbr)
+      real(dp), intent(inout) :: sbuf(o2*nbd*nbr)
+      integer(int64) :: t
+
+      do concurrent(t=1:o2*w*nbr)
+         call pack_block_item(TRC_DC_INDEX(t), o2, v, nbr, nbd, w, g0, lc0, s, sbuf)
+      end do
+   end subroutine kernel_pack_block
+
+   pure subroutine pack_block_item(t, o2, v, nbr, nbd, w, g0, lc0, s, sbuf)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o2, v, nbr, nbd, w, g0, lc0
+      real(dp), intent(in) :: s(o2*v*nbr)
+      real(dp), intent(inout) :: sbuf(o2*nbd*nbr)
+      integer(int64) :: r, ij, y, al
+
+      r = t - 1
+      ij = mod(r, o2) + 1
+      r = r/o2
+      y = mod(r, w) + 1
+      al = r/w + 1
+      sbuf(ij + o2*((lc0 + y - 2) + nbd*(al - 1))) = s(ij + o2*((g0 + y - 1) + v*(al - 1)))
+   end subroutine pack_block_item
+
+   subroutine kernel_scatter_block(o, v, nbr, nbs, w, g0, lc0, rbuf, t3)
+      !! t3(i, j, g0 + x, bl) = rbuf(j, i, bl, lc0 + x - 1), x = 1 .. w: the sender's sub-slab rbuf (o o, nbr, nbs),
+      !! transposed in the occupied pair, into the third-index block g0 + 1 .. g0 + w of the slab t3 (o o, v, nbr)
+      integer(int64), intent(in) :: o, v, nbr, nbs, w, g0, lc0
+      real(dp), intent(in) :: rbuf(o*o*nbr*nbs)
+      real(dp), intent(inout) :: t3(o*o*v*nbr)
+      integer(int64) :: t
+
+      do concurrent(t=1:o*o*w*nbr)
+         call scatter_block_item(TRC_DC_INDEX(t), o, v, nbr, nbs, w, g0, lc0, rbuf, t3)
+      end do
+   end subroutine kernel_scatter_block
+
+   pure subroutine scatter_block_item(t, o, v, nbr, nbs, w, g0, lc0, rbuf, t3)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, nbr, nbs, w, g0, lc0
+      real(dp), intent(in) :: rbuf(o*o*nbr*nbs)
+      real(dp), intent(inout) :: t3(o*o*v*nbr)
+      integer(int64) :: r, i, j, x, bl, o2
+
+      o2 = o*o
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      x = mod(r, w) + 1
+      bl = r/w + 1
+      t3(i + o*(j - 1) + o2*((g0 + x - 1) + v*(bl - 1))) = rbuf(j + o*(i - 1) + o2*((bl - 1) + nbr*(lc0 + x - 2)))
+   end subroutine scatter_block_item
+
+   subroutine kernel_transpose_self(o, v, nbr, wa, ga, la, wb, gb, lb, s, t3)
+      !! t3(i, j, ga + x, lb + y - 1) = s(j, i, gb + y, la + x - 1), x = 1 .. wa, y = 1 .. wb: the part of the
+      !! transpose whose a and b are both this rank's, a in the block (ga, la) and b in the block (gb, lb)
+      integer(int64), intent(in) :: o, v, nbr, wa, ga, la, wb, gb, lb
+      real(dp), intent(in) :: s(o*o*v*nbr)
+      real(dp), intent(inout) :: t3(o*o*v*nbr)
+      integer(int64) :: t
+
+      do concurrent(t=1:o*o*wa*wb)
+         call transpose_self_item(TRC_DC_INDEX(t), o, v, nbr, wa, ga, la, wb, gb, lb, s, t3)
+      end do
+   end subroutine kernel_transpose_self
+
+   pure subroutine transpose_self_item(t, o, v, nbr, wa, ga, la, wb, gb, lb, s, t3)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, nbr, wa, ga, la, wb, gb, lb
+      real(dp), intent(in) :: s(o*o*v*nbr)
+      real(dp), intent(inout) :: t3(o*o*v*nbr)
+      integer(int64) :: r, i, j, x, y, o2
+
+      o2 = o*o
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      x = mod(r, wa) + 1
+      y = r/wa + 1
+      t3(i + o*(j - 1) + o2*((ga + x - 1) + v*(lb + y - 2))) = s(j + o*(i - 1) + o2*((gb + y - 1) + v*(la + x - 2)))
+   end subroutine transpose_self_item
+
+   subroutine kernel_add_seg(n, first, nhalf, rbuf, part)
+      !! part(first + t - 1) += rbuf(t), t = 1 .. n
+      integer(int64), intent(in) :: n, first, nhalf
+      real(dp), intent(in) :: rbuf(n)
+      real(dp), intent(inout) :: part(nhalf)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         part(first + t - 1) = part(first + t - 1) + rbuf(t)
+      end do
+   end subroutine kernel_add_seg
+
+   subroutine kernel_packed_to_slab(o, v, w, g0, lc0, nbr, nhalf, packed, slab)
+      !! slab(i, j, a, lc0 + y - 1) = the packed value of the pair (i,a), (j, g0 + y), y = 1 .. w, for every i, j, a
+      integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, nhalf
+      real(dp), intent(in) :: packed(nhalf)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: t
+
+      do concurrent(t=1:o*o*v*w)
+         call packed_to_slab_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, nhalf, packed, slab)
+      end do
+   end subroutine kernel_packed_to_slab
+
+   pure subroutine packed_to_slab_item(t, o, v, w, g0, lc0, nbr, nhalf, packed, slab)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, w, g0, lc0, nbr, nhalf
+      real(dp), intent(in) :: packed(nhalf)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: r, i, j, a, y, p, q, lo, hi
+
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      a = mod(r, v) + 1
+      y = r/v + 1
+      p = i + o*(a - 1)
+      q = j + o*(g0 + y - 1)
+      lo = min(p, q)
+      hi = max(p, q)
+      slab(i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2))) = packed(lo + hi*(hi - 1)/2)
+   end subroutine packed_to_slab_item
+
+   subroutine kernel_slab_to_packed(o, v, w, g0, lc0, nbr, nhalf, slab, packed)
+      !! packed(p + q (q - 1)/2) = slab(i, j, a, lc0 + y - 1) for p = (i,a) <= q = (j, g0 + y), y = 1 .. w
+      integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, nhalf
+      real(dp), intent(in) :: slab(o*o*v*nbr)
+      real(dp), intent(inout) :: packed(nhalf)
+      integer(int64) :: t
+
+      do concurrent(t=1:o*o*v*w)
+         call slab_to_packed_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, nhalf, slab, packed)
+      end do
+   end subroutine kernel_slab_to_packed
+
+   pure subroutine slab_to_packed_item(t, o, v, w, g0, lc0, nbr, nhalf, slab, packed)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, w, g0, lc0, nbr, nhalf
+      real(dp), intent(in) :: slab(o*o*v*nbr)
+      real(dp), intent(inout) :: packed(nhalf)
+      integer(int64) :: r, i, j, a, y, p, q
+
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      a = mod(r, v) + 1
+      y = r/v + 1
+      p = i + o*(a - 1)
+      q = j + o*(g0 + y - 1)
+      if (p <= q) packed(p + q*(q - 1)/2) = slab(i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2)))
+   end subroutine slab_to_packed_item
+
+end module trc_rccsd_exch

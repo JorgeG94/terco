@@ -41,6 +41,9 @@ module trc_rccsd_xfer
    public :: trc_rccsd_xfer_t
    public :: rccsd_xfer_amps_down, rccsd_xfer_ladder_up, rccsd_xfer_ladder_in
    public :: rccsd_xfer_amps_bytes, rccsd_xfer_ladder_bytes
+   public :: rccsd_xfer_pack, rccsd_xfer_unpack
+   ! the message layer, shared with trc_rccsd_exch (the layout's exchanges): the same device-direct / host paths
+   public :: rccsd_xfer_send_array, rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array, MSG_CHUNK
 
    type :: trc_rccsd_xfer_t
       !! The staging array of the packed half, on the host and the device
@@ -162,9 +165,9 @@ contains
             if (.not. active(f + 1)) cycle
             call send_host(comm, size(amps%t1), amps%t1, f, TAG_T1)
             if (symmetric) then
-               call send_array(comm, xf%direct, xf%nhalf, xf%stage, f, TAG_T2)
+               call rccsd_xfer_send_array(comm, xf%direct, xf%nhalf, xf%stage, f, TAG_T2)
             else
-               call send_array(comm, xf%direct, size(amps%t2), amps%t2, f, TAG_T2)
+               call rccsd_xfer_send_array(comm, xf%direct, size(amps%t2), amps%t2, f, TAG_T2)
             end if
          end do
          return
@@ -172,10 +175,10 @@ contains
       call recv_host(comm, size(amps%t1), amps%t1, 0, TAG_T1)
       !$acc update device(amps%t1)
       if (symmetric) then
-         call recv_array(comm, xf%direct, xf%nhalf, xf%stage, 0, TAG_T2)
+         call rccsd_xfer_recv_array(comm, xf%direct, xf%nhalf, xf%stage, 0, TAG_T2)
          call kernel_unpack(no, nv, xf%nhalf, xf%stage, amps%t2)
       else
-         call recv_array(comm, xf%direct, size(amps%t2), amps%t2, 0, TAG_T2)
+         call rccsd_xfer_recv_array(comm, xf%direct, size(amps%t2), amps%t2, 0, TAG_T2)
       end if
    end subroutine rccsd_xfer_amps_down
 
@@ -192,12 +195,12 @@ contains
          if (.not. xf%direct) then
             !$acc update self(xf%stage)
          end if
-         call send_array(comm, xf%direct, xf%nhalf, xf%stage, 0, TAG_LADDER)
+         call rccsd_xfer_send_array(comm, xf%direct, xf%nhalf, xf%stage, 0, TAG_LADDER)
       else
          if (.not. xf%direct) then
             !$acc update self(h)
          end if
-         call send_array(comm, xf%direct, size(h), h, 0, TAG_LADDER)
+         call rccsd_xfer_send_array(comm, xf%direct, size(h), h, 0, TAG_LADDER)
       end if
    end subroutine rccsd_xfer_ladder_up
 
@@ -212,10 +215,10 @@ contains
       real(dp), intent(inout) :: whole(:)
 
       if (symmetric) then
-         call recv_array(comm, xf%direct, xf%nhalf, xf%stage, source, TAG_LADDER)
+         call rccsd_xfer_recv_array(comm, xf%direct, xf%nhalf, xf%stage, source, TAG_LADDER)
          call kernel_unpack_add(xf%no, xf%nv, xf%nhalf, xf%stage, h)
       else
-         call recv_array(comm, xf%direct, size(h), whole, source, TAG_LADDER)
+         call rccsd_xfer_recv_array(comm, xf%direct, size(h), whole, source, TAG_LADDER)
          call kernel_add(size(h), whole, h)
       end if
    end subroutine rccsd_xfer_ladder_in
@@ -244,7 +247,7 @@ contains
       call recv(comm, x, n, source, tag)
    end subroutine recv_host
 
-   subroutine send_array(comm, direct, n, x, dest, tag)
+   subroutine rccsd_xfer_send_array(comm, direct, n, x, dest, tag)
       !! x(1:n), already in the form the path needs (the device array when `direct`, else its host copy brought up to
       !! date by the caller), to `dest` in MSG_CHUNK pieces. The sends are posted non-blocking and waited for before
       !! returning, as RI-MP2's ring does.
@@ -256,6 +259,21 @@ contains
       type(request_t), allocatable :: reqs(:)
       integer :: nreq
 
+      call rccsd_xfer_post_array(comm, direct, n, x, dest, tag, reqs, nreq)
+      call rccsd_xfer_wait_array(reqs, nreq)
+   end subroutine rccsd_xfer_send_array
+
+   subroutine rccsd_xfer_post_array(comm, direct, n, x, dest, tag, reqs, nreq)
+      !! The posting half of `rccsd_xfer_send_array`: x(1:n) to `dest` in MSG_CHUNK pieces, non-blocking. `reqs(1:nreq)` are the
+      !! requests; the caller receives (or does its other work) and then calls `rccsd_xfer_wait_array` before x is reused. A ring
+      !! or an all-to-all step posts its send first, so no order of ranks can deadlock.
+      type(comm_t), intent(in) :: comm
+      logical, intent(in) :: direct
+      integer, intent(in) :: n, dest, tag
+      real(dp), intent(inout), target :: x(n)
+      type(request_t), allocatable, intent(out) :: reqs(:)
+      integer, intent(out) :: nreq
+
       nreq = int((int(n, int64) + MSG_CHUNK - 1)/MSG_CHUNK)
       allocate (reqs(max(nreq, 1)))
       if (direct) then
@@ -265,10 +283,17 @@ contains
       else
          call post_host(comm, n, x, dest, tag, reqs)
       end if
-      if (nreq > 0) call waitall(reqs(1:nreq))
-   end subroutine send_array
+   end subroutine rccsd_xfer_post_array
 
-   subroutine recv_array(comm, direct, n, x, source, tag)
+   subroutine rccsd_xfer_wait_array(reqs, nreq)
+      !! Waits for the nreq requests `rccsd_xfer_post_array` returned
+      type(request_t), intent(inout) :: reqs(:)
+      integer, intent(in) :: nreq
+
+      if (nreq > 0) call waitall(reqs(1:nreq))
+   end subroutine rccsd_xfer_wait_array
+
+   subroutine rccsd_xfer_recv_array(comm, direct, n, x, source, tag)
       !! n doubles from `source` into the device array x (`direct`) or into its host copy, then to the device
       type(comm_t), intent(in) :: comm
       logical, intent(in) :: direct
@@ -283,7 +308,7 @@ contains
          call take_host(comm, n, x, source, tag)
          !$acc update device(x)
       end if
-   end subroutine recv_array
+   end subroutine rccsd_xfer_recv_array
 
    subroutine post_host(comm, n, x, dest, tag, reqs)
       type(comm_t), intent(in) :: comm
@@ -354,6 +379,26 @@ contains
          k = k + m
       end do
    end subroutine take_dev
+
+   subroutine rccsd_xfer_pack(no, nv, x, packed)
+      !! The pack the transfers and the layout's packed segments use: packed(p + q (q - 1)/2) = x(i,j,a,b) for
+      !! p = (i,a) <= q = (j,b), `packed` of N (N + 1)/2, N = o v. The one definition, so a test can compare the
+      !! layout's segment offsets with the positions it writes.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: x(no*no*nv*nv)
+      real(dp), intent(out) :: packed(*)
+
+      call kernel_pack(no, nv, (no*nv)*(no*nv + 1)/2, x, packed)
+   end subroutine rccsd_xfer_pack
+
+   subroutine rccsd_xfer_unpack(no, nv, packed, x)
+      !! The inverse: x(i,j,a,b) = x(j,i,b,a) = the packed value of the pair
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: packed(*)
+      real(dp), intent(out) :: x(no*no*nv*nv)
+
+      call kernel_unpack(no, nv, (no*nv)*(no*nv + 1)/2, packed, x)
+   end subroutine rccsd_xfer_unpack
 
    subroutine kernel_pack(no, nv, nhalf, x, packed)
       !! ---------------------------------------------------------------------

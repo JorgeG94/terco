@@ -104,6 +104,28 @@ if(TERCO_ENABLE_MPI)
                                                            TIMEOUT 600)
 endif()
 
+# The exchanges of the distributed RI-CCSD layout (src/post_hf/ccsd/trc_rccsd_exch.F90): ring pass, slab transpose, packed
+# reduce-scatter and allgather, each bitwise against a reference every rank rebuilds from per-rank data (the program's own
+# header). Built everywhere, registered with MPI on the rank counts rccsd_mpi uses: the exchanges are rank-count generic and
+# make no use of a GPU beyond the buffers they are given.
+add_executable(rccsd_exch_mpi rccsd_exch_mpi.F90)
+target_compile_definitions(rccsd_exch_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_exch_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_exch_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_exch_nps 1 2)
+  else()
+    set(_rccsd_exch_nps 1 2 3 4)
+  endif()
+  foreach(np ${_rccsd_exch_nps})
+    add_test(NAME terco/rccsd_exch_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_exch_mpi>)
+    set_tests_properties(terco/rccsd_exch_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                TIMEOUT 120)
+  endforeach()
+endif()
+
 # The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
 add_executable(demo_makefp demo_makefp.F90)
 target_compile_definitions(demo_makefp PRIVATE ${TERCO_TEST_DEFS})

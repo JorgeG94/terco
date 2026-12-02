@@ -190,6 +190,11 @@ target_link_libraries(check_rccsd_diis PRIVATE test-drive::test-drive)
 terco_add_check(check_rccsd_xfer check_rccsd_xfer.F90)
 target_link_libraries(check_rccsd_xfer PRIVATE test-drive::test-drive)
 
+# The split of the RI-CCSD amplitudes by virtual index over the ranks (src/post_hf/ccsd/trc_rccsd_layout.F90): blocks,
+# owners, balance and the packed segments against the positions the real pack writes. One process, no MPI.
+terco_add_check(check_rccsd_layout check_rccsd_layout.F90)
+target_link_libraries(check_rccsd_layout PRIVATE test-drive::test-drive)
+
 # Woooo, Wvoov and Wvovo (src/post_hf/ccsd/trc_rccsd_w.F90) at the same FIXED
 # amplitudes against the same references, plus independent host einsum loops. Same SKIP guard.
 terco_add_check(check_rccsd_w check_rccsd_w.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
