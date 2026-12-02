@@ -31,9 +31,9 @@ module check_cli_rccsd_suite
    !!     same budget succeeds (the reference routine has no budget), and --cc-triples tiled and ijk give pyscf's (T);
    !!     the routine is always named, so the case means the same in a host build and in a device build;
    !!   - --silent prints the summary but not the iteration table;
-   !!   - each refusal: --rimp2, a functional, --uhf, --grad, --hessian, --opt, an ECP, the --cc-* options without
+   !!   - each refusal: --rimp2, a functional, --grad, --hessian, --opt, an ECP, the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
-   !!     reason on the error stream.
+   !!     reason on the error stream. (--uhf and an odd electron count run the open-shell RI-CCSD: check_cli_uccsd.)
    !!
    !! Arguments: the terco executable and a scratch directory. A build whose density-fitting ceilings are below
    !! the cc-pVDZ / cc-pVDZ-RIFIT shells prints SKIP. A test-drive suite.
@@ -728,8 +728,6 @@ contains
       call setup()
       call refused(error, COMMON//' --riccsd --rimp2', 'r_rimp2', "cannot be combined")
       call refused(error, COMMON//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
-      call refused(error, COMMON//' --riccsd-t --uhf 2', 'r_uhf', "--uhf 2 asks for unpaired electrons")
-      call refused(error, COMMON//' --riccsd-t -c 1', 'r_charge', "check --charge")
       call refused(error, COMMON//' --riccsd --grad', 'r_grad', "has no gradient")
       call refused(error, COMMON//' --riccsd --hessian', 'r_hessian', "has no gradient")
       call refused(error, COMMON//' --riccsd --opt', 'r_opt', "has no gradient")

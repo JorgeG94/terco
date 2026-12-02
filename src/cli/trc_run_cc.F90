@@ -1,13 +1,16 @@
 submodule (trc_run) trc_run_cc
-   !! The CLI side of closed-shell RI-CCSD and RI-CCSD(T) (`--riccsd`,
-   !! `--riccsd-t`, `--cc-*`): the options, what the method refuses before any
-   !! work, and the call into the library (bodies of `trc_run`). Over MPI ranks
-   !! every rank runs these together (the library shares the (T) and gives every
-   !! rank the same result); the report and the JSON come from rank 0 as for the
-   !! rest of the CLI.
+   !! The CLI side of RI-CCSD and RI-CCSD(T) (`--riccsd`, `--riccsd-t`,
+   !! `--cc-*`): the options, what the method refuses before any work, and the
+   !! call into the library (bodies of `trc_run`). A closed shell runs on an RHF
+   !! reference and the closed-shell solver; an open shell (`--uhf N`, or an odd
+   !! electron count) on the UHF reference and the open-shell solver, on one rank.
+   !! Over MPI ranks every rank runs these together (the library shares the (T)
+   !! of a closed shell and gives every rank the same result); the report and the
+   !! JSON come from rank 0 as for the rest of the CLI.
    use pic_strings, only: to_string
    use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd, &
-                       trc_rccsd_energy, trc_rccsd_dimensions, trc_energy, TRC_ERR_NOCONV
+                       trc_rccsd_energy, trc_rccsd_dimensions, trc_rccsd_spin_energies, trc_rccsd_spin_dimensions, &
+                       trc_energy, TRC_ERR_NOCONV
    implicit none
 
    ! An option as the user met it: the flag, and the TOML key that gives the same setting. Literals, so that no
@@ -85,6 +88,7 @@ contains
       character(len=:), allocatable :: sval
       real(dp) :: gib
       logical :: any_option
+      integer :: nalpha, nbeta
 
       r%cc_triples = r%cli%is_set("riccsd-t")
       r%cc = r%cli%is_set("riccsd") .or. r%cc_triples
@@ -101,19 +105,21 @@ contains
                                           "energy of the same reference is part of the --riccsd report")
       if (len(r%func) > 0) call run_die(r, "--riccsd needs a Hartree-Fock reference; --func "//r%func// &
                                     " is a Kohn-Sham one (a double hybrid has its own MP2 part)")
-      if (r%uhf /= 0) then
-         if (r%cli%is_set("uhf")) then
-            call run_die(r, "--riccsd is closed-shell only; --uhf "//to_string(r%uhf)//" asks for unpaired electrons")
-         else
-            call run_die(r, "--riccsd is closed-shell only; the "//to_string(r%nelec)//" electrons of this molecule "// &
-                         "(charge "//to_string(r%chrg)//") cannot all be paired: check --charge")
-         end if
-      end if
       if (r%grad .or. r%hessian .or. r%opt) call run_die(r, "--riccsd has no gradient: it cannot be combined with "// &
                                                       "--grad, --hessian or --opt")
       if (r%ecp_core > 0) call run_die(r, "--riccsd does not support an effective core potential")
-      if (nfrozen >= r%nelec/2) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves no correlated orbital: this "// &
-                                         "molecule has "//to_string(r%nelec/2)//" occupied orbitals")
+      ! r%uhf unpaired electrons, all alpha (the SCF's own rule): a closed shell has nalpha = nbeta = nelec/2
+      nalpha = (r%nelec + r%uhf)/2
+      nbeta = (r%nelec - r%uhf)/2
+      if (nfrozen >= nalpha) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves no correlated orbital: this "// &
+                                          "molecule has "//to_string(nalpha)//" occupied orbitals")
+      if (r%uhf /= 0) then
+         if (nfrozen >= nbeta) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves the beta spin of this open "// &
+                                            "shell no correlated orbital (it has "//to_string(nbeta)// &
+                                            " occupied); a spin without one is not supported yet")
+         if (r%nranks > 1) call run_die(r, "--riccsd on an open shell (--uhf "//to_string(r%uhf)//") runs on one "// &
+                                        "rank only; this run has "//to_string(r%nranks))
+      end if
       if (len(r%pcm) > 0 .and. r%rank0) then
          call global_logger%warning("--riccsd over a --pcm reference: the correlation is computed on the orbitals of "// &
                                     "the solvated SCF and has no solvent response of its own (as --rimp2)")
@@ -145,6 +151,9 @@ contains
          call run_check(r, N_LADDER)
          r%cc_ladder = ladder_code(sval)
          if (r%cc_ladder < 0) call run_die(r, N_LADDER//" must be auto, assembled or direct, got '"//trim(sval)//"'")
+         if (r%uhf /= 0 .and. r%cc_ladder /= 0) call run_die(r, N_LADDER//" assembled and direct are closed-shell "// &
+                                                          "ladders; an open shell (--uhf "//to_string(r%uhf)// &
+                                                          ") runs its own chunked ladder: use auto")
       end if
       if (r%cli%is_set("cc-triples")) then
          if (.not. r%cc_triples) call run_die(r, N_TRIPLES//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")
@@ -153,6 +162,10 @@ contains
          r%cc_triples_routine = triples_code(sval)
          if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled or ijk, got '"// &
                                                     trim(sval)//"'")
+         if (r%uhf /= 0 .and. r%cc_triples_routine >= 2) call run_die(r, N_TRIPLES//" tiled and ijk are closed-shell "// &
+                                                                    "routines; an open shell (--uhf "// &
+                                                                    to_string(r%uhf)//") has auto (the device "// &
+                                                                    "routine) and reference")
          if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2)) then
             call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &
                          " ranks the (T) is shared by ijk only (auto picks it)")
@@ -226,7 +239,7 @@ contains
       !! the summary and the JSON say so before the run ends with a failure status. A (T) that failed after a
       !! converged CCSD is kept the same way (`r%cc_t_failed`): the CCSD energies are still a result.
       type(run_t), intent(inout) :: r
-      integer(c_int) :: status, rc, flag_converged, flag_triples
+      integer(c_int) :: status, rc, flag_converged, flag_triples, flag_open
 
       status = trc_run_rccsd(r%h)
       call keep_message(r)
@@ -243,6 +256,13 @@ contains
       end if
       rc = trc_rccsd_dimensions(r%h, r%cc_nfrozen, r%cc_nactive, r%cc_nvirtual, r%cc_naux)
       call run_api(r, rc)
+      rc = trc_rccsd_spin_dimensions(r%h, r%cc_nactive_spin(1), r%cc_nactive_spin(2), r%cc_nvirtual_spin(1), &
+                                     r%cc_nvirtual_spin(2))
+      call run_api(r, rc)
+      rc = trc_rccsd_spin_energies(r%h, flag_open, r%cc_e_mp2_spin(1), r%cc_e_mp2_spin(2), r%cc_e_mp2_spin(3), &
+                                   r%cc_e_t_spin(1), r%cc_e_t_spin(2), r%cc_e_t_spin(3), r%cc_e_t_spin(4))
+      call run_api(r, rc)
+      r%cc_open = flag_open /= 0
       r%cc_ran = .true.
       r%cc_converged = flag_converged /= 0
       r%cc_has_triples = flag_triples /= 0

@@ -1374,6 +1374,16 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
   set_tests_properties(terco/check_cli_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
   unset(_cli_rccsd_workdir)
+  # The open-shell RI-CCSD(T) through the CLI (an odd electron count, --uhf N): the JSON, box and summary against
+  # pyscf's DF-UCCSD(T), the exit statuses, the open-shell refusals and closed-shell water unchanged -- see
+  # check_cli_uccsd.F90's own header.
+  set(_cli_uccsd_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_uccsd_work)
+  terco_add_check(check_cli_uccsd check_cli_uccsd.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_uccsd_workdir})
+  target_link_libraries(check_cli_uccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies
+                        terco_uccsd_ref_energies)
+  set_tests_properties(terco/check_cli_uccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+  unset(_cli_uccsd_workdir)
   # The symmetry keywords through the CLI (--symmetry, --symmetry-tol,
   # --irrep-nelec, the TOML keys): HOCl symmetry=auto against pyscf's electrons
   # per irrep and energy and against a symmetry-off run on the symmetrised

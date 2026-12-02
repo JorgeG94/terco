@@ -65,7 +65,14 @@ contains
       end if
       call global_logger%info("   basis            : "//r%basis_path)
       if (r%rimp2 .or. r%cc) call global_logger%info("   auxiliary basis  : "//r%aux_path)
-      if (r%cc) call global_logger%info("   correlation      : "//trim(merge("RI-CCSD(T)", "RI-CCSD   ", r%cc_triples)))
+      if (r%cc) then
+         if (r%uhf /= 0) then
+            call global_logger%info("   correlation      : "//trim(merge("RI-CCSD(T)", "RI-CCSD   ", r%cc_triples))// &
+                                    " (open shell, UHF reference)")
+         else
+            call global_logger%info("   correlation      : "//trim(merge("RI-CCSD(T)", "RI-CCSD   ", r%cc_triples)))
+         end if
+      end if
       ! The AO space itself (spherical or Cartesian) is not known until the
       ! basis is loaded, below -- `summary`'s own "AO basis" line reports
       ! it, for every run, once it is.
@@ -290,12 +297,31 @@ contains
          call cc_text_row("ri-ccsd converged", "NO, NOT CONVERGED")
       end if
       call cc_count_row("ri-ccsd frozen core", r%cc_nfrozen)
-      call cc_count_row("ri-ccsd active occ.", r%cc_nactive)
-      call cc_count_row("ri-ccsd virtuals", r%cc_nvirtual)
+      if (r%cc_open) then
+         ! the spaces of each spin, and the spin parts the RI-MP2 rows of the summary have (same and opposite spin)
+         ! and the (T) spin cases
+         call cc_count_row("ri-ccsd active occ. a", r%cc_nactive_spin(1))
+         call cc_count_row("ri-ccsd active occ. b", r%cc_nactive_spin(2))
+         call cc_count_row("ri-ccsd virtuals a", r%cc_nvirtual_spin(1))
+         call cc_count_row("ri-ccsd virtuals b", r%cc_nvirtual_spin(2))
+      else
+         call cc_count_row("ri-ccsd active occ.", r%cc_nactive)
+         call cc_count_row("ri-ccsd virtuals", r%cc_nvirtual)
+      end if
       call cc_count_row("ri-ccsd auxiliary", r%cc_naux)
       call cc_row("ri-mp2 correlation", r%cc_e_mp2)
+      if (r%cc_open) then
+         call cc_row("ri-mp2 opposite spin", r%cc_e_mp2_spin(3))
+         call cc_row("ri-mp2 same spin", r%cc_e_mp2_spin(1) + r%cc_e_mp2_spin(2))
+      end if
       call cc_row("ri-ccsd correlation", r%cc_e_ccsd)
       if (r%cc_has_triples) call cc_row("ri-ccsd (t) correction", r%cc_e_t)
+      if (r%cc_has_triples .and. r%cc_open) then
+         call cc_row("ri-ccsd (t) aaa", r%cc_e_t_spin(1))
+         call cc_row("ri-ccsd (t) bbb", r%cc_e_t_spin(2))
+         call cc_row("ri-ccsd (t) aab", r%cc_e_t_spin(3))
+         call cc_row("ri-ccsd (t) abb", r%cc_e_t_spin(4))
+      end if
       if (r%cc_converged) then
          call cc_row("ri-ccsd total energy", r%etot + r%cc_e_ccsd)
          if (r%cc_has_triples) call cc_row("ri-ccsd(t) total", r%etot + r%cc_e_ccsd + r%cc_e_t)
