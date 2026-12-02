@@ -106,23 +106,48 @@ contains
    end subroutine build_ints
 
    subroutine test_denominator(error)
+      !! The denominator is pair-symmetric to the bit and the old order is not. The sensitivity check (that the test can tell the
+      !! two orders apart) does not lean on the random number generator's resolution: a generator that returns few mantissa
+      !! bits makes every sum of the four energies exact, so (e_i + e_j) - (e_a + e_b) and ((e_i + e_j) - e_a) - e_b agree
+      !! and a random-only check cannot see a difference (nvfortran's `random_number` did that on the GPU build). The inputs
+      !! here are made to have 53 random bits, and one set is built so that the two orders differ in IEEE arithmetic: with
+      !! eps = epsilon(1), (1 + 3 eps/4) rounds to 1 + eps, so (1 + 3 eps/4) - (1 + 3 eps/4) is 0 and
+      !! ((1 + 3 eps/4) - 1) - 3 eps/4 is eps/4. The function must give exactly 0 there: a compiler that reassociated the
+      !! denominator into the old order (nvfortran without -Kieee may rearrange expressions) would give eps/4 and the
+      !! slabs of the two owners of a pair would no longer agree to the bit.
       type(error_type), allocatable, intent(out) :: error
-      real(dp) :: e(4), x
+      real(dp) :: e(4), r1(4), r2(4), r3(4), x, old, t, w(4)
       integer :: n, differs
       logical :: sym
 
       sym = .true.
       differs = 0
       do n = 1, 20000
-         call random_number(e)
-         e = 4.0_dp*(e - 0.5_dp)
+         call random_number(r1)
+         call random_number(r2)
+         call random_number(r3)
+         e = 4.0_dp*(r1 - 0.5_dp) + 2.0_dp**(-26)*(r2 - 0.5_dp) + 2.0_dp**(-52)*(r3 - 0.5_dp)
          x = rccsd_slab_denominator(e(1), e(2), e(3), e(4))
          sym = sym .and. x == rccsd_slab_denominator(e(2), e(1), e(4), e(3))
-         if (x /= ((e(1) + e(2)) - e(3)) - e(4)) differs = differs + 1
+         t = e(1) + e(2)
+         t = t - e(3)
+         old = t - e(4)
+         if (x /= old) differs = differs + 1
       end do
       call check(error, sym, "(e_i + e_j) - (e_a + e_b) is bitwise symmetric under the pair exchange")
       if (allocated(error)) return
-      call check(error, differs > 0, "the old order differs from it for some inputs (so the test could tell them apart)")
+      ! the set that differs in IEEE arithmetic, whatever the generator does
+      w = [1.0_dp, 0.75_dp*epsilon(1.0_dp), 1.0_dp, 0.75_dp*epsilon(1.0_dp)]
+      x = rccsd_slab_denominator(w(1), w(2), w(3), w(4))
+      t = w(1) + w(2)
+      t = t - w(3)
+      old = t - w(4)
+      call check(error, x == 0.0_dp, "the denominator of (1 + 3 eps/4) twice is exactly 0: it is not evaluated in the old order")
+      if (allocated(error)) return
+      call check(error, old /= x, "the old order differs from it on that set (so this test can tell the orders apart; if "// &
+                 "this fails the compiler reassociates the reference expression)")
+      if (allocated(error)) return
+      call check(error, differs > 0, "the old order differs from it for some random inputs of 53 random bits")
    end subroutine test_denominator
 
    subroutine test_slab_update(error)
