@@ -195,6 +195,14 @@ terco_add_check(check_uccsd_run check_uccsd_run.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_uccsd_run PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
 set_tests_properties(terco/check_uccsd_run PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The (T) correction of open-shell RI-CCSD(T) (src/post_hf/ccsd/trc_uccsd_triples*.F90): the device routine and the
+# host reference against pyscf's E_T_FIXED (uccsd_ints_*.ref, gen_uccsd_ints) for NH2, HO2 and triplet O2, against
+# each other per spin case at fixed and perturbed amplitudes, water through both spins against the restricted (T),
+# the tile and slice-cache plans, the device memory check, the empty spin cases and the refusals. Same SKIP guard.
+terco_add_check(check_uccsd_triples check_uccsd_triples.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_uccsd_triples PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
+set_tests_properties(terco/check_uccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # tau, Foo, Fvv, Fov, Loo, Lvv, the energy functional and the MP2 amplitudes
 # (src/post_hf/ccsd/trc_rccsd_inter.F90) at FIXED amplitudes against the same
 # references (gen_rccsd_ints), plus independent host loops. Same SKIP guard.
