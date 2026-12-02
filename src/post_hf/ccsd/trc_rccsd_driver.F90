@@ -93,10 +93,18 @@ module trc_rccsd_driver
    !!          symmetric), which receives it into a staging array and adds it on its device with a kernel; nothing comes
    !!          back (step RCCSD_ST_REDUCE). The symmetrising kernel at the end of each rank's passes is applied BEFORE the
    !!          transfer: it is linear, so the sum is the same, and a one-rank run (no transfer) is bitwise as it was;
-   !!       5. rank 0 adds the ladder to t2, applies the denominators and forms the new amplitudes and the step;
+   !!       5. rank 0 adds the ladder to t2, applies the denominators and forms the new amplitudes and the step.
+   !!          THE SLAB FORM replaces 2 to 5 (and the packing of step 6) whenever the DIIS history is distributed
+   !!          (`result%slab_amps`; trc_rccsd_update, SLABS, and trc_rccsd_slab): the new t2 is never whole on any rank. Every
+   !!          rank forms S for its own last virtual index b (the base, terms A and B, Woooo's tau term, Lvv and Loo, after the
+   !!          partial sums); the partial ladders, as packed upper triangles, are summed ONTO THEIR OWNERS instead of sent to
+   !!          rank 0; rank 0, which holds W, sends each owner its columns of the ring terms; the transpose exchange gives
+   !!          each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact. Rank 0 then no longer
+   !!          holds the new t2 (`newamps%t2` is freed) and its pack1 shrinks to a slab;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
    !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
-   !!          order and scatters each rank's segment; every rank pushes its segment, the inner products are summed over the
+   !!          order and scatters each rank's segment (in the slab form every rank forms its segments from its slab, no
+   !!          scatter); every rank pushes its segment, the inner products are summed over the
    !!          ranks (one allreduce, and one MAX for the step), every rank solves the same small system and extrapolates its
    !!          segment; the segments are allgathered, and every rank unpacks the next amplitudes. A run whose amplitudes
    !!          lack the symmetry, or without a history, keeps the whole history on rank 0, which alone does the DIIS (the
@@ -151,7 +159,7 @@ module trc_rccsd_driver
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
                             rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
-   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
+   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
                                rccsd_report_compute_seconds
@@ -230,6 +238,7 @@ module trc_rccsd_driver
       integer :: nfrozen = 0
       integer :: diis_restarts = 0       !! DIIS breakdowns (singular or non-finite B)
       logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
+      logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
       !! e_singles + e_doubles at the last iterate (the last finite one if a NaN
@@ -277,7 +286,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 10
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 11
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -509,7 +518,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%finite), real(res%iterations, dp), &
                                                   real(res%no, dp), real(res%nv, dp), real(res%naux, dp), &
                                                   real(res%nfrozen, dp), real(res%diis_restarts, dp), &
-                                                  merge(1.0_dp, 0.0_dp, res%diis_distributed)]
+                                                  merge(1.0_dp, 0.0_dp, res%diis_distributed), &
+                                                  merge(1.0_dp, 0.0_dp, res%slab_amps)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -543,6 +553,7 @@ contains
       res%nfrozen = nint(f(8))
       res%diis_restarts = nint(f(9))
       res%diis_distributed = f(10) > 0.5_dp
+      res%slab_amps = f(11) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -694,6 +705,7 @@ contains
       state%result%t1_diagnostic = sqrt(sum(state%amps%t1**2)/(2.0_dp*real(state%ints%no, dp)))
       state%result%diis_restarts = work%diis%restarts
       state%result%diis_distributed = work%dd%active
+      state%result%slab_amps = work%upd%slab_t2
    end subroutine stages_finish
 
    subroutine stages_setup(opts, la, state, work, use_start, go)
@@ -874,6 +886,15 @@ contains
          end if
       end if
       if (opts%dd_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
+      ! the new t2 as slabs (trc_rccsd_slab) goes with the distributed history: its exchanges and slabs, or the old scheme.
+      ! Under the run's own free memory: `dd_free_cap` is the history's test hook alone
+      if (.not. failed) then
+         call work%upd%slab_enable(state%ints, ok)
+         if (.not. ok) then
+            failed = .true.
+            why = "rank "//to_string(opts%comm%rank())//": "//work%upd%status%get_message()
+         end if
+      end if
    end subroutine dd_setup
 
    function is_multi(opts) result(multi)
@@ -956,6 +977,8 @@ contains
          ! a rank that could not (memory) sends every rank back to the old scheme, agreed
          anyone = rccsd_mpi_agree_text(opts%comm, text, dd_failed)
          if (anyone) then
+            call work%upd%slab_disable()
+            call work%upd%status%clear()
             call work%diis%release()
             call work%dd%release()
             call work%dd%status%clear()
@@ -964,6 +987,10 @@ contains
                                           "); the first rank keeps the whole history")
                call diis_setup(opts, state, work, state%ints%no, state%ints%nv)
             end if
+         else
+            ! every rank holds its slabs: the unsplit new t2 and the first rank's o^2 v^2 term buffer are not needed
+            call work%upd%slab_commit()
+            if (lead) call work%newamps%drop_t2()
          end if
       end if
       call agree_refusal(opts%comm, state%result)
@@ -1225,7 +1252,16 @@ contains
       extrapolated = .false.
       ! the first iteration of the history is the first rank's, carried to every rank at the setup (`dd%diis_start`)
       keep = it >= work%dd%diis_start
-      if (lead) then
+      if (work%upd%slab_t2) then
+         ! the new t2 is a slab on every rank: each forms its own segments, nothing is packed on the first rank and scattered
+         if (lead) then
+            call rccsd_ddiis_push_slab(work%dd, work%diis, la, state%amps, work%newamps%t1, work%upd%t2s, &
+                                       work%upd%t2t(:, :, :, 1:work%upd%slab%ncol), keep)
+         else
+            call rccsd_ddiis_push_slab(work%dd, work%diis, la, state%amps, state%amps%t1, work%upd%t2s, &
+                                       work%upd%t2t(:, :, :, 1:work%upd%slab%ncol), keep)
+         end if
+      else if (lead) then
          call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, work%newamps, keep)
       else
          call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, state%amps, keep)

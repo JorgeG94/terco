@@ -134,6 +134,7 @@ module trc_rccsd_inter
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
+      procedure :: drop_t2 => amps_drop_t2
    end type trc_rccsd_amps_t
 
    type :: trc_rccsd_inter_t
@@ -176,6 +177,8 @@ module trc_rccsd_inter
    contains
       procedure :: init => scratch_init
       procedure :: alloc_front => scratch_alloc_front
+      procedure :: alloc_replicated => scratch_alloc_replicated
+      procedure :: shrink_pack1 => scratch_shrink_pack1
       procedure :: release => scratch_release
    end type trc_rccsd_scratch_t
 
@@ -217,20 +220,37 @@ contains
       this%nv = 0
    end subroutine amps_release
 
+   subroutine amps_drop_t2(this)
+      !! Frees t2 on both sides and keeps t1: for the rank that no longer holds its new t2 whole (trc_rccsd_slab). Safe
+      !! on an empty type and when t2 is already gone
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (allocated(this%t2)) then
+         !$acc exit data delete(this%t2)
+         deallocate (this%t2)
+      end if
+   end subroutine amps_drop_t2
+
    subroutine amps_push(this)
-      !! Host copy to device
+      !! Host copy to device (t2 too when it is held)
       class(trc_rccsd_amps_t), intent(inout) :: this
 
       if (.not. allocated(this%t1)) return
-      !$acc update device(this%t1, this%t2)
+      !$acc update device(this%t1)
+      if (allocated(this%t2)) then
+         !$acc update device(this%t2)
+      end if
    end subroutine amps_push
 
    subroutine amps_pull(this)
-      !! Device copy to host
+      !! Device copy to host (t2 too when it is held)
       class(trc_rccsd_amps_t), intent(inout) :: this
 
       if (.not. allocated(this%t1)) return
-      !$acc update self(this%t1, this%t2)
+      !$acc update self(this%t1)
+      if (allocated(this%t2)) then
+         !$acc update self(this%t2)
+      end if
    end subroutine amps_pull
 
    subroutine inter_init(this, no, nv)
@@ -416,6 +436,54 @@ contains
          error stop "trc_rccsd_inter: alloc_front: no such array"
       end select
    end subroutine scratch_alloc_front
+
+   subroutine scratch_alloc_replicated(this, ints, ok)
+      !! A follower's scratch (`lean`) gains what the first rank's holds and the replicated terms of the slab update read
+      !! (trc_rccsd_slab): lam (o^3 v), n1 and bovp (o v naux each) and u (naux), built as `init` builds them. `ok` false,
+      !! with `status`, when they do not fit the free device memory; nothing is allocated then. Not collective.
+      class(trc_rccsd_scratch_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical, intent(out) :: ok
+
+      integer :: no, nv, naux
+
+      ok = .false.
+      call this%status%clear()
+      if (this%stamp == 0 .or. .not. allocated(this%lov)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: alloc_replicated before init")
+         return
+      end if
+      if (allocated(this%lam)) then
+         ok = .true.
+         return
+      end if
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the replicated work arrays (o "//to_string(no)//", v "// &
+                                   to_string(nv)//", naux "//to_string(naux)//")", &
+                                   8_int64*(int(no, int64)*no*no*nv + 2_int64*no*nv*naux + naux))) return
+      allocate (this%lam(no*no*no*nv), this%n1(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
+      !$acc enter data create(this%lam)
+      !$acc enter data create(this%n1, this%bovp, this%u)
+      call kernel_pack_lam(no, nv, ints%ooov, this%lam)
+      call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
+      ok = .true.
+   end subroutine scratch_alloc_replicated
+
+   subroutine scratch_shrink_pack1(this, n)
+      !! pack1 becomes n doubles (the slab's o^2 v ncol): the o^2 v^2 the first rank's scratch was made with is not needed
+      !! once its T2 terms live on a slab. Its contents are not kept. Under its own name on both sides.
+      class(trc_rccsd_scratch_t), intent(inout) :: this
+      integer(int64), intent(in) :: n
+
+      if (allocated(this%pack1)) then
+         !$acc exit data delete(this%pack1)
+         deallocate (this%pack1)
+      end if
+      allocate (this%pack1(n))
+      !$acc enter data create(this%pack1)
+   end subroutine scratch_shrink_pack1
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type

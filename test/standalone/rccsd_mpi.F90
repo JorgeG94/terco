@@ -80,6 +80,7 @@ module rccsd_mpi_cases
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
    use trc_rccsd_dist, only: rccsd_dist_amps
+   use trc_rccsd_mpi, only: rccsd_mpi_sum
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule
@@ -223,6 +224,7 @@ contains
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
+             (state%result%slab_amps .eqv. (comm%size() > 1)) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
              abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR .and. abs(state%result%e_t - refs%e_t) < TOL_T .and. &
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
@@ -467,7 +469,8 @@ contains
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
                 (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. &
-                                                       (VAR_ODD(k) < 2 .or. (VAR_ODD(k) == 4 .and. .not. fallback))))
+                                                       (VAR_ODD(k) < 2 .or. (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
+                (state%result%slab_amps .eqv. state%result%diis_distributed)
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
@@ -608,6 +611,114 @@ contains
       end do
       call newamps%release()
    end subroutine iteration_failure_case
+
+   subroutine slab_update_case(comm, state, la, ok)
+      !! One iteration over the ranks in the SLAB form (trc_rccsd_slab; `slab_enable`, `slab_commit`, then `step` on rank 0 and
+      !! `follow` on the others), from the converged `state` of every rank: the ranks' slabs of the new t2, put together
+      !! (the columns are disjoint, so the sum is exact), must be
+      !!   - BITWISE pair-exact, t2n(i,j,a,b) == t2n(j,i,b,a), on every rank: the owner of b and the owner of a add the same
+      !!     two numbers (the ladder reduced onto its owners, the rings sent from rank 0, the transpose exchange);
+      !!   - the new t2 of the whole update on rank 0 (no communicator), and the new t1, to 1e-13.
+      !! A transpose that lost one off-diagonal block, a ring slab sent to the wrong owner, or a ladder column summed onto the
+      !! wrong rank fails the first and the second.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_linalg_t), intent(inout) :: la
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_update_t) :: upd, ref
+      type(trc_rccsd_amps_t) :: newamps, whole
+      type(trc_rccsd_ladder_options_t) :: lopts
+      integer, allocatable :: lo(:), hi(:)
+      real(dp), allocatable :: full(:, :, :, :), flat(:)
+      integer :: rank, n, no, nv, nb, bl, b, i, j, a, nbad
+      logical :: good, enabled
+      real(dp) :: gap, gap1
+
+      rank = comm%rank()
+      n = comm%size()
+      if (n < 2) return
+      no = state%ints%no
+      nv = state%ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      allocate (lo(n), hi(n))
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
+      call upd%set_share(comm, rank == 0, lo, hi)
+      ! a rank without the device memory for its slabs refuses (the last one, a test-hook cap on it alone): `slab_enable` says so
+      ! there and only there, and `slab_disable` leaves nothing allocated, which is what the driver's agreed fallback runs
+      if (rank == n - 1) call device_memory_set_cap(1000_int64)
+      call upd%slab_enable(state%ints, enabled)
+      call device_memory_set_cap(0_int64)
+      good = enabled .eqv. (rank /= n - 1)
+      if (rank == n - 1) good = good .and. upd%status%has_error()
+      good = all_ranks(comm, good .and. (all_ranks(comm, enabled) .eqv. .false.))
+      call upd%slab_disable()
+      good = good .and. .not. allocated(upd%t2s) .and. .not. allocated(upd%t2t) .and. .not. upd%slab_t2
+      good = all_ranks(comm, good)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, a rank without the memory for its slabs refuses, nothing is left allocated: ", good
+      ok = ok .and. good
+      call upd%slab_enable(state%ints, enabled)
+      good = all_ranks(comm, enabled)
+      if (.not. good) then
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, the slab form could not be enabled: ", good
+         ok = .false.
+         call upd%release()
+         return
+      end if
+      call upd%slab_commit()
+      if (rank == 0) then
+         call newamps%init(no, nv)
+         call newamps%drop_t2()
+         call upd%step(state%ints, state%amps, newamps, la)
+      else
+         call upd%follow(state%ints, state%amps, la)
+      end if
+      good = .not. upd%agreed_stop .and. .not. upd%status%has_error()
+      ! this rank's columns of the new t2 into the whole array, summed over the ranks
+      allocate (full(no, no, nv, nv))
+      full = 0.0_dp
+      nb = upd%slab%ncol
+      !$acc update self(upd%t2s)
+      do bl = 1, nb
+         full(:, :, :, upd%slab%global(bl)) = upd%t2s(:, :, :, bl)
+      end do
+      flat = reshape(full, [size(full)])
+      call rccsd_mpi_sum(comm, flat)
+      full = reshape(flat, shape(full))
+      nbad = 0
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  if (full(i, j, a, b) /= full(j, i, b, a)) nbad = nbad + 1
+               end do
+            end do
+         end do
+      end do
+      good = good .and. nbad == 0
+      gap = 0.0_dp
+      gap1 = 0.0_dp
+      if (rank == 0) then
+         call ref%init(state%ints, lopts)
+         call whole%init(no, nv)
+         call ref%step(state%ints, state%amps, whole, la)
+         call whole%pull()
+         call newamps%pull()
+         gap = maxval(abs(full - whole%t2))
+         gap1 = maxval(abs(newamps%t1 - whole%t1))
+         good = good .and. gap < 1.0e-13_dp .and. gap1 < 1.0e-13_dp
+         call whole%release()
+         call ref%release()
+         call newamps%release()
+      end if
+      good = all_ranks(comm, good)
+      call allreduce(comm, gap, op=MPI_MAX)
+      if (rank == 0) print "(a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j, the new t2 as slabs over ", n, &
+         " ranks: max |t2 - the whole update's| ", gap, ", |t1 ...| ", gap1, ", bitwise pair-exact on every rank: ", good
+      ok = ok .and. good
+      call upd%release()
+   end subroutine slab_update_case
 
    subroutine dist_amps_case(comm, state, la, ok)
       !! The amplitudes of iteration 1 to the ranks that need them (`rccsd_dist_amps`), on the converged `state` of every rank:
@@ -956,6 +1067,7 @@ contains
       if (.not. state%result%converged) error stop "rccsd_mpi: the converged run did not converge"
       call iteration_failure_case(comm, state, la, ok)
       call dist_amps_case(comm, state, la, ok)
+      call slab_update_case(comm, state, la, ok)
       if (nranks > 1) then
          ! a (T) routine one rank asks for differently: all refuse
          topts%device_routine = merge(RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, rank == nranks - 1)

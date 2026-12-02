@@ -3,9 +3,10 @@
 module trc_rccsd_exch
    !!
    !! The communication a distributed RI-CCSD iteration needs on top of trc_rccsd_layout's split of the amplitudes by
-   !! their last virtual index (design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, step 2). The iteration calls only the
-   !! segment scatter and allgather so far (the distributed DIIS, trc_rccsd_ddiis); every primitive is checked on its own
-   !! (test/standalone/rccsd_exch_mpi.F90).
+   !! their last virtual index (design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, step 2). The iteration calls the segment
+   !! allgather (the distributed DIIS, trc_rccsd_ddiis), the packed reduce, the upper-triangle add and the transpose (the slab
+   !! form of the update, trc_rccsd_update); the segment scatter only when the DIIS history is not formed from slabs. Every
+   !! primitive is checked on its own (test/standalone/rccsd_exch_mpi.F90).
    !!
    !!   rccsd_exch_ring_shift       a slab to rank + 1, the slab of rank - 1 in (RI-MP2's ring pass)
    !!   rccsd_exch_transpose        the pair transpose of a slab: T(i,j,a,b) = S(j,i,b,a) for the rank's own b
