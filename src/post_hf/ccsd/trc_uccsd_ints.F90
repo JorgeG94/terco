@@ -27,6 +27,13 @@ module trc_uccsd_ints
    !! (ij|ka) order.) Nothing with three or four virtual indices is formed: as in the restricted code,
    !! those contractions are to be done from b_ov and b_vv.
    !!
+   !! WHICH BLOCKS. The solver (trc_uccsd_update, _inter, _dress, _ladder) and the (T) (trc_uccsd_triples, _dev)
+   !! read the factors, ovov, ooov and the mixed ovov_ab, ooov_ab, ooov_ba only: they rebuild every dressed
+   !! (ij|ab) and (ij|kl) from the factors each iteration. So by default `build` forms only those, and oooo, oovv,
+   !! oooo_ab, oovv_ab and oovv_ba stay unallocated; `opts%all_blocks` forms them too (the checks probe them
+   !! against pyscf). The four o^2 v^2 blocks left out are 4 of the 7 the type would hold: at luciferin cc-pVDZ
+   !! (o 46, v 228 per spin, naux 1160) 3.5 GB of 8.2.
+   !!
    !! PIPELINE. trc_rccsd_ints's `cc_ints_fit` with both spins: the metric, its Cholesky factor and every
    !! block of (mu nu|P) are made once, the half transform takes the active orbitals of both spins side
    !! by side (alpha columns first), and each spin's three factors come out of it by its own strided
@@ -70,6 +77,9 @@ module trc_uccsd_ints
       integer :: nfrozen = 0    !! the lowest `nfrozen` orbitals OF EACH SPIN are left out of the correlation
       integer :: aux_block = 0  !! auxiliary functions per (mu nu|P) block; 0 means all at once (no number changes)
       logical :: has_ecp = .false.  !! the calculation carries an effective core potential: refused
+      logical :: all_blocks = .false.
+      !! also form oooo, oovv, oooo_ab, oovv_ab and oovv_ba, which neither the solver nor the (T) reads (module
+      !! header, WHICH BLOCKS)
    end type trc_uccsd_ints_options_t
 
    type :: trc_uccsd_spin_t
@@ -248,20 +258,23 @@ contains
       end if
    end subroutine uccsd_ints_check
 
-   pure function spin_block_bytes(no, nv) result(n)
-      !! Bytes of one spin's four dense blocks: oooo, ooov, oovv, ovov
+   pure function spin_block_bytes(no, nv, all_blocks) result(n)
+      !! Bytes of one spin's dense blocks: ooov and ovov, and oooo and oovv with `all_blocks`
       integer, intent(in) :: no, nv
+      logical, intent(in) :: all_blocks
       integer(int64) :: n
       integer(int64) :: o, v
 
       o = no
       v = nv
-      n = 8_int64*(o**4 + o**3*v + 2_int64*o*o*v*v)
+      n = 8_int64*(o**3*v + o*o*v*v)
+      if (all_blocks) n = n + 8_int64*(o**4 + o*o*v*v)
    end function spin_block_bytes
 
-   pure function mixed_block_bytes(noa, nva, nob, nvb) result(n)
-      !! Bytes of the six mixed blocks: (ij|KL), (ij|KA), (IJ|ka), (ij|AB), (IJ|ab), (ia|JB)
+   pure function mixed_block_bytes(noa, nva, nob, nvb, all_blocks) result(n)
+      !! Bytes of the mixed blocks: (ij|KA), (IJ|ka), (ia|JB), and (ij|KL), (ij|AB), (IJ|ab) with `all_blocks`
       integer, intent(in) :: noa, nva, nob, nvb
+      logical, intent(in) :: all_blocks
       integer(int64) :: n
       integer(int64) :: oa, va, ob, vb
 
@@ -269,7 +282,8 @@ contains
       va = nva
       ob = nob
       vb = nvb
-      n = 8_int64*(oa*oa*ob*ob + oa*oa*ob*vb + ob*ob*oa*va + oa*oa*vb*vb + ob*ob*va*va + oa*va*ob*vb)
+      n = 8_int64*(oa*oa*ob*vb + ob*ob*oa*va + oa*va*ob*vb)
+      if (all_blocks) n = n + 8_int64*(oa*oa*ob*ob + oa*oa*vb*vb + ob*ob*va*va)
    end function mixed_block_bytes
 
    subroutine spin_setup(sp, no, nv, naux, eps_o, eps_v)
@@ -293,44 +307,52 @@ contains
       !$acc enter data create(sp%b_oo, sp%b_ov, sp%b_vv)
    end subroutine spin_setup
 
-   subroutine spin_blocks(sp, naux, la)
-      !! One spin's four dense blocks from its factors, one GEMM each on the device (the caller times the piece and
-      !! counts the flops, `spin_block_flops`)
+   subroutine spin_blocks(sp, naux, la, all_blocks)
+      !! One spin's dense blocks from its factors, one GEMM each on the device: ooov and ovov, and oooo and oovv with
+      !! `all_blocks` (the caller times the piece and counts the flops, `spin_block_flops`)
       type(trc_uccsd_spin_t), intent(inout) :: sp
       integer, intent(in) :: naux
       type(trc_linalg_t), intent(inout) :: la
+      logical, intent(in) :: all_blocks
 
       integer :: no, nv
 
       no = sp%no
       nv = sp%nv
-      allocate (sp%oooo(no, no, no, no), sp%ooov(no, no, no, nv), sp%oovv(no, no, nv, nv), sp%ovov(no, nv, no, nv))
+      allocate (sp%ooov(no, no, no, nv), sp%ovov(no, nv, no, nv))
       ! zeroed on the host before the `update self` (trc_rccsd_ints: at the rank-four blocks)
-      sp%oooo = 0.0_dp
       sp%ooov = 0.0_dp
-      sp%oovv = 0.0_dp
       sp%ovov = 0.0_dp
-      !$acc enter data create(sp%oooo, sp%ooov, sp%oovv, sp%ovov)
-      call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, sp%b_oo, no*no, sp%b_oo, no*no, 0.0_dp, sp%oooo, no*no)
+      !$acc enter data create(sp%ooov, sp%ovov)
       call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, sp%b_oo, no*no, sp%b_ov, no*nv, 0.0_dp, sp%ooov, no*no)
-      call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, sp%b_oo, no*no, sp%b_vv, nv*nv, 0.0_dp, sp%oovv, no*no)
       call la%gemm("N", "T", no*nv, no*nv, naux, 1.0_dp, sp%b_ov, no*nv, sp%b_ov, no*nv, 0.0_dp, sp%ovov, no*nv)
+      !$acc update self(sp%ooov, sp%ovov)
+      if (.not. all_blocks) return
+      allocate (sp%oooo(no, no, no, no), sp%oovv(no, no, nv, nv))
+      sp%oooo = 0.0_dp
+      sp%oovv = 0.0_dp
+      !$acc enter data create(sp%oooo, sp%oovv)
+      call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, sp%b_oo, no*no, sp%b_oo, no*no, 0.0_dp, sp%oooo, no*no)
+      call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, sp%b_oo, no*no, sp%b_vv, nv*nv, 0.0_dp, sp%oovv, no*no)
+      !$acc update self(sp%oooo, sp%oovv)
    end subroutine spin_blocks
 
    subroutine spin_pull(sp)
-      !! Host copies of one spin's factors and blocks from the device (the host pages were touched at allocation)
+      !! Host copies of one spin's factors from the device (the host pages were touched at allocation; `spin_blocks`
+      !! brings its own blocks back)
       type(trc_uccsd_spin_t), intent(inout) :: sp
 
-      !$acc update self(sp%b_oo, sp%b_ov, sp%b_vv, sp%oooo, sp%ooov, sp%oovv, sp%ovov)
+      !$acc update self(sp%b_oo, sp%b_ov, sp%b_vv)
    end subroutine spin_pull
 
-   pure function spin_block_flops(no, nv, naux) result(f)
-      !! 2 m n k of `spin_blocks`' four GEMMs
+   pure function spin_block_flops(no, nv, naux, all_blocks) result(f)
+      !! 2 m n k of `spin_blocks`' GEMMs
       integer, intent(in) :: no, nv, naux
+      logical, intent(in) :: all_blocks
       integer(int64) :: f
 
-      f = rccsd_steps_gemm_flops(no*no, no*no, naux) + rccsd_steps_gemm_flops(no*no, no*nv, naux) + &
-          rccsd_steps_gemm_flops(no*no, nv*nv, naux) + rccsd_steps_gemm_flops(no*nv, no*nv, naux)
+      f = rccsd_steps_gemm_flops(no*no, no*nv, naux) + rccsd_steps_gemm_flops(no*nv, no*nv, naux)
+      if (all_blocks) f = f + rccsd_steps_gemm_flops(no*no, no*no, naux) + rccsd_steps_gemm_flops(no*no, nv*nv, naux)
    end function spin_block_flops
 
    subroutine uccsd_ints_build(ints, b, aux, pl, cmo, eps, la, opts)
@@ -373,7 +395,8 @@ contains
       fixed = 8_int64*(nacta + nactb)
       factors = 8_int64*naux*(int(noa, int64)*noa + int(noa, int64)*nva + int(nva, int64)*nva + &
                               int(nob, int64)*nob + int(nob, int64)*nvb + int(nvb, int64)*nvb)
-      blocks = spin_block_bytes(noa, nva) + spin_block_bytes(nob, nvb) + mixed_block_bytes(noa, nva, nob, nvb)
+      blocks = spin_block_bytes(noa, nva, opts%all_blocks) + spin_block_bytes(nob, nvb, opts%all_blocks) + &
+               mixed_block_bytes(noa, nva, nob, nvb, opts%all_blocks)
       if (.not. device_memory_fits(ints%status, "trc_uccsd_ints: the fitted integral blocks (alpha o "// &
                                    to_string(noa)//" v "//to_string(nva)//", beta o "//to_string(nob)//" v "// &
                                    to_string(nvb)//", "//to_string(naux)//" auxiliary functions)", &
@@ -400,24 +423,26 @@ contains
       deallocate (cact)
 
       call cc_ints_piece_on(la, "uccsd", RCCSD_ST_BLOCKS, tc)
-      call spin_blocks(ints%spin(UCCSD_ALPHA), naux, la)
-      call spin_blocks(ints%spin(UCCSD_BETA), naux, la)
-      call mixed_blocks(ints, la)
-      f = spin_block_flops(noa, nva, naux) + spin_block_flops(nob, nvb, naux) + &
-          rccsd_steps_gemm_flops(noa*noa, nob*nob, naux) + rccsd_steps_gemm_flops(noa*noa, nob*nvb, naux) + &
-          rccsd_steps_gemm_flops(nob*nob, noa*nva, naux) + rccsd_steps_gemm_flops(noa*noa, nvb*nvb, naux) + &
-          rccsd_steps_gemm_flops(nob*nob, nva*nva, naux) + rccsd_steps_gemm_flops(noa*nva, nob*nvb, naux)
+      call spin_blocks(ints%spin(UCCSD_ALPHA), naux, la, opts%all_blocks)
+      call spin_blocks(ints%spin(UCCSD_BETA), naux, la, opts%all_blocks)
+      call mixed_blocks(ints, la, opts%all_blocks)
+      f = spin_block_flops(noa, nva, naux, opts%all_blocks) + spin_block_flops(nob, nvb, naux, opts%all_blocks) + &
+          rccsd_steps_gemm_flops(noa*noa, nob*nvb, naux) + rccsd_steps_gemm_flops(nob*nob, noa*nva, naux) + &
+          rccsd_steps_gemm_flops(noa*nva, nob*nvb, naux)
+      if (opts%all_blocks) f = f + rccsd_steps_gemm_flops(noa*noa, nob*nob, naux) + &
+                               rccsd_steps_gemm_flops(noa*noa, nvb*nvb, naux) + rccsd_steps_gemm_flops(nob*nob, nva*nva, naux)
       call cc_ints_piece_off(ints%seconds, ints%flops, la, "uccsd", RCCSD_ST_BLOCKS, tc, f)
       call spin_pull(ints%spin(UCCSD_ALPHA))
       call spin_pull(ints%spin(UCCSD_BETA))
-      !$acc update self(ints%oooo_ab, ints%ooov_ab, ints%ooov_ba, ints%oovv_ab, ints%oovv_ba, ints%ovov_ab)
       ints%stamp = cc_ints_next_stamp()
    end subroutine uccsd_ints_build
 
-   subroutine mixed_blocks(ints, la)
-      !! The six mixed-spin blocks, one GEMM of an alpha and a beta factor each, on the device
+   subroutine mixed_blocks(ints, la, all_blocks)
+      !! The mixed-spin blocks, one GEMM of an alpha and a beta factor each, on the device, and their host copies:
+      !! ooov_ab, ooov_ba and ovov_ab, and oooo_ab, oovv_ab and oovv_ba with `all_blocks`
       type(trc_uccsd_ints_t), intent(inout) :: ints
       type(trc_linalg_t), intent(inout) :: la
+      logical, intent(in) :: all_blocks
 
       integer :: noa, nva, nob, nvb, naux
 
@@ -427,28 +452,32 @@ contains
          nob = sb%no
          nvb = sb%nv
          naux = ints%naux
-         allocate (ints%oooo_ab(noa, noa, nob, nob), ints%ooov_ab(noa, noa, nob, nvb), ints%ooov_ba(nob, nob, noa, nva))
-         allocate (ints%oovv_ab(noa, noa, nvb, nvb), ints%oovv_ba(nob, nob, nva, nva), ints%ovov_ab(noa, nva, nob, nvb))
+         allocate (ints%ooov_ab(noa, noa, nob, nvb), ints%ooov_ba(nob, nob, noa, nva), ints%ovov_ab(noa, nva, nob, nvb))
          ! zeroed on the host before the `update self` (trc_rccsd_ints: at the rank-four blocks)
-         ints%oooo_ab = 0.0_dp
          ints%ooov_ab = 0.0_dp
          ints%ooov_ba = 0.0_dp
-         ints%oovv_ab = 0.0_dp
-         ints%oovv_ba = 0.0_dp
          ints%ovov_ab = 0.0_dp
-         !$acc enter data create(ints%oooo_ab, ints%ooov_ab, ints%ooov_ba, ints%oovv_ab, ints%oovv_ba, ints%ovov_ab)
-         call la%gemm("N", "T", noa*noa, nob*nob, naux, 1.0_dp, sa%b_oo, noa*noa, sb%b_oo, nob*nob, 0.0_dp, &
-                      ints%oooo_ab, noa*noa)
+         !$acc enter data create(ints%ooov_ab, ints%ooov_ba, ints%ovov_ab)
          call la%gemm("N", "T", noa*noa, nob*nvb, naux, 1.0_dp, sa%b_oo, noa*noa, sb%b_ov, nob*nvb, 0.0_dp, &
                       ints%ooov_ab, noa*noa)
          call la%gemm("N", "T", nob*nob, noa*nva, naux, 1.0_dp, sb%b_oo, nob*nob, sa%b_ov, noa*nva, 0.0_dp, &
                       ints%ooov_ba, nob*nob)
+         call la%gemm("N", "T", noa*nva, nob*nvb, naux, 1.0_dp, sa%b_ov, noa*nva, sb%b_ov, nob*nvb, 0.0_dp, &
+                      ints%ovov_ab, noa*nva)
+         !$acc update self(ints%ooov_ab, ints%ooov_ba, ints%ovov_ab)
+         if (.not. all_blocks) return
+         allocate (ints%oooo_ab(noa, noa, nob, nob), ints%oovv_ab(noa, noa, nvb, nvb), ints%oovv_ba(nob, nob, nva, nva))
+         ints%oooo_ab = 0.0_dp
+         ints%oovv_ab = 0.0_dp
+         ints%oovv_ba = 0.0_dp
+         !$acc enter data create(ints%oooo_ab, ints%oovv_ab, ints%oovv_ba)
+         call la%gemm("N", "T", noa*noa, nob*nob, naux, 1.0_dp, sa%b_oo, noa*noa, sb%b_oo, nob*nob, 0.0_dp, &
+                      ints%oooo_ab, noa*noa)
          call la%gemm("N", "T", noa*noa, nvb*nvb, naux, 1.0_dp, sa%b_oo, noa*noa, sb%b_vv, nvb*nvb, 0.0_dp, &
                       ints%oovv_ab, noa*noa)
          call la%gemm("N", "T", nob*nob, nva*nva, naux, 1.0_dp, sb%b_oo, nob*nob, sa%b_vv, nva*nva, 0.0_dp, &
                       ints%oovv_ba, nob*nob)
-         call la%gemm("N", "T", noa*nva, nob*nvb, naux, 1.0_dp, sa%b_ov, noa*nva, sb%b_ov, nob*nvb, 0.0_dp, &
-                      ints%ovov_ab, noa*nva)
+         !$acc update self(ints%oooo_ab, ints%oovv_ab, ints%oovv_ba)
       end associate
    end subroutine mixed_blocks
 

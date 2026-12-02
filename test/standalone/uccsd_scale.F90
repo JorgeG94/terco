@@ -102,7 +102,7 @@ program uccsd_scale
    !! mode: "both" (default; a closed shell only: the restricted run, then the unrestricted one on the same RHF
    !! orbitals for both spins, and the energies compared), "u" (the unrestricted run alone; an open shell runs UHF),
    !! "r" (the restricted run alone). nfrozen: frozen orbitals per spin, -1 or absent for the cores of the atoms.
-   !! flags: "noT" (no (T)).
+   !! flags, any of: "noT" (no (T)), "all" (the unrestricted integrals with every block, `all_blocks`).
    !!
    !! Prints the dimensions, E_MP2, E_CCSD, E(T), the iterations, the solvers' step tables (verbose), the (T) time by
    !! part, and the device bytes the memory formulas of the headers predict. Lines "MARK <seconds of the day> <phase>"
@@ -260,6 +260,7 @@ program uccsd_scale
       uio%nalpha = nalpha
       uio%nbeta = nbeta
       uio%nfrozen = nfrozen
+      uio%all_blocks = index(flags, "all") > 0
       call uints%build(bas, aux, pl, cmo2, eps2, la, uio)
       if (uints%status%has_error()) error stop "uccsd_scale: "//uints%status%get_message()
       call mark("u ints end")

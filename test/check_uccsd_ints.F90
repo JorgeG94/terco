@@ -13,8 +13,9 @@ module check_uccsd_ints_suite
    !! Beside the anchors: UMP2 against terco's own unrestricted RI-MP2 on the same orbitals; water
    !! through the unrestricted type with the RHF orbitals for both spins against the restricted type
    !! (alpha = beta = restricted blocks, mixed = same-spin, UMP2 = RMP2, the energy functional at
-   !! nonzero t1); NH2 with and without a frozen core (the frozen-core blocks are sub-blocks); and
-   !! every refusal, each by its message.
+   !! nonzero t1); NH2 with and without a frozen core (the frozen-core blocks are sub-blocks); NH2 built with
+   !! the default options (only the blocks the solver and the (T) read, the same numbers, the rest never
+   !! allocated); and every refusal, each by its message.
    !!
    use pic_types, only: dp
    use pic_strings, only: to_string
@@ -52,8 +53,8 @@ module check_uccsd_ints_suite
    logical :: computed = .false.
    logical :: ok_case(NCASE, NUMOL)
    character(len=600) :: msg_case(NCASE, NUMOL)
-   logical :: ok_closed = .false., ok_frozen = .false., ok_refusals = .false.
-   character(len=600) :: msg_closed = "not run", msg_frozen = "not run", msg_refusals = "not run"
+   logical :: ok_closed = .false., ok_frozen = .false., ok_refusals = .false., ok_lean = .false.
+   character(len=600) :: msg_closed = "not run", msg_frozen = "not run", msg_refusals = "not run", msg_lean = "not run"
 
 contains
 
@@ -75,6 +76,7 @@ contains
                   new_unittest("o2 triplet: E(t1, t2) vs pyscf", o2_energy), &
                   new_unittest("water closed shell: unrestricted = restricted", closed_shell), &
                   new_unittest("nh2 frozen core: sub-blocks of the all-electron blocks", frozen_core), &
+                  new_unittest("nh2 default build: the solver's blocks only, the same numbers", lean_build), &
                   new_unittest("refusals: each by its message, nothing left allocated", refusals) &
                   ]
    end subroutine collect_check_uccsd_ints
@@ -156,6 +158,12 @@ contains
       call ensure_computed()
       call check(error, ok_frozen, trim(msg_frozen))
    end subroutine frozen_core
+
+   subroutine lean_build(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_lean, trim(msg_lean))
+   end subroutine lean_build
 
    subroutine refusals(error)
       type(error_type), allocatable, intent(out) :: error
@@ -383,6 +391,7 @@ contains
 
       if (im == 1) then
          call frozen_core_case()
+         call lean_case()
          call refusal_cases()
       end if
       call finish()
@@ -407,6 +416,7 @@ contains
          bopts%nbeta = nbeta
          bopts%nfrozen = nfrozen
          bopts%aux_block = aux_block
+         bopts%all_blocks = .true.
          call target%build(bas, aux, pl, res%cmo, res%eps, la, bopts)
          if (target%status%has_error()) error stop "check_uccsd_ints: build: "//target%status%get_message()
       end subroutine out_build
@@ -445,6 +455,39 @@ contains
          call say(ok_frozen, trim(msg_frozen))
          call all%release()
       end subroutine frozen_core_case
+
+      subroutine lean_case()
+         !! The default options form the factors, ooov, ovov and the mixed ooov and ovov blocks, bitwise those of the
+         !! full build (the same GEMMs), and leave oooo, oovv, oooo_ab, oovv_ab and oovv_ba unallocated
+         type(trc_uccsd_ints_t) :: lean
+         type(trc_uccsd_ints_options_t) :: lo
+         real(dp) :: d
+         logical :: absent
+         integer :: sp
+
+         lo%nalpha = nalpha
+         lo%nbeta = nbeta
+         lo%nfrozen = nfz
+         call lean%build(bas, aux, pl, res%cmo, res%eps, la, lo)
+         if (lean%status%has_error()) error stop "check_uccsd_ints: default build: "//lean%status%get_message()
+         d = max(maxval(abs(lean%ooov_ab - ints%ooov_ab)), maxval(abs(lean%ooov_ba - ints%ooov_ba)), &
+                 maxval(abs(lean%ovov_ab - ints%ovov_ab)))
+         absent = .not. (allocated(lean%oooo_ab) .or. allocated(lean%oovv_ab) .or. allocated(lean%oovv_ba))
+         do sp = 1, 2
+            d = max(d, maxval(abs(lean%spin(sp)%ooov - ints%spin(sp)%ooov)), &
+                    maxval(abs(lean%spin(sp)%ovov - ints%spin(sp)%ovov)), &
+                    maxval(abs(lean%spin(sp)%b_oo - ints%spin(sp)%b_oo)), &
+                    maxval(abs(lean%spin(sp)%b_ov - ints%spin(sp)%b_ov)), &
+                    maxval(abs(lean%spin(sp)%b_vv - ints%spin(sp)%b_vv)))
+            absent = absent .and. .not. (allocated(lean%spin(sp)%oooo) .or. allocated(lean%spin(sp)%oovv))
+         end do
+         ok_lean = d == 0.0_dp .and. absent .and. lean%stamp /= 0
+         msg_lean = label//"default build against the full one: max |difference| of the blocks it holds "// &
+                    to_string(d, "es9.2")//"; oooo, oovv and the mixed oooo, oovv "// &
+                    trim(merge("not allocated", "ALLOCATED    ", absent))
+         call say(ok_lean, trim(msg_lean))
+         call lean%release()
+      end subroutine lean_case
 
       subroutine refusal_cases()
          !! Each refusal returns its message and leaves nothing allocated; the energy refuses unbuilt integrals
@@ -573,6 +616,7 @@ contains
       uopts%nalpha = nocc
       uopts%nbeta = nocc
       uopts%nfrozen = 1
+      uopts%all_blocks = .true.
       call uints%build(bas, aux, pl, cmo2, eps2, la, uopts)
       if (uints%status%has_error()) error stop "check_uccsd_ints: unrestricted build: "//uints%status%get_message()
       no = rints%no
