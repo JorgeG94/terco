@@ -160,7 +160,8 @@ contains
       this%ztot = 0.0_dp
       this%pa = 0.0_dp
       this%pb = 0.0_dp
-      !$acc enter data copyin(this%ztot, this%pa, this%pb)
+      ! created, not copied: each is written on the device before it is read (the list at spin_init)
+      !$acc enter data create(this%ztot, this%pa, this%pb)
       this%stamp = ints%stamp
    end subroutine dress_init
 
@@ -197,8 +198,12 @@ contains
       w%fbar_oo = 0.0_dp
       w%fbar_vv = 0.0_dp
       w%m_oo = 0.0_dp
-      !$acc enter data copyin(w%goo, w%btoo, w%btvo, w%gvo, w%x, w%ut, w%bovp, w%z, w%bz_ov)
-      !$acc enter data copyin(w%fov, w%foo, w%fvv, w%fvo, w%fbar_oo, w%fbar_vv, w%m_oo)
+      ! Created, not copied: on the device every array is written before it is read, by a kernel that writes all of
+      ! it or a GEMM / GEMV with beta 0 (bovp below; goo, btoo, gvo, btvo, z, ztot in uccsd_dress_factors; pa, pb,
+      ! bz_ov, fov, foo, fvv, fvo in uccsd_dress_fock; x in the update's build_x; ut, fbar_vv, fbar_oo in
+      ! uccsd_dress_finish; m_oo in uccsd_dress_t1). The host copies stay zeroed for the host build, which uses them.
+      !$acc enter data create(w%goo, w%btoo, w%btvo, w%gvo, w%x, w%ut, w%bovp, w%z, w%bz_ov)
+      !$acc enter data create(w%fov, w%foo, w%fvv, w%fvo, w%fbar_oo, w%fbar_vv, w%m_oo)
       call kernel_pack_kxp(no, nv, naux, sp%b_ov, w%bovp)
    end subroutine spin_init
 

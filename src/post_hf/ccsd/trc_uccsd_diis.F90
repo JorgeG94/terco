@@ -197,20 +197,25 @@ contains
          if (.not. this%pinned) call global_logger%warning("trc_uccsd_diis: page-locking the host DIIS history "// &
                                                            "failed; it stays pageable, and its copies can be slow")
 #endif
-         !$acc enter data copyin(this%part, this%coef)
+         ! nothing on the device is read before a kernel or a copy writes it: created, not copied
+         !$acc enter data create(this%part, this%coef)
          return
       end if
       allocate (this%err(this%n, nslot), this%part(this%npart, NBLOCK), this%coef(nslot))
       this%err = 0.0_dp
       this%part = 0.0_dp
       this%coef = 0.0_dp
-      !$acc enter data copyin(this%err, this%part, this%coef)
+      ! Created, not copied: on the device an error column is written by `measure_step` before a dot reads it, a vector
+      ! column by `pack_vector` before the GEMM reads it, `comb` by that GEMM (beta 0), `part` by the step kernels and
+      ! `coef` by an `update device` before its GEMM. The host copies stay zeroed for the host build, where they are
+      ! the arrays the kernels use.
+      !$acc enter data create(this%err, this%part, this%coef)
       if (size >= 2) then
          allocate (this%vec(this%n, size), this%comb(this%n), this%overlap(size, size))
          this%vec = 0.0_dp
          this%comb = 0.0_dp
          this%overlap = 0.0_dp
-         !$acc enter data copyin(this%vec, this%comb)
+         !$acc enter data create(this%vec, this%comb)
       end if
    end subroutine diis_init
 
