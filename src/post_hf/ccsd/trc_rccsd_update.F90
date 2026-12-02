@@ -148,11 +148,21 @@
 ! zeros and the agreement of `ladder_over_ranks` stops them all. Round-off: the sums are added in the MPI library's order,
 ! so N ranks agree with one rank to round-off (the first rank's T1 and Woooo bases make a one-rank run's order the old one).
 !
+! FOLLOWER MEMORY, the ledger of the partial sums (doubles x 8 bytes; o = 24, v = 1002, naux = 2300, 4 ranks, ncol = 250
+! columns: U = o^2 v^2 = 4.63 GB). A follower keeps, for them, lov (o^2 v ncol, 1.16 GB = U/N), Woooo's buffer (o^4, 2.7 MB), the T1
+! sum (o v) and the energy partials; nothing else of its own. The arrays that are dead between the iterations' sums and
+! its ladder passes are LENT (`lend_front`, `return_front`, the way the first rank lends W's b1 and b2): pack1 and lq (o^2 v
+! ncol, 1.16 GB each, lq refilled from lov each time) and n1p (o v naux, 0.44 GB) and lamp (o^3 v, 0.11 GB, refilled from
+! ooov) are moved in from the ladder scratch's idle taut (U), bt (v^2 naux, 18.5 GB), cbuf, w2 and gmat, the first that fits
+! each (`donor`); one of its own is allocated only where none fits. Held the first way, before lending, a follower
+! carried 4.03 GB for them; lent, 1.16 GB. The first rank holds, besides what it did, lov and lq over its columns instead
+! of over all v (it lends lq's buffer from W's b2 as before).
+!
 ! `newamps` must not be `amps` (no check can see an alias; the result would be wrong).
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_update
-   use pic_types, only: dp, int64
+   use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
@@ -222,7 +232,13 @@ module trc_rccsd_update
       real(dp), allocatable :: wbuf(:)      !! (a follower) o^4, its partial Woooo, then the whole one after the allreduce
       real(dp), allocatable :: t1buf(:)     !! (a follower) o v, its partial T1 terms, then the sum
       real(dp), allocatable :: red(:)       !! host: what an allreduce of the partial sums carries
+      integer :: donor(4) = 0
+      !! (a follower over ranks) where pack1, lq, n1p and lamp live between the partial sums: 0 = an allocation of their own,
+      !! else the idle array of the ladder scratch `lend_front` moves in (1 taut, 2 bt, 3 cbuf, 4 w2, 5 gmat), chosen by size
+      logical :: lent = .false.  !! the donors are lent now (between `lend_front` and `return_front`)
    contains
+      procedure :: lend_front => update_lend_front
+      procedure :: return_front => update_return_front
       procedure :: init => update_init
       procedure :: release => update_release
       procedure :: step => update_step
@@ -295,7 +311,7 @@ contains
       if (only_ladder .and. .not. cut) then
          call this%scr%init(ints, tau_only=.true.)
       else if (cut) then
-         call this%scr%init(ints, slab=this%slab, lean=only_ladder)
+         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder)
       else
          call this%scr%init(ints)
       end if
@@ -322,19 +338,19 @@ contains
       this%nv = nv
       this%stamp = ints%stamp
       if (cut) then
+         ! the default-integer products of the partial sums' arrays, refused here and not wrapped
+         if (int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. 2_int64*no*no*no*no + int(no, int64)*nv > &
+             int(huge(0_int32), int64)) then
+            call fail_text(this, "trc_rccsd_update: an o^3 v or o^4 array of the partial sums has more than 2^31-1 elements "// &
+                           "(default-integer kernel index)")
+            return
+         end if
          allocate (this%red(max(no*no + nv*nv + no*nv, 2*no*no*no*no + no*nv, 2*no*nv)))
       end if
       if (only_ladder) then
          if (.not. cut) return
-         ! the follower's partial sums: lamp, the Woooo and T1 buffers
-         if (.not. device_memory_fits(refusal, "trc_rccsd_update: the follower's o^4 and o^3 v buffers (o "//to_string(no)// &
-                                      ", v "//to_string(nv)//")", 8_int64*(int(no, int64)*no*no*(no + nv) + no*nv))) then
-            call fail(this, refusal)
-            return
-         end if
-         allocate (this%lamp(no*no*no*nv), this%wbuf(no*no*no*no), this%t1buf(no*nv))
-         !$acc enter data create(this%lamp, this%wbuf, this%t1buf)
-         call kernel_pack_lamp_ooov(no, nv, ints%ooov, this%lamp)
+         call follower_front_arrays(this, ints, refusal)
+         if (refusal%has_error()) call fail(this, refusal)
          return
       end if
       ! LENT BUFFERS: `scr%lq` and `ls%taut` (o^2 v^2 each) are not kept; `step` lends them W's b2 and b1 (module header)
@@ -403,6 +419,153 @@ contains
       this%distributed = .true.
    end subroutine update_set_share
 
+   subroutine fail_text(this, text)
+      !! `fail` with a text
+      class(trc_rccsd_update_t), intent(inout) :: this
+      character(len=*), intent(in) :: text
+
+      type(error_t) :: refusal
+
+      call refusal%set(ERROR_VALIDATION, text)
+      call fail(this, refusal)
+   end subroutine fail_text
+
+   subroutine follower_front_arrays(this, ints, refusal)
+      !! The arrays of a follower's partial sums that are not borrowed: Woooo's buffer and the T1 sum (small), and, for each
+      !! of pack1 (o^2 v ncol), lq (the same), n1p (o v naux) and lamp (o^3 v), an allocation of its own only when no idle
+      !! array of the ladder scratch is big enough to be lent it (`donor`): the idle ones are taut (o^2 v^2), bt (v^2 naux),
+      !! cbuf, w2 and gmat (o^3 v), dead between the iterations' partial sums and the ladder passes. The first fit in that
+      !! order, each donor lent once.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(error_t), intent(out) :: refusal
+
+      integer, parameter :: NNEED = 4, NDONOR = 5
+      integer(int64) :: own
+      integer(int64) :: need(NNEED)
+      integer(int64) :: have(NDONOR)
+      logical :: used(NDONOR)
+      integer :: no, nv, k, j
+
+      no = this%no
+      nv = this%nv
+      need = [int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*nv*ints%naux, &
+              int(no, int64)*no*no*nv]
+      have = 0_int64
+      if (allocated(this%ls%taut)) have(1) = size(this%ls%taut, kind=int64)
+      if (allocated(this%ls%bt)) have(2) = size(this%ls%bt, kind=int64)
+      if (allocated(this%ls%cbuf)) have(3) = size(this%ls%cbuf, kind=int64)
+      if (allocated(this%ls%w2)) have(4) = size(this%ls%w2, kind=int64)
+      if (allocated(this%ls%gmat)) have(5) = size(this%ls%gmat, kind=int64)
+      used = .false.
+      this%donor = 0
+      own = int(no, int64)*no*no*no + int(no, int64)*nv
+      do k = 1, NNEED
+         do j = 1, NDONOR
+            if (.not. used(j) .and. have(j) >= need(k)) then
+               used(j) = .true.
+               this%donor(k) = j
+               exit
+            end if
+         end do
+         if (this%donor(k) == 0) own = own + need(k)
+      end do
+      if (.not. device_memory_fits(refusal, "trc_rccsd_update: the follower's buffers of the partial sums (o "//to_string(no)// &
+                                   ", v "//to_string(nv)//")", 8_int64*own)) return
+      allocate (this%wbuf(no*no*no*no), this%t1buf(no*nv))
+      !$acc enter data create(this%wbuf, this%t1buf)
+      if (this%donor(1) == 0) then
+         allocate (this%scr%pack1(need(1)))
+         !$acc enter data create(this%scr%pack1)
+      end if
+      if (this%donor(2) == 0) then
+         allocate (this%scr%lq(need(2)))
+         !$acc enter data create(this%scr%lq)
+         call rccsd_inter_pack_lq(this%scr)
+      end if
+      if (this%donor(3) == 0) then
+         allocate (this%scr%n1p(need(3)))
+         !$acc enter data create(this%scr%n1p)
+      end if
+      if (this%donor(4) == 0) then
+         allocate (this%lamp(need(4)))
+         !$acc enter data create(this%lamp)
+         call kernel_pack_lamp_ooov(no, nv, ints%ooov, this%lamp)
+      end if
+   end subroutine follower_front_arrays
+
+   subroutine update_lend_front(this, ints)
+      !! A follower over ranks: moves the idle ladder arrays chosen by `donor` in as pack1, lq, n1p and lamp (the same
+      !! allocation, so its device mapping goes with it), and refills what they must hold: lq from lov, lamp from ooov. A
+      !! rank without donors, or already lent, does nothing. `return_front` hands them back, on every path.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+
+      if (this%lent .or. all(this%donor == 0)) return
+      if (this%donor(1) > 0) call move_donor(this%ls, this%donor(1), this%scr%pack1, .true.)
+      if (this%donor(2) > 0) call move_donor(this%ls, this%donor(2), this%scr%lq, .true.)
+      if (this%donor(3) > 0) call move_donor(this%ls, this%donor(3), this%scr%n1p, .true.)
+      if (this%donor(4) > 0) call move_donor(this%ls, this%donor(4), this%lamp, .true.)
+      this%lent = .true.
+      if (this%donor(2) > 0) call rccsd_inter_pack_lq(this%scr)
+      if (this%donor(4) > 0) call kernel_pack_lamp_ooov(this%no, this%nv, ints%ooov, this%lamp)
+   end subroutine update_lend_front
+
+   subroutine update_return_front(this)
+      !! Gives the lent arrays back to the ladder scratch (nothing when none is lent)
+      class(trc_rccsd_update_t), intent(inout) :: this
+
+      if (.not. this%lent) return
+      if (this%donor(1) > 0) call move_donor(this%ls, this%donor(1), this%scr%pack1, .false.)
+      if (this%donor(2) > 0) call move_donor(this%ls, this%donor(2), this%scr%lq, .false.)
+      if (this%donor(3) > 0) call move_donor(this%ls, this%donor(3), this%scr%n1p, .false.)
+      if (this%donor(4) > 0) call move_donor(this%ls, this%donor(4), this%lamp, .false.)
+      this%lent = .false.
+   end subroutine update_return_front
+
+   subroutine move_donor(ls, which, tgt, forward)
+      !! forward: the ladder array `which` (1 taut, 2 bt, 3 cbuf, 4 w2, 5 gmat) becomes `tgt`; else back
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      integer, intent(in) :: which
+      real(dp), allocatable, intent(inout) :: tgt(:)
+      logical, intent(in) :: forward
+
+      select case (which)
+      case (1)
+         if (forward) then
+            call move_alloc(ls%taut, tgt)
+         else
+            call move_alloc(tgt, ls%taut)
+         end if
+      case (2)
+         if (forward) then
+            call move_alloc(ls%bt, tgt)
+         else
+            call move_alloc(tgt, ls%bt)
+         end if
+      case (3)
+         if (forward) then
+            call move_alloc(ls%cbuf, tgt)
+         else
+            call move_alloc(tgt, ls%cbuf)
+         end if
+      case (4)
+         if (forward) then
+            call move_alloc(ls%w2, tgt)
+         else
+            call move_alloc(tgt, ls%w2)
+         end if
+      case (5)
+         if (forward) then
+            call move_alloc(ls%gmat, tgt)
+         else
+            call move_alloc(tgt, ls%gmat)
+         end if
+      case default
+         error stop "trc_rccsd_update: move_donor: no such donor"
+      end select
+   end subroutine move_donor
+
    subroutine fail(this, source)
       !! Copies a refusal into `this%status` and frees what `init` had allocated so far
       class(trc_rccsd_update_t), intent(inout) :: this
@@ -458,6 +621,8 @@ contains
       this%inject_at = 0
       this%nagree = 0
       this%layout = trc_rccsd_layout_t()
+      this%donor = 0
+      this%lent = .false.
       this%slab = trc_rccsd_dslab_t()
    end subroutine update_release
 
@@ -868,6 +1033,8 @@ contains
       ! a rank with no virtual d and no ladder range was sent no amplitudes: no tau, zero partials. The first rank always has
       ! them
       have = this%lead .or. this%slab%ncol > 0 .or. this%ls%d_hi >= this%ls%d_lo
+      ! a follower borrows pack1, lq, n1p and lamp from the ladder scratch until `front_terms` has done with them
+      call this%lend_front(ints)
       call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
       if (ok .and. have) then
          call rccsd_inter_build_tau(ints, amps, this%inter, this%scr)
@@ -888,7 +1055,8 @@ contains
          this%red(n1 + n2 + 1:nvals) = reshape(this%inter%fov, [n3])
       end if
       call sum_over_ranks(this, la, stab, nvals)
-      if (ok) then
+      ! only the first rank reads the sums (the others' own copies are not used again)
+      if (ok .and. this%lead) then
          this%inter%foo = reshape(this%red(1:n1), [no, no])
          this%inter%fvv = reshape(this%red(n1 + 1:n1 + n2), [nv, nv])
          this%inter%fov = reshape(this%red(n1 + n2 + 1:nvals), [no, nv])
@@ -948,6 +1116,8 @@ contains
          call rccsd_update_t1_partial(this, ints, t1new, la)
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, merge(rccsd_update_t1_part_flops(no, nv, naux, ncol), 0_int64, ok))
+      ! the borrowed arrays are done with, and the ladder's Y below needs the whole ladder scratch (`ready`)
+      call this%return_front()
       ! the ladder's Y (rank 0's taut is lent for the call: `ready` wants it)
       if (ok) then
          if (this%lead) call move_alloc(this%ws%b1, this%ls%taut)
@@ -971,14 +1141,11 @@ contains
          this%red(2*no4 + 1:nvals) = t1new
       end if
       call sum_over_ranks(this, la, stab, nvals)
-      if (ok) then
-         if (this%lead) then
-            this%w%woooo = reshape(this%red(1:no4), [no, no, no, no])
-            call push_flat(no4, this%w%woooo)
-         else
-            this%wbuf = this%red(1:no4)
-            call push_flat(no4, this%wbuf)
-         end if
+      ! only the first rank reads the sums (Woooo for T2, T1 for its denominators, Y for the correction); a follower's
+      ! `y_given` stays false, as `front_terms` left it
+      if (ok .and. this%lead) then
+         this%w%woooo = reshape(this%red(1:no4), [no, no, no, no])
+         call push_flat(no4, this%w%woooo)
          this%ls%ymat = this%red(no4 + 1:2*no4)
          t1new = this%red(2*no4 + 1:nvals)
          call push_flat(no4, this%ls%ymat)

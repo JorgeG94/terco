@@ -78,7 +78,8 @@ module rccsd_mpi_cases
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap
    use trc_step_table, only: step_table_t
-   use trc_rccsd_steps, only: RCCSD_STEP_NAME
+   use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
+   use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule
@@ -608,6 +609,60 @@ contains
       call newamps%release()
    end subroutine iteration_failure_case
 
+   subroutine dist_amps_case(comm, state, la, ok)
+      !! The amplitudes of iteration 1 to the ranks that need them (`rccsd_dist_amps`), on the converged `state` of every rank:
+      !! rank 0 holds them, the others start from zeros, and the LAST rank is given an EMPTY ladder range by a hand-set
+      !! table, so it takes part in the transfer only because it owns virtuals d (the partial sums of the intermediates read
+      !! the whole t2 on every rank that owns some). Every rank must hold rank 0's t2 and t1 afterwards: a rank left out by
+      !! the empty range alone would keep zeros, and the partial sums of its virtuals would be missing from the run.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_linalg_t), intent(inout) :: la
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_amps_t) :: got
+      type(trc_rccsd_ddiis_t) :: dd
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(step_table_t) :: table
+      integer, allocatable :: lo(:), hi(:)
+      integer :: rank, n, no, nv
+      logical :: good
+      real(dp) :: gap
+
+      rank = comm%rank()
+      n = comm%size()
+      if (n < 2) return
+      no = state%ints%no
+      nv = state%ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      allocate (lo(n), hi(n))
+      call table%init("rccsd", RCCSD_MULTI_STEP_NAME)
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n - 1, lo(1:n - 1), hi(1:n - 1))
+      lo(n) = nv + 1
+      hi(n) = nv
+      call upd%set_share(comm, rank == 0, lo, hi)
+      call got%init(no, nv)
+      if (rank == 0) then
+         call state%amps%pull()
+         got%t1 = state%amps%t1
+         got%t2 = state%amps%t2
+         call got%push()
+      end if
+      call rccsd_dist_amps(comm, rank == 0, 1, upd, got, la, table, dd)
+      call got%pull()
+      call state%amps%pull()
+      gap = max(maxval(abs(got%t2 - state%amps%t2)), maxval(abs(got%t1 - state%amps%t1)))
+      good = all_ranks(comm, gap < 1.0e-12_dp .and. .not. upd%status%has_error())
+      call allreduce(comm, gap, op=MPI_MAX)
+      if (rank == 0) print "(a,es9.2,a,l1)", "rccsd_mpi: fail 2i, the last rank (empty ladder range, owns virtuals) is sent the "// &
+         "amplitudes: max |difference to rank 0's| over the ranks ", gap, ": ", good
+      ok = ok .and. good
+      call got%release()
+      call upd%release()
+   end subroutine dist_amps_case
+
    subroutine skew_start_case(comm, im, ok)
       !! A start whose t2 is NOT pair-symmetric: the whole run takes the general path (full arrays on the wire, two
       !! contractions per pass). Over the ranks it must reach the one-rank energy and iteration count of the same start.
@@ -900,6 +955,7 @@ contains
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
       if (.not. state%result%converged) error stop "rccsd_mpi: the converged run did not converge"
       call iteration_failure_case(comm, state, la, ok)
+      call dist_amps_case(comm, state, la, ok)
       if (nranks > 1) then
          ! a (T) routine one rank asks for differently: all refuse
          topts%device_routine = merge(RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, rank == nranks - 1)

@@ -1115,8 +1115,11 @@ contains
          end if
          if (part_energy) then
             ! every rank holds its own energy, the same bits on all of them: the first rank's is in the packet to show it
-            if (es /= packet(1) .or. ed /= packet(2)) call global_logger%warning("trc_rccsd: iteration "//to_string(it)// &
-                                                      ": this rank's energy differs from the first rank's")
+            ! (only for a finite energy: a NaN compares unequal to itself, and is the stop code's business below)
+            if (code == STOP_NONE .and. (es /= packet(1) .or. ed /= packet(2))) then
+               call global_logger%warning("trc_rccsd: iteration "//to_string(it)//": this rank's energy differs from the first "// &
+                                          "rank's")
+            end if
          else
             es = packet(1)
             ed = packet(2)

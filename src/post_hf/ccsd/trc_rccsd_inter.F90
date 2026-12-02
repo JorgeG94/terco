@@ -295,21 +295,25 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints, tau_only, slab, lean)
+   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
       !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
       !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
       !! With `slab` lov and lq hold only those virtuals d (o^2 v ncol each), and Foo, Fvv, Fov and the energy are the
       !! partial sums over them. With `lean` too, the scratch is a follower's: lov, lq, pack1 (o^2 v ncol), n1p (the T1
-      !! term's Y) and the energy partials, nothing the first rank's Loo, Lvv and T2 terms read.
+      !! term's Y) and the energy partials, nothing the first rank's Loo, Lvv and T2 terms read. With `borrowed` too (a
+      !! follower of trc_rccsd_update) pack1, lq and n1p are NOT allocated: they are dead between the iterations' partial
+      !! sums, so the caller lends them buffers that are idle then (lq refilled by `rccsd_inter_pack_lq`), and only lov
+      !! and the energy partials stay.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
       type(trc_rccsd_dslab_t), intent(in), optional :: slab
       logical, intent(in), optional :: lean
+      logical, intent(in), optional :: borrowed
 
       integer :: no, nv, naux, ncol
-      logical :: small
+      logical :: small, lent
 
       call this%release()
       call this%status%clear()
@@ -325,6 +329,8 @@ contains
       if (present(slab)) this%slab = slab
       this%lean = .false.
       if (present(lean)) this%lean = lean
+      lent = .false.
+      if (present(borrowed)) lent = borrowed .and. this%lean
       ncol = this%slab%ncol
       if (present(tau_only)) then
          if (tau_only) then
@@ -342,7 +348,7 @@ contains
       ! the kernels index o^2 v^2 (o^2 v ncol), o^3 v and o v naux arrays with default integers
       small = this%lean
       if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small) > int(huge(0_int32), int64) .or. &
-          (.not. small .and. int(no, int64)*no*no*nv > int(huge(0_int32), int64)) .or. &
+          int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. &
           int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o^2 v^2, o^3 v or o v naux array has more than "// &
                               "2^31-1 elements (default-integer kernel index)")
@@ -353,7 +359,8 @@ contains
       if (small) then
          if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the follower's work arrays (o "//to_string(no)// &
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
-                                      8_int64*(3_int64*no*no*nv*ncol + 2_int64*no*nv + int(no, int64)*nv*naux))) return
+                                      8_int64*(merge(1_int64, 3_int64, lent)*no*no*nv*ncol + 2_int64*no*nv + &
+                                               merge(0_int64, int(no, int64)*nv*naux, lent)))) return
       else
          if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)// &
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//")", &
@@ -363,11 +370,14 @@ contains
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
-      allocate (this%lov(no, nv, no, ncol), this%lq(no*no*ncol*nv))
-      allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small)))
+      allocate (this%lov(no, nv, no, ncol))
       allocate (this%part_s(no*nv), this%part_d(no*nv))
-      !$acc enter data create(this%lov, this%pack1, this%lq, this%part_s, this%part_d)
+      !$acc enter data create(this%lov, this%part_s, this%part_d)
       call kernel_lov(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, ints%ovov, this%lov)
+      if (lent) return
+      allocate (this%lq(no*no*ncol*nv))
+      allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small)))
+      !$acc enter data create(this%pack1, this%lq)
       call kernel_pack_lq(no, nv, ncol, this%lov, this%lq)
       if (small) then
          allocate (this%n1p(no*nv*naux))
@@ -746,7 +756,7 @@ contains
 
    pure function rccsd_inter_part_flops(no, nv, ncol) result(flops)
       !! Flops of the partial Foo, Fvv, Fov over `ncol` virtuals d (`rccsd_inter_part`): the three GEMMs of
-      !! `rccsd_inter_flops` with their K cut to the columns, 2 o^3 v ncol + 2 o^2 v^2 ncol... in all
+      !! `rccsd_inter_flops` with their K cut to the columns, 2 m n k each:
       !!   Foo (o, o, v o ncol)   Fvv (v, v, o o ncol)   Fov (o v, 1, o ncol)
       integer, intent(in) :: no, nv, ncol
       integer(int64) :: flops

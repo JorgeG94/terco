@@ -451,7 +451,9 @@ contains
             call rccsd_inter_build_tau(ints, amps, upd%inter, upd%scr)
             t1new = 0.0_dp
             !$acc update device(t1new)
+            call upd%lend_front(ints)
             call rccsd_update_t1_partial(upd, ints, t1new, la)
+            call upd%return_front()
             !$acc update self(t1new)
             t1sum = t1sum + t1new
             call upd%release()
@@ -514,9 +516,22 @@ contains
       ! the update of a follower over three ranks: its slab, lamp and the Woooo and T1 buffers; no W
       lopts%form = RCCSD_LADDER_HALF
       call upd%init(ints, lopts, follower=.true., nranks=3, rank=1)
-      call check(error, .not. upd%status%has_error() .and. allocated(upd%lamp) .and. allocated(upd%wbuf) .and. &
+      call check(error, .not. upd%status%has_error() .and. allocated(upd%wbuf) .and. &
                  allocated(upd%t1buf) .and. allocated(upd%red) .and. .not. allocated(upd%w%woooo) .and. &
-                 upd%slab%ncol == lay%nb(1), "a follower over ranks holds lamp and the buffers of its sums, and no W")
+                 upd%slab%ncol == lay%nb(1), "a follower over ranks holds the buffers of its sums, and no W")
+      if (allocated(error)) return
+      ! pack1, lq, n1p and lamp are lent from idle ladder arrays (water has donors for all four): not allocated between
+      ! the partial sums, present while lent, and the donors are whole again after
+      call check(error, all(upd%donor > 0) .and. .not. allocated(upd%scr%pack1) .and. .not. allocated(upd%scr%lq) .and. &
+                 .not. allocated(upd%scr%n1p) .and. .not. allocated(upd%lamp), "a follower holds none of pack1, lq, n1p, lamp")
+      if (allocated(error)) return
+      call upd%lend_front(ints)
+      call check(error, upd%lent .and. allocated(upd%scr%pack1) .and. allocated(upd%scr%lq) .and. allocated(upd%scr%n1p) .and. &
+                 allocated(upd%lamp) .and. .not. allocated(upd%ls%taut), "lent: the four arrays exist, their donors do not")
+      if (allocated(error)) return
+      call upd%return_front()
+      call check(error, .not. upd%lent .and. .not. allocated(upd%scr%pack1) .and. .not. allocated(upd%lamp) .and. &
+                 allocated(upd%ls%taut) .and. allocated(upd%ls%bt) .and. allocated(upd%ls%gmat), "returned: the ladder scratch whole")
       if (allocated(error)) return
       call upd%release()
       call upd%init(ints, lopts, nranks=3, rank=0)

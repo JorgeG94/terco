@@ -127,8 +127,9 @@ contains
    subroutine rccsd_mpi_sum(comm, x)
       !! x on every rank becomes the sum over the ranks, in place, in chunks of BCAST_CHUNK doubles (an MPI count is a
       !! 32-bit integer). Collective. The sum of one element is the ranks' values added by the MPI library in the order
-      !! it chooses: the same on every rank for one call, not the same for another rank count (to round-off); partials that
-      !! are zero off a rank's own entries are exact.
+      !! it chooses, which depends on the rank count and, for a non-associative sum, may not give every rank the same
+      !! bits (the library does not promise it). Partials that are zero off a rank's own entries are exact in any
+      !! order, so a sum of DISJOINT partials (the energy's) is the same bits on every rank and for every rank count.
       type(comm_t), intent(in) :: comm
       real(dp), intent(inout) :: x(:)
 
