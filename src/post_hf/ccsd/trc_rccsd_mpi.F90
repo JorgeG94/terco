@@ -12,7 +12,7 @@ module trc_rccsd_mpi
    private
 
    public :: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
-   public :: rccsd_mpi_control, rccsd_mpi_control_words, rccsd_mpi_gather_values
+   public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
    integer, parameter :: BCAST_CHUNK = 33554432  !! doubles per broadcast call: 256 MiB, far below the 2^31-1 count limit
@@ -101,19 +101,14 @@ contains
       deallocate (buffer)
    end subroutine rccsd_mpi_bcast_orbitals
 
-   function rccsd_mpi_control(comm, word) result(received)
-      !! The first rank's control word to every rank (one integer): the iteration number to run, or 0 to stop.
-      !! Collective; `word` is read on rank 0 only.
+   subroutine rccsd_mpi_bcast_values(comm, x)
+      !! The first rank's `x` (a few doubles: the energy, the step and the stop code of an iteration) to every rank.
+      !! Collective; `x` is read on rank 0 and written on the others.
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: word
-      integer :: received
+      real(dp), intent(inout) :: x(:)
 
-      integer(int32) :: w
-
-      w = int(word, int32)
-      call bcast(comm, w, 1_int32, 0_int32)
-      received = int(w)
-   end function rccsd_mpi_control
+      call bcast(comm, x, int(size(x), int32), 0_int32)
+   end subroutine rccsd_mpi_bcast_values
 
    function rccsd_mpi_control_words(comm, words) result(received)
       !! The first rank's few integers to every rank (carried as doubles, exact for any count here): what the other

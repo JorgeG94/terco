@@ -200,6 +200,7 @@ contains
       call allreduce(comm, diis%red)
       call allreduce(comm, smax, op=MPI_MAX)
       dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
+      ! the payload of the two allreduces, not what MPI moves (a tree or a ring sends it several times)
       dd%comm_bytes = dd%comm_bytes + 8_int64*(size(diis%red) + 1)
       call diis%seg_commit(keep, smax)
       if (st_e%has_error() .or. st_v%has_error()) then

@@ -37,21 +37,23 @@ module rccsd_mpi_cases
    !!
    !! Argument "fail": the failure paths, which must end on every rank without a rank left waiting (ctest puts a timeout
    !! on it), and with the TEXT of the refusing rank's reason on every rank: a CCSD that does not converge (every rank sees
-   !! it; the followers stop with the first rank and (T) is refused on all of them); a refusal on ONE rank (the last, and
+   !! it; every rank leaves the loop at the same iteration and (T) is refused on all of them); a refusal on ONE rank (the last, and
    !! rank 0) that makes every rank refuse; a refusal of one rank's LADDER share (a negative d_batch on that rank only);
    !! an explicit assembled ladder, which cannot be cut over ranks (every rank asks, then one rank); a rank whose
    !! ladder range is refused INSIDE an iteration (a range beyond nv, on the last rank and then on rank 0, through the
    !! public `set_share`/`step`/`follow`): every rank must stop with that rank's reason, and the same objects then run a
    !! healthy iteration on the converged amplitudes and reproduce them (the transfers of an iteration between the ranks,
    !! checked on their own), then the same with the last rank's range EMPTY (a hand-set table: the rule never leaves a
-   !! follower empty for these molecules): that rank must be sent no amplitudes, build no tau and still take the control word
-   !! and the agreement, with the first rank's send loop and the follower deciding from the same table; and a step table
+   !! follower empty for these molecules): that rank must be sent no amplitudes, build no tau and still take the agreement,
+   !! with the first rank's send loop and the follower deciding from the same table; and a step table
    !! without the transfer rows, refused through the agreement. WHICH PATH THIS COVERS: the agreed stop inside an
    !! iteration is exercised through the update type's own API (`set_share`, `step`, `follow`), not through
    !! `trc_rccsd_solve`: the cut a solve uses is the pure rule (always valid), the integrals are checked and agreed before
    !! the loop, and nothing in a solve's inputs makes one rank's share fail later, so a solve cannot reach that branch
-   !! without a test-only hook, which production code does not have. The solve-level stops that ARE tested are the
-   !! agreed ones before the loop (below) and the control word's stop (not converged); a (T)
+   !! without a test hook. The solve-level stops that ARE tested are the agreed ones before the loop (below), the
+   !! loop's own stop on every rank at the same iteration (not converged: no control word, the first rank's packet carries
+   !! it) and a refusal inside an iteration of a solve, through the options' test hook `refuse_iteration` on the last
+   !! rank, on rank 0 and on both (case 2g: every rank stops in that iteration with the lowest rank's reason); a (T)
    !! routine that one rank asks for differently from the others; the host reference, which has no work share; one rank's
    !! state marked not converged; one rank's caller-set work share; each followed by a correct (T) on the same state.
    !!
@@ -67,6 +69,10 @@ module rccsd_mpi_cases
    use trc_rccsd_update, only: trc_rccsd_update_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_share, only: rccsd_share_ranges
+   use trc_rccsd_layout, only: trc_rccsd_layout_t
+   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
+   use trc_rccsd_diis, only: trc_rccsd_diis_t
+   use trc_device_memory, only: device_memory_set_cap
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
@@ -387,13 +393,15 @@ contains
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 8
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1]
-      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false.]
+      integer, parameter :: NVAR = 9
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1]
+      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false.]
       !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
       !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
-      !! distributed DIIS; 3 the first rank has
-      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3]
+      !! distributed DIIS; 3 the first rank has; 4 every rank has just the memory for the whole vector (the setup of
+      !! `dd%init` passes) and the segments' staging then does not fit on the ranks with the longest segments (the setup
+      !! fails after `dd%init` succeeded: the fallback must release what it built, `dd_memory_case`)
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -404,12 +412,16 @@ contains
       integer :: nocc, rank, k
       logical :: supported, good
       real(dp) :: one(4), gap
+      integer :: no, nv
+      logical :: fallback
 
       rank = comm%rank()
       call load_molecule(im, bas, aux, pl, zint, nocc, supported)
       if (.not. supported) return
       call scf_over_comm(comm, bas, nocc, res)
       call la%init(2)
+      no = nocc - MOL_NFROZEN(im)
+      nv = bas%nao_sph - nocc
       do k = 1, NVAR
          call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
          opts%diis_size = VAR_SIZE(k)
@@ -440,12 +452,17 @@ contains
          end if
          if (VAR_ODD(k) == 2 .and. rank == comm%size() - 1) opts%dd_free_cap = 1000_int64
          if (VAR_ODD(k) == 3 .and. rank == 0) opts%dd_free_cap = 1000_int64
+         fallback = .false.
+         if (VAR_ODD(k) == 4 .and. comm%size() > 1) then
+            call dd_memory_case(comm, no, nv, VAR_SIZE(k), opts%dd_free_cap, fallback, ok)
+         end if
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          gap = abs(state%result%e_ccsd - one(1))
          good = (state%result%converged .or. VAR_SIZE(k) == 12) .and. gap <= TOL_ONE_RANK_E .and. state%result%iterations == nint(one(3)) .and. &
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
-                (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. VAR_ODD(k) < 2))
+                (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. VAR_ODD(k) < 2 .and. &
+                                                       .not. (VAR_ODD(k) == 4 .and. fallback)))
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
@@ -457,6 +474,48 @@ contains
       call aux%release()
       call bas%release()
    end subroutine diis_case
+
+   subroutine dd_memory_case(comm, no, nv, dsize, cap, fallback, ok)
+      !! The memory fallback of the distributed DIIS when `dd%init` SUCCEEDS and the segmented history then fails to
+      !! initialise on some rank, the order of the driver's `dd_setup`. The free memory every rank sees is `cap` = the
+      !! bytes of the whole packed vector: `dd%init` needs exactly that, and the history on the host ring needs about
+      !! 32 bytes per element of the rank's segment (two columns, the two staged segments), more than `cap` where
+      !! the segment is above a quarter of the vector. Per rank, then: `dd%init` succeeded, the segmented `init` failed
+      !! (or not, by this rank's segment), and after the failure the history owns nothing (the same release the driver
+      !! makes) and `dd%release` frees the whole-vector buffer. `fallback` (the same on every rank) is whether any rank failed;
+      !! `cap` is returned for the solve that follows. Collective (an agreement on `fallback`), no other MPI call.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: no, nv, dsize
+      integer(int64), intent(out) :: cap
+      logical, intent(out) :: fallback
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_ddiis_t) :: dd
+      type(trc_rccsd_diis_t) :: diis
+      logical :: init_ok, good, failed
+
+      call lay%init(no, nv, comm%size(), init_ok)
+      cap = 8_int64*lay%diis_total()
+      call device_memory_set_cap(cap)
+      call dd%init(comm, no, nv, 1, init_ok)
+      good = init_ok
+      call diis%init(no, nv, dsize, packed=.true., host=.true., seg_len=dd%seg_len)
+      failed = diis%status%has_error()
+      ! a failed init leaves the history empty: nothing of it on the device
+      if (failed) good = good .and. .not. allocated(diis%se) .and. .not. allocated(diis%sv) .and. .not. allocated(diis%err)
+      call diis%release()
+      call dd%release()
+      good = good .and. .not. allocated(dd%full) .and. .not. allocated(dd%unit) .and. .not. dd%active
+      call device_memory_set_cap(0_int64)
+      fallback = .not. all_ranks(comm, .not. failed)
+      ! the layout: the ranks with a segment of more than a quarter of the vector must fail, so some rank fails over 2 to 4 ranks
+      if (comm%size() <= 4) good = good .and. fallback
+      good = all_ranks(comm, good)
+      if (comm%rank() == 0) print "(a,i0,a,l1,a,l1)", "rccsd_mpi: dd%init passes, the segmented history fails on some rank, over ", &
+         comm%size(), " ranks: fallback ", fallback, ", everything released: ", good
+      ok = ok .and. good
+   end subroutine dd_memory_case
 
    subroutine iteration_failure_case(comm, state, la, ok)
       !! Case 2d of the header, on the converged `state` of every rank (its integrals and amplitudes)
@@ -717,6 +776,27 @@ contains
          ok = ok .and. good
          call state%release()
       end do
+
+      ! 2g. one rank refuses INSIDE an iteration of a solve (the test hook `refuse_iteration`: the last rank, then rank 0,
+      ! then both): every rank stops in that same iteration with the reason of the lowest-numbered refusing rank, the CCSD
+      ! is not converged on any of them, and nothing waits (ctest's timeout would catch a rank left in a collective call)
+      if (nranks > 1) then
+         do k = 1, 3
+            call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+            if (k == 1 .and. rank == nranks - 1) opts%refuse_iteration = 3
+            if (k == 2 .and. rank == 0) opts%refuse_iteration = 3
+            if (k == 3 .and. (rank == 0 .or. rank == nranks - 1)) opts%refuse_iteration = 3
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            good = .not. state%result%converged .and. .not. state%result%refused .and. state%result%iterations == 3
+            good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "the amplitude update refused: rank "// &
+                                                        char(ichar("0") + merge(nranks - 1, 0, k == 1))// &
+                                                        ": trc_rccsd_update: the injected refusal of iteration 3")
+            if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2g, a refusal inside iteration 3, case ", k, &
+               " (1: the last rank, 2: rank 0, 3: both), every rank stopped there with the lowest rank's reason: ", good
+            ok = ok .and. good
+            call state%release()
+         end do
+      end if
 
       ! 2f. one rank's device is too small for the (T) scratch: CCSD converged on every rank, every rank reports the
       ! (T) failure with that reason, the CCSD energy is intact and no (T) energy is set

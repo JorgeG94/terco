@@ -123,7 +123,8 @@
 ! the same iteration: tau of the amplitudes it was sent, its share, the same agreement, then its partial ladder to the
 ! first rank; it is initialised as a follower, without W and the packs of the T1 and T2 equations. A refusal on any
 ! rank before the transfers is agreed (`agreed_stop` on all of them, the reason from the lowest-numbered rank in
-! `status`); no rank is left waiting. Without `set_share` the type behaves
+! `status`); no rank is left waiting. The iterations run on every rank (`step` on the first, `follow` on the others,
+! inside the same loop of the driver): there is no control word. Without `set_share` the type behaves
 ! as before and makes no MPI call.
 !
 ! `newamps` must not be `amps` (no check can see an alias; the result would be wrong).
@@ -181,7 +182,11 @@ module trc_rccsd_update
       logical :: lead = .true.            !! this rank is the first of `comm`: it runs `step`; the others run `follow`
       logical :: agreed_stop = .false.
       !! set by `step` and `follow` when a failure was agreed by every rank of `comm`: then every rank has stopped the
-      !! iterations and no control word is due
+      !! iterations (the driver's loop leaves on it, the same iteration on every rank)
+      integer :: inject_at = 0
+      !! TEST HOOK: above 0, this rank refuses in its `inject_at`-th `step` or `follow` (counted from `init`), as if its
+      !! share failed, so the agreement and the stop of a run are reachable mid-run (module header, RANKS); 0 is never
+      integer :: nagree = 0               !! the `step`s and `follow`s since `init`, for `inject_at`
       type(comm_t) :: comm                !! read only when `distributed`
       integer, allocatable :: range_lo(:), range_hi(:)
       !! every rank's d range (rank r at r + 1), the first rank's key to which followers send a partial ladder
@@ -353,6 +358,8 @@ contains
       this%follower_init = .false.
       this%lead = .true.
       this%agreed_stop = .false.
+      this%inject_at = 0
+      this%nagree = 0
    end subroutine update_release
 
    function step_ready(this, ints, amps, newamps) result(ok)
@@ -601,6 +608,13 @@ contains
       logical :: anyone, timed
       integer :: f
 
+      ! the test hook: this rank refuses in this one call, whatever it did before
+      this%nagree = this%nagree + 1
+      if (this%inject_at > 0 .and. this%nagree == this%inject_at .and. ok) then
+         ok = .false.
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the injected refusal of iteration "// &
+                              to_string(this%nagree))
+      end if
       ! a step table without the rows of the transfers (RCCSD_MULTI_STEP_NAME) is a misuse: refused, through the
       ! agreement, and not written to
       timed = present(stab)

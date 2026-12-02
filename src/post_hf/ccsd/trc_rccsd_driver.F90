@@ -64,42 +64,54 @@ module trc_rccsd_driver
    !!     threshold but can differ in the sign of a column, and rank 0's amplitudes in another rank's integrals gave a (T)
    !!     share wrong by 5e-5 Eh on water.
    !!   - INTEGRALS are built on EVERY rank (replicated); the (T) step of trc_rccsd_triples distributes the (T) work.
-   !!   - THE ITERATIONS. Rank 0 runs the iteration (the intermediates, W, the T1 and T2 equations with the rings, DIIS, the
-   !!     energy and the convergence test); the particle-particle ladder, the largest term, is cut over ALL the ranks by
-   !!     the virtual index d (trc_rccsd_ladder, SHARES; the cut is trc_rccsd_share's, smaller for rank 0 because of the
-   !!     other work it has). Per iteration, each a collective call in a statement of its own on every rank:
-   !!       1. the control word (trc_rccsd_mpi, rccsd_mpi_control): 0 to stop, else 2 it + (1 when tau has the pair symmetry
-   !!          the half ladder's one-contraction path needs). Rank 0 sends 0 whenever it leaves the loop for a reason of its
-   !!          own (converged, the limit, a NaN, a refusal after the ladder's sum), so no follower is left waiting;
-   !!       2. the amplitudes, t1 and t2, device to device (trc_rccsd_xfer): point to point from rank 0 to each other rank,
-   !!          the unique half of t2 when tau has the pair symmetry (every production run), through MPI device buffers
-   !!          when trc_mpi_device_direct() says the MPI takes them and through the host otherwise (step RCCSD_ST_BCAST).
-   !!          Not sent with the stop word;
-   !!       3. every rank builds tau and its dressed factor bt and runs the passes of its range d_lo..d_hi on its device.
+   !!   - THE ITERATIONS. EVERY rank runs the same loop (`run_iterations`) and leaves it at the same iteration, with no
+   !!     stop word: rank 0 runs the whole iteration (the intermediates, W, the T1 and T2 equations with the rings, DIIS, the
+   !!     energy), and every other rank builds tau and runs its share of the ladder, the largest term, which is cut over ALL
+   !!     the ranks by the virtual index d (trc_rccsd_ladder, SHARES; the cut is trc_rccsd_share's, smaller for rank 0
+   !!     because of the other work it has). Before the loop one broadcast of integers from rank 0 carries what no rank
+   !!     may take from its own options: whether the DIIS history is distributed, its length and first iteration, tau's pair
+   !!     symmetry, whether to iterate at all and the iteration limit. Per iteration, each a collective call in a statement
+   !!     of its own on every rank, in this order:
+   !!       1. the amplitudes, t1 and t2, device to device (trc_rccsd_xfer, `rccsd_dist_amps`): point to point from rank 0
+   !!          to each other rank, the unique half of t2 when tau has the pair symmetry (every production run), through
+   !!          MPI device buffers when trc_mpi_device_direct() says the MPI takes them and through the host otherwise (step
+   !!          RCCSD_ST_BCAST). With the distributed DIIS in iteration 1 only: after it every rank already holds them;
+   !!       2. every rank builds tau and its dressed factor bt and runs the passes of its range d_lo..d_hi on its device.
    !!          Rank 0 does its own range and then EVERYTHING that does not read the ladder (the intermediates and W first,
    !!          then the T1 equation, every T2 term but the ladder, the rings and the t1 t1 correction of its own share):
    !!          the ladder is added to t2 last, after the rings and before the denominators, so rank 0's work overlaps the others'
    !!          passes (trc_rccsd_update, `update_step`); an empty range is a rank that runs no pass;
-   !!       4. ONE agreement on failure (rccsd_mpi_agree_text; step RCCSD_ST_WAIT, which is also the barrier that makes the
+   !!       3. ONE agreement on failure (rccsd_mpi_agree_text; step RCCSD_ST_WAIT, which is also the barrier that makes the
    !!          idle seconds of a rank that finishes early visible): a rank that refused anywhere above gives its reason to
-   !!          all, every rank leaves the iteration and the loop, and no control word is due;
-   !!       5. each follower with a nonempty range sends its partial ladder once to rank 0 (the unique half when pair
+   !!          all, every rank leaves the iteration and the loop in the same iteration, and nothing else is collective
+   !!          after it. A rank that refuses cannot leave a collective call of the later stages unmatched, because it is
+   !!          the agreement that decides, on every rank, whether they happen;
+   !!       4. each follower with a nonempty range sends its partial ladder once to rank 0 (the unique half when pair
    !!          symmetric), which receives it into a staging array and adds it on its device with a kernel; nothing comes
    !!          back (step RCCSD_ST_REDUCE). The symmetrising kernel at the end of each rank's passes is applied BEFORE the
    !!          transfer: it is linear, so the sum is the same, and a one-rank run (no transfer) is bitwise as it was;
-   !!       6. rank 0 adds the ladder to t2, applies the denominators and forms the new amplitudes and the step;
-   !!       7. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
-   !!          two entries or more: DISTRIBUTED. Rank 0 packs the error and the new amplitudes in DIIS order and
-   !!          scatters each rank's segment; every rank pushes its segment, the inner products are summed over the ranks
-   !!          (one allreduce), every rank solves the same small system and extrapolates its segment; the segments are
-   !!          allgathered, and every rank unpacks the next amplitudes. So the amplitudes are NOT sent down after the
-   !!          first iteration (step 2 happens in iteration 1 only), each rank holds a share of the history rank 0 held alone, and a
-   !!          run whose amplitudes lack the symmetry, or without a history, keeps the old scheme (rank 0 alone, the
-   !!          amplitudes sent down every iteration). The decision, the history length and the first
-   !!          iteration of the history travel from rank 0 with it (a rank's own `diis_size` and `diis_start` are not used
-   !!          over ranks). A rank that cannot set up its segment and buffers (device memory) makes every rank fall back,
-   !!          agreed, to the old scheme with a warning, instead of refusing the run. The communication of the DIIS is in
-   !!          the transfer row "amplitudes to ranks", with its bytes.
+   !!       5. rank 0 adds the ladder to t2, applies the denominators and forms the new amplitudes and the step;
+   !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
+   !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
+   !!          order and scatters each rank's segment; every rank pushes its segment, the inner products are summed over the
+   !!          ranks (one allreduce, and one MAX for the step), every rank solves the same small system and extrapolates its
+   !!          segment; the segments are allgathered, and every rank unpacks the next amplitudes. A run whose amplitudes
+   !!          lack the symmetry, or without a history, keeps the whole history on rank 0, which alone does the DIIS (the
+   !!          other ranks make no DIIS call and get the amplitudes in step 1 of the next iteration). The decision, the
+   !!          history length and the first iteration of the history travel from rank 0 (a rank's own `diis_size` and
+   !!          `diis_start` are not used over ranks). A rank that cannot set up its segment and buffers (device memory)
+   !!          makes every rank fall back, agreed, to rank 0's history with a warning, instead of refusing the run. The
+   !!          communication of the DIIS is in the transfer row "amplitudes to ranks", with its bytes;
+   !!       7. rank 0 computes the energy of the new amplitudes and its change, decides whether the run stopped (a step or an
+   !!          energy that is NaN or infinite, a refusal of the distributed DIIS) and whether it converged, and BROADCASTS
+   !!          one packet of doubles (the two energies, dE, max |step|, ||step||_2, the stop code, the converged flag; step
+   !!          RCCSD_ST_WAIT). EVERY rank, rank 0 too, takes the stop, the convergence, the iteration's energy and its
+   !!          step from the packet and from nothing of its own, so the decision is the same number on every rank and
+   !!          every rank is in the same iteration at the loop's end, converged or at the limit. (The energy is rank 0's
+   !!          work in this step, so it is broadcast; with the energy formed by partial sums and an allreduce it is the
+   !!          allreduce that makes it common.) In the distributed DIIS the step and the finiteness are also
+   !!          the same on every rank by construction, from the allreduced inner products, and decide whether the
+   !!          extrapolation's collective calls happen.
    !!     Transfers per iteration (without the distributed DIIS): the amplitudes down to each follower and each follower's
    !!     ladder up, o^2 v^2 doubles (half of it when pair symmetric) each. Only the half form can be cut: AUTO becomes
    !!     the half form over several ranks, and an explicit assembled or direct form is refused with a message (all
@@ -110,7 +122,7 @@ module trc_rccsd_driver
    !!     got an explicit form that cannot be cut), sets a flag; one agreement (rccsd_mpi_agree_text) after the integrals and
    !!     one after the setup make every rank refused with the message of the lowest-numbered refusing rank, blocks
    !!     released, and nothing further is collective, before any rank enters a loop that waits for another. A failure
-   !!     inside an iteration is agreed at step 4 above.
+   !!     inside an iteration is agreed at step 3 above.
    !!   - OUTCOME. After the loop one broadcast carries rank 0's whole `state%result` (scalars, timings and message) as a
    !!     packet of doubles, then t1 and t2 through the host (trc_rccsd_mpi) into every rank's host arrays, which each rank
    !!     copies to its device as `amps%init` mapped them (the followers' copies were one iteration stale): afterwards
@@ -125,14 +137,14 @@ module trc_rccsd_driver
    use trc_rccsd_steps, only: RCCSD_ST_INTEGRALS, RCCSD_ST_METRIC, RCCSD_ST_BLOCKS, RCCSD_ST_INTER, RCCSD_ST_W, &
                               RCCSD_ST_LADDER, RCCSD_ST_DRESSING, RCCSD_ST_T1, RCCSD_ST_T2, RCCSD_ST_RING, RCCSD_ST_DIIS, &
                               RCCSD_ST_ENERGY, RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME, RCCSD_ST_BCAST, RCCSD_ST_WAIT, &
-                              RCCSD_ST_REDUCE
+                              RCCSD_ST_REDUCE, rccsd_steps_open, rccsd_steps_close
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
-   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_control, &
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
                             rccsd_mpi_control_words, rccsd_mpi_gather_values, RCCSD_MPI_TEXT_LEN
-   use trc_rccsd_dist, only: rccsd_dist_start, rccsd_dist_follow, rccsd_dist_word
+   use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
@@ -187,6 +199,9 @@ module trc_rccsd_driver
       !! TEST HOOK: above 0, the free device memory the setup of the DISTRIBUTED DIIS sees on this rank, in bytes (as
       !! `device_free_cap`, for these checks only): a rank that cannot set it up sends every rank back to the first rank's
       !! history, which is what a real shortage does
+      integer :: refuse_iteration = 0
+      !! TEST HOOK: above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every
+      !! rank must then stop in that iteration with its reason (`trc_rccsd_update`, `inject_at`). 0 is never
       integer :: aux_block = 0            !! auxiliary functions per (mu nu|P) block; 0 means all at once
       type(trc_rccsd_ladder_options_t) :: ladder  !! form and batch sizes of the particle ladder, passed through
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)
@@ -241,6 +256,18 @@ module trc_rccsd_driver
    contains
       procedure :: release => state_release
    end type trc_rccsd_state_t
+
+   integer, parameter :: STOP_NONE = 0     !! the iteration went on to its energy
+   integer, parameter :: STOP_STEP = 1     !! the amplitude step is NaN or infinite
+   integer, parameter :: STOP_DIIS = 2     !! the distributed DIIS refused
+   integer, parameter :: STOP_ENERGY = 3   !! the energy or its change is NaN or infinite
+   integer, parameter :: NPACKET = 7
+   !! the doubles the first rank sends every iteration: energies (1, 2), dE (3), the step (4, 5), the stop code (6), the
+   !! convergence flag (7)
+
+   integer, parameter :: WORDS_LEN = 6
+   !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
+   !! pair symmetry, whether to iterate, the iteration limit
 
    integer, parameter :: PK_NREAL = 8, PK_NFLAG = 10
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
@@ -646,7 +673,7 @@ contains
       call stages_setup(opts, la, state, work, use_start, go)
       if (state%result%refused) return
       e_start = state%result%e_ccsd
-      if (go) call run_iterations(opts, la, state, work, e_start)
+      if (go) call run_iterations(opts, la, state, work, e_start, opts%max_iterations)
       call stages_finish(state, work)
    end subroutine run_stages
 
@@ -878,8 +905,9 @@ contains
 
    subroutine run_over_ranks(opts, la, state, work, use_start)
       !! The stages and iterations over the ranks of `opts%comm` (module header, RANKS). Every rank calls it. Each
-      !! rank sets up its part; ONE agreement makes a refusal of any rank the refusal of all (before any rank enters a
-      !! loop that waits for another); then rank 0 iterates and the others follow until its stop word.
+      !! rank sets up its part; ONE agreement makes a refusal of any rank the refusal of all (before any rank enters a loop
+      !! that waits for another); then every rank runs the same loop, rank 0 with the whole update and the others with
+      !! their share of the ladder.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rccsd_state_t), intent(inout) :: state
@@ -887,8 +915,7 @@ contains
       logical, intent(in) :: use_start
 
       logical :: go, lead, dd_failed, anyone
-      integer :: word
-      integer :: words(3)
+      integer :: words(WORDS_LEN)
       real(dp) :: e_start
       character(len=RCCSD_MPI_TEXT_LEN) :: text
 
@@ -901,12 +928,16 @@ contains
       end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
-      ! whether the DIIS history is distributed, its length and its first iteration are the first rank's to say (it knows
-      ! whether the starting amplitudes have the pair symmetry; a rank's own options would give different counts to the
-      ! allreduce of the inner products): one collective call, in a statement of its own
+      ! what the loop of every rank takes from the first rank and not from its own options or state: whether the DIIS
+      ! history is distributed, its length and first iteration (a rank's own options would give different counts to the
+      ! allreduce of the inner products), whether tau has the pair symmetry (the ladder's path), whether any iteration is
+      ! to run, and the iteration limit. One collective call, in a statement of its own
       words = 0
-      if (lead) words = [merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric)), opts%diis_size, opts%diis_start]
+      if (lead) words = [merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric)), opts%diis_size, opts%diis_start, &
+                         merge(1, 0, work%upd%tau_symmetric), merge(1, 0, go), opts%max_iterations]
       words = rccsd_mpi_control_words(opts%comm, words)
+      work%upd%tau_symmetric = words(4) == 1
+      work%upd%inject_at = opts%refuse_iteration
       if (words(1) == 1) then
          call dd_setup(opts, state, work, words(2), words(3), text, dd_failed)
          ! a rank that could not (memory) sends every rank back to the old scheme, agreed
@@ -924,16 +955,9 @@ contains
       end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
-      if (.not. lead) then
-         call rccsd_dist_follow(opts%comm, work%upd, state%ints, state%amps, la, state%steps, work%dd, work%diis)
-         return
-      end if
       e_start = state%result%e_ccsd
-      if (go) call run_iterations(opts, la, state, work, e_start)
-      ! the followers wait for a word at the top of an iteration: tell them the loop is over, unless the ranks stopped
-      ! together on a failure they agreed on
-      if (.not. work%upd%agreed_stop) word = rccsd_mpi_control(opts%comm, 0)
-      call stages_finish(state, work)
+      if (words(5) == 1) call run_iterations(opts, la, state, work, e_start, words(6))
+      if (lead) call stages_finish(state, work)
    end subroutine run_over_ranks
 
    subroutine follower_setup(opts, state, work, use_start)
@@ -967,83 +991,105 @@ contains
       finite = abs(x) <= huge(1.0_dp)
    end function is_finite
 
-   subroutine run_iterations(opts, la, state, work, e_start)
-      !! The loop of the module header, filling `state%result`; `state%amps` is the iterate on entry and on exit
+   subroutine run_iterations(opts, la, state, work, e_start, max_iterations)
+      !! The loop of the module header, filling `state%result`; `state%amps` is the iterate on entry and on exit. Over
+      !! ranks EVERY rank runs it, in the same order of collective calls (module header, RANKS): the first rank computes
+      !! the energy and the decisions, sends one packet of numbers per iteration, and every rank takes the stop and the
+      !! convergence from that packet, never from a value of its own; `max_iterations` is the first rank's.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(in) :: la
       type(trc_rccsd_state_t), intent(inout) :: state
       type(run_work_t), intent(inout) :: work
       real(dp), intent(in) :: e_start
+      integer, intent(in) :: max_iterations
 
       type(timer_type) :: tc, iteration_clock
       real(dp) :: e_old, e_new, es, ed
-      integer :: it, restarts_seen, word
-      logical :: extrapolated, converged
+      real(dp) :: packet(NPACKET)
+      integer :: it, restarts_seen, code
+      logical :: extrapolated, converged, multi, lead
 
+      multi = work%upd%distributed
+      lead = .true.
+      if (multi) lead = work%upd%lead
       e_old = e_start
       restarts_seen = 0
       converged = .false.
       if (opts%verbose) call global_logger%info("  iter        E_corr(CCSD)            dE   max|step|    ||step||_2  diis     time")
-      do it = 1, opts%max_iterations
+      do it = 1, max_iterations
          state%result%iterations = it
          call iteration_clock%start()
-         ! over ranks: the followers get the control word and the amplitudes (a statement of its own, on every rank)
-         if (work%upd%distributed) then
-            word = rccsd_dist_start(opts%comm, .true., rccsd_dist_word(it, work%upd%tau_symmetric), work%upd, &
-                                    state%amps, la, state%steps, work%dd)
+         ! over ranks: the amplitudes to the followers (a statement of its own, on every rank)
+         if (multi) call rccsd_dist_amps(opts%comm, lead, it, work%upd, state%amps, la, state%steps, work%dd)
+         if (lead) then
+            call work%upd%step(state%ints, state%amps, work%newamps, la, state%steps)
+         else
+            call work%upd%follow(state%ints, state%amps, la, state%steps)
          end if
-         call work%upd%step(state%ints, state%amps, work%newamps, la, state%steps)
+         ! a refusal on any rank was agreed inside the update: the status is the same on every rank
          if (work%upd%status%has_error()) then
             state%result%message = "trc_rccsd: the amplitude update refused: "//work%upd%status%get_message()
             exit
          end if
          call state%steps%step_on(la, RCCSD_ST_DIIS, tc)
+         extrapolated = .false.
+         code = STOP_NONE
          if (work%dd%active) then
-            ! every rank takes part (the followers in `rccsd_dist_follow`): step 7 of the header, RANKS
-            call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, work%newamps, it >= opts%diis_start)
-         else
-            call work%diis%push(la, state%amps, work%newamps, it >= opts%diis_start)
+            call diis_distributed(opts, la, state, work, it, lead, extrapolated, code)
+         else if (lead) then
+            call diis_whole(opts, la, state, work, it, extrapolated, code)
          end if
-         state%result%step_max = work%diis%step_max
-         state%result%step_norm2 = work%diis%step_norm2
-         if (work%dd%status%has_error()) then
-            state%result%finite = .false.
-            state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
-                                   work%dd%status%get_message()
-            call step_off_diis(la, work, state, tc)
-            exit
+         call step_off_diis(la, work, state, tc)
+         packet = 0.0_dp
+         if (lead) then
+            packet(4) = work%diis%step_max
+            packet(5) = work%diis%step_norm2
+            if (code == STOP_NONE) then
+               if (work%diis%restarts > restarts_seen) then
+                  restarts_seen = work%diis%restarts
+                  call global_logger%warning("trc_rccsd: iteration "//to_string(it)//": "//work%diis%status%get_message())
+               end if
+               call state%steps%step_on(la, RCCSD_ST_ENERGY, tc)
+               call rccsd_inter_energy(state%amps, work%upd%scr, es, ed)
+               call state%steps%step_off(la, RCCSD_ST_ENERGY, tc)
+               e_new = es + ed
+               packet(1:3) = [es, ed, e_new - e_old]
+               if (.not. (is_finite(e_new) .and. is_finite(packet(3)))) code = STOP_ENERGY
+               ! both criteria; a NaN was excluded above and cannot satisfy either
+               if (code == STOP_NONE) then
+                  if (abs(packet(3)) < opts%conv_energy .and. packet(4) < opts%conv_amplitude) packet(7) = 1.0_dp
+               end if
+            end if
+            packet(6) = real(code, dp)
          end if
-         if (.not. work%diis%finite) then
+         ! the first rank's numbers to every rank, a statement of its own; the ranks that wait here are the ones the first
+         ! rank's energy keeps waiting (step RCCSD_ST_WAIT)
+         if (multi) then
+            call rccsd_steps_open(state%steps, la, RCCSD_ST_WAIT, tc)
+            call rccsd_mpi_bcast_values(opts%comm, packet)
+            call rccsd_steps_close(state%steps, la, RCCSD_ST_WAIT, tc)
+         end if
+         ! from here on every rank decides from the packet alone
+         code = nint(packet(6))
+         state%result%step_max = packet(4)
+         state%result%step_norm2 = packet(5)
+         if (code == STOP_STEP) then
             state%result%finite = .false.
             state%result%message = "trc_rccsd: the amplitude step is NaN or infinite at iteration "//to_string(it)// &
                                    "; stopped, not converged"
-            call step_off_diis(la, work, state, tc)
             exit
          end if
-         if (work%dd%active) then
-            call rccsd_ddiis_next(opts%comm, work%dd, work%diis, la, state%amps, extrapolated)
-            ! the gather's refusal, like the push's, is the same on every rank (a status before any message)
-            if (work%dd%status%has_error()) then
-               state%result%finite = .false.
-               state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
-                                      work%dd%status%get_message()
-               call step_off_diis(la, work, state, tc)
-               exit
-            end if
-         else
-            call work%diis%next(la, work%newamps, state%amps, extrapolated)
+         if (code == STOP_DIIS) then
+            state%result%finite = .false.
+            state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
+                                   work%dd%status%get_message()
+            exit
          end if
-         call step_off_diis(la, work, state, tc)
-         if (work%diis%restarts > restarts_seen) then
-            restarts_seen = work%diis%restarts
-            call global_logger%warning("trc_rccsd: iteration "//to_string(it)//": "//work%diis%status%get_message())
-         end if
-         call state%steps%step_on(la, RCCSD_ST_ENERGY, tc)
-         call rccsd_inter_energy(state%amps, work%upd%scr, es, ed)
-         call state%steps%step_off(la, RCCSD_ST_ENERGY, tc)
+         es = packet(1)
+         ed = packet(2)
          e_new = es + ed
-         state%result%de = e_new - e_old
-         if (.not. (is_finite(e_new) .and. is_finite(state%result%de))) then
+         state%result%de = packet(3)
+         if (code == STOP_ENERGY) then
             state%result%finite = .false.
             state%result%message = "trc_rccsd: the energy is NaN or infinite at iteration "//to_string(it)// &
                                    "; stopped, not converged"
@@ -1054,8 +1100,7 @@ contains
          state%result%e_ccsd = e_new
          call la%sync()
          if (opts%verbose) call log_iteration(it, state%result, extrapolated, work%diis%nstored, iteration_clock)
-         ! both criteria; a NaN was excluded above and cannot satisfy either
-         converged = abs(state%result%de) < opts%conv_energy .and. state%result%step_max < opts%conv_amplitude
+         converged = packet(7) > 0.5_dp
          if (converged) exit
          e_old = e_new
       end do
@@ -1067,8 +1112,67 @@ contains
                                 " iterations (dE, max step, ||step||_2: "//to_string(state%result%de, "es10.2")//" "// &
                                 to_string(state%result%step_max, "es10.2")//" "//to_string(state%result%step_norm2, "es10.2")//")"
       end if
-      if (.not. converged) call global_logger%warning(trim(state%result%message))
+      if (.not. converged .and. lead) call global_logger%warning(trim(state%result%message))
    end subroutine run_iterations
+
+   subroutine diis_whole(opts, la, state, work, it, extrapolated, code)
+      !! The DIIS of one iteration on the first rank (or a one-rank run), with the whole history: the new amplitudes
+      !! into `state%amps`. `code` is STOP_STEP for a step that is NaN or infinite, which is not extrapolated.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      integer, intent(in) :: it
+      logical, intent(out) :: extrapolated
+      integer, intent(out) :: code
+
+      code = STOP_NONE
+      extrapolated = .false.
+      call work%diis%push(la, state%amps, work%newamps, it >= opts%diis_start)
+      if (.not. work%diis%finite) then
+         code = STOP_STEP
+         return
+      end if
+      call work%diis%next(la, work%newamps, state%amps, extrapolated)
+   end subroutine diis_whole
+
+   subroutine diis_distributed(opts, la, state, work, it, lead, extrapolated, code)
+      !! The DIIS of one iteration with the history distributed (trc_rccsd_ddiis), collective: EVERY rank calls it, and
+      !! each makes the same collective calls. The amplitudes are the first rank's (`old` and `new` are read there only);
+      !! on return every rank holds the next ones. `code` is the same on every rank: it comes from the allreduced inner
+      !! products and from statuses that are functions of arguments the ranks share (trc_rccsd_ddiis, FAILURE).
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      integer, intent(in) :: it
+      logical, intent(in) :: lead
+      logical, intent(out) :: extrapolated
+      integer, intent(out) :: code
+
+      logical :: keep
+
+      code = STOP_NONE
+      extrapolated = .false.
+      ! the first iteration of the history is the first rank's, carried to every rank at the setup (`dd%diis_start`)
+      keep = it >= work%dd%diis_start
+      if (lead) then
+         call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, work%newamps, keep)
+      else
+         call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, state%amps, keep)
+      end if
+      if (work%dd%status%has_error()) then
+         code = STOP_DIIS
+         return
+      end if
+      if (.not. work%diis%finite) then
+         code = STOP_STEP
+         return
+      end if
+      call rccsd_ddiis_next(opts%comm, work%dd, work%diis, la, state%amps, extrapolated)
+      ! the gather's refusal, like the push's, is the same on every rank (a status before any message)
+      if (work%dd%status%has_error()) code = STOP_DIIS
+   end subroutine diis_distributed
 
    subroutine step_off_diis(la, work, state, tc)
       !! Closes the DIIS step; the distributed history's communication moves to the transfer row (trc_rccsd_ddiis)

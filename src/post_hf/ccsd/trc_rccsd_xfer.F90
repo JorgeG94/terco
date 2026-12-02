@@ -6,8 +6,9 @@
 ! nothing.
 !
 ! PAIR SYMMETRY HALVES THE DATA. When t2(i,j,a,b) = t2(j,i,b,a) (every production run: `tau_symmetric`, which the
-! control word carries) only the unique half is sent: with p = (i,a), q = (j,b), the N (N + 1) / 2 elements p <= q,
-! N = o v, at the packed position p + q (q - 1) / 2. The ladder of the half form's one-contraction path has the
+! first rank sends once before the iterations) only the unique half is sent: with p = (i,a), q = (j,b), the
+! N (N + 1) / 2 elements p <= q, N = o v, at the packed position p + q (q - 1) / 2. The ladder of the half form's
+! one-contraction path has the
 ! same symmetry exactly (h = N + N^T, a sum that is the same in either order). trc_rccsd_diis has the same pairing
 ! but keeps its pack/unpack kernels private and averages the two halves, which a lossless transfer must not do, so the
 ! pair is written here. The unpacked amplitudes are symmetric to the bit; the ladder of the half form

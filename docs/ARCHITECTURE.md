@@ -507,7 +507,7 @@ with the (T) code):
 | Module | What it holds |
 |---|---|
 | `trc_rccsd_steps` | the step table's rows and names, the GEMM flop counts every stage shares |
-| `trc_rccsd_mpi` | the small collectives of a multi-rank run (control word, agreement on failure, the closing host broadcast) |
+| `trc_rccsd_mpi` | the small collectives of a multi-rank run (the per-iteration packet, agreement on failure, the closing host broadcast) |
 | `trc_rccsd_ints` | the fitted integral blocks and the three-index factors `b_oo`, `b_ov`, `b_vv` (no dense `(ia|bc)`) |
 | `trc_rccsd_inter` | tau, the one-particle intermediates, the energy functional, the MP2 start; the amplitudes type |
 | `trc_rccsd_w` | the two-particle intermediates Woooo, Wvoov, Wvovo |
