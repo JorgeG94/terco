@@ -142,6 +142,7 @@ module trc_uccsd_triples_dev
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
+   use trc_si, only: si_string
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_free_bytes, device_memory_fits
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
@@ -1000,12 +1001,19 @@ contains
             "  ", st%ntriples(c), " triples in ", st%ntiles(c), " tiles, ", st%nslices(c), " slices built in ", &
             st%nslot(c), " slots, scratch ", real(st%bytes(c), dp)/1.0e6_dp, " MB"
          call global_logger%info(trim(line))
-         write (line, "(a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.2,a)") "      seconds: all ", st%seconds(c), &
+         write (line, "(a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4)") "      seconds: all ", st%seconds(c), &
             "  packs ", st%seconds_pack(c), "  slices ", st%seconds_slices(c), "  operands ", st%seconds_operands(c), &
-            "  gemms ", st%seconds_gemm(c), "  energy ", st%seconds_energy(c), "  (", &
-            st%flops_gemm(c)/max(st%seconds_gemm(c), tiny(1.0_dp))/1.0e9_dp, " GFLOP/s)"
+            "  gemms ", st%seconds_gemm(c), "  energy ", st%seconds_energy(c)
          call global_logger%info(trim(line))
+         call global_logger%info("      flops: gemms "//si_string(st%flops_gemm(c), "FLOP")//" (" &
+                                 //si_string(st%flops_gemm(c)/max(st%seconds_gemm(c), tiny(1.0_dp)), "FLOP/s")//")")
       end do
+      ! The rate of the whole (T): the GEMM flops of every case over all the device seconds, so the share the
+      ! energy kernels and the packs take shows as the gap to the per-case GEMM rates.
+      call global_logger%info("    flops: gemms "//si_string(sum(st%flops_gemm), "FLOP")//" (" &
+                              //si_string(sum(st%flops_gemm)/max(sum(st%seconds_gemm), tiny(1.0_dp)), "FLOP/s") &
+                              //" in the gemms, " &
+                              //si_string(sum(st%flops_gemm)/max(sum(st%seconds), tiny(1.0_dp)), "FLOP/s")//" over all)")
    end subroutine log_summary
 
    subroutine kernel_pack_same(no, nv, npair, t2, ooov, xpack)

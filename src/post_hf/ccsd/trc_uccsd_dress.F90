@@ -65,6 +65,7 @@ module trc_uccsd_dress
    use pic_types, only: dp, int64
    use trc_uccsd_ints, only: trc_uccsd_ints_t, trc_uccsd_spin_t, UCCSD_ALPHA, UCCSD_BETA
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
+   use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
    use pic_strings, only: to_string
@@ -79,6 +80,8 @@ module trc_uccsd_dress
       integer :: no = 0
       integer :: nv = 0
       integer :: naux = 0
+      integer(int64) :: flops = 0_int64
+      !! 2 m n k of this spin's GEMMs here since the caller last zeroed it (the update does, per stage)
       real(dp), allocatable :: goo(:, :)      !! (o o, P) goo(i,k,P), i fastest
       real(dp), allocatable :: btoo(:, :)     !! (o o, P) B~(i,k,P)
       real(dp), allocatable :: btvo(:, :)     !! (o v, P) B~(a,i,P) at (i,a)
@@ -265,17 +268,21 @@ contains
       g = trc_gemm_batch(o, o, v, np, lda=o, ldb=o, ldc=o, sa=int(o, int64)*v, sb=0_int64, sc=int(o, int64)*o, &
                          transb="T")
       call la%gemm_batched(g, sp%b_ov, t1, w%goo)
+      w%flops = w%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       call kernel_add2(o*o*np, sp%b_oo, w%goo, w%btoo)
       ! yT_P(i,a) = sum_c t(i,c) b_vv_P(a,c), into gvo
       g = trc_gemm_batch(o, v, v, np, lda=o, ldb=v, ldc=o, sa=0_int64, sb=int(v, int64)*v, sc=int(o, int64)*v, &
                          transb="T")
       call la%gemm_batched(g, t1, sp%b_vv, w%gvo)
+      w%flops = w%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       call kernel_add2(o*v*np, sp%b_ov, w%gvo, w%btvo)
       ! btvo_P(i,a) -= sum_k btoo_P(k,i) t(k,a);  gvo_P(k,a) -= sum_l goo_P(l,k) t(l,a)
       g = trc_gemm_batch(o, v, o, np, lda=o, ldb=o, ldc=o, sa=int(o, int64)*o, sb=0_int64, sc=int(o, int64)*v, &
                          transa="T")
       call la%gemm_batched(g, w%btoo, t1, w%btvo, alpha=-1.0_dp, beta=1.0_dp)
+      w%flops = w%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       call la%gemm_batched(g, w%goo, t1, w%gvo, alpha=-1.0_dp, beta=1.0_dp)
+      w%flops = w%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       call la%gemv("T", o*v, np, 1.0_dp, sp%b_ov, o*v, t1, 0.0_dp, w%z)
    end subroutine spin_factors
 
@@ -312,16 +319,21 @@ contains
       call la%gemv("N", o*v, np, 1.0_dp, sp%b_ov, o*v, ztot, 0.0_dp, w%bz_ov)
       call kernel_copy(o*v, w%bz_ov, w%fov)
       call la%gemm("N", "N", o, v, o*np, -1.0_dp, w%goo, o, w%bovp, o*np, 1.0_dp, w%fov, o)
+      w%flops = w%flops + rccsd_steps_gemm_flops(o, v, o*np)
       ! f~(i,j) = (btoo Z)(i,j) - goo(i;(k,P)) btoo((k,P);j)
       call la%gemv("N", o*o, np, 1.0_dp, w%btoo, o*o, ztot, 0.0_dp, w%foo)
       call la%gemm("N", "N", o, o, o*np, -1.0_dp, w%goo, o, pa, o*np, 1.0_dp, w%foo, o)
+      w%flops = w%flops + rccsd_steps_gemm_flops(o, o, o*np)
       ! f~(a,b) = (b_vv Z)(a,b) - sum_k t(k,a) (b_ov Z)(k,b) - gvo((k,P);a)^T b_ov((k,P);b)
       call la%gemv("N", v*v, np, 1.0_dp, sp%b_vv, v*v, ztot, 0.0_dp, w%fvv)
       call la%gemm("T", "N", v, v, o, -1.0_dp, t1, o, w%bz_ov, o, 1.0_dp, w%fvv, v)
+      w%flops = w%flops + rccsd_steps_gemm_flops(v, v, o)
       call la%gemm("T", "N", v, v, o*np, -1.0_dp, pb, o*np, w%bovp, o*np, 1.0_dp, w%fvv, v)
+      w%flops = w%flops + rccsd_steps_gemm_flops(v, v, o*np)
       ! f~(a,i) at (i,a) = (btvo Z)(i,a) - btoo((k,P);i)^T gvo((k,P);a)
       call la%gemv("N", o*v, np, 1.0_dp, w%btvo, o*v, ztot, 0.0_dp, w%fvo)
       call la%gemm("T", "N", o, v, o*np, -1.0_dp, pa, o*np, pb, o*np, 1.0_dp, w%fvo, o)
+      w%flops = w%flops + rccsd_steps_gemm_flops(o, v, o*np)
    end subroutine spin_fock
 
    subroutine uccsd_dress_finish(d, ints, la)
@@ -342,9 +354,11 @@ contains
             call kernel_pack_kxp(o, v, np, w%x, d%pb)
             call kernel_copy(v*v, w%fvv, w%fbar_vv)
             call la%gemm("T", "N", v, v, o*np, -1.0_dp, d%pb, o*np, w%bovp, o*np, 1.0_dp, w%fbar_vv, v)
+            w%flops = w%flops + rccsd_steps_gemm_flops(v, v, o*np)
             ! fbar_oo(k,j) = f~(k,j) + b_ov(k;(c,P)) x(j;(c,P))^T
             call kernel_copy(o*o, w%foo, w%fbar_oo)
             call la%gemm("N", "T", o, o, v*np, 1.0_dp, sp%b_ov, o, w%x, o, 1.0_dp, w%fbar_oo, o)
+            w%flops = w%flops + rccsd_steps_gemm_flops(o, o, v*np)
          end associate
       end do
    end subroutine uccsd_dress_finish
@@ -367,12 +381,16 @@ contains
          np = w%naux
          ! + sum_cP b_vv(a,c,P) x(i,c,P) - sum_k [sum_cP x(i,c,P) b_ov(k,c,P)] t(k,a)
          call la%gemm("N", "T", o, v, v*np, 1.0_dp, w%x, o, sp%b_vv, v, 1.0_dp, t1n, o)
+         w%flops = w%flops + rccsd_steps_gemm_flops(o, v, v*np)
          call la%gemm("N", "T", o, o, v*np, 1.0_dp, w%x, o, sp%b_ov, o, 0.0_dp, w%m_oo, o)
+         w%flops = w%flops + rccsd_steps_gemm_flops(o, o, v*np)
          call la%gemm("N", "N", o, v, o, -1.0_dp, w%m_oo, o, t1, o, 1.0_dp, t1n, o)
+         w%flops = w%flops + rccsd_steps_gemm_flops(o, v, o)
          ! - sum_kP btoo(k,i,P) x(k,a,P), both packed as (k,P,x)
          call kernel_pack_kxp(o, o, np, w%btoo, d%pa)
          call kernel_pack_kxp(o, v, np, w%x, d%pb)
          call la%gemm("T", "N", o, v, o*np, -1.0_dp, d%pa, o*np, d%pb, o*np, 1.0_dp, t1n, o)
+         w%flops = w%flops + rccsd_steps_gemm_flops(o, v, o*np)
          call kernel_denominator_t1(o, v, sp%eps_o, sp%eps_v, t1n)
       end associate
    end subroutine uccsd_dress_t1

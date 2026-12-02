@@ -111,6 +111,8 @@ module trc_uccsd_update
       integer :: nwo = 0       !! doubles in each of wo1, wo2
       type(trc_uccsd_dress_t) :: dr
       type(trc_uccsd_ladder_t) :: lad
+      integer(int64) :: flops = 0_int64
+      !! 2 m n k of this module's GEMMs since `step` last zeroed it: the count of the stage that is open
       real(dp), allocatable :: s1(:), s2(:), s3(:), s4(:)
       real(dp), allocatable :: wo1(:), wo2(:)
    contains
@@ -262,32 +264,32 @@ contains
       vb = amps%nvb
       np = ints%naux
 
-      call rccsd_steps_open(stab, la, UCCSD_ST_DRESS, tc)
+      call stage_open(this, stab, la, UCCSD_ST_DRESS, tc)
       call uccsd_dress_factors(this%dr, ints, amps%t1a, amps%t1b, la)
       call uccsd_dress_fock(this%dr, ints, amps%t1a, amps%t1b, la)
-      call rccsd_steps_close(stab, la, UCCSD_ST_DRESS, tc)
+      call rccsd_steps_close(stab, la, UCCSD_ST_DRESS, tc, stage_flops(this))
 
-      call rccsd_steps_open(stab, la, UCCSD_ST_T1, tc)
+      call stage_open(this, stab, la, UCCSD_ST_T1, tc)
       call build_x(this, ints, amps, newamps, la)
       call uccsd_dress_finish(this%dr, ints, la)
       call uccsd_dress_t1(this%dr, ints, UCCSD_ALPHA, amps%t1a, newamps%t1a, la)
       call uccsd_dress_t1(this%dr, ints, UCCSD_BETA, amps%t1b, newamps%t1b, la)
-      call rccsd_steps_close(stab, la, UCCSD_ST_T1, tc)
+      call rccsd_steps_close(stab, la, UCCSD_ST_T1, tc, stage_flops(this))
 
-      call rccsd_steps_open(stab, la, UCCSD_ST_RING, tc)
+      call stage_open(this, stab, la, UCCSD_ST_RING, tc)
       call kernel_zero(oa*oa*va*va, newamps%t2aa)
       call kernel_zero(ob*ob*vb*vb, newamps%t2bb)
       call kernel_zero(oa*ob*va*vb, newamps%t2ab)
       call ring_same(this, ints, UCCSD_ALPHA, amps%t1a, amps%t2aa, amps%t2ab, newamps%t2aa, la)
       call ring_same(this, ints, UCCSD_BETA, amps%t1b, amps%t2bb, amps%t2ab, newamps%t2bb, la)
       call ring_mixed(this, ints, amps, newamps%t2ab, la)
-      call rccsd_steps_close(stab, la, UCCSD_ST_RING, tc)
+      call rccsd_steps_close(stab, la, UCCSD_ST_RING, tc, stage_flops(this))
 
-      call rccsd_steps_open(stab, la, UCCSD_ST_T2, tc)
+      call stage_open(this, stab, la, UCCSD_ST_T2, tc)
       call other_same(this, ints, UCCSD_ALPHA, amps%t2aa, newamps%t2aa, la)
       call other_same(this, ints, UCCSD_BETA, amps%t2bb, newamps%t2bb, la)
       call other_mixed(this, ints, amps%t2ab, newamps%t2ab, la)
-      call rccsd_steps_close(stab, la, UCCSD_ST_T2, tc)
+      call rccsd_steps_close(stab, la, UCCSD_ST_T2, tc, stage_flops(this))
 
       call rccsd_steps_open(stab, la, UCCSD_ST_LADDER, tc)
       this%lad%flops = 0_int64
@@ -304,6 +306,29 @@ contains
       end associate
       call rccsd_steps_close(stab, la, UCCSD_ST_T2, tc)
    end subroutine update_step
+
+   subroutine stage_open(this, stab, la, k, tc)
+      !! Opens step `k` with the GEMM counts of this module and of the dressing at zero, so that `stage_flops` at the
+      !! close is the count of that stage alone
+      type(trc_uccsd_update_t), intent(inout) :: this
+      type(step_table_t), intent(inout), optional :: stab
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: k
+      type(timer_type), intent(out) :: tc
+
+      this%flops = 0_int64
+      this%dr%spin(:)%flops = 0_int64
+      call rccsd_steps_open(stab, la, k, tc)
+   end subroutine stage_open
+
+   pure function stage_flops(this) result(flops)
+      !! 2 m n k of the GEMMs since `stage_open`: this module's and both spins' dressing (the kernels, the packs and
+      !! the GEMVs are not counted, as in the restricted table)
+      type(trc_uccsd_update_t), intent(in) :: this
+      integer(int64) :: flops
+
+      flops = this%flops + sum(this%dr%spin(:)%flops)
+   end function stage_flops
 
    subroutine build_x(this, ints, amps, newamps, la)
       !! X of both spins from the packed doubles, and the f~(k,c) t2 terms of the T1 equation on top of f~(a,i)
@@ -328,19 +353,23 @@ contains
          call kernel_copy(nb, wb%fvo, newamps%t1b)
          call kernel_pack_pt(oa, va, amps%t2aa, this%s1)
          call la%gemm("N", "N", na, np, na, 1.0_dp, this%s1, na, sa%b_ov, na, 0.0_dp, wa%x, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, np, na)
          call la%gemv("N", na, na, 1.0_dp, this%s1, na, wa%fov, 1.0_dp, newamps%t1a)
          call kernel_pack_pt(ob, vb, amps%t2bb, this%s1)
          call la%gemm("N", "N", nb, np, nb, 1.0_dp, this%s1, nb, sb%b_ov, nb, 0.0_dp, wb%x, nb)
+         this%flops = this%flops + rccsd_steps_gemm_flops(nb, np, nb)
          call la%gemv("N", nb, nb, 1.0_dp, this%s1, nb, wb%fov, 1.0_dp, newamps%t1b)
          call kernel_pack_pab(oa, ob, va, vb, amps%t2ab, this%s1)
          call la%gemm("N", "N", na, np, nb, 1.0_dp, this%s1, na, sb%b_ov, nb, 1.0_dp, wa%x, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, np, nb)
          call la%gemm("T", "N", nb, np, na, 1.0_dp, this%s1, na, sa%b_ov, na, 1.0_dp, wb%x, nb)
+         this%flops = this%flops + rccsd_steps_gemm_flops(nb, np, na)
          call la%gemv("N", na, nb, 1.0_dp, this%s1, na, wb%fov, 1.0_dp, newamps%t1a)
          call la%gemv("T", na, nb, 1.0_dp, this%s1, na, wa%fov, 1.0_dp, newamps%t1b)
       end associate
    end subroutine build_x
 
-   subroutine dressed_oovv(occ, sv, vir_t1, dst, tmp, la)
+   subroutine dressed_oovv(occ, sv, vir_t1, dst, tmp, la, flops)
       !! dst(k,j,b,c) = (kj|bc)~ = sum_P btoo(kj,P) B~(bc,P), k, j of the spin of `occ` and b, c of the spin of `sv`
       !! (whose singles are `vir_t1`): btoo b_vv^T, less sum_l t(l,b) [btoo b_ov^T](kj,l,c), batched over c, `tmp`
       !! holding the bracket
@@ -349,6 +378,8 @@ contains
       real(dp), intent(in) :: vir_t1(sv%no, sv%nv)
       real(dp), intent(inout) :: dst(*), tmp(*)
       type(trc_linalg_t), intent(in) :: la
+      integer(int64), intent(inout) :: flops
+      !! 2 m n k of the three products is added to it
 
       type(trc_gemm_batch_t) :: g
       integer :: oo2, o, v, np
@@ -358,10 +389,13 @@ contains
       v = sv%nv
       np = occ%naux
       call la%gemm("N", "T", oo2, v*v, np, 1.0_dp, occ%btoo, oo2, sv%b_vv, v*v, 0.0_dp, dst, oo2)
+      flops = flops + rccsd_steps_gemm_flops(oo2, v*v, np)
       call la%gemm("N", "T", oo2, o*v, np, 1.0_dp, occ%btoo, oo2, sv%b_ov, o*v, 0.0_dp, tmp, oo2)
+      flops = flops + rccsd_steps_gemm_flops(oo2, o*v, np)
       g = trc_gemm_batch(oo2, v, o, v, lda=oo2, ldb=o, ldc=oo2, sa=int(oo2, int64)*o, sb=0_int64, &
                          sc=int(oo2, int64)*v)
       call la%gemm_batched(g, tmp, vir_t1, dst, alpha=-1.0_dp, beta=1.0_dp)
+      flops = flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
    end subroutine dressed_oovv
 
 
@@ -392,22 +426,29 @@ contains
       associate (sp => ints%spin(s), so => ints%spin(3 - s), w => this%dr%spin(s))
          ! Wx = -Ox - 1/2 Pov Pt into s3
          call kernel_pack_pt(o, v, t2, this%s1)
-         call dressed_oovv(w, sp, t1, this%s2, this%s3, la)
+         call dressed_oovv(w, sp, t1, this%s2, this%s3, la, this%flops)
          call kernel_perm_oovv(o, o, v, v, -1.0_dp, 0, this%s2, this%s3)
          call kernel_pack_pov(o, v, sp%ovov, this%s2)
          call la%gemm("N", "N", n, n, n, -0.5_dp, this%s2, n, this%s1, n, 1.0_dp, this%s3, n)
+         this%flops = this%flops + rccsd_steps_gemm_flops(n, n, n)
          ! S = Pt Wx + 1/2 Ut Ut^T into s2
          call la%gemm("N", "N", n, n, n, 1.0_dp, this%s1, n, this%s3, n, 0.0_dp, this%s2, n)
+         this%flops = this%flops + rccsd_steps_gemm_flops(n, n, n)
          call la%gemm("N", "T", n, n, np, 0.5_dp, w%ut, n, w%ut, n, 1.0_dp, this%s2, n)
+         this%flops = this%flops + rccsd_steps_gemm_flops(n, n, np)
          ! S -= 1/2 Pab Q, Q = Pov_other Pab^T (alpha); Pab^T for Pab with beta
          call kernel_pack_pab(oa, ob, va, vb, t2ab, this%s1)
          call kernel_pack_pov(so%no, so%nv, so%ovov, this%s3)
          if (s == UCCSD_ALPHA) then
             call la%gemm("N", "T", nb, na, nb, 1.0_dp, this%s3, nb, this%s1, na, 0.0_dp, this%s4, nb)
+            this%flops = this%flops + rccsd_steps_gemm_flops(nb, na, nb)
             call la%gemm("N", "N", na, na, nb, -0.5_dp, this%s1, na, this%s4, nb, 1.0_dp, this%s2, na)
+            this%flops = this%flops + rccsd_steps_gemm_flops(na, na, nb)
          else
             call la%gemm("N", "N", na, nb, na, 1.0_dp, this%s3, na, this%s1, na, 0.0_dp, this%s4, na)
+            this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, na)
             call la%gemm("T", "N", nb, nb, na, -0.5_dp, this%s1, na, this%s4, na, 1.0_dp, this%s2, nb)
+            this%flops = this%flops + rccsd_steps_gemm_flops(nb, nb, na)
          end if
          call kernel_add_iajb(o, o, v, v, this%s2, z)
       end associate
@@ -437,34 +478,44 @@ contains
          ! S_ab into s4
          call kernel_pack_pab(oa, ob, va, vb, amps%t2ab, this%s1)
          call la%gemm("N", "T", na, nb, np, 1.0_dp, wa%ut, na, wb%ut, nb, 0.0_dp, this%s4, na)
-         call dressed_oovv(wa, sa, amps%t1a, this%s2, this%s3, la)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, np)
+         call dressed_oovv(wa, sa, amps%t1a, this%s2, this%s3, la, this%flops)
          call kernel_perm_oovv(oa, oa, va, va, 1.0_dp, 0, this%s2, this%s3)
          call la%gemm("T", "N", na, nb, na, -1.0_dp, this%s3, na, this%s1, na, 1.0_dp, this%s4, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, na)
          call kernel_pack_pov(oa, va, sa%ovov, this%s3)
          call la%gemm("N", "N", na, nb, na, 1.0_dp, this%s3, na, this%s1, na, 0.0_dp, this%s2, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, na)
          call kernel_pack_pt(oa, va, amps%t2aa, this%s3)
          call la%gemm("N", "N", na, nb, na, -1.0_dp, this%s3, na, this%s2, na, 1.0_dp, this%s4, na)
-         call dressed_oovv(wb, sb, amps%t1b, this%s2, this%s3, la)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, na)
+         call dressed_oovv(wb, sb, amps%t1b, this%s2, this%s3, la, this%flops)
          call kernel_perm_oovv(ob, ob, vb, vb, 1.0_dp, 0, this%s2, this%s3)
          call la%gemm("N", "N", na, nb, nb, -1.0_dp, this%s1, na, this%s3, nb, 1.0_dp, this%s4, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, nb)
          call kernel_pack_pov(ob, vb, sb%ovov, this%s3)
          call la%gemm("N", "T", nb, na, nb, 1.0_dp, this%s3, nb, this%s1, na, 0.0_dp, this%s2, nb)
+         this%flops = this%flops + rccsd_steps_gemm_flops(nb, na, nb)
          call kernel_pack_pt(ob, vb, amps%t2bb, this%s3)
          call la%gemm("T", "N", na, nb, nb, -1.0_dp, this%s2, nb, this%s3, nb, 1.0_dp, this%s4, na)
+         this%flops = this%flops + rccsd_steps_gemm_flops(na, nb, nb)
          call kernel_add_iajb(oa, ob, va, vb, this%s4, z)
          ! E3 = A3 (-Oab + Pab1 A4^T) at (J,a,i,B)
          call kernel_pack_a4(oa, ob, va, vb, amps%t2ab, this%s1)
          call kernel_pack_pab1(oa, va, ob, vb, ints%ovov_ab, this%s2)
          call la%gemm("N", "T", nx, nx, ny, 1.0_dp, this%s2, nx, this%s1, nx, 0.0_dp, this%s3, nx)
-         call dressed_oovv(wa, sb, amps%t1b, this%s2, this%s4, la)
+         this%flops = this%flops + rccsd_steps_gemm_flops(nx, nx, ny)
+         call dressed_oovv(wa, sb, amps%t1b, this%s2, this%s4, la, this%flops)
          call kernel_perm_oovv(oa, oa, vb, vb, -1.0_dp, 1, this%s2, this%s3)
          call kernel_pack_a3(oa, ob, va, vb, amps%t2ab, this%s2)
          call la%gemm("N", "N", ny, nx, nx, 1.0_dp, this%s2, ny, this%s3, nx, 0.0_dp, this%s4, ny)
+         this%flops = this%flops + rccsd_steps_gemm_flops(ny, nx, nx)
          call kernel_add_jaib(oa, ob, va, vb, this%s4, z)
          ! E4 = -A4 Oba at (i,B,J,a)
-         call dressed_oovv(wb, sa, amps%t1a, this%s2, this%s4, la)
+         call dressed_oovv(wb, sa, amps%t1a, this%s2, this%s4, la, this%flops)
          call kernel_perm_oovv(ob, ob, va, va, 1.0_dp, 0, this%s2, this%s3)
          call la%gemm("N", "N", nx, ny, ny, -1.0_dp, this%s1, nx, this%s3, ny, 0.0_dp, this%s4, nx)
+         this%flops = this%flops + rccsd_steps_gemm_flops(nx, ny, ny)
          call kernel_add_ibja(oa, ob, va, vb, this%s4, z)
       end associate
    end subroutine ring_mixed
@@ -489,14 +540,19 @@ contains
       associate (sp => ints%spin(s), w => this%dr%spin(s))
          ! Wo(kl;ij) = (ki|lj)~ + 1/2 sum_cd (kc|ld) t2(ij;cd); z(ij;ab) += 1/4 Wo^T t2(kl;ab)
          call la%gemm("N", "T", o2, o2, np, 1.0_dp, w%btoo, o2, w%btoo, o2, 0.0_dp, this%wo1, o2)
+         this%flops = this%flops + rccsd_steps_gemm_flops(o2, o2, np)
          call kernel_perm_wo(o, o, this%wo1, this%wo2)
          call kernel_pack_kl(o, v, o, v, sp%ovov, this%s1)
          call la%gemm("N", "T", o2, o2, v2, 0.5_dp, this%s1, o2, t2, o2, 1.0_dp, this%wo2, o2)
+         this%flops = this%flops + rccsd_steps_gemm_flops(o2, o2, v2)
          call la%gemm("T", "N", o2, v2, o2, 0.25_dp, this%wo2, o2, t2, o2, 1.0_dp, z, o2)
+         this%flops = this%flops + rccsd_steps_gemm_flops(o2, v2, o2)
          ! z(ija;b) += 1/2 t2(ija;c) Fbar(b,c);  z(i,j,ab) -= 1/2 sum_k t2(i,k,ab) Fbar(k,j), batched over (a,b)
          call la%gemm("N", "T", o2*v, v, v, 0.5_dp, t2, o2*v, w%fbar_vv, v, 1.0_dp, z, o2*v)
+         this%flops = this%flops + rccsd_steps_gemm_flops(o2*v, v, v)
          g = trc_gemm_batch(o, o, o, v2, lda=o, ldb=o, ldc=o, sa=int(o2, int64), sb=0_int64, sc=int(o2, int64))
          call la%gemm_batched(g, t2, w%fbar_oo, z, alpha=-0.5_dp, beta=1.0_dp)
+         this%flops = this%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       end associate
    end subroutine other_same
 
@@ -522,21 +578,28 @@ contains
       associate (wa => this%dr%spin(UCCSD_ALPHA), wb => this%dr%spin(UCCSD_BETA))
          ! Wo_ab(kL;iJ) = (ki|LJ)~ + sum_cD (kc|LD) t2ab(iJ;cD); z(iJ;aB) += Wo_ab^T t2ab(kL;aB)
          call la%gemm("N", "T", oa*oa, ob*ob, np, 1.0_dp, wa%btoo, oa*oa, wb%btoo, ob*ob, 0.0_dp, this%wo1, oa*oa)
+         this%flops = this%flops + rccsd_steps_gemm_flops(oa*oa, ob*ob, np)
          call kernel_perm_wo(oa, ob, this%wo1, this%wo2)
          call kernel_pack_kl(oa, va, ob, vb, ints%ovov_ab, this%s1)
          call la%gemm("N", "T", oo, oo, va*vb, 1.0_dp, this%s1, oo, t2ab, oo, 1.0_dp, this%wo2, oo)
+         this%flops = this%flops + rccsd_steps_gemm_flops(oo, oo, va*vb)
          call la%gemm("T", "N", oo, va*vb, oo, 1.0_dp, this%wo2, oo, t2ab, oo, 1.0_dp, z, oo)
+         this%flops = this%flops + rccsd_steps_gemm_flops(oo, va*vb, oo)
          ! + sum_c Fbar_a(a,c) t2ab(iJ,c,B), batched over B
          g = trc_gemm_batch(oo, va, va, vb, lda=oo, ldb=va, ldc=oo, sa=int(oo, int64)*va, sb=0_int64, &
                             sc=int(oo, int64)*va, transb="T")
          call la%gemm_batched(g, t2ab, wa%fbar_vv, z, alpha=1.0_dp, beta=1.0_dp)
+         this%flops = this%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
          ! + sum_C t2ab(iJa;C) Fbar_b(B,C)
          call la%gemm("N", "T", oo*va, vb, vb, 1.0_dp, t2ab, oo*va, wb%fbar_vv, vb, 1.0_dp, z, oo*va)
+         this%flops = this%flops + rccsd_steps_gemm_flops(oo*va, vb, vb)
          ! - sum_k Fbar_a(k,i) t2ab(k;JaB)
          call la%gemm("T", "N", oa, ob*va*vb, oa, -1.0_dp, wa%fbar_oo, oa, t2ab, oa, 1.0_dp, z, oa)
+         this%flops = this%flops + rccsd_steps_gemm_flops(oa, ob*va*vb, oa)
          ! - sum_K t2ab(i,K,aB) Fbar_b(K,J), batched over (a,B)
          g = trc_gemm_batch(oa, ob, ob, va*vb, lda=oa, ldb=ob, ldc=oa, sa=int(oo, int64), sb=0_int64, sc=int(oo, int64))
          call la%gemm_batched(g, t2ab, wb%fbar_oo, z, alpha=-1.0_dp, beta=1.0_dp)
+         this%flops = this%flops + rccsd_steps_gemm_flops(g%m, g%n, g%k, g%count)
       end associate
    end subroutine other_mixed
 
