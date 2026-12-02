@@ -104,9 +104,15 @@
 ! ENERGY. Per tile the V blocks are gathered compactly (same spin: the three nv^2 matrices (qy|rz) - (qz|ry) and the
 ! three t1 rows; mixed: (ia|jb) - (ib|ja), (ix|KC), (jx|KC) and the t1 rows), then a `do concurrent` over the flattened
 ! (b, c, triple) or (b, C, triple) index loops over a < b and returns a row sum; two more `do concurrent` add the rows
-! of each triple in index order. The per-triple energies come to the host, are stored at the triple's position
-! (i,j,k) and summed in that fixed order whatever the blocks and tiles were. No atomics: the result does not depend on
-! the tile size or the cache (tested).
+! of each triple in index order. The loop over a takes two a per step and one division for both:
+!
+!     x1/d1 + x2/d2 = (x1 d2 + x2 d1)/(d1 d2)
+!
+! The FP64 division was 40% of the item (aspirin, a mixed tile of 24 triples: 1.54 ms with one division per a, 0.92
+! per pair, 0.85 per four, 0.88 with none; aab energy 1.38 s -> 0.89 s). Blocking the item over 4x4 (a,b) blocks, to
+! read whole 32-byte sectors of q1 and q2, bought 5% for 30% more registers: not kept. The per-triple energies come to
+! the host, are stored at the triple's position (i,j,k) and summed in that fixed order whatever the blocks and tiles
+! were. No atomics: the result does not depend on the tile size or the cache (tested).
 !
 ! DEVICE MEMORY (bytes; each case maps its own arrays and frees them before the next, so the peak is the largest case):
 !   same spin  8 [P nv (nv+no) + S nv^2 (nv+no) + 2 nv^2 (nv+no) + 2 R (nv+no) nv + nv naux
@@ -1474,7 +1480,8 @@ contains
    pure function rows_same_item(t, no, nv, ncap, q, vm, vt, eps_o, eps_v, trip) result(e)
       !! sum_{a<b} (Wa + Va) Wa / D for the virtual pair b < c of tile triple s: position t of (nv[b], nv[c], nt)
       !!
-      !! Wt(x,y,z) = Q(x,z,y) (the slices are (c,b)-major); Wa = A_v Wt and Va = A_v A_o V of the module header
+      !! Wt(x,y,z) is read at the storage position (x,z,y) of Qt (SAME SPIN); Wa = A_v Wt and Va = A_v A_o V of the
+      !! module header
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer(int64), intent(in) :: ncap
@@ -1483,9 +1490,10 @@ contains
       real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
       integer, intent(in) :: trip(3, ncap)
       real(dp) :: e
-      integer :: a, b, c, s
+      integer :: a, a0, b, c, s, k
       integer(int64) :: qb, n1, n2
-      real(dp) :: wa, va, d, eo
+      real(dp) :: wa, va, eo
+      real(dp) :: x(2), d(2)
 
       e = 0.0_dp
       call split3(t, nv, nv, b, c, s)
@@ -1494,17 +1502,23 @@ contains
       n2 = n1*nv
       qb = int(s - 1, int64)*n2*nv
       eo = eps_o(trip(1, s)) + eps_o(trip(2, s)) + eps_o(trip(3, s)) - eps_v(b) - eps_v(c)
-      do a = 1, b - 1
-         ! Wt(x,y,z) at qb + x + nv (z-1) + nv^2 (y-1)
-         wa = q(qb + a + n1*(c - 1) + n2*(b - 1)) - q(qb + a + n1*(b - 1) + n2*(c - 1)) &
-              - q(qb + b + n1*(c - 1) + n2*(a - 1)) + q(qb + b + n1*(a - 1) + n2*(c - 1)) &
-              + q(qb + c + n1*(b - 1) + n2*(a - 1)) - q(qb + c + n1*(a - 1) + n2*(b - 1))
-         va = vt(a, 1, s)*vm(b, c, 1, s) - vt(b, 1, s)*vm(a, c, 1, s) + vt(c, 1, s)*vm(a, b, 1, s) &
-              - vt(a, 2, s)*vm(b, c, 2, s) + vt(b, 2, s)*vm(a, c, 2, s) - vt(c, 2, s)*vm(a, b, 2, s) &
-              + vt(a, 3, s)*vm(b, c, 3, s) - vt(b, 3, s)*vm(a, c, 3, s) + vt(c, 3, s)*vm(a, b, 3, s)
-         va = 2.0_dp*va
-         d = eo - eps_v(a)
-         e = e + (wa + va)*wa/d
+      ! two a per step share one division, as in rows_mixed_item
+      do a0 = 1, b - 1, 2
+         do k = 1, 2
+            a = min(a0 + k - 1, b - 1)
+            ! Wt(x,y,z) at qb + x + nv (z-1) + nv^2 (y-1)
+            wa = q(qb + a + n1*(c - 1) + n2*(b - 1)) - q(qb + a + n1*(b - 1) + n2*(c - 1)) &
+                 - q(qb + b + n1*(c - 1) + n2*(a - 1)) + q(qb + b + n1*(a - 1) + n2*(c - 1)) &
+                 + q(qb + c + n1*(b - 1) + n2*(a - 1)) - q(qb + c + n1*(a - 1) + n2*(b - 1))
+            va = vt(a, 1, s)*vm(b, c, 1, s) - vt(b, 1, s)*vm(a, c, 1, s) + vt(c, 1, s)*vm(a, b, 1, s) &
+                 - vt(a, 2, s)*vm(b, c, 2, s) + vt(b, 2, s)*vm(a, c, 2, s) - vt(c, 2, s)*vm(a, b, 2, s) &
+                 + vt(a, 3, s)*vm(b, c, 3, s) - vt(b, 3, s)*vm(a, c, 3, s) + vt(c, 3, s)*vm(a, b, 3, s)
+            va = 2.0_dp*va
+            x(k) = (wa + va)*wa
+            d(k) = eo - eps_v(a)
+         end do
+         if (a0 + 1 > b - 1) x(2) = 0.0_dp   ! an odd count: the last a was read twice, counted once
+         e = e + (x(1)*d(2) + x(2)*d(1))/(d(1)*d(2))
       end do
    end function rows_same_item
 
@@ -1724,9 +1738,10 @@ contains
       real(dp), intent(in) :: eps_op(nop), eps_vp(nvp), eps_os(nos), eps_vs(nvs)
       integer, intent(in) :: trip(3, ncap)
       real(dp) :: e
-      integer :: a, b, c, s
+      integer :: a, a0, b, c, s, k
       integer(int64) :: qb1, qb2, n1, n2
-      real(dp) :: wa, va, d, eo, tsc, vib, vjb, tib, tjb
+      real(dp) :: wa, va, eo, tsc, vib, vjb, tib, tjb
+      real(dp) :: x(2), d(2)
 
       call split3(t, nvp, nvs, b, c, s)
       e = 0.0_dp
@@ -1740,12 +1755,19 @@ contains
       vjb = vpc(b, c, 2, s)
       tib = vtp(b, 1, s)
       tjb = vtp(b, 2, s)
-      do a = 1, b - 1
-         wa = q1(qb1 + a + n1*(b - 1)) + q2(qb2 + b + n2*(a - 1)) - q1(qb1 + b + n1*(a - 1)) - q2(qb2 + a + n2*(b - 1))
-         va = 2.0_dp*vmm(a, b, s)*tsc + 2.0_dp*(vtp(a, 1, s)*vjb - vtp(a, 2, s)*vib - tib*vpc(a, c, 2, s) + &
-                                                tjb*vpc(a, c, 1, s))
-         d = eo - eps_vp(a)
-         e = e + (wa + va)*wa/d
+      ! two a per step share one division, x1/d1 + x2/d2 = (x1 d2 + x2 d1)/(d1 d2): the FP64 division is the costliest
+      ! part of the item (aspirin tile of 24 triples: 1.54 ms with a division per a, 0.91 ms per pair, 0.88 ms none)
+      do a0 = 1, b - 1, 2
+         do k = 1, 2
+            a = min(a0 + k - 1, b - 1)
+            wa = q1(qb1 + a + n1*(b - 1)) + q2(qb2 + b + n2*(a - 1)) - q1(qb1 + b + n1*(a - 1)) - q2(qb2 + a + n2*(b - 1))
+            va = 2.0_dp*vmm(a, b, s)*tsc + 2.0_dp*(vtp(a, 1, s)*vjb - vtp(a, 2, s)*vib - tib*vpc(a, c, 2, s) + &
+                                                   tjb*vpc(a, c, 1, s))
+            x(k) = (wa + va)*wa
+            d(k) = eo - eps_vp(a)
+         end do
+         if (a0 + 1 > b - 1) x(2) = 0.0_dp   ! an odd count: the last a was read twice, counted once
+         e = e + (x(1)*d(2) + x(2)*d(1))/(d(1)*d(2))
       end do
    end function rows_mixed_item
 
