@@ -24,4 +24,6 @@ target_sources(
           trc_uccsd_update.F90        # open-shell RI-CCSD(T): the amplitude update (rings, Wo, Fbar terms, denominators)
           trc_uccsd_diis.F90          # open-shell RI-CCSD(T): amplitude DIIS (same-spin doubles packed) and the step measure
           trc_uccsd_driver.F90        # open-shell RI-CCSD(T): the iteration driver, convergence, result and handle
+          trc_uccsd_triples_dev.F90   # open-shell RI-CCSD(T): the (T) correction on the device, four spin cases
+          trc_uccsd_triples.F90       # open-shell RI-CCSD(T): the (T) entry point and its host reference (uccsd_t_slow)
 )
