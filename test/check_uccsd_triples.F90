@@ -14,7 +14,8 @@ module check_uccsd_triples_suite
    !!                 t2 - t2 with i,j exchanged, t1a = t1b = t1): E(T) of both routines equals the restricted (T)
    !!                 of trc_rccsd_triples on the same amplitudes, with aaa = bbb and aab = abb
    !!   nh2           tiles of 1 and 2 triples, a large budget, and slice caches that force blocks of one orbital
-   !!                 (and a partial cache) give the per-case energies of the default run
+   !!                 (and a partial cache) give the per-case energies of the default run, every tile but a case's
+   !!                 last one full
    !!   nh2           the device memory check: one byte short of a case's plan is refused with the sizes, the plan's
    !!                 own bytes are not; the cap of one call does not outlive it
    !!   nh2 frozen 3  two alpha and one beta active occupied orbitals: aaa, bbb and abb are exactly zero and launch
@@ -438,6 +439,9 @@ contains
             end select
             call run_dev(o, e, p, w, sp)
             worst = max(worst, maxval(abs(p - p_dev)))
+            ! tiles are filled across runs and blocks: every tile but the last of a case is full
+            if (any(sp%ntriples > 0 .and. sp%ntiles /= (sp%ntriples + max(sp%ncap, 1_int64) - 1)/max(sp%ncap, 1_int64))) &
+               w = trim(w)//" [plan "//to_string(k)//": a tile left part-full before the last]"
             if (k == 4) blocks = " (200 kB: blocks "//to_string(sp%nblock(UCCSD_T_AAA))//" "// &
                                  to_string(sp%nblock(UCCSD_T_BBB))//" "//to_string(sp%nblock(UCCSD_T_AAB))//" "// &
                                  to_string(sp%nblock(UCCSD_T_ABB))//", "//to_string(sum(sp%nslices))//" slices built against "// &
@@ -501,7 +505,8 @@ contains
          integer(int64) :: b, o8, v8
          o8 = no
          v8 = nv
-         b = 8*(o8*(o8 - 1)/2*v8*(v8 + o8) + o8*v8*v8*(v8 + o8) + v8*ints%naux + t*(v8**3 + 4*v8*v8 + 4*v8 + 1)) + 12*t
+         b = 8*(o8*(o8 - 1)/2*v8*(v8 + o8) + o8*v8*v8*(v8 + o8) + 2*v8*v8*(v8 + o8) + 2*(v8 + o8)*v8*min(t, o8 - 2) + &
+                v8*ints%naux + t*(v8**3 + 4*v8*v8 + 4*v8 + 1)) + 12*t
       end function same_bytes
 
       pure function mixed_bytes(nop, nvp, nos, nvs, t) result(b)
@@ -515,7 +520,8 @@ contains
          vs = nvs
          b = 8*((vp + op)*vs*op*os + vp*(vs + os)*op*os + op*(op - 1)/2*vp*(vp + op) + &
                 op*(vp*vp*(vp + op) + vp*vs*(vs + os)) + os*(vp + op)*vp*vs + vp*vp*vs + max(vp, vs)*ints%naux + &
-                t*(vp*vp*vs + vp*vp + 3*vp*vs + 2*vp + 2*vs + 1)) + 12*t
+                2*(vp*vp*(vp + op) + vp*vs*(vs + os)) + 2*min(t, os)*((vp + op)*vs + (vs + os)*vp) + &
+                t*(2*vp*vp*vs + vp*vp + 3*vp*vs + 2*vp + 2*vs + 1)) + 12*t
       end function mixed_bytes
 
       subroutine refusal_case()

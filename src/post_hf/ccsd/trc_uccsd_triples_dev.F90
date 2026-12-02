@@ -31,18 +31,20 @@
 ! virtual transpose (A_v P_ab = -A_v), which is how each product below lands in one storage frame.
 !
 ! SAME SPIN (aaa, bbb; `same_spin_case`). With A_pq(a, K') = [t2(p,q,a,e) - t2(q,p,a,e) | -((pa|qm) - (qa|pm))] for p < q
-! (nv x (nv + no), packed once for every pair) and the slice of orbital r, B_r((c,b), K') = [(rc|be) | t2(m,r,b,c)]
-! (nv^2 x (nv + no)):
+! (nv x (nv + no), packed once for every pair as X_pq = A_pq^T, (nv + no) x nv) and the slice of orbital r,
+! B_r((c,b), K') = [(rc|be) | t2(m,r,b,c)] (nv^2 x (nv + no)):
 !
-!     Q(a,(c,b)) = A_ij B_k^T - A_ik B_j^T + A_jk B_i^T,     Wt(a,b,c) = Q(a,c,b)                  (three GEMMs)
+!     Qt((c,b),a) = B_k X_ij - B_j X_ik + B_i X_jk,          Wt(a,b,c) = Qt(c,b,a)
 !     Wa = Wt(abc) - Wt(acb) - Wt(bac) + Wt(bca) + Wt(cab) - Wt(cba)
 !     Va = 2 sum_{p in i,j,k} sum_{x in a,b,c} s_p s_x t1(p,x) [(qy|rz) - (qz|ry)]
 !
 ! (q,r) and (y,z) the other two of each triple in order, s = +, -, + by position. The particle half of A_o W pairs the
 ! two arrangements of (p,q) sharing a third orbital (so t2's (i,j) antisymmetry is not assumed), the hole half keeps
-! all six; (rc|be) = (rc|eb) uses the symmetry of the fitted b_vv, as the restricted slice does.
+! all six; (rc|be) = (rc|eb) uses the symmetry of the fitted b_vv, as the restricted slice does. Qt is the transpose of
+! the product Q(a,(c,b)) = A_ij B_k^T - ..., written with the slices as the tall operand (TILES); the energy item reads
+! Wt(x,y,z) at the storage position (x,z,y), which is Wt(y,z,x), a cyclic (even) permutation that A_v does not see.
 !
-! MIXED (aab, abb; `mixed_case`), three groups for the triple (i < j, K), all in the frame Q(a,b,C), a fastest:
+! MIXED (aab, abb; `mixed_case`), three groups for the triple (i < j, K) that sum to Q(a,b,C):
 !
 !   G1  Q((a,b),C) += A1_i B1_jK - A1_j B1_iK      A1_o((a,b),K') = [(oa|be) | t2pp(o,m,a,b)]        (nvp^2 x (nvp+nop))
 !                                                   B1_oK(K',C)    = [2 t2m(o,K,e,C) ; -(om|KC)]     ((nvp+nop) x nvs)
@@ -50,6 +52,11 @@
 !                                                   B2_K(K',(b,C)) = [(eb|KC) ; t2m(m,K,b,C)]        ((nvp+nop) x nvp nvs)
 !   G3  Q(a,(b,C)) += A3_jK B3_i^T - A3_iK B3_j^T  A3_oK(a,K')    = [-2 t2m(o,K,a,E) | 2 (KM|oa)]   (nvp x (nvs+nos))
 !                                                   B3_o((b,C),K') = [(ob|CE) | t2m(o,M,b,C)]        (nvp nvs x (nvs+nos))
+!
+! Each group is computed with its tall operand on the left (TILES), and that puts them in two frames: G1 in
+! q1((a,b),C) as written, G2 and G3 transposed into q2((b,C),a) = B2_K^T A2_ij^T + B3_i A3_jK^T - B3_j A3_iK^T (B2_K is
+! stored as its transpose, ((b,C),K'), and A2_ij as A2_ij^T). No single frame holds all three as tall products: G1
+! needs a and b together in its rows, G2 and G3 b and C. So Q(a,b,C) = q1(a,b,C) + q2(b,C,a) and
 !
 !     Wa = Q(a,b,C) - Q(b,a,C)
 !     Va = 2 [(ia|jb) - (ib|ja)] t1s(K,C) + 2 [t1p(i,a) (jb|KC) - t1p(j,a) (ib|KC) - t1p(i,b) (ja|KC) + t1p(j,b) (ia|KC)]
@@ -60,20 +67,39 @@
 !
 ! SLICES. Nothing with three virtual indices is stored whole. The integral columns of B_r (same spin), A1_o and B3_o
 ! (mixed, held together in one PAIR slot per pair-spin orbital) and B2_K (one SINGLE slot per single-spin orbital) are
-! built from the factors when first needed: one kernel gathers the strided rows b_ov(o,x;P) into bo(x,P), then ONE
-! GEMM of bo against b_vv writes them (2 nv^3 naux flops; B2_K goes through a temporary nvp^2 nvs block, which one
-! kernel copies under the t2 rows). Kernels append the t2 columns. The slots form a cache under an explicit byte
-! budget (`slice_bytes`, or 80% of the free device memory less the rest of the plan and never closer than 2 GiB to
+! built from the factors when first needed: one kernel gathers the strided rows b_ov(o,x;P) into bo(x,P), then ONE GEMM
+! of bo against b_vv writes them (2 nv^3 naux flops; B2_K goes through a temporary nvp^2 nvs block, which one kernel
+! transposes beside the t2 columns, ((b,C),K')). Kernels append the t2 columns. The slots form a cache under an explicit
+! byte budget (`slice_bytes`, or 80% of the free device memory less the rest of the plan and never closer than 2 GiB to
 ! all of it). When every slice fits, each is built once. Otherwise the occupied orbitals are cut into blocks and the
 ! triples are visited block by block (block triples IB <= JB <= KB, same spin; block pairs IB <= JB of the pair spin
 ! times single-spin blocks KB, mixed): each block has its own run of slots (direct mapped), so the slices a block
-! combination reads are all present while it runs and a slice is rebuilt only when its block's slots held another.
-! Same spin: 3 blocks of nb = S/3 slices. Mixed: 2 blocks of pair slots, one block of single slots.
+! combination reads are all present while it runs and a slice is rebuilt only when its block's slots held another. Same
+! spin: 3 blocks of nb = S/3 slices. Mixed: 2 blocks of pair slots, one block of single slots.
 !
-! TILES. The products of a triple go straight into the tile Q (nv^3 per triple same-spin, nvp^2 nvs mixed); the energy
-! kernels run once per tile. A mixed tile is a run of consecutive K at one (i,j): B1_jK is packed (K', C, K, o), so
-! G1 for the whole run is two GEMMs of n = nvs times the run. `budget_bytes` (0: 2 GiB, raised to one triple) or
-! `tile_triples` (tests) sets the capacity.
+! TILES. The products of a triple go straight into the tile (Qt, nv^3 per triple same-spin; q1 and q2, 2 nvp^2 nvs
+! mixed); the energy kernels run once per full tile. The triples are placed as RUNS of consecutive k (K) at one (i,j),
+! cut at the end of the block KB or where the tile is full, and a tile takes runs until it is full, so every tile but
+! the last of a case is full (tested). Per run, everything whose left operand is fixed along the run is ONE GEMM with
+! the two terms concatenated along the contraction (k = 2 (nv + no)) and n = nv (nvs) times the run:
+!
+!   same spin  Qt = [B_i | B_j] [X_jk ; -X_ik]                  (nv^2, nv run, 2 (nv + no))
+!   mixed      q1 = [A1_i | A1_j] [B1_jK ; -B1_iK]             (nvp^2, nvs run, 2 (nvp + nop))
+!              q2 = [B3_i | B3_j] [A3_jK^T ; -A3_iK^T]         (nvp nvs, nvp run, 2 (nvs + nos))
+!
+! and the term whose left operand changes along the run is one strided batch over it (the slots of consecutive k are
+! consecutive): + B_k X_ij same spin, + B2_K^T A2_ij^T into q2 mixed ((nv^2 or nvp nvs, nv or nvp, nv + no) each).
+! The left operands [B_i | B_j], [A1_i | A1_j] and [B3_i | B3_j] are copies of the slots (each half copied when its
+! orbital changes, so about once per pair); a kernel writes the run's right operand (2 (nv + no) x nv run).
+! WHY: cuBLAS DGEMM rates on the GH200 depend on the shape, and the contraction length nv + no is short. Measured
+! (TFLOP/s, no 34, nv 175, aspirin): 175 x 30625 x 209 (the short-m product of the first version, A_ij B_k^T, one call
+! per term) 19.8; tall 30625 x 175 x 209 24.5, batched 26.7-27.0; tall and wide 30625 x 1750 x 209 29.4, x 4200 33.2;
+! with k = 418 36.7 at n = 1750 and 875 alike; k = 627 35-42; short-m with k = 627 only 25. So the products are tall,
+! the terms that share a left operand share the contraction, and only the varying-left term is a batch. aspirin
+! cc-pVDZ, frozen core (no 34, nv 175 both spins, naux 840): aaa GEMMs 2.02 s at 19.9 TFLOP/s became 1.20 s at 33.6,
+! aab 8.81 s at 24.3 became 5.89 s at 36.3 (the k = 418 GEMMs at 40, the batches at 27; nsys).
+! `budget_bytes` (0: 2 GiB, raised to one triple) or `tile_triples` (tests) sets the capacity; one triple costs
+! `uccsd_triples_dev_triple_bytes` of the budget (8 nv^3, or 16 nvp^2 nvs for the two mixed frames).
 !
 ! ENERGY. Per tile the V blocks are gathered compactly (same spin: the three nv^2 matrices (qy|rz) - (qz|ry) and the
 ! three t1 rows; mixed: (ia|jb) - (ib|ja), (ix|KC), (jx|KC) and the t1 rows), then a `do concurrent` over the flattened
@@ -83,13 +109,17 @@
 ! the tile size or the cache (tested).
 !
 ! DEVICE MEMORY (bytes; each case maps its own arrays and frees them before the next, so the peak is the largest case):
-!   same spin  8 [P nv (nv+no) + S nv^2 (nv+no) + nv naux + T (nv^3 + 4 nv^2 + 4 nv + 1)] + 12 T
+!   same spin  8 [P nv (nv+no) + S nv^2 (nv+no) + 2 nv^2 (nv+no) + 2 R (nv+no) nv + nv naux
+!                 + T (nv^3 + 4 nv^2 + 4 nv + 1)] + 12 T                                       R = min(T, no-2)
 !   mixed      8 [(nvp+nop) nvs nop nos + nvp (nvs+nos) nop nos + Pp nvp (nvp+nop) + Sp (nvp^2 (nvp+nop)
 !                 + nvp nvs (nvs+nos)) + Ss (nvp+nop) nvp nvs + nvp^2 nvs + max(nvp,nvs) naux
-!                 + T (nvp^2 nvs + nvp^2 + 3 nvp nvs + 2 nvp + 2 nvs + 1)] + 12 T
-! P = no (no-1)/2 pairs, S the slices cached (3..no; mixed Sp 2..nop pair slots, Ss 1..nos single slots), T the
-! triples of a tile. Each case checks its total with `device_memory_fits` before it allocates and refuses (a status)
-! when it does not fit. The amplitudes and the dense blocks of trc_uccsd_ints are the caller's and already mapped.
+!                 + 2 (nvp^2 (nvp+nop) + nvp nvs (nvs+nos)) + 2 R ((nvp+nop) nvs + (nvs+nos) nvp)
+!                 + T (2 nvp^2 nvs + nvp^2 + 3 nvp nvs + 2 nvp + 2 nvs + 1)] + 12 T            R = min(T, nos)
+! P = no (no-1)/2 pairs, S the slices cached (3..no; mixed Sp 2..nop pair slots, Ss 1..nos single slots), T the triples
+! of a tile, R the longest run; the 2 (..) terms are the fused products' left operands (two slots' worth) and the 2 R
+! (..) terms their right operands. The slice cache is sized from what the rest leaves (SLICES). Each case checks its
+! total with `device_memory_fits` before it allocates and refuses (a status) when it does not fit. The amplitudes and
+! the dense blocks of trc_uccsd_ints are the caller's and already mapped.
 !
 ! ZERO-SIZE CASES. aaa needs three active alpha occupied orbitals, bbb three beta, aab two alpha (and one beta), abb
 ! two beta: a case short of them contributes exactly zero, allocates nothing and launches nothing.
@@ -108,14 +138,14 @@ module trc_uccsd_triples_dev
    use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_free_bytes, device_memory_fits
-   use trc_linalg, only: trc_linalg_t
+   use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_uccsd_ints, only: trc_uccsd_ints_t, UCCSD_ALPHA, UCCSD_BETA
    use trc_uccsd_inter, only: trc_uccsd_amps_t
    implicit none
    private
 
    public :: trc_uccsd_triples_dev_options_t, trc_uccsd_triples_stats_t
-   public :: uccsd_triples_dev_run
+   public :: uccsd_triples_dev_run, uccsd_triples_dev_triple_bytes
    public :: UCCSD_T_AAA, UCCSD_T_BBB, UCCSD_T_AAB, UCCSD_T_ABB, UCCSD_T_NCASE, UCCSD_T_CASE_NAME
 
    integer, parameter :: UCCSD_T_AAA = 1   !! three alpha occupied orbitals
@@ -149,6 +179,7 @@ module trc_uccsd_triples_dev
       real(dp) :: seconds_slices(UCCSD_T_NCASE) = 0.0_dp  !! slice builds (gathers, GEMMs from the factors, t2 columns)
       real(dp) :: seconds_gemm(UCCSD_T_NCASE) = 0.0_dp    !! the products of the triples
       real(dp) :: seconds_energy(UCCSD_T_NCASE) = 0.0_dp  !! V gathers and the energy kernels
+      real(dp) :: seconds_operands(UCCSD_T_NCASE) = 0.0_dp  !! left operands of the fused products (slice copies)
       real(dp) :: flops_gemm(UCCSD_T_NCASE) = 0.0_dp      !! 2 m n k of the products
       integer(int64) :: ntriples(UCCSD_T_NCASE) = 0       !! occupied triples computed
       integer(int64) :: ntiles(UCCSD_T_NCASE) = 0         !! tiles (energy launches)
@@ -321,6 +352,62 @@ contains
       n = int(q - 1, int64)*(q - 2)/2 + p
    end function pair_index
 
+   pure function uccsd_triples_dev_triple_bytes(icase, nva, nvb) result(b)
+      !! Bytes one occupied triple of spin case `icase` costs in the tile budget (`budget_bytes`): 8 nv^3 for a same-spin
+      !! case (the tile Q), 16 nvp^2 nvs for a mixed one (its two frames q1 and q2); the least budget that case accepts
+      integer, intent(in) :: icase, nva, nvb   !! the spin case and the active alpha and beta virtual counts
+      integer(int64) :: b
+
+      select case (icase)
+      case (UCCSD_T_AAA)
+         b = 8_int64*int(nva, int64)**3
+      case (UCCSD_T_BBB)
+         b = 8_int64*int(nvb, int64)**3
+      case (UCCSD_T_AAB)
+         b = 16_int64*int(nva, int64)*nva*nvb
+      case default
+         b = 16_int64*int(nvb, int64)*nvb*nva
+      end select
+   end function uccsd_triples_dev_triple_bytes
+
+   pure function pair_index_p(n, p, q) result(r)
+      !! The position of the pair p < q in the order p = 1..n-1, q = p+1..n: the pairs of one p are consecutive in q
+      !$acc routine seq
+      integer, intent(in) :: n, p, q
+      integer(int64) :: r
+
+      r = int(p - 1, int64)*n - int(p - 1, int64)*p/2 + (q - p)
+   end function pair_index_p
+
+   pure function same_other_bytes(no, nv, naux, ncap) result(b)
+      !! Bytes of a same-spin case less its slices (DEVICE MEMORY)
+      integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in) :: ncap
+      integer(int64) :: b
+      integer(int64) :: o8, v8
+
+      o8 = no
+      v8 = nv
+      b = 8_int64*(o8*(o8 - 1)/2*v8*(v8 + o8) + 2_int64*v8*v8*(v8 + o8) + 2_int64*(v8 + o8)*v8*min(ncap, o8 - 2) + &
+                   v8*naux + ncap*(v8**3 + 4_int64*v8*v8 + 4_int64*v8 + 1)) + 12_int64*ncap
+   end function same_other_bytes
+
+   pure function mixed_other_bytes(nop, nvp, nos, nvs, naux, ncap) result(b)
+      !! Bytes of a mixed case less its slices (DEVICE MEMORY)
+      integer, intent(in) :: nop, nvp, nos, nvs, naux
+      integer(int64), intent(in) :: ncap
+      integer(int64) :: b
+      integer(int64) :: op, vp, os, vs
+
+      op = nop
+      vp = nvp
+      os = nos
+      vs = nvs
+      b = 8_int64*((vp + op)*vs*os*op + vp*(vs + os)*op*os + op*(op - 1)/2*vp*(vp + op) + vp*vp*vs + max(vp, vs)*naux + &
+                   2_int64*(vp*vp*(vp + op) + vp*vs*(vs + os)) + 2_int64*min(ncap, os)*((vp + op)*vs + (vs + os)*vp) + &
+                   ncap*(2_int64*vp*vp*vs + vp*vp + 3_int64*vp*vs + 2_int64*vp + 2_int64*vs + 1)) + 12_int64*ncap
+   end function mixed_other_bytes
+
    subroutine same_spin_case(icase, no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, o, la, st, status)
       !! ---------------------------------------------------------------------
       !! the same-spin case (aaa or bbb), module header SAME SPIN
@@ -334,10 +421,11 @@ contains
       type(trc_uccsd_triples_stats_t), intent(inout) :: st
       type(error_t), intent(inout) :: status
 
-      real(dp), allocatable :: apack(:), gs(:), bo(:), q(:), vm(:), vt(:), part(:), col(:), etrip(:), e3(:, :, :)
+      real(dp), allocatable :: xpack(:), gs(:), bo(:), q(:), lw(:), rw(:), vm(:), vt(:), part(:), col(:), etrip(:)
+      real(dp), allocatable :: e3(:, :, :)
       integer, allocatable :: trip(:, :), slot_orb(:)
-      integer(int64) :: nv3, slot, npair, ntot, ncap, other, avail, nfit, need
-      integer :: nblock, nbl, nslot, ib, jb, kb, i, j, k, nt, pos
+      integer(int64) :: nv3, slot, npair, ntot, ncap, nrun, other, avail, nfit, need
+      integer :: nblock, nbl, nslot, ib, jb, kb, i, j, k, k0, klast, n, nt, pos, li, lj
       real(dp) :: e
       type(timer_type) :: clock, whole
 
@@ -348,9 +436,10 @@ contains
       slot = int(nv, int64)*nv*(nv + no)
       npair = int(no, int64)*(no - 1)/2
       ntot = int(no, int64)*(no - 1)*(no - 2)/6
-      ncap = tile_capacity(o, 8_int64*nv3, ntot, UCCSD_T_CASE_NAME(icase), status)
+      ncap = tile_capacity(o, uccsd_triples_dev_triple_bytes(icase, nv, nv), ntot, UCCSD_T_CASE_NAME(icase), status)
       if (ncap < 1) return
-      other = 8_int64*(npair*nv*(nv + no) + int(nv, int64)*naux + ncap*(nv3 + 4_int64*nv*nv + 4_int64*nv + 1)) + 12_int64*ncap
+      nrun = min(ncap, int(no - 2, int64))   ! the longest run of k at one (i,j)
+      other = same_other_bytes(no, nv, naux, ncap)
       avail = cache_bytes(o%slice_bytes, other)
       nfit = avail/(8_int64*slot)   ! slot counts elements, the budget bytes
       if (nfit >= no) then
@@ -367,7 +456,8 @@ contains
                                    to_string(ncap)//" triples a tile)", need, &
                                    hint="lower the (T) tile budget or the slice cache")) return
 
-      allocate (apack(npair*nv*(nv + no)), gs(nslot*slot), bo(int(nv, int64)*naux), q(nv3*ncap))
+      allocate (xpack(npair*nv*(nv + no)), gs(nslot*slot), bo(int(nv, int64)*naux), q(nv3*ncap), lw(2_int64*slot), &
+                rw(2_int64*(nv + no)*nv*nrun))
       allocate (vm(3_int64*nv*nv*ncap), vt(3_int64*nv*ncap), part(int(nv, int64)*nv*ncap), col(nv*ncap), etrip(ncap))
       allocate (trip(3, ncap), slot_orb(nslot), e3(no, no, no))
       ! host mirrors that receive `update self` are touched first (gh200: an untouched page is a slow transfer)
@@ -375,7 +465,7 @@ contains
       trip = 0
       slot_orb = 0
       e3 = 0.0_dp
-      !$acc enter data create(apack, gs, bo, q, vm, vt, part, col, etrip, trip)
+      !$acc enter data create(xpack, gs, bo, q, lw, rw, vm, vt, part, col, etrip, trip)
       st%bytes(icase) = need
       st%ncap(icase) = ncap
       st%nslot(icase) = nslot
@@ -383,11 +473,13 @@ contains
 
       call la%sync()
       call clock%start()
-      call kernel_pack_same(no, nv, npair, t2, ooov, apack)
+      call kernel_pack_same(no, nv, npair, t2, ooov, xpack)
       call la%sync()
       st%seconds_pack(icase) = st%seconds_pack(icase) + clock%get_elapsed_time()
 
       nt = 0
+      li = 0
+      lj = 0
       do ib = 1, nbl
          do jb = ib, nbl
             do kb = jb, nbl
@@ -407,11 +499,28 @@ contains
                st%seconds_slices(icase) = st%seconds_slices(icase) + clock%get_elapsed_time()
                do i = block_first(ib), block_last(ib)
                   do j = max(i + 1, block_first(jb)), block_last(jb)
-                     do k = max(j + 1, block_first(kb)), block_last(kb)
-                        nt = nt + 1
-                        trip(:, nt) = [i, j, k]
-                        call same_products(no, nv, i, j, k, nt, apack, gs, slot, same_slot(i, ib, jb, kb), &
-                                           same_slot(j, ib, jb, kb), same_slot(k, ib, jb, kb), q, la, st, icase)
+                     k0 = max(j + 1, block_first(kb))
+                     klast = block_last(kb)
+                     if (k0 > klast) cycle
+                     ! [B_i | B_j], the left operand of the pair's fused product (a slice is the same in any slot)
+                     call la%sync()
+                     call clock%start()
+                     if (li /= i) call kernel_copy(slot, gs(1 + (same_slot(i, ib, jb, kb) - 1)*slot), lw)
+                     if (lj /= j) call kernel_copy(slot, gs(1 + (same_slot(j, ib, jb, kb) - 1)*slot), lw(1 + slot))
+                     li = i
+                     lj = j
+                     call la%sync()
+                     st%seconds_operands(icase) = st%seconds_operands(icase) + clock%get_elapsed_time()
+                     ! runs of consecutive k, cut where the tile is full
+                     do while (k0 <= klast)
+                        n = int(min(int(klast - k0 + 1, int64), ncap - nt))
+                        do k = 1, n
+                           trip(:, nt + k) = [i, j, k0 + k - 1]
+                        end do
+                        call same_products(no, nv, i, j, k0, n, nt, xpack, gs, slot, same_slot(k0, ib, jb, kb), lw, &
+                                           rw, q, la, st, icase)
+                        nt = nt + n
+                        k0 = k0 + n
                         if (nt == ncap) call same_flush()
                      end do
                   end do
@@ -430,8 +539,8 @@ contains
          end do
       end do
       st%energy(icase) = 0.25_dp*e
-      !$acc exit data delete(apack, gs, bo, q, vm, vt, part, col, etrip, trip)
-      deallocate (apack, gs, bo, q, vm, vt, part, col, etrip, trip, slot_orb, e3)
+      !$acc exit data delete(xpack, gs, bo, q, lw, rw, vm, vt, part, col, etrip, trip)
+      deallocate (xpack, gs, bo, q, lw, rw, vm, vt, part, col, etrip, trip, slot_orb, e3)
       call la%sync()
       st%seconds(icase) = whole%get_elapsed_time()
 
@@ -519,33 +628,34 @@ contains
       call kernel_slice_t2_same(no, nv, r, t2, g)
    end subroutine build_same_slice
 
-   subroutine same_products(no, nv, i, j, k, s, apack, gs, slot, si, sj, sk, q, la, st, icase)
-      !! Q of tile entry s = A_ij B_k^T - A_ik B_j^T + A_jk B_i^T, three GEMMs (nv x nv^2 x (nv + no))
-      integer, intent(in) :: no, nv, i, j, k, s, si, sj, sk, icase
-      real(dp), intent(in) :: apack(*), gs(*)
+   subroutine same_products(no, nv, i, j, k0, n, nt, xpack, gs, slot, sk0, lw, rw, q, la, st, icase)
+      !! Qt of the run (i, j, k0..k0+n-1) at tile entries nt+1..nt+n: the fused product [B_i | B_j] [X_jk ; -X_ik] over
+      !! the run (one GEMM, k = 2 (nv + no)), then + B_k X_ij, one strided batch over the run's slots (from `sk0`)
+      integer, intent(in) :: no, nv, i, j, k0, n, nt, sk0, icase
+      real(dp), intent(in) :: xpack(*), gs(*), lw(*)
       integer(int64), intent(in) :: slot
-      real(dp), intent(inout) :: q(*)
+      real(dp), intent(inout) :: rw(*), q(*)
       type(trc_linalg_t), intent(in) :: la
       type(trc_uccsd_triples_stats_t), intent(inout) :: st
 
       type(timer_type) :: clock
-      integer(int64) :: qb, ablk
+      type(trc_gemm_batch_t) :: g
+      integer(int64) :: qb, xblk, nv3
       integer :: kk
 
       kk = nv + no
-      ablk = int(nv, int64)*kk
-      qb = 1 + int(s - 1, int64)*nv*nv*nv
+      xblk = int(kk, int64)*nv
+      nv3 = int(nv, int64)**3
+      qb = 1 + int(nt, int64)*nv3
       call la%sync()
       call clock%start()
-      call la%gemm("N", "T", nv, nv*nv, kk, 1.0_dp, apack(1 + (pair_index(i, j) - 1)*ablk), nv, &
-                   gs(1 + (sk - 1)*slot), nv*nv, 0.0_dp, q(qb), nv)
-      call la%gemm("N", "T", nv, nv*nv, kk, -1.0_dp, apack(1 + (pair_index(i, k) - 1)*ablk), nv, &
-                   gs(1 + (sj - 1)*slot), nv*nv, 1.0_dp, q(qb), nv)
-      call la%gemm("N", "T", nv, nv*nv, kk, 1.0_dp, apack(1 + (pair_index(j, k) - 1)*ablk), nv, &
-                   gs(1 + (si - 1)*slot), nv*nv, 1.0_dp, q(qb), nv)
+      call kernel_run_operand_same(no, nv, i, j, k0, n, xpack, rw)
+      call la%gemm("N", "N", nv*nv, nv*n, 2*kk, 1.0_dp, lw, nv*nv, rw, 2*kk, 0.0_dp, q(qb), nv*nv)
+      g = trc_gemm_batch(nv*nv, nv, kk, n, lda=nv*nv, ldb=kk, ldc=nv*nv, sa=slot, sb=0_int64, sc=nv3)
+      call la%gemm_batched(g, gs(1 + (sk0 - 1)*slot), xpack(1 + (pair_index_p(no, i, j) - 1)*xblk), q(qb), beta=1.0_dp)
       call la%sync()
       st%seconds_gemm(icase) = st%seconds_gemm(icase) + clock%get_elapsed_time()
-      st%flops_gemm(icase) = st%flops_gemm(icase) + 6.0_dp*real(nv, dp)**3*kk
+      st%flops_gemm(icase) = st%flops_gemm(icase) + 6.0_dp*real(nv, dp)**3*kk*n
    end subroutine same_products
 
    subroutine mixed_case(icase, nop, nvp, nos, nvs, naux, b_ov_p, b_vv_p, ooov_p, ovov_p, t1p, t2pp, eps_op, eps_vp, &
@@ -570,26 +680,28 @@ contains
       type(trc_uccsd_triples_stats_t), intent(inout) :: st
       type(error_t), intent(inout) :: status
 
-      real(dp), allocatable :: b1(:), a3(:), a2(:), gp(:), gk(:), tmp(:), bo(:), q(:)
+      real(dp), allocatable :: b1(:), a3(:), a2(:), gp(:), gk(:), tmp(:), bo(:), q1(:), q2(:), l1(:), l3(:), r1(:), r3(:)
       real(dp), allocatable :: vmm(:), vpc(:), vtp(:), vts(:), part(:), col(:), etrip(:), e3(:, :, :)
       integer, allocatable :: trip(:, :), pslot_orb(:), sslot_orb(:)
-      integer(int64) :: sp, sk, npair, ncap, other, avail, need, per_q, np_fit
-      integer :: nbp, nbs, nblp, nbls, nslot_p, nslot_s, ib, jb, kb, i, j, k0, k1, nt, pos
+      integer(int64) :: sp, sk, npair, ncap, nrun, other, avail, need, per_q, per_t, np_fit, la1, lb3
+      integer :: nbp, nbs, nblp, nbls, nslot_p, nslot_s, ib, jb, kb, i, j, k0, klast, n, nt, pos, li, lj, s
       real(dp) :: e
       type(timer_type) :: clock, whole
 
       if (nop < 2 .or. nos < 1) return   ! no pair i < j: zero, and nothing is mapped or launched
       call la%sync()
       call whole%start()
-      sp = int(nvp, int64)*nvp*(nvp + nop) + int(nvp, int64)*nvs*(nvs + nos)
+      la1 = int(nvp, int64)*nvp*(nvp + nop)   ! A1 of a pair slot
+      lb3 = int(nvp, int64)*nvs*(nvs + nos)   ! B3 of a pair slot
+      sp = la1 + lb3
       sk = int(nvp + nop, int64)*nvp*nvs
       npair = int(nop, int64)*(nop - 1)/2
       per_q = int(nvp, int64)*nvp*nvs
-      ncap = tile_capacity(o, 8_int64*per_q, int(nos, int64), UCCSD_T_CASE_NAME(icase), status)
+      per_t = uccsd_triples_dev_triple_bytes(icase, merge(nvs, nvp, swap), merge(nvp, nvs, swap))   ! abb: pair spin beta
+      ncap = tile_capacity(o, per_t, npair*nos, UCCSD_T_CASE_NAME(icase), status)
       if (ncap < 1) return
-      other = 8_int64*(int(nvp + nop, int64)*nvs*nos*nop + int(nvp, int64)*(nvs + nos)*nop*nos + &
-                       npair*nvp*(nvp + nop) + per_q + int(max(nvp, nvs), int64)*naux + &
-                       ncap*(per_q + int(nvp, int64)*nvp + 3_int64*nvp*nvs + 2*nvp + 2*nvs + 1)) + 12_int64*ncap
+      nrun = min(ncap, int(nos, int64))   ! the longest run of K at one (i,j)
+      other = mixed_other_bytes(nop, nvp, nos, nvs, naux, ncap)
       avail = cache_bytes(o%slice_bytes, other)
       ! sp and sk count elements, the budget bytes
       if (8_int64*(nop*sp + sk) <= avail) then
@@ -613,7 +725,8 @@ contains
 
       allocate (b1(int(nvp + nop, int64)*nvs*nos*nop), a3(int(nvp, int64)*(nvs + nos)*nop*nos), &
                 a2(npair*nvp*(nvp + nop)), gp(nslot_p*sp), gk(nslot_s*sk), tmp(per_q), &
-                bo(int(max(nvp, nvs), int64)*naux), q(per_q*ncap))
+                bo(int(max(nvp, nvs), int64)*naux), q1(per_q*ncap), q2(per_q*ncap), l1(2_int64*la1), l3(2_int64*lb3), &
+                r1(2_int64*(nvp + nop)*nvs*nrun), r3(2_int64*(nvs + nos)*nvp*nrun))
       allocate (vmm(int(nvp, int64)*nvp*ncap), vpc(2_int64*nvp*nvs*ncap), vtp(2_int64*nvp*ncap), vts(nvs*ncap), &
                 part(int(nvp, int64)*nvs*ncap), col(nvs*ncap), etrip(ncap))
       allocate (trip(3, ncap), pslot_orb(nslot_p), sslot_orb(nslot_s), e3(nop, nop, nos))
@@ -622,7 +735,7 @@ contains
       pslot_orb = 0
       sslot_orb = 0
       e3 = 0.0_dp
-      !$acc enter data create(b1, a3, a2, gp, gk, tmp, bo, q, vmm, vpc, vtp, vts, part, col, etrip, trip)
+      !$acc enter data create(b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
       st%bytes(icase) = need
       st%ncap(icase) = ncap
       st%nslot(icase) = nslot_p + nslot_s
@@ -636,6 +749,9 @@ contains
       call la%sync()
       st%seconds_pack(icase) = st%seconds_pack(icase) + clock%get_elapsed_time()
 
+      nt = 0
+      li = 0
+      lj = 0
       do ib = 1, nblp
          do jb = ib, nblp
             if (max(pblock_first(ib) + 1, pblock_first(jb)) > pblock_last(jb)) cycle   ! no pair i < j here
@@ -663,21 +779,43 @@ contains
                st%seconds_slices(icase) = st%seconds_slices(icase) + clock%get_elapsed_time()
                do i = pblock_first(ib), pblock_last(ib)
                   do j = max(i + 1, pblock_first(jb)), pblock_last(jb)
-                     ! a tile is a run of consecutive K at (i,j), cut at the end of the block KB or at capacity
+                     ! [A1_i | A1_j] and [B3_i | B3_j], the left operands of the pair's fused products
+                     call la%sync()
+                     call clock%start()
+                     if (li /= i) then
+                        pos = pair_slot(i, ib, jb)
+                        call kernel_copy(la1, gp(1 + (pos - 1)*sp), l1)
+                        call kernel_copy(lb3, gp(1 + (pos - 1)*sp + la1), l3)
+                     end if
+                     if (lj /= j) then
+                        pos = pair_slot(j, ib, jb)
+                        call kernel_copy(la1, gp(1 + (pos - 1)*sp), l1(1 + la1))
+                        call kernel_copy(lb3, gp(1 + (pos - 1)*sp + la1), l3(1 + lb3))
+                     end if
+                     li = i
+                     lj = j
+                     call la%sync()
+                     st%seconds_operands(icase) = st%seconds_operands(icase) + clock%get_elapsed_time()
+                     ! runs of consecutive K at (i,j), cut at the end of the block KB or where the tile is full
                      k0 = sblock_first(kb)
-                     do while (k0 <= sblock_last(kb))
-                        k1 = int(min(int(sblock_last(kb), int64), k0 + ncap - 1))
-                        nt = k1 - k0 + 1
-                        call mixed_products(nop, nvp, nos, nvs, i, j, k0, nt, b1, a3, a2, gp, gk, sp, sk, &
-                                            pair_slot(i, ib, jb), pair_slot(j, ib, jb), sblock_first(kb) - 1, q, la, st, icase)
-                        call mixed_flush(i, j, k0, nt)
-                        k0 = k1 + 1
+                     klast = sblock_last(kb)
+                     do while (k0 <= klast)
+                        n = int(min(int(klast - k0 + 1, int64), ncap - nt))
+                        do s = 1, n
+                           trip(:, nt + s) = [i, j, k0 + s - 1]
+                        end do
+                        call mixed_products(nop, nvp, nos, nvs, i, j, k0, n, nt, b1, a3, a2, gk, sk, l1, l3, r1, r3, &
+                                            k0 - sblock_first(kb) + 1, q1, q2, la, st, icase)
+                        nt = nt + n
+                        k0 = k0 + n
+                        if (nt == ncap) call mixed_flush()
                      end do
                   end do
                end do
             end do
          end do
       end do
+      if (nt > 0) call mixed_flush()
 
       e = 0.0_dp
       do k0 = 1, nos
@@ -688,38 +826,36 @@ contains
          end do
       end do
       st%energy(icase) = 0.25_dp*e
-      !$acc exit data delete(b1, a3, a2, gp, gk, tmp, bo, q, vmm, vpc, vtp, vts, part, col, etrip, trip)
-      deallocate (b1, a3, a2, gp, gk, tmp, bo, q, vmm, vpc, vtp, vts, part, col, etrip, trip, pslot_orb, sslot_orb, e3)
+      !$acc exit data delete(b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip)
+      deallocate (b1, a3, a2, gp, gk, tmp, bo, q1, q2, l1, l3, r1, r3, vmm, vpc, vtp, vts, part, col, etrip, trip, &
+                  pslot_orb, sslot_orb, e3)
       call la%sync()
       st%seconds(icase) = whole%get_elapsed_time()
 
    contains
 
-      subroutine mixed_flush(ii, jj, kfirst, n)
-         !! The energy of the tile's `n` triples (ii, jj, kfirst..kfirst+n-1), to e3
-         integer, intent(in) :: ii, jj, kfirst, n
-         integer :: s
+      subroutine mixed_flush()
+         !! The energy of the `nt` triples of the tile, to e3 at (i,j,K)
+         integer :: t
 
          call la%sync()
          call clock%start()
-         do s = 1, n
-            trip(:, s) = [ii, jj, kfirst + s - 1]
-         end do
-         !$acc update device(trip(1:3, 1:n))
-         call kernel_gather_v_mixed(nop, nvp, nos, nvs, n, ncap, ovov_p, n1, n2, n3, n4, ovov_ab, swap, t1p, t1s, trip, &
+         !$acc update device(trip(1:3, 1:nt))
+         call kernel_gather_v_mixed(nop, nvp, nos, nvs, nt, ncap, ovov_p, n1, n2, n3, n4, ovov_ab, swap, t1p, t1s, trip, &
                                     vmm, vpc, vtp, vts)
-         call kernel_rows_mixed(nop, nvp, nos, nvs, n, ncap, q, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, &
+         call kernel_rows_mixed(nop, nvp, nos, nvs, nt, ncap, q1, q2, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, &
                                 trip, part)
-         call kernel_run_sums(nvp, int(nvs, int64)*n, int(nvp, int64)*nvs*ncap, part, int(nvs, int64)*ncap, col)
-         call kernel_run_sums(nvs, int(n, int64), int(nvs, int64)*ncap, col, ncap, etrip)
-         !$acc update self(etrip(1:n))
-         do s = 1, n
-            e3(ii, jj, kfirst + s - 1) = etrip(s)
+         call kernel_run_sums(nvp, int(nvs, int64)*nt, int(nvp, int64)*nvs*ncap, part, int(nvs, int64)*ncap, col)
+         call kernel_run_sums(nvs, int(nt, int64), int(nvs, int64)*ncap, col, ncap, etrip)
+         !$acc update self(etrip(1:nt))
+         do t = 1, nt
+            e3(trip(1, t), trip(2, t), trip(3, t)) = etrip(t)
          end do
          call la%sync()
          st%seconds_energy(icase) = st%seconds_energy(icase) + clock%get_elapsed_time()
-         st%ntriples(icase) = st%ntriples(icase) + n
+         st%ntriples(icase) = st%ntriples(icase) + nt
          st%ntiles(icase) = st%ntiles(icase) + 1
+         nt = 0
       end subroutine mixed_flush
 
       pure function pblock_first(b) result(n)
@@ -789,8 +925,8 @@ contains
    end subroutine build_pair_slice
 
    subroutine build_single_slice(nop, nvp, nos, nvs, naux, kor, b_vv_p, b_ov_s, n1, n2, n3, n4, t2ab, swap, bo, tmp, g, la)
-      !! The single slot of single-spin orbital `kor`: B2(K',b,C) = [(eb|KC) ; t2m(m,K,b,C)], the integral block one GEMM
-      !! into `tmp` ((e,b),C), then one kernel that interleaves it with the t2 rows
+      !! The single slot of single-spin orbital `kor`: B2_K^T((b,C),K') = [(eb|KC) | t2m(m,K,b,C)], the integral block
+      !! one GEMM into `tmp` ((e,b),C), then one kernel that transposes it beside the t2 columns
       integer, intent(in) :: nop, nvp, nos, nvs, naux, kor, n1, n2, n3, n4
       real(dp), intent(in) :: b_vv_p(int(nvp, int64)*nvp*naux), b_ov_s(int(nos, int64)*nvs*naux)
       real(dp), intent(in) :: t2ab(int(n1, int64)*n2*n3*n4)
@@ -805,48 +941,39 @@ contains
       call kernel_slice_single(nop, nvp, nos, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap, g)
    end subroutine build_single_slice
 
-   subroutine mixed_products(nop, nvp, nos, nvs, i, j, k0, nt, b1, a3, a2, gp, gk, sp, sk, pi, pj, koff, q, la, st, icase)
-      !! Q of the tile's triples (i, j, k0..k0+nt-1): G1 as two GEMMs over the whole run, G2 and G3 three per triple.
-      !! `pi`, `pj` are the pair slots of i and j; the single slot of K is K - koff
-      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0, nt, pi, pj, koff, icase
-      real(dp), intent(in) :: b1(*), a3(*), a2(*), gp(*), gk(*)
-      integer(int64), intent(in) :: sp, sk
-      real(dp), intent(inout) :: q(*)
+   subroutine mixed_products(nop, nvp, nos, nvs, i, j, k0, n, nt, b1, a3, a2, gk, sk, l1, l3, r1, r3, sk0, q1, q2, la, st, &
+                             icase)
+      !! The run (i, j, k0..k0+n-1) at tile entries nt+1..nt+n: G1 = [A1_i | A1_j] [B1_jK ; -B1_iK] into q1 and
+      !! G3 = [B3_i | B3_j] [A3_jK^T ; -A3_iK^T] into q2, one GEMM each over the run; then G2 += B2_K A2_ij^T into q2, a
+      !! strided batch over the run's single slots (from `sk0`)
+      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0, n, nt, sk0, icase
+      real(dp), intent(in) :: b1(*), a3(*), a2(*), gk(*), l1(*), l3(*)
+      integer(int64), intent(in) :: sk
+      real(dp), intent(inout) :: r1(*), r3(*), q1(*), q2(*)
       type(trc_linalg_t), intent(in) :: la
       type(trc_uccsd_triples_stats_t), intent(inout) :: st
 
       type(timer_type) :: clock
-      integer(int64) :: offb, qb, b1blk, a3blk, a2blk
-      integer :: s, kor, kp, ks
+      type(trc_gemm_batch_t) :: g
+      integer(int64) :: qb, per_q, a2blk
+      integer :: kp, ks
 
       kp = nvp + nop
       ks = nvs + nos
-      offb = int(nvp, int64)*nvp*kp
-      b1blk = int(kp, int64)*nvs                ! one (K,o) block of b1, (K', C)
-      a3blk = int(nvp, int64)*ks                ! one (o,K) block of a3, (a, K')
-      a2blk = int(nvp, int64)*kp                ! one pair of a2
+      per_q = int(nvp, int64)*nvp*nvs
+      a2blk = int(nvp, int64)*kp
+      qb = 1 + int(nt, int64)*per_q
       call la%sync()
       call clock%start()
-      ! G1 = A1_i B1_jK - A1_j B1_iK over K = k0..k0+nt-1: b1 is (K', C, K, o), so the run's columns are contiguous
-      call la%gemm("N", "N", nvp*nvp, nvs*nt, kp, 1.0_dp, gp(1 + (pi - 1)*sp), nvp*nvp, &
-                   b1(1 + b1blk*((k0 - 1) + int(nos, int64)*(j - 1))), kp, 0.0_dp, q, nvp*nvp)
-      call la%gemm("N", "N", nvp*nvp, nvs*nt, kp, -1.0_dp, gp(1 + (pj - 1)*sp), nvp*nvp, &
-                   b1(1 + b1blk*((k0 - 1) + int(nos, int64)*(i - 1))), kp, 1.0_dp, q, nvp*nvp)
-      do s = 1, nt
-         kor = k0 + s - 1
-         qb = 1 + int(s - 1, int64)*nvp*nvp*nvs
-         ! G2 = A2_ij B2_K
-         call la%gemm("N", "N", nvp, nvp*nvs, kp, 1.0_dp, a2(1 + (pair_index(i, j) - 1)*a2blk), nvp, &
-                      gk(1 + (kor - koff - 1)*sk), kp, 1.0_dp, q(qb), nvp)
-         ! G3 = A3_jK B3_i^T - A3_iK B3_j^T
-         call la%gemm("N", "T", nvp, nvp*nvs, ks, 1.0_dp, a3(1 + a3blk*((j - 1) + int(nop, int64)*(kor - 1))), nvp, &
-                      gp(1 + (pi - 1)*sp + offb), nvp*nvs, 1.0_dp, q(qb), nvp)
-         call la%gemm("N", "T", nvp, nvp*nvs, ks, -1.0_dp, a3(1 + a3blk*((i - 1) + int(nop, int64)*(kor - 1))), nvp, &
-                      gp(1 + (pj - 1)*sp + offb), nvp*nvs, 1.0_dp, q(qb), nvp)
-      end do
+      call kernel_run_operand_b1(nop, nvp, nos, nvs, i, j, k0, n, b1, r1)
+      call kernel_run_operand_a3(nop, nvp, nos, nvs, i, j, k0, n, a3, r3)
+      call la%gemm("N", "N", nvp*nvp, nvs*n, 2*kp, 1.0_dp, l1, nvp*nvp, r1, 2*kp, 0.0_dp, q1(qb), nvp*nvp)
+      call la%gemm("N", "N", nvp*nvs, nvp*n, 2*ks, 1.0_dp, l3, nvp*nvs, r3, 2*ks, 0.0_dp, q2(qb), nvp*nvs)
+      g = trc_gemm_batch(nvp*nvs, nvp, kp, n, lda=nvp*nvs, ldb=kp, ldc=nvp*nvs, sa=sk, sb=0_int64, sc=per_q)
+      call la%gemm_batched(g, gk(1 + (sk0 - 1)*sk), a2(1 + (pair_index(i, j) - 1)*a2blk), q2(qb), beta=1.0_dp)
       call la%sync()
       st%seconds_gemm(icase) = st%seconds_gemm(icase) + clock%get_elapsed_time()
-      st%flops_gemm(icase) = st%flops_gemm(icase) + real(nt, dp)*2.0_dp*real(nvp, dp)*nvp*nvs*(3.0_dp*kp + 2.0_dp*ks)
+      st%flops_gemm(icase) = st%flops_gemm(icase) + real(n, dp)*2.0_dp*real(nvp, dp)*nvp*nvs*(3.0_dp*kp + 2.0_dp*ks)
    end subroutine mixed_products
 
    subroutine log_summary(st, e_t)
@@ -867,30 +994,56 @@ contains
             "  ", st%ntriples(c), " triples in ", st%ntiles(c), " tiles, ", st%nslices(c), " slices built in ", &
             st%nslot(c), " slots, scratch ", real(st%bytes(c), dp)/1.0e6_dp, " MB"
          call global_logger%info(trim(line))
-         write (line, "(a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.2,a)") "      seconds: all ", st%seconds(c), "  packs ", &
-            st%seconds_pack(c), "  slices ", st%seconds_slices(c), "  gemms ", st%seconds_gemm(c), "  energy ", &
-            st%seconds_energy(c), "  (", st%flops_gemm(c)/max(st%seconds_gemm(c), tiny(1.0_dp))/1.0e9_dp, " GFLOP/s)"
+         write (line, "(a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.4,a,f9.2,a)") "      seconds: all ", st%seconds(c), &
+            "  packs ", st%seconds_pack(c), "  slices ", st%seconds_slices(c), "  operands ", st%seconds_operands(c), &
+            "  gemms ", st%seconds_gemm(c), "  energy ", st%seconds_energy(c), "  (", &
+            st%flops_gemm(c)/max(st%seconds_gemm(c), tiny(1.0_dp))/1.0e9_dp, " GFLOP/s)"
          call global_logger%info(trim(line))
       end do
    end subroutine log_summary
 
-   subroutine kernel_pack_same(no, nv, npair, t2, ooov, apack)
+   subroutine kernel_pack_same(no, nv, npair, t2, ooov, xpack)
       !! ---------------------------------------------------------------------
       !! the kernels: explicit-shape dummies, one `do concurrent` over ONE flattened
       !! index whose body calls an item routine of this module
       !! ---------------------------------------------------------------------
-      !! apack(a,K',pq) = [t2(p,q,a,e) - t2(q,p,a,e) | -((pa|qm) - (qa|pm))] for every pair p < q
+      !! xpack(K',a,pq) = X_pq = A_pq^T for every pair p < q, pairs in `pair_index_p` order
       integer, intent(in) :: no, nv
       integer(int64), intent(in) :: npair
       real(dp), intent(in) :: t2(no, no, nv, nv), ooov(no, no, no, nv)
-      real(dp), intent(out) :: apack(int(nv, int64)*(nv + no)*npair)
+      real(dp), intent(out) :: xpack(int(nv, int64)*(nv + no)*npair)
       integer(int64) :: t, n
 
       n = int(nv, int64)*(nv + no)*npair
       do concurrent(t=1:n)
-         apack(t) = pack_same_item(TRC_DC_INDEX(t), no, nv, t2, ooov)
+         xpack(t) = pack_same_item(TRC_DC_INDEX(t), no, nv, t2, ooov)
       end do
    end subroutine kernel_pack_same
+
+   subroutine kernel_copy(n, x, y)
+      !! y(1:n) = x(1:n)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(out) :: y(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         y(t) = x(t)
+      end do
+   end subroutine kernel_copy
+
+   subroutine kernel_run_operand_same(no, nv, i, j, k0, n, xpack, rw)
+      !! rw(K'',a,s) = [X_jk(K',a) ; -X_ik(K',a)], k = k0 + s - 1: the right operand of the fused same-spin product
+      integer, intent(in) :: no, nv, i, j, k0, n
+      real(dp), intent(in) :: xpack(int(nv + no, int64)*nv*no*(no - 1)/2)
+      real(dp), intent(out) :: rw(2_int64*(nv + no)*nv*n)
+      integer(int64) :: t, nn
+
+      nn = 2_int64*(nv + no)*nv*n
+      do concurrent(t=1:nn)
+         rw(t) = run_same_item(TRC_DC_INDEX(t), no, nv, i, j, k0, xpack)
+      end do
+   end subroutine kernel_run_operand_same
 
    subroutine kernel_gather_bo(no, nv, naux, orb, b_ov, bo)
       !! bo(x,P) = b_ov(orb + no (x-1), P): one occupied orbital's strided rows, contiguous for the slice GEMM
@@ -996,7 +1149,7 @@ contains
    end subroutine kernel_pack_a3
 
    subroutine kernel_pack_a2(nop, nvp, npair, t2pp, ooov_p, a2)
-      !! a2(a,K',ij) = [t2pp(i,j,a,e) - t2pp(j,i,a,e) | 2 ((im|ja) - (jm|ia))] for every pair i < j
+      !! a2(K',a,ij) = A2_ij^T, A2_ij(a,K') = [t2pp(i,j,a,e) - t2pp(j,i,a,e) | 2 ((im|ja) - (jm|ia))], every pair i < j
       integer, intent(in) :: nop, nvp
       integer(int64), intent(in) :: npair
       real(dp), intent(in) :: t2pp(nop, nop, nvp, nvp), ooov_p(nop, nop, nop, nvp)
@@ -1008,6 +1161,32 @@ contains
          a2(t) = pack_a2_item(TRC_DC_INDEX(t), nop, nvp, t2pp, ooov_p)
       end do
    end subroutine kernel_pack_a2
+
+   subroutine kernel_run_operand_b1(nop, nvp, nos, nvs, i, j, k0, n, b1, r1)
+      !! r1(K'',C,s) = [B1_jK(K',C) ; -B1_iK(K',C)], K = k0 + s - 1: the right operand of the fused G1
+      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0, n
+      real(dp), intent(in) :: b1(int(nvp + nop, int64)*nvs*nos*nop)
+      real(dp), intent(out) :: r1(2_int64*(nvp + nop)*nvs*n)
+      integer(int64) :: t, nn
+
+      nn = 2_int64*(nvp + nop)*nvs*n
+      do concurrent(t=1:nn)
+         r1(t) = run_b1_item(TRC_DC_INDEX(t), nop, nvp, nos, nvs, i, j, k0, b1)
+      end do
+   end subroutine kernel_run_operand_b1
+
+   subroutine kernel_run_operand_a3(nop, nvp, nos, nvs, i, j, k0, n, a3, r3)
+      !! r3(E'',a,s) = [A3_jK(a,E)^T ; -A3_iK(a,E)^T], K = k0 + s - 1: the right operand of the fused G3
+      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0, n
+      real(dp), intent(in) :: a3(int(nvp, int64)*(nvs + nos)*nop*nos)
+      real(dp), intent(out) :: r3(2_int64*(nvs + nos)*nvp*n)
+      integer(int64) :: t, nn
+
+      nn = 2_int64*(nvs + nos)*nvp*n
+      do concurrent(t=1:nn)
+         r3(t) = run_a3_item(TRC_DC_INDEX(t), nop, nvp, nos, nvs, i, j, k0, a3)
+      end do
+   end subroutine kernel_run_operand_a3
 
    subroutine kernel_slice_t2_pair(nop, nvp, nos, nvs, orb, t2pp, n1, n2, n3, n4, t2ab, swap, g)
       !! The t2 columns of a pair slot: A1((a,b), nvp+m) = t2pp(o,m,a,b), B3((b,C), nvs+M) = t2m(o,M,b,C)
@@ -1030,7 +1209,7 @@ contains
    end subroutine kernel_slice_t2_pair
 
    subroutine kernel_slice_single(nop, nvp, nos, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap, g)
-      !! B2(K',b,C) = tmp(e,b,C) for K' = e <= nvp, t2m(m,K,b,C) for K' = nvp + m
+      !! B2(b,C,K') = tmp(e,b,C) for K' = e <= nvp, t2m(m,K,b,C) for K' = nvp + m
       integer, intent(in) :: nop, nvp, nos, nvs, kor, n1, n2, n3, n4
       real(dp), intent(in) :: tmp(int(nvp, int64)*nvp*nvs), t2ab(n1, n2, n3, n4)
       logical, intent(in) :: swap
@@ -1074,12 +1253,12 @@ contains
       end do
    end subroutine kernel_gather_v_mixed
 
-   subroutine kernel_rows_mixed(nop, nvp, nos, nvs, nt, ncap, q, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, trip, &
+   subroutine kernel_rows_mixed(nop, nvp, nos, nvs, nt, ncap, q1, q2, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, trip, &
                                 part)
       !! part(b,C,s) = sum_{a<b} (Wa + Va) Wa / D of triple s
       integer, intent(in) :: nop, nvp, nos, nvs, nt
       integer(int64), intent(in) :: ncap
-      real(dp), intent(in) :: q(int(nvp, int64)*nvp*nvs*ncap)
+      real(dp), intent(in) :: q1(int(nvp, int64)*nvp*nvs*ncap), q2(int(nvp, int64)*nvp*nvs*ncap)
       real(dp), intent(in) :: vmm(nvp, nvp, ncap), vpc(nvp, nvs, 2, ncap), vtp(nvp, 2, ncap), vts(nvs, ncap)
       real(dp), intent(in) :: eps_op(nop), eps_vp(nvp), eps_os(nos), eps_vs(nvs)
       integer, intent(in) :: trip(3, ncap)
@@ -1088,7 +1267,7 @@ contains
 
       n = int(nvp, int64)*nvs*nt
       do concurrent(t=1:n)
-         part(t) = rows_mixed_item(TRC_DC_INDEX(t), nop, nvp, nos, nvs, ncap, q, vmm, vpc, vtp, vts, eps_op, eps_vp, &
+         part(t) = rows_mixed_item(TRC_DC_INDEX(t), nop, nvp, nos, nvs, ncap, q1, q2, vmm, vpc, vtp, vts, eps_op, eps_vp, &
                                    eps_os, eps_vs, trip)
       end do
    end subroutine kernel_rows_mixed
@@ -1158,8 +1337,22 @@ contains
       end if
    end function t2m_at
 
+   pure subroutine pair_of_p(pr, n, p, q)
+      !! The pair p < q at position pr of the order p = 1..n-1, q = p+1..n (`pair_index_p` inverted)
+      !$acc routine seq
+      integer, intent(in) :: pr, n
+      integer, intent(out) :: p, q
+
+      p = 1
+      do while (pair_index_p(n, p, n) < pr)
+         p = p + 1
+      end do
+      q = p + int(pr - pair_index_p(n, p, p + 1)) + 1
+   end subroutine pair_of_p
+
    pure function pack_same_item(t, no, nv, t2, ooov) result(v)
-      !! apack(a,K',pq), position t of (nv, nv + no, npair)
+      !! xpack(K',a,pq), position t of (nv + no, nv, npair): t2(p,q,a,e) - t2(q,p,a,e) at K' = e, -((pa|qm) - (qa|pm))
+      !! at K' = nv + m
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv
@@ -1167,8 +1360,8 @@ contains
       real(dp) :: v
       integer :: a, kp, pr, p, q
 
-      call split3(t, nv, nv + no, a, kp, pr)
-      call pair_of(pr, p, q)
+      call split3(t, nv + no, nv, kp, a, pr)
+      call pair_of_p(pr, no, p, q)
       if (kp <= nv) then
          v = t2(p, q, a, kp) - t2(q, p, a, kp)
       else
@@ -1176,6 +1369,24 @@ contains
          v = ooov(p, kp - nv, q, a) - ooov(q, kp - nv, p, a)
       end if
    end function pack_same_item
+
+   pure function run_same_item(t, no, nv, i, j, k0, xpack) result(v)
+      !! rw(K'',a,s), position t of (2 (nv + no), nv, n): X_jk(K'',a) for K'' <= nv + no, else -X_ik(K'' - nv - no, a)
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv, i, j, k0
+      real(dp), intent(in) :: xpack(int(nv + no, int64)*nv*no*(no - 1)/2)
+      real(dp) :: v
+      integer :: r, a, s, kk
+
+      kk = nv + no
+      call split3(t, 2*kk, nv, r, a, s)
+      if (r <= kk) then
+         v = xpack(r + int(kk, int64)*(a - 1) + int(kk, int64)*nv*(pair_index_p(no, j, k0 + s - 1) - 1))
+      else
+         v = -xpack(r - kk + int(kk, int64)*(a - 1) + int(kk, int64)*nv*(pair_index_p(no, i, k0 + s - 1) - 1))
+      end if
+   end function run_same_item
 
    pure function bo_item(t, no, nv, naux, orb, b_ov) result(v)
       !! b_ov(orb + no (x-1), P) at position t of (nv, naux)
@@ -1334,7 +1545,7 @@ contains
    end function pack_a3_item
 
    pure function pack_a2_item(t, nop, nvp, t2pp, ooov_p) result(v)
-      !! a2(a,K',ij), position t of (nvp, nvp + nop, npair)
+      !! a2(K',a,ij), position t of (nvp + nop, nvp, npair)
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: nop, nvp
@@ -1342,7 +1553,7 @@ contains
       real(dp) :: v
       integer :: a, kp, pr, i, j
 
-      call split3(t, nvp, nvp + nop, a, kp, pr)
+      call split3(t, nvp + nop, nvp, kp, a, pr)
       call pair_of(pr, i, j)
       if (kp <= nvp) then
          v = t2pp(i, j, a, kp) - t2pp(j, i, a, kp)
@@ -1351,6 +1562,42 @@ contains
          v = 2.0_dp*(ooov_p(i, kp - nvp, j, a) - ooov_p(j, kp - nvp, i, a))
       end if
    end function pack_a2_item
+
+   pure function run_b1_item(t, nop, nvp, nos, nvs, i, j, k0, b1) result(v)
+      !! r1(K'',C,s), position t of (2 (nvp + nop), nvs, n): b1(K'',C,K,j) for K'' <= nvp + nop, else -b1(K''-nvp-nop,C,K,i)
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0
+      real(dp), intent(in) :: b1(int(nvp + nop, int64)*nvs*nos*nop)
+      real(dp) :: v
+      integer :: r, c, s, kp
+
+      kp = nvp + nop
+      call split3(t, 2*kp, nvs, r, c, s)
+      if (r <= kp) then
+         v = b1(r + int(kp, int64)*((c - 1) + int(nvs, int64)*((k0 + s - 2) + int(nos, int64)*(j - 1))))
+      else
+         v = -b1(r - kp + int(kp, int64)*((c - 1) + int(nvs, int64)*((k0 + s - 2) + int(nos, int64)*(i - 1))))
+      end if
+   end function run_b1_item
+
+   pure function run_a3_item(t, nop, nvp, nos, nvs, i, j, k0, a3) result(v)
+      !! r3(E'',a,s), position t of (2 (nvs + nos), nvp, n): a3(a,E'',j,K) for E'' <= nvs + nos, else -a3(a,E''-nvs-nos,i,K)
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: nop, nvp, nos, nvs, i, j, k0
+      real(dp), intent(in) :: a3(int(nvp, int64)*(nvs + nos)*nop*nos)
+      real(dp) :: v
+      integer :: r, a, s, ks
+
+      ks = nvs + nos
+      call split3(t, 2*ks, nvp, r, a, s)
+      if (r <= ks) then
+         v = a3(a + int(nvp, int64)*((r - 1) + int(ks, int64)*((j - 1) + int(nop, int64)*(k0 + s - 2))))
+      else
+         v = -a3(a + int(nvp, int64)*((r - ks - 1) + int(ks, int64)*((i - 1) + int(nop, int64)*(k0 + s - 2))))
+      end if
+   end function run_a3_item
 
    pure function slice_a1_item(t, nop, nvp, orb, t2pp) result(v)
       !! t2pp(o,m,a,b) at position t of (nvp[a], nvp[b], nop[m])
@@ -1380,7 +1627,7 @@ contains
    end function slice_b3_item
 
    pure function slice_single_item(t, nop, nvp, nvs, kor, tmp, n1, n2, n3, n4, t2ab, swap) result(v)
-      !! B2(K',b,C) at position t of (nvp + nop, nvp, nvs)
+      !! B2(b,C,K') at position t of (nvp, nvs, nvp + nop): tmp(e,b,C) at K' = e, t2m(m,K,b,C) at K' = nvp + m
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: nop, nvp, nvs, kor, n1, n2, n3, n4
@@ -1389,7 +1636,7 @@ contains
       real(dp) :: v
       integer :: kp, b, c
 
-      call split3(t, nvp + nop, nvp, kp, b, c)
+      call split3(t, nvp, nvs, b, c, kp)
       if (kp <= nvp) then
          v = tmp(kp + int(nvp, int64)*(b - 1) + int(nvp, int64)*nvp*(c - 1))
       else
@@ -1464,27 +1711,29 @@ contains
       v = t1s(trip(3, s), c)
    end function vts_item
 
-   pure function rows_mixed_item(t, nop, nvp, nos, nvs, ncap, q, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, trip) &
-      result(e)
-      !! sum_{a<b} (Wa + Va) Wa / D for (b, C) of tile triple s: position t of (nvp[b], nvs[C], nt)
+   pure function rows_mixed_item(t, nop, nvp, nos, nvs, ncap, q1, q2, vmm, vpc, vtp, vts, eps_op, eps_vp, eps_os, eps_vs, &
+                                 trip) result(e)
+      !! sum_{a<b} (Wa + Va) Wa / D for (b, C) of tile triple s: position t of (nvp[b], nvs[C], nt);
+      !! W(a,b,C) = q1(a,b,C) + q2(b,C,a), the two frames of the module header
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer(int64), intent(in) :: ncap
       integer, intent(in) :: nop, nvp, nos, nvs
-      real(dp), intent(in) :: q(int(nvp, int64)*nvp*nvs*ncap)
+      real(dp), intent(in) :: q1(int(nvp, int64)*nvp*nvs*ncap), q2(int(nvp, int64)*nvp*nvs*ncap)
       real(dp), intent(in) :: vmm(nvp, nvp, ncap), vpc(nvp, nvs, 2, ncap), vtp(nvp, 2, ncap), vts(nvs, ncap)
       real(dp), intent(in) :: eps_op(nop), eps_vp(nvp), eps_os(nos), eps_vs(nvs)
       integer, intent(in) :: trip(3, ncap)
       real(dp) :: e
       integer :: a, b, c, s
-      integer(int64) :: qb, n1, n2
+      integer(int64) :: qb1, qb2, n1, n2
       real(dp) :: wa, va, d, eo, tsc, vib, vjb, tib, tjb
 
       call split3(t, nvp, nvs, b, c, s)
       e = 0.0_dp
       n1 = int(nvp, int64)
-      n2 = n1*nvp
-      qb = int(s - 1, int64)*n2*nvs + n2*(c - 1)
+      n2 = n1*nvs
+      qb1 = int(s - 1, int64)*n1*n1*nvs + n1*n1*(c - 1)   ! q1(a,b,C) at qb1 + a + nvp (b-1)
+      qb2 = int(s - 1, int64)*n1*n1*nvs + n1*(c - 1)      ! q2(b,C,a) at qb2 + b + nvp nvs (a-1)
       eo = eps_op(trip(1, s)) + eps_op(trip(2, s)) + eps_os(trip(3, s)) - eps_vp(b) - eps_vs(c)
       tsc = vts(c, s)
       vib = vpc(b, c, 1, s)
@@ -1492,7 +1741,7 @@ contains
       tib = vtp(b, 1, s)
       tjb = vtp(b, 2, s)
       do a = 1, b - 1
-         wa = q(qb + a + n1*(b - 1)) - q(qb + b + n1*(a - 1))
+         wa = q1(qb1 + a + n1*(b - 1)) + q2(qb2 + b + n2*(a - 1)) - q1(qb1 + b + n1*(a - 1)) - q2(qb2 + a + n2*(b - 1))
          va = 2.0_dp*vmm(a, b, s)*tsc + 2.0_dp*(vtp(a, 1, s)*vjb - vtp(a, 2, s)*vib - tib*vpc(a, c, 2, s) + &
                                                 tjb*vpc(a, c, 1, s))
          d = eo - eps_vp(a)

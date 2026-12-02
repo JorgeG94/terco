@@ -301,7 +301,7 @@ program uccsd_scale
          call global_logger%info(trim(line))
          b_t = 0
          do c = 1, UCCSD_T_NCASE
-            write (line, "(a,a,a,es14.6,6(a,f9.3),a,i0,a,i0)") "U (T) ", UCCSD_T_CASE_NAME(c), " E ", tst%energy(c), &
+            write (line, "(a,a,a,es24.16,6(a,f9.3),a,i0,a,i0)") "U (T) ", UCCSD_T_CASE_NAME(c), " E ", tst%energy(c), &
                " s ", tst%seconds(c), " pack ", tst%seconds_pack(c), " slices ", tst%seconds_slices(c), " gemm ", &
                tst%seconds_gemm(c), " energy ", tst%seconds_energy(c), " GB ", gb(tst%bytes(c)), " slots ", &
                tst%nslot(c), " tiles ", tst%ntiles(c)
