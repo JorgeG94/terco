@@ -250,6 +250,7 @@ module trc_rccsd_ladder
    use pic_types, only: dp, int32, int64
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_steps, only: RCCSD_ST_LADDER, RCCSD_ST_DRESSING, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
    use pic_timer, only: timer_type
    use pic_strings, only: to_string
@@ -281,7 +282,7 @@ module trc_rccsd_ladder
 
    public :: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
-   public :: rccsd_ladder_tensor
+   public :: rccsd_ladder_tensor, rccsd_ladder_y_part, rccsd_ladder_y_part_flops
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
    public :: rccsd_ladder_half_plan, rccsd_ladder_half_plan_options
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
@@ -347,6 +348,9 @@ module trc_rccsd_ladder
       real(dp), allocatable :: ovovp(:)   !! o^2 v^2, ovov(k,c,l,d) as ((k,l);(c,d)), packed by `init` (half only)
       real(dp), allocatable :: ymat(:)    !! o^4, Y(ij; k,l) = sum_cd tau(i,j,c,d) ovov(k,c,l,d) (half only)
       real(dp), allocatable :: gmat(:)    !! o^3 v, G(ij,k; b) = sum_l Y(ij; k,l) t1(l,b) (half only)
+      logical :: y_given = .false.
+      !! `ymat` already holds the whole Y of these amplitudes (from the ranks' partial sums, `rccsd_ladder_y_part`):
+      !! `rccsd_ladder_correct` then skips its Y GEMM, and clears this
    contains
       procedure :: init => lscratch_init
       procedure :: release => lscratch_release
@@ -1478,6 +1482,54 @@ contains
       call dressed_partial(ints, amps, inter%tau, lad, ls, la, tau_symmetric, stab)
    end subroutine rccsd_ladder_partial
 
+   pure function rccsd_ladder_y_part_flops(no, nv, ncol) result(flops)
+      !! Flops of the partial Y over `ncol` virtuals d: (o o, o o, v ncol)
+      integer, intent(in) :: no, nv, ncol
+      integer(int64) :: flops
+
+      flops = 0_int64
+      if (ncol > 0) flops = rccsd_steps_gemm_flops(no*no, no*no, nv*ncol)
+   end function rccsd_ladder_y_part_flops
+
+   subroutine rccsd_ladder_y_part(ints, inter, lad, ls, la, slab, stab)
+      !! The Y of the t1 t1 correction, Y(ij; k,l) = sum_cd tau(i,j,c,d) ovov(k,c,l,d), summed over the virtuals d of
+      !! `slab` ALONE into `ls%ymat` (the GEMM of `dressed_correction`, K = v count per run of consecutive virtuals; a
+      !! whole slab is the one GEMM). The ranks' sums of it are the whole Y: the caller adds them (an allreduce) and
+      !! sets `ls%y_given`, after which `rccsd_ladder_correct` computes G and X from it. Needs tau of the amplitudes
+      !! and works on any rank that holds the half form's scratch (`ls`), the first rank or not; an empty slab gives zeros.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_inter_t), intent(in) :: inter
+      type(trc_rccsd_ladder_t), intent(inout) :: lad
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_dslab_t), intent(in) :: slab
+      type(step_table_t), intent(inout), optional :: stab
+
+      type(timer_type) :: tc
+      integer :: no, nv, no2, nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      call ls%status%clear()
+      if (.not. ready(ints, lad, ls)) return
+      if (.not. ready_tau(ints, inter, ls)) return
+      if (ls%form /= RCCSD_LADDER_HALF) then
+         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the partial Y needs the half form")
+         return
+      end if
+      no = ints%no
+      nv = ints%nv
+      no2 = no*no
+      call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
+      call slab%merged(nrun, vfirst, vcount, col0)
+      if (nrun == 0) call kernel_zero(no2*no2, ls%ymat)
+      do k = 1, nrun
+         ! tau(ij; c,d) and ovovp(kl; c,d) have d as their slow index: a run of d is a contiguous range of K
+         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, inter%tau(1, 1, 1, vfirst(k)), no2, &
+                      ls%ovovp(1 + no2*nv*(vfirst(k) - 1)), no2, merge(0.0_dp, 1.0_dp, k == 1), ls%ymat, no2)
+      end do
+      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, rccsd_ladder_y_part_flops(no, nv, slab%ncol))
+   end subroutine rccsd_ladder_y_part
+
    subroutine rccsd_ladder_correct(ints, amps, inter, lad, ls, la, stab, tau_symmetric)
       !! The second half of the dressed build: subtracts the t1 t1 ovov correction from the summed ladder in `lad%h`
       !! (it uses only tau and t1, so it is done once, on the rank that holds the sum). Needs
@@ -1581,8 +1633,12 @@ contains
       call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       ! Y(ij; k,l) = sum_cd tau(ij; cd) ovov(k,c,l,d); G(ij,k; b) = sum_l Y(ij,k; l) t1(l,b);
       ! X(ij; a, b) = sum_k G(ij; k, b) t1(k, a), one item per b, into taut (free once the passes are done)
-      call la%gemm("N", "T", no2, no2, nv2, 1.0_dp, tau, no2, ls%ovovp, no2, 0.0_dp, ls%ymat, no2)
-      ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(no2, no2, nv2)
+      if (ls%y_given) then
+         ls%y_given = .false.
+      else
+         call la%gemm("N", "T", no2, no2, nv2, 1.0_dp, tau, no2, ls%ovovp, no2, 0.0_dp, ls%ymat, no2)
+         ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(no2, no2, nv2)
+      end if
       call la%gemm("N", "N", no2*no, nv, no, 1.0_dp, ls%ymat, no2*no, amps%t1, no, 0.0_dp, ls%gmat, no2*no)
       ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(no2*no, nv, no)
       shape = trc_gemm_batch(no2, nv, no, nv, lda=no2, ldb=no, ldc=no2, &

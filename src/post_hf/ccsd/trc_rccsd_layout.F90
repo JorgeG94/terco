@@ -43,7 +43,22 @@ module trc_rccsd_layout
    implicit none
    private
 
-   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder
+   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+
+   type :: trc_rccsd_dslab_t
+      !! The virtuals a rank owns as the columns of its slab, in LOCAL order: the first block's, then the second's. The
+      !! partial sums of the intermediates (trc_rccsd_inter, `slab`) run over exactly these. Plain integers, so a
+      !! kernel takes them as scalars. The default is every virtual (a one-rank run); `rccsd_layout_dslab_full`.
+      integer :: first1 = 1   !! the first virtual of the first block
+      integer :: count1 = 0   !! its width
+      integer :: first2 = 1   !! the first virtual of the second block
+      integer :: count2 = 0   !! its width
+      integer :: ncol = 0     !! count1 + count2, the columns of the slab
+   contains
+      procedure :: global => dslab_global
+      procedure :: local => dslab_local
+      procedure :: merged => dslab_merged
+   end type trc_rccsd_dslab_t
 
    type :: trc_rccsd_layout_t
       !! The three numbers every query is a function of
@@ -63,6 +78,7 @@ module trc_rccsd_layout
       procedure :: global_col => layout_global_col
       procedure :: slab_elems => layout_slab_elems
       procedure :: block_slab_offset => layout_block_slab_offset
+      procedure :: dslab => layout_dslab
       procedure :: nhalf => layout_nhalf
       procedure :: packed_first => layout_packed_first
       procedure :: packed_last => layout_packed_last
@@ -218,6 +234,89 @@ contains
       off = 0
       if (k == 2) off = int(this%no, int64)*this%no*this%nv*this%width(r, 1)
    end function layout_block_slab_offset
+
+   pure function layout_dslab(this, r) result(s)
+      !! The virtuals of rank r's two blocks as one `trc_rccsd_dslab_t`
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      type(trc_rccsd_dslab_t) :: s
+      integer :: b0, b1
+
+      call this%range(r, 1, b0, b1)
+      s%first1 = b0
+      s%count1 = b1 - b0 + 1
+      call this%range(r, 2, b0, b1)
+      s%first2 = b0
+      s%count2 = b1 - b0 + 1
+      s%ncol = s%count1 + s%count2
+   end function layout_dslab
+
+   pure function rccsd_layout_dslab_full(nv) result(s)
+      !! Every virtual 1 .. nv as the first block (what the layout of one rank gives, up to where the two blocks split)
+      integer, intent(in) :: nv
+      type(trc_rccsd_dslab_t) :: s
+
+      s%first1 = 1
+      s%count1 = nv
+      s%first2 = nv + 1
+      s%count2 = 0
+      s%ncol = nv
+   end function rccsd_layout_dslab_full
+
+   pure function dslab_global(this, c) result(d)
+      !! The virtual in column c (1 .. ncol) of the slab; 0 outside
+      class(trc_rccsd_dslab_t), intent(in) :: this
+      integer, intent(in) :: c
+      integer :: d
+
+      d = 0
+      if (c < 1 .or. c > this%ncol) return
+      d = merge(this%first1 + c - 1, this%first2 + (c - this%count1) - 1, c <= this%count1)
+   end function dslab_global
+
+   pure function dslab_local(this, d) result(c)
+      !! The column of virtual d in the slab; 0 when the slab does not own it
+      class(trc_rccsd_dslab_t), intent(in) :: this
+      integer, intent(in) :: d
+      integer :: c
+
+      c = 0
+      if (d >= this%first1 .and. d < this%first1 + this%count1) then
+         c = d - this%first1 + 1
+      else if (d >= this%first2 .and. d < this%first2 + this%count2) then
+         c = this%count1 + d - this%first2 + 1
+      end if
+   end function dslab_local
+
+   pure subroutine dslab_merged(this, n, first, count, col0)
+      !! The runs of consecutive virtuals the slab holds, as GEMM ranges: n = 0, 1 or 2 runs, run k being the virtuals
+      !! first(k) .. first(k) + count(k) - 1 at the slab columns col0(k) + 1 .. col0(k) + count(k). The two blocks are
+      !! ONE run when the second starts where the first ends (a one-rank layout, or the last rank's), so a one-rank
+      !! GEMM over the slab is the same single call as over everything. Empty blocks give no run.
+      class(trc_rccsd_dslab_t), intent(in) :: this
+      integer, intent(out) :: n
+      integer, intent(out) :: first(2), count(2), col0(2)
+
+      n = 0
+      first = 1
+      count = 0
+      col0 = 0
+      if (this%count1 > 0) then
+         n = 1
+         first(1) = this%first1
+         count(1) = this%count1
+      end if
+      if (this%count2 > 0) then
+         if (n == 1 .and. this%first1 + this%count1 == this%first2) then
+            count(1) = count(1) + this%count2
+         else
+            n = n + 1
+            first(n) = this%first2
+            count(n) = this%count2
+            col0(n) = this%count1
+         end if
+      end if
+   end subroutine dslab_merged
 
    pure function layout_nhalf(this) result(n)
       !! The length of the whole packed vector, N (N + 1) / 2 with N = o v

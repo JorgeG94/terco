@@ -90,14 +90,21 @@
 ! or `scr` differ in (no, nv), or are not built, sets it and returns without touching
 ! anything); none stops.
 !
-! RANKS. No MPI call here: every rank that holds the integrals can run these routines on its own device; under
-! several ranks rank 0 runs these routines, the ladder alone being cut over all the ranks (trc_rccsd_driver, RANKS).
+! SLAB. `init` can be given a `slab`, the virtuals d a rank owns (trc_rccsd_layout): lov and lq then hold those columns
+! only, and Foo, Fvv, Fov (`rccsd_inter_part`) and the energy (`rccsd_inter_energy_part`) are the PARTIAL sums over them,
+! which the ranks add (trc_rccsd_update, PARTIAL SUMS). Foo and Fvv are one GEMM over the slab's columns (a slab that is
+! every virtual is the unsplit GEMM), Fov one GEMM per run of consecutive virtuals. `lean` makes a follower's scratch
+! (lov, lq, pack1 over its columns, n1p, the energy partials). The energy partials of b the slab does not own are zero.
+!
+! RANKS. No MPI call here: every rank that holds the integrals can run these routines on its own device; the allreduce of
+! the partial sums is trc_rccsd_update's and trc_rccsd_driver's (RANKS).
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_inter
    use pic_types, only: dp, int32, int64
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
@@ -112,6 +119,8 @@ module trc_rccsd_inter
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
    public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq
+   public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
+   public :: rccsd_inter_energy_part
 
    type :: trc_rccsd_amps_t
       !! The amplitudes t1(i,a), t2(i,j,a,b) on host and device
@@ -150,9 +159,13 @@ module trc_rccsd_inter
       integer :: no = 0
       integer :: nv = 0
       integer :: stamp = 0  !! `ints%stamp` of the integrals `init` packed from
-      real(dp), allocatable :: lov(:, :, :, :)  !! L(k,c,l,d) = 2 (kc|ld) - (kd|lc)
-      real(dp), allocatable :: pack1(:)         !! o^2 v^2
-      real(dp), allocatable :: lq(:)            !! o^2 v^2, lq(k,l,d,c) = L(k,c,l,d), built by `init`
+      type(trc_rccsd_dslab_t) :: slab
+      !! the virtuals d that lov, lq and pack1 hold as columns, in local order (every virtual unless `init` was given a
+      !! slab): Foo, Fvv, Fov and the energy then sum over these d alone, the PARTIAL sums the ranks add
+      logical :: lean = .false.  !! `init` made the follower's scratch: the partials' arrays only (no lam, n1, bovp, u)
+      real(dp), allocatable :: lov(:, :, :, :)  !! L(k,c,l,d) = 2 (kc|ld) - (kd|lc), o o v ncol: d = the slab's columns
+      real(dp), allocatable :: pack1(:)         !! o^2 v^2 (o^2 v ncol when lean)
+      real(dp), allocatable :: lq(:)            !! o o ncol v, lq(k,l,d,c) = L(k,c,l,d), built by `init`
       real(dp), allocatable :: lam(:)           !! o^3 v, lam(k,i,l,c) = 2 (ki|lc) - (li|kc), built by `init`
       real(dp), allocatable :: part_s(:)        !! o v energy partials, singles part
       real(dp), allocatable :: part_d(:)        !! o v energy partials, doubles part
@@ -282,15 +295,21 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints, tau_only)
+   subroutine scratch_init(this, ints, tau_only, slab, lean)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
       !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
       !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
+      !! With `slab` lov and lq hold only those virtuals d (o^2 v ncol each), and Foo, Fvv, Fov and the energy are the
+      !! partial sums over them. With `lean` too, the scratch is a follower's: lov, lq, pack1 (o^2 v ncol), n1p (the T1
+      !! term's Y) and the energy partials, nothing the first rank's Loo, Lvv and T2 terms read.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
+      type(trc_rccsd_dslab_t), intent(in), optional :: slab
+      logical, intent(in), optional :: lean
 
-      integer :: no, nv, naux
+      integer :: no, nv, naux, ncol
+      logical :: small
 
       call this%release()
       call this%status%clear()
@@ -302,6 +321,11 @@ contains
       no = ints%no
       nv = ints%nv
       naux = ints%naux
+      this%slab = rccsd_layout_dslab_full(nv)
+      if (present(slab)) this%slab = slab
+      this%lean = .false.
+      if (present(lean)) this%lean = lean
+      ncol = this%slab%ncol
       if (present(tau_only)) then
          if (tau_only) then
             this%no = no
@@ -310,29 +334,50 @@ contains
             return
          end if
       end if
-      ! the kernels index o^2 v^2, o^3 v and o v naux arrays with default integers
-      if (int(no, int64)*no*nv*nv > int(huge(0_int32), int64) .or. int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. &
+      if (this%slab%count1 < 0 .or. this%slab%count2 < 0 .or. this%slab%ncol /= this%slab%count1 + this%slab%count2 .or. &
+          this%slab%ncol > nv) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the slab of virtuals is not a part of 1 .. nv")
+         return
+      end if
+      ! the kernels index o^2 v^2 (o^2 v ncol), o^3 v and o v naux arrays with default integers
+      small = this%lean
+      if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small) > int(huge(0_int32), int64) .or. &
+          (.not. small .and. int(no, int64)*no*no*nv > int(huge(0_int32), int64)) .or. &
           int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o^2 v^2, o^3 v or o v naux array has more than "// &
                               "2^31-1 elements (default-integer kernel index)")
          return
       end if
-      ! the arrays `enter data create` maps below: lov, pack1, lq (o^2 v^2), lam (o^3 v), two o v partials, three
-      ! o v naux and u (naux)
-      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)//", v "// &
-                            to_string(nv)//", naux "//to_string(naux)//")", &
-                            8_int64*(3_int64*no*no*nv*nv + int(no, int64)*no*no*nv + 2_int64*no*nv + 3_int64*no*nv*naux + &
-                                     naux))) return
+      ! the arrays `enter data create` maps below: lov, lq (o^2 v ncol), pack1 (o^2 v^2, or o^2 v ncol when lean), lam
+      ! (o^3 v), two o v partials, three o v naux and u (naux); lean has no lam, n1, bovp, u
+      if (small) then
+         if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the follower's work arrays (o "//to_string(no)// &
+                                      ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
+                                      8_int64*(3_int64*no*no*nv*ncol + 2_int64*no*nv + int(no, int64)*nv*naux))) return
+      else
+         if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)// &
+                                      ", v "//to_string(nv)//", naux "//to_string(naux)//")", &
+                                      8_int64*(int(no, int64)*no*nv*(2_int64*ncol + nv) + int(no, int64)*no*no*nv + &
+                                               2_int64*no*nv + 3_int64*no*nv*naux + naux))) return
+      end if
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
-      allocate (this%lov(no, nv, no, nv), this%pack1(no*no*nv*nv), this%lq(no*no*nv*nv))
-      allocate (this%lam(no*no*no*nv), this%part_s(no*nv), this%part_d(no*nv))
+      allocate (this%lov(no, nv, no, ncol), this%lq(no*no*ncol*nv))
+      allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small)))
+      allocate (this%part_s(no*nv), this%part_d(no*nv))
+      !$acc enter data create(this%lov, this%pack1, this%lq, this%part_s, this%part_d)
+      call kernel_lov(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, ints%ovov, this%lov)
+      call kernel_pack_lq(no, nv, ncol, this%lov, this%lq)
+      if (small) then
+         allocate (this%n1p(no*nv*naux))
+         !$acc enter data create(this%n1p)
+         return
+      end if
+      allocate (this%lam(no*no*no*nv))
       allocate (this%n1(no*nv*naux), this%n1p(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
-      !$acc enter data create(this%lov, this%pack1, this%lq, this%lam, this%part_s, this%part_d)
+      !$acc enter data create(this%lam)
       !$acc enter data create(this%n1, this%n1p, this%bovp, this%u)
-      call kernel_lov(no, nv, ints%ovov, this%lov)
-      call kernel_pack_lq(no, nv, this%lov, this%lq)
       call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
@@ -384,6 +429,8 @@ contains
       this%no = 0
       this%nv = 0
       this%stamp = 0
+      this%lean = .false.
+      this%slab = rccsd_layout_dslab_full(0)
    end subroutine scratch_release
 
    subroutine rccsd_inter_drop_lq(scr)
@@ -402,7 +449,7 @@ contains
       !! lq(k,l,d,c) = lov(k,c,l,d) again, on the device, into whatever `scr%lq` holds now (o^2 v^2, mapped)
       type(trc_rccsd_scratch_t), intent(inout) :: scr
 
-      call kernel_pack_lq(scr%no, scr%nv, scr%lov, scr%lq)
+      call kernel_pack_lq(scr%no, scr%nv, scr%slab%ncol, scr%lov, scr%lq)
    end subroutine rccsd_inter_pack_lq
 
    function ready_inter(ints, inter, scr) result(ok)
@@ -473,7 +520,8 @@ contains
       logical :: ok
 
       ok = .false.
-      if (.not. allocated(scr%lov) .or. .not. allocated(scr%lq) .or. .not. allocated(scr%lam) .or. &
+      ! (lq is Fvv's alone, and the first rank lends it a buffer only around the partial sums: not required here)
+      if (.not. allocated(scr%lov) .or. .not. allocated(scr%lam) .or. &
           .not. allocated(scr%n1) .or. .not. allocated(ints%ovov)) then
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the scratch or the integrals are not initialised")
          return
@@ -526,15 +574,27 @@ contains
       type(trc_rccsd_scratch_t), intent(inout) :: scr
       type(trc_linalg_t), intent(in) :: la
 
-      integer :: no, nv
-
       call scr%status%clear()
       if (.not. ready_inter(ints, inter, scr)) return
-      no = ints%no
-      nv = ints%nv
-      call kernel_pack_taup(no, nv, inter%tau, scr%pack1)
-      call la%gemm("N", "T", no, no, nv*no*nv, 1.0_dp, scr%lov, no, scr%pack1, no, 0.0_dp, inter%foo, no)
+      call foo_run(ints%no, ints%nv, scr, inter, la)
    end subroutine rccsd_inter_foo
+
+   subroutine foo_run(no, nv, scr, inter, la)
+      !! `rccsd_inter_foo` after its checks: the sum over the scratch's slab of d (all of them unless it was cut)
+      integer, intent(in) :: no, nv
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_rccsd_inter_t), intent(inout) :: inter
+      type(trc_linalg_t), intent(in) :: la
+
+      associate (s => scr%slab)
+         if (s%ncol == 0) then
+            call kernel_zero(no*no, inter%foo)
+            return
+         end if
+         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call la%gemm("N", "T", no, no, nv*no*s%ncol, 1.0_dp, scr%lov, no, scr%pack1, no, 0.0_dp, inter%foo, no)
+      end associate
+   end subroutine foo_run
 
    subroutine rccsd_inter_fvv(ints, inter, scr, la)
       !! Fvv(a,c) = - sum_kld [2 (kc|ld) - (kd|lc)] tau(k,l,a,d)
@@ -547,16 +607,28 @@ contains
       type(trc_rccsd_scratch_t), intent(inout) :: scr
       type(trc_linalg_t), intent(in) :: la
 
-      integer :: no, nv
-
       call scr%status%clear()
       if (.not. ready_inter(ints, inter, scr)) return
-      no = ints%no
-      nv = ints%nv
-      call kernel_pack_taur(no, nv, inter%tau, scr%pack1)
-      call la%gemm("T", "N", nv, nv, no*no*nv, -1.0_dp, scr%pack1, no*no*nv, scr%lq, no*no*nv, 0.0_dp, &
-                   inter%fvv, nv)
+      call fvv_run(ints%no, ints%nv, scr, inter, la)
    end subroutine rccsd_inter_fvv
+
+   subroutine fvv_run(no, nv, scr, inter, la)
+      !! `rccsd_inter_fvv` after its checks: the sum over the scratch's slab of d
+      integer, intent(in) :: no, nv
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_rccsd_inter_t), intent(inout) :: inter
+      type(trc_linalg_t), intent(in) :: la
+
+      associate (s => scr%slab)
+         if (s%ncol == 0) then
+            call kernel_zero(nv*nv, inter%fvv)
+            return
+         end if
+         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call la%gemm("T", "N", nv, nv, no*no*s%ncol, -1.0_dp, scr%pack1, no*no*s%ncol, scr%lq, no*no*s%ncol, 0.0_dp, &
+                      inter%fvv, nv)
+      end associate
+   end subroutine fvv_run
 
    subroutine rccsd_inter_fov(ints, amps, inter, scr, la)
       !! Fov(k,c) = sum_ld [2 (kc|ld) - (kd|lc)] t1(l,d)
@@ -569,13 +641,35 @@ contains
       type(trc_rccsd_scratch_t), intent(inout) :: scr
       type(trc_linalg_t), intent(in) :: la
 
-      integer :: ov
-
       call scr%status%clear()
       if (.not. ready(ints, amps, inter, scr)) return
-      ov = ints%no*ints%nv
-      call la%gemm("N", "N", ov, 1, ov, 1.0_dp, scr%lov, ov, amps%t1, ov, 0.0_dp, inter%fov, ov)
+      call fov_run(ints%no, ints%nv, amps, scr, inter, la)
    end subroutine rccsd_inter_fov
+
+   subroutine fov_run(no, nv, amps, scr, inter, la)
+      !! `rccsd_inter_fov` after its checks: the sum over the scratch's slab of d. t1(l,d) is the vector of the GEMM, so
+      !! each RUN of consecutive virtuals of the slab is one call (a whole slab is one, as the unsplit code had)
+      integer, intent(in) :: no, nv
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_rccsd_inter_t), intent(inout) :: inter
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: ov, nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      ov = no*nv
+      call scr%slab%merged(nrun, vfirst, vcount, col0)
+      if (nrun == 0) then
+         call kernel_zero(ov, inter%fov)
+         return
+      end if
+      do k = 1, nrun
+         ! lov(:, :, :, col0 + 1 ..) is the matrix (k,c; l,d) at the columns l + no (d-1) of the run's virtuals
+         call la%gemm("N", "N", ov, 1, no*vcount(k), 1.0_dp, scr%lov(1, 1, 1, col0(k) + 1), ov, amps%t1(1, vfirst(k)), &
+                      no*vcount(k), merge(0.0_dp, 1.0_dp, k == 1), inter%fov, ov)
+      end do
+   end subroutine fov_run
 
    subroutine rccsd_inter_loo(ints, amps, inter, scr, la)
       !! Loo(k,i) = Foo(k,i) + sum_lc [2 (ki|lc) - (li|kc)] t1(l,c)
@@ -650,6 +744,41 @@ contains
               rccsd_steps_gemm_flops(nv*nv, 1, naux) + rccsd_steps_gemm_flops(nv, nv, no*naux)
    end function rccsd_inter_flops
 
+   pure function rccsd_inter_part_flops(no, nv, ncol) result(flops)
+      !! Flops of the partial Foo, Fvv, Fov over `ncol` virtuals d (`rccsd_inter_part`): the three GEMMs of
+      !! `rccsd_inter_flops` with their K cut to the columns, 2 o^3 v ncol + 2 o^2 v^2 ncol... in all
+      !!   Foo (o, o, v o ncol)   Fvv (v, v, o o ncol)   Fov (o v, 1, o ncol)
+      integer, intent(in) :: no, nv, ncol
+      integer(int64) :: flops
+
+      flops = 0_int64
+      if (ncol <= 0) return
+      flops = rccsd_steps_gemm_flops(no, no, nv*no*ncol) + rccsd_steps_gemm_flops(nv, nv, no*no*ncol) + &
+              rccsd_steps_gemm_flops(no*nv, 1, no*ncol)
+   end function rccsd_inter_part_flops
+
+   subroutine rccsd_inter_part(ints, amps, inter, scr, la)
+      !! Foo, Fvv and Fov summed over the scratch's slab of virtuals d ALONE, for tau already built (`rccsd_inter_build_tau`).
+      !! Over the ranks the sums of every rank's slab are the whole intermediates: the caller adds them (an allreduce).
+      !! The three GEMMs are the ones of `rccsd_inter_foo`, `_fvv` and `_fov`, on the slab's columns; a scratch made
+      !! `lean` is enough (these read lov, lq, pack1, tau and t1 only). An empty slab gives zeros.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(inout) :: inter
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_linalg_t), intent(in) :: la
+
+      call scr%status%clear()
+      if (.not. ready_inter(ints, inter, scr)) return
+      if (.not. allocated(amps%t1) .or. .not. allocated(inter%fov)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_part before the amplitudes and intermediates exist")
+         return
+      end if
+      call foo_run(ints%no, ints%nv, scr, inter, la)
+      call fvv_run(ints%no, ints%nv, scr, inter, la)
+      call fov_run(ints%no, ints%nv, amps, scr, inter, la)
+   end subroutine rccsd_inter_part
+
    subroutine rccsd_inter_one_particle(ints, amps, inter, scr, la)
       !! tau, Foo, Fvv, Fov, Loo, Lvv for the current amplitudes (`amps` on the device: `push` after a host edit)
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -679,15 +808,27 @@ contains
       !!
       !! rccsd.energy: 2 einsum('ijab,iajb', tau, ovov) - einsum('ijab,ibja', tau, ovov), its
       !! `2 f_ov t1` term zero. Split as mqc does: `e_doubles` is what t2 alone gives and
-      !! `e_singles` the t1 t1 part. One partial per (j,b), added in ascending order on the host.
+      !! `e_singles` the t1 t1 part. One partial per (j,b), added in ascending order on the host. With a scratch cut to a
+      !! slab of d (b here) this is the partial energy of the slab: `rccsd_inter_energy_part` and the sum after an
+      !! allreduce are what the ranks use.
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_scratch_t), intent(inout) :: scr
       real(dp), intent(out) :: e_singles, e_doubles
 
-      integer :: p
-
       e_singles = 0.0_dp
       e_doubles = 0.0_dp
+      call rccsd_inter_energy_part(amps, scr)
+      if (scr%status%has_error()) return
+      call rccsd_inter_energy_sum(scr, e_singles, e_doubles)
+   end subroutine rccsd_inter_energy
+
+   subroutine rccsd_inter_energy_part(amps, scr)
+      !! The partials per (j,b) of the scratch's slab of b into the HOST arrays `scr%part_s`, `scr%part_d` (the pairs of
+      !! another b are zero). Not summed: over ranks the host arrays are added (allreduce) and `rccsd_inter_energy_sum` sums
+      !! them.
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
       call scr%status%clear()
       if (.not. allocated(scr%lov) .or. .not. allocated(amps%t1)) then
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy before the scratch and amplitudes exist")
@@ -697,13 +838,54 @@ contains
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy: amplitudes and scratch differ in (no, nv)")
          return
       end if
-      call kernel_energy(scr%no, scr%nv, scr%lov, amps%t1, amps%t2, scr%part_s, scr%part_d)
+      call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, scr%lov, &
+                         amps%t1, amps%t2, scr%part_s, scr%part_d)
       !$acc update self(scr%part_s, scr%part_d)
+   end subroutine rccsd_inter_energy_part
+
+   subroutine rccsd_inter_energy_sum(scr, e_singles, e_doubles)
+      !! The energy from the partials of the host copies `scr%part_s`, `scr%part_d` (one per (j,b), the pairs whose b the
+      !! scratch's slab does not own being zero): added in ascending order of the pair. Over ranks every rank adds the
+      !! same array after an allreduce of the disjoint partials (a sum with zeros is exact), so the energy is bitwise
+      !! the same on every rank and independent of the rank count up to the amplitudes it is given.
+      type(trc_rccsd_scratch_t), intent(in) :: scr
+      real(dp), intent(out) :: e_singles, e_doubles
+
+      integer :: p
+
+      e_singles = 0.0_dp
+      e_doubles = 0.0_dp
       do p = 1, scr%no*scr%nv
          e_singles = e_singles + scr%part_s(p)
          e_doubles = e_doubles + scr%part_d(p)
       end do
-   end subroutine rccsd_inter_energy
+   end subroutine rccsd_inter_energy_sum
+
+   subroutine rccsd_inter_energy_ovov(ints, amps, scr, e_singles, e_doubles)
+      !! The energy of the WHOLE (t1, t2), whatever slab the scratch has: L(i,a,j,b) = 2 (ia|jb) - (ib|ja) is formed from
+      !! `ints%ovov` item by item (the same two operations that build `lov`), the partials per (j,b) and their sum as
+      !! `rccsd_inter_energy`. For the first rank's energy of the start amplitudes, which no other rank shares.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      real(dp), intent(out) :: e_singles, e_doubles
+
+      e_singles = 0.0_dp
+      e_doubles = 0.0_dp
+      call scr%status%clear()
+      if (.not. allocated(scr%part_s) .or. .not. allocated(amps%t1) .or. .not. allocated(ints%ovov)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy_ovov before the scratch, amplitudes "// &
+                             "and integrals exist")
+         return
+      end if
+      if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. scr%no /= ints%no .or. scr%nv /= ints%nv) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy_ovov: (no, nv) differ")
+         return
+      end if
+      call kernel_energy_ovov(ints%no, ints%nv, ints%ovov, amps%t1, amps%t2, scr%part_s, scr%part_d)
+      !$acc update self(scr%part_s, scr%part_d)
+      call rccsd_inter_energy_sum(scr, e_singles, e_doubles)
+   end subroutine rccsd_inter_energy_ovov
 
    subroutine rccsd_inter_mp2_guess(ints, amps, scr, e_mp2)
       !! t1 = 0, t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b), and the MP2 energy they give
@@ -734,23 +916,36 @@ contains
       end if
       call kernel_mp2(ints%no, ints%nv, ints%eps_o, ints%eps_v, ints%ovov, amps%t1, amps%t2)
       !$acc update self(amps%t1, amps%t2)
-      call rccsd_inter_energy(amps, scr, e_singles, e_mp2)
+      ! of the whole t2 whatever slab the scratch has (the first rank alone computes the start)
+      call rccsd_inter_energy_ovov(ints, amps, scr, e_singles, e_mp2)
    end subroutine rccsd_inter_mp2_guess
 
-   subroutine kernel_lov(no, nv, ovov, lov)
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
+
+   subroutine kernel_lov(no, nv, ncol, f1, c1, f2, ovov, lov)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
       !! `do concurrent` over ONE flattened index, whose body calls an item routine
       !! of this module. No `x%name` appears in any of them.
       !! ---------------------------------------------------------------------
-      !! lov(k,c,l,d) = 2 ovov(k,c,l,d) - ovov(k,d,l,c)
-      integer, intent(in) :: no, nv
+      !! lov(k,c,l,dl) = 2 ovov(k,c,l,d) - ovov(k,d,l,c), d the virtual of the slab's column dl (f1, c1, f2: the slab's
+      !! first block's first virtual and width and the second's first virtual; every virtual for c1 = nv)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
-      real(dp), intent(out) :: lov(no*nv*no*nv)
+      real(dp), intent(out) :: lov(no*nv*no*ncol)
       integer :: t
 
-      do concurrent(t=1:no*nv*no*nv)
-         lov(t) = lov_item(TRC_DC_INDEX(t), no, nv, ovov)
+      do concurrent(t=1:no*nv*no*ncol)
+         lov(t) = lov_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, ovov)
       end do
    end subroutine kernel_lov
 
@@ -766,39 +961,39 @@ contains
       end do
    end subroutine kernel_tau
 
-   subroutine kernel_pack_taup(no, nv, tau, taup)
-      !! taup(i,c,l,d) = tau(i,l,c,d)
-      integer, intent(in) :: no, nv
+   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, tau, taup)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
-      real(dp), intent(out) :: taup(no*no*nv*nv)
+      real(dp), intent(out) :: taup(no*nv*no*ncol)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*nv)
-         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, tau)
+      do concurrent(t=1:no*nv*no*ncol)
+         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
       end do
    end subroutine kernel_pack_taup
 
-   subroutine kernel_pack_taur(no, nv, tau, taur)
-      !! taur(k,l,d,a) = tau(k,l,a,d)
-      integer, intent(in) :: no, nv
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, tau, taur)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
-      real(dp), intent(out) :: taur(no*no*nv*nv)
+      real(dp), intent(out) :: taur(no*no*ncol*nv)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*nv)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, tau)
+      do concurrent(t=1:no*no*ncol*nv)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, tau)
       end do
    end subroutine kernel_pack_taur
 
-   subroutine kernel_pack_lq(no, nv, lov, lq)
-      !! lq(k,l,d,c) = lov(k,c,l,d)
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: lov(no, nv, no, nv)
-      real(dp), intent(out) :: lq(no*no*nv*nv)
+   subroutine kernel_pack_lq(no, nv, ncol, lov, lq)
+      !! lq(k,l,dl,c) = lov(k,c,l,dl)
+      integer, intent(in) :: no, nv, ncol
+      real(dp), intent(in) :: lov(no, nv, no, ncol)
+      real(dp), intent(out) :: lq(no*no*ncol*nv)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*nv)
-         lq(t) = lq_item(TRC_DC_INDEX(t), no, nv, lov)
+      do concurrent(t=1:no*no*ncol*nv)
+         lq(t) = lq_item(TRC_DC_INDEX(t), no, nv, ncol, lov)
       end do
    end subroutine kernel_pack_lq
 
@@ -838,17 +1033,29 @@ contains
       end do
    end subroutine kernel_pack_kpa
 
-   subroutine kernel_energy(no, nv, lov, t1, t2, part_s, part_d)
-      !! one (singles, doubles) partial per (j,b), j fastest
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: lov(no, nv, no, nv), t1(no, nv), t2(no, no, nv, nv)
+   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s, part_d)
+      !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
       real(dp), intent(out) :: part_s(no*nv), part_d(no*nv)
       integer :: t
 
       do concurrent(t=1:no*nv)
-         call energy_item(TRC_DC_INDEX(t), no, nv, lov, t1, t2, part_s(t), part_d(t))
+         call energy_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s(t), part_d(t))
       end do
    end subroutine kernel_energy
+
+   subroutine kernel_energy_ovov(no, nv, ovov, t1, t2, part_s, part_d)
+      !! the same partials of every b, with L(i,a,j,b) formed from ovov
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ovov(no, nv, no, nv), t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(out) :: part_s(no*nv), part_d(no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*nv)
+         call energy_ovov_item(TRC_DC_INDEX(t), no, nv, ovov, t1, t2, part_s(t), part_d(t))
+      end do
+   end subroutine kernel_energy_ovov
 
    subroutine kernel_mp2(no, nv, eps_o, eps_v, ovov, t1, t2)
       !! t1 = 0, t2(i,j,a,b) = ovov(i,a,j,b) / (e_i + e_j - e_a - e_b)
@@ -888,16 +1095,44 @@ contains
       i4 = q/n3 + 1
    end subroutine split4
 
-   pure function lov_item(t, no, nv, ovov) result(v)
-      !! L(k,c,l,d) at position t of (no, nv, no, nv)
+   pure function slab_virtual(dl, f1, c1, f2) result(d)
+      !! The virtual of column dl of a slab: the first block's f1 .. f1 + c1 - 1, then the second's from f2
+      !$acc routine seq
+      integer, intent(in) :: dl, f1, c1, f2
+      integer :: d
+
+      if (dl <= c1) then
+         d = f1 + dl - 1
+      else
+         d = f2 + (dl - c1) - 1
+      end if
+   end function slab_virtual
+
+   pure function slab_column(d, f1, c1, f2, c2) result(dl)
+      !! The column of virtual d in the slab, 0 when it does not hold d
+      !$acc routine seq
+      integer, intent(in) :: d, f1, c1, f2, c2
+      integer :: dl
+
+      dl = 0
+      if (d >= f1 .and. d < f1 + c1) then
+         dl = d - f1 + 1
+      else if (d >= f2 .and. d < f2 + c2) then
+         dl = c1 + d - f2 + 1
+      end if
+   end function slab_column
+
+   pure function lov_item(t, no, nv, f1, c1, f2, ovov) result(v)
+      !! L(k,c,l,d) for the slab's column dl, at position t of (no, nv, no, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, f1, c1, f2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
       real(dp) :: v
-      integer :: k, c, l, d
+      integer :: k, c, l, dl, d
 
-      call split4(t, no, nv, no, k, c, l, d)
+      call split4(t, no, nv, no, k, c, l, dl)
+      d = slab_virtual(dl, f1, c1, f2)
       v = 2.0_dp*ovov(k, c, l, d) - ovov(k, d, l, c)
    end function lov_item
 
@@ -914,42 +1149,44 @@ contains
       v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
    end function tau_item
 
-   pure function taup_item(t, no, nv, tau) result(v)
-      !! taup(i,c,l,d) = tau(i,l,c,d), position t of (no, nv, no, nv)
+   pure function taup_item(t, no, nv, f1, c1, f2, tau) result(v)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), position t of (no, nv, no, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
-      integer :: i, c, l, d
+      integer :: i, c, l, dl, d
 
-      call split4(t, no, nv, no, i, c, l, d)
+      call split4(t, no, nv, no, i, c, l, dl)
+      d = slab_virtual(dl, f1, c1, f2)
       v = tau(i, l, c, d)
    end function taup_item
 
-   pure function taur_item(t, no, nv, tau) result(v)
-      !! taur(k,l,d,a) = tau(k,l,a,d), position t of (no, no, nv, nv)
+   pure function taur_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), position t of (no, no, ncol, nv)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
-      integer :: k, l, d, a
+      integer :: k, l, dl, d, a
 
-      call split4(t, no, no, nv, k, l, d, a)
+      call split4(t, no, no, ncol, k, l, dl, a)
+      d = slab_virtual(dl, f1, c1, f2)
       v = tau(k, l, a, d)
    end function taur_item
 
-   pure function lq_item(t, no, nv, lov) result(v)
-      !! lq(k,l,d,c) = L(k,c,l,d), position t of (no, no, nv, nv)
+   pure function lq_item(t, no, nv, ncol, lov) result(v)
+      !! lq(k,l,dl,c) = L(k,c,l,dl), position t of (no, no, ncol, nv)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: lov(no, nv, no, nv)
+      integer, intent(in) :: no, nv, ncol
+      real(dp), intent(in) :: lov(no, nv, no, ncol)
       real(dp) :: v
       integer :: k, l, d, c
 
-      call split4(t, no, no, nv, k, l, d, c)
+      call split4(t, no, no, ncol, k, l, d, c)
       v = lov(k, c, l, d)
    end function lq_item
 
@@ -979,12 +1216,38 @@ contains
       v = x(k, a, p)
    end function kpa_item
 
-   pure subroutine energy_item(t, no, nv, lov, t1, t2, es, ed)
-      !! The (singles, doubles) partial of the pair t = j + no (b-1); a outer, i inner
+   pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, lov, t1, t2, es, ed)
+      !! The (singles, doubles) partial of the pair t = j + no (b-1); a outer, i inner. Zero for a b the slab does not
+      !! hold (lov holds the slab's columns)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(out) :: es, ed
+      integer :: i, j, a, b, bl
+      real(dp) :: l
+
+      j = mod(t - 1, no) + 1
+      b = (t - 1)/no + 1
+      es = 0.0_dp
+      ed = 0.0_dp
+      bl = slab_column(b, f1, c1, f2, ncol - c1)
+      if (bl == 0) return
+      do a = 1, nv
+         do i = 1, no
+            l = lov(i, a, j, bl)
+            ed = ed + l*t2(i, j, a, b)
+            es = es + l*t1(i, a)*t1(j, b)
+         end do
+      end do
+   end subroutine energy_item
+
+   pure subroutine energy_ovov_item(t, no, nv, ovov, t1, t2, es, ed)
+      !! `energy_item` of every b, with L(i,a,j,b) = 2 ovov(i,a,j,b) - ovov(i,b,j,a) formed here
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv
-      real(dp), intent(in) :: lov(no, nv, no, nv), t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, nv), t1(no, nv), t2(no, no, nv, nv)
       real(dp), intent(out) :: es, ed
       integer :: i, j, a, b
       real(dp) :: l
@@ -995,12 +1258,12 @@ contains
       ed = 0.0_dp
       do a = 1, nv
          do i = 1, no
-            l = lov(i, a, j, b)
+            l = 2.0_dp*ovov(i, a, j, b) - ovov(i, b, j, a)
             ed = ed + l*t2(i, j, a, b)
             es = es + l*t1(i, a)*t1(j, b)
          end do
       end do
-   end subroutine energy_item
+   end subroutine energy_ovov_item
 
    pure function mp2_item(t, no, nv, eps_o, eps_v, ovov) result(v)
       !! t2(i,j,a,b) at position t of (no, no, nv, nv)

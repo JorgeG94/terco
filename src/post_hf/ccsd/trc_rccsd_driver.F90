@@ -76,9 +76,12 @@ module trc_rccsd_driver
    !!          to each other rank, the unique half of t2 when tau has the pair symmetry (every production run), through
    !!          MPI device buffers when trc_mpi_device_direct() says the MPI takes them and through the host otherwise (step
    !!          RCCSD_ST_BCAST). With the distributed DIIS in iteration 1 only: after it every rank already holds them;
-   !!       2. every rank builds tau and its dressed factor bt and runs the passes of its range d_lo..d_hi on its device.
-   !!          Rank 0 does its own range and then EVERYTHING that does not read the ladder (the intermediates and W first,
-   !!          then the T1 equation, every T2 term but the ladder, the rings and the t1 t1 correction of its own share):
+   !!       2. every rank builds tau, then takes PART in the intermediates: it sums Foo, Fvv, Fov (one allreduce), the tau
+   !!          term of Woooo, the (kd|ac) and lam tau terms of T1 and the Y of the ladder's t1 t1 correction (a second
+   !!          allreduce) over its OWN virtuals d, the two blocks of trc_rccsd_layout (trc_rccsd_update, PARTIAL SUMS);
+   !!          then it builds its dressed factor bt and runs the passes of its range d_lo..d_hi on its device.
+   !!          Rank 0 does its own range and then EVERYTHING that does not read the ladder (Loo, Lvv and W first,
+   !!          then the denominators of T1, every T2 term but the ladder, the rings and the t1 t1 correction of its own share):
    !!          the ladder is added to t2 last, after the rings and before the denominators, so rank 0's work overlaps the others'
    !!          passes (trc_rccsd_update, `update_step`); an empty range is a rank that runs no pass;
    !!       3. ONE agreement on failure (rccsd_mpi_agree_text; step RCCSD_ST_WAIT, which is also the barrier that makes the
@@ -102,14 +105,17 @@ module trc_rccsd_driver
    !!          `diis_start` are not used over ranks). A rank that cannot set up its segment and buffers (device memory)
    !!          makes every rank fall back, agreed, to rank 0's history with a warning, instead of refusing the run. The
    !!          communication of the DIIS is in the transfer row "amplitudes to ranks", with its bytes;
-   !!       7. rank 0 computes the energy of the new amplitudes and its change, decides whether the run stopped (a step or an
+   !!       7. with the distributed DIIS every rank holds the new amplitudes and the energy is a sum over ranks: the partials per
+   !!          (j,b) of each rank's own b, ONE allreduce of 2 o v doubles (the other ranks' entries are zeros, so the sum is
+   !!          exact) and the sum in ascending order of (j,b) on EVERY rank, so every rank holds the same energy bit for bit
+   !!          and, for any rank count, the same one up to the amplitudes. Otherwise rank 0 alone computes it from the
+   !!          integrals. Rank 0 then decides whether the run stopped (a step or an
    !!          energy that is NaN or infinite, a refusal of the distributed DIIS) and whether it converged, and BROADCASTS
    !!          one packet of doubles (the two energies, dE, max |step|, ||step||_2, the stop code, the converged flag; step
-   !!          RCCSD_ST_WAIT). EVERY rank, rank 0 too, takes the stop, the convergence, the iteration's energy and its
-   !!          step from the packet and from nothing of its own, so the decision is the same number on every rank and
-   !!          every rank is in the same iteration at the loop's end, converged or at the limit. (The energy is rank 0's
-   !!          work in this step, so it is broadcast; with the energy formed by partial sums and an allreduce it is the
-   !!          allreduce that makes it common.) In the distributed DIIS the step and the finiteness are also
+   !!          RCCSD_ST_WAIT). EVERY rank, rank 0 too, takes the stop, the convergence, dE and its step from the packet,
+   !!          so the decision is the same number on every rank and
+   !!          every rank is in the same iteration at the loop's end, converged or at the limit (a rank whose own energy
+   !!          differs from the packet's warns). In the distributed DIIS the step and the finiteness are also
    !!          the same on every rank by construction, from the allreduced inner products, and decide whether the
    !!          extrapolation's collective calls happen.
    !!     Transfers per iteration (without the distributed DIIS): the amplitudes down to each follower and each follower's
@@ -143,7 +149,7 @@ module trc_rccsd_driver
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
-                            rccsd_mpi_control_words, rccsd_mpi_gather_values, RCCSD_MPI_TEXT_LEN
+                            rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
@@ -153,7 +159,8 @@ module trc_rccsd_driver
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t, rccsd_inter_energy, rccsd_inter_mp2_guess
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_energy_ovov, &
+                              rccsd_inter_energy_part, rccsd_inter_energy_sum
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
    use trc_rccsd_update, only: trc_rccsd_update_t
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
@@ -739,7 +746,11 @@ contains
       end if
       ! The update's work arrays after the amplitudes and newamps, which every run holds: what `upd%init` sizes from the
       ! free device memory (the ladder's form under AUTO) then sees them already taken, not memory it will lose to them.
-      call work%upd%init(state%ints, ladder)
+      if (is_multi(opts)) then
+         call work%upd%init(state%ints, ladder, comm=opts%comm)
+      else
+         call work%upd%init(state%ints, ladder)
+      end if
       if (work%upd%status%has_error()) then
          call refuse(state%result, work%upd%status%get_message())
          return
@@ -758,7 +769,8 @@ contains
 
       state%result%e_mp2 = state%ints%mp2_energy()
       if (use_start) then
-         call rccsd_inter_energy(state%amps, work%upd%scr, state%result%e_singles, state%result%e_doubles)
+         ! the whole energy of the start, whatever slab of d the first rank's scratch holds
+         call rccsd_inter_energy_ovov(state%ints, state%amps, work%upd%scr, state%result%e_singles, state%result%e_doubles)
       else
          call rccsd_inter_mp2_guess(state%ints, state%amps, work%upd%scr, state%result%e_doubles)
          state%result%e_singles = 0.0_dp
@@ -974,7 +986,7 @@ contains
       ladder = opts%ladder
       call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
-      call work%upd%init(state%ints, ladder, follower=.true.)
+      call work%upd%init(state%ints, ladder, follower=.true., comm=opts%comm)
       if (work%upd%status%has_error()) then
          call refuse(state%result, work%upd%status%get_message())
          return
@@ -1008,11 +1020,14 @@ contains
       real(dp) :: e_old, e_new, es, ed
       real(dp) :: packet(NPACKET)
       integer :: it, restarts_seen, code
-      logical :: extrapolated, converged, multi, lead
+      logical :: extrapolated, converged, multi, lead, part_energy
 
       multi = work%upd%distributed
       lead = .true.
       if (multi) lead = work%upd%lead
+      ! the energy by partial sums (every rank, one allreduce) whenever every rank holds the new amplitudes at the end of
+      ! the iteration: with the distributed DIIS. Otherwise the first rank alone computes it, from the whole integrals
+      part_energy = multi .and. work%dd%active
       e_old = e_start
       restarts_seen = 0
       converged = .false.
@@ -1020,6 +1035,8 @@ contains
       do it = 1, max_iterations
          state%result%iterations = it
          call iteration_clock%start()
+         es = 0.0_dp
+         ed = 0.0_dp
          ! over ranks: the amplitudes to the followers (a statement of its own, on every rank)
          if (multi) call rccsd_dist_amps(opts%comm, lead, it, work%upd, state%amps, la, state%steps, work%dd)
          if (lead) then
@@ -1042,6 +1059,9 @@ contains
          end if
          call step_off_diis(la, work, state, tc)
          packet = 0.0_dp
+         ! the energy of the new amplitudes over the ranks, a collective call every rank takes: `code` is the same on every
+         ! rank with the distributed DIIS (it comes from the allreduced inner products)
+         if (part_energy .and. code == STOP_NONE) call energy_over_ranks(opts%comm, la, state, work, es, ed)
          if (lead) then
             packet(4) = work%diis%step_max
             packet(5) = work%diis%step_norm2
@@ -1050,9 +1070,16 @@ contains
                   restarts_seen = work%diis%restarts
                   call global_logger%warning("trc_rccsd: iteration "//to_string(it)//": "//work%diis%status%get_message())
                end if
-               call state%steps%step_on(la, RCCSD_ST_ENERGY, tc)
-               call rccsd_inter_energy(state%amps, work%upd%scr, es, ed)
-               call state%steps%step_off(la, RCCSD_ST_ENERGY, tc)
+               if (.not. part_energy) then
+                  call state%steps%step_on(la, RCCSD_ST_ENERGY, tc)
+                  if (multi) then
+                     ! the scratch of a rank in a run over ranks holds a slab of d: the whole energy from the integrals
+                     call rccsd_inter_energy_ovov(state%ints, state%amps, work%upd%scr, es, ed)
+                  else
+                     call rccsd_inter_energy(state%amps, work%upd%scr, es, ed)
+                  end if
+                  call state%steps%step_off(la, RCCSD_ST_ENERGY, tc)
+               end if
                e_new = es + ed
                packet(1:3) = [es, ed, e_new - e_old]
                if (.not. (is_finite(e_new) .and. is_finite(packet(3)))) code = STOP_ENERGY
@@ -1086,8 +1113,14 @@ contains
                                    work%dd%status%get_message()
             exit
          end if
-         es = packet(1)
-         ed = packet(2)
+         if (part_energy) then
+            ! every rank holds its own energy, the same bits on all of them: the first rank's is in the packet to show it
+            if (es /= packet(1) .or. ed /= packet(2)) call global_logger%warning("trc_rccsd: iteration "//to_string(it)// &
+                                                      ": this rank's energy differs from the first rank's")
+         else
+            es = packet(1)
+            ed = packet(2)
+         end if
          e_new = es + ed
          state%result%de = packet(3)
          if (code == STOP_ENERGY) then
@@ -1115,6 +1148,38 @@ contains
       end if
       if (.not. converged .and. lead) call global_logger%warning(trim(state%result%message))
    end subroutine run_iterations
+
+   subroutine energy_over_ranks(comm, la, state, work, es, ed)
+      !! Collective, every rank in the same place of the iteration: the energy of the amplitudes every rank holds, from the
+      !! partials per (j,b) of its own virtuals b (trc_rccsd_inter, `rccsd_inter_energy_part`), allreduced into the whole ov
+      !! array (the other ranks' entries are zeros, so the sum is exact) and added in ascending order on every rank:
+      !! the same bits on every rank, and for any rank count up to the amplitudes. One allreduce of 2 o v doubles.
+      type(comm_t), intent(in) :: comm
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      real(dp), intent(out) :: es, ed
+
+      type(timer_type) :: tc
+      integer :: nov
+
+      nov = state%ints%no*state%ints%nv
+      call state%steps%step_on(la, RCCSD_ST_ENERGY, tc)
+      work%upd%red(1:2*nov) = 0.0_dp
+      call rccsd_inter_energy_part(state%amps, work%upd%scr)
+      if (.not. work%upd%scr%status%has_error()) then
+         work%upd%red(1:nov) = work%upd%scr%part_s
+         work%upd%red(nov + 1:2*nov) = work%upd%scr%part_d
+      end if
+      call state%steps%step_off(la, RCCSD_ST_ENERGY, tc)
+      call rccsd_steps_open(state%steps, la, RCCSD_ST_REDUCE, tc)
+      call rccsd_mpi_sum(comm, work%upd%red(1:2*nov))
+      call rccsd_steps_close(state%steps, la, RCCSD_ST_REDUCE, tc)
+      call state%steps%add_bytes(RCCSD_ST_REDUCE, 16_int64*nov)
+      work%upd%scr%part_s = work%upd%red(1:nov)
+      work%upd%scr%part_d = work%upd%red(nov + 1:2*nov)
+      call rccsd_inter_energy_sum(work%upd%scr, es, ed)
+   end subroutine energy_over_ranks
 
    subroutine diis_whole(opts, la, state, work, it, extrapolated, code)
       !! The DIIS of one iteration on the first rank (or a one-rank run), with the whole history: the new amplitudes

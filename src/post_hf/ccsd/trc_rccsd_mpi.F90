@@ -12,7 +12,7 @@ module trc_rccsd_mpi
    private
 
    public :: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
-   public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values
+   public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
    integer, parameter :: BCAST_CHUNK = 33554432  !! doubles per broadcast call: 256 MiB, far below the 2^31-1 count limit
@@ -123,6 +123,24 @@ contains
       call bcast(comm, x, int(size(words), int32), 0_int32)
       received = nint(x)
    end function rccsd_mpi_control_words
+
+   subroutine rccsd_mpi_sum(comm, x)
+      !! x on every rank becomes the sum over the ranks, in place, in chunks of BCAST_CHUNK doubles (an MPI count is a
+      !! 32-bit integer). Collective. The sum of one element is the ranks' values added by the MPI library in the order
+      !! it chooses: the same on every rank for one call, not the same for another rank count (to round-off); partials that
+      !! are zero off a rank's own entries are exact.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: x(:)
+
+      integer :: k, m
+
+      k = 1
+      do while (k <= size(x))
+         m = min(BCAST_CHUNK, size(x) - k + 1)
+         call allreduce(comm, x(k:k + m - 1))
+         k = k + m
+      end do
+   end subroutine rccsd_mpi_sum
 
    function rccsd_mpi_gather_values(comm, value) result(values)
       !! A few numbers per rank, values(:, r + 1) of rank r, on every rank: each rank writes its own column of a zero

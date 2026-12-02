@@ -236,6 +236,13 @@ terco_add_check(check_rccsd_memory check_rccsd_memory.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_memory PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_memory PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The partial sums of the RI-CCSD intermediates and T1 terms over a rank's own virtuals (src/post_hf/ccsd/trc_rccsd_update.F90,
+# PARTIAL SUMS): k ranks' sums, run one after the other in one process, equal the whole one-rank intermediate (Foo, Fvv, Fov, the
+# energy's partials, Woooo's tau term, the ladder's Y, the T1 tau terms). Same SKIP guard.
+terco_add_check(check_rccsd_partial check_rccsd_partial.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_partial PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_partial PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.

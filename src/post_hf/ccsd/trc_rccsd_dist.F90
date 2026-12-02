@@ -32,7 +32,8 @@ contains
    subroutine rccsd_dist_amps(comm, lead, iteration, upd, amps, la, stab, dd)
       !! Collective. The amplitudes of iteration `iteration` (>= 1) to the ranks that need them, on every rank in the same
       !! place of the loop. The ranks that get them are decided from the one share table every rank holds: a follower whose
-      !! range is empty takes part in no transfer (it still takes every other collective call of the iteration).
+      !! range is empty and that owns no virtual d takes part in no transfer (it still takes every other collective call of
+      !! the iteration).
       type(comm_t), intent(in) :: comm
       logical, intent(in) :: lead
       integer, intent(in) :: iteration
@@ -44,9 +45,14 @@ contains
 
       type(timer_type) :: tc
       logical :: active(comm%size())
+      integer :: r
 
       if (dd%active .and. iteration > 1) return
+      ! a rank needs the amplitudes when it runs ladder passes or owns virtuals d (the partial sums of the intermediates)
       active = upd%range_hi >= upd%range_lo
+      do r = 0, comm%size() - 1
+         if (upd%layout%nb(r) > 0) active(r + 1) = .true.
+      end do
       active(1) = .true.
       if (.not. active(comm%rank() + 1)) return
       call rccsd_steps_open(stab, la, RCCSD_ST_BCAST, tc)

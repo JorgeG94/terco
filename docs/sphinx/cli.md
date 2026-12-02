@@ -285,8 +285,8 @@ cc-pVDZ, whose ladder is a third of an iteration, on any rank count). The cut is
 a function of the problem size and the rank count only. `--logger verbose`
 prints each rank's range, ladder seconds and, per iteration, the seconds it
 computed, transferred and waited, and the step table gains three rows,
-`amplitudes to ranks`, `ladder wait (idle)` and `ladder to first rank` (the two
-transfers with their bytes and rate), so the transfers and the idle time of the
+`amplitudes to ranks`, `ladder wait (idle)` and `sums over ranks` (the transfers
+with their bytes and rate: the partial ladders to rank 0 and the allreduces of the partial intermediates, T1 terms and energy), so the transfers and the idle time of the
 iteration are measured.
 
 The ladder is summed in another order than one rank sums it (and is added to

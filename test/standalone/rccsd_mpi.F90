@@ -7,8 +7,10 @@ module rccsd_mpi_cases
    !! (T) routine is the occupied-driven one, which runs on the host).
    !!
    !! No argument: rank 0 runs the CCSD(T) alone first (no communicator, the single-rank code path), then every rank runs
-   !! it over the communicator. The CCSD iterations are shared too (the ladder of every iteration is cut over the ranks), so
-   !! the ranks accumulate the ladder in another order than one rank does: the numbers agree to round-off, NOT bitwise.
+   !! it over the communicator. The CCSD iterations are shared too (the ladder of every iteration is cut over the ranks;
+   !! Foo, Fvv, Fov, the tau term of Woooo, the T1 tau terms, the ladder's Y and the energy are summed over each rank's
+   !! own virtuals and allreduced), so the ranks accumulate them in another order than one rank does: the numbers agree to
+   !! round-off, NOT bitwise.
    !! Required, on every rank:
    !!   - converged, (T) done, no error;
    !!   - the DIIS HISTORY distributed over the ranks (`result%diis_distributed`, true exactly over several ranks here;
@@ -545,7 +547,7 @@ contains
       allocate (lo(n), hi(n))
       call short_table%init("rccsd", RCCSD_STEP_NAME)
       ! misuse guard: set_share(lead) on an update initialised as a follower is refused through its status
-      call upd%init(state%ints, lopts, follower=.true.)
+      call upd%init(state%ints, lopts, follower=.true., comm=comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, .true., lo, hi)
       good = upd%status%has_error() .and. .not. upd%distributed .and. &
@@ -556,7 +558,7 @@ contains
       do k = 1, 5
          ! rounds 1 and 2: the last rank, then rank 0, is given a range beyond nv; round 3: every range correct
          bad_rank = merge(n - 1, 0, k == 1)
-         call upd%init(state%ints, lopts, follower=rank /= 0)
+         call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
          call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
          if (k < 3) hi(bad_rank + 1) = nv + 7
          if (k == 4) then

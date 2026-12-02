@@ -116,7 +116,8 @@
 ! as the modules it drives do for their own packs. Re-`init`.
 !
 ! RANKS. With `set_share` the ladder is cut over the ranks of a communicator (trc_rccsd_driver, RANKS has the whole
-! scheme): the first rank's `step` does tau, the one-particle intermediates and W, its share of the ladder with the
+! scheme): the first rank's `step` does tau, the one-particle intermediates and W (its part of the sums that every rank
+! shares: PARTIAL SUMS below), its share of the ladder with the
 ! t1 t1 correction (linear, so it need not wait for the sum), the T1 equation, every T2 term but the ladder and the
 ! rings, and only then ONE agreement on failure and the partial ladders of the other ranks (added into `lad%h` on the
 ! device), after which it adds the ladder and applies the denominators. A rank that is not the first calls `follow` for
@@ -127,6 +128,26 @@
 ! inside the same loop of the driver): there is no control word. Without `set_share` the type behaves
 ! as before and makes no MPI call.
 !
+! PARTIAL SUMS (over ranks; design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, 4b). Every rank holds the whole t1 and t2
+! and sums some terms over its OWN virtuals d, the two blocks of trc_rccsd_layout (`slab`), then the ranks add the sums:
+! the first rank no longer builds the whole of them while the others wait. `init` is given the communicator, so the
+! scratch of the intermediates holds this rank's columns of lov and lq only (a follower's `lean` scratch holds nothing
+! else of the first rank's: no lam, N1, bovp), and every rank runs the same collective front, in this order:
+!   1. `front_inter`: tau, the partial Foo, Fvv, Fov (K cut to the owned d; trc_rccsd_inter `rccsd_inter_part`),
+!      ONE allreduce of o^2 + v^2 + o v doubles.
+!   2. `front_terms`: the partial tau term of Woooo (K = v ncol; the first rank onto its base, a follower from zero),
+!      the partial T1 terms ((kd|ac) tau over the owned d, the partial Y contracted at once with b_vv; lam tau over the
+!      owned a; the first rank starts from the small terms of the whole Foo, Fvv, Fov) and the partial Y(ij;kl) of the
+!      ladder's t1 t1 correction, ONE allreduce of 2 o^4 + o v doubles.
+! The first rank then does Loo, Lvv, Wvoov, Wvovo, the ladder share, the rest of T1 (the denominators) and the T2 terms;
+! the others go on to their ladder passes: the sums are done before W, so nothing waits for it. A one-rank run (no
+! `set_share`) takes the code that existed (`step_front`, `t1_equation`), whose GEMMs are the unsplit ones, and a slab
+! that is every virtual runs those same calls. The terms still the first rank's alone are Wvoov and Wvovo, the rings,
+! the T2 equation and the ladder correction after the Y (steps 4c, 4d of the design). Every
+! collective call is a statement of its own on every rank, in the same order whatever `ok` says: a refused rank adds
+! zeros and the agreement of `ladder_over_ranks` stops them all. Round-off: the sums are added in the MPI library's order,
+! so N ranks agree with one rank to round-off (the first rank's T1 and Woooo bases make a one-rank run's order the old one).
+!
 ! `newamps` must not be `amps` (no check can see an alias; the result would be wrong).
 #include "inc/trc_dc_index.inc"
 
@@ -135,13 +156,17 @@ module trc_rccsd_update
    use pic_timer, only: timer_type
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
-                              rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq
-   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_build, rccsd_w_flops
+                              rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
+                              rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_loo, rccsd_inter_lvv
+   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_build, rccsd_w_flops, rccsd_w_woooo, rccsd_w_woooo_part, &
+                          rccsd_w_woooo_part_flops, rccsd_w_wvoov, rccsd_w_wvovo
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
-                               rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut
+                               rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
+                               rccsd_ladder_y_part
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_rccsd_steps, only: RCCSD_ST_INTER, RCCSD_ST_W, RCCSD_ST_T1, RCCSD_ST_T2, RCCSD_ST_RING, RCCSD_ST_WAIT, &
                               RCCSD_ST_REDUCE, RCCSD_NSTEP_MULTI, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
-   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_xfer, only: trc_rccsd_xfer_t, rccsd_xfer_ladder_up, rccsd_xfer_ladder_in, rccsd_xfer_ladder_bytes
    use pic_mpi_lib, only: comm_t
    use pic_strings, only: to_string
@@ -155,6 +180,7 @@ module trc_rccsd_update
    character(len=*), parameter :: STALE_MSG = "trc_rccsd_update: the integrals were rebuilt after init; re-init"
 
    public :: trc_rccsd_update_t, rccsd_update_t1_flops, rccsd_update_t2_flops, rccsd_update_ring_flops
+   public :: rccsd_update_t1_part_flops, rccsd_update_t1_partial
 
    type :: trc_rccsd_update_t
       !! Everything one amplitude update needs besides the integrals and the amplitudes
@@ -191,6 +217,11 @@ module trc_rccsd_update
       integer, allocatable :: range_lo(:), range_hi(:)
       !! every rank's d range (rank r at r + 1), the first rank's key to which followers send a partial ladder
       type(trc_rccsd_xfer_t) :: xf        !! the staging of the transfers (trc_rccsd_xfer); allocated by `set_share`
+      type(trc_rccsd_layout_t) :: layout  !! the split of the virtuals over the ranks of the `comm` that `init` was given
+      type(trc_rccsd_dslab_t) :: slab     !! this rank's virtuals d of it: the range of every partial sum below
+      real(dp), allocatable :: wbuf(:)      !! (a follower) o^4, its partial Woooo, then the whole one after the allreduce
+      real(dp), allocatable :: t1buf(:)     !! (a follower) o v, its partial T1 terms, then the sum
+      real(dp), allocatable :: red(:)       !! host: what an allreduce of the partial sums carries
    contains
       procedure :: init => update_init
       procedure :: release => update_release
@@ -201,19 +232,28 @@ module trc_rccsd_update
 
 contains
 
-   subroutine update_init(this, ints, ladder_options, follower)
+   subroutine update_init(this, ints, ladder_options, follower, comm, nranks, rank)
       !! ---------------------------------------------------------------------
       !! the type
       !! ---------------------------------------------------------------------
       !! Allocates and packs everything for these integrals. A refusal of any module goes to `status`
       !! and leaves the type empty. With `follower` only what a rank that runs its ladder share and nothing else needs:
-      !! tau's scratch, the ladder and its scratch (not W, the rings' packs or the T1 packs).
+      !! tau's scratch, the ladder and its scratch (not W, the rings' packs or the T1 packs). With `comm` (more than one
+      !! rank; the communicator `set_share` is then given) the update is cut over the ranks (module header, PARTIAL
+      !! SUMS): lov, lq and pack1 hold this rank's virtuals d alone, and a follower gets, besides tau and the ladder, what
+      !! its partial sums read and write (lov, lq, pack1, n1p, lamp, Woooo and T1 buffers). A follower without `comm`
+      !! is the older one (tau and the ladder only) and `set_share` refuses it.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_ladder_options_t), intent(in), optional :: ladder_options
       logical, intent(in), optional :: follower
+      type(comm_t), intent(in), optional :: comm
+      integer, intent(in), optional :: nranks, rank
+      !! without `comm`, the split of the virtuals over `nranks` ranks as rank `rank` (0-based): for a check that runs the
+      !! partial sums of several ranks one after the other in one process. A run over ranks passes `comm`.
 
-      logical :: only_ladder
+      logical :: only_ladder, cut, layout_ok
+      integer :: nr, myrank
 
       integer :: no, nv
       type(error_t) :: refusal
@@ -229,8 +269,36 @@ contains
       end if
       no = ints%no
       nv = ints%nv
-      ! a follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads
-      call this%scr%init(ints, tau_only=only_ladder)
+      nr = 1
+      myrank = 0
+      if (present(comm)) then
+         nr = comm%size()
+         myrank = comm%rank()
+      else if (present(nranks) .and. present(rank)) then
+         nr = nranks
+         myrank = rank
+      end if
+      cut = nr > 1
+      this%slab = rccsd_layout_dslab_full(nv)
+      if (cut) then
+         call this%layout%init(no, nv, nr, layout_ok)
+         if (layout_ok) layout_ok = myrank >= 0 .and. myrank < nr
+         if (.not. layout_ok) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the virtuals cannot be split over "// &
+                                 to_string(nr)//" ranks as rank "//to_string(myrank))
+            return
+         end if
+         this%slab = this%layout%dslab(myrank)
+      end if
+      ! an older follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads; one that is
+      ! cut over ranks holds its slab of them (it runs its partial sums)
+      if (only_ladder .and. .not. cut) then
+         call this%scr%init(ints, tau_only=.true.)
+      else if (cut) then
+         call this%scr%init(ints, slab=this%slab, lean=only_ladder)
+      else
+         call this%scr%init(ints)
+      end if
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
       if (.not. only_ladder) then
@@ -253,7 +321,22 @@ contains
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
-      if (only_ladder) return
+      if (cut) then
+         allocate (this%red(max(no*no + nv*nv + no*nv, 2*no*no*no*no + no*nv, 2*no*nv)))
+      end if
+      if (only_ladder) then
+         if (.not. cut) return
+         ! the follower's partial sums: lamp, the Woooo and T1 buffers
+         if (.not. device_memory_fits(refusal, "trc_rccsd_update: the follower's o^4 and o^3 v buffers (o "//to_string(no)// &
+                                      ", v "//to_string(nv)//")", 8_int64*(int(no, int64)*no*no*(no + nv) + no*nv))) then
+            call fail(this, refusal)
+            return
+         end if
+         allocate (this%lamp(no*no*no*nv), this%wbuf(no*no*no*no), this%t1buf(no*nv))
+         !$acc enter data create(this%lamp, this%wbuf, this%t1buf)
+         call kernel_pack_lamp_ooov(no, nv, ints%ooov, this%lamp)
+         return
+      end if
       ! LENT BUFFERS: `scr%lq` and `ls%taut` (o^2 v^2 each) are not kept; `step` lends them W's b2 and b1 (module header)
       call rccsd_inter_drop_lq(this%scr)
       call rccsd_ladder_drop_taut(this%ls)
@@ -290,6 +373,11 @@ contains
       end if
       if (this%ls%form /= RCCSD_LADDER_HALF) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the ladder can be shared over ranks in the half form only")
+         return
+      end if
+      if (this%layout%nranks /= comm%size() .or. .not. allocated(this%red)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: set_share needs the communicator given to init "// &
+                              "(the partial sums are cut by it)")
          return
       end if
       if (size(lo) /= comm%size() .or. size(hi) /= comm%size()) then
@@ -343,6 +431,15 @@ contains
          !$acc exit data delete(this%sm2)
          deallocate (this%sm2)
       end if
+      if (allocated(this%wbuf)) then
+         !$acc exit data delete(this%wbuf)
+         deallocate (this%wbuf)
+      end if
+      if (allocated(this%t1buf)) then
+         !$acc exit data delete(this%t1buf)
+         deallocate (this%t1buf)
+      end if
+      if (allocated(this%red)) deallocate (this%red)
       call this%inter%release()
       call this%scr%release()
       call this%w%release()
@@ -360,6 +457,8 @@ contains
       this%agreed_stop = .false.
       this%inject_at = 0
       this%nagree = 0
+      this%layout = trc_rccsd_layout_t()
+      this%slab = trc_rccsd_dslab_t()
    end subroutine update_release
 
    function step_ready(this, ints, amps, newamps) result(ok)
@@ -475,8 +574,14 @@ contains
       no = this%no
       nv = this%nv
 
-      ! The three builders read `amps` and write only their own arrays; none of them is told about `newamps`.
-      if (ok) call step_front(this, ints, amps, la, stab, ok)
+      ! The three builders read `amps` and write only their own arrays; none of them is told about `newamps`. Over ranks
+      ! the front is collective (the partial sums), so every rank takes it whatever `ok` says: a refused rank
+      ! contributes zeros and the agreement below stops them all
+      if (this%distributed) then
+         call step_front_dist(this, ints, amps, newamps, la, stab, ok)
+      else if (ok) then
+         call step_front(this, ints, amps, la, stab, ok)
+      end if
       ! THE LADDER IS ADDED LAST. Everything below up to the rings does not depend on it, and over ranks it is the
       ! part the other ranks compute: this rank does its own share and all of that meanwhile, and only then takes the
       ! sum. tau = t2 + t1 t1 has tau(j,i,d,c) = tau(i,j,c,d): the starting t2 (MP2) has it, every term of the t2
@@ -576,8 +681,14 @@ contains
       type(timer_type) :: tc
 
       call rccsd_steps_open(stab, la, RCCSD_ST_T1, tc)
-      call t1_equation(this, ints, amps, newamps, la)
-      call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, rccsd_update_t1_flops(this%no, this%nv, ints%naux))
+      if (this%distributed) then
+         ! the front summed the terms over the ranks into newamps%t1: only the denominators remain
+         call kernel_denominator_t1(this%no, this%nv, ints%eps_o, ints%eps_v, newamps%t1)
+         call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc)
+      else
+         call t1_equation(this, ints, amps, newamps, la)
+         call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, rccsd_update_t1_flops(this%no, this%nv, ints%naux))
+      end if
       call rccsd_steps_open(stab, la, RCCSD_ST_T2, tc)
       call t2_base_terms(this, ints, amps, newamps, la)
       call t2_woooo_term(this, newamps, la)
@@ -675,13 +786,12 @@ contains
       if (ok) ok = amps%no == ints%no .and. amps%nv == ints%nv
       if (.not. ok .and. .not. this%status%has_error()) call this%status%set(ERROR_VALIDATION, &
                                                                              "trc_rccsd_update: the amplitudes are not sized")
-      ! a follower whose range is empty was sent no amplitudes (trc_rccsd_dist) and has no tau to build or pass to run
+      ! tau and the partial sums (the first collective calls; every rank takes them). A follower with no virtual d and
+      ! no ladder range was sent no amplitudes (trc_rccsd_dist) and builds nothing: it contributes zeros
       empty = this%ls%d_hi < this%ls%d_lo
-      if (ok .and. .not. empty) then
-         call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
-         call rccsd_inter_build_tau(ints, amps, this%inter, this%scr)
-         call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc)
-         ok = .not. sub_failed(this)
+      if (allocated(this%wbuf)) then
+         call front_inter(this, ints, amps, la, stab, ok)
+         call front_terms(this, ints, amps, this%t1buf, la, stab, ok)
       end if
       if (ok .and. .not. empty) then
          call rccsd_ladder_partial(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
@@ -689,6 +799,292 @@ contains
       end if
       call ladder_over_ranks(this, ints, amps, la, stab, ok)
    end subroutine update_follow
+
+   pure function rccsd_update_t1_part_flops(no, nv, naux, ncol) result(flops)
+      !! Flops of one rank's partial T1 terms over `ncol` virtuals d (`front_terms`): the first Y GEMM with K cut to
+      !! its d (o v, naux, o ncol), the second as the whole one (o, v, v naux: the partial Y is contracted before the sum)
+      !! and the lam term on its a (o, ncol, o^2 v). Zero for an empty slab.
+      integer, intent(in) :: no, nv, naux, ncol
+      integer(int64) :: flops
+
+      flops = 0_int64
+      if (ncol <= 0) return
+      flops = rccsd_steps_gemm_flops(no*nv, naux, no*ncol) + rccsd_steps_gemm_flops(no, nv, nv*naux) + &
+              rccsd_steps_gemm_flops(no, ncol, no*no*nv)
+   end function rccsd_update_t1_part_flops
+
+   function reduce_timed(stab) result(timed)
+      !! The step table has the rows of the transfers (RCCSD_MULTI_STEP_NAME): the allreduces of the partial sums are timed
+      !! and counted in RCCSD_ST_REDUCE. A table without them is refused at the agreement, after these calls.
+      type(step_table_t), intent(in), optional :: stab
+      logical :: timed
+
+      timed = present(stab)
+      if (timed) timed = stab%n >= RCCSD_NSTEP_MULTI
+   end function reduce_timed
+
+   subroutine sum_over_ranks(this, la, stab, nvals)
+      !! Collective: `this%red(1:nvals)` summed over the ranks. The one place of the partial sums where MPI is called.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
+      integer, intent(in) :: nvals
+
+      type(timer_type) :: tc
+      logical :: timed
+
+      timed = reduce_timed(stab)
+      if (timed) call rccsd_steps_open(stab, la, RCCSD_ST_REDUCE, tc)
+      ! the collective call in a statement of its own
+      call rccsd_mpi_sum(this%comm, this%red(1:nvals))
+      if (timed) then
+         call rccsd_steps_close(stab, la, RCCSD_ST_REDUCE, tc)
+         call stab%add_bytes(RCCSD_ST_REDUCE, 8_int64*nvals)
+      end if
+   end subroutine sum_over_ranks
+
+   subroutine front_inter(this, ints, amps, la, stab, ok)
+      !! Collective, called by every rank of `comm` in the same place of the iteration (module header, PARTIAL SUMS).
+      !! tau, then this rank's partial Foo, Fvv, Fov over its virtuals d, then ONE allreduce of the three
+      !! (o^2 + v^2 + o v doubles): every rank leaves holding the whole intermediates. `ok` false (a refusal so far, or one
+      !! here) makes this rank contribute zeros; the call is made all the same, and the agreement stops the iteration.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
+      logical, intent(inout) :: ok
+
+      type(timer_type) :: tc
+      integer :: no, nv, n1, n2, n3, nvals
+      logical :: have
+
+      no = this%no
+      nv = this%nv
+      n1 = no*no
+      n2 = nv*nv
+      n3 = no*nv
+      nvals = n1 + n2 + n3
+      ! a rank with no virtual d and no ladder range was sent no amplitudes: no tau, zero partials. The first rank always has
+      ! them
+      have = this%lead .or. this%slab%ncol > 0 .or. this%ls%d_hi >= this%ls%d_lo
+      call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
+      if (ok .and. have) then
+         call rccsd_inter_build_tau(ints, amps, this%inter, this%scr)
+         ok = .not. sub_failed(this)
+      end if
+      if (ok) then
+         call rccsd_inter_part(ints, amps, this%inter, this%scr, la)
+         ok = .not. sub_failed(this)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, merge(rccsd_inter_part_flops(no, nv, this%slab%ncol), 0_int64, ok))
+      this%red(1:nvals) = 0.0_dp
+      if (ok) then
+         call pull_flat(n1, this%inter%foo)
+         call pull_flat(n2, this%inter%fvv)
+         call pull_flat(n3, this%inter%fov)
+         this%red(1:n1) = reshape(this%inter%foo, [n1])
+         this%red(n1 + 1:n1 + n2) = reshape(this%inter%fvv, [n2])
+         this%red(n1 + n2 + 1:nvals) = reshape(this%inter%fov, [n3])
+      end if
+      call sum_over_ranks(this, la, stab, nvals)
+      if (ok) then
+         this%inter%foo = reshape(this%red(1:n1), [no, no])
+         this%inter%fvv = reshape(this%red(n1 + 1:n1 + n2), [nv, nv])
+         this%inter%fov = reshape(this%red(n1 + n2 + 1:nvals), [no, nv])
+         call push_flat(n1, this%inter%foo)
+         call push_flat(n2, this%inter%fvv)
+         call push_flat(n3, this%inter%fov)
+      end if
+   end subroutine front_inter
+
+   subroutine front_terms(this, ints, amps, t1new, la, stab, ok)
+      !! Collective, called by every rank in the same place, after `front_inter`. This rank's partial sums of
+      !!   - the tau term of Woooo over its virtuals d (the first rank on its base, in `w%woooo`; a follower from zero, in
+      !!     its buffer `wbuf`),
+      !!   - the T1 terms (kd|ac) tau over its d (the partial Y contracted at once with b_vv) and lam tau over its a, into
+      !!     `t1new` (the first rank on the small terms of its Foo, Fvv, Fov, which it computes here; the others from zero),
+      !!   - the Y of the ladder's t1 t1 correction over its d (`rccsd_ladder_y_part`),
+      !! then ONE allreduce of the three (o^4, o^4, o v doubles). Every rank leaves holding the whole Woooo and Y and the
+      !! whole sum of the T1 terms (before the denominators, which the first rank applies); `ls%y_given` is set.
+      !! `ok` false makes this rank contribute zeros; the call is made all the same.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      real(dp), intent(inout) :: t1new(this%no*this%nv)
+      type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
+      logical, intent(inout) :: ok
+
+      type(timer_type) :: tc
+      integer :: no, nv, naux, nov, no4, nvals, ncol
+
+      no = this%no
+      nv = this%nv
+      naux = ints%naux
+      nov = no*nv
+      no4 = no*no*no*no
+      nvals = 2*no4 + nov
+      ncol = this%slab%ncol
+      this%ls%y_given = .false.
+      ! Woooo: the first rank adds its partial to the base; a follower's is the whole of its buffer
+      call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
+      if (ok .and. this%lead) then
+         call rccsd_w_woooo(ints, amps, this%inter, this%w, this%ws, la, this%slab)
+         ok = .not. sub_failed(this)
+      else if (ok) then
+         call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_woooo_part_flops(no, nv, ncol), 0_int64, ok))
+      ! T1
+      call rccsd_steps_open(stab, la, RCCSD_ST_T1, tc)
+      if (ok) then
+         if (this%lead) then
+            call kernel_t1_small(no, nv, amps%t1, amps%t2, this%inter%fvv, this%inter%foo, this%inter%fov, ints%ovov, &
+                                 ints%oovv, t1new)
+         else
+            call kernel_zero(nov, t1new)
+         end if
+         call rccsd_update_t1_partial(this, ints, t1new, la)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, merge(rccsd_update_t1_part_flops(no, nv, naux, ncol), 0_int64, ok))
+      ! the ladder's Y (rank 0's taut is lent for the call: `ready` wants it)
+      if (ok) then
+         if (this%lead) call move_alloc(this%ws%b1, this%ls%taut)
+         call rccsd_ladder_y_part(ints, this%inter, this%lad, this%ls, la, this%slab, stab)
+         if (this%lead) call move_alloc(this%ls%taut, this%ws%b1)
+         ok = .not. sub_failed(this)
+      end if
+      ! the three partial sums in one buffer: Woooo, Y, T1
+      this%red(1:nvals) = 0.0_dp
+      if (ok) then
+         if (this%lead) then
+            call pull_flat(no4, this%w%woooo)
+            this%red(1:no4) = reshape(this%w%woooo, [no4])
+         else
+            call pull_flat(no4, this%wbuf)
+            this%red(1:no4) = this%wbuf
+         end if
+         call pull_flat(no4, this%ls%ymat)
+         call pull_flat(nov, t1new)
+         this%red(no4 + 1:2*no4) = this%ls%ymat
+         this%red(2*no4 + 1:nvals) = t1new
+      end if
+      call sum_over_ranks(this, la, stab, nvals)
+      if (ok) then
+         if (this%lead) then
+            this%w%woooo = reshape(this%red(1:no4), [no, no, no, no])
+            call push_flat(no4, this%w%woooo)
+         else
+            this%wbuf = this%red(1:no4)
+            call push_flat(no4, this%wbuf)
+         end if
+         this%ls%ymat = this%red(no4 + 1:2*no4)
+         t1new = this%red(2*no4 + 1:nvals)
+         call push_flat(no4, this%ls%ymat)
+         call push_flat(nov, t1new)
+         this%ls%y_given = .true.
+      end if
+   end subroutine front_terms
+
+   subroutine rccsd_update_t1_partial(this, ints, t1new, la)
+      !! ADDS to t1new(i,a) this rank's part of the two tau terms of the T1 equation (module header), over its virtuals:
+      !!   sum_kcd [2 (kd|ac) - (kc|ad)] tau(i,k,c,d) on its d: Y((i,c),P) = sum_(k,d) y((i,c),(k,d)) b_ov((k,d),P), one GEMM
+      !!   per run of consecutive d (K = (k,d), d slow, so a run is a contiguous range of b_ov's rows), then
+      !!   C(i,a) += sum_(c,P) Y(i,(c,P)) b_vv(a,(c,P)) (linear in Y, so the partial Y is contracted at once), and
+      !!   - sum_klc lam(k,i,l,c) tau(k,l,a,c) on its a, which touches only its columns of t1new.
+      !! The ranks' sums of it are the two terms. Needs tau of the amplitudes (`this%inter`); not collective. A rank with no
+      !! virtual adds nothing.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(inout) :: t1new(this%no*this%nv)
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: no, nv, naux, nov, ncol, nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      no = this%no
+      nv = this%nv
+      naux = ints%naux
+      nov = no*nv
+      ncol = this%slab%ncol
+      if (ncol <= 0) return
+      call this%slab%merged(nrun, vfirst, vcount, col0)
+      call kernel_pack_ycomb(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%tau, &
+                             this%scr%pack1)
+      do k = 1, nrun
+         call la%gemm("N", "N", nov, naux, no*vcount(k), 1.0_dp, this%scr%pack1(1 + nov*no*col0(k)), nov, &
+                      ints%b_ov(1 + no*(vfirst(k) - 1), 1), nov, merge(0.0_dp, 1.0_dp, k == 1), this%scr%n1p, nov)
+      end do
+      call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
+      call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%tau, &
+                            this%scr%pack1)
+      do k = 1, nrun
+         call la%gemm("T", "N", no, vcount(k), no*no*nv, -1.0_dp, this%lamp, no*no*nv, &
+                      this%scr%pack1(1 + no*no*nv*col0(k)), no*no*nv, 1.0_dp, t1new(1 + no*(vfirst(k) - 1)), no)
+      end do
+   end subroutine rccsd_update_t1_partial
+
+   subroutine pull_flat(n, x)
+      !! The device copy of x to its host copy (a mapped array)
+      integer, intent(in) :: n
+      real(dp), intent(inout) :: x(n)
+
+      !$acc update self(x)
+   end subroutine pull_flat
+
+   subroutine push_flat(n, x)
+      !! The host copy of x to its device copy (a mapped array)
+      integer, intent(in) :: n
+      real(dp), intent(inout) :: x(n)
+
+      !$acc update device(x)
+   end subroutine push_flat
+
+   subroutine step_front_dist(this, ints, amps, newamps, la, stab, ok)
+      !! `step_front` over ranks, for the first rank: the collective front (`front_inter`, `front_terms`: tau, the partial
+      !! Foo, Fvv, Fov, Woooo, T1 and Y and their two allreduces) first, so the other ranks, which stop there and run their
+      !! ladder, are not kept waiting for W; then Loo and Lvv from the whole Foo and Fvv, then Wvoov and Wvovo. Every rank
+      !! takes the collective calls whatever `ok` is; `ok` false after a refusal.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_amps_t), intent(inout) :: newamps
+      type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
+      logical, intent(inout) :: ok
+
+      type(timer_type) :: tc
+      integer :: no, nv, naux
+
+      no = this%no
+      nv = this%nv
+      naux = ints%naux
+      ! lq (Fvv's operand) is lent W's b2 for the partial sums, refilled from lov, and handed back
+      if (ok) then
+         call move_alloc(this%ws%b2, this%scr%lq)
+         call rccsd_inter_pack_lq(this%scr)
+      end if
+      call front_inter(this, ints, amps, la, stab, ok)
+      if (allocated(this%scr%lq)) call move_alloc(this%scr%lq, this%ws%b2)
+      call front_terms(this, ints, amps, newamps%t1, la, stab, ok)
+      call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
+      if (ok) then
+         call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
+         if (.not. sub_failed(this)) call rccsd_inter_lvv(ints, amps, this%inter, this%scr, la)
+         ok = .not. sub_failed(this)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, merge(rccsd_inter_flops(no, nv, naux) - &
+                                                                 rccsd_inter_part_flops(no, nv, nv), 0_int64, ok))
+      call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
+      if (ok) then
+         call rccsd_w_wvoov(ints, amps, this%w, this%ws, la)
+         if (.not. sub_failed(this)) call rccsd_w_wvovo(ints, amps, this%w, this%ws, la)
+         ok = .not. sub_failed(this)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_flops(no, nv, naux) - &
+                                                             rccsd_w_woooo_part_flops(no, nv, nv), 0_int64, ok))
+   end subroutine step_front_dist
 
    subroutine t1_equation(this, ints, amps, newamps, la)
       !! Eq. (35), the lines of the module header, into `newamps%t1`
@@ -708,11 +1104,11 @@ contains
                            ints%ovov, ints%oovv, newamps%t1)
       ! sum_kcd [2 (kd|ac) - (kc|ad)] tau(i,k,c,d) = sum_kcd (kd|ac) y(i,c,k,d), y = 2 tau(i,k,c,d) - tau(i,k,d,c):
       ! Y((i,c),P) = sum_kd y((i,c),(k,d)) b_ov((k,d),P), then C(i,a) += sum_(c,P) Y(i,(c,P)) b_vv(a,(c,P))
-      call kernel_pack_ycomb(no, nv, this%inter%tau, this%ws%b1)
+      call kernel_pack_ycomb(no, nv, nv, 1, nv, nv + 1, this%inter%tau, this%ws%b1)
       call la%gemm("N", "N", nov, naux, nov, 1.0_dp, this%ws%b1, nov, ints%b_ov, nov, 0.0_dp, this%scr%n1p, nov)
       call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, newamps%t1, no)
       ! - lam(k,i,l,c) tau(k,l,a,c)
-      call kernel_pack_taur(no, nv, this%inter%tau, this%ws%b2)
+      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, this%inter%tau, this%ws%b2)
       call la%gemm("T", "N", no, nv, no*no*nv, -1.0_dp, this%lamp, no*no*nv, this%ws%b2, no*no*nv, 1.0_dp, &
                    newamps%t1, no)
       call kernel_denominator_t1(no, nv, ints%eps_o, ints%eps_v, newamps%t1)
@@ -824,6 +1220,30 @@ contains
       call kernel_add_ring(no, nv, 2, -1.0_dp, this%ws%r, newamps%t2)
    end subroutine t2_ring_terms
 
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
+
+   subroutine kernel_pack_lamp_ooov(no, nv, ooov, lamp)
+      !! lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c): the `lam` of trc_rccsd_inter packed as `kernel_pack_lamp` does,
+      !! in one step, for a rank that holds no `lam`
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ooov(no, no, no, nv)
+      real(dp), intent(out) :: lamp(no*no*nv*no)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*no)
+         lamp(t) = lamp_ooov_item(TRC_DC_INDEX(t), no, nv, ooov)
+      end do
+   end subroutine kernel_pack_lamp_ooov
+
    subroutine kernel_pack_lamp(no, nv, lam, lamp)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
@@ -854,27 +1274,28 @@ contains
       end do
    end subroutine kernel_t1_small
 
-   subroutine kernel_pack_ycomb(no, nv, tau, y)
-      !! y(i,c,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c)
-      integer, intent(in) :: no, nv
+   subroutine kernel_pack_ycomb(no, nv, ncol, f1, c1, f2, tau, y)
+      !! y(i,c,k,dl) = 2 tau(i,k,c,d) - tau(i,k,d,c), d the virtual of the slab's column dl (f1, c1, f2: its first block's
+      !! first virtual and width, its second block's first virtual)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
-      real(dp), intent(out) :: y(no*nv*no*nv)
+      real(dp), intent(out) :: y(no*nv*no*ncol)
       integer :: t
 
-      do concurrent(t=1:no*nv*no*nv)
-         y(t) = ycomb_item(TRC_DC_INDEX(t), no, nv, tau)
+      do concurrent(t=1:no*nv*no*ncol)
+         y(t) = ycomb_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
       end do
    end subroutine kernel_pack_ycomb
 
-   subroutine kernel_pack_taur(no, nv, tau, taur)
-      !! taur(k,l,c,a) = tau(k,l,a,c)
-      integer, intent(in) :: no, nv
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, tau, taur)
+      !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
-      real(dp), intent(out) :: taur(no*no*nv*nv)
+      real(dp), intent(out) :: taur(no*no*nv*ncol)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*nv)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, tau)
+      do concurrent(t=1:no*no*nv*ncol)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -1024,6 +1445,19 @@ contains
       i4 = q/n3 + 1
    end subroutine split4
 
+   pure function lamp_ooov_item(t, no, nv, ooov) result(v)
+      !! lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), position t of (no, no, nv, no)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ooov(no, no, no, nv)
+      real(dp) :: v
+      integer :: k, l, c, i
+
+      call split4(t, no, no, nv, k, l, c, i)
+      v = 2.0_dp*ooov(k, i, l, c) - ooov(l, i, k, c)
+   end function lamp_ooov_item
+
    pure function lamp_item(t, no, nv, lam) result(v)
       !! lamp(k,l,c,i) = lam(k,i,l,c), position t of (no, no, nv, no)
       !$acc routine seq
@@ -1071,29 +1505,44 @@ contains
       end do
    end function t1_small_item
 
-   pure function ycomb_item(t, no, nv, tau) result(v)
-      !! y(i,c,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, nv, no, nv)
+   pure function slab_virtual(dl, f1, c1, f2) result(d)
+      !! The virtual of column dl of a slab: the first block's f1 .. f1 + c1 - 1, then the second's from f2
+      !$acc routine seq
+      integer, intent(in) :: dl, f1, c1, f2
+      integer :: d
+
+      if (dl <= c1) then
+         d = f1 + dl - 1
+      else
+         d = f2 + (dl - c1) - 1
+      end if
+   end function slab_virtual
+
+   pure function ycomb_item(t, no, nv, f1, c1, f2, tau) result(v)
+      !! y(i,c,k,dl) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, nv, no, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
-      integer :: i, c, k, d
+      integer :: i, c, k, dl, d
 
-      call split4(t, no, nv, no, i, c, k, d)
+      call split4(t, no, nv, no, i, c, k, dl)
+      d = slab_virtual(dl, f1, c1, f2)
       v = 2.0_dp*tau(i, k, c, d) - tau(i, k, d, c)
    end function ycomb_item
 
-   pure function taur_item(t, no, nv, tau) result(v)
-      !! taur(k,l,c,a) = tau(k,l,a,c), position t of (no, no, nv, nv)
+   pure function taur_item(t, no, nv, f1, c1, f2, tau) result(v)
+      !! taur(k,l,c,al) = tau(k,l,a,c), position t of (no, no, nv, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, f1, c1, f2
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
-      integer :: k, l, c, a
+      integer :: k, l, c, al, a
 
-      call split4(t, no, no, nv, k, l, c, a)
+      call split4(t, no, no, nv, k, l, c, al)
+      a = slab_virtual(al, f1, c1, f2)
       v = tau(k, l, a, c)
    end function taur_item
 

@@ -21,6 +21,10 @@ module trc_rccsd_share
    !!
    !! and when O alone is above an equal share (L + O) / n, s0 is 0 and the first rank gets an EMPTY range. The cut of
    !! a boundary is then to the nearest whole d (the cumulative columns k nv - k (k - 1) / 2 after k virtuals).
+   !! Since the partial sums of the intermediates (trc_rccsd_update, PARTIAL SUMS) a part of that work, Foo, Fvv, Fov, the tau
+   !! term of Woooo, the T1 tau terms and the ladder's Y, is spread over all the ranks, which `rccsd_share_other_flops` still
+   !! charges to the first rank in full: the first rank's ladder share is a little too small, by about those flops over the
+   !! rank count. The rule is not retuned (a starting point, above); the step table of each rank counts what it did.
    !! bt, the t1-dressed factor, is built by every rank and cancels. The rule counts flops, not seconds: the first
    !! rank's stages run at other rates than the ladder's GEMMs (the kernels in them have a time and no count), so the
    !! result is a starting point, not a fit; the log shows each rank's ladder seconds to judge it.

@@ -154,6 +154,7 @@ module trc_rccsd_w
    use pic_types, only: dp, int32, int64
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -167,6 +168,7 @@ module trc_rccsd_w
 
    public :: trc_rccsd_w_t, trc_rccsd_wscratch_t
    public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_build, rccsd_w_flops
+   public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops
 
    type :: trc_rccsd_w_t
       !! Woooo, Wvoov and Wvovo on host and device, valid after the matching routine
@@ -420,7 +422,7 @@ contains
       ok = .true.
    end function ready_tau
 
-   subroutine rccsd_w_woooo(ints, amps, inter, w, ws, la)
+   subroutine rccsd_w_woooo(ints, amps, inter, w, ws, la, slab)
       !! ---------------------------------------------------------------------
       !! the intermediates
       !! ---------------------------------------------------------------------
@@ -431,13 +433,15 @@ contains
       !! + einsum('kcld,ijcd->klij', ovov, t2) + einsum('kcld,ic,jd->klij', ovov, t1, t1)
       !! + oooo.transpose(0,2,1,3); the last two ovov terms are the tau term. Needs
       !! `rccsd_inter_build_tau` at the current amplitudes. One base kernel, then one GEMM
-      !! with K = nv nv (module header).
+      !! with K = nv nv (module header). With `slab` the tau term runs over those virtuals d alone, K = nv ncol: this rank's
+      !! PARTIAL, added onto the base (`rccsd_w_woooo_part`); the ranks' sums of it are the whole Woooo.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_rccsd_w_t), intent(inout) :: w
       type(trc_rccsd_wscratch_t), intent(inout) :: ws
       type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_dslab_t), intent(in), optional :: slab
 
       integer :: no, nv
 
@@ -448,9 +452,64 @@ contains
       nv = ints%nv
       call kernel_woooo_base(no, nv, ints%oooo, ints%ooov, amps%t1, w%woooo)
       ! akl into b2: Woooo runs before Wvoov and Wvovo, so no buffer of the scratch is live yet
-      call kernel_pack_akl(no, nv, ints%ovov, ws%b2)
-      call la%gemm("N", "T", no*no, no*no, nv*nv, 1.0_dp, ws%b2, no*no, inter%tau, no*no, 1.0_dp, w%woooo, no*no)
+      call rccsd_w_woooo_part(ints, inter%tau, merge_slab(nv, slab), ws%b2, w%woooo, 1.0_dp, la)
    end subroutine rccsd_w_woooo
+
+   pure function merge_slab(nv, slab) result(s)
+      !! `slab`, or every virtual when it is absent
+      integer, intent(in) :: nv
+      type(trc_rccsd_dslab_t), intent(in), optional :: slab
+      type(trc_rccsd_dslab_t) :: s
+
+      s%first1 = 1
+      s%count1 = nv
+      s%first2 = nv + 1
+      s%count2 = 0
+      s%ncol = nv
+      if (present(slab)) s = slab
+   end function merge_slab
+
+   subroutine rccsd_w_woooo_part(ints, tau, slab, pack, buffer, beta, la)
+      !! buffer = beta buffer + sum_cd akl(k,l,c,d) tau(i,j,c,d) over the virtuals d of `slab` alone (the tau term of Woooo,
+      !! module header). `pack` is the scratch the akl columns are packed to (o^2 v ncol doubles at least, any buffer; mapped),
+      !! `buffer` the o^4 array Woooo(k,l,i,j) the partial goes into. A follower's call (no W): beta 0 and its own buffer; the
+      !! first rank's beta 1 on its base. One GEMM per run of consecutive virtuals of the slab (a whole slab is one): K = nv
+      !! count, on the akl columns of the slab and the tau columns d of the run (K is (c,d), d the slow index of both). No
+      !! status: the sizes are the caller's (`update`'s agreed checks).
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
+      type(trc_rccsd_dslab_t), intent(in) :: slab
+      real(dp), intent(inout) :: pack(*)
+      real(dp), intent(inout) :: buffer(*)
+      real(dp), intent(in) :: beta
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: nrun, k, no, nv, no2
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      no = ints%no
+      nv = ints%nv
+      no2 = no*no
+      call slab%merged(nrun, vfirst, vcount, col0)
+      if (nrun == 0) then
+         if (beta == 0.0_dp) call kernel_zero(no2*no2, buffer)
+         return
+      end if
+      call kernel_pack_akl(no, nv, slab%ncol, slab%first1, slab%count1, slab%first2, ints%ovov, pack)
+      do k = 1, nrun
+         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, pack(1 + no2*nv*col0(k)), no2, tau(1, 1, 1, vfirst(k)), no2, &
+                      merge(beta, 1.0_dp, k == 1), buffer, no2)
+      end do
+   end subroutine rccsd_w_woooo_part
+
+   pure function rccsd_w_woooo_part_flops(no, nv, ncol) result(flops)
+      !! Flops of the tau term of Woooo over `ncol` virtuals d: (o o, o o, v ncol)
+      integer, intent(in) :: no, nv, ncol
+      integer(int64) :: flops
+
+      flops = 0_int64
+      if (ncol > 0) flops = rccsd_steps_gemm_flops(no*no, no*no, nv*ncol)
+   end function rccsd_w_woooo_part_flops
 
    subroutine rccsd_w_wvoov(ints, amps, w, ws, la)
       !! Wvoov(a,k,i,c): the seven terms of the module header
@@ -601,20 +660,31 @@ contains
       call rccsd_w_wvovo(ints, amps, w, ws, la)
    end subroutine rccsd_w_build
 
-   subroutine kernel_pack_akl(no, nv, ovov, akl)
+   subroutine kernel_zero(n, x)
+      !! x = 0
+      integer, intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
+
+   subroutine kernel_pack_akl(no, nv, ncol, f1, c1, f2, ovov, akl)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
       !! `do concurrent` over ONE flattened index, whose body calls an item routine
       !! of this module. No `x%name` appears in any of them.
       !! ---------------------------------------------------------------------
-      !! akl(k,l,c,d) = ovov(k,c,l,d)
-      integer, intent(in) :: no, nv
+      !! akl(k,l,c,dl) = ovov(k,c,l,d), d the virtual of the slab's column dl
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
-      real(dp), intent(out) :: akl(no*no*nv*nv)
+      real(dp), intent(out) :: akl(no*no*nv*ncol)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*nv)
-         akl(t) = akl_item(TRC_DC_INDEX(t), no, nv, ovov)
+      do concurrent(t=1:no*no*nv*ncol)
+         akl(t) = akl_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, ovov)
       end do
    end subroutine kernel_pack_akl
 
@@ -751,16 +821,21 @@ contains
       i4 = q/n3 + 1
    end subroutine split4
 
-   pure function akl_item(t, no, nv, ovov) result(v)
-      !! akl(k,l,c,d) = ovov(k,c,l,d), position t of (no, no, nv, nv)
+   pure function akl_item(t, no, nv, f1, c1, f2, ovov) result(v)
+      !! akl(k,l,c,dl) = ovov(k,c,l,d), position t of (no, no, nv, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
+      integer, intent(in) :: no, nv, f1, c1, f2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
       real(dp) :: v
-      integer :: k, l, c, d
+      integer :: k, l, c, dl, d
 
-      call split4(t, no, no, nv, k, l, c, d)
+      call split4(t, no, no, nv, k, l, c, dl)
+      if (dl <= c1) then
+         d = f1 + dl - 1
+      else
+         d = f2 + (dl - c1) - 1
+      end if
       v = ovov(k, c, l, d)
    end function akl_item
 

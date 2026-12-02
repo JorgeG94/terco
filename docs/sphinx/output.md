@@ -92,7 +92,7 @@ matrix products. Each step is also an NVTX range (`rccsd: <name>`) in a build
 with `TERCO_NVTX`. The (T) correction reports its own timings. Over several ranks (`mpiexec -n N`)
 the table is rank 0's own share of the work, not the job's: the total row ends `rank 0's share of N`,
 the step table gains the three transfer rows
-(`amplitudes to ranks`, `ladder wait (idle)`, `ladder to first rank`) and the energy box says
+(`amplitudes to ranks`, `ladder wait (idle)`, `sums over ranks`) and the energy box says
 `ladder and (T) shared by N ranks` ({doc}`cli`).
 
 The job's throughput is in the lines after the table. Each rank's line ends with the work it counted
