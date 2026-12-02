@@ -118,7 +118,7 @@ module trc_rccsd_inter
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
-   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq
+   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_pack_bovp
    public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
    public :: rccsd_inter_energy_part
 
@@ -177,7 +177,6 @@ module trc_rccsd_inter
    contains
       procedure :: init => scratch_init
       procedure :: alloc_front => scratch_alloc_front
-      procedure :: alloc_replicated => scratch_alloc_replicated
       procedure :: shrink_pack1 => scratch_shrink_pack1
       procedure :: release => scratch_release
    end type trc_rccsd_scratch_t
@@ -415,8 +414,9 @@ contains
 
    subroutine scratch_alloc_front(this, which, n)
       !! Allocates and maps, under the names `scratch_release` unmaps them by, one of the arrays a `borrowed` scratch left out:
-      !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; n doubles. For a follower of trc_rccsd_update that has no idle array
-      !! to lend that size.
+      !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; and, for the slab form of a follower (trc_rccsd_update, SLABS), 4 lam,
+      !! 5 n1, 6 bovp, 7 u (not filled: the caller fills lam and bovp); n doubles. For a follower of trc_rccsd_update that has
+      !! no idle array to lend that size.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer, intent(in) :: which
       integer(int64), intent(in) :: n
@@ -432,48 +432,27 @@ contains
       case (3)
          allocate (this%n1p(n))
          !$acc enter data create(this%n1p)
+      case (4)
+         allocate (this%lam(n))
+         !$acc enter data create(this%lam)
+      case (5)
+         allocate (this%n1(n))
+         !$acc enter data create(this%n1)
+      case (6)
+         allocate (this%bovp(n))
+         !$acc enter data create(this%bovp)
+      case (7)
+         allocate (this%u(n))
+         !$acc enter data create(this%u)
       case default
          error stop "trc_rccsd_inter: alloc_front: no such array"
       end select
    end subroutine scratch_alloc_front
 
-   subroutine scratch_alloc_replicated(this, ints, ok)
-      !! A follower's scratch (`lean`) gains what the first rank's holds and the replicated terms of the slab update read
-      !! (trc_rccsd_slab): lam (o^3 v), n1 and bovp (o v naux each) and u (naux), built as `init` builds them. `ok` false,
-      !! with `status`, when they do not fit the free device memory; nothing is allocated then. Not collective.
-      class(trc_rccsd_scratch_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
-      logical, intent(out) :: ok
-
-      integer :: no, nv, naux
-
-      ok = .false.
-      call this%status%clear()
-      if (this%stamp == 0 .or. .not. allocated(this%lov)) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: alloc_replicated before init")
-         return
-      end if
-      if (allocated(this%lam)) then
-         ok = .true.
-         return
-      end if
-      no = ints%no
-      nv = ints%nv
-      naux = ints%naux
-      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the replicated work arrays (o "//to_string(no)//", v "// &
-                                   to_string(nv)//", naux "//to_string(naux)//")", &
-                                   8_int64*(int(no, int64)*no*no*nv + 2_int64*no*nv*naux + naux))) return
-      allocate (this%lam(no*no*no*nv), this%n1(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
-      !$acc enter data create(this%lam)
-      !$acc enter data create(this%n1, this%bovp, this%u)
-      call kernel_pack_lam(no, nv, ints%ooov, this%lam)
-      call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
-      ok = .true.
-   end subroutine scratch_alloc_replicated
-
    subroutine scratch_shrink_pack1(this, n)
-      !! pack1 becomes n doubles (the slab's o^2 v ncol): the o^2 v^2 the first rank's scratch was made with is not needed
-      !! once its T2 terms live on a slab. Its contents are not kept. Under its own name on both sides.
+      !! pack1 becomes n doubles (the slab's o^2 v ncol: the o^2 v^2 the first rank's scratch was made with is not needed
+      !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. Freed
+      !! before the new one is allocated (no moment holds both). Under its own name on both sides.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer(int64), intent(in) :: n
 
@@ -547,6 +526,25 @@ contains
          deallocate (scr%lq)
       end if
    end subroutine rccsd_inter_drop_lq
+
+   subroutine rccsd_inter_pack_lam(ints, scr)
+      !! Refills `scr%lam` (o^3 v) from the integrals, as `init` built it: for a follower of the slab form, whose lam is lent
+      !! an idle array around the slab terms (trc_rccsd_update). Needs the integrals `init` was given.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (.not. allocated(scr%lam) .or. .not. allocated(ints%ooov)) return
+      call kernel_pack_lam(scr%no, scr%nv, ints%ooov, scr%lam)
+   end subroutine rccsd_inter_pack_lam
+
+   subroutine rccsd_inter_pack_bovp(ints, scr)
+      !! Refills `scr%bovp` (o v naux, b_ov permuted to (k,P,c)) from the integrals, as `init` built it (the same use)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (.not. allocated(scr%bovp) .or. .not. allocated(ints%b_ov)) return
+      call kernel_pack_kpa(scr%no, scr%nv, ints%naux, ints%b_ov, scr%bovp)
+   end subroutine rccsd_inter_pack_bovp
 
    subroutine rccsd_inter_pack_lq(scr)
       !! lq(k,l,d,c) = lov(k,c,l,d) again, on the device, into whatever `scr%lq` holds now (o^2 v^2, mapped)
@@ -643,7 +641,8 @@ contains
          call scr%status%set(ERROR_VALIDATION, STALE_MSG)
          return
       end if
-      if (size(scr%n1, kind=int64) /= int(ints%no, int64)*ints%nv*ints%naux) then
+      ! at least: a follower of the slab form lends N1 an idle array of its ladder scratch, which is larger
+      if (size(scr%n1, kind=int64) < int(ints%no, int64)*ints%nv*ints%naux) then
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the scratch was sized for another auxiliary count")
          return
       end if

@@ -83,11 +83,13 @@ module rccsd_mpi_cases
    use trc_rccsd_mpi, only: rccsd_mpi_sum
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC
-   use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule
+   use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
+   use trc_basis_json, only: trc_basis_from_json
+   use trc_df_kernels, only: DF_LMAX_AUX
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
    private
-   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case
+   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case
 
    ! Mirrors of constants defined in the single-rank checks (test programs cannot share them without a module of their
    ! own): TOL_CORR, TOL_T, TOL_TOTAL are check_capi_rccsd's; TOL_TRIPLES is check_rccsd_triples' TOL_IJK_TILE.
@@ -400,15 +402,18 @@ contains
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 9
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1]
-      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false.]
+      integer, parameter :: NVAR = 10
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1]
+      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false., &
+                                              .false.]
       !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
       !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
       !! distributed DIIS; 3 the first rank has; 4 every rank has just the memory for the whole vector (the setup of
       !! `dd%init` passes) and the segments' staging then does not fit on the ranks with the longest segments (the setup
-      !! fails after `dd%init` succeeded: the fallback must release what it built, `dd_memory_case`)
-      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4]
+      !! fails after `dd%init` succeeded: the fallback must release what it built, `dd_memory_case`); 5 the last rank has
+      !! the memory for the distributed history and not for its slab of the new t2: every rank gives the slab form up
+      !! (`slab_amps` false) and keeps the distributed history, the new t2 whole on the first rank
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -435,6 +440,7 @@ contains
          opts%diis_start = VAR_START(k)
          opts%diis_host = VAR_HOST(k)
          opts%dd_free_cap = 0_int64
+         opts%slab_free_cap = 0_int64
          if (VAR_SIZE(k) == 12) then
             ! a history this long restarts on water when the iterations go on to a tight energy: stop after 30
             opts%conv_energy = 1.0e-15_dp
@@ -459,6 +465,7 @@ contains
          end if
          if (VAR_ODD(k) == 2 .and. rank == comm%size() - 1) opts%dd_free_cap = 1000_int64
          if (VAR_ODD(k) == 3 .and. rank == 0) opts%dd_free_cap = 1000_int64
+         if (VAR_ODD(k) == 5 .and. rank == comm%size() - 1) opts%slab_free_cap = 1000_int64
          fallback = .false.
          if (VAR_ODD(k) == 4 .and. comm%size() > 1) then
             call dd_memory_case(comm, no, nv, VAR_SIZE(k), opts%dd_free_cap, fallback, ok)
@@ -469,8 +476,9 @@ contains
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
                 (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. &
-                                                       (VAR_ODD(k) < 2 .or. (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
-                (state%result%slab_amps .eqv. state%result%diis_distributed)
+                                                       (VAR_ODD(k) < 2 .or. VAR_ODD(k) == 5 .or. &
+                                                        (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
+                (state%result%slab_amps .eqv. (state%result%diis_distributed .and. VAR_ODD(k) /= 5))
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
@@ -482,6 +490,88 @@ contains
       call aux%release()
       call bas%release()
    end subroutine diis_case
+
+   subroutine load_sto3g_water(bas, aux, pl, zint, nocc, supported)
+      !! `load_molecule`'s water with the STO-3G orbital basis (the cc-pVDZ-RIFIT auxiliary basis, as test/ccsd_grad_support's
+      !! STO-3G cases): 7 orbitals, 5 of them occupied
+      type(trc_basis_t), intent(out) :: bas, aux
+      type(trc_pairlist_t), intent(out) :: pl
+      integer, allocatable, intent(out) :: zint(:)
+      integer, intent(out) :: nocc
+      logical, intent(out) :: supported
+
+      real(dp), allocatable :: at_r(:, :)
+      integer :: natm
+      type(error_t) :: err
+
+      call read_xyz_bohr(trim(MOL_XYZ(1)), natm, zint, at_r)
+      call trc_basis_from_json("basis_sets/sto-3g.json", natm, zint, at_r, bas, err)
+      if (err%has_error()) error stop "rccsd_mpi: "//err%get_message()
+      call trc_basis_from_json("basis_sets/cc-pvdz-rifit.json", natm, zint, at_r, aux, err)
+      if (err%has_error()) error stop "rccsd_mpi: "//err%get_message()
+      nocc = sum(zint)/2
+      supported = maxval(aux%sh_l) <= DF_LMAX_AUX
+      if (.not. supported) return
+      call bas%to_device()
+      call aux%to_device()
+      call pl%build(bas, 1.0e-12_dp)
+      call pl%to_device()
+   end subroutine load_sto3g_water
+
+   subroutine tiny_case(comm, ok)
+      !! Water in STO-3G with the cc-pVDZ-RIFIT auxiliary basis (frozen core 1: o = 4, v = 2): fewer virtuals than the 2 N
+      !! blocks of the layout from two ranks on, so some blocks are EMPTY, and from three ranks a rank owns NO column of
+      !! the new t2 (nb = 0: it still takes part in the reduce, the ring receive and the transpose, with nothing to hold).
+      !! A full solve over the ranks against one rank (E_CCSD to TOL_ONE_RANK_E, the same iterations, the slab form used),
+      !! then the slab iteration of `slab_update_case` on its converged state: bitwise pair-exact and the whole update's t2.
+      !! A ring send posted for a zero-width block, a transpose step that waits for a message nobody sends or an upper add
+      !! that reads past an empty slab fails or hangs here (ctest has a timeout).
+      type(comm_t), intent(in) :: comm
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: solo, multi
+      type(trc_rccsd_options_t) :: opts
+      integer, allocatable :: zint(:)
+      integer :: nocc, rank
+      logical :: supported, good
+      real(dp) :: one(2), gap
+
+      rank = comm%rank()
+      call load_sto3g_water(bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      call converged_options(comm, nocc, MOL_NFROZEN(1), opts)
+      one = 0.0_dp
+      if (rank == 0) then
+         opts%has_comm = .false.
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, solo)
+         one = [solo%result%e_ccsd, real(solo%result%iterations, dp)]
+         good = solo%result%converged
+         call solo%release()
+         opts%has_comm = .true.
+         if (.not. good) error stop "rccsd_mpi: the one-rank sto-3g run did not converge"
+      end if
+      call bcast(comm, one, 2, 0)
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, multi)
+      gap = abs(multi%result%e_ccsd - one(1))
+      good = multi%result%converged .and. gap <= TOL_ONE_RANK_E .and. nint(one(2)) == multi%result%iterations .and. &
+             (multi%result%slab_amps .eqv. (comm%size() > 1)) .and. (multi%result%diis_distributed .eqv. (comm%size() > 1))
+      good = all_ranks(comm, good) .and. same_on_ranks(comm, multi%result%e_ccsd)
+      if (rank == 0) print "(a,i0,a,i0,a,es9.2,a,l1)", "rccsd_mpi: sto-3g water, o 4, v ", bas%nao_sph - nocc, ", ranks ", comm%size(), &
+         "  |E_CCSD - one rank| ", gap, ": ", good
+      ok = ok .and. good
+      if (comm%size() > 1) call slab_update_case(comm, multi, la, ok)
+      call multi%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine tiny_case
 
    subroutine dd_memory_case(comm, no, nv, dsize, cap, fallback, ok)
       !! The memory fallback of the distributed DIIS when `dd%init` SUCCEEDS and the segmented history then fails to
@@ -612,6 +702,63 @@ contains
       call newamps%release()
    end subroutine iteration_failure_case
 
+   function slab_clean(upd, no, nv, first) result(clean)
+      !! True when `upd` holds nothing of the slab form: no slab, no exchange buffer, nothing lent, on a follower none of the
+      !! arrays `slab_enable` makes for it (lam, n1, bovp, u, sm1, sm2) and every array that could be lent back in the ladder
+      !! scratch and the staging; on the first rank its pack1 back at o^2 v^2
+      type(trc_rccsd_update_t), intent(in) :: upd
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: first
+      logical :: clean
+
+      clean = .not. allocated(upd%t2s) .and. .not. allocated(upd%ex%sbuf) .and. .not. allocated(upd%ex%rbuf) .and. &
+              .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
+              allocated(upd%ls%bt) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
+              allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
+      if (first) then
+         clean = clean .and. allocated(upd%scr%pack1) .and. allocated(upd%ws%b1) .and. allocated(upd%ws%b2) .and. &
+                 allocated(upd%ws%r)
+         if (clean) clean = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*nv
+      else
+         clean = clean .and. .not. allocated(upd%scr%lam) .and. .not. allocated(upd%scr%n1) .and. &
+                 .not. allocated(upd%scr%bovp) .and. .not. allocated(upd%scr%u) .and. .not. allocated(upd%sm1) .and. &
+                 .not. allocated(upd%sm2) .and. allocated(upd%ls%taut)
+      end if
+   end function slab_clean
+
+   function slab_holds(upd, no, nv, first, extra) result(good)
+      !! After `slab_enable`: the slab has the size of the columns, each array that has a donor is not allocated and each that
+      !! has none is (the lend is real, and nothing else is held), the first rank's pack1 is a slab. `extra` is the bytes held
+      !! besides the slab: a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent
+      type(trc_rccsd_update_t), intent(in) :: upd
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: first
+      real(dp), intent(out) :: extra
+      logical :: good
+
+      good = allocated(upd%t2s)
+      if (good) good = size(upd%t2s, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
+      good = good .and. (upd%exdonor(1) == 0 .eqv. allocated(upd%ex%sbuf)) .and. &
+             (upd%exdonor(2) == 0 .eqv. allocated(upd%ex%rbuf))
+      extra = 0.0_dp
+      if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
+      if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
+      if (first) then
+         good = good .and. allocated(upd%scr%pack1) .and. upd%pack1_cut
+         if (good) good = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
+         return
+      end if
+      good = good .and. (upd%donor(4) == 0 .eqv. allocated(upd%scr%lam)) .and. (upd%sdonor(1) == 0 .eqv. allocated(upd%scr%n1)) &
+             .and. (upd%sdonor(2) == 0 .eqv. allocated(upd%scr%bovp)) .and. allocated(upd%scr%u) .and. &
+             (upd%sm_alias .eqv. .not. allocated(upd%sm1)) .and. (upd%sm_alias .eqv. .not. allocated(upd%sm2))
+      if (allocated(upd%scr%lam)) extra = extra + 8.0_dp*size(upd%scr%lam, kind=int64)
+      if (allocated(upd%scr%n1)) extra = extra + 8.0_dp*size(upd%scr%n1, kind=int64)
+      if (allocated(upd%scr%bovp)) extra = extra + 8.0_dp*size(upd%scr%bovp, kind=int64)
+      if (allocated(upd%scr%u)) extra = extra + 8.0_dp*size(upd%scr%u, kind=int64)
+      if (allocated(upd%sm1)) extra = extra + 8.0_dp*size(upd%sm1, kind=int64)
+      if (allocated(upd%sm2)) extra = extra + 8.0_dp*size(upd%sm2, kind=int64)
+   end function slab_holds
+
    subroutine slab_update_case(comm, state, la, ok)
       !! One iteration over the ranks in the SLAB form (trc_rccsd_slab; `slab_enable`, `slab_commit`, then `step` on rank 0 and
       !! `follow` on the others), from the converged `state` of every rank: the ranks' slabs of the new t2, put together
@@ -634,6 +781,7 @@ contains
       integer :: rank, n, no, nv, nb, bl, b, i, j, a, nbad
       logical :: good, enabled
       real(dp) :: gap, gap1
+      real(dp) :: extra
 
       rank = comm%rank()
       n = comm%size()
@@ -654,10 +802,13 @@ contains
       if (rank == n - 1) good = good .and. upd%status%has_error()
       good = all_ranks(comm, good .and. (all_ranks(comm, enabled) .eqv. .false.))
       call upd%slab_disable()
-      good = good .and. .not. allocated(upd%t2s) .and. .not. allocated(upd%t2t) .and. .not. upd%slab_t2
+      good = good .and. slab_clean(upd, no, nv, rank == 0)
       good = all_ranks(comm, good)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, a rank without the memory for its slabs refuses, nothing is left allocated: ", good
       ok = ok .and. good
+      ! enabled on every rank: a follower holds the one slab of its own and what has no donor; `slab_disable` then frees every
+      ! array `slab_enable` made (the slab, the exchange buffers, lam, n1, bovp, u, sm1, sm2) and gives the first rank its
+      ! pack1 back, and the ladder scratch the donors lent
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
       if (.not. good) then
@@ -666,10 +817,27 @@ contains
          call upd%release()
          return
       end if
+      good = slab_holds(upd, no, nv, rank == 0, extra)
+      good = all_ranks(comm, good)
+      call allreduce(comm, extra, op=MPI_MAX)
+      if (rank == 0) print "(a,i0,a,i0,a,l1)", "rccsd_mpi: fail 2j, the slab form holds ", nint(extra, int64), " bytes besides the slab of ", &
+         8*no*no*nv*upd%slab%ncol, " on the rank with the most: only what no idle array lent, ", good
+      ok = ok .and. good
+      call upd%slab_disable()
+      good = all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, slab_disable frees every array slab_enable made and returns the donors: ", good
+      ok = ok .and. good
+      call upd%slab_enable(state%ints, enabled)
+      good = all_ranks(comm, enabled)
+      if (.not. good) then
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, the slab form could not be enabled again: ", good
+         ok = .false.
+         call upd%release()
+         return
+      end if
       call upd%slab_commit()
       if (rank == 0) then
          call newamps%init(no, nv)
-         call newamps%drop_t2()
          call upd%step(state%ints, state%amps, newamps, la)
       else
          call upd%follow(state%ints, state%amps, la)
@@ -1122,7 +1290,7 @@ program rccsd_mpi
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_api, only: trc_bind_device
    use rccsd_test_support, only: NMOL
-   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case
+   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case
    implicit none
 
    type(comm_t) :: comm
@@ -1148,6 +1316,7 @@ program rccsd_mpi
       call skew_start_case(comm, 1, ok)
       call prefix_case(comm, 1, ok)
       call diis_case(comm, 1, ok)
+      call tiny_case(comm, ok)
    end if
    if (comm%rank() == 0) print "(a)", merge("rccsd_mpi: PASS", "rccsd_mpi: FAIL", ok)
    call pic_mpi_finalize()

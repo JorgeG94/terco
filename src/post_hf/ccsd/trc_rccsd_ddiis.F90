@@ -56,7 +56,7 @@ module trc_rccsd_ddiis
    use trc_device_memory, only: device_memory_fits
    use pic_strings, only: to_string
    use trc_rccsd_inter, only: trc_rccsd_amps_t
-   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, SQRT2
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, &
                              rccsd_exch_slab_to_diis_seg, RCCSD_EXCH_SEG_DIIS
    use trc_rccsd_slab, only: rccsd_slab_step, rccsd_slab_step_max
@@ -66,7 +66,6 @@ module trc_rccsd_ddiis
 
    public :: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
 
-   real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! trc_rccsd_diis's weight of an off-diagonal error element
 
    type :: trc_rccsd_ddiis_t
       !! The exchanges and the whole-vector buffer of the distributed history; the history itself is a segmented

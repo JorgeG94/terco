@@ -99,8 +99,11 @@ module trc_rccsd_driver
    !!          rank forms S for its own last virtual index b (the base, terms A and B, Woooo's tau term, Lvv and Loo, after the
    !!          partial sums); the partial ladders, as packed upper triangles, are summed ONTO THEIR OWNERS instead of sent to
    !!          rank 0; rank 0, which holds W, sends each owner its columns of the ring terms; the transpose exchange gives
-   !!          each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact. Rank 0 then no longer
-   !!          holds the new t2 (`newamps%t2` is freed) and its pack1 shrinks to a slab;
+   !!          each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact. Rank 0 forms the three ring
+   !!          terms for every column once, before the agreement (while the others run their ladder passes), into `newamps%t2`,
+   !!          which it keeps as their buffer until step 4d; its pack1 shrinks to a slab. The slab form has its own setup and
+   !!          agreement after the history's (`slab_setup`): a rank without the memory for it keeps the distributed history and
+   !!          the unsplit new t2 on the first rank;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
    !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
    !!          order and scatters each rank's segment (in the slab form every rank forms its segments from its slab, no
@@ -214,6 +217,10 @@ module trc_rccsd_driver
       !! TEST HOOK: above 0, the free device memory the setup of the DISTRIBUTED DIIS sees on this rank, in bytes (as
       !! `device_free_cap`, for these checks only): a rank that cannot set it up sends every rank back to the first rank's
       !! history, which is what a real shortage does
+      integer(int64) :: slab_free_cap = 0_int64
+      !! TEST HOOK: above 0, the free device memory the setup of the SLAB form of the new t2 sees on this rank, in bytes
+      !! (as `dd_free_cap`, for that check only): a rank that cannot set it up keeps every rank on the distributed history
+      !! with the new t2 whole on the first rank (`slab_setup`), which is what a real shortage does
       integer :: refuse_iteration = 0
       !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
       !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank
@@ -886,16 +893,32 @@ contains
          end if
       end if
       if (opts%dd_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
-      ! the new t2 as slabs (trc_rccsd_slab) goes with the distributed history: its exchanges and slabs, or the old scheme.
-      ! Under the run's own free memory: `dd_free_cap` is the history's test hook alone
-      if (.not. failed) then
-         call work%upd%slab_enable(state%ints, ok)
-         if (.not. ok) then
-            failed = .true.
-            why = "rank "//to_string(opts%comm%rank())//": "//work%upd%status%get_message()
-         end if
-      end if
    end subroutine dd_setup
+
+   subroutine slab_setup(opts, state, work, why, failed)
+      !! On every rank, after the distributed history is set up and agreed: the slab form of the new t2 (trc_rccsd_slab,
+      !! trc_rccsd_update `slab_enable`). Its own agreement, apart from the history's: a rank without the memory for its
+      !! slab gives up the slab form on every rank (the new t2 stays whole on the first rank) and keeps the distributed
+      !! history, which is worth more than the slab (it needs `diis%init`'s memory alone). Under the run's own free memory:
+      !! `dd_free_cap` is the history's test hook, `slab_free_cap` this one's.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      character(len=*), intent(out) :: why
+      logical, intent(out) :: failed
+
+      logical :: ok
+
+      failed = .false.
+      why = ""
+      if (opts%slab_free_cap > 0) call device_memory_set_cap(opts%slab_free_cap)
+      call work%upd%slab_enable(state%ints, ok)
+      if (opts%slab_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
+      if (.not. ok) then
+         failed = .true.
+         why = "rank "//to_string(opts%comm%rank())//": "//work%upd%status%get_message()
+      end if
+   end subroutine slab_setup
 
    function is_multi(opts) result(multi)
       !! The run is collective: a communicator of more than one rank
@@ -948,10 +971,10 @@ contains
       type(run_work_t), intent(inout) :: work
       logical, intent(in) :: use_start
 
-      logical :: go, lead, dd_failed, anyone
+      logical :: go, lead, dd_failed, slab_failed, anyone
       integer :: words(WORDS_LEN)
       real(dp) :: e_start
-      character(len=RCCSD_MPI_TEXT_LEN) :: text
+      character(len=RCCSD_MPI_TEXT_LEN) :: text, slab_text
 
       lead = opts%comm%rank() == 0
       go = .false.
@@ -977,7 +1000,6 @@ contains
          ! a rank that could not (memory) sends every rank back to the old scheme, agreed
          anyone = rccsd_mpi_agree_text(opts%comm, text, dd_failed)
          if (anyone) then
-            call work%upd%slab_disable()
             call work%upd%status%clear()
             call work%diis%release()
             call work%dd%release()
@@ -988,9 +1010,19 @@ contains
                call diis_setup(opts, state, work, state%ints%no, state%ints%nv)
             end if
          else
-            ! every rank holds its slabs: the unsplit new t2 and the first rank's o^2 v^2 term buffer are not needed
-            call work%upd%slab_commit()
-            if (lead) call work%newamps%drop_t2()
+            ! the slab form of the new t2, its own agreement: a rank that cannot gives it up on every rank, the history stays
+            call slab_setup(opts, state, work, slab_text, slab_failed)
+            anyone = rccsd_mpi_agree_text(opts%comm, slab_text, slab_failed)
+            if (anyone) then
+               call work%upd%slab_disable()
+               call work%upd%status%clear()
+               if (lead) then
+                  call global_logger%warning("trc_rccsd: the slab form of the new t2 could not be set up ("//trim(slab_text)// &
+                                             "); the first rank keeps the whole new t2, the DIIS history stays distributed")
+               end if
+            else
+               call work%upd%slab_commit()
+            end if
          end if
       end if
       call agree_refusal(opts%comm, state%result)
@@ -1256,10 +1288,10 @@ contains
          ! the new t2 is a slab on every rank: each forms its own segments, nothing is packed on the first rank and scattered
          if (lead) then
             call rccsd_ddiis_push_slab(work%dd, work%diis, la, state%amps, work%newamps%t1, work%upd%t2s, &
-                                       work%upd%t2t(:, :, :, 1:work%upd%slab%ncol), keep)
+                                       work%upd%lad%h(:, :, :, 1:work%upd%slab%ncol), keep)
          else
             call rccsd_ddiis_push_slab(work%dd, work%diis, la, state%amps, state%amps%t1, work%upd%t2s, &
-                                       work%upd%t2t(:, :, :, 1:work%upd%slab%ncol), keep)
+                                       work%upd%lad%h(:, :, :, 1:work%upd%slab%ncol), keep)
          end if
       else if (lead) then
          call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, work%newamps, keep)

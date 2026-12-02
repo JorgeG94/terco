@@ -154,7 +154,7 @@ module trc_rccsd_diis
    real(dp), parameter :: PIVOT_FLOOR = 1.0e-14_dp  !! mqc's: below this a pivot is singular
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
-   public :: trc_rccsd_diis_t
+   public :: trc_rccsd_diis_t, SQRT2
    public :: rccsd_diis_history_bytes, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
 
 
