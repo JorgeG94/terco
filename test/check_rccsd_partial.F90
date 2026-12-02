@@ -395,13 +395,14 @@ contains
       real(dp), allocatable :: t1ref(:), t1sum(:), t1new(:), kdac(:, :, :, :)
       real(dp) :: lam
       integer :: ik, k, r, no, nv, naux, i, a, kk, l, c, d, p
-      logical :: pass
+      logical :: pass, own_ok
 
       call ensure_computed()
       call build_ints(ints, amps)
       no = ints%no
       nv = ints%nv
       naux = ints%naux
+      own_ok = .true.
       ! the reference, from the definitions: (kd|ac) = sum_P b_ov(kd,P) b_vv(ac,P), y(i,c,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c),
       ! lam(k,i,l,c) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), tau = t2 + t1 t1
       allocate (kdac(no, nv, nv, nv), t1ref(no*nv))
@@ -439,11 +440,16 @@ contains
       allocate (t1sum(no*nv), t1new(no*nv))
       !$acc enter data create(t1new)
       pass = .true.
-      do ik = 1, size(KS)
-         k = KS(ik)
+      do ik = 1, 2*size(KS)
+         ! the second half of the rank counts again with every follower array of its own (no lending: `lend` false)
+         k = KS(mod(ik - 1, size(KS)) + 1)
          t1sum = 0.0_dp
          do r = 0, k - 1
-            call upd%init(ints, lopts, follower=r > 0, nranks=k, rank=r)
+            call upd%init(ints, lopts, follower=r > 0, nranks=k, rank=r, lend=ik <= size(KS))
+            if (ik > size(KS) .and. r > 0) then
+               if (any(upd%donor /= 0) .or. .not. allocated(upd%scr%pack1) .or. .not. allocated(upd%scr%lq) .or. &
+                   .not. allocated(upd%scr%n1p) .or. .not. allocated(upd%lamp)) own_ok = .false.
+            end if
             if (upd%status%has_error()) then
                pass = .false.
                exit
@@ -464,6 +470,7 @@ contains
       end do
       call upd%release()
       !$acc exit data delete(t1new)
+      pass = pass .and. own_ok
       call check(error, pass, "the T1 tau terms over "//to_string(k)//" ranks: "//to_string(relerr(t1sum, t1ref), "es9.2")// &
                  " (a refused update: "//upd%status%get_message()//")")
       call amps%release()
@@ -533,7 +540,18 @@ contains
       call check(error, .not. upd%lent .and. .not. allocated(upd%scr%pack1) .and. .not. allocated(upd%lamp) .and. &
                  allocated(upd%ls%taut) .and. allocated(upd%ls%bt) .and. allocated(upd%ls%gmat), "returned: the ladder scratch whole")
       if (allocated(error)) return
+      ! integrals rebuilt since `init` (another stamp): the lend still pairs with its return and refills nothing
+      ints%stamp = ints%stamp + 1
+      call upd%lend_front(ints)
+      call check(error, upd%lent, "lent with stale integrals")
+      call upd%return_front()
+      ints%stamp = ints%stamp - 1
+      if (allocated(error)) return
+      ! released while lent: the arrays go back before anything is deleted
+      call upd%lend_front(ints)
       call upd%release()
+      call check(error, .not. upd%lent .and. .not. allocated(upd%ls%taut) .and. upd%stamp == 0, "release while lent")
+      if (allocated(error)) return
       call upd%init(ints, lopts, nranks=3, rank=0)
       call check(error, .not. upd%status%has_error() .and. allocated(upd%w%woooo) .and. size(upd%scr%lov, 4) == lay%nb(0), &
                  "the first rank over ranks holds W and its slab of lov")

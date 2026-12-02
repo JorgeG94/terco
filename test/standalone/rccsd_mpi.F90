@@ -466,8 +466,8 @@ contains
          good = (state%result%converged .or. VAR_SIZE(k) == 12) .and. gap <= TOL_ONE_RANK_E .and. state%result%iterations == nint(one(3)) .and. &
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
-                (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. VAR_ODD(k) < 2 .and. &
-                                                       .not. (VAR_ODD(k) == 4 .and. fallback)))
+                (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. &
+                                                       (VAR_ODD(k) < 2 .or. (VAR_ODD(k) == 4 .and. .not. fallback))))
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
@@ -586,7 +586,7 @@ contains
             if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2d, a step table without the transfer rows refused on all ranks: ", good
          else if (k < 3) then
             good = upd%agreed_stop .and. upd%status%has_error()
-            good = all_ranks(comm, good) .and. has_text(comm, upd%status%get_message(), "rank "//char(ichar("0") + bad_rank)// &
+            good = all_ranks(comm, good) .and. has_text(comm, upd%status%get_message(), "rank "//to_string(bad_rank)// &
                                                         ": trc_rccsd_ladder: the share d")
             if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2d, the share of rank ", bad_rank, &
                " refused inside an iteration, all ranks stopped with its reason: ", good

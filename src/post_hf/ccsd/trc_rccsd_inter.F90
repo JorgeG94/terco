@@ -164,8 +164,8 @@ module trc_rccsd_inter
       !! slab): Foo, Fvv, Fov and the energy then sum over these d alone, the PARTIAL sums the ranks add
       logical :: lean = .false.  !! `init` made the follower's scratch: the partials' arrays only (no lam, n1, bovp, u)
       real(dp), allocatable :: lov(:, :, :, :)  !! L(k,c,l,d) = 2 (kc|ld) - (kd|lc), o o v ncol: d = the slab's columns
-      real(dp), allocatable :: pack1(:)         !! o^2 v^2 (o^2 v ncol when lean)
-      real(dp), allocatable :: lq(:)            !! o o ncol v, lq(k,l,d,c) = L(k,c,l,d), built by `init`
+      real(dp), allocatable :: pack1(:)         !! o^2 v^2; o^2 v ncol when lean; not allocated when borrowed (lent by the caller)
+      real(dp), allocatable :: lq(:)            !! o o ncol v, lq(k,l,d,c) = L(k,c,l,d), built by `init` (borrowed: lent, refilled)
       real(dp), allocatable :: lam(:)           !! o^3 v, lam(k,i,l,c) = 2 (ki|lc) - (li|kc), built by `init`
       real(dp), allocatable :: part_s(:)        !! o v energy partials, singles part
       real(dp), allocatable :: part_d(:)        !! o v energy partials, doubles part
@@ -175,6 +175,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: u(:)             !! naux, u(P) = sum_kd b_ov(kd,P) t1(k,d)
    contains
       procedure :: init => scratch_init
+      procedure :: alloc_front => scratch_alloc_front
       procedure :: release => scratch_release
    end type trc_rccsd_scratch_t
 
@@ -391,6 +392,30 @@ contains
       call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
+
+   subroutine scratch_alloc_front(this, which, n)
+      !! Allocates and maps, under the names `scratch_release` unmaps them by, one of the arrays a `borrowed` scratch left out:
+      !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; n doubles. For a follower of trc_rccsd_update that has no idle array
+      !! to lend that size.
+      class(trc_rccsd_scratch_t), intent(inout) :: this
+      integer, intent(in) :: which
+      integer(int64), intent(in) :: n
+
+      select case (which)
+      case (1)
+         allocate (this%pack1(n))
+         !$acc enter data create(this%pack1)
+      case (2)
+         allocate (this%lq(n))
+         !$acc enter data create(this%lq)
+         call kernel_pack_lq(this%no, this%nv, this%slab%ncol, this%lov, this%lq)
+      case (3)
+         allocate (this%n1p(n))
+         !$acc enter data create(this%n1p)
+      case default
+         error stop "trc_rccsd_inter: alloc_front: no such array"
+      end select
+   end subroutine scratch_alloc_front
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type
