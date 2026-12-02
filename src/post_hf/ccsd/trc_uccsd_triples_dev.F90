@@ -415,6 +415,7 @@ contains
                    ncap*(2_int64*vp*vp*vs + vp*vp + 3_int64*vp*vs + 2_int64*vp + 2_int64*vs + 1)) + 12_int64*ncap
    end function mixed_other_bytes
 
+   ! TODO(JORGE): fix: 16 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine same_spin_case(icase, no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, o, la, st, status)
       !! ---------------------------------------------------------------------
       !! the same-spin case (aaa or bbb), module header SAME SPIN
@@ -621,6 +622,7 @@ contains
 
    end subroutine same_spin_case
 
+   ! TODO(JORGE): fix: 10 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine build_same_slice(no, nv, naux, r, b_ov, b_vv, t2, bo, g, la)
       !! B_r((c,b),K') = [(rc|be) | t2(m,r,b,c)]: the integral columns are ONE GEMM of the gathered rows bo(c,P) =
       !! b_ov(r,c;P) against b_vv read in place, the t2 columns a gather
@@ -635,6 +637,7 @@ contains
       call kernel_slice_t2_same(no, nv, r, t2, g)
    end subroutine build_same_slice
 
+   ! TODO(JORGE): fix: 17 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine same_products(no, nv, i, j, k0, n, nt, xpack, gs, slot, sk0, lw, rw, q, la, st, icase)
       !! Qt of the run (i, j, k0..k0+n-1) at tile entries nt+1..nt+n: the fused product [B_i | B_j] [X_jk ; -X_ik] over
       !! the run (one GEMM, k = 2 (nv + no)), then + B_k X_ij, one strided batch over the run's slots (from `sk0`)
@@ -665,6 +668,7 @@ contains
       st%flops_gemm(icase) = st%flops_gemm(icase) + 6.0_dp*real(nv, dp)**3*kk*n
    end subroutine same_products
 
+   ! TODO(JORGE): fix: 32 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine mixed_case(icase, nop, nvp, nos, nvs, naux, b_ov_p, b_vv_p, ooov_p, ovov_p, t1p, t2pp, eps_op, eps_vp, &
                          b_ov_s, b_vv_s, t1s, eps_os, eps_vs, ooov_ps, ooov_sp, n1, n2, n3, n4, t2ab, ovov_ab, swap, &
                          o, la, st, status)
@@ -910,6 +914,7 @@ contains
 
    end subroutine mixed_case
 
+   ! TODO(JORGE): fix: 19 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine build_pair_slice(nop, nvp, nos, nvs, naux, orb, b_ov_p, b_vv_p, b_vv_s, t2pp, n1, n2, n3, n4, t2ab, swap, &
                                bo, g, la)
       !! The pair slot of pair-spin orbital `orb`: A1((a,b),K') = [(oa|be) | t2pp(o,m,a,b)] at the start, then
@@ -931,6 +936,7 @@ contains
       call kernel_slice_t2_pair(nop, nvp, nos, nvs, orb, t2pp, n1, n2, n3, n4, t2ab, swap, g)
    end subroutine build_pair_slice
 
+   ! TODO(JORGE): fix: 18 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine build_single_slice(nop, nvp, nos, nvs, naux, kor, b_vv_p, b_ov_s, n1, n2, n3, n4, t2ab, swap, bo, spare, g, la)
       !! The single slot of single-spin orbital `kor`: B2_K^T((b,C),K') = [(eb|KC) | t2m(m,K,b,C)], the integral block
       !! one GEMM into `spare` ((e,b),C), then one kernel that transposes it beside the t2 columns
@@ -948,6 +954,7 @@ contains
       call kernel_slice_single(nop, nvp, nos, nvs, kor, spare, n1, n2, n3, n4, t2ab, swap, g)
    end subroutine build_single_slice
 
+   ! TODO(JORGE): fix: 24 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine mixed_products(nop, nvp, nos, nvs, i, j, k0, n, nt, b1, a3, a2, gk, sk, l1, l3, r1, r3, sk0, q1, q2, la, st, &
                              icase)
       !! The run (i, j, k0..k0+n-1) at tile entries nt+1..nt+n: G1 = [A1_i | A1_j] [B1_jK ; -B1_iK] into q1 and

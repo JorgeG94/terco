@@ -7575,6 +7575,7 @@ contains
       status = TRC_OK
    end function trc_rccsd_dimensions
 
+   ! TODO(JORGE): fix: 9 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    function trc_rccsd_spin_energies(handle, open_shell, e_mp2_aa, e_mp2_bb, e_mp2_ab, e_t_aaa, e_t_bbb, e_t_aab, &
                                     e_t_abb) result(status) bind(c, name="trc_rccsd_spin_energies")
       !! The spin parts of the last trc_run_rccsd, converged or not, in Hartree. `open_shell` is 1 when the run took

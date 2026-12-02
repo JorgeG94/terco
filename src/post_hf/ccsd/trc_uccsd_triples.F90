@@ -203,6 +203,7 @@ contains
       call pic_gemm_x("N", "T", no*nv, nv2*nv2, naux, 1.0_dp, b_ov, no*nv, b_vv, nv2*nv2, 0.0_dp, ovvv, no*nv)
    end subroutine fill_ovvv
 
+   ! TODO(JORGE): fix: 14 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine ref_same(no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, beta_form, et, ierr)
       !! sum P6(W + V) r6(W) / D3 of pyscf's aaa block (`beta_form` false) or bbb block (true: its hole term is
       !! written as -sum_m t2(i,m,a,b) (kc|jm)); not yet divided by 4. `ierr` is nonzero (and `et` 0) when the host
@@ -272,6 +273,7 @@ contains
       end do
    end subroutine ref_same
 
+   ! TODO(JORGE): fix: 25 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
    subroutine ref_mixed(nop, nvp, nos, nvs, naux, b_ov_p, b_vv_p, ooov_p, ovov_p, t1p, t2pp, eps_op, eps_vp, b_ov_s, &
                         b_vv_s, t1s, eps_os, eps_vs, ooov_ps, ooov_sp, t2ab, ovov_ab, swap, et, ierr)
       !! sum (W + V) R / D3 of pyscf's baa block (pair alpha: aab) or bba block (`swap`, pair beta: abb), indices
