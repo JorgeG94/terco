@@ -13,6 +13,9 @@ module check_uccsd_run_suite
    !!     same update with ladder chunks of 1 and 3 virtuals against the default chunk
    !!   3 the converged E_CCSD against pyscf's E_CCSD_CORR, with DIIS
    !!   4 the same run without DIIS reaches the same energy
+   !!   5 end to end: (T) at the converged amplitudes of 3 (the default routine of the build) against pyscf's E_T,
+   !!     and E_SCF + E_CCSD + E(T) against its E_CCSD_T (pyscf's (T) at ITS converged amplitudes, so this also
+   !!     carries the amplitudes' convergence error into (T))
    !! Then, on NH2 at the fixed amplitudes:
    !!   - the dressed factors btoo and btvo against the direct transformation (1 - T^T) B (1 + T) of the oracle;
    !!   - the three ladders against host loops over the directly dressed b_vv, at chunks 0 (default), 1 and 5;
@@ -37,6 +40,8 @@ module check_uccsd_run_suite
    use trc_uccsd_update, only: trc_uccsd_update_t
    use trc_uccsd_ladder, only: trc_uccsd_ladder_t, uccsd_ladder_same, uccsd_ladder_mixed
    use trc_uccsd_driver, only: trc_uccsd_options_t, trc_uccsd_state_t, trc_uccsd_solve
+   use trc_uccsd_triples, only: uccsd_triples_run
+   use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: TOL_PROBE, PROBE_FLOOR, load_molecule, run_scf, mo_dipoles
    use uccsd_test_support, only: NUMOL, UMOL_LABEL, UMOL_REF, UMOL_NFROZEN, UMOL_PROBES, load_open_shell, run_uhf, &
@@ -47,13 +52,17 @@ module check_uccsd_run_suite
    private
    public :: collect_check_uccsd_run
 
-   integer, parameter :: NCASE = 4
+   integer, parameter :: NCASE = 5
    real(dp), parameter :: TOL_ENERGY = 1.0e-10_dp      !! E_UPDATE1 and the converged E_CCSD against pyscf, absolute
    real(dp), parameter :: TOL_HOST = 1.0e-11_dp        !! the device against the host oracle and loops, max abs
    real(dp), parameter :: TOL_CHUNK = 1.0e-13_dp       !! one update at another ladder chunk, max abs (round-off)
    real(dp), parameter :: TOL_DIIS_ENERGY = 1.0e-10_dp !! with and without DIIS
    real(dp), parameter :: TOL_CLOSED = 1.0e-12_dp      !! the closed shell, unrestricted against restricted, one update
    real(dp), parameter :: TOL_CLOSED_E = 1.0e-10_dp    !! the closed shell, converged energies
+   real(dp), parameter :: TOL_T_CONV = 3.0e-12_dp
+   !! E(T) at the converged amplitudes against pyscf's: check_rccsd_triples' TOL_PYSCF_CONV
+   real(dp), parameter :: TOL_T_TOTAL = 3.0e-11_dp
+   !! the CCSD(T) total energy against pyscf's: check_rccsd_triples' TOL_PYSCF_TOTAL
 
    logical :: computed = .false.
    logical :: ok_case(NCASE, NUMOL)
@@ -71,14 +80,17 @@ contains
                   new_unittest("nh2: one update vs the spin-orbital oracle, ladder chunks", nh2_oracle), &
                   new_unittest("nh2: converged E_CCSD vs pyscf", nh2_converged), &
                   new_unittest("nh2: DIIS on and off, same fixed point", nh2_diis), &
+                  new_unittest("nh2: (T) at the converged amplitudes and the CCSD(T) total vs pyscf", nh2_triples), &
                   new_unittest("ho2: one update vs pyscf probes and E_UPDATE1", ho2_update), &
                   new_unittest("ho2: one update vs the spin-orbital oracle, ladder chunks", ho2_oracle), &
                   new_unittest("ho2: converged E_CCSD vs pyscf", ho2_converged), &
                   new_unittest("ho2: DIIS on and off, same fixed point", ho2_diis), &
+                  new_unittest("ho2: (T) at the converged amplitudes and the CCSD(T) total vs pyscf", ho2_triples), &
                   new_unittest("o2 triplet: one update, E_UPDATE1 vs pyscf", o2_update), &
                   new_unittest("o2 triplet: one update vs the spin-orbital oracle, ladder chunks", o2_oracle), &
                   new_unittest("o2 triplet: converged E_CCSD vs pyscf", o2_converged), &
                   new_unittest("o2 triplet: DIIS on and off, same fixed point", o2_diis), &
+                  new_unittest("o2 triplet: (T) at the converged amplitudes and the CCSD(T) total vs pyscf", o2_triples), &
                   new_unittest("nh2: dressed factors vs the direct transformation", dressing), &
                   new_unittest("nh2: three ladders vs host loops, any chunk", ladders), &
                   new_unittest("nh2: iteration cap and NaN start are not converged", failures), &
@@ -107,6 +119,21 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, 4, 1)
    end subroutine nh2_diis
+
+   subroutine nh2_triples(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 1)
+   end subroutine nh2_triples
+
+   subroutine ho2_triples(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 2)
+   end subroutine ho2_triples
+
+   subroutine o2_triples(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 3)
+   end subroutine o2_triples
 
    subroutine ho2_update(error)
       type(error_type), allocatable, intent(out) :: error
@@ -298,7 +325,8 @@ contains
       real(dp), allocatable :: o1a(:, :), o1b(:, :), o2aa(:, :, :, :), o2ab(:, :, :, :), o2bb(:, :, :, :)
       integer :: nalpha, nbeta, nfz, nmo, ref_unit, noa, nob, nva, nvb, nacta, k, chunks(2)
       real(dp) :: e_mp2, es, ed, e_upd_ref, e_conv_ref, d_upd, worst_t(5), ref2(3), ref4(4), d_or(5), d_chunk, de
-      real(dp) :: t_diis, t_plain
+      real(dp) :: t_diis, t_plain, e_scf_ref, e_t_ref, e_ccsd_t_ref, e_t, d_t, d_total
+      type(error_t) :: tstat
       character(len=:), allocatable :: label
       character(len=9), parameter :: NEWTAG(5) = [character(len=9) :: "t1a_new", "t1b_new", "t2aa_new", "t2ab_new", &
                                                    "t2bb_new"]
@@ -348,6 +376,9 @@ contains
       call ref_require(trim(UMOL_REF(im)), ref_unit)
       e_upd_ref = seek_real(ref_unit, "E_UPDATE1")
       e_conv_ref = seek_real(ref_unit, "E_CCSD_CORR")
+      e_scf_ref = seek_real(ref_unit, "E_SCF")
+      e_t_ref = seek_real(ref_unit, "E_T")
+      e_ccsd_t_ref = seek_real(ref_unit, "E_CCSD_T")
       d_upd = abs(es + ed - e_upd_ref)
       if (UMOL_PROBES(im)) then
          do k = 1, 5
@@ -430,6 +461,23 @@ contains
                   to_string(t_plain, "f7.2")//" s), energies differ by "//to_string(de, "es9.2")// &
                   ", DIIS restarts "//to_string(st_diis%result%diis_restarts))
       call st_plain%release()
+
+      ! ---- 5: end to end, (T) at the converged amplitudes -------------------------
+      e_t = 0.0_dp
+      if (st_diis%result%converged) call uccsd_triples_run(ints, st_diis%amps, e_t, tstat)
+      if (.not. st_diis%result%converged) then
+         call record(im, 5, .false., label//"(T) not run: the RI-CCSD of case 3 did not converge")
+      else if (tstat%has_error()) then
+         call record(im, 5, .false., label//"(T) refused: "//tstat%get_message())
+      else
+         d_t = abs(e_t - e_t_ref)
+         d_total = abs(res%energy + st_diis%result%e_ccsd + e_t - e_ccsd_t_ref)
+         call record(im, 5, d_t < TOL_T_CONV .and. d_total < TOL_T_TOTAL, label//"E(T) "//to_string(e_t, "f18.14")// &
+                     " minus pyscf "//to_string(d_t, "es9.2")//"; E_SCF minus pyscf "// &
+                     to_string(abs(res%energy - e_scf_ref), "es9.2")//"; CCSD(T) total "// &
+                     to_string(res%energy + st_diis%result%e_ccsd + e_t, "f20.12")//" minus pyscf "// &
+                     to_string(d_total, "es9.2"))
+      end if
 
       if (im == 1) then
          call failure_case(ints, la, st_diis)
