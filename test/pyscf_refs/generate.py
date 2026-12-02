@@ -5672,6 +5672,180 @@ def gen_rccsd_ints():
               f"E_MP2 {e_mp2:.14e} E_T_fixed {e_t_fixed:.14e}")
 
 
+def gen_uccsd_ints():
+    """test/check_uccsd_ints.F90's pyscf side, pure pyscf: DF-UCCSD(T) on a UHF reference with the RIFIT
+    auxiliary set, spherical, cc-pVDZ, frozen core. gen_rccsd_ints's recipe for an open shell.
+
+    Molecules. The probes below are invariant to the sign of each orbital, NOT to a rotation inside a set of
+    degenerate orbitals, so the probed molecules have none: NH2 (doublet 2B1, C2v, bent) and HO2 (doublet 2A'', Cs,
+    in a rotated frame so that no dipole component vanishes by symmetry; test/ho2.xyz). Linear radicals (OH, triplet O2) carry a
+    degenerate pi pair; triplet O2 is kept for its ENERGIES only, which are invariant to any rotation among
+    degenerate orbitals (the fixed t1 below is built from the dipole matrix and the orbital energies, so it rotates
+    with the orbitals and E_FIXED and E_UPDATE1 stay invariant too).
+
+    Every probe is pyscf's tensor in pyscf's index order at FIXED amplitudes -- t2 the MP2 guess, t1 a dipole
+    guess, neither converged -- so the later units can check each piece on its own. The dipole matrices are those
+    of the ACTIVE orbitals of BOTH spins stacked, alpha then beta (X = C^T r C over [C_a,act | C_b,act], origin 0,
+    XY = X @ Y over that whole space), and a block is selected by the spaces of the indices it carries:
+    o, v = alpha active occupied, alpha virtual; O, V = the beta ones. Probes, as gen_rccsd_ints:
+      2-index A_pq:   |A|, sum A_pq X_pq, sum A_pq (XY)_pq
+      4-index A_pqrs: |A|, sum A X_pq Y_rs, sum A X_pr Z_qs, sum A Y_ps Z_qr
+    A mixed-spin factor such as X_pr with p alpha, r beta is C_a^T r C_b: each orbital still appears once in the
+    tensor and once in the dipole factor, so the probe is sign-invariant.
+
+    Integral blocks, chemists' notation, first index fastest on the Fortran side (pyscf's ovoo/OVoo/ovOO are
+    transposed into the (ij|ka) order): per spin oooo, ooov, oovv, ovov (tags _aa, _bb), and the mixed
+    oooo_ab (ij|KL), ooov_ab (ij|KA), ooov_ba (IJ|ka), oovv_ab (ij|AB), oovv_ba (IJ|ab), ovov_ab (ia|JB).
+
+    Tags: INT NOA NOB NVA NVB NAUX NFROZEN, REAL E_SCF, E_MP2_AA, E_MP2_BB, E_MP2_AB (the UMP2 parts from the DF
+    blocks, checked against mp.dfump2), E_FIXED (uccsd.energy at the fixed amplitudes); then (probed molecules only)
+    one VECTOR P_<name> per probe: the blocks, t1a t1b t2aa t2ab t2bb, and the same five after ONE update_amps from
+    the fixed amplitudes (suffix _new); then for every molecule E_UPDATE1 (the energy after that update), E_T_FIXED
+    (uccsd_t at the fixed amplitudes), E_CCSD_CORR (converged, conv_tol 1e-12), E_T and E_CCSD_T."""
+    from pyscf.cc import dfuccsd, uccsd_t
+    bohr = 0.529177210903  # CODATA 2018, as terco
+    # (name, xyz, nalpha - nbeta, frozen per spin, probes written)
+    cases = [("nh2", "nh2.xyz", 1, 1, True), ("ho2", "ho2.xyz", 1, 2, True), ("o2", "o2.xyz", 2, 2, False)]
+    basis, aux_basis = "cc-pvdz", "cc-pvdz-rifit"
+    test_files = [TEST / "check_uccsd_ints.F90", TEST / "uccsd_test_support.F90", TEST / "rccsd_test_support.F90"]
+    files = sorted({TEST / c[1] for c in cases}
+                   | {TEST / "basis_sets" / (basis + ".json"), TEST / "basis_sets" / (aux_basis + ".json")}
+                   | set(test_files))
+
+    def probes(a, spaces, dip):
+        blk = lambda m, p, q: m[dip[p]][:, dip[q]]
+        x, y, z = dip["X"], dip["Y"], dip["Z"]
+        if a.ndim == 2:
+            return [np.linalg.norm(a), np.sum(a * blk(x, *spaces)), np.sum(a * blk(dip["XY"], *spaces))]
+        p, q, r, s = spaces
+        return [np.linalg.norm(a),
+                np.einsum("pqrs,pq,rs->", a, blk(x, p, q), blk(y, r, s)),
+                np.einsum("pqrs,pr,qs->", a, blk(x, p, r), blk(z, q, s)),
+                np.einsum("pqrs,ps,qr->", a, blk(y, p, s), blk(z, q, r))]
+
+    for name, xyz, spin, frozen, with_probes in cases:
+        lines = (TEST / xyz).read_text().splitlines()
+        natm = int(lines[0])
+        atoms = [(ln.split()[0], tuple(float(v) / bohr for v in ln.split()[1:4])) for ln in lines[2:2 + natm]]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        mol = gto.M(atom=atoms, unit="Bohr", cart=False, verbose=0, spin=spin,
+                    basis=bse_json_basis(TEST / "basis_sets" / (basis + ".json"), elements))
+
+        def make_mf(mol=mol):
+            return scf.UHF(mol)
+
+        # The probes are first order in the orbital error, and HO2 has a soft orbital rotation (its DIIS gains a
+        # factor of 0.64 per ten iterations near convergence) that magnifies it: with the gradient at 1e-11 on both
+        # sides, as gen_rccsd_ints, HO2's probes differed by 1.1e-10 relative; at 1e-12 (about 260 iterations here)
+        # by 1e-11. The energy to 1e-12, not 1e-13: on HO2 the energy change of an iteration wanders over +-3e-13
+        # long before the gradient gets there (measured; HCO, the first C_s choice, stalled near 4e-10 under DIIS
+        # and under .newton()).
+        mf, _ = converge_tight(make_mf, None, f"gen_uccsd_ints {name}", conv_tol=1.0e-12, conv_tol_grad=1.0e-12,
+                               max_cycle=400)
+        s2, _ = mf.spin_square()
+        auxbas = bse_json_basis(TEST / "basis_sets" / (aux_basis + ".json"), elements)
+        mycc = dfuccsd.UCCSD(mf, frozen=frozen)
+        mycc.with_df = df.DF(mol, auxbasis=auxbas)
+        mycc.conv_tol = 1.0e-12
+        mycc.conv_tol_normt = 1.0e-10
+        mycc.max_cycle = 200
+        eris = mycc.ao2mo()
+        na, nb = mol.nelec
+        noa, nob = na - frozen, nb - frozen
+        ca, cb = mf.mo_coeff[0][:, frozen:], mf.mo_coeff[1][:, frozen:]
+        nacta, nactb = ca.shape[1], cb.shape[1]
+        nva, nvb = nacta - noa, nactb - nob
+        c_all = np.hstack([ca, cb])
+        with mol.with_common_orig((0, 0, 0)):
+            dipole = mol.intor("int1e_r")
+        x, y, z = (c_all.T @ d @ c_all for d in dipole)
+        dip = {"X": x, "Y": y, "Z": z, "XY": x @ y,
+               "o": slice(0, noa), "v": slice(noa, nacta),
+               "O": slice(nacta, nacta + nob), "V": slice(nacta + nob, nacta + nactb)}
+        eoa, eva = mf.mo_energy[0][frozen:na], mf.mo_energy[0][na:]
+        eob, evb = mf.mo_energy[1][frozen:nb], mf.mo_energy[1][nb:]
+        # f_ov of the canonical orbitals is the SCF residual: terco's energy functional leaves the f_ov t1 term out
+        fov = max(abs(eris.focka[:noa, noa:]).max(), abs(eris.fockb[:nob, nob:]).max())
+        if fov > 1.0e-9:
+            raise RuntimeError(f"gen_uccsd_ints {name}: f_ov of the converged UHF is {fov:.2e}, not zero")
+        # Fixed amplitudes, NOT converged: t2 = MP2, t1 from each spin's own dipole block.
+        t1g = 0.03 * x + 0.02 * y + 0.01 * z
+        t1a = t1g[dip["o"], dip["v"]] / (eoa[:, None] - eva[None, :])
+        t1b = t1g[dip["O"], dip["V"]] / (eob[:, None] - evb[None, :])
+        e_mp2_init, _, t2 = mycc.init_amps(eris)
+        t2aa, t2ab, t2bb = t2
+        ovov, ovOV, OVOV = np.asarray(eris.ovov), np.asarray(eris.ovOV), np.asarray(eris.OVOV)
+        e_aa = 0.25 * np.einsum("ijab,iajb", t2aa, ovov) - 0.25 * np.einsum("ijab,ibja", t2aa, ovov)
+        e_bb = 0.25 * np.einsum("ijab,iajb", t2bb, OVOV) - 0.25 * np.einsum("ijab,ibja", t2bb, OVOV)
+        e_ab = np.einsum("iJaB,iaJB", t2ab, ovOV)
+        pt = mp.dfump2.DFUMP2(mf, frozen=frozen)
+        pt.with_df = df.DF(mol, auxbasis=auxbas)
+        pt.verbose = 0
+        pt.kernel()
+        if abs(e_aa + e_bb + e_ab - e_mp2_init) > 1.0e-12 or abs(e_ab - pt.e_corr_os) > 1.0e-10 \
+                or abs(e_aa + e_bb - pt.e_corr_ss) > 1.0e-10:
+            raise RuntimeError(f"gen_uccsd_ints {name}: the UMP2 parts disagree with init_amps or DFUMP2")
+        e_fixed = mycc.energy((t1a, t1b), t2, eris)
+        (t1an, t1bn), (t2aan, t2abn, t2bbn) = mycc.update_amps((t1a, t1b), t2, eris)
+        e_update1 = mycc.energy((t1an, t1bn), (t2aan, t2abn, t2bbn), eris)
+        # (T) at the fixed amplitudes, the triples routine alone; copies, since a kernel may write its inputs.
+        e_t_fixed = uccsd_t.kernel(mycc, eris, (t1a.copy(), t1b.copy()), (t2aa.copy(), t2ab.copy(), t2bb.copy()),
+                                   verbose=0)
+        mycc.kernel(eris=eris)
+        if not mycc.converged:
+            raise ConvergenceError(f"gen_uccsd_ints {name}: pyscf DF-UCCSD did not converge")
+        e_t = mycc.ccsd_t(eris=eris)
+
+        out = []   # (name, spaces, tensor), the order the Fortran side reads them in
+        if with_probes:
+            out += [("oooo_aa", "oooo", np.asarray(eris.oooo)),
+                    ("ooov_aa", "ooov", np.asarray(eris.ovoo).transpose(2, 3, 0, 1)),
+                    ("oovv_aa", "oovv", np.asarray(eris.oovv)),
+                    ("ovov_aa", "ovov", ovov),
+                    ("oooo_bb", "OOOO", np.asarray(eris.OOOO)),
+                    ("ooov_bb", "OOOV", np.asarray(eris.OVOO).transpose(2, 3, 0, 1)),
+                    ("oovv_bb", "OOVV", np.asarray(eris.OOVV)),
+                    ("ovov_bb", "OVOV", OVOV),
+                    ("oooo_ab", "ooOO", np.asarray(eris.ooOO)),
+                    ("ooov_ab", "ooOV", np.asarray(eris.OVoo).transpose(2, 3, 0, 1)),
+                    ("ooov_ba", "OOov", np.asarray(eris.ovOO).transpose(2, 3, 0, 1)),
+                    ("oovv_ab", "ooVV", np.asarray(eris.ooVV)),
+                    ("oovv_ba", "OOvv", np.asarray(eris.OOvv)),
+                    ("ovov_ab", "ovOV", ovOV),
+                    ("t1a", "ov", t1a), ("t1b", "OV", t1b),
+                    ("t2aa", "oovv", t2aa), ("t2ab", "oOvV", t2ab), ("t2bb", "OOVV", t2bb),
+                    ("t1a_new", "ov", t1an), ("t1b_new", "OV", t1bn),
+                    ("t2aa_new", "oovv", t2aan), ("t2ab_new", "oOvV", t2abn), ("t2bb_new", "OOVV", t2bbn)]
+
+        w = RefWriter(f"uccsd_ints_{name}.ref")
+        w.header("uccsd_ints", files)
+        w.comment(f"{xyz} UHF 2S={spin} {basis}/{aux_basis} frozen {frozen} per spin: pyscf DF-UCCSD(T), "
+                  f"<S^2> {s2:.6f}" + (", fixed-amplitude probes" if with_probes else ", energies only"))
+        w.int_("NOA", noa)
+        w.int_("NOB", nob)
+        w.int_("NVA", nva)
+        w.int_("NVB", nvb)
+        w.int_("NAUX", mycc.with_df.get_naoaux())
+        w.int_("NFROZEN", frozen)
+        w.real("E_SCF", mf.e_tot)
+        w.real("E_MP2_AA", e_aa)
+        w.real("E_MP2_BB", e_bb)
+        w.real("E_MP2_AB", e_ab)
+        w.real("E_FIXED", e_fixed)
+        for pname, spaces, tensor in out:
+            w.vector("P_" + pname, probes(np.asarray(tensor), spaces, dip))
+        w.real("E_UPDATE1", e_update1)
+        w.real("E_T_FIXED", e_t_fixed)
+        w.real("E_CCSD_CORR", mycc.e_corr)
+        w.real("E_T", e_t)
+        w.real("E_CCSD_T", mycc.e_tot + e_t)
+        w.end()
+        w.write()
+        print(f"  uccsd_ints {name:4s} noa {noa} nob {nob} nva {nva} nvb {nvb} naux {mycc.with_df.get_naoaux()} "
+              f"E_SCF {mf.e_tot:.12f} <S^2> {s2:.6f} E_MP2 {e_aa:.10e} {e_bb:.10e} {e_ab:.10e} "
+              f"E_CCSD {mycc.e_corr:.12f} E_T {e_t:.12f}")
+
+
 def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples):
     """The exact-response RI-CCSD / RI-CCSD(T) analytic gradient, in numpy over pyscf pieces, and the
     sign-independent probes of its Lambda and densities.
@@ -8388,6 +8562,7 @@ CASES = {
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
     "rccsd_ints": gen_rccsd_ints,
+    "uccsd_ints": gen_uccsd_ints,
     "ccsd_grad": gen_ccsd_grad,
     "fukui_chelpg": gen_fukui_chelpg,
     "mult": gen_mult,

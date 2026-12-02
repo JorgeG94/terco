@@ -174,6 +174,19 @@ terco_add_check(check_rccsd_ints check_rccsd_ints.F90 NEEDS_BASIS NEEDS_PYSCF_RE
 target_link_libraries(check_rccsd_ints PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ints PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The fitted integral blocks of open-shell RI-CCSD(T) (src/post_hf/ccsd/trc_uccsd_ints.F90), per spin and mixed,
+# the MP2 amplitudes and the energy functional (trc_uccsd_inter.F90) against pyscf's DF-UCCSD on a UHF reference
+# (test/pyscf_refs/uccsd_ints_*.ref, generate.py's gen_uccsd_ints); UMP2 against trc_urimp2_run; water through the
+# unrestricted type against the restricted one; the frozen core; the refusals. Same SKIP guard.
+add_library(terco_uccsd_test_support STATIC uccsd_test_support.F90)
+target_compile_definitions(terco_uccsd_test_support PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(terco_uccsd_test_support PUBLIC ${main_lib})
+set_target_properties(terco_uccsd_test_support PROPERTIES Fortran_MODULE_DIRECTORY
+                                                          ${CMAKE_BINARY_DIR}/modules)
+terco_add_check(check_uccsd_ints check_uccsd_ints.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_uccsd_ints PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
+set_tests_properties(terco/check_uccsd_ints PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # tau, Foo, Fvv, Fov, Loo, Lvv, the energy functional and the MP2 amplitudes
 # (src/post_hf/ccsd/trc_rccsd_inter.F90) at FIXED amplitudes against the same
 # references (gen_rccsd_ints), plus independent host loops. Same SKIP guard.
