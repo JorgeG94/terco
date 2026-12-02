@@ -58,7 +58,9 @@ module rccsd_mpi_cases
    !! state marked not converged; one rank's caller-set work share; each followed by a correct (T) on the same state.
    !!
    !! A collective-MPI program: no internal procedures (NVHPC 26.5 + HPC-X). The cases are module procedures.
+   use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_types, only: dp, int64
+   use pic_strings, only: to_string
    use pic_mpi_lib, only: comm_t, allreduce, bcast, MPI_MAX, MPI_MIN
    use trc_api, only: trc_basis_t, trc_pairlist_t
    use trc_error, only: error_t
@@ -789,10 +791,72 @@ contains
             call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
             good = .not. state%result%converged .and. .not. state%result%refused .and. state%result%iterations == 3
             good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "the amplitude update refused: rank "// &
-                                                        char(ichar("0") + merge(nranks - 1, 0, k == 1))// &
+                                                        to_string(merge(nranks - 1, 0, k == 1))// &
                                                         ": trc_rccsd_update: the injected refusal of iteration 3")
             if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2g, a refusal inside iteration 3, case ", k, &
                " (1: the last rank, 2: rank 0, 3: both), every rank stopped there with the lowest rank's reason: ", good
+            ok = ok .and. good
+            call state%release()
+         end do
+      end if
+
+      ! 2h. the loop's own stops over the ranks, each registered on its own: every rank must end at the same iteration, with
+      ! the same stop and the same message, and none waits (a rank that left the loop before the first rank's packet, or
+      ! that took a stop from a value of its own, hangs here and ctest's timeout fails the test)
+      if (nranks > 1) then
+         do k = 1, 6
+            call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+            select case (k)
+            case (1)   ! a NaN start on every rank: no iteration runs
+               call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+               state%amps%t2 = 0.0_dp
+               state%amps%t2(1, 1, 1, 1) = ieee_value(1.0_dp, ieee_quiet_nan)
+               state%use_start = .true.
+            case (2)   ! a huge symmetric start: a step that is not finite under the distributed DIIS
+               call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+               state%amps%t2 = 0.0_dp
+               state%amps%t2(1, 1, 1, 1) = 1.0e200_dp
+               state%use_start = .true.
+            case (3)   ! the same, asymmetric: the whole history on rank 0 (the fallback)
+               call skew_amps(state, nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+               state%amps%t2(1, 1, 1, 2) = 1.0e200_dp
+            case (4)   ! a refusal in iteration 1 of the fallback (no history), on the last rank, after the amplitudes went down
+               opts%diis_size = 1
+               if (rank == nranks - 1) opts%refuse_iteration = 1
+            case (5)   ! a refusal in iteration 1 under the distributed DIIS, on rank 0
+               if (rank == 0) opts%refuse_iteration = 1
+            case (6)   ! the iteration limit in the fallback
+               opts%diis_size = 0
+               opts%max_iterations = 3
+            end select
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            select case (k)
+            case (1)
+               good = state%result%iterations == 0 .and. .not. state%result%finite .and. .not. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "starting amplitudes give a NaN")
+            case (2)
+               good = state%result%iterations == 1 .and. .not. state%result%finite .and. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "NaN or infinite at iteration 1")
+            case (3)
+               good = state%result%iterations == 1 .and. .not. state%result%finite .and. .not. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "NaN or infinite at iteration 1")
+            case (4)
+               good = state%result%iterations == 1 .and. state%result%finite .and. .not. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "refused: rank "//to_string(nranks - 1)// &
+                                          ": trc_rccsd_update: the injected refusal of iteration 1")
+            case (5)
+               good = state%result%iterations == 1 .and. state%result%finite .and. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "refused: rank 0: trc_rccsd_update: the injected "// &
+                                          "refusal of iteration 1")
+            case (6)
+               good = state%result%iterations == 3 .and. state%result%finite .and. .not. state%result%diis_distributed
+               good = good .and. has_text(comm, state%result%message, "not converged in 3 iterations")
+            end select
+            good = good .and. .not. state%result%converged .and. .not. state%result%refused
+            good = all_ranks(comm, good) .and. same_on_ranks(comm, real(state%result%iterations, dp))
+            if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2h, loop stop case ", k, &
+               " (1 NaN start, 2 symmetric 1e200, 3 asymmetric 1e200, 4 fallback refusal on the last rank, "// &
+               "5 distributed refusal on rank 0, 6 fallback iteration limit), same iteration and message on every rank: ", good
             ok = ok .and. good
             call state%release()
          end do

@@ -200,8 +200,9 @@ module trc_rccsd_driver
       !! `device_free_cap`, for these checks only): a rank that cannot set it up sends every rank back to the first rank's
       !! history, which is what a real shortage does
       integer :: refuse_iteration = 0
-      !! TEST HOOK: above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every
-      !! rank must then stop in that iteration with its reason (`trc_rccsd_update`, `inject_at`). 0 is never
+      !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
+      !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank
+      !! must then stop in that iteration with its reason (`inject_at`). 0 is never
       integer :: aux_block = 0            !! auxiliary functions per (mu nu|P) block; 0 means all at once
       type(trc_rccsd_ladder_options_t) :: ladder  !! form and batch sizes of the particle ladder, passed through
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)

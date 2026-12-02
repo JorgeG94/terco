@@ -98,10 +98,18 @@ if(TERCO_ENABLE_MPI)
     set_tests_properties(terco/rccsd_mpi_np2_hostbuf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
                                                                TIMEOUT 900 ENVIRONMENT "TERCO_MPI_DEVICE=0")
   endif()
-  add_test(NAME terco/rccsd_mpi_fail_np2
-           COMMAND ${_mpiexec} ${_npflag} 2 $<TARGET_FILE:rccsd_mpi> fail)
-  set_tests_properties(terco/rccsd_mpi_fail_np2 PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                                                           TIMEOUT 600)
+  # the failure paths: a rank left in a collective call hangs, so the timeout is short (a run takes about 5 s)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_fail_nps 2)
+  else()
+    set(_rccsd_fail_nps 2 3 4)
+  endif()
+  foreach(np ${_rccsd_fail_nps})
+    add_test(NAME terco/rccsd_mpi_fail_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_mpi> fail)
+    set_tests_properties(terco/rccsd_mpi_fail_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                TIMEOUT 120)
+  endforeach()
 endif()
 
 # The exchanges of the distributed RI-CCSD layout (src/post_hf/ccsd/trc_rccsd_exch.F90): ring pass, slab transpose, packed
