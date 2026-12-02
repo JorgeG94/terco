@@ -51,8 +51,9 @@
 !
 ! WORK, per spin (o, v this spin's active occupied and virtual counts, P the auxiliary functions), 8 bytes a
 ! double, host and device each: goo, btoo o^2 P; btvo, gvo, x, ut o v P; bovp (b_ov as (k,P,c), packed once
-! by `init`) o v P; z P; the dressed Fock and the intermediates 3 o v + 2 o^2 + 3 v^2 (and o v + v^2 of b Z
-! products). Shared by the spins: pa, pb o P max(o, v) each, the (k,P,x) packs the Fock and T1 GEMMs need.
+! by `init`) o v P; z P; the dressed Fock and the intermediates: bz_ov, fov, fvo 3 o v, foo, fbar_oo, m_oo
+! 3 o^2, fvv, fbar_vv 2 v^2 (`uccsd_dress_bytes` counts exactly these, check_uccsd_run). Shared by the spins:
+! pa, pb o P max(o, v) each, the (k,P,x) packs the Fock and T1 GEMMs need.
 ! In all about (2 o^2 + 5 o v) P per spin plus 2 o P max(o, v): small next to the amplitudes.
 !
 ! RESIDENCY. Every array exists on the host AND on the device (`enter data` in `init`, `exit data` in
@@ -120,7 +121,7 @@ contains
       o = no
       v = nv
       p = naux
-      n = 8_int64*(2*o*o*p + 5*o*v*p + p + 4*o*v + 3*o*o + 2*v*v)
+      n = 8_int64*(2*o*o*p + 5*o*v*p + p + 3*o*v + 3*o*o + 2*v*v)
    end function spin_bytes
 
    pure function uccsd_dress_bytes(noa, nva, nob, nvb, naux) result(n)

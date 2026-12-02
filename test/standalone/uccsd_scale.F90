@@ -102,7 +102,8 @@ program uccsd_scale
    !! mode: "both" (default; a closed shell only: the restricted run, then the unrestricted one on the same RHF
    !! orbitals for both spins, and the energies compared), "u" (the unrestricted run alone; an open shell runs UHF),
    !! "r" (the restricted run alone). nfrozen: frozen orbitals per spin, -1 or absent for the cores of the atoms.
-   !! flags, any of: "noT" (no (T)), "all" (the unrestricted integrals with every block, `all_blocks`).
+   !! flags, any of: "host" (the unrestricted DIIS history on the host), "noT" (no (T)), "all" (the unrestricted
+   !! integrals with every block, `all_blocks`).
    !!
    !! Prints the dimensions, E_MP2, E_CCSD, E(T), the iterations, the solvers' step tables (verbose), the (T) time by
    !! part, and the device bytes the memory formulas of the headers predict. Lines "MARK <seconds of the day> <phase>"
@@ -272,6 +273,7 @@ program uccsd_scale
       uo%verbose = .true.
       uo%conv_energy = CONV_E
       uo%conv_amplitude = CONV_T
+      uo%diis_host = index(flags, "host") > 0
       call mark("u ccsd start")
       call trc_uccsd_solve(uints, uo, la, ust)
       call mark("u ccsd end")
@@ -279,11 +281,12 @@ program uccsd_scale
          " nvb ", vb, " naux ", np, " E_MP2 ", ust%result%e_mp2, " E_CCSD ", ust%result%e_ccsd, " iterations ", &
          ust%result%iterations, " s/iteration ", ust%result%seconds_iteration, " ladder chunk ", ust%result%ladder_chunk
       call global_logger%info(trim(line))
+      call global_logger%info("U DIIS history on the host: "//merge("T", "F", ust%result%diis_host))
       b_ints = uints_bytes(uints)
       b_amps = 16_int64*(int(oa, int64)*va + int(ob, int64)*vb + int(oa, int64)**2*va**2 + &
                          int(ob, int64)**2*vb**2 + int(oa, int64)*ob*va*vb)
       b_upd = uccsd_update_bytes(oa, va, ob, vb, np, ust%result%ladder_chunk)
-      b_diis = uccsd_diis_history_bytes(oa, va, ob, vb, uo%diis_size)
+      b_diis = uccsd_diis_history_bytes(oa, va, ob, vb, uo%diis_size, ust%result%diis_host)
       write (line, "(a,5(a,f9.3))") "U formula GB:", " ints ", gb(b_ints), " amplitudes x2 ", gb(b_amps), " update ", &
          gb(b_upd), " diis ", gb(b_diis), "  sum ", gb(b_ints + b_amps + b_upd + b_diis)
       call global_logger%info(trim(line))

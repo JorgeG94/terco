@@ -28,12 +28,25 @@
 ! `release`); the device copy is the one used, the host copy is never read. A kernel gets an array only as an
 ! explicit-shape dummy of a `kernel_*` routine. A stored vector is addressed with default integers: n above
 ! 2^31-1 is refused by `init`.
+!
+! HOST HISTORY (`init(..., host=.true.)`, size >= 2), trc_rccsd_diis's scheme on this vector: `vec`, `err` and
+! `comb` live on the host, page-locked (`rccsd_diis_pin`), and a column is on the device only while it is used. A
+! push maps the next slot's error and vector columns, computes the step and the packed new amplitudes into them
+! with the same kernels, copies them up and unmaps them; each older error column comes down in turn for its dot
+! with the new one. The extrapolation is one host GEMV over the contiguous columns into `comb`, which goes down and
+! is unpacked by the same kernels. Device bytes: two columns and the partials, 8 (2 n + 5 npart + size), instead
+! of 8 ((2 size + 1) n + 5 npart + size). `step_max` and `step_norm2` are bitwise those of the device history; B
+! and the weights are equal to round-off, and the extrapolated amplitudes differ at round-off (host GEMV against
+! cuBLAS). The driver (trc_uccsd_driver) chooses it when the device history would take more than
+! RCCSD_DIIS_FREE_FRACTION of the free device memory.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_diis
    use pic_types, only: dp, int64
    use trc_uccsd_inter, only: trc_uccsd_amps_t
-   use trc_rccsd_diis, only: rccsd_diis_solve
+   use trc_rccsd_diis, only: rccsd_diis_solve, rccsd_diis_pin, rccsd_diis_unpin
+   use pic_blas_interfaces, only: pic_gemv
+   use pic_logger, only: global_logger
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
@@ -61,11 +74,13 @@ module trc_uccsd_diis
       integer :: restarts = 0
       integer :: npart = 0
       logical :: finite = .true.       !! the last pushed step was finite
+      logical :: host = .false.        !! the history lives on the host, a column on the device only while used (header)
+      logical :: pinned = .false.      !! err, vec and comb of a host history are page-locked
       real(dp) :: step_max = 0.0_dp    !! max |e| of the last pushed step, over the full blocks
       real(dp) :: step_norm2 = 0.0_dp  !! ||e||_2 of the last pushed step
       real(dp), allocatable :: vec(:, :)      !! (n, size) new amplitudes, only when size >= 2
       real(dp), allocatable :: err(:, :)      !! (n, max(size, 1)) steps new - old
-      real(dp), allocatable :: comb(:)        !! (n) the extrapolation, only when size >= 2
+      real(dp), allocatable :: comb(:)        !! (n) the extrapolation, only when size >= 2 (host history: on the host)
       real(dp), allocatable :: part(:, :)     !! (npart, NBLOCK) partial maxima of the last step
       real(dp), allocatable :: coef(:)        !! (max(size, 1)) extrapolation weights, by slot
       real(dp), allocatable :: overlap(:, :)  !! (size, size) host only: <e_i, e_j> by slot
@@ -92,29 +107,39 @@ contains
       n = oa*va + ob*vb + (oa*(oa - 1)/2)*(va*(va - 1)/2) + (ob*(ob - 1)/2)*(vb*(vb - 1)/2) + oa*ob*va*vb
    end function stored_length
 
-   pure function uccsd_diis_history_bytes(noa, nva, nob, nvb, size) result(bytes)
-      !! Device bytes of the history (MEMORY in the module header)
+   pure function uccsd_diis_history_bytes(noa, nva, nob, nvb, size, host) result(bytes)
+      !! Device bytes of the history (MEMORY in the module header); with `host` (default false) those of the host
+      !! history, which maps two columns at a time (HOST HISTORY)
       integer, intent(in) :: noa, nva, nob, nvb, size
+      logical, intent(in), optional :: host
       integer(int64) :: bytes
       integer(int64) :: n, npart
+      logical :: on_host
 
+      on_host = .false.
+      if (present(host)) on_host = host .and. size >= 2
       n = stored_length(noa, nva, nob, nvb)
       npart = max(1_int64, (max(int(noa, int64)*nob*nva*nvb, int(noa, int64)**2*nva**2, int(nob, int64)**2*nvb**2) + &
                             CHUNK - 1)/CHUNK)
-      if (size >= 2) then
+      if (on_host) then
+         bytes = 8_int64*(2*n + NBLOCK*npart + size)
+      else if (size >= 2) then
          bytes = 8_int64*(2*n*size + n + NBLOCK*npart + size)
       else
          bytes = 8_int64*(n + NBLOCK*npart + 1)
       end if
    end function uccsd_diis_history_bytes
 
-   subroutine diis_init(this, noa, nva, nob, nvb, size)
-      !! A history of `size` entries for amplitudes of these dimensions; `status` says why when it does not fit
+   subroutine diis_init(this, noa, nva, nob, nvb, size, host)
+      !! A history of `size` entries for amplitudes of these dimensions; `status` says why when it does not fit.
+      !! `host` (default false) keeps it on the host (HOST HISTORY in the module header); below size 2 it is ignored
       class(trc_uccsd_diis_t), intent(inout) :: this
       integer, intent(in) :: noa, nva, nob, nvb, size
+      logical, intent(in), optional :: host
 
       integer(int64) :: n, nmax
       integer :: nslot
+      logical :: on_host
 
       call this%release()
       call this%status%clear()
@@ -124,8 +149,11 @@ contains
                               " elements exceeds 2^31-1")
          return
       end if
-      if (.not. device_memory_fits(this%status, "trc_uccsd_diis: the DIIS history ("//to_string(size)//" entries)", &
-                                   uccsd_diis_history_bytes(noa, nva, nob, nvb, size), &
+      on_host = .false.
+      if (present(host)) on_host = host .and. size >= 2
+      if (.not. device_memory_fits(this%status, "trc_uccsd_diis: the DIIS history ("//to_string(size)//" entries"// &
+                                   trim(merge(", on the host", "            ", on_host))//")", &
+                                   uccsd_diis_history_bytes(noa, nva, nob, nvb, size, on_host), &
                                    hint="ask for a shorter DIIS history (diis_size)")) return
       this%noa = noa
       this%nob = nob
@@ -141,6 +169,37 @@ contains
       this%npart = int(max(1_int64, (nmax + CHUNK - 1)/CHUNK))
       this%size = size
       nslot = max(size, 1)
+      this%nstored = 0
+      this%newest = 0
+      this%restarts = 0
+      this%host = on_host
+      if (on_host) then
+         ! the ring on the host, zeroed now (a copy into host memory never written is slow on GH200) and page-locked;
+         ! only the partials and the weights stay mapped
+         allocate (this%err(this%n, size), this%vec(this%n, size), this%comb(this%n), this%overlap(size, size))
+         allocate (this%part(this%npart, NBLOCK), this%coef(size))
+         this%err = 0.0_dp
+         this%vec = 0.0_dp
+         this%comb = 0.0_dp
+         this%overlap = 0.0_dp
+         this%part = 0.0_dp
+         this%coef = 0.0_dp
+         this%pinned = rccsd_diis_pin(this%err, n*size)
+         if (this%pinned) then
+            this%pinned = rccsd_diis_pin(this%vec, n*size)
+            if (this%pinned) then
+               this%pinned = rccsd_diis_pin(this%comb, n)
+               if (.not. this%pinned) call rccsd_diis_unpin(this%vec)
+            end if
+            if (.not. this%pinned) call rccsd_diis_unpin(this%err)
+         end if
+#ifdef TRC_DEVICE
+         if (.not. this%pinned) call global_logger%warning("trc_uccsd_diis: page-locking the host DIIS history "// &
+                                                           "failed; it stays pageable, and its copies can be slow")
+#endif
+         !$acc enter data copyin(this%part, this%coef)
+         return
+      end if
       allocate (this%err(this%n, nslot), this%part(this%npart, NBLOCK), this%coef(nslot))
       this%err = 0.0_dp
       this%part = 0.0_dp
@@ -153,15 +212,22 @@ contains
          this%overlap = 0.0_dp
          !$acc enter data copyin(this%vec, this%comb)
       end if
-      this%nstored = 0
-      this%newest = 0
-      this%restarts = 0
    end subroutine diis_init
 
    subroutine diis_release(this)
       !! Frees the history, both copies; safe on an empty type
       class(trc_uccsd_diis_t), intent(inout) :: this
 
+      if (this%host) then
+         ! nothing of the ring is mapped between calls
+         if (this%pinned) then
+            call rccsd_diis_unpin(this%err)
+            call rccsd_diis_unpin(this%vec)
+            call rccsd_diis_unpin(this%comb)
+         end if
+         !$acc exit data delete(this%part, this%coef)
+         deallocate (this%err, this%vec, this%comb, this%overlap, this%part, this%coef)
+      end if
       if (allocated(this%vec)) then
          !$acc exit data delete(this%vec, this%comb)
          deallocate (this%vec, this%comb, this%overlap)
@@ -170,6 +236,8 @@ contains
          !$acc exit data delete(this%err, this%part, this%coef)
          deallocate (this%err, this%part, this%coef)
       end if
+      this%host = .false.
+      this%pinned = .false.
       this%n = 0
       this%size = 0
       this%nstored = 0
@@ -221,7 +289,7 @@ contains
       type(trc_uccsd_amps_t), intent(in) :: old, new
       logical, intent(in) :: keep
 
-      integer :: slot, i, other, oa, ob, va, vb
+      integer :: slot, i, other
       real(dp) :: ee, dot
 
       call this%status%clear()
@@ -229,24 +297,13 @@ contains
       this%step_max = huge(1.0_dp)
       this%step_norm2 = huge(1.0_dp)
       if (.not. diis_ready(this, old, new)) return
+      if (this%host) then
+         call push_host(this, la, old, new, keep)
+         return
+      end if
       slot = 1
       if (keep .and. this%size >= 2) slot = modulo(this%newest, this%size) + 1
-      oa = this%noa
-      ob = this%nob
-      va = this%nva
-      vb = this%nvb
-      call kernel_diff(oa*va, old%t1a, new%t1a, this%err(this%off(1) + 1, slot))
-      call kernel_diff(ob*vb, old%t1b, new%t1b, this%err(this%off(2) + 1, slot))
-      call kernel_step_same(oa, va, old%t2aa, new%t2aa, this%err(this%off(3) + 1, slot))
-      call kernel_step_same(ob, vb, old%t2bb, new%t2bb, this%err(this%off(4) + 1, slot))
-      call kernel_diff(oa*ob*va*vb, old%t2ab, new%t2ab, this%err(this%off(5) + 1, slot))
-      call kernel_chunk_max_diff(oa*va, this%npart, old%t1a, new%t1a, this%part(1, 1))
-      call kernel_chunk_max_diff(ob*vb, this%npart, old%t1b, new%t1b, this%part(1, 2))
-      call kernel_chunk_max_diff(oa*oa*va*va, this%npart, old%t2aa, new%t2aa, this%part(1, 3))
-      call kernel_chunk_max_diff(ob*ob*vb*vb, this%npart, old%t2bb, new%t2bb, this%part(1, 4))
-      call kernel_chunk_max_diff(oa*ob*va*vb, this%npart, old%t2ab, new%t2ab, this%part(1, 5))
-      ee = la%dot(this%n, this%err(1, slot), this%err(1, slot))
-      !$acc update self(this%part)
+      call measure_step(this, la, old, new, this%err(1, slot), ee)
       ! A NaN makes `ee` NaN and an infinity or an overflow makes it huge: neither compares <= huge
       this%finite = ee <= huge(1.0_dp) .and. ee >= 0.0_dp
       if (.not. this%finite) then
@@ -257,11 +314,7 @@ contains
       this%step_max = maxval(this%part)
       if (.not. keep .or. this%size < 2) return
 
-      call kernel_copy(oa*va, new%t1a, this%vec(this%off(1) + 1, slot))
-      call kernel_copy(ob*vb, new%t1b, this%vec(this%off(2) + 1, slot))
-      call kernel_pack_same(oa, va, new%t2aa, this%vec(this%off(3) + 1, slot))
-      call kernel_pack_same(ob, vb, new%t2bb, this%vec(this%off(4) + 1, slot))
-      call kernel_copy(oa*ob*va*vb, new%t2ab, this%vec(this%off(5) + 1, slot))
+      call pack_vector(this, new, this%vec(1, slot))
       this%newest = slot
       if (this%nstored < this%size) this%nstored = this%nstored + 1
       do i = 1, this%nstored
@@ -275,6 +328,122 @@ contains
          this%overlap(other, slot) = dot
       end do
    end subroutine diis_push
+
+   subroutine measure_step(this, la, old, new, e, ee)
+      !! e = the stored form of new - old (module header), the partial maxima of the full step and ee = <e, e>; `e` is
+      !! one device-mapped column (its first element)
+      type(trc_uccsd_diis_t), intent(inout) :: this
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_uccsd_amps_t), intent(in) :: old, new
+      real(dp), intent(inout) :: e(*)
+      real(dp), intent(out) :: ee
+
+      integer :: oa, ob, va, vb
+
+      oa = this%noa
+      ob = this%nob
+      va = this%nva
+      vb = this%nvb
+      call kernel_diff(oa*va, old%t1a, new%t1a, e(this%off(1) + 1))
+      call kernel_diff(ob*vb, old%t1b, new%t1b, e(this%off(2) + 1))
+      call kernel_step_same(oa, va, old%t2aa, new%t2aa, e(this%off(3) + 1))
+      call kernel_step_same(ob, vb, old%t2bb, new%t2bb, e(this%off(4) + 1))
+      call kernel_diff(oa*ob*va*vb, old%t2ab, new%t2ab, e(this%off(5) + 1))
+      call kernel_chunk_max_diff(oa*va, this%npart, old%t1a, new%t1a, this%part(1, 1))
+      call kernel_chunk_max_diff(ob*vb, this%npart, old%t1b, new%t1b, this%part(1, 2))
+      call kernel_chunk_max_diff(oa*oa*va*va, this%npart, old%t2aa, new%t2aa, this%part(1, 3))
+      call kernel_chunk_max_diff(ob*ob*vb*vb, this%npart, old%t2bb, new%t2bb, this%part(1, 4))
+      call kernel_chunk_max_diff(oa*ob*va*vb, this%npart, old%t2ab, new%t2ab, this%part(1, 5))
+      ee = la%dot(this%n, e, e)
+      !$acc update self(this%part)
+   end subroutine measure_step
+
+   subroutine pack_vector(this, new, v)
+      !! v = the stored form of the amplitudes `new` (module header); `v` is one device-mapped column (its first element)
+      type(trc_uccsd_diis_t), intent(in) :: this
+      type(trc_uccsd_amps_t), intent(in) :: new
+      real(dp), intent(inout) :: v(*)
+
+      integer :: oa, ob, va, vb
+
+      oa = this%noa
+      ob = this%nob
+      va = this%nva
+      vb = this%nvb
+      call kernel_copy(oa*va, new%t1a, v(this%off(1) + 1))
+      call kernel_copy(ob*vb, new%t1b, v(this%off(2) + 1))
+      call kernel_pack_same(oa, va, new%t2aa, v(this%off(3) + 1))
+      call kernel_pack_same(ob, vb, new%t2bb, v(this%off(4) + 1))
+      call kernel_copy(oa*ob*va*vb, new%t2ab, v(this%off(5) + 1))
+   end subroutine pack_vector
+
+   subroutine unpack_vector(this, v, amps)
+      !! The amplitudes from a stored vector `v` (device-mapped), every element of the full blocks written
+      type(trc_uccsd_diis_t), intent(in) :: this
+      real(dp), intent(in) :: v(*)
+      type(trc_uccsd_amps_t), intent(inout) :: amps
+
+      integer :: oa, ob, va, vb
+
+      oa = this%noa
+      ob = this%nob
+      va = this%nva
+      vb = this%nvb
+      call kernel_copy(oa*va, v(this%off(1) + 1), amps%t1a)
+      call kernel_copy(ob*vb, v(this%off(2) + 1), amps%t1b)
+      call kernel_unpack_same(oa, va, v(this%off(3) + 1), amps%t2aa)
+      call kernel_unpack_same(ob, vb, v(this%off(4) + 1), amps%t2bb)
+      call kernel_copy(oa*ob*va*vb, v(this%off(5) + 1), amps%t2ab)
+   end subroutine unpack_vector
+
+   subroutine push_host(this, la, old, new, keep)
+      !! `push` with the history on the host (HOST HISTORY in the module header): the next slot's columns are mapped,
+      !! filled and measured by the same kernels, copied up and unmapped; each older error comes down for its dot
+      type(trc_uccsd_diis_t), intent(inout) :: this
+      type(trc_linalg_t), intent(in) :: la
+      type(trc_uccsd_amps_t), intent(in) :: old, new
+      logical, intent(in) :: keep
+
+      integer :: slot, i, other
+      real(dp) :: ee, dot
+
+      ! the slot the entry would take; before the first kept push it is free, after it `keep` stays true
+      slot = modulo(this%newest, this%size) + 1
+      !$acc enter data create(this%err(:, slot), this%vec(:, slot))
+      call measure_step(this, la, old, new, this%err(1, slot), ee)
+      this%finite = ee <= huge(1.0_dp) .and. ee >= 0.0_dp
+      if (.not. this%finite .or. .not. keep) then
+         ! the host columns were not written: a refused or unkept step leaves the ring as it was
+         !$acc exit data delete(this%err(:, slot), this%vec(:, slot))
+         if (.not. this%finite) then
+            call this%status%set(ERROR_VALIDATION, "trc_uccsd_diis: the amplitude step is not finite")
+         else
+            this%step_norm2 = sqrt(ee)
+            this%step_max = maxval(this%part)
+         end if
+         return
+      end if
+      this%step_norm2 = sqrt(ee)
+      this%step_max = maxval(this%part)
+      call pack_vector(this, new, this%vec(1, slot))
+      !$acc exit data copyout(this%vec(:, slot))
+      !$acc update self(this%err(:, slot))
+      this%newest = slot
+      if (this%nstored < this%size) this%nstored = this%nstored + 1
+      do i = 1, this%nstored
+         other = slot_of_age(this, i)
+         if (other == slot) then
+            dot = ee
+         else
+            !$acc enter data copyin(this%err(:, other))
+            dot = la%dot(this%n, this%err(1, slot), this%err(1, other))
+            !$acc exit data delete(this%err(:, other))
+         end if
+         this%overlap(slot, other) = dot
+         this%overlap(other, slot) = dot
+      end do
+      !$acc exit data delete(this%err(:, slot))
+   end subroutine push_host
 
    subroutine diis_next(this, la, new, amps, extrapolated)
       !! The next iterate, into `amps`: the DIIS combination of the history when it holds two entries or more and its
@@ -309,14 +478,18 @@ contains
             do i = 1, m
                this%coef(slot_of_age(this, i)) = weights(i)
             end do
-            !$acc update device(this%coef)
             ! slots 1..nstored are exactly the ones in use (a ring fills them in order before it wraps)
-            call la%gemm("N", "N", this%n, 1, m, 1.0_dp, this%vec, this%n, this%coef, m, 0.0_dp, this%comb, this%n)
-            call kernel_copy(oa*va, this%comb(this%off(1) + 1), amps%t1a)
-            call kernel_copy(ob*vb, this%comb(this%off(2) + 1), amps%t1b)
-            call kernel_unpack_same(oa, va, this%comb(this%off(3) + 1), amps%t2aa)
-            call kernel_unpack_same(ob, vb, this%comb(this%off(4) + 1), amps%t2bb)
-            call kernel_copy(oa*ob*va*vb, this%comb(this%off(5) + 1), amps%t2ab)
+            if (this%host) then
+               ! one host GEMV over the contiguous columns (threaded where the host BLAS is), then down and unpacked
+               call pic_gemv(this%vec(:, 1:m), this%coef(1:m), this%comb, alpha=1.0_dp, beta=0.0_dp)
+               !$acc enter data copyin(this%comb)
+               call unpack_vector(this, this%comb, amps)
+               !$acc exit data delete(this%comb)
+            else
+               !$acc update device(this%coef)
+               call la%gemm("N", "N", this%n, 1, m, 1.0_dp, this%vec, this%n, this%coef, m, 0.0_dp, this%comb, this%n)
+               call unpack_vector(this, this%comb, amps)
+            end if
             extrapolated = .true.
          else
             this%restarts = this%restarts + 1

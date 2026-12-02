@@ -38,7 +38,9 @@ module trc_uccsd_driver
    !!   + sum over the spins (2 o^2 + 5 o v) P + 2 o P max(o, v)      the dressing (trc_uccsd_dress), roughly
    !!   + 2 vmax nch P + 2 vmax^2 nch^2 + omax^2 nch^2                 the ladder's blocks at chunk nch (trc_uccsd_ladder)
    !!   + (2 size + 1) n_diis                                          the DIIS history (trc_uccsd_diis),
-   !!       n_diis = oa va + ob vb + oa(oa-1)/2 va(va-1)/2 + ob(ob-1)/2 vb(vb-1)/2 + oa ob va vb (same spin packed)
+   !!       n_diis = oa va + ob vb + oa(oa-1)/2 va(va-1)/2 + ob(ob-1)/2 vb(vb-1)/2 + oa ob va vb (same spin packed);
+   !!       2 n_diis when the history is on the host (`diis_host`, or when (2 size + 1) n_diis passes
+   !!       RCCSD_DIIS_FREE_FRACTION of the free device memory at that point, as in trc_rccsd_driver)
    !!
    !! Nothing with three or four virtual indices is held (the ladder dresses b_vv a chunk at a time). Each part is
    !! checked with `device_memory_fits` before it is allocated, in this order; too little memory is a refusal with a
@@ -55,11 +57,12 @@ module trc_uccsd_driver
    use pic_strings, only: to_string
    use trc_step_table, only: step_table_t
    use trc_linalg, only: trc_linalg_t
-   use trc_device_memory, only: device_memory_set_cap
+   use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
    use trc_uccsd_ints, only: trc_uccsd_ints_t, UCCSD_ALPHA, UCCSD_BETA
    use trc_uccsd_inter, only: trc_uccsd_amps_t, uccsd_inter_energy, uccsd_inter_mp2_guess
    use trc_uccsd_update, only: trc_uccsd_update_t, UCCSD_STEP_NAME, UCCSD_ST_DIIS, UCCSD_ST_ENERGY, UCCSD_ST_DRESS
-   use trc_uccsd_diis, only: trc_uccsd_diis_t
+   use trc_uccsd_diis, only: trc_uccsd_diis_t, uccsd_diis_history_bytes
+   use trc_rccsd_diis, only: RCCSD_DIIS_FREE_FRACTION
    implicit none
    private
 
@@ -74,6 +77,9 @@ module trc_uccsd_driver
       integer :: max_iterations = 100
       integer :: diis_size = 8                !! history length; 0 or 1 is no DIIS
       integer :: diis_start = 1               !! first iteration whose step enters the history
+      logical :: diis_host = .false.
+      !! force the DIIS history onto the host; else it goes there only when it does not fit in RCCSD_DIIS_FREE_FRACTION
+      !! of the free device memory (trc_uccsd_diis, HOST HISTORY)
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory every size check of the run sees, in bytes (trc_device_memory)
       integer :: ladder_chunk = 0
@@ -96,6 +102,7 @@ module trc_uccsd_driver
       integer :: nfrozen = 0             !! frozen orbitals per spin
       integer :: ladder_chunk = 0        !! the ladders' chunk that ran
       integer :: diis_restarts = 0
+      logical :: diis_host = .false.     !! the DIIS history was kept on the host (trc_uccsd_diis, HOST HISTORY)
       real(dp) :: e_mp2 = 0.0_dp         !! the UMP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp        !! e_singles + e_doubles at the last (finite) iterate
       real(dp) :: e_singles = 0.0_dp
@@ -245,6 +252,8 @@ contains
 
       integer :: oa, va, ob, vb
       real(dp) :: e_start, e_aa, e_bb, e_ab
+      integer(int64) :: need, free
+      logical :: diis_host
 
       go = .false.
       oa = state%result%noa
@@ -277,7 +286,22 @@ contains
          return
       end if
       state%result%ladder_chunk = work%upd%lad%nch
-      call work%diis%init(oa, va, ob, vb, opts%diis_size)
+      ! the history on the host when it does not fit in RCCSD_DIIS_FREE_FRACTION of the free device memory (after the
+      ! amplitudes and the update took theirs), or when asked: trc_rccsd_driver's rule
+      need = uccsd_diis_history_bytes(oa, va, ob, vb, opts%diis_size)
+      free = device_memory_free_bytes()
+      diis_host = opts%diis_host
+      if (.not. diis_host .and. free > 0 .and. opts%diis_size >= 2) then
+         if (real(need, dp) > RCCSD_DIIS_FREE_FRACTION*real(free, dp)) then
+            diis_host = .true.
+            call global_logger%warning("trc_uccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
+                                       " GB) does not fit in "//to_string(nint(100*RCCSD_DIIS_FREE_FRACTION))// &
+                                       "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
+                                       " GB): kept on the host")
+         end if
+      end if
+      call work%diis%init(oa, va, ob, vb, opts%diis_size, host=diis_host)
+      state%result%diis_host = work%diis%host
       if (work%diis%status%has_error()) then
          call refuse(state%result, work%diis%status%get_message())
          return

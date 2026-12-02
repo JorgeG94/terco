@@ -20,7 +20,10 @@ module check_uccsd_run_suite
    !!   - the dressed factors btoo and btvo against the direct transformation (1 - T^T) B (1 + T) of the oracle;
    !!   - the three ladders against host loops over the directly dressed b_vv, at chunks 0 (default), 1 and 5;
    !!   - the iteration cap and a NaN start, each reported as not converged;
-   !!   - the refusals under the capped free-memory hook, at the amplitudes and at the update.
+   !!   - the refusals under the capped free-memory hook, at the amplitudes and at the update;
+   !!   - the bytes the update and the DIIS history ask the device for are those of the arrays they map, and the
+   !!     DIIS history on the host (forced, and chosen by the driver under a cap the device history does not fit)
+   !!     converges to the device history's energy in as many iterations.
    !! And water (closed shell) through the unrestricted types with the RHF orbitals for both spins: one update
    !! from the MP2 guess and a nonzero t1 equals the restricted update (t2ab = t2, t1a = t1b = t1,
    !! t2aa = t2bb = t2 - t2(i,j,b,a)), and the converged energy equals the restricted one.
@@ -37,7 +40,9 @@ module check_uccsd_run_suite
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_run
    use trc_uccsd_ints, only: trc_uccsd_ints_t, trc_uccsd_ints_options_t, UCCSD_ALPHA, UCCSD_BETA
    use trc_uccsd_inter, only: trc_uccsd_amps_t, uccsd_inter_energy, uccsd_inter_mp2_guess
-   use trc_uccsd_update, only: trc_uccsd_update_t
+   use trc_uccsd_update, only: trc_uccsd_update_t, uccsd_update_bytes
+   use trc_uccsd_diis, only: trc_uccsd_diis_t, uccsd_diis_history_bytes
+   use trc_uccsd_dress, only: trc_uccsd_dspin_t
    use trc_uccsd_ladder, only: trc_uccsd_ladder_t, uccsd_ladder_same, uccsd_ladder_mixed
    use trc_uccsd_driver, only: trc_uccsd_options_t, trc_uccsd_state_t, trc_uccsd_solve
    use trc_uccsd_triples, only: uccsd_triples_run
@@ -68,6 +73,8 @@ module check_uccsd_run_suite
    logical :: ok_case(NCASE, NUMOL)
    character(len=700) :: msg_case(NCASE, NUMOL)
    logical :: ok_dress = .false., ok_ladder = .false., ok_fail = .false., ok_memory = .false., ok_closed = .false.
+   logical :: ok_host = .false.
+   character(len=900) :: msg_host = "not run"
    character(len=700) :: msg_dress = "not run", msg_ladder = "not run", msg_fail = "not run", msg_memory = "not run", &
                          msg_closed = "not run"
 
@@ -95,6 +102,7 @@ contains
                   new_unittest("nh2: three ladders vs host loops, any chunk", ladders), &
                   new_unittest("nh2: iteration cap and NaN start are not converged", failures), &
                   new_unittest("nh2: refusals under the free-memory cap", memory), &
+                  new_unittest("nh2: memory formulas and the DIIS history on the host", host_diis), &
                   new_unittest("water closed shell: unrestricted = restricted", closed_shell) &
                   ]
    end subroutine collect_check_uccsd_run
@@ -198,6 +206,12 @@ contains
       call ensure_computed()
       call check(error, ok_memory, trim(msg_memory))
    end subroutine memory
+
+   subroutine host_diis(error)
+      type(error_type), allocatable, intent(out) :: error
+      call ensure_computed()
+      call check(error, ok_host, trim(msg_host))
+   end subroutine host_diis
 
    subroutine closed_shell(error)
       type(error_type), allocatable, intent(out) :: error
@@ -482,6 +496,7 @@ contains
       if (im == 1) then
          call failure_case(ints, la, st_diis)
          call memory_case(ints, la)
+         call host_diis_case(ints, la, st_diis%result%e_ccsd, st_diis%result%iterations)
       end if
       call st_diis%release()
       call amps%release()
@@ -704,6 +719,98 @@ contains
       msg_fail = "nh2: cap of 2 iterations: "//m_cap//" | NaN in t2aa(1,2,1,2) of the start: "//m_nan
       call say(ok_fail, trim(msg_fail))
    end subroutine failure_case
+
+   subroutine host_diis_case(ints, la, e_device, it_device)
+      !! The device bytes `uccsd_update_bytes` and `uccsd_diis_history_bytes` give are those of the arrays mapped;
+      !! the DIIS history on the host, forced and under a cap that refuses the device history, gives the device
+      !! history's converged energy (`e_device`, `it_device` iterations, tight options) in as many iterations
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: e_device
+      integer, intent(in) :: it_device
+
+      type(trc_uccsd_update_t) :: upd
+      type(trc_uccsd_diis_t) :: dh
+      type(trc_uccsd_state_t) :: st
+      type(trc_uccsd_options_t) :: opts
+      integer :: oa, va, ob, vb, np, s
+      integer(int64) :: mapped, amps_bytes, cap, dev_need, host_need
+      logical :: ok_upd, ok_dev, ok_hst, ok_forced, ok_capped
+      character(len=:), allocatable :: m_forced, m_capped
+
+      oa = ints%spin(UCCSD_ALPHA)%no
+      va = ints%spin(UCCSD_ALPHA)%nv
+      ob = ints%spin(UCCSD_BETA)%no
+      vb = ints%spin(UCCSD_BETA)%nv
+      np = ints%naux
+      ! the update at ladder chunk 2: s1..s4, wo1, wo2, every array of the dressing and of the ladder
+      call upd%init(ints, 2, 0_int64)
+      mapped = size(upd%s1, kind=int64) + size(upd%s2, kind=int64) + size(upd%s3, kind=int64) + &
+               size(upd%s4, kind=int64) + size(upd%wo1, kind=int64) + size(upd%wo2, kind=int64) + &
+               size(upd%dr%ztot, kind=int64) + size(upd%dr%pa, kind=int64) + size(upd%dr%pb, kind=int64) + &
+               size(upd%lad%rowf, kind=int64) + size(upd%lad%colf, kind=int64) + size(upd%lad%cbuf, kind=int64) + &
+               size(upd%lad%w2, kind=int64) + size(upd%lad%taus, kind=int64)
+      do s = 1, 2
+         mapped = mapped + dspin_doubles(upd%dr%spin(s))
+      end do
+      ok_upd = 8_int64*mapped == uccsd_update_bytes(oa, va, ob, vb, np, upd%lad%nch) .and. upd%lad%nch == 2
+      call upd%release()
+      ! the history on the device (err, vec, comb, the partials, the weights) and on the host (two columns mapped)
+      call dh%init(oa, va, ob, vb, 8)
+      mapped = size(dh%err, kind=int64) + size(dh%vec, kind=int64) + size(dh%comb, kind=int64) + &
+               size(dh%part, kind=int64) + size(dh%coef, kind=int64)
+      ok_dev = 8_int64*mapped == uccsd_diis_history_bytes(oa, va, ob, vb, 8) .and. .not. dh%host
+      call dh%init(oa, va, ob, vb, 8, host=.true.)
+      mapped = 2_int64*dh%n + size(dh%part, kind=int64) + size(dh%coef, kind=int64)
+      ok_hst = 8_int64*mapped == uccsd_diis_history_bytes(oa, va, ob, vb, 8, host=.true.) .and. dh%host .and. &
+               size(dh%vec, 2) == 8
+      call dh%release()
+
+      ! forced onto the host
+      opts = tight_options()
+      opts%diis_host = .true.
+      call trc_uccsd_solve(ints, opts, la, st)
+      ok_forced = st%result%converged .and. st%result%diis_host .and. st%result%iterations == it_device .and. &
+                  abs(st%result%e_ccsd - e_device) < TOL_HOST
+      m_forced = "forced: diis_host "//merge("T", "F", st%result%diis_host)//", "//to_string(st%result%iterations)// &
+                 " iterations, E - E(device history) "//to_string(st%result%e_ccsd - e_device, "es9.2")
+      call st%release()
+      ! a cap every other part fits and the device history does not (refused before the host history existed):
+      ! the driver keeps it on the host
+      amps_bytes = 8_int64*(int(oa, int64)*va + int(ob, int64)*vb + int(oa, int64)**2*va**2 + &
+                            int(oa, int64)*ob*va*vb + int(ob, int64)**2*vb**2)
+      host_need = uccsd_diis_history_bytes(oa, va, ob, vb, 8, host=.true.)
+      dev_need = uccsd_diis_history_bytes(oa, va, ob, vb, 8)
+      cap = max(amps_bytes, uccsd_update_bytes(oa, va, ob, vb, np, 1), host_need) + 1024_int64
+      opts = tight_options()
+      opts%ladder_chunk = 1
+      opts%device_free_cap = cap
+      call trc_uccsd_solve(ints, opts, la, st)
+      ok_capped = dev_need > cap .and. .not. st%result%refused .and. st%result%converged .and. st%result%diis_host &
+                  .and. st%result%iterations == it_device .and. abs(st%result%e_ccsd - e_device) < TOL_HOST
+      m_capped = "cap "//to_string(cap)//" bytes (device history "//to_string(dev_need)//"): refused "// &
+                 merge("T", "F", st%result%refused)//", diis_host "//merge("T", "F", st%result%diis_host)//", "// &
+                 to_string(st%result%iterations)//" iterations, E - E(device history) "// &
+                 to_string(st%result%e_ccsd - e_device, "es9.2")//" "//trim(st%result%message)
+      call st%release()
+      ok_host = ok_upd .and. ok_dev .and. ok_hst .and. ok_forced .and. ok_capped
+      msg_host = "nh2: update bytes = mapped "//merge("T", "F", ok_upd)//"; device history bytes = mapped "// &
+                 merge("T", "F", ok_dev)//"; host history bytes = mapped "//merge("T", "F", ok_hst)//" | "// &
+                 m_forced//" | "//m_capped
+      call say(ok_host, trim(msg_host))
+   end subroutine host_diis_case
+
+   function dspin_doubles(d) result(n)
+      !! The doubles of every array of one spin's dressing
+      type(trc_uccsd_dspin_t), intent(in) :: d
+      integer(int64) :: n
+
+      n = size(d%goo, kind=int64) + size(d%btoo, kind=int64) + size(d%btvo, kind=int64) + size(d%gvo, kind=int64) + &
+          size(d%x, kind=int64) + size(d%ut, kind=int64) + size(d%bovp, kind=int64) + size(d%z, kind=int64) + &
+          size(d%bz_ov, kind=int64) + size(d%fov, kind=int64) + size(d%foo, kind=int64) + size(d%fvv, kind=int64) + &
+          size(d%fvo, kind=int64) + size(d%fbar_oo, kind=int64) + size(d%fbar_vv, kind=int64) + &
+          size(d%m_oo, kind=int64)
+   end function dspin_doubles
 
    subroutine memory_case(ints, la)
       !! Too little free device memory is a refusal with a message, at the amplitudes and at the update
