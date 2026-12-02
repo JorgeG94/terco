@@ -17,7 +17,10 @@ module rccsd_exch_cases
    !!   DIIS / upper  a NON-symmetric tensor: slab_to_diis_seg (slab and its transpose) equals the REAL DIIS pack
    !!                 (`rccsd_diis_pack`) at the rank's positions, t2 part; diis_seg_to_slab (diagonal 1/2) plus its
    !!                 transpose rebuilds the pair average 0.5 (x + x'), bitwise; and a scattered upper segment with
-   !!                 upper_seg_to_slab plus the transpose rebuilds a symmetric tensor from its own segment alone
+   !!                 upper_seg_to_slab plus the transpose rebuilds a symmetric tensor from its own segment alone;
+   !!                 slab_to_diis_seg with offscale sqrt(2) equals the REAL DIIS error pack (`rccsd_diis_pack_err`); and
+   !!                 packed_upper_add (twice, diagonal 1/2) plus the transpose is twice the symmetric tensor of a packed
+   !!                 vector, bitwise
    !!   seg allgather every rank's COMPACT segment, a pure function of (rank, position), in either packing, gathered into
    !!                 the whole vector on every rank: bitwise the function at every position (rank 0's t1 block included);
    !!                 after a scatter of root's vector, a gather gives root's vector back everywhere. Both also on an
@@ -41,10 +44,10 @@ module rccsd_exch_cases
    use trc_rccsd_layout, only: rccsd_layout_ring_holder
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, &
                              rccsd_exch_packed_allgather, rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed, &
-                             rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, &
+                             rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, rccsd_exch_packed_upper_add, &
                              rccsd_exch_upper_seg_to_slab, RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
    use trc_rccsd_xfer, only: rccsd_xfer_pack
-   use trc_rccsd_diis, only: rccsd_diis_pack
+   use trc_rccsd_diis, only: rccsd_diis_pack, rccsd_diis_pack_err
    implicit none
    private
    public :: run_all
@@ -485,7 +488,7 @@ contains
       integer(int32), intent(inout) :: nbad
 
       real(dp), allocatable :: full(:, :, :, :), slab(:, :, :, :), tslab(:, :, :, :), lo(:, :, :, :), tlo(:, :, :, :)
-      real(dp), allocatable :: a1(:), vref(:), seg(:)
+      real(dp), allocatable :: a1(:), vref(:), seg(:), verr(:), seg2(:), z2(:, :, :, :)
       integer :: o, v, r, c, nov, i, j, a, b, k
       integer(int64) :: pos, f, l, cc
       type(error_t) :: st
@@ -529,6 +532,33 @@ contains
          end do
       end do
       call report(comm, "slab_to_diis_seg equals the real DIIS pack at the rank's positions (t1 untouched), bitwise", good, nbad)
+      ! the same segment as the ERROR vector (off-diagonal times sqrt(2)): the real DIIS error pack of (old = 0, new = full)
+      allocate (verr(ex%lay%diis_total()), seg2(ex%lay%diis_len(r)), z2(o, o, v, v))
+      z2 = 0.0_dp
+      seg2 = -6.0_dp
+      verr = -1.0_dp
+      !$acc enter data copyin(seg2, z2, verr)
+      call rccsd_exch_slab_to_diis_seg(ex, slab, tslab, seg2, st, offscale=1.4142135623730951_dp)
+      call report(comm, "slab_to_diis_seg (error) status", .not. st%has_error(), nbad)
+      call rccsd_diis_pack_err(o, v, a1, z2, a1, full, verr)
+      !$acc update self(seg2, verr)
+      good = .true.
+      cc = 0
+      do k = 1, 2
+         f = ex%lay%diis_first(r, k)
+         l = ex%lay%diis_last(r, k)
+         do pos = f, l
+            cc = cc + 1
+            if (pos > nov) then
+               if (seg2(cc) /= verr(pos)) good = .false.
+            else
+               if (seg2(cc) /= -6.0_dp) good = .false.
+            end if
+         end do
+      end do
+      call report(comm, "slab_to_diis_seg with offscale sqrt(2) equals the real DIIS error pack, bitwise", good, nbad)
+      !$acc exit data delete(seg2, z2, verr)
+      deallocate (verr, seg2, z2)
       ! DIIS segment -> lower part of the slab (diagonal 1/2), plus its transpose: the pair average
       lo = 5.0_dp
       !$acc enter data copyin(lo) create(tlo)
@@ -585,6 +615,27 @@ contains
          end do
       end do
       call report(comm, "upper segment + transpose rebuilds the symmetric tensor from its own segment, bitwise", good, nbad)
+      ! the whole packed vector (every position valid): packed_upper_add twice onto zero, diagonal 1/2, and the transpose
+      lo = 0.0_dp
+      !$acc update device(lo)
+      call rccsd_exch_packed_upper_add(ex, vref, 0.5_dp, lo, st)
+      call rccsd_exch_packed_upper_add(ex, vref, 0.5_dp, lo, st)
+      call report(comm, "packed_upper_add status", .not. st%has_error(), nbad)
+      call rccsd_exch_transpose(comm, ex, lo, tlo, st)
+      !$acc update self(lo, tlo)
+      good = .true.
+      do c = 1, ex%lay%nb(r)
+         b = ex%lay%global_col(r, c)
+         do a = 1, v
+            do j = 1, o
+               do i = 1, o
+                  if (lo(i, j, a, c) + tlo(i, j, a, c) /= 2.0_dp*sym_val(i + o*(a - 1), j + o*(b - 1))) good = .false.
+               end do
+            end do
+         end do
+      end do
+      call report(comm, "packed_upper_add (twice) + transpose is twice the symmetric tensor of the packed vector, bitwise", &
+                  good, nbad)
       !$acc exit data delete(vref, seg, lo, tlo)
    end subroutine diis_case
 

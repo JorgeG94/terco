@@ -14,6 +14,8 @@ module trc_rccsd_exch
    !!   rccsd_exch_allgather_segments  every rank's COMPACT segment (either packing) to the whole vector on every rank
    !!   rccsd_exch_packed_to_slab   local: the whole packed vector to this rank's slab (the p > q elements from the
    !!   rccsd_exch_slab_to_packed   pair), and the inverse for the p <= q elements of its own segments
+   !!   rccsd_exch_packed_upper_add  local: the upper triangle of the packed columns a rank owns, added to its slab (the diagonal
+   !!                               weighted; the reduced ladder of trc_rccsd_update's slab form)
    !!
    !! THE TWO PATHS. As in trc_rccsd_xfer, whose message layer (`rccsd_xfer_post_array`, `rccsd_xfer_recv_array`, in
    !! MSG_CHUNK pieces) this uses:
@@ -76,7 +78,7 @@ module trc_rccsd_exch
    public :: rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_allgather
    public :: rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed
    public :: rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab
-   public :: rccsd_exch_upper_seg_to_slab
+   public :: rccsd_exch_upper_seg_to_slab, rccsd_exch_packed_upper_add
    public :: RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
 
    integer, parameter :: RCCSD_EXCH_SEG_UPPER = 1  !! the packing of trc_rccsd_xfer: upper triangle p <= q, no t1
@@ -692,23 +694,30 @@ contains
       end if
    end subroutine rccsd_exch_scatter_segments
 
-   subroutine rccsd_exch_slab_to_diis_seg(ex, slab, tslab, seg, status)
+   subroutine rccsd_exch_slab_to_diis_seg(ex, slab, tslab, seg, status, offscale)
       !! Local. The t2 part of this rank's compact DIIS segment from its slab `slab` and the slab's pair transpose
       !! `tslab` (`rccsd_exch_transpose`): for p = (i,a) >= q = (j,b), b in its columns, position
       !! o v + p + (q - 1)(2 o v - q)/2 holds 0.5 (slab(i,j,a,b) + tslab(i,j,a,b)), which is trc_rccsd_diis's
       !! (a2(s) + a2(r))/2 with the partner r = (j,i,b,a) (and a2(s) itself on the diagonal, where 0.5 (x + x) = x).
-      !! The t1 block of rank 0's segment (its first o v elements) is not touched: the caller fills it.
+      !! A slab that is already pair-exact (`rccsd_slab_finish`) is its own transpose: pass it as both. With `offscale`
+      !! the off-diagonal elements (p > q) are multiplied by it after the average: sqrt(2) makes the ERROR vector of
+      !! trc_rccsd_diis (`rccsd_diis_pack_err`), bitwise the same as its packed_step_item; 1 (the default) leaves the
+      !! vector as it was. The t1 block of rank 0's segment (its first o v elements) is not touched: the caller fills it.
       type(trc_rccsd_exch_t), intent(in) :: ex
       real(dp), intent(in), contiguous :: slab(:, :, :, :), tslab(:, :, :, :)
       real(dp), intent(inout), contiguous :: seg(:)
       type(error_t), intent(out) :: status
+      real(dp), intent(in), optional :: offscale
 
       integer :: k
+      real(dp) :: scale
 
       if (ex%lay%no < 1) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
          return
       end if
+      scale = 1.0_dp
+      if (present(offscale)) scale = offscale
       call require_slab(ex, slab, "slab")
       call require_slab(ex, tslab, "tslab")
       call require_length(size(seg, kind=int64), seg_len(ex, RCCSD_EXCH_SEG_DIIS, ex%rank), "the compact DIIS segment")
@@ -716,9 +725,38 @@ contains
          call kernel_slab_to_diis(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
                                   int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
                                   int(ex%lay%nb(ex%rank), int64), seg_off(ex, RCCSD_EXCH_SEG_DIIS, ex%rank, k), &
-                                  size(seg, kind=int64), slab, tslab, seg)
+                                  size(seg, kind=int64), scale, slab, tslab, seg)
       end do
    end subroutine rccsd_exch_slab_to_diis_seg
+
+   subroutine rccsd_exch_packed_upper_add(ex, packed, wdiag, slab, status)
+      !! Local. Adds the upper triangle of a packed vector to this rank's slab: slab(i,j,a,b) += packed(p + q (q - 1)/2)
+      !! for its columns b and p = (i,a) < q = (j,b), `wdiag` times it at p = q, nothing at p > q (the transpose of the
+      !! slab completes it). `packed` is a full-length vector in trc_rccsd_xfer's packing of which only the positions of
+      !! this rank's two blocks are read: what `rccsd_exch_packed_reduce` leaves there. With wdiag = 1/2, slab + its
+      !! transpose holds the whole symmetric tensor of the packed half, the diagonal once.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in), contiguous :: packed(:)
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(inout), contiguous :: slab(:, :, :, :)
+      type(error_t), intent(out) :: status
+
+      integer :: k
+      integer(int64) :: nhalf
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      nhalf = ex%lay%nhalf()
+      call require_slab(ex, slab, "slab")
+      call require_length(size(packed, kind=int64), nhalf, "the packed vector (o v (o v + 1)/2)")
+      do k = 1, 2
+         call kernel_packed_upper_add(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
+                                      int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
+                                      int(ex%lay%nb(ex%rank), int64), nhalf, wdiag, packed, slab)
+      end do
+   end subroutine rccsd_exch_packed_upper_add
 
    subroutine rccsd_exch_diis_seg_to_slab(ex, seg, wdiag, slab, status)
       !! Local. This rank's compact DIIS segment to the lower part of its slab: slab(i,j,a,b) for its columns b is the
@@ -835,25 +873,29 @@ contains
       slab(c) = x
    end subroutine seg_to_slab_item
 
-   subroutine kernel_slab_to_diis(o, v, w, g0, lc0, nbr, off, nseg, slab, tslab, seg)
-      !! seg(tri_pos + off) = 0.5 (slab + tslab) at the elements p >= q of the block b = g0 + y, y = 1 .. w
+   subroutine kernel_slab_to_diis(o, v, w, g0, lc0, nbr, off, nseg, offscale, slab, tslab, seg)
+      !! seg(tri_pos + off) = 0.5 (slab + tslab), times offscale where p > q, at the elements p >= q of the block
+      !! b = g0 + y, y = 1 .. w
       integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, off, nseg
+      real(dp), intent(in) :: offscale
       real(dp), intent(in) :: slab(o*o*v*nbr), tslab(o*o*v*nbr)
       real(dp), intent(inout) :: seg(nseg)
       integer(int64) :: t, nov
 
       nov = o*v
       do concurrent(t=1:o*o*v*w)
-         call slab_to_diis_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, nov, off, nseg, slab, tslab, seg)
+         call slab_to_diis_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, nov, off, nseg, offscale, slab, tslab, seg)
       end do
    end subroutine kernel_slab_to_diis
 
-   pure subroutine slab_to_diis_item(t, o, v, w, g0, lc0, nbr, nov, off, nseg, slab, tslab, seg)
+   pure subroutine slab_to_diis_item(t, o, v, w, g0, lc0, nbr, nov, off, nseg, offscale, slab, tslab, seg)
       !$acc routine seq
       integer(int64), intent(in) :: t, o, v, w, g0, lc0, nbr, nov, off, nseg
+      real(dp), intent(in) :: offscale
       real(dp), intent(in) :: slab(o*o*v*nbr), tslab(o*o*v*nbr)
       real(dp), intent(inout) :: seg(nseg)
       integer(int64) :: r, i, j, a, y, p, q, k, c
+      real(dp) :: x
 
       r = t - 1
       i = mod(r, o) + 1
@@ -866,7 +908,11 @@ contains
       q = j + o*(g0 + y - 1)
       c = i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2))
       k = tri_pos(int(RCCSD_EXCH_SEG_DIIS, int64), p, q, nov)
-      if (k > 0) seg(k + off) = 0.5_dp*(slab(c) + tslab(c))
+      if (k > 0) then
+         x = 0.5_dp*(slab(c) + tslab(c))
+         if (p /= q) x = offscale*x
+         seg(k + off) = x
+      end if
    end subroutine slab_to_diis_item
 
    subroutine kernel_copy(n, x, y)
@@ -1046,5 +1092,44 @@ contains
       q = j + o*(g0 + y - 1)
       if (p <= q) packed(p + q*(q - 1)/2) = slab(i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2)))
    end subroutine slab_to_packed_item
+
+   subroutine kernel_packed_upper_add(o, v, w, g0, lc0, nbr, nhalf, wdiag, packed, slab)
+      !! slab(i, j, a, lc0 + y - 1) += packed(p + q (q - 1)/2) for p = (i,a) < q = (j, g0 + y), wdiag times it at p = q
+      integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, nhalf
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(in) :: packed(nhalf)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: t
+
+      do concurrent(t=1:o*o*v*w)
+         call packed_upper_add_item(TRC_DC_INDEX(t), o, v, lc0, g0, nbr, nhalf, wdiag, packed, slab)
+      end do
+   end subroutine kernel_packed_upper_add
+
+   pure subroutine packed_upper_add_item(t, o, v, lc0, g0, nbr, nhalf, wdiag, packed, slab)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, lc0, g0, nbr, nhalf
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(in) :: packed(nhalf)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: r, i, j, a, y, p, q, c
+
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      a = mod(r, v) + 1
+      y = r/v + 1
+      p = i + o*(a - 1)
+      q = j + o*(g0 + y - 1)
+      if (p > q) return
+      c = i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2))
+      if (p == q) then
+         slab(c) = slab(c) + wdiag*packed(p + q*(q - 1)/2)
+      else
+         slab(c) = slab(c) + packed(p + q*(q - 1)/2)
+      end if
+   end subroutine packed_upper_add_item
 
 end module trc_rccsd_exch

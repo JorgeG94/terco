@@ -1,0 +1,323 @@
+module check_rccsd_slab_suite
+   !!
+   !! The new doubles amplitudes as SLABS owned by the last virtual index (src/post_hf/ccsd/trc_rccsd_slab.F90, step 4c of
+   !! the distributed amplitudes). Every rank forms S of its own columns b; the ranks' slabs and their transposes make the
+   !! new t2 as (S + S^T)/D. Run here with every rank one after the other in ONE process, for rank counts 1, 2, 3, 5 and
+   !! 12 (v = 19 virtuals: with 12 ranks 5 of the 24 blocks are EMPTY), on water cc-pVDZ with cc-pVDZ-RIFIT (frozen core 1,
+   !! o = 4, v = 19) and random pair-symmetric amplitudes:
+   !!   1 S of every moved term (the base and Woooo's tau term at weight 1/2, terms A and B, Lvv, Loo:
+   !!     `rccsd_slab_integral_terms`, `rccsd_slab_dressed_terms`;
+   !!     the three rings: `rccsd_slab_ring_terms`; the ladder as the upper triangle of its packed half, the diagonal at 1/2),
+   !!     assembled over the ranks and added to its transpose, divided by the denominator, against the new t2 of the whole
+   !!     update (`step` on one rank), to 1e-13; and the result BITWISE pair-exact, t2n(i,j,a,b) == t2n(j,i,b,a). The terms are
+   !!     checked as their sum: each is O(1e-2) and a wrong sign, weight or index of any one moves the sum by far more than 1e-13
+   !!   2 the denominator is symmetric to the bit under (i,a) <-> (j,b), which the old order ((e_i + e_j) - e_a) - e_b is
+   !!     not for every input
+   !!   3 `rccsd_slab_step` and `rccsd_slab_step_max`: the step of a slab against the whole old t2, and its maximum, against loops
+   !!
+   use pic_types, only: dp, int64
+   use pic_strings, only: to_string
+   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
+   use trc_scf_driver, only: trc_scf_result_t
+   use trc_linalg, only: trc_linalg_t
+   use trc_device_memory, only: device_memory_set_cap
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
+   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
+                             rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_axpy, rccsd_slab_step, &
+                             rccsd_slab_step_max, rccsd_slab_denominator
+   use trc_rccsd_update, only: trc_rccsd_update_t
+   use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
+   implicit none
+   private
+   public :: collect_check_rccsd_slab
+
+   integer, parameter :: WATER = 1
+   integer, parameter :: KS(5) = [1, 2, 3, 5, 12]
+   real(dp), parameter :: TOL = 1.0e-13_dp
+   logical :: computed = .false.
+   type(trc_basis_t) :: bas, aux
+   type(trc_pairlist_t) :: pl
+   type(trc_scf_result_t) :: res
+   type(trc_linalg_t) :: la
+   integer :: nocc = 0
+
+contains
+
+   subroutine collect_check_rccsd_slab(testsuite)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      testsuite = [ &
+                  new_unittest("the denominator is pair-symmetric to the bit", test_denominator), &
+                  new_unittest("S of the moved terms, summed over ranks, is the whole update's t2, pair-exact", test_slab_update), &
+                  new_unittest("the step of a slab and its maximum", test_step) &
+                  ]
+   end subroutine collect_check_rccsd_slab
+
+   subroutine ensure_computed()
+      integer, allocatable :: zint(:)
+      integer :: dev
+      logical :: supported
+
+      if (computed) return
+      dev = trc_bind_device(0)
+      call load_molecule(WATER, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) then
+         print "(a)", "SKIP check_rccsd_slab: this build's density-fitting kernels stop below the cc-pVDZ-RIFIT shells"
+         stop 0
+      end if
+      call run_scf(bas, nocc, res)
+      call la%init(2)
+      computed = .true.
+   end subroutine ensure_computed
+
+   subroutine build_ints(ints, amps)
+      !! The integrals and random amplitudes with the pair symmetry t2(i,j,a,b) = t2(j,i,b,a) to the bit (a start the way
+      !! the iteration makes them), on the device
+      type(trc_rccsd_ints_t), intent(out) :: ints
+      type(trc_rccsd_amps_t), intent(out) :: amps
+
+      type(trc_rccsd_ints_options_t) :: bopts
+      real(dp), allocatable :: h(:, :, :, :)
+      integer :: i, j, a, b
+
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(WATER)
+      call device_memory_set_cap(0_int64)
+      call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+      call amps%init(ints%no, ints%nv)
+      call random_number(amps%t1)
+      call random_number(amps%t2)
+      amps%t1 = 0.2_dp*(amps%t1 - 0.5_dp)
+      h = 0.1_dp*(amps%t2 - 0.5_dp)
+      do b = 1, ints%nv
+         do a = 1, ints%nv
+            do j = 1, ints%no
+               do i = 1, ints%no
+                  amps%t2(i, j, a, b) = 0.5_dp*(h(i, j, a, b) + h(j, i, b, a))
+               end do
+            end do
+         end do
+      end do
+      call amps%push()
+   end subroutine build_ints
+
+   subroutine test_denominator(error)
+      type(error_type), allocatable, intent(out) :: error
+      real(dp) :: e(4), x
+      integer :: n, differs
+      logical :: sym
+
+      sym = .true.
+      differs = 0
+      do n = 1, 20000
+         call random_number(e)
+         e = 4.0_dp*(e - 0.5_dp)
+         x = rccsd_slab_denominator(e(1), e(2), e(3), e(4))
+         sym = sym .and. x == rccsd_slab_denominator(e(2), e(1), e(4), e(3))
+         if (x /= ((e(1) + e(2)) - e(3)) - e(4)) differs = differs + 1
+      end do
+      call check(error, sym, "(e_i + e_j) - (e_a + e_b) is bitwise symmetric under the pair exchange")
+      if (allocated(error)) return
+      call check(error, differs > 0, "the old order differs from it for some inputs (so the test could tell them apart)")
+   end subroutine test_denominator
+
+   subroutine test_slab_update(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps, newamps
+      type(trc_rccsd_update_t) :: ref
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: s(:, :, :, :), c(:, :, :, :), t(:, :, :, :)
+      type(trc_rccsd_slab_work_t) :: wk
+      real(dp), allocatable :: sfull(:, :, :, :), tfull(:, :, :, :)
+      integer :: ik, k, r, bl, b, i, j, a, no, nv, nb, nbad
+      integer(int64) :: p, q, n
+      real(dp) :: gap
+      logical :: ok, exact
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      call newamps%init(no, nv)
+      call ref%init(ints, lopts)
+      call check(error, .not. ref%status%has_error(), "init of the whole update")
+      if (allocated(error)) return
+      call ref%step(ints, amps, newamps, la)
+      call check(error, .not. ref%status%has_error(), "step of the whole update: "//ref%status%get_message())
+      if (allocated(error)) return
+      call newamps%pull()
+      call ref%lad%pull()
+      allocate (sfull(no, no, nv, nv), tfull(no, no, nv, nv))
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         sfull = 0.0_dp
+         ! S of every rank's columns
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            nb = sl%ncol
+            if (nb == 0) cycle
+            allocate (s(no, no, nv, nb), c(no, no, nv, nb))
+            ! the work arrays: the ring packs are (o v)^2, the others a slab or o^3 v
+            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv), wk%sm2(no*no*no*nv))
+            !$acc enter data create(s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            call rccsd_slab_integral_terms(ints, amps, ref%scr%n1, sl, wk, la, s)
+            call rccsd_slab_dressed_terms(amps, ref%inter, ref%w%woooo, sl, wk, la, s)
+            call rccsd_slab_ring_terms(ref%w, amps%t2, sl, wk, la, c)
+            n = int(no, int64)*no*nv*nb
+            call rccsd_slab_axpy(n, 1.0_dp, c, s)
+            !$acc update self(s)
+            ! the ladder: the upper triangle of its packed half, the diagonal at 1/2
+            do bl = 1, nb
+               b = sl%global(bl)
+               do a = 1, nv
+                  do j = 1, no
+                     do i = 1, no
+                        p = i + int(no, int64)*(a - 1)
+                        q = j + int(no, int64)*(b - 1)
+                        if (p < q) then
+                           s(i, j, a, bl) = s(i, j, a, bl) + ref%lad%h(i, j, a, b)
+                        else if (p == q) then
+                           s(i, j, a, bl) = s(i, j, a, bl) + 0.5_dp*ref%lad%h(i, j, a, b)
+                        end if
+                     end do
+                  end do
+               end do
+               sfull(:, :, :, b) = s(:, :, :, bl)
+            end do
+            !$acc exit data delete(s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            deallocate (s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+         end do
+         ! each rank's S + S^T, over the denominator
+         tfull = 0.0_dp
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            nb = sl%ncol
+            if (nb == 0) cycle
+            allocate (s(no, no, nv, nb), t(no, no, nv, nb))
+            do bl = 1, nb
+               b = sl%global(bl)
+               s(:, :, :, bl) = sfull(:, :, :, b)
+               do a = 1, nv
+                  do j = 1, no
+                     do i = 1, no
+                        t(i, j, a, bl) = sfull(j, i, b, a)
+                     end do
+                  end do
+               end do
+            end do
+            !$acc enter data copyin(s, t)
+            call rccsd_slab_finish(no, nv, ints%eps_o, ints%eps_v, sl, t, s)
+            !$acc update self(s)
+            !$acc exit data delete(s, t)
+            do bl = 1, nb
+               tfull(:, :, :, sl%global(bl)) = s(:, :, :, bl)
+            end do
+            deallocate (s, t)
+         end do
+         gap = maxval(abs(tfull - newamps%t2))
+         call check(error, gap < TOL, "the new t2 of "//to_string(k)//" ranks' slabs against the whole update's: "// &
+                    to_string(gap, "es9.2"))
+         if (allocated(error)) return
+         nbad = 0
+         exact = .true.
+         do b = 1, nv
+            do a = 1, nv
+               do j = 1, no
+                  do i = 1, no
+                     if (tfull(i, j, a, b) /= tfull(j, i, b, a)) nbad = nbad + 1
+                  end do
+               end do
+            end do
+         end do
+         exact = nbad == 0
+         call check(error, exact, "the new t2 of "//to_string(k)//" ranks' slabs is bitwise pair-exact; elements that are not: "// &
+                    to_string(nbad))
+         if (allocated(error)) return
+      end do
+      call ref%release()
+      call newamps%release()
+      call amps%release()
+      call ints%release()
+   end subroutine test_slab_update
+
+   subroutine test_step(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: s(:, :, :, :), d(:, :, :, :), part(:), h(:, :, :, :)
+      integer :: k, r, bl, no, nv, nb, np, i, j, a
+      real(dp) :: want, got
+      logical :: ok, exact
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      exact = .true.
+      do k = 2, 3
+         call lay%init(no, nv, k, ok)
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            nb = sl%ncol
+            allocate (s(no, no, nv, nb), d(no, no, nv, nb), h(no, no, nv, nb))
+            call random_number(s)
+            !$acc enter data copyin(s) create(d)
+            call rccsd_slab_step(no, nv, sl, s, amps%t2, d)
+            !$acc update self(d)
+            want = 0.0_dp
+            do bl = 1, nb
+               do a = 1, nv
+                  do j = 1, no
+                     do i = 1, no
+                        h(i, j, a, bl) = s(i, j, a, bl) - amps%t2(i, j, a, sl%global(bl))
+                        want = max(want, abs(h(i, j, a, bl)))
+                     end do
+                  end do
+               end do
+            end do
+            exact = exact .and. all(h == d)
+            np = min(7, no*no*nv*nb)
+            allocate (part(np))
+            !$acc enter data create(part)
+            call rccsd_slab_step_max(no*no*nv*nb, d, part, np)
+            !$acc update self(part)
+            got = maxval(part)
+            exact = exact .and. got == want
+            !$acc exit data delete(part)
+            deallocate (part)
+            !$acc exit data delete(s, d)
+            deallocate (s, d, h)
+         end do
+      end do
+      call check(error, exact, "the step of a slab and its maximum are the loops' numbers, bitwise")
+      call amps%release()
+      call ints%release()
+   end subroutine test_step
+
+end module check_rccsd_slab_suite
+
+program check_rccsd_slab
+   use, intrinsic :: iso_fortran_env, only: error_unit
+   use testdrive, only: run_testsuite
+   use check_rccsd_slab_suite, only: collect_check_rccsd_slab
+   implicit none
+   integer :: stat
+
+   stat = 0
+   call run_testsuite(collect_check_rccsd_slab, error_unit, stat, parallel=.false.)
+   if (stat > 0) then
+      write (error_unit, "(i0,a)") stat, " test(s) failed"
+      error stop 1
+   end if
+end program check_rccsd_slab

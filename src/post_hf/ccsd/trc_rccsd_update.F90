@@ -71,7 +71,7 @@
 !        '-bkci,kjac->ijab'                        R3 = Wvovo(ai;kc) . y2(kc;jb), scattered with (b,i) against (j,a)
 !        x(a,i,k,c): x2 = Wvoov(a,k,i,c), x3 = Wvovo(a,k,c,i), x1 = 2 x2 - x3. Each R is scattered to (i,j,a,b) and added
 !        symmetrised in ONE kernel (the scatter and the symmetrisation of mqc fused: no intermediate array)
-!   t2n(i,j,a,b) /= e_i + e_j - e_a - e_b
+!   t2n(i,j,a,b) /= (e_i + e_j) - (e_a + e_b)
 ! with `tmp + tmp.T` meaning tmp(i,j,a,b) + tmp(j,i,b,a) (`term` in the code, `tmp` in PySCF and mqc), the one
 ! symmetrisation of every PySCF line, written once in `kernel_add_sym`.
 !
@@ -175,6 +175,7 @@ module trc_rccsd_update
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_slab, only: rccsd_slab_denominator
    use trc_rccsd_steps, only: RCCSD_ST_INTER, RCCSD_ST_W, RCCSD_ST_T1, RCCSD_ST_T2, RCCSD_ST_RING, RCCSD_ST_WAIT, &
                               RCCSD_ST_REDUCE, RCCSD_NSTEP_MULTI, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
@@ -1581,7 +1582,7 @@ contains
    end subroutine kernel_add_ring
 
    subroutine kernel_denominator_t2(no, nv, eps_o, eps_v, t2n)
-      !! t2n(i,j,a,b) /= e_i + e_j - e_a - e_b
+      !! t2n(i,j,a,b) /= (e_i + e_j) - (e_a + e_b)
       integer, intent(in) :: no, nv
       real(dp), intent(in) :: eps_o(no), eps_v(nv)
       real(dp), intent(inout) :: t2n(no*no*nv*nv)
@@ -1837,7 +1838,7 @@ contains
    end function ring_item
 
    pure function denominator_item(t, no, nv, eps_o, eps_v) result(v)
-      !! e_i + e_j - e_a - e_b at position t of (no, no, nv, nv)
+      !! (e_i + e_j) - (e_a + e_b) at position t of (no, no, nv, nv): the pair-symmetric order (trc_rccsd_slab)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv
@@ -1846,7 +1847,7 @@ contains
       integer :: i, j, a, b
 
       call split4(t, no, no, nv, i, j, a, b)
-      v = eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b)
+      v = rccsd_slab_denominator(eps_o(i), eps_o(j), eps_v(a), eps_v(b))
    end function denominator_item
 
 end module trc_rccsd_update

@@ -243,6 +243,12 @@ terco_add_check(check_rccsd_partial check_rccsd_partial.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_partial PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_partial PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The new doubles amplitudes as slabs by the last virtual index (src/post_hf/ccsd/trc_rccsd_slab.F90): S of every moved term over
+# k ranks in one process against the whole update's t2, pair-exact to the bit, the pair-symmetric denominator, the step.
+terco_add_check(check_rccsd_slab check_rccsd_slab.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_slab PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_slab PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.
