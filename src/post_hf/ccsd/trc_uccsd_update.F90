@@ -171,6 +171,12 @@ contains
                               " elements exceeds 2^31-1")
          return
       end if
+      ! nbig bounds o^4 only when v >= o; the Wo buffers and kernel_perm_wo's flat index are o^4 on their own
+      if (nwo > int(huge(0), int64)) then
+         call this%status%set(ERROR_VALIDATION, "trc_uccsd_update: an o^4 block of "//to_string(nwo)// &
+                              " elements (o = "//to_string(max(oa, ob))//") exceeds 2^31-1")
+         return
+      end if
       if (.not. device_memory_fits(this%status, "trc_uccsd_update: the update's work buffers (4 x "// &
                                    to_string(nbig)//" doubles)", 32_int64*nbig + 16_int64*nwo)) return
       allocate (this%s1(nbig), this%s2(nbig), this%s3(nbig), this%s4(nbig), this%wo1(nwo), this%wo2(nwo))

@@ -32,7 +32,9 @@
 !
 ! MEMORY (vmax = max(va, vb), omax = max(oa, ob), P the auxiliary functions; 8 bytes a double, host and device):
 ! the two dressed chunks 2 vmax nch P, C and W 2 vmax^2 nch^2, taus omax^2 nch^2. `nch` is the largest that fits
-! `budget` (default DEFAULT_BUDGET) unless `chunk` asks for one. The same-spin result is the caller's buffer.
+! `budget` unless `chunk` asks for one. With no budget given it is DEFAULT_BUDGET, capped at FREE_FRACTION of the
+! free device memory at `init`: near the memory limit a smaller chunk runs (the same energy to round-off) where the
+! full default would be refused. The same-spin result is the caller's buffer.
 !
 ! DETERMINISM. Blocks are visited in a fixed order and every GEMM accumulates with beta = 1; a chunk size regroups
 ! the sums inside the GEMMs (round-off only), checked by check_uccsd_run.
@@ -47,7 +49,7 @@ module trc_uccsd_ladder
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
    use pic_strings, only: to_string
    implicit none
    private
@@ -55,6 +57,9 @@ module trc_uccsd_ladder
    integer(int64), parameter :: DEFAULT_BUDGET = 2684354560_int64
    !! bytes of the ladder's scratch when the caller gives no budget: the restricted half form's default, whose GEMMs
    !! have the same shapes (v^2 x v nch x naux and o^2 x v^2 x nch^2)
+   real(dp), parameter :: FREE_FRACTION = 0.5_dp
+   !! the automatic budget is at most this share of the free device memory: trc_rccsd_ladder's DIRECT_FREE_FRACTION,
+   !! leaving room for what is mapped after the ladder (the DIIS history's device slots)
 
    public :: trc_uccsd_ladder_t, uccsd_ladder_bytes, uccsd_ladder_same, uccsd_ladder_mixed
 
@@ -90,14 +95,15 @@ contains
 
    subroutine ladder_init(this, ints, chunk, budget)
       !! The scratch for these integrals: `chunk` virtuals per chunk when above 0, else the largest that fits
-      !! `budget` bytes (DEFAULT_BUDGET when 0). `status` says why when it does not fit on the device.
+      !! `budget` bytes (when 0: DEFAULT_BUDGET, at most FREE_FRACTION of the free device memory). `status` says why
+      !! when it does not fit on the device.
       class(trc_uccsd_ladder_t), intent(inout) :: this
       type(trc_uccsd_ints_t), intent(in) :: ints
       integer, intent(in) :: chunk
       integer(int64), intent(in) :: budget
 
       integer :: noa, nva, nob, nvb, naux, vmax, omax
-      integer(int64) :: limit
+      integer(int64) :: limit, free
 
       call this%release()
       call this%status%clear()
@@ -116,16 +122,23 @@ contains
          this%nch = min(chunk, vmax)
       else
          limit = budget
-         if (limit <= 0) limit = DEFAULT_BUDGET
+         if (limit <= 0) then
+            limit = DEFAULT_BUDGET
+            free = device_memory_free_bytes()
+            if (free > 0) limit = min(limit, int(FREE_FRACTION*real(free, dp), int64))
+         end if
          this%nch = vmax
          do while (this%nch > 1 .and. uccsd_ladder_bytes(noa, nva, nob, nvb, naux, this%nch) > limit)
             this%nch = this%nch - 1
          end do
       end if
+      ! taus (omax^2 nch^2, the bound of kernel_gather_same) is not covered by the virtual terms when o > v
       if (int(vmax, int64)*vmax*this%nch*this%nch > int(huge(0), int64) .or. &
-          int(vmax, int64)*this%nch*naux > int(huge(0), int64)) then
+          int(vmax, int64)*this%nch*naux > int(huge(0), int64) .or. &
+          int(omax, int64)*omax*this%nch*this%nch > int(huge(0), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_uccsd_ladder: a block of "//to_string(this%nch)// &
                               " virtuals would exceed 2^31-1 elements; ask for a smaller chunk")
+         this%nch = 0
          return
       end if
       if (.not. device_memory_fits(this%status, "trc_uccsd_ladder: the ladder's blocks ("//to_string(this%nch)// &
