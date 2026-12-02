@@ -62,7 +62,7 @@ module trc_rccsd_grad
    use trc_decontract, only: trc_decontract_options_t, decontract_options_for_exchange
    use trc_linalg, only: trc_linalg_t
    use trc_step_table, only: step_table_t
-   use trc_device_memory, only: device_memory_set_cap, device_memory_fits
+   use trc_device_memory, only: device_memory_set_cap, device_memory_cap, device_memory_fits
    use trc_error, only: error_t
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
@@ -264,7 +264,9 @@ contains
    end function ccsd_refusal
 
    function input_refusal(b, aux, cmo, eps, cc) result(why)
-      !! Why these bases and orbitals cannot be `cc`'s for a gradient
+      !! Why these bases and orbitals cannot be `cc`'s for a gradient. Only the sizes and the active orbital
+      !! energies are compared with `cc`: that the frozen columns of `cmo` are the CCSD's own coefficients is the
+      !! caller's responsibility (other coefficients with the same energies give a wrong frozen-active term).
       type(trc_basis_t), intent(in) :: b, aux
       real(dp), intent(in) :: cmo(:, :), eps(:)
       type(trc_rccsd_state_t), intent(in) :: cc
@@ -362,11 +364,14 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       type(rimp2_grad_work_t), intent(in) :: w
       type(correlation_t), intent(inout) :: corr
+      integer(int64) :: caller_cap
 
       corr%fit%aux_block = job%opts%aux_block
-      call device_memory_set_cap(job%opts%device_free_cap)
+      ! a cap the caller set stays unless the option gives one, and is put back after
+      caller_cap = device_memory_cap()
+      if (job%opts%device_free_cap > 0) call device_memory_set_cap(job%opts%device_free_cap)
       call rccsd_grad_fitted_terms(b, aux, pl, la, cc%ints, w%ccart, corr%den, corr%fit)
-      call device_memory_set_cap(0_int64)
+      call device_memory_set_cap(caller_cap)
       call job%steps%add_time(ST_FIT2, corr%fit%seconds(1))
       call job%steps%add_time(ST_FIT3, corr%fit%seconds(2))
       job%res%aux_block_used = corr%fit%block_used
@@ -471,16 +476,18 @@ contains
       type(trc_rimp2_grad_t) :: zjob
       type(timer_type) :: tc
       type(error_t) :: status
+      integer(int64) :: caller_cap
 
       call unrelaxed_density(job, w, corr)
+      caller_cap = device_memory_cap()
       if (job%opts%relax_free_cap > 0) then
          call device_memory_set_cap(job%opts%relax_free_cap)
-      else
+      else if (job%opts%device_free_cap > 0) then
          call device_memory_set_cap(job%opts%device_free_cap)
       end if
       if (.not. device_memory_fits(status, "the four-centre engine of the Z-vector", engine_bytes(b), &
                                    "use a smaller basis or a device with more memory")) then
-         call device_memory_set_cap(0_int64)
+         call device_memory_set_cap(caller_cap)
          !$acc exit data delete(w%ccart)
          call fail(job, status%get_message())
          return
@@ -492,7 +499,7 @@ contains
       zjob%opts%cphf_max_iteration = job%opts%cphf_max_iteration
       zjob%opts%verbose = job%opts%verbose
       call rimp2_grad_z_vector(b, la, zjob, w, eri=eri)
-      call device_memory_set_cap(0_int64)
+      call device_memory_set_cap(caller_cap)
       call job%steps%step_off(la, ST_ZVEC, tc)
       job%res%cphf_iterations = zjob%res%cphf_iterations
       if (len_trim(zjob%res%message) > 0) then

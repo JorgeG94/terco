@@ -41,7 +41,7 @@ module trc_rccsd_lambda
    use trc_step_table, only: step_table_t
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t
-   use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
+   use trc_device_memory, only: device_memory_set_cap, device_memory_cap, device_memory_free_bytes
    use trc_contract, only: contract_permute
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes
@@ -129,6 +129,7 @@ contains
 
       type(work_t) :: work
       type(timer_type) :: clock
+      integer(int64) :: caller_cap
 
       call state%l%release()
       state%result = trc_rccsd_lambda_result_t()
@@ -136,7 +137,8 @@ contains
       call state%steps%init("rccsd lambda", [character(len=len(RCCSD_LUPD_STEP_NAME)) :: RCCSD_LUPD_STEP_NAME, "DIIS"])
       if (.not. options_ok(opts, state%result)) return
       if (.not. ccsd_ok(cc, state%result)) return
-      call device_memory_set_cap(opts%device_free_cap)
+      caller_cap = device_memory_cap()
+      if (opts%device_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
       call clock%start()
       call setup(cc, opts, la, state, work)
       call la%sync()
@@ -154,7 +156,7 @@ contains
       call work%upd%release()
       call work%diis%release()
       call work%lnew%release()
-      call device_memory_set_cap(0_int64)
+      call device_memory_set_cap(caller_cap)
       if (opts%verbose) call log_summary(state)
    end subroutine trc_rccsd_lambda_solve
 

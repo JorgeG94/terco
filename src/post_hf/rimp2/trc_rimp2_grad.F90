@@ -45,8 +45,10 @@ module trc_rimp2_grad
    !!
    !! DEVICE MEMORY. With the exact operator the Z-vector step asks, before it
    !! maps anything, whether the largest set of arrays of the stages from there
-   !! on fits (stage_bytes), and refuses with a message when it does not. The
-   !! fitted reference's blocks, a KS reference's XC work and trc_rimp2_relax's
+   !! on fits (stage_bytes), and refuses with a message when it does not;
+   !! trc_rimp2_gradient asks the same just before the correlation stage, so it
+   !! refuses without running that stage (no energy is reported). The fitted
+   !! reference's blocks, a KS reference's XC work and trc_rimp2_relax's
    !! own arrays are not counted.
    !!
    !! THE ASSEMBLY (MO quantities over every orbital, AO in the Cartesian space
@@ -372,6 +374,17 @@ contains
          call tbl%step_off(la, ST_KSGRID, tc)
       end if
 
+      ! The Z-vector's memory depends only on the sizes and the engine, and relax%build frees what it maps, so
+      ! ask now and refuse before the correlation stage rather than after it.
+      if (.not. fitted) then
+         if (.not. z_vector_fits(eerr, w, eri)) then
+            job%res%message = "trc_rimp2_gradient: "//eerr%get_message()
+            !$acc exit data delete(w%ccart)
+            call release_all(pl, eri, fitted, w)
+            return
+         end if
+      end if
+
       ! --- the correlation: doo, dvv, L', L'', the fitted 3c/2c terms -----
       call tbl%step_on(la, ST_CORR, tc)
       ropts%nfrozen = w%nfz
@@ -603,9 +616,7 @@ contains
       nv = w%nv
       nvp = n - nocc
       if (present(eri)) then
-         if (.not. device_memory_fits(status, "the Z-vector and derivative step (nao "//to_string(n)//", occupied "// &
-                                      to_string(nocc)//")", stage_bytes(w, eri), &
-                                      "use a smaller basis or a device with more memory")) then
+         if (.not. z_vector_fits(status, w, eri)) then
             job%res%message = status%get_message()
             !$acc exit data delete(w%ccart)
             return
@@ -708,6 +719,19 @@ contains
       w%dm1mo(nocc + 1:nmo, 1:nocc) = w%dm1mo(nocc + 1:nmo, 1:nocc) + u(1:nv, :, 1)
       w%dm1mo(1:nocc, nocc + 1:nmo) = w%dm1mo(1:nocc, nocc + 1:nmo) + transpose(u(1:nv, :, 1))
    end subroutine rimp2_grad_z_vector
+
+   function z_vector_fits(status, w, eri) result(fits)
+      !! True when the Z-vector and derivative stages fit in the free device memory; otherwise false and
+      !! `status` names the step, the bytes it needs and the bytes free
+      type(error_t), intent(inout) :: status
+      type(rimp2_grad_work_t), intent(in) :: w
+      type(trc_eri_t), intent(in) :: eri
+      logical :: fits
+
+      fits = device_memory_fits(status, "the Z-vector and derivative step (nao "//to_string(w%n)//", occupied "// &
+                                to_string(w%nocc)//")", stage_bytes(w, eri), &
+                                "use a smaller basis or a device with more memory")
+   end function z_vector_fits
 
    pure function stage_bytes(w, eri) result(bytes)
       !! The most device memory the exact-operator stages map beyond what is

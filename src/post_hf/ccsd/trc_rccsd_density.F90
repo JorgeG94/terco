@@ -75,7 +75,7 @@ module trc_rccsd_density
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_step_table, only: step_table_t
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes, device_memory_fits
+   use trc_device_memory, only: device_memory_set_cap, device_memory_cap, device_memory_free_bytes, device_memory_fits
    implicit none
    private
 
@@ -244,14 +244,16 @@ contains
       type(trc_rccsd_density_t), intent(inout) :: den
 
       type(work_t) :: wk
+      integer(int64) :: caller_cap
 
       call den%release()
       call den%status%clear()
       if (.not. inputs_ok(ints, amps, l, options, den)) return
-      call device_memory_set_cap(options%device_free_cap)
+      caller_cap = device_memory_cap()
+      if (options%device_free_cap > 0) call device_memory_set_cap(options%device_free_cap)
       call plan_all(ints%no, ints%nv, ints%naux, options%extra_work_limit, wk%plan, den%status)
       if (.not. den%status%has_error()) call allocate_all(options, wk, den, ints%no, ints%nv, ints%naux)
-      call device_memory_set_cap(0_int64)
+      call device_memory_set_cap(caller_cap)
       if (den%status%has_error()) then
          call global_logger%warning(den%status%get_message())
          return

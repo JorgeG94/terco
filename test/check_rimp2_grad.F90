@@ -75,6 +75,11 @@ module check_rimp2_grad_suite
    public :: collect_rimp2_grad
 
    real(dp), parameter :: MQC_GRAD_TOL = 5.0e-9_dp
+   !! metalquicha's gradient of water cc-pVDZ (frozen core off), (xyz, atom)
+   real(dp), parameter :: G_MQC_WATER_CCPVDZ(3, 3) = reshape([ &
+                                                             -0.0_dp, 2.31e-10_dp, -0.015717146972_dp, &
+                                                             0.0_dp, 0.002913907061_dp, 0.007858573573_dp, &
+                                                             -0.0_dp, -0.002913907293_dp, 0.0078585734_dp], [3, 3])
    !! Analytic against analytic, two codes, same basis files and settings.
    real(dp), parameter :: MQC_ENERGY_TOL = 1.0e-8_dp
    real(dp), parameter :: FD_STEP = 1.0e-4_dp
@@ -159,10 +164,7 @@ contains
       c%xyz = "water_mqc.xyz"
       c%basis = "basis_sets/cc-pvdz.json"
       c%aux = "basis_sets/cc-pvdz-rifit.json"
-      call against_mqc(error, c, -76.230257623889_dp, reshape([ &
-                       -0.0_dp, 2.31e-10_dp, -0.015717146972_dp, &
-                       0.0_dp, 0.002913907061_dp, 0.007858573573_dp, &
-                       -0.0_dp, -0.002913907293_dp, 0.0078585734_dp], [3, 3]))
+      call against_mqc(error, c, -76.230257623889_dp, G_MQC_WATER_CCPVDZ)
    end subroutine test_mqc_water_ccpvdz
 
    subroutine test_mqc_water_631g_fc1(error)
@@ -396,10 +398,6 @@ contains
       integer, allocatable :: z(:)
       integer :: nat
       real(dp) :: e_tot
-      real(dp), parameter :: G_MQC(3, 3) = reshape([ &
-                                           -0.0_dp, 2.31e-10_dp, -0.015717146972_dp, &
-                                           0.0_dp, 0.002913907061_dp, 0.007858573573_dp, &
-                                           -0.0_dp, -0.002913907293_dp, 0.0078585734_dp], [3, 3])
 
       c%name = "water cc-pVDZ fc0 capped"
       c%xyz = "water_mqc.xyz"
@@ -418,12 +416,12 @@ contains
       if (allocated(error)) return
       call check(error, .not. allocated(job%grad), trim(c%name)//": a refused gradient left a gradient allocated")
       if (allocated(error)) return
-      call check(error, job%res%has_energy, trim(c%name)//": the correlation energy before the refusal is missing")
+      call check(error, .not. job%res%has_energy, trim(c%name)//": the correlation stage ran before the refusal")
       if (allocated(error)) return
       call trc_rimp2_gradient(sys%bas, sys%aux, sys%res%cmo(:, :, 1), sys%res%eps(:, 1), job, la=sys%lp)
       call check(error, job%res%ok, trim(c%name)//": after the refusal: "//trim(job%res%message))
       if (allocated(error)) return
-      call check(error, maxval(abs(job%grad - G_MQC)) < MQC_GRAD_TOL, &
+      call check(error, maxval(abs(job%grad - G_MQC_WATER_CCPVDZ)) < MQC_GRAD_TOL, &
                  trim(c%name)//": after the refusal the gradient differs from metalquicha's")
       call release_system(sys)
    end subroutine test_refuses_device_memory
