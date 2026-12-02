@@ -7185,6 +7185,14 @@ contains
       !! TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
       !! energies. After a converged run trc_run_gradient, trc_run_hessian and
       !! trc_run_polarizability refuse.
+      !!
+      !! On a handle with trc_set_df the call releases the SCF's density fit
+      !! before the solve, converged or not (the solver fits its own integrals
+      !! and the amplitudes need that device memory: 16 GB at (H2O)6
+      !! aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
+      !! trc_run_tddft and a trc_run_gradient that needs the fit return
+      !! TRC_ERR_STATE, and trc_run_rimp2 fits its own integrals where it
+      !! would have reused the SCF's (the same energy).
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx

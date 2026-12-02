@@ -68,7 +68,7 @@
 !
 !     lov      o^2 v^2    L(k,c,l,d), kept for the life of the integrals
 !     pack1    o^2 v^2    taup (Foo), then taur (Fvv): the only per-call scratch
-!     lq       o^2 v^2    lq(k,l,d,c), kept for the life of the integrals (Fvv); not general scratch
+!     lq       o^2 v^2    lq(k,l,d,c), read by Fvv alone; not allocated when `init` is told it is lent
 !     lam      o^3 v      Loo's combination, kept for the life of the integrals
 !     part_s, part_d  o v   energy partials
 !     n1       o v naux   N1(k,a;P), written by Lvv and read by the T2 equation
@@ -111,7 +111,7 @@ module trc_rccsd_inter
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
-   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq
+   public :: rccsd_inter_pack_lq
 
    type :: trc_rccsd_amps_t
       !! The amplitudes t1(i,a), t2(i,j,a,b) on host and device
@@ -282,13 +282,20 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints)
+   subroutine scratch_init(this, ints, lq_lent)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
+      logical, intent(in), optional :: lq_lent
+      !! true: `lq` (o^2 v^2) is neither allocated nor counted. The caller lends a mapped o^2 v^2 buffer of its own
+      !! as `lq` around rccsd_inter_one_particle and refills it with rccsd_inter_pack_lq first: `lq` is read by Fvv
+      !! alone and is a pack of `lov`, so it need not be kept between calls
 
       integer :: no, nv, naux
+      logical :: own_lq
 
+      own_lq = .true.
+      if (present(lq_lent)) own_lq = .not. lq_lent
       call this%release()
       call this%status%clear()
       if (.not. allocated(ints%ovov) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%b_ov) .or. &
@@ -306,22 +313,26 @@ contains
                               "2^31-1 elements (default-integer kernel index)")
          return
       end if
-      ! the arrays `enter data create` maps below: lov, pack1, lq (o^2 v^2), lam (o^3 v), two o v partials, three
-      ! o v naux and u (naux)
+      ! the arrays `enter data create` maps below: lov, pack1, lq unless lent (o^2 v^2), lam (o^3 v), two o v
+      ! partials, three o v naux and u (naux)
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)//", v "// &
                             to_string(nv)//", naux "//to_string(naux)//")", &
-                            8_int64*(3_int64*no*no*nv*nv + int(no, int64)*no*no*nv + 2_int64*no*nv + 3_int64*no*nv*naux + &
-                                     naux))) return
+                            8_int64*(merge(3_int64, 2_int64, own_lq)*no*no*nv*nv + int(no, int64)*no*no*nv + &
+                                     2_int64*no*nv + 3_int64*no*nv*naux + naux))) return
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
-      allocate (this%lov(no, nv, no, nv), this%pack1(no*no*nv*nv), this%lq(no*no*nv*nv))
+      allocate (this%lov(no, nv, no, nv), this%pack1(no*no*nv*nv))
       allocate (this%lam(no*no*no*nv), this%part_s(no*nv), this%part_d(no*nv))
       allocate (this%n1(no*nv*naux), this%n1p(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
-      !$acc enter data create(this%lov, this%pack1, this%lq, this%lam, this%part_s, this%part_d)
+      !$acc enter data create(this%lov, this%pack1, this%lam, this%part_s, this%part_d)
       !$acc enter data create(this%n1, this%n1p, this%bovp, this%u)
       call kernel_lov(no, nv, ints%ovov, this%lov)
-      call kernel_pack_lq(no, nv, this%lov, this%lq)
+      if (own_lq) then
+         allocate (this%lq(no*no*nv*nv))
+         !$acc enter data create(this%lq)
+         call kernel_pack_lq(no, nv, this%lov, this%lq)
+      end if
       call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
@@ -374,18 +385,6 @@ contains
       this%nv = 0
       this%stamp = 0
    end subroutine scratch_release
-
-   subroutine rccsd_inter_drop_lq(scr)
-      !! Frees `lq` on both sides. For a caller that lends an o^2 v^2 buffer of its own (mapped) as `lq` around
-      !! rccsd_inter_one_particle, refilled by rccsd_inter_pack_lq first: `lq` is read by Fvv alone and is a pack of
-      !! `lov`, so it need not be kept between calls
-      type(trc_rccsd_scratch_t), intent(inout) :: scr
-
-      if (allocated(scr%lq)) then
-         !$acc exit data delete(scr%lq)
-         deallocate (scr%lq)
-      end if
-   end subroutine rccsd_inter_drop_lq
 
    subroutine rccsd_inter_pack_lq(scr)
       !! lq(k,l,d,c) = lov(k,c,l,d) again, on the device, into whatever `scr%lq` holds now (o^2 v^2, mapped)
