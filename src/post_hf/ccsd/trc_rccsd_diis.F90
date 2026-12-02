@@ -136,7 +136,7 @@ module trc_rccsd_diis
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
    public :: trc_rccsd_diis_t
-   public :: rccsd_diis_history_bytes
+   public :: rccsd_diis_history_bytes, rccsd_diis_pack
 
 
    type :: trc_rccsd_diis_t
@@ -741,6 +741,17 @@ contains
          if (k > 0) e(no*nv + k) = packed_step_item(TRC_DC_INDEX(s), TRC_DC_INDEX(r), n2, old2, new2)
       end do
    end subroutine kernel_step_packed
+
+   subroutine rccsd_diis_pack(no, nv, a1, a2, v)
+      !! The packed history vector of the amplitudes (a1, a2) as `push` stores it: a1, then the lower triangle of the
+      !! pair-averaged t2. For the layout's DIIS segments to be tested against the real packing. A kernel: on a device
+      !! build the arrays must be device-present.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: a1(no*nv), a2(no*no*nv*nv)
+      real(dp), intent(out) :: v(no*nv + (no*nv)*(no*nv + 1)/2)
+
+      call kernel_pack_amps(no, nv, int(no, int64)*no*nv*nv, no*nv + (no*nv)*(no*nv + 1)/2, a1, a2, v)
+   end subroutine rccsd_diis_pack
 
    subroutine kernel_pack_amps(no, nv, n2, nstore, a1, a2, v)
       !! v = (a1, the packed half of (a2(i,j,a,b) + a2(j,i,b,a))/2)

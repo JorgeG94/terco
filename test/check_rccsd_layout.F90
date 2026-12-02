@@ -8,11 +8,15 @@ module check_rccsd_layout_suite
    !! packed spread at most o^2 v; the bounds asserted are 2 (v + 1) and 2 o^2 v) and sum to the whole, and the packed segments are
    !! the positions the REAL pack of trc_rccsd_xfer writes: an array whose element holds its own (i,j,a,b) is packed and
    !! every packed position must lie in the segment of the owner of the b it came from, every position in exactly one.
+   !! The same for the DIIS packing (trc_rccsd_diis, lower triangle, t1 first), packed by the real `rccsd_diis_pack`, t1
+   !! prefix included: its positions 1 .. o v belong to rank 0's first segment.
+   !! The kernels run on the device in a GPU build, so the arrays given to the real packs are mapped here.
    !!
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pic_types, only: dp, int32, int64
    use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
    use trc_rccsd_xfer, only: rccsd_xfer_pack
+   use trc_rccsd_diis, only: rccsd_diis_pack
    implicit none
    private
    public :: collect_rccsd_layout
@@ -30,6 +34,7 @@ contains
                   new_unittest("one rank: the slab is the whole range, the segment the whole vector", test_one_rank), &
                   new_unittest("ladder columns and packed lengths balance within the bound", test_balance), &
                   new_unittest("packed segments are the positions kernel_pack writes", test_segments_vs_pack), &
+                  new_unittest("DIIS segments are the positions the real DIIS pack writes, t1 on rank 0", test_diis_segments), &
                   new_unittest("the worked example of the module header", test_worked_example), &
                   new_unittest("ring holder and refused sizes", test_misc) &
                   ]
@@ -229,7 +234,10 @@ contains
                x(t) = real(t, dp)
             end do
             packed = -1.0_dp
+            !$acc enter data copyin(x, packed)
             call rccsd_xfer_pack(o, v, x, packed)
+            !$acc update self(packed)
+            !$acc exit data delete(x, packed)
             seen = 0
             who = -1
             do r = 0, n - 1
@@ -263,6 +271,92 @@ contains
          end do
       end do
    end subroutine test_segments_vs_pack
+
+   subroutine test_diis_segments(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: o, v, n, r, k, i, j, a, b, t, iv, in, nov, pass, ntot
+      integer(int64) :: kk, f, l
+      real(dp), allocatable :: a1(:), a2(:), vv(:)
+      integer, allocatable :: seen(:), who(:), hit(:)
+      integer, parameter :: VS(*) = [1, 2, 5, 7, 12]
+      integer, parameter :: NS(*) = [1, 2, 3, 4, 7]
+
+      o = 3
+      do iv = 1, size(VS)
+         do in = 1, size(NS)
+            v = VS(iv)
+            n = NS(in)
+            nov = o*v
+            call make(lay, o, v, n)
+            ntot = nov + nov*(nov + 1)/2
+            call check(error, lay%diis_total() == ntot, "diis_total is o v + N (N + 1)/2")
+            if (allocated(error)) return
+            allocate (a1(nov), a2(o*o*v*v), vv(ntot), seen(ntot), who(ntot), hit(ntot))
+            seen = 0
+            who = -1
+            do r = 0, n - 1
+               do k = 1, 2
+                  f = lay%diis_first(r, k)
+                  l = lay%diis_last(r, k)
+                  do kk = f, l
+                     seen(kk) = seen(kk) + 1
+                     who(kk) = r
+                  end do
+               end do
+            end do
+            call check(error, all(seen == 1), "every DIIS position is in exactly one segment")
+            if (allocated(error)) return
+            call check(error, lay%diis_first(0, 1) == 1 .and. lay%diis_last(0, 1) >= nov, "rank 0's first segment holds t1")
+            if (allocated(error)) return
+            call check(error, sum([(lay%diis_len(r), r=0, n - 1)]) == ntot, "the DIIS lengths add up to the whole vector")
+            if (allocated(error)) return
+            ! t1 prefix: a1(t) = t, a2 = 0: positions 1 .. o v are rank 0's
+            hit = 0
+            do t = 1, nov
+               a1(t) = real(t, dp)
+            end do
+            ! pass 1: a2(s) = flat index on the strictly lower (p > q) elements only, 0 elsewhere: the packed value is
+            ! half of it. pass 2: on the diagonal only: the packed value is the index itself.
+            do pass = 1, 2
+               a2 = 0.0_dp
+               do b = 1, v
+                  do a = 1, v
+                     do j = 1, o
+                        do i = 1, o
+                           t = i + o*(j - 1) + o*o*(a - 1) + o*o*v*(b - 1)
+                           if (pass == 1 .and. i + o*(a - 1) > j + o*(b - 1)) a2(t) = real(t, dp)
+                           if (pass == 2 .and. i + o*(a - 1) == j + o*(b - 1)) a2(t) = real(t, dp)
+                        end do
+                     end do
+                  end do
+               end do
+               vv = -1.0_dp
+               !$acc enter data copyin(a1, a2) create(vv)
+               call rccsd_diis_pack(o, v, a1, a2, vv)
+               !$acc update self(vv)
+               !$acc exit data delete(a1, a2, vv)
+               do kk = nov + 1, ntot
+                  if (vv(kk) == 0.0_dp) cycle
+                  t = nint(vv(kk)*merge(2.0_dp, 1.0_dp, pass == 1))
+                  b = (t - 1)/(o*o*v) + 1
+                  call check(error, lay%owner(b) == who(kk), "a DIIS t2 position lies in the segment of the owner of its b")
+                  if (allocated(error)) return
+                  hit(kk) = hit(kk) + 1
+               end do
+               if (pass == 1) then
+                  do kk = 1, nov
+                     call check(error, nint(vv(kk)) == int(kk) .and. who(kk) == 0, "the t1 prefix is rank 0's")
+                     if (allocated(error)) return
+                  end do
+               end if
+            end do
+            call check(error, all(hit(nov + 1:ntot) == 1), "every DIIS t2 position was written by the real pack")
+            if (allocated(error)) return
+            deallocate (a1, a2, vv, seen, who, hit)
+         end do
+      end do
+   end subroutine test_diis_segments
 
    subroutine test_worked_example(error)
       type(error_type), allocatable, intent(out) :: error

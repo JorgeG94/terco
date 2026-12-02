@@ -12,13 +12,22 @@ module rccsd_exch_cases
    !!   reduce        the rank's two packed segments of the partial hold the ring-order sum of every rank's partial
    !!   allgather     every rank holds the whole vector; a pair-symmetric tensor cut into slabs, `slab_to_packed`,
    !!                 allgathered equals the real pack of the whole tensor, and `packed_to_slab` gives the slab back
-   !!   refusals      a bad step, a slab or a partial of the wrong shape come back as a status on every rank with no
-   !!                 message sent; they run FIRST, so every healthy exchange after them shows the ranks stayed in step
+   !!   scatter       root's whole vector, in the xfer packing and in the DIIS packing, arrives as each owner's compact
+   !!                 segment (positions of its two blocks, block 1 then 2), for root 0 and for the last rank
+   !!   DIIS / upper  a NON-symmetric tensor: slab_to_diis_seg (slab and its transpose) equals the REAL DIIS pack
+   !!                 (`rccsd_diis_pack`) at the rank's positions, t2 part; diis_seg_to_slab (diagonal 1/2) plus its
+   !!                 transpose rebuilds the pair average 0.5 (x + x'), bitwise; and a scattered upper segment with
+   !!                 upper_seg_to_slab plus the transpose rebuilds a symmetric tensor from its own segment alone
+   !!   refusals      a bad step, a bad root and a bad packing come back as a status on every rank with no message
+   !!                 sent; they run FIRST, so every healthy exchange after them shows the ranks stayed in step. (A slab or
+   !!                 vector of the wrong shape is an `error stop`, not testable here.)
    !!
    !! Sizes: (o, v) = (2, 7), (3, 5), (1, 3), (2, 1); the last two have v < 2N from 2 ranks on, so some blocks and
    !! slabs are empty. Each runs on both paths of the exchange: the host path and the direct one (the explicit-count
    !! pic-mpi calls inside `host_data use_device`; on a host build the host arrays go through them, which is what the
-   !! `direct` argument of `init` is for).
+   !! `direct` argument of `init` is for). A GPU build runs the path `trc_mpi_device_direct()` picks (TERCO_MPI_DEVICE=0
+   !! selects the host path: ctest registers that variant too) and never forces the direct one, which a non-CUDA-aware MPI
+   !! would crash on. Messages above MSG_CHUNK are not exercised.
    !!
    !! A collective-MPI program: no internal procedures (NVHPC 26.5 + HPC-X). The cases are module procedures.
    use pic_types, only: dp, int32, int64
@@ -27,13 +36,16 @@ module rccsd_exch_cases
    use trc_error, only: error_t
    use trc_rccsd_layout, only: rccsd_layout_ring_holder
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, &
-                             rccsd_exch_packed_allgather, rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed
+                             rccsd_exch_packed_allgather, rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed, &
+                             rccsd_exch_scatter_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, &
+                             rccsd_exch_upper_seg_to_slab, RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
    use trc_rccsd_xfer, only: rccsd_xfer_pack
+   use trc_rccsd_diis, only: rccsd_diis_pack
    implicit none
    private
    public :: run_all
 
-   integer, parameter :: SALT_RING = 1, SALT_TRANS = 2, SALT_RED = 3, SALT_GATH = 4
+   integer, parameter :: SALT_RING = 1, SALT_TRANS = 2, SALT_RED = 3, SALT_GATH = 4, SALT_SCAT = 5, SALT_ASYM = 6
 
 contains
 
@@ -82,13 +94,21 @@ contains
       integer(int32), intent(out) :: nbad
 
       integer, parameter :: OS(*) = [2, 3, 1, 2], VS(*) = [7, 5, 3, 1]
-      integer :: ic, ip
+      integer :: ic
+#ifndef TRC_DEVICE
+      integer :: ip
+#endif
 
       nbad = 0
       do ic = 1, size(OS)
+#ifdef TRC_DEVICE
+         ! the path the build and TERCO_MPI_DEVICE choose; never forced (a non-CUDA-aware MPI crashes on device addresses)
+         call one_size(comm, OS(ic), VS(ic), .false., nbad)
+#else
          do ip = 1, 2
             call one_size(comm, OS(ic), VS(ic), ip == 2, nbad)
          end do
+#endif
       end do
       call allreduce(comm, nbad, op=MPI_MAX)
    end subroutine run_all
@@ -96,13 +116,17 @@ contains
    subroutine one_size(comm, o, v, direct, nbad)
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: o, v
-      logical, intent(in) :: direct
+      logical, intent(in) :: direct   !! forced on a host build only (unused on a device build)
       integer(int32), intent(inout) :: nbad
 
       type(trc_rccsd_exch_t) :: ex
       logical :: ok
 
+#ifdef TRC_DEVICE
+      call ex%init(comm, o, v, ok)
+#else
       call ex%init(comm, o, v, ok, direct)
+#endif
       call report(comm, "init (o "//to_string(o)//", v "//to_string(v)//")", ok, nbad)
       if (.not. ok) then
          call ex%release()
@@ -113,6 +137,9 @@ contains
       call transpose_case(comm, ex, nbad)
       call reduce_case(comm, ex, nbad)
       call gather_case(comm, ex, nbad)
+      call scatter_case(comm, ex, 0, nbad)
+      call scatter_case(comm, ex, comm%size() - 1, nbad)
+      call diis_case(comm, ex, nbad)
       call ex%release()
    end subroutine one_size
 
@@ -121,28 +148,21 @@ contains
       type(trc_rccsd_exch_t), intent(inout) :: ex
       integer(int32), intent(inout) :: nbad
 
-      real(dp), allocatable :: xr(:, :, :, :), bad(:, :, :, :), vis(:, :), part(:)
+      real(dp), allocatable :: xr(:, :, :, :), vis(:, :), seg(:), vec(:)
       type(error_t) :: st
       integer :: cur
 
       allocate (xr(ex%lay%no, ex%lay%no, ex%lay%nv, ex%lay%nb(ex%rank)))
-      allocate (bad(ex%lay%no, ex%lay%no, ex%lay%nv, ex%lay%nb(ex%rank) + 1))
-      allocate (vis(max(ex%max_slab, 1_int64), 2), part(ex%lay%nhalf() + 1))
+      allocate (vis(max(ex%max_slab, 1_int64), 2), seg(1), vec(1))
       xr = 0.0_dp
-      bad = 0.0_dp
       vis = 0.0_dp
-      part = 0.0_dp
       cur = 1
       call rccsd_exch_ring_shift(comm, ex, xr, vis, cur, 99, st)
       call report(comm, "a ring step out of range is refused", st%has_error(), nbad)
-      call rccsd_exch_ring_shift(comm, ex, bad, vis, cur, 0, st)
-      call report(comm, "a ring slab of the wrong shape is refused", st%has_error(), nbad)
-      call rccsd_exch_transpose(comm, ex, bad, xr, st)
-      call report(comm, "a transpose input of the wrong shape is refused", st%has_error(), nbad)
-      call rccsd_exch_packed_reduce(comm, ex, part, st)
-      call report(comm, "a packed partial of the wrong length is refused", st%has_error(), nbad)
-      call rccsd_exch_packed_allgather(comm, ex, part, st)
-      call report(comm, "a packed vector of the wrong length is refused", st%has_error(), nbad)
+      call rccsd_exch_scatter_segments(comm, ex, -1, RCCSD_EXCH_SEG_UPPER, vec, seg, st)
+      call report(comm, "a root that is no rank is refused", st%has_error(), nbad)
+      call rccsd_exch_scatter_segments(comm, ex, 0, 77, vec, seg, st)
+      call report(comm, "an unknown packing is refused", st%has_error(), nbad)
    end subroutine refusal_case
 
    subroutine ring_case(comm, ex, nbad)
@@ -304,7 +324,10 @@ contains
       call rccsd_exch_packed_allgather(comm, ex, packed, st)
       call report(comm, "packed_allgather status (symmetric tensor)", .not. st%has_error(), nbad)
       !$acc update self(packed)
+      !$acc enter data copyin(full) create(want)
       call rccsd_xfer_pack(o, v, full, want)
+      !$acc update self(want)
+      !$acc exit data delete(full, want)
       good = all(packed == want)
       call report(comm, "slab_to_packed + allgather equal the real pack of the whole tensor, bitwise", good, nbad)
       call rccsd_exch_packed_to_slab(ex, packed, slab2, st)
@@ -313,6 +336,174 @@ contains
       call report(comm, "packed_to_slab gives the slab back, bitwise (p > q elements from the owner of a)", all(slab2 == slab), nbad)
       !$acc exit data delete(packed, slab, slab2)
    end subroutine gather_case
+
+   subroutine scatter_case(comm, ex, root, nbad)
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      integer, intent(in) :: root
+      integer(int32), intent(inout) :: nbad
+
+      real(dp), allocatable :: vec(:), seg(:)
+      integer :: kind, k, r
+      integer(int64) :: pos, f, l, c, nvec
+      type(error_t) :: st
+      logical :: good
+
+      r = ex%rank
+      do kind = RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
+         if (kind == RCCSD_EXCH_SEG_UPPER) then
+            nvec = ex%lay%nhalf()
+         else
+            nvec = ex%lay%diis_total()
+         end if
+         ! the whole vector only on root; the others pass a different array that must never be read
+         if (r == root) then
+            allocate (vec(nvec))
+            call fill_n(int(nvec), 0, SALT_SCAT + kind, vec)
+         else
+            allocate (vec(1))
+            vec = -4.0_dp
+         end if
+         if (kind == RCCSD_EXCH_SEG_UPPER) then
+            allocate (seg(ex%lay%packed_len(r)))
+         else
+            allocate (seg(ex%lay%diis_len(r)))
+         end if
+         seg = -8.0_dp
+         !$acc enter data copyin(vec, seg)
+         call rccsd_exch_scatter_segments(comm, ex, root, kind, vec, seg, st)
+         call report(comm, "scatter status", .not. st%has_error(), nbad)
+         !$acc update self(seg)
+         good = .true.
+         c = 0
+         do k = 1, 2
+            if (kind == RCCSD_EXCH_SEG_UPPER) then
+               f = ex%lay%packed_first(r, k)
+               l = ex%lay%packed_last(r, k)
+            else
+               f = ex%lay%diis_first(r, k)
+               l = ex%lay%diis_last(r, k)
+            end if
+            do pos = f, l
+               c = c + 1
+               if (seg(c) /= val(0, int(pos), SALT_SCAT + kind)) good = .false.
+            end do
+         end do
+         call report(comm, "scatter_segments: every owner holds its blocks of root "//to_string(root)//"'s vector, kind "// &
+                     to_string(kind)//", compact, bitwise", good .and. c == size(seg), nbad)
+         !$acc exit data delete(vec, seg)
+         deallocate (vec, seg)
+      end do
+   end subroutine scatter_case
+
+   subroutine diis_case(comm, ex, nbad)
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(inout) :: ex
+      integer(int32), intent(inout) :: nbad
+
+      real(dp), allocatable :: full(:, :, :, :), slab(:, :, :, :), tslab(:, :, :, :), lo(:, :, :, :), tlo(:, :, :, :)
+      real(dp), allocatable :: a1(:), vref(:), seg(:)
+      integer :: o, v, r, c, nov, i, j, a, b, k
+      integer(int64) :: pos, f, l, cc
+      type(error_t) :: st
+      logical :: good
+
+      o = ex%lay%no
+      v = ex%lay%nv
+      r = ex%rank
+      nov = o*v
+      allocate (full(o, o, v, v), slab(o, o, v, ex%lay%nb(r)), tslab(o, o, v, ex%lay%nb(r)))
+      allocate (lo(o, o, v, ex%lay%nb(r)), tlo(o, o, v, ex%lay%nb(r)))
+      allocate (a1(nov), vref(ex%lay%diis_total()), seg(ex%lay%diis_len(r)))
+      ! a tensor WITHOUT pair symmetry: the DIIS element is the average of the pair
+      call fill_n(size(full), 7, SALT_ASYM, full)
+      a1 = 0.0_dp
+      do c = 1, ex%lay%nb(r)
+         slab(:, :, :, c) = full(:, :, :, ex%lay%global_col(r, c))
+      end do
+      tslab = -2.0_dp
+      seg = -6.0_dp
+      vref = -1.0_dp
+      !$acc enter data copyin(full, slab, tslab, a1, seg) create(vref)
+      call rccsd_exch_transpose(comm, ex, slab, tslab, st)
+      call report(comm, "diis_case: transpose status", .not. st%has_error(), nbad)
+      call rccsd_exch_slab_to_diis_seg(ex, slab, tslab, seg, st)
+      call report(comm, "slab_to_diis_seg status", .not. st%has_error(), nbad)
+      call rccsd_diis_pack(o, v, a1, full, vref)
+      !$acc update self(seg, vref)
+      good = .true.
+      cc = 0
+      do k = 1, 2
+         f = ex%lay%diis_first(r, k)
+         l = ex%lay%diis_last(r, k)
+         do pos = f, l
+            cc = cc + 1
+            if (pos > nov) then
+               if (seg(cc) /= vref(pos)) good = .false.
+            else
+               if (seg(cc) /= -6.0_dp) good = .false.   ! the t1 block is the caller's: untouched
+            end if
+         end do
+      end do
+      call report(comm, "slab_to_diis_seg equals the real DIIS pack at the rank's positions (t1 untouched), bitwise", good, nbad)
+      ! DIIS segment -> lower part of the slab (diagonal 1/2), plus its transpose: the pair average
+      lo = 5.0_dp
+      !$acc enter data copyin(lo) create(tlo)
+      call rccsd_exch_diis_seg_to_slab(ex, seg, 0.5_dp, lo, st)
+      call report(comm, "diis_seg_to_slab status", .not. st%has_error(), nbad)
+      call rccsd_exch_transpose(comm, ex, lo, tlo, st)
+      !$acc update self(lo, tlo)
+      good = .true.
+      do c = 1, ex%lay%nb(r)
+         b = ex%lay%global_col(r, c)
+         do a = 1, v
+            do j = 1, o
+               do i = 1, o
+                  if (lo(i, j, a, c) + tlo(i, j, a, c) /= 0.5_dp*(full(i, j, a, b) + full(j, i, b, a))) good = .false.
+               end do
+            end do
+         end do
+      end do
+      call report(comm, "diis_seg_to_slab + transpose rebuilds the pair average, bitwise (diagonal once)", good, nbad)
+      !$acc exit data delete(full, slab, tslab, a1, seg, vref, lo, tlo)
+      ! an upper segment of a symmetric tensor, scattered from root, rebuilds the tensor with the transpose
+      deallocate (a1, vref, seg)
+      allocate (vref(ex%lay%nhalf()), seg(ex%lay%packed_len(r)))
+      do b = 1, v
+         do a = 1, v
+            do j = 1, o
+               do i = 1, o
+                  full(i, j, a, b) = sym_val(i + o*(a - 1), j + o*(b - 1))
+               end do
+            end do
+         end do
+      end do
+      !$acc enter data copyin(full) create(vref)
+      call rccsd_xfer_pack(o, v, full, vref)
+      !$acc update self(vref)
+      !$acc exit data delete(full, vref)
+      seg = -1.0_dp
+      !$acc enter data copyin(vref, seg, lo) create(tlo)
+      call rccsd_exch_scatter_segments(comm, ex, ex%lay%nranks - 1, RCCSD_EXCH_SEG_UPPER, vref, seg, st)
+      call report(comm, "scatter of the xfer pack status", .not. st%has_error(), nbad)
+      call rccsd_exch_upper_seg_to_slab(ex, seg, 0.5_dp, lo, st)
+      call report(comm, "upper_seg_to_slab status", .not. st%has_error(), nbad)
+      call rccsd_exch_transpose(comm, ex, lo, tlo, st)
+      !$acc update self(lo, tlo)
+      good = .true.
+      do c = 1, ex%lay%nb(r)
+         b = ex%lay%global_col(r, c)
+         do a = 1, v
+            do j = 1, o
+               do i = 1, o
+                  if (lo(i, j, a, c) + tlo(i, j, a, c) /= sym_val(i + o*(a - 1), j + o*(b - 1))) good = .false.
+               end do
+            end do
+         end do
+      end do
+      call report(comm, "upper segment + transpose rebuilds the symmetric tensor from its own segment, bitwise", good, nbad)
+      !$acc exit data delete(vref, seg, lo, tlo)
+   end subroutine diis_case
 
 end module rccsd_exch_cases
 

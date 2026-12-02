@@ -21,6 +21,14 @@ module trc_rccsd_layout
    !! consecutive q = o (b - 1) + 1 .. o b, so a block of b = b0 .. b1 is the CONTIGUOUS range of packed positions
    !! Q0 (Q0 + 1) / 2 + 1 .. Q1 (Q1 + 1) / 2, with Q0 = o (b0 - 1) and Q1 = o b1. Rank r's segment is its two ranges.
    !!
+   !! THE DIIS SEGMENTS. trc_rccsd_diis packs another way (its `pair_indices`): the vector is the t1 block (o v values),
+   !! then the LOWER triangle p >= q of t2 column by column, k = o v + p + (q - 1) (2 N - q)/2, N = o v, and an
+   !! element is the average (T(p,q) + T(q,p))/2. Column q holds N - q + 1 elements, so the columns of one b (q = o (b-1)
+   !! + 1 .. o b) are again one contiguous run: with cum(Q) = Q N - Q (Q - 1)/2 the t2 elements of columns 1 .. Q, a block
+   !! b0 .. b1 is o v + cum(Q0) + 1 .. o v + cum(Q1). The t1 block precedes column 1, so it is joined to rank 0's FIRST
+   !! block (block 0, which holds b = 1 even when empty): rank 0's first DIIS segment starts at position 1.
+   !! `diis_first/last/len/total` give the ranges, lengths and the whole length o v + N (N + 1)/2.
+   !!
    !! WORKED EXAMPLE, v = 20, N = 3 (2N = 6 blocks, edge(j) = floor(20 j / 6) = 0 3 6 10 13 16 20):
    !!   block 0 = 1..3   block 1 = 4..6   block 2 = 7..10   block 3 = 11..13   block 4 = 14..16   block 5 = 17..20
    !!   rank 0: blocks 0 and 5 = 1..3 and 17..20 (nb 7)   rank 1: 4..6 and 14..16 (nb 6)   rank 2: 7..10 and 11..13 (nb 7)
@@ -60,6 +68,10 @@ module trc_rccsd_layout
       procedure :: packed_last => layout_packed_last
       procedure :: packed_len => layout_packed_len
       procedure :: ladder_cols => layout_ladder_cols
+      procedure :: diis_total => layout_diis_total
+      procedure :: diis_first => layout_diis_first
+      procedure :: diis_last => layout_diis_last
+      procedure :: diis_len => layout_diis_len
    end type trc_rccsd_layout_t
 
 contains
@@ -272,6 +284,61 @@ contains
          if (w > 0) n = n + w*(this%nv + 1) - w*(int(b0, int64) + b1)/2
       end do
    end function layout_ladder_cols
+
+   pure function layout_diis_total(this) result(n)
+      !! The whole DIIS vector: o v + N (N + 1)/2, N = o v
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer(int64) :: n
+
+      n = int(this%no, int64)*this%nv + this%nhalf()
+   end function layout_diis_total
+
+   pure function diis_cum(this, q) result(c)
+      !! The t2 elements of the DIIS (lower triangle, column-major) columns 1 .. q: q N - q (q - 1)/2
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer(int64), intent(in) :: q
+      integer(int64) :: c
+      integer(int64) :: nov
+
+      nov = int(this%no, int64)*this%nv
+      c = q*nov - q*(q - 1)/2
+   end function diis_cum
+
+   pure function layout_diis_first(this, r, k) result(p)
+      !! The first position of rank r's k-th block in the DIIS vector; 1 for rank 0's first block (it carries t1)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer(int64) :: p
+      integer :: b0, b1
+
+      call this%range(r, k, b0, b1)
+      p = int(this%no, int64)*this%nv + diis_cum(this, int(this%no, int64)*(b0 - 1)) + 1
+      if (r == 0 .and. k == 1) p = 1
+   end function layout_diis_first
+
+   pure function layout_diis_last(this, r, k) result(p)
+      !! The last position of rank r's k-th block in the DIIS vector (first - 1 when it is empty)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r, k
+      integer(int64) :: p
+      integer :: b0, b1
+
+      call this%range(r, k, b0, b1)
+      p = int(this%no, int64)*this%nv + diis_cum(this, int(this%no, int64)*b1)
+   end function layout_diis_last
+
+   pure function layout_diis_len(this, r) result(n)
+      !! The DIIS positions of both of rank r's blocks (t1 included on rank 0)
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer, intent(in) :: r
+      integer(int64) :: n
+      integer :: k
+
+      n = 0
+      do k = 1, 2
+         n = n + this%diis_last(r, k) - this%diis_first(r, k) + 1
+      end do
+   end function layout_diis_len
 
    pure function rccsd_layout_ring_holder(rank, nranks, step) result(r)
       !! The rank whose slab a rank holds after `step` shifts of the ring (a shift passes the held slab to rank + 1 and

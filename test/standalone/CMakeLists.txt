@@ -124,6 +124,14 @@ if(TERCO_ENABLE_MPI)
     set_tests_properties(terco/rccsd_exch_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
                                                                 TIMEOUT 120)
   endforeach()
+  if(TERCO_ENABLE_GPU)
+    # the exchange through the host (TERCO_MPI_DEVICE=0), as rccsd_mpi's hostbuf variant; the default run follows the
+    # build's choice of MPI device buffers, and a GPU build never forces the direct path
+    add_test(NAME terco/rccsd_exch_mpi_np2_hostbuf
+             COMMAND ${_mpiexec} ${_npflag} 2 $<TARGET_FILE:rccsd_exch_mpi>)
+    set_tests_properties(terco/rccsd_exch_mpi_np2_hostbuf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                    TIMEOUT 120 ENVIRONMENT "TERCO_MPI_DEVICE=0")
+  endif()
 endif()
 
 # The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).

@@ -41,9 +41,9 @@ module trc_rccsd_xfer
    public :: trc_rccsd_xfer_t
    public :: rccsd_xfer_amps_down, rccsd_xfer_ladder_up, rccsd_xfer_ladder_in
    public :: rccsd_xfer_amps_bytes, rccsd_xfer_ladder_bytes
-   public :: rccsd_xfer_pack, rccsd_xfer_unpack
+   public :: rccsd_xfer_pack
    ! the message layer, shared with trc_rccsd_exch (the layout's exchanges): the same device-direct / host paths
-   public :: rccsd_xfer_send_array, rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array, MSG_CHUNK
+   public :: rccsd_xfer_send_array, rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array
 
    type :: trc_rccsd_xfer_t
       !! The staging array of the packed half, on the host and the device
@@ -383,22 +383,14 @@ contains
    subroutine rccsd_xfer_pack(no, nv, x, packed)
       !! The pack the transfers and the layout's packed segments use: packed(p + q (q - 1)/2) = x(i,j,a,b) for
       !! p = (i,a) <= q = (j,b), `packed` of N (N + 1)/2, N = o v. The one definition, so a test can compare the
-      !! layout's segment offsets with the positions it writes.
+      !! layout's segment offsets with the positions it writes. A `do concurrent` kernel: on a device build `x` and
+      !! `packed` must be device-present (mapped by the caller).
       integer, intent(in) :: no, nv
       real(dp), intent(in) :: x(no*no*nv*nv)
       real(dp), intent(out) :: packed(*)
 
       call kernel_pack(no, nv, (no*nv)*(no*nv + 1)/2, x, packed)
    end subroutine rccsd_xfer_pack
-
-   subroutine rccsd_xfer_unpack(no, nv, packed, x)
-      !! The inverse: x(i,j,a,b) = x(j,i,b,a) = the packed value of the pair
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: packed(*)
-      real(dp), intent(out) :: x(no*no*nv*nv)
-
-      call kernel_unpack(no, nv, (no*nv)*(no*nv + 1)/2, packed, x)
-   end subroutine rccsd_xfer_unpack
 
    subroutine kernel_pack(no, nv, nhalf, x, packed)
       !! ---------------------------------------------------------------------

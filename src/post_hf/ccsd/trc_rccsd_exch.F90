@@ -31,16 +31,28 @@ module trc_rccsd_exch
    !! rank - 2, ... (modulo N), so the result differs between owners at round-off, not on one owner between runs. A test
    !! reference reproduces the order exactly, so it can be compared bitwise.
    !!
-   !! FAILURES AND AGREEMENT. Every primitive returns `status`. A primitive validates its arguments (shapes against the
-   !! layout, the step) BEFORE its first message and, on a violation, returns with `status` set having made no
-   !! collective call; inside, it never returns between two collective calls (no early return, no `stop`, no branch on
-   !! data), so the ranks stay in step. Rank-dependent failures (an allocation, the device memory, a size above the
-   !! 32-bit message count) can therefore only arise in `init`, which makes no collective call itself: its `ok` and
-   !! `status` must be AGREED by the caller (trc_rccsd_mpi's `rccsd_mpi_agree_text`) before the first primitive, and no
-   !! primitive is called when any rank refused. The argument checks of a primitive are properties of the layout and
-   !! the arrays, identical on every rank unless the caller has a bug; a rank that returns early on one leaves the others
-   !! waiting, which is why they are not left to the data. No primitive has an internal procedure (a `contains` in a
-   !! procedure that calls MPI breaks under NVHPC 26.5 + HPC-X): these are module procedures.
+   !! SEGMENTS OF OTHER PACKINGS. The packed reduce and allgather work in the xfer packing on full-length vectors. The
+   !! DIIS history (trc_rccsd_diis, the lower triangle with a t1 block, the pair AVERAGE as an element) and a rank's
+   !! share of any vector are kept COMPACT: only the positions of the rank's two blocks, block 1 then block 2
+   !! (`rccsd_exch_scatter_segments` sends root's whole vector to the owners that way, and the conversions to and from the
+   !! slab read and write it). A pair needs its partner from the owner of a: `rccsd_exch_slab_to_diis_seg` takes the
+   !! slab and its `rccsd_exch_transpose`, and `rccsd_exch_*_seg_to_slab` fill one triangle of the slab (diagonal
+   !! times a weight) for the transpose to complete.
+   !!
+   !! NOT TESTED. A message above MSG_CHUNK (2^30 doubles) is cut into pieces by trc_rccsd_xfer's layer; no test here is
+   !! large enough to take that branch.
+   !!
+   !! FAILURES AND AGREEMENT. Every primitive returns `status`. A runtime refusal that every rank reaches alike (a
+   !! step out of range, an unknown packing, a root that is no rank, an exchange used before `init`) is a `status` set
+   !! BEFORE the first message, with no collective call made. A wrong ARRAY (the shape of a slab, the length of a
+   !! vector) is a programming error and `error stop`s with a message: a status on one rank would leave the others
+   !! waiting in the exchange, and the stop ends the whole job. Inside a primitive nothing returns between two collective
+   !! calls (no early return, no `stop`, no branch on data), so the ranks stay in step. Rank-dependent failures (an
+   !! allocation, the device memory, a size above the 32-bit message count) can therefore only arise in `init`, which
+   !! makes no collective call itself: its `ok` and `status` must be AGREED by the caller (trc_rccsd_mpi's
+   !! `rccsd_mpi_agree_text`) before the first primitive, and no primitive is called when any rank refused. No primitive
+   !! has an internal procedure (a `contains` in a procedure that calls MPI breaks under NVHPC 26.5 + HPC-X): these are
+   !! module procedures.
    !!
    use pic_types, only: dp, int32, int64
    use pic_mpi_lib, only: comm_t, request_t
@@ -48,7 +60,7 @@ module trc_rccsd_exch
    use trc_device_memory, only: device_memory_fits
    use trc_mpi_device, only: trc_mpi_device_direct
    use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
-   use trc_rccsd_xfer, only: rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array
+   use trc_rccsd_xfer, only: rccsd_xfer_send_array, rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array
    use pic_strings, only: to_string
    implicit none
    private
@@ -56,8 +68,14 @@ module trc_rccsd_exch
    public :: trc_rccsd_exch_t
    public :: rccsd_exch_ring_shift, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_allgather
    public :: rccsd_exch_packed_to_slab, rccsd_exch_slab_to_packed
+   public :: rccsd_exch_scatter_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab
+   public :: rccsd_exch_upper_seg_to_slab
+   public :: RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
 
-   integer, parameter :: TAG_RING = 51, TAG_TRANS = 52, TAG_REDUCE = 53, TAG_GATHER = 55  !! the last two take + k
+   integer, parameter :: RCCSD_EXCH_SEG_UPPER = 1  !! the packing of trc_rccsd_xfer: upper triangle p <= q, no t1
+   integer, parameter :: RCCSD_EXCH_SEG_DIIS = 2   !! the packing of trc_rccsd_diis: t1, then the lower triangle p >= q
+   ! the tags; REDUCE, GATHER and SCATTER take + k (k = 1, 2), so each family has its own range
+   integer, parameter :: TAG_RING = 51, TAG_TRANS = 52, TAG_REDUCE = 60, TAG_GATHER = 64, TAG_SCATTER = 68
 
    type :: trc_rccsd_exch_t
       !! The layout, the path and the buffers of the exchanges of one rank
@@ -111,7 +129,8 @@ contains
       do r = 0, n - 1
          this%max_slab = max(this%max_slab, this%lay%slab_elems(r))
          do k = 1, 2
-            nblk = max(nblk, this%lay%packed_last(r, k) - this%lay%packed_first(r, k) + 1)
+            nblk = max(nblk, this%lay%packed_last(r, k) - this%lay%packed_first(r, k) + 1, &
+                       this%lay%diis_last(r, k) - this%lay%diis_first(r, k) + 1)
          end do
          do q = 0, n - 1
             nsub = max(nsub, int(no, int64)*no*this%lay%nb(r)*this%lay%nb(q))
@@ -180,17 +199,72 @@ contains
       end if
    end function usable
 
-   function slab_shape_ok(ex, x, status, what) result(ok)
-      !! x is a slab of this rank: (o, o, v, nb_r)
+   subroutine require_slab(ex, x, what)
+      !! x is a slab of this rank, (o, o, v, nb_r). A wrong shape is a programming error, not a runtime refusal, and one
+      !! rank returning a status while the others go on into the exchange would leave them waiting: it stops this rank
+      !! with the message (`error stop`), which ends the whole MPI job.
       type(trc_rccsd_exch_t), intent(in) :: ex
       real(dp), intent(in) :: x(:, :, :, :)
-      type(error_t), intent(inout) :: status
       character(len=*), intent(in) :: what
-      logical :: ok
 
-      ok = all(shape(x) == [ex%lay%no, ex%lay%no, ex%lay%nv, ex%lay%nb(ex%rank)])
-      if (.not. ok) call status%set(ERROR_VALIDATION, "trc_rccsd_exch: "//what//" is not a slab (o, o, v, nb_rank)")
-   end function slab_shape_ok
+      if (any(shape(x) /= [ex%lay%no, ex%lay%no, ex%lay%nv, ex%lay%nb(ex%rank)])) then
+         error stop "trc_rccsd_exch: "//what//" is not a slab (o, o, v, nb_rank)"
+      end if
+   end subroutine require_slab
+
+   subroutine require_length(n, want, what)
+      !! A vector of the wrong length: a programming error, `error stop` as for a wrong slab shape
+      integer(int64), intent(in) :: n, want
+      character(len=*), intent(in) :: what
+
+      if (n /= want) error stop "trc_rccsd_exch: "//what//" has the wrong length"
+   end subroutine require_length
+
+   function seg_first(ex, kind, r, k) result(p)
+      !! The first position of rank r's k-th block in a vector of packing `kind`
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind, r, k
+      integer(int64) :: p
+
+      p = merge(ex%lay%diis_first(r, k), ex%lay%packed_first(r, k), kind == RCCSD_EXCH_SEG_DIIS)
+   end function seg_first
+
+   function seg_last(ex, kind, r, k) result(p)
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind, r, k
+      integer(int64) :: p
+
+      p = merge(ex%lay%diis_last(r, k), ex%lay%packed_last(r, k), kind == RCCSD_EXCH_SEG_DIIS)
+   end function seg_last
+
+   function seg_total(ex, kind) result(n)
+      !! The length of the whole vector of packing `kind`
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind
+      integer(int64) :: n
+
+      n = merge(ex%lay%diis_total(), ex%lay%nhalf(), kind == RCCSD_EXCH_SEG_DIIS)
+   end function seg_total
+
+   function seg_len(ex, kind, r) result(n)
+      !! The positions of both of rank r's blocks: the length of its compact segment
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind, r
+      integer(int64) :: n
+
+      n = seg_last(ex, kind, r, 1) - seg_first(ex, kind, r, 1) + seg_last(ex, kind, r, 2) - seg_first(ex, kind, r, 2) + 2
+   end function seg_len
+
+   function seg_off(ex, kind, r, k) result(off)
+      !! The compact segment of rank r holds its block 1 and then its block 2; position P of block k is element
+      !! P + seg_off of it
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind, r, k
+      integer(int64) :: off
+
+      off = 1 - seg_first(ex, kind, r, k)
+      if (k == 2) off = off + seg_last(ex, kind, r, 1) - seg_first(ex, kind, r, 1) + 1
+   end function seg_off
 
    subroutine rccsd_exch_ring_shift(comm, ex, xr, vis, cur, step, status)
       !! One shift of the ring: the slab held (the rank's own `xr` at step 0, else the visiting buffer vis(:, cur)) goes
@@ -212,11 +286,8 @@ contains
 
       if (.not. usable(ex, comm, status)) return
       nranks = ex%lay%nranks
-      if (.not. slab_shape_ok(ex, xr, status, "xr")) return
-      if (size(vis, 1, int64) < ex%max_slab .or. size(vis, 2) /= 2) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: vis is not (max_slab, 2)")
-         return
-      end if
+      call require_slab(ex, xr, "xr")
+      if (size(vis, 1, int64) < ex%max_slab .or. size(vis, 2) /= 2) error stop "trc_rccsd_exch: vis is not (max_slab, 2)"
       if (step < 0 .or. step > max(nranks - 2, 0)) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_exch: ring step "//to_string(step)//" out of 0 .. N - 2")
          return
@@ -243,9 +314,8 @@ contains
          end if
          call rccsd_xfer_post_array(comm, ex%direct, int(nsend), xr, right, TAG_RING, reqs, nreq)
       else
-         if (.not. ex%direct) then
-            !$acc update self(vis(1:nsend, cur))
-         end if
+         ! no `update self` here: the visiting slab arrived through rccsd_xfer_recv_array, which on the host path
+         ! receives into the host array and then updates the device, so the host copy is current on both paths
          call rccsd_xfer_post_array(comm, ex%direct, int(nsend), vis(1:nsend, cur), right, TAG_RING, reqs, nreq)
       end if
       if (nrecv > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nrecv), vis(1:nrecv, nxt), left, TAG_RING)
@@ -263,7 +333,7 @@ contains
       !! N > 1: N - 1 pairwise steps, ~o^2 nb_r nb_q doubles each.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_exch_t), intent(inout) :: ex
-      real(dp), intent(inout), contiguous, target :: s(:, :, :, :)
+      real(dp), intent(in), contiguous :: s(:, :, :, :)
       real(dp), intent(inout), contiguous, target :: t(:, :, :, :)
       type(error_t), intent(out) :: status
 
@@ -272,8 +342,8 @@ contains
       integer(int64) :: ns, nr, no8, nv8, nbr8
 
       if (.not. usable(ex, comm, status)) return
-      if (.not. slab_shape_ok(ex, s, status, "s")) return
-      if (.not. slab_shape_ok(ex, t, status, "t")) return
+      call require_slab(ex, s, "s")
+      call require_slab(ex, t, "t")
       nranks = ex%lay%nranks
       rank = ex%rank
       no = ex%lay%no
@@ -346,10 +416,7 @@ contains
 
       if (.not. usable(ex, comm, status)) return
       nhalf = ex%lay%nhalf()
-      if (size(part, kind=int64) /= nhalf) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed partial is not o v (o v + 1)/2 long")
-         return
-      end if
+      call require_length(size(part, kind=int64), nhalf, "the packed partial (o v (o v + 1)/2)")
       nranks = ex%lay%nranks
       rank = ex%rank
       do k = 1, 2
@@ -406,10 +473,7 @@ contains
       integer(int64) :: fs(2), ls(2), fr(2), lr(2)
 
       if (.not. usable(ex, comm, status)) return
-      if (size(packed, kind=int64) /= ex%lay%nhalf()) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
-         return
-      end if
+      call require_length(size(packed, kind=int64), ex%lay%nhalf(), "the packed vector (o v (o v + 1)/2)")
       nranks = ex%lay%nranks
       rank = ex%rank
       right = mod(rank + 1, nranks)
@@ -453,7 +517,7 @@ contains
       !! columns b is the packed value of the pair p = (i,a), q = (j,b), at p + q (q - 1)/2 when p <= q and else the pair
       !! (q, p) -- the element of the owner of a. So a pair-symmetric t2 comes back whole from its packed half.
       type(trc_rccsd_exch_t), intent(in) :: ex
-      real(dp), intent(in) :: packed(:)
+      real(dp), intent(in), contiguous :: packed(:)
       real(dp), intent(inout), contiguous :: slab(:, :, :, :)
       type(error_t), intent(out) :: status
 
@@ -465,11 +529,8 @@ contains
          return
       end if
       nhalf = ex%lay%nhalf()
-      if (.not. slab_shape_ok(ex, slab, status, "slab")) return
-      if (size(packed, kind=int64) /= nhalf) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
-         return
-      end if
+      call require_slab(ex, slab, "slab")
+      call require_length(size(packed, kind=int64), nhalf, "the packed vector (o v (o v + 1)/2)")
       do k = 1, 2
          call kernel_packed_to_slab(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
                                     int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
@@ -482,7 +543,7 @@ contains
       !! q = (j,b), b in its columns (the positions `packed_first/last` of its blocks, every one of them). The other
       !! positions of `packed` are not touched.
       type(trc_rccsd_exch_t), intent(in) :: ex
-      real(dp), intent(in) :: slab(:, :, :, :)
+      real(dp), intent(in), contiguous :: slab(:, :, :, :)
       real(dp), intent(inout), contiguous :: packed(:)
       type(error_t), intent(out) :: status
 
@@ -494,11 +555,8 @@ contains
          return
       end if
       nhalf = ex%lay%nhalf()
-      if (.not. slab_shape_ok(ex, slab, status, "slab")) return
-      if (size(packed, kind=int64) /= nhalf) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: the packed vector is not o v (o v + 1)/2 long")
-         return
-      end if
+      call require_slab(ex, slab, "slab")
+      call require_length(size(packed, kind=int64), nhalf, "the packed vector (o v (o v + 1)/2)")
       do k = 1, 2
          call kernel_slab_to_packed(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
                                     int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
@@ -506,9 +564,243 @@ contains
       end do
    end subroutine rccsd_exch_slab_to_packed
 
+   subroutine rccsd_exch_scatter_segments(comm, ex, root, kind, vec, seg, status)
+      !! Root to owners. `root` holds the whole vector `vec` in the packing `kind` (`RCCSD_EXCH_SEG_UPPER`: nhalf
+      !! doubles; `RCCSD_EXCH_SEG_DIIS`: o v + nhalf, t1 first); every rank, root included, ends with its own COMPACT
+      !! segment `seg` (length seg_len = the positions of its two blocks, block 1 then block 2; for the DIIS packing
+      !! rank 0's block 1 carries the t1 block). Only the owner's positions travel: no rank but root needs the whole
+      !! vector. `vec` is read on root only (other ranks may pass any array, even of size 0). Root sends to the ranks in
+      !! turn, each block in one blocking send; the receivers post their receives in the same order, so it cannot
+      !! deadlock. Collective at N > 1.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: root, kind
+      real(dp), intent(inout), contiguous, target :: vec(:)
+      real(dp), intent(inout), contiguous, target :: seg(:)
+      type(error_t), intent(out) :: status
+
+      integer :: nranks, rank, q, k
+      integer(int64) :: f, l, n, c0
+
+      if (.not. usable(ex, comm, status)) return
+      nranks = ex%lay%nranks
+      rank = ex%rank
+      if (kind /= RCCSD_EXCH_SEG_UPPER .and. kind /= RCCSD_EXCH_SEG_DIIS) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: unknown segment packing "//to_string(kind))
+         return
+      end if
+      if (root < 0 .or. root >= nranks) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: root "//to_string(root)//" is not a rank")
+         return
+      end if
+      call require_length(size(seg, kind=int64), seg_len(ex, kind, rank), "the compact segment")
+      if (rank == root) then
+         call require_length(size(vec, kind=int64), seg_total(ex, kind), "the whole vector")
+         do q = 0, nranks - 1
+            do k = 1, 2
+               f = seg_first(ex, kind, q, k)
+               l = seg_last(ex, kind, q, k)
+               n = l - f + 1
+               if (n <= 0) cycle
+               c0 = f + seg_off(ex, kind, q, k)
+               if (q == root) then
+                  call kernel_copy(n, vec(f:l), seg(c0:c0 + n - 1))
+               else
+                  if (.not. ex%direct) then
+                     !$acc update self(vec(f:l))
+                  end if
+                  call rccsd_xfer_send_array(comm, ex%direct, int(n), vec(f:l), q, TAG_SCATTER + k)
+               end if
+            end do
+         end do
+      else
+         do k = 1, 2
+            f = seg_first(ex, kind, rank, k)
+            l = seg_last(ex, kind, rank, k)
+            n = l - f + 1
+            if (n <= 0) cycle
+            c0 = f + seg_off(ex, kind, rank, k)
+            call rccsd_xfer_recv_array(comm, ex%direct, int(n), seg(c0:c0 + n - 1), root, TAG_SCATTER + k)
+         end do
+      end if
+   end subroutine rccsd_exch_scatter_segments
+
+   subroutine rccsd_exch_slab_to_diis_seg(ex, slab, tslab, seg, status)
+      !! Local. The t2 part of this rank's compact DIIS segment from its slab `slab` and the slab's pair transpose
+      !! `tslab` (`rccsd_exch_transpose`): for p = (i,a) >= q = (j,b), b in its columns, position
+      !! o v + p + (q - 1)(2 o v - q)/2 holds 0.5 (slab(i,j,a,b) + tslab(i,j,a,b)), which is trc_rccsd_diis's
+      !! (a2(s) + a2(r))/2 with the partner r = (j,i,b,a) (and a2(s) itself on the diagonal, where 0.5 (x + x) = x).
+      !! The t1 block of rank 0's segment (its first o v elements) is not touched: the caller fills it.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in), contiguous :: slab(:, :, :, :), tslab(:, :, :, :)
+      real(dp), intent(inout), contiguous :: seg(:)
+      type(error_t), intent(out) :: status
+
+      integer :: k
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      call require_slab(ex, slab, "slab")
+      call require_slab(ex, tslab, "tslab")
+      call require_length(size(seg, kind=int64), seg_len(ex, RCCSD_EXCH_SEG_DIIS, ex%rank), "the compact DIIS segment")
+      do k = 1, 2
+         call kernel_slab_to_diis(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
+                                  int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
+                                  int(ex%lay%nb(ex%rank), int64), seg_off(ex, RCCSD_EXCH_SEG_DIIS, ex%rank, k), &
+                                  size(seg, kind=int64), slab, tslab, seg)
+      end do
+   end subroutine rccsd_exch_slab_to_diis_seg
+
+   subroutine rccsd_exch_diis_seg_to_slab(ex, seg, wdiag, slab, status)
+      !! Local. This rank's compact DIIS segment to the lower part of its slab: slab(i,j,a,b) for its columns b is the
+      !! segment's value at p = (i,a) > q = (j,b), `wdiag` times it at p = q, and 0 at p < q (those come from the
+      !! owner of a). With wdiag = 1/2, `slab` + its `rccsd_exch_transpose` is the whole symmetric tensor, the
+      !! diagonal once. The t1 block of rank 0's segment is ignored.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in), contiguous :: seg(:)
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(inout), contiguous :: slab(:, :, :, :)
+      type(error_t), intent(out) :: status
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      call seg_to_slab(ex, RCCSD_EXCH_SEG_DIIS, seg, wdiag, slab)
+   end subroutine rccsd_exch_diis_seg_to_slab
+
+   subroutine rccsd_exch_upper_seg_to_slab(ex, seg, wdiag, slab, status)
+      !! Local. As `rccsd_exch_diis_seg_to_slab` for a compact segment of trc_rccsd_xfer's packing: slab(i,j,a,b) is
+      !! the segment's value at p <= q (`wdiag` times it at p = q) and 0 at p > q: the upper part of the slab.
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      real(dp), intent(in), contiguous :: seg(:)
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(inout), contiguous :: slab(:, :, :, :)
+      type(error_t), intent(out) :: status
+
+      if (ex%lay%no < 1) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_exch: used before a successful init")
+         return
+      end if
+      call seg_to_slab(ex, RCCSD_EXCH_SEG_UPPER, seg, wdiag, slab)
+   end subroutine rccsd_exch_upper_seg_to_slab
+
+   subroutine seg_to_slab(ex, kind, seg, wdiag, slab)
+      type(trc_rccsd_exch_t), intent(in) :: ex
+      integer, intent(in) :: kind
+      real(dp), intent(in), contiguous :: seg(:)
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(inout), contiguous :: slab(:, :, :, :)
+      integer :: k
+
+      call require_slab(ex, slab, "slab")
+      call require_length(size(seg, kind=int64), seg_len(ex, kind, ex%rank), "the compact segment")
+      do k = 1, 2
+         call kernel_seg_to_slab(int(ex%lay%no, int64), int(ex%lay%nv, int64), int(ex%lay%width(ex%rank, k), int64), &
+                                 int(ex%lay%edge(ex%lay%block_index(ex%rank, k)), int64), col0(ex, ex%rank, k), &
+                                 int(ex%lay%nb(ex%rank), int64), kind, seg_off(ex, kind, ex%rank, k), &
+                                 size(seg, kind=int64), wdiag, seg, slab)
+      end do
+   end subroutine seg_to_slab
+
    !
    ! the kernels: one flattened index each, items are pure `routine seq` with explicit-shape dummies
    !
+
+   pure function tri_pos(kind, p, q, nov) result(k)
+      !! The position of the pair (p, q) in the vector of packing `kind` when it is in the stored triangle, else 0:
+      !! upper (xfer) p <= q at p + q (q - 1)/2; DIIS p >= q at nov + p + (q - 1)(2 nov - q)/2 (after the t1 block)
+      !$acc routine seq
+      integer(int64), intent(in) :: kind, p, q, nov
+      integer(int64) :: k
+
+      k = 0
+      if (kind == RCCSD_EXCH_SEG_DIIS) then
+         if (p >= q) k = nov + p + (q - 1)*(2*nov - q)/2
+      else
+         if (p <= q) k = p + q*(q - 1)/2
+      end if
+   end function tri_pos
+
+   subroutine kernel_seg_to_slab(o, v, w, g0, lc0, nbr, kind, off, nseg, wdiag, seg, slab)
+      !! slab(i, j, a, lc0 + y - 1) = seg(tri_pos + off) (times wdiag on the diagonal), 0 outside the triangle,
+      !! y = 1 .. w, the block b = g0 + y
+      integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, off, nseg
+      integer, intent(in) :: kind
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(in) :: seg(nseg)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: t, nov
+
+      nov = o*v
+      do concurrent(t=1:o*o*v*w)
+         call seg_to_slab_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, int(kind, int64), nov, off, nseg, wdiag, seg, slab)
+      end do
+   end subroutine kernel_seg_to_slab
+
+   pure subroutine seg_to_slab_item(t, o, v, w, g0, lc0, nbr, kind, nov, off, nseg, wdiag, seg, slab)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, w, g0, lc0, nbr, kind, nov, off, nseg
+      real(dp), intent(in) :: wdiag
+      real(dp), intent(in) :: seg(nseg)
+      real(dp), intent(inout) :: slab(o*o*v*nbr)
+      integer(int64) :: r, i, j, a, y, p, q, k, c
+      real(dp) :: x
+
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      a = mod(r, v) + 1
+      y = r/v + 1
+      p = i + o*(a - 1)
+      q = j + o*(g0 + y - 1)
+      c = i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2))
+      k = tri_pos(kind, p, q, nov)
+      x = 0.0_dp
+      if (k > 0) then
+         x = seg(k + off)
+         if (p == q) x = wdiag*x
+      end if
+      slab(c) = x
+   end subroutine seg_to_slab_item
+
+   subroutine kernel_slab_to_diis(o, v, w, g0, lc0, nbr, off, nseg, slab, tslab, seg)
+      !! seg(tri_pos + off) = 0.5 (slab + tslab) at the elements p >= q of the block b = g0 + y, y = 1 .. w
+      integer(int64), intent(in) :: o, v, w, g0, lc0, nbr, off, nseg
+      real(dp), intent(in) :: slab(o*o*v*nbr), tslab(o*o*v*nbr)
+      real(dp), intent(inout) :: seg(nseg)
+      integer(int64) :: t, nov
+
+      nov = o*v
+      do concurrent(t=1:o*o*v*w)
+         call slab_to_diis_item(TRC_DC_INDEX(t), o, v, w, g0, lc0, nbr, nov, off, nseg, slab, tslab, seg)
+      end do
+   end subroutine kernel_slab_to_diis
+
+   pure subroutine slab_to_diis_item(t, o, v, w, g0, lc0, nbr, nov, off, nseg, slab, tslab, seg)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, o, v, w, g0, lc0, nbr, nov, off, nseg
+      real(dp), intent(in) :: slab(o*o*v*nbr), tslab(o*o*v*nbr)
+      real(dp), intent(inout) :: seg(nseg)
+      integer(int64) :: r, i, j, a, y, p, q, k, c
+
+      r = t - 1
+      i = mod(r, o) + 1
+      r = r/o
+      j = mod(r, o) + 1
+      r = r/o
+      a = mod(r, v) + 1
+      y = r/v + 1
+      p = i + o*(a - 1)
+      q = j + o*(g0 + y - 1)
+      c = i + o*(j - 1) + o*o*((a - 1) + v*(lc0 + y - 2))
+      k = tri_pos(int(RCCSD_EXCH_SEG_DIIS, int64), p, q, nov)
+      if (k > 0) seg(k + off) = 0.5_dp*(slab(c) + tslab(c))
+   end subroutine slab_to_diis_item
 
    subroutine kernel_copy(n, x, y)
       !! y(1:n) = x(1:n)
