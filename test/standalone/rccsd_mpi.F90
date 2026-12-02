@@ -11,6 +11,9 @@ module rccsd_mpi_cases
    !! the ranks accumulate the ladder in another order than one rank does: the numbers agree to round-off, NOT bitwise.
    !! Required, on every rank:
    !!   - converged, (T) done, no error;
+   !!   - the DIIS HISTORY distributed over the ranks (`result%diis_distributed`, true exactly over several ranks here;
+   !!     trc_rccsd_ddiis), with the same number of DIIS restarts as one rank; `diis_case` runs more histories (length
+   !!     2, a late start, the host ring, no history) against one rank;
    !!   - E_CCSD within TOL_ONE_RANK_E of the single-rank value, and the same number of iterations (rank 0 computes the
    !!     single-rank run alone, the others receive its numbers). Both stop on |dE| < 1e-12 and max |step| < 1e-10 at the
    !!     same iteration, so they differ by the round-off of the ladder sum carried through the contraction of the
@@ -72,7 +75,7 @@ module rccsd_mpi_cases
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
    private
-   public :: success_case, failure_cases, skew_start_case, prefix_case
+   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case
 
    ! Mirrors of constants defined in the single-rank checks (test programs cannot share them without a module of their
    ! own): TOL_CORR, TOL_T, TOL_TOTAL are check_capi_rccsd's; TOL_TRIPLES is check_rccsd_triples' TOL_IJK_TILE.
@@ -167,7 +170,7 @@ contains
 
    subroutine run_over_ranks(comm, label, bas, aux, pl, cmo, eps, opts, topts, la, single, one_t1, one_t2, refs, good)
       !! One solve and one (T) over the communicator from the orbitals `cmo`, `eps` of THIS rank, against the single-rank
-      !! numbers `single` = (E_CCSD, E(T), iterations) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
+      !! numbers `single` = (E_CCSD, E(T), iterations, DIIS restarts) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
       type(comm_t), intent(in) :: comm
       character(len=*), intent(in) :: label
       type(trc_basis_t), intent(in) :: bas, aux
@@ -176,7 +179,7 @@ contains
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_triples_options_t), intent(in) :: topts
       type(trc_linalg_t), intent(inout) :: la
-      real(dp), intent(in) :: single(3)
+      real(dp), intent(in) :: single(4)
       real(dp), intent(inout) :: one_t1(:, :), one_t2(:, :, :, :)
       type(rccsd_refs_t), intent(in) :: refs
       logical, intent(out) :: good
@@ -207,7 +210,8 @@ contains
             "  |E(T) - pyscf| ", abs(state%result%e_t - refs%e_t)
       end if
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
-             nint(single(3)) == state%result%iterations .and. &
+             nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
+             state%result%diis_distributed .eqv. (comm%size() > 1) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
              abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR .and. abs(state%result%e_t - refs%e_t) < TOL_T .and. &
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
@@ -235,7 +239,7 @@ contains
       real(dp), allocatable :: cmo(:, :), one_t1(:, :), one_t2(:, :, :, :)
       integer :: nocc, rank, no, nv
       logical :: supported, good
-      real(dp) :: single(3)
+      real(dp) :: single(4)
       character(len=:), allocatable :: label
 
       rank = comm%rank()
@@ -266,13 +270,13 @@ contains
          if (status%has_error() .or. .not. solo%result%converged) error stop "rccsd_mpi: the single-rank run failed: "// &
             status%get_message()
          call solo%amps%pull()
-         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp)]
+         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp), real(solo%result%diis_restarts, dp)]
          one_t1 = solo%amps%t1
          one_t2 = solo%amps%t2
          opts%has_comm = .true.
          call solo%release()
       end if
-      call bcast(comm, single, 3, 0)
+      call bcast(comm, single, 4, 0)
 
       ! over the ranks, with the orbitals of the collective SCF
       topts%comm = comm
@@ -357,6 +361,67 @@ contains
       call aux%release()
       call bas%release()
    end subroutine prefix_case
+
+   subroutine diis_case(comm, im, ok)
+      !! The distributed DIIS against one rank for histories the default run does not take: length 2 (the shortest that
+      !! extrapolates), length 3 with the first push at iteration 4, the history on the host ring, and length 1 (no
+      !! history: the amplitudes go down every iteration, nothing is distributed). Same iterations, same restarts, E_CCSD
+      !! and the last step within the one-rank tolerances; `diis_distributed` where the history has two entries or more.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      integer, parameter :: NVAR = 4
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1], VAR_START(NVAR) = [1, 4, 1, 1]
+      logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false.]
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_options_t) :: opts
+      integer, allocatable :: zint(:)
+      integer :: nocc, rank, k
+      logical :: supported, good
+      real(dp) :: one(4), gap
+
+      rank = comm%rank()
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      do k = 1, NVAR
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         opts%diis_size = VAR_SIZE(k)
+         opts%diis_start = VAR_START(k)
+         opts%diis_host = VAR_HOST(k)
+         one = 0.0_dp
+         if (rank == 0) then
+            opts%has_comm = .false.
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            one = [state%result%e_ccsd, state%result%step_max, real(state%result%iterations, dp), &
+                   real(state%result%diis_restarts, dp)]
+            call state%release()
+            opts%has_comm = .true.
+         end if
+         call bcast(comm, one, 4, 0)
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         gap = abs(state%result%e_ccsd - one(1))
+         good = state%result%converged .and. gap <= TOL_ONE_RANK_E .and. state%result%iterations == nint(one(3)) .and. &
+                state%result%diis_restarts == nint(one(4)) .and. &
+                abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
+                state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2)
+         good = all_ranks(comm, good)
+         if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
+            " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
+         ok = ok .and. good
+         call state%release()
+      end do
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine diis_case
 
    subroutine iteration_failure_case(comm, state, la, ok)
       !! Case 2d of the header, on the converged `state` of every rank (its integrals and amplitudes)
@@ -484,7 +549,9 @@ contains
       call skew_amps(multi, no, nv)
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, multi)
       gap = abs(multi%result%e_ccsd - e1(1))
-      good = multi%result%converged .and. gap <= TOL_ONE_RANK_E .and. nint(e1(2)) == multi%result%iterations
+      ! the packed history needs the pair symmetry: a start without it keeps the whole history on the first rank
+      good = multi%result%converged .and. gap <= TOL_ONE_RANK_E .and. nint(e1(2)) == multi%result%iterations .and. &
+             .not. multi%result%diis_distributed
       good = all_ranks(comm, good) .and. same_on_ranks(comm, multi%result%e_ccsd)
       if (rank == 0) print "(a,i0,a,es9.2,a,l1)", "rccsd_mpi: non-symmetric start, "//trim(MOL_LABEL(im))//", ranks ", comm%size(), &
          "  |E_CCSD - one rank| ", gap, ": ", good
@@ -706,7 +773,7 @@ program rccsd_mpi
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_api, only: trc_bind_device
    use rccsd_test_support, only: NMOL
-   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case
+   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case
    implicit none
 
    type(comm_t) :: comm
@@ -731,6 +798,7 @@ program rccsd_mpi
       end do
       call skew_start_case(comm, 1, ok)
       call prefix_case(comm, 1, ok)
+      call diis_case(comm, 1, ok)
    end if
    if (comm%rank() == 0) print "(a)", merge("rccsd_mpi: PASS", "rccsd_mpi: FAIL", ok)
    call pic_mpi_finalize()

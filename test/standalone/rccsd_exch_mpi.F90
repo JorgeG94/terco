@@ -20,7 +20,8 @@ module rccsd_exch_cases
    !!                 upper_seg_to_slab plus the transpose rebuilds a symmetric tensor from its own segment alone
    !!   seg allgather every rank's COMPACT segment, a pure function of (rank, position), in either packing, gathered into
    !!                 the whole vector on every rank: bitwise the function at every position (rank 0's t1 block included);
-   !!                 after a scatter of root's vector, a gather gives root's vector back everywhere
+   !!                 after a scatter of root's vector, a gather gives root's vector back everywhere. Both also on an
+   !!                 exchange initialised `light` (no buffers), the one the distributed DIIS uses
    !!   refusals      a bad step, a bad root and a bad packing come back as a status on every rank with no message
    !!                 sent; they run FIRST, so every healthy exchange after them shows the ranks stayed in step. (A slab or
    !!                 vector of the wrong shape is an `error stop`, not testable here.)
@@ -122,14 +123,17 @@ contains
       logical, intent(in) :: direct   !! forced on a host build only (unused on a device build)
       integer(int32), intent(inout) :: nbad
 
-      type(trc_rccsd_exch_t) :: ex
-      logical :: ok
+      type(trc_rccsd_exch_t) :: ex, exl
+      logical :: ok, okl
 
 #ifdef TRC_DEVICE
       call ex%init(comm, o, v, ok)
+      call exl%init(comm, o, v, okl, light=.true.)
 #else
       call ex%init(comm, o, v, ok, direct)
+      call exl%init(comm, o, v, okl, direct, light=.true.)
 #endif
+      call report(comm, "light init (o "//to_string(o)//", v "//to_string(v)//")", okl, nbad)
       call report(comm, "init (o "//to_string(o)//", v "//to_string(v)//")", ok, nbad)
       if (.not. ok) then
          call ex%release()
@@ -144,7 +148,12 @@ contains
       call scatter_case(comm, ex, comm%size() - 1, nbad)
       call gather_seg_case(comm, ex, nbad)
       call diis_case(comm, ex, nbad)
+      if (okl) then
+         call scatter_case(comm, exl, 0, nbad)
+         call gather_seg_case(comm, exl, nbad)
+      end if
       call ex%release()
+      call exl%release()
    end subroutine one_size
 
    subroutine refusal_case(comm, ex, nbad)

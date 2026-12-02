@@ -15,6 +15,12 @@ module check_rccsd_diis_suite
    !!   - the public whole-vector kernels the distributed history is made of: `rccsd_diis_pack_err` is the error `push` stored
    !!     and `rccsd_diis_unpack` of `rccsd_diis_pack` is the pair average (t1 as it was), both bitwise, and the vector
    !!     length is 64-bit at the production class (o 24, v 2300: o v = 55200, which overflows 32 bits);
+   !!   - SEGMENTS: the history cut over k = 1 .. 4 ranks by trc_rccsd_layout (rank r holds its DIIS segment only), the
+   !!     ranks simulated in one process with the allreduce done by hand (the sum of every rank's `red`), against the
+   !!     whole-vector history over six pushes of a ring of four (so it wraps): the weights to 1e-14, the overlap table
+   !!     and the step norm to 1e-14 relative, the step maximum and the finite flag bitwise, the extrapolated
+   !!     amplitudes to 1e-13; with k = 1 the table and the weights bitwise. On the device ring and on the host ring. A
+   !!     step repeated makes B singular on both: the restart counts agree and the next amplitudes are the new ones.
    !! Tolerance 1e-14 (a sum of two pushed vectors with weights of O(1)); the first two are exact copies of the loops'
    !! arithmetic and are compared to 1e-15.
    !!
@@ -25,6 +31,7 @@ module check_rccsd_diis_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use pic_types, only: int64
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
+   use trc_rccsd_layout, only: trc_rccsd_layout_t
    implicit none
    private
    public :: collect_rccsd_diis
@@ -38,7 +45,10 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [new_unittest("packed push and next against plain loops", test_packed), &
                    new_unittest("public pack, error pack and unpack against push", test_wrappers), &
-                   new_unittest("the packed length is 64-bit", test_packed_len)]
+                   new_unittest("the packed length is 64-bit", test_packed_len), &
+                   new_unittest("segments of k ranks equal the whole-vector history", test_segments), &
+                   new_unittest("segments with the history on the host ring", test_segments_host), &
+                   new_unittest("segments restart together with the whole history", test_segments_restart)]
    end subroutine collect_rccsd_diis
 
    subroutine make_amps(amps, seed)
@@ -133,6 +143,233 @@ contains
       call new%release()
       call out%release()
    end subroutine test_wrappers
+
+   subroutine seg_positions(lay, r, k, f, l)
+      !! first and last position of rank r's k-th block of the DIIS vector
+      type(trc_rccsd_layout_t), intent(in) :: lay
+      integer, intent(in) :: r, k
+      integer, intent(out) :: f, l
+
+      f = int(lay%diis_first(r, k))
+      l = int(lay%diis_last(r, k))
+   end subroutine seg_positions
+
+   subroutine cut_segment(lay, r, full, seg)
+      !! rank r's compact segment of the whole DIIS vector
+      type(trc_rccsd_layout_t), intent(in) :: lay
+      integer, intent(in) :: r
+      real(dp), intent(in) :: full(:)
+      real(dp), intent(out) :: seg(:)
+
+      integer :: k, f, l, c
+
+      c = 0
+      do k = 1, 2
+         call seg_positions(lay, r, k, f, l)
+         if (l >= f) seg(c + 1:c + l - f + 1) = full(f:l)
+         c = c + max(l - f + 1, 0)
+      end do
+   end subroutine cut_segment
+
+   subroutine place_segment(lay, r, seg, full)
+      !! rank r's compact segment into the whole vector
+      type(trc_rccsd_layout_t), intent(in) :: lay
+      integer, intent(in) :: r
+      real(dp), intent(in) :: seg(:)
+      real(dp), intent(inout) :: full(:)
+
+      integer :: k, f, l, c
+
+      c = 0
+      do k = 1, 2
+         call seg_positions(lay, r, k, f, l)
+         if (l >= f) full(f:l) = seg(c + 1:c + l - f + 1)
+         c = c + max(l - f + 1, 0)
+      end do
+   end subroutine place_segment
+
+   subroutine segment_run(error, nranks, host, repeat_step)
+      !! `nranks` simulated ranks against the whole history over six pushes; with `repeat_step` the pushes are the
+      !! same step again (a singular B: both restart)
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: nranks
+      logical, intent(in) :: host, repeat_step
+
+      integer, parameter :: NPUSH = 6, SIZE_H = 4
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_diis_t) :: ref
+      type(trc_rccsd_diis_t), allocatable :: d(:)
+      type(trc_rccsd_amps_t) :: amps(NPUSH + 1), out_ref, out_seg
+      type(trc_rccsd_layout_t) :: lay
+      real(dp), allocatable :: e(:), v(:), x(:), unit(:), red(:), seg(:)
+      real(dp) :: smax, d_w, d_o, d_n, d_a
+      integer :: np, it, r, i, j, m, lo, hi, n_extrap
+      logical :: ok, extrapolated, x_ref, keep
+      character(len=:), allocatable :: tag
+
+      n_extrap = 0
+      tag = " (k = "//to_string(nranks)
+      if (host) then
+         tag = tag//", host ring"
+      else
+         tag = tag//", device ring"
+      end if
+      if (repeat_step) tag = tag//", repeated step"
+      tag = tag//")"
+      do it = 1, NPUSH + 1
+         call make_amps(amps(it), 0.1_dp + 0.83_dp*it)
+      end do
+      call out_ref%init(NO, NV)
+      call out_seg%init(NO, NV)
+      call la%init(2)
+      call lay%init(NO, NV, nranks, ok)
+      call check(error, ok, "layout"//tag)
+      if (allocated(error)) return
+      np = int(rccsd_diis_packed_len(NO, NV))
+      allocate (e(np), v(np), x(np), unit(1), red(SIZE_H + 1))
+      unit = 1.0_dp
+      !$acc enter data create(e, v, x) copyin(unit)
+      call ref%init(NO, NV, SIZE_H, packed=.true., host=host)
+      allocate (d(0:nranks - 1))
+      do r = 0, nranks - 1
+         call d(r)%init(NO, NV, SIZE_H, packed=.true., host=host, seg_len=lay%diis_len(r))
+         call check(error, .not. d(r)%status%has_error(), "init of a segment"//tag//": "//d(r)%status%get_message())
+         if (allocated(error)) return
+      end do
+      do it = 1, NPUSH
+         keep = .true.
+         ! the step of each push: the next pair of the sequence, or the first pair again
+         lo = merge(1, it, repeat_step)
+         hi = lo + 1
+         call ref%push(la, amps(lo), amps(hi), keep)
+         ! the first rank's whole vectors, scattered by hand
+         call rccsd_diis_pack_err(NO, NV, amps(lo)%t1, amps(lo)%t2, amps(hi)%t1, amps(hi)%t2, e)
+         call rccsd_diis_pack(NO, NV, amps(hi)%t1, amps(hi)%t2, v)
+         !$acc update self(e, v)
+         smax = d(0)%step_of(amps(lo), amps(hi))
+         red = 0.0_dp
+         do r = 0, nranks - 1
+            call cut_segment(lay, r, e, d(r)%se)
+            call cut_segment(lay, r, v, d(r)%sv)
+            !$acc update device(d(r)%se, d(r)%sv)
+            call d(r)%seg_partial(la, keep)
+            red = red + d(r)%red
+         end do
+         ! the allreduce
+         do r = 0, nranks - 1
+            d(r)%red = red
+            call d(r)%seg_commit(keep, smax)
+         end do
+         call check(error, ref%finite .eqv. d(0)%finite, "finite flag"//tag)
+         if (allocated(error)) return
+         call check(error, ref%step_max == d(nranks - 1)%step_max, "step_max is not bitwise the whole history's"//tag)
+         if (allocated(error)) return
+         call check(error, abs(ref%step_norm2 - d(0)%step_norm2) <= 1.0e-14_dp*ref%step_norm2, "step_norm2"//tag)
+         if (allocated(error)) return
+         d_o = 0.0_dp
+         do j = 1, ref%nstored
+            do i = 1, ref%nstored
+               d_o = max(d_o, abs(ref%overlap(i, j) - d(0)%overlap(i, j))/max(abs(ref%overlap(i, j)), tiny(1.0_dp)))
+            end do
+         end do
+         call check(error, d_o <= 1.0e-14_dp, "overlap table differs by "//to_string(d_o, "es9.2")//" (relative)"//tag)
+         if (allocated(error)) return
+         if (nranks == 1) then
+            call check(error, all(ref%overlap == d(0)%overlap), "with one segment the table is bitwise the whole history's"//tag)
+            if (allocated(error)) return
+         end if
+         ! the extrapolation, per rank, and the whole vector put together
+         call ref%next(la, amps(hi), out_ref, extrapolated)
+         x_ref = extrapolated
+         do r = 0, nranks - 1
+            call d(r)%seg_next(la, extrapolated)
+            call check(error, extrapolated .eqv. x_ref, "extrapolation decision"//tag)
+            if (allocated(error)) return
+            !$acc update self(d(r)%sv)
+            allocate (seg(lay%diis_len(r)))
+            seg = d(r)%sv
+            call place_segment(lay, r, seg, x)
+            deallocate (seg)
+         end do
+         call check(error, ref%restarts == d(nranks - 1)%restarts, "restart counts differ: "//to_string(ref%restarts)//" and "// &
+                    to_string(d(nranks - 1)%restarts)//tag)
+         if (allocated(error)) return
+         call check(error, ref%nstored == d(0)%nstored, "entries held"//tag)
+         if (allocated(error)) return
+         if (x_ref) then
+            n_extrap = n_extrap + 1
+            d_w = 0.0_dp
+            do m = 1, ref%nstored
+               d_w = max(d_w, abs(ref%coef(m) - d(0)%coef(m)))
+            end do
+            call check(error, d_w <= 1.0e-14_dp, "weights differ by "//to_string(d_w, "es9.2")//tag)
+            if (allocated(error)) return
+            if (nranks == 1) then
+               call check(error, all(ref%coef(1:ref%nstored) == d(0)%coef(1:ref%nstored)), "one segment: weights bitwise"//tag)
+               if (allocated(error)) return
+            end if
+         end if
+         !$acc update device(x)
+         call rccsd_diis_unpack(NO, NV, x, unit, out_seg%t1, out_seg%t2)
+         !$acc update self(out_seg%t1, out_seg%t2, out_ref%t1, out_ref%t2)
+         if (.not. x_ref) then
+            ! no extrapolation: the reference's `next` hands back the new amplitudes as they are; the segments' vector is
+            ! their pair average, which a pair-symmetric new vector has to round-off (make_amps symmetrises)
+            out_ref%t2 = amps(hi)%t2
+         end if
+         d_a = max(maxval(abs(out_seg%t1 - out_ref%t1)), maxval(abs(out_seg%t2 - out_ref%t2)))
+         call check(error, d_a <= 1.0e-13_dp, "next amplitudes differ by "//to_string(d_a, "es9.2")//" at push "// &
+                    to_string(it)//tag)
+         if (allocated(error)) return
+      end do
+      ! the runs must have exercised what they claim: extrapolations in a plain run, a restart in a repeated one
+      if (repeat_step) then
+         call check(error, ref%restarts >= 1 .and. d(0)%restarts == ref%restarts, "the repeated step caused no restart"//tag)
+      else
+         call check(error, n_extrap >= 2, "too few extrapolations in the run: "//to_string(n_extrap)//", restarts "//to_string(ref%restarts)//tag)
+      end if
+      !$acc exit data delete(e, v, x, unit)
+      do r = 0, nranks - 1
+         call d(r)%release()
+      end do
+      call ref%release()
+      do it = 1, NPUSH + 1
+         call amps(it)%release()
+      end do
+      call out_ref%release()
+      call out_seg%release()
+      call la%release()
+   end subroutine segment_run
+
+   subroutine test_segments(error)
+      type(error_type), allocatable, intent(out) :: error
+      integer :: k
+
+      do k = 1, 4
+         call segment_run(error, k, .false., .false.)
+         if (allocated(error)) return
+      end do
+   end subroutine test_segments
+
+   subroutine test_segments_host(error)
+      type(error_type), allocatable, intent(out) :: error
+      integer :: k
+
+      do k = 1, 3
+         call segment_run(error, k, .true., .false.)
+         if (allocated(error)) return
+      end do
+   end subroutine test_segments_host
+
+   subroutine test_segments_restart(error)
+      type(error_type), allocatable, intent(out) :: error
+      integer :: k
+
+      do k = 1, 3
+         call segment_run(error, k, .false., .true.)
+         if (allocated(error)) return
+      end do
+   end subroutine test_segments_restart
 
    subroutine test_packed(error)
       !! Owns every resource, so each early return of `run_packed` still releases them

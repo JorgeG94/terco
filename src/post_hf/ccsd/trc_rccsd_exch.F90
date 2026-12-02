@@ -3,8 +3,9 @@
 module trc_rccsd_exch
    !!
    !! The communication a distributed RI-CCSD iteration needs on top of trc_rccsd_layout's split of the amplitudes by
-   !! their last virtual index (design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, step 2). Nothing in the iteration calls
-   !! it yet; each primitive is checked on its own (test/standalone/rccsd_exch_mpi.F90).
+   !! their last virtual index (design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, step 2). The iteration calls only the
+   !! segment scatter and allgather so far (the distributed DIIS, trc_rccsd_ddiis); every primitive is checked on its own
+   !! (test/standalone/rccsd_exch_mpi.F90).
    !!
    !!   rccsd_exch_ring_shift       a slab to rank + 1, the slab of rank - 1 in (RI-MP2's ring pass)
    !!   rccsd_exch_transpose        the pair transpose of a slab: T(i,j,a,b) = S(j,i,b,a) for the rank's own b
@@ -99,22 +100,26 @@ module trc_rccsd_exch
 
 contains
 
-   subroutine exch_init(this, comm, no, nv, ok, direct)
+   subroutine exch_init(this, comm, no, nv, ok, direct, light)
       !! Sets up the exchanges of rank `comm%rank()` of `comm%size()` for (no, nv): the layout, the path, and the two
       !! buffers (one transpose step's sub-slab; one transpose step's receive or one packed block's, whichever is the
       !! larger). `ok` false, with `status` saying why, when the sizes are invalid, a message of a multi-rank run would
       !! exceed the 32-bit count of one message (a slab, a sub-slab, a packed block), the buffers do not fit the free
       !! device memory, or the allocation failed (nothing is left allocated). Makes no MPI call; the caller agrees the
-      !! outcome across ranks (module header). `direct` forces the path (a test on the host build).
+      !! outcome across ranks (module header). `direct` forces the path (a test on the host build). `light` (default
+      !! false) allocates no buffers: only the segment calls (`rccsd_exch_scatter_segments`,
+      !! `rccsd_exch_allgather_segments`, the local conversions) work then, and only a segment's message size is checked;
+      !! the transpose and the packed reduce `error stop` without their buffers, and the ring's `vis` size check is off.
       class(trc_rccsd_exch_t), intent(inout) :: this
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv
       logical, intent(out) :: ok
       logical, intent(in), optional :: direct
+      logical, intent(in), optional :: light
 
       integer :: n, r, q, k, stat
       integer(int64) :: nsub, nblk, lim
-      logical :: lay_ok
+      logical :: lay_ok, bare
 
       call this%release()
       call this%status%clear()
@@ -129,6 +134,8 @@ contains
       this%rank = comm%rank()
       this%direct = trc_mpi_device_direct()
       if (present(direct)) this%direct = direct
+      bare = .false.
+      if (present(light)) bare = light
       lim = int(huge(0_int32), int64)
       nsub = 0
       nblk = 0
@@ -138,10 +145,12 @@ contains
             nblk = max(nblk, this%lay%packed_last(r, k) - this%lay%packed_first(r, k) + 1, &
                        this%lay%diis_last(r, k) - this%lay%diis_first(r, k) + 1)
          end do
+         if (bare) cycle
          do q = 0, n - 1
             nsub = max(nsub, int(no, int64)*no*this%lay%nb(r)*this%lay%nb(q))
          end do
       end do
+      if (bare) this%max_slab = 0
       if (n > 1) then
          ! one message is one 32-bit count (rccsd_xfer_post_array chunks above MSG_CHUNK, but the buffers are indexed by it)
          if (max(this%max_slab, nsub, nblk) > lim) then
@@ -153,6 +162,11 @@ contains
       else
          nsub = 0
          nblk = 0
+      end if
+      if (bare) then
+         ! the segment calls need no buffer; the arrays below stay empty
+         ok = .true.
+         return
       end if
       if (.not. device_memory_fits(this%status, "trc_rccsd_exch: the exchange buffers (o "//to_string(no)//", v "// &
                                    to_string(nv)//", ranks "//to_string(n)//")", 8_int64*(nsub + max(nsub, nblk)))) then
@@ -350,6 +364,7 @@ contains
       if (.not. usable(ex, comm, status)) return
       call require_slab(ex, s, "s")
       call require_slab(ex, t, "t")
+      if (.not. allocated(ex%sbuf)) error stop "trc_rccsd_exch: the transpose needs an exchange initialised without `light`"
       nranks = ex%lay%nranks
       rank = ex%rank
       no = ex%lay%no
@@ -423,6 +438,7 @@ contains
       if (.not. usable(ex, comm, status)) return
       nhalf = ex%lay%nhalf()
       call require_length(size(part, kind=int64), nhalf, "the packed partial (o v (o v + 1)/2)")
+      if (.not. allocated(ex%rbuf)) error stop "trc_rccsd_exch: the packed reduce needs an exchange initialised without `light`"
       nranks = ex%lay%nranks
       rank = ex%rank
       do k = 1, 2

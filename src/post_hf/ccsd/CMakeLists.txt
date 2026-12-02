@@ -12,6 +12,7 @@ target_sources(
           trc_rccsd_xfer.F90           # RI-CCSD(T): amplitudes and partial ladders between ranks, packed, host or device buffers
           trc_rccsd_layout.F90          # RI-CCSD(T): the split of the amplitudes by virtual index over the ranks (pure)
           trc_rccsd_exch.F90            # RI-CCSD(T): ring, transpose, packed reduce and allgather over that split
+          trc_rccsd_ddiis.F90           # RI-CCSD(T): the DIIS history distributed over the ranks (segments scattered and gathered)
           trc_rccsd_share.F90           # RI-CCSD(T): the d ranges of the ladder over the ranks of a run
           trc_rccsd_dist.F90            # RI-CCSD(T): the top of an iteration over ranks, and a follower's loop
           trc_rccsd_report.F90        # RI-CCSD(T): the work, rate and per-GPU arithmetic of the multi-rank report

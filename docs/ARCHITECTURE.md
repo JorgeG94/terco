@@ -514,7 +514,8 @@ with the (T) code):
 | `trc_rccsd_ladder` | the particle-particle ladder (assembled, direct, half form) and its t1 dressing, on tau or any o^2 v^2 tensor |
 | `trc_rccsd_xfer` | the point-to-point transfers of a multi-rank iteration (amplitudes down, partial ladders up) |
 | `trc_rccsd_layout` | the split of the amplitudes by their last virtual index over the ranks (zig-zag blocks, packed segments); pure |
-| `trc_rccsd_exch` | the ring pass, slab transpose, packed reduce-scatter and allgather over that split (not yet called by the iteration) |
+| `trc_rccsd_exch` | the ring pass, slab transpose, packed reduce-scatter, allgathers and segment scatter over that split (the iteration calls the segment scatter and allgather; the rest is not yet used) |
+| `trc_rccsd_ddiis` | the DIIS history distributed over the ranks: scatter of the packed error and vector segments, summed inner products, allgather of the extrapolated segments |
 | `trc_rccsd_update` | the amplitude update (T1 and T2 equations), driving the modules above |
 | `trc_rccsd_diis` | DIIS on the amplitudes (full, packed, host history) and the measure of a step |
 | `trc_rccsd_share` | the cut of the ladder's virtual index over the ranks |

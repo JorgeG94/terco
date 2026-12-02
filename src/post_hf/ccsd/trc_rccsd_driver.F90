@@ -87,11 +87,19 @@ module trc_rccsd_driver
    !!          symmetric), which receives it into a staging array and adds it on its device with a kernel; nothing comes
    !!          back (step RCCSD_ST_REDUCE). The symmetrising kernel at the end of each rank's passes is applied BEFORE the
    !!          transfer: it is linear, so the sum is the same, and a one-rank run (no transfer) is bitwise as it was;
-   !!       6. rank 0 adds the ladder to t2, applies the denominators and finishes the iteration. DIIS and its history
-   !!          live on rank 0.
-   !!     Transfers per iteration: the amplitudes down to each follower and each follower's ladder up, o^2 v^2 doubles (half
-   !!     of it when pair symmetric) each. Only the half form can be cut: AUTO becomes the half form over several ranks, and
-   !!     an explicit assembled or direct form is refused with a message (all ranks), not run on rank 0 alone. Energies
+   !!       6. rank 0 adds the ladder to t2, applies the denominators and forms the new amplitudes and the step;
+   !!       7. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
+   !!          two entries or more: DISTRIBUTED. Rank 0 packs the error and the new amplitudes in DIIS order and
+   !!          scatters each rank's segment; every rank pushes its segment, the inner products are summed over the ranks
+   !!          (one allreduce), every rank solves the same small system and extrapolates its segment; the segments are
+   !!          allgathered, and every rank unpacks the next amplitudes. So the amplitudes are NOT sent down after the
+   !!          first iteration (step 2 happens in iteration 1 only), each rank holds a share of the history rank 0 held alone, and a
+   !!          run whose amplitudes lack the symmetry, or without a history, keeps the old scheme (rank 0 alone, the
+   !!          amplitudes sent down every iteration). The decision travels from rank 0 to the ranks after the setup.
+   !!     Transfers per iteration (without the distributed DIIS): the amplitudes down to each follower and each follower's
+   !!     ladder up, o^2 v^2 doubles (half of it when pair symmetric) each. Only the half form can be cut: AUTO becomes
+   !!     the half form over several ranks, and an explicit assembled or direct form is refused with a message (all
+   !!     ranks), not run on rank 0 alone. Energies
    !!     agree with a one-rank run to round-off, not bitwise (the ladder is summed in another order, and the ladder is
    !!     added to t2 after the rings in every run, one rank included); the iteration count is the same.
    !!   - FAILURE is agreed, never inferred. A rank that could not build its blocks, or set up its part of the update (or
@@ -121,6 +129,7 @@ module trc_rccsd_driver
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_control, &
                             rccsd_mpi_gather_values
    use trc_rccsd_dist, only: rccsd_dist_start, rccsd_dist_follow, rccsd_dist_word
+   use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_next
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
                                rccsd_report_compute_seconds
@@ -189,6 +198,7 @@ module trc_rccsd_driver
       integer :: naux = 0                !! auxiliary functions
       integer :: nfrozen = 0
       integer :: diis_restarts = 0       !! DIIS breakdowns (singular or non-finite B)
+      logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
       !! e_singles + e_doubles at the last iterate (the last finite one if a NaN
@@ -224,7 +234,7 @@ module trc_rccsd_driver
       procedure :: release => state_release
    end type trc_rccsd_state_t
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 9
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 10
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -236,6 +246,7 @@ module trc_rccsd_driver
       !! The parts of a run that never outlive it
       type(trc_rccsd_update_t) :: upd
       type(trc_rccsd_diis_t) :: diis
+      type(trc_rccsd_ddiis_t) :: dd      !! the distributed history's exchanges, active only over ranks (module header, RANKS)
       type(trc_rccsd_amps_t) :: newamps
    contains
       procedure :: release => work_release
@@ -258,6 +269,7 @@ contains
 
       call this%upd%release()
       call this%diis%release()
+      call this%dd%release()
       call this%newamps%release()
    end subroutine work_release
 
@@ -453,7 +465,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%refused), &
                                                   merge(1.0_dp, 0.0_dp, res%finite), real(res%iterations, dp), &
                                                   real(res%no, dp), real(res%nv, dp), real(res%naux, dp), &
-                                                  real(res%nfrozen, dp), real(res%diis_restarts, dp)]
+                                                  real(res%nfrozen, dp), real(res%diis_restarts, dp), &
+                                                  merge(1.0_dp, 0.0_dp, res%diis_distributed)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -486,6 +499,7 @@ contains
       res%naux = nint(f(7))
       res%nfrozen = nint(f(8))
       res%diis_restarts = nint(f(9))
+      res%diis_distributed = f(10) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -636,6 +650,7 @@ contains
       call state%amps%pull()
       state%result%t1_diagnostic = sqrt(sum(state%amps%t1**2)/(2.0_dp*real(state%ints%no, dp)))
       state%result%diis_restarts = work%diis%restarts
+      state%result%diis_distributed = work%dd%active
    end subroutine stages_finish
 
    subroutine stages_setup(opts, la, state, work, use_start, go)
@@ -651,8 +666,6 @@ contains
 
       integer :: no, nv
       real(dp) :: e_start
-      logical :: diis_host
-      integer(int64) :: need, free
       type(trc_rccsd_ladder_options_t) :: ladder
 
       go = .false.
@@ -701,24 +714,10 @@ contains
       state%steps%names(RCCSD_ST_LADDER) = merge("ladder, assembled", "ladder, direct   ", &
                                                work%upd%ls%form == RCCSD_LADDER_ASSEMBLED)
       if (work%upd%ls%form == RCCSD_LADDER_HALF) state%steps%names(RCCSD_ST_LADDER) = "ladder, half"
-      ! the history keeps half of t2 exactly when the amplitudes have the pair symmetry the ladder was told about
-      ! the history on the host when it does not fit in DIIS_FREE_FRACTION of the free device memory, or when asked
-      need = rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric)
-      free = device_memory_free_bytes()
-      diis_host = opts%diis_host
-      if (.not. diis_host .and. free > 0 .and. need > 0) then
-         if (real(need, dp) > DIIS_FREE_FRACTION*real(free, dp)) then
-            diis_host = .true.
-            call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
-                                       " GB) does not fit in "//to_string(nint(100*DIIS_FREE_FRACTION))// &
-                                       "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
-                                       " GB): kept on the host, about 2% slower an iteration")
-         end if
-      end if
-      call work%diis%init(no, nv, opts%diis_size, packed=work%upd%tau_symmetric, host=diis_host)
-      if (work%diis%status%has_error()) then
-         call refuse(state%result, work%diis%status%get_message())
-         return
+      ! the distributed history is set up on every rank after the setup is agreed (`dd_setup`), whole history or not
+      if (.not. dd_wanted(opts, work%upd%tau_symmetric)) then
+         call diis_setup(opts, state, work, no, nv, .false.)
+         if (state%result%refused) return
       end if
 
       state%result%e_mp2 = state%ints%mp2_energy()
@@ -742,6 +741,71 @@ contains
          go = .true.
       end if
    end subroutine stages_setup
+
+   subroutine diis_setup(opts, state, work, no, nv, distributed)
+      !! The DIIS history of this rank: the whole history on the first rank of a run that keeps one there, or, with
+      !! `distributed`, the rank's segment of the distributed one (`work%dd` is set up). The history keeps half of t2
+      !! exactly when the amplitudes have the pair symmetry the ladder was told about; it goes to the host when it does not
+      !! fit in DIIS_FREE_FRACTION of the free device memory, or when asked. A refusal is in `state%result`.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: distributed
+
+      logical :: diis_host
+      integer(int64) :: need, free
+
+      if (distributed) then
+         need = rccsd_diis_history_bytes(no, nv, opts%diis_size, .true., work%dd%seg_len)
+      else
+         need = rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric)
+      end if
+      free = device_memory_free_bytes()
+      diis_host = opts%diis_host
+      if (.not. diis_host .and. free > 0 .and. need > 0) then
+         if (real(need, dp) > DIIS_FREE_FRACTION*real(free, dp)) then
+            diis_host = .true.
+            call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
+                                       " GB) does not fit in "//to_string(nint(100*DIIS_FREE_FRACTION))// &
+                                       "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
+                                       " GB): kept on the host, about 2% slower an iteration")
+         end if
+      end if
+      if (distributed) then
+         call work%diis%init(no, nv, opts%diis_size, packed=.true., host=diis_host, seg_len=work%dd%seg_len)
+      else
+         call work%diis%init(no, nv, opts%diis_size, packed=work%upd%tau_symmetric, host=diis_host)
+      end if
+      if (work%diis%status%has_error()) call refuse(state%result, work%diis%status%get_message())
+   end subroutine diis_setup
+
+   function dd_wanted(opts, tau_symmetric) result(want)
+      !! The history is distributed over the ranks (module header, RANKS, step 7): several ranks, the packed history
+      !! (the amplitudes have the pair symmetry) and a history of two entries or more
+      type(trc_rccsd_options_t), intent(in) :: opts
+      logical, intent(in) :: tau_symmetric
+      logical :: want
+
+      want = is_multi(opts) .and. tau_symmetric .and. opts%diis_size >= 2
+   end function dd_wanted
+
+   subroutine dd_setup(opts, state, work)
+      !! On every rank, when `dd_wanted`: the exchanges and buffers of the distributed history, then this rank's segment
+      !! of it. A refusal is in `state%result`; the caller agrees it.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+
+      logical :: ok
+
+      call work%dd%init(opts%comm, state%ints%no, state%ints%nv, opts%diis_start, ok)
+      if (.not. ok) then
+         call refuse(state%result, work%dd%status%get_message())
+         return
+      end if
+      call diis_setup(opts, state, work, state%ints%no, state%ints%nv, .true.)
+   end subroutine dd_setup
 
    function is_multi(opts) result(multi)
       !! The run is collective: a communicator of more than one rank
@@ -806,8 +870,17 @@ contains
       end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
+      ! whether the DIIS history is distributed is the first rank's to say (it knows whether the starting amplitudes have
+      ! the pair symmetry); every rank sets up its segment, and one agreement makes a refusal of any rank the refusal of all
+      word = 0
+      if (lead) word = merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric))
+      ! the collective call in a statement of its own
+      word = rccsd_mpi_control(opts%comm, word)
+      if (word == 1) call dd_setup(opts, state, work)
+      call agree_refusal(opts%comm, state%result)
+      if (state%result%refused) return
       if (.not. lead) then
-         call rccsd_dist_follow(opts%comm, work%upd, state%ints, state%amps, la, state%steps)
+         call rccsd_dist_follow(opts%comm, work%upd, state%ints, state%amps, la, state%steps, work%dd, work%diis)
          return
       end if
       e_start = state%result%e_ccsd
@@ -872,7 +945,7 @@ contains
          ! over ranks: the followers get the control word and the amplitudes (a statement of its own, on every rank)
          if (work%upd%distributed) then
             word = rccsd_dist_start(opts%comm, .true., rccsd_dist_word(it, work%upd%tau_symmetric), work%upd, &
-                                    state%amps, la, state%steps)
+                                    state%amps, la, state%steps, work%dd)
          end if
          call work%upd%step(state%ints, state%amps, work%newamps, la, state%steps)
          if (work%upd%status%has_error()) then
@@ -880,9 +953,21 @@ contains
             exit
          end if
          call state%steps%step_on(la, RCCSD_ST_DIIS, tc)
-         call work%diis%push(la, state%amps, work%newamps, it >= opts%diis_start)
+         if (work%dd%active) then
+            ! every rank takes part (the followers in `rccsd_dist_follow`): step 7 of the header, RANKS
+            call rccsd_ddiis_push(opts%comm, work%dd, work%diis, la, state%amps, work%newamps, it >= opts%diis_start)
+         else
+            call work%diis%push(la, state%amps, work%newamps, it >= opts%diis_start)
+         end if
          state%result%step_max = work%diis%step_max
          state%result%step_norm2 = work%diis%step_norm2
+         if (work%dd%status%has_error()) then
+            state%result%finite = .false.
+            state%result%message = "trc_rccsd: the distributed DIIS refused at iteration "//to_string(it)//": "// &
+                                   work%dd%status%get_message()
+            call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
+            exit
+         end if
          if (.not. work%diis%finite) then
             state%result%finite = .false.
             state%result%message = "trc_rccsd: the amplitude step is NaN or infinite at iteration "//to_string(it)// &
@@ -890,7 +975,11 @@ contains
             call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
             exit
          end if
-         call work%diis%next(la, work%newamps, state%amps, extrapolated)
+         if (work%dd%active) then
+            call rccsd_ddiis_next(opts%comm, work%dd, work%diis, la, state%amps, extrapolated)
+         else
+            call work%diis%next(la, work%newamps, state%amps, extrapolated)
+         end if
          call state%steps%step_off(la, RCCSD_ST_DIIS, tc)
          if (work%diis%restarts > restarts_seen) then
             restarts_seen = work%diis%restarts
