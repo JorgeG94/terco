@@ -17,4 +17,6 @@ target_sources(
           trc_rccsd_triples_dev.F90   # RI-CCSD(T): the (T) correction on the device, tiled gemms and one energy kernel
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
           trc_rccsd_triples.F90       # RI-CCSD(T): the (T) correction, host reference (Rendell-Lee-Komornicki)
+          trc_uccsd_ints.F90          # open-shell RI-CCSD(T): the fitted MO integral blocks of a UHF reference, per spin and mixed
+          trc_uccsd_inter.F90         # open-shell RI-CCSD(T): the amplitudes, the MP2 guess and the energy functional
 )
