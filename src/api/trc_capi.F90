@@ -217,7 +217,7 @@ module trc_capi
    use trc_rimp2_driver, only: trc_rimp2_run, trc_urimp2_run, trc_rimp2_result_t, rimp2_driver_mo_to_cart, &
                                trc_rimp2_options_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, trc_rccsd_solve
-   use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_gradient
+   use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_gradient, rccsd_grad_reference_refusal
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -2140,6 +2140,18 @@ contains
       cx%message = ""
    end subroutine invalidate_runs
 
+   subroutine keep_ccsd_amplitudes(cx, t1, t2)
+      !! Copies the amplitudes for an RI-CCSD gradient; on an allocation failure keeps none
+      type(context_box), intent(inout) :: cx
+      real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
+      integer :: stat
+
+      call drop_ccsd_amplitudes(cx)
+      allocate (cx%cc_t2, source=t2, stat=stat)
+      if (stat == 0) allocate (cx%cc_t1, source=t1, stat=stat)
+      if (stat /= 0) call drop_ccsd_amplitudes(cx)
+   end subroutine keep_ccsd_amplitudes
+
    subroutine drop_ccsd_amplitudes(cx)
       !! Frees the amplitudes kept for an RI-CCSD gradient
       type(context_box), intent(inout) :: cx
@@ -2364,6 +2376,7 @@ contains
          cx%have_aux = .true.
          cx%rimp2_ok = .false.
          cx%ccsd_ok = .false.
+         call drop_ccsd_amplitudes(cx)
          call b%release()
          return
       end if
@@ -3863,6 +3876,7 @@ contains
       cx%cc_nfrozen = int(nfrozen)
       cx%cc_aux_block = int(aux_block)
       cx%ccsd_ok = .false.
+      call drop_ccsd_amplitudes(cx)
       status = TRC_OK
    end function trc_set_rccsd
 
@@ -3907,6 +3921,7 @@ contains
       cx%cc_max_iterations = int(max_iterations)
       cx%cc_diis_size = int(diis_size)
       cx%ccsd_ok = .false.
+      call drop_ccsd_amplitudes(cx)
       status = TRC_OK
    end function trc_set_rccsd_convergence
 
@@ -3974,6 +3989,7 @@ contains
       cx%cc_triples_routine = int(triples_routine)
       cx%cc_triples_mib = real(triples_budget_mib, dp)
       cx%ccsd_ok = .false.
+      call drop_ccsd_amplitudes(cx)
       status = TRC_OK
    end function trc_set_rccsd_algorithm
 
@@ -5526,15 +5542,12 @@ contains
       why = ""
       if (cx%cc_triples) then
          why = "RI-CCSD(T) has no analytic gradient here; RI-CCSD without the triples has (trc_set_rccsd)"
-      else if (len_trim(cx%opts%functional) > 0) then
-         why = "a DFT (Kohn-Sham) reference is not supported by the RI-CCSD gradient"
-      else if (cx%ecp%has_ecp) then
-         why = "an ECP is not supported by the RI-CCSD gradient"
-      else if (len_trim(cx%opts%pcm_model) > 0) then
-         why = "a PCM reference is not supported by the RI-CCSD gradient (no PCM response in the Z-vector)"
-      else if (cx%opts%df) then
-         why = "a density-fitted SCF reference is not supported by the RI-CCSD gradient yet; use the exact-ERI RHF"
-      else if (cx%scf_loaded) then
+      else
+         ! the library's own wording, so this check and the gradient cannot drift apart
+         why = rccsd_grad_reference_refusal(cx%ecp%has_ecp, len_trim(cx%opts%pcm_model) > 0, &
+                                            len_trim(cx%opts%functional) > 0, cx%opts%df)
+      end if
+      if (len(why) == 0 .and. cx%scf_loaded) then
          why = "the RI-CCSD gradient does not take an SCF loaded from a file (a save file does not record whether "// &
                "J and K were fitted): run the SCF"
       end if
@@ -5590,13 +5603,13 @@ contains
          end if
       end if
       if (len(why) > 0) then
-         cx%message = "trc_run_gradient: "//why
+         cx%message = "trc_check_rccsd_gradient: "//why
          return
       end if
       call context_nranks(cx, nranks, status)
       if (status /= TRC_OK) return
       if (nranks > 1) then
-         cx%message = "trc_run_gradient: the RI-CCSD gradient runs on one rank only"
+         cx%message = "trc_check_rccsd_gradient: the RI-CCSD gradient runs on one rank only"
          status = TRC_ERR_UNSUPPORTED
       end if
    end function trc_check_rccsd_gradient
@@ -5704,8 +5717,7 @@ contains
       job%opts%verbose = cx%opts%verbose
       call trc_rccsd_gradient(cx%bb%b, cx%ab%b, pl, cx%res%cmo(:, :, 1), cx%res%eps(:, 1), state, job, cx%la)
       if (.not. job%res%ok) then
-         status = TRC_ERR_NOCONV
-         if (index(job%res%message, "did not converge") == 0) status = TRC_ERR_UNSUPPORTED
+         status = merge(TRC_ERR_NOCONV, TRC_ERR_UNSUPPORTED, job%res%unconverged)
          cx%message = "trc_run_gradient: "//trim(job%res%message)
          return
       end if
@@ -7004,8 +7016,7 @@ contains
          cx%rimp2_deferred = .false.
       end if
       if (.not. job%res%ok) then
-         status = TRC_ERR_NOCONV
-         if (index(job%res%message, "did not converge") == 0) status = TRC_ERR_UNSUPPORTED
+         status = merge(TRC_ERR_NOCONV, TRC_ERR_UNSUPPORTED, job%res%unconverged)
          cx%message = "trc_run_gradient: "//trim(job%res%message)
          return
       end if
@@ -7137,6 +7148,7 @@ contains
       ! One correlated method owns trc_energy at a time: the later run wins, and only a run that got past every
       ! refusal above replaces the other's result.
       cx%ccsd_ok = .false.
+      call drop_ccsd_amplitudes(cx)
       cx%rimp2_ok = .true.
       if (cx%res%nspin == 1 .and. .not. collective) then
          cx%rimp2_deferred = .true.
@@ -7370,9 +7382,10 @@ contains
          return
       end if
       ! For a gradient that can follow (one rank, a reference it takes, no (T)): trc_run_gradient starts from these.
+      ! The copy is o^2 v^2 doubles and the caller may want only the energy: when the host cannot hold it, keep
+      ! none (stat=), and trc_run_gradient then says the amplitudes are not held.
       if (.not. allocated(state%rank_seconds) .and. len(rccsd_gradient_settings_refusal(cx)) == 0) then
-         cx%cc_t1 = state%amps%t1
-         cx%cc_t2 = state%amps%t2
+         call keep_ccsd_amplitudes(cx, state%amps%t1, state%amps%t2)
       end if
       if (cx%cc_triples) then
          call rccsd_triples_finish(state, err, triples_opts)
@@ -7745,6 +7758,7 @@ contains
       cx%scf_ok = .false.
       cx%rimp2_ok = .false.
       cx%ccsd_ok = .false.
+      call drop_ccsd_amplitudes(cx)
       cx%tddft_ok = .false.
       cx%rimp2_timed = .false.
       cx%grad_ok = .false.

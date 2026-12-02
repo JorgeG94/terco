@@ -39,6 +39,7 @@ module check_capi_rccsd_grad_suite
    !! against pyscf, Eh/Bohr; about ten times the worst component measured (5.3e-11, STO-3G, host), which the run prints
    real(dp), parameter :: TOL_AGAIN = 1.0e-10_dp  !! a second trc_run_gradient on the same run
    real(dp), parameter :: TOL_ENERGY = 1.0e-12_dp  !! trc_energy before and after the gradient
+   character(len=*), parameter :: LOADED_FILE = "check_capi_rccsd_grad.scf"  !! test_loaded's SCF file, deleted after it
    real(c_double), parameter :: HI_BOND_BOHR = 1.609_c_double*1.8897261254578281_c_double
 
 contains
@@ -273,11 +274,20 @@ contains
    end subroutine test_references
 
    subroutine test_loaded(error)
+      !! The SCF file is deleted whether the case passes or not
+      type(error_type), allocatable, intent(out) :: error
+      integer :: u, ios
+
+      call loaded_case(error)
+      open (newunit=u, file=LOADED_FILE, status="old", iostat=ios)
+      if (ios == 0) close (u, status="delete")
+   end subroutine test_loaded
+
+   subroutine loaded_case(error)
       type(error_type), allocatable, intent(out) :: error
       type(c_ptr) :: h
       integer(c_int) :: rc
-      integer :: u, ios
-      character(len=*), parameter :: FILE = "check_capi_rccsd_grad.scf"
+      character(len=*), parameter :: FILE = LOADED_FILE
 
       call water(h, "sto-3g", 0, rc)
       rc = trc_run_scf(h)
@@ -295,9 +305,7 @@ contains
       if (rc == TRC_OK) rc = trc_run_gradient(h)
       call check(error, rc == TRC_OK, "after running the SCF: "//message(h))
       rc = trc_destroy(h)
-      open (newunit=u, file=FILE, status="old", iostat=ios)
-      if (ios == 0) close (u, status="delete")
-   end subroutine test_loaded
+   end subroutine loaded_case
 
    subroutine test_dropped(error)
       type(error_type), allocatable, intent(out) :: error

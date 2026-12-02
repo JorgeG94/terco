@@ -1654,6 +1654,8 @@ program trc_main
       call r%grad_timer%stop()   ! the result is on the host here, so the device is done
       r%gradient = reshape(real(gradbuf, dp), [3, r%natm])
       deallocate (gradbuf)
+   else if (r%grad .and. r%conv /= 0 .and. r%rank0) then
+      call global_logger%warning("--grad: no gradient was computed, because the RI-CCSD did not converge")
    end if
    if (r%rimp2 .and. r%conv /= 0) then
       call run_api(r, trc_rimp2_energy(r%h, r%eos, r%ess))

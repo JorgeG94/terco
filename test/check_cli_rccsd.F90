@@ -33,7 +33,7 @@ module check_cli_rccsd_suite
    !!   - --silent prints the summary but not the iteration table;
    !!   - --riccsd --grad: the summary's and the JSON's gradient against pyscf's DF-RCCSD one (water distorted to C1,
    !!     cc-pVDZ, frozen core 1: test/pyscf_refs/ccsd_grad_water_ccpvdz_fc1.ref), by flags and by a TOML file's
-   !!     [driver] gradient; a CCSD that does not converge writes no gradient;
+   !!     [driver] gradient; a CCSD that does not converge writes no gradient and says so;
    !!   - each refusal: --rimp2, a functional, --uhf, --hessian, --opt, --grad with --riccsd-t, --pcm, --df or
    !!     --restart, an ECP (with --grad too), the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
@@ -750,6 +750,7 @@ contains
       call refused(error, COMMON//' --riccsd --grad --df', 'r_grad_df', "does not take a --df reference")
       call refused(error, COMMON//' --riccsd --grad --restart none.scf', 'r_grad_restart', "does not take a --restart SCF")
       call refused(error, ' hi.xyz -b def2-svp --riccsd', 'r_ecp', "effective core potential")
+      call refused(error, ' hi.xyz -b def2-svp --riccsd --grad', 'r_ecp_grad', "effective core potential")
       call refused(error, COMMON//' --cc-econv 1e-8', 'r_nocc', "need --riccsd")
       call refused(error, COMMON//' --cc-ladder direct', 'r_nocc2', "need --riccsd")
       call refused(error, COMMON//' --riccsd --cc-triples-budget 1', 'r_budget', "needs --riccsd-t")
@@ -822,6 +823,8 @@ contains
       call check(error, rc == 2, "the unconverged gradient run exits "//to_string(rc))
       if (allocated(error)) return
       call check(error, .not. has_text('grad_noconv', "gradient (Eh/Bohr)"), "a gradient after an unconverged CCSD")
+      if (allocated(error)) return
+      call check(error, has_text('grad_noconv', "no gradient was computed"), "the skipped gradient is not announced")
    end subroutine test_gradient
 
    subroutine test_bad_values(error)

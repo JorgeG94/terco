@@ -78,6 +78,7 @@ module trc_rccsd_grad
    private
 
    public :: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_grad_result_t, trc_rccsd_gradient
+   public :: rccsd_grad_reference_refusal
 
    real(dp), parameter :: DEG_GAP = 1.0e-7_dp
    !! orbital energies closer than this are degenerate: no rotation of the pair is solved
@@ -125,6 +126,9 @@ module trc_rccsd_grad
    type :: trc_rccsd_grad_result_t
       logical :: ok = .false.
       character(len=MESSAGE_LEN) :: message = ""  !! empty when `ok`; the refusal or the failure otherwise
+      logical :: unconverged = .false.
+      !! the failure was an iteration that did not converge (the CCSD's amplitudes, the Lambda equations or the
+      !! Z-vector), not a refusal
       real(dp) :: e_from_densities = 0.0_dp  !! the correlation energy the densities and the Lagrangian give
       real(dp) :: asym_active = 0.0_dp       !! max |X_pq - X_qp| over the active occupied and virtual pairs
       integer :: lambda_iterations = 0
@@ -167,13 +171,14 @@ contains
       type(correlation_t) :: corr
       type(timer_type) :: total
       character(len=:), allocatable :: why
+      logical :: unconverged
 
       job%res = trc_rccsd_grad_result_t()
       if (allocated(job%grad)) deallocate (job%grad)
       call job%steps%init("rccsd gradient", STEP_NAME)
-      why = refusal(b, aux, cmo, eps, cc, job%opts)
+      why = refusal(b, aux, cmo, eps, cc, job%opts, unconverged)
       if (len(why) > 0) then
-         call fail(job, why)
+         call fail(job, why, unconverged)
          return
       end if
       shared%nocc = cc%ints%nfrozen + cc%ints%no
@@ -202,27 +207,32 @@ contains
       end if
    end subroutine trc_rccsd_gradient
 
-   subroutine fail(job, why)
-      !! Leaves `job` without a gradient, with `why` in its message
+   subroutine fail(job, why, unconverged)
+      !! Leaves `job` without a gradient, with `why` in its message; `unconverged` marks an iteration that did not
+      !! converge
       type(trc_rccsd_grad_t), intent(inout) :: job
       character(len=*), intent(in) :: why
+      logical, intent(in), optional :: unconverged
 
       job%res%ok = .false.
+      if (present(unconverged)) job%res%unconverged = unconverged
       job%res%message = "trc_rccsd_gradient: "//why
       if (allocated(job%grad)) deallocate (job%grad)
       call global_logger%warning(trim(job%res%message))
    end subroutine fail
 
-   function refusal(b, aux, cmo, eps, cc, opts) result(why)
+   function refusal(b, aux, cmo, eps, cc, opts, unconverged) result(why)
       !! Why this gradient cannot run, or "": everything known before any work, nothing allocated
       type(trc_basis_t), intent(in) :: b, aux
       real(dp), intent(in) :: cmo(:, :), eps(:)
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_grad_options_t), intent(in) :: opts
+      logical, intent(out) :: unconverged  !! the refusal is the CCSD's amplitudes not having converged
       character(len=:), allocatable :: why
 
+      unconverged = .false.
       why = reference_refusal(opts)
-      if (len(why) == 0) why = ccsd_refusal(cc, opts)
+      if (len(why) == 0) why = ccsd_refusal(cc, opts, unconverged)
       if (len(why) == 0) why = input_refusal(b, aux, cmo, eps, cc)
    end function refusal
 
@@ -231,31 +241,44 @@ contains
       type(trc_rccsd_grad_options_t), intent(in) :: opts
       character(len=:), allocatable :: why
 
-      why = ""
-      if (opts%has_ecp) then
-         why = "an ECP is not supported by the RI-CCSD gradient"
-      else if (opts%has_pcm) then
-         why = "a PCM reference is not supported by the RI-CCSD gradient (no PCM response in the Z-vector)"
-      else if (opts%kohn_sham) then
-         why = "a DFT (Kohn-Sham) reference is not supported by the RI-CCSD gradient"
-      else if (opts%fitted_reference) then
-         why = "a density-fitted SCF reference is not supported by the RI-CCSD gradient yet; use the exact-ERI RHF"
-      end if
+      why = rccsd_grad_reference_refusal(opts%has_ecp, opts%has_pcm, opts%kohn_sham, opts%fitted_reference)
    end function reference_refusal
 
-   function ccsd_refusal(cc, opts) result(why)
-      !! Why `cc` cannot be differentiated: the gradient's identities hold at converged amplitudes only
-      type(trc_rccsd_state_t), intent(in) :: cc
-      type(trc_rccsd_grad_options_t), intent(in) :: opts
+   pure function rccsd_grad_reference_refusal(has_ecp, has_pcm, kohn_sham, fitted_reference) result(why)
+      !! Why the RI-CCSD gradient takes no reference of these kinds, or "". The one place the wording lives:
+      !! trc_capi.F90 asks it from the context's settings before any SCF runs, so the check and the gradient give
+      !! the same message.
+      logical, intent(in) :: has_ecp, has_pcm, kohn_sham, fitted_reference
       character(len=:), allocatable :: why
 
       why = ""
+      if (has_ecp) then
+         why = "an ECP is not supported by the RI-CCSD gradient"
+      else if (has_pcm) then
+         why = "a PCM reference is not supported by the RI-CCSD gradient (no PCM response in the Z-vector)"
+      else if (kohn_sham) then
+         why = "a DFT (Kohn-Sham) reference is not supported by the RI-CCSD gradient"
+      else if (fitted_reference) then
+         why = "a density-fitted SCF reference is not supported by the RI-CCSD gradient yet; use the exact-ERI RHF"
+      end if
+   end function rccsd_grad_reference_refusal
+
+   function ccsd_refusal(cc, opts, unconverged) result(why)
+      !! Why `cc` cannot be differentiated: the gradient's identities hold at converged amplitudes only
+      type(trc_rccsd_state_t), intent(in) :: cc
+      type(trc_rccsd_grad_options_t), intent(in) :: opts
+      logical, intent(out) :: unconverged
+      character(len=:), allocatable :: why
+
+      why = ""
+      unconverged = .false.
       if (cc%result%refused) then
          why = "the CCSD was refused: "//trim(cc%result%message)
       else if (allocated(cc%rank_seconds)) then
          why = "the CCSD ran over several ranks: the gradient is one rank only"
       else if (.not. cc%result%converged) then
          why = "the CCSD amplitudes did not converge: no gradient from unconverged amplitudes"
+         unconverged = .true.
       else if (.not. allocated(cc%ints%b_ov) .or. .not. allocated(cc%amps%t2)) then
          why = "the CCSD state holds no integrals or amplitudes (released?)"
       else if (opts%nbeta >= 0 .and. opts%nbeta /= cc%ints%nfrozen + cc%ints%no) then
@@ -334,7 +357,7 @@ contains
          call fail(job, "the Lambda equations were refused: "//trim(lam%result%message))
       else if (.not. lam%result%converged) then
          call fail(job, "the Lambda equations did not converge: no gradient from unconverged multipliers ("// &
-                   trim(lam%result%message)//")")
+                   trim(lam%result%message)//")", unconverged=.true.)
       end if
       if (len_trim(job%res%message) == 0) then
          call job%steps%step_on(la, ST_DENSITY, tc)
@@ -505,7 +528,7 @@ contains
       if (len_trim(zjob%res%message) > 0) then
          ! z_vector has released what it mapped, w%ccart included
          call eri%release()
-         call fail(job, trim(zjob%res%message))
+         call fail(job, trim(zjob%res%message), zjob%res%unconverged)
          return
       end if
       call job%steps%step_on(la, ST_RELAXED, tc)

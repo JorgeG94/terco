@@ -389,18 +389,26 @@ contains
       call release_one(f)
    end subroutine test_peroxide
 
-   subroutine refused(error, f, job, fragment)
-      !! The gradient of `f` with `job%opts` is refused with `fragment` in its message and leaves no gradient
+   subroutine refused(error, f, job, fragment, unconverged)
+      !! The gradient of `f` with `job%opts` is refused with `fragment` in its message and leaves no gradient;
+      !! `job%res%unconverged` is `unconverged` (default false: an iteration that did not converge says so)
       type(error_type), allocatable, intent(out) :: error
       type(fixture_t), intent(in) :: f
       type(trc_rccsd_grad_t), intent(inout) :: job
       character(len=*), intent(in) :: fragment
+      logical, intent(in), optional :: unconverged
+      logical :: want
 
+      want = .false.
+      if (present(unconverged)) want = unconverged
       call differentiate(f, job)
       call check(error, .not. job%res%ok .and. index(job%res%message, fragment) > 0, &
                  "expected a refusal containing '"//fragment//"', got '"//trim(job%res%message)//"'")
       if (allocated(error)) return
       call check(error, .not. allocated(job%grad), "a refused gradient left a gradient allocated: "//fragment)
+      if (allocated(error)) return
+      call check(error, job%res%unconverged .eqv. want, &
+                 "the non-convergence flag is wrong for the refusal: "//fragment)
       call tight(job)
    end subroutine refused
 
@@ -463,7 +471,7 @@ contains
          call refused(error, f, job, "an open shell")
          if (allocated(error)) return
          job%opts%lambda%max_iterations = 2
-         call refused(error, f, job, "the Lambda equations did not converge")
+         call refused(error, f, job, "the Lambda equations did not converge", unconverged=.true.)
          if (allocated(error)) return
          job%opts%device_free_cap = 1000_int64
          call refused(error, f, job, "GB are free")
@@ -479,7 +487,7 @@ contains
          call refused(error, f, job, "the four-centre engine")
          if (allocated(error)) return
          job%opts%cphf_max_iteration = 1
-         call refused(error, f, job, "the Z-vector did not converge")
+         call refused(error, f, job, "the Z-vector did not converge", unconverged=.true.)
          if (allocated(error)) return
 
          allocate (f%cc%rank_seconds(4, 2))
@@ -518,7 +526,7 @@ contains
 
       call build_fixture(unconverged, CASE_BASIS(IC), CASE_NFROZEN(IC), zint, at_r, max_iterations=3)
       call tight(job)
-      call refused(error, unconverged, job, "the CCSD amplitudes did not converge")
+      call refused(error, unconverged, job, "the CCSD amplitudes did not converge", unconverged=.true.)
       if (allocated(error)) return
       call unconverged%cc%release()
       unconverged%cc%result%converged = .true.

@@ -224,6 +224,8 @@ module trc_rimp2_grad
       logical :: ok = .false.
       character(len=256) :: message = ""
       !! Empty when `ok`; the refusal or the failure otherwise.
+      logical :: unconverged = .false.
+      !! The failure was a Z-vector (CPHF) that did not converge, not a refusal.
    end type trc_rimp2_grad_result_t
 
    type :: trc_rimp2_grad_t
@@ -704,6 +706,7 @@ contains
       job%res%cphf_iterations = cres%iterations(1)
       if (.not. cres%converged) then
          job%res%message = "the Z-vector did not converge -- "//trim(cres%message)
+         job%res%unconverged = .true.
          if (allocated(w%goo)) then
             !$acc exit data delete(w%goo)
          end if
