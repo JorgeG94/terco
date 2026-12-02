@@ -931,9 +931,11 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * unknown, 16 GiB under the same clamp. A
  * negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
  * An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
- * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its device routine (the host reference in a host
- * build), 1 its host reference, and the budget is the device routine's Q tile (2048 MiB by default, raised to
- * one triple; an explicit budget below one triple makes the (T) refuse as above).
+ * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
+ * device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
+ * GEMM routine's Q tile (2048 MiB by default, raised to one triple; a triple takes about 8 v^3 bytes, v the larger
+ * virtual count of the two spins). An explicit budget below one triple makes the (T) refuse as above, and
+ * trc_run_rccsd warns of it before the iterations.
  * Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
@@ -1435,10 +1437,16 @@ int trc_run_rimp2(trc_handle_t handle);
  * the solvated SCF without a solvent response of its own. For an
  * unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
  * the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
- * the closed-shell (T) routines (triples_routine 2 or 3, with (T)), and a
- * frozen core that leaves the beta spin without an active occupied
- * orbital (the integrals' message, passed on), as well as the open-shell
- * solver's own refusals (device memory, with the sizes).
+ * the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
+ * spin with no occupied orbital at all while the other has two or more
+ * (triplet H2; the integrals' message, passed on), and the open-shell
+ * solver's own refusals (device memory, with the sizes); and
+ * TRC_ERR_BADARG for a frozen core larger than either spin's occupied
+ * count or one that leaves a spin without an active occupied orbital
+ * while the other keeps two or more. Fewer than two correlated electrons
+ * in all (the H atom; Li or Na with its core frozen) is not refused: the
+ * run succeeds at once with every correlation energy exactly 0 (MP2,
+ * CCSD and (T)), converged with 0 iterations, and says so in the log.
  *
  * RI-MP2 and RI-CCSD share trc_energy, and the later run wins: a
  * successful trc_run_rccsd drops a stored RI-MP2 result, and

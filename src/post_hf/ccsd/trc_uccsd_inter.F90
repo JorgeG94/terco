@@ -37,7 +37,7 @@ module trc_uccsd_inter
    implicit none
    private
 
-   public :: trc_uccsd_amps_t, uccsd_inter_energy, uccsd_inter_mp2_guess
+   public :: trc_uccsd_amps_t, trc_uccsd_escratch_t, uccsd_inter_energy, uccsd_inter_mp2_guess
 
    type :: trc_uccsd_amps_t
       !! The amplitudes of both spins on host and device, see the module header
@@ -58,7 +58,56 @@ module trc_uccsd_inter
       procedure :: pull => amps_pull
    end type trc_uccsd_amps_t
 
+   type :: trc_uccsd_escratch_t
+      !! The partial sums of `uccsd_inter_energy`, one (singles, doubles) pair per (j,b) of each block (6 o v doubles),
+      !! host and device, mapped once by `init` so that an iteration's energy maps nothing (trc_uccsd_driver owns one)
+      integer :: noa = 0
+      integer :: nob = 0
+      integer :: nva = 0
+      integer :: nvb = 0
+      real(dp), allocatable :: ps_a(:), pd_a(:), ps_b(:), pd_b(:), ps_m(:), pd_m(:)
+   contains
+      procedure :: init => escratch_init
+      procedure :: release => escratch_release
+   end type trc_uccsd_escratch_t
+
 contains
+
+   subroutine escratch_init(this, noa, nob, nva, nvb)
+      !! The partial sums for amplitudes of these sizes, zeroed on the host (each is written on the device before the
+      !! `update self` that reads it)
+      class(trc_uccsd_escratch_t), intent(inout) :: this
+      integer, intent(in) :: noa, nob, nva, nvb
+
+      call this%release()
+      this%noa = noa
+      this%nob = nob
+      this%nva = nva
+      this%nvb = nvb
+      allocate (this%ps_a(noa*nva), this%pd_a(noa*nva), this%ps_b(nob*nvb), this%pd_b(nob*nvb), this%ps_m(nob*nvb), &
+                this%pd_m(nob*nvb))
+      this%ps_a = 0.0_dp
+      this%pd_a = 0.0_dp
+      this%ps_b = 0.0_dp
+      this%pd_b = 0.0_dp
+      this%ps_m = 0.0_dp
+      this%pd_m = 0.0_dp
+      !$acc enter data create(this%ps_a, this%pd_a, this%ps_b, this%pd_b, this%ps_m, this%pd_m)
+   end subroutine escratch_init
+
+   subroutine escratch_release(this)
+      !! Frees both copies; safe on an empty type
+      class(trc_uccsd_escratch_t), intent(inout) :: this
+
+      if (allocated(this%ps_a)) then
+         !$acc exit data delete(this%ps_a, this%pd_a, this%ps_b, this%pd_b, this%ps_m, this%pd_m)
+         deallocate (this%ps_a, this%pd_a, this%ps_b, this%pd_b, this%ps_m, this%pd_m)
+      end if
+      this%noa = 0
+      this%nob = 0
+      this%nva = 0
+      this%nvb = 0
+   end subroutine escratch_release
 
    subroutine amps_init(this, noa, nob, nva, nvb)
       !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is
@@ -158,52 +207,66 @@ contains
       ok = .true.
    end function amps_match
 
-   subroutine uccsd_inter_energy(ints, amps, e_singles, e_doubles)
+   subroutine uccsd_inter_energy(ints, amps, e_singles, e_doubles, scr)
       !! E(t1, t2) of the module header from the DEVICE copies of the amplitudes and of the three ovov blocks:
       !! `e_doubles` is the t2 part, `e_singles` the t1 t1 part, E = e_singles + e_doubles. A refusal (sizes, nothing
-      !! built) sets `amps%status` and returns zeros.
+      !! built) sets `amps%status` and returns zeros. `scr`, initialised for the amplitudes' sizes, holds the partial
+      !! sums; without it (or sized otherwise) they are made and mapped for the call.
       type(trc_uccsd_ints_t), intent(in) :: ints
       type(trc_uccsd_amps_t), intent(inout) :: amps
       real(dp), intent(out) :: e_singles, e_doubles
+      type(trc_uccsd_escratch_t), intent(inout), optional :: scr
 
-      real(dp), allocatable :: ps_a(:), pd_a(:), ps_b(:), pd_b(:), ps_m(:), pd_m(:)
-      integer :: noa, nob, nva, nvb, p
+      type(trc_uccsd_escratch_t) :: own
 
       e_singles = 0.0_dp
       e_doubles = 0.0_dp
       call amps%status%clear()
       if (.not. amps_match(ints, amps, "uccsd_inter_energy")) return
+      if (present(scr)) then
+         if (allocated(scr%ps_a) .and. scr%noa == amps%noa .and. scr%nob == amps%nob .and. scr%nva == amps%nva .and. &
+             scr%nvb == amps%nvb) then
+            call energy_sums(ints, amps, scr, e_singles, e_doubles)
+            return
+         end if
+      end if
+      call own%init(amps%noa, amps%nob, amps%nva, amps%nvb)
+      call energy_sums(ints, amps, own, e_singles, e_doubles)
+      call own%release()
+   end subroutine uccsd_inter_energy
+
+   subroutine energy_sums(ints, amps, scr, e_singles, e_doubles)
+      !! The partials of each block into the mapped `scr`, then summed on the host in a fixed order (module header)
+      type(trc_uccsd_ints_t), intent(in) :: ints
+      type(trc_uccsd_amps_t), intent(in) :: amps
+      type(trc_uccsd_escratch_t), intent(inout) :: scr
+      real(dp), intent(out) :: e_singles, e_doubles
+
+      integer :: noa, nob, nva, nvb, p
+
       noa = amps%noa
       nob = amps%nob
       nva = amps%nva
       nvb = amps%nvb
-      ! one (singles, doubles) partial per (j,b) of each block: 6 o v doubles, created here and deleted below
-      allocate (ps_a(noa*nva), pd_a(noa*nva), ps_b(nob*nvb), pd_b(nob*nvb), ps_m(nob*nvb), pd_m(nob*nvb))
-      ps_a = 0.0_dp
-      pd_a = 0.0_dp
-      ps_b = 0.0_dp
-      pd_b = 0.0_dp
-      ps_m = 0.0_dp
-      pd_m = 0.0_dp
-      !$acc enter data create(ps_a, pd_a, ps_b, pd_b, ps_m, pd_m)
-      call kernel_energy_same(noa, nva, ints%spin(UCCSD_ALPHA)%ovov, amps%t1a, amps%t2aa, ps_a, pd_a)
-      call kernel_energy_same(nob, nvb, ints%spin(UCCSD_BETA)%ovov, amps%t1b, amps%t2bb, ps_b, pd_b)
-      call kernel_energy_mixed(noa, nva, nob, nvb, ints%ovov_ab, amps%t1a, amps%t1b, amps%t2ab, ps_m, pd_m)
-      !$acc update self(ps_a, pd_a, ps_b, pd_b, ps_m, pd_m)
-      !$acc exit data delete(ps_a, pd_a, ps_b, pd_b, ps_m, pd_m)
+      e_singles = 0.0_dp
+      e_doubles = 0.0_dp
+      call kernel_energy_same(noa, nva, ints%spin(UCCSD_ALPHA)%ovov, amps%t1a, amps%t2aa, scr%ps_a, scr%pd_a)
+      call kernel_energy_same(nob, nvb, ints%spin(UCCSD_BETA)%ovov, amps%t1b, amps%t2bb, scr%ps_b, scr%pd_b)
+      call kernel_energy_mixed(noa, nva, nob, nvb, ints%ovov_ab, amps%t1a, amps%t1b, amps%t2ab, scr%ps_m, scr%pd_m)
+      !$acc update self(scr%ps_a, scr%pd_a, scr%ps_b, scr%pd_b, scr%ps_m, scr%pd_m)
       do p = 1, noa*nva
-         e_singles = e_singles + ps_a(p)
-         e_doubles = e_doubles + pd_a(p)
+         e_singles = e_singles + scr%ps_a(p)
+         e_doubles = e_doubles + scr%pd_a(p)
       end do
       do p = 1, nob*nvb
-         e_singles = e_singles + ps_b(p)
-         e_doubles = e_doubles + pd_b(p)
+         e_singles = e_singles + scr%ps_b(p)
+         e_doubles = e_doubles + scr%pd_b(p)
       end do
       do p = 1, nob*nvb
-         e_singles = e_singles + ps_m(p)
-         e_doubles = e_doubles + pd_m(p)
+         e_singles = e_singles + scr%ps_m(p)
+         e_doubles = e_doubles + scr%pd_m(p)
       end do
-   end subroutine uccsd_inter_energy
+   end subroutine energy_sums
 
    subroutine uccsd_inter_mp2_guess(ints, amps, e_mp2)
       !! pyscf's UCCSD init_amps for canonical orbitals: t1a = t1b = 0,

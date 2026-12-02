@@ -223,7 +223,7 @@ module trc_capi
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_triple_bytes
    use trc_uccsd_ints, only: trc_uccsd_ints_t, trc_uccsd_ints_options_t
    use trc_uccsd_driver, only: trc_uccsd_options_t, trc_uccsd_result_t, trc_uccsd_state_t, trc_uccsd_solve
-   use trc_uccsd_triples, only: trc_uccsd_triples_options_t, uccsd_triples_run
+   use trc_uccsd_triples, only: trc_uccsd_triples_options_t, uccsd_triples_run, uccsd_triples_triple_bytes
    use trc_uccsd_triples_dev, only: UCCSD_T_NCASE
    use trc_scf_file, only: trc_scf_save, trc_scf_load
    use trc_cart_perm, only: trc_cart_order_id
@@ -283,7 +283,7 @@ module trc_capi
              trc_set_batching, trc_set_guess, trc_set_comm, trc_set_verbose, &
              trc_set_rimp2, trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, &
              trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, trc_rccsd_spin_energies, &
-             trc_rccsd_spin_dimensions, &
+             trc_rccsd_spin_dimensions, trc_core_orbitals, &
              trc_rccsd_dimensions, trc_run_scf, trc_run_rimp2, trc_nao, trc_nspin, trc_energy, &
              trc_energy_parts, &
              trc_converged, trc_iterations, trc_density, trc_mo_coefficients, trc_mo_energies, &
@@ -3938,9 +3938,11 @@ contains
       !! unknown, 16 GiB under the same clamp. A
       !! negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
       !! An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
-      !! `triples_routine` 2 or 3 for it; `triples_routine` 0 is its device routine (the host reference in a host
-      !! build), 1 its host reference, and the budget is the device routine's Q tile (2048 MiB by default, raised to
-      !! one triple; an explicit budget below one triple makes the (T) refuse as above).
+      !! `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
+      !! device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
+      !! GEMM routine's Q tile (2048 MiB by default, raised to one triple; a triple takes about 8 v^3 bytes, v the larger
+      !! virtual count of the two spins). An explicit budget below one triple makes the (T) refuse as above, and
+      !! trc_run_rccsd warns of it before the iterations.
       !! Clears a stored RI-CCSD result.
       type(c_ptr), value :: handle
       integer(c_int), value :: ladder, triples_routine
@@ -6630,8 +6632,9 @@ contains
       status = TRC_OK
    end function trc_tddft_energy
 
-   pure integer function core_orbitals(z) result(res)
-      !! Frozen-core orbitals for one element, by period.
+   elemental integer function trc_core_orbitals(z) result(res)
+      !! Frozen-core orbitals for one element, by period: the count a frozen core of -1 (by element) takes for an
+      !! atom of nuclear charge `z`. Public for the CLI, which resolves -1 before the SCF to refuse early.
       real(dp), intent(in) :: z
       integer :: iz
       iz = nint(z)
@@ -6648,7 +6651,7 @@ contains
       else
          res = 27
       end if
-   end function core_orbitals
+   end function trc_core_orbitals
 
    integer function frozen_core_count(setting, cx) result(nfrozen)
       !! The frozen core a method asked for (`setting`: trc_set_rimp2's or trc_set_rccsd's), or, for -1, the elements'
@@ -6660,7 +6663,7 @@ contains
       if (nfrozen < 0) then
          nfrozen = 0
          do i = 1, cx%natm
-            nfrozen = nfrozen + core_orbitals(cx%at_z(i))
+            nfrozen = nfrozen + trc_core_orbitals(cx%at_z(i))
          end do
       end if
    end function frozen_core_count
@@ -6858,7 +6861,7 @@ contains
       end if
       status = TRC_ERR_UNSUPPORTED
       if (cx%nfrozen < 0 .and. cx%ecp%has_ecp) then
-         ! The by-element count (core_orbitals) is wrong on an ECP atom:
+         ! The by-element count (trc_core_orbitals) is wrong on an ECP atom:
          ! it would count core orbitals by the BARE element, but the basis
          ! already has no shells for the ECP's own replaced core, and
          ! cx%at_z is the REDUCED charge -- ECP_DESIGN.md's DECIDED rule 3
@@ -7011,12 +7014,33 @@ contains
 
    subroutine uccsd_refusal(cx, nranks, status)
       !! The refusals of an unrestricted reference that the closed-shell run does not have, after the common ones of
-      !! rccsd_refusal; TRC_OK when none applies. A spin left without an active occupied orbital by the frozen core is
-      !! refused by the integrals' own check (trc_uccsd_ints), whose message trc_run_rccsd passes on.
+      !! rccsd_refusal; TRC_OK when none applies. A frozen core larger than a spin's occupied count, or one that empties
+      !! a spin while the other keeps two or more correlated electrons, is TRC_ERR_BADARG, as every occupied orbital
+      !! frozen is (rccsd_refusal). Fewer than two correlated electrons in all is not refused: the run gives exactly
+      !! zero (trc_uccsd_ints). A spin with no occupied orbital at all (triplet H2) is refused by the integrals' own
+      !! check, whose message trc_run_rccsd passes on as TRC_ERR_UNSUPPORTED.
       type(context_box), intent(inout) :: cx
       integer, intent(in) :: nranks
       integer(c_int), intent(out) :: status
+      integer :: nfrozen, act_a, act_b
 
+      status = TRC_ERR_BADARG
+      nfrozen = frozen_core_count(cx%cc_nfrozen, cx)
+      if (nfrozen > min(cx%nalpha, cx%nbeta)) then
+         cx%message = "trc_run_rccsd: the frozen core of "//trim(itoa(nfrozen))//" orbitals per spin is more than "// &
+                      "the "//trim(itoa(min(cx%nalpha, cx%nbeta)))//" occupied orbitals of the "// &
+                      trim(merge("beta ", "alpha", cx%nbeta <= cx%nalpha))//" spin"
+         return
+      end if
+      act_a = cx%nalpha - nfrozen
+      act_b = cx%nbeta - nfrozen
+      if (nfrozen > 0 .and. min(act_a, act_b) == 0 .and. act_a + act_b >= 2) then
+         cx%message = "trc_run_rccsd: the frozen core of "//trim(itoa(nfrozen))//" orbitals per spin leaves the "// &
+                      trim(merge("beta ", "alpha", act_b == 0))//" spin without an active occupied orbital while "// &
+                      "the other keeps "//trim(itoa(max(act_a, act_b)))//"; a spin without one is not supported yet "// &
+                      "(freeze fewer orbitals)"
+         return
+      end if
       status = TRC_ERR_UNSUPPORTED
       if (nranks > 1) then
          cx%message = "trc_run_rccsd: the open-shell (unrestricted) RI-CCSD runs on one rank only; this context has "// &
@@ -7030,7 +7054,7 @@ contains
       end if
       if (cx%cc_triples .and. (cx%cc_triples_routine == 2 .or. cx%cc_triples_routine == 3)) then
          cx%message = "trc_run_rccsd: the (T) routines tiled (2) and ijk (3) of trc_set_rccsd_algorithm are "// &
-                      "closed-shell ones; an unrestricted reference has the device routine (0, auto) and the host "// &
+                      "closed-shell ones; an unrestricted reference has the GEMM routine (0, auto) and the host "// &
                       "reference (1)"
          return
       end if
@@ -7190,8 +7214,8 @@ contains
 
    subroutine uccsd_options(cx, bopts, opts, triples_opts)
       !! The unrestricted integrals', solver's and (T)'s options from the context's settings (rccsd_options' rules: a 0
-      !! setting keeps the solver's default). The (T) routine: 0 (auto) the build's default, 1 the host reference
-      !! (uccsd_refusal has refused 2 and 3); a budget is the device routine's tile.
+      !! setting keeps the solver's default). The (T) routine: 0 (auto) the GEMM routine, 1 the host reference
+      !! (uccsd_refusal has refused 2 and 3); a budget is the GEMM routine's tile.
       type(context_box), intent(in) :: cx
       type(trc_uccsd_ints_options_t), intent(out) :: bopts
       type(trc_uccsd_options_t), intent(out) :: opts
@@ -7208,7 +7232,7 @@ contains
       if (cx%cc_max_iterations > 0) opts%max_iterations = cx%cc_max_iterations
       if (cx%cc_diis_size > 0) opts%diis_size = cx%cc_diis_size
       triples_opts%verbose = cx%opts%verbose
-      ! 0 keeps the build's default (trc_uccsd_triples: the device routine in a device build, the reference otherwise)
+      ! 0 keeps trc_uccsd_triples' default, the GEMM routine of trc_uccsd_triples_dev in every build
       if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
       ! A positive budget never rounds to 0 bytes, which would mean the routine's default budget.
       if (cx%cc_triples_mib > 0.0_dp) then
@@ -7248,6 +7272,28 @@ contains
       cx%ccsd_spaces = [res%noa, res%nob, res%nva, res%nvb]
    end subroutine uccsd_store
 
+   subroutine uccsd_budget_warning(cx, triples_opts)
+      !! rccsd_budget_warning for an unrestricted reference: an explicit (T) budget below one triple of the GEMM routine
+      !! (trc_uccsd_triples' uccsd_triples_triple_bytes) is said before the iterations; the contract is the same (the
+      !! CCSD runs, the (T) refuses after it). The reference routine has no budget.
+      type(context_box), intent(in) :: cx
+      type(trc_uccsd_triples_options_t), intent(in) :: triples_opts
+      integer(int64) :: per_triple, budget
+      integer :: nfrozen, nmo
+
+      budget = triples_opts%device%budget_bytes
+      if (budget <= 0 .or. .not. triples_opts%use_device) return
+      nfrozen = frozen_core_count(cx%cc_nfrozen, cx)
+      nmo = size(cx%res%eps, 1)
+      per_triple = uccsd_triples_triple_bytes(cx%nalpha - nfrozen, nmo - cx%nalpha, cx%nbeta - nfrozen, nmo - cx%nbeta)
+      if (per_triple > 0 .and. budget < per_triple) then
+         call global_logger%warning("trc_run_rccsd: the (T) budget of "//to_string(budget)//" bytes does not hold "// &
+                                    "one triple of the open-shell GEMM routine ("//to_string(per_triple)// &
+                                    " bytes); the RI-CCSD will run and (T) will be refused after it converges. Raise "// &
+                                    "the budget to at least "//to_string(per_triple)//" bytes")
+      end if
+   end subroutine uccsd_budget_warning
+
    subroutine uccsd_execute(cx, status)
       !! rccsd_execute for an unrestricted reference (cx%res%nspin == 2), on one rank: the fitted integrals of both
       !! spins (trc_uccsd_ints), the iterations (trc_uccsd_solve) and, for a converged CCSD that asked for it, (T)
@@ -7267,6 +7313,11 @@ contains
       real(dp) :: e_case(UCCSD_T_NCASE)
 
       call uccsd_options(cx, bopts, opts, triples_opts)
+      ! No trc_build_comm here, unlike rccsd_execute: for a context with a communicator that call duplicates it and
+      ! binds this rank's device by its node-local rank, and rccsd_refusal has just made it (and freed the duplicate)
+      ! on this same handle; without one it does nothing. uccsd_refusal accepts one rank only, so the binding stands
+      ! and nothing below needs the communicator (no collective call).
+      if (cx%cc_triples) call uccsd_budget_warning(cx, triples_opts)
       ! As rccsd_execute, for the same reasons: the four-centre kernels' local-memory reservation and the SCF's
       ! density fitting are given back before the integrals and the amplitudes are allocated.
       call trc_release_local_mem_reservation()
@@ -7342,10 +7393,16 @@ contains
       !! the solvated SCF without a solvent response of its own. For an
       !! unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
       !! the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
-      !! the closed-shell (T) routines (triples_routine 2 or 3, with (T)), and a
-      !! frozen core that leaves the beta spin without an active occupied
-      !! orbital (the integrals' message, passed on), as well as the open-shell
-      !! solver's own refusals (device memory, with the sizes).
+      !! the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
+      !! spin with no occupied orbital at all while the other has two or more
+      !! (triplet H2; the integrals' message, passed on), and the open-shell
+      !! solver's own refusals (device memory, with the sizes); and
+      !! TRC_ERR_BADARG for a frozen core larger than either spin's occupied
+      !! count or one that leaves a spin without an active occupied orbital
+      !! while the other keeps two or more. Fewer than two correlated electrons
+      !! in all (the H atom; Li or Na with its core frozen) is not refused: the
+      !! run succeeds at once with every correlation energy exactly 0 (MP2,
+      !! CCSD and (T)), converged with 0 iterations, and says so in the log.
       !!
       !! RI-MP2 and RI-CCSD share trc_energy, and the later run wins: a
       !! successful trc_run_rccsd drops a stored RI-MP2 result, and

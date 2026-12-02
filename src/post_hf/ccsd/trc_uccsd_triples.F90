@@ -22,11 +22,13 @@ module trc_uccsd_triples
    !! three virtual indices built here, for the call, from the factors ((ia|bc) = sum_P b_ov(i,a;P) b_vv(b,c;P)).
    !!
    !! COST AND SIZE: o^3 v^4 loops and two o^3 v^3 arrays per case on the host, plus the o v^3 blocks. Small systems
-   !! only: a case whose six-index array passes 2^31-1 elements is refused. It reads the HOST copies of `ints` and
-   !! `amps` (current after `ints%build`; after `amps%pull` if the amplitudes were changed on the device).
+   !! only: a case whose six-index array passes 2^31-1 elements is refused, and so is one whose arrays the host cannot
+   !! allocate (a status, not an abort). It reads the HOST copies of `ints` and `amps` (current after `ints%build`;
+   !! after `amps%pull` if the amplitudes were changed on the device).
    !!
-   !! DISPATCH. `uccsd_triples_run` runs the device routine (`opts%use_device`, the default in a device build) or this
-   !! reference, and fills the per-case energies either way.
+   !! DISPATCH. `uccsd_triples_run` runs the GEMM routine of trc_uccsd_triples_dev (`opts%use_device`, the default in
+   !! EVERY build: its kernels are `do concurrent` and its contractions GEMMs, so a host build runs it on the CPU) or
+   !! this reference, and fills the per-case energies either way.
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
@@ -41,17 +43,13 @@ module trc_uccsd_triples
    implicit none
    private
 
-   public :: trc_uccsd_triples_options_t, uccsd_triples_run, uccsd_triples_reference
-
-#ifdef TRC_DEVICE
-   logical, parameter :: DEFAULT_USE_DEVICE = .true.   !! the GPU build runs the device routine by default
-#else
-   logical, parameter :: DEFAULT_USE_DEVICE = .false.  !! a host build runs the reference
-#endif
+   public :: trc_uccsd_triples_options_t, uccsd_triples_run, uccsd_triples_reference, uccsd_triples_triple_bytes
 
    type :: trc_uccsd_triples_options_t
       !! Plain values only
-      logical :: use_device = DEFAULT_USE_DEVICE   !! the device routine (trc_uccsd_triples_dev); false: the host reference
+      logical :: use_device = .true.
+      !! the GEMM routine of trc_uccsd_triples_dev, the default in every build (named for the device, it runs on the CPU
+      !! in a host build); false: the host reference, the cross-check for small systems
       logical :: verbose = .false.                 !! one line with E(T), its parts and the wall time
       type(trc_uccsd_triples_dev_options_t) :: device  !! tile budget, forced tile, slice cache of the device routine
       integer(int64) :: device_free_cap = 0_int64
@@ -63,7 +61,8 @@ contains
    subroutine uccsd_triples_run(ints, amps, e_t, status, opts, e_case, seconds, stats)
       !! E(T) in Hartree, from the device routine or the host reference (`opts%use_device`); `e_case` the four spin
       !! cases (UCCSD_T_AAA..UCCSD_T_ABB), `stats` the device routine's counters (zeros for the reference). A refusal
-      !! leaves `e_t` = 0 and the reason in `status`.
+      !! leaves `e_t` = 0 and the reason in `status`. Integrals with fewer than two correlated electrons
+      !! (`ints%uncorrelated()`) give 0 from either routine without running it.
       type(trc_uccsd_ints_t), intent(in) :: ints
       type(trc_uccsd_amps_t), intent(in) :: amps
       real(dp), intent(out) :: e_t
@@ -83,7 +82,10 @@ contains
       parts = 0.0_dp
       call clock%start()
       call device_memory_set_cap(o%device_free_cap)
-      if (o%use_device) then
+      if (ints%uncorrelated()) then
+         ! fewer than two correlated electrons: E(T) is exactly zero and nothing was formed (trc_uccsd_ints)
+         e_t = 0.0_dp
+      else if (o%use_device) then
          call uccsd_triples_dev_run(ints, amps, e_t, status, o%device, st)
          parts = st%energy
       else
@@ -94,7 +96,7 @@ contains
       if (present(seconds)) seconds = clock%get_elapsed_time()
       if (present(stats)) stats = st
       if (status%has_error() .or. .not. o%verbose) return
-      write (line, "(a,a,a,f20.12,a,4es12.4,a,f9.3,a)") "  uccsd (T) ", trim(merge("device   ", "reference", o%use_device)), &
+      write (line, "(a,a,a,f20.12,a,4es12.4,a,f9.3,a)") "  uccsd (T) ", trim(merge("default  ", "reference", o%use_device)), &
          ": E(T) ", e_t, "  (aaa bbb aab abb", parts, ")  ", clock%get_elapsed_time(), " s"
       call global_logger%info(trim(line))
    end subroutine uccsd_triples_run
@@ -109,7 +111,7 @@ contains
 
       real(dp) :: parts(UCCSD_T_NCASE)
       character(len=:), allocatable :: why
-      integer :: noa, nob, nva, nvb, c
+      integer :: noa, nob, nva, nvb, c, ierr
 
       e_t = 0.0_dp
       parts = 0.0_dp
@@ -123,20 +125,28 @@ contains
       nob = amps%nob
       nva = amps%nva
       nvb = amps%nvb
+      ierr = 0
       associate (sa => ints%spin(UCCSD_ALPHA), sb => ints%spin(UCCSD_BETA))
-         if (noa >= 3) parts(UCCSD_T_AAA) = ref_same(noa, nva, ints%naux, sa%b_ov, sa%b_vv, sa%ooov, sa%ovov, &
-                                                     amps%t1a, amps%t2aa, sa%eps_o, sa%eps_v, .false.)
-         if (nob >= 3) parts(UCCSD_T_BBB) = ref_same(nob, nvb, ints%naux, sb%b_ov, sb%b_vv, sb%ooov, sb%ovov, &
-                                                     amps%t1b, amps%t2bb, sb%eps_o, sb%eps_v, .true.)
-         if (noa >= 2) parts(UCCSD_T_AAB) = ref_mixed(noa, nva, nob, nvb, ints%naux, sa%b_ov, sa%b_vv, sa%ooov, &
+         if (noa >= 3 .and. ierr == 0) call ref_same(noa, nva, ints%naux, sa%b_ov, sa%b_vv, sa%ooov, sa%ovov, amps%t1a, &
+                                                     amps%t2aa, sa%eps_o, sa%eps_v, .false., parts(UCCSD_T_AAA), ierr)
+         if (nob >= 3 .and. ierr == 0) call ref_same(nob, nvb, ints%naux, sb%b_ov, sb%b_vv, sb%ooov, sb%ovov, amps%t1b, &
+                                                     amps%t2bb, sb%eps_o, sb%eps_v, .true., parts(UCCSD_T_BBB), ierr)
+         if (noa >= 2 .and. ierr == 0) call ref_mixed(noa, nva, nob, nvb, ints%naux, sa%b_ov, sa%b_vv, sa%ooov, &
                                                       sa%ovov, amps%t1a, amps%t2aa, sa%eps_o, sa%eps_v, sb%b_ov, &
                                                       sb%b_vv, amps%t1b, sb%eps_o, sb%eps_v, ints%ooov_ab, &
-                                                      ints%ooov_ba, amps%t2ab, ints%ovov_ab, .false.)
-         if (nob >= 2) parts(UCCSD_T_ABB) = ref_mixed(nob, nvb, noa, nva, ints%naux, sb%b_ov, sb%b_vv, sb%ooov, &
+                                                      ints%ooov_ba, amps%t2ab, ints%ovov_ab, .false., &
+                                                      parts(UCCSD_T_AAB), ierr)
+         if (nob >= 2 .and. ierr == 0) call ref_mixed(nob, nvb, noa, nva, ints%naux, sb%b_ov, sb%b_vv, sb%ooov, &
                                                       sb%ovov, amps%t1b, amps%t2bb, sb%eps_o, sb%eps_v, sa%b_ov, &
                                                       sa%b_vv, amps%t1a, sa%eps_o, sa%eps_v, ints%ooov_ba, &
-                                                      ints%ooov_ab, amps%t2ab, ints%ovov_ab, .true.)
+                                                      ints%ooov_ab, amps%t2ab, ints%ovov_ab, .true., &
+                                                      parts(UCCSD_T_ABB), ierr)
       end associate
+      if (ierr /= 0) then
+         call status%set(ERROR_VALIDATION, "trc_uccsd_triples: the host reference could not allocate its six-index "// &
+                         "arrays (two of o^3 v^3 doubles per spin case) on this host: use the default routine")
+         return
+      end if
       parts = 0.25_dp*parts
       do c = 1, UCCSD_T_NCASE
          e_t = e_t + parts(c)
@@ -178,7 +188,7 @@ contains
       biggest = max(oa**3*va**3, ob**3*vb**3, ob*oa*oa*vb*va*va, oa*ob*ob*va*vb*vb, oa*va**3, ob*vb**3)
       if (biggest > int(huge(0_int32), int64)) then
          why = "the host reference holds o^3 v^3 arrays and is for small systems only: "//to_string(biggest)// &
-               " elements pass 2^31-1 (use the device routine)"
+               " elements pass 2^31-1 (use the default routine)"
       end if
    end function reference_refusal
 
@@ -192,22 +202,28 @@ contains
       call pic_gemm_x("N", "T", no*nv, nv2*nv2, naux, 1.0_dp, b_ov, no*nv, b_vv, nv2*nv2, 0.0_dp, blk, no*nv)
    end subroutine fill_ovvv
 
-   function ref_same(no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, beta_form) result(et)
+   subroutine ref_same(no, nv, naux, b_ov, b_vv, ooov, ovov, t1, t2, eps_o, eps_v, beta_form, et, ierr)
       !! sum P6(W + V) r6(W) / D3 of pyscf's aaa block (`beta_form` false) or bbb block (true: its hole term is
-      !! written as -sum_m t2(i,m,a,b) (kc|jm)); not yet divided by 4
+      !! written as -sum_m t2(i,m,a,b) (kc|jm)); not yet divided by 4. `ierr` is nonzero (and `et` 0) when the host
+      !! cannot allocate the arrays
       integer, intent(in) :: no, nv, naux
       real(dp), intent(in) :: b_ov(no*nv, naux), b_vv(nv*nv, naux), ooov(no, no, no, nv), ovov(no, nv, no, nv)
       real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), eps_o(no), eps_v(nv)
       logical, intent(in) :: beta_form
-      real(dp) :: et
+      real(dp), intent(out) :: et
+      integer, intent(out) :: ierr
 
       real(dp), allocatable :: ovvv(:, :, :, :), w(:, :, :, :, :, :), wv(:, :, :, :, :, :)
       integer :: i, j, k, a, b, c, e, m
       real(dp) :: s, p6, r6, d3
 
+      et = 0.0_dp
+      ! the two six-index arrays are what may not fit: their failure is a status, not an abort
+      allocate (w(no, no, no, nv, nv, nv), stat=ierr)
+      if (ierr == 0) allocate (wv(no, no, no, nv, nv, nv), stat=ierr)
+      if (ierr /= 0) return
       allocate (ovvv(no, nv, nv, nv))
       call fill_ovvv(no, nv, nv, naux, b_ov, b_vv, ovvv)
-      allocate (w(no, no, no, nv, nv, nv), wv(no, no, no, nv, nv, nv))
       do c = 1, nv
          do b = 1, nv
             do a = 1, nv
@@ -233,7 +249,6 @@ contains
             end do
          end do
       end do
-      et = 0.0_dp
       do c = 1, nv
          do b = 1, nv
             do a = 1, nv
@@ -254,12 +269,13 @@ contains
             end do
          end do
       end do
-   end function ref_same
+   end subroutine ref_same
 
-   function ref_mixed(nop, nvp, nos, nvs, naux, b_ov_p, b_vv_p, ooov_p, ovov_p, t1p, t2pp, eps_op, eps_vp, b_ov_s, &
-                      b_vv_s, t1s, eps_os, eps_vs, ooov_ps, ooov_sp, t2ab, ovov_ab, swap) result(et)
+   subroutine ref_mixed(nop, nvp, nos, nvs, naux, b_ov_p, b_vv_p, ooov_p, ovov_p, t1p, t2pp, eps_op, eps_vp, b_ov_s, &
+                        b_vv_s, t1s, eps_os, eps_vs, ooov_ps, ooov_sp, t2ab, ovov_ab, swap, et, ierr)
       !! sum (W + V) R / D3 of pyscf's baa block (pair alpha: aab) or bba block (`swap`, pair beta: abb), indices
-      !! (I, j, k, A, b, c) with I the single-spin occupied orbital; not yet divided by 4
+      !! (I, j, k, A, b, c) with I the single-spin occupied orbital; not yet divided by 4. `ierr` is nonzero (and `et`
+      !! 0) when the host cannot allocate the arrays
       integer, intent(in) :: nop, nvp, nos, nvs, naux
       real(dp), intent(in) :: b_ov_p(nop*nvp, naux), b_vv_p(nvp*nvp, naux), ooov_p(nop, nop, nop, nvp)
       real(dp), intent(in) :: ovov_p(nop, nvp, nop, nvp), t1p(nop, nvp), t2pp(nop, nop, nvp, nvp), eps_op(nop), eps_vp(nvp)
@@ -268,19 +284,25 @@ contains
       real(dp), intent(in) :: ooov_sp(nos, nos, nop, nvp)   !! (IM|kc): single oo, pair ov
       real(dp), intent(in) :: t2ab(:, :, :, :), ovov_ab(:, :, :, :)
       logical, intent(in) :: swap
-      real(dp) :: et
+      real(dp), intent(out) :: et
+      integer, intent(out) :: ierr
 
       real(dp), allocatable :: ovvv(:, :, :, :), ovvv_ps(:, :, :, :), ovvv_sp(:, :, :, :), t2m(:, :, :, :)
       real(dp), allocatable :: ovov_ps(:, :, :, :), w(:, :, :, :, :, :), v(:, :, :, :, :, :)
       integer :: ii, j, k, aa, b, c, e, m
       real(dp) :: s, r, d3
 
-      allocate (ovvv(nop, nvp, nvp, nvp), ovvv_ps(nop, nvp, nvs, nvs), ovvv_sp(nos, nvs, nvp, nvp))
+      et = 0.0_dp
+      ! the two six-index arrays are what may not fit: their failure is a status, not an abort
+      allocate (w(nos, nop, nop, nvs, nvp, nvp), stat=ierr)
+      if (ierr == 0) allocate (v(nos, nop, nop, nvs, nvp, nvp), stat=ierr)
+      if (ierr /= 0) return
+      allocate (ovvv(nop, nvp, nvp, nvp), ovvv_ps(nop, nvp, nvs, nvs), ovvv_sp(nos, nvs, nvp, nvp), &
+                t2m(nop, nos, nvp, nvs), ovov_ps(nop, nvp, nos, nvs))
       call fill_ovvv(nop, nvp, nvp, naux, b_ov_p, b_vv_p, ovvv)      ! (kc|eb)
       call fill_ovvv(nop, nvp, nvs, naux, b_ov_p, b_vv_s, ovvv_ps)   ! (kc|EA)
       call fill_ovvv(nos, nvs, nvp, naux, b_ov_s, b_vv_p, ovvv_sp)   ! (IA|ec)
       ! t2m(j,I,b,A): pair occupied, single occupied, pair virtual, single virtual; (kc|IA) likewise
-      allocate (t2m(nop, nos, nvp, nvs), ovov_ps(nop, nvp, nos, nvs))
       do aa = 1, nvs
          do b = 1, nvp
             do ii = 1, nos
@@ -307,7 +329,6 @@ contains
             end do
          end do
       end do
-      allocate (w(nos, nop, nop, nvs, nvp, nvp), v(nos, nop, nop, nvs, nvp, nvp))
       do c = 1, nvp
          do b = 1, nvp
             do aa = 1, nvs
@@ -337,7 +358,6 @@ contains
             end do
          end do
       end do
-      et = 0.0_dp
       do c = 1, nvp
          do b = 1, nvp
             do aa = 1, nvs
@@ -354,6 +374,25 @@ contains
             end do
          end do
       end do
-   end function ref_mixed
+   end subroutine ref_mixed
+
+   pure function uccsd_triples_triple_bytes(noa, nva, nob, nvb) result(bytes)
+      !! Bytes of one occupied triple in the tile of the GEMM routine (trc_uccsd_triples_dev: 8 nv^3 for a same-spin
+      !! case, 8 nvp^2 nvs for a mixed one), the largest over the cases that run (three active occupied orbitals of a
+      !! spin; two of the pair spin and one of the other); 0 when none runs. An explicit budget below it refuses the
+      !! (T): trc_run_rccsd warns of that before the iterations, and check_uccsd_run checks this figure against the
+      !! routine's own refusal.
+      integer, intent(in) :: noa, nva, nob, nvb
+      integer(int64) :: bytes
+      integer(int64) :: va, vb
+
+      va = nva
+      vb = nvb
+      bytes = 0_int64
+      if (noa >= 3) bytes = max(bytes, 8_int64*va**3)
+      if (nob >= 3) bytes = max(bytes, 8_int64*vb**3)
+      if (noa >= 2 .and. nob >= 1) bytes = max(bytes, 8_int64*va*va*vb)
+      if (nob >= 2 .and. noa >= 1) bytes = max(bytes, 8_int64*vb*vb*va)
+   end function uccsd_triples_triple_bytes
 
 end module trc_uccsd_triples

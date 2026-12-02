@@ -238,13 +238,16 @@ program trc_main
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
                          "slower there) or ijk (the device routine over occupied triples, the GPU default); "// &
-                         "the energy does not depend on it (auto); an open shell takes auto (its device routine in "// &
-                         "a GPU build, its host reference otherwise) or reference only")
+                         "the energy does not depend on it (auto); an open shell takes auto (its GEMM routine, on "// &
+                         "the device in a GPU build and on the CPU otherwise) or reference (small systems) only")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
-                         "orbitals), defaults to 2 GiB and raises that to one triple; no effect on the reference routine")
+                         "orbitals), defaults to 2 GiB and raises that to one triple; an open shell's GEMM routine "// &
+                         "likewise, at about 8 v^3 bytes a triple (v the larger virtual count of the two spins); "// &
+                         "a budget below one triple of the routine that runs is warned of before the iterations; "// &
+                         "no effect on the reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &

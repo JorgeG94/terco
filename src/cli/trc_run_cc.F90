@@ -10,7 +10,7 @@ submodule (trc_run) trc_run_cc
    use pic_strings, only: to_string
    use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd, &
                        trc_rccsd_energy, trc_rccsd_dimensions, trc_rccsd_spin_energies, trc_rccsd_spin_dimensions, &
-                       trc_energy, TRC_ERR_NOCONV
+                       trc_energy, trc_core_orbitals, TRC_ERR_NOCONV
    implicit none
 
    ! An option as the user met it: the flag, and the TOML key that gives the same setting. Literals, so that no
@@ -85,10 +85,10 @@ contains
       !! does not come through here.
       type(run_t), intent(inout) :: r
       integer, intent(in) :: nfrozen   !! --frozen
-      character(len=:), allocatable :: sval
+      character(len=:), allocatable :: sval, frozen_text
       real(dp) :: gib
       logical :: any_option
-      integer :: nalpha, nbeta
+      integer :: nalpha, nbeta, nfz
 
       r%cc_triples = r%cli%is_set("riccsd-t")
       r%cc = r%cli%is_set("riccsd") .or. r%cc_triples
@@ -111,12 +111,31 @@ contains
       ! r%uhf unpaired electrons, all alpha (the SCF's own rule): a closed shell has nalpha = nbeta = nelec/2
       nalpha = (r%nelec + r%uhf)/2
       nbeta = (r%nelec - r%uhf)/2
-      if (nfrozen >= nalpha) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves no correlated orbital: this "// &
-                                          "molecule has "//to_string(nalpha)//" occupied orbitals")
+      ! The frozen core the library will take: --frozen, or for -1 the elements' own count (trc_capi's rule, ECPs are
+      ! refused above), resolved here so that what it leaves is refused before the SCF rather than after it
+      nfz = nfrozen
+      frozen_text = "--frozen "//to_string(nfrozen)
+      if (nfz < 0) then
+         nfz = sum(trc_core_orbitals(real(r%z, dp)))
+         frozen_text = "the frozen core by element ("//to_string(nfz)//" orbitals)"
+      end if
+      if (nfz >= nalpha) call run_die(r, frozen_text//" leaves no correlated orbital: this molecule has "// &
+                                      to_string(nalpha)//" occupied orbitals")
       if (r%uhf /= 0) then
-         if (nfrozen >= nbeta) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves the beta spin of this open "// &
-                                            "shell no correlated orbital (it has "//to_string(nbeta)// &
-                                            " occupied); a spin without one is not supported yet")
+         ! Fewer than two correlated electrons in all (the H atom; Li, Na with the core frozen) run and give exactly
+         ! zero; a spin emptied while the other keeps two or more is not supported yet (trc_uccsd_ints)
+         if (nfz > nbeta) then
+            call run_die(r, frozen_text//" is more than the "//to_string(nbeta)//" occupied orbitals of the beta "// &
+                         "spin of this open shell")
+         else if (nbeta == 0 .and. nalpha - nfz >= 2) then
+            call run_die(r, "this open shell (--uhf "//to_string(r%uhf)//") has no beta electron and "// &
+                         to_string(nalpha - nfz)//" correlated alpha ones; a spin without an active occupied "// &
+                         "orbital is not supported yet")
+         else if (nbeta > 0 .and. nfz == nbeta .and. nalpha - nfz >= 2) then
+            call run_die(r, frozen_text//" leaves the beta spin of this open shell no correlated orbital (it has "// &
+                         to_string(nbeta)//" occupied) while the alpha spin keeps "//to_string(nalpha - nfz)// &
+                         "; a spin without one is not supported yet")
+         end if
          if (r%nranks > 1) call run_die(r, "--riccsd on an open shell (--uhf "//to_string(r%uhf)//") runs on one "// &
                                         "rank only; this run has "//to_string(r%nranks))
       end if
@@ -164,7 +183,7 @@ contains
                                                     trim(sval)//"'")
          if (r%uhf /= 0 .and. r%cc_triples_routine >= 2) call run_die(r, N_TRIPLES//" tiled and ijk are closed-shell "// &
                                                                     "routines; an open shell (--uhf "// &
-                                                                    to_string(r%uhf)//") has auto (the device "// &
+                                                                    to_string(r%uhf)//") has auto (its GEMM "// &
                                                                     "routine) and reference")
          if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2)) then
             call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &

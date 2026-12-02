@@ -45,10 +45,15 @@ module trc_uccsd_ints
    !! `spin(s)` element, which is a plain component of the parent), and neither the parent nor `spin` is
    !! ever mapped: a kernel gets a block only as an explicit-shape dummy argument.
    !!
-   !! LIMITS of this first unit. A spin with no active occupied orbital (triplet H2, Li with a frozen 1s)
-   !! is refused: it would make zero-extent device arrays, which nothing here handles yet. Fewer than two
-   !! active electrons is no reason to refuse otherwise. f_ov = 0 is assumed downstream (canonical UHF
-   !! orbitals), as in the restricted code.
+   !! FEWER THAN TWO CORRELATED ELECTRONS (the H atom; Li or Na with a frozen core): every correlation energy is
+   !! exactly zero (one electron has no partner to correlate with, and canonical orbitals make its singles vanish).
+   !! `build` then forms nothing at all, not even the orbital energies: it records the spaces and the stamp, and
+   !! `uncorrelated()` is true. The MP2 energy is 0, the solver (trc_uccsd_driver) returns a converged zero result
+   !! without an iteration and the (T) (trc_uccsd_triples) a zero E(T); no device array of zero extent is made.
+   !!
+   !! LIMITS of this first unit. Otherwise a spin with no active occupied orbital (triplet H2, or a frozen core that
+   !! empties the beta spin of a triplet) is refused: it would make zero-extent device arrays, which nothing here
+   !! handles yet. f_ov = 0 is assumed downstream (canonical UHF orbitals), as in the restricted code.
    !!
    !! BUILD STAMP and RANKS as trc_rccsd_ints (the stamp comes from the same counter).
    use pic_types, only: dp, int64
@@ -118,6 +123,7 @@ module trc_uccsd_ints
       procedure :: build => uccsd_ints_build
       procedure :: release => uccsd_ints_release
       procedure :: mp2_energy => uccsd_ints_mp2_energy
+      procedure :: uncorrelated => uccsd_ints_uncorrelated
    end type trc_uccsd_ints_t
 
 contains
@@ -211,6 +217,7 @@ contains
       type(error_t), intent(inout) :: error
 
       integer :: nmo, nalpha, nbeta, nfrozen
+      logical :: uncorrelated
 
       nmo = merge(b%nao_sph, b%nao, b%spherical)
       nalpha = opts%nalpha
@@ -225,13 +232,15 @@ contains
                         "occupied count of either spin")
          return
       end if
-      ! Zero-extent device arrays (and kernels over them) are not handled yet: refused, not miscomputed
-      if (nalpha - nfrozen < 1) then
+      ! Zero-extent device arrays (and kernels over them) are not handled yet: refused, not miscomputed. Fewer than
+      ! two correlated electrons form nothing (module header), so neither spin is refused for it.
+      uncorrelated = (nalpha - nfrozen) + (nbeta - nfrozen) < 2
+      if (nalpha - nfrozen < 1 .and. .not. uncorrelated) then
          call error%set(ERROR_VALIDATION, "trc_uccsd_ints: the alpha spin has no active occupied orbital; "// &
                         "a spin without one is not supported yet")
          return
       end if
-      if (nbeta - nfrozen < 1) then
+      if (nbeta - nfrozen < 1 .and. .not. uncorrelated) then
          call error%set(ERROR_VALIDATION, "trc_uccsd_ints: the beta spin has no active occupied orbital; "// &
                         "a spin without one is not supported yet")
          return
@@ -390,6 +399,17 @@ contains
       naux = merge(aux%nao_sph, aux%nao, aux%spherical)
       nblk = aux%nao
       if (opts%aux_block > 0) nblk = opts%aux_block
+      if (noa + nob < 2) then
+         ! fewer than two correlated electrons: the spaces and the stamp, no array (module header)
+         ints%naux = naux
+         ints%nfrozen = nfz
+         ints%spin(UCCSD_ALPHA)%no = noa
+         ints%spin(UCCSD_ALPHA)%nv = nva
+         ints%spin(UCCSD_BETA)%no = nob
+         ints%spin(UCCSD_BETA)%nv = nvb
+         ints%stamp = cc_ints_next_stamp()
+         return
+      end if
       ! The largest set of arrays the build holds at once (cc_ints_fit_peak_bytes' stages) with both spins: their
       ! orbital energies, both spins' factors, both spins' active orbitals side by side, then every dense block.
       fixed = 8_int64*(nacta + nactb)
@@ -496,9 +516,13 @@ contains
 
       integer :: i, j, a, b
 
+      e_aa = 0.0_dp
+      e_bb = 0.0_dp
+      e_ab = 0.0_dp
+      ! nothing to correlate, and no block formed (module header)
+      if (ints%uncorrelated()) return
       e_aa = same_spin(ints%spin(UCCSD_ALPHA))
       e_bb = same_spin(ints%spin(UCCSD_BETA))
-      e_ab = 0.0_dp
       associate (sa => ints%spin(UCCSD_ALPHA), sb => ints%spin(UCCSD_BETA))
          do b = 1, sb%nv
             do j = 1, sb%no
@@ -512,6 +536,15 @@ contains
       end associate
 
    end subroutine uccsd_ints_mp2_energy
+
+   pure function uccsd_ints_uncorrelated(ints) result(uncorrelated)
+      !! True for built integrals with fewer than two correlated electrons: every correlation energy is exactly zero and
+      !! no block was formed (module header)
+      class(trc_uccsd_ints_t), intent(in) :: ints
+      logical :: uncorrelated
+
+      uncorrelated = ints%stamp /= 0 .and. ints%spin(UCCSD_ALPHA)%no + ints%spin(UCCSD_BETA)%no < 2
+   end function uccsd_ints_uncorrelated
 
    function same_spin(sp) result(e)
       !! 1/2 sum_ijab (ia|jb) [(ia|jb) - (ib|ja)] / D over one spin's host `ovov`, first index fastest

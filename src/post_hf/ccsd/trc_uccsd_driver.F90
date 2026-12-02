@@ -41,13 +41,18 @@ module trc_uccsd_driver
    !!       n_diis = oa va + ob vb + oa(oa-1)/2 va(va-1)/2 + ob(ob-1)/2 vb(vb-1)/2 + oa ob va vb (same spin packed);
    !!       2 n_diis when the history is on the host (`diis_host`, or when (2 size + 1) n_diis passes
    !!       RCCSD_DIIS_FREE_FRACTION of the free device memory at that point, as in trc_rccsd_driver)
+   !!   + 2 (oa va + 2 ob vb)                                          the energy's partial sums (trc_uccsd_inter)
    !!
-   !! Nothing with three or four virtual indices is held (the ladder dresses b_vv a chunk at a time). Each part is
-   !! checked with `device_memory_fits` before it is allocated, in this order; too little memory is a refusal with a
-   !! message (`result%refused`), never an abort. `device_free_cap` is the test hook (trc_device_memory).
+   !! The ladder's chunk, when not asked for, is the largest under its default budget capped at half the free device
+   !! memory (trc_uccsd_ladder). Nothing with three or four virtual indices is held (the ladder dresses b_vv a chunk
+   !! at a time). Each part is checked with `device_memory_fits` before it is allocated, in this order; too little
+   !! memory is a refusal with a message (`result%refused`), never an abort. `device_free_cap` is the test hook (trc_device_memory).
    !!
    !! TIMING. Each stage is a step of `state%steps` (trc_uccsd_update names them), timed on the device; `verbose`
    !! prints one line per iteration, the step table and the mean time of an iteration through global_logger.
+   !!
+   !! FEWER THAN TWO CORRELATED ELECTRONS (`ints%uncorrelated()`): the run is converged at once, every energy 0,
+   !! no iteration and no array, with one log line saying why (the H atom; Li or Na with a frozen core).
    !!
    !! One rank: no MPI call is made.
    !!
@@ -59,7 +64,7 @@ module trc_uccsd_driver
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
    use trc_uccsd_ints, only: trc_uccsd_ints_t, UCCSD_ALPHA, UCCSD_BETA
-   use trc_uccsd_inter, only: trc_uccsd_amps_t, uccsd_inter_energy, uccsd_inter_mp2_guess
+   use trc_uccsd_inter, only: trc_uccsd_amps_t, trc_uccsd_escratch_t, uccsd_inter_energy, uccsd_inter_mp2_guess
    use trc_uccsd_update, only: trc_uccsd_update_t, UCCSD_STEP_NAME, UCCSD_ST_DIIS, UCCSD_ST_ENERGY, UCCSD_ST_DRESS
    use trc_uccsd_diis, only: trc_uccsd_diis_t, uccsd_diis_history_bytes
    use trc_rccsd_diis, only: RCCSD_DIIS_FREE_FRACTION
@@ -84,7 +89,9 @@ module trc_uccsd_driver
       !! TEST HOOK: above 0, the free device memory every size check of the run sees, in bytes (trc_device_memory)
       integer :: ladder_chunk = 0
       !! virtuals per chunk of the ladders (trc_uccsd_ladder); 0 picks the largest that fits `ladder_budget`
-      integer(int64) :: ladder_budget = 0_int64  !! bytes of the ladders' blocks when `ladder_chunk` is 0; 0 the default
+      integer(int64) :: ladder_budget = 0_int64
+      !! bytes of the ladders' blocks when `ladder_chunk` is 0; 0 the default (2.5 GiB, at most half the free device
+      !! memory: trc_uccsd_ladder)
       logical :: verbose = .false.            !! one line per iteration and the timing table
    end type trc_uccsd_options_t
 
@@ -131,6 +138,7 @@ module trc_uccsd_driver
       type(trc_uccsd_update_t) :: upd
       type(trc_uccsd_diis_t) :: diis
       type(trc_uccsd_amps_t) :: newamps
+      type(trc_uccsd_escratch_t) :: escr  !! the energy's partial sums, mapped once for the run
    contains
       procedure :: release => work_release
    end type run_work_t
@@ -152,6 +160,7 @@ contains
       call this%upd%release()
       call this%diis%release()
       call this%newamps%release()
+      call this%escr%release()
    end subroutine work_release
 
    subroutine trc_uccsd_solve(ints, opts, la, state)
@@ -175,12 +184,16 @@ contains
       if (.not. use_start) call state%amps%release()
       call device_memory_set_cap(opts%device_free_cap)
       if (options_ok(opts, ints, state%result)) then
-         call setup(ints, opts, la, state, work, use_start, go)
-         if (go) call run_iterations(ints, opts, la, state, work)
-         if (.not. state%result%refused .and. allocated(state%amps%t1a)) then
-            !$acc update self(state%amps%t1a, state%amps%t1b, state%amps%t2aa, state%amps%t2ab, state%amps%t2bb)
-            state%result%t1_diagnostic = sqrt((sum(state%amps%t1a**2) + sum(state%amps%t1b**2))/ &
-                                              (2.0_dp*real(state%result%noa + state%result%nob, dp)))
+         if (ints%uncorrelated()) then
+            call uncorrelated_result(state%result)
+         else
+            call setup(ints, opts, la, state, work, use_start, go)
+            if (go) call run_iterations(ints, opts, la, state, work)
+            if (.not. state%result%refused .and. allocated(state%amps%t1a)) then
+               !$acc update self(state%amps%t1a, state%amps%t1b, state%amps%t2aa, state%amps%t2ab, state%amps%t2bb)
+               state%result%t1_diagnostic = sqrt((sum(state%amps%t1a**2) + sum(state%amps%t1b**2))/ &
+                                                 (2.0_dp*real(state%result%noa + state%result%nob, dp)))
+            end if
          end if
       end if
       call work%release()
@@ -196,6 +209,17 @@ contains
       if (state%result%refused) call global_logger%warning(trim(state%result%message))
       if (opts%verbose) call log_summary(state%result, state%steps)
    end subroutine trc_uccsd_solve
+
+   subroutine uncorrelated_result(res)
+      !! Fewer than two correlated electrons (trc_uccsd_ints): every energy is exactly zero, converged without an
+      !! iteration, and one log line says why. No amplitude or work array is made.
+      type(trc_uccsd_result_t), intent(inout) :: res
+
+      res%converged = .true.
+      res%message = "trc_uccsd: fewer than two correlated electrons (alpha "//to_string(res%noa)//", beta "// &
+                    to_string(res%nob)//"): the correlation energy is exactly zero"
+      call global_logger%info(trim(res%message))
+   end subroutine uncorrelated_result
 
    subroutine refuse(res, text)
       !! The run did not start
@@ -307,10 +331,11 @@ contains
          return
       end if
 
+      call work%escr%init(oa, ob, va, vb)
       call ints%mp2_energy(e_aa, e_bb, e_ab)
       state%result%e_mp2 = e_aa + e_bb + e_ab
       if (use_start) then
-         call uccsd_inter_energy(ints, state%amps, state%result%e_singles, state%result%e_doubles)
+         call uccsd_inter_energy(ints, state%amps, state%result%e_singles, state%result%e_doubles, work%escr)
       else
          call uccsd_inter_mp2_guess(ints, state%amps, state%result%e_doubles)
          state%result%e_singles = 0.0_dp
@@ -387,7 +412,7 @@ contains
          end if
          state%result%diis_restarts = work%diis%restarts
          call state%steps%step_on(la, UCCSD_ST_ENERGY, tc)
-         call uccsd_inter_energy(ints, state%amps, es, ed)
+         call uccsd_inter_energy(ints, state%amps, es, ed, work%escr)
          call state%steps%step_off(la, UCCSD_ST_ENERGY, tc)
          e_new = es + ed
          state%result%de = e_new - e_old
