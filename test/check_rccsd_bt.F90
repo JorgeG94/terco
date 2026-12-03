@@ -84,7 +84,7 @@ contains
       real(dp) :: gap, pgap, dev1, dev2, scale
       integer(int64) :: saved
       integer :: i, j, a, b, no, nv
-      logical :: no_bt
+      logical :: no_bt, in_place
 
       call ensure_computed()
       bopts%nalpha = nocc
@@ -127,7 +127,14 @@ contains
       lopts%bt_in_place = 1
       call ls_in%init(ints, lopts)
       if (ls_in%status%has_error()) error stop "check_rccsd_bt: scratch in place: "//ls_in%status%get_message()
-      no_bt = ls_in%bt_in_place .and. .not. allocated(ls_in%bt) .and. allocated(ls_own%bt)
+      ! a host build has one copy of b_vv and keeps bt whatever is asked (trc_rccsd_ladder, `lscratch_init`): there the
+      ! two scratches are the same and the checks below hold trivially, which is what such a build must do
+      in_place = ls_in%bt_in_place
+      if (in_place) then
+         no_bt = .not. allocated(ls_in%bt) .and. allocated(ls_own%bt)
+      else
+         no_bt = allocated(ls_in%bt) .and. allocated(ls_own%bt)
+      end if
       saved = ls_own%bytes - ls_in%bytes
       call lad%init(no, nv)
 
@@ -167,10 +174,10 @@ contains
       call amps%release()
       call ints%release()
 
-      call check(error, no_bt, "in place: the scratch holds no bt, the other one does")
+      call check(error, no_bt, "in place: the scratch holds no bt, the other one does (a host build: both do)")
       if (allocated(error)) return
-      call check(error, saved == 8_int64*nv*nv*size(keep, 2, kind=int64), "in place: the scratch asks for v^2 naux doubles "// &
-                 "less ("//to_string(saved)//" bytes)")
+      call check(error, saved == merge(8_int64*nv*nv*size(keep, 2, kind=int64), 0_int64, in_place), &
+                 "in place: the scratch asks for v^2 naux doubles less ("//to_string(saved)//" bytes; none on a host build)")
       if (allocated(error)) return
       call check(error, scale > 1.0e-3_dp, "the ladder is not trivially small (max "//to_string(scale, "es9.2")//")")
       if (allocated(error)) return

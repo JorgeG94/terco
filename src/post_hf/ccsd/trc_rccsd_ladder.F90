@@ -303,7 +303,8 @@ module trc_rccsd_ladder
       integer :: bt_in_place = 0           !! the half form's dressed factor bt: 1 dresses the device copy of `ints%b_vv` in
                                            !! place and restores it from the host after the passes (no v^2 naux array of
                                            !! the scratch's own), -1 keeps bt as its own array, 0 chooses: in place where
-                                           !! bt is more than BT_FREE_FRACTION of the free device memory
+                                           !! bt is more than BT_FREE_FRACTION of the free device memory. A host
+                                           !! build always keeps bt (`lscratch_init`)
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
                                            !! for the half form's C + W2
    end type trc_rccsd_ladder_options_t
@@ -533,6 +534,11 @@ contains
          if (opts%bt_in_place == 0 .and. device_memory_free_bytes() > 0) then
             this%bt_in_place = real(8_int64*nv2*naux, dp) > BT_FREE_FRACTION*real(device_memory_free_bytes(), dp)
          end if
+#ifndef TRC_DEVICE
+         ! a host build has one copy of b_vv: the restore (an `update device`) would do nothing and every later reader
+         ! would get bt. There is no device memory to save either, so bt stays an array of its own whatever was asked.
+         this%bt_in_place = .false.
+#endif
          if (this%bt_in_place) then
             call global_logger%info("  rccsd: the ladder's dressed integrals ("// &
                                     to_string(real(8_int64*nv2*naux, dp)/1.0e9_dp, "f0.1")//" GB) are formed in place of "// &
@@ -1453,7 +1459,7 @@ contains
       !! (t(i,j,c,d) + t(j,i,d,c))/2, so set it only when t(j,i,d,c) = t(i,j,c,d); t itself is not checked. It is
       !! refused unless `ls%form` is RCCSD_LADDER_HALF (module header, ANY TENSOR). The whole ladder only: a scratch
       !! cut to a rank's share is refused.
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in), contiguous :: t(:, :, :, :)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
