@@ -17,11 +17,12 @@
 # v0.6.8 also prints the selected backend and PIC_MPICH_PERLMUTTER in its
 # configure summary, so a log shows whether the Perlmutter flags took.
 #
-# The commit below is the tip of pic-mpi's branch feat/win-allocate-shared (win_allocate_shared and
-# win_t%sync, the node-shared window of the RI-CCSD (vv|P) store), on top of the v0.6.9 release merge. It
-# becomes a release tag when that pic-mpi PR is merged.
+# pic-mpi's main carries win_allocate_shared and win_t%sync (the node-shared window of the RI-CCSD (vv|P)
+# store) on top of the v0.6.9 release. The branch is tracked while that interface is exercised on more MPI
+# libraries; it becomes a release tag before this reaches terco's main. A build directory fetches a branch
+# once: after pic-mpi moves, refetch (delete the directory's pic-mpi subbuild or configure a fresh one).
 set(PIC_MPI_GIT_TAG
-    "6ac2930c1b62f7428c9f0b7e052efe88d7b9dc4b"
+    "main"
     CACHE STRING "pic-mpi git ref (branch, tag or commit) to fetch")
 #
 set(_lib "pic-mpi")
