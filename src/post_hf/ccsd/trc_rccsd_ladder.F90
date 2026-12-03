@@ -279,6 +279,8 @@ module trc_rccsd_ladder
    integer(int64), parameter :: DEFAULT_HALF_BUDGET = 2684354560_int64
    ! AUTO keeps the direct form only while its work arrays are at most this share of the free device memory
    real(dp), parameter :: DIRECT_FREE_FRACTION = 0.5_dp
+   real(dp), parameter :: BT_FREE_FRACTION = 0.25_dp
+   !! the share of the free device memory above which the half form's bt is formed in place of b_vv (`bt_in_place`)
 
    public :: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
@@ -298,6 +300,10 @@ module trc_rccsd_ladder
                                            !! budget or the device, else as many as the half budget holds)
       integer :: p_batch = 0               !! auxiliary functions per pass of the direct form
       integer :: virtual_batch = 0         !! virtuals per pass of the dressing
+      integer :: bt_in_place = 0           !! the half form's dressed factor bt: 1 dresses the device copy of `ints%b_vv` in
+                                           !! place and restores it from the host after the passes (no v^2 naux array of
+                                           !! the scratch's own), -1 keeps bt as its own array, 0 chooses: in place where
+                                           !! bt is more than BT_FREE_FRACTION of the free device memory
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
                                            !! for the half form's C + W2
    end type trc_rccsd_ladder_options_t
@@ -328,6 +334,8 @@ module trc_rccsd_ladder
       integer :: c_tile = 0         !! rows c per tile of a half-form pass (nv: untiled)
       integer :: p_batch = 0        !! auxiliary functions per pass, direct form
       integer :: virtual_batch = 0  !! virtuals per pass, dressing
+      logical :: bt_in_place = .false.  !! half form: bt is the device copy of `ints%b_vv`, dressed for the passes and
+                                        !! restored after them (`dressed_partial`); `bt` is then not allocated
       integer :: d_lo = 1           !! the half form runs the passes over d = d_lo..d_hi: this rank's SHARE of the ladder
       integer :: d_hi = 0           !! (module header, SHARES). `init` sets the whole range 1..nv; an empty range has d_hi < d_lo
       integer(int64) :: bytes = 0   !! bytes of the work arrays, host and device each
@@ -515,6 +523,22 @@ contains
       this%stamp = ints%stamp
       this%d_lo = 1
       this%d_hi = nv
+      ! bt is v^2 naux, as large as the largest integral block (18.5 GB at o = 24, v = 1002, naux = 2300, where b_vv and
+      ! bt were 37 of the 81 GB a rank held). Where it is a large part of what is free, the passes run on the device copy
+      ! of b_vv itself, dressed in place and restored from its host copy afterwards (`dressed_partial`): the same numbers,
+      ! one host-to-device copy of v^2 naux doubles per iteration instead of the array.
+      this%bt_in_place = .false.
+      if (this%form == RCCSD_LADDER_HALF) then
+         this%bt_in_place = opts%bt_in_place > 0
+         if (opts%bt_in_place == 0 .and. device_memory_free_bytes() > 0) then
+            this%bt_in_place = real(8_int64*nv2*naux, dp) > BT_FREE_FRACTION*real(device_memory_free_bytes(), dp)
+         end if
+         if (this%bt_in_place) then
+            call global_logger%info("  rccsd: the ladder's dressed integrals ("// &
+                                    to_string(real(8_int64*nv2*naux, dp)/1.0e9_dp, "f0.1")//" GB) are formed in place of "// &
+                                    "the (vv|P) block on the device and restored from the host each iteration")
+         end if
+      end if
       if (.not. device_memory_fits(this%status, "trc_rccsd_ladder: the ladder's work arrays (o "//to_string(no)//", v "// &
                             to_string(nv)//", naux "//to_string(naux)//")", work_bytes(this))) then
          call this%release()
@@ -684,8 +708,9 @@ contains
          bytes = bytes + 8_int64*nv2*this%cd_batch
       else if (this%form == RCCSD_LADDER_HALF) then
          ncol = w2_columns(this%d_batch, this%c_tile, this%nv)
-         bytes = bytes + 8_int64*(nv2*this%c_tile*this%d_batch + (nv2 + 2_int64*no2)*ncol + nv2*this%naux + &
+         bytes = bytes + 8_int64*(nv2*this%c_tile*this%d_batch + (nv2 + 2_int64*no2)*ncol + &
                                   no2*nv2 + no2*no2 + no2*no*nv)
+         if (.not. this%bt_in_place) bytes = bytes + 8_int64*nv2*this%naux
       else
          bytes = bytes + 16_int64*no2*nv2*this%p_batch
       end if
@@ -712,8 +737,12 @@ contains
       else if (this%form == RCCSD_LADDER_HALF) then
          ncol = w2_columns(this%d_batch, this%c_tile, this%nv)
          allocate (this%cbuf(nv2*this%c_tile*this%d_batch), this%w2(nv2*ncol), this%taus(no2*ncol), this%taus2(no2*ncol))
-         allocate (this%bt(nv2*this%naux), this%ovovp(no2*nv2), this%ymat(no2*no2), this%gmat(no2*no*nv))
-         !$acc enter data create(this%cbuf, this%w2, this%taus, this%taus2, this%bt, this%ovovp, this%ymat, this%gmat)
+         allocate (this%ovovp(no2*nv2), this%ymat(no2*no2), this%gmat(no2*no*nv))
+         !$acc enter data create(this%cbuf, this%w2, this%taus, this%taus2, this%ovovp, this%ymat, this%gmat)
+         if (.not. this%bt_in_place) then
+            allocate (this%bt(nv2*this%naux))
+            !$acc enter data create(this%bt)
+         end if
       else
          allocate (this%gtau(no2*nv2*this%p_batch), this%gpack(no2*nv2*this%p_batch))
          !$acc enter data create(this%gtau, this%gpack)
@@ -1036,11 +1065,13 @@ contains
       else if (ls%form == RCCSD_LADDER_HALF) then
          ncol = w2_columns(ls%d_batch, ls%c_tile, ls%nv)
          ok = allocated(ls%cbuf) .and. allocated(ls%w2) .and. allocated(ls%taus) .and. allocated(ls%taus2) .and. &
-              allocated(ls%bt) .and. allocated(ls%ovovp) .and. allocated(ls%ymat) .and. allocated(ls%gmat)
+              (ls%bt_in_place .or. allocated(ls%bt)) .and. allocated(ls%ovovp) .and. allocated(ls%ymat) .and. &
+              allocated(ls%gmat)
          if (ok) ok = size(ls%cbuf, kind=int64) == nv2*ls%c_tile*ls%d_batch .and. size(ls%w2, kind=int64) == nv2*ncol .and. &
                       size(ls%taus, kind=int64) == no2*ncol .and. size(ls%taus2, kind=int64) == no2*ncol .and. &
-                      size(ls%bt, kind=int64) == nv2*ls%naux .and. size(ls%ovovp, kind=int64) == no2*nv2 .and. &
+                      size(ls%ovovp, kind=int64) == no2*nv2 .and. &
                       size(ls%ymat, kind=int64) == no2*no2 .and. size(ls%gmat, kind=int64) == no2*no*ls%nv
+         if (ok .and. .not. ls%bt_in_place) ok = size(ls%bt, kind=int64) == nv2*ls%naux
       else
          ok = .false.
       end if
@@ -1364,7 +1395,7 @@ contains
       !! RCCSD_ST_DRESSING), each with its counted flops; the half form's dressed build puts its passes on bt in the
       !! ladder step and bt with the t1 t1 ovov correction in the dressing step. `tau_symmetric` as for
       !! `rccsd_ladder_pp`; the dressing is exact for any tau.
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1386,7 +1417,7 @@ contains
 
    subroutine ladder_build_run(ints, amps, tau, lad, ls, la, tau_symmetric, stab)
       !! `rccsd_ladder_build` after its checks
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1462,7 +1493,7 @@ contains
       !! `lad%h` (overwritten). That is sum over the share's d of Wt tau, linear in the d range, so the partial arrays of
       !! the ranks add up to the whole ladder of the half form on bt. The t1 t1 ovov correction is NOT in it:
       !! `rccsd_ladder_correct` subtracts it once, from the sum. Needs the half form. Steps and flops as `rccsd_ladder_build`.
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1558,7 +1589,7 @@ contains
    subroutine ladder_build_dressed(ints, amps, tau, lad, ls, la, tau_symmetric, stab)
       !! L + D by the half form on the dressed factor (module header, DRESSED BUILD): the half form's passes on bt
       !! give sum_cd Wt tau, then the t1 t1 ovov part of Wt, which Wvvvv does not have, is subtracted
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1573,7 +1604,7 @@ contains
 
    subroutine dressed_partial(ints, amps, tau, lad, ls, la, tau_symmetric, stab)
       !! bt, then the passes of the share `ls%d_lo..ls%d_hi` into `lad%h` (the whole range in a one-rank run)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1596,8 +1627,13 @@ contains
       call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       ! (a rank whose share is empty runs no pass and has no use for bt)
       if (ls%d_hi >= ls%d_lo) then
-         call kernel_copy(nv2*naux, ints%b_vv, ls%bt)
-         call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ls%bt, nv)
+         if (ls%bt_in_place) then
+            ! the same GEMM onto the device copy of b_vv, which is bt until the restore below
+            call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ints%b_vv, nv)
+         else
+            call kernel_copy(nv2*naux, ints%b_vv, ls%bt)
+            call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ls%bt, nv)
+         end if
          ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(nv, nv*naux, no)
       end if
       ! bt's flops are recorded here, where the GEMM runs: a follower never calls `dressed_correction` and would
@@ -1605,8 +1641,20 @@ contains
       call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, ls%flops_dressing)
       call rccsd_steps_open(stab, la, RCCSD_ST_LADDER, tc)
       call kernel_zero(no2*nv2, lad%h)
-      call ladder_half(ints, tau, lad, ls, la, tau_symmetric, ls%bt)
+      if (ls%bt_in_place) then
+         call ladder_half(ints, tau, lad, ls, la, tau_symmetric, ints%b_vv)
+      else
+         call ladder_half(ints, tau, lad, ls, la, tau_symmetric, ls%bt)
+      end if
       call rccsd_steps_close(stab, la, RCCSD_ST_LADDER, tc, ls%flops_pp)
+      if (ls%bt_in_place .and. ls%d_hi >= ls%d_lo) then
+         ! b_vv again, bit for bit, from the host copy `ints%build` left (nothing writes that one): on every path out of
+         ! the passes, a refusal included, so no later reader of b_vv (Lvv, the T1 equation, W, the (T)) sees bt
+         call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
+         call la%sync()
+         !$acc update device(ints%b_vv)
+         call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc)
+      end if
    end subroutine dressed_partial
 
    subroutine dressed_correction(ints, amps, tau, lad, ls, la, tau_symmetric, stab)

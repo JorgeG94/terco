@@ -256,6 +256,12 @@ terco_add_check(check_rccsd_ring check_rccsd_ring.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_ring PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ring PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The half-form ladder with bt formed in place of the device copy of b_vv (trc_rccsd_ladder_options_t%bt_in_place,
+# src/post_hf/ccsd/trc_rccsd_ladder.F90): the same ladder as on a bt of its own, and b_vv restored bit for bit.
+terco_add_check(check_rccsd_bt check_rccsd_bt.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_bt PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_bt PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.

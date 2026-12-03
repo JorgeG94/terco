@@ -44,7 +44,7 @@ module rccsd_host_update
 contains
 
    subroutine host_update(ints, t1, t2, t1n, t2n)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       real(dp), intent(out) :: t1n(:, :), t2n(:, :, :, :)
 
@@ -84,7 +84,7 @@ contains
 
    subroutine host_f_and_l(ints, t1, t2, foo, fvv, fov, loo, lvv)
       !! imd.cc_Foo, cc_Fvv, cc_Fov, Loo, Lvv, then `Foo[diag] -= mo_e_o`, `Fvv[diag] -= mo_e_v` and the same for L
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       real(dp), intent(out) :: foo(:, :), fvv(:, :), fov(:, :), loo(:, :), lvv(:, :)
       real(dp), allocatable :: ovvv(:, :, :, :)
@@ -177,7 +177,7 @@ contains
 
    subroutine host_w(ints, t1, t2, woooo, wvoov, wvovo, wvvvv)
       !! imd.cc_Woooo, cc_Wvoov, cc_Wvovo, cc_Wvvvv with the explicit (ac|bd) = sum_P b_vv(ac,P) b_vv(bd,P)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       real(dp), intent(out) :: woooo(:, :, :, :), wvoov(:, :, :, :), wvovo(:, :, :, :), wvvvv(:, :, :, :)
       real(dp), allocatable :: ovvv(:, :, :, :)
@@ -270,7 +270,7 @@ contains
 
    subroutine host_t1_equation(ints, t1, t2, foo, fvv, fov, t1n)
       !! The t1new lines of update_amps, in pyscf's order (fov = 0, so the '-2 kc,ka,ic' line is absent)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :), foo(:, :), fvv(:, :), fov(:, :)
       real(dp), intent(out) :: t1n(:, :)
       real(dp), allocatable :: ovvv(:, :, :, :)
@@ -325,7 +325,7 @@ contains
 
    subroutine host_t2_equation(ints, t1, t2, tau, loo, lvv, woooo, wvoov, wvovo, wvvvv, t2n)
       !! The t2new lines of update_amps, in pyscf's order
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :), tau(:, :, :, :), loo(:, :), lvv(:, :)
       real(dp), intent(in) :: woooo(:, :, :, :), wvoov(:, :, :, :), wvovo(:, :, :, :), wvvvv(:, :, :, :)
       real(dp), intent(out) :: t2n(:, :, :, :)
@@ -960,7 +960,7 @@ contains
 
    subroutine mp2_t2(ints, t2)
       !! t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(out) :: t2(:, :, :, :)
       integer :: i, j, a, b
 
@@ -979,7 +979,7 @@ contains
       !! Case 3: the converged run against pyscf
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_state_t), intent(inout) :: state
       real(dp), intent(in) :: dip(:, :, :), p_t1_conv(:), p_t2_conv(:), e_ref, e_mp2_ref, t1_diag_ref
 
       real(dp) :: d_e, d_mp2, d1, d2, d_diag, d_split

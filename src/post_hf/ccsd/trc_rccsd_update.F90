@@ -1203,7 +1203,7 @@ contains
       !! With `stab` every stage is a step of that table (trc_rccsd_steps), timed at the same device syncs the
       !! stages always had, and its flops are added; without it nothing is timed or counted.
       class(trc_rccsd_update_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_amps_t), intent(inout) :: newamps
       type(trc_linalg_t), intent(in) :: la
@@ -1301,7 +1301,7 @@ contains
       !! The first rank's own share of the ladder with the t1 t1 correction already subtracted (the correction is linear,
       !! so it need not wait for the sum); `ok` false, the reason in `status`, after a refusal
       class(trc_rccsd_update_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_linalg_t), intent(in) :: la
       type(step_table_t), intent(inout), optional :: stab
@@ -1435,7 +1435,7 @@ contains
       !! then this rank's share of the ladder, the agreement and the send of `ladder_over_ranks`. `amps` is not written.
       !! A refusal is agreed with the other ranks: `agreed_stop` and the reason in `status`.
       class(trc_rccsd_update_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_linalg_t), intent(in) :: la
       type(step_table_t), intent(inout), optional :: stab

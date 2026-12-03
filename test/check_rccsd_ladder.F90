@@ -247,7 +247,7 @@ contains
    subroutine run_config(ints, amps, inter, la, opts, hpp, hdr, htot, bytes, tau_symmetric)
       !! One scratch of `opts`: the undressed ladder, the dressing alone (on a zeroed result) and the total.
       !! `tau_symmetric` is passed to the ladder as given (absent: the routines' default, general tau).
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -481,7 +481,7 @@ contains
       !! Case 2, the half form: both paths against the assembled form, elementwise
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: pp_a(:, :, :, :), dr_a(:, :, :, :), tot_a(:, :, :, :)
       real(dp), intent(in) :: pp_s(:, :, :, :), dr_s(:, :, :, :), tot_s(:, :, :, :)
       real(dp), intent(in) :: pp_g(:, :, :, :), dr_g(:, :, :, :), tot_g(:, :, :, :)
@@ -580,7 +580,7 @@ contains
       !! The cuts are the rule's at 2, 3, 4 and nv + 3 ranks (the last has empty ranges) and one made by hand with an
       !! empty range in the middle, at d_batch 2 so a range holds several passes.
       integer, intent(in) :: im
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -630,7 +630,7 @@ contains
    subroutine run_cut(ints, amps, inter, la, lo, hi, sym, undressed, dressed)
       !! The partial ladders of the ranges lo(r)..hi(r) added: `undressed` is the sum of the plain half-form ladders
       !! (rccsd_ladder_pp on the range), `dressed` the sum of the dressed partials with the correction applied once
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -674,7 +674,7 @@ contains
       !! Case 3, the half form: d_batch 1 (one d per pass), 2, 3 and nv (all d in one pass) on both paths give the
       !! default run's numbers to round-off
       integer, intent(in) :: im
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -703,7 +703,7 @@ contains
    subroutine host_half(im, ints, t1, t2, pp_s, pp_g, tot_s, tot_g)
       !! Case 4, the half form: both paths against the host einsum loops
       integer, intent(in) :: im
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       real(dp), intent(in) :: pp_s(:, :, :, :), pp_g(:, :, :, :), tot_s(:, :, :, :), tot_g(:, :, :, :)
 
@@ -739,7 +739,7 @@ contains
       !! symmetry), and must differ visibly from the true ladder. Leaves t2ns in `amps` and its tau in `inter`.
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(inout) :: amps
       type(trc_rccsd_inter_t), intent(inout) :: inter
       type(trc_rccsd_scratch_t), intent(inout) :: scr
@@ -816,7 +816,7 @@ contains
       !! Case 2: assembled against direct, elementwise, for the ladder, the dressing and the total
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: pp_a(:, :, :, :), pp_d(:, :, :, :), dr_a(:, :, :, :), dr_d(:, :, :, :)
       real(dp), intent(in) :: tot_a(:, :, :, :), tot_d(:, :, :, :)
       integer(int64), intent(in) :: bytes_a, bytes_d
@@ -842,7 +842,7 @@ contains
       !! Case 3: other batch sizes give the default run's numbers to round-off
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -883,7 +883,7 @@ contains
       !! Case 4: the undressed ladder and the dressing against host loops written from the einsums
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       real(dp), intent(in) :: pp_a(:, :, :, :), pp_d(:, :, :, :), dr_a(:, :, :, :), dr_d(:, :, :, :)
       real(dp), intent(in) :: tot_a(:, :, :, :), tot_d(:, :, :, :)
@@ -908,7 +908,7 @@ contains
       !! Case 5: with t1 = 0 (amps and tau already so) the dressing vanishes and the ladder is the t2-only form
       integer, intent(in) :: im
       character(len=*), intent(in) :: label
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_linalg_t), intent(in) :: la
@@ -993,7 +993,7 @@ contains
 
    subroutine refuse_all(ints, amps, inter, lad, ls, la, what, why)
       !! The three routines on arguments that must be refused; every one must set `ls%status`
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
       type(trc_rccsd_ladder_t), intent(inout) :: lad
@@ -1166,7 +1166,7 @@ contains
    subroutine host_t2(ints, t2)
       !! ---- independent host references -----------------------------------------------------------
       !! t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), allocatable, intent(out) :: t2(:, :, :, :)
       integer :: i, j, a, b
 
@@ -1189,7 +1189,7 @@ contains
       !!   h_d(i,j,a,b) = sum_cd Wd(a,b,c,d) tau(i,j,c,d)
       !!   Wd(a,b,c,d)  = - sum_k ovvv(k,d,a,c) t1(k,b) - sum_k ovvv(k,c,b,d) t1(k,a)
       !! with tau = t2 + t1 t1 when `with_t1` and tau = t2 else (then h_d is not evaluated and is zero)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ints_t), intent(inout) :: ints
       real(dp), intent(in) :: t1(:, :), t2(:, :, :, :)
       logical, intent(in) :: with_t1
       real(dp), allocatable, intent(out) :: h_l(:, :, :, :), h_d(:, :, :, :)

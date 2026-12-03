@@ -320,6 +320,14 @@ contains
                              one_t1, one_t2, refs, good)
          if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the d_batch 2 case"
          ok = ok .and. good
+         ! bt formed in place of every rank's device copy of b_vv and restored after its passes (trc_rccsd_ladder,
+         ! `bt_in_place`): the same energies, and the (T), which reads b_vv after the iterations, the same too
+         opts%ladder%bt_in_place = 1
+         call run_over_ranks(comm, label//"bt in place, ", bas, aux, pl, cmo, res%eps(:, 1), opts, topts, la, single, &
+                             one_t1, one_t2, refs, good)
+         if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the bt in place case"
+         ok = ok .and. good
+         opts%ladder%bt_in_place = 0
       end if
       call la%release()
       call pl%release()
