@@ -2617,6 +2617,10 @@ def main():
                          "the multipole AO axis, under --multipole-dir) are "
                          "written in. INTERNAL VRR indices (cart_cum, "
                          "emit_nuc_vrr) stay lexicographic regardless.")
+    ap.add_argument("--pcm", metavar="FILE", default=None,
+                    help="emit the PCM smeared-charge surface-integral "
+                         "kernels (erf-attenuated nuclear attraction, one "
+                         "routine per class) into their own module instead.")
     ap.add_argument("--deriv", metavar="FILE", default=None,
                     help="emit the one-electron GRADIENT kernels (dS, dT, "
                          "dV -- bra/ket basis derivative and the nuclear "
