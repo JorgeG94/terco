@@ -197,8 +197,11 @@
 ! `newamps%t2` (-4.63) and W's scratch lands. The exchange buffers are lent from its idle `ls%bt` and friends, and the
 ! S^T/ring-receive/DIIS-step slab is `lad%h`: nothing else is allocated.
 ! THE EXCHANGE BUFFERS (any rank): sbuf holds nsub = max o^2 nb_r nb_q doubles (0.29 GB here) and rbuf max(nsub, nblk), nblk the
-! largest packed block of the transpose (`exch_init`: rbuf_len): at this size block 7 (b = 877..1002) is about 68.1M doubles,
+! largest packed block of the transpose (`exch_init`: rbuf_len): at this size block 7 (b = 877..1002) is about 68.2M doubles,
 ! 0.545 GB, so the two are 0.29 + 0.55 GB, not 2 x 0.29. Each is lent from an idle ladder array when one fits (`exdonor`).
+! SETUP TRANSIENT (first rank only): the slab-sized pack1 is allocated before the o^2 v^2 one is freed, so for that moment the
+! rank holds one pack1 slab (1.154 GB here, at most U/2 for ncol <= v/2) more than before; the setup checks max(that, the net)
+! and a failed allocation leaves the first rank's pack1 whole (a refusal, not a stop).
 ! A FOLLOWER: +`t2s` (1.154 GB) and u (naux values, 18 kB); lam (0.11), N1 (0.44), b_ov permuted (0.44), sm1 and sm2 (0.11 each)
 ! and the exchange buffers (0.29 + 0.55) were allocated in the first version of the slab form and are lent now:
 ! `donor(4)`'s array (gmat, o^3 v exactly, refilled as lam instead of lamp: the two are never wanted together), `sdonor` (N1 from
@@ -526,8 +529,9 @@ contains
       !! moment holds both), and gives it back in `slab_disable`. NOT collective: a refusal (the reason in `status`, the rank
       !! as `slab_disable` leaves it) is for the caller to agree across the ranks before any of them calls `slab_commit`.
       !! Needs the half form and a tau with the pair symmetry. With `init`'s `lend` false, or `no_donors` (a test hook),
-      !! nothing is lent: the exchange buffers, n1, bovp, sm1 and sm2 are allocations of their own (`sm_alias` off), the
-      !! paths a run takes on a rank that finds no donor.
+      !! the setup lends no exchange buffer, n1, bovp, sm1 or sm2: they are allocations of their own (`sm_alias` off), the
+      !! paths a run takes on a rank that finds no donor. `lend` false also leaves a follower's lam to itself (`donor(4)` is
+      !! 0); `no_donors` alone still has `donor(4)` lend lam (gmat), and `lad%h` is lent either way.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(out) :: ok
@@ -535,7 +539,7 @@ contains
 
       integer :: no, nv, nb, r, stat
       logical :: okx, first, lend
-      integer(int64) :: own, credit, ovn, o3v
+      integer(int64) :: own, credit, ovn, o3v, need
       integer(int64) :: have(NDONOR)
       logical :: used(NDONOR)
 
@@ -597,23 +601,25 @@ contains
       ! the first rank's pack1 goes back to the allocator before t2s is asked for: its credit counts in the check
       credit = 0_int64
       if (first .and. allocated(this%scr%pack1)) credit = size(this%scr%pack1, kind=int64) - int(no, int64)*no*nv*nb
-      if (8_int64*own - 8_int64*max(credit, 0_int64) > 0_int64) then
+      ! the setup transient: on the first rank the slab-sized pack1 exists next to the o^2 v^2 one for the moment of the cut
+      need = own - max(credit, 0_int64)
+      if (credit > 0) need = max(need, int(no, int64)*no*nv*nb)
+      if (8_int64*need > 0_int64) then
          if (.not. device_memory_fits(this%status, "trc_rccsd_update: the new t2 slab (o "//to_string(no)//", v "// &
-                                      to_string(nv)//", "//to_string(nb)//" columns)", &
-                                      8_int64*own - 8_int64*max(credit, 0_int64))) then
+                                      to_string(nv)//", "//to_string(nb)//" columns)", 8_int64*need)) then
             call this%slab_disable()
             return
          end if
       end if
       if (first .and. credit > 0) then
+         ! the slab-sized pack1 is allocated before the o^2 v^2 one is freed: a failure leaves pack1 whole, a real refusal
          call this%scr%shrink_pack1(int(no, int64)*no*nv*nb, stat)
-         ! cut even when the slab-sized allocation failed: pack1 is then empty and `slab_disable` regrows it
-         this%pack1_cut = .true.
          if (stat /= 0) then
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the slab-sized pack1 could not be allocated")
             call this%slab_disable()
             return
          end if
+         this%pack1_cut = .true.
       end if
       allocate (this%t2s(no, no, nv, nb), stat=stat)
       if (stat /= 0) then

@@ -222,8 +222,9 @@ module trc_rccsd_driver
       !! (as `dd_free_cap`, for that check only): a rank that cannot set it up keeps every rank on the distributed history
       !! with the new t2 whole on the first rank (`slab_setup`), which is what a real shortage does
       logical :: slab_no_donors = .false.
-      !! TEST HOOK: the slab form's setup lends nothing (`slab_enable(no_donors=.true.)`): its exchange buffers and a follower's
-      !! n1, bovp, sm1 and sm2 are allocations of their own, the paths of a rank that finds no idle array of the size
+      !! TEST HOOK: the slab form's setup lends no exchange buffer, n1, bovp, sm1 or sm2 (`slab_enable(no_donors=.true.)`;
+      !! `donor(4)` still lends lam and `lad%h` is still lent): the exchange buffers and a follower's n1, bovp, sm1 and sm2
+      !! are allocations of their own, the paths of a rank that finds no idle array of the size
       integer :: refuse_iteration = 0
       !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
       !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank

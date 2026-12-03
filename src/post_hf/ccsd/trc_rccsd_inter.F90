@@ -405,7 +405,8 @@ contains
       !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; and, for the slab form of a follower (trc_rccsd_update, SLABS), 4 lam,
       !! 5 n1, 6 bovp, 7 u (not filled: the caller fills lam and bovp); n doubles. For a follower of trc_rccsd_update that has
       !! no idle array to lend that size. With `stat` a failed allocation of 4 to 7 is reported there (0 when it worked, and the
-      !! array stays unallocated) instead of aborting: the slab setup turns it into a refusal.
+      !! array stays unallocated) instead of aborting: the slab setup turns it into a refusal. Cases 1 to 3 still abort on a failed
+      !! allocation.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer, intent(in) :: which
       integer(int64), intent(in) :: n
@@ -458,22 +459,38 @@ contains
 
    subroutine scratch_shrink_pack1(this, n, stat)
       !! pack1 becomes n doubles (the slab's o^2 v ncol: the o^2 v^2 the first rank's scratch was made with is not needed
-      !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. Freed
-      !! before the new one is allocated (no moment holds both). Under its own name on both sides. With `stat`, a failed
-      !! allocation is reported there (pack1 is then unallocated, for the caller to regrow); without, it stops the run.
+      !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. When
+      !! it gets smaller the new array is allocated BEFORE the old one is freed, so a failed allocation leaves pack1 as it
+      !! was (the slab setup then refuses for real; the transient is the new, smaller size); when it grows the old one is freed
+      !! first (no moment holds both). Under its own name on both sides. With `stat`, a failed allocation is reported there
+      !! (a growing pack1 is then unallocated, for the caller to regrow; a shrinking one is untouched); without, it stops the run.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer(int64), intent(in) :: n
       integer, intent(out), optional :: stat
 
       integer :: st
+      real(dp), allocatable :: grown(:)
 
+      st = 0
       if (allocated(this%pack1)) then
-         !$acc exit data delete(this%pack1)
-         deallocate (this%pack1)
+         if (n < size(this%pack1, kind=int64)) then
+            allocate (grown(n), stat=st)
+            if (st == 0) then
+               !$acc exit data delete(this%pack1)
+               deallocate (this%pack1)
+               call move_alloc(grown, this%pack1)
+               !$acc enter data create(this%pack1)
+            end if
+         else
+            !$acc exit data delete(this%pack1)
+            deallocate (this%pack1)
+         end if
       end if
-      allocate (this%pack1(n), stat=st)
-      if (st == 0) then
-         !$acc enter data create(this%pack1)
+      if (.not. allocated(this%pack1) .and. st == 0) then
+         allocate (this%pack1(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%pack1)
+         end if
       end if
       if (present(stat)) then
          stat = st

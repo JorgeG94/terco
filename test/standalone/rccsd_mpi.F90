@@ -484,8 +484,9 @@ contains
                                                         (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
                 (state%result%slab_amps .eqv. (state%result%diis_distributed .and. VAR_ODD(k) /= 5))
          good = all_ranks(comm, good)
-         if (rank == 0) print "(a,i0,a,i0,a,l1,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
-            " host ", VAR_HOST(k), " over ", comm%size(), " ranks: |E_CCSD - one rank| ", gap, ": ", good
+         if (rank == 0) print "(a,i0,a,i0,a,l1,a,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
+            " host ", VAR_HOST(k), merge(" (slab, no donors)", "                  ", VAR_ODD(k) == 6), " over ", comm%size(), &
+            " ranks: |E_CCSD - one rank| ", gap, ": ", good
          ok = ok .and. good
          call state%release()
       end do
@@ -743,7 +744,7 @@ contains
       logical, intent(in) :: first
       real(dp), intent(out) :: extra
       logical :: good
-      integer(int64) :: o3v, ovn, want, bound
+      integer(int64) :: o3v, ovn, want
 
       good = allocated(upd%t2s)
       if (good) good = size(upd%t2s, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
@@ -752,12 +753,10 @@ contains
       o3v = int(no, int64)*no*no*nv
       ovn = int(no, int64)*nv*naux
       want = 0_int64
-      bound = upd%ex%sbuf_len + upd%ex%rbuf_len
       if (upd%exdonor(1) == 0) want = want + upd%ex%sbuf_len
       if (upd%exdonor(2) == 0) want = want + upd%ex%rbuf_len
       if (.not. first) then
          want = want + naux
-         bound = bound + naux + o3v + 2_int64*ovn + 2_int64*o3v
          if (upd%donor(4) == 0) want = want + o3v
          if (upd%sdonor(1) == 0) want = want + ovn
          if (upd%sdonor(2) == 0) want = want + ovn
@@ -769,7 +768,7 @@ contains
       if (first) then
          good = good .and. allocated(upd%scr%pack1) .and. upd%pack1_cut
          if (good) good = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
-         good = good .and. nint(extra, int64) == 8_int64*want .and. nint(extra, int64) <= 8_int64*bound
+         good = good .and. nint(extra, int64) == 8_int64*want
          return
       end if
       good = good .and. (upd%donor(4) == 0 .eqv. allocated(upd%scr%lam)) .and. (upd%sdonor(1) == 0 .eqv. allocated(upd%scr%n1)) &
@@ -781,7 +780,7 @@ contains
       if (allocated(upd%scr%u)) extra = extra + 8.0_dp*size(upd%scr%u, kind=int64)
       if (allocated(upd%sm1)) extra = extra + 8.0_dp*size(upd%sm1, kind=int64)
       if (allocated(upd%sm2)) extra = extra + 8.0_dp*size(upd%sm2, kind=int64)
-      good = good .and. nint(extra, int64) == 8_int64*want .and. nint(extra, int64) <= 8_int64*bound
+      good = good .and. nint(extra, int64) == 8_int64*want
    end function slab_holds
 
    subroutine slab_update_case(comm, state, la, ok)
@@ -865,11 +864,32 @@ contains
          call allreduce(comm, extra, op=MPI_MAX)
          if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2j, with no donors every exchange buffer and a follower's n1, bovp, sm1, sm2 &
             &are its own, ", nint(extra, int64), " bytes besides the slab on the rank with the most, as the ledger says: ", good
-         call upd%slab_disable()
-         good = good .and. all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
       end if
+      ! on every path, also when it was enabled on some ranks only: t2s must not stay allocated for the next `slab_enable`
+      call upd%slab_disable()
+      good = good .and. all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, the no-donor slab form is enabled, held as the ledger says, and freed: ", good
       ok = ok .and. good
+      ! init(lend=.false.): nothing is lent, so a follower has no donor for lam either and fills its own (alloc_front(4) and
+      ! rccsd_inter_pack_lam); the ledger must hold for it as for the others
+      call upd%release()
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=.false.)
+      call upd%set_share(comm, rank == 0, lo, hi)
+      call upd%slab_enable(state%ints, enabled)
+      good = all_ranks(comm, enabled)
+      if (good) then
+         good = all(upd%exdonor == 0) .and. .not. upd%sm_alias
+         if (rank /= 0) good = good .and. upd%donor(4) == 0 .and. allocated(upd%scr%lam) .and. all(upd%sdonor == 0)
+         good = good .and. slab_holds(upd, no, nv, int(state%ints%naux, int64), rank == 0, extra)
+         good = all_ranks(comm, good)
+      end if
+      call upd%slab_disable()
+      good = good .and. all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, init(lend=.false.): the slab form owns every array including a follower's lam, as the ledger says, and frees them: ", good
+      ok = ok .and. good
+      call upd%release()
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
+      call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
       if (.not. good) then

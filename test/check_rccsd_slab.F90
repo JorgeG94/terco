@@ -183,11 +183,11 @@ contains
       end do
       call check(error, nbad == 0, "the update's denominator kernel equals rccsd_slab_denominator to the bit (random energies)")
       if (allocated(error)) return
-      ! the set on which the two orders differ: e_i + e_j rounds to 1 + eps, e_a + e_b to 1, so the pair order gives eps and the
-      ! old one eps/2
+      ! the set on which the two orders differ: e_i + e_j rounds to 1 + eps and e_a + e_b to 1 + 4 eps (the tie goes to even), so
+      ! the pair order gives -3 eps and the old one -3.5 eps; no pair sum of lo equals one of lv (no zero denominator)
       eps = epsilon(1.0_dp)
       lo = [1.0_dp, 0.75_dp*eps]
-      lv = [1.0_dp, 0.5_dp*eps]
+      lv = [1.0_dp + 4.0_dp*eps, 0.5_dp*eps]
       t2s = 1.0_dp
       call rccsd_update_denominator_t2(2, 2, lo, lv, t2s)
       nbad = 0
