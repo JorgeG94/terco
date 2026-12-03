@@ -92,7 +92,7 @@ module trc_rccsd_lambda_inter
    implicit none
    private
 
-   public :: trc_rccsd_lambda_inter_t, trc_rccsd_lambda_options_t, rccsd_lambda_inter_build
+   public :: trc_rccsd_lambda_inter_t, trc_rccsd_lambda_options_t, rccsd_lambda_inter_build, rccsd_lambda_inter_plans
 
    integer, parameter, public :: RCCSD_LAMBDA_ST_ONE = 1      !! tau, v1, v2, v4 (`rccsd_inter_one_particle`)
    integer, parameter, public :: RCCSD_LAMBDA_ST_WOOOO = 2    !! woooo
@@ -110,9 +110,12 @@ module trc_rccsd_lambda_inter
 
    ! the contraction plans, by what they form
    integer, parameter :: P_OOOO_X = 1, P_OOOO_TAU = 2, P_V_L = 3, P_V_X = 4, P_U = 5, P_MHAT = 6, P_Q = 7, &
-                         P_WOV = 8, P_X_VV = 9, P_X_OV = 10, P_X_T1 = 11, P_W3_BOTH = 12, P_W3_X = 13, &
-                         P_W3_XT = 14, P_W3_LAM = 15, P_W3_Z = 16, P_W3_VV = 17, P_W3_V1 = 18, P_W3_V2 = 19, &
-                         P_VO_A = 20, P_VO_B = 21, P_VO_C1 = 22, P_VO_C2 = 23, P_VO_D = 24, P_VO_E = 25, NPLAN = 25
+                         P_WOV = 8, P_X_OV = 9, P_X_T1 = 10, P_W3_BOTH = 11, P_W3_X = 12, P_W3_XT = 13, &
+                         P_W3_LAM = 14, P_W3_Z = 15, P_W3_V1 = 16, P_W3_V2 = 17, P_VO_A = 18, P_VO_B = 19, &
+                         P_VO_C1 = 20, P_VO_C2 = 21, P_VO_D = 22, P_VO_E = 23, NPLAN = 23
+   !! The two contractions with b_vv as an operand (Mhat . b_vv and Q . b_vv) are plain GEMMs, not plans: a plan
+   !! refuses an operand above 2^31-1 elements and b_vv has v^2 naux of them (2139 auxiliary functions at v 1002),
+   !! where the CCSD has no such limit
 
    type :: trc_rccsd_lambda_options_t
       !! What `build` may be told. Plain values only.
@@ -292,6 +295,22 @@ contains
       im%built = .true.
    end subroutine rccsd_lambda_inter_build
 
+   subroutine rccsd_lambda_inter_plans(ints, status, options)
+      !! Builds every contraction plan of `build` for the extents `ints%no`, `ints%nv` and `ints%naux` and sets
+      !! `status` on a refusal. Nothing is allocated and no array of `ints` is read, so it answers for sizes
+      !! (a plan refuses an operand above 2^31-1 elements) that no device holds.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(error_t), intent(inout) :: status
+      type(trc_rccsd_lambda_options_t), intent(in), optional :: options
+
+      type(trc_rccsd_lambda_options_t) :: opts
+      type(work_t) :: wk
+
+      opts = trc_rccsd_lambda_options_t()
+      if (present(options)) opts = options
+      call plan_all(ints, opts, wk, status)
+   end subroutine rccsd_lambda_inter_plans
+
    function ready(ints, amps, inter, scr, im) result(ok)
       !! True when everything `build` reads and writes is there with the sizes of these integrals; else
       !! `im%status` says what is not
@@ -316,7 +335,7 @@ contains
          return
       end if
       if (.not. allocated(inter%tau) .or. .not. allocated(scr%lov) .or. .not. allocated(scr%lam) .or. &
-          .not. allocated(scr%n1) .or. .not. allocated(scr%pack1)) then
+          .not. allocated(scr%lq) .or. .not. allocated(scr%n1) .or. .not. allocated(scr%pack1)) then
          call im%status%set(ERROR_VALIDATION, "trc_rccsd_lambda_inter: the one-particle intermediates or their "// &
                             "scratch are not initialised")
          return
@@ -365,11 +384,17 @@ contains
       type(error_t), intent(inout) :: error
 
       integer :: o, v, x, k
-      integer :: t1(2), t2(4), ovov(4), lam(4), bov(3), bvv(3), mhat(3), ovx(3)
+      integer :: t1(2), t2(4), ovov(4), lam(4), bov(3), mhat(3), ovx(3)
 
       o = ints%no
       v = ints%nv
       x = ints%naux
+      ! the GEMMs with b_vv take v naux as a default-integer extent
+      if (int(v, int64)*x > int(huge(0_int32), int64)) then
+         call error%set(ERROR_VALIDATION, "trc_rccsd_lambda_inter: v naux has more than 2^31-1 elements (v "// &
+                        to_string(v)//", naux "//to_string(x)//")")
+         return
+      end if
       if (opts%extra_work_limit >= 0) then
          do k = 1, NPLAN
             wk%plan(k)%extra_work_limit = opts%extra_work_limit
@@ -380,7 +405,6 @@ contains
       ovov = [o, v, o, v]
       lam = [o, o, o, v]
       bov = [o, v, x]
-      bvv = [v, v, x]
       mhat = [o, o, x]
       ovx = [o, v, x]
       call plan_one(wk, P_OOOO_X, "ikjc,lc->ikjl", lam, t1, error)
@@ -391,7 +415,6 @@ contains
       call plan_one(wk, P_MHAT, "jdP,kd->jkP", bov, t1, error)
       call plan_one(wk, P_Q, "lkP,lc->kcP", mhat, t1, error)
       call plan_one(wk, P_WOV, "jbP,kcP->jbkc", bov, ovx, error)
-      call plan_one(wk, P_X_VV, "jkP,bcP->jkbc", mhat, bvv, error)
       call plan_one(wk, P_X_OV, "jkP,lbP->jklb", mhat, bov, error)
       call plan_one(wk, P_X_T1, "jklb,lc->jkbc", lam, t1, error)
       call plan_one(wk, P_W3_BOTH, "kcjb,kc->jb", ovov, t1, error)
@@ -399,7 +422,6 @@ contains
       call plan_one(wk, P_W3_XT, "jk,kb->jb", [o, o], t1, error)
       call plan_one(wk, P_W3_LAM, "kjlc,klbc->jb", lam, t2, error)
       call plan_one(wk, P_W3_Z, "jkcd,kdP->jcP", t2, bov, error)
-      call plan_one(wk, P_W3_VV, "jcP,bcP->jb", ovx, bvv, error)
       call plan_one(wk, P_W3_V1, "jc,bc->jb", t1, [v, v], error)
       call plan_one(wk, P_W3_V2, "kj,kb->jb", [o, o], t1, error)
       call plan_one(wk, P_VO_A, "ibkc,jb->ijkc", ovov, t1, error)
@@ -567,7 +589,7 @@ contains
       call run(wk, P_Q, la, wk%mhat, amps%t1, wk%q, [-1.0_dp, 1.0_dp])
       call run(wk, P_WOV, la, ints%b_ov, wk%q, im%wovvo, [1.0_dp, 1.0_dp])
       ! T(j,k,b,c) = sum_l H(j,k,l,b) t1(l,c) - sum_P Mhat(jk;P) b_vv(bc,P), added to wX as (j,b,k,c)
-      call run(wk, P_X_VV, la, wk%mhat, ints%b_vv, scr%pack1, [-1.0_dp, 0.0_dp])
+      call la%gemm("N", "T", no*no, nv*nv, naux, -1.0_dp, wk%mhat, no*no, ints%b_vv, nv*nv, 0.0_dp, scr%pack1, no*no)
       call run(wk, P_X_OV, la, wk%mhat, ints%b_ov, wk%hmat, [1.0_dp, 0.0_dp])
       call run(wk, P_X_T1, la, wk%hmat, amps%t1, scr%pack1, [1.0_dp, 1.0_dp])
       call contract_permute("jkbc->jbkc", [no, no, nv, nv], scr%pack1, im%wovvo_x, err, 1.0_dp, 1.0_dp)
@@ -575,7 +597,7 @@ contains
       ! wovvo = 2 wOV + wX
       call kernel_axpby(no*nv*no*nv, 1.0_dp, im%wovvo_x, 2.0_dp, im%wovvo)
       im%flops(RCCSD_LAMBDA_ST_DRESS) = plan_flops(wk%plan(P_MHAT)) + plan_flops(wk%plan(P_Q)) + &
-                                        plan_flops(wk%plan(P_WOV)) + plan_flops(wk%plan(P_X_VV)) + &
+                                        plan_flops(wk%plan(P_WOV)) + rccsd_steps_gemm_flops(no*no, nv*nv, naux) + &
                                         plan_flops(wk%plan(P_X_OV)) + plan_flops(wk%plan(P_X_T1))
    end subroutine build_dressed
 
@@ -595,13 +617,13 @@ contains
       call run(wk, P_W3_LAM, la, scr%lam, amps%t2, im%w3, [-1.0_dp, 1.0_dp])
       call kernel_theta(im%no, im%nv, amps%t2, scr%pack1)
       call run(wk, P_W3_Z, la, scr%pack1, ints%b_ov, wk%q, [1.0_dp, 0.0_dp])
-      call run(wk, P_W3_VV, la, wk%q, ints%b_vv, im%w3, [1.0_dp, 1.0_dp])
+      call la%gemm("N", "T", im%no, im%nv, im%nv*ints%naux, 1.0_dp, wk%q, im%no, ints%b_vv, im%nv, 1.0_dp, im%w3, im%no)
       call run(wk, P_W3_V1, la, amps%t1, inter%lvv, im%w3, [1.0_dp, 1.0_dp])
       call run(wk, P_W3_V2, la, inter%loo, amps%t1, im%w3, [-1.0_dp, 1.0_dp])
       call kernel_w3_eps(im%no, im%nv, ints%eps_o, ints%eps_v, amps%t1, im%w3)
       im%flops(RCCSD_LAMBDA_ST_W3) = plan_flops(wk%plan(P_W3_BOTH)) + plan_flops(wk%plan(P_W3_X)) + &
                                      plan_flops(wk%plan(P_W3_XT)) + plan_flops(wk%plan(P_W3_LAM)) + &
-                                     plan_flops(wk%plan(P_W3_Z)) + plan_flops(wk%plan(P_W3_VV)) + &
+                                     plan_flops(wk%plan(P_W3_Z)) + rccsd_steps_gemm_flops(im%no, im%nv, im%nv*ints%naux) + &
                                      plan_flops(wk%plan(P_W3_V1)) + plan_flops(wk%plan(P_W3_V2))
    end subroutine build_w3
 

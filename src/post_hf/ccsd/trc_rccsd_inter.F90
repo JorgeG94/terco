@@ -110,7 +110,7 @@ module trc_rccsd_inter
 
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
-   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
+   public :: rccsd_inter_drop_lq, rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
 
    type :: trc_rccsd_amps_t
       !! The amplitudes t1(i,a), t2(i,j,a,b) on host and device
@@ -378,6 +378,18 @@ contains
       call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
+
+   subroutine rccsd_inter_drop_lq(scr)
+      !! Frees `scr%lq` (host and device), o^2 v^2, which only `rccsd_inter_one_particle` reads. A caller that has
+      !! built its one-particle intermediates for good and keeps `scr` for the rest (the Lambda solver) gives the
+      !! memory back; a later `rccsd_inter_one_particle` with this `scr` is refused until it is initialised again.
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (allocated(scr%lq)) then
+         !$acc exit data delete(scr%lq)
+         deallocate (scr%lq)
+      end if
+   end subroutine rccsd_inter_drop_lq
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type
