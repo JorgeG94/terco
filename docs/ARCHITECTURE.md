@@ -525,6 +525,7 @@ with the (T) code):
 | `trc_rccsd_driver` | the iteration, the convergence test and the handle the (T) step reuses |
 | `trc_rccsd_triples_dev` | (T) on the device over virtual triples (the tiled routine) |
 | `trc_rccsd_triples_ijk` | (T) on the device over occupied triples (the default device routine) |
+| `trc_rccsd_triples_vtile` | (T) on the device in tiles of virtuals: no `v^3` array, memory set by the tile width |
 | `trc_rccsd_triples` | (T) host reference, and the entry that picks a routine and shares the work over ranks |
 
 Every `do concurrent` call in these modules (as everywhere in `src/`) hands its loop

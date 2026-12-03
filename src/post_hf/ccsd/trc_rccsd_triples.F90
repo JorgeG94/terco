@@ -77,13 +77,14 @@ module trc_rccsd_triples
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_run
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
    implicit none
    private
 
    public :: trc_rccsd_triples_options_t, RCCSD_TRIPLES_C_BATCH
-   public :: RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK
+   public :: RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE
    public :: rccsd_triples_reference, rccsd_triples_finish
    public :: RCCSD_TRIPLES_WMAP, rccsd_triples_energy_block
 
@@ -110,6 +111,9 @@ module trc_rccsd_triples
    !! the device routine driven by virtual triples a >= b >= c (trc_rccsd_triples_dev)
    integer, parameter :: RCCSD_TRIPLES_DEVICE_IJK = 2
    !! the device routine driven by occupied triples i >= j >= k (trc_rccsd_triples_ijk)
+   integer, parameter :: RCCSD_TRIPLES_DEVICE_VTILE = 3
+   !! the device routine in tiles of the smallest virtual index (trc_rccsd_triples_vtile), whose memory is set by the tile
+   !! width and not by nv^3; one rank for now. Never the default
    integer, parameter :: DEFAULT_DEVICE_ROUTINE = RCCSD_TRIPLES_DEVICE_IJK
    !! the occupied-driven one: GEMMs sized by the virtual space (H10O5 cc-pVTZ, no 20, nv 265, GH200: see that module)
 
@@ -127,7 +131,8 @@ module trc_rccsd_triples
       !! The default follows the build: true under `TRC_DEVICE` (the GPU build), false in a host build, where the device
       !! version has no OpenMP over pairs and its batched gemm is a serial loop (h2o2 0.46 s against 0.17 s)
       integer :: device_routine = DEFAULT_DEVICE_ROUTINE
-      !! which device routine `use_device` runs: RCCSD_TRIPLES_DEVICE_IJK (occupied triples) or _ABC (virtual triples)
+      !! which device routine `use_device` runs: RCCSD_TRIPLES_DEVICE_IJK (occupied triples), _ABC (virtual triples) or
+      !! _VTILE (occupied triples in tiles of virtuals, one rank)
       type(trc_rccsd_triples_dev_options_t) :: device
       !! budget, forced tile size and verbosity of the device version; `parts` and `part` are `rccsd_triples_finish`'s
       !! to set from the communicator and are refused if the caller sets them
@@ -246,6 +251,8 @@ contains
       end if
       if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK) then
          call rccsd_triples_ijk_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
+      else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
+         call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else if (use_device(opts)) then
          call rccsd_triples_dev_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else
@@ -278,6 +285,9 @@ contains
          reason = "trc_rccsd_triples: device%parts is "//to_string(opts%device%parts)//" and device%part "// &
                   to_string(opts%device%part)//"; rccsd_triples_finish sets the work share from the communicator "// &
                   "(opts%comm), use the scratch API to run one part by hand"
+      else if (ranks .and. opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE) then
+         reason = "trc_rccsd_triples: over several MPI ranks the virtual-tiled routine (--cc-triples vtile) does not "// &
+                  "share the work yet; use --cc-triples ijk (or auto), or run on one rank"
       else if (ranks) then
          if (.not. (opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK)) then
             reason = "trc_rccsd_triples: over several MPI ranks only the occupied-driven device routine "// &
@@ -306,7 +316,9 @@ contains
       no = state%ints%no
       ijk = ranks .or. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)
       line = "  rccsd (T): starting, "
-      if (ijk) then
+      if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE .and. .not. ranks) then
+         line = line//"virtual-tiled routine"
+      else if (ijk) then
          line = line//"occupied-driven routine"
       else if (use_device(opts)) then
          line = line//"tiled routine"

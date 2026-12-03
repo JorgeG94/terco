@@ -384,7 +384,7 @@ Z_p        = [4 X(i,j,k) + X(k,i,j) + X(j,k,i) - 2 X(k,j,i) - 2 X(i,k,j) - 2 X(j
 E(T)       = 2 sum_abc sum_p sum_ijk Z_p(i,j,k) [ sum_q W_WMAP(p,q)(perm_q(i,j,k)) ]
 ```
 
-with the fitted integrals. Three routines compute it, and the energy does not depend
+with the fitted integrals. Four routines compute it, and the energy does not depend
 on the choice:
 
 - **reference** (`--cc-triples reference`): the host implementation, the oracle the
@@ -398,6 +398,10 @@ on the choice:
   on one GH200 (`H10O5`, cc-pVTZ / cc-pVTZ-RIFIT, `o` 20, `v` 265,
   705 auxiliary functions, default budget): the virtual-triple routine 11.90 s, the
   ijk routine 3.42 s, E(T) the same to all 12 printed digits (module header).
+- **vtile** (`vtile`): the same quantity in tiles of the smallest virtual index `c`, so that
+  no array of size `v^3` exists: Z1/Z2 slabs from integral-and-amplitude slices of width
+  `m`, Z3 slabs through the amplitude-contracted factors `Y`. About 2 times the ijk flops where naux is several times nv;
+  device memory set by `m` (module header); one rank.
 
 `auto` is the ijk routine in a GPU build and, in any build, whenever there is more than
 one rank; it is the reference routine in a host build on one rank. The per-triple energies

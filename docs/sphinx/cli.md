@@ -215,7 +215,7 @@ command line, in the input file and in the output, says RI-CCSD.
 | `--cc-iterations` | maximum `--riccsd` iterations (100); a run that does not converge is reported as such and exits with status 2 |
 | `--cc-diis` | `--riccsd` DIIS history length (8, at most 50); 1 switches DIIS off |
 | `--cc-ladder` | how `--riccsd` forms the particle ladder: auto (by operation count), assembled or direct; the energy does not depend on it (auto); over several ranks only auto (the half form) is accepted |
-| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there) or ijk (the device routine over occupied triples, the default in a GPU build); the energy does not depend on it (auto) |
+| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there), ijk (the device routine over occupied triples, the default in a GPU build) or vtile (the device routine over occupied triples in tiles of virtuals: no array of `v^3`, its device memory is set by the tile width; one rank, refused over several); the energy does not depend on it (auto) |
 | `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below) |
 
 `--aux`, `--frozen` and `--aux-block` (above) apply to `--riccsd` and
@@ -313,7 +313,7 @@ the water hexamer with cc-pVTZ is 2.87 times faster on four GPUs than on one.
 
 Only the ijk (T) routine shares the work. `--cc-triples auto` picks it whenever
 there is more than one rank, in a host build too; an explicit `reference` or
-`tiled` is refused over several ranks, before any work. A failure on one rank (an
+`tiled` or `vtile` is refused over several ranks, before any work. A failure on one rank (an
 allocation, a refused setting) stops all ranks with the reason of the
 lowest-numbered rank that met it; it does not leave the others waiting.
 
@@ -371,6 +371,12 @@ v 130, naux 630)**. The (T) step adds, by routine:
   `W` of `--cc-triples-budget` (1 GiB by default, `48 o^3` bytes per triple of
   virtuals) and a dense `(ia|bc)` copy of `o v^3` doubles that it builds from the
   factors on entry and frees on exit (439 MB at o 25, v 130).
+- vtile: `(v + o) v o^2` doubles for `tvb`, `v naux o` for the occupied factor rows, `o^2 v naux m` for
+  `Y` (the largest array, `m` the tile width in virtuals), `2 o v m (v + o)` for the integral slices,
+  `9 v^2 m T` for the slabs of a group of `T` (24 by default) occupied triples and a few small ones: no array
+  of `v^3`. `--cc-triples-budget` is the whole of it; unset, the largest `m` that fits 80 % of the free
+  device memory (at least 2 GiB short of all of it; 16 GiB on the host) is taken. For o 24, v 1002, naux 1968
+  that is 17.1 GB at `m = 1` and 28.5 GB at `m = 2`, against 66.6 GB for ijk.
 - reference (host only): no tile; it holds the host copy of the `(ia|bc)` block.
 
 In a GPU build the host keeps a copy of the same arrays; in a host (CPU) build this
@@ -380,12 +386,15 @@ One measured data point (adenine, cc-pVDZ with cc-pVDZ-RIFIT, frozen core: 25
 active occupied, 130 virtual, 630 auxiliary functions; one V100, untuned): 0.43
 s per RI-CCSD iteration, 15 iterations, 13.3 s for (T).
 
-The (T) step has three routines. The ijk one (`--cc-triples ijk`) is the device routine over
+The (T) step has four routines. The ijk one (`--cc-triples ijk`) is the device routine over
 occupied triples, the default in a GPU build and the only one that shares the work over ranks; it also
 runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
 the host, more slowly there. `--cc-triples-budget` sizes the tile of either (their triples differ in
 size, see the option). The reference one runs on the host from the host copies and has no budget; a
-GPU build can be forced to it with `--cc-triples reference` to cross-check.
+GPU build can be forced to it with `--cc-triples reference` to cross-check. The vtile one
+(`--cc-triples vtile`) is the ijk routine's quantity computed in tiles of the smallest virtual index, so
+that its memory is set by the tile width and not by `v^3`; it costs 2.1 times the flops of ijk at (H2O)12 cc-pVDZ (see its module header), runs on
+one rank, and is never chosen by `auto`.
 By default (`--cc-triples auto`) a host (CPU) build uses the reference routine, except over several ranks.
 
 The coupled-cluster work is mostly matrix products, so link a

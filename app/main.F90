@@ -236,13 +236,16 @@ program trc_main
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
-                         "slower there) or ijk (the device routine over occupied triples, the GPU default); "// &
-                         "the energy does not depend on it (auto)")
+                         "slower there), ijk (the device routine over occupied triples, the GPU default) or vtile "// &
+                         "(the device routine in tiles of virtuals: no array of v^3, its memory set by the tile "// &
+                         "width; one rank); the energy does not depend on it (auto)")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
-                         "orbitals), defaults to 2 GiB and raises that to one triple; no effect on the reference routine")
+                         "orbitals), defaults to 2 GiB and raises that to one triple; for vtile it is the whole plan "// &
+                         "(Y, slices and slabs), by default 80% of the free device memory; no effect on the "// &
+                         "reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &

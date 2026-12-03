@@ -682,6 +682,11 @@ contains
       call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples ijk'//TIGHT, 't_ijk', ok)
       if (.not. ok) return
       call compare_to_reference(error, 't_ijk', .true., "--cc-triples ijk")
+      if (allocated(error)) return
+      ! the virtual-tiled routine, by name (any case): also pyscf's (T)
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples VTile'//TIGHT, 't_vtile', ok)
+      if (.not. ok) return
+      call compare_to_reference(error, 't_vtile', .true., "--cc-triples vtile")
    end subroutine test_triples_failed
 
    subroutine test_silent(error)
@@ -758,7 +763,7 @@ contains
       call refused(error, COMMON//' --riccsd --cc-ladder fast', 'b_ladder', &
                    "--cc-ladder ([riccsd] ladder) must be auto, assembled or direct")
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
-                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled or ijk")
+                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk or vtile")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget -1', 'b_budget2', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 2e6', 'b_budget3', "must be positive and at most 1e6 GiB")

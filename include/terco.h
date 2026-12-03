@@ -907,7 +907,11 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * one in a host build), 1 for the reference routine, which runs on the
  * host from the host copies, 2 for the tiled routine, the device one
  * over virtual triples, which also runs on the host, more slowly, 3 for
- * the ijk routine, the device one over occupied triples. `triples_budget_mib`
+ * the ijk routine, the device one over occupied triples, 4 for the vtile
+ * routine, the device one over occupied triples in tiles of virtuals, whose
+ * memory is set by the tile width and holds no array of v^3 (one rank; its
+ * budget is the whole plan, 0 sizes it from 80 % of the free device memory).
+ * `triples_budget_mib`
  * is the memory, in MiB and not necessarily whole, of the working tile of
  * the routine that runs: the tiled routine's W (6 o^3 doubles, 48 o^3
  * bytes per triple of virtuals, o active occupied orbitals) or the ijk

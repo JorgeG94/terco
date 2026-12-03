@@ -1015,13 +1015,13 @@ contains
    subroutine test_triples_routines(error)
       type(error_type), allocatable, intent(out) :: error
       type(c_ptr) :: h
-      real(c_double) :: e_ccsd, e_t_ref, e_t_tiled, e_t_frac, e_t_ijk
+      real(c_double) :: e_ccsd, e_t_ref, e_t_tiled, e_t_frac, e_t_ijk, e_t_vtile
       integer(c_int) :: rc
       logical :: ok
 
       call water_scf(error, h, 1, 1, ok)
       if (.not. ok .or. allocated(error)) return
-      call refused(error, "routine 4", trc_set_rccsd_algorithm(h, 0_c_int, 4_c_int, 0.0_c_double), h, "triples_routine")
+      call refused(error, "routine 5", trc_set_rccsd_algorithm(h, 0_c_int, 5_c_int, 0.0_c_double), h, "triples_routine")
       call refused(error, "routine -1", trc_set_rccsd_algorithm(h, 0_c_int, -1_c_int, 0.0_c_double), h, "triples_routine")
       call refused(error, "budget NaN", trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, nan()), h, "triples_budget_mib")
       call refused(error, "budget Inf", trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, infinity()), h, "triples_budget_mib")
@@ -1031,6 +1031,16 @@ contains
       call run_for_triples(error, h, 1_c_int, 0.0_c_double, e_ccsd, e_t_ref)
       call run_for_triples(error, h, 2_c_int, 0.0_c_double, e_ccsd, e_t_tiled)
       call run_for_triples(error, h, 3_c_int, 0.0_c_double, e_ccsd, e_t_ijk)
+      ! the virtual-tiled routine, code 4, with its default plan and with a 1 MiB plan (a narrower tile)
+      call run_for_triples(error, h, 4_c_int, 0.0_c_double, e_ccsd, e_t_vtile)
+      if (allocated(error)) return
+      call check(error, abs(e_t_ref - e_t_vtile) < TOL_ROUTINES, "E(T) vtile "//to_string(e_t_vtile, "f20.14")// &
+                 " against the reference "//to_string(e_t_ref, "f20.14")//": |difference| "// &
+                 to_string(abs(e_t_ref - e_t_vtile), "es9.2"))
+      call run_for_triples(error, h, 4_c_int, 1.0_c_double, e_ccsd, e_t_vtile)
+      if (allocated(error)) return
+      call check(error, abs(e_t_ref - e_t_vtile) < TOL_ROUTINES, "E(T) vtile with a 1 MiB plan "// &
+                 to_string(e_t_vtile, "f20.14")//": |difference| "//to_string(abs(e_t_ref - e_t_vtile), "es9.2"))
       if (allocated(error)) return
       call check(error, abs(e_t_ref - e_t_tiled) < TOL_ROUTINES .and. abs(e_t_ref - e_t_ijk) < TOL_ROUTINES, &
                  "E(T): reference "//to_string(e_t_ref, "f20.14")//", tiled "//to_string(e_t_tiled, "f20.14")// &

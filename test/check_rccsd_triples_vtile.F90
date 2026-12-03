@@ -1,0 +1,697 @@
+module check_rccsd_triples_vtile_suite
+   !!
+   !! The virtual-tiled (T) of RI-CCSD (src/post_hf/ccsd/trc_rccsd_triples_vtile.F90) against the host reference, the
+   !! occupied-driven device routine (trc_rccsd_triples_ijk) and pyscf, on the water and the C1 hydrogen peroxide of
+   !! check_rccsd_triples (cc-pVDZ with cc-pVDZ-RIFIT, frozen core 1 and 2), the tolerances of that suite.
+   !!
+   !! Cases, per molecule:
+   !!   1 tile widths 1, 2, 5 (the last tile is shorter), nv - 1 (a tile of one virtual after the first), nv (one tile)
+   !!     and the default width: E(T) at the fixed amplitudes against the reference, pyscf and ijk, and the energy of
+   !!     every occupied triple against ijk's (every width below nv puts a tile boundary between equal virtual indices:
+   !!     a = b = c, and b = c with a above, are each in the tile of c alone)
+   !!   2 the converged amplitudes against pyscf's (T), and t1 = 0 against pyscf's no-t1 (T)
+   !!   3 groups of 1, 2 and all occupied triples, with the i = j = k triples computed on request (round-off zeros), and
+   !!     the (triple, tile) energies: the tiles of width 2 are the sums of the tiles of width 1 that they hold
+   !!   4 refusals: a negative tile, a slice size, two parts, a budget below the plan (the message names Y), amplitudes
+   !!     of another size, a NaN amplitude, a stale scratch
+   !! and, once, without a molecule:
+   !!   - random symmetric integrals, o = 3, nv = 40: widths 1, 7 and 40 against the reference
+   !!   - a device memory cap between the scratch of the vtile routine at width 1 and the ijk routine's: ijk refuses,
+   !!     vtile runs and gives the uncapped E(T); below the width-1 plan vtile refuses naming its scratch
+   !!
+   use pic_types, only: dp, int64
+   use pic_strings, only: to_string
+   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
+   use trc_scf_driver, only: trc_scf_result_t
+   use trc_error, only: error_t
+   use trc_device_memory, only: device_memory_set_cap
+   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
+   use trc_rccsd_triples, only: rccsd_triples_reference
+   use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run
+   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, rccsd_triples_vtile_run, &
+                                      rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
+   use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
+   use trc_linalg, only: trc_linalg_t
+   use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
+   use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
+   implicit none
+   private
+   public :: collect_check_rccsd_triples_vtile
+
+   integer, parameter :: NCASE = 4
+   integer, parameter :: NWIDTH = 6
+   real(dp), parameter :: TOL_PYSCF_FIXED = 1.0e-13_dp  !! as check_rccsd_triples
+   real(dp), parameter :: TOL_PYSCF_CONV = 3.0e-12_dp   !! as check_rccsd_triples
+   real(dp), parameter :: TOL_IJK_REF = 1.0e-16_dp      !! E(T) against the host reference, as check_rccsd_triples
+   real(dp), parameter :: TOL_IJK_TILE = 1.0e-16_dp     !! E(T) for another tile or group, as check_rccsd_triples
+   real(dp), parameter :: TOL_IJK_TRIPLE = 1.0e-17_dp   !! the energy of one triple, as check_rccsd_triples
+   real(dp), parameter :: TOL_DEV_REL = 1.0e-13_dp      !! relative, for the random symmetric case
+
+   logical :: computed = .false.
+   logical :: ok_case(NCASE, NMOL)
+   character(len=4800) :: msg_case(NCASE, NMOL)
+
+contains
+
+   subroutine collect_check_rccsd_triples_vtile(testsuite)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      testsuite = [ &
+                  new_unittest("water: tile widths vs reference, pyscf and ijk per triple", w1), &
+                  new_unittest("water: converged and t1 = 0 vs pyscf", w2), &
+                  new_unittest("water: groups, i = j = k triples and the tile energies", w3), &
+                  new_unittest("water: refusals", w4), &
+                  new_unittest("h2o2: tile widths vs reference, pyscf and ijk per triple", h1), &
+                  new_unittest("h2o2: converged and t1 = 0 vs pyscf", h2), &
+                  new_unittest("h2o2: groups, i = j = k triples and the tile energies", h3), &
+                  new_unittest("h2o2: refusals", h4), &
+                  new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
+                  new_unittest("device memory cap between vtile and ijk", memory_cap) &
+                  ]
+   end subroutine collect_check_rccsd_triples_vtile
+
+   subroutine w1(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 1, 1)
+   end subroutine w1
+   subroutine w2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 2, 1)
+   end subroutine w2
+   subroutine w3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 1)
+   end subroutine w3
+   subroutine w4(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 4, 1)
+   end subroutine w4
+   subroutine h1(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 1, 2)
+   end subroutine h1
+   subroutine h2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 2, 2)
+   end subroutine h2
+   subroutine h3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 2)
+   end subroutine h3
+   subroutine h4(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 4, 2)
+   end subroutine h4
+
+   subroutine run_case(error, ic, im)
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: ic, im
+      call ensure_computed()
+      call check(error, ok_case(ic, im), trim(msg_case(ic, im)))
+   end subroutine run_case
+
+   subroutine ensure_computed()
+      integer :: im, dev
+      if (computed) return
+      dev = trc_bind_device(0)
+      ok_case = .false.
+      msg_case = "not computed"
+      do im = 1, NMOL
+         call compute_molecule(im)
+      end do
+      computed = .true.
+   end subroutine ensure_computed
+
+   subroutine record(im, ic, passed, text)
+      integer, intent(in) :: im, ic
+      logical, intent(in) :: passed
+      character(len=*), intent(in) :: text
+      ok_case(ic, im) = passed
+      msg_case(ic, im) = text
+      print "(a,l1,a,a)", "  check_rccsd_triples_vtile ", passed, " ", text
+   end subroutine record
+
+   subroutine read_refs(ref_unit, e_t, e_fixed, e_fixed_no_t1)
+      !! E_T, E_T_FIXED and E_T_FIXED_NO_T1 of the reference file: the reader is sequential, so the probes in front are read
+      integer, intent(in) :: ref_unit
+      real(dp), intent(out) :: e_t, e_fixed, e_fixed_no_t1
+
+      character(len=10), parameter :: NAMES(22) = [character(len=10) :: "oooo", "ooov", "oovv", "ovov", "ovvv", "t1", "t2", &
+                                                   "Foo", "Fvv", "Fov", "Loo", "Lvv", "Woooo", "Wvoov", "Wvovo", "ladder", &
+                                                   "ladder_w", "dressing", "t1_new", "t2_new", "t1_conv", "t2_conv"]
+      integer, parameter :: LENGTHS(22) = [4, 4, 4, 4, 4, 3, 4, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 3, 4, 3, 4]
+      real(dp) :: probe(4), skipped
+      integer :: i, nskip
+
+      call ref_read_int(ref_unit, "NO", nskip)
+      call ref_read_int(ref_unit, "NV", nskip)
+      call ref_read_int(ref_unit, "NAUX", nskip)
+      call ref_read_int(ref_unit, "NFROZEN", nskip)
+      call ref_read_real(ref_unit, "E_SCF", skipped)
+      call ref_read_real(ref_unit, "E_MP2", skipped)
+      call ref_read_real(ref_unit, "E_FIXED", skipped)
+      do i = 1, size(LENGTHS)
+         call ref_read_vector(ref_unit, "P_"//trim(NAMES(i)), LENGTHS(i), probe)
+      end do
+      call ref_read_real(ref_unit, "E_CCSD_CORR", skipped)
+      call ref_read_real(ref_unit, "E_T", e_t)
+      call ref_read_real(ref_unit, "E_CCSD_T", skipped)
+      call ref_read_real(ref_unit, "E_UPDATE1", skipped)
+      call ref_read_real(ref_unit, "T1_DIAG", skipped)
+      call ref_read_real(ref_unit, "E_T_FIXED", e_fixed)
+      call ref_read_real(ref_unit, "E_T_FIXED_NO_T1", e_fixed_no_t1)
+   end subroutine read_refs
+
+   subroutine fixed_amplitudes(ints, dip, amps)
+      !! t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b); t1 from the dipole blocks (the other checks' fixed amplitudes)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(in) :: dip(:, :, :)
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+
+      integer :: i, j, a, b, no
+
+      no = ints%no
+      do b = 1, ints%nv
+         do a = 1, ints%nv
+            do j = 1, no
+               do i = 1, no
+                  amps%t2(i, j, a, b) = ints%ovov(i, a, j, b)/(ints%eps_o(i) + ints%eps_o(j) - ints%eps_v(a) - ints%eps_v(b))
+               end do
+            end do
+         end do
+      end do
+      do a = 1, ints%nv
+         do i = 1, no
+            amps%t1(i, a) = (0.03_dp*dip(i, no + a, 1) + 0.02_dp*dip(i, no + a, 2) + 0.01_dp*dip(i, no + a, 3))/ &
+                            (ints%eps_o(i) - ints%eps_v(a))
+         end do
+      end do
+   end subroutine fixed_amplitudes
+
+   subroutine compute_molecule(im)
+      integer, intent(in) :: im
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_options_t) :: opts
+      type(trc_rccsd_amps_t) :: fixed, no_t1
+      integer, allocatable :: zint(:)
+      real(dp), allocatable :: dip(:, :, :)
+      real(dp) :: e_py_conv, e_py_fixed, e_py_no_t1
+      integer :: nocc, nfz, nmo, no, nv, ref_unit
+      logical :: supported
+
+      nfz = MOL_NFROZEN(im)
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) then
+         print "(a)", "SKIP check_rccsd_triples_vtile: this build's density-fitting kernels stop below the cc-pVDZ-RIFIT shells"
+         stop 0
+      end if
+      nmo = bas%nao_sph
+      call run_scf(bas, nocc, res)
+      call la%init(2)
+      opts%nocc = nocc
+      opts%nfrozen = nfz
+      opts%conv_energy = 1.0e-12_dp
+      opts%conv_amplitude = 1.0e-10_dp
+      opts%max_iterations = 200
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      if (state%result%refused) error stop "check_rccsd_triples_vtile: the converged run was refused: "// &
+         trim(state%result%message)
+      no = state%result%no
+      nv = state%result%nv
+      allocate (dip(no + nv, no + nv, 4))
+      call mo_dipoles(bas, pl, res%cmo(:, nfz + 1:nmo, 1), dip)
+      call ref_require(trim(MOL_REF(im)), ref_unit)
+      call read_refs(ref_unit, e_py_conv, e_py_fixed, e_py_no_t1)
+      call ref_close(ref_unit)
+      call fixed%init(no, nv)
+      call fixed_amplitudes(state%ints, dip, fixed)
+      call fixed%push()
+      call no_t1%init(no, nv)
+      no_t1%t2 = fixed%t2
+      call no_t1%push()
+
+      call width_case(im, state%ints, fixed, e_py_fixed)
+      call converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
+      call group_case(im, state%ints, fixed)
+      call refusal_case(im, state%ints, fixed)
+      call no_t1%release()
+      call fixed%release()
+      call state%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine compute_molecule
+
+   subroutine width_case(im, ints, fixed, e_py)
+      !! Case 1
+      integer, intent(in) :: im
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+      real(dp), intent(in) :: e_py
+
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(error_t) :: status
+      real(dp), allocatable :: t_ijk(:), t_v(:)
+      real(dp) :: e_ref, e_ijk, e_v, worst_ref, worst_py, worst_ijk, worst_trip, flops
+      integer :: widths(NWIDTH), k, nv
+      logical :: passed
+
+      nv = ints%nv
+      call rccsd_triples_reference(ints, fixed, e_ref, status)
+      call rccsd_triples_ijk_run(ints, fixed, e_ijk, status, triple_energies=t_ijk)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: ijk: "//status%get_message()
+      widths = [1, 2, 5, nv - 1, nv, 0]
+      worst_ref = 0.0_dp
+      worst_py = 0.0_dp
+      worst_ijk = 0.0_dp
+      worst_trip = 0.0_dp
+      do k = 1, NWIDTH
+         o%virtual_tile = widths(k)
+         call rccsd_triples_vtile_run(ints, fixed, e_v, status, o, triple_energies=t_v, flops=flops)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+         worst_ref = max(worst_ref, abs(e_v - e_ref))
+         worst_py = max(worst_py, abs(e_v - e_py))
+         worst_ijk = max(worst_ijk, abs(e_v - e_ijk))
+         worst_trip = max(worst_trip, maxval(abs(t_v - t_ijk)))
+      end do
+      passed = worst_ref < TOL_IJK_REF .and. worst_py < TOL_PYSCF_FIXED .and. worst_ijk < TOL_IJK_TILE .and. &
+               worst_trip < TOL_IJK_TRIPLE .and. e_ijk < 0.0_dp
+      call record(im, 1, passed, trim(MOL_LABEL(im))//": vtile E(T) "//to_string(e_v, "f20.14")//" (ijk "// &
+                  to_string(e_ijk, "f20.14")//"), widths 1, 2, 5, "//to_string(nv - 1)//", "//to_string(nv)// &
+                  ", default: largest |reference| "//to_string(worst_ref, "es9.2")//", |pyscf| "// &
+                  to_string(worst_py, "es9.2")//", |ijk| "//to_string(worst_ijk, "es9.2")//", per triple |ijk| "// &
+                  to_string(worst_trip, "es9.2"))
+   end subroutine width_case
+
+   subroutine converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
+      !! Case 2
+      integer, intent(in) :: im
+      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_amps_t), intent(in) :: no_t1
+      real(dp), intent(in) :: e_py_conv, e_py_no_t1
+
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(error_t) :: status
+      real(dp) :: e_conv, e_ref_conv, e_no, e_ref_no
+
+      o%virtual_tile = 3
+      call rccsd_triples_vtile_run(state%ints, state%amps, e_conv, status, o)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      call rccsd_triples_reference(state%ints, state%amps, e_ref_conv, status)
+      call rccsd_triples_vtile_run(state%ints, no_t1, e_no, status, o)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      call rccsd_triples_reference(state%ints, no_t1, e_ref_no, status)
+      call record(im, 2, abs(e_conv - e_ref_conv) < TOL_IJK_REF .and. abs(e_conv - e_py_conv) < TOL_PYSCF_CONV .and. &
+                  abs(e_no - e_ref_no) < TOL_IJK_REF .and. abs(e_no - e_py_no_t1) < TOL_PYSCF_FIXED .and. &
+                  abs(e_conv - e_no) > 1.0e-6_dp, &
+                  trim(MOL_LABEL(im))//": converged "//to_string(e_conv, "f20.14")//": |reference| "// &
+                  to_string(abs(e_conv - e_ref_conv), "es9.2")//", |pyscf| "//to_string(abs(e_conv - e_py_conv), "es9.2")// &
+                  "; t1 = 0 "//to_string(e_no, "f20.14")//": |reference| "//to_string(abs(e_no - e_ref_no), "es9.2")// &
+                  ", |pyscf| "//to_string(abs(e_no - e_py_no_t1), "es9.2"))
+   end subroutine converged_case
+
+   subroutine group_case(im, ints, fixed)
+      !! Case 3
+      integer, intent(in) :: im
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(error_t) :: status
+      real(dp), allocatable :: t_ref(:), t_v(:), t_diag(:), tiles1(:, :), tiles2(:, :), tiles_g(:, :)
+      real(dp) :: e_ref, e_v, e_diag, worst_group, worst_trip, diag, worst_tile, second
+      integer(int64) :: n
+      integer(int64), parameter :: groups(3) = [1_int64, 2_int64, 1000_int64]
+      integer :: i, j, k, s, nt, t
+      logical :: passed
+
+      o%virtual_tile = 2
+      call rccsd_triples_vtile_run(ints, fixed, e_ref, status, o, triple_energies=t_ref, tile_energies=tiles2)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      worst_group = 0.0_dp
+      worst_trip = 0.0_dp
+      do s = 1, 3
+         o%tile_triples = groups(s)
+         call rccsd_triples_vtile_run(ints, fixed, e_v, status, o, triple_energies=t_v, tile_energies=tiles_g)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+         worst_group = max(worst_group, abs(e_v - e_ref))
+         worst_trip = max(worst_trip, maxval(abs(t_v - t_ref)))
+      end do
+      o%tile_triples = 0
+      ! the i = j = k triples on request: round-off zeros, E(T) unchanged
+      o%diagonal_triples = .true.
+      call rccsd_triples_vtile_run(ints, fixed, e_diag, status, o, triple_energies=t_diag)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      diag = 0.0_dp
+      n = 0
+      do i = 1, ints%no
+         do j = 1, i
+            do k = 1, j
+               n = n + 1
+               if (i == k) diag = max(diag, abs(t_diag(n)))
+            end do
+         end do
+      end do
+      ! tiles of width 1 against tiles of width 2: tile t of the second holds c = 2t-1 and 2t
+      o%diagonal_triples = .false.
+      o%virtual_tile = 1
+      call rccsd_triples_vtile_run(ints, fixed, e_v, status, o, tile_energies=tiles1)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      worst_tile = 0.0_dp
+      nt = size(tiles2, 2)
+      do t = 1, nt
+         do n = 1, size(tiles2, 1)
+            second = 0.0_dp
+            if (2*t <= size(tiles1, 2)) second = tiles1(n, 2*t)
+            worst_tile = max(worst_tile, abs(tiles2(n, t) - tiles1(n, 2*t - 1) - second))
+         end do
+      end do
+      passed = worst_group < TOL_IJK_TILE .and. worst_trip < TOL_IJK_TRIPLE .and. diag < 1.0e-17_dp .and. &
+               abs(e_diag - e_ref) < TOL_IJK_TILE .and. worst_tile < TOL_IJK_TRIPLE .and. nt == (ints%nv + 1)/2
+      call record(im, 3, passed, trim(MOL_LABEL(im))//": width 2, groups of 1, 2 and all: largest |E(T)| "// &
+                  to_string(worst_group, "es9.2")//", per triple "//to_string(worst_trip, "es9.2")// &
+                  "; i = j = k triples "//to_string(diag, "es9.2")//" (E(T) with them "//to_string(abs(e_diag - e_ref), "es9.2")// &
+                  "); tiles of 2 against the tiles of 1 "//to_string(worst_tile, "es9.2"))
+   end subroutine group_case
+
+   function refused_with(status, texts) result(ok)
+      !! The status is an error and its message holds every text
+      type(error_t), intent(in) :: status
+      character(len=*), intent(in) :: texts(:)
+      logical :: ok
+      integer :: k
+
+      ok = status%has_error()
+      if (.not. ok) return
+      do k = 1, size(texts)
+         ok = ok .and. index(status%get_message(), trim(texts(k))) > 0
+      end do
+   end function refused_with
+
+   subroutine refusal_case(im, ints, fixed)
+      !! Case 4
+      integer, intent(in) :: im
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(trc_rccsd_triples_vtile_scratch_t) :: ts
+      type(trc_rccsd_amps_t) :: other, bad
+      type(trc_linalg_t) :: la
+      type(error_t) :: status
+      real(dp) :: e_t
+      logical :: r_neg, r_slice, r_parts, r_budget, r_size, r_nan, r_empty, r_ok, r_stale
+      integer(int64) :: need
+
+      o%virtual_tile = -1
+      call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
+      r_neg = refused_with(status, [character(len=40) :: "negative"]) .and. e_t == 0.0_dp
+      o = trc_rccsd_triples_dev_options_t()
+      o%slice_bytes = 1000
+      call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
+      r_slice = refused_with(status, [character(len=40) :: "slice_bytes"])
+      o = trc_rccsd_triples_dev_options_t()
+      o%parts = 2
+      call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
+      r_parts = refused_with(status, [character(len=40) :: "2 parts"])
+      o = trc_rccsd_triples_dev_options_t()
+      o%virtual_tile = 1
+      need = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, 1_int64)
+      o%tile_triples = 1
+      o%budget_bytes = need - 1
+      call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
+      r_budget = refused_with(status, [character(len=40) :: "does not hold the plan", "Y "//to_string(8_int64*ints%no*ints%no* &
+                                                                                      ints%nv*ints%naux)])
+      o%budget_bytes = need
+      call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
+      r_ok = .not. status%has_error() .and. e_t < 0.0_dp
+      ! the scratch against amplitudes of another size, a NaN amplitude and a stale stamp
+      o = trc_rccsd_triples_dev_options_t()
+      o%virtual_tile = 2
+      call la%init(1)
+      call ts%init(ints, o)
+      call other%init(ints%no, ints%nv + 1)
+      call other%push()
+      call rccsd_triples_vtile_run_scratch(ints, other, ts, la, e_t, status)
+      r_size = refused_with(status, [character(len=40) :: "another size"]) .and. e_t == 0.0_dp
+      call other%release()
+      call bad%init(ints%no, ints%nv)
+      bad%t1 = fixed%t1
+      bad%t2 = fixed%t2
+      bad%t2(1, 1, 1, 1) = ieee_nan()
+      call bad%push()
+      call rccsd_triples_vtile_run_scratch(ints, bad, ts, la, e_t, status)
+      r_nan = refused_with(status, [character(len=40) :: "NaN or infinite"]) .and. e_t == 0.0_dp
+      call bad%release()
+      ts%stamp = ts%stamp + 1
+      call rccsd_triples_vtile_run_scratch(ints, fixed, ts, la, e_t, status)
+      r_stale = refused_with(status, [character(len=40) :: "stale stamp"])
+      ts%stamp = ts%stamp - 1
+      call ts%release()
+      call rccsd_triples_vtile_run_scratch(ints, fixed, ts, la, e_t, status)
+      r_empty = refused_with(status, [character(len=40) :: "not initialised"])
+      call la%release()
+      call record(im, 4, r_neg .and. r_slice .and. r_parts .and. r_budget .and. r_ok .and. r_size .and. r_nan .and. &
+                  r_stale .and. r_empty, trim(MOL_LABEL(im))//": refusals: negative tile "//yn(r_neg)// &
+                  ", slice_bytes "//yn(r_slice)//", two parts "//yn(r_parts)//", budget below the plan "// &
+                  yn(r_budget)//" (and at the plan it runs "//yn(r_ok)//"), other size "//yn(r_size)// &
+                  ", NaN "//yn(r_nan)//", stale "//yn(r_stale)//", empty scratch "//yn(r_empty))
+   end subroutine refusal_case
+
+   pure function yn(flag) result(text)
+      logical, intent(in) :: flag
+      character(len=1) :: text
+      text = merge("T", "F", flag)
+   end function yn
+
+   function ieee_nan() result(x)
+      !! A quiet NaN without a compile-time constant folding it away
+      use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
+      real(dp) :: x
+      x = ieee_value(1.0_dp, ieee_quiet_nan)
+   end function ieee_nan
+
+   function lcg(seed) result(x)
+      !! A deterministic number in (-1, 1)
+      integer(int64), intent(inout) :: seed
+      real(dp) :: x
+      seed = mod(seed*1103515245_int64 + 12345_int64, 2147483648_int64)
+      x = 2.0_dp*real(seed, dp)/2147483648.0_dp - 1.0_dp
+   end function lcg
+
+   subroutine random_problem(no, nv, seed, ints, amps)
+      !! Random blocks with the permutation symmetry of real integrals ((ij|ka) = (ji|ka), (ia|jb) = (jb|ia), b_vv(bc,P) =
+      !! b_vv(cb,P), t2(i,j,a,b) = t2(j,i,b,a)), canonical-order orbital energies, naux = nv + 3 (as check_rccsd_triples)
+      integer, intent(in) :: no, nv
+      integer(int64), intent(inout) :: seed
+      type(trc_rccsd_ints_t), intent(out) :: ints
+      type(trc_rccsd_amps_t), intent(out) :: amps
+
+      integer :: i, j, k, a, b, c, p
+
+      ints%no = no
+      ints%nv = nv
+      ints%naux = nv + 3
+      ints%stamp = 1
+      allocate (ints%ooov(no, no, no, nv), ints%ovov(no, nv, no, nv))
+      allocate (ints%b_ov(no*nv, ints%naux), ints%b_vv(nv*nv, ints%naux))
+      allocate (ints%eps_o(no), ints%eps_v(nv))
+      do i = 1, no
+         ints%eps_o(i) = -2.0_dp + 1.4_dp*real(i - 1, dp)/real(max(no, 2) - 1, dp) + 0.05_dp*lcg(seed)
+      end do
+      do a = 1, nv
+         ints%eps_v(a) = 0.3_dp + 2.0_dp*real(a - 1, dp)/real(max(nv, 2) - 1, dp) + 0.05_dp*lcg(seed)
+      end do
+      do a = 1, nv
+         do k = 1, no
+            do j = 1, no
+               do i = 1, no
+                  ints%ooov(i, j, k, a) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do b = 1, nv
+         do j = 1, no
+            do a = 1, nv
+               do i = 1, no
+                  ints%ovov(i, a, j, b) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do p = 1, ints%naux
+         do i = 1, no*nv
+            ints%b_ov(i, p) = 0.1_dp*lcg(seed)
+         end do
+         do i = 1, nv*nv
+            ints%b_vv(i, p) = lcg(seed)/sqrt(real(ints%naux, dp))
+         end do
+      end do
+      do a = 1, nv
+         do k = 1, no
+            do j = 1, no
+               do i = 1, j
+                  ints%ooov(j, i, k, a) = ints%ooov(i, j, k, a)
+               end do
+            end do
+         end do
+      end do
+      do b = 1, nv
+         do j = 1, no
+            do a = 1, nv
+               do i = 1, no
+                  if (j < i .or. (j == i .and. b < a)) ints%ovov(i, a, j, b) = ints%ovov(j, b, i, a)
+               end do
+            end do
+         end do
+      end do
+      do p = 1, ints%naux
+         do c = 1, nv
+            do b = 1, c
+               ints%b_vv(c + nv*(b - 1), p) = ints%b_vv(b + nv*(c - 1), p)
+            end do
+         end do
+      end do
+      call amps%init(no, nv)
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  amps%t2(i, j, a, b) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do a = 1, nv
+         do i = 1, no
+            amps%t1(i, a) = 0.1_dp*lcg(seed)
+         end do
+      end do
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  if (j < i .or. (j == i .and. b < a)) amps%t2(i, j, a, b) = amps%t2(j, i, b, a)
+               end do
+            end do
+         end do
+      end do
+      !$acc enter data copyin(ints%ooov, ints%ovov, ints%b_ov, ints%b_vv, ints%eps_o, ints%eps_v)
+      call amps%push()
+   end subroutine random_problem
+
+   subroutine random_symmetric(error)
+      !! o = 3 has distinct, two-equal and three-equal occupied triples; nv = 40 with widths 1, 7 (a short last tile) and 40
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: WIDTHS(3) = [1, 7, 40]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(error_t) :: status
+      integer(int64) :: seed
+      real(dp) :: e_ref, e_ijk, e_v(3), worst
+      integer :: k
+
+      seed = 987654321_int64
+      call random_problem(3, 40, seed, ints, amps)
+      call rccsd_triples_reference(ints, amps, e_ref, status)
+      if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      call rccsd_triples_ijk_run(ints, amps, e_ijk, status)
+      do k = 1, 3
+         o%virtual_tile = WIDTHS(k)
+         call rccsd_triples_vtile_run(ints, amps, e_v(k), status, o)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      end do
+      worst = max(maxval(abs(e_v - e_ref)), maxval(abs(e_v - e_ijk)))
+      call amps%release()
+      call ints%release()
+      call check(error, worst < TOL_DEV_REL*abs(e_ref) .and. abs(e_ref) > 1.0e-6_dp, &
+                 "random symmetric o = 3, nv = 40: reference "//to_string(e_ref, "f20.14")//", vtile widths 1, 7, 40 "// &
+                 to_string(e_v(1), "f20.14")//" "//to_string(e_v(2), "f20.14")//" "//to_string(e_v(3), "f20.14")// &
+                 ", largest difference from the reference and ijk "//to_string(worst, "es9.2"))
+   end subroutine random_symmetric
+
+   subroutine memory_cap(error)
+      !! A device whose free memory is between the vtile scratch at width 1 (one occupied triple a group) and ijk's: ijk
+      !! refuses, vtile runs and gives the uncapped E(T), with the scratch the formula gives; below the width-1 plan it
+      !! refuses naming its scratch. o = 2, nv = 40, naux = 43: ijk's Q alone is 6 MB, vtile's plan 0.3 MB
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_ijk_scratch_t) :: tj
+      type(trc_rccsd_triples_vtile_scratch_t) :: tv
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(trc_linalg_t) :: la
+      type(error_t) :: status
+      integer(int64) :: seed, plan1, cap
+      real(dp) :: e_free, e_cap, e_ijk
+      logical :: ijk_refused, vtile_ran, bytes_ok, below_refused, ordered
+
+      seed = 24681357_int64
+      call random_problem(2, 40, seed, ints, amps)
+      call rccsd_triples_vtile_run(ints, amps, e_free, status)
+      call tj%init(ints, o)
+      ordered = .not. tj%status%has_error()
+      plan1 = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, 1_int64)
+      ordered = ordered .and. plan1 < tj%bytes
+      cap = (plan1 + tj%bytes)/2
+      call tj%release()
+      call device_memory_set_cap(cap)
+      call rccsd_triples_ijk_run(ints, amps, e_ijk, status)
+      ijk_refused = status%has_error()
+      if (ijk_refused) ijk_refused = index(status%get_message(), "trc_rccsd_triples_ijk: the (T) scratch") > 0
+      call la%init(1)
+      call tv%init(ints, o)
+      vtile_ran = .not. tv%status%has_error()
+      bytes_ok = .false.
+      e_cap = 0.0_dp
+      if (vtile_ran) then
+         call rccsd_triples_vtile_run_scratch(ints, amps, tv, la, e_cap, status)
+         vtile_ran = .not. status%has_error()
+         bytes_ok = tv%bytes == rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, tv%mtile, tv%ncap) .and. &
+                    tv%bytes <= cap
+      end if
+      call tv%release()
+      call la%release()
+      call device_memory_set_cap(plan1 - 1)
+      call rccsd_triples_vtile_run(ints, amps, e_ijk, status)
+      below_refused = status%has_error()
+      if (below_refused) below_refused = index(status%get_message(), "trc_rccsd_triples_vtile: the (T) scratch") > 0
+      call device_memory_set_cap(0_int64)
+      call amps%release()
+      call ints%release()
+      call check(error, ordered .and. ijk_refused .and. vtile_ran .and. bytes_ok .and. below_refused .and. &
+                 abs(e_cap - e_free) < TOL_DEV_REL*abs(e_free) .and. abs(e_free) > 1.0e-6_dp, &
+                 "cap "//to_string(cap)//" bytes (vtile width 1 plan "//to_string(plan1)//"): ijk refused "// &
+                 yn(ijk_refused)//", vtile ran "//yn(vtile_ran)//" with the formula's bytes "// &
+                 yn(bytes_ok)//", |E(T) capped - uncapped| "//to_string(abs(e_cap - e_free), "es9.2")// &
+                 ", below the plan refused naming its scratch "//yn(below_refused)//", plan below ijk's "// &
+                 yn(ordered))
+   end subroutine memory_cap
+
+end module check_rccsd_triples_vtile_suite
+
+program check_rccsd_triples_vtile
+   use, intrinsic :: iso_fortran_env, only: error_unit
+   use testdrive, only: run_testsuite
+   use check_rccsd_triples_vtile_suite, only: collect_check_rccsd_triples_vtile
+   implicit none
+   integer :: stat
+   stat = 0
+   call run_testsuite(collect_check_rccsd_triples_vtile, error_unit, stat, parallel=.false.)
+   if (stat > 0) then
+      write (error_unit, "(i0, a)") stat, " test(s) failed"
+      error stop 1
+   end if
+end program check_rccsd_triples_vtile

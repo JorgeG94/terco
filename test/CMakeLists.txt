@@ -276,6 +276,13 @@ terco_add_check(check_rccsd_triples check_rccsd_triples.F90 NEEDS_BASIS NEEDS_PY
 target_link_libraries(check_rccsd_triples PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The virtual-tiled (T) (src/post_hf/ccsd/trc_rccsd_triples_vtile.F90) against the host reference, the occupied-driven
+# routine per occupied triple and pyscf, at several tile widths, groups and refusals, on the molecules of
+# check_rccsd_triples, plus random integrals and a device memory cap between its scratch and ijk's. Same SKIP guard.
+terco_add_check(check_rccsd_triples_vtile check_rccsd_triples_vtile.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_triples_vtile PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_vtile PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # RI-CCSD(T) through the C ABI (trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd,
 # trc_rccsd_energy): the energies against the same references, the setters' arguments, every refusal, the
 # invalidation of a stored result and a run that does not converge. Same SKIP guard.

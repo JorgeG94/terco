@@ -99,6 +99,8 @@ module trc_rccsd_triples_dev
       !! the virtual-triple routine and `rccsd_triples_finish` refuse more than one
       integer :: part = 0                  !! occupied-driven routine only: this run's part, 0 <= part < parts (the
       !! virtual-triple routine refuses a non-zero one)
+      integer :: virtual_tile = 0          !! virtual-tiled routine only (trc_rccsd_triples_vtile): virtuals per tile; 0 takes the
+      !! largest width `budget_bytes` (the whole plan, not a tile of Q) or 80% of the free device memory holds
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s
    end type trc_rccsd_triples_dev_options_t
 
