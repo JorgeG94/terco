@@ -24,7 +24,10 @@ module check_rccsd_vv_stream_suite
    use trc_scf_driver, only: trc_scf_result_t
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, &
+                             rccsd_ints_peak_bytes
+   use trc_rccsd_vvtile, only: rccsd_vvtile_rows
+   use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_lvv
@@ -41,11 +44,12 @@ module check_rccsd_vv_stream_suite
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    use trc_rccsd_stream, only: trc_rccsd_stream_t, rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, &
-                               rccsd_stream_describe, RCCSD_STREAM_ENV
+                               rccsd_stream_describe, rccsd_stream_describe_store, rccsd_stream_shared_from_env, &
+                               RCCSD_STREAM_ENV, RCCSD_SHARED_ENV
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
-   public :: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, release_fixture
+   public :: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, collect_check_rccsd_vv_shared_env, release_fixture
 
    real(dp), parameter :: TOL_ENERGY = 1.0e-14_dp  !! stream on against off, absolute: rccsd_mpi's TOL_ONE_RANK_E
    real(dp), parameter :: TOL_BUILD = 1.0e-12_dp
@@ -67,6 +71,8 @@ module check_rccsd_vv_stream_suite
    type(molecule_t) :: mol(NMOL)
    type(trc_linalg_t) :: la
    logical :: la_ready = .false.
+   type(comm_t) :: run_comm
+   logical :: comm_ready = .false.
 
 contains
 
@@ -83,7 +89,16 @@ contains
                    new_unittest("(T) refuses while (vv|P) is off the device and runs once it is back", test_unmapped_triples), &
                    new_unittest("the decision rule", test_decision), &
                    new_unittest("the words of the environment variable", test_words), &
-                   new_unittest("auto streams a (vv|P) above a quarter of the free device memory", test_auto_run)]
+                   new_unittest("auto streams a (vv|P) above a quarter of the free device memory", test_auto_run), &
+                   new_unittest("water: the shared store's build equals the private streamed build", test_shared_build_water), &
+                   new_unittest("h2o2: the shared store's build equals the private streamed build", test_shared_build_h2o2), &
+                   new_unittest("water: the ladder reads its host tiles from the shared store", test_shared_ladder), &
+                   new_unittest("water: a run with the shared store equals the private stream, (T) included", test_shared_water), &
+                   new_unittest("h2o2: a run with the shared store equals the private stream, (T) included", test_shared_h2o2), &
+                   new_unittest("the shared store is refused without the stream or a communicator, and its mode checked", &
+                                test_shared_refusals), &
+                   new_unittest("a refusal after the window is open closes it and leaves the state reusable", test_shared_after_open), &
+                   new_unittest("the log line of the store", test_store_line)]
    end subroutine collect_check_rccsd_vv_stream
 
    subroutine collect_check_rccsd_vv_stream_env(testsuite)
@@ -92,6 +107,13 @@ contains
       testsuite = [new_unittest("the environment variable is read", test_env_read), &
                    new_unittest("a run takes the environment's mode for auto and refuses a bad value", test_env_run)]
    end subroutine collect_check_rccsd_vv_stream_env
+
+   subroutine collect_check_rccsd_vv_shared_env(testsuite)
+      !! Run with TERCO_RCCSD_VV_SHARED set by ctest (`envshared` and the word as the arguments)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      testsuite = [new_unittest("the shared environment variable is read", test_shared_env_read), &
+                   new_unittest("a run takes the shared environment's mode for auto and refuses a bad value", test_shared_env_run)]
+   end subroutine collect_check_rccsd_vv_shared_env
 
    subroutine test_water_symmetric(error)
       type(error_type), allocatable, intent(out) :: error
@@ -472,7 +494,7 @@ contains
       call state%release()
    end subroutine test_unmapped_triples
 
-   subroutine run_ccsd(im, symmetric, c_tile, stream, state, form, cap)
+   subroutine run_ccsd(im, symmetric, c_tile, stream, state, form, cap, shared, dev_cap, with_comm)
       !! One RI-CCSD run of molecule `im`: converged to 1e-11 on the symmetric path, three iterations from a start
       !! without the pair symmetry on the general one. `stream` is `opts%vv_stream`, `form` the ladder form (0 auto),
       !! `cap` the free device memory the automatic decision sees (0: the device's)
@@ -480,7 +502,9 @@ contains
       logical, intent(in) :: symmetric
       type(trc_rccsd_state_t), intent(inout) :: state
       integer, intent(in), optional :: form
-      integer(int64), intent(in), optional :: cap
+      integer(int64), intent(in), optional :: cap, dev_cap
+      integer, intent(in), optional :: shared   !! `opts%vv_shared`; a communicator (one rank) comes with it
+      logical, intent(in), optional :: with_comm
 
       type(trc_rccsd_options_t) :: opts
       integer :: no, nv, i, j, a, b
@@ -494,6 +518,13 @@ contains
       opts%vv_stream = stream
       if (present(form)) opts%ladder%form = form
       if (present(cap)) opts%vv_free_cap = cap
+      if (present(dev_cap)) opts%device_free_cap = dev_cap
+      if (present(shared)) opts%vv_shared = shared
+      if (present(shared) .or. present(with_comm)) then
+         opts%comm = ensure_comm()
+         opts%has_comm = .true.
+         if (present(with_comm)) opts%has_comm = with_comm
+      end if
       if (.not. symmetric) then
          no = mol(im)%nocc - MOL_NFROZEN(im)
          nv = mol(im)%bas%nao_sph - mol(im)%nocc
@@ -723,6 +754,396 @@ contains
       call state%release()
    end subroutine test_env_run
 
+   subroutine test_shared_build_water(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_shared_builds(error, 1)
+   end subroutine test_shared_build_water
+
+   subroutine test_shared_build_h2o2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_shared_builds(error, 2)
+   end subroutine test_shared_build_h2o2
+
+   subroutine compare_shared_builds(error, im)
+      !! `ints%build` with `vv_shared` (one rank and its window: (vv|P) is in the store and `b_vv` is not allocated) against the
+      !! private streamed build at the same tile height and auxiliary blocks: every block bit for bit on a host build (the
+      !! per-tile solve is row independent and the tile height is the same), the flops of the pieces, the slab form's raw rows
+      !! and the dense (ia|bc) block read from the store, and, after `unshare`, the private array. Mutating the window's fill
+      !! (a tile solved twice, a column block missed) shows in the blocks.
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: im
+
+      type(trc_rccsd_ints_t) :: priv, sh
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_rccsd_dslab_t) :: slab
+      real(dp), allocatable :: rows_p(:, :), rows_s(:, :), ovvv_p(:, :, :, :), ovvv_s(:, :, :, :)
+      integer :: tiles(3), blocks(2), k, m, nv, stat_p, stat_s
+      real(dp) :: worst, tol
+      character(len=:), allocatable :: label
+
+      call ensure_molecule(im)
+      if (.not. mol(im)%supported) return
+      label = trim(MOL_LABEL(im))
+      bopts%nalpha = mol(im)%nocc
+      bopts%nbeta = mol(im)%nocc
+      bopts%nfrozen = MOL_NFROZEN(im)
+      bopts%vv_stream = .true.
+      call priv%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+      nv = priv%nv
+      call priv%release()
+      tiles = [1, 3, nv]
+      blocks = [0, 30]
+      do m = 1, size(blocks)
+         do k = 1, size(tiles)
+            bopts%vv_shared = .false.
+            bopts%aux_block = blocks(m)
+            bopts%vv_tile = tiles(k)
+            call priv%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+            bopts%vv_shared = .true.
+            bopts%comm = ensure_comm()
+            call sh%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+            call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error(), label//": builds: "// &
+                       priv%status%get_message()//sh%status%get_message())
+            if (allocated(error)) return
+            call check(error, sh%vv_store%is_open .and. .not. allocated(sh%b_vv) .and. sh%has_vv() .and. &
+                       sh%vv_elements() == priv%vv_elements() .and. .not. sh%vv_mapped .and. len_trim(sh%vv_why) > 0, &
+                       label//": the shared build holds (vv|P) in the window only, off the device, with a reason")
+            if (allocated(error)) return
+            tol = 0.0_dp
+#ifdef TRC_DEVICE
+            tol = TOL_BUILD
+#endif
+            worst = max(maxval(abs(sh%oovv - priv%oovv)), maxval(abs(sh%b_oo - priv%b_oo)), maxval(abs(sh%b_ov - priv%b_ov)), &
+                        maxval(abs(sh%oooo - priv%oooo)), maxval(abs(sh%ooov - priv%ooov)), maxval(abs(sh%ovov - priv%ovov)))
+            call check(error, worst <= tol, label//", tile "//to_string(tiles(k))//", aux_block "//to_string(blocks(m))// &
+                       ": a block of the shared build differs from the private one by "//to_string(worst, "es9.2"))
+            if (allocated(error)) return
+            call check(error, all(sh%flops == priv%flops), label//": the flops of the pieces differ")
+            if (allocated(error)) return
+            ! the slab form's raw rows, and the dense block, read from the store
+            slab = rccsd_layout_dslab_full(sh%nv)
+            call rccsd_ints_keep_rows(priv, slab, rows_p, stat_p)
+            call rccsd_ints_keep_rows(sh, slab, rows_s, stat_s)
+            call check(error, stat_p == 0 .and. stat_s == 0 .and. maxval(abs(rows_p - rows_s)) <= tol, &
+                       label//": keep_rows from the store is the private rows")
+            call rccsd_ints_drop_rows(rows_p)
+            call rccsd_ints_drop_rows(rows_s)
+            if (allocated(error)) return
+            allocate (ovvv_p(sh%no, sh%nv, sh%nv, sh%nv), ovvv_s(sh%no, sh%nv, sh%nv, sh%nv))
+            call priv%fill_ovvv(ovvv_p)
+            call sh%fill_ovvv(ovvv_s)
+            call check(error, maxval(abs(ovvv_p - ovvv_s)) <= tol, label//": fill_ovvv from the store is the private one")
+            deallocate (ovvv_p, ovvv_s)
+            if (allocated(error)) return
+            if (k == 2) then
+               ! the window is closed by `release` alone, and the type is empty
+               call sh%release()
+               call check(error, .not. sh%vv_store%is_open .and. .not. sh%has_vv() .and. sh%stamp == 0, &
+                          label//": release closes the window")
+            else
+               call sh%unshare()
+               call check(error, .not. sh%vv_store%is_open .and. allocated(sh%b_vv) .and. .not. sh%vv_mapped, &
+                          label//": unshare closes the window and leaves a private array")
+               if (.not. allocated(error)) call check(error, maxval(abs(sh%b_vv - priv%b_vv)) <= tol, &
+                                                     label//": the private copy is the private build's (vv|P)")
+               call sh%release()
+            end if
+            call priv%release()
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine compare_shared_builds
+
+   subroutine test_shared_ladder(error)
+      !! The half-form ladder with its tiles from the host, over shared ints (its tiles read from the window) and over the same
+      !! build made private: the same ladder, bit for bit on a host build
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: priv, sh
+      type(trc_rccsd_ints_options_t) :: bopts
+      real(dp), allocatable :: hp(:), hs(:)
+      real(dp) :: tol
+
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      bopts%nalpha = mol(1)%nocc
+      bopts%nbeta = mol(1)%nocc
+      bopts%nfrozen = MOL_NFROZEN(1)
+      bopts%vv_stream = .true.
+      bopts%vv_tile = 3
+      call priv%build(mol(1)%bas, mol(1)%aux, mol(1)%pl, mol(1)%res%cmo(:, :, 1), mol(1)%res%eps(:, 1), la, bopts)
+      bopts%vv_shared = .true.
+      bopts%comm = ensure_comm()
+      call sh%build(mol(1)%bas, mol(1)%aux, mol(1)%pl, mol(1)%res%cmo(:, :, 1), mol(1)%res%eps(:, 1), la, bopts)
+      call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error() .and. sh%vv_store%is_open, &
+                 "builds: "//priv%status%get_message()//sh%status%get_message())
+      if (allocated(error)) return
+      call ladder_h(priv, hp)
+      call ladder_h(sh, hs)
+      tol = 0.0_dp
+#ifdef TRC_DEVICE
+      tol = TOL_BUILD
+#endif
+      call check(error, size(hp) > 0 .and. maxval(abs(hp)) > 0.0_dp .and. maxval(abs(hp - hs)) <= tol, &
+                 "the ladder with tiles read from the window is the private one: "//to_string(maxval(abs(hp - hs)), "es9.2"))
+      call check(error, sh%vv_store%is_open, "the ladder left the window open")
+      call sh%release()
+      call priv%release()
+   end subroutine test_shared_ladder
+
+   subroutine ladder_h(ints, h)
+      !! The half-form ladder of random amplitudes with its (vv|P) tiles (3 rows) read from the host, as the host array `h`
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), allocatable, intent(out) :: h(:)
+
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_inter_t) :: inter
+      type(trc_rccsd_scratch_t) :: scr
+      type(trc_rccsd_ladder_t) :: lad
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_options_t) :: lopts
+      integer :: i, j, a, b
+
+      call amps%init(ints%no, ints%nv)
+      ! the same amplitudes on every call, without the pair symmetry
+      do b = 1, ints%nv
+         do a = 1, ints%nv
+            do j = 1, ints%no
+               do i = 1, ints%no
+                  amps%t2(i, j, a, b) = 1.0e-2_dp*sin(real(i + 2*j + 3*a + 5*b, dp))
+               end do
+               amps%t1(j, a) = 1.0e-2_dp*cos(real(j + 7*a, dp))
+            end do
+         end do
+      end do
+      call amps%push()
+      call inter%init(ints%no, ints%nv)
+      call scr%init(ints)
+      call rccsd_inter_build_tau(ints, amps, inter, scr)
+      call lad%init(ints%no, ints%nv)
+      lopts%vv_host = .true.
+      lopts%c_tile = 3
+      call ls%init(ints, lopts)
+      call rccsd_ladder_pp(ints, inter, lad, ls, la, .false.)
+      !$acc update self(lad%h)
+      allocate (h(size(lad%h)))
+      h = reshape(lad%h, [size(lad%h)])
+      call ls%release()
+      call lad%release()
+      call scr%release()
+      call inter%release()
+      call amps%release()
+   end subroutine ladder_h
+
+   subroutine test_shared_water(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_shared_runs(error, 1, .true.)
+      if (allocated(error)) return
+      call compare_shared_runs(error, 1, .false.)
+   end subroutine test_shared_water
+
+   subroutine test_shared_h2o2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_shared_runs(error, 2, .true.)
+   end subroutine test_shared_h2o2
+
+   subroutine compare_shared_runs(error, im, symmetric)
+      !! A whole run with the shared store (`vv_shared` on, one rank with its window) against the private stream at the same
+      !! tile height: the same energy, iterations and amplitudes (bit for bit on a host build), the window closed after the
+      !! solve and a private (vv|P) left for the (T), whose E(T) is the private run's. One rank has no slab form, so the
+      !! run takes a private copy out of the window after its setups (`vv_settle`): the log says nothing here, the numbers
+      !! and the state are what is checked.
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: im
+      logical, intent(in) :: symmetric
+
+      type(trc_rccsd_state_t) :: priv, sh
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: st_p, st_s
+      real(dp) :: tol, d1, d2
+      character(len=:), allocatable :: label
+
+      call ensure_molecule(im)
+      if (.not. mol(im)%supported) return
+      label = trim(MOL_LABEL(im))//merge(", symmetric tau", ", general tau  ", symmetric)
+      tol = 0.0_dp
+#ifdef TRC_DEVICE
+      tol = TOL_AMPS
+#endif
+      call run_ccsd(im, symmetric, 3, 1, priv)
+      call run_ccsd(im, symmetric, 3, 1, sh, shared=1)
+      call check(error, .not. priv%result%refused .and. .not. sh%result%refused, label//": refused: "// &
+                 trim(priv%result%message)//trim(sh%result%message))
+      if (allocated(error)) return
+      call check(error, sh%result%vv_shared .and. .not. priv%result%vv_shared, label//": result%vv_shared says which ran")
+      if (allocated(error)) return
+      call check(error, .not. sh%ints%vv_store%is_open .and. allocated(sh%ints%b_vv) .and. sh%ints%vv_mapped, &
+                 label//": after the solve the window is closed and a private (vv|P) is mapped for the (T)")
+      if (allocated(error)) return
+      call check(error, sh%result%iterations == priv%result%iterations .and. sh%result%converged .eqv. priv%result%converged &
+                 .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= tol, label//": E_CCSD differs by "// &
+                 to_string(sh%result%e_ccsd - priv%result%e_ccsd, "es9.2")//", iterations "// &
+                 to_string(sh%result%iterations)//" against "//to_string(priv%result%iterations))
+      if (allocated(error)) return
+      d1 = maxval(abs(sh%amps%t1 - priv%amps%t1))
+      d2 = maxval(abs(sh%amps%t2 - priv%amps%t2))
+      call check(error, d1 <= tol .and. d2 <= tol, label//": amplitudes differ, t1 "//to_string(d1, "es9.2")//", t2 "// &
+                 to_string(d2, "es9.2"))
+      if (allocated(error)) return
+      if (symmetric) then
+         topts%use_device = .true.
+         topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+         call rccsd_triples_finish(priv, st_p, topts)
+         call rccsd_triples_finish(sh, st_s, topts)
+         call check(error, .not. st_p%has_error() .and. .not. st_s%has_error() .and. priv%result%has_triples .and. &
+                    sh%result%has_triples .and. abs(sh%result%e_t - priv%result%e_t) <= max(tol, 1.0e-14_dp*merge(1, 0, tol > 0.0_dp)) &
+                    , label//": (T) after the copy out of the window is the private run's: "// &
+                    to_string(sh%result%e_t - priv%result%e_t, "es9.2")//" "//st_p%get_message()//st_s%get_message())
+      end if
+      call priv%release()
+      call sh%release()
+   end subroutine compare_shared_runs
+
+   subroutine test_shared_refusals(error)
+      !! The shared store is the stream's host copy: asked for without the stream (here the option off, whatever the
+      !! environment's auto), without a communicator, or with a mode outside -1..1, the run is refused before any integral is
+      !! built, with the reason
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_state_t) :: state
+
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      call run_ccsd(1, .true., 0, -1, state, shared=1)
+      call check(error, state%result%refused .and. index(state%result%message, "stream on") > 0 .and. &
+                 index(state%result%message, "shared") > 0 .and. state%result%no == 0, &
+                 "shared on with the stream off is refused before the build, saying so: '"//trim(state%result%message)//"'")
+      call state%release()
+      if (allocated(error)) return
+      call run_ccsd(1, .true., 0, 1, state, shared=1, with_comm=.false.)
+      call check(error, state%result%refused .and. index(state%result%message, "communicator") > 0 .and. &
+                 state%result%no == 0, "shared on without a communicator is refused: '"//trim(state%result%message)//"'")
+      call state%release()
+      if (allocated(error)) return
+      call run_ccsd(1, .true., 0, 1, state, shared=2)
+      call check(error, state%result%refused .and. index(state%result%message, "vv_shared") > 0 .and. state%result%no == 0, &
+                 "opts%vv_shared 2 is refused: '"//trim(state%result%message)//"'")
+      call state%release()
+      if (allocated(error)) return
+      ! off, and auto on one rank, keep the private copy
+      call run_ccsd(1, .true., 0, 1, state, shared=-1)
+      call check(error, .not. state%result%refused .and. state%result%vv_stream_on .and. .not. state%result%vv_shared, &
+                 "shared off with the stream on runs private: '"//trim(state%result%message)//"'")
+      call state%release()
+      if (allocated(error)) return
+      call run_ccsd(1, .true., 0, 1, state, shared=0)
+      call check(error, .not. state%result%refused .and. .not. state%result%vv_shared, &
+                 "shared auto on one rank is private (several ranks only): '"//trim(state%result%message)//"'")
+      call state%release()
+   end subroutine test_shared_refusals
+
+   subroutine test_shared_after_open(error)
+      !! A device memory that passes the build's own check (its peak) and fails the setups refuses the run with the window
+      !! OPEN: it is closed on the way out, the state holds nothing, and the same state runs a correct solve afterwards
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_state_t) :: state, plain
+      integer :: nv, naux, no
+
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      no = mol(1)%nocc - MOL_NFROZEN(1)
+      nv = mol(1)%bas%nao_sph - mol(1)%nocc
+      naux = mol(1)%aux%nao_sph
+      call run_ccsd(1, .true., 0, 1, plain)
+      call run_ccsd(1, .true., 0, 1, state, shared=1, dev_cap=rccsd_ints_peak_bytes(mol(1)%bas, mol(1)%aux, mol(1)%aux%nao, no, &
+                                                                                   nv, rccsd_vvtile_rows(nv, naux, 0)))
+      call check(error, state%result%refused .and. state%result%no > 0 .and. state%ints%stamp == 0 .and. &
+                 .not. state%ints%vv_store%is_open .and. .not. state%ints%has_vv(), &
+                 "refused after the build with the window open, then closed and empty: '"//trim(state%result%message)//"'")
+      if (allocated(error)) return
+      call run_ccsd(1, .true., 0, 1, state, shared=1)
+      call check(error, .not. state%result%refused .and. state%result%vv_shared .and. state%result%converged .and. &
+                 abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ENERGY, &
+                 "the same state then runs a correct solve: '"//trim(state%result%message)//"'")
+      call state%release()
+      call plain%release()
+   end subroutine test_shared_after_open
+
+   subroutine test_store_line(error)
+      type(error_type), allocatable, intent(out) :: error
+      character(len=300) :: line
+
+      call rccsd_stream_describe_store(.true., 67000000000_int64, 4, line)
+      call check(error, index(line, "shared") > 0 .and. index(line, "67.000 GB") > 0 .and. index(line, "4 ranks") > 0 .and. &
+                 index(line, "node rank 0 owns") > 0, "the shared line names the size, the ranks and the owner: "//trim(line))
+      if (allocated(error)) return
+      call rccsd_stream_describe_store(.false., 67000000000_int64, 4, line)
+      call check(error, index(line, "private") > 0 .and. index(line, "67.000 GB") > 0 .and. index(line, "each rank") > 0, &
+                 "the private line: "//trim(line))
+   end subroutine test_store_line
+
+   subroutine test_shared_env_read(error)
+      type(error_type), allocatable, intent(out) :: error
+      integer :: mode, want
+      character(len=300) :: message
+      character(len=32) :: word
+      logical :: ok
+
+      call get_command_argument(2, word)
+      call rccsd_stream_parse(word, want, ok)
+      call rccsd_stream_shared_from_env(mode, message)
+      if (ok) then
+         call check(error, mode == want .and. len_trim(message) == 0, "the variable '"//trim(word)//"' is mode "// &
+                    to_string(want)//", read "//to_string(mode)//" '"//trim(message)//"'")
+      else
+         call check(error, mode == 0 .and. index(message, RCCSD_SHARED_ENV) > 0 .and. index(message, "on, off or auto") > 0, &
+                    "the bad value '"//trim(word)//"' is an error that names the variable and the words: '"//trim(message)//"'")
+      end if
+   end subroutine test_shared_env_read
+
+   subroutine test_shared_env_run(error)
+      !! A stream-on run under TERCO_RCCSD_VV_SHARED: a good word is the mode of an auto option (on: shared, off: private), a
+      !! bad one refuses the run before the integrals, and an explicit option is above it
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_state_t) :: state, explicit
+      integer :: want
+      logical :: ok
+      character(len=32) :: word
+
+      call get_command_argument(2, word)
+      call rccsd_stream_parse(word, want, ok)
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      call run_ccsd(1, .true., 0, 1, state, shared=0)
+      if (.not. ok) then
+         call check(error, state%result%refused .and. index(state%result%message, RCCSD_SHARED_ENV) > 0 .and. &
+                    state%result%no == 0, "a bad variable refuses the run before the integrals, naming it: '"// &
+                    trim(state%result%message)//"'")
+         call state%release()
+         return
+      end if
+      call check(error, .not. state%result%refused .and. state%result%vv_shared .eqv. (want == 1), &
+                 "the environment's '"//trim(word)//"' decides an auto run: shared "//to_string(state%result%vv_shared))
+      if (allocated(error)) then
+         call state%release()
+         return
+      end if
+      call run_ccsd(1, .true., 0, 1, explicit, shared=-1)
+      call check(error, .not. explicit%result%refused .and. .not. explicit%result%vv_shared, "an explicit off is above the variable")
+      call explicit%release()
+      call state%release()
+   end subroutine test_shared_env_run
+
+   function ensure_comm() result(comm)
+      !! The run's communicator: pic-mpi's world of this one process (the serial backend, or MPI started here)
+      type(comm_t) :: comm
+
+      if (.not. comm_ready) then
+         call pic_mpi_init()
+         run_comm = comm_world()
+         comm_ready = .true.
+      end if
+      comm = run_comm
+   end function ensure_comm
+
    subroutine ensure_molecule(im)
       integer, intent(in) :: im
 
@@ -753,6 +1174,11 @@ contains
          call mol(im)%bas%release()
       end do
       call la%release()
+      if (comm_ready) then
+         call run_comm%finalize()
+         call pic_mpi_finalize()
+         comm_ready = .false.
+      end if
    end subroutine release_fixture
 
 end module check_rccsd_vv_stream_suite
@@ -760,7 +1186,8 @@ end module check_rccsd_vv_stream_suite
 program check_rccsd_vv_stream
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite
-   use check_rccsd_vv_stream_suite, only: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, release_fixture
+   use check_rccsd_vv_stream_suite, only: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, &
+                                           collect_check_rccsd_vv_shared_env, release_fixture
    implicit none
    integer :: stat
    character(len=16) :: mode
@@ -770,6 +1197,8 @@ program check_rccsd_vv_stream
    call get_command_argument(1, mode)
    if (trim(mode) == "env") then
       call run_testsuite(collect_check_rccsd_vv_stream_env, error_unit, stat, parallel=.false.)
+   else if (trim(mode) == "envshared") then
+      call run_testsuite(collect_check_rccsd_vv_shared_env, error_unit, stat, parallel=.false.)
    else
       call run_testsuite(collect_check_rccsd_vv_stream, error_unit, stat, parallel=.false.)
    end if

@@ -159,8 +159,10 @@ module trc_rccsd_driver
    use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
-   use trc_rccsd_stream, only: trc_rccsd_stream_t, RCCSD_STREAM_ENV, rccsd_stream_from_env, rccsd_stream_decide, &
-                               rccsd_stream_describe
+   use trc_rccsd_stream, only: trc_rccsd_stream_t, RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, rccsd_stream_from_env, &
+                               rccsd_stream_shared_from_env, rccsd_stream_decide, rccsd_stream_describe, &
+                               rccsd_stream_describe_store
+   use trc_rccsd_vvstore, only: rccsd_vvstore_node_size
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
                             rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_min_ints, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
@@ -242,6 +244,12 @@ module trc_rccsd_driver
       !! device array is not read by it (trc_rccsd_stream). Auto streams where (vv|P) is more than a quarter of the free
       !! device memory. On needs the half form: an explicit assembled or direct form is refused. The environment variable
       !! TERCO_RCCSD_VV_STREAM stands in for 0
+      integer :: vv_shared = 0
+      !! 0 auto, 1 on, -1 off: the host copy of the streamed (vv|P) is ONE array per node, in an MPI shared-memory window the
+      !! ranks of the node map (trc_rccsd_vvstore), instead of a private copy on every rank. Auto shares it when the stream is on,
+      !! the run is over several ranks and some node has more than one of them. On needs the stream on and a communicator
+      !! (`has_comm`; one rank with the window is the single-process test path). The first rank's mode is the run's. The
+      !! environment variable TERCO_RCCSD_VV_SHARED stands in for 0
       type(trc_rccsd_stream_t) :: stream
       !! SET BY THE RUN, not by the caller: what `vv_stream` and the environment decided, and who (read by the log line)
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)
@@ -265,6 +273,7 @@ module trc_rccsd_driver
       logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
       logical :: vv_stream_on = .false.   !! the stream was decided on (on one rank, auto, the ladder may read the mapped array)
+      logical :: vv_shared = .false.     !! the host (vv|P) was the node's shared window during the build and the iterations
       logical :: vv_unmapped = .false.   !! (vv|P) was not on the device during the iterations: the slab form read its rows
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
@@ -316,7 +325,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 14
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 15
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -432,12 +441,16 @@ contains
          call agree_refusal(opts%comm, state%result)
          if (.not. state%result%refused) then
             call stream_agree(opts%comm, local)
-            call build_integrals(b, aux, pl, shared_cmo, shared_eps, local, la, state)
+            ! one host copy per node or one per rank: collective (the first rank's mode, and the node sizes when it is auto);
+            ! its refusals are functions of what is agreed above, the same on every rank, and the agreement below ends them
+            call shared_decide(local, multi, state%result)
+            if (.not. state%result%refused) call build_integrals(b, aux, pl, shared_cmo, shared_eps, local, la, state)
          end if
          call agree_refusal(opts%comm, state%result)
          agreed = state%result%refused
       else
          call stream_decide(b, aux, local, state%result)
+         if (.not. state%result%refused) call shared_decide(local, multi, state%result)
          if (.not. state%result%refused) call build_integrals(b, aux, pl, cmo, eps, local, la, state)
       end if
       call state%steps%step_off(la, RCCSD_ST_INTEGRALS, tc)
@@ -457,13 +470,20 @@ contains
          end if
       end if
       if (state%result%refused) then
-         ! a refusal from inside run_stages comes after the blocks were built: give them back, as the header promises
+         ! a refusal from inside run_stages comes after the blocks were built: give them back, as the header promises. Every
+         ! refusal over ranks is agreed, so every rank gets here and the release, collective over the node while the shared
+         ! (vv|P) window is open, is made by every rank of it
          call state%ints%release()
          if (.not. use_start) call state%amps%release()
       end if
       call work%release()
       call la%sync()
       state%result%vv_stream_on = local%stream%on .and. .not. state%result%refused
+      state%result%vv_shared = local%stream%shared .and. .not. state%result%refused
+      ! A shared (vv|P) becomes a private copy of every rank for the (T), which reads it whole on the device, and the window
+      ! is closed (collective over the node: every rank of a run that was not refused gets here). The tiled (T) reading its
+      ! tiles from the store is future work: until then the copy is the price of the (T).
+      if (.not. state%result%refused) call state%ints%unshare()
       ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
       ! reason in `ints%vv_why`, which the (T) refuses with, agreed over the ranks by its own agreement)
       if (.not. state%result%refused .and. allocated(state%ints%b_vv)) call state%ints%map_vv(remapped)
@@ -511,7 +531,7 @@ contains
 
       character(len=MESSAGE_LEN) :: text
       integer(int64) :: free
-      integer :: env_mode, nmo, naux
+      integer :: env_mode, shared_env, nmo, naux
       logical :: explicit_form
 
       if (opts%vv_stream < -1 .or. opts%vv_stream > 1) then
@@ -519,6 +539,15 @@ contains
          return
       end if
       call rccsd_stream_from_env(env_mode, text)
+      if (len_trim(text) > 0) then
+         call refuse(res, trim(text))
+         return
+      end if
+      if (opts%vv_shared < -1 .or. opts%vv_shared > 1) then
+         call refuse(res, "opts%vv_shared must be 0 (auto), 1 (on) or -1 (off)")
+         return
+      end if
+      call rccsd_stream_shared_from_env(shared_env, text)
       if (len_trim(text) > 0) then
          call refuse(res, trim(text))
          return
@@ -538,6 +567,49 @@ contains
       call stream_apply(opts)
    end subroutine stream_decide
 
+   subroutine shared_decide(opts, multi, res)
+      !! Whether the host (vv|P) of a streamed run is the node's one shared window (`opts%stream%shared`), after the stream is
+      !! decided and agreed. `opts%vv_shared`, else TERCO_RCCSD_VV_SHARED for auto; over ranks the FIRST rank's mode is
+      !! everyone's (one broadcast, so ranks given different options still make the same collective calls). Off: private.
+      !! On needs the stream and a communicator, and is refused with the reason otherwise (the same on every rank: the stream
+      !! is agreed and a communicator comes with several ranks). Auto: shared when the stream is on, the run is over several
+      !! ranks and some node has more than one of them (a split into the node communicators and one allreduce, collective).
+      !! Collective over `opts%comm` when `multi`.
+      type(trc_rccsd_options_t), intent(inout) :: opts
+      logical, intent(in) :: multi
+      type(trc_rccsd_result_t), intent(inout) :: res
+
+      character(len=MESSAGE_LEN) :: text
+      integer :: mode, env_mode
+      integer :: words(1)
+
+      opts%stream%shared = .false.
+      mode = opts%vv_shared
+      if (mode == 0) then
+         call rccsd_stream_shared_from_env(env_mode, text)
+         mode = env_mode
+      end if
+      if (multi) then
+         words = rccsd_mpi_control_words(opts%comm, [mode])
+         mode = words(1)
+      end if
+      if (mode < 0) return
+      if (mode > 0) then
+         if (.not. opts%stream%on) then
+            call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared, "//RCCSD_SHARED_ENV//") is the stream's "// &
+                        "host copy: it needs the (vv|P) stream on (--cc-vv-stream on)")
+         else if (.not. opts%has_comm) then
+            call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared, "//RCCSD_SHARED_ENV//") needs a "// &
+                        "communicator (one rank with the window is a run given its own)")
+         else
+            opts%stream%shared = .true.
+         end if
+         return
+      end if
+      if (.not. (opts%stream%on .and. multi)) return
+      opts%stream%shared = rccsd_vvstore_node_size(opts%comm) > 1
+   end subroutine shared_decide
+
    subroutine stream_place(opts, state, multi)
       !! After a streamed build, before any setup sizes anything. Two branches, the same on every rank:
       !!  - (vv|P) fits on the device of EVERY rank (each rank's own fit, then the minimum over the ranks): it is mapped now,
@@ -547,6 +619,7 @@ contains
       !!  - it does not fit on some rank: it is NOT mapped, the setups are sized without it, and the run needs the slab form,
       !!    which reads rows of it from the host (`vv_settle` refuses, agreed, where the slab form is not available).
       !! Collective over the ranks when `multi`. `opts%vv_free_cap` stands in for the free device memory of the fit test.
+      !! With the host (vv|P) in the node's shared window there is no array of the rank to map: only the fit is decided here.
       type(trc_rccsd_options_t), intent(inout) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(in) :: multi
@@ -555,10 +628,10 @@ contains
       integer(int64) :: free, need
       logical :: ok
 
-      if (state%ints%vv_mapped .or. .not. allocated(state%ints%b_vv)) return
+      if (state%ints%vv_mapped .or. .not. state%ints%has_vv()) return
       free = device_memory_free_bytes()
       if (opts%vv_free_cap > 0) free = opts%vv_free_cap
-      need = 8_int64*size(state%ints%b_vv, kind=int64)
+      need = 8_int64*state%ints%vv_elements()
       fit(1) = merge(1_int32, 0_int32, free <= 0 .or. need <= free)
       if (multi) call rccsd_mpi_min_ints(opts%comm, fit)
       opts%stream%fits = fit(1) == 1
@@ -569,6 +642,9 @@ contains
          end if
          return
       end if
+      ! The node's shared window has no array of this rank to map: the fit is all it decides here (a run without the slab form
+      ! then copies the window out and maps the copy after the setups, `vv_settle`)
+      if (state%ints%vv_store%is_open) return
       call state%ints%map_vv(ok)
       if (.not. ok) call refuse(state%result, "the (vv|P) stream could not map (vv|P) before the setups: "// &
                                 trim(state%ints%vv_why))
@@ -672,7 +748,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%slab_amps), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_streamed), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_unmapped), &
-                                                  merge(1.0_dp, 0.0_dp, res%vv_stream_on)]
+                                                  merge(1.0_dp, 0.0_dp, res%vv_stream_on), &
+                                                  merge(1.0_dp, 0.0_dp, res%vv_shared)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -710,6 +787,7 @@ contains
       res%vv_streamed = f(12) > 0.5_dp
       res%vv_unmapped = f(13) > 0.5_dp
       res%vv_stream_on = f(14) > 0.5_dp
+      res%vv_shared = f(15) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -814,8 +892,14 @@ contains
       type(trc_rccsd_state_t), intent(inout) :: state
 
       type(trc_rccsd_ints_options_t) :: bopts
+      character(len=200) :: line
 
-      if (.not. options_ok(opts, state%result)) return
+      ! A shared build is collective: a rank refused by its options still calls it, with the refusal, so that every rank is in
+      ! the agreement that comes before the window is opened (the build refuses on all of them)
+      if (.not. options_ok(opts, state%result)) then
+         if (.not. opts%stream%shared) return
+         bopts%refused = state%result%message
+      end if
       bopts%nalpha = opts%nocc
       bopts%nbeta = merge(opts%nocc, opts%nbeta, opts%nbeta < 0)
       bopts%nfrozen = opts%nfrozen
@@ -823,6 +907,8 @@ contains
       bopts%has_ecp = opts%has_ecp
       bopts%vv_stream = opts%stream%on
       bopts%vv_tile = opts%ladder%c_tile
+      bopts%vv_shared = opts%stream%shared
+      if (opts%has_comm) bopts%comm = opts%comm
       call state%ints%build(b, aux, pl, cmo, eps, la, bopts)
       if (state%ints%status%has_error()) then
          call refuse(state%result, state%ints%status%get_message())
@@ -833,6 +919,11 @@ contains
       state%result%naux = state%ints%naux
       state%result%nfrozen = state%ints%nfrozen
       if (opts%verbose) call log_header(state%result, opts)
+      if (opts%verbose .and. opts%stream%on) then
+         call rccsd_stream_describe_store(opts%stream%shared, 8_int64*state%ints%nv*state%ints%nv*state%ints%naux, &
+                                          state%ints%vv_store%node_size, line)
+         call global_logger%info(trim(line))
+      end if
    end subroutine build_integrals
 
    subroutine run_stages(opts, la, state, work, use_start)
@@ -870,11 +961,16 @@ contains
       !! it fits). With the slab form (`slab`, committed on every rank) the rows of it are `vv_rows` and the whole array
       !! comes off the device. Without it, the readers of the whole array need it: a run that mapped it keeps it (only
       !! the ladder streams, which the log says), and a run that could not refuses, agreed by the caller's next agreement,
-      !! saying that it does not fit and why the slab form is not there (`why`). A run that did not stream: nothing to do.
+      !! saying that it does not fit and why the slab form is not there (`why`). A run whose host (vv|P) is the node's shared
+      !! window has no array to map: without the slab form it copies the window out into a private array, closes it (collective
+      !! over the node, every rank gets here with the same `slab`) and maps that where it fits, else refuses the same way.
+      !! A run that did not stream: nothing to do.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(in) :: slab
       character(len=*), intent(in) :: why
+
+      logical :: ok
 
       if (.not. opts%stream%on) return
       if (slab) then
@@ -882,6 +978,23 @@ contains
          if (opts%verbose) then
             call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array is off the device "// &
                                     "during the iterations")
+         end if
+      else if (state%ints%vv_store%is_open .and. .not. opts%stream%fits) then
+         call refuse(state%result, "(vv|P) does not fit on the device and the slab form is not available: "//why)
+      else if (state%ints%vv_store%is_open) then
+         ! The readers of the whole array need a private copy on the device, and the shared window held none before the setups
+         ! counted the free memory: copy it out (collective over the node: every rank reaches here with the same `slab`), close
+         ! the window and map the copy where it fits. Else the run is refused, agreed by the caller's next agreement.
+         call state%ints%unshare()
+         call state%ints%map_vv(ok)
+         if (ok .and. allocated(state%ints%b_vv)) then
+            if (opts%verbose) then
+               call global_logger%info("  rccsd: this run has no slab form ("//why//"), so (vv|P) is copied out of the "// &
+                                       "shared window and stays on the device")
+            end if
+         else
+            call refuse(state%result, "(vv|P) cannot be mapped for a run without the slab form ("//why//"): "// &
+                        trim(state%ints%vv_why)//"; --cc-vv-shared off keeps a private copy mapped from the start")
          end if
       else if (state%ints%vv_mapped) then
          if (opts%verbose) then

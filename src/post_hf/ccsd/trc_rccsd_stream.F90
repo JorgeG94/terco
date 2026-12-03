@@ -19,10 +19,13 @@ module trc_rccsd_stream
    private
 
    public :: rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, rccsd_stream_describe
-   public :: RCCSD_STREAM_ENV
+   public :: rccsd_stream_shared_from_env, rccsd_stream_describe_store
+   public :: RCCSD_STREAM_ENV, RCCSD_SHARED_ENV
    public :: trc_rccsd_stream_t
 
    character(len=*), parameter :: RCCSD_STREAM_ENV = "TERCO_RCCSD_VV_STREAM"
+   character(len=*), parameter :: RCCSD_SHARED_ENV = "TERCO_RCCSD_VV_SHARED"
+   !! the same words as the stream's, for the one host copy per node (`opts%vv_shared`, trc_rccsd_vvstore)
    real(dp), parameter :: STREAM_FREE_FRACTION = 0.25_dp
 
    type :: trc_rccsd_stream_t
@@ -33,6 +36,7 @@ module trc_rccsd_stream
       integer(int64) :: vvp_bytes = 0  !! 8 v^2 naux
       logical :: form_auto = .false.   !! the stream turned an AUTO ladder form into the half one (`stream_apply` of the driver)
       logical :: fits = .true.         !! (vv|P) fits on the device of every rank (agreed before the setups)
+      logical :: shared = .false.      !! the host copy of (vv|P) is the node's one window (`shared_decide` of the driver)
    end type trc_rccsd_stream_t
 
 contains
@@ -73,6 +77,24 @@ contains
       integer, intent(out) :: mode
       character(len=*), intent(out) :: message
 
+      call read_mode_env(RCCSD_STREAM_ENV, mode, message)
+   end subroutine rccsd_stream_from_env
+
+   subroutine rccsd_stream_shared_from_env(mode, message)
+      !! As `rccsd_stream_from_env` for TERCO_RCCSD_VV_SHARED, the mode of the one host copy of (vv|P) per node
+      integer, intent(out) :: mode
+      character(len=*), intent(out) :: message
+
+      call read_mode_env(RCCSD_SHARED_ENV, mode, message)
+   end subroutine rccsd_stream_shared_from_env
+
+   subroutine read_mode_env(name, mode, message)
+      !! The mode the environment variable `name` asks for: on (1), off (-1) or auto (0, also when it is unset or empty);
+      !! `message` is blank, or says why the value is none of them
+      character(len=*), intent(in) :: name
+      integer, intent(out) :: mode
+      character(len=*), intent(out) :: message
+
       character(len=64) :: value
       integer :: n, st
       logical :: ok
@@ -80,10 +102,10 @@ contains
       mode = 0
       message = ""
       value = ""
-      call get_environment_variable(RCCSD_STREAM_ENV, value, n, st)
+      call get_environment_variable(name, value, n, st)
       ! st -1: the value is longer than the buffer and was cut: never read it as a shorter word
       if (st == -1 .or. n > len(value)) then
-         message = RCCSD_STREAM_ENV//" is longer than any value it takes: it must be on, off or auto"
+         message = name//" is longer than any value it takes: it must be on, off or auto"
          return
       end if
       if (st /= 0 .or. n < 1) return
@@ -91,9 +113,9 @@ contains
       call rccsd_stream_parse(value(1:n), mode, ok)
       if (.not. ok) then
          mode = 0
-         message = RCCSD_STREAM_ENV//" is '"//trim(adjustl(value))//"': it must be on, off or auto"
+         message = name//" is '"//trim(adjustl(value))//"': it must be on, off or auto"
       end if
-   end subroutine rccsd_stream_from_env
+   end subroutine read_mode_env
 
    pure subroutine rccsd_stream_decide(requested, env_mode, nv, naux, free_bytes, explicit_form, decided)
       !! The decision on this rank. `requested` is `opts%vv_stream`, `env_mode` the environment's (both 0 auto, 1 on, -1
@@ -163,5 +185,24 @@ contains
          text = "  rccsd: (vv|P) stream off ("//trim(who)//"): "//trim(gb)//" GB of (vv|P) is resident on the device"
       end if
    end subroutine rccsd_stream_describe
+
+   subroutine rccsd_stream_describe_store(shared, bytes, node_size, text)
+      !! The one log line of where the host (vv|P) lives, into the fixed-length `text`: one window per node, owned by its
+      !! first rank and mapped by all `node_size` of them, or a private copy on the host of every rank
+      logical, intent(in) :: shared
+      integer(int64), intent(in) :: bytes
+      integer, intent(in) :: node_size
+      character(len=*), intent(out) :: text
+
+      character(len=16) :: gb
+
+      gb = to_string(real(bytes, dp)/1.0e9_dp, "f0.3")
+      if (shared) then
+         text = "  rccsd: (vv|P) shared: "//trim(gb)//" GB in one MPI shared-memory window per node, mapped by the "// &
+                trim(to_string(node_size))//" ranks of this node (node rank 0 owns it)"
+      else
+         text = "  rccsd: (vv|P) private: "//trim(gb)//" GB on the host of each rank"
+      end if
+   end subroutine rccsd_stream_describe_store
 
 end module trc_rccsd_stream

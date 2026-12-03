@@ -70,6 +70,20 @@ module trc_rccsd_ints
    !! own rows (`rccsd_ints_keep_rows`, from the host copy while it is off), and maps it before the (T). Every reader of b_vv on
    !! the device calls `vv_check` and refuses, with that reason, when it is off.
    !!
+   !! SHARED (`vv_shared`, with `vv_stream`, over a communicator). The host (vv|P) is then the node's ONE array in an MPI
+   !! shared-memory window (`vv_store`, trc_rccsd_vvstore) and `b_vv` is not allocated: `has_vv`, `vv_elements` say whether and
+   !! how much (vv|P) the host holds. The build is COLLECTIVE over `opts%comm`, in this order on every rank: the local checks
+   !! and ONE agreement over all the ranks (a rank refused, or given a refusal by the caller in `opts%refused`, refuses every
+   !! rank with its text, before anything is opened); the open of the window (the node split, the allocation, the owner's
+   !! zero, a sync); the aux blocks, each block's (vv|P) columns made and written by node rank mod(block, node size) alone
+   !! (the others only do their own b_oo and b_ov); a sync; the triangular solve dealt over the node's ranks by tile of rows
+   !! (gather from the window, solve on the rank's device, scatter back: rows no other rank touches); a sync; and every rank
+   !! streams all the solved tiles once for its own (ij|ab). Each node builds its own complete copy, a node of one rank all
+   !! of it. The tile height does not depend on the rank count and the solve of a tile is the private build's, so the window
+   !! holds the private array's bits. Nothing after the open returns early, so no rank can be left in a sync. `release`
+   !! closes the window (collective over the node), and `unshare` turns it into a private `b_vv` (the (T) and the runs
+   !! without the slab form read the whole array on the device).
+   !!
    !! BUILD STAMP. Every successful `build` gives the type a new, nonzero `stamp`
    !! (`release` resets it to 0). A consumer that packs integral-only arrays once
    !! at its own `init` (the scratch types of trc_rccsd_inter and trc_rccsd_w)
@@ -93,7 +107,12 @@ module trc_rccsd_ints
    use trc_sph, only: sph_metric_cart_to_sph, sph_mo_to_cart, sph_aux3c_to_sph
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
-   use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows
+   use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows, rccsd_vvtile_runs
+   use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, &
+                                rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_runs, rccsd_vvstore_copy_out, &
+                                rccsd_vvstore_ovvv, rccsd_vvstore_elements, rccsd_vvstore_dims_ok
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
+   use pic_mpi_lib, only: comm_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use pic_strings, only: to_string
    implicit none
@@ -127,6 +146,14 @@ module trc_rccsd_ints
       !! (ij|ab) block per tile of rows c, the host array complete at the end (`vv_tile` rows a tile). b_vv is left on
       !! the host only: the driver maps it (`map_vv`) where the run needs it
       integer :: vv_tile = 0        !! rows c per tile of the streamed build; 0: as many as `rccsd_vvtile_rows` plans
+      logical :: vv_shared = .false.
+      !! with `vv_stream`: the host (vv|P) is the ONE copy of the node, in the shared-memory window of `ints%vv_store`, and
+      !! `ints%b_vv` is not allocated (see STREAMED BUILD, SHARED). The build is then COLLECTIVE over `comm`: every rank of it
+      !! calls it together, with the same sizes
+      type(comm_t) :: comm                   !! the run's communicator, read when `vv_shared`
+      character(len=RCCSD_MPI_TEXT_LEN) :: refused = ""
+      !! read when `vv_shared`: a refusal the caller already has on this rank (blank: none). The build then takes part in the
+      !! agreement every rank makes before the window is opened, and refuses on every rank with the lowest rank's text
    end type trc_rccsd_ints_options_t
 
    type :: trc_rccsd_ints_t
@@ -148,7 +175,8 @@ module trc_rccsd_ints
       real(dp), allocatable :: ovov(:, :, :, :)   !! (ia|jb)
       real(dp), allocatable :: b_oo(:, :)         !! (ij, P), i fastest
       real(dp), allocatable :: b_ov(:, :)         !! (ia, P), i fastest
-      real(dp), allocatable :: b_vv(:, :)         !! (ab, P), a fastest
+      real(dp), allocatable :: b_vv(:, :)         !! (ab, P), a fastest; NOT allocated while `vv_store` is open
+      type(trc_rccsd_vvstore_t) :: vv_store       !! the node's one host copy of (vv|P), open after a shared build
       real(dp), allocatable :: eps_o(:)           !! active occupied orbital energies
       real(dp), allocatable :: eps_v(:)           !! virtual orbital energies
       real(dp) :: seconds(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS) = 0.0_dp
@@ -161,6 +189,9 @@ module trc_rccsd_ints
       procedure :: map_vv => rccsd_ints_map_vv
       procedure :: unmap_vv => rccsd_ints_unmap_vv
       procedure :: vv_check => rccsd_ints_vv_check
+      procedure :: has_vv => rccsd_ints_has_vv
+      procedure :: vv_elements => rccsd_ints_vv_elements
+      procedure :: unshare => rccsd_ints_unshare
       procedure :: mp2_energy => rccsd_ints_mp2_energy
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
    end type trc_rccsd_ints_t
@@ -172,8 +203,9 @@ contains
       !! (`enter data create`, host and device): rows(x + nv (al-1), P) = b_vv(x + nv (c-1), P) with c the virtual of the slab's
       !! local column al (first block's, then second's), x all virtuals. b_vv is symmetric in its two virtuals, so these are
       !! also the rows c of b_vv: the slab form's W rows, T1 and Lvv terms read them and not the whole b_vv. `stat` is 0 when
-      !! it worked, else nothing is allocated or mapped: 1 no b_vv, 2 more than 2^31-1 elements (default-integer index), or
-      !! the `allocate` stat. A slab without columns allocates nothing. The caller checks the device memory (`device_memory_fits`).
+      !! it worked, else nothing is allocated or mapped: 1 no (vv|P) (`has_vv`), 2 more than 2^31-1 elements (default-integer
+      !! index), or the `allocate` stat. A slab without columns allocates nothing. The caller checks the device memory
+      !! (`device_memory_fits`).
       !!
       !! Filled on the device from the device b_vv by default: the host mirror of `rows` is then NOT written (its pages stay
       !! untouched; `update self` brings them if a test wants them). `from_host` true fills the host mirror from the HOST
@@ -187,8 +219,8 @@ contains
       integer, intent(out) :: stat
       logical, intent(in), optional :: from_host
 
-      integer :: nv, ncol, naux, nrun, k, p, p0, p1, pstep
-      integer :: vfirst(2), vcount(2), col0(2)
+      integer :: nv, ncol, naux, nrun, k, p0, p1, pstep
+      integer :: vfirst(2), vcount(2), col0(2), runs(3, 2)
       logical :: host
 
       stat = 0
@@ -199,7 +231,7 @@ contains
       if (ncol <= 0) return
       nv = ints%nv
       naux = ints%naux
-      if (.not. allocated(ints%b_vv)) then
+      if (.not. ints%has_vv()) then
          stat = 1
          return
       end if
@@ -215,12 +247,15 @@ contains
          return
       end if
       call sl%merged(nrun, vfirst, vcount, col0)
-      do p = 1, naux
-         do k = 1, nrun
-            rows(1 + nv*col0(k):nv*(col0(k) + vcount(k)), p) = &
-               ints%b_vv(1 + nv*(vfirst(k) - 1):nv*(vfirst(k) - 1 + vcount(k)), p)
-         end do
+      do k = 1, nrun
+         runs(:, k) = [vfirst(k), vcount(k), col0(k)]
       end do
+      ! the host source is the node's shared copy where there is one, else this rank's private array: one loop either way
+      if (ints%vv_store%is_open) then
+         call rccsd_vvstore_runs(ints%vv_store, nrun, runs, ncol, rows)
+      else
+         call rccsd_vvtile_runs(nv, naux, nrun, runs, ints%b_vv, ncol, rows)
+      end if
       pstep = max(1, int(1000000000_int64/(8_int64*nv*ncol)))
       do p0 = 1, naux, pstep
          p1 = min(naux, p0 + pstep - 1)
@@ -270,7 +305,8 @@ contains
    end function rows_item
 
    subroutine rccsd_ints_release(ints)
-      !! Frees the host and device copies; safe on a type that holds nothing
+      !! Frees the host and device copies; safe on a type that holds nothing. COLLECTIVE over the node communicator while the
+      !! shared (vv|P) store is open (`vv_store`): every rank of the node must call it, on every path that gets here.
       class(trc_rccsd_ints_t), intent(inout) :: ints
 
       if (allocated(ints%oooo)) then
@@ -303,6 +339,8 @@ contains
          end if
          deallocate (ints%b_vv)
       end if
+      ! COLLECTIVE over the node when the shared store is open (every rank of the node calls `release`); a no-op otherwise
+      call rccsd_vvstore_close(ints%vv_store)
       ints%vv_mapped = .true.
       if (allocated(ints%eps_o)) then
          !$acc exit data delete(ints%eps_o)
@@ -466,6 +504,53 @@ contains
       end if
    end subroutine rccsd_ints_check
 
+   subroutine build_precheck(b, aux, cmo, eps, opts, nct, status)
+      !! Everything `build` can refuse before it allocates or maps anything, on this rank: the inputs (`rccsd_ints_check`),
+      !! a shared store without the stream, a row of (vv|P) or a first extent above a default-integer index, and the build's
+      !! own device-memory check, the largest set of arrays it holds at once (a refusal leaves the type empty, as the others
+      !! do; the later stages check their own). `nct` is the rows c per tile of the streamed build (0 when it does not stream).
+      !! No collective call: a shared build agrees the outcome over the ranks itself, before the window is opened.
+      type(trc_basis_t), intent(in) :: b, aux
+      real(dp), intent(in) :: cmo(:, :), eps(:)
+      type(trc_rccsd_ints_options_t), intent(in) :: opts
+      integer, intent(out) :: nct
+      type(error_t), intent(inout) :: status
+
+      integer :: no, nv, naux
+      logical :: stream
+
+      nct = 0
+      call rccsd_ints_check(b, aux, cmo, eps, opts, status)
+      if (status%has_error()) return
+      no = opts%nalpha - opts%nfrozen
+      nv = merge(b%nao_sph, b%nao, b%spherical) - opts%nalpha
+      naux = merge(aux%nao_sph, aux%nao, aux%spherical)
+      stream = opts%vv_stream
+      if (opts%vv_shared .and. .not. stream) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_ints: the shared (vv|P) store is the streamed build's: vv_shared needs "// &
+                         "vv_stream")
+         return
+      end if
+      if (stream) then
+         if (int(nv, int64)*naux > int(huge(0_int32), int64)) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_ints: the streamed build needs a row of (vv|P) (v naux = "// &
+                            to_string(int(nv, int64)*naux)//" numbers) below 2^31-1 for the default-integer index")
+            return
+         end if
+         if (opts%vv_shared .and. .not. rccsd_vvstore_dims_ok(nv, naux)) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_ints: the shared (vv|P) store needs v^2 ("// &
+                            to_string(int(nv, int64)*nv)//") below 2^31-1 for the default-integer index")
+            return
+         end if
+         nct = rccsd_vvtile_rows(nv, naux, opts%vv_tile)
+      end if
+      if (.not. device_memory_fits(status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
+                                   to_string(nv)//", "//to_string(naux)//" auxiliary functions"// &
+                                   merge(", (vv|P) streamed in tiles of "//to_string(nct)//" rows", "", stream)//")", &
+                                   rccsd_ints_peak_bytes(b, aux, merge(opts%aux_block, aux%nao, opts%aux_block > 0), no, nv, &
+                                                         nct))) return
+   end subroutine build_precheck
+
    subroutine rccsd_ints_build(ints, b, aux, pl, cmo, eps, la, opts)
       !! Builds every block from the RHF orbitals. `cmo` (nmo, nmo) and `eps` (nmo) come from the SCF,
       !! occupied first, in the space of the basis (the SPHERICAL count for a spherical basis: no
@@ -487,38 +572,42 @@ contains
       type(timer_type) :: tc
       real(dp), allocatable :: xvv(:), vtile(:)
       integer :: nct, c0, nrow, npmax, npcmax
-      logical :: stream, mapped
+      logical :: stream, mapped, shared, failed, anyone, writer
+      integer :: iblock, itile
+      character(len=RCCSD_MPI_TEXT_LEN) :: text
       type(vv_block_t) :: aux_part
 
       call ints%release()
       call ints%status%clear()
       ledger_live = 0_int64
       ledger_peak = 0_int64
-      call rccsd_ints_check(b, aux, cmo, eps, opts, ints%status)
-      if (ints%status%has_error()) return
+      shared = opts%vv_shared
+      call build_precheck(b, aux, cmo, eps, opts, nct, ints%status)
+      if (shared) then
+         ! Every rank takes part in ONE agreement before the window is opened: a rank refused here (its memory, a row that
+         ! is too long, the caller's own refusal) makes every rank refuse with the lowest such rank's reason, so no rank is
+         ! left in the collective open. After it nothing below returns early.
+         failed = ints%status%has_error() .or. len_trim(opts%refused) > 0
+         text = ""
+         if (failed) text = trim(opts%refused)
+         if (ints%status%has_error()) text = ints%status%get_message()
+         if (failed .and. len_trim(text) == 0) text = "trc_rccsd_ints: the shared (vv|P) build was refused"
+         anyone = rccsd_mpi_agree_text(opts%comm, text, failed)
+         if (anyone) then
+            call ints%status%clear()
+            call ints%status%set(ERROR_VALIDATION, trim(text))
+            return
+         end if
+      else if (ints%status%has_error()) then
+         return
+      end if
       nalpha = opts%nalpha
       nfrozen = opts%nfrozen
-      ! The build's own device-memory check, the largest set of arrays it holds at once, before anything is allocated
-      ! or mapped (a refusal here leaves the type empty, as the others do); the later stages check their own
+      stream = opts%vv_stream
       no = nalpha - nfrozen
       nv = merge(b%nao_sph, b%nao, b%spherical) - nalpha
       nblk = aux%nao
       if (opts%aux_block > 0) nblk = opts%aux_block
-      stream = opts%vv_stream
-      nct = 0
-      if (stream) then
-         if (int(nv, int64)*merge(aux%nao_sph, aux%nao, aux%spherical) > int(huge(0_int32), int64)) then
-            call ints%status%set(ERROR_VALIDATION, "trc_rccsd_ints: the streamed build needs a row of (vv|P) (v naux = "// &
-                                 to_string(int(nv, int64)*merge(aux%nao_sph, aux%nao, aux%spherical))// &
-                                 " numbers) below 2^31-1 for the default-integer index")
-            return
-         end if
-         nct = rccsd_vvtile_rows(nv, merge(aux%nao_sph, aux%nao, aux%spherical), opts%vv_tile)
-      end if
-      if (.not. device_memory_fits(ints%status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
-                            to_string(nv)//", "//to_string(merge(aux%nao_sph, aux%nao, aux%spherical))//" auxiliary functions"// &
-                            merge(", (vv|P) streamed in tiles of "//to_string(nct)//" rows", "", stream)//")", &
-                            rccsd_ints_peak_bytes(b, aux, nblk, no, nv, nct))) return
 
       ! Nothing below can return early: every `enter data` has its `exit data`
       ! before the routine ends. The kernels and library calls stop the program
@@ -562,11 +651,18 @@ contains
          call ledger_add(8_int64*nao*nact)
       end if
 
-      allocate (ints%b_oo(no*no, naux), ints%b_ov(no*nv, naux), ints%b_vv(nv*nv, naux))
+      allocate (ints%b_oo(no*no, naux), ints%b_ov(no*nv, naux))
       ! Touch the host mirror before the closing `update self` writes it (why: at the rank-four blocks).
       ints%b_oo = 0.0_dp
       ints%b_ov = 0.0_dp
-      ints%b_vv = 0.0_dp
+      if (shared) then
+         ! the node's one host copy: collective (the node split, the window, the zero of its owner, one sync). Every rank
+         ! got here together, past the agreement above
+         call rccsd_vvstore_open(ints%vv_store, opts%comm, nv, naux)
+      else
+         allocate (ints%b_vv(nv*nv, naux))
+         ints%b_vv = 0.0_dp
+      end if
       if (stream) then
          ! b_vv stays on the host until the solve has made it: only b_oo and b_ov are on the device
          !$acc enter data create(ints%b_oo, ints%b_ov)
@@ -611,6 +707,7 @@ contains
          call ledger_add(8_int64*nv*nct*npmax)
       end if
       s0 = 1
+      iblock = 0
       do while (s0 <= aux%nshell)
          s1 = s0
          do ish = s0 + 1, aux%nshell
@@ -655,9 +752,15 @@ contains
          shape = trc_gemm_batch(no, nv, nao, np, lda=nact, ldb=nao, ldc=no, &
                                 sa=int(nact, int64)*nao, sb=0_int64, sc=int(no, int64)*nv)
          call la%gemm_batched(shape, half, cact(1, no + 1), ints%b_ov(1, p0))
-         if (stream) then
+         ! Over the ranks of a node the (vv|P) columns of block k are made and written by node rank mod(k, node size) alone:
+         ! the others have the half transform for their own b_oo and b_ov and nothing more to do for (vv|P)
+         writer = .true.
+         if (shared) writer = mod(iblock, ints%vv_store%node_size) == ints%vv_store%node_rank
+         if (stream .and. writer) then
             aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv))
             call stage_vv_block(ints, la, half, cact, xvv, aux_part)
+         else if (stream) then
+            continue
          else
             shape = trc_gemm_batch(nv, nv, nao, np, lda=nact, ldb=nao, ldc=nv, &
                                    sa=int(nact, int64)*nao, sb=0_int64, sc=int(nv, int64)*nv)
@@ -665,13 +768,16 @@ contains
          end if
          call piece_off(ints, la, RCCSD_ST_HALF, tc, rccsd_steps_gemm_flops(nact, nao*np, nao) + &
                         rccsd_steps_gemm_flops(no, no, nao, np) + rccsd_steps_gemm_flops(no, nv, nao, np) + &
-                        rccsd_steps_gemm_flops(nv, nv, nao, np))
+                        merge(rccsd_steps_gemm_flops(nv, nv, nao, np), 0_int64, writer))
          !$acc exit data delete(tens, half)
          deallocate (tens, half)
          call ledger_add(-8_int64*nao*nao*np - 8_int64*nact*nao*np)
          call aux_subset%release()
          s0 = s1 + 1
+         iblock = iblock + 1
       end do
+      ! every column of (vv|P) is in the window: the writers' stores are published to the whole node (collective over it)
+      if (shared) call rccsd_vvstore_sync(ints%vv_store)
       !$acc exit data delete(cact)
       deallocate (cact)
       call ledger_add(-8_int64*nao*nact)
@@ -711,22 +817,55 @@ contains
          allocate (vtile(int(nv, int64)*nct*naux))
          !$acc enter data create(vtile)
          call ledger_add(8_int64*nv*nct*naux)
-         do c0 = 1, nv, nct
-            nrow = min(nct, nv - c0 + 1)
-            call rccsd_vvtile_gather(nv, nrow, c0, naux, ints%b_vv, vtile)
-            call la%sync()
-            !$acc update device(vtile(1:nv*nrow*naux))
-            call piece_on(la, RCCSD_ST_TRSM, tc)
-            call la%trsm("R", "L", "T", nv*nrow, naux, 1.0_dp, jm, naux, vtile, nv*nrow)
-            call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(nv*nrow, naux))
-            call piece_on(la, RCCSD_ST_BLOCKS, tc)
-            ! oovv(:,:,:,c0:c1) = B_oo tile^T: the columns c0..c1 of the (o o, v v) matrix are these rows
-            call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
-                         ints%oovv(1, 1, 1, c0), no*no)
-            call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
-            !$acc update self(vtile(1:nv*nrow*naux))
-            call rccsd_vvtile_scatter(nv, nrow, c0, 1, naux, naux, vtile, ints%b_vv)
-         end do
+         if (shared) then
+            ! The solve is dealt over the ranks of the node by tile (row independent: each tile is gathered from the window,
+            ! solved on this rank's device and scattered back, rows no other rank touches), published, and then every rank
+            ! streams ALL the solved tiles once for its own oovv. The tile height and the BLAS are the private build's, so
+            ! the window holds the same bits as the private array would
+            itile = 0
+            do c0 = 1, nv, nct
+               nrow = min(nct, nv - c0 + 1)
+               if (mod(itile, ints%vv_store%node_size) == ints%vv_store%node_rank) then
+                  call rccsd_vvstore_gather(ints%vv_store, nrow, c0, vtile)
+                  call la%sync()
+                  !$acc update device(vtile(1:nv*nrow*naux))
+                  call piece_on(la, RCCSD_ST_TRSM, tc)
+                  call la%trsm("R", "L", "T", nv*nrow, naux, 1.0_dp, jm, naux, vtile, nv*nrow)
+                  call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(nv*nrow, naux))
+                  !$acc update self(vtile(1:nv*nrow*naux))
+                  call rccsd_vvstore_scatter(ints%vv_store, nrow, c0, 1, naux, vtile)
+               end if
+               itile = itile + 1
+            end do
+            call rccsd_vvstore_sync(ints%vv_store)
+            do c0 = 1, nv, nct
+               nrow = min(nct, nv - c0 + 1)
+               call rccsd_vvstore_gather(ints%vv_store, nrow, c0, vtile)
+               call la%sync()
+               !$acc update device(vtile(1:nv*nrow*naux))
+               call piece_on(la, RCCSD_ST_BLOCKS, tc)
+               call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
+                            ints%oovv(1, 1, 1, c0), no*no)
+               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
+            end do
+         else
+            do c0 = 1, nv, nct
+               nrow = min(nct, nv - c0 + 1)
+               call rccsd_vvtile_gather(nv, nrow, c0, naux, ints%b_vv, vtile)
+               call la%sync()
+               !$acc update device(vtile(1:nv*nrow*naux))
+               call piece_on(la, RCCSD_ST_TRSM, tc)
+               call la%trsm("R", "L", "T", nv*nrow, naux, 1.0_dp, jm, naux, vtile, nv*nrow)
+               call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(nv*nrow, naux))
+               call piece_on(la, RCCSD_ST_BLOCKS, tc)
+               ! oovv(:,:,:,c0:c1) = B_oo tile^T: the columns c0..c1 of the (o o, v v) matrix are these rows
+               call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
+                            ints%oovv(1, 1, 1, c0), no*no)
+               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
+               !$acc update self(vtile(1:nv*nrow*naux))
+               call rccsd_vvtile_scatter(nv, nrow, c0, 1, naux, naux, vtile, ints%b_vv)
+            end do
+         end if
          !$acc exit data delete(vtile)
          deallocate (vtile)
          call ledger_add(-8_int64*nv*nct*naux)
@@ -760,7 +899,12 @@ contains
       ints%stamp = build_counter
       ! A streamed build leaves b_vv on the host only: the driver maps it (`map_vv`) for the runs whose iterations read it
       ! whole and leaves it off the device where they do not; `vv_why` is what a device reader that finds it so says.
-      if (stream) ints%vv_why = "the streamed (vv|P) is kept on the host: it is mapped only for the readers that need it whole"
+      if (shared) then
+         ints%vv_why = "the streamed (vv|P) is kept in the node's shared host window: a private copy is mapped only for "// &
+                       "the readers that need it whole"
+      else if (stream) then
+         ints%vv_why = "the streamed (vv|P) is kept on the host: it is mapped only for the readers that need it whole"
+      end if
    end subroutine rccsd_ints_build
 
    subroutine rccsd_ints_map_vv(ints, ok)
@@ -794,6 +938,53 @@ contains
       ints%vv_mapped = .false.
       ints%vv_why = "the (vv|P) array was taken off the device (unmap_vv)"
    end subroutine rccsd_ints_unmap_vv
+
+   function rccsd_ints_has_vv(ints) result(has)
+      !! (vv|P) is held on the host: as this rank's private `b_vv` or in the node's shared window (`vv_store`)
+      class(trc_rccsd_ints_t), intent(in) :: ints
+      logical :: has
+
+      has = allocated(ints%b_vv) .or. ints%vv_store%is_open
+   end function rccsd_ints_has_vv
+
+   function rccsd_ints_vv_elements(ints) result(n)
+      !! The number of doubles of the host (vv|P), wherever it is held (0 when there is none)
+      class(trc_rccsd_ints_t), intent(in) :: ints
+      integer(int64) :: n
+
+      n = 0_int64
+      if (allocated(ints%b_vv)) then
+         n = size(ints%b_vv, kind=int64)
+      else if (ints%vv_store%is_open) then
+         n = rccsd_vvstore_elements(ints%nv, ints%naux)
+      end if
+   end function rccsd_ints_vv_elements
+
+   subroutine rccsd_ints_unshare(ints)
+      !! A shared (vv|P) becomes this rank's private `b_vv` (allocated, filled from the window) and the window is closed:
+      !! what the readers of the whole array on the device (the (T), a run without the slab form) need. `b_vv` is left
+      !! unallocated, `vv_mapped` false and `vv_why` saying so, where the host has no room for a private copy (the (T) refuses
+      !! with that reason); the window is closed either way. COLLECTIVE over the node while the window is open, a no-op
+      !! when it is not: every rank of the node calls it.
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+
+      integer :: nv, naux, st
+
+      if (.not. ints%vv_store%is_open) return
+      nv = ints%nv
+      naux = ints%naux
+      allocate (ints%b_vv(nv*nv, naux), stat=st)
+      if (st == 0) then
+         call rccsd_vvstore_copy_out(ints%vv_store, ints%b_vv)
+         ints%vv_why = "the (vv|P) array was copied out of the node's shared window and is not mapped yet"
+      else
+         if (allocated(ints%b_vv)) deallocate (ints%b_vv)
+         ints%vv_why = "the host has no room for a private copy of (vv|P) ("//to_string(8.0e-9_dp*real(nv, dp)*nv*naux, "f0.2")// &
+                       " GB) beside the node's shared one"
+      end if
+      ints%vv_mapped = .false.
+      call rccsd_vvstore_close(ints%vv_store)
+   end subroutine rccsd_ints_unshare
 
    function rccsd_ints_vv_check(ints, who, status) result(ok)
       !! True when b_vv is on the device. Otherwise false and `status` says, naming `who`, that a device reader met it off the
@@ -861,8 +1052,9 @@ contains
    subroutine stage_vv_block(ints, la, half, cact, xvv, aux_part)
       !! The (vv|P) columns of one block of auxiliary functions, a tile of rows c at a time: a strided batch over P into the
       !! staging array `xvv` (packed (nv nrow, np)), then `update self` and a host copy into the block's columns of
-      !! `ints%b_vv`. The device holds a tile, never the whole of b_vv. The arrays are explicit-shape: the GEMM wants the
-      !! mapped arrays themselves.
+      !! `ints%b_vv` or, over the ranks of a node, into the shared window (`ints%vv_store`: only this rank writes these columns).
+      !! The device holds a tile, never the whole of b_vv. The arrays are explicit-shape: the GEMM wants the mapped arrays
+      !! themselves.
       type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_linalg_t), intent(in) :: la
       type(vv_block_t), intent(in) :: aux_part
@@ -880,7 +1072,11 @@ contains
          call la%gemm_batched(shape, half(aux_part%no + 1, 1, 1), cact(1, aux_part%no + c0), xvv)
          call la%sync()
          !$acc update self(xvv(1:nv*nrow*aux_part%np))
-         call rccsd_vvtile_scatter(nv, nrow, c0, aux_part%p0, aux_part%np, ints%naux, xvv, ints%b_vv)
+         if (ints%vv_store%is_open) then
+            call rccsd_vvstore_scatter(ints%vv_store, nrow, c0, aux_part%p0, aux_part%np, xvv)
+         else
+            call rccsd_vvtile_scatter(nv, nrow, c0, aux_part%p0, aux_part%np, ints%naux, xvv, ints%b_vv)
+         end if
       end do
    end subroutine stage_vv_block
 
@@ -900,7 +1096,13 @@ contains
 
       nov = ints%no*ints%nv
       nv2 = ints%nv*ints%nv
-      if (present(la) .and. .not. ints%vv_mapped) then
+      if (ints%vv_store%is_open) then
+         ! the host (vv|P) is the node's shared one: the host GEMM reads it from the window, and a device caller gets the result
+         call rccsd_vvstore_ovvv(ints%vv_store, nov, ints%b_ov, ovvv)
+         if (present(la)) then
+            !$acc update device(ovvv)
+         end if
+      else if (present(la) .and. .not. ints%vv_mapped) then
          ! b_vv is off the device: the host fills the host copy of the caller's array, which is then sent
          call pic_gemm_x("N", "T", nov, nv2, ints%naux, 1.0_dp, ints%b_ov, nov, ints%b_vv, nv2, 0.0_dp, ovvv, nov)
          !$acc update device(ovvv)

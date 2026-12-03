@@ -78,6 +78,8 @@ module rccsd_mpi_cases
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap
+   use trc_rccsd_ints, only: rccsd_ints_peak_bytes
+   use trc_rccsd_vvtile, only: rccsd_vvtile_rows
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
    use trc_rccsd_dist, only: rccsd_dist_amps
@@ -91,7 +93,7 @@ module rccsd_mpi_cases
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
    private
-   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case
+   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case
 
    ! Mirrors of constants defined in the single-rank checks (test programs cannot share them without a module of their
    ! own): TOL_CORR, TOL_T, TOL_TOTAL are check_capi_rccsd's; TOL_TRIPLES is check_rccsd_triples' TOL_IJK_TILE.
@@ -1469,6 +1471,191 @@ contains
       call bas%release()
    end subroutine stream_place_case
 
+   subroutine shared_case(comm, im, ok)
+      !! The shared store of (vv|P) over the ranks (`opts%vv_shared` on, forced, over any rank count: one rank is the one-rank
+      !! window). Against the PRIVATE streamed run (shared off, the same tile heights): the same energy and iterations and, on a
+      !! host build, the same bits in E_CCSD, the amplitudes and E(T) (the per-tile solve is row independent, so the window
+      !! holds the private array's numbers, and the ranks read their tiles and rows from it). Against the unforced run: E_CCSD
+      !! to TOL_ONE_RANK_E. Every rank reports the run shared and has its window closed after the solve with a private (vv|P)
+      !! left for the (T). AUTO is shared exactly over several ranks (all of them are on this node). With no slab form
+      !! (DIIS length 1) the run copies the array out of the window and maps it after its setups, the same energy.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: plain, priv, sh
+      type(trc_rccsd_options_t) :: opts
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: st_p, st_s
+      integer, allocatable :: zint(:)
+      integer :: nocc, nranks
+      logical :: supported, good
+      real(dp) :: gap, tol_amp, tol_e
+
+      nranks = comm%size()
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      tol_amp = 0.0_dp
+      tol_e = 0.0_dp
+#ifdef TRC_DEVICE
+      tol_amp = TOL_ONE_RANK_AMP
+      tol_e = TOL_ONE_RANK_E
+#endif
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+      opts%vv_stream = 1
+      opts%vv_shared = -1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, priv)
+      opts%vv_shared = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
+      good = priv%result%converged .and. sh%result%converged .and. sh%result%vv_shared .and. .not. priv%result%vv_shared .and. &
+             sh%result%vv_stream_on .and. .not. sh%ints%vv_store%is_open .and. allocated(sh%ints%b_vv) .and. &
+             sh%result%iterations == priv%result%iterations .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= tol_e
+      good = all_ranks(comm, good)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store forced: shared on every rank, the window closed after the "// &
+         "solve, the private stream's energy: ", good
+      ok = ok .and. good
+      good = all_ranks(comm, abs(sh%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E .and. &
+                       sh%result%iterations == plain%result%iterations)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store forced: the unforced energy to 1e-14: ", good
+      ok = ok .and. good
+      call sh%amps%pull()
+      call priv%amps%pull()
+      gap = max(maxval(abs(sh%amps%t1 - priv%amps%t1)), maxval(abs(sh%amps%t2 - priv%amps%t2)))
+      good = all_ranks(comm, gap <= tol_amp)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store forced: the private stream's amplitudes (bitwise on a host build): "// &
+         "", good
+      ok = ok .and. good
+      call rccsd_triples_finish(priv, st_p, topts)
+      call rccsd_triples_finish(sh, st_s, topts)
+      good = all_ranks(comm, .not. st_p%has_error() .and. .not. st_s%has_error() .and. sh%result%has_triples .and. &
+                       abs(sh%result%e_t - priv%result%e_t) <= max(tol_amp, 0.0_dp))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store forced: E(T) after the copy out of the window is the private "// &
+         "stream's: ", good
+      ok = ok .and. good
+      call plain%release()
+      call priv%release()
+      call sh%release()
+      ! auto: shared exactly over several ranks (they share this node)
+      opts%vv_shared = 0
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
+      good = all_ranks(comm, sh%result%converged .and. (sh%result%vv_shared .eqv. (nranks > 1)))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store auto: shared exactly over several ranks: ", good
+      ok = ok .and. good
+      call sh%release()
+      ! no slab form (DIIS 1): the array is copied out of the window and mapped after the setups
+      opts%diis_size = 1
+      opts%vv_shared = -1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, priv)
+      opts%vv_shared = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
+      good = all_ranks(comm, sh%result%converged .and. sh%result%vv_shared .and. .not. sh%result%vv_unmapped .and. &
+                       .not. sh%ints%vv_store%is_open .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= TOL_ONE_RANK_E)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store, no slab form (DIIS 1): copied out of the window and mapped, "// &
+         "the private stream's energy: ", good
+      ok = ok .and. good
+      call priv%release()
+      call sh%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine shared_case
+
+   subroutine shared_fail_case(comm, im, ok)
+      !! The refusals of the shared store, which must end on every rank with the window closed and without a rank left in a
+      !! collective call (ctest's timeout): a decision refused on every rank before anything (shared on, the stream off); ONE
+      !! rank refused locally BEFORE the window is opened (its device memory too small for the build: the agreement inside the
+      !! build refuses every rank, with that rank's text, and nothing is opened); a refusal AFTER the window is open (a device
+      !! memory that passes the build and fails the setups, on every rank and on the last rank only): the window is closed on
+      !! every rank, the state holds nothing, and the same state then runs a correct shared solve.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: state, plain
+      type(trc_rccsd_options_t) :: opts
+      integer, allocatable :: zint(:)
+      integer :: nocc, rank, nranks, nv, no, naux, k
+      logical :: supported, good
+
+      rank = comm%rank()
+      nranks = comm%size()
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      no = nocc - MOL_NFROZEN(im)
+      nv = bas%nao_sph - nocc
+      naux = aux%nao_sph
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      opts%vv_stream = 1
+      opts%vv_shared = -1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+      ! shared on, the stream off: refused on every rank before the integrals
+      opts%vv_stream = -1
+      opts%vv_shared = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. .not. state%ints%vv_store%is_open) .and. &
+             has_text(comm, state%result%message, "stream")
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail shared a, shared on with the stream off: refused on every rank before "// &
+         "the integrals: ", good
+      ok = ok .and. good
+      call state%release()
+      ! one rank without the memory for the build: refused BEFORE the window opens, on every rank, with its text
+      opts%vv_stream = 1
+      opts%vv_shared = 1
+      do k = 1, 2
+         opts%device_free_cap = 0_int64
+         if (rank == merge(nranks - 1, 0, k == 1)) opts%device_free_cap = 1000_int64
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. state%ints%stamp == 0 .and. &
+                          .not. state%ints%vv_store%is_open) .and. has_text(comm, state%result%message, "device memory")
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared b", k, ", one rank without the memory for the build: refused "// &
+            "before the window opens, on every rank, with the reason: ", good
+         ok = ok .and. good
+         call state%release()
+      end do
+      opts%device_free_cap = 0_int64
+      ! after the window is open: the memory that passes the build's own check and fails the setups
+      do k = 1, 2
+         opts%device_free_cap = 0_int64
+         if (k == 1 .or. rank == nranks - 1) then
+            opts%device_free_cap = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, rccsd_vvtile_rows(nv, naux, 0))
+         end if
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%refused .and. state%result%no > 0 .and. state%ints%stamp == 0 .and. &
+                          .not. state%ints%vv_store%is_open .and. .not. state%ints%has_vv())
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared c", k, ", refused after the build with the window open "// &
+            "(every rank, then the last only): the window is closed on every rank, the state empty: ", good
+         ok = ok .and. good
+         opts%device_free_cap = 0_int64
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%converged .and. state%result%vv_shared .and. &
+                          abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E)
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared c", k, ", and the same state then runs a correct shared solve: ", good
+         ok = ok .and. good
+         call state%release()
+      end do
+      call plain%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine shared_fail_case
+
    function has_text(comm, message, text) result(everywhere)
       !! True when `message` contains `text` on every rank; collective
       type(comm_t), intent(in) :: comm
@@ -1719,6 +1906,7 @@ contains
       call state%release()
 
       call stream_place_case(comm, im, ok)
+      call shared_fail_case(comm, im, ok)
 
       ! 3. converged state, then the (T) refusals
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
@@ -1789,7 +1977,7 @@ program rccsd_mpi
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_api, only: trc_bind_device
    use rccsd_test_support, only: NMOL
-   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case
+   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case
    implicit none
 
    type(comm_t) :: comm
@@ -1815,6 +2003,7 @@ program rccsd_mpi
       call skew_start_case(comm, 1, ok)
       call prefix_case(comm, 1, ok)
       call diis_case(comm, 1, ok)
+      call shared_case(comm, 1, ok)
       call tiny_case(comm, ok)
    end if
    if (comm%rank() == 0) print "(a)", merge("rccsd_mpi: PASS", "rccsd_mpi: FAIL", ok)

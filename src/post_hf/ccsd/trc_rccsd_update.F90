@@ -437,7 +437,7 @@ contains
       if (present(ladder_options)) this%lopts = ladder_options
       this%may_lend = .true.
       if (present(lend)) this%may_lend = lend
-      if (.not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. ints%stamp == 0) then
+      if (.not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. ints%stamp == 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the integral blocks are not built")
          return
       end if
@@ -1364,7 +1364,7 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: step before init")
          return
       end if
-      if (.not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. ints%stamp == 0) then
+      if (.not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. ints%stamp == 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the integral blocks are not built")
          return
       end if

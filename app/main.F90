@@ -236,6 +236,10 @@ program trc_main
    call r%cli%add_option("cc-vv-stream", "whether --riccsd keeps the fitted (vv|P) on the host and streams it to the "// &
                          "device in tiles for the particle ladder: auto (when (vv|P) is more than a quarter of the free "// &
                          "device memory), on or off; on needs the half ladder form; the energy does not depend on it (auto)")
+   call r%cli%add_option("cc-vv-shared", "whether --riccsd keeps ONE host copy of the streamed (vv|P) per node, in an MPI "// &
+                         "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
+                         "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
+                         "energy does not depend on it (auto)")
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &

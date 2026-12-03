@@ -344,7 +344,7 @@ contains
       call this%release()
       call this%status%clear()
       if (.not. allocated(ints%ovov) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%b_ov) .or. &
-          .not. allocated(ints%b_vv)) then
+          .not. ints%has_vv()) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the integral blocks are not built")
          return
       end if

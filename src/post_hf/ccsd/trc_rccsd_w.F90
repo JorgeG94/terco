@@ -318,7 +318,7 @@ contains
 
       call this%release()
       call this%status%clear()
-      if (.not. allocated(ints%ovov) .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv)) then
+      if (.not. allocated(ints%ovov) .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv()) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_w: the integral blocks are not built")
          return
       end if
@@ -391,7 +391,7 @@ contains
 
       ok = .false.
       if (.not. allocated(ints%oooo) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%oovv) .or. &
-          .not. allocated(ints%ovov) .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv)) then
+          .not. allocated(ints%ovov) .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv()) then
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: the integral blocks are not built")
          return
       end if
@@ -420,7 +420,7 @@ contains
           size(ints%oovv, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%ovov, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%b_ov, kind=int64) /= elements(no, nv, ints%naux, 1) .or. &
-          size(ints%b_vv, kind=int64) /= elements(nv, nv, ints%naux, 1)) then
+          ints%vv_elements() /= elements(nv, nv, ints%naux, 1)) then
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: an integral block does not have the size (no, nv) says")
          return
       end if
@@ -888,7 +888,7 @@ contains
 
       ok = .false.
       if (.not. allocated(ints%oovv) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. &
-          .not. allocated(ints%b_ov) .or. (.not. have_rows .and. .not. allocated(ints%b_vv))) then
+          .not. allocated(ints%b_ov) .or. (.not. have_rows .and. .not. ints%has_vv())) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the integral blocks are not built")
          return
       end if
@@ -916,7 +916,7 @@ contains
          return
       end if
       if (.not. have_rows) then
-         if (size(ints%b_vv, kind=int64) /= elements(nv, nv, ints%naux, 1)) then
+         if (ints%vv_elements() /= elements(nv, nv, ints%naux, 1)) then
             call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: b_vv does not have the size (no, nv) says")
             return
          end if

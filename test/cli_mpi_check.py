@@ -248,6 +248,31 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             if dc > CC_TOL or dt > CC_TOL:
                 ok = False
 
+    # The host (vv|P) of the streamed run as one shared window per node (--cc-vv-shared): forced over 2 ranks, and automatic
+    # (stream on, several ranks on one node) over 3; the same energy as one rank, the run's log line saying it is shared and
+    # by how many ranks, and the private copy when it is switched off
+    with tempfile.TemporaryDirectory() as tmp:
+        for np, shared_args, word in ((2, ["--cc-vv-shared", "on"], "mapped by the 2 ranks of this node"),
+                                      (3, [], "mapped by the 3 ranks of this node"),
+                                      (2, ["--cc-vv-shared", "off"], "(vv|P) private:")):
+            js = os.path.join(tmp, f"shared{np}{len(shared_args)}.json")
+            p = run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-vv-stream", "on", *shared_args,
+                       "--json", js)
+            if p.returncode != 0 or not os.path.exists(js):
+                print(f"cli_mpi_check: RI-CCSD(T) shared store np{np} {shared_args} did not run cleanly (rc={p.returncode})")
+                print(p.stdout, p.stderr)
+                ok = False
+                continue
+            with open(js) as fh:
+                d = json.load(fh)
+            dc = abs(d["ri-ccsd correlation energy"] - res[1][0]) if 1 in res else 0.0
+            dt = abs(d["ri-ccsd triples correction"] - res[1][1]) if 1 in res else 0.0
+            has = word in p.stdout
+            print(f"cli_mpi_check: RI-CCSD(T) shared store np{np} {shared_args}  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
+                  f"log line '{word}' {'found' if has else 'MISSING'}")
+            if dc > CC_TOL or dt > CC_TOL or not has:
+                ok = False
+
     # Refusals over ranks: non-zero exit, a reason, no hang.
     # each matched against a distinctive fragment of the refusal itself (src/cli/trc_run_cc.F90 for the first two,
     # trc_rccsd_driver's ladder_for_ranks for the third), not against a word normal output also contains

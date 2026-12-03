@@ -278,7 +278,7 @@ module trc_capi
              trc_set_jkfit_libcint, &
              trc_set_batching, trc_set_guess, trc_set_comm, trc_set_verbose, &
              trc_set_rimp2, trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, &
-             trc_set_rccsd_vv_stream, trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, &
+             trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared, trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, &
              trc_rccsd_dimensions, trc_run_scf, trc_run_rimp2, trc_nao, trc_nspin, trc_energy, &
              trc_energy_parts, &
              trc_converged, trc_iterations, trc_density, trc_mo_coefficients, trc_mo_energies, &
@@ -609,6 +609,7 @@ module trc_capi
       integer :: cc_max_iterations = 0, cc_diis_size = 0
       integer :: cc_ladder = 0, cc_triples_routine = 0
       integer :: cc_vv_stream = 0   !! trc_set_rccsd_vv_stream: 0 auto, 1 on, -1 off
+      integer :: cc_vv_shared = 0   !! trc_set_rccsd_vv_shared: 0 auto, 1 on, -1 off
       real(dp) :: cc_triples_mib = 0.0_dp
       logical :: ccsd_ok = .false.
       type(trc_rccsd_result_t) :: ccsd
@@ -3984,6 +3985,30 @@ contains
       status = TRC_OK
    end function trc_set_rccsd_vv_stream
 
+   function trc_set_rccsd_vv_shared(handle, mode) result(status)
+      !! Whether the host copy of the streamed RI-CCSD (vv|P) is ONE array per node, in an MPI shared-memory window the ranks
+      !! of the node map, instead of a private copy on every rank: 0 auto (shared when the stream is on and some node of the
+      !! run has more than one rank), 1 on (needs the stream on and a communicator), -1 off. The energy does not change; the
+      !! host memory of a node drops from one copy per rank to one. The environment variable TERCO_RCCSD_VV_SHARED stands in
+      !! for 0. Clears a stored RI-CCSD result.
+      !! NOT a C entry point, as `trc_set_rccsd_vv_stream`: only Fortran callers (the CLI) reach it.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: mode
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (mode < -1 .or. mode > 1) then
+         call refuse(cx, "trc_set_rccsd_vv_shared: mode must be -1 (off), 0 (auto) or 1 (on)")
+         return
+      end if
+      cx%cc_vv_shared = int(mode)
+      cx%ccsd_ok = .false.
+      status = TRC_OK
+   end function trc_set_rccsd_vv_shared
+
    subroutine trc_build_comm(fcomm, comm, ok, status)
       !! THE ONE PLACE `fcomm` (a caller's Fortran communicator handle, as
       !! every C entry point below receives it) becomes terco's own comm_t.
@@ -7033,6 +7058,7 @@ contains
       if (cx%cc_diis_size > 0) opts%diis_size = cx%cc_diis_size
       opts%ladder%form = cx%cc_ladder
       opts%vv_stream = cx%cc_vv_stream
+      opts%vv_shared = cx%cc_vv_shared
       triples_opts%verbose = cx%opts%verbose
       if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
       if (cx%cc_triples_routine == 2) then
