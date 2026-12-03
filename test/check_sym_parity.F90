@@ -79,7 +79,7 @@ contains
                      ]
       else
          testsuite = [ &
-                     new_unittest("planar D2h ethylene", test_ethylene), &
+                     new_unittest("planar D2h ethylene, rotated and aligned input", test_ethylene), &
                      new_unittest("planar Cs HOCl", test_hocl), &
                      new_unittest("planar C2v water and C2h N2H2", test_c2), &
                      new_unittest("mixed masks: D2h B2H6", test_b2h6), &
@@ -467,9 +467,14 @@ contains
    subroutine test_ethylene(error)
       !! ------------------------------------------------------------------ tests
       !! Planar D2h at a fraction of benzene's cost: the plane normal on the
-      !! frame's x, which the engine frame moves to z.
+      !! frame's x, which the engine frame moves to z, and the same molecule
+      !! given already in its axes (c2h4_d2h_aligned; the engine reports the dead
+      !! axis 1 for both, so axis 3 per pull request is HOCl's and N2H2's, and planar
+      !! D2h with axis 3 is benzene's, the long run).
       type(error_type), allocatable, intent(out) :: error
       call run_molecule("c2h4_d2h", "D2h", "basis_sets/6-31gs.json", .false., 1, 0.95_dp, 0.65_dp, error)
+      if (allocated(error)) return
+      call run_molecule("c2h4_d2h_aligned", "D2h", "basis_sets/6-31gs.json", .false., 1, 0.95_dp, 0.65_dp, error)
    end subroutine test_ethylene
 
    subroutine test_benzene(error)
@@ -636,8 +641,7 @@ contains
    end subroutine lmax3_case
 
    subroutine test_lmax3(error)
-      !! Water in both AO spaces and B2H6 Cartesian; B2H6 spherical is
-      !! test_lmax3_long.
+      !! Water in both AO spaces; B2H6, in both, is test_lmax3_long.
       type(error_type), allocatable, intent(out) :: error
       call lmax3_case("water", "C2v", .false., error)
       if (allocated(error)) return

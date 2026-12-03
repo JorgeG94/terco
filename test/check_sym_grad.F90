@@ -60,7 +60,7 @@ module check_sym_grad_suite
    !!
    !! Mode "long" (check_sym_grad_long, LONG) holds the molecules too slow for
    !! every pull request: nonplanar Cs CHFCl2, SF6 and benzene; the rest of the
-   !! group table is "main"'s.
+   !! group table is "main"'s, with CH2FCl for the nonplanar Cs.
    !!
    !! Registered as check_sym_grad (mode "main"), check_sym_grad_cap (mode
    !! "quick" with TRC_BIN_CAP lowered, the orbit-closed bin split that
@@ -182,6 +182,7 @@ contains
                      ]
       else
          testsuite = [ &
+                     new_unittest("Cs CH2FCl: the mirror swaps the two H", test_cs_ch2fcl), &
                      new_unittest("Cs HOCl: every pair orbit a singleton", test_cs_planar), &
                      new_unittest("C2 H2O2", test_c2), &
                      new_unittest("C2v water", test_c2v), &
@@ -639,6 +640,15 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_molecule("chfcl2", "Cs", "basis_sets/6-31gs.json", .false., .true., error)
    end subroutine test_cs
+
+   subroutine test_cs_ch2fcl(error)
+      !! The per-pull-request nonplanar Cs molecule (CHFCl2 is the long one): the
+      !! mirror exchanges the two hydrogens, so pair orbits of size two exist and
+      !! the skeleton plan must be smaller. Cartesian and spherical, J, K, long-range
+      !! K, RHF and UHF, the plan assertion and canon_case, as test_cs.
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("ch2fcl", "Cs", "basis_sets/6-31gs.json", .false., .true., error)
+   end subroutine test_cs_ch2fcl
 
    subroutine test_cs_planar(error)
       !! A PLANAR Cs molecule, where the only operation besides the identity

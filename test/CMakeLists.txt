@@ -369,8 +369,10 @@ set_tests_properties(terco/check_sym_pairs_f PROPERTIES SKIP_REGULAR_EXPRESSION 
 
 # The skeleton Fock build (S14.2): symmetrized skeleton G against the full G for
 # every enabled group, Cartesian and spherical, J/K/J+K, tiles on and off,
-# incremental, random and converged densities, pentacene/hexacene so the
-# exchange tiles cut, and the plan's quartet counts against the S13 prototype.
+# incremental, random and converged densities, the exchange tiles (naphthalene
+# per pull request; pentacene/hexacene, LONG), and the plan's quartet counts
+# against the S13 prototype (water, B2H6; benzene and naphthalene, LONG).
+# check_sym_fock_long holds the large systems; see its comment below.
 # The quick variants rerun a small matrix under the engine routing (Rys / HGP),
 # an orbit-closed bin split (TRC_BIN_CAP) and the orbit-aware sort (TRC_BIN_SORT);
 # _f is the uncontracted l = 0..3 set (skipped below TERCO_LMAX=3).
@@ -393,7 +395,7 @@ endforeach()
 # uncontracted l = 0..3 set (skipped below TERCO_LMAX=3), MD J chosen by the
 # size rule on an extended system, and MD J + MD exchange on water cc-pVQZ
 # (skipped below TERCO_LMAX=4). Each checks the engine's own work counter.
-foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
+foreach(_v md:TRC_MDJ=1 mdq:TRC_MDJ=1 mdrule: mdg:)
   string(REPLACE ":" ";" _p "${_v}")
   list(GET _p 0 _n)
   list(LENGTH _p _np)
@@ -411,10 +413,16 @@ foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
-# LONG: mdrule needs a system the size rule sends to MD J without a force, and
-# the smallest one found is naphthalene in d-aug-cc-pVDZ (454 functions; the
-# next, benzene, scores +0.23 against -0.06): 7 minutes on the host. The forced
-# route (md) covers the skeleton MD J on every pull request.
+# What runs where for the skeleton MD J Fock build:
+#   mdq (every build, every pull request): MD J FORCED (TRC_MDJ=1) on contracted
+#     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function.
+#   md (LMAX >= 3 only, skips below; every pull request): forced, the uncontracted
+#     l = 0..3 set, water in both AO spaces. B2H6 in that set is mdlong (LONG).
+#   mdrule (LONG, nightly only): eri%mdj_extended, the size rule choosing MD J
+#     with nothing forced. It needs an extended system: the smallest found is
+#     naphthalene in d-aug-cc-pVDZ (454 functions; benzene scores +0.23 against
+#     -0.06, so the rule declines it), 6-7 minutes on the host. No per-PR check
+#     reaches the size rule's choice, only the forced route.
 set_tests_properties(terco/check_sym_fock_mdrule PROPERTIES LABELS LONG)
 # The skeleton Fock build's size rule (sym_run_skeleton_size_rule): the atom
 # orbits and the verdict for every system it was measured on, and the same SCF
@@ -3534,7 +3542,7 @@ set_tests_properties(terco/check_sym_fock_nouniq PROPERTIES ENVIRONMENT
 # with every contraction split, the basis the numbers were taken on.
 # The symmetric SCF and gradient checks against pyscf run on the default policy.
 foreach(_t check_sym_pairs check_sym_fock check_sym_fock_hgp check_sym_fock_rys check_sym_fock_cap
-           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdrule check_sym_fock_mdg
+           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdq check_sym_fock_mdrule check_sym_fock_mdg
            check_sym_unique check_sym_fock_nouniq check_sym_fock_long check_sym_unique_long
            check_sym_fock_mdlong)
   set_property(TEST terco/${_t} APPEND PROPERTY ENVIRONMENT "TRC_DECON_SHELL_COST=0")
