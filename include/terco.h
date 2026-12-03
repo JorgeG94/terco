@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 37
+#define TRC_ABI_MINOR 38
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1777,6 +1777,37 @@ int trc_density(trc_handle_t handle, double* dmat);
  * TRC_HIRSHFELD_DATA).
  */
 int trc_hirshfeld_charges(trc_handle_t handle, double* charges);
+
+/**
+ * The electric dipole moment of the converged SCF determinant (a MOM
+ * excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+ * origin at (0, 0, 0) of the frame the getters report (the input frame
+ * when the molecule was moved to a standard one; a named point group
+ * reports the standard frame). The vector of a charged molecule depends
+ * on that origin. Z_A is the charge the
+ * SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
+ * A PCM run reports the polarised solute's own dipole, without the
+ * apparent surface charges. Works for RHF/UHF/RKS/UKS and any
+ * occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
+ * (the dipole integrals stop there), or when host memory for the scratch
+ * cannot be had; a device out-of-memory cannot be caught. A pure
+ * function of the converged density: a Cartesian or spherical basis
+ * and either AO normalisation give the same vector. (ABI 1.38.)
+ */
+int trc_dipole_moment(trc_handle_t handle, double* mu);
+
+/**
+ * <S^2> of the converged unrestricted determinant (a MOM excited state's
+ * own, when MOM held one) and the multiplicity
+ * 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
+ * Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
+ * alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
+ * restricted run (nspin 1: the value would be zero by construction, ask
+ * only an unrestricted one) and for fractional occupations. A
+ * property of the density matrices and the overlap, so it does not
+ * depend on the report frame. (ABI 1.38.)
+ */
+int trc_spin_square(trc_handle_t handle, double* s2, double* multiplicity);
 
 /**
  * CHELPG atomic charges from the converged density, one per atom in

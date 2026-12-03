@@ -289,7 +289,16 @@ stayed), `"commutator norm"` (the table's \|FDS-SDF\|: sqrt(sum e²) of the orth
 e = Xᵀ(FDS - SDF)X, summed over both spins for UHF, the DIIS error `--gconv` gates; it is not the AO-basis norm of
 FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
 `gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm
-rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). `--polarizability`
+rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). A converged run also
+adds `"dipole moment"`, `{"vector": [x, y, z], "magnitude": m, "units": "au"}`: the nuclei (the effective charge
+where an ECP replaces the core, nothing on a ghost atom) minus the electron density times r, origin at (0, 0, 0)
+of the frame the geometry is reported in (the input frame, except that an explicit `--symmetry` group reports the
+standard frame), as pyscf's `dip_moment`. Both describe the SCF determinant the run ended on, an excited one after
+MOM. The vector of a charged molecule depends on that origin. A PCM run gives the solute's own dipole, without the
+apparent surface charges. A basis with an f shell has no dipole integrals yet, and the key is then absent. An
+unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on the held orbitals, as pyscf's
+`spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
+spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an

@@ -29,7 +29,8 @@ module trc_run
    use pic_logger, only: global_logger
    use pic_timer, only: timer_type
    use pic_mpi_lib, only: comm_t, abort_comm, pic_mpi_finalize
-   use trc_capi, only: trc_message, TRC_OK, trc_nmo, trc_nao, trc_mo_energies, trc_mo_occupations, &
+   use trc_capi, only: trc_dipole_moment, trc_spin_square, trc_message, TRC_OK, trc_nmo, trc_nao, trc_mo_energies, &
+                       trc_mo_occupations, &
                        trc_symmetry_group, trc_symmetry_detected, trc_symmetry_residual, trc_symmetry_frame, &
                        trc_symmetry_nirrep, trc_symmetry_irrep_name, trc_symmetry_irrep_dim, trc_mo_irreps, &
                        trc_geometry, trc_symmetry_report_frame, trc_nelec_grid, trc_scf_history_size, trc_scf_history, &
@@ -54,7 +55,7 @@ module trc_run
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
-   public :: run_scf_record, run_write_error_json, run_scan_json_arg
+   public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
 
@@ -179,6 +180,11 @@ module trc_run
       integer :: scf_events(TRC_SCF_NEVENTS) = 0                         !! trc_scf_events
       integer :: diag(TRC_NDIAGNOSTICS) = 0               !! trc_diagnostics
       logical :: has_scf_record = .false.                   !! run_scf_record found a result to record
+      ! The final SCF determinant's dipole (run_properties), atomic units, and for an unrestricted run <S^2>.
+      logical :: has_dipole = .false.
+      real(dp) :: dipole(3) = 0.0_dp
+      logical :: has_spin_square = .false.
+      real(dp) :: spin_square = 0.0_dp, spin_multiplicity = 0.0_dp
       ! --polarizability: the static dipole polarizability tensor, a.u. (CPHF, or CPKS with a functional)
       logical :: polar = .false.
       logical :: polar_ran = .false.
@@ -744,6 +750,45 @@ contains
          deallocate (arg)
       end do
    end function run_scan_json_arg
+
+   subroutine run_properties(r)
+      !! The dipole moment of the final SCF and, for an unrestricted run, <S^2> and the multiplicity it implies, from
+      !! the library's getters. A refusal (a shell above d has no dipole integrals, fractional occupations have no
+      !! <S^2>) leaves the property unset and is noted in the log: it must not stop a run that asked for neither.
+      type(run_t), intent(inout) :: r
+      real(c_double) :: mu(3)
+      real(c_double) :: s2, mult
+      integer(c_int) :: st
+      r%has_dipole = .false.
+      r%has_spin_square = .false.
+      st = trc_dipole_moment(r%h, mu)
+      if (st == TRC_OK) then
+         r%dipole = real(mu, dp)
+         r%has_dipole = .true.
+      else if (r%rank0) then
+         call global_logger%info("dipole moment not reported: "//run_library_message(r))
+      end if
+      if (r%nspin /= 2) return
+      st = trc_spin_square(r%h, s2, mult)
+      if (st == TRC_OK) then
+         r%spin_square = real(s2, dp)
+         r%spin_multiplicity = real(mult, dp)
+         r%has_spin_square = .true.
+      else if (r%rank0) then
+         call global_logger%info("<S^2> not reported: "//run_library_message(r))
+      end if
+   end subroutine run_properties
+
+   function run_library_message(r) result(text)
+      !! The library's last message for this run's handle, for a log line.
+      type(run_t), intent(in) :: r
+      character(len=:), allocatable :: text
+      integer, parameter :: MSG_LEN = 512
+      character(kind=c_char) :: buffer(MSG_LEN)
+      integer(c_int) :: st
+      st = trc_message(r%h, buffer, int(size(buffer), c_int))
+      text = app_f_string(buffer)
+   end function run_library_message
 
    subroutine run_frontier(r, nspin)
       !! The HOMO and LUMO energies of the SCF this context just ran, per

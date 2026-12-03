@@ -1333,6 +1333,15 @@ if(TERCO_BUILD_APP)
   target_sources(check_cli_json PRIVATE ${PROJECT_SOURCE_DIR}/src/cli/trc_run_codes.F90)
   unset(_cli_json_workdir)
 
+  # The dipole moment and the unrestricted <S^2> in --json against pyscf's dip_moment and spin_square (spherical and
+  # Cartesian bases, DFT, an ECP, a charged molecule, UHF/UKS, a spin-contaminated radical) -- see
+  # check_cli_properties.F90's own header.
+  set(_cli_properties_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_properties_work)
+  terco_add_check(check_cli_properties check_cli_properties.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_properties_workdir})
+  target_link_libraries(check_cli_properties PRIVATE test-drive::test-drive)
+  unset(_cli_properties_workdir)
+
   # RI-CCSD(T) through the CLI: the flags, a TOML file, the summary and the JSON against pyscf's DF-CCSD(T),
   # the convergence flags, a CCSD that does not converge and every refusal -- see check_cli_rccsd.F90's own
   # header. Same SKIP guard as the integral-level checks.

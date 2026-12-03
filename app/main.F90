@@ -52,7 +52,7 @@ program trc_main
    use trc_run, only: run_t, VERSION, BUILD_DEVICE, BUILD_GPU_ARCH, BUILD_LMAX, BUILD_DF_LMAX, BUILD_DF_LMAX_AUX, &
                    BUILD_CART_ORDER, BUILD_MPI, BUILD_MULTICORE, BUILD_COMMIT, BUILD_COMPILER, &
                    BUILD_COMPILER_VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, &
-                       run_note_noconv, run_summary, run_write_json, run_scf_record, run_scan_json_arg, &
+                       run_note_noconv, run_summary, run_write_json, run_scf_record, run_properties, run_scan_json_arg, &
                        run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
                        run_fukui_summary, &
                        run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz, &
@@ -1697,6 +1697,7 @@ program trc_main
    call run_api(r, trc_iterations(r%h, r%niter))
    call run_frontier(r, nspin)
    call run_scf_record(r)
+   if (r%conv /= 0) call run_properties(r)
    call run_symmetry_collect(r)
    call run_api(r, trc_pcm_energy(r%h, r%epcm, r%qpcm, r%npcm))
    r%eos = 0
