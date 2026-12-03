@@ -372,18 +372,41 @@ contains
       call check(error, all(camp == b%sh_c), "water/6-31G: a segmented basis must keep its own amplitudes")
    end subroutine test_whole_screen
 
+   logical function long_run()
+      !! `check_decontract_policy long` (the nightly registration) runs the
+      !! larger systems; the pull-request run the smallest that still hold
+      !! each shape.
+      character(len=16) :: a1
+      a1 = ''
+      if (command_argument_count() >= 1) call get_command_argument(1, a1)
+      long_run = trim(a1) == "long"
+   end function long_run
+
    subroutine test_screen_invariant(error)
       !!
       !! THE ENERGY OF A SHELL KEPT WHOLE. At a loose threshold, where screening
       !! and not round-off sets the error, keeping a general contraction whole
       !! must be no less accurate than splitting it, judged against the same
-      !! system at 1e-14: O's s (w5), S's p ((H2S)4) and Si's p (disiloxane),
-      !! all cc-pVDZ, at 1e-8. Measured on w5 (V100): split 6.9e-08 Eh off,
-      !! kept whole 6.1e-08, and kept whole without `screen_whole` 1.4e-07 --
-      !! which the last check asserts, so that this test can fail.
+      !! system at 1e-14: O's s, S's p and Si's p, all cc-pVDZ, at 1e-8. The
+      !! pull-request run takes the smallest systems that hold each: (H2O)3,
+      !! (H2S)2 and SiH4. Measured on (H2O)3: split 1.3e-08 Eh off, kept whole
+      !! 1.0e-08, and kept whole without `screen_whole` 3.2e-08 -- which the
+      !! last check asserts, so that this test can fail. The nightly run
+      !! (`long`) adds w5 (V100: split 6.9e-08, kept whole 6.1e-08, without
+      !! `screen_whole` 1.4e-07), (H2S)4 and disiloxane.
       !!
       type(error_type), allocatable, intent(out) :: error
       real(dp) :: bare, split
+      call screen_case(error, 'w3.xyz', 15, 'w3/cc-pVDZ', bare, split)
+      if (allocated(error)) return
+      call check(error, bare > split*WHOLE_SLACK + WHOLE_FLOOR, "w3/cc-pVDZ: without screen_whole the "// &
+                 "kept-whole s is no longer less accurate, so this test cannot fail: "//to_string(bare)// &
+                 " against "//to_string(split))
+      if (allocated(error)) return
+      call screen_case(error, 'h2s2.xyz', 18, '(H2S)2/cc-pVDZ', bare, split)
+      if (allocated(error)) return
+      call screen_case(error, 'sih4.xyz', 9, 'SiH4/cc-pVDZ', bare, split)
+      if (allocated(error) .or. .not. long_run()) return
       call screen_case(error, 'w5.xyz', 25, 'w5/cc-pVDZ', bare, split)
       if (allocated(error)) return
       call check(error, bare > split*WHOLE_SLACK + WHOLE_FLOOR, "w5/cc-pVDZ: without screen_whole the "// &

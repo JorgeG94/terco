@@ -14,7 +14,13 @@ module check_mdj_grad_suite
    !!
    !! The basis comes from the command line: argument 1 is a basis JSON, argument 2
    !! (optional) is "split", which forces the general contraction to be split
-   !! into primitives (md_coulomb), the working basis the MD engines prefer.
+   !! into primitives (md_coulomb), the working basis the MD engines prefer. An
+   !! argument "long" (the nightly registrations) runs test_full on CH2Cl2 for
+   !! every density count and functional and the rank-share check on it; the
+   !! pull-request run takes CH2Cl2 for one RHF Hartree-Fock gradient there
+   !! (the heavy-element contractions) and the rank shares on H2O2, and every
+   !! (density count, functional) pair on water and H2O2, which is where the
+   !! pairs differ.
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -107,6 +113,17 @@ contains
       n = NMOL
       if (index(basis_json, 'cc-pvtz') > 0) n = 2
    end function nmol_for
+
+   logical function long_run()
+      !! An argument "long": the whole matrix on every molecule.
+      integer :: i
+      character(len=16) :: a
+      long_run = .false.
+      do i = 1, command_argument_count()
+         call get_command_argument(i, a)
+         if (trim(a) == "long") long_run = .true.
+      end do
+   end function long_run
 
    subroutine basis_args(basis_json, split)
       character(len=*), intent(out) :: basis_json
@@ -319,6 +336,11 @@ contains
                call synth_density(bas%nao, id, .true., dmat(:, :, id))
             end do
             do ic = 1, 4
+               ! CH2Cl2 is the heaviest case (most of this test's time); the
+               ! pairs of (density count, functional) differ in the engines'
+               ! calls, not in the molecule, so the pull-request run takes it
+               ! for one Hartree-Fock gradient.
+               if (im == NMOL .and. .not. long_run() .and. (ndens /= 1 .or. ic /= 1)) cycle
                select case (ic)
                case (1)
                   call gradient_pair(eri, bas, dmat, 1.0_dp, 1.0_dp, 0.0_dp, gmd, grys, nmd, nrys)
@@ -364,7 +386,7 @@ contains
       logical :: split
       type(trc_basis_t) :: bas
       type(trc_eri_t) :: eri
-      integer :: nat, nr, ir, ic
+      integer :: nat, nr, ir, ic, im
       integer, allocatable :: at_z(:)
       real(dp), allocatable :: r(:, :), dmat(:, :, :), gall(:, :), gsum(:, :), gshare(:, :)
       real(dp) :: kfac, dmax
@@ -372,7 +394,9 @@ contains
       call basis_args(basis_json, split)
       call check(error, len_trim(basis_json) > 0, "usage: check_mdj_grad <basis.json> [split]")
       if (allocated(error)) return
-      call setup(trim(MOLS(nmol_for(basis_json))), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
+      im = nmol_for(basis_json)
+      if (.not. long_run()) im = min(im, 2)
+      call setup(trim(MOLS(im)), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
       if (allocated(error)) return
       allocate (dmat(bas%nao, bas%nao, 1), gall(3, nat), gsum(3, nat), gshare(3, nat))
       call synth_density(bas%nao, 1, .false., dmat(:, :, 1))

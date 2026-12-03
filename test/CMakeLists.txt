@@ -725,6 +725,13 @@ set_tests_properties(terco/check_decontract_si PROPERTIES WORKING_DIRECTORY ${CM
 # same under every policy.
 terco_add_check(check_decontract_policy check_decontract_policy.F90 NEEDS_BASIS)
 target_link_libraries(check_decontract_policy PRIVATE test-drive::test-drive)
+# The kept-whole energy on the larger systems (w5, (H2S)4, disiloxane): the
+# pull-request run takes (H2O)3, (H2S)2 and SiH4, which hold each shape.
+add_test(NAME terco/check_decontract_policy_long COMMAND check_decontract_policy long)
+set_tests_properties(terco/check_decontract_policy_long PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+  LABELS LONG)
 # Dropping a general contraction's redundant primitives (trc_basis_json's
 # prune_block) against pyscf's cc-pVDZ counts and against the energy the
 # unpruned (BSE-literal) basis gives.
@@ -980,6 +987,19 @@ target_link_libraries(check_mdj_grad_ccpvtz PRIVATE test-drive::test-drive)
 set_target_properties(check_mdj_grad_ccpvtz PROPERTIES Fortran_MODULE_DIRECTORY
                       ${CMAKE_CURRENT_BINARY_DIR}/mod_check_mdj_grad_ccpvtz)
 set_tests_properties(terco/check_mdj_grad_ccpvtz PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+# LONG: the whole (density count, functional) matrix and the rank shares on
+# CH2Cl2 (~35 s of each basis's pull-request time before they moved here).
+foreach(_case 631gs:basis_sets/6-31gs.json ccpvdz:basis_sets/cc-pvdz.json
+              ccpvdz_split:basis_sets/cc-pvdz.json,split)
+  string(REGEX REPLACE ":.*" "" _tag "${_case}")
+  string(REGEX REPLACE "^[^:]*:" "" _args "${_case}")
+  string(REPLACE "," ";" _args "${_args}")
+  add_test(NAME terco/check_mdj_grad_${_tag}_long COMMAND check_mdj_grad_${_tag} ${_args} long)
+  set_tests_properties(terco/check_mdj_grad_${_tag}_long PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+    LABELS LONG)
+endforeach()
 
 #
 # The density screen of the two-electron gradient: only the density blocks of
@@ -990,13 +1010,20 @@ set_tests_properties(terco/check_mdj_grad_ccpvtz PROPERTIES SKIP_REGULAR_EXPRESS
 # tables with no Coulomb or no exchange weight; the MD Coulomb switch's full
 # gradients against the fused ones; the exchange tiles of the MD route's
 # exchange-only pass (same survivors, smaller plan, RHF and UHF, on the head of
-# gly40). Glycine tripeptide, STO-3G.
+# gly40). Glycine tripeptide (its first 18 atoms; all 24 in the LONG run), STO-3G.
 #
 terco_add_check(check_grad_screen check_grad_screen.F90 NEEDS_BASIS
                 ARGS basis_sets/sto-3g.json)
 target_link_libraries(check_grad_screen PRIVATE test-drive::test-drive)
 set_tests_properties(terco/check_grad_screen PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_RYS_CLASSES=none")
+# LONG: the full tripeptide (24 atoms, decay rate 1.2) and benzene for the MD
+# switch; the pull-request run takes its first 18 atoms and trans glyoxal.
+add_test(NAME terco/check_grad_screen_long COMMAND check_grad_screen basis_sets/sto-3g.json long)
+set_tests_properties(terco/check_grad_screen_long PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_RYS_CLASSES=none"
+  LABELS LONG)
 
 #
 # eri%gradient_pairs (one gradient per column from a pool of densities and a
