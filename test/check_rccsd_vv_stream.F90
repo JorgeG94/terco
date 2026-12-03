@@ -23,6 +23,7 @@ module check_rccsd_vv_stream_suite
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
    use trc_scf_driver, only: trc_scf_result_t
    use trc_linalg, only: trc_linalg_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    use trc_rccsd_stream, only: trc_rccsd_stream_t, rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, &
@@ -33,6 +34,12 @@ module check_rccsd_vv_stream_suite
    public :: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, release_fixture
 
    real(dp), parameter :: TOL_ENERGY = 1.0e-12_dp  !! stream on against off, absolute
+   real(dp), parameter :: TOL_BUILD = 1.0e-12_dp
+   !! a streamed block against the whole one where the solve is cut in rows: check_rccsd_ints' TOL_ALGEBRA, the tightest
+   !! tolerance of that file (measured 2.7e-14: the host BLAS blocks a triangular solve by its row count)
+   real(dp), parameter :: TOL_AMPS = 1.0e-14_dp
+   !! converged amplitudes of a run whose build was cut in rows, against the whole build's: rccsd_mpi's TOL_ONE_RANK_AMP
+   !! (measured 5.6e-17)
 
    type :: molecule_t
       logical :: built = .false.
@@ -56,6 +63,8 @@ contains
                    new_unittest("h2o2: stream on equals off, pair-symmetric tau", test_h2o2_symmetric), &
                    new_unittest("h2o2: stream on equals off, general tau", test_h2o2_general), &
                    new_unittest("an explicit assembled or direct ladder with the stream on is refused", test_refusals), &
+                   new_unittest("water: the streamed integral build equals the whole one", test_build_water), &
+                   new_unittest("h2o2: the streamed integral build equals the whole one", test_build_h2o2), &
                    new_unittest("the decision rule", test_decision), &
                    new_unittest("the words of the environment variable", test_words), &
                    new_unittest("auto streams a (vv|P) above a quarter of the free device memory", test_auto_run)]
@@ -101,10 +110,6 @@ contains
 
       call ensure_molecule(im)
       if (.not. mol(im)%supported) return
-      tol = 0.0_dp
-#ifdef TRC_DEVICE
-      tol = TOL_ENERGY
-#endif
       label = trim(MOL_LABEL(im))//merge(", symmetric tau", ", general tau  ", symmetric)
       ! nv from a run at the default plan, which is also what the tile heights below are cut from
       call run_ccsd(im, symmetric, 0, 0, off)
@@ -128,6 +133,11 @@ contains
          call check(error, abs(on%result%e_ccsd - off%result%e_ccsd) <= TOL_ENERGY, label//", c_tile "// &
                     to_string(tiles(k))//": E_CCSD differs by "//to_string(on%result%e_ccsd - off%result%e_ccsd, "es9.2"))
          if (allocated(error)) return
+         ! one tile of all the rows is the whole build and the whole ladder pass: the same bits on a host build
+         tol = TOL_AMPS
+#ifndef TRC_DEVICE
+         if (tiles(k) == nv) tol = 0.0_dp
+#endif
          d1 = maxval(abs(on%amps%t1 - off%amps%t1))
          d2 = maxval(abs(on%amps%t2 - off%amps%t2))
          call check(error, d1 <= tol .and. d2 <= tol, label//", c_tile "//to_string(tiles(k))//": amplitudes differ, t1 "// &
@@ -137,6 +147,83 @@ contains
          call off%release()
       end do
    end subroutine compare_runs
+
+   subroutine test_build_water(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_builds(error, 1)
+   end subroutine test_build_water
+
+   subroutine test_build_h2o2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_builds(error, 2)
+   end subroutine test_build_h2o2
+
+   subroutine compare_builds(error, im)
+      !! `ints%build` with `vv_stream` (b_vv made a tile of rows c at a time, the device never holding it whole) against the
+      !! whole build: every block, at tile heights 1, 3 and nv and with the auxiliary basis split in blocks. b_oo, b_ov, oooo
+      !! and ooov are the same bits always. A tile of all the rows with the auxiliary basis in one block is the whole solve:
+      !! the same bits on a host build. Smaller tiles are not: the host BLAS blocks a triangular solve by its row count
+      !! (measured 2.7e-14 at most, 1 and 3 rows), so they are held to TOL_BUILD. The whole build matches pyscf in
+      !! check_rccsd_ints (the probes of its .ref files), so this holds the streamed one to the same references. The flops
+      !! of the build's pieces are the same sums and b_vv is mapped again at its end (`vv_mapped`).
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: im
+
+      type(trc_rccsd_ints_t) :: whole, part
+      type(trc_rccsd_ints_options_t) :: bopts
+      integer :: tiles(3), blocks(2), k, m, nv
+      real(dp) :: worst, tol, small
+      character(len=:), allocatable :: label
+
+      call ensure_molecule(im)
+      if (.not. mol(im)%supported) return
+      label = trim(MOL_LABEL(im))
+      bopts%nalpha = mol(im)%nocc
+      bopts%nbeta = mol(im)%nocc
+      bopts%nfrozen = MOL_NFROZEN(im)
+      call whole%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+      call check(error, .not. whole%status%has_error() .and. whole%vv_mapped, label//": whole build: "// &
+                 whole%status%get_message())
+      if (allocated(error)) return
+      nv = whole%nv
+      tiles = [1, 3, nv]
+      blocks = [0, 30]
+      bopts%vv_stream = .true.
+      do m = 1, size(blocks)
+         bopts%aux_block = blocks(m)
+         do k = 1, size(tiles)
+            bopts%vv_tile = tiles(k)
+            call part%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+            call check(error, .not. part%status%has_error() .and. part%vv_mapped, label//": streamed build: "// &
+                       part%status%get_message())
+            if (allocated(error)) return
+            tol = TOL_BUILD
+#ifndef TRC_DEVICE
+            if (tiles(k) == nv .and. blocks(m) == 0) tol = 0.0_dp
+#endif
+            worst = max(maxval(abs(part%b_vv - whole%b_vv)), maxval(abs(part%oovv - whole%oovv)), &
+                        maxval(abs(part%b_oo - whole%b_oo)), maxval(abs(part%b_ov - whole%b_ov)), &
+                        maxval(abs(part%oooo - whole%oooo)), maxval(abs(part%ooov - whole%ooov)), &
+                        maxval(abs(part%ovov - whole%ovov)))
+            small = 0.0_dp
+#ifdef TRC_DEVICE
+            small = TOL_BUILD
+#endif
+            call check(error, max(maxval(abs(part%b_oo - whole%b_oo)), maxval(abs(part%b_ov - whole%b_ov)), &
+                                  maxval(abs(part%ooov - whole%ooov)), maxval(abs(part%oooo - whole%oooo))) <= small, &
+                       label//": b_oo, b_ov, oooo or ooov differ from the whole build")
+            if (allocated(error)) return
+            call check(error, worst <= tol, label//", tile "//to_string(tiles(k))//", aux_block "//to_string(blocks(m))// &
+                       ": a block differs from the whole build by "//to_string(worst, "es9.2"))
+            if (allocated(error)) return
+            call check(error, all(part%flops == whole%flops), label//", tile "//to_string(tiles(k))// &
+                       ": the flops of the build's pieces differ from the whole build's")
+            if (allocated(error)) return
+            call part%release()
+         end do
+      end do
+      call whole%release()
+   end subroutine compare_builds
 
    subroutine run_ccsd(im, symmetric, c_tile, stream, state, form, cap)
       !! One RI-CCSD run of molecule `im`: converged to 1e-11 on the symmetric path, three iterations from a start

@@ -34,7 +34,7 @@ module check_rccsd_memory_suite
    use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_peak_bytes, rccsd_ints_ledger_peak
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_scratch_t, rccsd_inter_build_tau
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_packed_len
@@ -62,6 +62,7 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest("solve refused: the integral blocks do not fit", test_solve_refused), &
+                  new_unittest("integral build: the peak formula is the bytes it allocates, whole and streamed", test_build_peak), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
                   new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
@@ -71,6 +72,66 @@ contains
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
    end subroutine collect_check_rccsd_memory
+
+   subroutine test_build_peak(error)
+      !! `rccsd_ints_peak_bytes` is the largest set of device arrays `build` holds at once. `build` counts its own creations and
+      !! deletions (`rccsd_ints_ledger_peak`); the two are equal for the whole build and for the streamed one at tiles of 1, 3
+      !! and nv rows, which is the formula's staging tile and solve tile (`tile_rows`) and nothing else. The streamed figure
+      !! is below the whole one by about b_vv less a tile, and a cap one byte under it refuses the build, naming the tiles,
+      !! where a cap at it builds.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_ints_options_t) :: bopts
+      integer(int64) :: formula, counted, whole, vvp
+      integer :: tiles(3), k, nv, no
+
+      call ensure_computed()
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(WATER)
+      no = nocc - MOL_NFROZEN(WATER)
+      nv = bas%nao_sph - nocc
+      call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+      call check(error, .not. ints%status%has_error(), "whole build: "//ints%status%get_message())
+      if (allocated(error)) return
+      whole = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, 0)
+      counted = rccsd_ints_ledger_peak()
+      vvp = 8_int64*nv*nv*ints%naux
+      call check(error, counted == whole, "whole build: counted "//to_string(counted)//" bytes, formula "//to_string(whole))
+      call ints%release()
+      if (allocated(error)) return
+      tiles = [1, 3, nv]
+      bopts%vv_stream = .true.
+      do k = 1, size(tiles)
+         bopts%vv_tile = tiles(k)
+         call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+         call check(error, .not. ints%status%has_error(), "streamed build: "//ints%status%get_message())
+         if (allocated(error)) return
+         formula = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, tiles(k))
+         counted = rccsd_ints_ledger_peak()
+         call ints%release()
+         call check(error, counted == formula, "streamed build, tile "//to_string(tiles(k))//": counted "// &
+                    to_string(counted)//" bytes, formula "//to_string(formula))
+         if (allocated(error)) return
+         call check(error, formula <= whole, "the streamed peak "//to_string(formula)//" is not above the whole one "// &
+                    to_string(whole))
+         if (allocated(error)) return
+         ! the cap: one byte under the peak refuses, naming the tiles; at the peak the build runs (the (vv|P) mapped
+         ! afterwards is below it here)
+         call device_memory_set_cap(formula - 1)
+         call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+         call check(error, ints%status%has_error() .and. index(ints%status%get_message(), "streamed in tiles of "// &
+                    to_string(tiles(k))) > 0 .and. ints%stamp == 0, "a cap one byte under the streamed peak refuses: '"// &
+                    ints%status%get_message()//"'")
+         call ints%release()
+         call device_memory_set_cap(max(formula, vvp))
+         call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+         call device_memory_set_cap(0_int64)
+         call check(error, .not. ints%status%has_error(), "a cap at the streamed peak builds: "//ints%status%get_message())
+         call ints%release()
+         if (allocated(error)) return
+      end do
+   end subroutine test_build_peak
 
    subroutine ensure_computed()
       integer, allocatable :: zint(:)

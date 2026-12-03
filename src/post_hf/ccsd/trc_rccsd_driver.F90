@@ -766,6 +766,8 @@ contains
       bopts%nfrozen = opts%nfrozen
       bopts%aux_block = opts%aux_block
       bopts%has_ecp = opts%has_ecp
+      bopts%vv_stream = opts%stream%on
+      bopts%vv_tile = opts%ladder%c_tile
       call state%ints%build(b, aux, pl, cmo, eps, la, bopts)
       if (state%ints%status%has_error()) then
          call refuse(state%result, state%ints%status%get_message())

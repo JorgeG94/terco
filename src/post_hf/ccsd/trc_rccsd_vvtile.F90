@@ -1,0 +1,65 @@
+module trc_rccsd_vvtile
+   !! Tiles of the fitted (vv|P), b_vv(a + nv (c-1), P), a row range c0..c1 at a time, between the host array and a packed tile.
+   !!
+   !! A c-tile is a STRIDED part of b_vv (rows a + nv (c-1) of every column P), so it is gathered on the host into a packed
+   !! (nv nrow, naux) array and sent, and scattered back after the device has worked on it. The host array is an
+   !! explicit-shape dummy `(nv nv, naux)` everywhere, so that its actual may be the private `ints%b_vv` or, later, memory
+   !! of a shared window. Plain host loops, never a kernel: the pages they touch are host pages.
+   use pic_types, only: dp, int32, int64
+   implicit none
+   private
+
+   public :: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_rows
+
+   integer(int64), parameter :: TILE_ELEMENTS = 134217728_int64
+   !! default cap of a tile: 2^27 doubles, 1 GiB (the size `update device` and the GEMMs of the ladder take well)
+
+contains
+
+   subroutine rccsd_vvtile_gather(nv, nrow, row0, naux, src, tile)
+      !! tile(a + nv (r-1), P) = src(a + nv (row0+r-2), P), r = 1..nrow
+      integer, intent(in) :: nv, nrow, row0, naux
+      real(dp), intent(in) :: src(nv*nv, naux)
+      real(dp), intent(out) :: tile(nv*nrow, naux)
+      integer :: p
+
+      do p = 1, naux
+         tile(:, p) = src(1 + nv*(row0 - 1):nv*(row0 - 1 + nrow), p)
+      end do
+   end subroutine rccsd_vvtile_gather
+
+   subroutine rccsd_vvtile_scatter(nv, nrow, row0, p0, np, naux, tile, dst)
+      !! The inverse for the columns p0..p0+np-1 of `dst`: dst(a + nv (row0+r-2), p0+q-1) = tile(a + nv (r-1), q).
+      !! `tile` holds np columns (a block of auxiliary functions), `dst` all naux.
+      integer, intent(in) :: nv, nrow, row0, p0, np, naux
+      real(dp), intent(in) :: tile(nv*nrow, np)
+      real(dp), intent(inout) :: dst(nv*nv, naux)
+      integer :: q
+
+      do q = 1, np
+         dst(1 + nv*(row0 - 1):nv*(row0 - 1 + nrow), p0 + q - 1) = tile(:, q)
+      end do
+   end subroutine rccsd_vvtile_scatter
+
+   pure function rccsd_vvtile_rows(nv, naux, requested, free_bytes) result(rows)
+      !! Rows c per tile of the streamed build: the caller's `requested` (cut to 1..nv) or, at 0, as many as keep a tile of
+      !! nv rows naux columns within TILE_ELEMENTS, a default-integer index, and an eighth of the free device memory
+      !! when it is known (`free_bytes` above 0). At least one row.
+      integer, intent(in) :: nv, naux, requested
+      integer(int64), intent(in) :: free_bytes
+      integer :: rows
+
+      integer(int64) :: cap, per_row
+
+      per_row = max(int(nv, int64)*max(naux, 1), 1_int64)
+      if (requested > 0) then
+         ! a tile above a default-integer index is cut, as the ladder's is
+         rows = int(max(1_int64, min(int(requested, int64), int(nv, int64), int(huge(0_int32), int64)/per_row)))
+         return
+      end if
+      cap = min(TILE_ELEMENTS, int(huge(0_int32), int64))
+      if (free_bytes > 0) cap = min(cap, free_bytes/64_int64)
+      rows = int(max(1_int64, min(int(nv, int64), cap/per_row)))
+   end function rccsd_vvtile_rows
+
+end module trc_rccsd_vvtile

@@ -58,6 +58,15 @@ module trc_rccsd_ints
    !! `aux_block` = 0 the three-index transients hold the whole auxiliary basis at
    !! once.
    !!
+   !! STREAMED BUILD (`vv_stream`). b_vv is then never whole on the device while it is made: each block of auxiliary functions
+   !! makes its (vv|P) columns a tile of rows c at a time in a staging array (`vv_tile` rows, nv rows npmax columns), which is
+   !! sent to the host array; the triangular solve and (ij|ab) = B_oo B_vv^T then run per tile of rows (the right solve is
+   !! row-independent): host gather, `update device`, solve, the oovv columns of that tile, `update self`, scatter back. The
+   !! device holds a tile, not nv^2 naux (`rccsd_ints_peak_bytes`, which the build's own count of its arrays equals).
+   !! Every host access to b_vv goes through explicit-shape `(nv nv, naux)` dummies (trc_rccsd_vvtile). The numbers are the
+   !! whole build's up to the host BLAS blocking its solve by the row count (2.7e-14 at most, one tile of all rows: the same
+   !! bits). At the end `map_vv` puts b_vv on the device (until the iterations run without it) and `vv_mapped` says so.
+   !!
    !! BUILD STAMP. Every successful `build` gives the type a new, nonzero `stamp`
    !! (`release` resets it to 0). A consumer that packs integral-only arrays once
    !! at its own `init` (the scratch types of trc_rccsd_inter and trc_rccsd_w)
@@ -80,7 +89,8 @@ module trc_rccsd_ints
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_sph, only: sph_metric_cart_to_sph, sph_mo_to_cart, sph_aux3c_to_sph
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
+   use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use pic_strings, only: to_string
    implicit none
@@ -89,6 +99,18 @@ module trc_rccsd_ints
    integer :: build_counter = 0  !! last stamp handed out; only ever increases, so a rebuilt type never repeats one
 
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak
+
+   type :: vv_block_t
+      !! One block of auxiliary functions of the streamed build: plain sizes
+      integer :: no = 0, nao = 0, nact = 0  !! occupied, AO and active counts
+      integer :: np = 0, p0 = 0             !! functions in the block, its first column
+      integer :: nct = 0, nxvv = 0          !! rows c per tile, size of the staging array
+   end type vv_block_t
+
+   integer(int64), save :: ledger_live = 0_int64, ledger_peak = 0_int64
+   !! The device bytes the last `build` held by its own count (every array it creates or deletes, `ledger_add`), and the most
+   !! it held at once: what `rccsd_ints_peak_bytes` predicts, held against it by check_rccsd_memory
 
    type :: trc_rccsd_ints_options_t
       !! What `build` needs to know about the reference besides its orbitals. Plain values only.
@@ -97,6 +119,11 @@ module trc_rccsd_ints
       integer :: nfrozen = 0    !! the lowest `nfrozen` occupied orbitals are left out of the correlation
       integer :: aux_block = 0  !! auxiliary functions per (mu nu|P) block; 0 means all at once (no number changes)
       logical :: has_ecp = .false.  !! the calculation carries an effective core potential: refused
+      logical :: vv_stream = .false.
+      !! build (vv|P) without the whole array on the device: per auxiliary block a staging tile, the solve and the
+      !! (ij|ab) block per tile of rows c, the host array complete at the end (`vv_tile` rows a tile). b_vv is mapped
+      !! only by `map_vv`, which `build` calls at its end until the iterations learn to run without it
+      integer :: vv_tile = 0        !! rows c per tile of the streamed build; 0: as many as `rccsd_vvtile_rows` plans
    end type trc_rccsd_ints_options_t
 
    type :: trc_rccsd_ints_t
@@ -107,6 +134,9 @@ module trc_rccsd_ints
       integer :: naux = 0     !! auxiliary functions (spherical count when the auxiliary basis is)
       integer :: nfrozen = 0  !! frozen occupied orbitals, the lowest by index
       integer :: stamp = 0    !! 0 when empty, else a new value per successful `build`; scratch types compare it
+      logical :: vv_mapped = .true.
+      !! b_vv is on the device (`map_vv`, `unmap_vv`); a device reader needs it true. True by default, so that a type whose
+      !! b_vv a caller allocated and mapped itself is taken as mapped; the streamed build sets it false until `map_vv`
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
       real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab)
@@ -123,6 +153,8 @@ module trc_rccsd_ints
    contains
       procedure :: build => rccsd_ints_build
       procedure :: release => rccsd_ints_release
+      procedure :: map_vv => rccsd_ints_map_vv
+      procedure :: unmap_vv => rccsd_ints_unmap_vv
       procedure :: mp2_energy => rccsd_ints_mp2_energy
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
    end type trc_rccsd_ints_t
@@ -260,9 +292,12 @@ contains
          deallocate (ints%b_ov)
       end if
       if (allocated(ints%b_vv)) then
-         !$acc exit data delete(ints%b_vv)
+         if (ints%vv_mapped) then
+            !$acc exit data delete(ints%b_vv)
+         end if
          deallocate (ints%b_vv)
       end if
+      ints%vv_mapped = .true.
       if (allocated(ints%eps_o)) then
          !$acc exit data delete(ints%eps_o)
          deallocate (ints%eps_o)
@@ -280,18 +315,22 @@ contains
       ints%flops = 0_int64
    end subroutine rccsd_ints_release
 
-   function build_peak_bytes(b, aux, nblk, no, nv) result(peak)
+   function rccsd_ints_peak_bytes(b, aux, nblk, no, nv, tile_rows) result(peak)
       !! Device bytes the largest stage of `build` holds at once: the orbitals, then with the fitted factors (b_oo,
       !! b_ov, b_vv) the metric (jm, and jmc and the fold's intermediate while the Cartesian one is
       !! transformed), then jm with the batch of 3c integrals and their half transform (and the Cartesian batch when
       !! the auxiliary basis is spherical) for the largest block of auxiliary shells
       !! the loop of `build` takes, then the factors with the four rank-four blocks.
+      !! With `tile_rows` above 0 (the streamed build) b_vv is not on the device: the factors are b_oo and b_ov, the aux loop
+      !! also holds a staging tile of nv tile_rows npmax doubles, the solve one tile of nv tile_rows naux doubles with the
+      !! (ij|ab) block, and the last stage the four blocks without b_vv. Mapping b_vv afterwards (`map_vv`) is not part of it.
       type(trc_basis_t), intent(in) :: b, aux
-      integer, intent(in) :: nblk, no, nv
+      integer, intent(in) :: nblk, no, nv, tile_rows
       integer(int64) :: peak
 
       integer :: s0, s1, ish, np, npc, npmax, npcmax, nao, nact, naux, naux_c
       integer(int64) :: fixed, blocks, cact, nao8, nact8, naux8, no8, nv8, stage_start, stage_metric, stage_3c, stage_blocks
+      integer(int64) :: stage_solve, stage_vv
 
       nao = b%nao
       nact = no + nv
@@ -331,8 +370,19 @@ contains
       stage_3c = fixed + cact + blocks + 8_int64*naux8*naux8 + 8_int64*(nao8*nao8*npmax + nact8*nao8*npmax)
       if (aux%spherical) stage_3c = stage_3c + 8_int64*nao8*nao8*npcmax
       stage_blocks = fixed + blocks + 8_int64*(no8**4 + no8**3*nv8 + 2_int64*no8*no8*nv8*nv8)
-      peak = max(stage_start, stage_metric, stage_3c, stage_blocks)
-   end function build_peak_bytes
+      if (tile_rows > 0) then
+         ! no b_vv on the device: take its bytes out of every stage that held it, add the staging and the solve's tile
+         stage_vv = 8_int64*naux8*nv8*nv8
+         stage_metric = stage_metric - stage_vv
+         stage_3c = stage_3c - stage_vv + 8_int64*nv8*tile_rows*npmax
+         stage_solve = fixed + blocks - stage_vv + 8_int64*naux8*naux8 + 8_int64*nv8*tile_rows*naux8 + &
+                       8_int64*no8*no8*nv8*nv8
+         stage_blocks = stage_blocks - stage_vv
+         peak = max(stage_start, stage_metric, stage_3c, stage_solve, stage_blocks)
+      else
+         peak = max(stage_start, stage_metric, stage_3c, stage_blocks)
+      end if
+   end function rccsd_ints_peak_bytes
 
    subroutine piece_on(la, k, tc)
       !! Opens piece `k` of the build: once the device is idle the clock starts and the NVTX range opens, as a step
@@ -429,9 +479,15 @@ contains
       type(trc_basis_t) :: aux_subset
       type(trc_gemm_batch_t) :: shape
       type(timer_type) :: tc
+      real(dp), allocatable :: xvv(:), vtile(:)
+      integer :: nct, c0, nrow, npmax, npcmax
+      logical :: stream, mapped
+      type(vv_block_t) :: aux_part
 
       call ints%release()
       call ints%status%clear()
+      ledger_live = 0_int64
+      ledger_peak = 0_int64
       call rccsd_ints_check(b, aux, cmo, eps, opts, ints%status)
       if (ints%status%has_error()) return
       nalpha = opts%nalpha
@@ -442,9 +498,14 @@ contains
       nv = merge(b%nao_sph, b%nao, b%spherical) - nalpha
       nblk = aux%nao
       if (opts%aux_block > 0) nblk = opts%aux_block
+      stream = opts%vv_stream
+      nct = 0
+      if (stream) nct = rccsd_vvtile_rows(nv, merge(aux%nao_sph, aux%nao, aux%spherical), opts%vv_tile, &
+                                          device_memory_free_bytes())
       if (.not. device_memory_fits(ints%status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
-                            to_string(nv)//", "//to_string(merge(aux%nao_sph, aux%nao, aux%spherical))//" auxiliary functions)", &
-                            build_peak_bytes(b, aux, nblk, no, nv))) return
+                            to_string(nv)//", "//to_string(merge(aux%nao_sph, aux%nao, aux%spherical))//" auxiliary functions"// &
+                            merge(", (vv|P) streamed in tiles of "//to_string(nct)//" rows", "", stream)//")", &
+                            rccsd_ints_peak_bytes(b, aux, nblk, no, nv, nct))) return
 
       ! Nothing below can return early: every `enter data` has its `exit data`
       ! before the routine ends. The kernels and library calls stop the program
@@ -468,6 +529,7 @@ contains
       ints%eps_o = eps(nfrozen + 1:nalpha)
       ints%eps_v = eps(nalpha + 1:nmo)
       !$acc enter data copyin(ints%eps_o, ints%eps_v)
+      call ledger_add(8_int64*(no + nv))
 
       ! Active orbitals in the Cartesian AO space the 3c kernels work in,
       ! occupied then virtual: columns 1:no and no+1:nact.
@@ -476,12 +538,15 @@ contains
          allocate (csph(nmo, nact))
          csph = cmo(:, nfrozen + 1:nmo)
          !$acc enter data copyin(csph) create(cact)
+         call ledger_add(8_int64*nao*nact + 8_int64*nmo*nact)
          call sph_mo_to_cart(b, nact, csph, cact)
          !$acc exit data delete(csph)
          deallocate (csph)
+         call ledger_add(-8_int64*nmo*nact)
       else
          cact = cmo(:, nfrozen + 1:nmo)
          !$acc enter data copyin(cact)
+         call ledger_add(8_int64*nao*nact)
       end if
 
       allocate (ints%b_oo(no*no, naux), ints%b_ov(no*nv, naux), ints%b_vv(nv*nv, naux))
@@ -489,20 +554,33 @@ contains
       ints%b_oo = 0.0_dp
       ints%b_ov = 0.0_dp
       ints%b_vv = 0.0_dp
-      !$acc enter data create(ints%b_oo, ints%b_ov, ints%b_vv)
+      if (stream) then
+         ! b_vv stays on the host until the solve has made it: only b_oo and b_ov are on the device
+         !$acc enter data create(ints%b_oo, ints%b_ov)
+         ints%vv_mapped = .false.
+         call ledger_add(8_int64*naux*(int(no, int64)*no + int(no, int64)*nv))
+      else
+         !$acc enter data create(ints%b_oo, ints%b_ov, ints%b_vv)
+         call ledger_add(8_int64*naux*(int(no, int64)*no + int(no, int64)*nv + int(nv, int64)*nv))
+      end if
 
       ! The metric and its Cholesky factor, L in the lower triangle.
       call la%init(naux)
       call piece_on(la, RCCSD_ST_METRIC, tc)
       allocate (jm(naux, naux))
       !$acc enter data create(jm)
+      call ledger_add(8_int64*naux*naux)
       if (aux%spherical) then
          allocate (jmc(naux_c, naux_c))
          !$acc enter data create(jmc)
+         call ledger_add(8_int64*naux_c*naux_c)
          call trc_df_2c(aux, jmc)
+         ! the folded intermediate of the Cartesian-to-spherical map, alive only inside it
+         call ledger_transient(8_int64*naux_c*naux)
          call sph_metric_cart_to_sph(aux, la, jmc, jm)
          !$acc exit data delete(jmc)
          deallocate (jmc)
+         call ledger_add(-8_int64*naux_c*naux_c)
       else
          call trc_df_2c(aux, jm)
       end if
@@ -513,6 +591,12 @@ contains
 
       ! X(pq, P) = sum_mu,nu C(mu,p) (mu nu|P) C(nu,q) for the three blocks,
       ! a block of auxiliary shells at a time.
+      if (stream) then
+         call aux_block_sizes(aux, nblk, npmax, npcmax)
+         allocate (xvv(int(nv, int64)*nct*npmax))
+         !$acc enter data create(xvv)
+         call ledger_add(8_int64*nv*nct*npmax)
+      end if
       s0 = 1
       do while (s0 <= aux%nshell)
          s1 = s0
@@ -533,14 +617,17 @@ contains
          end if
          allocate (tens(nao, nao, np), half(nact, nao, np))
          !$acc enter data create(tens, half)
+         call ledger_add(8_int64*nao*nao*np + 8_int64*nact*nao*np)
          call piece_on(la, RCCSD_ST_3C, tc)
          if (aux%spherical) then
             allocate (tcart3(nao, nao, npc))
             !$acc enter data create(tcart3)
+            call ledger_add(8_int64*nao*nao*npc)
             call trc_df_3c(b, pl, aux_subset, tcart3)
             call sph_aux3c_to_sph(aux_subset, nao, tcart3, tens, la)
             !$acc exit data delete(tcart3)
             deallocate (tcart3)
+            call ledger_add(-8_int64*nao*nao*npc)
          else
             call trc_df_3c(b, pl, aux_subset, tens)
          end if
@@ -555,29 +642,39 @@ contains
          shape = trc_gemm_batch(no, nv, nao, np, lda=nact, ldb=nao, ldc=no, &
                                 sa=int(nact, int64)*nao, sb=0_int64, sc=int(no, int64)*nv)
          call la%gemm_batched(shape, half, cact(1, no + 1), ints%b_ov(1, p0))
-         shape = trc_gemm_batch(nv, nv, nao, np, lda=nact, ldb=nao, ldc=nv, &
-                                sa=int(nact, int64)*nao, sb=0_int64, sc=int(nv, int64)*nv)
-         call la%gemm_batched(shape, half(no + 1, 1, 1), cact(1, no + 1), ints%b_vv(1, p0))
+         if (stream) then
+            aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv))
+            call stage_vv_block(ints, la, half, cact, xvv, aux_part)
+         else
+            shape = trc_gemm_batch(nv, nv, nao, np, lda=nact, ldb=nao, ldc=nv, &
+                                   sa=int(nact, int64)*nao, sb=0_int64, sc=int(nv, int64)*nv)
+            call la%gemm_batched(shape, half(no + 1, 1, 1), cact(1, no + 1), ints%b_vv(1, p0))
+         end if
          call piece_off(ints, la, RCCSD_ST_HALF, tc, rccsd_steps_gemm_flops(nact, nao*np, nao) + &
                         rccsd_steps_gemm_flops(no, no, nao, np) + rccsd_steps_gemm_flops(no, nv, nao, np) + &
                         rccsd_steps_gemm_flops(nv, nv, nao, np))
          !$acc exit data delete(tens, half)
          deallocate (tens, half)
+         call ledger_add(-8_int64*nao*nao*np - 8_int64*nact*nao*np)
          call aux_subset%release()
          s0 = s1 + 1
       end do
       !$acc exit data delete(cact)
       deallocate (cact)
+      call ledger_add(-8_int64*nao*nact)
+      if (stream) then
+         !$acc exit data delete(xvv)
+         deallocate (xvv)
+         call ledger_add(-8_int64*nv*nct*npmax)
+      end if
 
       ! B = X L^-T: solve B L^T = X from the right.
       call piece_on(la, RCCSD_ST_TRSM, tc)
       call la%trsm("R", "L", "T", no*no, naux, 1.0_dp, jm, naux, ints%b_oo, no*no)
       call la%trsm("R", "L", "T", no*nv, naux, 1.0_dp, jm, naux, ints%b_ov, no*nv)
-      call la%trsm("R", "L", "T", nv*nv, naux, 1.0_dp, jm, naux, ints%b_vv, nv*nv)
+      if (.not. stream) call la%trsm("R", "L", "T", nv*nv, naux, 1.0_dp, jm, naux, ints%b_vv, nv*nv)
       call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(no*no, naux) + rccsd_steps_trsm_flops(no*nv, naux) + &
-                     rccsd_steps_trsm_flops(nv*nv, naux))
-      !$acc exit data delete(jm)
-      deallocate (jm)
+                     merge(0_int64, rccsd_steps_trsm_flops(nv*nv, naux), stream))
 
       ! (pq|rs) = sum_P B_pq,P B_rs,P. The rank-four destinations go to the
       ! GEMM by sequence association: no reshaping temporary.
@@ -594,20 +691,166 @@ contains
       ints%ooov = 0.0_dp
       ints%oovv = 0.0_dp
       ints%ovov = 0.0_dp
-      !$acc enter data create(ints%oooo, ints%ooov, ints%oovv, ints%ovov)
+      if (stream) then
+         ! the streamed solve forms oovv a tile at a time, so it is mapped while the tiles pass; the other three after them
+         !$acc enter data create(ints%oovv)
+         call ledger_add(8_int64*no*no*nv*nv)
+         allocate (vtile(int(nv, int64)*nct*naux))
+         !$acc enter data create(vtile)
+         call ledger_add(8_int64*nv*nct*naux)
+         do c0 = 1, nv, nct
+            nrow = min(nct, nv - c0 + 1)
+            call rccsd_vvtile_gather(nv, nrow, c0, naux, ints%b_vv, vtile)
+            call la%sync()
+            !$acc update device(vtile(1:nv*nrow*naux))
+            call piece_on(la, RCCSD_ST_TRSM, tc)
+            call la%trsm("R", "L", "T", nv*nrow, naux, 1.0_dp, jm, naux, vtile, nv*nrow)
+            call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(nv*nrow, naux))
+            call piece_on(la, RCCSD_ST_BLOCKS, tc)
+            ! oovv(:,:,:,c0:c1) = B_oo tile^T: the columns c0..c1 of the (o o, v v) matrix are these rows
+            call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
+                         ints%oovv(1, 1, 1, c0), no*no)
+            call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
+            !$acc update self(vtile(1:nv*nrow*naux))
+            call rccsd_vvtile_scatter(nv, nrow, c0, 1, naux, naux, vtile, ints%b_vv)
+         end do
+         !$acc exit data delete(vtile)
+         deallocate (vtile)
+         call ledger_add(-8_int64*nv*nct*naux)
+      end if
+      !$acc exit data delete(jm)
+      deallocate (jm)
+      call ledger_add(-8_int64*naux*naux)
+      !$acc enter data create(ints%oooo, ints%ooov, ints%ovov)
+      if (.not. stream) then
+         !$acc enter data create(ints%oovv)
+      end if
+      call ledger_add(8_int64*(int(no, int64)**4 + int(no, int64)**3*nv + int(no, int64)*no*nv*nv))
+      if (.not. stream) call ledger_add(8_int64*no*no*nv*nv)
       call piece_on(la, RCCSD_ST_BLOCKS, tc)
       call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, ints%b_oo, no*no, ints%b_oo, no*no, 0.0_dp, ints%oooo, no*no)
       call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
-      call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
+      if (.not. stream) then
+         call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
+      end if
       call la%gemm("N", "T", no*nv, no*nv, naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov, no*nv, 0.0_dp, ints%ovov, no*nv)
       call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, no*no, naux) + &
-                     rccsd_steps_gemm_flops(no*no, no*nv, naux) + rccsd_steps_gemm_flops(no*no, nv*nv, naux) + &
+                     rccsd_steps_gemm_flops(no*no, no*nv, naux) + &
+                     merge(0_int64, rccsd_steps_gemm_flops(no*no, nv*nv, naux), stream) + &
                      rccsd_steps_gemm_flops(no*nv, no*nv, naux))
       ! Into host pages already touched at allocation (why: at the rank-four blocks).
-      !$acc update self(ints%b_oo, ints%b_ov, ints%b_vv, ints%oooo, ints%ooov, ints%oovv, ints%ovov)
+      !$acc update self(ints%b_oo, ints%b_ov, ints%oooo, ints%ooov, ints%oovv, ints%ovov)
+      if (.not. stream) then
+         !$acc update self(ints%b_vv)
+      end if
       build_counter = build_counter + 1
       ints%stamp = build_counter
+      if (stream) then
+         ! The iterations still read b_vv on the device: map it now, and refuse (the type left empty) where it does not fit.
+         call ints%map_vv(mapped)
+         if (.not. mapped) call ints%release()
+      end if
    end subroutine rccsd_ints_build
+
+   subroutine rccsd_ints_map_vv(ints, ok)
+      !! b_vv onto the device (`enter data copyin`), from the host array, which holds it whole. Refused, with `ints%status`
+      !! saying so, when it does not fit in the free device memory; a no-op when it is mapped. `ints%vv_mapped` follows.
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+      logical, intent(out) :: ok
+
+      ok = .true.
+      if (ints%vv_mapped .or. .not. allocated(ints%b_vv)) return
+      ok = device_memory_fits(ints%status, "trc_rccsd_ints: (vv|P) on the device (v "//to_string(ints%nv)//", "// &
+                              to_string(ints%naux)//" auxiliary functions)", 8_int64*size(ints%b_vv, kind=int64))
+      if (.not. ok) return
+      !$acc enter data copyin(ints%b_vv)
+      ints%vv_mapped = .true.
+   end subroutine rccsd_ints_map_vv
+
+   subroutine rccsd_ints_unmap_vv(ints)
+      !! b_vv off the device (`exit data delete` on the name it was entered with); the host array is kept
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+
+      if (.not. ints%vv_mapped) return
+      !$acc exit data delete(ints%b_vv)
+      ints%vv_mapped = .false.
+   end subroutine rccsd_ints_unmap_vv
+
+   subroutine ledger_add(bytes)
+      !! The device bytes the build holds change by `bytes` (negative: freed); the peak follows
+      integer(int64), intent(in) :: bytes
+
+      ledger_live = ledger_live + bytes
+      ledger_peak = max(ledger_peak, ledger_live)
+   end subroutine ledger_add
+
+   subroutine ledger_transient(bytes)
+      !! `bytes` more are alive for a moment on top of what is held (an array a library routine makes inside)
+      integer(int64), intent(in) :: bytes
+
+      ledger_peak = max(ledger_peak, ledger_live + bytes)
+   end subroutine ledger_transient
+
+   function rccsd_ints_ledger_peak() result(bytes)
+      !! The most device bytes the last `build` held at once, counted array by array as it created and deleted them
+      !! (not the mapping of b_vv after a streamed build): what `rccsd_ints_peak_bytes` is held against
+      integer(int64) :: bytes
+
+      bytes = ledger_peak
+   end function rccsd_ints_ledger_peak
+
+   subroutine aux_block_sizes(aux, nblk, npmax, npcmax)
+      !! The largest block of auxiliary functions (spherical count when the basis is) and of Cartesian ones the loop of
+      !! `build` takes at `nblk` Cartesian functions a block
+      type(trc_basis_t), intent(in) :: aux
+      integer, intent(in) :: nblk
+      integer, intent(out) :: npmax, npcmax
+
+      integer :: s0, s1, ish, np, npc
+
+      npmax = 0
+      npcmax = 0
+      s0 = 1
+      do while (s0 <= aux%nshell)
+         s1 = s0
+         do ish = s0 + 1, aux%nshell
+            if (aux%sh_ao(ish) + ncart(aux%sh_l(ish)) - aux%sh_ao(s0) > nblk) exit
+            s1 = ish
+         end do
+         npc = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - aux%sh_ao(s0)
+         np = npc
+         if (aux%spherical) np = sum(2*aux%sh_l(s0:s1) + 1)
+         npmax = max(npmax, np)
+         npcmax = max(npcmax, npc)
+         s0 = s1 + 1
+      end do
+   end subroutine aux_block_sizes
+
+   subroutine stage_vv_block(ints, la, half, cact, xvv, aux_part)
+      !! The (vv|P) columns of one block of auxiliary functions, a tile of rows c at a time: a strided batch over P into the
+      !! staging array `xvv` (packed (nv nrow, np)), then `update self` and a host copy into the block's columns of
+      !! `ints%b_vv`. The device holds a tile, never the whole of b_vv. The arrays are explicit-shape: the GEMM wants the
+      !! mapped arrays themselves.
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      type(vv_block_t), intent(in) :: aux_part
+      real(dp), intent(in) :: half(aux_part%nact, aux_part%nao, aux_part%np), cact(aux_part%nao, aux_part%nact)
+      real(dp), intent(inout) :: xvv(aux_part%nxvv)
+
+      type(trc_gemm_batch_t) :: shape
+      integer :: c0, nrow, nv
+
+      nv = ints%nv
+      do c0 = 1, nv, aux_part%nct
+         nrow = min(aux_part%nct, nv - c0 + 1)
+         shape = trc_gemm_batch(nv, nrow, aux_part%nao, aux_part%np, lda=aux_part%nact, ldb=aux_part%nao, ldc=nv, &
+                                sa=int(aux_part%nact, int64)*aux_part%nao, sb=0_int64, sc=int(nv, int64)*nrow)
+         call la%gemm_batched(shape, half(aux_part%no + 1, 1, 1), cact(1, aux_part%no + c0), xvv)
+         call la%sync()
+         !$acc update self(xvv(1:nv*nrow*aux_part%np))
+         call rccsd_vvtile_scatter(nv, nrow, c0, aux_part%p0, aux_part%np, ints%naux, xvv, ints%b_vv)
+      end do
+   end subroutine stage_vv_block
 
    subroutine rccsd_ints_fill_ovvv(ints, ovvv, la)
       !! Fills the caller's array with ovvv(i,a,b,c) = (ia|bc) = sum_P b_ov(ia,P) b_vv(bc,P), one GEMM
