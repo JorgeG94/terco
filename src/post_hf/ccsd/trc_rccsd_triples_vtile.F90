@@ -39,17 +39,21 @@
 !    (f, x in L), both contiguous blocks read in place) and one permuting kernel each.
 !  - Z3, whose z is the t2 column: contracting the amplitude first, Y(y,P,r3,r2,w) = sum_f b_vv(f,y;P) t2(r3,r2,w,f)
 !    for the o^2 ordered pairs and the m columns w of C (ONE GEMM per tile, o^2 nv naux m doubles: the largest array),
-!    then Z3 particle = bo_a1(L,:) Y_(a3,a2)(L,:,w)^T + Y_(a3,a1)(L,:,w) bo_a2(L,:)^T, batched over w; the hole part is a
-!    kernel over the slab. (The other order, integrals first, is the o nv^3 block this routine exists to avoid.)
+!    then Z3 particle = bo_a1(L,:) Y_(a3,a2)(L,:,w)^T + Y_(a3,a1)(L,:,w) bo_a2(L,:)^T, batched over w. The hole part of Z3,
+!    -sum_m [t2(m,a1,y,x) ooov(a2,m,a3,z) + t2(m,a2,x,y) ooov(a1,m,a3,z)], is two more batched GEMMs of K = o (batched over
+!    y, C(x,z) = A^T B with A the (m, x) block of t2 read in place and B the rows nv + m of B', which already hold
+!    -ooov(o2,m,o3,w)): no new scratch. (The other order, integrals first, is the o nv^3 block this routine exists to avoid.)
 !
 ! WORK. The Z3 products contract over naux where the ijk routine's contract over nv + o (naux/(nv + o) is 3.7 for
 ! (H2O)12 cc-pVDZ: naux 1008, nv 228, o 48), Y is an extra GEMM, and the x index of Z1 and Z2 runs over L. Counted and
-! logged. Measured on one A100 80 GB (cc-pVDZ, o 48, nv 228, naux 1008, 19600 occupied triples, E(T) the same to all 12
-! printed digits as ijk's), seconds: ijk 67.8 (scratch 15.3 GB, 0.74 PFLOP at 14.8 TFLOP/s); this routine at m = 13
-! (58.4 GB) 507 (Y 3.5, slices 0.1, Z1 Z2 gemms 76.6, Z3 particle gemms 163.0, Z3 hole kernel 230.9, energy 31.6; 1.57
-! PFLOP at 6.5 TFLOP/s) and at m = 5 (23.2 GB) 817 (Z1 Z2 128.4, Z3 360.3, hole 291.4, energy 31.9; 3.0 TFLOP/s): the
-! GEMMs of thin tiles are slow, and the hole kernel (a loop over the occupied index of strided amplitudes per element of
-! the slab) is the largest stage at m = 13.
+! logged. Measured on (H2O)12 cc-pVDZ (o 48, nv 228, naux 1008, 19600 occupied triples), E(T) -0.035128361692, the same
+! to all 12 printed digits as ijk's (67.8 s on one A100 80 GB: scratch 15.3 GB, 0.74 PFLOP at 14.8 TFLOP/s). This
+! routine on one V100 16 GB at m = 4 (57 tiles, scratch 18.9 GB of which Y 16.9), seconds: 1819 (Y 8.0, slices 0.3,
+! Z1 Z2 gemms 331.7 at 1.52 TFLOP/s, Z3 particle gemms 1156.0 at 0.80 TFLOP/s, Z3 hole gemms 186.9, energy 131.5; 1.53
+! PFLOP at 0.91 TFLOP/s). The GEMMs of thin tiles are slow: a product of a 228 x 228 x 1008 batch of 4 is 0.4 GFLOP,
+! far below what fills the device, and the particle GEMMs of Z3 are now the largest stage. With the hole part as a
+! kernel (a loop over the occupied index of strided amplitudes per element of the slab) the same run took 2317 s, the
+! hole 682.1 s.
 !
 ! DEVICE MEMORY, doubles, for a tile width m and T occupied triples per group (`rccsd_triples_vtile_plan_bytes`, times 8):
 !     tvb (nv + o) nv o^2 + bo_all nv naux o + Y o^2 nv naux m + slices 2 o nv m (nv + o) + staging o nv^2 m
@@ -65,7 +69,7 @@
 !
 ! RESIDENCY AND INDICES, as the ijk module: `ints` and `amps` must be current on the device; the scratch maps its own
 ! arrays (`enter data create` in `init`, `exit data delete` in `release`). Every flat index is 64-bit. The GEMM
-! dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv and o^2 nv; they are checked
+! dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv, o^2 nv and nv^2; they are checked
 ! in `init` and refused when they pass 2^31 - 1.
 !
 ! RANKS. `opts%parts` and `opts%part` share the work by tiles: every part computes ALL occupied triples for its own tiles of
@@ -137,7 +141,8 @@ module trc_rccsd_triples_vtile
       logical :: diagonal = .false.      !! compute the i = j = k triples
       real(dp) :: seconds_setup = 0.0_dp, seconds_y = 0.0_dp, seconds_slice1 = 0.0_dp, seconds_slice2 = 0.0_dp
       real(dp) :: seconds_z12 = 0.0_dp, seconds_z3 = 0.0_dp, seconds_hole = 0.0_dp, seconds_energy = 0.0_dp  !! last run
-      real(dp) :: flops_y = 0.0_dp, flops_slice = 0.0_dp, flops_z12 = 0.0_dp, flops_z3 = 0.0_dp          !! counted GEMM flops
+      real(dp) :: flops_y = 0.0_dp, flops_slice = 0.0_dp, flops_z12 = 0.0_dp, flops_z3 = 0.0_dp  !! counted GEMM flops
+      real(dp) :: flops_hole = 0.0_dp  !! counted flops of the Z3 hole GEMMs
       real(dp), allocatable :: tvb(:)    !! B' of every (o2,o3), (nv + no, nv, no, no): t2(o3,o2,w,f), then -ooov(o2,m,o3,w)
       real(dp), allocatable :: bo(:)     !! b_ov(o,x;P) as (x, P, o)
       real(dp), allocatable :: ya(:)     !! Y(y,P,r3,r2,w), w in the tile: (nv, naux, no, no, m)
@@ -519,7 +524,7 @@ contains
          call la%sync()
          if (present(stats)) then
             stats%seconds = clock%get_elapsed_time()
-            stats%flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+            stats%flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3 + ts%flops_hole
          end if
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if
@@ -561,6 +566,7 @@ contains
       ts%flops_slice = 0.0_dp
       ts%flops_z12 = 0.0_dp
       ts%flops_z3 = 0.0_dp
+      ts%flops_hole = 0.0_dp
       ts%ncomputed = 0
       call la%sync()
       call clock%start()
@@ -758,7 +764,7 @@ contains
       end do
       !$acc update device(ts%trip(1:3, 1:nt), ts%amap(1:4, 1:nt))
       do s = 1, nt
-         call triple_slabs(ints, amps, ts, la, c0, c1, s)
+         call triple_slabs(amps, ts, la, c0, c1, s)
       end do
       call la%sync()
       call clock%start()
@@ -770,16 +776,15 @@ contains
       end do
    end subroutine run_group
 
-   subroutine triple_slabs(ints, amps, ts, la, c0, c1, s)
+   subroutine triple_slabs(amps, ts, la, c0, c1, s)
       !! The slabs Z1, Z2, Z3 of every frame the triple s of the group needs (module header, SLABS)
-      type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_vtile_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
       integer, intent(in) :: c0, c1, s
 
       type(timer_type) :: clock
-      type(trc_gemm_batch_t) :: g1, g2
+      type(trc_gemm_batch_t) :: g1, g2, h1, h2
       integer :: no, nv, naux, nl, mm, kk, f, a1, a2, a3, i, j, k, mrows
       integer(int64) :: z1, z2, z3, ysz
       no = ts%no
@@ -797,6 +802,11 @@ contains
                           transa="N", transb="T")
       g2 = trc_gemm_batch(nl, nl, naux, mm, lda=nv, ldb=nv, ldc=nl, sa=ysz, sb=0_int64, sc=int(nl, int64)*nl, &
                           transa="N", transb="T")
+      ! hole part of Z3, one GEMM over m (K = no) per y: C(x,z) = A^T B with A the (m, x) block of t2 (x strided)
+      h1 = trc_gemm_batch(nl, mm, no, nl, lda=no*no*nv, ldb=kk, ldc=nl*nl, sa=int(no, int64)*no, sb=0_int64, &
+                          sc=int(nl, int64), transa="T", transb="N")
+      h2 = trc_gemm_batch(nl, mm, no, nl, lda=no*no, ldb=kk, ldc=nl*nl, sa=int(no, int64)*no*nv, sb=0_int64, &
+                          sc=int(nl, int64), transa="T", transb="N")
       call la%sync()
       call clock%start()
       do f = 1, 3
@@ -870,8 +880,12 @@ contains
             a2 = k
             a3 = i
          end select
-         call kernel_hole_z3(no, nv, nl, mm, c0, a1, a2, a3, amps%t2, ints%ooov, ts%q, size(ts%q, kind=int64), &
-                             slab_pos(nl, mm, s, f, 3))
+         z3 = slab_pos(nl, mm, s, f, 3)
+         ! -sum_m [t2(m,a1,y,x) ooov(a2,m,a3,z) + t2(m,a2,x,y) ooov(a1,m,a3,z)]: tvb holds -ooov(o2,m,o3,w) as its rows
+         ! nv + m of B'(o2,o3), so each term is a GEMM over m, batched over y (x is the strided t2 column in both)
+         call la%gemm_batched(h1, amps%t2(1, a1, c0, c0), ts%tvb(tvb_pos(ts, c0, a2, a3) + nv), ts%q(z3), 1.0_dp, 1.0_dp)
+         call la%gemm_batched(h2, amps%t2(1, a2, c0, c0), ts%tvb(tvb_pos(ts, c0, a1, a3) + nv), ts%q(z3), 1.0_dp, 1.0_dp)
+         ts%flops_hole = ts%flops_hole + 2.0_dp*2.0_dp*nl*nl*real(no, dp)*mm
       end do
       call lap(la, clock, ts%seconds_hole)
    end subroutine triple_slabs
@@ -915,15 +929,17 @@ contains
       end if
       write (line, "(a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3)") "    seconds: repacks ", ts%seconds_setup, &
          "  Y build ", ts%seconds_y, "  slices (x in L, y in C) ", ts%seconds_slice1, "  slices (y in C, x in L, swapped) ", &
-         ts%seconds_slice2, "  Z1 Z2 gemms ", ts%seconds_z12, "  Z3 particle gemms ", ts%seconds_z3, "  Z3 hole ", &
+         ts%seconds_slice2, "  Z1 Z2 gemms ", ts%seconds_z12, "  Z3 particle gemms ", ts%seconds_z3, "  Z3 hole gemms ", &
          ts%seconds_hole, "  energy ", ts%seconds_energy
       call global_logger%info(trim(line))
-      secs_all = ts%seconds_y + ts%seconds_slice1 + ts%seconds_slice2 + ts%seconds_z12 + ts%seconds_z3
-      flops_all = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+      secs_all = ts%seconds_y + ts%seconds_slice1 + ts%seconds_slice2 + ts%seconds_z12 + ts%seconds_z3 + ts%seconds_hole
+      flops_all = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3 + ts%flops_hole
       line = "    flops: Y "//si_string(ts%flops_y, "FLOP")//"  slices "//si_string(ts%flops_slice, "FLOP")//"  Z1 Z2 "// &
              si_string(ts%flops_z12, "FLOP")//" ("//si_string(ts%flops_z12/max(ts%seconds_z12, tiny(1.0_dp)), "FLOP/s")// &
              ")  Z3 "//si_string(ts%flops_z3, "FLOP")//" ("// &
-             si_string(ts%flops_z3/max(ts%seconds_z3, tiny(1.0_dp)), "FLOP/s")//")  all "//si_string(flops_all, "FLOP")// &
+             si_string(ts%flops_z3/max(ts%seconds_z3, tiny(1.0_dp)), "FLOP/s")//")  Z3 hole "// &
+             si_string(ts%flops_hole, "FLOP")//" ("// &
+             si_string(ts%flops_hole/max(ts%seconds_hole, tiny(1.0_dp)), "FLOP/s")//")  all "//si_string(flops_all, "FLOP")// &
              " ("//si_string(flops_all/max(secs_all, tiny(1.0_dp)), "FLOP/s")//")"
       call global_logger%info(trim(line))
    end subroutine log_summary
@@ -975,21 +991,6 @@ contains
          sl(off + t) = slice_item(TRC_DC_INDEX(t), no, nv, nl, mm, c0, layout, stg, t2)
       end do
    end subroutine kernel_perm_slice
-
-   subroutine kernel_hole_z3(no, nv, nl, mm, c0, a1, a2, a3, t2, ooov, q, nq, q0)
-      !! q(q0 - 1 + (x,y,z)) += the hole part of the Z3 slab of the frame (a1,a2,a3)
-      integer, intent(in) :: no, nv, nl, mm, c0, a1, a2, a3
-      integer(int64), intent(in) :: nq, q0
-      real(dp), intent(in) :: t2(int(no, int64)*no*nv*nv)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
-      real(dp), intent(inout) :: q(nq)
-      integer(int64) :: t, n
-
-      n = int(nl, int64)*nl*mm
-      do concurrent(t=1:n)
-         q(q0 - 1 + t) = q(q0 - 1 + t) + hole_item(TRC_DC_INDEX(t), no, nv, nl, c0, a1, a2, a3, t2, ooov)
-      end do
-   end subroutine kernel_hole_z3
 
    subroutine kernel_gather_vm(no, nv, nt, ncap, ovov, trip, vm)
       !! vm(:,:,1,s) = ovov(i,:,j,:), vm(:,:,2,s) = ovov(i,:,k,:), vm(:,:,3,s) = ovov(j,:,k,:) for (i,j,k) = trip(:,s)
@@ -1151,32 +1152,6 @@ contains
          end if
       end if
    end function slice_item
-
-   pure function hole_item(t, no, nv, nl, c0, a1, a2, a3, t2, ooov) result(h)
-      !! The hole part of the Z3 slab (x in L, y in L, z in C) of the frame (a1,a2,a3), position t of (n, n, m):
-      !! - sum_m [t2(m,a1,y,x) ooov(a2,m,a3,z) + t2(m,a2,x,y) ooov(a1,m,a3,z)]
-      !$acc routine seq
-      integer(int64), intent(in) :: t
-      integer, intent(in) :: no, nv, nl, c0, a1, a2, a3
-      real(dp), intent(in) :: t2(int(no, int64)*no*nv*nv)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
-      real(dp) :: h
-      integer :: xl, yl, zc, x, y, z, m
-      integer(int64) :: o64
-
-      o64 = no
-      call split4(t, nl, nl, 1, xl, yl, m, zc)
-      x = c0 - 1 + xl
-      y = c0 - 1 + yl
-      z = c0 - 1 + zc
-      h = 0.0_dp
-      do m = 1, no
-         h = h - (t2(m + o64*(a1 - 1) + o64*no*(y - 1) + o64*no*nv*(x - 1))* &
-                  ooov(a2 + o64*(m - 1) + o64*no*(a3 - 1) + o64*no*no*(z - 1)) + &
-                  t2(m + o64*(a2 - 1) + o64*no*(x - 1) + o64*no*nv*(y - 1))* &
-                  ooov(a1 + o64*(m - 1) + o64*no*(a3 - 1) + o64*no*no*(z - 1)))
-      end do
-   end function hole_item
 
    pure function run_sum_item(t, n, nx, x) result(e)
       !! x((t-1) n + 1) + ... + x(t n), added in index order
