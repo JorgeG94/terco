@@ -58,6 +58,10 @@ module check_sym_grad_suite
    !!     against that production gradient -- the only check here that would
    !!     catch an error consistent between the skeleton and the full path.
    !!
+   !! Mode "long" (check_sym_grad_long, LONG) holds the molecules too slow for
+   !! every pull request: nonplanar Cs CHFCl2, SF6 and benzene; the rest of the
+   !! group table is "main"'s.
+   !!
    !! Registered as check_sym_grad (mode "main"), check_sym_grad_cap (mode
    !! "quick" with TRC_BIN_CAP lowered, the orbit-closed bin split that
    !! `bins_plan_emit`'s canonicalisation exists for) and check_sym_grad_f (mode
@@ -170,9 +174,14 @@ contains
          testsuite = [ &
                      new_unittest("water C2v, B2H6 D2h: skeleton vs full gradient", test_quick) &
                      ]
-      else
+      else if (g_mode == "long") then
          testsuite = [ &
                      new_unittest("Cs CHFCl2", test_cs), &
+                     new_unittest("D2h SF6", test_sf6), &
+                     new_unittest("D6h benzene as D2h", test_benzene) &
+                     ]
+      else
+         testsuite = [ &
                      new_unittest("Cs HOCl: every pair orbit a singleton", test_cs_planar), &
                      new_unittest("C2 H2O2", test_c2), &
                      new_unittest("C2v water", test_c2v), &
@@ -180,8 +189,6 @@ contains
                      new_unittest("D2 twisted ethylene", test_d2), &
                      new_unittest("Ci N2H2F2", test_ci), &
                      new_unittest("D2h B2H6 (nonplanar)", test_b2h6), &
-                     new_unittest("D2h SF6", test_sf6), &
-                     new_unittest("D6h benzene as D2h", test_benzene), &
                      new_unittest("the raw skeleton gradient is NOT a gradient", test_raw), &
                      new_unittest("full MD Coulomb gradient vs skeleton fused gradient", test_md_full), &
                      new_unittest("production path: skeleton + projection vs C1", test_production), &

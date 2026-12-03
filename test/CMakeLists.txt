@@ -411,6 +411,11 @@ foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
+# LONG: mdrule needs a system the size rule sends to MD J without a force, and
+# the smallest one found is naphthalene in d-aug-cc-pVDZ (454 functions; the
+# next, benzene, scores +0.23 against -0.06): 7 minutes on the host. The forced
+# route (md) covers the skeleton MD J on every pull request.
+set_tests_properties(terco/check_sym_fock_mdrule PROPERTIES LABELS LONG)
 # The skeleton Fock build's size rule (sym_run_skeleton_size_rule): the atom
 # orbits and the verdict for every system it was measured on, and the same SCF
 # whichever path it takes. Three entries: the rule in charge, and
@@ -450,6 +455,28 @@ set_target_properties(check_sym_fock_f PROPERTIES Fortran_MODULE_DIRECTORY
                       ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_f)
 set_tests_properties(terco/check_sym_fock_f PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# B2H6 in the three l = 0..3 variants (check_sym_fock_f, check_sym_fock_md,
+# check_sym_parity_f): 4 of every 5 minutes of them on the host. Water in both
+# AO spaces stays on every pull request; B2H6 (the D2h orbits that move atoms)
+# runs here, LONG.
+foreach(_v fock_flong:check_sym_fock.F90:flong fock_mdlong:check_sym_fock.F90:mdlong
+           parity_flong:check_sym_parity.F90:flong)
+  string(REPLACE ":" ";" _p "${_v}")
+  list(GET _p 0 _n)
+  list(GET _p 1 _src)
+  list(GET _p 2 _mode)
+  set(_env "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+  if("${_mode}" STREQUAL "mdlong")
+    list(APPEND _env "TRC_MDJ=1")
+  endif()
+  terco_add_check(check_sym_${_n} ${_src} NEEDS_BASIS ARGS ${_mode})
+  target_link_libraries(check_sym_${_n} PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_n} PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_n})
+  set_tests_properties(terco/check_sym_${_n} PROPERTIES ENVIRONMENT "${_env}"
+                       SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG)
+endforeach()
+
 # The skeleton nuclear gradient (S16): the projected skeleton gradient against
 # the full one on the same engine, for every enabled group, Cartesian and
 # spherical, J/K/J+K/long-range, RHF and UHF, random and converged densities,
@@ -478,6 +505,21 @@ set_target_properties(check_sym_grad_f PROPERTIES Fortran_MODULE_DIRECTORY
 set_tests_properties(terco/check_sym_grad_f PROPERTIES ENVIRONMENT
                      "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_BIN_CAP=40"
                      SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The larger systems of the four checks above and of check_sym_unique: the
+# acenes, benzene, naphthalene, SF6 and the converged-density runs that took
+# most of their time (host, loaded: check_sym_fock 390 s, check_sym_grad 725 s,
+# check_sym_parity 305 s, check_sym_unique 300 s before the split). Each file's
+# "long" mode runs exactly those cases, so every mechanism is still covered on
+# every pull request by the small molecules and the large ones run nightly
+# (TERCO_LONG_TESTS=ON).
+foreach(_c fock grad parity unique)
+  terco_add_check(check_sym_${_c}_long check_sym_${_c}.F90 NEEDS_BASIS ARGS long)
+  target_link_libraries(check_sym_${_c}_long PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_c}_long PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_c}_long)
+  set_tests_properties(terco/check_sym_${_c}_long PROPERTIES LABELS LONG)
+endforeach()
 
 # Weighted-segment fusion in the bin Fock launch (W2 of the segment-fusion
 # plan): the launch count of a skeleton build equals the number of distinct
@@ -3493,6 +3535,7 @@ set_tests_properties(terco/check_sym_fock_nouniq PROPERTIES ENVIRONMENT
 # The symmetric SCF and gradient checks against pyscf run on the default policy.
 foreach(_t check_sym_pairs check_sym_fock check_sym_fock_hgp check_sym_fock_rys check_sym_fock_cap
            check_sym_fock_sort check_sym_fock_md check_sym_fock_mdrule check_sym_fock_mdg
-           check_sym_unique check_sym_fock_nouniq)
+           check_sym_unique check_sym_fock_nouniq check_sym_fock_long check_sym_unique_long
+           check_sym_fock_mdlong)
   set_property(TEST terco/${_t} APPEND PROPERTY ENVIRONMENT "TRC_DECON_SHELL_COST=0")
 endforeach()

@@ -17,6 +17,9 @@ module check_sym_parity_suite
    !! variants cover the masked work that is actually expensive. Without a point
    !! group nothing may be masked and the matrix must be bit-identical.
    !!
+   !! Mode "long" (check_sym_parity_long, LONG) holds benzene, naphthalene and
+   !! pentacene; "main" has ethylene for the planar D2h case.
+   !!
    !! Mode "f" is the uncontracted l = 0..3 set (skipped below LMAX = 3).
    !! NO INTERNAL PROCEDURES: the helpers are module procedures.
    !!
@@ -65,12 +68,18 @@ contains
    subroutine collect_sym_parity(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       if (g_mode == "f") then
-         testsuite = [new_unittest("uncontracted l = 0..3: water C2v, B2H6 D2h", test_lmax3)]
-      else
+         testsuite = [new_unittest("uncontracted l = 0..3: water C2v", test_lmax3)]
+      else if (g_mode == "flong") then
+         testsuite = [new_unittest("uncontracted l = 0..3: B2H6 D2h, both AO spaces", test_lmax3_long)]
+      else if (g_mode == "long") then
          testsuite = [ &
                      new_unittest("planar D2h benzene", test_benzene), &
                      new_unittest("planar D2h naphthalene", test_naphthalene), &
-                     new_unittest("planar D2h pentacene, banded density", test_pentacene), &
+                     new_unittest("planar D2h pentacene, banded density", test_pentacene) &
+                     ]
+      else
+         testsuite = [ &
+                     new_unittest("planar D2h ethylene", test_ethylene), &
                      new_unittest("planar Cs HOCl", test_hocl), &
                      new_unittest("planar C2v water and C2h N2H2", test_c2), &
                      new_unittest("mixed masks: D2h B2H6", test_b2h6), &
@@ -455,8 +464,15 @@ contains
       end do
    end subroutine run_molecule
 
-   subroutine test_benzene(error)
+   subroutine test_ethylene(error)
       !! ------------------------------------------------------------------ tests
+      !! Planar D2h at a fraction of benzene's cost: the plane normal on the
+      !! frame's x, which the engine frame moves to z.
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("c2h4_d2h", "D2h", "basis_sets/6-31gs.json", .false., 1, 0.95_dp, 0.65_dp, error)
+   end subroutine test_ethylene
+
+   subroutine test_benzene(error)
       !! Benzene is D6h, detected as D2h with the plane normal on x: the
       !! engine frame moves x to z. Every pair of atoms is in the plane.
       type(error_type), allocatable, intent(out) :: error
@@ -595,32 +611,45 @@ contains
       end do
    end subroutine test_scf
 
-   subroutine test_lmax3(error)
+   subroutine lmax3_case(mol, grp, sph, error)
+      !! One molecule in one AO space, uncontracted l = 0..3 shells.
+      character(len=*), intent(in) :: mol, grp
+      logical, intent(in) :: sph
       type(error_type), allocatable, intent(out) :: error
       type(ctx_t) :: ctx
       real(dp), allocatable :: ds(:, :), dc(:, :)
-      character(len=12), parameter :: MOL(2) = [character(len=12) :: "water", "b2h6_d2h"]
-      character(len=4), parameter :: GRP(2) = [character(len=4) :: "C2v", "D2h"]
-      integer :: im, ik, dev
+      integer :: dev
       dev = trc_bind_device(0)
-      do im = 1, 2
-         do ik = 1, 2
-            call setup_ctx(ctx, trim(MOL(im)), trim(GRP(im)), " ", 3, ik == 2, .true., error)
-            if (allocated(error)) return
-            allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
-            call random_density(ctx, 3, 0.1_dp, ds)
-            call to_cart(ctx, ds, dc)
-            call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
-            if (allocated(error)) return
-            deallocate (ds, dc)
-            call release_ctx(ctx)
-         end do
-      end do
+      call setup_ctx(ctx, mol, grp, " ", 3, sph, .true., error)
+      if (allocated(error)) return
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
+      call random_density(ctx, 3, 0.1_dp, ds)
+      call to_cart(ctx, ds, dc)
+      call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
+      if (allocated(error)) return
+      deallocate (ds, dc)
+      call release_ctx(ctx)
+   end subroutine lmax3_case
+
+   subroutine test_lmax3(error)
+      !! Water in both AO spaces and B2H6 Cartesian; B2H6 spherical is
+      !! test_lmax3_long.
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("water", "C2v", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("water", "C2v", .true., error)
    end subroutine test_lmax3
+
+   subroutine test_lmax3_long(error)
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("b2h6_d2h", "D2h", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("b2h6_d2h", "D2h", .true., error)
+   end subroutine test_lmax3_long
 
 end module check_sym_parity_suite
 
@@ -633,7 +662,7 @@ program check_sym_parity
    integer :: stat
 
    if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
-   if (trim(g_mode) == "f" .and. LMAX < 3) then
+   if ((trim(g_mode) == "f" .or. trim(g_mode) == "flong") .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0
    end if
