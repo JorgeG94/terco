@@ -156,10 +156,9 @@ contains
          r%cc_triples_routine = triples_code(sval)
          if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled, ijk or vtile, got '"// &
                                                     trim(sval)//"'")
-         if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2 .or. &
-                                 r%cc_triples_routine == 4)) then
-            call run_die(r, N_TRIPLES//" reference, tiled and vtile run on one rank; over "//to_string(r%nranks)// &
-                         " ranks the (T) is shared by ijk only (auto picks it)")
+         if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2)) then
+            call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &
+                         " ranks the (T) is shared by ijk and vtile (auto picks ijk)")
          end if
       end if
       if (r%cli%is_set("cc-triples-budget")) then

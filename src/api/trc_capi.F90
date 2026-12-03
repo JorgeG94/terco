@@ -6976,15 +6976,15 @@ contains
          call comm%finalize()
       end if
       status = TRC_OK
-      if (nranks > 1 .and. cx%cc_triples .and. (cx%cc_triples_routine == 1 .or. cx%cc_triples_routine == 2 .or. &
-                                                cx%cc_triples_routine == 4)) then
+      if (nranks > 1 .and. cx%cc_triples .and. (cx%cc_triples_routine == 1 .or. cx%cc_triples_routine == 2)) then
          ! The settings are the same on every rank, so every rank refuses together, before any work. Over ranks only
-         ! the occupied-driven routine shares the (T) (trc_rccsd_triples, RANKS); triples_routine 0 (auto) picks it
+         ! the occupied-driven and the virtual-tiled routines share the (T) (trc_rccsd_triples, RANKS);
+         ! triples_routine 0 (auto) picks the first
          ! there, host build or not, so only an explicit reference or virtual-triple choice is refused.
          status = TRC_ERR_UNSUPPORTED
          cx%message = "trc_run_rccsd: over "//trim(itoa(nranks))//" ranks the (T) runs only with the occupied-driven "// &
-                      "routine (trc_set_rccsd_algorithm triples_routine 0 or 3); the reference (1), the "// &
-                      "virtual-triple routine (2) and the virtual-tiled routine (4) run on one rank"
+                      "or virtual-tiled routine (trc_set_rccsd_algorithm triples_routine 0, 3 or 4); the "// &
+                      "reference (1) and the virtual-triple routine (2) run on one rank"
       end if
    end subroutine rccsd_refusal
 

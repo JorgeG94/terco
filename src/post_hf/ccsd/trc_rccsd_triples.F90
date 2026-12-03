@@ -45,7 +45,10 @@ module trc_rccsd_triples
    !! unchanged. The device version needs the opposite: the device copies current.
    !!
    !! RANKS. `rccsd_triples_finish` with `opts%has_comm` and more than one rank in `opts%comm` (one rank per device) is
-   !! collective. Every rank holds the same integrals and amplitudes (trc_rccsd_driver shares the amplitudes), runs the
+   !! collective. With the virtual-tiled routine (`device_routine` = _VTILE) the tiles of virtuals are dealt to the ranks
+   !! instead, the ranks agree on the tile width and group (the minimum over the ranks) and the (triple, tile) energies are
+   !! summed (`finish_ranks_vtile`; trc_rccsd_triples_vtile, RANKS); the rest of this paragraph is the ijk routine's.
+   !! Every rank holds the same integrals and amplitudes (trc_rccsd_driver shares the amplitudes), runs the
    !! occupied-driven device routine with `device%parts` = the number of ranks and `device%part` = its rank (the caller sets
    !! neither), and keeps the energy of every triple at its canonical position, zero for the triples of other ranks.
    !! The vectors are summed over the ranks (MPI_SUM; each entry has one non-zero term, so the sum is exact whatever the
@@ -70,14 +73,15 @@ module trc_rccsd_triples
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_set_cap
    use pic_mpi_lib, only: comm_t, allreduce
-   use trc_rccsd_mpi, only: rccsd_mpi_agree_text
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
-   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_run
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_run, rccsd_triples_vtile_plan_widths, &
+                                      rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
    implicit none
@@ -113,7 +117,7 @@ module trc_rccsd_triples
    !! the device routine driven by occupied triples i >= j >= k (trc_rccsd_triples_ijk)
    integer, parameter :: RCCSD_TRIPLES_DEVICE_VTILE = 3
    !! the device routine in tiles of the smallest virtual index (trc_rccsd_triples_vtile), whose memory is set by the tile
-   !! width and not by nv^3; one rank for now. Never the default
+   !! width and not by nv^3; over ranks the tiles are dealt to the ranks (its header, RANKS). Never the default
    integer, parameter :: DEFAULT_DEVICE_ROUTINE = RCCSD_TRIPLES_DEVICE_IJK
    !! the occupied-driven one: GEMMs sized by the virtual space (H10O5 cc-pVTZ, no 20, nv 265, GH200: see that module)
 
@@ -285,14 +289,12 @@ contains
          reason = "trc_rccsd_triples: device%parts is "//to_string(opts%device%parts)//" and device%part "// &
                   to_string(opts%device%part)//"; rccsd_triples_finish sets the work share from the communicator "// &
                   "(opts%comm), use the scratch API to run one part by hand"
-      else if (ranks .and. opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE) then
-         reason = "trc_rccsd_triples: over several MPI ranks the virtual-tiled routine (--cc-triples vtile) does not "// &
-                  "share the work yet; use --cc-triples ijk (or auto), or run on one rank"
       else if (ranks) then
-         if (.not. (opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK)) then
-            reason = "trc_rccsd_triples: over several MPI ranks only the occupied-driven device routine "// &
-                     "(--cc-triples ijk) shares the work; the virtual-triple routine and the host reference "// &
-                     "run on one rank"
+         if (.not. (opts%use_device .and. (opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK .or. &
+                                           opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE))) then
+            reason = "trc_rccsd_triples: over several MPI ranks only the occupied-driven (--cc-triples ijk) and "// &
+                     "virtual-tiled (--cc-triples vtile) device routines share the work; the virtual-triple "// &
+                     "routine and the host reference run on one rank"
          end if
       end if
    end subroutine refusal_reason
@@ -314,9 +316,10 @@ contains
          if (opts%comm%rank() /= 0) return
       end if
       no = state%ints%no
-      ijk = ranks .or. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)
+      ijk = (ranks .and. .not. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE)) .or. &
+            (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)
       line = "  rccsd (T): starting, "
-      if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE .and. .not. ranks) then
+      if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
          line = line//"virtual-tiled routine"
       else if (ijk) then
          line = line//"occupied-driven routine"
@@ -347,6 +350,10 @@ contains
 
       rank = opts%comm%rank()
       nranks = opts%comm%size()
+      if (opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE) then
+         call finish_ranks_vtile(state, status, opts)
+         return
+      end if
       dev = device_options(opts)
       dev%parts = nranks
       dev%part = rank
@@ -384,6 +391,74 @@ contains
       if (opts%verbose .and. rank == 0) call log_ranks(e_t, share, nranks)
    end subroutine finish_ranks
 
+   subroutine finish_ranks_vtile(state, status, opts)
+      !! `finish_ranks` for the virtual-tiled routine: the ranks agree on the tile width and group size, run their own
+      !! tiles, and the (triple, tile) energies are summed over the ranks (trc_rccsd_triples_vtile, RANKS). Collective;
+      !! no internal procedures (it calls MPI).
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(error_t), intent(out) :: status
+      type(trc_rccsd_triples_options_t), intent(in) :: opts
+
+      type(trc_rccsd_triples_dev_options_t) :: dev
+      type(error_t) :: mine
+      character(len=MSG_LEN) :: reason
+      real(dp), allocatable :: tiles(:, :), buf(:), share(:), load(:)
+      integer, allocatable :: owner(:)
+      integer(int32) :: widths(2)
+      real(dp) :: e_local, seconds, e_t, flops
+      integer :: rank, nranks, mtile, ncap, q
+      logical :: failed
+
+      rank = opts%comm%rank()
+      nranks = opts%comm%size()
+      dev = device_options(opts)
+      dev%parts = nranks
+      dev%part = rank
+      dev%verbose = .false.
+      ! every rank must tile the same way or tiles are lost or counted twice: the smallest width and group any rank's
+      ! free device memory allows (a rank that cannot hold one virtual refuses in the run, below, for all)
+      call rccsd_triples_vtile_plan_widths(state%ints, dev, mtile, ncap)
+      widths = [int(mtile, int32), int(ncap, int32)]
+      call rccsd_mpi_min_ints(opts%comm, widths)
+      dev%virtual_tile = int(widths(1))
+      dev%tile_triples = int(widths(2))
+      call rccsd_triples_vtile_run(state%ints, state%amps, e_local, mine, dev, seconds, flops=flops, tile_energies=tiles)
+      reason = ""
+      failed = mine%has_error()
+      if (failed) reason = mine%get_message()
+      if (rccsd_mpi_agree_text(opts%comm, reason, failed)) then
+         call status%set(ERROR_VALIDATION, trim(reason))
+         return
+      end if
+      allocate (buf(size(tiles)))
+      buf = reshape(tiles, [size(tiles)])
+      call allreduce(opts%comm, buf)
+      tiles = reshape(buf, shape(tiles))
+      call rccsd_triples_vtile_canonical(state%ints%no, tiles, e_t)
+      call rccsd_triples_vtile_tile_deal(state%ints%nv, dev%virtual_tile, nranks, owner, load)
+      allocate (share(3*nranks))
+      share = 0.0_dp
+      share(rank + 1) = real(count(owner == rank), dp)
+      share(nranks + rank + 1) = seconds
+      share(2*nranks + rank + 1) = flops
+      call allreduce(opts%comm, share)
+      if (.not. abs(e_t) <= huge(1.0_dp)) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples: E(T) is NaN or infinite (a zero denominator or a "// &
+                         "non-finite amplitude or integral)")
+         return
+      end if
+      state%result%e_t = e_t
+      state%result%e_ccsd_t = state%result%e_ccsd + e_t
+      state%result%seconds_triples = maxval(share(nranks + 1:2*nranks))
+      state%result%has_triples = .true.
+      if (opts%verbose .and. rank == 0) then
+         call log_ranks(e_t, share, nranks, " tiles", load/max(sum(load), tiny(1.0_dp)))
+         q = dev%virtual_tile
+         call global_logger%info("    tile width "//to_string(q)//", groups of "//to_string(dev%tile_triples)// &
+                                 " occupied triples, agreed as the minimum over the ranks")
+      end if
+   end subroutine finish_ranks_vtile
+
    subroutine rank_shares(no, nranks, rank, diagonal, seconds, flops, share, ok)
       !! A vector of 3 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1 and the GEMM
       !! flops its (T) counted at 2 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
@@ -415,23 +490,31 @@ contains
       end do
    end subroutine rank_shares
 
-   subroutine log_ranks(e_t, share, nranks)
+   subroutine log_ranks(e_t, share, nranks, unit, model)
       !! Rank 0's report of a shared (T): E(T), one line per rank with its triples, its seconds and the GEMM flops it
       !! counted at the rate over its seconds, then one line for the job: the flops of all ranks over the slowest rank's
       !! seconds (the (T)'s wall time), and the mean per GPU. `share` is the gathered vector of `rank_shares`.
       real(dp), intent(in) :: e_t
       real(dp), intent(in) :: share(:)
       integer, intent(in) :: nranks
+      character(len=*), intent(in), optional :: unit  !! what `share(1:nranks)` counts, default " triples"
+      real(dp), intent(in), optional :: model(:)      !! modelled share of each rank, shown as a percentage
 
-      character(len=240) :: line
+      character(len=240) :: line, label
       type(trc_rccsd_job_rate_t) :: job
       integer :: q
 
       write (line, "(a,i0,a,f20.12)") "  rccsd (T): shared over ", nranks, " ranks   E(T) ", e_t
       call global_logger%info(trim(line))
       do q = 1, nranks
-         write (line, "(a,i0,a,i0,a,f9.2,a)") "    rank ", q - 1, ": ", nint(share(q)), " triples, ", &
+         label = " triples"
+         if (present(unit)) label = unit
+         write (line, "(a,i0,a,i0,a,f9.2,a)") "    rank ", q - 1, ": ", nint(share(q)), trim(label)//", ", &
             share(nranks + q), " s"
+         if (present(model)) then
+            write (label, "(a,f6.1,a)") ", modelled ", 100.0_dp*model(q), " %"
+            line = trim(line)//trim(label)
+         end if
          call global_logger%info(trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
                                  si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s"))
       end do

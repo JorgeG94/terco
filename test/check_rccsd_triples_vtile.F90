@@ -12,7 +12,7 @@ module check_rccsd_triples_vtile_suite
    !!   2 the converged amplitudes against pyscf's (T), and t1 = 0 against pyscf's no-t1 (T)
    !!   3 groups of 1, 2 and all occupied triples, with the i = j = k triples computed on request (round-off zeros), and
    !!     the (triple, tile) energies: the tiles of width 2 are the sums of the tiles of width 1 that they hold
-   !!   4 refusals: a negative tile, a slice size, two parts, a budget below the plan (the message names Y), amplitudes
+   !!   4 refusals: a negative tile, a slice size, a part outside the parts, a budget below the plan (the message names Y), amplitudes
    !!     of another size, a NaN amplitude, a stale scratch
    !! and, once, without a molecule:
    !!   - random symmetric integrals, o = 3, nv = 40: widths 1, 7 and 40 against the reference
@@ -32,7 +32,8 @@ module check_rccsd_triples_vtile_suite
    use trc_rccsd_triples, only: rccsd_triples_reference
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, rccsd_triples_vtile_run, &
-                                      rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
+                                      rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_tile_deal, &
+                                      rccsd_triples_vtile_canonical
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
@@ -68,6 +69,7 @@ contains
                   new_unittest("h2o2: groups, i = j = k triples and the tile energies", h3), &
                   new_unittest("h2o2: refusals", h4), &
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
+                  new_unittest("tiles dealt to parts: the sum of the parts is the one-part E(T), bitwise", parts_deal), &
                   new_unittest("device memory cap between vtile and ijk", memory_cap) &
                   ]
    end subroutine collect_check_rccsd_triples_vtile
@@ -420,8 +422,9 @@ contains
       r_slice = refused_with(status, [character(len=40) :: "slice_bytes"])
       o = trc_rccsd_triples_dev_options_t()
       o%parts = 2
+      o%part = 2
       call rccsd_triples_vtile_run(ints, fixed, e_t, status, o)
-      r_parts = refused_with(status, [character(len=40) :: "2 parts"])
+      r_parts = refused_with(status, [character(len=40) :: "need parts >= 1"])
       o = trc_rccsd_triples_dev_options_t()
       o%virtual_tile = 1
       need = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, 1_int64)
@@ -461,7 +464,7 @@ contains
       call la%release()
       call record(im, 4, r_neg .and. r_slice .and. r_parts .and. r_budget .and. r_ok .and. r_size .and. r_nan .and. &
                   r_stale .and. r_empty, trim(MOL_LABEL(im))//": refusals: negative tile "//yn(r_neg)// &
-                  ", slice_bytes "//yn(r_slice)//", two parts "//yn(r_parts)//", budget below the plan "// &
+                  ", slice_bytes "//yn(r_slice)//", part outside the parts "//yn(r_parts)//", budget below the plan "// &
                   yn(r_budget)//" (and at the plan it runs "//yn(r_ok)//"), other size "//yn(r_size)// &
                   ", NaN "//yn(r_nan)//", stale "//yn(r_stale)//", empty scratch "//yn(r_empty))
    end subroutine refusal_case
@@ -620,6 +623,82 @@ contains
                  to_string(e_v(1), "f20.14")//" "//to_string(e_v(2), "f20.14")//" "//to_string(e_v(3), "f20.14")// &
                  ", largest difference from the reference and ijk "//to_string(worst, "es9.2"))
    end subroutine random_symmetric
+
+   subroutine parts_deal(error)
+      !! o = 3, nv = 40 at width 7 (6 tiles, the last short) and width 1 (40 tiles), run as 1, 2, 3, 5 and 9 parts (more parts
+      !! than tiles at width 7) in this process: the deal covers each tile once, every part holds only its own tiles, the
+      !! parts' (triple, tile) matrices add up to the one-part matrix and E(T) from them is the one-part number bit for
+      !! bit; the modelled loads are within the dearest tile of the mean (greedy list scheduling's bound)
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: WIDTHS(2) = [7, 1]
+      integer, parameter :: NPARTS(5) = [1, 2, 3, 5, 9]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(error_t) :: status
+      real(dp), allocatable :: one(:, :), mine(:, :), total(:, :), load(:)
+      integer, allocatable :: owner(:)
+      integer(int64) :: seed
+      real(dp) :: e_one, e_part, e_sum, worst_load, dearest, worst_bits
+      integer :: iw, ip, p, np, it, nt, c, m
+      logical :: covered, only_own, bitwise, balanced
+
+      seed = 13572468_int64
+      call random_problem(3, 40, seed, ints, amps)
+      covered = .true.
+      only_own = .true.
+      bitwise = .true.
+      balanced = .true.
+      worst_load = 0.0_dp
+      worst_bits = 0.0_dp
+      do iw = 1, 2
+         m = WIDTHS(iw)
+         o = trc_rccsd_triples_dev_options_t()
+         o%virtual_tile = m
+         call rccsd_triples_vtile_run(ints, amps, e_one, status, o, tile_energies=one)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+         nt = size(one, 2)
+         dearest = 0.0_dp
+         do it = 1, nt
+            dearest = max(dearest, sum([(real(ints%nv - c + 1, dp)**2, c=(it - 1)*m + 1, min(it*m, ints%nv))]))
+         end do
+         do ip = 1, size(NPARTS)
+            np = NPARTS(ip)
+            call rccsd_triples_vtile_tile_deal(ints%nv, m, np, owner, load)
+            covered = covered .and. size(owner) == nt .and. all(owner >= 0) .and. all(owner < np)
+            balanced = balanced .and. maxval(load) <= sum(load)/np + dearest*(1.0_dp - 1.0_dp/np) + 1.0e-9_dp
+            worst_load = max(worst_load, maxval(load)/(sum(load)/np))
+            allocate (total(size(one, 1), nt))
+            total = 0.0_dp
+            do p = 0, np - 1
+               o%parts = np
+               o%part = p
+               call rccsd_triples_vtile_run(ints, amps, e_part, status, o, tile_energies=mine)
+               if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+               do it = 1, nt
+                  if (owner(it) /= p) then
+                     only_own = only_own .and. all(mine(:, it) == 0.0_dp)
+                  else
+                     only_own = only_own .and. all(mine(:, it) == one(:, it))
+                  end if
+               end do
+               total = total + mine
+            end do
+            call rccsd_triples_vtile_canonical(ints%no, total, e_sum)
+            bitwise = bitwise .and. e_sum == e_one .and. all(total == one)
+            worst_bits = max(worst_bits, abs(e_sum - e_one))
+            deallocate (total)
+         end do
+      end do
+      call amps%release()
+      call ints%release()
+      call check(error, covered .and. only_own .and. bitwise .and. balanced .and. abs(e_one) > 1.0e-6_dp, &
+                 "parts 1, 2, 3, 5, 9 at widths 7 and 1: every tile dealt once "//yn(covered)//", each part only its own "// &
+                 "tiles, equal to the one-part ones "//yn(only_own)//", sum and E(T) bitwise "//yn(bitwise)//" (largest "// &
+                 "difference "//to_string(worst_bits, "es9.2")//"), loads within the dearest tile of the mean "// &
+                 yn(balanced)//" (largest load over the mean "//to_string(worst_load, "f6.3")//")")
+   end subroutine parts_deal
 
    subroutine memory_cap(error)
       !! A device whose free memory is between the vtile scratch at width 1 (one occupied triple a group) and ijk's: ijk

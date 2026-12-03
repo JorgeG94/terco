@@ -83,7 +83,8 @@ module rccsd_mpi_cases
    use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_mpi, only: rccsd_mpi_sum, rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
-                                RCCSD_TRIPLES_DEVICE_ABC
+                                RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_VTILE
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_plan_bytes
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
    use trc_basis_json, only: trc_basis_from_json
    use trc_df_kernels, only: DF_LMAX_AUX
@@ -330,6 +331,26 @@ contains
          ok = ok .and. good
          opts%ladder%bt_in_place = 0
       end if
+      ! the virtual-tiled (T): the tiles of virtuals dealt to the ranks, E(T) against the ijk single-rank number at the
+      ! same tolerance as above; then the last rank's device holds only a width-2 plan, so the width the ranks agree on
+      ! is that rank's (without the agreement the owner tables differ and tiles are lost or doubled)
+      cmo = res%cmo(:, :, 1)
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      topts%verbose = .true.
+      call run_over_ranks(comm, label//"vtile, ", bas, aux, pl, cmo, res%eps(:, 1), opts, topts, la, single, one_t1, one_t2, &
+                          refs, good)
+      if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the vtile case"
+      ok = ok .and. good
+      topts%device_free_cap = merge(2147483648_int64 + rccsd_triples_vtile_plan_bytes(no, nv, aux%nao_sph, 2, &
+                                                                                        min(24_int64, int(no, int64)* &
+                                                                                            (no + 1)*(no + 2)/6)) + 1_int64, &
+                                    0_int64, rank == comm%size() - 1)
+      call run_over_ranks(comm, label//"vtile, last rank's device holds width 2, ", bas, aux, pl, cmo, res%eps(:, 1), opts, &
+                          topts, la, single, one_t1, one_t2, refs, good)
+      topts%device_free_cap = 0_int64
+      if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the vtile case with a smaller device on one rank"
+      ok = ok .and. good
       call la%release()
       call pl%release()
       call aux%release()

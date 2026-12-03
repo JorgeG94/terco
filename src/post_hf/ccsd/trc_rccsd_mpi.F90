@@ -11,13 +11,21 @@ module trc_rccsd_mpi
    implicit none
    private
 
-   public :: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
+   public :: rccsd_mpi_agree_text, rccsd_mpi_min_ints, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
    public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
    integer, parameter :: BCAST_CHUNK = 33554432  !! doubles per broadcast call: 256 MiB, far below the 2^31-1 count limit
 
 contains
+
+   subroutine rccsd_mpi_min_ints(comm, values)
+      !! The minimum over the ranks of each entry of `values`, on every rank. Collective: every rank calls it.
+      type(comm_t), intent(in) :: comm
+      integer(int32), intent(inout) :: values(:)
+
+      call allreduce(comm, values, op=MPI_MIN)
+   end subroutine rccsd_mpi_min_ints
 
    function rccsd_mpi_agree_text(comm, text, failed) result(any_failed)
       !! True on every rank when `failed` is true on at least one. Then `text` on EVERY rank becomes the text of the

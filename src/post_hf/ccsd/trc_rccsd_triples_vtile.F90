@@ -68,7 +68,19 @@
 ! dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv and o^2 nv; they are checked
 ! in `init` and refused when they pass 2^31 - 1.
 !
-! RANKS. One part only: `parts` above 1 is refused here (the work share of the tiles is not wired).
+! RANKS. `opts%parts` and `opts%part` share the work by tiles: every part computes ALL occupied triples for its own tiles of
+! c, with no communication inside the routine. The deal (`rccsd_triples_vtile_tile_deal`) is greedy on a model of the cost
+! of a tile: the tile of [c0, c1] has n = nv - c + 1 rows (a >= b >= c) per c, so a c costs ~ n^2 and the tiles of low c are
+! the dear ones. The tiles are taken in ascending order (descending cost) and each goes to the least-loaded part, a tie to
+! the lowest part: the largest load is at most the mean plus the dearest tile (tested), the table is computed from nv, m
+! and parts alone, so every rank derives the same one. It is not contiguous c ranges: those would need a tile width per
+! rank, and the width is what must be the same everywhere. Every part MUST use the same m and T (the owner table depends on
+! m, the groups on T): `rccsd_triples_vtile_plan_widths` is the local plan, the caller takes the MIN over the ranks and
+! forces it through `virtual_tile` and `tile_triples` (trc_rccsd_triples, finish_ranks). A part stores the energy of each
+! (triple, tile) it computed at its canonical position and zeros elsewhere; summing the matrices of all parts (each entry
+! has one non-zero term: exact) and `rccsd_triples_vtile_canonical` give E(T) with the same bits as one part with the same
+! m and T, as the tiles are added in ascending order in both. With parts above 1 the `e_t` and `triple_energies` a run
+! returns are those of the part's own tiles and are not E(T): reduce `tile_energies`.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_triples_vtile
@@ -88,7 +100,8 @@ module trc_rccsd_triples_vtile
 
    public :: trc_rccsd_triples_vtile_scratch_t
    public :: rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
-   public :: rccsd_triples_vtile_y_bytes
+   public :: rccsd_triples_vtile_y_bytes, rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_tile_deal
+   public :: rccsd_triples_vtile_canonical
 
    integer(int64), parameter :: DEFAULT_HOST_BUDGET = 17179869184_int64
    !! plan bytes on the host, or when the free memory is unknown
@@ -107,6 +120,10 @@ module trc_rccsd_triples_vtile
       integer :: stamp = 0               !! `ints%stamp` of the integrals `init` planned for
       integer :: mtile = 0               !! virtuals per tile, m
       integer :: ntiles = 0              !! tiles of one run, ceiling(nv / m)
+      integer :: nparts = 1              !! parts the tiles are dealt to
+      integer :: my_part = 0             !! this part, 0 <= my_part < nparts
+      integer :: ntiles_mine = 0         !! tiles dealt to this part
+      real(dp) :: share = 1.0_dp         !! modelled share of the work of this part, from the deal
       integer(int64) :: ncap = 0         !! occupied triples per group, T
       integer(int64) :: ntotal = 0       !! no (no + 1) (no + 2) / 6
       integer(int64) :: bytes = 0        !! device bytes of the arrays below
@@ -129,6 +146,7 @@ module trc_rccsd_triples_vtile
       integer, allocatable :: trip(:, :)  !! (i,j,k) of each triple of the group, 3 x T
       integer, allocatable :: amap(:, :)  !! per triple: the frame whose slabs hold U1..U3, then 1, 4 x T
       integer(int64), allocatable :: cidx(:)  !! canonical position of each triple of the group (host only), T
+      integer, allocatable :: owner(:)    !! the part each tile is dealt to, ntiles
    contains
       procedure :: init => scratch_init
       procedure :: release => scratch_release
@@ -161,6 +179,131 @@ contains
                        3_int64*v*v*ncap + 3_int64*v*ncap + mm*v*ncap + v*ncap + ncap) + 28_int64*ncap
    end function rccsd_triples_vtile_plan_bytes
 
+   subroutine rccsd_triples_vtile_plan_widths(ints, opts, mtile, ncap)
+      !! The tile width and group size this rank's device (or `opts`) would run with. Several ranks must run with the
+      !! SAME pair: each calls this, and the caller takes the minimum of both over the ranks (module header, RANKS)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      integer, intent(out) :: mtile, ncap
+
+      integer(int64) :: budget, t
+
+      call plan_core(ints, opts, budget, t, mtile)
+      ncap = int(t)
+   end subroutine rccsd_triples_vtile_plan_widths
+
+   pure subroutine rccsd_triples_vtile_tile_deal(nv, mtile, parts, owner, load)
+      !! The part (0-based) each tile of width `mtile` goes to, and each part's modelled load (module header, RANKS)
+      integer, intent(in) :: nv, mtile, parts
+      integer, allocatable, intent(out) :: owner(:)
+      real(dp), allocatable, intent(out) :: load(:)
+
+      integer :: it, nt, c, p, c0, c1
+      real(dp) :: cost
+
+      nt = (nv + mtile - 1)/mtile
+      allocate (owner(nt), load(parts))
+      load = 0.0_dp
+      do it = 1, nt
+         c0 = (it - 1)*mtile + 1
+         c1 = min(c0 + mtile - 1, nv)
+         cost = 0.0_dp
+         do c = c0, c1
+            cost = cost + real(nv - c + 1, dp)**2
+         end do
+         p = minloc(load, 1)
+         owner(it) = p - 1
+         load(p) = load(p) + cost
+      end do
+   end subroutine rccsd_triples_vtile_tile_deal
+
+   subroutine rccsd_triples_vtile_canonical(no, e_tile, e_t, triple_energies)
+      !! E(T) from the (triple, tile) energies of ALL parts summed: the tiles of each triple added in ascending order, then
+      !! the triples in canonical order with the multiplicity m_o, as the ijk routine
+      integer, intent(in) :: no
+      real(dp), intent(in) :: e_tile(:, :)
+      real(dp), intent(out) :: e_t
+      real(dp), intent(out), allocatable, optional :: triple_energies(:)
+
+      integer(int64) :: n
+      integer :: i, j, k, it
+      real(dp) :: mo, e_triple, e_sum
+
+      if (present(triple_energies)) then
+         if (allocated(triple_energies)) deallocate (triple_energies)
+         allocate (triple_energies(size(e_tile, 1)))
+      end if
+      e_sum = 0.0_dp
+      n = 0
+      do i = 1, no
+         do j = 1, i
+            do k = 1, j
+               n = n + 1
+               e_triple = 0.0_dp
+               do it = 1, size(e_tile, 2)
+                  e_triple = e_triple + e_tile(n, it)
+               end do
+               mo = 6.0_dp
+               if (i == k) then
+                  mo = 1.0_dp
+               else if (i == j .or. j == k) then
+                  mo = 3.0_dp
+               end if
+               e_sum = e_sum + mo*e_triple
+               if (present(triple_energies)) triple_energies(n) = mo*e_triple/3.0_dp
+            end do
+         end do
+      end do
+      e_t = e_sum/3.0_dp
+   end subroutine rccsd_triples_vtile_canonical
+
+   subroutine plan_core(ints, opts, budget, ncap, m)
+      !! The budget, the group T and the tile width m a rank's own free device memory (or the options) allow
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      integer(int64), intent(out) :: budget, ncap
+      integer, intent(out) :: m
+
+      integer(int64) :: nv, free, lo, hi, mid, ntotal
+
+      nv = ints%nv
+      ntotal = int(ints%no, int64)*(ints%no + 1)*(ints%no + 2)/6
+      ! the budget of the whole plan
+      free = device_memory_free_bytes()
+      if (opts%budget_bytes > 0) then
+         budget = opts%budget_bytes
+      else if (free > 0) then
+         budget = max(min(int(PLAN_FREE_FRACTION*real(free, dp), int64), free - PLAN_RESERVE), 0_int64)
+      else
+         budget = DEFAULT_HOST_BUDGET
+      end if
+      ! the group: forced, else 24 triples, fewer when even m = 1 does not hold them
+      if (opts%tile_triples > 0) then
+         ncap = min(opts%tile_triples, ntotal)
+      else
+         ncap = min(DEFAULT_GROUP, ntotal)
+         do while (ncap > 1 .and. rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, ncap) > budget)
+            ncap = ncap/2
+         end do
+      end if
+      ! the width: forced, else the largest the budget holds (the plan grows with m)
+      if (opts%virtual_tile > 0) then
+         m = int(min(int(opts%virtual_tile, int64), nv))
+      else
+         lo = 1
+         hi = nv
+         do while (lo < hi)
+            mid = (lo + hi + 1)/2
+            if (rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, int(mid), ncap) <= budget) then
+               lo = mid
+            else
+               hi = mid - 1
+            end if
+         end do
+         m = int(lo)
+      end if
+   end subroutine plan_core
+
    subroutine scratch_init(this, ints, opts)
       !! ---------------------------------------------------------------------
       !! the scratch
@@ -170,7 +313,7 @@ contains
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
 
-      integer(int64) :: no, nv, naux, budget, free, bytes, lo, hi, mid, ncap
+      integer(int64) :: no, nv, naux, budget, bytes, ncap
       integer :: ierr, m
 
       call this%release()
@@ -199,12 +342,6 @@ contains
                               to_string(opts%part)//": need parts >= 1 and 0 <= part < parts")
          return
       end if
-      if (opts%parts > 1) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the work is not shared over "// &
-                              to_string(opts%parts)//" parts yet: run the virtual-tiled routine on one rank or use "// &
-                              "--cc-triples ijk")
-         return
-      end if
       no = ints%no
       nv = ints%nv
       naux = ints%naux
@@ -217,40 +354,7 @@ contains
          return
       end if
       this%ntotal = no*(no + 1)*(no + 2)/6
-      ! the budget of the whole plan
-      free = device_memory_free_bytes()
-      if (opts%budget_bytes > 0) then
-         budget = opts%budget_bytes
-      else if (free > 0) then
-         budget = max(min(int(PLAN_FREE_FRACTION*real(free, dp), int64), free - PLAN_RESERVE), 0_int64)
-      else
-         budget = DEFAULT_HOST_BUDGET
-      end if
-      ! the group: forced, else 24 triples, fewer when even m = 1 does not hold them
-      if (opts%tile_triples > 0) then
-         ncap = min(opts%tile_triples, this%ntotal)
-      else
-         ncap = min(DEFAULT_GROUP, this%ntotal)
-         do while (ncap > 1 .and. rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, ncap) > budget)
-            ncap = ncap/2
-         end do
-      end if
-      ! the width: forced, else the largest the budget holds (the plan grows with m)
-      if (opts%virtual_tile > 0) then
-         m = int(min(int(opts%virtual_tile, int64), nv))
-      else
-         lo = 1
-         hi = nv
-         do while (lo < hi)
-            mid = (lo + hi + 1)/2
-            if (rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, int(mid), ncap) <= budget) then
-               lo = mid
-            else
-               hi = mid - 1
-            end if
-         end do
-         m = int(lo)
-      end if
+      call plan_core(ints, opts, budget, ncap, m)
       bytes = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, ncap)
       if (bytes > budget .and. (opts%budget_bytes > 0)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the budget of "//to_string(budget)// &
@@ -266,6 +370,14 @@ contains
       this%mtile = m
       this%ncap = ncap
       this%ntiles = int((nv + m - 1)/m)
+      this%nparts = opts%parts
+      this%my_part = opts%part
+      block
+         real(dp), allocatable :: load(:)
+         call rccsd_triples_vtile_tile_deal(int(nv), m, opts%parts, this%owner, load)
+         this%ntiles_mine = count(this%owner == opts%part)
+         this%share = load(opts%part + 1)/max(sum(load), tiny(1.0_dp))
+      end block
       if (.not. device_memory_fits(this%status, "trc_rccsd_triples_vtile: the (T) scratch (o "//to_string(ints%no)//", v "// &
                             to_string(ints%nv)//", naux "//to_string(ints%naux)//", tiles of "//to_string(m)// &
                             " virtuals, "//to_string(ncap)//" triples a group, Y "// &
@@ -338,12 +450,17 @@ contains
       if (allocated(this%trip)) deallocate (this%trip)
       if (allocated(this%amap)) deallocate (this%amap)
       if (allocated(this%cidx)) deallocate (this%cidx)
+      if (allocated(this%owner)) deallocate (this%owner)
       this%no = 0
       this%nv = 0
       this%naux = 0
       this%stamp = 0
       this%mtile = 0
       this%ntiles = 0
+      this%ntiles_mine = 0
+      this%nparts = 1
+      this%my_part = 0
+      this%share = 1.0_dp
       this%ncap = 0
       this%ntotal = 0
       this%bytes = 0
@@ -417,9 +534,7 @@ contains
       character(len=:), allocatable :: why
       type(timer_type) :: clock
       real(dp), allocatable :: e_tile(:, :)
-      integer(int64) :: n
       integer :: it, c0, c1, i, j, k, nt
-      real(dp) :: mo, e_triple, e_sum
 
       e_t = 0.0_dp
       why = inputs_refusal(ints, amps, ts)
@@ -448,6 +563,7 @@ contains
       allocate (e_tile(ts%ntotal, ts%ntiles))
       e_tile = 0.0_dp
       do it = 1, ts%ntiles
+         if (ts%owner(it) /= ts%my_part) cycle
          c0 = (it - 1)*ts%mtile + 1
          c1 = min(c0 + ts%mtile - 1, ts%nv)
          call tile_setup(ints, amps, ts, la, c0, c1)
@@ -467,35 +583,9 @@ contains
             end do
          end do
          if (nt > 0) call run_group(ints, amps, ts, la, c0, c1, nt, e_tile(:, it))
-         if (it == 1) ts%ncomputed = count_triples(ts%no, ts%diagonal)
       end do
-      if (present(triple_energies)) then
-         if (allocated(triple_energies)) deallocate (triple_energies)
-         allocate (triple_energies(ts%ntotal))
-      end if
-      ! E_ijk: the tiles added in ascending order, then the triples in canonical order with the multiplicity m_o
-      e_sum = 0.0_dp
-      n = 0
-      do i = 1, ts%no
-         do j = 1, i
-            do k = 1, j
-               n = n + 1
-               e_triple = 0.0_dp
-               do it = 1, ts%ntiles
-                  e_triple = e_triple + e_tile(n, it)
-               end do
-               mo = 6.0_dp
-               if (i == k) then
-                  mo = 1.0_dp
-               else if (i == j .or. j == k) then
-                  mo = 3.0_dp
-               end if
-               e_sum = e_sum + mo*e_triple
-               if (present(triple_energies)) triple_energies(n) = mo*e_triple/3.0_dp
-            end do
-         end do
-      end do
-      e_t = e_sum/3.0_dp
+      ts%ncomputed = merge(count_triples(ts%no, ts%diagonal), 0_int64, ts%ntiles_mine > 0)
+      call rccsd_triples_vtile_canonical(ts%no, e_tile, e_t, triple_energies)
       if (present(tile_energies)) then
          if (allocated(tile_energies)) deallocate (tile_energies)
          call move_alloc(e_tile, tile_energies)
@@ -809,6 +899,11 @@ contains
          real(ts%bytes, dp)/1.0e6_dp, " MB (Y ", real(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, ts%mtile), dp)/ &
          1.0e6_dp, " MB)"
       call global_logger%info(trim(line))
+      if (ts%nparts > 1) then
+         write (line, "(a,i0,a,i0,a,i0,a,f6.1,a)") "    part ", ts%my_part, " of ", ts%nparts, ": ", ts%ntiles_mine, &
+            " tiles, modelled share ", 100.0_dp*ts%share, " %"
+         call global_logger%info(trim(line))
+      end if
       write (line, "(a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,f9.3)") "    seconds: repacks ", ts%seconds_setup, &
          "  Y build ", ts%seconds_y, "  slices (x in L, y in C) ", ts%seconds_slice1, "  slices (y in C, x in L, swapped) ", &
          ts%seconds_slice2, "  Z1 Z2 gemms ", ts%seconds_z12, "  Z3 particle gemms ", ts%seconds_z3, "  Z3 hole ", &
