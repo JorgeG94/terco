@@ -376,6 +376,7 @@ module trc_rccsd_update
    contains
       procedure :: slab_enable => update_slab_enable
       procedure :: slab_commit => update_slab_commit
+      procedure :: set_ranges => update_set_ranges
       procedure :: slab_disable => update_slab_disable
       procedure :: whole_enable => update_whole_enable
       procedure :: lend_front => update_lend_front
@@ -584,6 +585,29 @@ contains
       this%ls%d_hi = hi(comm%rank() + 1)
       this%distributed = .true.
    end subroutine update_set_share
+
+   subroutine update_set_ranges(this, lo, hi)
+      !! Replaces every rank's d range of the ladder after `set_share`, with the ranges of the slab form (trc_rccsd_share, `rows`),
+      !! which are known only once `slab_commit` has run. Not collective: every rank must give the same table, which is a function
+      !! of data every rank holds. The ladder was planned over 1..nv by `init`, and nothing else is sized from a range (the
+      !! history and the slabs are cut by the layout), so only the ranges and this rank's pass range change. Between iterations.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      integer, intent(in) :: lo(:), hi(:)
+
+      call this%status%clear()
+      if (.not. this%distributed .or. .not. allocated(this%range_lo)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: set_ranges before set_share")
+         return
+      end if
+      if (size(lo) /= size(this%range_lo) .or. size(hi) /= size(this%range_hi)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: set_ranges needs one range per rank")
+         return
+      end if
+      this%range_lo = lo
+      this%range_hi = hi
+      this%ls%d_lo = lo(this%comm%rank() + 1)
+      this%ls%d_hi = hi(this%comm%rank() + 1)
+   end subroutine update_set_ranges
 
    subroutine update_slab_enable(this, ints, ok, no_donors)
       !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose and

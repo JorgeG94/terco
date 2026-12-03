@@ -949,6 +949,9 @@ contains
          return
       end if
       call upd%slab_commit()
+      ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
+      call upd%set_ranges(lo, hi)
       if (rank == 0) then
          call newamps%init(no, nv, t1_only=defer)
          call upd%step(state%ints, state%amps, newamps, la)
@@ -1046,6 +1049,9 @@ contains
          return
       end if
       call upd%slab_commit()
+      ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
+      call upd%set_ranges(lo, hi)
       gap = 0.0_dp
       gap1 = 0.0_dp
       if (rank == 0) then

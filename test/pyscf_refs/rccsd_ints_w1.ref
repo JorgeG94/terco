@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["rccsd_ints"] -> gen_rccsd_ints
 # pyscf: 2.14.0
 # hash-scheme: case-ast-v1
-# hash: a84f767b474f2e4ad5c7b34f1304ca34b5ea3aa2cb0dc86d25ef9a51348e48fe
+# hash: 8eadce9f8fd5d6cee22a2a03d037e8d86b64a505d87e4edf7a90be712a1ef113
 # files: test/basis_sets/cc-pvdz-rifit.json test/basis_sets/cc-pvdz.json test/check_rccsd_inter.F90 test/check_rccsd_ints.F90 test/check_rccsd_ladder.F90 test/check_rccsd_run.F90 test/check_rccsd_triples.F90 test/check_rccsd_w.F90 test/h2o2_c1.xyz test/hirshfeld_water.xyz test/rccsd_test_support.F90
 # hirshfeld_water.xyz cc-pvdz/cc-pvdz-rifit frozen 1: pyscf DF-RCCSD(T), fixed-amplitude probes of every intermediate
 NO 4

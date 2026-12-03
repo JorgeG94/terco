@@ -280,6 +280,9 @@ module trc_rccsd_driver
       !! rows tau to energy), of the two transfers, and of the wait at the ladder's agreement; then the work rank r
       !! counted in its own step table (FLOP, what its table's total row sums) and the seconds it computed (the
       !! integrals and the iterations' stages, not transfers or waiting)
+      logical :: slab_share = .false.
+      !! over several ranks: the slab form ran, so the ladder ranges are those of trc_rccsd_share with `rows` (`log_ranks` prints
+      !! the table that was run); false after a one-rank run and where the slab form was refused
       logical :: use_start = .false.   !! start from `amps`, sized and filled on the host by the caller; the run clears it
    contains
       procedure :: release => state_release
@@ -395,6 +398,7 @@ contains
          call state%steps%init("rccsd", RCCSD_STEP_NAME)
       end if
       if (allocated(state%rank_seconds)) deallocate (state%rank_seconds)
+      state%slab_share = .false.
       ! the DF integral build is the first silent stage of a large run (the header below waits for its sizes)
       if (local%verbose) call global_logger%info("  rccsd: building the integrals")
       call state%steps%step_on(la, RCCSD_ST_INTEGRALS, tc)
@@ -968,6 +972,25 @@ contains
       if (work%upd%status%has_error()) call refuse(state%result, work%upd%status%get_message())
    end subroutine share_set
 
+   subroutine share_set_rows(opts, state, work)
+      !! The d ranges of the slab form (trc_rccsd_share with `rows`), after `slab_commit`, on every rank: `share_set` cut
+      !! them before the slab form was known to run, with the first rank doing the whole of W and the rings
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+
+      integer, allocatable :: lo(:), hi(:)
+
+      allocate (lo(opts%comm%size()), hi(opts%comm%size()))
+      call rccsd_share_ranges(state%ints%no, state%ints%nv, state%ints%naux, opts%comm%size(), lo, hi, rows=.true.)
+      call work%upd%set_ranges(lo, hi)
+      if (work%upd%status%has_error()) then
+         call refuse(state%result, work%upd%status%get_message())
+         return
+      end if
+      state%slab_share = .true.
+   end subroutine share_set_rows
+
    subroutine run_over_ranks(opts, la, state, work, use_start)
       !! The stages and iterations over the ranks of `opts%comm` (module header, RANKS). Every rank calls it. Each
       !! rank sets up its part; ONE agreement makes a refusal of any rank the refusal of all (before any rank enters a loop
@@ -1033,6 +1056,10 @@ contains
                end if
             else
                call work%upd%slab_commit()
+               ! the slab form is on: every rank does its own rows of W and the rings, and the first rank's ladder range
+               ! is cut for that (trc_rccsd_share, `rows`). The same table on every rank, from sizes every rank holds;
+               ! no collective call
+               if (work%upd%slab_t2) call share_set_rows(opts, state, work)
             end if
          end if
       end if
@@ -1412,9 +1439,10 @@ contains
       !! Over several ranks, one line per rank: its d range of the ladder and its share of the ladder's flops, the
       !! seconds of its ladder in all, per iteration the seconds it computed, transferred and waited (the rows
       !! tau to energy; `RCCSD_ST_BCAST` and `_REDUCE`; `_WAIT`), and the work it counted with its rate over its
-      !! computing seconds. The ranges are those of trc_rccsd_share, recomputed. Then one line for the job: the work of
-      !! all ranks over the CCSD wall seconds, and the mean per GPU. Rank 0's work is its whole table; the work of every
-      !! rank is the tally of its own step table, gathered (`share_outcome`), so a follower's is exact by construction.
+      !! computing seconds. The ranges are those of trc_rccsd_share, recomputed (with `rows` where the slab
+      !! form ran). Then one line for the job: the work of all ranks over the CCSD wall seconds, and the mean per GPU.
+      !! Rank 0's work is its whole table; the work of every rank is the tally of its own step table, gathered
+      !! (`share_outcome`), so a follower's is exact by construction.
       type(trc_rccsd_state_t), intent(in) :: state
 
       integer, allocatable :: lo(:), hi(:)
@@ -1427,7 +1455,8 @@ contains
       n = size(state%rank_seconds, 2)
       its = real(max(state%result%iterations, 1), dp)
       allocate (lo(n), hi(n))
-      call rccsd_share_ranges(state%result%no, state%result%nv, state%result%naux, n, lo, hi)
+      call rccsd_share_ranges(state%result%no, state%result%nv, state%result%naux, n, lo, hi, &
+                              rows=state%slab_share)
       all_flops = rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, 1, state%result%nv)
       do r = 1, n
          write (line, "(a,i0,a,i0,a,i0,a,f6.1,a,f8.3,a,3f8.3,a)") "  rccsd: rank ", r - 1, ": ladder d = ", lo(r), "..", hi(r), &

@@ -51,6 +51,7 @@ module check_rccsd_ladder_suite
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_ladder, only: rccsd_ladder_partial, rccsd_ladder_correct
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_other_flops, rccsd_share_ladder_flops, rccsd_share_columns
+   use trc_rccsd_layout, only: trc_rccsd_layout_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, TOL_PROBE, PROBE_FLOOR, load_molecule, &
                                  run_scf, mo_dipoles, probe4
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
@@ -511,7 +512,7 @@ contains
       integer, parameter :: SIZES(3, NSIZE) = reshape([25, 130, 630, 36, 477, 1269, 4, 19, 100, 1, 1, 10, 60, 12, 100, &
                                                        5, 30, 60], [3, NSIZE])
       integer, parameter :: RANKS(7) = [1, 2, 3, 4, 8, 25, 40]
-      integer :: is, ir, n, r, no, nv, naux, nbad, nempty_first, nsmall_first
+      integer :: is, ir, n, r, no, nv, naux, nbad, nempty_first, nsmall_first, nrows
       integer, allocatable :: lo(:), hi(:), lo2(:), hi2(:)
       real(dp) :: other, mine, worst, cost_d, equal
       logical :: shape_ok, pure_ok, balance_ok, first_ok
@@ -567,11 +568,79 @@ contains
             deallocate (lo, hi, lo2, hi2)
          end do
       end do
+      call shares_rows(nbad, nrows)
       call record(im, 9, nbad == 0 .and. nempty_first > 0 .and. nsmall_first > 0, &
                   "share rule: "//to_string(NSIZE*size(RANKS))//" cuts contiguous, disjoint, covering, pure, balanced to "// &
                   "one d (worst "//to_string(worst, "f6.3")//" d); the first rank empty in "//to_string(nempty_first)// &
-                  " cuts, smaller in "//to_string(nsmall_first)//", failures "//to_string(nbad))
+                  " cuts, smaller in "//to_string(nsmall_first)//", failures "//to_string(nbad)//"; rows form: "// &
+                  to_string(nrows)//" cuts checked")
    end subroutine shares_rule
+
+   subroutine shares_rows(nbad, nrows)
+      !! Case 9, the slab form (`rows` true): over the same sizes and rank counts, the ranges cover 1..nv without a gap or an
+      !! overlap, are the same on every call, and where the ranks have equal columns the totals of other work and ladder are
+      !! equal to within the cost of one d at either end of a range (the integer cut); the first rank's range is no smaller
+      !! than the one without `rows` (which charges it the whole of W and the rings), and one rank takes 1..nv.
+      integer, intent(inout) :: nbad
+      integer, intent(out) :: nrows
+
+      integer, parameter :: NSIZE = 6
+      integer, parameter :: SIZES(3, NSIZE) = reshape([25, 130, 630, 36, 477, 1269, 4, 19, 100, 1, 1, 10, 60, 12, 100, &
+                                                       5, 30, 60], [3, NSIZE])
+      integer, parameter :: RANKS(7) = [1, 2, 3, 4, 8, 25, 40]
+      type(trc_rccsd_layout_t) :: layout
+      integer :: is, ir, n, r, no, nv, naux
+      integer, allocatable :: lo(:), hi(:), lo2(:), hi2(:), hi0(:)
+      real(dp) :: cost_d, tot, tmin, tmax
+      logical :: shape_ok, pure_ok, first_ok, equal_ok, ok
+
+      nrows = 0
+      do is = 1, NSIZE
+         no = SIZES(1, is)
+         nv = SIZES(2, is)
+         naux = SIZES(3, is)
+         cost_d = rccsd_share_ladder_flops(no, nv, naux, 1, 1)
+         do ir = 1, size(RANKS)
+            n = RANKS(ir)
+            allocate (lo(n), hi(n), lo2(n), hi2(n), hi0(n))
+            call rccsd_share_ranges(no, nv, naux, n, lo, hi, rows=.true.)
+            call rccsd_share_ranges(no, nv, naux, n, lo2, hi0)
+            call rccsd_share_ranges(no, nv, naux, n, lo2, hi2, rows=.true.)
+            nrows = nrows + 1
+            pure_ok = all(lo == lo2) .and. all(hi == hi2)
+            shape_ok = lo(1) == 1 .and. hi(n) == nv
+            do r = 1, n
+               shape_ok = shape_ok .and. hi(r) >= lo(r) - 1 .and. hi(r) <= nv
+               if (r > 1) shape_ok = shape_ok .and. lo(r) == hi(r - 1) + 1
+            end do
+            if (n == 1) shape_ok = shape_ok .and. lo(1) == 1 .and. hi(1) == nv
+            ! the first rank never gets less than when it is charged all of W and the rings
+            first_ok = hi(1) >= hi0(1) .or. n == 1
+            ! the ranks with the same columns and a ladder: equal totals, but for the first rank's correction and the cut
+            equal_ok = .true.
+            if (n > 1 .and. n <= nv) then
+               call layout%init(no, nv, n, ok)
+               tmin = huge(1.0_dp)
+               tmax = -huge(1.0_dp)
+               do r = 2, n
+                  if (hi(r) < lo(r) .or. layout%nb(r - 1) /= layout%nb(1)) cycle
+                  tot = rccsd_share_other_flops(no, nv, naux, rows=.true., ncol=layout%nb(r - 1)) + &
+                        rccsd_share_ladder_flops(no, nv, naux, lo(r), hi(r))
+                  tmin = min(tmin, tot)
+                  tmax = max(tmax, tot)
+               end do
+               ! one d of cost at each end of a range
+               if (tmax >= tmin) equal_ok = tmax - tmin <= 2.0_dp*cost_d*(1.0_dp + 1.0e-9_dp)
+            end if
+            if (.not. (shape_ok .and. pure_ok .and. first_ok .and. equal_ok)) then
+               nbad = nbad + 1
+               print "(a,3(i0,1x),a,i0,a,4l2)", "    rows share rule fails for (no, nv, naux) ", no, nv, naux, " ranks ", n, &
+                  ": shape, pure, first, equal ", shape_ok, pure_ok, first_ok, equal_ok
+            end if
+            deallocate (lo, hi, lo2, hi2, hi0)
+         end do
+      end do
+   end subroutine shares_rows
 
    subroutine shares_half(im, ints, amps, inter, la, pp_s, tot_s, pp_g, tot_g)
       !! Case 9, the passes: the half form over a cut of d, the partial arrays added and the correction applied once,
