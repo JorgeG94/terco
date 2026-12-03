@@ -7,7 +7,9 @@ module check_cli_properties_suite
    !! tightly converged SCF of the same geometry and basis): water RHF in spherical cc-pVDZ and in Cartesian 6-31G*,
    !! formamide B3LYP, the charged acetate (a dipole that depends on the origin, which is zero in both codes), HI with
    !! def2-SVP's ECP (the nuclear term uses the valence charge 25 on iodine, not 53), the NH2 doublet in UHF and UKS and
-   !! the allyl radical, whose UHF determinant is spin contaminated (<S^2> = 0.97, 2S + 1 = 2.21).
+   !! the allyl radical, whose UHF determinant is spin contaminated (<S^2> = 0.97, 2S + 1 = 2.21). A charged, rotated
+   !! and shifted formate checks the frames against terco itself: --symmetry on against C1, and a named group against
+   !! a C1 run on the standard-frame geometry its JSON reports (dropping the frame shift from the nuclei fails both).
    !!
    !! Tolerances: the CLI runs at --econv 1e-11 --gconv 1e-9, and pyscf's references are converged to 1e-8 in the
    !! gradient. Measured against them, the energies agree to 1.2e-11 at worst (formamide B3LYP), the dipole components
@@ -54,7 +56,8 @@ contains
                   new_unittest("NH2 UKS B3LYP: dipole and <S^2>", test_nh2_uks), &
                   new_unittest("allyl UHF: spin contamination", test_allyl), &
                   new_unittest("a restricted run has no spin keys; magnitude and units", test_keys), &
-                  new_unittest("PCM and --symmetry runs report a dipole", test_pcm_symmetry) &
+                  new_unittest("PCM and --symmetry runs report a dipole", test_pcm_symmetry), &
+                  new_unittest("charged, off-origin formate: --symmetry on/off and a named group's frame", test_frames) &
                   ]
    end subroutine collect_cli_properties
 
@@ -218,6 +221,85 @@ contains
                  to_string(norm2(gas))//", PCM "//to_string(norm2(pcm)))
       call json%destroy()
    end subroutine test_pcm_symmetry
+
+   subroutine test_frames(error)
+      !! Formate (C2v, charged) rotated and moved 2.7 Angstrom off the origin, so the dipole depends on where the origin
+      !! is. `--symmetry on` runs in a standard frame and reports in the input frame: its dipole is the C1 run's, which
+      !! needs the frame's rotation and shift applied to the nuclei as well as to the density. A named group reports the
+      !! standard frame: its dipole is that of a C1 run on the geometry the JSON gives for it.
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      real(dp) :: c1(3), sym(3), named(3), std(3)
+      real(dp), allocatable :: row(:)
+      integer :: rc, u, i
+      logical :: found
+      character(len=*), parameter :: ARGS = 'formate_offset.xyz -b basis_sets/6-31g.json --chrg -1'
+      call dipole_of(error, ARGS//' --symmetry off'//CONV, 'frame_c1', c1)
+      if (allocated(error)) return
+      call dipole_of(error, ARGS//' --symmetry on'//CONV, 'frame_on', sym)
+      if (allocated(error)) return
+      call check(error, all(abs(sym - c1) < TOL_DIPOLE), "--symmetry on does not report the C1 dipole: "// &
+                 to_string(maxval(abs(sym - c1))))
+      if (allocated(error)) return
+      call check(error, norm2(c1) > 0.1_dp, "the test molecule has no dipole to compare")
+      if (allocated(error)) return
+      ! the named group: the standard frame, geometry as the JSON reports it
+      call dipole_of(error, ARGS//' --symmetry c2v'//CONV, 'frame_c2v', named)
+      if (allocated(error)) return
+      call load('frame_c2v', json, error)
+      if (allocated(error)) return
+      open (newunit=u, file=work_dir//'/frame_std.xyz', status='replace', action='write')
+      write (u, '(a)') '4'
+      write (u, '(a)') 'formate in the standard frame of the C2v run'
+      do i = 1, 4
+         call json%get('symmetry.geometry('//to_string(i)//')', row, found)
+         call check(error, found .and. size(row) == 3, "no geometry row "//to_string(i))
+         if (allocated(error)) then
+            close (u)
+            return
+         end if
+         write (u, '(a,3(1x,es24.16))') merge('C', merge('H', 'O', i == 2), i == 1), row
+      end do
+      close (u)
+      call json%destroy()
+      call terco(work_dir//'/frame_std.xyz -b basis_sets/6-31g.json --chrg -1 --symmetry off'//CONV, 'frame_std', rc)
+      call check(error, rc == 0, "the standard-frame run failed")
+      if (allocated(error)) return
+      call load('frame_std', json, error)
+      if (allocated(error)) return
+      call json%get('dipole moment.vector', row, found)
+      call check(error, found, "no standard-frame dipole")
+      if (allocated(error)) return
+      std = row
+      call json%destroy()
+      call check(error, all(abs(named - std) < TOL_DIPOLE), "the named group's dipole is not the standard-frame run's: "// &
+                 to_string(maxval(abs(named - std))))
+      if (allocated(error)) return
+      ! the two frames really differ here (a rotation and a shift of a charged molecule), or the check above says little
+      call check(error, maxval(abs(named - c1)) > 0.05_dp, "the standard frame coincides with the input frame")
+   end subroutine test_frames
+
+   subroutine dipole_of(error, args, name, mu)
+      !! The dipole vector of the CLI run `args`
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), intent(in) :: args, name
+      real(dp), intent(out) :: mu(3)
+      type(json_file) :: json
+      real(dp), allocatable :: vec(:)
+      integer :: rc
+      logical :: found
+      mu = 0.0_dp
+      call terco(args, name, rc)
+      call check(error, rc == 0, name//": the run failed, exit status "//to_string(rc))
+      if (allocated(error)) return
+      call load(name, json, error)
+      if (allocated(error)) return
+      call json%get('dipole moment.vector', vec, found)
+      call check(error, found .and. size(vec) == 3, name//": no dipole vector")
+      if (allocated(error)) return
+      mu = vec
+      call json%destroy()
+   end subroutine dipole_of
 
    subroutine read_case(icase, name, e_ref, mu_ref, s2_ref, mult_ref, open_shell)
       !! Case `icase` of scf_props.ref. The records are read in file order, so the cases before it are passed over.

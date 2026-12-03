@@ -1,12 +1,12 @@
 !
-! Ground-state properties read off a converged density: the electric dipole
+! Properties read off a converged density: the electric dipole
 ! moment and, for an unrestricted reference, the spin expectation <S^2>.
 !
 module trc_scf_properties
    !! Two one-shot observables of a converged SCF, both functions of the
    !! density matrices alone.
    !!
-   !! **Dipole moment.** mu = sum_A Z_A R_A - sum_{mn} D_mn <m|r|n>, atomic
+   !! **Dipole moment** of the SCF determinant held (an excited one under MOM): mu = sum_A Z_A R_A - sum_{mn} D_mn <m|r|n>, atomic
    !! units, origin at (0, 0, 0) (pyscf's `dip_moment` default). `D` is the
    !! TOTAL density (alpha plus beta), `Z_A` the nuclear charge the SCF used:
    !! zero on a ghost atom, and the bare Z minus the core electrons on an atom
@@ -30,8 +30,9 @@ module trc_scf_properties
    !! spherical density moves it there first (`sph_sph_to_cart`), which keeps
    !! the traces unchanged (Tr(T D T^T M) = Tr(D T^T M T)).
    use pic_types, only: dp
+   use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
-   use trc_integrals, only: trc_multipoles, trc_1e, TRC_NMULT, integrals_multipole_lmax_refusal
+   use trc_integrals, only: trc_dipole_trace, trc_1e, integrals_multipole_lmax_refusal
    use trc_linalg, only: trc_linalg_t
    implicit none
    private
@@ -56,24 +57,23 @@ contains
       real(dp), intent(out) :: mu(3)
       character(len=:), allocatable, intent(out) :: message
 
-      real(dp), allocatable :: mmat(:, :, :)
-      integer :: c
+      real(dp) :: electronic(3)
+      integer :: c, status
 
       mu = 0.0_dp
       message = integrals_multipole_lmax_refusal(b)
       if (len(message) > 0) return
-      allocate (mmat(b%nao, b%nao, TRC_NMULT))
-      !$acc enter data create(mmat)
-      call trc_multipoles(b, pl, [0.0_dp, 0.0_dp, 0.0_dp], mmat)
-      !$acc update self(mmat)
-      !$acc exit data delete(mmat)
+      call trc_dipole_trace(b, pl, [0.0_dp, 0.0_dp, 0.0_dp], dmat, electronic, status)
+      if (status /= 0) then
+         message = "not enough memory for the dipole integrals' scratch (status "//to_string(status)//")"
+         return
+      end if
       do c = 1, 3
-         mu(c) = sum(at_z*at_r(c, :)) - sum(dmat*mmat(:, :, c))
+         mu(c) = sum(at_z*at_r(c, :)) - electronic(c)
       end do
-      deallocate (mmat)
    end subroutine scf_properties_dipole_moment
 
-   subroutine scf_properties_spin_square(b, pl, la, dmat_a, dmat_b, nalpha, nbeta, s2)
+   subroutine scf_properties_spin_square(b, pl, la, dmat_a, dmat_b, nelec, s2, status)
       !! <S^2> of the determinant the alpha and beta densities describe.
       type(trc_basis_t), intent(in) :: b
          !! The Cartesian basis
@@ -83,27 +83,45 @@ contains
          !! Initialised handles; the products run on the device in a GPU build
       real(dp), intent(in) :: dmat_a(b%nao, b%nao), dmat_b(b%nao, b%nao)
          !! Alpha and beta densities, Cartesian AO space
-      integer, intent(in) :: nalpha, nbeta
+      integer, intent(in) :: nelec(2)
+         !! Alpha and beta electron counts
       real(dp), intent(out) :: s2
+      integer, intent(out) :: status
+         !! Nonzero when the scratch matrices could not be allocated (`s2` is then zero)
 
       real(dp), allocatable :: smat(:, :), tmat(:, :), vmat(:, :), das(:, :), sdb(:, :)
       real(dp) :: sz, overlap_sum
       integer :: n
 
       n = b%nao
-      allocate (smat(n, n), tmat(n, n), vmat(n, n), das(n, n), sdb(n, n))
+      s2 = 0.0_dp
+      ! No overlap-only entry exists (the S/T/V kernel is one fused launch) and the SCF result does not keep S, so T and V
+      ! are made and dropped; the scratch is five n^2 arrays at most, allocated here so that a failure is reported.
+      allocate (smat(n, n), stat=status)
+      if (status /= 0) return
+      allocate (tmat(n, n), stat=status)
+      if (status /= 0) return
+      allocate (vmat(n, n), stat=status)
+      if (status /= 0) return
       !$acc enter data create(smat, tmat, vmat)
       call trc_1e(b, pl, smat, tmat, vmat)
       !$acc exit data delete(tmat, vmat)
+      deallocate (tmat, vmat)
+      allocate (das(n, n), stat=status)
+      if (status == 0) allocate (sdb(n, n), stat=status)
+      if (status /= 0) then
+         !$acc exit data delete(smat)
+         return
+      end if
       !$acc enter data copyin(dmat_a, dmat_b) create(das, sdb)
       ! Tr(Da S Db S) = sum_ij (Da S)_ij (S Db)_ij, every matrix symmetric.
       call la%gemm_mat(dmat_a, smat, das)
       call la%gemm_mat(smat, dmat_b, sdb)
       overlap_sum = la%dot_2d(das, sdb)
       !$acc exit data delete(smat, dmat_a, dmat_b, das, sdb)
-      sz = 0.5_dp*real(nalpha - nbeta, dp)
-      s2 = sz*(sz + 1.0_dp) + real(nbeta, dp) - overlap_sum
-      deallocate (smat, tmat, vmat, das, sdb)
+      sz = 0.5_dp*real(nelec(1) - nelec(2), dp)
+      s2 = sz*(sz + 1.0_dp) + real(nelec(2), dp) - overlap_sum
+      deallocate (smat, das, sdb)
    end subroutine scf_properties_spin_square
 
    pure function scf_properties_multiplicity(s2) result(multiplicity)

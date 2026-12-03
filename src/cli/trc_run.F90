@@ -180,7 +180,7 @@ module trc_run
       integer :: scf_events(TRC_SCF_NEVENTS) = 0                         !! trc_scf_events
       integer :: diag(TRC_NDIAGNOSTICS) = 0               !! trc_diagnostics
       logical :: has_scf_record = .false.                   !! run_scf_record found a result to record
-      ! The final SCF's ground-state dipole (run_properties), atomic units, and for an unrestricted run <S^2>.
+      ! The final SCF determinant's dipole (run_properties), atomic units, and for an unrestricted run <S^2>.
       logical :: has_dipole = .false.
       real(dp) :: dipole(3) = 0.0_dp
       logical :: has_spin_square = .false.
@@ -766,7 +766,7 @@ contains
          r%dipole = real(mu, dp)
          r%has_dipole = .true.
       else if (r%rank0) then
-         call global_logger%warning("dipole moment not reported: "//run_library_message(r))
+         call global_logger%info("dipole moment not reported: "//run_library_message(r))
       end if
       if (r%nspin /= 2) return
       st = trc_spin_square(r%h, s2, mult)
@@ -775,7 +775,7 @@ contains
          r%spin_multiplicity = real(mult, dp)
          r%has_spin_square = .true.
       else if (r%rank0) then
-         call global_logger%warning("<S^2> not reported: "//run_library_message(r))
+         call global_logger%info("<S^2> not reported: "//run_library_message(r))
       end if
    end subroutine run_properties
 

@@ -390,7 +390,7 @@ module trc_capi
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
    integer(c_int), parameter, public :: TRC_ABI_MINOR = 38
-   !! 1.38: trc_dipole_moment and trc_spin_square, new getters (the ground-state dipole and the unrestricted <S^2>). Additive.
+   !! 1.38: trc_dipole_moment and trc_spin_square, new getters (the SCF determinant's dipole and the unrestricted <S^2>). Additive.
    !! 1.37: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history and trc_scf_events, new entry points (the
    !! electron count the DFT grid integrated, the SCF's per-iteration table and the convergence events the
    !! run decided), and trc_set_gradient_grid_response (Pulay-only Kohn-Sham ground-state gradient, as
@@ -8342,10 +8342,12 @@ contains
    end subroutine state_total_density_cart
 
    function trc_dipole_moment(handle, mu) result(status) bind(c, name="trc_dipole_moment")
-      !! The ground-state electric dipole moment of the converged SCF, atomic
-      !! units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+      !! The electric dipole moment of the converged SCF determinant (a MOM
+      !! excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
       !! origin at (0, 0, 0) of the frame the getters report (the input frame
-      !! when the molecule was moved to a standard one). Z_A is the charge the
+      !! when the molecule was moved to a standard one; a named point group
+      !! reports the standard frame). The vector of a charged molecule depends
+      !! on that origin. Z_A is the charge the
       !! SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
       !! A PCM run reports the polarised solute's own dipole, without the
       !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
@@ -8390,7 +8392,8 @@ contains
    end function trc_dipole_moment
 
    function trc_spin_square(handle, s2, multiplicity) result(status) bind(c, name="trc_spin_square")
-      !! <S^2> of the converged unrestricted determinant and the multiplicity
+      !! <S^2> of the converged unrestricted determinant (a MOM excited state's
+      !! own, when MOM held one) and the multiplicity
       !! 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
       !! Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
       !! alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
@@ -8405,6 +8408,7 @@ contains
       type(trc_pairlist_t) :: pl
       real(dp), allocatable :: da(:, :), db(:, :)
       real(dp) :: s2_host
+      integer :: scratch_status
       s2 = 0.0_c_double
       multiplicity = 0.0_c_double
       status = TRC_ERR_NULL
@@ -8433,8 +8437,13 @@ contains
       call cx%la%init(cx%bb%b%nao)
       call pl%build(cx%bb%b, 1.0e-12_dp)
       call pl%to_device()
-      call scf_properties_spin_square(cx%bb%b, pl, cx%la, da, db, cx%nalpha, cx%nbeta, s2_host)
+      call scf_properties_spin_square(cx%bb%b, pl, cx%la, da, db, [cx%nalpha, cx%nbeta], s2_host, scratch_status)
       call pl%release()
+      if (scratch_status /= 0) then
+         cx%message = "trc_spin_square: not enough memory for the overlap scratch"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
       s2 = real(s2_host, c_double)
       multiplicity = real(scf_properties_multiplicity(s2_host), c_double)
       status = TRC_OK

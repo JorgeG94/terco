@@ -2208,13 +2208,17 @@ end module trc_pcm_grad_kernels
     print(f"wrote {outdir}: {len(names)} PCM gradient class modules + driver")
 
 
-MULT_ARGS = "nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat"
+MULT_ARGS = ("nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, "
+             "mmat, dmat, psum, mode")
 MULT_DECL = """      integer,  intent(in)  :: nshell, nao, maxnp, npair
       integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
       real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
-      real(dp), intent(inout) :: mmat(nao, nao, 39)"""
+      real(dp), intent(inout) :: mmat(nao, nao, *)
+      real(dp), intent(in)    :: dmat(nao, *)
+      real(dp), intent(inout) :: psum(3, *)
+      integer,  intent(in)    :: mode"""
 
 
 ONE_E_ARGS = ("nshell, nao, natm, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, at_z, at_r, "
@@ -2512,12 +2516,34 @@ contains
       integer,  intent(in)  :: ij
 {MULT_DECL}
       integer  :: ii, jj, a, c, mu, nu, ic
+      real(dp) :: sdx, sdy, sdz, wgt
       real(dp) :: mblk({nb}, 39)
       ii = p_i(ij); jj = p_j(ij)
       call mult_{tag}(sh_np(ii), sh_np(jj), sh_e(:, ii), sh_c(:, ii), sh_e(:, jj), sh_c(:, jj), &
                       sh_r(:, ii), sh_r(:, jj), orig, mblk)
       ! Affine index, not a running counter (nvfortran 26.5 "Missing increment
       ! value", as in the gradient items and gen_df.py).
+      if (mode == 1) then
+         ! mode 1: the dipole contracted with the density, kept as three numbers
+         ! per pair instead of 39 matrices. The pair list holds each unordered
+         ! pair once, so an off-diagonal block counts twice (its transpose).
+         sdx = 0.0_dp; sdy = 0.0_dp; sdz = 0.0_dp
+         do c = 0, {_ncart(lb) - 1}
+            nu = sh_ao(jj) + c
+            do a = 0, {_ncart(la) - 1}
+               mu = sh_ao(ii) + a
+               sdx = sdx + dmat(mu, nu)*mblk(1 + a + {_ncart(la)}*c, 1)
+               sdy = sdy + dmat(mu, nu)*mblk(1 + a + {_ncart(la)}*c, 2)
+               sdz = sdz + dmat(mu, nu)*mblk(1 + a + {_ncart(la)}*c, 3)
+            end do
+         end do
+         wgt = 2.0_dp
+         if (ii == jj) wgt = 1.0_dp
+         psum(1, ij) = wgt*sdx
+         psum(2, ij) = wgt*sdy
+         psum(3, ij) = wgt*sdz
+         return
+      end if
       do c = 0, {_ncart(lb) - 1}
          nu = sh_ao(jj) + c
          do a = 0, {_ncart(la) - 1}
@@ -2538,7 +2564,7 @@ end module trc_mult_k{tag}
     uses = "\n".join(f"   use trc_mult_k{t}, only: mult_launch_{t}" for t in names)
     cases = "\n".join(f"""            case ({int(t[0]) * (L + 1) + int(t[1])})
                call mult_launch_{t}(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)""" for t in names)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)""" for t in names)
     drv = f"""!
 ! Multipole driver over the per-class modules trc_mult_k<la><lb>.
 !
@@ -2548,7 +2574,7 @@ module trc_mult_kernels
 {uses}
    implicit none
    private
-   public :: mult_driver, TRC_NMULT, MULT_LMAX
+   public :: mult_driver, mult_dipole_driver, TRC_NMULT, MULT_LMAX
 
    integer, parameter :: MULT_LMAX = {L}
    integer, parameter :: TRC_NMULT = 39
@@ -2565,13 +2591,58 @@ contains
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
       real(dp), intent(out) :: mmat(nao, nao, TRC_NMULT)
-      integer, parameter :: NCLS = {(L + 1) ** 2}
-      integer :: ij, c, i, j, k, cnt(NCLS), off(NCLS), pos(NCLS)
-      integer, allocatable :: idx(:)
+      real(dp) :: dmat(1, 1), psum(3, 1)
+      integer :: i, j, k
 
       do concurrent(k=1:TRC_NMULT, j=1:nao, i=1:nao)
          mmat(i, j, k) = 0.0_dp
       end do
+      dmat = 0.0_dp
+      psum = 0.0_dp
+      !$acc enter data copyin(dmat, psum)
+      call mult_run(0, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, dmat, psum)
+      !$acc exit data delete(dmat, psum)
+   end subroutine mult_driver
+
+   subroutine mult_dipole_driver(nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
+                                 sh_e, sh_c, sh_r, npair, p_i, p_j, orig, dmat, psum)
+      !! The dipole contracted with a symmetric density, per pair: psum(:, ij) is
+      !! the pair's contribution to sum_mn D_mn <m|r|n> (x, y, z), the sum over
+      !! `ij` the whole thing. No nao x nao integral array exists: memory is the
+      !! density and 3 numbers per pair.
+      integer,  intent(in)  :: nshell, nao, maxnp, npair
+      integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
+      real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
+      real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
+      integer,  intent(in)  :: p_i(npair), p_j(npair)
+      real(dp), intent(in)  :: dmat(nao, nao)
+      real(dp), intent(inout) :: psum(3, npair)
+      real(dp) :: mmat(1, 1, 1)
+
+      mmat = 0.0_dp
+      !$acc enter data copyin(mmat)
+      call mult_run(1, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, dmat, psum)
+      !$acc exit data delete(mmat)
+   end subroutine mult_dipole_driver
+
+   subroutine mult_run(mode, nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
+                       sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum)
+      !! The class-grouped launch both drivers share: mode 0 scatters the 39
+      !! matrices into `mmat`, mode 1 writes the contracted dipole into `psum`.
+      integer,  intent(in)  :: mode, nshell, nao, maxnp, npair
+      integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
+      real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
+      real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
+      integer,  intent(in)  :: p_i(npair), p_j(npair)
+      real(dp), intent(inout) :: mmat(nao, nao, *)
+      real(dp), intent(in)    :: dmat(nao, *)
+      real(dp), intent(inout) :: psum(3, *)
+      integer, parameter :: NCLS = {(L + 1) ** 2}
+      integer :: ij, c, cnt(NCLS), off(NCLS), pos(NCLS)
+      integer, allocatable :: idx(:)
+
       cnt = 0
       do ij = 1, npair
          c = sh_l(p_i(ij))*{L + 1} + sh_l(p_j(ij)) + 1
@@ -2597,7 +2668,7 @@ contains
       end do
       !$acc exit data delete(idx)
       deallocate (idx)
-   end subroutine mult_driver
+   end subroutine mult_run
 
 end module trc_mult_kernels
 """

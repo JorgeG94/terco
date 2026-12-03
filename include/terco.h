@@ -1779,10 +1779,12 @@ int trc_density(trc_handle_t handle, double* dmat);
 int trc_hirshfeld_charges(trc_handle_t handle, double* charges);
 
 /**
- * The ground-state electric dipole moment of the converged SCF, atomic
- * units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+ * The electric dipole moment of the converged SCF determinant (a MOM
+ * excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
  * origin at (0, 0, 0) of the frame the getters report (the input frame
- * when the molecule was moved to a standard one). Z_A is the charge the
+ * when the molecule was moved to a standard one; a named point group
+ * reports the standard frame). The vector of a charged molecule depends
+ * on that origin. Z_A is the charge the
  * SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
  * A PCM run reports the polarised solute's own dipole, without the
  * apparent surface charges. Works for RHF/UHF/RKS/UKS and any
@@ -1794,7 +1796,8 @@ int trc_hirshfeld_charges(trc_handle_t handle, double* charges);
 int trc_dipole_moment(trc_handle_t handle, double* mu);
 
 /**
- * <S^2> of the converged unrestricted determinant and the multiplicity
+ * <S^2> of the converged unrestricted determinant (a MOM excited state's
+ * own, when MOM held one) and the multiplicity
  * 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
  * Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
  * alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a

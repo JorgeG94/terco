@@ -16,7 +16,7 @@ module trc_mult_kernels
    use trc_mult_k22, only: mult_launch_22
    implicit none
    private
-   public :: mult_driver, TRC_NMULT, MULT_LMAX
+   public :: mult_driver, mult_dipole_driver, TRC_NMULT, MULT_LMAX
 
    integer, parameter :: MULT_LMAX = 2
    integer, parameter :: TRC_NMULT = 39
@@ -33,13 +33,58 @@ contains
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
       real(dp), intent(out) :: mmat(nao, nao, TRC_NMULT)
-      integer, parameter :: NCLS = 9
-      integer :: ij, c, i, j, k, cnt(NCLS), off(NCLS), pos(NCLS)
-      integer, allocatable :: idx(:)
+      real(dp) :: dmat(1, 1), psum(3, 1)
+      integer :: i, j, k
 
       do concurrent(k=1:TRC_NMULT, j=1:nao, i=1:nao)
          mmat(i, j, k) = 0.0_dp
       end do
+      dmat = 0.0_dp
+      psum = 0.0_dp
+      !$acc enter data copyin(dmat, psum)
+      call mult_run(0, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, dmat, psum)
+      !$acc exit data delete(dmat, psum)
+   end subroutine mult_driver
+
+   subroutine mult_dipole_driver(nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
+                                 sh_e, sh_c, sh_r, npair, p_i, p_j, orig, dmat, psum)
+      !! The dipole contracted with a symmetric density, per pair: psum(:, ij) is
+      !! the pair's contribution to sum_mn D_mn <m|r|n> (x, y, z), the sum over
+      !! `ij` the whole thing. No nao x nao integral array exists: memory is the
+      !! density and 3 numbers per pair.
+      integer,  intent(in)  :: nshell, nao, maxnp, npair
+      integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
+      real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
+      real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
+      integer,  intent(in)  :: p_i(npair), p_j(npair)
+      real(dp), intent(in)  :: dmat(nao, nao)
+      real(dp), intent(inout) :: psum(3, npair)
+      real(dp) :: mmat(1, 1, 1)
+
+      mmat = 0.0_dp
+      !$acc enter data copyin(mmat)
+      call mult_run(1, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, dmat, psum)
+      !$acc exit data delete(mmat)
+   end subroutine mult_dipole_driver
+
+   subroutine mult_run(mode, nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
+                       sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum)
+      !! The class-grouped launch both drivers share: mode 0 scatters the 39
+      !! matrices into `mmat`, mode 1 writes the contracted dipole into `psum`.
+      integer,  intent(in)  :: mode, nshell, nao, maxnp, npair
+      integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
+      real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
+      real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
+      integer,  intent(in)  :: p_i(npair), p_j(npair)
+      real(dp), intent(inout) :: mmat(nao, nao, *)
+      real(dp), intent(in)    :: dmat(nao, *)
+      real(dp), intent(inout) :: psum(3, *)
+      integer, parameter :: NCLS = 9
+      integer :: ij, c, cnt(NCLS), off(NCLS), pos(NCLS)
+      integer, allocatable :: idx(:)
+
       cnt = 0
       do ij = 1, npair
          c = sh_l(p_i(ij))*3 + sh_l(p_j(ij)) + 1
@@ -62,35 +107,35 @@ contains
          select case (c - 1)
             case (0)
                call mult_launch_00(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (1)
                call mult_launch_01(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (2)
                call mult_launch_02(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (3)
                call mult_launch_10(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (4)
                call mult_launch_11(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (5)
                call mult_launch_12(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (6)
                call mult_launch_20(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (7)
                call mult_launch_21(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
             case (8)
                call mult_launch_22(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
          end select
       end do
       !$acc exit data delete(idx)
       deallocate (idx)
-   end subroutine mult_driver
+   end subroutine mult_run
 
 end module trc_mult_kernels
