@@ -126,6 +126,10 @@
 !                        then the GEMM result R(kc;ia): per call
 !     f1  max(o,v) o naux  N1a (Wvoov), then O1 (Wvovo): per call
 !
+! (`rccsd_w_wring`, what an iteration runs, uses them differently: b1 the same b1, b2 the pack L(k,c,l,d) =
+! 2 (ld|kc) - (lc|kd), r the stage of Wvovo, then of Wvoov, then the one GEMM result; its `w%wvoov` holds
+! D(a,i,k,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i), not Wvoov: see the routine.)
+!
 ! and `trc_rccsd_w_t` holds Woooo (o^4), Wvoov, Wvovo (o^2 v^2 each). In all
 ! 5 o^2 v^2 + o^4 + max(o,v) o naux doubles: 425.6 MB + 16.4 MB (naux 630) a side
 ! at no = 25, nv = 130.
@@ -171,12 +175,15 @@ module trc_rccsd_w
    public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops
 
    type :: trc_rccsd_w_t
-      !! Woooo, Wvoov and Wvovo on host and device, valid after the matching routine
+      !! Woooo, Wvoov and Wvovo on host and device, valid after the matching routine. `wvoov` holds one of TWO tensors of
+      !! the same shape, by the routine that last wrote it: Wvoov(a,k,i,c) after `rccsd_w_wvoov` / `rccsd_w_build` (the
+      !! reference routines), D(a,i,k,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i) after `rccsd_w_wring` / `rccsd_w_build_d`
+      !! (what `step` and the slab rings run). No size check tells them apart: a reader must know which routine ran.
       type(error_t) :: status  !! set by `init`: a refusal leaves its message here and the type empty
       integer :: no = 0
       integer :: nv = 0
       real(dp), allocatable :: woooo(:, :, :, :)  !! Woooo(k,l,i,j)
-      real(dp), allocatable :: wvoov(:, :, :, :)  !! Wvoov(a,k,i,c)
+      real(dp), allocatable :: wvoov(:, :, :, :)  !! Wvoov(a,k,i,c), or D(a,i,k,c) on the `rccsd_w_wring` path (above)
       real(dp), allocatable :: wvovo(:, :, :, :)  !! Wvovo(a,k,c,i)
    contains
       procedure :: init => w_init

@@ -78,7 +78,7 @@ contains
 
    pure function rccsd_share_other_flops(no, nv, naux) result(flops)
       !! The counted flops of what only the first rank does in an iteration: tau and the one-particle intermediates, W,
-      !! the T1 and T2 equations, the three rings and the t1 t1 correction of the dressed ladder
+      !! the T1 and T2 equations, the rings and the t1 t1 correction of the dressed ladder
       integer, intent(in) :: no, nv, naux
       real(dp) :: flops
 

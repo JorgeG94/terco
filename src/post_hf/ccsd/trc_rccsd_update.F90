@@ -86,13 +86,13 @@
 ! each free once the module that owns it has returned. o = active occupied, v = virtual; 8 bytes a double, host and
 ! device each; "owner" is the type that allocates and releases it.
 !
-!   ws%b1  o^2 v^2   owner trc_rccsd_wscratch_t (W's b1). Free after rccsd_w_build. Here: the ycomb pack of the T1
+!   ws%b1  o^2 v^2   owner trc_rccsd_wscratch_t (W's b1). Free after rccsd_w_build_d. Here: the ycomb pack of the T1
 !                    (ia|bc) term, then R(i,a,j,b) of term A, then the x pack of the rings. Written before it is read.
 !   scr%n1p o v naux owner trc_rccsd_scratch_t. Per-call scratch of Lvv. Here: Y of the T1 (ia|bc) term.
 !   scr%n1  o v naux owner trc_rccsd_scratch_t. N1 of these amplitudes, written by Lvv: read by term A.
-!   ws%b2  o^2 v^2   owner trc_rccsd_wscratch_t (W's b2). Free after rccsd_w_build. Here: taur of the T1 ooov term,
+!   ws%b2  o^2 v^2   owner trc_rccsd_wscratch_t (W's b2). Free after rccsd_w_build_d. Here: taur of the T1 ooov term,
 !                    then the y pack of the rings.
-!   ws%r   o^2 v^2   owner trc_rccsd_wscratch_t (W's r). Free after rccsd_w_build. Here: the ring GEMM result R.
+!   ws%r   o^2 v^2   owner trc_rccsd_wscratch_t (W's r). Free after rccsd_w_build_d. Here: the ring GEMM result R.
 !   scr%pack1 o^2 v^2 owner trc_rccsd_scratch_t. Per-call scratch of Foo/Fvv, free after rccsd_inter_one_particle.
 !                    Here: `term` of the symmetrised terms.
 !   sm1, sm2 o^3 v   owner this type. U (term A) then Y (term B); x of term B.
@@ -275,7 +275,7 @@ module trc_rccsd_update
       !! (the half ladder would otherwise return the ladder of the symmetrised tau)
       type(trc_rccsd_inter_t) :: inter     !! tau, Foo, Fvv, Fov, Loo, Lvv of the last `step`
       type(trc_rccsd_scratch_t) :: scr
-      type(trc_rccsd_w_t) :: w             !! Woooo, Wvoov, Wvovo of the last `step`
+      type(trc_rccsd_w_t) :: w             !! Woooo, D = 2 Wvoov - Wvovo (in `w%wvoov`) and Wvovo of the last `step`
       type(trc_rccsd_wscratch_t) :: ws
       type(trc_rccsd_ladder_t) :: lad      !! the ladder of the last `step`
       type(trc_rccsd_lscratch_t) :: ls

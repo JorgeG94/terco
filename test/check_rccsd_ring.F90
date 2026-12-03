@@ -65,7 +65,7 @@ contains
    end subroutine ensure_computed
 
    subroutine build_system(ints, amps, ws, wref, wnew)
-      !! The integrals, random amplitudes on the device, the scratch, and W of the reference routines (`wref`) and of
+      !! The integrals, fixed non-symmetric amplitudes on the device, the scratch, and W of the reference routines (`wref`) and of
       !! `rccsd_w_wring` (`wnew`), both pulled to the host
       type(trc_rccsd_ints_t), intent(out) :: ints
       type(trc_rccsd_amps_t), intent(out) :: amps
@@ -73,6 +73,7 @@ contains
       type(trc_rccsd_w_t), intent(out) :: wref, wnew
 
       type(trc_rccsd_ints_options_t) :: bopts
+      integer :: i, j, a, b
 
       bopts%nalpha = nocc
       bopts%nbeta = nocc
@@ -80,10 +81,23 @@ contains
       call device_memory_set_cap(0_int64)
       call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
       call amps%init(ints%no, ints%nv)
-      call random_number(amps%t1)
-      call random_number(amps%t2)
-      amps%t1 = 0.2_dp*(amps%t1 - 0.5_dp)
-      amps%t2 = 0.1_dp*(amps%t2 - 0.5_dp)
+      ! fixed amplitudes without the pair symmetry t2(i,j,a,b) = t2(j,i,b,a), the same on every run and compiler:
+      ! incommensurate frequencies per index, so no two index permutations give the same value
+      do a = 1, ints%nv
+         do i = 1, ints%no
+            amps%t1(i, a) = 0.1_dp*sin(1.3_dp*real(i, dp) + 0.7_dp*real(a, dp))
+         end do
+      end do
+      do b = 1, ints%nv
+         do a = 1, ints%nv
+            do j = 1, ints%no
+               do i = 1, ints%no
+                  amps%t2(i, j, a, b) = 0.05_dp*sin(1.1_dp*real(i, dp) + 2.3_dp*real(j, dp) + 0.37_dp*real(a, dp) &
+                                                    + 0.53_dp*real(b, dp))
+               end do
+            end do
+         end do
+      end do
       call amps%push()
       call ws%init(ints)
       if (ws%status%has_error()) error stop "check_rccsd_ring: W scratch: "//ws%status%get_message()
@@ -127,12 +141,17 @@ contains
          end do
       end do
       dv = maxval(abs(wnew%wvovo - wref%wvovo))
+      ! the releases below run on every path: these types have no finalizer, and a mapping left behind by a failed
+      ! check would be found "present" at a reused address by the next test
       call check(error, scale > 1.0e-3_dp, "D is not trivially small (max |D| "//to_string(scale, "es9.2")//")")
-      if (allocated(error)) return
-      call check(error, dd < TOL, "D equals 2 Wvoov - Wvovo of the reference routines: max abs difference "// &
-                 to_string(dd, "es9.2"))
-      if (allocated(error)) return
-      call check(error, dv < TOL, "Wvovo of rccsd_w_wring equals rccsd_w_wvovo's: max abs difference "//to_string(dv, "es9.2"))
+      if (.not. allocated(error)) then
+         call check(error, dd < TOL, "D equals 2 Wvoov - Wvovo of the reference routines: max abs difference "// &
+                    to_string(dd, "es9.2"))
+      end if
+      if (.not. allocated(error)) then
+         call check(error, dv < TOL, "Wvovo of rccsd_w_wring equals rccsd_w_wvovo's: max abs difference "// &
+                    to_string(dv, "es9.2"))
+      end if
       call wref%release()
       call wnew%release()
       call ws%release()
@@ -181,10 +200,11 @@ contains
       end do
       scale = maxval(abs(cold))
       call check(error, scale > 1.0e-4_dp, "the ring sum is not trivially small (max "//to_string(scale, "es9.2")//")")
-      if (allocated(error)) return
       allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv))
       !$acc enter data create(wk%w1, wk%w2, wk%w3)
       do ik = 1, size(KS)
+         ! a failed scale check skips the slabs and falls to the releases, which run on every path
+         if (allocated(error)) exit
          k = KS(ik)
          call lay%init(no, nv, k, ok)
          do r = 0, k - 1
