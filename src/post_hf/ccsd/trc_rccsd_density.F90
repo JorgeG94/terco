@@ -97,15 +97,16 @@ module trc_rccsd_density
    integer, parameter :: SLAB_FRACTION = 4  !! a slab holds at most nv/SLAB_FRACTION virtuals (at least one)
    integer, parameter :: NSQUARE = 7        !! o^2 v^2 work arrays
 
-   ! the contraction plans, by what they form
+   ! the contraction plans, by what they form. Those with a v^2 naux operand or result (b_vv, g3_vv and the dressed
+   ! factors: 2^31-1 elements are passed from 2139 auxiliary functions at v 1002) are plain GEMMs in `step_*`
+   ! instead: a plan refuses a tensor of that size, where the CCSD has no such limit
    integer, parameter :: P_DOO = 1, P_DVV = 2, P_GOO = 3, P_GVV = 4, P_XTV = 5, P_GOV_A = 6, P_GOV_B = 7, &
                          P_GOV_C = 8, P_GOV_D = 9, P_PA = 10, P_PB_A = 11, P_PB_B = 12, P_MIA = 13, P_MAB = 14, &
-                         P_MIJ = 15, P_GOOOO = 16, P_G3_A = 17, P_G3_B = 18, P_G3_C = 19, P_G3_D = 20, P_G3_E = 21, &
-                         P_K_OO = 22, P_OOOV_OO = 23, P_OOOV_OV = 24, P_U = 25, P_UP = 26, P_U_T = 27, &
-                         P_OOVV_OO = 28, P_OOVV_VV = 29, P_OOVV_A = 30, P_OOVV_B = 31, P_OOVV_C = 32, &
-                         P_OOVV_D = 33, P_RING_A = 34, P_RING_B = 35, P_RING_C = 36, P_M_B = 37, P_H_T = 38, &
-                         P_H_L = 39, P_K_H = 40, P_K_B = 41, P_Z_T = 42, P_Z_L = 43, P_R = 44, P_R_T = 45, &
-                         P_MOO = 46, P_P2_MOO = 47, P_N = 48, P_N_T = 49, P_BT = 50, P_M_BT = 51, NPLAN = 51
+                         P_MIJ = 15, P_GOOOO = 16, P_G3_A = 17, P_G3_B = 18, P_G3_C = 19, P_G3_D = 20, &
+                         P_G3_E = 21, P_K_OO = 22, P_OOOV_OO = 23, P_OOOV_OV = 24, P_U = 25, P_UP = 26, &
+                         P_U_T = 27, P_OOVV_A = 28, P_OOVV_B = 29, P_OOVV_C = 30, P_OOVV_D = 31, P_RING_A = 32, &
+                         P_RING_B = 33, P_RING_C = 34, P_M_B = 35, P_K_H = 36, P_K_B = 37, P_R_T = 38, &
+                         P_MOO = 39, NPLAN = 39
 
    type :: trc_rccsd_density_options_t
       !! Plain values only
@@ -394,8 +395,9 @@ contains
       o = no
       v = nv
       x = naux
-      ! every array below is indexed with default integers
-      big = max(o*o*v*v, o*o*o*max(o, v), v*v*x, o*v*x, o*o*x, v*v*v)
+      ! every array below but the v^2 naux ones (b_vv, g3_vv, the dressed factors: int64 counts and offsets) is
+      ! indexed with default integers, and a GEMM takes v naux as an extent
+      big = max(o*o*v*v, o*o*o*max(o, v), v*x, o*v*x, o*o*x, v*v*v)
       if (big > int(huge(0_int32), int64)) then
          call error%set(ERROR_VALIDATION, "trc_rccsd_density: a block has more than 2^31-1 elements (o "// &
                         to_string(no)//", v "//to_string(nv)//", naux "//to_string(naux)//")")
@@ -446,7 +448,7 @@ contains
       type(trc_contract_plan_t), intent(inout) :: plan(NPLAN)
       type(error_t), intent(inout) :: error
 
-      integer :: t1(2), t2(4), ovov(4), o4(4), ooov(4), oovo(4), boo(3), bov(3), bvv(3), oo(2), vv(2)
+      integer :: t1(2), t2(4), ovov(4), o4(4), ooov(4), oovo(4), boo(3), bov(3), oo(2), vv(2)
 
       t1 = [no, nv]
       t2 = [no, no, nv, nv]
@@ -458,7 +460,6 @@ contains
       vv = [nv, nv]
       boo = [no, no, naux]
       bov = [no, nv, naux]
-      bvv = [nv, nv, naux]
       call plan_one(plan(P_GOOOO), "ijab,klab->ijkl", t2, t2, error)
       call plan_one(plan(P_G3_A), "kc,icja->jkia", t1, ovov, error)
       call plan_one(plan(P_G3_B), "jc,icka->jkia", t1, ovov, error)
@@ -471,8 +472,6 @@ contains
       call plan_one(plan(P_U), "ikac,jc->ikaj", t2, t1, error)
       call plan_one(plan(P_UP), "ikca,jc->ikaj", t2, t1, error)
       call plan_one(plan(P_U_T), "ikaj,kb->iajb", oovo, t1, error)
-      call plan_one(plan(P_OOVV_OO), "ijab,abP->ijP", t2, bvv, error)
-      call plan_one(plan(P_OOVV_VV), "ijab,ijP->abP", t2, boo, error)
       call plan_one(plan(P_OOVV_A), "ijkl,klab->ijab", o4, t2, error)
       call plan_one(plan(P_OOVV_B), "ikab,jk->ijab", t2, oo, error)
       call plan_one(plan(P_OOVV_C), "ijac,cb->ijab", t2, vv, error)
@@ -489,28 +488,16 @@ contains
       type(trc_contract_plan_t), intent(inout) :: plan(NPLAN)
       type(error_t), intent(inout) :: error
 
-      integer :: t1(2), ovov(4), boo(3), bov(3), bvv(3), vv(2)
+      integer :: t1(2), ovov(4), boo(3), bov(3)
 
       t1 = [no, nv]
       ovov = [no, nv, no, nv]
-      vv = [nv, nv]
       boo = [no, no, naux]
       bov = [no, nv, naux]
-      bvv = [nv, nv, naux]
-      call plan_one(plan(P_H_T), "kc,cbP->kbP", t1, bvv, error)
-      call plan_one(plan(P_H_L), "jb,bcP->jcP", t1, bvv, error)
       call plan_one(plan(P_K_H), "iakb,kbP->iaP", ovov, bov, error)
       call plan_one(plan(P_K_B), "iakb,iaP->kbP", ovov, bov, error)
-      call plan_one(plan(P_Z_T), "kb,kcP->bcP", t1, bov, error)
-      call plan_one(plan(P_Z_L), "jb,jcP->bcP", t1, bov, error)
-      call plan_one(plan(P_R), "kbic,bcP->kiP", ovov, bvv, error)
       call plan_one(plan(P_R_T), "kiP,ka->iaP", boo, t1, error)
       call plan_one(plan(P_MOO), "ka,iaP->kiP", t1, bov, error)
-      call plan_one(plan(P_P2_MOO), "kbic,kiP->bcP", ovov, boo, error)
-      call plan_one(plan(P_N), "ba,bcP->acP", vv, bvv, error)
-      call plan_one(plan(P_N_T), "ic,acP->iaP", t1, bvv, error)
-      call plan_one(plan(P_BT), "iaP,ic->acP", bov, t1, error)
-      call plan_one(plan(P_M_BT), "ba,acP->bcP", vv, bvv, error)
    end subroutine plan_three_index
 
    subroutine allocate_all(options, wk, den, no, nv, naux)
@@ -566,7 +553,7 @@ contains
       n2 = no*no*nv*nv
       allocate (wk%work(work), wk%tau(n2), wk%pa(n2), wk%pb(n2), wk%m(n2), wk%w1(n2), wk%w2(n2), wk%w3(n2))
       allocate (wk%s1(no*no*no*nv), wk%s2(no*no*no*nv), wk%goooo(no**4), wk%d4(no**4), wk%k4(no**4))
-      allocate (wk%hov(no*nv*naux), wk%hoo(no*no*naux), wk%hvv(nv*nv*naux), wk%u(naux))
+      allocate (wk%hov(no*nv*naux), wk%hoo(no*no*naux), wk%hvv(int(nv, int64)*nv*naux), wk%u(naux))
       allocate (wk%cbuf(nv*nv*nv*nb), wk%ebuf(nv*nv*nv*nb), wk%ybuf(nv*nb*naux))
       allocate (wk%doo(no, no), wk%dvv(nv, nv), wk%xtv(no, no), wk%moo(no, no), wk%mij(no, no))
       allocate (wk%mvv(nv, nv), wk%mab(nv, nv), wk%m2(nv, nv), wk%mia(no, nv), wk%d1oo(no, no), wk%d1vv(nv, nv))
@@ -619,9 +606,9 @@ contains
       type(timer_type) :: tc
       integer :: k
 
-      call kernel_zero(den%no*den%no*den%naux, den%g3_oo)
-      call kernel_zero(den%no*den%nv*den%naux, den%g3_ov)
-      call kernel_zero(den%nv*den%nv*den%naux, den%g3_vv)
+      call kernel_zero(int(den%no, int64)*den%no*den%naux, den%g3_oo)
+      call kernel_zero(int(den%no, int64)*den%nv*den%naux, den%g3_ov)
+      call kernel_zero(int(den%nv, int64)*den%nv*den%naux, den%g3_vv)
       do k = 1, RCCSD_DENSITY_NSTEP
          wk%flops = 0
          call rccsd_steps_open(den%steps, la, k, tc)
@@ -660,6 +647,25 @@ contains
       wk%flops = wk%flops + rccsd_steps_gemm_flops(wk%plan(k)%gemm%m, wk%plan(k)%gemm%n, wk%plan(k)%gemm%k, &
                                                    wk%plan(k)%gemm%count)
    end subroutine run
+
+   subroutine gemm_counted(wk, la, ops, mnk, scal, a, b, c)
+      !! C = scal(1) op(A) op(B) + scal(2) C for the (m, n, k) = `mnk` of `ops` (the two letters of transa and transb),
+      !! with the leading dimensions of the packed matrices; its 2 m n k flops added to the open step
+      type(work_t), intent(inout) :: wk
+      type(trc_linalg_t), intent(in) :: la
+      character(len=2), intent(in) :: ops
+      integer, intent(in) :: mnk(3)
+      real(dp), intent(in) :: scal(2)
+      real(dp), intent(in) :: a(*), b(*)
+      real(dp), intent(inout) :: c(*)
+
+      integer :: lda, ldb
+
+      lda = merge(mnk(1), mnk(3), ops(1:1) == "N")
+      ldb = merge(mnk(3), mnk(2), ops(2:2) == "N")
+      call la%gemm(ops(1:1), ops(2:2), mnk(1), mnk(2), mnk(3), scal(1), a, lda, b, ldb, scal(2), c, mnk(1))
+      wk%flops = wk%flops + rccsd_steps_gemm_flops(mnk(1), mnk(2), mnk(3))
+   end subroutine gemm_counted
 
    subroutine permute(wk, spec, extent, source, destination, alpha, beta)
       !! `contract_permute`, a refusal kept in `wk%failure`
@@ -796,8 +802,9 @@ contains
       ! w1(ijab) = doovv(ijab) + doovv(jiba) = - Y(jaib) - Y(ibja)
       call permute(wk, "jaib->ijab", ovov, wk%w3, wk%w1, -1.0_dp, 0.0_dp)
       call permute(wk, "ibja->ijab", ovov, wk%w3, wk%w1, -1.0_dp, 1.0_dp)
-      call run(wk, P_OOVV_OO, la, wk%w1, ints%b_vv, den%g3_oo, 1.0_dp, 1.0_dp)
-      call run(wk, P_OOVV_VV, la, wk%w1, ints%b_oo, den%g3_vv, 1.0_dp, 1.0_dp)
+      ! g3_oo(ij,P) += sum_ab w1(ij,ab) b_vv(ab,P);  g3_vv(ab,P) += sum_ij w1(ij,ab) b_oo(ij,P)
+      call gemm_counted(wk, la, "NN", [no*no, den%naux, nv*nv], [1.0_dp, 1.0_dp], wk%w1, ints%b_vv, den%g3_oo)
+      call gemm_counted(wk, la, "TN", [nv*nv, den%naux, no*no], [1.0_dp, 1.0_dp], wk%w1, ints%b_oo, den%g3_vv)
    end subroutine step_ovvo
 
    subroutine step_ovov(ints, amps, l, wk, den, la)
@@ -873,17 +880,19 @@ contains
       call permute(wk, "ijca->iajc", oovv, l%t2, wk%w1, -1.0_dp, 1.0_dp)
       call permute(wk, "kbia->iakb", ovov, wk%pb, wk%w1, 2.0_dp, 1.0_dp)
       call permute(wk, "kbia->iakb", ovov, wk%pa, wk%w1, 1.0_dp, 1.0_dp)
-      call run(wk, P_H_T, la, amps%t1, ints%b_vv, wk%hov, 1.0_dp, 0.0_dp)
+      ! hov(k,b,P) = sum_c t1(k,c) b_vv(c,b,P): one GEMM of (o, v naux, v)
+      call gemm_counted(wk, la, "NN", [no, nv*den%naux, nv], [1.0_dp, 0.0_dp], amps%t1, ints%b_vv, wk%hov)
       call run(wk, P_K_H, la, wk%w1, wk%hov, den%g3_ov, 1.0_dp, 1.0_dp)
       call run(wk, P_K_B, la, wk%w1, ints%b_ov, wk%hov, 1.0_dp, 0.0_dp)
-      call run(wk, P_Z_T, la, amps%t1, wk%hov, den%g3_vv, 2.0_dp, 1.0_dp)
+      ! g3_vv(b,c,P) += 2 sum_k t1(k,b) hov(k,c,P)
+      call gemm_counted(wk, la, "TN", [nv, nv*den%naux, no], [2.0_dp, 1.0_dp], amps%t1, wk%hov, den%g3_vv)
 
       call permute(wk, "ijac->iajc", oovv, amps%t2, wk%w1, 2.0_dp, 0.0_dp)
       call permute(wk, "ijca->iajc", oovv, amps%t2, wk%w1, -1.0_dp, 1.0_dp)
-      call run(wk, P_H_L, la, l%t1, ints%b_vv, wk%hov, 1.0_dp, 0.0_dp)
+      call gemm_counted(wk, la, "NN", [no, nv*den%naux, nv], [1.0_dp, 0.0_dp], l%t1, ints%b_vv, wk%hov)
       call run(wk, P_K_H, la, wk%w1, wk%hov, den%g3_ov, 1.0_dp, 1.0_dp)
       call run(wk, P_K_B, la, wk%w1, ints%b_ov, wk%hov, 1.0_dp, 0.0_dp)
-      call run(wk, P_Z_L, la, l%t1, wk%hov, den%g3_vv, 2.0_dp, 1.0_dp)
+      call gemm_counted(wk, la, "TN", [nv, nv*den%naux, no], [2.0_dp, 1.0_dp], l%t1, wk%hov, den%g3_vv)
    end subroutine ovvv_pair_terms
 
    subroutine ovvv_exchange_terms(ints, amps, wk, den, la)
@@ -896,15 +905,21 @@ contains
       type(trc_rccsd_density_t), intent(inout) :: den
       type(trc_linalg_t), intent(in) :: la
 
-      integer :: n
+      integer :: n, no, nv
 
-      n = den%no*den%nv*den%no*den%nv
+      no = den%no
+      nv = den%nv
+      n = no*nv*no*nv
       call kernel_axpby(n, 1.0_dp, wk%pb, 0.0_dp, wk%w1)
       call kernel_axpby(n, 2.0_dp, wk%pa, 1.0_dp, wk%w1)
-      call run(wk, P_R, la, wk%w1, ints%b_vv, wk%hoo, 1.0_dp, 0.0_dp)
+      ! w2(k,i,b,c) = P2(k,b,i,c), the matrix (ki; bc) of both products below
+      call permute(wk, "kbic->kibc", [no, nv, no, nv], wk%w1, wk%w2, 1.0_dp, 0.0_dp)
+      ! R(ki;P) = sum_bc w2(ki,bc) b_vv(bc,P)
+      call gemm_counted(wk, la, "NN", [no*no, den%naux, nv*nv], [1.0_dp, 0.0_dp], wk%w2, ints%b_vv, wk%hoo)
       call run(wk, P_R_T, la, wk%hoo, amps%t1, den%g3_ov, -1.0_dp, 1.0_dp)
       call run(wk, P_MOO, la, amps%t1, ints%b_ov, wk%hoo, 1.0_dp, 0.0_dp)
-      call run(wk, P_P2_MOO, la, wk%w1, wk%hoo, den%g3_vv, -2.0_dp, 1.0_dp)
+      ! g3_vv(bc,P) -= 2 sum_ki w2(ki,bc) M(ki;P)
+      call gemm_counted(wk, la, "TN", [nv*nv, den%naux, no*no], [-2.0_dp, 1.0_dp], wk%w2, wk%hoo, den%g3_vv)
    end subroutine ovvv_exchange_terms
 
    subroutine ovvv_single_terms(ints, amps, l, wk, den, la)
@@ -918,6 +933,7 @@ contains
       type(trc_rccsd_density_t), intent(inout) :: den
       type(trc_linalg_t), intent(in) :: la
 
+      type(trc_gemm_batch_t) :: per_p
       integer :: no, nv, nov, nv2, naux
 
       no = den%no
@@ -929,12 +945,22 @@ contains
       call la%gemm("T", "N", nv, nv, no, 1.0_dp, l%t1, no, amps%t1, no, 1.0_dp, wk%m2, nv)
       call la%gemv("T", nv2, naux, 1.0_dp, ints%b_vv, nv2, wk%m2, 0.0_dp, wk%u)
       call la%gemm("N", "N", nov, naux, 1, 2.0_dp, amps%t1, nov, wk%u, 1, 1.0_dp, den%g3_ov, nov)
-      call run(wk, P_N, la, wk%m2, ints%b_vv, wk%hvv, 1.0_dp, 0.0_dp)
-      call run(wk, P_N_T, la, amps%t1, wk%hvv, den%g3_ov, -1.0_dp, 1.0_dp)
+      ! N(a,c,P) = sum_b M(b,a) b_vv(b,c,P): one GEMM of (v, v naux, v)
+      call gemm_counted(wk, la, "TN", [nv, nv*naux, nv], [1.0_dp, 0.0_dp], wk%m2, ints%b_vv, wk%hvv)
+      ! g3_ov(i,a,P) -= sum_c t1(i,c) N(a,c,P), one item per P, t1 shared
+      per_p = trc_gemm_batch(no, nv, nv, naux, lda=no, ldb=nv, ldc=no, sa=0_int64, sb=int(nv2, int64), &
+                             sc=int(nov, int64), transb="T")
+      call la%gemm_batched(per_p, amps%t1, wk%hvv, den%g3_ov, -1.0_dp, 1.0_dp)
+      wk%flops = wk%flops + rccsd_steps_gemm_flops(per_p%m, per_p%n, per_p%k, per_p%count)
       call la%gemv("T", nov, naux, 1.0_dp, ints%b_ov, nov, amps%t1, 0.0_dp, wk%u)
       call la%gemm("N", "N", nv2, naux, 1, 4.0_dp, wk%m2, nv2, wk%u, 1, 1.0_dp, den%g3_vv, nv2)
-      call run(wk, P_BT, la, ints%b_ov, amps%t1, wk%hvv, 1.0_dp, 0.0_dp)
-      call run(wk, P_M_BT, la, wk%m2, wk%hvv, den%g3_vv, -2.0_dp, 1.0_dp)
+      ! Bt(a,d,P) = sum_i b_ov(i,a,P) t1(i,d), one item per P
+      per_p = trc_gemm_batch(nv, nv, no, naux, lda=no, ldb=no, ldc=nv, sa=int(nov, int64), sb=0_int64, &
+                             sc=int(nv2, int64), transa="T", transb="N")
+      call la%gemm_batched(per_p, ints%b_ov, amps%t1, wk%hvv, 1.0_dp, 0.0_dp)
+      wk%flops = wk%flops + rccsd_steps_gemm_flops(per_p%m, per_p%n, per_p%k, per_p%count)
+      ! g3_vv(b,c,P) -= 2 sum_a M(b,a) Bt(a,c,P)
+      call gemm_counted(wk, la, "NN", [nv, nv*naux, nv], [-2.0_dp, 1.0_dp], wk%m2, wk%hvv, den%g3_vv)
       wk%flops = wk%flops + rccsd_steps_gemm_flops(nv, nv, no) + rccsd_steps_gemm_flops(nov, naux, 1) &
                  + rccsd_steps_gemm_flops(nv2, naux, 1)
    end subroutine ovvv_single_terms
@@ -989,10 +1015,10 @@ contains
    ! trc_contract's `contract_permute`.
    ! ---------------------------------------------------------------------
    subroutine kernel_zero(n, x)
-      !! x = 0
-      integer, intent(in) :: n
+      !! x = 0; the count is 64-bit (g3_vv has v^2 naux elements)
+      integer(int64), intent(in) :: n
       real(dp), intent(out) :: x(n)
-      integer :: t
+      integer(int64) :: t
 
       do concurrent(t=1:n)
          x(t) = 0.0_dp
@@ -1051,18 +1077,22 @@ contains
    subroutine kernel_symmetrise_pairs(n, m, a)
       !! a(ij,P) = (a(ij,P) + a(ji,P))/2 in place, for each of the m columns P
       integer, intent(in) :: n, m
-      real(dp), intent(inout) :: a(n, n, m)
-      integer :: t, i, j, p
+      real(dp), intent(inout) :: a(*)
+      integer(int64) :: t, i, j, p, nn, up, lo
       real(dp) :: s
 
-      do concurrent(t=0:n*n*m - 1) local(i, j, p, s)
-         i = mod(t, n) + 1
-         j = mod(t/n, n) + 1
-         p = t/(n*n) + 1
+      ! `a` is one flat array: n^2 m passes 2^31-1 for the v^2 naux one, so every count and offset is 64-bit
+      nn = int(n, int64)*n
+      do concurrent(t=0_int64:nn*m - 1) local(i, j, p, s, up, lo)
+         i = mod(t, int(n, int64))
+         j = mod(t/n, int(n, int64))
+         p = t/nn
          if (i < j) then
-            s = 0.5_dp*(a(i, j, p) + a(j, i, p))
-            a(i, j, p) = s
-            a(j, i, p) = s
+            up = 1 + i + n*j + nn*p
+            lo = 1 + j + n*i + nn*p
+            s = 0.5_dp*(a(up) + a(lo))
+            a(up) = s
+            a(lo) = s
          end if
       end do
    end subroutine kernel_symmetrise_pairs
@@ -1071,14 +1101,16 @@ contains
       !! y(offset + r, P) += alpha x(r, P) for r = 1..n and the m columns P
       integer, intent(in) :: nrows, n, m, offset
       real(dp), intent(in) :: alpha
-      real(dp), intent(in) :: x(n, m)
-      real(dp), intent(inout) :: y(nrows, m)
-      integer :: t, r, p
+      real(dp), intent(in) :: x(*)
+      real(dp), intent(inout) :: y(*)
+      integer(int64) :: t, r, p, at
 
-      do concurrent(t=0:n*m - 1) local(r, p)
-         r = mod(t, n) + 1
-         p = t/n + 1
-         y(offset + r, p) = y(offset + r, p) + alpha*x(r, p)
+      ! y has v^2 naux elements: flat arrays and 64-bit offsets
+      do concurrent(t=0_int64:int(n, int64)*m - 1) local(r, p, at)
+         r = mod(t, int(n, int64))
+         p = t/n
+         at = offset + r + 1 + int(nrows, int64)*p
+         y(at) = y(at) + alpha*x(1 + r + int(n, int64)*p)
       end do
    end subroutine kernel_add_rows
 

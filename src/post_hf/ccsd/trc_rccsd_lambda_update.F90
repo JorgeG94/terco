@@ -48,8 +48,12 @@
 ! (trc_rccsd_lambda_inter, SIZES), the ladder and its scratch, theta, w2, w3 (o^2 v^2 each), s1, s2 (o^3 v),
 ! x1, x2 (o^4) and y (o^2 naux). BORROWED from the one-particle scratch, which nothing reads after the
 ! intermediates are built: scr%pack1 (o^2 v^2, here w1), scr%n1p (o v naux: Q, and the dressed factor of the
-! l1 term of l2), scr%u (naux). `step` allocates nothing, except that the assembled and direct ladders take
-! v^2 naux at their first call (rccsd_ladder_transposed). Every contraction above o^2 v^2 is a GEMM; o^3 v^3
+! l1 term of l2), scr%u (naux). Two o^2 v^2 arrays are not held: scr%lq (read only by the build of the
+! one-particle intermediates) is freed once they are built, and the ladder's taut (a per-call scratch) is
+! freed at `init` and lent w3 for each call of `step`. `init` allocates the work arrays before the ladder's
+! scratch (a ladder sized from the free memory takes what is left) and the ladder's v^2 naux factor bt, which
+! the assembled and direct plans would otherwise allocate at the first step, so that a refusal for either is
+! `init`'s. `step` allocates nothing. Every contraction above o^2 v^2 is a GEMM; o^3 v^3
 ! flops come from the ladder's correction-free path, the woooo term, the two rings and N, A.
 !
 ! RESIDENCY. As in trc_rccsd_update: the arrays exist on host and device, the kernels read and write the device
@@ -64,10 +68,10 @@ module trc_rccsd_lambda_update
    use pic_timer, only: timer_type
    use pic_strings, only: to_string
    use trc_rccsd_ints, only: trc_rccsd_ints_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_drop_lq
    use trc_rccsd_lambda_inter, only: trc_rccsd_lambda_inter_t, trc_rccsd_lambda_options_t, rccsd_lambda_inter_build
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, &
-                               rccsd_ladder_transposed, RCCSD_LADDER_HALF
+                               rccsd_ladder_transposed, rccsd_ladder_reserve_bt, RCCSD_LADDER_HALF
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
    use trc_contract, only: contract_permute
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
@@ -167,6 +171,12 @@ contains
       call rccsd_lambda_inter_build(ints, amps, this%inter, this%scr, this%im, la, opts%inter, stab)
       if (this%im%status%has_error()) call fail(this, this%im%status)
       if (this%status%has_error()) return
+      ! the one-particle intermediates are built for good: nothing below reads lq (o^2 v^2)
+      call rccsd_inter_drop_lq(this%scr)
+      ! the work arrays before the ladder's scratch: a ladder sized from the free device memory (AUTO budgets) would
+      ! otherwise leave them nothing, and a refusal here is the setup's, not an iteration's
+      call allocate_work(this, ints)
+      if (this%status%has_error()) return
       call this%lad%init_device(ints%no, ints%nv)
       if (this%lad%status%has_error()) call fail(this, this%lad%status)
       if (this%status%has_error()) return
@@ -175,8 +185,13 @@ contains
       call this%ls%init(ints, opts%ladder)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
-      call allocate_work(this, ints)
+      ! bt exists before the caller sizes anything else from the free memory (the assembled and direct plans
+      ! would allocate it at the first step)
+      call rccsd_ladder_reserve_bt(ints, this%ls)
+      if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
+      ! the ladder's taut is a per-call scratch of o^2 v^2: `step` lends w3 for it instead (update_step)
+      call drop_taut(this)
       call contract_permute("jkdc->jkcd", [ints%no, ints%no, ints%nv, ints%nv], amps%t2, this%theta, err, -1.0_dp)
       call contract_permute("jkcd->jkcd", [ints%no, ints%no, ints%nv, ints%nv], amps%t2, this%theta, err, 2.0_dp, 1.0_dp)
       if (err%has_error()) then
@@ -185,6 +200,16 @@ contains
       end if
       this%stamp = ints%stamp
    end subroutine update_init
+
+   subroutine drop_taut(this)
+      !! Frees the ladder scratch's taut, host and device: `step` lends it w3 for each call
+      type(trc_rccsd_lambda_update_t), intent(inout) :: this
+
+      if (.not. allocated(this%ls%taut)) return
+      this%ls%bytes = this%ls%bytes - 8_int64*size(this%ls%taut, kind=int64)
+      !$acc exit data delete(this%ls%taut)
+      deallocate (this%ls%taut)
+   end subroutine drop_taut
 
    function init_ready(this, ints, amps) result(ok)
       !! True when the integrals are built and the amplitudes have their sizes; else `this%status` says which not
@@ -342,8 +367,12 @@ contains
       call rccsd_steps_close(stab, la, RCCSD_LUPD_ST_ONE, tc, flops)
 
       call rccsd_steps_open(stab, la, RCCSD_LUPD_ST_LADDER, tc)
+      ! w3 is the ladder's taut for this call (same size, mapped on the device, and nothing reads it before l2_ring
+      ! writes it): moving the allocation keeps its address, so its device copy stays the one the ladder maps
+      call move_alloc(this%w3, this%ls%taut)
       call rccsd_ladder_transposed(ints, l%t2, amps, this%lad, this%ls, la, &
                                    tau_symmetric=this%ls%form == RCCSD_LADDER_HALF)
+      call move_alloc(this%ls%taut, this%w3)
       if (this%ls%status%has_error()) then
          call this%status%set(ERROR_VALIDATION, this%ls%status%get_message())
          call rccsd_steps_close(stab, la, RCCSD_LUPD_ST_LADDER, tc)  ! a refusal still closes the NVTX range
