@@ -52,7 +52,8 @@ module trc_uccsd_triples
       !! the GEMM routine of trc_uccsd_triples_dev, the default in every build (named for the device, it runs on the CPU
       !! in a host build); false: the host reference, the cross-check for small systems
       logical :: verbose = .false.                 !! one line with E(T), its parts and the wall time
-      type(trc_uccsd_triples_dev_options_t) :: device  !! tile budget, forced tile, slice cache of the device routine
+      type(trc_uccsd_triples_dev_options_t) :: device = trc_uccsd_triples_dev_options_t()
+      !! tile budget, forced tile, slice cache of the device routine (flang wants the default spelled out)
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory every size check of the call sees, in bytes (trc_device_memory)
    end type trc_uccsd_triples_options_t
