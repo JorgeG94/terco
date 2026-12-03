@@ -110,6 +110,7 @@ module trc_rccsd_triples_vtile
    real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
    integer(int64), parameter :: DEFAULT_GROUP = 24_int64  !! occupied triples per group (T) when the options give none
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
+   integer, parameter :: RUN_MAX = 64  !! most triples of one (i,j) whose Z1 and Z2 GEMMs are batched together
 
    type :: trc_rccsd_triples_vtile_scratch_t
       !! The device arrays of one virtual-tiled (T) and the plan they were sized for, see the module header
@@ -131,7 +132,8 @@ module trc_rccsd_triples_vtile
       logical :: diagonal = .false.      !! compute the i = j = k triples
       real(dp) :: seconds_setup = 0.0_dp, seconds_y = 0.0_dp, seconds_slice1 = 0.0_dp, seconds_slice2 = 0.0_dp
       real(dp) :: seconds_z12 = 0.0_dp, seconds_z3 = 0.0_dp, seconds_hole = 0.0_dp, seconds_energy = 0.0_dp  !! last run
-      real(dp) :: flops_y = 0.0_dp, flops_slice = 0.0_dp, flops_z12 = 0.0_dp, flops_z3 = 0.0_dp          !! counted GEMM flops
+      real(dp) :: flops_y = 0.0_dp, flops_slice = 0.0_dp, flops_z12 = 0.0_dp, flops_z3 = 0.0_dp  !! counted GEMM flops
+      real(dp) :: flops_hole = 0.0_dp  !! counted flops of the Z3 hole GEMMs
       real(dp), allocatable :: tvb(:)    !! B' of every (o2,o3), (nv + no, nv, no, no): t2(o3,o2,w,f), then -ooov(o2,m,o3,w)
       real(dp), allocatable :: bo(:)     !! b_ov(o,x;P) as (x, P, o)
       real(dp), allocatable :: ya(:)     !! Y(y,P,r3,r2,w), w in the tile: (nv, naux, no, no, m)
@@ -513,7 +515,7 @@ contains
          call rccsd_triples_vtile_run_scratch(ints, amps, ts, la, e_t, status, triple_energies, tile_energies)
          call la%sync()
          if (present(seconds)) seconds = clock%get_elapsed_time()
-         if (present(flops)) flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+         if (present(flops)) flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3 + ts%flops_hole
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if
       call ts%release()
@@ -554,6 +556,7 @@ contains
       ts%flops_slice = 0.0_dp
       ts%flops_z12 = 0.0_dp
       ts%flops_z3 = 0.0_dp
+      ts%flops_hole = 0.0_dp
       ts%ncomputed = 0
       call la%sync()
       call clock%start()
@@ -736,7 +739,7 @@ contains
       real(dp), intent(inout) :: e_col(:)
 
       type(timer_type) :: clock
-      integer :: s, i, j, k
+      integer :: s, i, j, k, nrun, r
 
       do s = 1, nt
          i = ts%trip(1, s)
@@ -748,8 +751,23 @@ contains
          ts%amap(4, s) = 1
       end do
       !$acc update device(ts%trip(1:3, 1:nt), ts%amap(1:4, 1:nt))
-      do s = 1, nt
-         call triple_slabs(ints, amps, ts, la, c0, c1, s)
+      s = 1
+      do while (s <= nt)
+         ! a run of triples of one (i,j) with k, k + 1, ... all below j < i has its Z1 and Z2 GEMMs batched over the run
+         nrun = 1
+         if (ts%trip(2, s) < ts%trip(1, s)) then
+            do while (s + nrun <= nt .and. nrun < RUN_MAX)
+               if (ts%trip(1, s + nrun) /= ts%trip(1, s) .or. ts%trip(2, s + nrun) /= ts%trip(2, s) .or. &
+                   ts%trip(3, s + nrun) /= ts%trip(3, s) + nrun .or. ts%trip(3, s + nrun) >= ts%trip(2, s)) exit
+               nrun = nrun + 1
+            end do
+         end if
+         if (ts%trip(3, s) >= ts%trip(2, s)) nrun = 1
+         if (nrun > 1) call run_slabs12(ts, la, c0, c1, s, nrun)
+         do r = 0, nrun - 1
+            call triple_slabs(amps, ts, la, c0, c1, s + r, nrun == 1)
+         end do
+         s = s + nrun
       end do
       call la%sync()
       call clock%start()
@@ -761,16 +779,79 @@ contains
       end do
    end subroutine run_group
 
-   subroutine triple_slabs(ints, amps, ts, la, c0, c1, s)
-      !! The slabs Z1, Z2, Z3 of every frame the triple s of the group needs (module header, SLABS)
-      type(trc_rccsd_ints_t), intent(in) :: ints
+   subroutine run_slabs12(ts, la, c0, c1, s0, nrun)
+      !! Z1 and Z2 of the three frames of the `nrun` triples s0.. of one (i,j) with k = k0, k0 + 1, ... (all k < j < i), as
+      !! batched GEMMs over the run: in every product the slice or B' of the triples is either the same one or the next one
+      !! at a fixed stride (frame 1 varies a3 = k, frames 2 and 3 vary a2 = k), and the slabs of consecutive triples of a
+      !! frame are 9 slabs apart in `q`
+      type(trc_rccsd_triples_vtile_scratch_t), intent(inout) :: ts
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: c0, c1, s0, nrun
+
+      type(timer_type) :: clock
+      type(trc_gemm_batch_t) :: gs, gv
+      integer :: no, nv, nl, mm, kk, f, a1, a2, a3, i, j, k0, mrows
+      integer(int64) :: z1, z2, sslab, sbk, sbq, ssl
+
+      no = ts%no
+      nv = ts%nv
+      nl = nv - c0 + 1
+      mm = c1 - c0 + 1
+      kk = nv + no
+      mrows = nl*mm
+      i = ts%trip(1, s0)
+      j = ts%trip(2, s0)
+      k0 = ts%trip(3, s0)
+      sslab = 9_int64*nl*nl*mm
+      ssl = int(mrows, int64)*kk
+      call la%sync()
+      call clock%start()
+      do f = 1, 3
+         select case (f)
+         case (1)
+            a1 = i
+            a2 = j
+            a3 = k0
+         case (2)
+            a1 = i
+            a2 = k0
+            a3 = j
+         case default
+            a1 = j
+            a2 = k0
+            a3 = i
+         end select
+         z1 = slab_pos(nl, mm, s0, f, 1)
+         z2 = slab_pos(nl, mm, s0, f, 2)
+         ! B'(a2,a3) steps with k at the q stride in frame 1 (a3 = k) and at the p stride in frames 2 and 3 (a2 = k)
+         sbk = merge(int(kk, int64)*nv*no, int(kk, int64)*nv, f == 1)
+         ! the second product reads the slice of a2 and B'(a1,a3): frame 1 steps B' only, frames 2 and 3 the slice only
+         sbq = merge(sbk, 0_int64, f == 1)
+         ! first product: the slice of a1 is shared by the run
+         gs = trc_gemm_batch(mrows, nl, kk, nrun, lda=mrows, ldb=kk, ldc=mrows, sa=0_int64, sb=sbk, sc=sslab, &
+                             transa="N", transb="N")
+         gv = trc_gemm_batch(mrows, nl, kk, nrun, lda=mrows, ldb=kk, ldc=mrows, sa=merge(0_int64, ssl, f == 1), sb=sbq, &
+                             sc=sslab, transa="N", transb="N")
+         call la%gemm_batched(gs, ts%sl(slice_pos(ts, nl, mm, a1, 1)), ts%tvb(tvb_pos(ts, c0, a2, a3)), ts%q(z2), 1.0_dp, 0.0_dp)
+         call la%gemm_batched(gv, ts%sl(slice_pos(ts, nl, mm, a2, 2)), ts%tvb(tvb_pos(ts, c0, a1, a3)), ts%q(z2), 1.0_dp, 1.0_dp)
+         call la%gemm_batched(gs, ts%sl(slice_pos(ts, nl, mm, a1, 2)), ts%tvb(tvb_pos(ts, c0, a2, a3)), ts%q(z1), 1.0_dp, 0.0_dp)
+         call la%gemm_batched(gv, ts%sl(slice_pos(ts, nl, mm, a2, 1)), ts%tvb(tvb_pos(ts, c0, a1, a3)), ts%q(z1), 1.0_dp, 1.0_dp)
+         ts%flops_z12 = ts%flops_z12 + nrun*4.0_dp*2.0_dp*mrows*nl*kk
+      end do
+      call lap(la, clock, ts%seconds_z12)
+   end subroutine run_slabs12
+
+   subroutine triple_slabs(amps, ts, la, c0, c1, s, with_z12)
+      !! The slabs Z1, Z2, Z3 of every frame the triple s of the group needs (module header, SLABS); Z1 and Z2 only when
+      !! `with_z12` (a run of triples has them from `run_slabs12`)
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_vtile_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
       integer, intent(in) :: c0, c1, s
+      logical, intent(in) :: with_z12
 
       type(timer_type) :: clock
-      type(trc_gemm_batch_t) :: g1, g2
+      type(trc_gemm_batch_t) :: g1, g2, h1, h2
       integer :: no, nv, naux, nl, mm, kk, f, a1, a2, a3, i, j, k, mrows
       integer(int64) :: z1, z2, z3, ysz
       no = ts%no
@@ -788,9 +869,14 @@ contains
                           transa="N", transb="T")
       g2 = trc_gemm_batch(nl, nl, naux, mm, lda=nv, ldb=nv, ldc=nl, sa=ysz, sb=0_int64, sc=int(nl, int64)*nl, &
                           transa="N", transb="T")
+      ! hole terms of Z3 (x in L, y in L, z in C): C(x,z) of every y, op(A) = A^T of the (m, x) block of t2
+      h1 = trc_gemm_batch(nl, mm, no, nl, lda=no*no*nv, ldb=kk, ldc=nl*nl, sa=int(no, int64)*no, sb=0_int64, &
+                          sc=int(nl, int64), transa="T", transb="N")
+      h2 = trc_gemm_batch(nl, mm, no, nl, lda=no*no, ldb=kk, ldc=nl*nl, sa=int(no, int64)*no*nv, sb=0_int64, &
+                          sc=int(nl, int64), transa="T", transb="N")
       call la%sync()
       call clock%start()
-      do f = 1, 3
+      do f = 1, merge(3, 0, with_z12)
          if (ts%amap(f, s) /= f) cycle
          select case (f)
          case (1)
@@ -861,8 +947,15 @@ contains
             a2 = k
             a3 = i
          end select
-         call kernel_hole_z3(no, nv, nl, mm, c0, a1, a2, a3, amps%t2, ints%ooov, ts%q, size(ts%q, kind=int64), &
-                             slab_pos(nl, mm, s, f, 3))
+         z3 = slab_pos(nl, mm, s, f, 3)
+         ! the hole part, -sum_m [t2(m,a1,y,x) ooov(a2,m,a3,z) + t2(m,a2,x,y) ooov(a1,m,a3,z)]: tvb already holds
+         ! -ooov(o2,m,o3,w) as rows nv + m of B'(o2,o3), so each term is a GEMM over m (K = no), batched over the slab's
+         ! other index: x in the columns of t2 (leading dimension no^2 nv) in the first, y in the second
+         call la%gemm_batched(h1, amps%t2(1, a1, c0, c0), ts%tvb(tvb_pos(ts, c0, a2, a3) + nv), ts%q(z3), 1.0_dp, &
+                              1.0_dp)
+         call la%gemm_batched(h2, amps%t2(1, a2, c0, c0), ts%tvb(tvb_pos(ts, c0, a1, a3) + nv), ts%q(z3), 1.0_dp, &
+                              1.0_dp)
+         ts%flops_hole = ts%flops_hole + 2.0_dp*2.0_dp*nl*nl*real(no, dp)*mm
       end do
       call lap(la, clock, ts%seconds_hole)
    end subroutine triple_slabs
@@ -909,8 +1002,8 @@ contains
          ts%seconds_slice2, "  Z1 Z2 gemms ", ts%seconds_z12, "  Z3 particle gemms ", ts%seconds_z3, "  Z3 hole ", &
          ts%seconds_hole, "  energy ", ts%seconds_energy
       call global_logger%info(trim(line))
-      secs_all = ts%seconds_y + ts%seconds_slice1 + ts%seconds_slice2 + ts%seconds_z12 + ts%seconds_z3
-      flops_all = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+      secs_all = ts%seconds_y + ts%seconds_slice1 + ts%seconds_slice2 + ts%seconds_z12 + ts%seconds_z3 + ts%seconds_hole
+      flops_all = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3 + ts%flops_hole
       line = "    flops: Y "//si_string(ts%flops_y, "FLOP")//"  slices "//si_string(ts%flops_slice, "FLOP")//"  Z1 Z2 "// &
              si_string(ts%flops_z12, "FLOP")//" ("//si_string(ts%flops_z12/max(ts%seconds_z12, tiny(1.0_dp)), "FLOP/s")// &
              ")  Z3 "//si_string(ts%flops_z3, "FLOP")//" ("// &
@@ -966,21 +1059,6 @@ contains
          sl(off + t) = slice_item(TRC_DC_INDEX(t), no, nv, nl, mm, c0, layout, stg, t2)
       end do
    end subroutine kernel_perm_slice
-
-   subroutine kernel_hole_z3(no, nv, nl, mm, c0, a1, a2, a3, t2, ooov, q, nq, q0)
-      !! q(q0 - 1 + (x,y,z)) += the hole part of the Z3 slab of the frame (a1,a2,a3)
-      integer, intent(in) :: no, nv, nl, mm, c0, a1, a2, a3
-      integer(int64), intent(in) :: nq, q0
-      real(dp), intent(in) :: t2(int(no, int64)*no*nv*nv)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
-      real(dp), intent(inout) :: q(nq)
-      integer(int64) :: t, n
-
-      n = int(nl, int64)*nl*mm
-      do concurrent(t=1:n)
-         q(q0 - 1 + t) = q(q0 - 1 + t) + hole_item(TRC_DC_INDEX(t), no, nv, nl, c0, a1, a2, a3, t2, ooov)
-      end do
-   end subroutine kernel_hole_z3
 
    subroutine kernel_gather_vm(no, nv, nt, ncap, ovov, trip, vm)
       !! vm(:,:,1,s) = ovov(i,:,j,:), vm(:,:,2,s) = ovov(i,:,k,:), vm(:,:,3,s) = ovov(j,:,k,:) for (i,j,k) = trip(:,s)
@@ -1142,32 +1220,6 @@ contains
          end if
       end if
    end function slice_item
-
-   pure function hole_item(t, no, nv, nl, c0, a1, a2, a3, t2, ooov) result(h)
-      !! The hole part of the Z3 slab (x in L, y in L, z in C) of the frame (a1,a2,a3), position t of (n, n, m):
-      !! - sum_m [t2(m,a1,y,x) ooov(a2,m,a3,z) + t2(m,a2,x,y) ooov(a1,m,a3,z)]
-      !$acc routine seq
-      integer(int64), intent(in) :: t
-      integer, intent(in) :: no, nv, nl, c0, a1, a2, a3
-      real(dp), intent(in) :: t2(int(no, int64)*no*nv*nv)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
-      real(dp) :: h
-      integer :: xl, yl, zc, x, y, z, m
-      integer(int64) :: o64
-
-      o64 = no
-      call split4(t, nl, nl, 1, xl, yl, m, zc)
-      x = c0 - 1 + xl
-      y = c0 - 1 + yl
-      z = c0 - 1 + zc
-      h = 0.0_dp
-      do m = 1, no
-         h = h - (t2(m + o64*(a1 - 1) + o64*no*(y - 1) + o64*no*nv*(x - 1))* &
-                  ooov(a2 + o64*(m - 1) + o64*no*(a3 - 1) + o64*no*no*(z - 1)) + &
-                  t2(m + o64*(a2 - 1) + o64*no*(x - 1) + o64*no*nv*(y - 1))* &
-                  ooov(a1 + o64*(m - 1) + o64*no*(a3 - 1) + o64*no*no*(z - 1)))
-      end do
-   end function hole_item
 
    pure function run_sum_item(t, n, nx, x) result(e)
       !! x((t-1) n + 1) + ... + x(t n), added in index order

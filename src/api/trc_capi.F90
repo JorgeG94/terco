@@ -3893,7 +3893,9 @@ contains
       !! and how much memory the tiled one may take; none of them changes the
       !! energy. `ladder` is 0 to choose by operation count, 1 to assemble the
       !! (ac|bd) integrals in column batches, 2 to contract the three-index
-      !! factors directly and never form them. `triples_routine` is 0 for the
+      !! factors directly and never form them, 3 to take the half form (half the
+      !! multiply-adds of the assembled one; the only form over several ranks).
+      !! `triples_routine` is 0 for the
       !! build's default (the ijk routine in a device build, the reference
       !! one in a host build), 1 for the reference routine, which runs on the
       !! host from the host copies, 2 for the tiled routine, the device one
@@ -3935,8 +3937,8 @@ contains
       if (.not. c_associated(handle)) return
       call c_f_pointer(handle, cx)
       status = TRC_ERR_BADARG
-      if (ladder < 0 .or. ladder > 2) then
-         call refuse(cx, "trc_set_rccsd_algorithm: ladder must be 0 (auto), 1 (assembled) or 2 (direct)")
+      if (ladder < 0 .or. ladder > 3) then
+         call refuse(cx, "trc_set_rccsd_algorithm: ladder must be 0 (auto), 1 (assembled), 2 (direct) or 3 (half)")
          return
       end if
       if (triples_routine < 0 .or. triples_routine > 4) then

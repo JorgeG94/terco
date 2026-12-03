@@ -387,7 +387,7 @@ contains
                    h, "max_iterations")
       call refused(error, "diis_size -1", trc_set_rccsd_convergence(h, 0.0_c_double, 0.0_c_double, 0_c_int, -1_c_int), h, &
                    "diis_size")
-      call refused(error, "ladder 3", trc_set_rccsd_algorithm(h, 3_c_int, 0_c_int, 0.0_c_double), h, "ladder")
+      call refused(error, "ladder 4", trc_set_rccsd_algorithm(h, 4_c_int, 0_c_int, 0.0_c_double), h, "ladder")
       call refused(error, "ladder -1", trc_set_rccsd_algorithm(h, -1_c_int, 0_c_int, 0.0_c_double), h, "ladder")
       call refused(error, "budget -1", trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, -1.0_c_double), h, &
                    "triples_budget_mib")
@@ -420,6 +420,8 @@ contains
       call check(error, rc == TRC_OK, "ladder 1 with a 2048 MiB tile was refused")
       rc = trc_set_rccsd_algorithm(h, 2_c_int, 0_c_int, 0.0_c_double)
       call check(error, rc == TRC_OK, "ladder 2 was refused")
+      rc = trc_set_rccsd_algorithm(h, 3_c_int, 0_c_int, 0.0_c_double)
+      call check(error, rc == TRC_OK, "ladder 3 (half) was refused")
       rc = trc_set_rccsd_convergence(h, 1.0e-12_c_double, 1.0e-10_c_double, 100_c_int, 1_c_int)
       call check(error, rc == TRC_OK, "a DIIS size of 1 was refused")
       rc = trc_set_rccsd(h, 1_c_int, 1_c_int, 7_c_int)

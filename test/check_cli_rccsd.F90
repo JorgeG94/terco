@@ -528,7 +528,7 @@ contains
    subroutine test_algorithm_flags(error)
       type(error_type), allocatable, intent(out) :: error
       real(dp) :: e_auto, t_auto, e, t
-      character(len=16), parameter :: FORMS(2) = [character(len=16) :: "assembled", "direct"]
+      character(len=16), parameter :: FORMS(3) = [character(len=16) :: "assembled", "direct", "half"]
       logical :: ok, found
       integer :: k
 
@@ -538,7 +538,7 @@ contains
       if (.not. ok) return
       call json_real('alg_auto', "ri-ccsd correlation energy", e_auto, found)
       call json_real('alg_auto', "ri-ccsd triples correction", t_auto, found)
-      do k = 1, 2
+      do k = 1, 3
          call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-ladder '//trim(FORMS(k)), 'alg_'// &
                           trim(FORMS(k)), ok)
          if (.not. ok) return
@@ -761,7 +761,7 @@ contains
       call refused(error, COMMON//' --riccsd --cc-diis 0', 'b_diis', "--cc-diis ([riccsd] diis_size) must be between 1")
       call refused(error, COMMON//' --riccsd --cc-diis 51', 'b_diis2', "and 50")
       call refused(error, COMMON//' --riccsd --cc-ladder fast', 'b_ladder', &
-                   "--cc-ladder ([riccsd] ladder) must be auto, assembled or direct")
+                   "--cc-ladder ([riccsd] ladder) must be auto, assembled, direct or half, got 'fast'")
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
                    "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk or vtile")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")

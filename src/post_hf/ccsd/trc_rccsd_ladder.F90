@@ -532,15 +532,7 @@ contains
       ! one host-to-device copy of v^2 naux doubles per iteration instead of the array.
       this%bt_in_place = .false.
       if (this%form == RCCSD_LADDER_HALF) then
-         this%bt_in_place = opts%bt_in_place > 0
-         if (opts%bt_in_place == 0 .and. device_memory_free_bytes() > 0) then
-            this%bt_in_place = real(8_int64*nv2*naux, dp) > BT_FREE_FRACTION*real(device_memory_free_bytes(), dp)
-         end if
-#ifndef TRC_DEVICE
-         ! a host build has one copy of b_vv: the restore (an `update device`) would do nothing and every later reader
-         ! would get bt. There is no device memory to save either, so bt stays an array of its own whatever was asked.
-         this%bt_in_place = .false.
-#endif
+         this%bt_in_place = bt_in_place_of(opts%bt_in_place, nv, naux, device_memory_free_bytes())
          if (this%bt_in_place .and. .not. opts%quiet) then
             call global_logger%info("  rccsd: the ladder's dressed integrals ("// &
                                     to_string(real(8_int64*nv2*naux, dp)/1.0e9_dp, "f0.1")//" GB) are formed in place of "// &
@@ -571,32 +563,55 @@ contains
       type(trc_rccsd_lscratch_t) :: plan
       type(trc_rccsd_ladder_options_t) :: opts
       integer(int64) :: no2, nv2
+      real(dp) :: half_flops, direct_flops
+      logical :: half_fits
 
       opts%budget_bytes = budget_bytes
       if (present(d_batch)) opts%d_batch = d_batch
       if (present(virtual_batch)) opts%virtual_batch = virtual_batch
       if (present(c_tile)) opts%c_tile = c_tile
-      if (rccsd_ladder_prefers_direct(no, nv, naux)) then
-         form = RCCSD_LADDER_DIRECT
-         return
-      end if
       no2 = int(no, int64)*no
       nv2 = int(nv, int64)*nv
-      form = RCCSD_LADDER_ASSEMBLED
-      if (8_int64*half_item_per_c(no, nv)*nv <= half_budget_of(budget_bytes)) then
-         form = RCCSD_LADDER_HALF
-      else if (budget_bytes <= 0 .and. free_bytes > 0) then
-         ! One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against 2.5 GiB) but may fit the device,
-         ! and a c tile lets v 1002 fit it as well: the whole working set of the plan `lscratch_init` makes
-         ! (d_batch 1 unless the caller asked for more, tiled only where the untiled plan does not fit).
+      ! The half form fits where one d of it is within its budget or, with the default budget and the free memory known,
+      ! where the working set of the plan `lscratch_init` makes (d_batch 1 unless the caller asked for more, tiled only
+      ! where the untiled plan does not fit; bt in place where `bt_in_place_of` says, which frees v^2 naux doubles) is at
+      ! most DIRECT_FREE_FRACTION of it. One d is more than the d_batch sizing value (A100, v 660: 4.6 GB against
+      ! 2.5 GiB) but may fit the device, and a c tile lets v 1002 fit it as well.
+      half_fits = 8_int64*half_item_per_c(no, nv)*nv <= half_budget_of(budget_bytes)
+      if (.not. half_fits .and. budget_bytes <= 0 .and. free_bytes > 0) then
          plan%no = no
          plan%nv = nv
          plan%naux = naux
          plan%form = RCCSD_LADDER_HALF
+         plan%bt_in_place = bt_in_place_of(opts%bt_in_place, nv, naux, free_bytes)
          call half_plan(no, nv, naux, opts, free_bytes, plan%c_tile, plan%d_batch)
          plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
-         if (plan%d_batch >= 1 .and. real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)) then
-            form = RCCSD_LADDER_HALF
+         half_fits = plan%d_batch >= 1 .and. real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp)
+      end if
+      if (.not. half_fits) then
+         form = merge(RCCSD_LADDER_DIRECT, RCCSD_LADDER_ASSEMBLED, rccsd_ladder_prefers_direct(no, nv, naux))
+         return
+      end if
+      ! The half form against the direct one, in the flops of one iteration with the dressing each pays: direct 2 naux
+      ! o^2 v^3 + the O(o^3 v^3) dressing, half (naux + o^2) v^4 + the dressed build's bt and t1 t1 correction. The half
+      ! form always beats the assembled one (half its multiply-adds, the dressing a fraction of the direct one's), so the
+      ! two cannot differ by more than the counts' reach. At o 24, v 1002, naux 1968 one rank counted 4.56 PFLOP (direct,
+      ! 35 TFLOP/s on an H200) + 0.25 PFLOP dressing per iteration against 2.58 PFLOP of the half form over 16 ranks.
+      half_flops = real(rccsd_ladder_flops(RCCSD_LADDER_HALF, no, nv, naux), dp) + &
+                   2.0_dp*real(no, dp)*real(nv, dp)**2*real(naux, dp) + real(rccsd_ladder_correction_flops(no, nv), dp)
+      direct_flops = real(rccsd_ladder_flops(RCCSD_LADDER_DIRECT, no, nv, naux), dp) + &
+                     real(rccsd_ladder_dressing_flops(no, nv, naux), dp)
+      form = RCCSD_LADDER_HALF
+      if (direct_flops < half_flops) then
+         ! the direct form's work arrays must fit as `lscratch_init` requires of them, else the half form that fits
+         plan%form = RCCSD_LADDER_DIRECT
+         plan%p_batch = plan_batch(opts%p_batch, merge(budget_bytes, DEFAULT_BUDGET, budget_bytes > 0), &
+                                   2_int64*no2*nv2, naux)
+         plan%virtual_batch = plan_batch(opts%virtual_batch, merge(budget_bytes, DEFAULT_BUDGET, budget_bytes > 0), &
+                                         int(no, int64)*nv2 + no2*no + no2*nv, nv)
+         if (plan%p_batch >= 1 .and. (free_bytes <= 0 .or. &
+                                      real(work_bytes(plan), dp) <= DIRECT_FREE_FRACTION*real(free_bytes, dp))) then
+            form = RCCSD_LADDER_DIRECT
          end if
       end if
    end function rccsd_ladder_auto_form
@@ -620,6 +635,24 @@ contains
 
       call half_plan(no, nv, naux, opts, free_bytes, ct, db)
    end subroutine rccsd_ladder_half_plan_options
+
+   pure function bt_in_place_of(request, nv, naux, free_bytes) result(in_place)
+      !! Whether the half form's dressed factor bt is formed in place of the device copy of b_vv: as asked (`request`
+      !! of the options: > 0 yes, < 0 no) and else where bt is more than BT_FREE_FRACTION of the free device memory
+      !! (0 or less: unknown, no). A host build never does (one copy of b_vv, nothing to restore from). Decided before
+      !! the half plans are sized, so the fit test sees the v^2 naux array that in place frees.
+      integer, intent(in) :: request, nv, naux
+      integer(int64), intent(in) :: free_bytes
+      logical :: in_place
+
+      in_place = request > 0
+      if (request == 0 .and. free_bytes > 0) then
+         in_place = real(8_int64*nv*nv*naux, dp) > BT_FREE_FRACTION*real(free_bytes, dp)
+      end if
+#ifndef TRC_DEVICE
+      in_place = .false.
+#endif
+   end function bt_in_place_of
 
    pure function half_budget_of(budget_bytes) result(b)
       !! The half form's C + W2 budget in bytes: the caller's, else DEFAULT_HALF_BUDGET
@@ -671,6 +704,7 @@ contains
             plan%nv = nv
             plan%naux = naux
             plan%form = RCCSD_LADDER_HALF
+            plan%bt_in_place = bt_in_place_of(opts%bt_in_place, nv, naux, free_bytes)
             plan%d_batch = plan_batch(opts%d_batch, half_budget, item_c*nv, nv)
             plan%virtual_batch = plan_batch(opts%virtual_batch, DEFAULT_BUDGET, int(no, int64)*nv2 + no2*no + no2*nv, nv)
             limit = DIRECT_FREE_FRACTION*real(free_bytes, dp)

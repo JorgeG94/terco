@@ -103,8 +103,13 @@ contains
       call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
                  "o 28, v 1002, naux 2300 on 80 GB: half with the c tile (34.4 GB; 47.8 GB untiled)")
       if (allocated(error)) return
-      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 60_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
-                 "o 28, v 1002, naux 2300 on 60 GB: 34.4 GB is over half: assembled")
+      ! bt (18.5 GB) is over a quarter of 60 GB, so it is formed in place of b_vv and the plan is 34.4 - 18.5 = 15.9 GB,
+      ! under half of 60 GB (it was refused for the 18.5 GB that in place frees)
+      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 60_int64*GB) == RCCSD_LADDER_HALF, &
+                 "o 28, v 1002, naux 2300 on 60 GB: bt in place, 15.9 GB is under half: half")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 30_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
+                 "o 28, v 1002, naux 2300 on 30 GB: even in place the plan is over half: assembled")
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(28, 1002, 2300, 0_int64, 80_int64*GB, c_tile=1002) == RCCSD_LADDER_ASSEMBLED, &
                  "c_tile = v is untiled again (47.8 GB): assembled")
@@ -140,8 +145,10 @@ contains
       call check(error, ct > 166 .and. ct < 1002 .and. db >= 1, &
                  "v 1002 on 80 GB: a tile above the default budget's 166 rows, from the free memory: "//to_string(ct))
       if (allocated(error)) return
-      call check(error, rccsd_ladder_auto_form(24, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
-                 "o 24, v 1002, naux 2300: direct on the counts")
+      ! direct 2 naux o^2 v^3 = 2.67e15 MAC against the half form's (naux + o^2) v^4 / 2 = 1.45e15: half (measured at
+      ! naux 1968 on one rank: 4.56 PFLOP of direct per iteration against 2.58 of the half form)
+      call check(error, rccsd_ladder_auto_form(24, 1002, 2300, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
+                 "o 24, v 1002, naux 2300 on 80 GB: half, fewer multiply-adds than direct")
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(40, 1200, 3000, 0_int64, 80_int64*GB) == RCCSD_LADDER_ASSEMBLED, &
                  "o 40, v 1200, naux 3000 on 80 GB: the fixed arrays alone are over half: assembled")
@@ -164,6 +171,14 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call check(error, rccsd_ladder_auto_form(2, 400, 600, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
                  "v far above 2 o^2: direct")
+      if (allocated(error)) return
+      ! the crossover of direct and half is v = 4 naux o^2 / (naux + o^2) = 364 at o 10, naux 1000 (direct against
+      ! assembled alone gave 181): half below it, direct above, both fitting
+      call check(error, rccsd_ladder_auto_form(10, 300, 1000, 0_int64, 80_int64*GB) == RCCSD_LADDER_HALF, &
+                 "o 10, v 300, naux 1000: between 2 o^2 and 4 o^2, half")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(10, 450, 1000, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
+                 "o 10, v 450, naux 1000: above 4 o^2, direct")
    end subroutine test_direct
 
 end module check_rccsd_ladder_select_suite

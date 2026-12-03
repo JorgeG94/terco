@@ -25,7 +25,7 @@ submodule (trc_run) trc_run_cc
 contains
 
    pure integer function ladder_code(word) result(code)
-      !! The `--cc-ladder` word as trc_set_rccsd_algorithm's code (0 auto, 1 assembled, 2 direct), -1 for anything
+      !! The `--cc-ladder` word as trc_set_rccsd_algorithm's code (0 auto, 1 assembled, 2 direct, 3 half), -1 for anything
       !! else, in any case. It lower-cases into a fixed-size local and returns an integer. The same job done with
       !! the allocatable-character `run_to_lower_alloc` gave a result 100 characters long with a garbage tail in
       !! this unit on the GPU build (nvfortran 26.5), at a call that is correct and that works in `trc_main`; the
@@ -47,6 +47,8 @@ contains
          code = 1
       else if (low == "direct") then
          code = 2
+      else if (low == "half") then
+         code = 3
       end if
    end function ladder_code
 
@@ -147,7 +149,7 @@ contains
          call r%cli%get("cc-ladder", sval, r%err)
          call run_check(r, N_LADDER)
          r%cc_ladder = ladder_code(sval)
-         if (r%cc_ladder < 0) call run_die(r, N_LADDER//" must be auto, assembled or direct, got '"//trim(sval)//"'")
+         if (r%cc_ladder < 0) call run_die(r, N_LADDER//" must be auto, assembled, direct or half, got '"//trim(sval)//"'")
       end if
       if (r%cli%is_set("cc-triples")) then
          if (.not. r%cc_triples) call run_die(r, N_TRIPLES//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")
