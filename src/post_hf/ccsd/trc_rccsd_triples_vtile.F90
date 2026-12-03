@@ -806,7 +806,7 @@ contains
       integer, intent(in) :: c0, c1
 
       type(timer_type) :: clock
-      integer :: no, nv, naux, nl, mm, p0, np, x0, nx
+      integer :: no, nv, naux, nl, mm, p0, np
       real(dp) :: v
 
       no = ts%no
@@ -820,7 +820,9 @@ contains
       ! Y(y,P,(r3,r2,w)) = sum_f b_vv(f,(y,P)) t2((r3,r2,w),f): "T","T", b_vv read in place as (nv, nv naux), the columns
       ! w of the tile of t2 as (no^2 mm, nv) with the leading dimension no^2 nv
       if (ts%streamed) then
-         ! a block of P columns at a time: the GEMM of the block writes the rows nv (p0 - 1) + 1 .. of Y (ldc nv naux)
+         ! a block of P columns at a time: the GEMM of the block writes the rows nv (p0 - 1) + 1 .. of Y (ldc nv naux). The
+         ! staged block holds every row of (vv|P) for its columns, so it also gives layout 2 (below), accumulated over the
+         ! blocks into `stg`, which nothing else uses before layout 2 is permuted
          do p0 = 1, naux, ts%pblock
             np = min(ts%pblock, naux - p0 + 1)
             call send_pblock(ints, ts, p0, np)
@@ -828,42 +830,36 @@ contains
             call la%gemm("T", "T", nv*np, no*no*mm, nv, 1.0_dp, ts%ysrc, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, &
                          ts%ya(1 + int(nv, int64)*(p0 - 1)), nv*naux)
             call lap(la, clock, ts%seconds_y)
+            ! layout 2, Lc2_o(x,y,f) = (o y|f x): rows (o,y), columns (f,x), x in L = rows nv (c0 - 1) + 1 .. of the block
+            call la%gemm("N", "T", no*mm, nv*nl, np, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), p0), no*nv, &
+                         ts%ysrc(1 + nv*(c0 - 1), 1), nv*nv, merge(0.0_dp, 1.0_dp, p0 == 1), ts%stg, no*mm)
+            call lap(la, clock, ts%seconds_slice2)
          end do
-      else
-         call la%gemm("T", "T", nv*naux, no*no*mm, nv, 1.0_dp, ints%b_vv, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, ts%ya, &
-                      nv*naux)
-         call lap(la, clock, ts%seconds_y)
-      end if
-      ts%flops_y = ts%flops_y + 2.0_dp*v*naux*no*no*mm*v
-      ! layout 1, Lc1_o(x,y,f) = (o x|f y), x in L, y in C: rows (o,x), columns (f,y)
-      if (ts%streamed) then
+         call kernel_perm_slice(no, nv, nl, mm, c0, 2, ts%stg, amps%t2, ts%sl)
+         call lap(la, clock, ts%seconds_slice2)
+         ! layout 1, Lc1_o(x,y,f) = (o x|f y), x in L, y in C: rows (o,x), columns (f,y) = the rows of C, sent for this
          call send_rows(ints, ts, c0, mm)
          call lap(la, clock, ts%seconds_send)
          call la%gemm("N", "T", no*nl, nv*mm, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ts%rsrc, nv*mm, 0.0_dp, &
                       ts%stg, no*nl)
+         call kernel_perm_slice(no, nv, nl, mm, c0, 1, ts%stg, amps%t2, ts%sl)
+         call lap(la, clock, ts%seconds_slice1)
       else
+         call la%gemm("T", "T", nv*naux, no*no*mm, nv, 1.0_dp, ints%b_vv, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, ts%ya, &
+                      nv*naux)
+         call lap(la, clock, ts%seconds_y)
+         ! layout 1, Lc1_o(x,y,f) = (o x|f y), x in L, y in C: rows (o,x), columns (f,y)
          call la%gemm("N", "T", no*nl, nv*mm, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, &
                       ints%b_vv(1 + nv*(c0 - 1), 1), nv*nv, 0.0_dp, ts%stg, no*nl)
-      end if
-      call kernel_perm_slice(no, nv, nl, mm, c0, 1, ts%stg, amps%t2, ts%sl)
-      call lap(la, clock, ts%seconds_slice1)
-      ! layout 2, Lc2_o(x,y,f) = (o y|f x): rows (o,y), columns (f,x), x in L. The columns of the product are independent,
-      ! so the streamed route does a chunk of at most m virtuals x at a time into the columns nv (x0 - c0) + 1 .. of stg
-      if (ts%streamed) then
-         do x0 = c0, nv, ts%mtile
-            nx = min(ts%mtile, nv - x0 + 1)
-            call send_rows(ints, ts, x0, nx)
-            call lap(la, clock, ts%seconds_send)
-            call la%gemm("N", "T", no*mm, nv*nx, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ts%rsrc, nv*nx, 0.0_dp, &
-                         ts%stg(1 + int(no, int64)*mm*nv*(x0 - c0)), no*mm)
-            call lap(la, clock, ts%seconds_slice2)
-         end do
-      else
+         call kernel_perm_slice(no, nv, nl, mm, c0, 1, ts%stg, amps%t2, ts%sl)
+         call lap(la, clock, ts%seconds_slice1)
+         ! layout 2, Lc2_o(x,y,f) = (o y|f x): rows (o,y), columns (f,x)
          call la%gemm("N", "T", no*mm, nv*nl, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, &
                       ints%b_vv(1 + nv*(c0 - 1), 1), nv*nv, 0.0_dp, ts%stg, no*mm)
+         call kernel_perm_slice(no, nv, nl, mm, c0, 2, ts%stg, amps%t2, ts%sl)
+         call lap(la, clock, ts%seconds_slice2)
       end if
-      call kernel_perm_slice(no, nv, nl, mm, c0, 2, ts%stg, amps%t2, ts%sl)
-      call lap(la, clock, ts%seconds_slice2)
+      ts%flops_y = ts%flops_y + 2.0_dp*v*naux*no*no*mm*v
       ts%flops_slice = ts%flops_slice + 2.0_dp*no*(real(nl, dp)*nv*mm + real(mm, dp)*nv*nl)*naux
    end subroutine tile_setup
 

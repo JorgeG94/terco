@@ -716,8 +716,8 @@ contains
    subroutine streamed_plan(error)
       !! The planner for the streamed route: plan bytes equal the bytes the scratch allocates (so they are an upper bound),
       !! the staging adds exactly 8 nv^2 pb + 8 nv m naux over the resident plan, a budget that holds the resident plan and not
-      !! the staging refuses the streamed route and not the resident one, the bytes sent in a run are Y once per tile plus the
-      !! rows of both layouts, and the route that cannot be taken is refused: resident with (vv|P) off the device, any route
+      !! the staging refuses the streamed route and not the resident one, the bytes sent in a run are (vv|P) once per tile plus the
+      !! rows of C, and the route that cannot be taken is refused: resident with (vv|P) off the device, any route
       !! with no (vv|P) at all
       type(error_type), allocatable, intent(out) :: error
 
@@ -729,7 +729,7 @@ contains
       type(trc_linalg_t) :: la
       type(error_t) :: status
       integer(int64) :: seed, plan_r, plan_s, expect_sent, want_extra
-      integer :: m, pb, it, c0, c1, nl, mm, nt
+      integer :: m, pb, it, c0, c1, mm
       real(dp) :: e_t
       logical :: equal_r, equal_s, extra_ok, budget_ok, sent_ok, refused_ok, nonevv_ok, exact_ok
 
@@ -754,15 +754,14 @@ contains
                 scratch_bytes(ts) == ts%bytes .and. size(ts%ysrc, 2) == pb .and. size(ts%rsrc, kind=int64) == &
                 int(NVV, int64)*m*ints%naux
       extra_ok = plan_s - plan_r == want_extra .and. want_extra > 0
-      ! bytes sent: per tile Y (all of (vv|P)), the rows of C once, and the rows of L
+      ! bytes sent: per tile all of (vv|P) in P blocks (Y and layout 2 read the same blocks) and the rows of C for layout 1
       call rccsd_triples_vtile_run_scratch(ints, amps, ts, la, e_t, status)
       expect_sent = 0
       do it = 1, ts%ntiles
          c0 = (it - 1)*m + 1
          c1 = min(c0 + m - 1, NVV)
-         nl = NVV - c0 + 1
          mm = c1 - c0 + 1
-         expect_sent = expect_sent + 8_int64*ints%naux*(int(NVV, int64)*NVV + int(NVV, int64)*mm + int(NVV, int64)*nl)
+         expect_sent = expect_sent + 8_int64*ints%naux*(int(NVV, int64)*NVV + int(NVV, int64)*mm)
       end do
       sent_ok = .not. status%has_error() .and. ts%bytes_sent == expect_sent .and. ts%seconds_send >= 0.0_dp
       call ts%release()
