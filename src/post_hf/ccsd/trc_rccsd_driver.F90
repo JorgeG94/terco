@@ -1102,6 +1102,7 @@ contains
       ladder = opts%ladder
       call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
+      ladder%quiet = .true.
       call work%upd%init(state%ints, ladder, follower=.true., comm=opts%comm)
       if (work%upd%status%has_error()) then
          call refuse(state%result, work%upd%status%get_message())
@@ -1439,17 +1440,24 @@ contains
       !! Over several ranks, one line per rank: its d range of the ladder and its share of the ladder's flops, the
       !! seconds of its ladder in all, per iteration the seconds it computed, transferred and waited (the rows
       !! tau to energy; `RCCSD_ST_BCAST` and `_REDUCE`; `_WAIT`), and the work it counted with its rate over its
-      !! computing seconds. The ranges are those of trc_rccsd_share, recomputed (with `rows` where the slab
+      !! computing seconds. Above `RANK_LINES` ranks those lines go to the verbose log and the least, mean and
+      !! greatest of each column over the ranks are printed instead: what a reader wants of 16 lines is the spread.
+      !! The ranges are those of trc_rccsd_share, recomputed (with `rows` where the slab
       !! form ran). Then one line for the job: the work of all ranks over the CCSD wall seconds, and the mean per GPU.
       !! Rank 0's work is its whole table; the work of every rank is the tally of its own step table, gathered
       !! (`share_outcome`), so a follower's is exact by construction.
       type(trc_rccsd_state_t), intent(in) :: state
 
+      integer, parameter :: RANK_LINES = 4  !! most ranks whose own lines are printed at the info level
       integer, allocatable :: lo(:), hi(:)
-      integer :: r, n
+      integer :: r, n, k
       real(dp) :: all_flops, its
+      real(dp), allocatable :: col(:, :)
       type(trc_rccsd_job_rate_t) :: job
       character(len=300) :: line
+      character(len=*), parameter :: COLUMN(5) = [character(len=28) :: "ladder in all (s)", &
+                                                  "compute per iteration (s)", "transfer per iteration (s)", &
+                                                  "wait per iteration (s)", "rate (TFLOP/s)"]
 
       if (state%result%refused) return
       n = size(state%rank_seconds, 2)
@@ -1463,9 +1471,29 @@ contains
             " (", 100.0_dp*rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, lo(r), hi(r))/ &
             max(all_flops, 1.0_dp), " % of its flops) ", state%rank_seconds(1, r), " s in all; per iteration compute, "// &
             "transfer, wait:", state%rank_seconds(2:4, r)/its, " s"
-         call global_logger%info(trim(line)//"; "//si_string(state%rank_seconds(5, r), "FLOP")//" at "// &
-                                 si_string(rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r)), "FLOP/s"))
+         line = trim(line)//"; "//si_string(state%rank_seconds(5, r), "FLOP")//" at "// &
+                si_string(rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r)), "FLOP/s")
+         if (n <= RANK_LINES) then
+            call global_logger%info(trim(line))
+         else
+            call global_logger%verbose(trim(line))
+         end if
       end do
+      if (n > RANK_LINES) then
+         allocate (col(5, n))
+         col(1, :) = state%rank_seconds(1, :)
+         col(2:4, :) = state%rank_seconds(2:4, :)/its
+         do r = 1, n
+            col(5, r) = rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r))/1.0e12_dp
+         end do
+         call global_logger%info("  rccsd: over the "//to_string(n)//" ranks                 least       mean   greatest"// &
+                                 "   (a line per rank with --logger verbose)")
+         do k = 1, 5
+            write (line, "(a,a28,3f11.3)") "  rccsd:   ", COLUMN(k), minval(col(k, :)), sum(col(k, :))/real(n, dp), &
+               maxval(col(k, :))
+            call global_logger%info(trim(line))
+         end do
+      end if
       job = rccsd_report_job(state%rank_seconds(5, :), state%result%seconds(RCCSD_TIME_TOTAL))
       write (line, "(a,i0,a,f10.3,a)") "  rccsd: all ", n, " ranks: ", job%seconds, " s wall, "
       call global_logger%performance(trim(line)//" "//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &

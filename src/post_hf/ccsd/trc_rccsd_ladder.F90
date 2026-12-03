@@ -307,6 +307,8 @@ module trc_rccsd_ladder
                                            !! build always keeps bt (`lscratch_init`)
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
                                            !! for the half form's C + W2
+      logical :: quiet = .false.           !! no line in the log about the plan: set on every rank but the first, whose
+                                           !! line would otherwise be printed once per rank (16 identical lines on 16)
    end type trc_rccsd_ladder_options_t
 
    type :: trc_rccsd_ladder_t
@@ -539,7 +541,7 @@ contains
          ! would get bt. There is no device memory to save either, so bt stays an array of its own whatever was asked.
          this%bt_in_place = .false.
 #endif
-         if (this%bt_in_place) then
+         if (this%bt_in_place .and. .not. opts%quiet) then
             call global_logger%info("  rccsd: the ladder's dressed integrals ("// &
                                     to_string(real(8_int64*nv2*naux, dp)/1.0e9_dp, "f0.1")//" GB) are formed in place of "// &
                                     "the (vv|P) block on the device and restored from the host each iteration")
