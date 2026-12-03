@@ -235,8 +235,8 @@ program trc_main
                          "assembled or direct; the energy does not depend on it (auto)")
    call r%cli%add_option("cc-vv-stream", "whether --riccsd keeps the fitted (vv|P) on the host and streams it to the "// &
                          "device in tiles for the particle ladder: auto (when (vv|P) is more than a quarter of the free "// &
-                         "device memory), on or off; on needs the half ladder form and also makes the vtile (T) stream (vv|P) from the "// &
-                         "host, off makes it read it on the device; the energy does not depend on it (auto)")
+                         "device memory), on or off; on needs the half ladder form and also makes the vtile (T) stream (vv|P) "// &
+                         "from the host, off makes it read it on the device; the energy does not depend on it (auto)")
    call r%cli%add_option("cc-vv-shared", "whether --riccsd keeps ONE host copy of the streamed (vv|P) per node, in an MPI "// &
                          "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
                          "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
@@ -246,8 +246,8 @@ program trc_main
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
                          "slower there), ijk (the device routine over occupied triples, the GPU default) or vtile "// &
                          "(the device routine in tiles of virtuals: no array of v^3, its memory set by the tile "// &
-                         "width; its tiles are dealt over ranks, and it streams (vv|P) from the host where it is not on the device); the "// &
-                         "energy does not depend on it (auto)")
+                         "width; its tiles are dealt over ranks, and it streams (vv|P) from the host where it is not on "// &
+                         "the device); the energy does not depend on it (auto)")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &

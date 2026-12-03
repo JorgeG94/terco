@@ -82,7 +82,8 @@ module trc_rccsd_triples
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_stats_t, rccsd_triples_vtile_run, &
-                                      rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, rccsd_triples_vtile_resident_width, &
+                                      rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, &
+                                      rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
@@ -496,7 +497,8 @@ contains
          call global_logger%info("    tile width "//to_string(q)//", groups of "//to_string(dev%tile_triples)// &
                                  " occupied triples, agreed as the minimum over the ranks")
          if (stats%streamed .and. width_resident > q) then
-            call global_logger%info("    the staging of the streamed (vv|P) narrowed the tile: rank 0's resident plan would take "// &
+            call global_logger%info("    the staging of the streamed (vv|P) narrowed the tile: rank 0's resident plan "// &
+                                    "would take "// &
                                     to_string(width_resident)//" virtuals")
          end if
          if (stats%streamed) then
