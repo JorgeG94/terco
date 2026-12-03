@@ -3,6 +3,7 @@ module check_capi_scf_record_suite
    !! handle that runs an SCF and then loads another from a file: the loaded result ran no iterations, so it
    !! reports an empty table, no events and no counters (the run before it must not show through). The grid's
    !! electron count is the one thing the file stores, so a loaded result reports what the saved run integrated.
+   !! Argument: the path of the save file, in the build tree (CMake passes one), not the source tree ctest runs in.
    use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_null_char
    use pic_types, only: dp
    use pic_strings, only: to_string
@@ -15,9 +16,10 @@ module check_capi_scf_record_suite
                                TRC_NDIAGNOSTICS
    implicit none
    private
-   public :: collect_capi_scf_record
+   public :: collect_capi_scf_record, save_file
 
-   character(len=*), parameter :: SAVE_FILE = "check_capi_scf_record_scf.tmp"
+   character(len=:), allocatable :: save_file
+      !! Where the SCF is saved and loaded from, from the command line.
 
 contains
 
@@ -61,8 +63,8 @@ contains
       if (rc == TRC_OK) rc = trc_polarizability(h, alpha_run)
       call check(error, rc == TRC_OK, "the polarizability of the run failed, status "//to_string(int(rc)))
       if (allocated(error)) return
-      rc = trc_save_scf(h, SAVE_FILE//c_null_char)
-      if (rc == TRC_OK) rc = trc_load_scf(h, SAVE_FILE//c_null_char)
+      rc = trc_save_scf(h, save_file//c_null_char)
+      if (rc == TRC_OK) rc = trc_load_scf(h, save_file//c_null_char)
       call check(error, rc == TRC_OK, "save and load failed, status "//to_string(int(rc)))
       if (.not. allocated(error)) then
          rc = trc_scf_history_size(h, nrows)
@@ -90,7 +92,7 @@ contains
       if (.not. allocated(error)) call check(error, maxval(abs(alpha_loaded - alpha_run)) < 1.0e-6_c_double, &
                                              "the polarizability after the load differs from the run's")
       rc = trc_destroy(h)
-      open (newunit=u, file=SAVE_FILE, status="old", iostat=ios)
+      open (newunit=u, file=save_file, status="old", iostat=ios)
       if (ios == 0) close (u, status="delete")
    end subroutine test_run_then_load
 
@@ -99,9 +101,15 @@ end module check_capi_scf_record_suite
 program check_capi_scf_record
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite
-   use check_capi_scf_record_suite, only: collect_capi_scf_record
+   use check_capi_scf_record_suite, only: collect_capi_scf_record, save_file
    implicit none
+   character(len=1024) :: arg
    integer :: stat
+   call get_command_argument(1, arg); save_file = trim(arg)
+   if (len(save_file) == 0) then
+      write (error_unit, "(a)") "check_capi_scf_record: usage: check_capi_scf_record <save file>"
+      error stop 1
+   end if
    stat = 0
    call run_testsuite(collect_capi_scf_record, error_unit, stat, parallel=.false.)
    if (stat > 0) then

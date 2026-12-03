@@ -2584,7 +2584,8 @@ add_executable(check_capi_scf_record check_capi_scf_record.F90)
 target_compile_definitions(check_capi_scf_record PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(check_capi_scf_record PRIVATE ${main_lib} terco_test_basis terco_c_interfaces
                                                     test-drive::test-drive)
-add_test(NAME terco/check_capi_scf_record COMMAND check_capi_scf_record)
+add_test(NAME terco/check_capi_scf_record COMMAND check_capi_scf_record
+         ${CMAKE_CURRENT_BINARY_DIR}/check_capi_scf_record_scf.tmp)
 set_tests_properties(terco/check_capi_scf_record PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
                                                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
