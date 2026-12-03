@@ -38,8 +38,10 @@ typedef void* trc_handle_t;
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
+#define TRC_SCF_NEVENTS 10
+#define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 36
+#define TRC_ABI_MINOR 38
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1691,6 +1693,65 @@ int trc_converged(trc_handle_t handle, int* flag);
 int trc_iterations(trc_handle_t handle, int* niter);
 
 /**
+ * The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+ * DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+ * Hartree-Fock run, which has no grid. A result loaded with trc_load_scf reports the count the saved
+ * run stored in the file (the history, events and diagnostics, which the file does not hold, are empty).
+ */
+int trc_nelec_grid(trc_handle_t handle, double* nelec);
+
+/**
+ * The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+ * SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+ */
+int trc_scf_history_size(trc_handle_t handle, int* nrows);
+
+/**
+ * The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+ * change from the previous iteration (the first row's is the first energy itself: the table starts from 0),
+ * the density change sqrt(sum dD^2)/nao, summed over both spins of an unrestricted run (the table's RMS(D);
+ * -1 on a second-order step, which has none), the commutator norm sqrt(sum errv^2) of the orthogonalised
+ * errv = X^T (FDS - SDF) X, summed over both spins of an unrestricted run (the DIIS error that
+ * trc_set_convergence's conv_diis gates, not the AO-basis norm of FDS - SDF), the accelerator that stepped the orbitals
+ * (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+ * 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+ * shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+ * recomputed.
+ */
+int trc_scf_history(trc_handle_t handle, int nrows, double* energy, double* delta_e, double* rms_density, double* commutator, int* mode, int* flags);
+
+/**
+ * What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+ * trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+ * at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+ * the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+ * orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+ * symmetric run was declined and ran in C1. Flags are 0 or 1.
+ * After trc_load_scf all are 0 except (9), which the file restores.
+ */
+int trc_scf_events(trc_handle_t handle, int* events);
+
+/**
+ * Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+ * (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+ * build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+ * RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+ * builds of the main loop, (8) an effective core potential is attached.
+ * After trc_load_scf, (1)-(4) and (7) are 0; (5), (6) and (8) describe the handle's setup (the auxiliary basis
+ * sets and the ECP set before the load), not the file's run.
+ */
+int trc_diagnostics(trc_handle_t handle, int* values);
+
+/**
+ * Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+ * differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+ * never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+ * pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+ * RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+ */
+int trc_set_gradient_grid_response(trc_handle_t handle, int flag);
+
+/**
  * (nao, nao, nspin), column-major; restricted holds the total. After a
  * symmetric run reported in the input frame, rotated back exactly
  * (D_in = D D_std D^T, trc_sym_frame).
@@ -1716,6 +1777,37 @@ int trc_density(trc_handle_t handle, double* dmat);
  * TRC_HIRSHFELD_DATA).
  */
 int trc_hirshfeld_charges(trc_handle_t handle, double* charges);
+
+/**
+ * The electric dipole moment of the converged SCF determinant (a MOM
+ * excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+ * origin at (0, 0, 0) of the frame the getters report (the input frame
+ * when the molecule was moved to a standard one; a named point group
+ * reports the standard frame). The vector of a charged molecule depends
+ * on that origin. Z_A is the charge the
+ * SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
+ * A PCM run reports the polarised solute's own dipole, without the
+ * apparent surface charges. Works for RHF/UHF/RKS/UKS and any
+ * occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
+ * (the dipole integrals stop there), or when host memory for the scratch
+ * cannot be had; a device out-of-memory cannot be caught. A pure
+ * function of the converged density: a Cartesian or spherical basis
+ * and either AO normalisation give the same vector. (ABI 1.38.)
+ */
+int trc_dipole_moment(trc_handle_t handle, double* mu);
+
+/**
+ * <S^2> of the converged unrestricted determinant (a MOM excited state's
+ * own, when MOM held one) and the multiplicity
+ * 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
+ * Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
+ * alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
+ * restricted run (nspin 1: the value would be zero by construction, ask
+ * only an unrestricted one) and for fractional occupations. A
+ * property of the density matrices and the overlap, so it does not
+ * depend on the report frame. (ABI 1.38.)
+ */
+int trc_spin_square(trc_handle_t handle, double* s2, double* multiplicity);
 
 /**
  * CHELPG atomic charges from the converged density, one per atom in

@@ -7,11 +7,15 @@ submodule (trc_run) trc_run_json
    use, intrinsic :: iso_c_binding, only: c_null_char
    use trc_capi, only: trc_timing, trc_timing_count, TRC_OK, TRC_TIMING_NAME_MAX
    use trc_run_input, only: run_input_echo
+   use trc_run_codes, only: RUN_CODE_TRIPLES_FAILED
    use trc_sym_run, only: sym_run_occupied_counts
    implicit none
 
    integer, parameter :: KEY_LEN = int(TRC_TIMING_NAME_MAX)
    !! The longest dotted timing name `trc_timing` hands out, its NUL included.
+
+   integer, parameter :: SCHEMA_VERSION = 1
+   !! The layout of the file: bumped when a key is renamed, removed or changes meaning (adding one does not).
 
 contains
 
@@ -23,11 +27,22 @@ contains
       type(run_t), intent(in) :: r
       character(len=*), intent(in) :: path
       type(json_core) :: json
-      type(json_value), pointer :: root
+      type(json_value), pointer :: root, eobj
       call json%initialize()
       call json%create_object(root, "")
       call json%add(root, "program", "terco")
+      call json%add(root, "schema_version", SCHEMA_VERSION)
       call json%add(root, "version", VERSION)
+      call json%add(root, "status", run_status(r))
+      if (r%cc_t_failed) then
+         ! The run exits 1 (app/main.F90): the file carries the error a failed run's file has, and the RI-CCSD
+         ! energies below with it, which still stand.
+         call json%create_object(eobj, "error")
+         call json%add(eobj, "code", RUN_CODE_TRIPLES_FAILED)
+         call json%add(eobj, "message", trim(r%cc_message))
+         call json%add(eobj, "stage", "ccsd")
+         call json%add(root, eobj)
+      end if
       call run_input_echo(r%cli, json, root)
       call json%add(root, "geometry", r%geom)
       call json%add(root, "method", method(r))
@@ -52,10 +67,14 @@ contains
       if (r%rimp2 .and. r%conv /= 0) then
          call json%add(root, "mp2 opposite-spin energy", real(r%eos, dp))
          call json%add(root, "mp2 same-spin energy", real(r%ess, dp))
+         ! The two parts summed, and the SCF energy plus them: "total energy" below stays the SCF's own.
+         call json%add(root, "mp2 correlation energy", real(r%eos + r%ess, dp))
+         if (.not. r%dh) call json%add(root, "mp2 total energy", real(r%etot + r%eos + r%ess, dp))
       end if
       if (r%rimp2 .and. r%conv /= 0 .and. r%dh) then
          call json%add(root, "pt2 opposite-spin fraction", real(r%pt2_cos, dp))
          call json%add(root, "pt2 same-spin fraction", real(r%pt2_css, dp))
+         call json%add(root, "pt2 correlation energy", real(r%pt2_cos*r%eos + r%pt2_css*r%ess, dp))
          call json%add(root, "scf energy", real(r%etot, dp))
          call json%add(root, "total energy", real(r%etot_dh, dp))
       else
@@ -72,6 +91,13 @@ contains
          if (r%has_homo(2)) call json%add(root, "beta homo energy", r%homo(2))
          if (r%has_lumo(2)) call json%add(root, "beta lumo energy", r%lumo(2))
       end if
+      if (r%has_scf_record) call add_scf_record(json, root, r)
+      if (r%has_dipole) call add_dipole(json, root, r)
+      if (r%has_spin_square) then
+         call json%add(root, "s squared", r%spin_square)
+         call json%add(root, "spin multiplicity", r%spin_multiplicity)
+      end if
+      if (r%polar_ran) call add_polarizability(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)
@@ -87,6 +113,182 @@ contains
       end if
       call json%destroy(root)
    end subroutine run_write_json
+
+   function run_status(r) result(status)
+      !! "ok" for a run that did what it was asked, "not converged" for one whose SCF, RI-CCSD or optimisation did
+      !! not converge (the exit status is 2, the numbers are the last iterate), and "error" for a (T) that failed
+      !! after a converged RI-CCSD (the exit status is 1, as app/main.F90 decides it in that order); a failure that
+      !! stops the run writes "error" instead (`run_write_error_json`).
+      type(run_t), intent(in) :: r
+      character(len=:), allocatable :: status
+      status = "ok"
+      if (r%conv == 0) status = "not converged"
+      if (r%cc_ran .and. .not. r%cc_converged) status = "not converged"
+      if (r%opt .and. .not. r%opt_converged) status = "not converged"
+      ! Set only after a converged SCF and RI-CCSD, and --riccsd refuses --opt: nothing else can be unconverged here
+      if (r%cc_t_failed) status = "error"
+   end function run_status
+
+   module subroutine run_write_error_json(r, message, code)
+      !! A failed run's file: {"status": "error", "error": {"message", "stage"}}. When the optimiser already wrote its
+      !! own failure block into the file, that block is kept and the status and error added to it. A write that fails
+      !! is ignored: this runs on the way out of `run_die`, which must not fail again.
+      type(run_t), intent(in) :: r
+      character(len=*), intent(in) :: message, code
+      type(json_core) :: json
+      type(json_value), pointer :: root, eobj
+      logical :: have, found
+      integer :: ival
+      character(len=:), allocatable :: sval
+      call json%initialize()
+      have = .false.
+      if (r%json_prewritten) then
+         call json%parse(file=r%json, p=root)
+         have = .not. json%failed()
+         if (.not. have) call json%clear_exceptions()
+      end if
+      if (.not. have) then
+         call json%create_object(root, "")
+         call json%add(root, "program", "terco")
+         call json%add(root, "schema_version", SCHEMA_VERSION)
+         call json%add(root, "version", VERSION)
+      else
+         ! The optimiser's own block carries neither key
+         call json%get(root, "schema_version", ival, found)
+         if (json%failed()) call json%clear_exceptions()
+         if (.not. found) call json%add(root, "schema_version", SCHEMA_VERSION)
+         call json%get(root, "version", sval, found)
+         if (json%failed()) call json%clear_exceptions()
+         if (.not. found) call json%add(root, "version", VERSION)
+      end if
+      call json%add(root, "status", "error")
+      call json%create_object(eobj, "error")
+      call json%add(eobj, "code", code)
+      call json%add(eobj, "message", message)
+      call json%add(eobj, "stage", trim(r%stage))
+      call json%add(root, eobj)
+      call json%print(root, r%json)
+      if (json%failed()) call json%clear_exceptions()
+      call json%destroy(root)
+   end subroutine run_write_error_json
+
+   subroutine add_scf_record(json, root, r)
+      !! The final SCF as the library holds it: every orbital energy and occupation (restricted or alpha; the beta set under
+      !! "beta ..." keys for an unrestricted run), the electron count the Kohn-Sham grid integrated, and the
+      !! convergence record: the iteration table and the events the run decided. Everything is what the run already
+      !! tracked; the table has one row per iteration, the second-order phase's included.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: cobj, hobj, eobj
+      integer, parameter :: LAST_MODE = 5   !! the "soscf" entry of ACCEL
+      character(len=14), parameter :: ACCEL(0:LAST_MODE) = [character(len=14) :: "plain", "cdiis", "adiis", "gdm handover", "gdm", &
+                                                     "soscf"]
+      integer :: k
+      call json%add(root, "orbital energies", r%mo_eps(:, 1))
+      if (allocated(r%mo_occ)) call json%add(root, "orbital occupations", r%mo_occ(:, 1))
+      if (r%nspin == 2) then
+         call json%add(root, "beta orbital energies", r%mo_eps(:, 2))
+         if (allocated(r%mo_occ)) call json%add(root, "beta orbital occupations", r%mo_occ(:, 2))
+      end if
+      if (len(r%func) > 0) call json%add(root, "grid electron count", r%nelec_grid)
+
+      call json%create_object(cobj, "scf convergence")
+      call json%add(cobj, "converged", r%conv /= 0)
+      call json%add(cobj, "iterations", int(r%niter))
+      call json%add(cobj, "restarted from file", len(r%restart) > 0)
+      if (r%nhist > 0) then
+         ! A second-order run that stops on a rejected step ends in a row of change 0: report the last step that moved
+         ! the energy, so a stalled run does not read as zero change.
+         k = r%nhist
+         do while (k > 1 .and. r%hist_delta_e(k) == 0.0_dp)
+            k = k - 1
+         end do
+         call json%add(cobj, "final energy change", r%hist_delta_e(k))
+         call json%add(cobj, "final commutator norm", r%hist_commutator(r%nhist))
+         call json%create_object(hobj, "history")
+         call json%add(hobj, "energy", r%hist_energy)
+         call json%add(hobj, "energy change", r%hist_delta_e)
+         call json%add(hobj, "density rms change", r%hist_rms_d)
+         call json%add(hobj, "commutator norm", r%hist_commutator)
+         call json%add(hobj, "accelerator", [(ACCEL(max(0, min(LAST_MODE, r%hist_mode(k)))), k=1, r%nhist)], trim_str=.true.)
+         call json%add(hobj, "incremental fock", [(iand(r%hist_flags(k), 1) /= 0, k=1, r%nhist)])
+         call json%add(hobj, "level shift", [(iand(r%hist_flags(k), 2) /= 0, k=1, r%nhist)])
+         call json%add(hobj, "mom", [(iand(r%hist_flags(k), 4) /= 0, k=1, r%nhist)])
+         call json%add(cobj, hobj)
+      end if
+      call json%create_object(eobj, "events")
+      call json%add(eobj, "incremental fock builds", r%scf_events(1))
+      call json%add(eobj, "gdm steps", r%scf_events(2))
+      call json%add(eobj, "gdm rejected steps", r%scf_events(3))
+      call json%add(eobj, "gdm off-aufbau virtuals", r%scf_events(4))
+      call json%add(eobj, "gdm declined", r%scf_events(5) /= 0)
+      call json%add(eobj, "level shift dropped", r%scf_events(6) /= 0)
+      call json%add(eobj, "soscf switch iteration", r%scf_events(7))
+      call json%add(eobj, "mom orbitals kept", r%scf_events(8))
+      call json%add(eobj, "linearly dependent functions dropped", r%scf_events(9))
+      call json%add(eobj, "symmetry declined", r%scf_events(10) /= 0)
+      call json%add(cobj, eobj)
+      call json%add(root, cobj)
+      call add_diagnostics(json, root, r)
+   end subroutine add_scf_record
+
+   subroutine add_diagnostics(json, root, r)
+      !! What the run already counted: the grids' sizes, the electrons the grid integrated, the Fock builds, the
+      !! auxiliary basis sizes, the symmetric Fock build's kind and whether an ECP is attached. Nothing here
+      !! is measured for the file: the library keeps them (trc_diagnostics) and the kernels are untouched.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: dobj
+      call json%create_object(dobj, "diagnostics")
+      call json%add(dobj, "fock builds", r%diag(7))
+      call json%add(dobj, "density fitted", r%df)
+      if (len(r%func) > 0) then
+         call json%add(dobj, "grid points", r%diag(1))
+         call json%add(dobj, "grid electron count", r%nelec_grid)
+         if (r%diag(2) > 0) call json%add(dobj, "nlc grid points", r%diag(2))
+      end if
+      if (r%diag(5) > 0) call json%add(dobj, "auxiliary functions", r%diag(5))
+      if (r%diag(6) > 0) call json%add(dobj, "jk auxiliary functions", r%diag(6))
+      if (r%sym_ran .and. r%sym_active) then
+         call json%add(dobj, "symmetry skeleton fock build", r%diag(3) /= 0)
+         call json%add(dobj, "symmetry atom orbits", r%diag(4))
+      end if
+      call json%add(dobj, "ecp attached", r%diag(8) /= 0)
+      call json%add(dobj, "ecp core electrons", r%ecp_core)
+      call json%add(root, dobj)
+   end subroutine add_diagnostics
+
+   subroutine add_dipole(json, root, r)
+      !! The ground-state dipole moment, atomic units, origin at zero: the x y z vector and its length.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: dobj
+      call json%create_object(dobj, "dipole moment")
+      call json%add(dobj, "vector", r%dipole)
+      call json%add(dobj, "magnitude", norm2(r%dipole))
+      call json%add(dobj, "units", "au")
+      call json%add(root, dobj)
+   end subroutine add_dipole
+
+   subroutine add_polarizability(json, root, r)
+      !! The static dipole polarizability, atomic units: the 3x3 tensor as rows, and the isotropic value (trace / 3).
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: pobj, rows
+      integer :: i
+      call json%create_object(pobj, "polarizability")
+      call json%create_array(rows, "tensor")
+      do i = 1, 3
+         call json%add(rows, "", r%alpha(i, :))
+      end do
+      call json%add(pobj, rows)
+      call json%add(pobj, "isotropic", (r%alpha(1, 1) + r%alpha(2, 2) + r%alpha(3, 3))/3.0_dp)
+      call json%add(root, pobj)
+   end subroutine add_polarizability
 
    subroutine add_ccsd(json, root, r)
       !! RI-CCSD(T): the correlation energies, and the totals only when the CCSD converged, so a script that reads a
@@ -340,6 +542,10 @@ contains
       type(json_value), pointer :: rows
       integer :: ia
       call json%add(root, "gradient status", "validated: single rank (rank 0 alone on a multi-rank run)")
+      ! Only the Kohn-Sham ground-state gradient has the switch: the RI-MP2/double-hybrid gradient always
+      ! differentiates the grid, and the excited-state gradient has its own ("grid response" of the tddft block).
+      if (len(r%func) > 0 .and. .not. r%rimp2 .and. .not. r%tddft) call json%add(root, "gradient grid response", &
+                                                                                  r%grad_grid_response)
       ! Which energy it differentiates: with --rimp2 the SCF energy plus the
       ! two MP2 components above, not "total energy" (the SCF's own); a
       ! double hybrid's weights them by its PT2 fraction (its own total).

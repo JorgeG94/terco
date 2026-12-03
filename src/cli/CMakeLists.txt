@@ -35,6 +35,7 @@ add_executable(
   terco_cli
   ${PROJECT_SOURCE_DIR}/app/main.F90
   trc_app.F90
+  trc_run_codes.F90
   trc_run.F90
   trc_run_report.F90
   trc_run_opt.F90

@@ -8384,7 +8384,72 @@ def gen_sym_tops():
     w.write()
 
 
+def gen_scf_props():
+    """The ground-state dipole moment and, for an unrestricted run, <S^2> and the
+    multiplicity 2S + 1, from pyscf's own `dip_moment(unit='AU')` and `spin_square`
+    on a converged SCF, for check_cli_properties.F90 (the terco CLI's --json).
+
+    pyscf takes the origin at (0, 0, 0) and the nuclear term from `atom_charges`,
+    which carries the ECP's effective charge, so the HI case tests terco's Z minus
+    the core. The molecules sit at the xyz file's own coordinates in Bohr (terco's
+    CODATA 2018 conversion), the charged acetate has an origin-dependent dipole, and
+    the spherical, Cartesian, closed-shell, DFT, doublet and spin-contaminated allyl
+    cases cover each space and spin the library handles. The DFT cases run on
+    pyscf's grid at GRID_LEVEL, terco's default."""
+    bohr = 0.529177210903  # CODATA 2018, as terco
+    grid_level = 3
+    # name, xyz, basis, cartesian, charge, unpaired electrons, functional
+    cases = [("water_rhf_cc-pvdz_sph", "water.xyz", "cc-pvdz", False, 0, 0, ""),
+             ("water_rhf_6-31gs_cart", "water.xyz", "6-31gs", True, 0, 0, ""),
+             ("formamide_b3lyp_def2-svp", "formamide.xyz", "def2-svp", False, 0, 0, "b3lyp"),
+             ("acetate_rhf_def2-svp", "acetate.xyz", "def2-svp", False, -1, 0, ""),
+             ("hi_rhf_def2-svp_ecp", "hi.xyz", "def2-svp", False, 0, 0, ""),
+             ("nh2_uhf_cc-pvdz", "nh2.xyz", "cc-pvdz", False, 0, 1, ""),
+             ("nh2_uks_b3lyp_cc-pvdz", "nh2.xyz", "cc-pvdz", False, 0, 1, "b3lyp"),
+             ("allyl_uhf_6-31gs_cart", "allyl.xyz", "6-31gs", True, 0, 1, "")]
+    files = sorted({TEST / c[1] for c in cases} | {TEST / "basis_sets" / (c[2] + ".json") for c in cases})
+
+    w = RefWriter("scf_props.ref")
+    w.header("scf_props", files)
+    w.int_("GRID_LEVEL", grid_level)
+    w.int_("NCASE", len(cases))
+    for ic, (name, xyz, basname, cart, charge, spin, xc) in enumerate(cases, start=1):
+        lines = (TEST / xyz).read_text().splitlines()
+        n = int(lines[0])
+        atoms = [(ln.split()[0], tuple(float(v) / bohr for v in ln.split()[1:4])) for ln in lines[2:2 + n]]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        path = TEST / "basis_sets" / (basname + ".json")
+        mol = gto.M(atom=atoms, unit="Bohr", basis=bse_json_basis(path, elements), ecp=bse_json_ecp(path, elements),
+                    charge=charge, spin=spin, cart=cart, verbose=0)
+
+        def make_mf(mol=mol, spin=spin, xc=xc):
+            if xc:
+                m = dft.RKS(mol) if spin == 0 else dft.UKS(mol)
+                m.xc = "HYB_GGA_XC_B3LYP"
+                m.grids.level = grid_level
+            else:
+                m = scf.RHF(mol) if spin == 0 else scf.UHF(mol)
+            return m
+
+        mf, _ = converge_tight(make_mf, None, f"gen_scf_props {name}")
+        dm = mf.make_rdm1()
+        mu = np.asarray(mf.dip_moment(mol, dm, unit="AU", verbose=0))
+        w.str_(f"NAME_{ic}", name)
+        w.real(f"E_{ic}", mf.e_tot)
+        w.vector(f"MU_{ic}", mu)
+        line = f"  scf_props {name:26s} E {mf.e_tot:.10f}  mu " + " ".join(f"{x:.8f}" for x in mu)
+        if spin:
+            ss, mult = mf.spin_square()
+            w.real(f"S2_{ic}", ss)
+            w.real(f"MULT_{ic}", mult)
+            line += f"  S2 {ss:.8f}  2S+1 {mult:.8f}"
+        print(line)
+    w.end()
+    w.write()
+
+
 CASES = {
+    "scf_props": gen_scf_props,
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
     "rccsd_ints": gen_rccsd_ints,
