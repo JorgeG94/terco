@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["xc_energy"] -> gen_xc_energy
 # pyscf: 2.14.0
 # hash-scheme: case-ast-v1
-# hash: d1b74c836d5b16b349bf54f0f57781672bc0f1712739430d573378a6e9db97d2
+# hash: 32db19b7534fa6febf93363a375cf58a4a1232a254c0fd8d244c43a092e8f9dc
 # files: test/check_xc_energy.F90
 NAO 30
 NPTS 132240

@@ -13,23 +13,33 @@ module trc_mult_k21
    private
    public :: mult_launch_21
 
+   integer, parameter :: MULT_MODE_MATRICES = 0
+   integer, parameter :: MULT_MODE_DIPOLE = 1
+   !! What the item writes: the 39 matrices into `mmat`, or the dipole contracted
+   !! with `dmat` into `psum`. The unused arrays are size-1 placeholders whose
+   !! extents are passed in `nao_m`, `ncomp_m`, `nao_d` and `npair_p`. Same values
+   !! in trc_mult_kernels.
+
 contains
 
-   subroutine mult_launch_21(n, idx, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+   subroutine mult_launch_21(n, idx, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
       integer,  intent(in)  :: n, idx(n)
       integer,  intent(in)  :: nshell, nao, maxnp, npair
       integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
       real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
-      real(dp), intent(inout) :: mmat(nao, nao, 39)
+      integer,  intent(in)    :: mode, nao_m, ncomp_m, nao_d, npair_p
+      real(dp), intent(inout) :: mmat(nao_m, nao_m, ncomp_m)
+      real(dp), intent(in)    :: dmat(nao_d, nao_d)
+      real(dp), intent(inout) :: psum(3, npair_p)
       integer :: k
       do concurrent(k = 1:n)
-         call mult_item_21(idx(k), nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+         call mult_item_21(idx(k), nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
       end do
    end subroutine mult_launch_21
 
-   pure subroutine mult_item_21(ij, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat)
+   pure subroutine mult_item_21(ij, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
       !$acc routine seq
       integer,  intent(in)  :: ij
       integer,  intent(in)  :: nshell, nao, maxnp, npair
@@ -37,12 +47,39 @@ contains
       real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
-      real(dp), intent(inout) :: mmat(nao, nao, 39)
+      integer,  intent(in)    :: mode, nao_m, ncomp_m, nao_d, npair_p
+      real(dp), intent(inout) :: mmat(nao_m, nao_m, ncomp_m)
+      real(dp), intent(in)    :: dmat(nao_d, nao_d)
+      real(dp), intent(inout) :: psum(3, npair_p)
       integer  :: ii, jj, a, c, mu, nu, ic
+      real(dp) :: sdx, sdy, sdz, wgt
       real(dp) :: mblk(18, 39)
       ii = p_i(ij); jj = p_j(ij)
       call mult_21(sh_np(ii), sh_np(jj), sh_e(:, ii), sh_c(:, ii), sh_e(:, jj), sh_c(:, jj), &
                       sh_r(:, ii), sh_r(:, jj), orig, mblk)
+      if (mode == MULT_MODE_DIPOLE) then
+         ! The dipole contracted with the density, kept as three numbers per
+         ! pair instead of 39 matrices. The kernel above still forms all 39
+         ! components of the block; only the first three are used. The pair list
+         ! holds each unordered pair once, so an off-diagonal block counts twice
+         ! (its transpose).
+         sdx = 0.0_dp; sdy = 0.0_dp; sdz = 0.0_dp
+         do c = 0, 2
+            nu = sh_ao(jj) + c
+            do a = 0, 5
+               mu = sh_ao(ii) + a
+               sdx = sdx + dmat(mu, nu)*mblk(1 + a + 6*c, 1)
+               sdy = sdy + dmat(mu, nu)*mblk(1 + a + 6*c, 2)
+               sdz = sdz + dmat(mu, nu)*mblk(1 + a + 6*c, 3)
+            end do
+         end do
+         wgt = 2.0_dp
+         if (ii == jj) wgt = 1.0_dp
+         psum(1, ij) = wgt*sdx
+         psum(2, ij) = wgt*sdy
+         psum(3, ij) = wgt*sdz
+         return
+      end if
       ! Affine index, not a running counter (nvfortran 26.5 "Missing increment
       ! value", as in the gradient items and gen_df.py).
       do c = 0, 2

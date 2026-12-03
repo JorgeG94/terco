@@ -1,10 +1,13 @@
 module check_vv10_grad_fixedd_fd_suite
    !!
    !! The VV10 gradient's own formula, isolated from the SCF entirely: a
-   !! central finite difference of E_nlc[D] alone, with D the converged wB97X-V
-   !! AO density matrix held FIXED (not reconverged) while the basis and the
-   !! VV10 grid (points, weights, AND the Becke partition) are rebuilt at every
-   !! displaced geometry.
+   !! central finite difference of E_nlc[D] alone, with D the AO density
+   !! matrix after ONE PBE Roothaan iteration (`max_iteration = 1`, so the
+   !! SCF's damped mix, not an idempotent density) held FIXED (not
+   !! reconverged) while the basis and the VV10 grid (points, weights, AND
+   !! the Becke partition) are rebuilt at every displaced geometry. A fixed
+   !! D is all a finite difference of E_nlc[D] needs: the same D goes into
+   !! the energy and the analytic gradient, and it need not be converged.
    !!
    !! WHY THIS IS SHARPER THAN check_xc_grad_fd.F90's wB97X-V CASE. That
    !! program differences the FULLY RECONVERGED KS-DFT energy, so its finite
@@ -74,32 +77,47 @@ module check_vv10_grad_fixedd_fd_suite
    use trc_error, only: error_t
    implicit none
    private
-   public :: collect_vv10_grad_fixedd_fd
+   public :: collect_vv10_grad_fixedd_fd, pr_only
+
+   logical :: pr_only = .false.
+   !! Only the pull-request subset of cases (`check_vv10_grad_fixedd_fd short`); the
+   !! full set is the LONG registration.
 
    real(dp), parameter :: VV10_B = 6.0_dp   !! wB97X-V's own b, C
    real(dp), parameter :: VV10_C = 0.01_dp
    type(trc_xc_functional_t), parameter :: VV10_FUNC = trc_xc_functional_t(nlc_b=VV10_B, nlc_c=VV10_C)
    !! Only its VV10 b and C are read.
+   integer, parameter :: PR_CASES(*) = [1, 3]
    real(dp), parameter :: ABSTOL = 1.0e-10_dp
    !! Richardson gate -- see run_case's own header comment on why this is
    !! allowed to be far tighter than check_xc_grad_fd.F90's reconverged-SCF
    !! case: there is no SCF noise left to absorb here. MEASURED (CPU,
-   !! gfortran): worst abs 5.50e-13 (L1), 5.08e-12 (L2) -- ~20x headroom
-   !! over the looser (L2) of the two, not a loosened gate (this case did
-   !! not exist before this branch).
+   !! gfortran, the one-iteration PBE density): worst abs 6.71e-13 (RKS L1),
+   !! 4.50e-12 (RKS L2) -- ~20x headroom over the looser (L2) of the two,
+   !! not a loosened gate (this case did not exist before this branch).
    real(dp), parameter :: INVTOL = 1.0e-14_dp
-   !! MEASURED: ~4e-17 at both levels -- ~250x headroom.
+   !! MEASURED: at most 1.7e-16 over the four cases -- ~60x headroom.
 
 contains
 
    subroutine collect_vv10_grad_fixedd_fd(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      type(unittest_type), allocatable :: full(:)
+      integer :: k
       testsuite = [ &
-                  new_unittest("RKS wB97X-V water/6-31G*, VV10 only, fixed D, L1", test_rks_l1), &
-                  new_unittest("RKS wB97X-V water/6-31G*, VV10 only, fixed D, L2", test_rks_l2), &
-                  new_unittest("UKS wB97X-V NH2/6-31G*, VV10 only, fixed D, L1", test_uks_l1), &
-                  new_unittest("UKS wB97X-V NH2/6-31G*, VV10 only, fixed D, L2", test_uks_l2) &
+                  new_unittest("RKS water/6-31G*, VV10 only, fixed one-iteration PBE D, L1", test_rks_l1), &
+                  new_unittest("RKS water/6-31G*, VV10 only, fixed one-iteration PBE D, L2", test_rks_l2), &
+                  new_unittest("UKS NH2/6-31G*, VV10 only, fixed one-iteration PBE D, L1", test_uks_l1), &
+                  new_unittest("UKS NH2/6-31G*, VV10 only, fixed one-iteration PBE D, L2", test_uks_l2) &
                   ]
+      if (pr_only) then
+         full = testsuite
+         deallocate (testsuite)
+         allocate (testsuite(size(PR_CASES)))
+         do k = 1, size(PR_CASES)
+            testsuite(k) = full(PR_CASES(k))
+         end do
+      end if
    end subroutine collect_vv10_grad_fixedd_fd
 
    subroutine test_rks_l1(error)
@@ -159,13 +177,15 @@ contains
       !! leading term of a smooth series. VERIFIED, not merely guessed:
       !! probing `vv10_density_tile`'s own survivor count (points with
       !! rho >= VV10_RHO_TOL) at the oxygen's z +/-1e-3 and +/-5e-4
-      !! displacements with the SAME converged D measures 18970 at -1e-3
+      !! displacements with the SAME D (then wB97X-V's converged one, not re-measured
+      !! for the one-iteration PBE density, which shows the same clean
+      !! O(H^2) series at 5e-4/2.5e-4) measures 18970 at -1e-3
       !! against 18966 everywhere else (+1e-3, +/-5e-4, and undisplaced)
       !! -- a discrete active-set change specific to that one step, not
       !! present at the smaller one, consistent in sign and scale with an
       !! O(1e-8) jump in a quantity this size. Richardson from 5e-4/2.5e-4
-      !! alone lands 5.08e-12 off the analytic value -- essentially the
-      !! FD/double-precision floor.
+      !! alone lands 4.50e-12 off the analytic value (one-iteration PBE D)
+      !! -- essentially the FD/double-precision floor.
 
       dev = trc_bind_device(0)
       call read_xyz(xyzfile, nat, at_z, r0)
@@ -175,23 +195,18 @@ contains
       call bas%to_device()
       nao = bas%nao
 
-      ! The density this program holds fixed: wB97X-V's own converged D at
-      ! the UNDISPLACED geometry -- `res%dmat(:,:,1:nspin)` directly
+      ! The density this program holds fixed: one PBE Roothaan iteration at
+      ! the UNDISPLACED geometry (the VV10 formula under test does not care
+      ! which functional made D) -- `res%dmat(:,:,1:nspin)` directly
       ! (restricted holds the TOTAL density at nspin=1; unrestricted
       ! holds alpha/beta separately at nspin=2, trc_scf_driver.F90's own
       ! per-channel `guess_from` build), at the Cartesian `nao`
       ! `force_cart=.true.` put the basis in, so no spherical fold is
       ! needed either.
-      opts%functional = 'wb97x-v'
+      opts%functional = 'pbe'
       opts%grid_level = 3
-      opts%nlc_grid_level = grid_level
-      opts%conv_energy = 1.0e-12_dp; opts%conv_diis = 1.0e-10_dp; opts%max_iteration = 200
+      opts%max_iteration = 1
       call trc_scf_run(bas, nalpha, nbeta, opts, res)
-      call check(error, res%converged, "reference SCF did not converge")
-      if (allocated(error)) then
-         call bas%release()
-         return
-      end if
 
       allocate (dens(nao, nao, nspin))
       dens(:, :, 1:nspin) = res%dmat(:, :, 1:nspin)
@@ -212,7 +227,16 @@ contains
       allocate (rtmp(3, nat))
       worst_abs_h = 0.0_dp; worst_rel_h = 0.0_dp
       worst_abs_rich = 0.0_dp; worst_rel_rich = 0.0_dp
-      do a = 1, nat
+      ! The pull-request run differences atoms 1 and 2 only (the heavy atom and
+      ! one hydrogen, all three directions each). The analytic atom-3 column
+      ! is still pinned: E_nlc[D;R] is invariant under a rigid translation
+      ! (grid and basis move with the molecule), so the analytic sum over
+      ! atoms is gated at INVTOL below, and with atoms 1 and 2 matched to the
+      ! finite difference that fixes atom 3. (The y -> -y mirror relates the
+      ! TRUE atom-3 gradient to atom 2's; it does not check the analytic
+      ! column.) Differencing atom 3 adds 12 rebuilt grids and no new term.
+      ! The LONG run differences every atom.
+      do a = 1, merge(2, nat, pr_only)
          do d = 1, 3
             rtmp = r0; rtmp(d, a) = r0(d, a) + H1
             eplus = e_nlc_at(basis_json, nat, at_z, rtmp, nao, nspin, dens, grid_level)
@@ -299,14 +323,28 @@ end module check_vv10_grad_fixedd_fd_suite
 
 program check_vv10_grad_fixedd_fd
    use, intrinsic :: iso_fortran_env, only: error_unit
-   use testdrive, only: run_testsuite
-   use check_vv10_grad_fixedd_fd_suite, only: collect_vv10_grad_fixedd_fd
+   use testdrive, only: run_testsuite, run_selected
+   use check_vv10_grad_fixedd_fd_suite, only: collect_vv10_grad_fixedd_fd, pr_only
    implicit none
    integer :: stat
+   character(len=128) :: arg
    stat = 0
+   ! `short`: the pull-request subset; any other argument names one case.
+   if (command_argument_count() >= 1) then
+      call get_command_argument(1, arg)
+      if (trim(arg) == 'short') then
+         pr_only = .true.
+         call run_testsuite(collect_vv10_grad_fixedd_fd, error_unit, stat, parallel=.false.)
+      else
+         call run_selected(collect_vv10_grad_fixedd_fd, trim(arg), error_unit, stat)
+      end if
+      ! run_selected sets stat negative for an unknown name: fail on that too.
+      if (stat /= 0) error stop 1
+      stop
+   end if
    ! Serial: every case builds device-resident objects and binds the device.
    call run_testsuite(collect_vv10_grad_fixedd_fd, error_unit, stat, parallel=.false.)
-   if (stat > 0) then
+   if (stat /= 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"
       error stop 1
    end if

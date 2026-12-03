@@ -25,13 +25,13 @@ module trc_integrals
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_1e_kernels, only: one_e_driver, ONE_E_LMAX
    use trc_1e_grad_kernels, only: one_e_grad_driver, ONE_E_GRAD_LMAX
-   use trc_mult_kernels, only: mult_driver, TRC_NMULT, MULT_LMAX
+   use trc_mult_kernels, only: mult_driver, mult_dipole_driver, TRC_NMULT, MULT_LMAX
    use trc_df_kernels, only: df_2c_driver, df_3c_driver, DF_LMAX, DF_LMAX_AUX
    use trc_pcm_kernels, only: pcm_potential_driver, pcm_fock_driver, PCM_LMAX
    use trc_pcm_grad_kernels, only: pcm_grad_driver, PCM_GRAD_LMAX
    implicit none
    private
-   public :: trc_1e, trc_1e_gradient, trc_multipoles, trc_df_2c, trc_df_3c
+   public :: trc_1e, trc_1e_gradient, trc_multipoles, trc_dipole_trace, trc_df_2c, trc_df_3c
    public :: trc_pcm_potential, trc_pcm_fock, PCM_LMAX
    public :: trc_pcm_gradient, PCM_GRAD_LMAX
    public :: TRC_NMULT, MULT_LMAX, integrals_multipole_lmax_refusal
@@ -111,6 +111,39 @@ contains
                        b%sh_e, b%sh_c, b%sh_r, p%npair, p%p_i, p%p_j, orig, mmat)
    end subroutine trc_multipoles
 
+
+   subroutine trc_dipole_trace(b, p, orig, dmat, trace, status)
+      !! trace(c) = sum_mn D_mn <m|r_c|n> about `orig`, c = x, y, z, for a symmetric
+      !! density, without forming any nao x nao integral array: the multipole
+      !! item contracts each shell-pair block with D where it is made, so the
+      !! memory is the density and three numbers per pair (`trc_multipoles`
+      !! stores 39 nao^2 doubles, 32 GB host and device at nao = 10 000).
+      !! `status` is nonzero when the scratch could not be allocated, and `trace`
+      !! is then zero; the caller decides what that costs.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: p
+      real(dp), intent(in)  :: orig(3)
+      real(dp), intent(in)  :: dmat(b%nao, b%nao)
+      real(dp), intent(out) :: trace(3)
+      integer, intent(out) :: status
+      real(dp), allocatable :: psum(:, :)
+      integer :: c
+      trace = 0.0_dp
+      if (maxval(b%sh_l) > MULT_LMAX) error stop &
+         "terco: multipole integrals stop at d (MULT_LMAX); this basis has a higher shell"
+      allocate (psum(3, max(p%npair, 1)), stat=status)
+      if (status /= 0) return
+      psum = 0.0_dp
+      !$acc enter data copyin(psum, dmat)
+      call mult_dipole_driver(b%nshell, b%nao, b%maxnp, b%sh_l, b%sh_np, b%sh_ao, &
+                              b%sh_e, b%sh_c, b%sh_r, p%npair, p%p_i, p%p_j, orig, dmat, psum)
+      !$acc update self(psum)
+      !$acc exit data delete(psum, dmat)
+      do c = 1, 3
+         trace(c) = sum(psum(c, :))
+      end do
+      deallocate (psum)
+   end subroutine trc_dipole_trace
 
    function integrals_multipole_lmax_refusal(b) result(msg)
       !! "" when this build's multipole kernels cover every shell of `b`;

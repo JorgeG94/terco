@@ -188,6 +188,7 @@ contains
       call line("TOTAL ENERGY", merge(r%etot_dh, r%etot, r%dh .and. r%conv /= 0))
       call line("SCF ENERGY", r%etot)
       call frontier_lines(r)
+      call property_lines(r)
       if (r%rimp2 .and. r%conv /= 0) then
          if (r%dh) then
             call line("PT2 CORRELATION", r%eos + r%ess)
@@ -538,6 +539,21 @@ contains
       call trc_thermo_log_summary(r%thermo)
    end subroutine run_hessian_summary
 
+   subroutine property_lines(r)
+      !! The dipole moment (a.u., origin at zero) and, for an unrestricted run, <S^2> and 2S + 1 of the final SCF.
+      type(run_t), intent(in) :: r
+      if (r%has_dipole) then
+         call line("DIPOLE X", real(r%dipole(1), c_double), "au")
+         call line("DIPOLE Y", real(r%dipole(2), c_double), "au")
+         call line("DIPOLE Z", real(r%dipole(3), c_double), "au")
+         call line("DIPOLE TOTAL", real(norm2(r%dipole), c_double), "au")
+      end if
+      if (r%has_spin_square) then
+         call line("<S^2>", real(r%spin_square, c_double), "  ")
+         call line("MULTIPLICITY 2S+1", real(r%spin_multiplicity, c_double), "  ")
+      end if
+   end subroutine property_lines
+
    subroutine frontier_lines(r)
       !! HOMO/LUMO rows of the energy box: one pair for a restricted run,
       !! an alpha and a beta pair for an unrestricted one.
@@ -561,12 +577,17 @@ contains
       end if
    end subroutine frontier_lines
 
-   subroutine line(label, e)
+   subroutine line(label, e, unit)
       character(len=*), intent(in) :: label
       real(c_double), intent(in) :: e
+      character(len=*), intent(in), optional :: unit
+         !! "Eh" when absent
+      character(len=2) :: u
+      u = "Eh"
+      if (present(unit)) u = unit
       block
          character(len=1024) :: logline
-         write (logline, "(a,a20,f22.12,a)") "          | ", label, e, " Eh    |"
+         write (logline, "(a,a20,f22.12,a,a,a)") "          | ", label, e, " ", u, "    |"
          call global_logger%info(trim(logline))
       end block
    end subroutine line

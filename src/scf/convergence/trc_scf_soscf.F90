@@ -96,7 +96,7 @@ module trc_scf_soscf
    use trc_linalg, only: trc_linalg_t
    use trc_cphf, only: cphf_zero_matrix, cphf_copy_matrix, cphf_axpy_matrix, cphf_add_diag
    use trc_scf_context, only: scf_ctx_t
-   use trc_scf_settings, only: scf_settings_t, trc_scf_result_t, scf_energies_t
+   use trc_scf_settings, only: scf_settings_t, trc_scf_result_t, scf_energies_t, HIST_MODE_SOSCF
    use trc_scf_state, only: scf_state_t
    use trc_scf_fock, only: scf_fock_build_g, scf_fock_energy, scf_fock_assemble, scf_fock_commutator_error, &
                            scf_fock_to_cart, scf_fock_to_sph, scf_fock_fold_g
@@ -369,6 +369,9 @@ contains
             call global_logger%info(trim(line))
          end if
          scf_result%iterations = switch_iteration + iteration
+         ! A rejected step leaves e_cur and e_old where the last accepted one put them: the row says the energy did not
+         ! change (0), not the previous step's change again.
+         call scf_result%record(e_cur, merge(e_cur - e_old, 0.0_dp, accepted), -1.0_dp, errmax, HIST_MODE_SOSCF, 0)
 
          if (.not. accepted) then
             call global_logger%warning("   the second-order SCF found no step downhill; stopping. "// &

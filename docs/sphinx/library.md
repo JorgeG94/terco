@@ -243,3 +243,30 @@ one line naming the reason; a named group (or any request with
 density fitting, PCM, fractional occupations, SOSCF, MOM, GDM, a given or
 projected guess, more than one rank, RI-MP2, RI-CCSD, CPHF/CPKS, the Hessian, Fukui
 indices, restarts and the geometry optimiser.
+
+## The SCF's record and diagnostics (C ABI)
+
+After `trc_run_scf` the context keeps what the run already tracked: the iteration
+table it printed, the events it decided and a few counters (ABI 1.37). Nothing is
+recomputed. Each returns `TRC_ERR_STATE` on a handle with no SCF.
+
+```c
+int nrows;
+trc_scf_history_size(h, &nrows);
+double *e = malloc(nrows * sizeof(double)), *de = ..., *rms = ..., *comm = ...;
+int *mode = malloc(nrows * sizeof(int)), *flags = ...;
+trc_scf_history(h, nrows, e, de, rms, comm, mode, flags);
+
+int events[TRC_SCF_NEVENTS], diag[TRC_NDIAGNOSTICS];
+trc_scf_events(h, events);
+trc_diagnostics(h, diag);
+```
+
+| Function | Version | Meaning |
+|---|---|---|
+| `trc_scf_history_size(h, &nrows)` | 1.37 | the rows `trc_scf_history` copies out: one per iteration the SCF printed, the second-order phase's included; 0 for a result loaded with `trc_load_scf` |
+| `trc_scf_history(h, nrows, energy, delta_e, rms_density, commutator, mode, flags)` | 1.37 | the table, `nrows` entries of each array (fewer than `trc_scf_history_size` is `TRC_ERR_BADARG`): the total energy; its change from the previous iteration (the first row's is the first energy itself); the density change sqrt(sum ΔD²)/nao, summed over both spins for UHF (-1 on a second-order step); the norm sqrt(sum e²) of the orthogonalised commutator e = Xᵀ(FDS - SDF)X, summed over both spins for UHF (the DIIS error `trc_set_convergence`'s `conv_diis` gates, not the AO-basis norm); the accelerator (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step, 5 a second-order step); and the bits 1 (incremental Fock build), 2 (level shift applied), 4 (MOM followed the density) |
+| `trc_scf_events(h, events)` | 1.37 | `TRC_SCF_NEVENTS` (10) integers: incremental Fock builds, GDM steps, rejected GDM trials, GDM's off-aufbau virtuals at the end, GDM declined at the handover for MOM, the level-shift stall guard dropped the shift, the iteration the second-order phase took over after (0 never), the most orbitals MOM held above aufbau, functions dropped as linearly dependent, the symmetric run declined to C1. After `trc_load_scf` all are 0 but the linear-dependence count |
+| `trc_diagnostics(h, values)` | 1.37 | `TRC_NDIAGNOSTICS` (8) integers, 0 where the run had no such thing: Kohn-Sham grid points, VV10 grid points, the skeleton symmetric build was used, atoms inequivalent under the group, RI-MP2/RI-CCSD auxiliary functions, density-fitting J/K auxiliary functions, Fock builds of the main loop, an effective core potential is attached |
+| `trc_nelec_grid(h, &nelec)` | 1.37 | the electron count the Kohn-Sham grid integrated the converged density to (within the quadrature error of the molecule's count; 0 for Hartree-Fock); a loaded result reports the count stored in the file |
+| `trc_set_gradient_grid_response(h, flag)` | 1.37 | whether the Kohn-Sham ground-state gradient (`trc_run_gradient`, and the Hessian from it) differentiates the grid: non-zero, the default, is the exact derivative of terco's energy; zero gives the Pulay terms only, pyscf's default (about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; the RI-MP2 and TDDFT gradients keep their own settings. Drops the stored gradient |
