@@ -47,9 +47,9 @@ program trc_main
    use trc_run_input, only: run_input_is_toml, run_input_args
    use trc_sym_run, only: trc_sym_request_t, sym_run_parse_request, SYM_OFF, SYM_EXPLICIT
    use trc_error, only: sym_err_t => error_t
-   use trc_run, only: RUN_CODE_INVALID_INPUT_FILE, RUN_CODE_INVALID_OPTION, RUN_CODE_NO_GEOMETRY, RUN_CODE_IMPOSSIBLE_ELECTRONS, &
-                       RUN_CODE_UNKNOWN_GUESS, RUN_CODE_OPTIMIZATION_FAILED, RUN_CODE_UNSUPPORTED, &
-                       run_t, VERSION, BUILD_DEVICE, BUILD_GPU_ARCH, BUILD_LMAX, BUILD_DF_LMAX, BUILD_DF_LMAX_AUX, &
+   use trc_run_codes, only: RUN_CODE_INVALID_INPUT_FILE, RUN_CODE_INVALID_OPTION, RUN_CODE_NO_GEOMETRY, &
+                       RUN_CODE_IMPOSSIBLE_ELECTRONS, RUN_CODE_UNKNOWN_GUESS, RUN_CODE_OPTIMIZATION_FAILED, RUN_CODE_UNSUPPORTED
+   use trc_run, only: run_t, VERSION, BUILD_DEVICE, BUILD_GPU_ARCH, BUILD_LMAX, BUILD_DF_LMAX, BUILD_DF_LMAX_AUX, &
                    BUILD_CART_ORDER, BUILD_MPI, BUILD_MULTICORE, BUILD_COMMIT, BUILD_COMPILER, &
                    BUILD_COMPILER_VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, &
                        run_note_noconv, run_summary, run_write_json, run_scf_record, run_scan_json_arg, &
@@ -770,7 +770,7 @@ program trc_main
    if (.not. r%grad_grid_response .and. r%rank0) then
       if (len(r%func) == 0) then
          call global_logger%warning("--no-grad-grid-response has no effect for Hartree-Fock")
-      else if (r%rimp2 .and. r%grad) then
+      else if (r%rimp2 .and. (r%grad .or. r%opt .or. r%hessian)) then
          call global_logger%warning("--no-grad-grid-response has no effect on the RI-MP2/double-hybrid gradient, "// &
                                     "which always differentiates the grid")
       else if (r%tddft .and. (r%grad .or. r%opt)) then

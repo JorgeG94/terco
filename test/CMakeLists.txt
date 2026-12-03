@@ -1329,6 +1329,8 @@ if(TERCO_BUILD_APP)
   terco_add_check(check_cli_json check_cli_json.F90 NEEDS_PYSCF_REF
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_json_workdir})
   target_link_libraries(check_cli_json PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  # The error codes and stages the CLI writes, compared with docs/sphinx/output.md
+  target_sources(check_cli_json PRIVATE ${PROJECT_SOURCE_DIR}/src/cli/trc_run_codes.F90)
   unset(_cli_json_workdir)
 
   # RI-CCSD(T) through the CLI: the flags, a TOML file, the summary and the JSON against pyscf's DF-CCSD(T),

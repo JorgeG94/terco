@@ -1724,6 +1724,7 @@ int trc_scf_history(trc_handle_t handle, int nrows, double* energy, double* delt
  * the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
  * orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
  * symmetric run was declined and ran in C1. Flags are 0 or 1.
+ * After trc_load_scf all are 0 except (9), which the file restores.
  */
 int trc_scf_events(trc_handle_t handle, int* events);
 
@@ -1733,6 +1734,8 @@ int trc_scf_events(trc_handle_t handle, int* events);
  * build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
  * RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
  * builds of the main loop, (8) an effective core potential is attached.
+ * After trc_load_scf, (1)-(4) and (7) are 0; (5), (6) and (8) describe the handle's setup (the auxiliary basis
+ * sets and the ECP set before the load), not the file's run.
  */
 int trc_diagnostics(trc_handle_t handle, int* values);
 

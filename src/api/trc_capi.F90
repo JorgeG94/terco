@@ -237,6 +237,7 @@ module trc_capi
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
                             trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
    use trc_xc_batch, only: trc_xc_grid_t
+   use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_constants, only: BOHR_TO_ANGSTROM, HARTREE_TO_EV, HARTREE_TO_KCALMOL, AMU_TO_ME, KB_SI, NA_SI
    use trc_sym_geom, only: trc_sym_geom_t, sym_geom_detect
    use trc_sym_ao, only: sym_ao_build, sym_ao_atom_classes
@@ -5999,6 +6000,9 @@ contains
       type(trc_xc_functional_t) :: func_policy
       type(trc_decontract_options_t) :: policy
       type(trc_xc_grid_t) :: xg
+      type(dft_grid_t) :: mgrid
+      type(dft_grid_options_t) :: gopts
+      type(error_t) :: gerr
       type(trc_cphf_options_t) :: copts
       type(trc_cphf_result_t) :: cres
       logical :: have_func
@@ -6095,15 +6099,21 @@ contains
             call eri%release()
             return
          end if
-         if (.not. allocated(cx%res%grid_w)) then
-            ! A result read with trc_load_scf has no grid; CPKS integrates over the SCF's own.
-            cx%message = "trc_run_polarizability: a Kohn-Sham result loaded from a file has no grid; run the SCF"
-            status = TRC_ERR_STATE
-            call pl%release()
-            call eri%release()
-            return
+         if (allocated(cx%res%grid_w)) then
+            call xg%build(size(cx%res%grid_w), cx%res%grid_r, cx%res%grid_w, cx%bb%b, max_pts=cx%opts%grid_max_pts)
+         else
+            ! A result read with trc_load_scf has no grid of its own: regenerate the SCF's from the settings
+            gopts%angular_rotation = cx%opts%grid_rotation
+            call dft_grid_build(cx%bb%b%at_r, cx%bb%b%at_elem, mgrid, gerr, level=cx%opts%grid_level, options=gopts)
+            if (gerr%has_error()) then
+               cx%message = "trc_run_polarizability: "//gerr%get_message()
+               status = TRC_ERR_STATE
+               call pl%release()
+               call eri%release()
+               return
+            end if
+            call xg%build_from_grid(mgrid, cx%bb%b, max_pts=cx%opts%grid_max_pts)
          end if
-         call xg%build(size(cx%res%grid_w), cx%res%grid_r, cx%res%grid_w, cx%bb%b, max_pts=cx%opts%grid_max_pts)
          call xg%to_device()
          call trc_scf_polarizability_rks(cx%bb%b, pl, eri, xg, func, cx%nalpha, cx%bb%cmo(:, :, 1), &
                                          cx%bb%eps(:, 1), cx%res%dmat(:, :, 1), cx%alpha, copts, cres, cx%la)
@@ -8109,6 +8119,7 @@ contains
       !! the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
       !! orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
       !! symmetric run was declined and ran in C1. Flags are 0 or 1.
+      !! After trc_load_scf all are 0 except (9), which the file restores.
       type(c_ptr), value :: handle
       integer(c_int), intent(out) :: events(*)
       integer(c_int) :: status
@@ -8138,6 +8149,8 @@ contains
       !! build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
       !! RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
       !! builds of the main loop, (8) an effective core potential is attached.
+      !! After trc_load_scf, (1)-(4) and (7) are 0; (5), (6) and (8) describe the handle's setup (the auxiliary basis
+      !! sets and the ECP set before the load), not the file's run.
       type(c_ptr), value :: handle
       integer(c_int), intent(out) :: values(*)
       integer(c_int) :: status

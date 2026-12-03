@@ -10,7 +10,8 @@ module check_capi_scf_record_suite
    use trc_test_basis, only: read_xyz
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_method, &
                                trc_set_convergence, trc_run_scf, trc_save_scf, trc_load_scf, trc_nelec_grid, &
-                               trc_scf_history_size, trc_scf_events, trc_diagnostics, TRC_OK, TRC_SCF_NEVENTS, &
+                               trc_scf_history_size, trc_scf_events, trc_diagnostics, trc_set_force_cartesian, trc_run_polarizability, &
+                               trc_polarizability, TRC_OK, TRC_SCF_NEVENTS, &
                                TRC_NDIAGNOSTICS
    implicit none
    private
@@ -33,11 +34,12 @@ contains
       integer, allocatable :: zint(:)
       real(dp), allocatable :: at_r(:, :)
       integer(c_int) :: rc, nrows, events(TRC_SCF_NEVENTS), diag(TRC_NDIAGNOSTICS)
-      real(c_double) :: nel_run, nel_loaded
+      real(c_double) :: nel_run, nel_loaded, alpha_run(9), alpha_loaded(9)
       call read_xyz('water.xyz', natm, zint, at_r)
       rc = trc_create(h)
       if (rc == TRC_OK) rc = trc_set_molecule(h, int(natm, c_int), real(zint, c_double), reshape(at_r, [3*natm]), &
                                               0_c_int, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_force_cartesian(h, 1_c_int)
       if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/6-31g.json'//c_null_char)
       if (rc == TRC_OK) rc = trc_set_method(h, 'pbe'//c_null_char, 2_c_int)
       if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-8_c_double, 1.0e-6_c_double, 100_c_int, 10_c_int)
@@ -54,6 +56,10 @@ contains
       if (allocated(error)) return
       rc = trc_nelec_grid(h, nel_run)
       call check(error, rc == TRC_OK .and. abs(nel_run - 10.0_c_double) < 1.0e-3_c_double, "the grid does not hold ten electrons")
+      if (allocated(error)) return
+      rc = trc_run_polarizability(h)
+      if (rc == TRC_OK) rc = trc_polarizability(h, alpha_run)
+      call check(error, rc == TRC_OK, "the polarizability of the run failed, status "//to_string(int(rc)))
       if (allocated(error)) return
       rc = trc_save_scf(h, SAVE_FILE//c_null_char)
       if (rc == TRC_OK) rc = trc_load_scf(h, SAVE_FILE//c_null_char)
@@ -75,6 +81,14 @@ contains
          call check(error, rc == TRC_OK .and. abs(nel_loaded - nel_run) < 1.0e-12_c_double, &
                     "the loaded result does not carry the electron count the file stores")
       end if
+      ! CPKS over a loaded Kohn-Sham result regenerates the grid from the settings: the same tensor as after the run
+      if (.not. allocated(error)) then
+         rc = trc_run_polarizability(h)
+         if (rc == TRC_OK) rc = trc_polarizability(h, alpha_loaded)
+         call check(error, rc == TRC_OK, "the polarizability after the load failed, status "//to_string(int(rc)))
+      end if
+      if (.not. allocated(error)) call check(error, maxval(abs(alpha_loaded - alpha_run)) < 1.0e-6_c_double, &
+                                             "the polarizability after the load differs from the run's")
       rc = trc_destroy(h)
       open (newunit=u, file=SAVE_FILE, status="old", iostat=ios)
       if (ios == 0) close (u, status="delete")

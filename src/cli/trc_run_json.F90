@@ -180,7 +180,13 @@ contains
       call json%add(cobj, "iterations", int(r%niter))
       call json%add(cobj, "restarted from file", len(r%restart) > 0)
       if (r%nhist > 0) then
-         call json%add(cobj, "final energy change", r%hist_delta_e(r%nhist))
+         ! A second-order run that stops on a rejected step ends in a row of change 0: report the last step that moved
+         ! the energy, so a stalled run does not read as zero change.
+         k = r%nhist
+         do while (k > 1 .and. r%hist_delta_e(k) == 0.0_dp)
+            k = k - 1
+         end do
+         call json%add(cobj, "final energy change", r%hist_delta_e(k))
          call json%add(cobj, "final commutator norm", r%hist_commutator(r%nhist))
          call json%create_object(hobj, "history")
          call json%add(hobj, "energy", r%hist_energy)

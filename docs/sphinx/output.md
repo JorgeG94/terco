@@ -245,18 +245,18 @@ significant digits.
 
 | code | meaning |
 |---|---|
-| `invalid_input` | an option or its value was refused before the run started (the default of the `input` stage) |
+| `invalid_input` | an option or value was refused before the run started (the default at stage input) |
 | `run_failed` | a failure after the input was accepted that has no more specific code |
 | `invalid_option` | the command line could not be parsed: an unknown option or a missing value |
 | `invalid_input_file` | the TOML input file could not be read or holds an invalid key |
 | `no_geometry` | no geometry file was given |
-| `impossible_electron_count` | the charge and `--uhf` do not fit the molecule's electron count |
-| `unknown_guess` | `--guess` names no initial guess |
+| `impossible_electron_count` | the charge and --uhf do not fit the molecule's electron count |
+| `unknown_guess` | --guess names no initial guess |
 | `optimization_failed` | the geometry optimiser failed (not merely unconverged) |
-| `bad_argument` | the library refused an argument (`TRC_ERR_BADARG`) |
+| `bad_argument` | the library refused an argument (TRC_ERR_BADARG) |
 | `unsupported` | the library or the input check refused a combination that is not implemented |
-| `invalid_state` | the library call came in the wrong order (`TRC_ERR_STATE`) |
-| `scf_not_converged` | a step that needs a converged SCF found none (`TRC_ERR_NOCONV`) |
+| `invalid_state` | the library call came in the wrong order (TRC_ERR_STATE) |
+| `scf_not_converged` | a step that needs a converged SCF found none (TRC_ERR_NOCONV) |
 | `library_error` | any other library error |
 
 `"stage"` says what the run was doing:
@@ -266,7 +266,7 @@ significant digits.
 | `input` | reading and checking the command line, the TOML file and the geometry |
 | `setup` | handing the molecule, basis and settings to the library |
 | `scf` | the SCF |
-| `rimp2` | the RI-MP2 correlation energy |
+| `rimp2` | the RI-MP2 correlation energy, including reading it back after the gradient |
 | `ccsd` | RI-CCSD and (T) |
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
@@ -278,7 +278,7 @@ significant digits.
 
 A run with an SCF result adds `"orbital energies"` and `"orbital occupations"` (`"beta orbital energies"` and
 `"beta orbital occupations"` for an unrestricted run), `"grid electron count"` (Kohn-Sham: what the grid integrated the
-density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"`, `"final
+density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"` (the last step that moved the energy, so a second-order run that stopped on a rejected step does not read as 0), `"final
 commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"`, `"density rms
 change"` (-1 on a second-order step; a second-order step that was rejected is a row with `"energy change"` 0, the energy having stayed), `"commutator norm"` (the Frobenius norm of FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
 `gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm

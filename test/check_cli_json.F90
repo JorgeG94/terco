@@ -30,6 +30,7 @@ module check_cli_json_suite
    use json_module, only: json_file
    use testdrive, only: new_unittest, unittest_type, error_type, test_failed, check
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
+   use trc_run_codes, only: RUN_ERROR_CODES, RUN_STAGES
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_int, ref_read_matrix
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
@@ -683,27 +684,33 @@ contains
       call terco('water.xyz -b basis_sets/6-31g.json --func pbe --hessian --iterations 1 --no-grad-grid-response', 'hessgrid', rc)
       call check(error, index(slurp(work_dir//'/hessgrid.out'), 'not the derivative of the energy') > 0, &
                  "no warning for the Pulay-only gradient under --hessian")
+      if (allocated(error)) return
+      ! RI-MP2 over a Kohn-Sham reference under --hessian: its gradient differentiates the grid, so "no effect", not
+      ! the Pulay-only warning
+      call terco('water.xyz -b basis_sets/6-31g.json --aux basis_sets/cc-pvdz-rifit.json --func pbe --rimp2 --hessian '// &
+                 '--iterations 1 --no-grad-grid-response', 'rimp2hess', rc)
+      out = slurp(work_dir//'/rimp2hess.out')
+      call check(error, index(out, 'has no effect on the RI-MP2/double-hybrid gradient') > 0, "no 'no effect' warning")
+      if (allocated(error)) return
+      call check(error, index(out, 'not the derivative of the energy') == 0, "the false Pulay-only warning is printed")
    end subroutine test_grad_grid_response_scope
 
    subroutine test_docs_list_codes(error)
-      !! docs/sphinx/output.md has one line for each error code and stage (trc_run's RUN_ERROR_CODES / RUN_STAGES).
+      !! docs/sphinx/output.md has one row, with the same meaning, for every code and stage in trc_run_codes' tables.
       type(error_type), allocatable, intent(out) :: error
       character(len=:), allocatable :: text
-      character(len=26), parameter :: codes(13) = [character(len=26) :: "invalid_input", "run_failed", "invalid_option", &
-         "invalid_input_file", "no_geometry", "impossible_electron_count", "unknown_guess", "optimization_failed", &
-         "bad_argument", "unsupported", "invalid_state", "scf_not_converged", "library_error"]
-      character(len=16), parameter :: stages(12) = [character(len=16) :: "input", "setup", "scf", "rimp2", "ccsd", "tddft", &
-         "gradient", "polarizability", "hessian", "optimization", "analysis", "output"]
       integer :: i
       text = slurp('../docs/sphinx/output.md')
       call check(error, len(text) > 0, "cannot read docs/sphinx/output.md")
       if (allocated(error)) return
-      do i = 1, size(codes)
-         call check(error, index(text, '| `'//trim(codes(i))//'` |') > 0, "error code "//trim(codes(i))//" is not documented")
+      do i = 1, size(RUN_ERROR_CODES)
+         call check(error, index(text, '| `'//trim(RUN_ERROR_CODES(i)%name)//'` | '//trim(RUN_ERROR_CODES(i)%meaning)//' |') > 0, &
+                    "error code "//trim(RUN_ERROR_CODES(i)%name)//" is not documented with its meaning")
          if (allocated(error)) return
       end do
-      do i = 1, size(stages)
-         call check(error, index(text, '| `'//trim(stages(i))//'` |') > 0, "stage "//trim(stages(i))//" is not documented")
+      do i = 1, size(RUN_STAGES)
+         call check(error, index(text, '| `'//trim(RUN_STAGES(i)%name)//'` | '//trim(RUN_STAGES(i)%meaning)//' |') > 0, &
+                    "stage "//trim(RUN_STAGES(i)%name)//" is not documented with its meaning")
          if (allocated(error)) return
       end do
    end subroutine test_docs_list_codes
