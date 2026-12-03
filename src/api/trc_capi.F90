@@ -7356,6 +7356,12 @@ contains
       ! the --df path makes the same call for the same reason and a later trc_run_scf grows the limit again on
       ! its own first four-centre launch, after state%release() has returned the memory. A no-op on the host.
       call trc_release_local_mem_reservation()
+      ! The SCF's density-fitting object (B packed, the K blocks and their workspace) is not read by anything
+      ! below: the solver fits its own (ij|P), (ia|P), (ab|P) over `cx%ab`. Kept, it is device memory the
+      ! amplitudes cannot have -- 16 GB at (H2O)6 aug-cc-pVQZ, which with it resident refuses the W scratch.
+      ! Clearing `df_fit_ok` makes a later trc_run_scf fit again, as a new basis or molecule already does.
+      if (cx%df_fit_ok) call cx%dfjk%release()
+      cx%df_fit_ok = .false.
       call pl%build(cx%bb%b, cx%opts%eri_thresh)
       call pl%to_device()
       ! cx%res%cmo/eps are at the SCF's own space, the spherical count for a
@@ -7454,6 +7460,16 @@ contains
       !! takes), and trc_run_hessian and trc_run_polarizability refuse. When
       !! the gradient can follow, the converged amplitudes (o v + o^2 v^2
       !! doubles) stay in host memory until the result is dropped.
+      !!
+      !! On a handle with trc_set_df the call releases the SCF's density fit
+      !! before the solve, converged or not (the solver fits its own integrals
+      !! and the amplitudes need that device memory: 16 GB at (H2O)6
+      !! aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
+      !! trc_run_tddft returns TRC_ERR_STATE, and trc_run_rimp2 fits its own
+      !! integrals where it would have reused the SCF's (the same energy). The
+      !! RI-CCSD gradient does not use the fit; where no RI-CCSD result is held
+      !! (the run did not converge), a trc_run_gradient that needs the fit
+      !! returns TRC_ERR_STATE until then.
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx

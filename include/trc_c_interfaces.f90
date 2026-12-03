@@ -1952,6 +1952,16 @@ module trc_c_interfaces
          !! takes), and trc_run_hessian and trc_run_polarizability refuse. When
          !! the gradient can follow, the converged amplitudes (o v + o^2 v^2
          !! doubles) stay in host memory until the result is dropped.
+         !!
+         !! On a handle with trc_set_df the call releases the SCF's density fit
+         !! before the solve, converged or not (the solver fits its own integrals
+         !! and the amplitudes need that device memory: 16 GB at (H2O)6
+         !! aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
+         !! trc_run_tddft returns TRC_ERR_STATE, and trc_run_rimp2 fits its own
+         !! integrals where it would have reused the SCF's (the same energy). The
+         !! RI-CCSD gradient does not use the fit; where no RI-CCSD result is held
+         !! (the run did not converge), a trc_run_gradient that needs the fit
+         !! returns TRC_ERR_STATE until then.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle

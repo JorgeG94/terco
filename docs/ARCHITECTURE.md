@@ -517,6 +517,7 @@ with the (T) code):
 | `trc_rccsd_diis` | DIIS on the amplitudes (full, packed, host history) and the measure of a step |
 | `trc_rccsd_share` | the cut of the ladder's virtual index over the ranks |
 | `trc_rccsd_dist` | the top of an iteration on every rank, and what a follower rank does |
+| `trc_rccsd_report` | the work, rate and per-GPU arithmetic of the multi-rank report lines |
 | `trc_rccsd_driver` | the iteration, the convergence test and the handle the (T) step reuses |
 | `trc_rccsd_triples_dev` | (T) on the device over virtual triples (the tiled routine) |
 | `trc_rccsd_triples_ijk` | (T) on the device over occupied triples (the default device routine) |
