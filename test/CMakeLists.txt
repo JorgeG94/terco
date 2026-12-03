@@ -160,6 +160,11 @@ target_link_libraries(check_exchange_screen PRIVATE test-drive::test-drive)
 terco_add_check(check_si check_si.F90)
 target_link_libraries(check_si PRIVATE test-drive::test-drive)
 
+# The work, rate and per-GPU arithmetic of the multi-rank RI-CCSD(T) report (src/post_hf/ccsd/trc_rccsd_report.F90):
+# the job's work is the sum over every rank, not rank 0's.
+terco_add_check(check_rccsd_report check_rccsd_report.F90)
+target_link_libraries(check_rccsd_report PRIVATE test-drive::test-drive)
+
 # The fitted integral blocks of RI-CCSD(T) (src/post_hf/ccsd/trc_rccsd_ints.F90)
 # against pyscf's DF-RCCSD integrals, as sign-invariant dipole probes of each
 # block (test/pyscf_refs/rccsd_ints_*.ref, generate.py's gen_rccsd_ints), plus
@@ -201,7 +206,8 @@ set_tests_properties(terco/check_rccsd_ladder PROPERTIES SKIP_REGULAR_EXPRESSION
 
 # The ladder of an arbitrary o^2 v^2 tensor (rccsd_ladder_tensor, what the Lambda equations take of l2): a random
 # tensor without symmetry and a pair-symmetric one in every form, dressed and undressed, against host loops over b_vv
-# and b_ov; tau_symmetric refused outside the half form. No reference file.
+# and b_ov; tau_symmetric refused outside the half form; the dressing row of the step table (a follower records bt). No
+# reference file.
 terco_add_check(check_rccsd_ladder_tensor check_rccsd_ladder_tensor.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_ladder_tensor PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ladder_tensor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
@@ -237,6 +243,11 @@ set_tests_properties(
   terco/check_rccsd_lambda_update_chunked
   PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
              "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2;TERCO_RCCSD_LADDER_D_CHUNK=1")
+
+# AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
+# form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
+terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)
+target_link_libraries(check_rccsd_ladder_select PRIVATE test-drive::test-drive)
 
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
 # _driver.F90) against pyscf's update_amps, the converged DF-CCSD energy and amplitudes of the same references,

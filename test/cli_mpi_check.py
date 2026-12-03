@@ -42,7 +42,7 @@
 # and np 3 to CC_TOL (measured 7e-15; the check prints the spread it finds), with the ladder of every iteration and the (T) shared. What
 # only a CLI run over ranks shows is checked too: rank 0's energy box says
 # "ladder and (T) shared by N ranks" (and a one-rank run does not), the step
-# table carries "rank 0 of N", the result is printed once; and the options
+# table carries "rank 0's share of N" ("rank 0 of 1" for one rank), the result is printed once; and the options
 # refused over ranks (an explicit reference or tiled (T) routine, rejected by
 # the CLI before any work; an explicit assembled ladder, refused by the
 # library after the SCF on every rank) end the whole run with a non-zero exit
@@ -164,6 +164,46 @@ def exc_energy(out):
     return float(m.group(1)) if m else None
 
 
+SI_SCALE = {"": 1.0, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18}
+FLOP = r"([0-9.]+) ([kMGTPE]?)FLOP at"
+CCSD_RANK_RE = re.compile(r"^\s*rccsd: rank (\d+): .*; " + FLOP, re.M)
+CCSD_JOB_RE = re.compile(r"^\s*rccsd: all (\d+) ranks: .* s wall, " + FLOP, re.M)
+TRIPLES_RANK_RE = re.compile(r"^\s+rank (\d+): \d+ triples, .* s, " + FLOP, re.M)
+TRIPLES_JOB_RE = re.compile(r"^\s+all (\d+) ranks: .* s wall, " + FLOP, re.M)
+
+
+def flop_count(num, prefix):
+    return float(num)*SI_SCALE[prefix]
+
+
+def check_work_lines(out, np, what, rank_re, job_re):
+    """The per-rank work of a multi-rank report and the job's: every one of the np ranks printed a positive work
+    (a follower that gathered 0, or a slice of the wrong row, shows as 0 or as a repeat of rank 0), and the job's is
+    their sum, to the two decimals the SI printing keeps (0.5 % of the smallest term at worst, 1 % allowed)."""
+    ok = True
+    ranks = {int(r): flop_count(n, u) for r, n, u in rank_re.findall(out)}
+    jobs = [(int(r), flop_count(n, u)) for r, n, u in job_re.findall(out)]
+    if np == 1:
+        if jobs:
+            print(f"cli_mpi_check: RI-CCSD(T) np1: {what} printed a job line on one rank")
+            ok = False
+        return ok
+    if sorted(ranks) != list(range(np)):
+        print(f"cli_mpi_check: RI-CCSD(T) np{np}: {what} has work lines for ranks {sorted(ranks)}, not 0..{np - 1}")
+        return False
+    if any(v <= 0.0 for v in ranks.values()):
+        print(f"cli_mpi_check: RI-CCSD(T) np{np}: {what} has a rank with no work: {ranks}")
+        ok = False
+    if len(jobs) != 1 or jobs[0][0] != np:
+        print(f"cli_mpi_check: RI-CCSD(T) np{np}: {what} has no single job line over {np} ranks ({jobs})")
+        return False
+    total = sum(ranks.values())
+    if abs(jobs[0][1] - total) > 0.01*total:
+        print(f"cli_mpi_check: RI-CCSD(T) np{np}: {what} job work {jobs[0][1]:.4e} is not the sum {total:.4e} of its ranks")
+        ok = False
+    return ok
+
+
 def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
     ok = True
     res = {}
@@ -189,10 +229,12 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the note '{shared}' is "
                       f"{'missing' if np > 1 else 'printed on one rank'}")
                 ok = False
-            table = f"rank 0 of {np}"
+            table = f"rank 0's share of {np}" if np > 1 else "rank 0 of 1"
             if table not in p.stdout:
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the step table does not say '{table}'")
                 ok = False
+            ok = check_work_lines(p.stdout, np, "the CCSD report", CCSD_RANK_RE, CCSD_JOB_RE) and ok
+            ok = check_work_lines(p.stdout, np, "the (T) report", TRIPLES_RANK_RE, TRIPLES_JOB_RE) and ok
             if np > 1 and "amplitudes to ranks" not in p.stdout:
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the step table has no transfer rows")
                 ok = False

@@ -416,7 +416,7 @@ contains
       call scratch_free(this)
    end subroutine scratch_release
 
-   subroutine rccsd_triples_ijk_run(ints, amps, e_t, status, opts, seconds, triple_energies)
+   subroutine rccsd_triples_ijk_run(ints, amps, e_t, status, opts, seconds, triple_energies, flops)
       !! ---------------------------------------------------------------------
       !! the entry points
       !! ---------------------------------------------------------------------
@@ -434,6 +434,7 @@ contains
       type(trc_rccsd_triples_dev_options_t), intent(in), optional :: opts
       real(dp), intent(out), optional :: seconds  !! device wall seconds of the whole call
       real(dp), intent(out), allocatable, optional :: triple_energies(:)
+      real(dp), intent(out), optional :: flops  !! the GEMM flops this call counted (wide and per-array, as the verbose table)
 
       type(trc_rccsd_triples_dev_options_t) :: o
       type(trc_rccsd_triples_ijk_scratch_t) :: ts
@@ -442,6 +443,7 @@ contains
 
       e_t = 0.0_dp
       if (present(seconds)) seconds = 0.0_dp
+      if (present(flops)) flops = 0.0_dp
       if (present(opts)) o = opts
       call la%init(1)
       call clock%start()
@@ -452,6 +454,7 @@ contains
          call rccsd_triples_ijk_run_scratch(ints, amps, ts, la, e_t, status, triple_energies)
          call la%sync()
          if (present(seconds)) seconds = clock%get_elapsed_time()
+         if (present(flops)) flops = ts%flops_wide + ts%flops_per
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if
       call ts%release()
