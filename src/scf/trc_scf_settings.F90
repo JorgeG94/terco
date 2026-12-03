@@ -27,6 +27,12 @@ module trc_scf_settings
    implicit none
    integer, parameter :: ROTATION_SIZE = 9
    !! A 3x3 rotation stored in column order (see the rotation components below).
+   integer, parameter :: HIST_MODE_PLAIN = 0, HIST_MODE_CDIIS = 1, HIST_MODE_ADIIS = 2, HIST_MODE_GDM_HANDOVER = 3, &
+                         HIST_MODE_GDM = 4, HIST_MODE_SOSCF = 5
+   !! What stepped the orbitals on an iteration of `trc_scf_result_t%hist_mode`: the plain (damped) diagonalisation,
+   !! CDIIS, ADIIS, the diagonalisation GDM hands over from, a GDM step, a second-order (`--soscf`) step.
+   integer, parameter :: HIST_FLAG_INCREMENTAL = 1, HIST_FLAG_SHIFTED = 2, HIST_FLAG_MOM = 4
+   !! Bits of `hist_flags`: the Fock build was an increment, F carried the level shift, MOM followed the density.
    private
 
    public :: trc_scf_options_t, trc_scf_guess_t, trc_scf_result_t, trc_scf_timings_t, scf_settings_t, scf_settings_spin_rule
@@ -37,6 +43,8 @@ module trc_scf_settings
    ! private: nothing outside this module uses them.
    public :: DEFAULT_NLC_GRID_LEVEL
    public :: DEFAULT_SOSCF_START
+   public :: HIST_MODE_PLAIN, HIST_MODE_CDIIS, HIST_MODE_ADIIS, HIST_MODE_GDM_HANDOVER, HIST_MODE_GDM, HIST_MODE_SOSCF
+   public :: HIST_FLAG_INCREMENTAL, HIST_FLAG_SHIFTED, HIST_FLAG_MOM
    public :: DEFAULT_GDM_START, DEFAULT_GDM_MAX_ROTATION, DEFAULT_GDM_SLACK
 
    real(dp), parameter :: DEFAULT_SOSCF_START = 1.0e-2_dp
@@ -507,6 +515,23 @@ module trc_scf_settings
       !! Functions dropped by canonical orthogonalisation: S eigenvalues
       !! below `opts%lindep_thresh`. 0 for every compact basis; see
       !! `lindep_thresh` for why a diffuse one is different.
+      integer :: soscf_switch = 0
+      !! The DIIS iteration the second-order phase (`--soscf`) took over after; 0 when it never did.
+      integer :: mom_kept_max = 0
+      !! The most orbitals MOM held occupied above the aufbau set on any iteration (0 without `mom`).
+      integer :: n_history = 0
+      !! Rows of the iteration history below (the SCF's table, one row per iteration it printed, the
+      !! second-order phase's included); 0 for a result loaded from a file.
+      real(dp), allocatable :: hist_energy(:)       !! (n_history) total energy at the iteration
+      real(dp), allocatable :: hist_delta_e(:)
+      !! (n_history) energy minus the previous iteration's; the first row's is the first energy (the loop starts from 0)
+      real(dp), allocatable :: hist_rms_d(:)
+      !! (n_history) the table's RMS(D), sqrt(sum dD^2)/nao summed over both spins for UHF; -1 for a second-order step
+      real(dp), allocatable :: hist_commutator(:)
+      !! (n_history) sqrt(sum errv^2), errv = X^T (FDS - SDF) X summed over both spins for UHF: the DIIS error
+      !! `conv_diis` gates (`scf_fock_commutator_error`), not the AO-basis norm of FDS - SDF
+      integer, allocatable :: hist_mode(:)          !! (n_history) HIST_MODE_* above
+      integer, allocatable :: hist_flags(:)         !! (n_history) sum of HIST_FLAG_*: the iteration's Fock build/shift/MOM
       real(dp), allocatable :: dmat(:, :, :)   !! (nao, nao, nspin); restricted holds the total
       real(dp), allocatable :: cmo(:, :, :)    !! (nao, nao, nspin) orbitals
       real(dp), allocatable :: eps(:, :)       !! (nao, nspin) orbital energies
@@ -518,6 +543,7 @@ module trc_scf_settings
       character(len=256) :: message = ""
    contains
       procedure :: update => scf_result_update
+      procedure :: record => scf_result_record
    end type trc_scf_result_t
 
    type :: scf_settings_t
@@ -584,6 +610,51 @@ module trc_scf_settings
    end type scf_settings_t
 
 contains
+
+   subroutine scf_result_record(this, energy, delta_e, rms_d, commutator, mode, flags)
+      !!
+      !! Appends one row to the iteration history: what the SCF's own table printed for the
+      !! iteration, kept whether or not the run was talking. Grows by doubling; a plain
+      !! allocate and move_alloc rather than a reallocating assignment, which nvfortran
+      !! has miscompiled elsewhere in terco.
+      !!
+      class(trc_scf_result_t), intent(inout) :: this
+      real(dp), intent(in) :: energy, delta_e, rms_d, commutator
+      integer, intent(in) :: mode, flags
+      real(dp), allocatable :: rtmp(:)
+      integer, allocatable :: itmp(:)
+      integer :: cap
+      cap = 0
+      if (allocated(this%hist_energy)) cap = size(this%hist_energy)
+      if (this%n_history >= cap) then
+         cap = max(32, 2*cap)
+         allocate (rtmp(cap))
+         if (this%n_history > 0) rtmp(1:this%n_history) = this%hist_energy(1:this%n_history)
+         call move_alloc(rtmp, this%hist_energy)
+         allocate (rtmp(cap))
+         if (this%n_history > 0) rtmp(1:this%n_history) = this%hist_delta_e(1:this%n_history)
+         call move_alloc(rtmp, this%hist_delta_e)
+         allocate (rtmp(cap))
+         if (this%n_history > 0) rtmp(1:this%n_history) = this%hist_rms_d(1:this%n_history)
+         call move_alloc(rtmp, this%hist_rms_d)
+         allocate (rtmp(cap))
+         if (this%n_history > 0) rtmp(1:this%n_history) = this%hist_commutator(1:this%n_history)
+         call move_alloc(rtmp, this%hist_commutator)
+         allocate (itmp(cap))
+         if (this%n_history > 0) itmp(1:this%n_history) = this%hist_mode(1:this%n_history)
+         call move_alloc(itmp, this%hist_mode)
+         allocate (itmp(cap))
+         if (this%n_history > 0) itmp(1:this%n_history) = this%hist_flags(1:this%n_history)
+         call move_alloc(itmp, this%hist_flags)
+      end if
+      this%n_history = this%n_history + 1
+      this%hist_energy(this%n_history) = energy
+      this%hist_delta_e(this%n_history) = delta_e
+      this%hist_rms_d(this%n_history) = rms_d
+      this%hist_commutator(this%n_history) = commutator
+      this%hist_mode(this%n_history) = mode
+      this%hist_flags(this%n_history) = flags
+   end subroutine scf_result_record
 
    subroutine scf_result_update(this, energies, dmat)
       !!

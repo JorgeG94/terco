@@ -105,7 +105,8 @@ module trc_scf_driver
    use trc_linalg, only: trc_linalg_t
    use trc_scf_settings, only: trc_scf_options_t, trc_scf_guess_t, trc_scf_result_t, trc_scf_timings_t, scf_settings_t, &
                                scf_energies_t, &
-                               scf_settings_homo_lumo_gap
+                               scf_settings_homo_lumo_gap, HIST_MODE_PLAIN, HIST_MODE_CDIIS, HIST_MODE_ADIIS, &
+                               HIST_MODE_GDM_HANDOVER, HIST_MODE_GDM, HIST_FLAG_INCREMENTAL, HIST_FLAG_SHIFTED, HIST_FLAG_MOM
    use trc_scf_context, only: scf_ctx_t, scf_context_extras_t, scf_context_bcast_flat, trc_grid_cache_t, &
                               trc_pair_eri_cache_t, scf_context_project_density
    use trc_scf_state, only: scf_state_t, scf_timers_t
@@ -488,11 +489,13 @@ contains
          if (loop%leave) exit
          call scf_iteration_density(scf_config, scf_state, scf_result, loop, la, comm, drms)
          call scf_iteration_log(scf_config, loop, drms)
+         call scf_iteration_record(scf_result, loop, drms)
          call scf_iteration_decide(scf_config, scf_options, scf_result, loop)
          if (loop%leave) exit
       end do
       scf_result%n_increments = loop%incremental%n_increments
       scf_result%shift_dropped = loop%shift_guard%dropped
+      scf_result%soscf_switch = loop%soscf_switch_iteration
       if (loop%soscf_switch_iteration > 0 .and. .not. scf_result%converged) then
          ! The second-order phase after DIIS handed over (`--soscf`).
          call trc_scf_soscf_run(scf_basis, scf_context, scf_config, scf_state, scf_result, loop%energies, la, &
@@ -1015,6 +1018,35 @@ contains
                                                               " orbital(s) occupied above the aufbau set")
       end if
    end subroutine scf_iteration_log
+
+   subroutine scf_iteration_record(scf_result, loop, drms)
+      !! The iteration's row of the table, kept in the result whether or not the run logs it, with the
+      !! accelerator that stepped the orbitals and the Fock build, shift and MOM state of the iteration.
+      type(trc_scf_result_t), intent(inout) :: scf_result
+      type(scf_loop_t), intent(in) :: loop
+      real(dp), intent(in) :: drms
+      integer :: mode, flags
+      select case (loop%gdm_mode)
+      case (GDM_ITERATE)
+         mode = HIST_MODE_GDM
+      case (GDM_HANDOVER)
+         mode = HIST_MODE_GDM_HANDOVER
+      case default
+         if (loop%diis_on) then
+            mode = HIST_MODE_CDIIS
+         else if (loop%adiis_active) then
+            mode = HIST_MODE_ADIIS
+         else
+            mode = HIST_MODE_PLAIN
+         end if
+      end select
+      flags = 0
+      if (loop%incr_now) flags = flags + HIST_FLAG_INCREMENTAL
+      if (loop%shifted) flags = flags + HIST_FLAG_SHIFTED
+      if (loop%mom_active) flags = flags + HIST_FLAG_MOM
+      scf_result%mom_kept_max = max(scf_result%mom_kept_max, sum(loop%mom_swaps))
+      call scf_result%record(loop%energies%total, loop%energies%total - loop%eold, drms, loop%errmax, mode, flags)
+   end subroutine scf_iteration_record
 
    subroutine scf_iteration_decide(scf_config, scf_options, scf_result, loop)
       !! After the row: GDM's report and stop, the density dump, the
