@@ -1703,7 +1703,8 @@ set_tests_properties(terco/check_xc_grad_fd PROPERTIES LABELS LONG)
 # gate than check_xc_grad_fd's reconverged-SCF wB97X-V case.
 terco_add_check(check_vv10_grad_fixedd_fd check_vv10_grad_fixedd_fd.F90 NEEDS_BASIS)
 target_link_libraries(check_vv10_grad_fixedd_fd PRIVATE test-drive::test-drive)
-# LONG: the L2 (denser VV10 grid) cases and the second hydrogen, 263 s (host, ctest -j 10).
+# LONG: the L2 (denser VV10 grid) cases and the second hydrogen; the full four-case
+# run takes about 90 s (host, one thread).
 # check_vv10_grad_fixedd_fd_short runs the two L1 cases (RKS and UKS) on every PR.
 set_tests_properties(terco/check_vv10_grad_fixedd_fd PROPERTIES LABELS LONG)
 add_test(NAME terco/check_vv10_grad_fixedd_fd_short COMMAND check_vv10_grad_fixedd_fd short)
@@ -1741,7 +1742,7 @@ target_link_libraries(check_ao PRIVATE test-drive::test-drive)
 terco_add_check(check_xc_energy check_xc_energy.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_xc_energy PRIVATE test-drive::test-drive)
 # LONG: all 52 functionals, 246 s (host, ctest -j 10). check_xc_energy_short runs
-# eight of them on every PR, one per distinct composition path (see pr_names in
+# 11 of them on every PR, one per distinct composition path (see pr_names in
 # check_xc_energy.F90); the nightly run keeps the full list.
 set_tests_properties(terco/check_xc_energy PROPERTIES LABELS LONG)
 add_test(NAME terco/check_xc_energy_short COMMAND check_xc_energy short)

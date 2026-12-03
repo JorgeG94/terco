@@ -2,10 +2,12 @@ module check_vv10_grad_fixedd_fd_suite
    !!
    !! The VV10 gradient's own formula, isolated from the SCF entirely: a
    !! central finite difference of E_nlc[D] alone, with D the AO density
-   !! matrix of ONE PBE Roothaan iteration (a smooth density of S-orthonormal
-   !! orbitals; it need not be converged, being held fixed) held FIXED (not reconverged) while the basis and the
-   !! VV10 grid (points, weights, AND the Becke partition) are rebuilt at every
-   !! displaced geometry.
+   !! matrix after ONE PBE Roothaan iteration (`max_iteration = 1`, so the
+   !! SCF's damped mix, not an idempotent density) held FIXED (not
+   !! reconverged) while the basis and the VV10 grid (points, weights, AND
+   !! the Becke partition) are rebuilt at every displaced geometry. A fixed
+   !! D is all a finite difference of E_nlc[D] needs: the same D goes into
+   !! the energy and the analytic gradient, and it need not be converged.
    !!
    !! WHY THIS IS SHARPER THAN check_xc_grad_fd.F90's wB97X-V CASE. That
    !! program differences the FULLY RECONVERGED KS-DFT energy, so its finite
@@ -90,11 +92,11 @@ module check_vv10_grad_fixedd_fd_suite
    !! Richardson gate -- see run_case's own header comment on why this is
    !! allowed to be far tighter than check_xc_grad_fd.F90's reconverged-SCF
    !! case: there is no SCF noise left to absorb here. MEASURED (CPU,
-   !! gfortran): worst abs 5.50e-13 (L1), 5.08e-12 (L2) -- ~20x headroom
-   !! over the looser (L2) of the two, not a loosened gate (this case did
-   !! not exist before this branch).
+   !! gfortran, the one-iteration PBE density): worst abs 6.71e-13 (RKS L1),
+   !! 4.50e-12 (RKS L2) -- ~20x headroom over the looser (L2) of the two,
+   !! not a loosened gate (this case did not exist before this branch).
    real(dp), parameter :: INVTOL = 1.0e-14_dp
-   !! MEASURED: ~4e-17 at both levels -- ~250x headroom.
+   !! MEASURED: at most 1.7e-16 over the four cases -- ~60x headroom.
 
 contains
 
@@ -182,8 +184,8 @@ contains
       !! -- a discrete active-set change specific to that one step, not
       !! present at the smaller one, consistent in sign and scale with an
       !! O(1e-8) jump in a quantity this size. Richardson from 5e-4/2.5e-4
-      !! alone lands 5.08e-12 off the analytic value -- essentially the
-      !! FD/double-precision floor.
+      !! alone lands 4.50e-12 off the analytic value (one-iteration PBE D)
+      !! -- essentially the FD/double-precision floor.
 
       dev = trc_bind_device(0)
       call read_xyz(xyzfile, nat, at_z, r0)
@@ -226,11 +228,14 @@ contains
       worst_abs_h = 0.0_dp; worst_rel_h = 0.0_dp
       worst_abs_rich = 0.0_dp; worst_rel_rich = 0.0_dp
       ! The pull-request run differences atoms 1 and 2 only (the heavy atom and
-      ! one hydrogen, all three directions each). Atom 3 is covered by the
-      ! exact mirror symmetry y -> -y of water and NH2 (it is atom 2's image,
-      ! so its gradient is atom 2's with y flipped), not by the
-      ! translational-invariance check; differencing it adds 12 rebuilt grids
-      ! and no new term. The LONG run differences every atom.
+      ! one hydrogen, all three directions each). The analytic atom-3 column
+      ! is still pinned: E_nlc[D;R] is invariant under a rigid translation
+      ! (grid and basis move with the molecule), so the analytic sum over
+      ! atoms is gated at INVTOL below, and with atoms 1 and 2 matched to the
+      ! finite difference that fixes atom 3. (The y -> -y mirror relates the
+      ! TRUE atom-3 gradient to atom 2's; it does not check the analytic
+      ! column.) Differencing atom 3 adds 12 rebuilt grids and no new term.
+      ! The LONG run differences every atom.
       do a = 1, merge(2, nat, pr_only)
          do d = 1, 3
             rtmp = r0; rtmp(d, a) = r0(d, a) + H1
@@ -333,12 +338,13 @@ program check_vv10_grad_fixedd_fd
       else
          call run_selected(collect_vv10_grad_fixedd_fd, trim(arg), error_unit, stat)
       end if
-      if (stat > 0) error stop 1
+      ! run_selected sets stat negative for an unknown name: fail on that too.
+      if (stat /= 0) error stop 1
       stop
    end if
    ! Serial: every case builds device-resident objects and binds the device.
    call run_testsuite(collect_vv10_grad_fixedd_fd, error_unit, stat, parallel=.false.)
-   if (stat > 0) then
+   if (stat /= 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"
       error stop 1
    end if

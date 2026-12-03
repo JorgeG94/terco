@@ -821,7 +821,7 @@ program check_xc_grad_response
       call run_testsuite(collect_check_xc_grad_response, error_unit, stat, parallel=.false.)
    end if
    call release_cached()
-   if (stat > 0) then
+   if (stat /= 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"
       error stop 1
    end if
