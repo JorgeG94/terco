@@ -949,9 +949,9 @@ contains
          n = n + 1
       end do
       free1 = device_memory_free_bytes()
-      call global_logger%performance("   ECP gradient: "//to_string(n)//" probe launch(es) took "// &
-                                     to_string(max(free0 - free1, 0_int64)/1000000_int64)// &
-                                     " MB of device memory for the kernels' local memory")
+      call global_logger%verbose("   ECP gradient: "//to_string(n)//" probe launch(es) took "// &
+                                 to_string(max(free0 - free1, 0_int64)/1000000_int64)// &
+                                 " MB of device memory for the kernels' local memory")
    end subroutine ecp_grad_probe
 
    pure integer function ecp_grad_cheapest_atom(tk, natm_ecp, plain, gbra) result(best)
