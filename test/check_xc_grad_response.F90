@@ -36,7 +36,8 @@ module check_xc_grad_response_suite
    !!     symmetrisation of the input;
    !!  5. the refusals.
    !!
-   !! Argument: the functional name (svwn, pbe, b3lyp).
+   !! Arguments: the functional name (svwn, pbe, b3lyp) and, optionally, the name
+   !! of one test to run alone.
    !!
    use pic_types, only: dp, int64
    use testdrive, only: new_unittest, unittest_type, error_type, check
@@ -157,19 +158,37 @@ contains
       call cs%bas%to_device()
       cs%n = cs%bas%nao
       cs%nocc = nint(sum(real(cs%z, dp)))/2
-      opts%conv_energy = 1.0e-12_dp
-      opts%conv_density = 1.0e-11_dp
-      opts%conv_diis = 1.0e-11_dp
-      opts%max_iteration = 200
+      ! Water is converged: the density-step identities and the batch checks
+      ! run on it, and the identities' truncation error needs a relaxed
+      ! density (one Roothaan iteration from the guess misses TOL_IDENT at PBE
+      ! and B3LYP, 3.7e-8 and 2.8e-7). H2O2 enters the nuclear finite
+      ! differences alone, which hold D fixed and only need a smooth density
+      ! of S-orthonormal orbitals (one iteration, agreeing to 1e-11); its
+      ! SCF was 7.6 of the 24 s of that test.
+      if (trim(xyz) == "water.xyz") then
+         opts%max_iteration = 200
+         opts%conv_energy = 1.0e-12_dp
+         opts%conv_density = 1.0e-11_dp
+         opts%conv_diis = 1.0e-11_dp
+      else
+         opts%max_iteration = 1
+      end if
       opts%functional = trim(funcname_arg)
       opts%grid_level = 3
       call trc_scf_run(cs%bas, cs%nocc, cs%nocc, opts, res)
-      call check(error, res%converged, "SCF did not converge")
-      if (allocated(error)) return
+      if (opts%max_iteration > 1) then
+         call check(error, res%converged, "SCF did not converge")
+         if (allocated(error)) return
+      end if
       call check(error, xc_functional_by_name(trim(funcname_arg), cs%func), "unknown functional "//trim(funcname_arg))
       if (allocated(error)) return
-      cs%dmat = res%dmat(:, :, 1)
       cs%cmo = res%cmo(:, :, 1)
+      ! D from the same occupied orbitals P and T are built on, so D + t T of
+      ! the density-step identities stays the idempotent-plus-excitation
+      ! density the converged case was (the driver's own D is the damped
+      ! mix of an unconverged step).
+      allocate (cs%dmat(cs%n, cs%n))
+      cs%dmat(:, :) = 2.0_dp*matmul(cs%cmo(:, 1:cs%nocc), transpose(cs%cmo(:, 1:cs%nocc)))
       call dft_grid_build(cs%bas%at_r, cs%bas%at_elem, cs%grid, err, level=3)
       call check(error, .not. err%has_error(), "grid: "//err%get_message())
       if (allocated(error)) return
@@ -786,14 +805,21 @@ end module check_xc_grad_response_suite
 
 program check_xc_grad_response
    use, intrinsic :: iso_fortran_env, only: error_unit
-   use testdrive, only: run_testsuite
+   use testdrive, only: run_testsuite, run_selected
    use check_xc_grad_response_suite, only: collect_check_xc_grad_response, funcname_arg, release_cached
    implicit none
    integer :: stat
+   character(len=128) :: only
 
    if (command_argument_count() >= 1) call get_command_argument(1, funcname_arg)
    stat = 0
-   call run_testsuite(collect_check_xc_grad_response, error_unit, stat, parallel=.false.)
+   if (command_argument_count() >= 2) then
+      ! Second argument: run the one test of that name.
+      call get_command_argument(2, only)
+      call run_selected(collect_check_xc_grad_response, trim(only), error_unit, stat)
+   else
+      call run_testsuite(collect_check_xc_grad_response, error_unit, stat, parallel=.false.)
+   end if
    call release_cached()
    if (stat > 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"

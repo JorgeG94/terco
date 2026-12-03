@@ -67,7 +67,7 @@ module check_xc_energy_suite
                            ref_read_matrix3
    implicit none
    private
-   public :: collect_xc_energy
+   public :: collect_xc_energy, select_functionals
 
    ! The first 9 were here before the ExchCXX functional sweep; the other 9
    ! are a representative sample of it (a full 34 would roughly quadruple
@@ -103,6 +103,23 @@ module check_xc_energy_suite
                                                   "mn15l", "pkzb", "pw86b95", "r2scan50", "r2scanh", "revm06l", "revtpssh", &
                                                   "rscan", "scan0", "tpss0"]
 
+   character(len=8), parameter :: pr_names(8) = [character(len=8) :: &
+                                                  "svwn", "pbe", "b3lyp", "wb97x-v", "bhandh", "sogga11x", &
+                                                  "r2scan", "m06"]
+   !! The pull-request subset, one functional per distinct path through the
+   !! composition and potential assembly (the kernels themselves are checked
+   !! point by point against libxc in check_xc): LDA (two kernels), GGA, a
+   !! global hybrid, a range-separated hybrid with VV10's semilocal part, an
+   !! HF/LDA mix, libxc's "hybrid GGA X" class, a pure meta-GGA and a hybrid
+   !! meta-GGA with tau and its potential term. The other 44 run in the
+   !! LONG (nightly) registration; the reference still carries all 52 so
+   !! the two registrations read the same file.
+
+   logical :: active(NFUNC) = .true.
+   !! Which functionals this run computes and checks (select_functionals).
+   !! The probe and the reference are always read in full, in order; an
+   !! inactive functional is only skipped, never reordered.
+
    logical :: computed = .false.
    !! run_all() has run exactly once -- see ensure_computed. The shared
    !! pass is lazy and unsynchronised, which is why every suite built this
@@ -123,7 +140,40 @@ module check_xc_energy_suite
 
 contains
 
+   subroutine select_functionals(arg)
+      !! `arg` = '' (all 52), 'short' (the pull-request subset) or one
+      !! functional's name. An unknown name selects everything, so
+      !! run_selected can report it against the full list.
+      character(len=*), intent(in) :: arg
+      integer :: i
+      active = .true.
+      if (len_trim(arg) == 0) return
+      if (trim(arg) == 'short') then
+         do i = 1, NFUNC
+            active(i) = any(trim(names(i)) == pr_names)
+         end do
+      else if (any(trim(arg) == names)) then
+         do i = 1, NFUNC
+            active(i) = trim(names(i)) == trim(arg)
+         end do
+      end if
+   end subroutine select_functionals
+
    subroutine collect_xc_energy(testsuite)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      type(unittest_type), allocatable :: full(:)
+      integer :: i, k
+      call collect_all(full)
+      allocate (testsuite(count(active)))
+      k = 0
+      do i = 1, NFUNC
+         if (.not. active(i)) cycle
+         k = k + 1
+         testsuite(k) = full(i)
+      end do
+   end subroutine collect_xc_energy
+
+   subroutine collect_all(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest(trim(names(1)), case_01), &
@@ -179,7 +229,7 @@ contains
                   new_unittest(trim(names(51)), case_51), &
                   new_unittest(trim(names(52)), case_52) &
                 ]
-   end subroutine collect_xc_energy
+   end subroutine collect_all
 
    subroutine case_01(error)
       !! One wrapper per functional, each passing its own index into `names`:
@@ -592,8 +642,15 @@ contains
       call xg%build(grid%n_points, grid%coords, grid%weights, b, max_pts=256, tol=1.0e-10_dp)
       call xg%to_device()
 
-      open (newunit=unit, file='xc_probe.bin', access='stream', form='unformatted', status='replace')
-      write (unit) int(grid%n_points, int64), int(nao, int64), int(NFUNC, int64)
+      ! Only the full run leaves xc_probe.bin (generate.py's input); a subset run
+      ! writes the same records to a scratch file, so the pull-request and the
+      ! LONG registrations never race on one name under ctest -j.
+      if (all(active)) then
+         open (newunit=unit, file='xc_probe.bin', access='stream', form='unformatted', status='replace')
+      else
+         open (newunit=unit, access='stream', form='unformatted', status='scratch')
+      end if
+      write (unit) int(grid%n_points, int64), int(nao, int64), int(count(active), int64)
       write (unit) grid%coords
       write (unit) grid%weights
       write (unit) dmat
@@ -655,6 +712,7 @@ contains
             call ref_read_real(u, 'EXC_'//trim(names(ifn)), exc_ref)
             call ref_read_real(u, 'N_'//trim(names(ifn)), n_ref)
             call ref_read_matrix(u, 'VXC_'//trim(names(ifn)), nao, nao, vxc_ref)
+            if (.not. active(ifn)) cycle
             dv = maxval(abs(vxc_all(:, :, ifn) - vxc_ref))
             ok_rks_ref(ifn) = abs(exc_all(ifn) - exc_ref) < 1.0e-9_dp .and. &
                               abs(n_all(ifn) - n_ref) < 1.0e-9_dp .and. dv < 1.0e-9_dp
@@ -665,6 +723,7 @@ contains
             call ref_read_real(u, 'UEXC_'//trim(names(ifn)), exc_ref)
             call ref_read_real(u, 'UN_'//trim(names(ifn)), n_ref)
             call ref_read_matrix3(u, 'UVXC_'//trim(names(ifn)), nao, nao, 2, uvxc_ref)
+            if (.not. active(ifn)) cycle
             dv = maxval(abs(uvxc_all(:, :, :, ifn) - uvxc_ref))
             ok_uks_ref(ifn) = abs(uexc_all(ifn) - exc_ref) < 1.0e-9_dp .and. &
                               abs(un_all(ifn) - n_ref) < 1.0e-9_dp .and. dv < 1.0e-9_dp
@@ -690,6 +749,7 @@ contains
       nao = size(dmat, 1)
       allocate (vxc(nao, nao), vxc2(nao, nao))
       do ifn = 1, NFUNC
+         if (.not. active(ifn)) cycle
          if (.not. xc_functional_by_name(names(ifn), func)) &
             error stop "check_xc_energy: unknown functional "//trim(names(ifn))
          call trc_xc_rks(b, xg, func, dmat, vxc, xr)
@@ -704,7 +764,7 @@ contains
                           maxval(abs(vxc - vxc2)) < 1.0e-10_dp*maxval(abs(vxc))
          val_screen(ifn) = max(abs(exc - exc2)/abs(exc), maxval(abs(vxc - vxc2))/maxval(abs(vxc)))
          call note(ok_screen(ifn), trim(names(ifn))//": density screening vs none", val_screen(ifn))
-         if (ifn == 1) print '(a,i0,a,i0,a)', "  density screening skips ", nsk, " of ", xg%nbatch, " batches"
+         if (ifn == findloc(active, .true., dim=1)) print '(a,i0,a,i0,a)', "  density screening skips ", nsk, " of ", xg%nbatch, " batches"
          ! Chunk boundaries everywhere: one batch per chunk.
          call trc_xc_rks(b, xg, func, dmat, vxc2, xr, trc_xc_options(budget=1_int64))
          exc2 = xr%exc
@@ -743,6 +803,7 @@ contains
       nao = size(dmat, 1)
       allocate (vxc(nao, nao), vx2(nao, nao, 2), vx3(nao, nao, 2))
       do ifn = 1, NFUNC
+         if (.not. active(ifn)) cycle
          if (.not. xc_functional_by_name(names(ifn), func)) error stop 1
          call trc_xc_rks(b, xg, func, dmat, vxc, xr)
          exc = xr%exc
@@ -798,7 +859,7 @@ end module check_xc_energy_suite
 program check_xc_energy
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite, run_selected
-   use check_xc_energy_suite, only: collect_xc_energy
+   use check_xc_energy_suite, only: collect_xc_energy, select_functionals
    implicit none
    integer :: stat
    character(len=64) :: name
@@ -807,10 +868,17 @@ program check_xc_energy
    ! `computed` comment -- the shared setup/probe-write/reference-read runs
    ! once, lazily, and nothing guards it against two threads.
    if (command_argument_count() >= 1) then
-      ! One functional by name (e.g. `check_xc_energy pbe`); an unknown name
-      ! lists the available ones and fails.
+      ! `short`: the pull-request subset (the full list is the LONG registration).
+      ! Otherwise one functional by name (e.g. `check_xc_energy pbe`), which
+      ! computes only that functional; an unknown name lists the available
+      ! ones and fails.
       call get_command_argument(1, name)
-      call run_selected(collect_xc_energy, trim(name), error_unit, stat)
+      call select_functionals(trim(name))
+      if (trim(name) == 'short') then
+         call run_testsuite(collect_xc_energy, error_unit, stat, parallel=.false.)
+      else
+         call run_selected(collect_xc_energy, trim(name), error_unit, stat)
+      end if
    else
       call run_testsuite(collect_xc_energy, error_unit, stat, parallel=.false.)
    end if

@@ -1703,6 +1703,13 @@ set_tests_properties(terco/check_xc_grad_fd PROPERTIES LABELS LONG)
 # gate than check_xc_grad_fd's reconverged-SCF wB97X-V case.
 terco_add_check(check_vv10_grad_fixedd_fd check_vv10_grad_fixedd_fd.F90 NEEDS_BASIS)
 target_link_libraries(check_vv10_grad_fixedd_fd PRIVATE test-drive::test-drive)
+# LONG: the L2 (denser VV10 grid) cases and the second hydrogen, 263 s (host, ctest -j 10).
+# check_vv10_grad_fixedd_fd_short runs the two L1 cases (RKS and UKS) on every PR.
+set_tests_properties(terco/check_vv10_grad_fixedd_fd PROPERTIES LABELS LONG)
+add_test(NAME terco/check_vv10_grad_fixedd_fd_short COMMAND check_vv10_grad_fixedd_fd short)
+set_tests_properties(terco/check_vv10_grad_fixedd_fd_short PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 
 # trc_xc_grad's basis-function (Pulay) term ALONE, against a finite
 # difference that holds the grid itself fixed too -- no SCF, no grid
@@ -1733,6 +1740,14 @@ target_link_libraries(check_ao PRIVATE test-drive::test-drive)
 # UKS, against test/pyscf_refs/xc_energy.ref.
 terco_add_check(check_xc_energy check_xc_energy.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_xc_energy PRIVATE test-drive::test-drive)
+# LONG: all 52 functionals, 246 s (host, ctest -j 10). check_xc_energy_short runs
+# eight of them on every PR, one per distinct composition path (see pr_names in
+# check_xc_energy.F90); the nightly run keeps the full list.
+set_tests_properties(terco/check_xc_energy PROPERTIES LABELS LONG)
+add_test(NAME terco/check_xc_energy_short COMMAND check_xc_energy short)
+set_tests_properties(terco/check_xc_energy_short PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 
 # VV10's E_nlc and potential on the same grid and density, against
 # test/pyscf_refs/vv10.ref: water/6-31G* and water/cc-pVDZ (RKS), the OH
@@ -3330,6 +3345,12 @@ foreach(_f svwn pbe b3lyp)
   target_link_libraries(check_xc_grad_response_${_f} PRIVATE test-drive::test-drive)
   set_target_properties(check_xc_grad_response_${_f} PROPERTIES Fortran_MODULE_DIRECTORY
                         ${CMAKE_CURRENT_BINARY_DIR}/mod_check_xc_grad_response_${_f})
+  # b3lyp is LONG: its semilocal part runs the same GGA path as pbe (a different
+  # kernel mix, scaled by the exact-exchange fraction), at 31 s of the 100 s the
+  # three took on the host; svwn (no gradient part) and pbe run on every PR.
+  if(_f STREQUAL "b3lyp")
+    set_tests_properties(terco/check_xc_grad_response_${_f} PROPERTIES LABELS LONG)
+  endif()
 endforeach()
 
 #
