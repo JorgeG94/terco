@@ -126,7 +126,9 @@
 !              and the dressing's 2 o^3 v^3 MACs are not spent. bt is never formed whole: the passes take their two
 !              operands in BLOCKS and TILES of rows, each a copy of the rows of b_vv (rows (a,c) of one c, a fastest)
 !              dressed on arrival (`fill_rows`): `btd` holds the rows d of a block of `d_block` virtuals of the rank's
-!              d range, `ctile` the rows c of a tile of `c_tile` rows, from the block's first d to v, and a pass
+!              d range, `ctile` the rows c of a tile of `c_tile` rows, from the block's first d to v (where one tile holds the
+!              block's rows d, `btd` is neither allocated nor filled and the GEMM reads `ctile` for both operands:
+!              the untiled plan holds and dresses what the whole bt did), and a pass
 !              of the block meets each tile (the tile's rows c >= d0 of the pass, `c0_eff = max(c0, d0)`; the columns
 !              of different tiles are disjoint, so the tiles regroup the sum: round-off). Dressing a tile of part of the
 !              rows is one strided batched GEMM over P (m = v, n = rows, k = o: b_ov of that P is no v numbers from the
@@ -141,7 +143,8 @@
 !              symmetric path subtracts the X of the symmetrised tau, matching its passes).
 !                MACs  o v naux per dressed row (v rows of the block, v - d_lo + 1 of the tiles, per block) + o^4 v^2
 !                      + o^4 v + o^3 v^2 on top of the passes
-!                scratch  ctile v c_tile naux and btd v d_block naux (each at most 2^31 - 1 elements), ovov pack o^2 v^2,
+!                scratch  ctile v c_tile naux and, tiled only, btd v d_block naux (each at most 2^31 - 1 elements),
+!                         ovov pack o^2 v^2,
 !                         Y o^4, G o^3 v. The old v^2 naux array bt (or its in-place form, `bt_in_place`, retired) is gone.
 !              `rccsd_ladder_pp` (L) and `rccsd_ladder_dressing` (D) keep their own
 !              routes; the other forms build L + D as pp then dressing.
@@ -743,11 +746,20 @@ contains
          ncol = w2_columns(this%d_batch, this%c_tile, this%nv)
          bytes = bytes + 8_int64*(nv2*this%c_tile*this%d_batch + (nv2 + 2_int64*no2)*ncol + &
                                   no2*nv2 + no2*no2 + no2*no*nv)
-         bytes = bytes + 8_int64*nv*(int(this%c_tile, int64) + this%d_block)*this%naux
+         bytes = bytes + 8_int64*nv*(int(this%c_tile, int64) + btd_rows(this%c_tile, this%d_block, this%nv))*this%naux
       else
          bytes = bytes + 16_int64*no2*nv2*this%p_batch
       end if
    end function work_bytes
+
+   pure function btd_rows(c_tile, d_block, nv) result(rows)
+      !! Rows d held by `btd`: none when one tile covers every row c (c_tile >= v), as then the tile is the B operand
+      !! of every block; else d_block
+      integer, intent(in) :: c_tile, d_block, nv
+      integer :: rows
+
+      rows = merge(0, d_block, c_tile >= nv)
+   end function btd_rows
 
    subroutine allocate_work(this)
       !! The arrays of the plan in `this`, mapped to the device
@@ -772,8 +784,11 @@ contains
          allocate (this%cbuf(nv2*this%c_tile*this%d_batch), this%w2(nv2*ncol), this%taus(no2*ncol), this%taus2(no2*ncol))
          allocate (this%ovovp(no2*nv2), this%ymat(no2*no2), this%gmat(no2*no*nv))
          !$acc enter data create(this%cbuf, this%w2, this%taus, this%taus2, this%ovovp, this%ymat, this%gmat)
-         allocate (this%ctile(nv*this%c_tile*this%naux), this%btd(nv*this%d_block*this%naux))
-         !$acc enter data create(this%ctile, this%btd)
+         allocate (this%ctile(nv*this%c_tile*this%naux), this%btd(nv*btd_rows(this%c_tile, this%d_block, this%nv)*this%naux))
+         !$acc enter data create(this%ctile)
+         if (size(this%btd) > 0) then
+            !$acc enter data create(this%btd)
+         end if
       else
          allocate (this%gtau(no2*nv2*this%p_batch), this%gpack(no2*nv2*this%p_batch))
          !$acc enter data create(this%gtau, this%gpack)
@@ -833,7 +848,9 @@ contains
          deallocate (this%ctile)
       end if
       if (allocated(this%btd)) then
-         !$acc exit data delete(this%btd)
+         if (size(this%btd) > 0) then
+            !$acc exit data delete(this%btd)
+         end if
          deallocate (this%btd)
       end if
       if (allocated(this%ovovp)) then
@@ -1108,7 +1125,7 @@ contains
                       size(ls%ovovp, kind=int64) == no2*nv2 .and. &
                       size(ls%ymat, kind=int64) == no2*no2 .and. size(ls%gmat, kind=int64) == no2*no*ls%nv
          if (ok) ok = size(ls%ctile, kind=int64) == int(ls%nv, int64)*ls%c_tile*ls%naux .and. &
-                      size(ls%btd, kind=int64) == int(ls%nv, int64)*ls%d_block*ls%naux
+                      size(ls%btd, kind=int64) == int(ls%nv, int64)*btd_rows(ls%c_tile, ls%d_block, ls%nv)*ls%naux
       else
          ok = .false.
       end if
@@ -1263,6 +1280,7 @@ contains
       real(dp), intent(in), optional :: t1(ints%no, ints%nv)
 
       integer :: no, nv, naux, no2, nv2, b0, b1, nblk, d0, nd, c0t, c1, c0_eff, nct, ndt, ncol, nctile
+      logical :: one_tile
 
       no = ints%no
       nv = ints%nv
@@ -1276,7 +1294,11 @@ contains
       do while (b0 <= ls%d_hi)
          b1 = min(b0 + ls%d_block - 1, ls%d_hi)
          nblk = b1 - b0 + 1
-         call fill_rows(ints, ls, la, src, TILE_D, b0, nblk, t1)
+         ! One tile that holds the block's own rows d (it starts at b0 and reaches v) is also the B operand: btd is
+         ! neither filled nor dressed then, and the GEMM below reads ctile at the row offset of the d rows (A and B are
+         ! two read-only views of one array, C is cbuf), so the untiled plan costs what the whole bt did.
+         one_tile = ls%c_tile >= nv - b0 + 1
+         if (.not. one_tile) call fill_rows(ints, ls, la, src, TILE_D, b0, nblk, t1)
          ! The rows c of the block in tiles of c_tile from b0 (no row c < b0 pairs with a d of the block): the columns
          ! (c,d) of different tiles are disjoint and N sums over them, so the tiles only regroup the contraction
          ! (round-off). A pass of d0..d0+nd-1 meets the tile with the rows c >= d0 of it, and has no column for a d
@@ -1297,8 +1319,13 @@ contains
                ncol = int(tile_ncol(ndt, c0_eff, c1, d0))
                ! C((a,c'),(b,d')) = sum_P bt((a,c),P) bt((b,d),P), c = c0_eff..c1, d = d0..d0+ndt-1: the rows of the tile
                ! and of the block, each a contiguous row range of its buffer. The rows c < d are computed and dropped below.
-               call la%gemm("N", "T", nv*nct, nv*ndt, naux, 1.0_dp, ls%ctile(1 + (c0_eff - c0t)*nv), nv*nctile, &
-                            ls%btd(1 + (d0 - b0)*nv), nv*nblk, 0.0_dp, ls%cbuf, nv*nct)
+               if (one_tile) then
+                  call la%gemm("N", "T", nv*nct, nv*ndt, naux, 1.0_dp, ls%ctile(1 + (c0_eff - c0t)*nv), nv*nctile, &
+                               ls%ctile(1 + (d0 - c0t)*nv), nv*nctile, 0.0_dp, ls%cbuf, nv*nct)
+               else
+                  call la%gemm("N", "T", nv*nct, nv*ndt, naux, 1.0_dp, ls%ctile(1 + (c0_eff - c0t)*nv), nv*nctile, &
+                               ls%btd(1 + (d0 - b0)*nv), nv*nblk, 0.0_dp, ls%cbuf, nv*nct)
+               end if
                ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(nv*nct, nv*ndt, naux)
                call kernel_half_resort(nv, nct, ndt, c0_eff, d0, c1, ncol, ls%cbuf, ls%w2)
                if (tau_symmetric) then

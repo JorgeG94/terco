@@ -1244,10 +1244,9 @@ contains
          end if
       case (RCCSD_ST_DRESSING)
          if (form == RCCSD_LADDER_HALF) then
-            ! the dressed build: bt = b_vv - t1^T b_ov (v, v naux, o) formed by rows, once for the v rows d of the one
-            ! d block (the default plan) and once for the v rows c of its one tile, 2 v rows in all (2 (v, 2 v naux, o)),
-            ! Y = tau ovov^T (o^2, o^2, v^2), G = Y t1 (o^3, v, o), X_b = G_b t1 (o^2, v, o) for each of v values of b
-            f = 4*vv*vv*px*oo + 2*oo**4*vv**2 + 2*oo**4*vv + 2*oo**3*vv**2
+            ! the dressed build: bt = b_vv - t1^T b_ov (v, v naux, o), Y = tau ovov^T (o^2, o^2, v^2),
+            ! G = Y t1 (o^3, v, o), X_b = G_b t1 (o^2, v, o) for each of v values of b
+            f = 2*vv*vv*px*oo + 2*oo**4*vv**2 + 2*oo**4*vv + 2*oo**3*vv**2
          else
             ! Z and cmat per virtual, both halves, and the pack of each virtual batch from the factors,
             ! b_ov b_vv^T (o v, v nvb, naux), both halves: 4 o v^3 naux over the batches

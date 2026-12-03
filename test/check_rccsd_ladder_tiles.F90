@@ -16,6 +16,8 @@ module check_rccsd_ladder_tiles_suite
    !!               regroups the sum over (c,d)), on both tau paths, dressed and undressed
    !!   source      the host source (`ls%vv_source`: gather on the host, `update device` in column blocks) is the resident
    !!               source bit for bit at every plan above
+   !!               (one tile that holds the block's rows d is also the B operand: btd is then empty, so the untiled plan holds
+   !!               the v^2 naux the old bt did)
    !!   planner     the bytes the planner counts are the bytes the scratch allocates, array by array, and no tile or block
    !!               has more than 2^31 - 1 elements, at the plans above and at v 1002, naux 2300 on 80 GB
    !!
@@ -346,7 +348,15 @@ contains
             if (allocated(error)) return
             nv8 = nv
             call check(error, size(ls%ctile, kind=int64) == nv8*ls%c_tile*ls%naux .and. &
-                       size(ls%btd, kind=int64) == nv8*ls%d_block*ls%naux, "ctile is v c_tile naux and btd v d_block naux")
+                       size(ls%btd, kind=int64) == nv8*merge(0, ls%d_block, ls%c_tile >= nv)*ls%naux, &
+                       "ctile is v c_tile naux and btd v d_block naux, or empty when one tile covers every row c")
+            if (allocated(error)) return
+            ! the untiled plan costs what the whole bt did: v^2 naux for the dressed factor, no btd
+            if (ls%c_tile >= nv) then
+               call check(error, size(ls%btd) == 0 .and. size(ls%ctile, kind=int64) == nv8*nv*ls%naux, &
+                          "untiled: ctile alone holds the dressed factor ("//to_string(size(ls%ctile, kind=int64))// &
+                          " numbers), btd is empty")
+            end if
             if (allocated(error)) return
             call check(error, ls%d_block == merge(blocks(m), nv, blocks(m) > 0) .and. &
                        ls%c_tile == merge(tiles(k), nv, tiles(k) > 0), "the plan is the caller's, else the whole range")

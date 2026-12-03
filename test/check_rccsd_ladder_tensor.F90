@@ -347,8 +347,6 @@ contains
       !! The dressing row of the step table. A follower rank runs `rccsd_ladder_partial` and never the correction, so
       !! bt's GEMM (2 o v^2 naux flops) must be recorded by the partial itself: once per call, none for an empty
       !! share. On one rank, partial then correct add up to `ls%flops_dressing`, bt's plus the correction's.
-      !! bt is formed in tiles inside the passes: per block of d_block virtuals d, its rows d once (btd) and the rows c
-      !! from the block's first d to v once (ctile, whatever the tiling), each row one (v, 1, o) GEMM per auxiliary function.
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ladder_options_t) :: opts
       type(trc_rccsd_lscratch_t) :: ls
@@ -371,11 +369,11 @@ contains
       inter%tau = t
       !$acc update device(inter%tau)
       call tab%init("t", RCCSD_STEP_NAME)
+      bt_flops = rccsd_steps_gemm_flops(ints%nv, ints%nv*ints%naux, ints%no)
 
       ! a follower: a non-empty share, partial only
       ls%d_lo = 1
       ls%d_hi = max(1, ints%nv/2)
-      bt_flops = bt_flops_of(ls%d_lo, ls%d_hi)
       call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
       call check(error, .not. ls%status%has_error(), "partial: "//ls%status%get_message())
       if (allocated(error)) then
@@ -416,7 +414,6 @@ contains
       call tab%reset()
       ls%d_lo = 1
       ls%d_hi = ints%nv
-      bt_flops = bt_flops_of(ls%d_lo, ls%d_hi)
       call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
       call rccsd_ladder_correct(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
       call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == ls%flops_dressing, &
@@ -431,23 +428,6 @@ contains
       call cleanup()
 
    contains
-
-      function bt_flops_of(lo, hi) result(f)
-         !! the flops of the dressing GEMMs of the blocks of lo..hi, written from the rows each block dresses
-         integer, intent(in) :: lo, hi
-         integer(int64) :: f
-         integer :: b0, b1
-         integer(int64) :: rows
-
-         rows = 0
-         b0 = lo
-         do while (b0 <= hi)
-            b1 = min(b0 + ls%d_block - 1, hi)
-            rows = rows + (b1 - b0 + 1) + (ints%nv - b0 + 1)
-            b0 = b1 + 1
-         end do
-         f = 2_int64*ints%nv*rows*ints%no*ints%naux
-      end function bt_flops_of
 
       subroutine cleanup()
          call inter%release()
