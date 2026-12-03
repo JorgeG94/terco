@@ -102,7 +102,9 @@
 ! and parts alone, so every rank derives the same one. It is not contiguous c ranges: those would need a tile width per
 ! rank, and the width is what must be the same everywhere. Every part MUST use the same m and T (the owner table depends on
 ! m, the groups on T): `rccsd_triples_vtile_plan_widths` is the local plan, the caller takes the MIN over the ranks and
-! forces it through `virtual_tile` and `tile_triples` (trc_rccsd_triples, finish_ranks). A part stores the energy of each
+! forces it through `virtual_tile` and `tile_triples` (trc_rccsd_triples, finish_ranks). The route of RESIDENCY is agreed
+! first, as the plan depends on it: every rank streams unless every rank can read a mapped array (`vv_stream` = 1 forces
+! it on the others). A part stores the energy of each
 ! (triple, tile) it computed at its canonical position and zeros elsewhere; summing the matrices of all parts (each entry
 ! has one non-zero term: exact) and `rccsd_triples_vtile_canonical` give E(T) with the same bits as one part with the same
 ! m and T, as the tiles are added in ascending order in both. With parts above 1 the `e_t` and `triple_energies` a run
@@ -143,6 +145,9 @@ module trc_rccsd_triples_vtile
       !! What one `rccsd_triples_vtile_run` measured
       real(dp) :: seconds = 0.0_dp  !! device wall seconds of the whole call
       real(dp) :: flops = 0.0_dp    !! the GEMM flops the call counted
+      logical :: streamed = .false.      !! (vv|P) was read through the staging arrays (module header, RESIDENCY)
+      real(dp) :: bytes_sent = 0.0_dp    !! streamed route: bytes sent to the device
+      real(dp) :: seconds_send = 0.0_dp  !! streamed route: seconds in the host gathers and `update device`
    end type trc_rccsd_triples_vtile_stats_t
 
    type :: trc_rccsd_triples_vtile_scratch_t
@@ -596,7 +601,7 @@ contains
       type(trc_linalg_t) :: la
 
       e_t = 0.0_dp
-      if (present(stats)) stats = trc_rccsd_triples_vtile_stats_t(0.0_dp, 0.0_dp)
+      if (present(stats)) stats = trc_rccsd_triples_vtile_stats_t()
       if (present(opts)) o = opts
       call la%init(1)
       call clock%start()
@@ -609,6 +614,9 @@ contains
          if (present(stats)) then
             stats%seconds = clock%get_elapsed_time()
             stats%flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3 + ts%flops_hole
+            stats%streamed = ts%streamed
+            stats%bytes_sent = real(ts%bytes_sent, dp)
+            stats%seconds_send = ts%seconds_send
          end if
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if

@@ -75,13 +75,14 @@ module trc_rccsd_triples
    use pic_mpi_lib, only: comm_t, allreduce
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_stream, only: rccsd_stream_from_env
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_stats_t, rccsd_triples_vtile_run, &
-                                      rccsd_triples_vtile_plan_widths, &
+                                      rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
@@ -254,10 +255,11 @@ contains
          call status%set(ERROR_VALIDATION, trim(reason))
          return
       end if
-      ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine, which reads
-      ! the whole array on the device: after a check of the host memory, agreed over the ranks, and a refusal that names the
-      ! bytes. The host reference reads the window itself (`ints%fill_ovvv`).
-      if (state%ints%vv_store%is_open() .and. use_device(opts)) then
+      ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
+      ! whole array on the device (ijk, and the virtual-triple one): after a check of the host memory, agreed over the ranks,
+      ! and a refusal that names the bytes. The host reference reads the window itself (`ints%fill_ovvv`) and so does the
+      ! virtual-tiled routine, which streams what it needs from it: no private copy and no mapping for that one.
+      if (state%ints%vv_store%is_open() .and. use_device(opts) .and. .not. vtile_routine(opts)) then
          reason = ""
          hook = 0_int64
          if (present(opts)) hook = opts%host_avail_cap
@@ -426,10 +428,11 @@ contains
       type(trc_rccsd_triples_dev_options_t) :: dev
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
-      real(dp), allocatable :: tiles(:, :), buffer(:), share(:), load(:)
+      character(len=40) :: source
+      real(dp), allocatable :: tiles(:, :), buffer(:), share(:), load(:), sent(:)
       type(trc_rccsd_triples_vtile_stats_t) :: stats
       integer, allocatable :: owner(:)
-      integer(int32) :: widths(2)
+      integer(int32) :: widths(2), route(1)
       real(dp) :: e_local, seconds, e_t, flops
       integer :: rank, nranks, mtile, ncap, q
       logical :: failed
@@ -440,6 +443,12 @@ contains
       dev%parts = nranks
       dev%part = rank
       dev%verbose = .false.
+      ! every rank must read (vv|P) the same way too (the plan, and so the tile width, depends on the route): the streamed
+      ! route unless every rank can read a mapped array, agreed before the widths. A rank that streams from its private host
+      ! array or from the node's window needs no other rank's agreement to do so; the others stream with it
+      route(1) = merge(0_int32, 1_int32, rccsd_triples_vtile_streamed(state%ints, dev))
+      call rccsd_mpi_min_ints(opts%comm, route)
+      if (route(1) == 0) dev%vv_stream = 1
       ! every rank must tile the same way or tiles are lost or counted twice: the smallest width and group any rank's
       ! free device memory allows (a rank that cannot hold one virtual refuses in the run, below, for all)
       call rccsd_triples_vtile_plan_widths(state%ints, dev, mtile, ncap)
@@ -461,6 +470,11 @@ contains
       buffer = reshape(tiles, [size(tiles)])
       call allreduce(opts%comm, buffer)
       tiles = reshape(buffer, shape(tiles))
+      allocate (sent(2*nranks))
+      sent = 0.0_dp
+      sent(rank + 1) = stats%bytes_sent
+      sent(nranks + rank + 1) = stats%seconds_send
+      call allreduce(opts%comm, sent)
       call rccsd_triples_vtile_canonical(state%ints%no, tiles, e_t)
       call rccsd_triples_vtile_tile_deal(state%ints%nv, dev%virtual_tile, nranks, owner, load)
       allocate (share(3*nranks))
@@ -483,6 +497,16 @@ contains
          q = dev%virtual_tile
          call global_logger%info("    tile width "//to_string(q)//", groups of "//to_string(dev%tile_triples)// &
                                  " occupied triples, agreed as the minimum over the ranks")
+         if (stats%streamed) then
+            source = "the private host array"
+            if (state%ints%vv_store%is_open()) source = "the node's shared window"
+            call global_logger%info("    (vv|P) streamed from the host ("//trim(source)// &
+                                    ") on every rank: "//to_string(sum(sent(1:nranks))/1.0e6_dp, "f0.1")//" MB sent in all, "// &
+                                    "gather and update device "//to_string(maxval(sent(nranks + 1:2*nranks)), "f0.3")// &
+                                    " s on the slowest rank")
+         else
+            call global_logger%info("    (vv|P) read in place on the device on every rank")
+         end if
       end if
    end subroutine finish_ranks_vtile
 
@@ -560,6 +584,14 @@ contains
       if (present(opts)) device = opts%use_device
    end function use_device
 
+   pure function vtile_routine(opts) result(vtile)
+      !! The device routine is the virtual-tiled one (and a device routine is wanted)
+      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      logical :: vtile
+
+      vtile = use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE
+   end function vtile_routine
+
    pure function device_routine(opts) result(routine)
       !! The default device routine unless the caller chose
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
@@ -574,9 +606,18 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
       type(trc_rccsd_triples_dev_options_t) :: d
 
+      character(len=MSG_LEN) :: message
+      integer :: mode
+
       if (present(opts)) then
          d = opts%device
          d%verbose = opts%device%verbose .or. opts%verbose
+         ! the stream forced by the environment is the same as by the option; a value that is none of the words is the
+         ! build's to report (it reads the variable too), here it counts as unset
+         if (d%vv_stream == 0) then
+            call rccsd_stream_from_env(mode, message)
+            if (len_trim(message) == 0 .and. mode > 0) d%vv_stream = 1
+         end if
       end if
    end function device_options
 

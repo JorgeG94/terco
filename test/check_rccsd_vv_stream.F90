@@ -32,7 +32,8 @@ module check_rccsd_vv_stream_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_lvv
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_pp
-   use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK
+   use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
+                                RCCSD_TRIPLES_DEVICE_VTILE
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_scratch_t, trc_rccsd_triples_dev_options_t
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_wvoov, rccsd_w_wvovo, &
@@ -393,7 +394,7 @@ contains
       type(trc_rccsd_ladder_options_t) :: lopts
       type(trc_rccsd_triples_scratch_t) :: dev
       type(trc_rccsd_triples_vtile_scratch_t) :: vt
-      type(trc_rccsd_triples_dev_options_t) :: dopts
+      type(trc_rccsd_triples_dev_options_t) :: dopts, ropts
       real(dp), allocatable :: da(:), xa(:), t1new(:)
       integer(int64) :: nf1, nr, np1, np2
       integer :: no, nv, k
@@ -483,9 +484,18 @@ contains
       call dev%init(ints, dopts)
       call check(error, dev%status%has_error() .and. index(dev%status%get_message(), TEXT) > 0, &
                  "the tiled (T) scratch refuses: '"//dev%status%get_message()//"'")
+      ! the vtile (T) does not read the device array when it is off the device: it streams from the host copy, and refuses only
+      ! when it is told to read the device array
       call vt%init(ints, dopts)
+      if (.not. allocated(error)) call check(error, .not. vt%status%has_error() .and. vt%streamed, &
+                                            "the vtile (T) scratch streams: '"//vt%status%get_message()//"'")
+      call vt%release()
+      ropts = dopts
+      ropts%vv_stream = -1
+      call vt%init(ints, ropts)
       if (.not. allocated(error)) call check(error, vt%status%has_error() .and. index(vt%status%get_message(), TEXT) > 0, &
-                                            "the vtile (T) scratch refuses: '"//vt%status%get_message()//"'")
+                                            "the vtile (T) scratch asked for the resident route refuses: '"// &
+                                            vt%status%get_message()//"'")
       call dev%release()
       call vt%release()
       call w%release()
@@ -498,7 +508,7 @@ contains
       type(trc_rccsd_state_t) :: state
       type(trc_rccsd_triples_options_t) :: topts
       type(error_t) :: status
-      real(dp) :: e0
+      real(dp) :: e0, e_stream
       logical :: mapped
 
       call ensure_molecule(1)
@@ -513,11 +523,21 @@ contains
       call check(error, status%has_error() .and. index(status%get_message(), "(vv|P) is not on the device") > 0 .and. &
                  .not. state%result%has_triples, "(T) refuses with (vv|P) off the device: '"//status%get_message()//"'")
       if (allocated(error)) return
+      ! the virtual-tiled (T) streams (vv|P) from the host copy: no refusal, nothing mapped, and the energy of the one that
+      ! reads it on the device after the map
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      call rccsd_triples_finish(state, status, topts)
+      e_stream = state%result%e_t
+      call check(error, .not. status%has_error() .and. state%result%has_triples .and. .not. state%ints%vv_mapped .and. &
+                 e_stream < 0.0_dp, "the vtile (T) runs with (vv|P) off the device: "//status%get_message())
+      if (allocated(error)) return
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
       call state%ints%map_vv(mapped)
       call rccsd_triples_finish(state, status, topts)
       e0 = state%result%e_t
-      call check(error, mapped .and. .not. status%has_error() .and. state%result%has_triples .and. e0 < 0.0_dp, &
-                 "(T) runs once (vv|P) is back: "//status%get_message())
+      call check(error, mapped .and. .not. status%has_error() .and. state%result%has_triples .and. e0 < 0.0_dp .and. &
+                 abs(e_stream - e0) <= 1.0e-14_dp, "(T) runs once (vv|P) is back, and the streamed vtile gave its energy: "// &
+                 status%get_message()//" "//to_string(e_stream - e0, "es9.2"))
       call state%release()
    end subroutine test_unmapped_triples
 

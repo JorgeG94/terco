@@ -7060,6 +7060,10 @@ contains
       opts%vv_stream = cx%cc_vv_stream
       opts%vv_shared = cx%cc_vv_shared
       triples_opts%verbose = cx%opts%verbose
+      ! the virtual-tiled (T) streams (vv|P) from the host when it is off the device: the solve does not put it back, and a
+      ! stream forced for the run is forced for the (T) too
+      if (cx%cc_triples .and. cx%cc_triples_routine == 4) opts%remap_vv = .false.
+      if (cx%cc_vv_stream == 1) triples_opts%device%vv_stream = 1
       if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
       if (cx%cc_triples_routine == 2) then
          triples_opts%use_device = .true.

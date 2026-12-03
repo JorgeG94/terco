@@ -103,7 +103,8 @@ module trc_rccsd_triples_dev
       !! largest width `budget_bytes` (the whole plan, not a tile of Q) or 80% of the free device memory holds
       integer :: vv_stream = 0             !! virtual-tiled routine only: where it reads (vv|P) from. 0 takes the resident array
       !! when it is on the device and streams from the host otherwise; 1 streams from the host whatever is mapped (the mapped
-      !! array stays unread); -1 reads the mapped array and is refused when there is none (trc_rccsd_triples_vtile, RESIDENCY)
+      !! array stays unread); -1 reads the mapped array and is refused when there is none (trc_rccsd_triples_vtile, RESIDENCY).
+      !! `rccsd_triples_finish` sets 1 from TERCO_RCCSD_VV_STREAM=on when this is 0
       integer :: vv_pblock = 0             !! virtual-tiled routine, streamed route only, TEST HOOK: auxiliary functions per
       !! block of the Y GEMM's send; 0 sizes it from 1 GiB (`rccsd_vvtile_pblock_cols`)
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s

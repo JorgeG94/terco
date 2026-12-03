@@ -243,13 +243,13 @@ contains
       call rccsd_vvtile_columns(store%nv, nrow, row0, store%naux, p0, p1, store%p, tile)
    end subroutine rccsd_vvstore_columns
 
-   subroutine rccsd_vvstore_pblock(store, p0, p1, blk)
-      !! The columns p0..p1 of (vv|P), all rows, into the packed `blk` (`rccsd_vvtile_pblock`): what the streamed (T) sends
+   subroutine rccsd_vvstore_pblock(store, p0, p1, panel)
+      !! The columns p0..p1 of (vv|P), all rows, into the packed `panel` (`rccsd_vvtile_pblock`): what the streamed (T) sends
       type(trc_rccsd_vvstore_t), intent(in) :: store
       integer, intent(in) :: p0, p1
-      real(dp), intent(inout) :: blk(store%nv*store%nv, p1 - p0 + 1)
+      real(dp), intent(inout) :: panel(store%nv*store%nv, p1 - p0 + 1)
 
-      call rccsd_vvtile_pblock(store%nv, store%naux, p0, p1, store%p, blk)
+      call rccsd_vvtile_pblock(store%nv, store%naux, p0, p1, store%p, panel)
    end subroutine rccsd_vvstore_pblock
 
    subroutine rccsd_vvstore_runs(store, nrun, runs, ncol, rows)

@@ -573,6 +573,14 @@ contains
                  "--cc-vv-shared on in one process runs: in its one-rank window where the build has a communicator (an MPI "// &
                  "build), on a private copy that says why where it has none: "//to_string(e - e_auto, "es9.2"))
       if (allocated(error)) return
+      ! the virtual-tiled (T) with the stream forced reads (vv|P) from the host: the same E(T), and the log says so
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples vtile --cc-vv-stream on', 'alg_vtile', ok)
+      if (.not. ok) return
+      call json_real('alg_vtile', "ri-ccsd triples correction", t, found)
+      call check(error, found .and. abs(t - t_auto) < TOL_SAME .and. has_text('alg_vtile', "(vv|P) streamed from"), &
+                 "--cc-triples vtile --cc-vv-stream on moved E(T) by "//to_string(t - t_auto, "es9.2")// &
+                 " or did not log the streamed route")
+      if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
       call json_real('alg_budget', "ri-ccsd triples correction", t, found)

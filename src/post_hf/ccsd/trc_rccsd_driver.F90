@@ -244,6 +244,10 @@ module trc_rccsd_driver
       !! device array is not read by it (trc_rccsd_stream). Auto streams where (vv|P) is more than a quarter of the free
       !! device memory. On needs the half form: an explicit assembled or direct form is refused. The environment variable
       !! TERCO_RCCSD_VV_STREAM stands in for 0
+      logical :: remap_vv = .true.
+      !! after the iterations, put a private (vv|P) that the slab form took off the device back on it, if it fits, for a device
+      !! (T) that reads it there (the occupied-driven routines). False for a caller whose (T) streams it from the host (the
+      !! virtual-tiled routine, trc_rccsd_triples_vtile, RESIDENCY): the array then stays where the iterations left it
       integer(int64) :: host_avail_cap = 0_int64
       !! TEST HOOK: above 0, the host memory of a node, in bytes, that the copy out of the shared (vv|P) window sees instead of
       !! MemAvailable (trc_rccsd_ints `unshare`)
@@ -487,7 +491,7 @@ contains
       ! the host memory, and the window is closed by `release` (every caller of this routine releases on every rank).
       ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
       ! reason in `ints%vv_why`, which the (T) refuses with, agreed over the ranks by its own agreement)
-      if (.not. state%result%refused .and. allocated(state%ints%b_vv)) call state%ints%map_vv(remapped)
+      if (.not. state%result%refused .and. allocated(state%ints%b_vv) .and. local%remap_vv) call state%ints%map_vv(remapped)
       state%result%seconds(RCCSD_TIME_TOTAL) = total%get_elapsed_time()
       call fill_seconds(state%steps, state%result)
       ! an agreed refusal already left every rank with the same result and nothing to share

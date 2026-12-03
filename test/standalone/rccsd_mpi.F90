@@ -1512,6 +1512,7 @@ contains
 
       type(trc_rccsd_triples_options_t) :: topts
       type(error_t) :: st, st_plain
+      real(dp) :: e_vtile
       logical :: good
 
       topts%use_device = .true.
@@ -1525,9 +1526,24 @@ contains
       if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared (T), too little host memory: refused on every rank naming the bytes, "// &
          "the window still open: ", good
       ok = ok .and. good
+      ! the virtual-tiled (T) on the same open window, still told the node has no host memory to spare: it makes no private
+      ! copy (nothing to check), maps nothing and streams what it needs from the window. The window is open afterwards and no
+      ! rank has a private b_vv; its E(T) is the private run's (below) to the (T) tolerance
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      call rccsd_triples_finish(state, st, topts)
+      e_vtile = state%result%e_t
+      good = all_ranks(comm, .not. st%has_error() .and. state%result%has_triples .and. state%ints%vv_store%is_open() .and. &
+                       .not. allocated(state%ints%b_vv) .and. .not. state%ints%vv_mapped)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vtile (T): streamed from the open window, no private copy of (vv|P) "// &
+         "on any rank, the window still open: ", good
+      ok = ok .and. good
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
       topts%host_avail_cap = 0_int64
       call rccsd_triples_finish(state, st, topts)
       call rccsd_triples_finish(plain, st_plain, topts)
+      good = all_ranks(comm, abs(e_vtile - plain%result%e_t) <= TOL_TRIPLES_ONE_RANK)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vtile (T): E(T) equals the private run's value: ", good
+      ok = ok .and. good
       good = all_ranks(comm, .not. st%has_error() .and. .not. st_plain%has_error() .and. state%result%has_triples .and. &
                        abs(state%result%e_t - plain%result%e_t) <= TOL_TRIPLES_ONE_RANK .and. &
                        .not. state%ints%vv_store%is_open() .and. allocated(state%ints%b_vv))
@@ -1786,6 +1802,7 @@ contains
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
       integer :: nocc, rank, nranks, failing, k
+      real(dp) :: e_mixed
       logical :: supported, good
 
       rank = comm%rank()
@@ -2002,10 +2019,25 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, (vv|P) off the device on the last rank: the (T) is refused on all ranks, "// &
          "with the reason: ", good
       ok = ok .and. good
+      ! the virtual-tiled (T) with (vv|P) off the device on the last rank only: that rank streams from its private host array,
+      ! the others could read the mapped one, and the route is agreed: every rank streams, the same E(T) as when all read it
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      call rccsd_triples_finish(state, status, topts)
+      good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                       (state%ints%vv_mapped .eqv. (rank /= nranks - 1)))
+      e_mixed = state%result%e_t
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, the vtile (T) with (vv|P) off the device on the last rank only: runs, "// &
+         "the route agreed over the ranks: ", good
+      ok = ok .and. good
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      state%result%has_triples = .false.
       call state%ints%map_vv(good)
       call rccsd_triples_finish(state, status, topts)
       good = all_ranks(comm, good .and. .not. status%has_error() .and. state%result%has_triples)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, and the (T) runs once it is back: ", good
+      ok = ok .and. good
+      good = all_ranks(comm, abs(e_mixed - state%result%e_t) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, the mixed-route vtile E(T) is the occupied-driven one: ", good
       ok = ok .and. good
       call state%release()
 

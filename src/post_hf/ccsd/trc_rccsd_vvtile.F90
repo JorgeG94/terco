@@ -73,16 +73,16 @@ contains
       end do
    end subroutine rccsd_vvtile_runs
 
-   subroutine rccsd_vvtile_pblock(nv, naux, p0, p1, src, blk)
-      !! blk(:, q) = src(:, p0+q-1), q = 1..p1-p0+1: a block of auxiliary functions, ALL rows, which is a contiguous column
+   subroutine rccsd_vvtile_pblock(nv, naux, p0, p1, src, panel)
+      !! panel(:, q) = src(:, p0+q-1), q = 1..p1-p0+1: a block of auxiliary functions, ALL rows, which is a contiguous column
       !! range of the host array (the streamed (T) sends the whole of (vv|P) a block of columns at a time)
       integer, intent(in) :: nv, naux, p0, p1
       real(dp), intent(in) :: src(nv*nv, naux)
-      real(dp), intent(inout) :: blk(nv*nv, p1 - p0 + 1)
+      real(dp), intent(inout) :: panel(nv*nv, p1 - p0 + 1)
       integer :: p
 
       do p = p0, p1
-         blk(:, p - p0 + 1) = src(:, p)
+         panel(:, p - p0 + 1) = src(:, p)
       end do
    end subroutine rccsd_vvtile_pblock
 
