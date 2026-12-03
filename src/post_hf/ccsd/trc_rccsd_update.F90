@@ -226,8 +226,9 @@
 ! 0.545 GB, so the two are 0.29 + 0.55 GB, not 2 x 0.29. Each is lent from an idle ladder array when one fits (`exdonor`).
 ! THE RAW ROWS OF b_vv (`vv_rows`, any rank with columns): 8 v nb naux bytes, 3.94 GB at o = 24, v = 1002, naux = 1968 with
 ! nb = 250 (4 ranks), 0.99 GB at 16 ranks (nb = 63); nothing for a rank without columns. They are the columns
-! of b_vv of the rank's own virtuals (b_vv is symmetric), made by `slab_enable` from the whole b_vv, which stays mapped: the
-! ladder still reads it. The rows of W and of the rings, the T1 terms and the b_vv terms of Lvv read them and not the whole
+! of b_vv of the rank's own virtuals (b_vv is symmetric), made by `slab_enable` from the whole b_vv where it is mapped, else (a
+! streamed run) from the host copy: the ladder's tiles come from the host then.
+! The rows of W and of the rings, the T1 terms and the b_vv terms of Lvv read them and not the whole
 ! b_vv. Lvv's b_vv part is a partial sum per rank in the front's allreduce (+v^2 doubles), formed with transients of
 ! 8 (o nb naux + o v naux + naux + v^2) bytes (0.47 GB at 4 ranks), mapped and unmapped inside the call.
 ! SETUP TRANSIENT (first rank only): the slab-sized pack1 is allocated before the o^2 v^2 one is freed, so for that moment the
@@ -747,7 +748,7 @@ contains
          call this%slab_disable()
          return
       end if
-      ! filled on the device from the whole b_vv, which is still mapped (the ladder reads it); from the host copy once it is not
+      ! filled on the device from the whole b_vv where it is mapped (a streamed run maps it for the setups), else from the host copy
       call rccsd_ints_keep_rows(ints, this%slab, this%vv_rows, stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the raw rows of b_vv of the slab could not be made")
@@ -1502,7 +1503,10 @@ contains
             ok = .not. sub_failed(this)
          end if
       end if
-      if (ok) call step_amplitude_terms(this, ints, amps, newamps, la, stab)
+      if (ok) then
+         call step_amplitude_terms(this, ints, amps, newamps, la, stab)
+         ok = .not. sub_failed(this)
+      end if
       ! over ranks: the one agreement on failure and the partial ladders of the other ranks (every rank arrives here)
       if (this%distributed) call ladder_over_ranks(this, ints, la, stab, ok)
       if (.not. ok) return
@@ -1597,6 +1601,8 @@ contains
       else
          call t1_equation(this, ints, amps, newamps, la)
          call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, rccsd_update_t1_flops(this%no, this%nv, ints%naux))
+         ! a refusal of the T1 equation (b_vv off the device) leaves nothing after it to run on stale data; the caller reads it
+         if (this%scr%status%has_error()) return
       end if
       ! the slab form formed S and the ring rows of its own columns in `slab_window`, before the ladder; nothing is left
       if (this%slab_t2) return
@@ -2187,6 +2193,7 @@ contains
             call kernel_zero(nov, t1new)
          end if
          call rccsd_update_t1_partial(this, ints, t1new, la)
+         ok = .not. sub_failed(this)
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_T1, tc, merge(rccsd_update_t1_part_flops(no, nv, naux, ncol), 0_int64, ok))
       ! the borrowed arrays are done with, and the ladder's Y below needs the whole ladder scratch (`ready`)

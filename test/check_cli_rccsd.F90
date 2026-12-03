@@ -554,6 +554,11 @@ contains
       call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp, "--cc-vv-stream on moved E_CCSD by "// &
                  to_string(e - e_auto, "es9.2"))
       if (allocated(error)) return
+      ! the energy is the same if the option never arrives: the run says what it decided
+      call check(error, has_text('alg_stream', "(vv|P) stream on (forced by the option)") .and. &
+                 has_text('alg_auto', "(vv|P) stream off (auto)"), "--cc-vv-stream on did not reach the run (its log line "// &
+                 "says stream on, forced by the option; the default run's says off, auto)")
+      if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
       call json_real('alg_budget', "ri-ccsd triples correction", t, found)

@@ -1654,6 +1654,8 @@ contains
       if (.not. ready(ints, lad, ls)) return
       if (.not. ready_tau(ints, inter, ls)) return
       if (.not. ready_amps(ints, amps, ls)) return
+      ! the dressing's packs are one GEMM of b_ov against rows of b_vv on the device, whatever the form and the tile source
+      if (.not. ints%vv_check("trc_rccsd_ladder", ls%status)) return
       call ladder_dressing_run(ints, amps, inter%tau, lad, ls, la)
    end subroutine rccsd_ladder_dressing
 

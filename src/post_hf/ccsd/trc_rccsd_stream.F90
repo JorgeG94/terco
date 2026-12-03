@@ -31,6 +31,8 @@ module trc_rccsd_stream
       integer :: why = 0              !! 0 forced by the option, 1 forced by the environment, 2 auto (the memory),
                                       !! 3 auto (default), 4 auto (another rank's memory)
       integer(int64) :: vvp_bytes = 0  !! 8 v^2 naux
+      logical :: form_auto = .false.   !! the stream turned an AUTO ladder form into the half one (`stream_apply` of the driver)
+      logical :: fits = .true.         !! (vv|P) fits on the device of every rank (agreed before the setups)
    end type trc_rccsd_stream_t
 
 contains
@@ -79,11 +81,12 @@ contains
       message = ""
       value = ""
       call get_environment_variable(RCCSD_STREAM_ENV, value, n, st)
-      if (st /= 0 .or. n < 1) return
-      if (n > len(value)) then
-         message = RCCSD_STREAM_ENV//" is not on, off or auto"
+      ! st -1: the value is longer than the buffer and was cut: never read it as a shorter word
+      if (st == -1 .or. n > len(value)) then
+         message = RCCSD_STREAM_ENV//" is longer than any value it takes: it must be on, off or auto"
          return
       end if
+      if (st /= 0 .or. n < 1) return
       if (len_trim(value) == 0) return
       call rccsd_stream_parse(value(1:n), mode, ok)
       if (.not. ok) then
@@ -124,13 +127,17 @@ contains
       end if
    end subroutine rccsd_stream_decide
 
-   function rccsd_stream_describe(decided, tile_rows) result(text)
-      !! The one log line of the decision: on or off, who decided, the size of (vv|P) and the rows of a tile
+   subroutine rccsd_stream_describe(decided, tile_rows, resident, text)
+      !! The one log line of the decision into the fixed-length `text` (no deferred-length result): on or off, who decided,
+      !! the size of (vv|P) and the rows of a tile. `resident`: the decision is on but the whole array is mapped and the
+      !! ladder reads it there (one rank, an automatic decision)
       type(trc_rccsd_stream_t), intent(in) :: decided
       integer, intent(in) :: tile_rows
-      character(len=:), allocatable :: text
+      logical, intent(in) :: resident
+      character(len=*), intent(out) :: text
 
       character(len=80) :: who
+      character(len=16) :: gb, rows
 
       select case (decided%why)
       case (0)
@@ -144,13 +151,17 @@ contains
       case default
          who = "auto"
       end select
-      if (decided%on) then
-         text = "  rccsd: (vv|P) stream on ("//trim(who)//"): "//to_string(real(decided%vvp_bytes, dp)/1.0e9_dp, "f0.3")// &
-                " GB stays on the host, tiles of "//to_string(tile_rows)//" rows go to the device"
+      gb = to_string(real(decided%vvp_bytes, dp)/1.0e9_dp, "f0.3")
+      rows = to_string(tile_rows)
+      if (decided%on .and. resident) then
+         text = "  rccsd: (vv|P) stream on ("//trim(who)//"): "//trim(gb)//" GB of (vv|P) is mapped on the device and the "// &
+                "ladder reads it there (one rank has no slab form to free it)"
+      else if (decided%on) then
+         text = "  rccsd: (vv|P) stream on ("//trim(who)//"): "//trim(gb)//" GB stays on the host, tiles of "// &
+                trim(rows)//" rows go to the device"
       else
-         text = "  rccsd: (vv|P) stream off ("//trim(who)//"): "//to_string(real(decided%vvp_bytes, dp)/1.0e9_dp, "f0.3")// &
-                " GB of (vv|P) is resident on the device"
+         text = "  rccsd: (vv|P) stream off ("//trim(who)//"): "//trim(gb)//" GB of (vv|P) is resident on the device"
       end if
-   end function rccsd_stream_describe
+   end subroutine rccsd_stream_describe
 
 end module trc_rccsd_stream

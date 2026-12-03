@@ -596,6 +596,7 @@ contains
 
       call ws%status%clear()
       if (.not. ready(ints, amps, w, ws)) return
+      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       nov = no*nv
@@ -630,6 +631,7 @@ contains
 
       call ws%status%clear()
       if (.not. ready(ints, amps, w, ws)) return
+      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       nov = no*nv
@@ -684,6 +686,7 @@ contains
 
       call ws%status%clear()
       if (.not. ready(ints, amps, w, ws)) return
+      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       call stage_vovo(ints, amps, ws, la)
@@ -701,7 +704,6 @@ contains
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, nov, naux
 
-      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       nov = no*nv
@@ -727,7 +729,6 @@ contains
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, no2, naux
 
-      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       no2 = no*no

@@ -237,7 +237,15 @@ target_link_libraries(check_rccsd_ladder_select PRIVATE test-drive::test-drive)
 # TERCO_RCCSD_VV_STREAM, set here: a good word decides an auto run, a bad one is a clear refusal.
 terco_add_check(check_rccsd_vv_stream check_rccsd_vv_stream.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_vv_stream PRIVATE test-drive::test-drive terco_rccsd_test_support)
-set_tests_properties(terco/check_rccsd_vv_stream PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+# the cases of the main entry assume the variable is unset or auto: ctest gives it `auto`, whatever the caller's shell has
+set_tests_properties(terco/check_rccsd_vv_stream PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP"
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto")
+# a value longer than the buffer that reads it is cut by the runtime (status -1): an error, not a shorter word
+set(_long_word "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+add_test(NAME terco/check_rccsd_vv_stream_env_long COMMAND check_rccsd_vv_stream env ${_long_word})
+set_tests_properties(terco/check_rccsd_vv_stream_env_long PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${_long_word}")
 foreach(word on off maybe)
   add_test(NAME terco/check_rccsd_vv_stream_env_${word} COMMAND check_rccsd_vv_stream env ${word})
   set_tests_properties(terco/check_rccsd_vv_stream_env_${word} PROPERTIES

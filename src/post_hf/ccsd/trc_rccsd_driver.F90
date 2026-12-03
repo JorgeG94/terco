@@ -264,6 +264,7 @@ module trc_rccsd_driver
       logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
       logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
+      logical :: vv_stream_on = .false.   !! the stream was decided on (on one rank, auto, the ladder may read the mapped array)
       logical :: vv_unmapped = .false.   !! (vv|P) was not on the device during the iterations: the slab form read its rows
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
@@ -315,7 +316,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 13
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 14
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -441,6 +442,12 @@ contains
       end if
       call state%steps%step_off(la, RCCSD_ST_INTEGRALS, tc)
       if (.not. state%result%refused) call add_integral_pieces(state%ints, state%steps)
+      ! (vv|P) onto the device BEFORE any plan counts the free memory, where it fits on every rank (`stream_place`)
+      if (.not. state%result%refused .and. local%stream%on) then
+         call stream_place(local, state, multi)
+         if (multi) call agree_refusal(opts%comm, state%result)
+         agreed = multi .and. state%result%refused
+      end if
       if (.not. state%result%refused) then
          if (multi) then
             call run_over_ranks(local, la, state, work, use_start)
@@ -456,6 +463,7 @@ contains
       end if
       call work%release()
       call la%sync()
+      state%result%vv_stream_on = local%stream%on .and. .not. state%result%refused
       ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
       ! reason in `ints%vv_why`, which the (T) refuses with, agreed over the ranks by its own agreement)
       if (.not. state%result%refused .and. allocated(state%ints%b_vv)) call state%ints%map_vv(remapped)
@@ -530,12 +538,51 @@ contains
       call stream_apply(opts)
    end subroutine stream_decide
 
+   subroutine stream_place(opts, state, multi)
+      !! After a streamed build, before any setup sizes anything. Two branches, the same on every rank:
+      !!  - (vv|P) fits on the device of EVERY rank (each rank's own fit, then the minimum over the ranks): it is mapped now,
+      !!    so every plan (the ladder's tiles, where the DIIS history lives, the slab setup's memory check, W) counts its bytes
+      !!    as taken, and after the slab form is committed on all ranks `vv_settle` takes it off again for the iterations
+      !!    (the plans stay sized with it counted: conservative, nothing is re-planned);
+      !!  - it does not fit on some rank: it is NOT mapped, the setups are sized without it, and the run needs the slab form,
+      !!    which reads rows of it from the host (`vv_settle` refuses, agreed, where the slab form is not available).
+      !! Collective over the ranks when `multi`. `opts%vv_free_cap` stands in for the free device memory of the fit test.
+      type(trc_rccsd_options_t), intent(inout) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      logical, intent(in) :: multi
+
+      integer(int32) :: fit(1)
+      integer(int64) :: free, need
+      logical :: ok
+
+      if (state%ints%vv_mapped .or. .not. allocated(state%ints%b_vv)) return
+      free = device_memory_free_bytes()
+      if (opts%vv_free_cap > 0) free = opts%vv_free_cap
+      need = 8_int64*size(state%ints%b_vv, kind=int64)
+      fit(1) = merge(1_int32, 0_int32, free <= 0 .or. need <= free)
+      if (multi) call rccsd_mpi_min_ints(opts%comm, fit)
+      opts%stream%fits = fit(1) == 1
+      if (.not. opts%stream%fits) then
+         if (opts%verbose) then
+            call global_logger%info("  rccsd: (vv|P) does not fit on the device of every rank: the setups are sized without "// &
+                                    "it and the run needs the slab form")
+         end if
+         return
+      end if
+      call state%ints%map_vv(ok)
+      if (.not. ok) call refuse(state%result, "the (vv|P) stream could not map (vv|P) before the setups: "// &
+                                trim(state%ints%vv_why))
+   end subroutine stream_place
+
    subroutine stream_apply(opts)
       !! The ladder options that follow from `opts%stream`
       type(trc_rccsd_options_t), intent(inout) :: opts
 
       opts%ladder%vv_host = opts%stream%on
-      if (opts%stream%on .and. opts%ladder%form == RCCSD_LADDER_AUTO) opts%ladder%form = RCCSD_LADDER_HALF
+      if (opts%stream%on .and. opts%ladder%form == RCCSD_LADDER_AUTO) then
+         opts%ladder%form = RCCSD_LADDER_HALF
+         opts%stream%form_auto = .true.
+      end if
    end subroutine stream_apply
 
    subroutine stream_agree(comm, opts)
@@ -624,7 +671,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%diis_distributed), &
                                                   merge(1.0_dp, 0.0_dp, res%slab_amps), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_streamed), &
-                                                  merge(1.0_dp, 0.0_dp, res%vv_unmapped)]
+                                                  merge(1.0_dp, 0.0_dp, res%vv_unmapped), &
+                                                  merge(1.0_dp, 0.0_dp, res%vv_stream_on)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -661,6 +709,7 @@ contains
       res%slab_amps = f(11) > 0.5_dp
       res%vv_streamed = f(12) > 0.5_dp
       res%vv_unmapped = f(13) > 0.5_dp
+      res%vv_stream_on = f(14) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -795,47 +844,52 @@ contains
       type(run_work_t), intent(inout) :: work
       logical, intent(in) :: use_start
 
+      type(trc_rccsd_options_t) :: run_opts
       logical :: go
       real(dp) :: e_start
 
-      ! one rank has no slab form: every reader of the whole array runs, so it is mapped before the update's arrays are sized
-      call vv_settle(opts, state, .false.)
+      run_opts = opts
+      ! one rank has no slab form: (vv|P) is on the device (`stream_place`) or the run is refused
+      call vv_settle(run_opts, state, .false., "one rank has no slab form")
       if (state%result%refused) return
-      call stages_setup(opts, la, state, work, use_start, go)
+      if (run_opts%stream%on .and. run_opts%stream%why >= 2) then
+         ! an automatic decision with the array mapped anyway: the ladder reads it there, and keeps AUTO's choice of form.
+         ! A forced stream (option, environment) keeps its host tiles: that is the path under test
+         run_opts%ladder%vv_host = .false.
+         if (run_opts%stream%form_auto) run_opts%ladder%form = RCCSD_LADDER_AUTO
+      end if
+      call stages_setup(run_opts, la, state, work, use_start, go)
       if (state%result%refused) return
       e_start = state%result%e_ccsd
-      if (go) call run_iterations(opts, la, state, work, e_start, opts%max_iterations)
+      if (go) call run_iterations(run_opts, la, state, work, e_start, opts%max_iterations)
       call stages_finish(state, work)
    end subroutine run_stages
 
-   subroutine vv_settle(opts, state, slab)
-      !! Where (vv|P) is during the iterations. A streamed build left it on the host only. The slab form (`slab`) reads its
-      !! rows of it (`vv_rows`, made from the host copy), so the array stays off the device; every other run has readers of
-      !! the whole array on the device (the first rank's t1 and Lvv, W, a ladder form that is not the half one) and maps it,
-      !! with only the ladder streaming, which the log says. The refusal of a rank without the memory is in `state%result`,
-      !! for the agreement the callers take next. A run that did not stream already has it mapped: nothing to do.
+   subroutine vv_settle(opts, state, slab, why)
+      !! Where (vv|P) is during the iterations of a streamed run, after the setups (`stream_place` put it on the device where
+      !! it fits). With the slab form (`slab`, committed on every rank) the rows of it are `vv_rows` and the whole array
+      !! comes off the device. Without it, the readers of the whole array need it: a run that mapped it keeps it (only
+      !! the ladder streams, which the log says), and a run that could not refuses, agreed by the caller's next agreement,
+      !! saying that it does not fit and why the slab form is not there (`why`). A run that did not stream: nothing to do.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(in) :: slab
+      character(len=*), intent(in) :: why
 
-      logical :: ok
-
-      if (state%ints%vv_mapped) return
+      if (.not. opts%stream%on) return
       if (slab) then
+         if (state%ints%vv_mapped) call state%ints%unmap_vv()
          if (opts%verbose) then
-            call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array stays off the "// &
-                                    "device during the iterations")
+            call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array is off the device "// &
+                                    "during the iterations")
          end if
-         return
+      else if (state%ints%vv_mapped) then
+         if (opts%verbose) then
+            call global_logger%info("  rccsd: this run has no slab form ("//why//"), so (vv|P) stays on the device")
+         end if
+      else
+         call refuse(state%result, "(vv|P) does not fit on the device and the slab form is not available: "//why)
       end if
-      call state%ints%map_vv(ok)
-      if (.not. ok) then
-         call refuse(state%result, "the (vv|P) stream cannot keep (vv|P) off the device in a run without the slab form: "// &
-                     trim(state%ints%vv_why))
-         return
-      end if
-      if (opts%verbose) call global_logger%info("  rccsd: this run has no slab form, so the whole (vv|P) is on the device and "// &
-                                                "only the ladder streams")
    end subroutine vv_settle
 
    subroutine stages_finish(state, work)
@@ -867,6 +921,7 @@ contains
       real(dp) :: e_start
       logical :: defer
       type(trc_rccsd_ladder_options_t) :: ladder
+      character(len=300) :: line
 
       go = .false.
       no = state%ints%no
@@ -917,7 +972,11 @@ contains
       end if
       if (is_multi(opts)) call share_set(opts, state, work)
       if (state%result%refused) return
-      if (opts%verbose) call global_logger%info(rccsd_stream_describe(opts%stream, work%upd%ls%c_tile))
+      if (opts%verbose) then
+         call rccsd_stream_describe(opts%stream, work%upd%ls%c_tile, &
+                                    opts%stream%on .and. work%upd%ls%vv_source /= RCCSD_VV_HOST, line)
+         call global_logger%info(trim(line))
+      end if
       ! the step is named for the form that ran, which the options may have left to the selector
       state%steps%names(RCCSD_ST_LADDER) = merge("ladder, assembled", "ladder, direct   ", &
                                                work%upd%ls%form == RCCSD_LADDER_ASSEMBLED)
@@ -1136,6 +1195,7 @@ contains
       integer :: words(WORDS_LEN)
       real(dp) :: e_start
       character(len=RCCSD_MPI_TEXT_LEN) :: text, slab_text
+      character(len=RCCSD_MPI_TEXT_LEN) :: slab_why
 
       lead = opts%comm%rank() == 0
       go = .false.
@@ -1154,6 +1214,7 @@ contains
       if (lead) words = [merge(1, 0, dd_wanted(opts, work%upd%tau_symmetric)), opts%diis_size, opts%diis_start, &
                          merge(1, 0, work%upd%tau_symmetric), merge(1, 0, go), opts%max_iterations]
       words = rccsd_mpi_control_words(opts%comm, words)
+      slab_why = "the slab form needs the pair-symmetric tau and a DIIS history of two or more"
       work%upd%tau_symmetric = words(4) == 1
       work%upd%inject_at = opts%refuse_iteration
       if (words(1) == 1) then
@@ -1161,6 +1222,7 @@ contains
          ! a rank that could not (memory) sends every rank back to the old scheme, agreed
          anyone = rccsd_mpi_agree_text(opts%comm, text, dd_failed)
          if (anyone) then
+            slab_why = "the distributed DIIS could not be set up: "//trim(text)
             call work%upd%status%clear()
             call work%diis%release()
             call work%dd%release()
@@ -1177,6 +1239,7 @@ contains
             call slab_setup(opts, state, work, slab_text, slab_failed)
             anyone = rccsd_mpi_agree_text(opts%comm, slab_text, slab_failed)
             if (anyone) then
+               slab_why = "its setup failed: "//trim(slab_text)
                call work%upd%slab_disable()
                call work%upd%status%clear()
                if (lead) then
@@ -1194,7 +1257,7 @@ contains
          end if
       end if
       ! (vv|P) on or off the device for the iterations, from the outcome of the setups above (the same on every rank)
-      call vv_settle(opts, state, work%upd%slab_t2)
+      call vv_settle(opts, state, work%upd%slab_t2, trim(slab_why))
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
       e_start = state%result%e_ccsd

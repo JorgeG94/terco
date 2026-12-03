@@ -30,6 +30,14 @@ module check_rccsd_vv_stream_suite
                               rccsd_inter_lvv
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_pp
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK
+   use trc_rccsd_triples_dev, only: trc_rccsd_triples_scratch_t, trc_rccsd_triples_dev_options_t
+   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t
+   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_wvoov, rccsd_w_wvovo, &
+                          rccsd_w_wring, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_t1_partial
+   use trc_rccsd_inter, only: rccsd_inter_build_tau
+   use trc_rccsd_layout, only: trc_rccsd_split_t
+   use trc_rccsd_ladder, only: rccsd_ladder_dressing
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    use trc_rccsd_stream, only: trc_rccsd_stream_t, rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, &
@@ -39,7 +47,7 @@ module check_rccsd_vv_stream_suite
    private
    public :: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, release_fixture
 
-   real(dp), parameter :: TOL_ENERGY = 1.0e-12_dp  !! stream on against off, absolute
+   real(dp), parameter :: TOL_ENERGY = 1.0e-14_dp  !! stream on against off, absolute: rccsd_mpi's TOL_ONE_RANK_E
    real(dp), parameter :: TOL_BUILD = 1.0e-12_dp
    !! a streamed block against the whole one where the solve is cut in rows: check_rccsd_ints' TOL_ALGEBRA, the tightest
    !! tolerance of that file (measured 2.7e-14: the host BLAS blocks a triangular solve by its row count)
@@ -133,7 +141,8 @@ contains
          call check(error, .not. on%result%vv_unmapped .and. .not. off%result%vv_unmapped, label//": one rank has no slab "// &
                     "form: (vv|P) is on the device during the iterations")
          if (allocated(error)) return
-         call check(error, on%result%vv_streamed .and. .not. off%result%vv_streamed, label//", c_tile "// &
+         call check(error, on%result%vv_stream_on .and. .not. off%result%vv_stream_on .and. on%result%vv_streamed .and. &
+                    .not. off%result%vv_streamed, label//", c_tile "// &
                     to_string(tiles(k))//": the stream ran (on: "//to_string(on%result%vv_streamed)//") and the other did "// &
                     "not (off: "//to_string(off%result%vv_streamed)//")")
          if (allocated(error)) return
@@ -176,7 +185,7 @@ contains
       !! the same bits on a host build. Smaller tiles are not: the host BLAS blocks a triangular solve by its row count
       !! (measured 2.7e-14 at most, 1 and 3 rows), so they are held to TOL_BUILD. The whole build matches pyscf in
       !! check_rccsd_ints (the probes of its .ref files), so this holds the streamed one to the same references. The flops
-      !! of the build's pieces are the same sums and b_vv is mapped again at its end (`vv_mapped`).
+      !! of the build's pieces are the same sums, and b_vv is off the device after the build (`vv_mapped` false, with a reason).
       type(error_type), allocatable, intent(out) :: error
       integer, intent(in) :: im
 
@@ -320,6 +329,8 @@ contains
       call check(error, maxval(abs(ovvv - want)) <= TOL_BUILD, "fill_ovvv with the device off: "// &
                  to_string(maxval(abs(ovvv - want)), "es9.2"))
       if (allocated(error)) return
+      call guarded_readers(error, ints, amps, inter, la)
+      if (allocated(error)) return
       call ints%map_vv(ok)
       call scr%init(ints)
       call rccsd_inter_one_particle(ints, amps, inter, scr, la)
@@ -333,6 +344,104 @@ contains
       call ints%release()
       call whole%release()
    end subroutine test_unmapped_readers
+
+   subroutine guarded_readers(error, ints, amps, inter, la_in)
+      !! The other readers of (vv|P) on the device, each with the array off the device: it refuses cleanly, with the
+      !! reason, and writes nothing (W's three stages, the rows routine without raw rows, the T1 partial, a whole update
+      !! step, the dressing, both device (T) scratches)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(inout) :: inter
+      type(trc_linalg_t), intent(in) :: la_in
+
+      type(trc_rccsd_w_t) :: w
+      type(trc_rccsd_wscratch_t) :: ws
+      type(trc_rccsd_wrows_work_t) :: wk
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_amps_t) :: newamps
+      type(trc_rccsd_ladder_t) :: lad
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(trc_rccsd_triples_scratch_t) :: dev
+      type(trc_rccsd_triples_vtile_scratch_t) :: vt
+      type(trc_rccsd_triples_dev_options_t) :: dopts
+      real(dp), allocatable :: da(:), xa(:), t1new(:)
+      integer(int64) :: nf1, nr, np1, np2
+      integer :: no, nv, k
+      character(len=*), parameter :: TEXT = "(vv|P) is not on the device"
+
+      no = ints%no
+      nv = ints%nv
+      call w%init(no, nv)
+      call ws%init(ints)
+      do k = 1, 3
+         ws%status = error_t()
+         select case (k)
+         case (1)
+            call rccsd_w_wvoov(ints, amps, w, ws, la_in)
+         case (2)
+            call rccsd_w_wvovo(ints, amps, w, ws, la_in)
+         case default
+            call rccsd_w_wring(ints, amps, w, ws, la_in)
+         end select
+         call check(error, ws%status%has_error() .and. index(ws%status%get_message(), TEXT) > 0, "W entry "// &
+                    to_string(k)//" refuses: '"//ws%status%get_message()//"'")
+         if (allocated(error)) return
+      end do
+      ! the rows routine without raw rows
+      sl = rccsd_layout_dslab_full(nv)
+      call rccsd_w_wring_rows_sizes(no, nv, ints%naux, sl%ncol, nf1, nr, np1, np2)
+      allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr))
+      !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa)
+      call rccsd_w_wring_rows(ints, amps, sl, wk, la_in, da, xa)
+      call check(error, wk%status%has_error() .and. index(wk%status%get_message(), TEXT) > 0, &
+                 "the W rows routine without raw rows refuses: '"//wk%status%get_message()//"'")
+      !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa)
+      if (allocated(error)) return
+      ! the T1 partial without raw rows, and a whole update step
+      lopts%vv_host = .true.
+      call newamps%init(no, nv)
+      allocate (t1new(no*nv))
+      t1new = 0.0_dp
+      !$acc enter data create(t1new)
+      call upd%init(ints, lopts, split=trc_rccsd_split_t(3, 0))
+      call rccsd_inter_build_tau(ints, amps, upd%inter, upd%scr)
+      call upd%lend_front(ints)
+      call rccsd_update_t1_partial(upd, ints, t1new, la_in)
+      call upd%return_front()
+      call check(error, upd%scr%status%has_error() .and. index(upd%scr%status%get_message(), TEXT) > 0, &
+                 "the T1 partial without raw rows refuses: '"//upd%scr%status%get_message()//"'")
+      !$acc exit data delete(t1new)
+      call upd%release()
+      if (allocated(error)) return
+      call upd%init(ints, lopts)
+      call upd%step(ints, amps, newamps, la_in)
+      call check(error, upd%status%has_error() .and. index(upd%status%get_message(), TEXT) > 0, &
+                 "a whole update step refuses and says so: '"//upd%status%get_message()//"'")
+      call upd%release()
+      call newamps%release()
+      if (allocated(error)) return
+      ! the dressing, whatever the form and the tile source
+      call lad%init(no, nv)
+      call ls%init(ints, lopts)
+      call rccsd_ladder_dressing(ints, amps, inter, lad, ls, la_in)
+      call check(error, ls%status%has_error() .and. index(ls%status%get_message(), TEXT) > 0, &
+                 "the dressing refuses even with host tiles: '"//ls%status%get_message()//"'")
+      call ls%release()
+      call lad%release()
+      if (allocated(error)) return
+      ! both device (T) scratches
+      call dev%init(ints, dopts)
+      call check(error, dev%status%has_error() .and. index(dev%status%get_message(), TEXT) > 0, &
+                 "the tiled (T) scratch refuses: '"//dev%status%get_message()//"'")
+      call vt%init(ints, dopts)
+      if (.not. allocated(error)) call check(error, vt%status%has_error() .and. index(vt%status%get_message(), TEXT) > 0, &
+                                            "the vtile (T) scratch refuses: '"//vt%status%get_message()//"'")
+      call dev%release()
+      call vt%release()
+   end subroutine guarded_readers
 
    subroutine test_unmapped_triples(error)
       !! The device (T) refuses, with the reason, while (vv|P) is off the device, and runs after `map_vv`
@@ -444,6 +553,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_stream_t) :: d
       integer(int64) :: vvp, free
+      character(len=300) :: line
 
       vvp = 8_int64*100*100*300   ! 24 MB
       ! forced
@@ -477,13 +587,18 @@ contains
       call rccsd_stream_decide(0, 0, 100, 300, vvp, .true., d)
       call check(error, .not. d%on, "auto leaves an explicit assembled or direct form alone")
       if (allocated(error)) return
-      call check(error, index(rccsd_stream_describe(d, 7), "stream off") > 0 .and. &
-                 index(rccsd_stream_describe(d, 7), "GB") > 0, "the log line says off and the size")
+      call rccsd_stream_describe(d, 7, .false., line)
+      call check(error, index(line, "stream off") > 0 .and. index(line, "GB") > 0, "the log line says off and the size: "// &
+                 trim(line))
       if (allocated(error)) return
       call rccsd_stream_decide(1, 0, 100, 300, 0_int64, .false., d)
-      call check(error, index(rccsd_stream_describe(d, 7), "stream on") > 0 .and. &
-                 index(rccsd_stream_describe(d, 7), "7 rows") > 0 .and. index(rccsd_stream_describe(d, 7), "forced") > 0, &
-                 "the log line says on, forced, and the rows of a tile: "//rccsd_stream_describe(d, 7))
+      call rccsd_stream_describe(d, 7, .false., line)
+      call check(error, index(line, "stream on") > 0 .and. index(line, "7 rows") > 0 .and. index(line, "forced") > 0, &
+                 "the log line says on, forced, and the rows of a tile: "//trim(line))
+      if (allocated(error)) return
+      call rccsd_stream_describe(d, 7, .true., line)
+      call check(error, index(line, "mapped on the device") > 0, "and, with the array mapped, that the ladder reads it there: "// &
+                 trim(line))
    end subroutine test_decision
 
    subroutine test_words(error)
@@ -531,15 +646,17 @@ contains
       if (allocated(error)) return
       vvp = 8_int64*plain%result%nv*plain%result%nv*plain%result%naux
       call run_ccsd(1, .true., 0, 0, state, cap=4_int64*vvp - 1)
-      call check(error, .not. state%result%refused .and. state%result%vv_streamed, &
-                 "auto at a free memory just under 4 (vv|P) streams")
+      ! one rank has no slab form to free the array: the whole of it is mapped and the ladder, AUTO's form kept, reads it there
+      call check(error, .not. state%result%refused .and. state%result%vv_stream_on .and. .not. state%result%vv_streamed .and. &
+                 .not. state%result%vv_unmapped, "auto at a free memory just under 4 (vv|P) decides on, and on one rank the "// &
+                 "ladder reads the mapped array")
       if (.not. allocated(error)) call check(error, abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ENERGY, &
                                             "and gives the energy of the run that does not: "// &
                                             to_string(state%result%e_ccsd - plain%result%e_ccsd, "es9.2"))
       call state%release()
       if (.not. allocated(error)) then
          call run_ccsd(1, .true., 0, 0, edge, cap=4_int64*vvp)
-         call check(error, .not. edge%result%refused .and. .not. edge%result%vv_streamed, &
+         call check(error, .not. edge%result%refused .and. .not. edge%result%vv_stream_on, &
                     "auto at a free memory of 4 (vv|P) does not")
       end if
       call edge%release()

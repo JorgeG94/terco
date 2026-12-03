@@ -82,7 +82,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ints_t) :: ints
       type(trc_rccsd_ints_options_t) :: bopts
-      integer(int64) :: formula, counted, whole, vvp
+      integer(int64) :: formula, counted, whole
       integer :: tiles(3), k, nv, no
 
       call ensure_computed()
@@ -96,7 +96,6 @@ contains
       if (allocated(error)) return
       whole = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, 0)
       counted = rccsd_ints_ledger_peak()
-      vvp = 8_int64*nv*nv*ints%naux
       call check(error, counted == whole, "whole build: counted "//to_string(counted)//" bytes, formula "//to_string(whole))
       call ints%release()
       if (allocated(error)) return
@@ -116,15 +115,15 @@ contains
          call check(error, formula <= whole, "the streamed peak "//to_string(formula)//" is not above the whole one "// &
                     to_string(whole))
          if (allocated(error)) return
-         ! the cap: one byte under the peak refuses, naming the tiles; at the peak the build runs (the (vv|P) mapped
-         ! afterwards is below it here)
+         ! the cap: one byte under the peak refuses, naming the tiles; at the peak the build runs (the build maps
+         ! nothing of (vv|P), so the cap is the peak alone)
          call device_memory_set_cap(formula - 1)
          call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
          call check(error, ints%status%has_error() .and. index(ints%status%get_message(), "streamed in tiles of "// &
                     to_string(tiles(k))) > 0 .and. ints%stamp == 0, "a cap one byte under the streamed peak refuses: '"// &
                     ints%status%get_message()//"'")
          call ints%release()
-         call device_memory_set_cap(max(formula, vvp))
+         call device_memory_set_cap(formula)
          call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
          call device_memory_set_cap(0_int64)
          call check(error, .not. ints%status%has_error(), "a cap at the streamed peak builds: "//ints%status%get_message())

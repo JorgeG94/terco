@@ -41,12 +41,12 @@ contains
       end do
    end subroutine rccsd_vvtile_scatter
 
-   pure function rccsd_vvtile_rows(nv, naux, requested, free_bytes) result(rows)
+   pure function rccsd_vvtile_rows(nv, naux, requested) result(rows)
       !! Rows c per tile of the streamed build: the caller's `requested` (cut to 1..nv) or, at 0, as many as keep a tile of
-      !! nv rows naux columns within TILE_ELEMENTS, a default-integer index, and an eighth of the free device memory
-      !! when it is known (`free_bytes` above 0). At least one row.
+      !! nv rows naux columns within TILE_ELEMENTS and a default-integer index. Deliberately not a function of the free
+      !! device memory: the tile height regroups the host BLAS's solve, so it must be the same on every rank and in every run.
+      !! At least one row (the build refuses a system whose single row is above an index).
       integer, intent(in) :: nv, naux, requested
-      integer(int64), intent(in) :: free_bytes
       integer :: rows
 
       integer(int64) :: cap, per_row
@@ -58,7 +58,6 @@ contains
          return
       end if
       cap = min(TILE_ELEMENTS, int(huge(0_int32), int64))
-      if (free_bytes > 0) cap = min(cap, free_bytes/64_int64)
       rows = int(max(1_int64, min(int(nv, int64), cap/per_row)))
    end function rccsd_vvtile_rows
 

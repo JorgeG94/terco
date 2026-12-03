@@ -92,7 +92,7 @@ module trc_rccsd_ints
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_sph, only: sph_metric_cart_to_sph, sph_mo_to_cart, sph_aux3c_to_sph
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
+   use trc_device_memory, only: device_memory_fits
    use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use pic_strings, only: to_string
@@ -124,8 +124,8 @@ module trc_rccsd_ints
       logical :: has_ecp = .false.  !! the calculation carries an effective core potential: refused
       logical :: vv_stream = .false.
       !! build (vv|P) without the whole array on the device: per auxiliary block a staging tile, the solve and the
-      !! (ij|ab) block per tile of rows c, the host array complete at the end (`vv_tile` rows a tile). b_vv is mapped
-      !! only by `map_vv`, which `build` calls at its end until the iterations learn to run without it
+      !! (ij|ab) block per tile of rows c, the host array complete at the end (`vv_tile` rows a tile). b_vv is left on
+      !! the host only: the driver maps it (`map_vv`) where the run needs it
       integer :: vv_tile = 0        !! rows c per tile of the streamed build; 0: as many as `rccsd_vvtile_rows` plans
    end type trc_rccsd_ints_options_t
 
@@ -138,10 +138,10 @@ module trc_rccsd_ints
       integer :: nfrozen = 0  !! frozen occupied orbitals, the lowest by index
       integer :: stamp = 0    !! 0 when empty, else a new value per successful `build`; scratch types compare it
       logical :: vv_mapped = .true.
-      character(len=200) :: vv_why = ""
-      !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
       !! b_vv is on the device (`map_vv`, `unmap_vv`); a device reader needs it true. True by default, so that a type whose
       !! b_vv a caller allocated and mapped itself is taken as mapped; the streamed build sets it false until `map_vv`
+      character(len=200) :: vv_why = ""
+      !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
       real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab)
@@ -506,8 +506,15 @@ contains
       if (opts%aux_block > 0) nblk = opts%aux_block
       stream = opts%vv_stream
       nct = 0
-      if (stream) nct = rccsd_vvtile_rows(nv, merge(aux%nao_sph, aux%nao, aux%spherical), opts%vv_tile, &
-                                          device_memory_free_bytes())
+      if (stream) then
+         if (int(nv, int64)*merge(aux%nao_sph, aux%nao, aux%spherical) > int(huge(0_int32), int64)) then
+            call ints%status%set(ERROR_VALIDATION, "trc_rccsd_ints: the streamed build needs a row of (vv|P) (v naux = "// &
+                                 to_string(int(nv, int64)*merge(aux%nao_sph, aux%nao, aux%spherical))// &
+                                 " numbers) below 2^31-1 for the default-integer index")
+            return
+         end if
+         nct = rccsd_vvtile_rows(nv, merge(aux%nao_sph, aux%nao, aux%spherical), opts%vv_tile)
+      end if
       if (.not. device_memory_fits(ints%status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
                             to_string(nv)//", "//to_string(merge(aux%nao_sph, aux%nao, aux%spherical))//" auxiliary functions"// &
                             merge(", (vv|P) streamed in tiles of "//to_string(nct)//" rows", "", stream)//")", &
@@ -757,7 +764,7 @@ contains
    end subroutine rccsd_ints_build
 
    subroutine rccsd_ints_map_vv(ints, ok)
-      !! b_vv onto the device (`enter data copyin`), from the host array, which holds it whole. Refused, with `ints%status`
+      !! b_vv onto the device (`enter data copyin`), from the host array, which holds it whole. Not mapped, with `ints%vv_why`
       !! saying so, when it does not fit in the free device memory; a no-op when it is mapped. `ints%vv_mapped` follows.
       class(trc_rccsd_ints_t), intent(inout) :: ints
       logical, intent(out) :: ok

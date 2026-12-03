@@ -1390,6 +1390,85 @@ contains
       state%use_start = .true.
    end subroutine skew_amps
 
+   subroutine stream_place_case(comm, im, ok)
+      !! Where (vv|P) goes in a streamed run (the driver's `stream_place`, `vv_settle`), the two branches. Mapped first, where it
+      !! fits on every rank: with no slab form (DIIS length 1) the run is the unforced run (E_CCSD to TOL_ONE_RANK_E) with the
+      !! array on the device; with it, the array comes off after the setups. Not fitting (`vv_free_cap`): the setups are sized
+      !! without it and the slab form runs on the rows made from the host copy, the same energy; without the slab form
+      !! (DIIS length 1, or one rank) every rank refuses, with the reason, and the same text.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: plain, state
+      type(trc_rccsd_options_t) :: opts
+      integer, allocatable :: zint(:)
+      integer :: nocc, nranks
+      logical :: supported, good
+
+      nranks = comm%size()
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      ! fits, no slab form: DIIS length 1
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      opts%diis_size = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+      opts%vv_stream = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = plain%result%converged .and. state%result%converged .and. state%result%vv_streamed .and. &
+             .not. state%result%vv_unmapped .and. abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E
+      good = all_ranks(comm, good)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it fits and there is no slab form (DIIS 1): mapped first, "// &
+         "the unforced energy: ", good
+      ok = ok .and. good
+      call plain%release()
+      call state%release()
+      ! does not fit, slab form: the rows from the host copy, the same energy as the run that has it mapped
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+      opts%vv_stream = 1
+      opts%vv_free_cap = 1000_int64
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      if (nranks > 1) then
+         good = state%result%converged .and. state%result%vv_unmapped .and. state%result%vv_streamed .and. &
+                abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E
+      else
+         good = state%result%refused .and. index(state%result%message, "does not fit on the device and the slab form is "// &
+                                                 "not available") > 0
+      end if
+      good = all_ranks(comm, good)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it does not fit: the slab form runs on the host rows (one "// &
+         "rank: refused with the reason): ", good
+      ok = ok .and. good
+      call plain%release()
+      call state%release()
+      ! does not fit, no slab form: refused on every rank, with the reason
+      opts%diis_size = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0
+      good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "does not fit on the device and the slab "// &
+                                                  "form is not available")
+      if (nranks == 1) then
+         good = good .and. has_text(comm, state%result%message, "one rank has no slab form")
+      else
+         good = good .and. has_text(comm, state%result%message, "needs the pair-symmetric tau")
+      end if
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it does not fit and there is no slab form: refused on "// &
+         "every rank with the reason: ", good
+      ok = ok .and. good
+      call state%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine stream_place_case
+
    function has_text(comm, message, text) result(everywhere)
       !! True when `message` contains `text` on every rank; collective
       type(comm_t), intent(in) :: comm
@@ -1638,6 +1717,8 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, and the (T) runs once it is back: ", good
       ok = ok .and. good
       call state%release()
+
+      call stream_place_case(comm, im, ok)
 
       ! 3. converged state, then the (T) refusals
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
