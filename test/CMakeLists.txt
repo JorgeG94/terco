@@ -1322,6 +1322,15 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_input PRIVATE test-drive::test-drive)
   unset(_cli_input_workdir)
 
+  # What --json carries beyond the energies: orbital sets, the SCF's iteration table and events, the RI-MP2
+  # total, the polarizability, the Pulay-only gradient and the file a failed run still writes -- see
+  # check_cli_json.F90's own header.
+  set(_cli_json_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_json_work)
+  terco_add_check(check_cli_json check_cli_json.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_json_workdir})
+  target_link_libraries(check_cli_json PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  unset(_cli_json_workdir)
+
   # RI-CCSD(T) through the CLI: the flags, a TOML file, the summary and the JSON against pyscf's DF-CCSD(T),
   # the convergence flags, a CCSD that does not converge and every refusal -- see check_cli_rccsd.F90's own
   # header. Same SKIP guard as the integral-level checks.

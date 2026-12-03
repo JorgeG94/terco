@@ -145,6 +145,7 @@ How the SCF gets there; the defaults suit most systems.
 |---|---|---|---|
 | `grid` | integer | `--grid` | integration grid level (3) |
 | `nlc_grid` | integer | `--nlc-grid` | VV10 grid level (1) |
+| `gradient_grid_response` | bool | `--grad-grid-response` / `--no-grad-grid-response` | the Kohn-Sham ground-state gradient (`gradient = true`) differentiates the grid's points and partition weights (true, the default): the exact derivative of terco's own energy. `false` gives the Pulay terms only, pyscf's default, about 1e-5 Eh/Bohr away on water PBE. No effect for Hartree-Fock. The RI-MP2 and TDDFT gradients keep their own settings |
 
 ### `[solvation]`
 
@@ -306,6 +307,7 @@ optimize = true        # the first singlet excited state
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
+| `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused with a spherical basis, RI-MP2, `density_fitted`, PCM or symmetry |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 

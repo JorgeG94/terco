@@ -233,8 +233,25 @@ defaults -- so the file written back as TOML reruns the same calculation.
 }
 ```
 
-A `--grad` run adds a `"gradient"` array; `--rimp2` adds an
-`"mp2 opposite spin"`/`"mp2 same spin"` pair and a correlated total;
+Every file has a `"status"`: `"ok"`, `"not converged"` (the SCF, RI-CCSD or optimisation did not converge; the
+exit status is 2) or `"error"`. A run that fails or refuses its input still writes the file when `--json` was given,
+holding `"status": "error"` and an `"error"` object with the `"message"` and the `"stage"` it failed in (`input`,
+`setup`, `scf`, `rimp2`, `ccsd`, `tddft`, `gradient`, `polarizability`, `hessian`, `optimization`, `analysis`); the exit
+status stays 1. Every real is written at 17 significant digits.
+
+A run with an SCF result adds `"orbital energies"` and `"orbital occupations"` (`"beta orbital energies"` and
+`"beta orbital occupations"` for an unrestricted run), `"grid electron count"` (Kohn-Sham: what the grid integrated the
+density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"`, `"final
+commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"`, `"density rms
+change"` (-1 on a second-order step), `"commutator norm"`, `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
+`gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm
+rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). `--polarizability`
+adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+
+A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for Kohn-Sham); `--rimp2` adds an
+`"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and
+`"mp2 total energy"` (the SCF energy plus it; a double hybrid adds `"pt2 correlation energy"`, its weighted part, and its
+`"total energy"` is the double-hybrid total);
 `--riccsd`/`--riccsd-t` add `"ri-ccsd converged"`, `"ri-ccsd iterations"`,
 `"ri-ccsd frozen core orbitals"`, `"ri-ccsd active occupied"`, `"ri-ccsd virtual
 orbitals"`, `"ri-ccsd auxiliary functions"`, `"ri-mp2 correlation
