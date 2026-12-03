@@ -102,6 +102,8 @@ terco water.xyz -b def2-svp -f pbe0 --df --grad   # the DF gradient follows the 
 | Flag | Meaning |
 |---|---|
 | `--grad` | analytic nuclear gradient after the SCF |
+| `--grad-grid-response`, `--no-grad-grid-response` | Kohn-Sham `--grad` with the grid response (the default: the exact derivative of terco's own energy, whose grid moves with the nuclei) or without it (Pulay terms only, pyscf's default; about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; a warning for the RI-MP2/double-hybrid gradient (it always differentiates the grid) and the TDDFT gradient (`--[no-]tddft-grid-response`); with `--opt` or `--hessian` the Pulay-only gradient is not the derivative of the energy, so leave it on there (warned). Giving both is refused |
+| `--polarizability` | static dipole polarizability (CPHF, or CPKS for a restricted `--func`) at the converged SCF, written to `--json` under `"polarizability"` (the 3x3 tensor and its isotropic value, a.u.). Refused at input with a spherical basis (add `--cart`), `--rimp2` or a double hybrid, `--riccsd`, `--df`, `--pcm`, a named `--symmetry` group, an unrestricted functional or more than one rank |
 | `--hessian` | finite-difference Cartesian Hessian, then harmonic frequencies and RRHO thermochemistry |
 | `--step` | `--hessian`'s displacement, Bohr (0.005) |
 | `--temperature`, `--pressure`, `--symmetry-number`, `--masses` | `--hessian`'s thermochemistry inputs |

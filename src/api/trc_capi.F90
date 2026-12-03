@@ -159,7 +159,8 @@ module trc_capi
    !!     trc_mo_energies, trc_energy, trc_energy_parts, trc_converged,
    !!     trc_iterations, trc_rimp2_energy, trc_nao, trc_nmo, trc_nspin,
    !!     trc_mo_occupations (MO-indexed, like trc_mo_energies, not AO-indexed),
-   !!     trc_message, trc_set_pcm, trc_pcm_energy, trc_gradient, trc_polarizability
+   !!     trc_message, trc_set_pcm, trc_pcm_energy, trc_gradient, trc_polarizability,
+   !!     trc_dipole_moment, trc_spin_square
    !!     (a nuclear-coordinate array and a Cartesian response tensor, neither an
    !!     AO one -- an SCF energy derivative or response does not depend on
    !!     which AO normalisation convention computed it)
@@ -230,6 +231,7 @@ module trc_capi
    use trc_sph, only: sph_cart_to_sph, sph_sph_to_cart
    use trc_hirshfeld, only: trc_hirshfeld_populations
    use trc_chelpg, only: trc_chelpg_charges_from => trc_chelpg_charges
+   use trc_scf_properties, only: scf_properties_dipole_moment, scf_properties_spin_square, scf_properties_multiplicity
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
@@ -239,6 +241,7 @@ module trc_capi
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
                             trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
    use trc_xc_batch, only: trc_xc_grid_t
+   use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_constants, only: BOHR_TO_ANGSTROM, HARTREE_TO_EV, HARTREE_TO_KCALMOL, AMU_TO_ME, KB_SI, NA_SI
    use trc_sym_geom, only: trc_sym_geom_t, sym_geom_detect
    use trc_sym_ao, only: sym_ao_build, sym_ao_atom_classes
@@ -311,9 +314,11 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
    public :: trc_chelpg_charges
+   public :: trc_dipole_moment, trc_spin_square
    public :: trc_fukui_hirshfeld
    public :: trc_fukui_scheme
 
@@ -382,13 +387,22 @@ module trc_capi
                                                       "term yet (the ground-state gradient has one)"
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
    !! root's density has no U_ECP contraction yet.
+   integer(c_int), parameter, public :: TRC_SCF_NEVENTS = 10
+   !! trc_scf_events: the length of its `events` array.
+   integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
+   !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 37
-   !! 1.37: the analytic closed-shell RI-CCSD gradient: after a converged
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 39
+   !! 1.39: the analytic closed-shell RI-CCSD gradient: after a converged
    !! trc_run_rccsd without (T), trc_run_gradient differentiates the RI-CCSD
    !! total energy instead of refusing (an exact-ERI RHF reference, one rank);
    !! trc_check_rccsd_gradient, a new entry point, says before the SCF whether
    !! it will be refused. Additive.
+   !! 1.38: trc_dipole_moment and trc_spin_square, new getters (the SCF determinant's dipole and the unrestricted <S^2>). Additive.
+   !! 1.37: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history and trc_scf_events, new entry points (the
+   !! electron count the DFT grid integrated, the SCF's per-iteration table and the convergence events the
+   !! run decided), and trc_set_gradient_grid_response (Pulay-only Kohn-Sham ground-state gradient, as
+   !! pyscf's). Additive: the default gradient still differentiates the grid.
    !! 1.36: trc_run_tddft and trc_check_tddft accept a --df (density-fitted) reference, solved over the
    !! fit its SCF converged with; the TDDFT trc_run_gradient over --df is refused (not implemented yet), and
    !! trc_run_tddft after the fit was dropped (trc_set_jkfit_*) returns TRC_ERR_STATE.
@@ -645,6 +659,9 @@ module trc_capi
       ! CPKS (RKS). Cleared by invalidate_runs, same as grad_ok.
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: polar_ok = .false.
+      ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
+      ! differentiates the grid (the default), or only the Pulay terms.
+      logical :: grad_grid_response = .true.
       ! `trc_run_scf`'s own DFT grid(s), kept alive (device-resident) for
       ! `trc_run_gradient` to reuse instead of rebuilding -- see
       ! trc_scf_context.F90's `trc_grid_cache_t` and trc_scf_driver.F90's
@@ -5478,6 +5495,7 @@ contains
                                   cx%bb%cmo, cx%bb%eps, cx%opts%eri_thresh, cx%grad, &
                                   func=gfunc, grid_level=cx%opts%grid_level, &
                                   grid_max_pts=cx%opts%grid_max_pts, rho_tol=cx%opts%rho_tol, &
+                                  grid_response=cx%grad_grid_response, &
                                   nlc_grid_level=cx%opts%nlc_grid_level, grid_rotation=reshape(cx%opts%grid_rotation, [3, 3]), &
                                   dfjk=cx%dfjk, aux=cx%jb%b, verbose=cx%opts%verbose, &
                                   grid_cache=cx%kgrid, grid_reuse=greuse, pair_eri_cache=cx%peri, sym=gsym, ecp=cx%ecp)
@@ -5486,6 +5504,7 @@ contains
                                   cx%bb%cmo, cx%bb%eps, scf_settings_eri_thresh_env(cx%opts%eri_thresh), cx%grad, &
                                   func=gfunc, grid_level=cx%opts%grid_level, &
                                   grid_max_pts=cx%opts%grid_max_pts, rho_tol=cx%opts%rho_tol, &
+                                  grid_response=cx%grad_grid_response, &
                                   nlc_grid_level=cx%opts%nlc_grid_level, grid_rotation=reshape(cx%opts%grid_rotation, [3, 3]), &
                                   verbose=cx%opts%verbose, &
                                   grid_cache=cx%kgrid, grid_reuse=greuse, pair_eri_cache=cx%peri, sym=gsym, ecp=cx%ecp)
@@ -6251,6 +6270,9 @@ contains
       type(trc_xc_functional_t) :: func_policy
       type(trc_decontract_options_t) :: policy
       type(trc_xc_grid_t) :: xg
+      type(dft_grid_t) :: mgrid
+      type(dft_grid_options_t) :: gopts
+      type(error_t) :: gerr
       type(trc_cphf_options_t) :: copts
       type(trc_cphf_result_t) :: cres
       logical :: have_func
@@ -6347,7 +6369,21 @@ contains
             call eri%release()
             return
          end if
-         call xg%build(size(cx%res%grid_w), cx%res%grid_r, cx%res%grid_w, cx%bb%b, max_pts=cx%opts%grid_max_pts)
+         if (allocated(cx%res%grid_w)) then
+            call xg%build(size(cx%res%grid_w), cx%res%grid_r, cx%res%grid_w, cx%bb%b, max_pts=cx%opts%grid_max_pts)
+         else
+            ! A result read with trc_load_scf has no grid of its own: regenerate the SCF's from the settings
+            gopts%angular_rotation = cx%opts%grid_rotation
+            call dft_grid_build(cx%bb%b%at_r, cx%bb%b%at_elem, mgrid, gerr, level=cx%opts%grid_level, options=gopts)
+            if (gerr%has_error()) then
+               cx%message = "trc_run_polarizability: "//gerr%get_message()
+               status = TRC_ERR_STATE
+               call pl%release()
+               call eri%release()
+               return
+            end if
+            call xg%build_from_grid(mgrid, cx%bb%b, max_pts=cx%opts%grid_max_pts)
+         end if
          call xg%to_device()
          call trc_scf_polarizability_rks(cx%bb%b, pl, eri, xg, func, cx%nalpha, cx%bb%cmo(:, :, 1), &
                                          cx%bb%eps(:, 1), cx%res%dmat(:, :, 1), cx%alpha, copts, cres, cx%la)
@@ -7797,6 +7833,26 @@ contains
       nalpha = (nelec + nunp)/2
       nbeta = nelec - nalpha
       call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
+      ! The file restores energies, orbitals and the density only. What an earlier trc_run_scf on this
+      ! handle recorded (iteration table, events, grid and counters) describes a different run: clear it,
+      ! so trc_scf_history_size, trc_scf_events and trc_diagnostics report an empty record.
+      cx%res%n_history = 0
+      cx%res%n_increments = 0
+      cx%res%gdm_steps = 0
+      cx%res%gdm_rejected = 0
+      cx%res%gdm_off_aufbau = 0
+      cx%res%gdm_declined = .false.
+      cx%res%shift_dropped = .false.
+      cx%res%soscf_switch = 0
+      cx%res%mom_kept_max = 0
+      cx%res%sym_declined = .false.
+      cx%res%sym_skeleton = .false.
+      cx%res%sym_atom_orbits = 0
+      cx%res%timings%n_fock = 0
+      if (allocated(cx%res%grid_r)) deallocate (cx%res%grid_r)
+      if (allocated(cx%res%grid_w)) deallocate (cx%res%grid_w)
+      if (allocated(cx%res%grid_r_nlc)) deallocate (cx%res%grid_r_nlc)
+      if (allocated(cx%res%grid_w_nlc)) deallocate (cx%res%grid_w_nlc)
       status = TRC_ERR_BADARG
       call trc_scf_load(c_path(path), cx%bb%b, cx%at_z, cx%at_r, cx%charge, cx%multiplicity, nspin, &
                         cx%opts%functional, cx%opts%pcm_model, cx%opts%pcm_eps, cx%res, msg, &
@@ -8266,6 +8322,162 @@ contains
       status = TRC_OK
    end function trc_iterations
 
+   function trc_nelec_grid(handle, nelec) result(status) bind(c, name="trc_nelec_grid")
+      !! The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+      !! DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+      !! Hartree-Fock run, which has no grid. A result loaded with trc_load_scf reports the count the saved
+      !! run stored in the file (the history, events and diagnostics, which the file does not hold, are empty).
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: nelec
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      nelec = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      nelec = real(cx%res%nelec_grid, c_double)
+      status = TRC_OK
+   end function trc_nelec_grid
+
+   function trc_scf_history_size(handle, nrows) result(status) bind(c, name="trc_scf_history_size")
+      !! The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+      !! SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: nrows
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      nrows = 0
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      nrows = int(cx%res%n_history, c_int)
+      status = TRC_OK
+   end function trc_scf_history_size
+
+   function trc_scf_history(handle, nrows, energy, delta_e, rms_density, commutator, mode, flags) result(status) &
+      bind(c, name="trc_scf_history")
+      !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+      !! change from the previous iteration (the first row's is the first energy itself: the table starts from 0),
+      !! the density change sqrt(sum dD^2)/nao, summed over both spins of an unrestricted run (the table's RMS(D);
+      !! -1 on a second-order step, which has none), the commutator norm sqrt(sum errv^2) of the orthogonalised
+      !! errv = X^T (FDS - SDF) X, summed over both spins of an unrestricted run (the DIIS error that
+      !! trc_set_convergence's conv_diis gates, not the AO-basis norm of FDS - SDF), the accelerator that stepped the orbitals
+      !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+      !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+      !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+      !! recomputed.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nrows
+      real(c_double), intent(out) :: energy(*), delta_e(*), rms_density(*), commutator(*)
+      integer(c_int), intent(out) :: mode(*), flags(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      status = TRC_ERR_BADARG
+      n = cx%res%n_history
+      if (nrows < n) then
+         cx%message = "trc_scf_history: nrows is smaller than trc_scf_history_size"
+         return
+      end if
+      if (n > 0) then
+         energy(1:n) = real(cx%res%hist_energy(1:n), c_double)
+         delta_e(1:n) = real(cx%res%hist_delta_e(1:n), c_double)
+         rms_density(1:n) = real(cx%res%hist_rms_d(1:n), c_double)
+         commutator(1:n) = real(cx%res%hist_commutator(1:n), c_double)
+         mode(1:n) = int(cx%res%hist_mode(1:n), c_int)
+         flags(1:n) = int(cx%res%hist_flags(1:n), c_int)
+      end if
+      status = TRC_OK
+   end function trc_scf_history
+
+   function trc_scf_events(handle, events) result(status) bind(c, name="trc_scf_events")
+      !! What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+      !! trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+      !! at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+      !! the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+      !! orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+      !! symmetric run was declined and ran in C1. Flags are 0 or 1.
+      !! After trc_load_scf all are 0 except (9), which the file restores.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: events(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      events(1:TRC_SCF_NEVENTS) = 0_c_int
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      events(1) = int(cx%res%n_increments, c_int)
+      events(2) = int(cx%res%gdm_steps, c_int)
+      events(3) = int(cx%res%gdm_rejected, c_int)
+      events(4) = int(cx%res%gdm_off_aufbau, c_int)
+      events(5) = merge(1_c_int, 0_c_int, cx%res%gdm_declined)
+      events(6) = merge(1_c_int, 0_c_int, cx%res%shift_dropped)
+      events(7) = int(cx%res%soscf_switch, c_int)
+      events(8) = int(cx%res%mom_kept_max, c_int)
+      events(9) = int(cx%res%n_lindep, c_int)
+      events(10) = merge(1_c_int, 0_c_int, cx%res%sym_declined)
+      status = TRC_OK
+   end function trc_scf_events
+
+   function trc_diagnostics(handle, values) result(status) bind(c, name="trc_diagnostics")
+      !! Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+      !! (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+      !! build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+      !! RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+      !! builds of the main loop, (8) an effective core potential is attached.
+      !! After trc_load_scf, (1)-(4) and (7) are 0; (5), (6) and (8) describe the handle's setup (the auxiliary basis
+      !! sets and the ECP set before the load), not the file's run.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: values(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      values(1:TRC_NDIAGNOSTICS) = 0_c_int
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      if (allocated(cx%res%grid_w)) values(1) = int(size(cx%res%grid_w), c_int)
+      if (allocated(cx%res%grid_w_nlc)) values(2) = int(size(cx%res%grid_w_nlc), c_int)
+      values(3) = merge(1_c_int, 0_c_int, cx%res%sym_skeleton)
+      values(4) = int(cx%res%sym_atom_orbits, c_int)
+      if (cx%have_aux) values(5) = int(scf_space_nao(cx%ab), c_int)
+      if (cx%jb%b%nao > 0) values(6) = int(scf_space_nao(cx%jb), c_int)
+      values(7) = int(cx%res%timings%n_fock, c_int)
+      values(8) = merge(1_c_int, 0_c_int, cx%ecp%has_ecp)
+      status = TRC_OK
+   end function trc_diagnostics
+
+   function trc_set_gradient_grid_response(handle, flag) result(status) bind(c, name="trc_set_gradient_grid_response")
+      !! Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+      !! differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+      !! never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+      !! pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+      !! RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: flag
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      cx%grad_grid_response = flag /= 0_c_int
+      cx%grad_ok = .false.
+      cx%hess_ok = .false.
+      status = TRC_OK
+   end function trc_set_gradient_grid_response
+
    function trc_density(handle, dmat) result(status) bind(c, name="trc_density")
       !! (nao, nao, nspin), column-major; restricted holds the total. After a
       !! symmetric run reported in the input frame, rotated back exactly
@@ -8373,20 +8585,32 @@ contains
       end if
    end subroutine state_hirshfeld_charges
 
-   subroutine state_total_density_cart(cx, d_total_cart)
+   subroutine state_total_density_cart(cx, d_total_cart, status)
       !! The converged total density (alpha plus beta) this context holds, in
       !! terco's Cartesian AO space -- what a charge analysis reads. The SCF's
       !! own space is spherical when `b%spherical`; sph_sph_to_cart is the
       !! transform trc_scf_fock's own XC call goes through (trc_sph.F90).
       type(context_box), intent(in) :: cx
       real(dp), allocatable, intent(out) :: d_total_cart(:, :)
+      integer, intent(out), optional :: status
+         !! When present, a failed host allocation is reported here (nonzero) instead of stopping the run
 
       real(dp), allocatable :: d_total_sph(:, :), dl(:, :, :)
-      integer :: n
+      integer :: n, ierr
       logical :: ok
 
       n = scf_space_nao(cx%bb)
-      allocate (d_total_sph(n, n))
+      ierr = 0
+      if (present(status)) then
+         status = 0
+         allocate (d_total_sph(n, n), stat=ierr)
+         if (ierr /= 0) then
+            status = ierr
+            return
+         end if
+      else
+         allocate (d_total_sph(n, n))
+      end if
       if (cx%res%nspin == 1) then
          d_total_sph = cx%res%dmat(:, :, 1)
       else
@@ -8402,12 +8626,140 @@ contains
          if (ok) call sym_frame_rotate_dmat(cx%bb%b, dl, d_total_sph)
       end if
       if (cx%bb%b%spherical) then
-         allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao))
+         if (present(status)) then
+            allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao), stat=ierr)
+            if (ierr /= 0) then
+               status = ierr
+               return
+            end if
+         else
+            allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao))
+         end if
          call sph_sph_to_cart(cx%bb%b, d_total_sph, d_total_cart)
       else
          call move_alloc(d_total_sph, d_total_cart)
       end if
    end subroutine state_total_density_cart
+
+   function trc_dipole_moment(handle, mu) result(status) bind(c, name="trc_dipole_moment")
+      !! The electric dipole moment of the converged SCF determinant (a MOM
+      !! excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+      !! origin at (0, 0, 0) of the frame the getters report (the input frame
+      !! when the molecule was moved to a standard one; a named point group
+      !! reports the standard frame). The vector of a charged molecule depends
+      !! on that origin. Z_A is the charge the
+      !! SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
+      !! A PCM run reports the polarised solute's own dipole, without the
+      !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
+      !! occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
+      !! (the dipole integrals stop there), or when host memory for the scratch
+      !! cannot be had; a device out-of-memory cannot be caught. A pure
+      !! function of the converged density: a Cartesian or spherical basis
+      !! and either AO normalisation give the same vector. (ABI 1.38.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: mu(3)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_pairlist_t) :: pl
+      real(dp), allocatable :: d_total_cart(:, :)
+      real(dp) :: mu_host(3)
+      integer :: alloc_status
+      character(len=:), allocatable :: why
+      mu = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+
+      call state_total_density_cart(cx, d_total_cart, alloc_status)
+      if (alloc_status /= 0) then
+         cx%message = "trc_dipole_moment: not enough host memory for the density"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      if (report_input_frame(cx)) call refresh_input_basis(cx)
+      if (report_input_frame(cx)) then
+         call pl%build(cx%bb_in%b, 1.0e-12_dp)
+         call pl%to_device()
+         call scf_properties_dipole_moment(cx%bb_in%b, pl, d_total_cart, cx%at_z, geometry_for_report(cx), mu_host, why)
+      else
+         call pl%build(cx%bb%b, 1.0e-12_dp)
+         call pl%to_device()
+         call scf_properties_dipole_moment(cx%bb%b, pl, d_total_cart, cx%at_z, cx%at_r, mu_host, why)
+      end if
+      call pl%release()
+      if (len(why) > 0) then
+         cx%message = "trc_dipole_moment: "//why
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      mu = real(mu_host, c_double)
+      status = TRC_OK
+   end function trc_dipole_moment
+
+   function trc_spin_square(handle, s2, multiplicity) result(status) bind(c, name="trc_spin_square")
+      !! <S^2> of the converged unrestricted determinant (a MOM excited state's
+      !! own, when MOM held one) and the multiplicity
+      !! 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
+      !! Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
+      !! alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
+      !! restricted run (nspin 1: the value would be zero by construction, ask
+      !! only an unrestricted one) and for fractional occupations. A
+      !! property of the density matrices and the overlap, so it does not
+      !! depend on the report frame. (ABI 1.38.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: s2, multiplicity
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_pairlist_t) :: pl
+      real(dp), allocatable :: da(:, :), db(:, :)
+      real(dp) :: s2_host
+      integer :: scratch_status
+      s2 = 0.0_c_double
+      multiplicity = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      status = TRC_ERR_UNSUPPORTED
+      if (cx%res%nspin /= 2) then
+         cx%message = "trc_spin_square: only an unrestricted run has a spin expectation to report"
+         return
+      end if
+      if (cx%opts%frac_occ) then
+         cx%message = "trc_spin_square: not defined for fractional occupations"
+         return
+      end if
+
+      allocate (da(cx%bb%b%nao, cx%bb%b%nao), stat=scratch_status)
+      if (scratch_status == 0) allocate (db(cx%bb%b%nao, cx%bb%b%nao), stat=scratch_status)
+      if (scratch_status /= 0) then
+         cx%message = "trc_spin_square: not enough host memory for the densities"
+         return
+      end if
+      if (cx%bb%b%spherical) then
+         call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 1), da)
+         call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 2), db)
+      else
+         da = cx%res%dmat(:, :, 1)
+         db = cx%res%dmat(:, :, 2)
+      end if
+      call cx%la%init(cx%bb%b%nao)
+      call pl%build(cx%bb%b, 1.0e-12_dp)
+      call pl%to_device()
+      call scf_properties_spin_square(cx%bb%b, pl, cx%la, da, db, [cx%nalpha, cx%nbeta], s2_host, scratch_status)
+      call pl%release()
+      if (scratch_status /= 0) then
+         cx%message = "trc_spin_square: not enough memory for the overlap scratch"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      s2 = real(s2_host, c_double)
+      multiplicity = real(scf_properties_multiplicity(s2_host), c_double)
+      status = TRC_OK
+   end function trc_spin_square
 
    function trc_chelpg_charges(handle, charges) result(status) bind(c, name="trc_chelpg_charges")
       !! CHELPG atomic charges from the converged density, one per atom in

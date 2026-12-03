@@ -17,6 +17,9 @@ module check_sym_parity_suite
    !! variants cover the masked work that is actually expensive. Without a point
    !! group nothing may be masked and the matrix must be bit-identical.
    !!
+   !! Mode "long" (check_sym_parity_long, LONG) holds benzene, naphthalene and
+   !! pentacene; "main" has ethylene for the planar D2h case.
+   !!
    !! Mode "f" is the uncontracted l = 0..3 set (skipped below LMAX = 3).
    !! NO INTERNAL PROCEDURES: the helpers are module procedures.
    !!
@@ -40,7 +43,9 @@ module check_sym_parity_suite
    private
    public :: collect_sym_parity, g_mode
 
-   character(len=8) :: g_mode = "main"
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "long", "f" or "flong", set from argv before
+      !! run_testsuite; any other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: TOL_REL = 5.0e-11_dp
@@ -65,18 +70,28 @@ contains
    subroutine collect_sym_parity(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       if (g_mode == "f") then
-         testsuite = [new_unittest("uncontracted l = 0..3: water C2v, B2H6 D2h", test_lmax3)]
-      else
+         testsuite = [new_unittest("uncontracted l = 0..3: water C2v", test_lmax3)]
+      else if (g_mode == "flong") then
+         testsuite = [new_unittest("uncontracted l = 0..3: B2H6 D2h, both AO spaces", test_lmax3_long)]
+      else if (g_mode == "long") then
          testsuite = [ &
                      new_unittest("planar D2h benzene", test_benzene), &
                      new_unittest("planar D2h naphthalene", test_naphthalene), &
-                     new_unittest("planar D2h pentacene, banded density", test_pentacene), &
+                     new_unittest("planar D2h pentacene, banded density", test_pentacene) &
+                     ]
+      else if (g_mode == "main") then
+         testsuite = [ &
+                     new_unittest("planar D2h ethylene, rotated and aligned input", test_ethylene), &
                      new_unittest("planar Cs HOCl", test_hocl), &
                      new_unittest("planar C2v water and C2h N2H2", test_c2), &
                      new_unittest("mixed masks: D2h B2H6", test_b2h6), &
                      new_unittest("no point group: nothing is masked, bit-identical", test_nosym), &
                      new_unittest("SCF energy with and without parity skipping", test_scf) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_parity: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "long, f and flong"
       end if
    end subroutine collect_sym_parity
 
@@ -367,9 +382,17 @@ contains
          ! sides had no variant.
          ! An AGGREGATE gate, and only that. Each caller's floor is under its
          ! own measured value and above what the earlier variant set reached
-         ! (0.47-0.50), so losing the whole new set fails here -- measured, by
-         ! making all seven unreachable with TRC_RYS_CLASSES: five of six cases
-         ! drop below their floor. It does NOT catch losing ONE variant.
+         ! (0.47-0.50), so losing the whole new set fails here. Measured by
+         ! making those variants unreachable with TRC_RYS_CLASSES: first on
+         ! the seven, with benzene and naphthalene (now LONG) among the six
+         ! cases, five of which dropped below their floor; again on the
+         ! per-PR molecules alone, with the six reachable today (2122 is held
+         ! out, below), TRC_RYS_CLASSES=2111,2120,2121,1022,1122 (the default
+         ! Rys set minus the four (dd|..) classes, plus (ps|dd) and (pp|dd)):
+         ! every one drops below its floor, ethylene 0.6997 -> 0.4011 (both
+         ! frames), HOCl 0.7907 -> 0.6304, water 0.7464 -> 0.4938, trans-N2H2
+         ! 0.7085 -> 0.3939, B2H6 0.7020 -> 0.4011 (host build, Cartesian).
+         ! It does NOT catch losing ONE variant.
          !
          ! Measured values: benzene 0.7157, naphthalene 0.7233, trans-N2H2
          ! 0.7085, b2h6 0.7020, against floors of 0.65. They were 0.75-0.80
@@ -455,8 +478,20 @@ contains
       end do
    end subroutine run_molecule
 
-   subroutine test_benzene(error)
+   subroutine test_ethylene(error)
       !! ------------------------------------------------------------------ tests
+      !! Planar D2h at a fraction of benzene's cost: the plane normal on the
+      !! frame's x, which the engine frame moves to z, and the same molecule
+      !! given already in its axes (c2h4_d2h_aligned; the engine reports the dead
+      !! axis 1 for both, so axis 3 per pull request is HOCl's and N2H2's, and planar
+      !! D2h with axis 3 is benzene's, the long run).
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("c2h4_d2h", "D2h", "basis_sets/6-31gs.json", .false., 1, 0.95_dp, 0.65_dp, error)
+      if (allocated(error)) return
+      call run_molecule("c2h4_d2h_aligned", "D2h", "basis_sets/6-31gs.json", .false., 1, 0.95_dp, 0.65_dp, error)
+   end subroutine test_ethylene
+
+   subroutine test_benzene(error)
       !! Benzene is D6h, detected as D2h with the plane normal on x: the
       !! engine frame moves x to z. Every pair of atoms is in the plane.
       type(error_type), allocatable, intent(out) :: error
@@ -595,32 +630,44 @@ contains
       end do
    end subroutine test_scf
 
-   subroutine test_lmax3(error)
+   subroutine lmax3_case(mol, grp, sph, error)
+      !! One molecule in one AO space, uncontracted l = 0..3 shells.
+      character(len=*), intent(in) :: mol, grp
+      logical, intent(in) :: sph
       type(error_type), allocatable, intent(out) :: error
       type(ctx_t) :: ctx
       real(dp), allocatable :: ds(:, :), dc(:, :)
-      character(len=12), parameter :: MOL(2) = [character(len=12) :: "water", "b2h6_d2h"]
-      character(len=4), parameter :: GRP(2) = [character(len=4) :: "C2v", "D2h"]
-      integer :: im, ik, dev
+      integer :: dev
       dev = trc_bind_device(0)
-      do im = 1, 2
-         do ik = 1, 2
-            call setup_ctx(ctx, trim(MOL(im)), trim(GRP(im)), " ", 3, ik == 2, .true., error)
-            if (allocated(error)) return
-            allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
-            call random_density(ctx, 3, 0.1_dp, ds)
-            call to_cart(ctx, ds, dc)
-            call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
-            if (allocated(error)) return
-            deallocate (ds, dc)
-            call release_ctx(ctx)
-         end do
-      end do
+      call setup_ctx(ctx, mol, grp, " ", 3, sph, .true., error)
+      if (allocated(error)) return
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
+      call random_density(ctx, 3, 0.1_dp, ds)
+      call to_cart(ctx, ds, dc)
+      call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
+      if (allocated(error)) return
+      deallocate (ds, dc)
+      call release_ctx(ctx)
+   end subroutine lmax3_case
+
+   subroutine test_lmax3(error)
+      !! Water in both AO spaces; B2H6, in both, is test_lmax3_long.
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("water", "C2v", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("water", "C2v", .true., error)
    end subroutine test_lmax3
+
+   subroutine test_lmax3_long(error)
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("b2h6_d2h", "D2h", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("b2h6_d2h", "D2h", .true., error)
+   end subroutine test_lmax3_long
 
 end module check_sym_parity_suite
 
@@ -630,10 +677,16 @@ program check_sym_parity
    use trc_tables, only: LMAX
    use check_sym_parity_suite, only: collect_sym_parity, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
-   if (trim(g_mode) == "f" .and. LMAX < 3) then
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
+   if ((trim(g_mode) == "f" .or. trim(g_mode) == "flong") .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0
    end if
