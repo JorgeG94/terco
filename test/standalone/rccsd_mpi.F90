@@ -229,6 +229,7 @@ contains
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
              (state%result%slab_amps .eqv. (comm%size() > 1)) .and. &
+             (state%result%vv_streamed .eqv. (opts%vv_stream == 1)) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
              abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR .and. abs(state%result%e_t - refs%e_t) < TOL_T .and. &
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
@@ -332,6 +333,24 @@ contains
          ok = ok .and. good
          opts%ladder%d_block = 0
          opts%ladder%c_tile = 0
+         ! the stream forced on (trc_rccsd_stream): the ladder of every rank takes its tiles of (vv|P) from the host copy.
+         ! Held to the one-rank resident run at the tolerances above, so it equals the unforced run over these ranks to
+         ! 1e-14 (and the (T), which reads b_vv, is still right); `run_over_ranks` also requires that the run says it
+         ! streamed. Then with the blocks and tiles cut small.
+         opts%vv_stream = 1
+         call run_over_ranks(comm, label//"vv stream on, ", bas, aux, pl, cmo, res%eps(:, 1), opts, topts, la, single, &
+                             one_t1, one_t2, refs, good)
+         if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the forced (vv|P) stream"
+         ok = ok .and. good
+         opts%ladder%d_block = 2
+         opts%ladder%c_tile = 3
+         call run_over_ranks(comm, label//"vv stream on, d_block 2, c_tile 3, ", bas, aux, pl, cmo, res%eps(:, 1), opts, &
+                             topts, la, single, one_t1, one_t2, refs, good)
+         if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the forced (vv|P) stream, tiled"
+         ok = ok .and. good
+         opts%ladder%d_block = 0
+         opts%ladder%c_tile = 0
+         opts%vv_stream = 0
       end if
       ! the virtual-tiled (T): the tiles of virtuals dealt to the ranks, E(T) against the ijk single-rank number at the
       ! same tolerance as above; then the last rank's device holds only a width-2 plan, so the width the ranks agree on
@@ -1582,6 +1601,20 @@ contains
             ok = ok .and. good
             call state%release()
          end do
+      end if
+
+      ! 2h. the (vv|P) stream is agreed: forced on on the LAST rank only (as a rank short of memory would decide it under
+      ! auto), every rank streams, and the run is the right one
+      if (nranks > 1) then
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         if (rank == nranks - 1) opts%vv_stream = 1
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = state%result%converged .and. .not. state%result%refused .and. state%result%vv_streamed .and. &
+                abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR
+         good = all_ranks(comm, good) .and. same_on_ranks(comm, state%result%e_ccsd)
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2h, the stream forced on the last rank only is on for all: ", good
+         ok = ok .and. good
+         call state%release()
       end if
 
       ! 3. converged state, then the (T) refusals

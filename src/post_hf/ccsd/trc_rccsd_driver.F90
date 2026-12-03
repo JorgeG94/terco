@@ -148,7 +148,7 @@ module trc_rccsd_driver
    !!     "rank 0's share of N", with the three rows of the distributed ladder), one line per rank with its range, ladder
    !!     seconds, counted work and rate, and one line for the job (the work of all ranks over the wall seconds, and per
    !!     GPU; trc_rccsd_report).
-   use pic_types, only: dp, int64
+   use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_ST_INTEGRALS, RCCSD_ST_METRIC, RCCSD_ST_BLOCKS, RCCSD_ST_INTER, RCCSD_ST_W, &
@@ -159,8 +159,10 @@ module trc_rccsd_driver
    use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
+   use trc_rccsd_stream, only: trc_rccsd_stream_t, RCCSD_STREAM_ENV, rccsd_stream_from_env, rccsd_stream_decide, &
+                               rccsd_stream_describe
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
-                            rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
+                            rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_min_ints, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
@@ -174,7 +176,7 @@ module trc_rccsd_driver
                               rccsd_inter_energy_part, rccsd_inter_energy_sum
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
    use trc_rccsd_update, only: trc_rccsd_update_t
-   use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
+   use trc_rccsd_ladder, only: RCCSD_VV_HOST, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes
    implicit none
    private
@@ -213,6 +215,10 @@ module trc_rccsd_driver
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory every size check of the run sees, in bytes (trc_device_memory); 0
       !! asks the device. Lets a host build reach each refusal a device that is too small gives
+      integer(int64) :: vv_free_cap = 0_int64
+      !! TEST HOOK: above 0, the free device memory the AUTO decision of the (vv|P) stream sees, in bytes (the other size
+      !! checks of the run keep `device_free_cap`): lets a host build reach the automatic stream without a cap that
+      !! would refuse the run for memory
       integer(int64) :: dd_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory the setup of the DISTRIBUTED DIIS sees on this rank, in bytes (as
       !! `device_free_cap`, for these checks only): a rank that cannot set it up sends every rank back to the first rank's
@@ -231,6 +237,13 @@ module trc_rccsd_driver
       !! must then stop in that iteration with its reason (`inject_at`). 0 is never
       integer :: aux_block = 0            !! auxiliary functions per (mu nu|P) block; 0 means all at once
       type(trc_rccsd_ladder_options_t) :: ladder  !! form and batch sizes of the particle ladder, passed through
+      integer :: vv_stream = 0
+      !! 0 auto, 1 on, -1 off: the half-form ladder takes its tiles of (vv|P) from the host copy and sends them, so that the
+      !! device array is not read by it (trc_rccsd_stream). Auto streams where (vv|P) is more than a quarter of the free
+      !! device memory. On needs the half form: an explicit assembled or direct form is refused. The environment variable
+      !! TERCO_RCCSD_VV_STREAM stands in for 0
+      type(trc_rccsd_stream_t) :: stream
+      !! SET BY THE RUN, not by the caller: what `vv_stream` and the environment decided, and who (read by the log line)
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)
       type(comm_t) :: comm
       !! The caller's communicator, a copy of its handle; read only when `has_comm`. Without one, one rank.
@@ -250,6 +263,7 @@ module trc_rccsd_driver
       integer :: diis_restarts = 0       !! DIIS breakdowns (singular or non-finite B)
       logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
       logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
+      logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
       !! e_singles + e_doubles at the last iterate (the last finite one if a NaN
@@ -300,7 +314,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 11
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 12
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -411,11 +425,18 @@ contains
          ! the form of the ladder is checked where the options are, before any integral is built (the same agreement
          ! below makes a refusal of one rank the refusal of all); AUTO becomes the half form for the rest of the run
          call ladder_for_ranks(local%ladder, state%result)
-         if (.not. state%result%refused) call build_integrals(b, aux, pl, shared_cmo, shared_eps, local, la, state)
+         ! the stream is decided on each rank and agreed (a rank short of memory streams on all of them) before any build
+         if (.not. state%result%refused) call stream_decide(b, aux, local, state%result)
+         call agree_refusal(opts%comm, state%result)
+         if (.not. state%result%refused) then
+            call stream_agree(opts%comm, local)
+            call build_integrals(b, aux, pl, shared_cmo, shared_eps, local, la, state)
+         end if
          call agree_refusal(opts%comm, state%result)
          agreed = state%result%refused
       else
-         call build_integrals(b, aux, pl, cmo, eps, local, la, state)
+         call stream_decide(b, aux, local, state%result)
+         if (.not. state%result%refused) call build_integrals(b, aux, pl, cmo, eps, local, la, state)
       end if
       call state%steps%step_off(la, RCCSD_ST_INTEGRALS, tc)
       if (.not. state%result%refused) call add_integral_pieces(state%ints, state%steps)
@@ -466,6 +487,69 @@ contains
          res%message = text
       end if
    end subroutine agree_refusal
+
+   subroutine stream_decide(b, aux, opts, res)
+      !! Whether the ladder streams (vv|P) from the host (trc_rccsd_stream), from the sizes the basis sets give, before any
+      !! integral is built: the option or the environment, else the memory. Sets `opts%stream` and the ladder's `vv_host`; a
+      !! stream that is on takes the half form (AUTO becomes it) and refuses an explicit assembled or direct one, which
+      !! read the whole array on the device. A refusal is in `res`.
+      type(trc_basis_t), intent(in) :: b, aux
+      type(trc_rccsd_options_t), intent(inout) :: opts
+      type(trc_rccsd_result_t), intent(inout) :: res
+
+      character(len=MESSAGE_LEN) :: text
+      integer(int64) :: free
+      integer :: env_mode, nmo, naux
+      logical :: explicit_form
+
+      if (opts%vv_stream < -1 .or. opts%vv_stream > 1) then
+         call refuse(res, "opts%vv_stream must be 0 (auto), 1 (on) or -1 (off)")
+         return
+      end if
+      call rccsd_stream_from_env(env_mode, text)
+      if (len_trim(text) > 0) then
+         call refuse(res, trim(text))
+         return
+      end if
+      nmo = merge(b%nao_sph, b%nao, b%spherical)
+      naux = merge(aux%nao_sph, aux%nao, aux%spherical)
+      explicit_form = opts%ladder%form == RCCSD_LADDER_ASSEMBLED .or. opts%ladder%form == RCCSD_LADDER_DIRECT
+      free = device_memory_free_bytes()
+      if (opts%vv_free_cap > 0) free = opts%vv_free_cap
+      call rccsd_stream_decide(opts%vv_stream, env_mode, max(nmo - opts%nocc, 0), naux, free, explicit_form, opts%stream)
+      if (opts%stream%on .and. explicit_form) then
+         call refuse(res, "the (vv|P) stream (opts%vv_stream, --cc-vv-stream, "//RCCSD_STREAM_ENV//") needs the half "// &
+                     "ladder form: the assembled and direct forms read (vv|P) whole on the device; use --cc-ladder auto "// &
+                     "or switch the stream off")
+         return
+      end if
+      call stream_apply(opts)
+   end subroutine stream_decide
+
+   subroutine stream_apply(opts)
+      !! The ladder options that follow from `opts%stream`
+      type(trc_rccsd_options_t), intent(inout) :: opts
+
+      opts%ladder%vv_host = opts%stream%on
+      if (opts%stream%on .and. opts%ladder%form == RCCSD_LADDER_AUTO) opts%ladder%form = RCCSD_LADDER_HALF
+   end subroutine stream_apply
+
+   subroutine stream_agree(comm, opts)
+      !! Collective. The stream is on on every rank when it is on on any: ranks see different free memory, and the ranks'
+      !! ladders must be one scheme
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_options_t), intent(inout) :: opts
+
+      integer(int32) :: off(1)
+
+      off(1) = merge(0_int32, 1_int32, opts%stream%on)
+      call rccsd_mpi_min_ints(comm, off)
+      if (off(1) == 0 .and. .not. opts%stream%on) then
+         opts%stream%on = .true.
+         opts%stream%why = 4
+      end if
+      call stream_apply(opts)
+   end subroutine stream_agree
 
    subroutine follower_amps(state, use_start)
       !! A rank that does not iterate: device-mapped amplitudes of the integrals' size for the broadcast to fill. The
@@ -534,7 +618,8 @@ contains
                                                   real(res%no, dp), real(res%nv, dp), real(res%naux, dp), &
                                                   real(res%nfrozen, dp), real(res%diis_restarts, dp), &
                                                   merge(1.0_dp, 0.0_dp, res%diis_distributed), &
-                                                  merge(1.0_dp, 0.0_dp, res%slab_amps)]
+                                                  merge(1.0_dp, 0.0_dp, res%slab_amps), &
+                                                  merge(1.0_dp, 0.0_dp, res%vv_streamed)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -569,6 +654,7 @@ contains
       res%diis_restarts = nint(f(9))
       res%diis_distributed = f(10) > 0.5_dp
       res%slab_amps = f(11) > 0.5_dp
+      res%vv_streamed = f(12) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -721,6 +807,7 @@ contains
       state%result%diis_restarts = work%diis%restarts
       state%result%diis_distributed = work%dd%active
       state%result%slab_amps = work%upd%slab_t2
+      state%result%vv_streamed = work%upd%ls%vv_source == RCCSD_VV_HOST
    end subroutine stages_finish
 
    subroutine stages_setup(opts, la, state, work, use_start, go)
@@ -788,6 +875,7 @@ contains
       end if
       if (is_multi(opts)) call share_set(opts, state, work)
       if (state%result%refused) return
+      if (opts%verbose) call global_logger%info(rccsd_stream_describe(opts%stream, work%upd%ls%c_tile))
       ! the step is named for the form that ran, which the options may have left to the selector
       state%steps%names(RCCSD_ST_LADDER) = merge("ladder, assembled", "ladder, direct   ", &
                                                work%upd%ls%form == RCCSD_LADDER_ASSEMBLED)

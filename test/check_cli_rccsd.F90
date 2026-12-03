@@ -547,6 +547,13 @@ contains
                     to_string(e - e_auto, "es9.2"))
          if (allocated(error)) return
       end do
+      ! the (vv|P) stream: the ladder takes its tiles from the host copy, the energy is the same
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-vv-stream on', 'alg_stream', ok)
+      if (.not. ok) return
+      call json_real('alg_stream', "ri-ccsd correlation energy", e, found)
+      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp, "--cc-vv-stream on moved E_CCSD by "// &
+                 to_string(e - e_auto, "es9.2"))
+      if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
       call json_real('alg_budget', "ri-ccsd triples correction", t, found)
@@ -762,6 +769,10 @@ contains
       call refused(error, COMMON//' --riccsd --cc-diis 51', 'b_diis2', "and 50")
       call refused(error, COMMON//' --riccsd --cc-ladder fast', 'b_ladder', &
                    "--cc-ladder ([riccsd] ladder) must be auto, assembled or direct")
+      call refused(error, COMMON//' --riccsd --cc-vv-stream maybe', 'b_stream', &
+                   "--cc-vv-stream ([riccsd] vv_stream) must be on, off or auto")
+      call refused(error, COMMON//' --riccsd --cc-vv-stream on --cc-ladder direct', 'b_stream2', "needs the half ladder form")
+      call refused(error, COMMON//' --cc-vv-stream on', 'b_stream3', "need --riccsd")
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
                    "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk or vtile")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")

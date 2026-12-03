@@ -2,6 +2,7 @@ target_sources(
   ${main_lib}
   PRIVATE
           trc_rccsd_steps.F90         # RI-CCSD(T): the step table's rows and the flop helpers every stage shares
+          trc_rccsd_stream.F90        # RI-CCSD(T): whether the ladder streams (vv|P) from the host (option, environment, auto)
           trc_rccsd_ints.F90          # RI-CCSD(T): the fitted MO integral blocks (oooo, ooov, oovv, ovov, ovvv, B)
           trc_rccsd_inter.F90         # RI-CCSD(T): tau, Foo/Fvv/Fov/Loo/Lvv, the energy functional, MP2 amplitudes
           trc_rccsd_w.F90             # RI-CCSD(T): the two-particle intermediates Woooo, Wvoov, Wvovo

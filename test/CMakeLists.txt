@@ -230,6 +230,21 @@ set_tests_properties(terco/check_rccsd_ladder_tiles PROPERTIES SKIP_REGULAR_EXPR
 terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)
 target_link_libraries(check_rccsd_ladder_select PRIVATE test-drive::test-drive)
 
+# The (vv|P) stream of the RI-CCSD ladder (src/post_hf/ccsd/trc_rccsd_stream.F90, opts%vv_stream): whole runs with the
+# stream on equal the runs with it off (energies 1e-12, host amplitudes bit for bit) at tile heights 1, 3 and nv on both
+# tau paths, an explicit assembled or direct ladder with the stream on is refused, the decision rule and the auto rule.
+# No reference values: the stream is compared with the run that does not stream. The `env` entries read
+# TERCO_RCCSD_VV_STREAM, set here: a good word decides an auto run, a bad one is a clear refusal.
+terco_add_check(check_rccsd_vv_stream check_rccsd_vv_stream.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_vv_stream PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_vv_stream PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+foreach(word on off maybe)
+  add_test(NAME terco/check_rccsd_vv_stream_env_${word} COMMAND check_rccsd_vv_stream env ${word})
+  set_tests_properties(terco/check_rccsd_vv_stream_env_${word} PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${word}")
+endforeach()
+
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
 # _driver.F90) against pyscf's update_amps, the converged DF-CCSD energy and amplitudes of the same references,
 # plus an independent host implementation of update_amps and DIIS on a linear problem. Same SKIP guard.

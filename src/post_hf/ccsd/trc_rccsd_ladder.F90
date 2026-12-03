@@ -332,6 +332,9 @@ module trc_rccsd_ladder
                                            !! logged once as no longer needed
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
                                            !! for the half form's C + W2
+      logical :: vv_host = .false.         !! the half form gathers its tiles of (vv|P) on the host and sends them
+                                           !! (`ls%vv_source` RCCSD_VV_HOST: the stream of trc_rccsd_stream); AUTO then
+                                           !! takes the half form, an explicit assembled or direct form is refused
       logical :: quiet = .false.           !! no line in the log about the plan: set on every rank but the first, whose
                                            !! line would otherwise be printed once per rank (16 identical lines on 16)
    end type trc_rccsd_ladder_options_t
@@ -508,6 +511,16 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an unknown form or a negative batch size or budget")
          return
       end if
+      if (opts%vv_host) then
+         ! only the half form takes its rows of (vv|P) a tile at a time: the other two read the whole array on the device
+         if (opts%form == RCCSD_LADDER_AUTO) opts%form = RCCSD_LADDER_HALF
+         if (opts%form /= RCCSD_LADDER_HALF) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the assembled and direct forms need (vv|P) whole on the "// &
+                                 "device and cannot stream it from the host; use the half form (--cc-ladder auto) or "// &
+                                 "switch the stream off")
+            return
+         end if
+      end if
       no = ints%no
       nv = ints%nv
       naux = ints%naux
@@ -571,6 +584,7 @@ contains
       this%stamp = ints%stamp
       this%d_lo = 1
       this%d_hi = nv
+      this%vv_source = merge(RCCSD_VV_HOST, RCCSD_VV_RESIDENT, opts%vv_host)
       if (opts%bt_in_place /= 0 .and. this%form == RCCSD_LADDER_HALF .and. .not. opts%quiet) then
          if (.not. retired_logged) then
             retired_logged = .true.
@@ -981,6 +995,7 @@ contains
       this%d_batch = 0
       this%c_tile = 0
       this%d_block = 0
+      this%vv_source = RCCSD_VV_RESIDENT
       this%p_batch = 0
       this%virtual_batch = 0
       this%d_lo = 1
