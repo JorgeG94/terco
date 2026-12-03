@@ -413,6 +413,22 @@ foreach(_v md:TRC_MDJ=1 mdq:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
+# mdq again on the gather Hermite kernels: only a TERCO_MDJ_GATHER_ALL build has
+# them (trc_mdj's sym_lmax_choice ignores TRC_MDJ_SYM_LMAX otherwise, and
+# mdj_skeleton_bra_available() is false), and with TRC_MDJ_SYM_LMAX=-1 the MD J
+# bra is restricted to the orbit representatives (bins_rep_weights), which
+# compare_md then asserts: the skeleton's (P, Q) count is nonzero and below the
+# full build's. Runs in the CI job that configures GATHER_ALL=ON; in any other
+# build nothing can exercise that path, so the test is not registered.
+if(TERCO_MDJ_GATHER_ALL)
+  terco_add_check(check_sym_fock_mdq_bra check_sym_fock.F90 NEEDS_BASIS ARGS mdq)
+  target_link_libraries(check_sym_fock_mdq_bra PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_fock_mdq_bra PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_mdq_bra)
+  set_tests_properties(terco/check_sym_fock_mdq_bra PROPERTIES ENVIRONMENT
+                       "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ=1;TRC_MDJ_SYM_LMAX=-1;TRC_DECON_SHELL_COST=0"
+                       SKIP_REGULAR_EXPRESSION "SKIP")
+endif()
 # What runs where for the skeleton MD J Fock build:
 #   mdq (every build, every pull request): MD J FORCED (TRC_MDJ=1) on contracted
 #     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function.
