@@ -369,7 +369,9 @@ contains
             call global_logger%info(trim(line))
          end if
          scf_result%iterations = switch_iteration + iteration
-         call scf_result%record(e_cur, e_cur - e_old, -1.0_dp, errmax, HIST_MODE_SOSCF, 0)
+         ! A rejected step leaves e_cur and e_old where the last accepted one put them: the row says the energy did not
+         ! change (0), not the previous step's change again.
+         call scf_result%record(e_cur, merge(e_cur - e_old, 0.0_dp, accepted), -1.0_dp, errmax, HIST_MODE_SOSCF, 0)
 
          if (.not. accepted) then
             call global_logger%warning("   the second-order SCF found no step downhill; stopping. "// &

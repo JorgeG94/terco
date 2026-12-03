@@ -145,7 +145,7 @@ How the SCF gets there; the defaults suit most systems.
 |---|---|---|---|
 | `grid` | integer | `--grid` | integration grid level (3) |
 | `nlc_grid` | integer | `--nlc-grid` | VV10 grid level (1) |
-| `gradient_grid_response` | bool | `--grad-grid-response` / `--no-grad-grid-response` | the Kohn-Sham ground-state gradient (`gradient = true`) differentiates the grid's points and partition weights (true, the default): the exact derivative of terco's own energy. `false` gives the Pulay terms only, pyscf's default, about 1e-5 Eh/Bohr away on water PBE. No effect for Hartree-Fock. The RI-MP2 and TDDFT gradients keep their own settings |
+| `gradient_grid_response` | bool | `--grad-grid-response` / `--no-grad-grid-response` | the Kohn-Sham ground-state gradient (`gradient = true`) differentiates the grid's points and partition weights (true, the default): the exact derivative of terco's own energy. `false` gives the Pulay terms only, pyscf's default, about 1e-5 Eh/Bohr away on water PBE. No effect for Hartree-Fock, and a warning for the RI-MP2/double-hybrid gradient (always differentiates the grid) and the TDDFT gradient (`tddft_grid_response`). With `opt` or `hessian` the Pulay-only gradient is not the derivative of the energy it is paired with, so the optimiser and the finite-difference Hessian work from a slightly inconsistent gradient (warned); leave it on there |
 
 ### `[solvation]`
 
@@ -307,7 +307,7 @@ optimize = true        # the first singlet excited state
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
-| `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused with a spherical basis, RI-MP2, `density_fitted`, PCM or symmetry |
+| `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 
@@ -405,7 +405,7 @@ Meanings and defaults as in `terco --help`.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `json` | string | `--json` | JSON summary file |
+| `json` | string | `--json` | JSON summary file. On the command line the value must follow (`--json file` or `--json=file`): a next argument that starts with `--` is refused (`invalid_option`) rather than taken as the file name. A TOML `[output] json` also gets the failure file for any error after the file is parsed; a TOML file that cannot be parsed cannot carry its own `json` path, so give `--json` on the command line to get a file for that |
 | `save_scf` | string | `--save-scf` | write the SCF result for a later restart |
 | `silent` | bool | `--silent` | summary only |
 | `log_level` | string | `--logger` | `knowledge`, `error`, `warning`, `performance`, `info`, `large_info`, `verbose`, `debug` |

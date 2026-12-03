@@ -235,20 +235,57 @@ defaults -- so the file written back as TOML reruns the same calculation.
 
 Every file has a `"status"`: `"ok"`, `"not converged"` (the SCF, RI-CCSD or optimisation did not converge; the
 exit status is 2) or `"error"`. A run that fails or refuses its input still writes the file when `--json` was given,
-holding `"status": "error"` and an `"error"` object with the `"message"` and the `"stage"` it failed in (`input`,
-`setup`, `scf`, `rimp2`, `ccsd`, `tddft`, `gradient`, `polarizability`, `hessian`, `optimization`, `analysis`); the exit
-status stays 1. Every real is written at 17 significant digits.
+holding `"status": "error"` and an `"error"` object with a `"code"`, the `"message"` and the `"stage"` it failed in; the
+exit status stays 1. The file is the one named by `--json file`, `--json=file` or the TOML `[output] json`; a TOML file
+that cannot be parsed has no `json` path to use, so only a command-line `--json` gets a file then, and `--json` with
+no file name after it (the next argument starts with `--`) is itself refused without one. Every real is written at 17
+significant digits.
+
+`"code"` is a stable identifier; the `"message"` is for people:
+
+| code | meaning |
+|---|---|
+| `invalid_input` | an option or its value was refused before the run started (the default of the `input` stage) |
+| `run_failed` | a failure after the input was accepted that has no more specific code |
+| `invalid_option` | the command line could not be parsed: an unknown option or a missing value |
+| `invalid_input_file` | the TOML input file could not be read or holds an invalid key |
+| `no_geometry` | no geometry file was given |
+| `impossible_electron_count` | the charge and `--uhf` do not fit the molecule's electron count |
+| `unknown_guess` | `--guess` names no initial guess |
+| `optimization_failed` | the geometry optimiser failed (not merely unconverged) |
+| `bad_argument` | the library refused an argument (`TRC_ERR_BADARG`) |
+| `unsupported` | the library or the input check refused a combination that is not implemented |
+| `invalid_state` | the library call came in the wrong order (`TRC_ERR_STATE`) |
+| `scf_not_converged` | a step that needs a converged SCF found none (`TRC_ERR_NOCONV`) |
+| `library_error` | any other library error |
+
+`"stage"` says what the run was doing:
+
+| stage | meaning |
+|---|---|
+| `input` | reading and checking the command line, the TOML file and the geometry |
+| `setup` | handing the molecule, basis and settings to the library |
+| `scf` | the SCF |
+| `rimp2` | the RI-MP2 correlation energy |
+| `ccsd` | RI-CCSD and (T) |
+| `tddft` | the excited states |
+| `gradient` | the analytic gradient |
+| `polarizability` | the static polarizability (CPHF/CPKS) |
+| `hessian` | the Hessian and the vibrational analysis |
+| `optimization` | the geometry optimiser, with the SCFs it runs |
+| `analysis` | the population, charge and Fukui analyses |
+| `output` | writing the summary and the other output files |
 
 A run with an SCF result adds `"orbital energies"` and `"orbital occupations"` (`"beta orbital energies"` and
 `"beta orbital occupations"` for an unrestricted run), `"grid electron count"` (Kohn-Sham: what the grid integrated the
 density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"`, `"final
 commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"`, `"density rms
-change"` (-1 on a second-order step), `"commutator norm"`, `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
+change"` (-1 on a second-order step; a second-order step that was rejected is a row with `"energy change"` 0, the energy having stayed), `"commutator norm"` (the Frobenius norm of FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
 `gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm
 rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
 
-A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for Kohn-Sham); `--rimp2` adds an
+A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and
 `"mp2 total energy"` (the SCF energy plus it; a double hybrid adds `"pt2 correlation energy"`, its weighted part, and its
 `"total energy"` is the double-hybrid total);

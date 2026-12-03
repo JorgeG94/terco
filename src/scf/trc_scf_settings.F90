@@ -26,13 +26,13 @@ module trc_scf_settings
    use trc_decontract, only: trc_decontract_options_t
    implicit none
    integer, parameter :: ROTATION_SIZE = 9
+   !! A 3x3 rotation stored in column order (see the rotation components below).
    integer, parameter :: HIST_MODE_PLAIN = 0, HIST_MODE_CDIIS = 1, HIST_MODE_ADIIS = 2, HIST_MODE_GDM_HANDOVER = 3, &
                          HIST_MODE_GDM = 4, HIST_MODE_SOSCF = 5
    !! What stepped the orbitals on an iteration of `trc_scf_result_t%hist_mode`: the plain (damped) diagonalisation,
    !! CDIIS, ADIIS, the diagonalisation GDM hands over from, a GDM step, a second-order (`--soscf`) step.
    integer, parameter :: HIST_FLAG_INCREMENTAL = 1, HIST_FLAG_SHIFTED = 2, HIST_FLAG_MOM = 4
    !! Bits of `hist_flags`: the Fock build was an increment, F carried the level shift, MOM followed the density.
-   !! A 3x3 rotation stored in column order (see the rotation components below).
    private
 
    public :: trc_scf_options_t, trc_scf_guess_t, trc_scf_result_t, trc_scf_timings_t, scf_settings_t, scf_settings_spin_rule
@@ -525,7 +525,7 @@ module trc_scf_settings
       real(dp), allocatable :: hist_energy(:)       !! (n_history) total energy at the iteration
       real(dp), allocatable :: hist_delta_e(:)      !! (n_history) energy minus the previous iteration's
       real(dp), allocatable :: hist_rms_d(:)        !! (n_history) RMS density change; -1 for a second-order step
-      real(dp), allocatable :: hist_commutator(:)   !! (n_history) max |FDS - SDF|
+      real(dp), allocatable :: hist_commutator(:)   !! (n_history) Frobenius norm of FDS - SDF
       integer, allocatable :: hist_mode(:)          !! (n_history) HIST_MODE_* below
       integer, allocatable :: hist_flags(:)         !! (n_history) sum of HIST_FLAG_*: the iteration's Fock build/shift/MOM
       real(dp), allocatable :: dmat(:, :, :)   !! (nao, nao, nspin); restricted holds the total

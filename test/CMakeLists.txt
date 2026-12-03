@@ -2576,6 +2576,16 @@ add_test(NAME terco/check_capi_timing COMMAND check_capi_timing)
 set_tests_properties(terco/check_capi_timing PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
                                                   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
+# The SCF record of the C ABI after a run and then a load on one handle: the loaded result has an empty table, no
+# events and no counters. See check_capi_scf_record.F90's own header.
+add_executable(check_capi_scf_record check_capi_scf_record.F90)
+target_compile_definitions(check_capi_scf_record PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_scf_record PRIVATE ${main_lib} terco_test_basis terco_c_interfaces
+                                                    test-drive::test-drive)
+add_test(NAME terco/check_capi_scf_record COMMAND check_capi_scf_record)
+set_tests_properties(terco/check_capi_scf_record PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                                                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
 #
 # trc_run_hessian/trc_hessian (the finite-difference Cartesian Hessian),
 # through the context API, against pyscf's own ANALYTIC RHF/STO-3G

@@ -119,7 +119,9 @@ contains
       character(len=*), intent(in) :: message, code
       type(json_core) :: json
       type(json_value), pointer :: root, eobj
-      logical :: have
+      logical :: have, found
+      integer :: ival
+      character(len=:), allocatable :: sval
       call json%initialize()
       have = .false.
       if (r%json_prewritten) then
@@ -132,6 +134,14 @@ contains
          call json%add(root, "program", "terco")
          call json%add(root, "schema_version", SCHEMA_VERSION)
          call json%add(root, "version", VERSION)
+      else
+         ! The optimiser's own block carries neither key
+         call json%get(root, "schema_version", ival, found)
+         if (json%failed()) call json%clear_exceptions()
+         if (.not. found) call json%add(root, "schema_version", SCHEMA_VERSION)
+         call json%get(root, "version", sval, found)
+         if (json%failed()) call json%clear_exceptions()
+         if (.not. found) call json%add(root, "version", VERSION)
       end if
       call json%add(root, "status", "error")
       call json%create_object(eobj, "error")
@@ -495,7 +505,10 @@ contains
       type(json_value), pointer :: rows
       integer :: ia
       call json%add(root, "gradient status", "validated: single rank (rank 0 alone on a multi-rank run)")
-      if (len(r%func) > 0) call json%add(root, "gradient grid response", r%grad_grid_response)
+      ! Only the Kohn-Sham ground-state gradient has the switch: the RI-MP2/double-hybrid gradient always
+      ! differentiates the grid, and the excited-state gradient has its own ("grid response" of the tddft block).
+      if (len(r%func) > 0 .and. .not. r%rimp2 .and. .not. r%tddft) call json%add(root, "gradient grid response", &
+                                                                                  r%grad_grid_response)
       ! Which energy it differentiates: with --rimp2 the SCF energy plus the
       ! two MP2 components above, not "total energy" (the SCF's own); a
       ! double hybrid's weights them by its PT2 fraction (its own total).

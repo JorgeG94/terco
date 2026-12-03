@@ -1695,7 +1695,8 @@ int trc_iterations(trc_handle_t handle, int* niter);
 /**
  * The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
  * DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
- * Hartree-Fock run, which has no grid, and for a result loaded with trc_load_scf from a file.
+ * Hartree-Fock run, which has no grid. A result loaded with trc_load_scf reports the count the saved
+ * run stored in the file (the history, events and diagnostics, which the file does not hold, are empty).
  */
 int trc_nelec_grid(trc_handle_t handle, double* nelec);
 
@@ -1708,7 +1709,7 @@ int trc_scf_history_size(trc_handle_t handle, int* nrows);
 /**
  * The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
  * change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
- * has none), the largest element of the commutator FDS - SDF, the accelerator that stepped the orbitals
+ * has none), the Frobenius norm of the commutator FDS - SDF, the accelerator that stepped the orbitals
  * (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
  * 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
  * shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is

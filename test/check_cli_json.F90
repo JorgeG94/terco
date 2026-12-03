@@ -60,7 +60,11 @@ contains
                   new_unittest("a TOML key reaches --polarizability and --no-grad-grid-response", test_toml_keys), &
                   new_unittest("a refused option writes status error from stage input", test_error_input), &
                   new_unittest("a refused TOML file writes status error", test_error_toml), &
-                  new_unittest("a library refusal writes status error from its stage", test_error_stage) &
+                  new_unittest("--polarizability setups the library refuses are refused at input", test_error_stage), &
+                  new_unittest("--json without a file name is refused", test_json_missing_value), &
+                  new_unittest("--no-grad-grid-response: warned where it does nothing, JSON key only where it applies", &
+                               test_grad_grid_response_scope), &
+                  new_unittest("every error code and stage is documented", test_docs_list_codes) &
                   ]
    end subroutine collect_cli_json
 
@@ -598,12 +602,111 @@ contains
    end subroutine test_error_toml
 
    subroutine test_error_stage(error)
+      !! What trc_run_polarizability refuses is refused before the SCF, from stage input, with code unsupported.
       type(error_type), allocatable, intent(out) :: error
       integer :: rc
-      ! the response is Cartesian-only: cc-pVDZ is spherical, the library refuses after the SCF
-      call terco('water.xyz -b basis_sets/cc-pvdz.json --polarizability', 'refused', rc)
-      call expect_error(error, 'refused', rc, 'polarizability', 'unsupported')
+      character(len=:), allocatable :: out
+      ! cc-pVDZ is spherical: the response is Cartesian-only (found once the basis is loaded)
+      call terco('water.xyz -b basis_sets/cc-pvdz.json --polarizability', 'sph', rc)
+      call expect_error(error, 'sph', rc, 'input', 'unsupported')
+      if (allocated(error)) return
+      out = slurp(work_dir//'/sph.out')
+      call check(error, index(out, 'Cartesian-only') > 0, "the refusal does not say why")
+      if (allocated(error)) return
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --polarizability --df', 'pdf', rc)
+      call expect_error(error, 'pdf', rc, 'input', 'unsupported')
+      if (allocated(error)) return
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --polarizability --pcm cpcm --eps 78.3', 'ppcm', rc)
+      call expect_error(error, 'ppcm', rc, 'input', 'unsupported')
+      if (allocated(error)) return
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --polarizability --rimp2', 'primp2', rc)
+      call expect_error(error, 'primp2', rc, 'input', 'unsupported')
+      if (allocated(error)) return
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --polarizability --symmetry c2v', 'psym', rc)
+      call expect_error(error, 'psym', rc, 'input', 'unsupported')
+      if (allocated(error)) return
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --polarizability --func pbe --uhf 2', 'puks', rc)
+      call expect_error(error, 'puks', rc, 'input', 'unsupported')
    end subroutine test_error_stage
+
+   subroutine test_json_missing_value(error)
+      !! `--json --guess bogus` used to write the error file to ./--guess.
+      type(error_type), allocatable, intent(out) :: error
+      integer :: rc
+      logical :: exists
+      call execute_command_line('mkdir -p '//work_dir//' && '//cli_exe//' water.xyz -b basis_sets/6-31g.json --json --guess '// &
+                                'bogus > '//work_dir//'/json_missing.out 2>&1', exitstat=rc, wait=.true.)
+      call check(error, rc == 1, "exit status "//to_string(rc)//", not 1")
+      if (allocated(error)) return
+      inquire (file='--guess', exist=exists)
+      call check(error, .not. exists, "a file named --guess was written")
+      if (allocated(error)) return
+      call check(error, index(slurp(work_dir//'/json_missing.out'), '--json needs a file name') > 0, &
+                 "the refusal does not name --json")
+      ! the other forms still work
+      call execute_command_line(cli_exe//' water.xyz -b basis_sets/6-31g.json --silent --json='//work_dir// &
+                                '/eq.json > '//work_dir//'/eq.out 2>&1', exitstat=rc, wait=.true.)
+      call check(error, rc == 0, "--json=path failed, exit status "//to_string(rc))
+   end subroutine test_json_missing_value
+
+   subroutine test_grad_grid_response_scope(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      character(len=:), allocatable :: out
+      integer :: rc
+      logical :: found
+      ! RI-MP2 over a Kohn-Sham reference: the gradient always differentiates the grid, so no switch is reported
+      call terco('water.xyz -b basis_sets/6-31g.json --aux basis_sets/cc-pvdz-rifit.json --func b2plyp --rimp2 --grad '// &
+                 '--no-grad-grid-response', 'dhgrid', rc)
+      call check(error, rc == 0, "the double-hybrid gradient run failed, exit status "//to_string(rc))
+      if (allocated(error)) return
+      call load('dhgrid', json, error)
+      if (allocated(error)) return
+      found = json%valid_path('gradient grid response')
+      call check(error, .not. found, "a double-hybrid gradient reports 'gradient grid response'")
+      call json%destroy()
+      if (allocated(error)) return
+      out = slurp(work_dir//'/dhgrid.out')
+      call check(error, index(out, 'has no effect on the RI-MP2/double-hybrid gradient') > 0, "no warning for the double hybrid")
+      if (allocated(error)) return
+      ! the plain Kohn-Sham gradient still carries it, and warns for --opt-free runs not at all
+      call terco('water.xyz -b basis_sets/6-31g.json --func pbe --grad --no-grad-grid-response', 'ksgrid', rc)
+      call load('ksgrid', json, error)
+      if (allocated(error)) return
+      found = json%valid_path('gradient grid response')
+      call check(error, found, "the Kohn-Sham gradient lost 'gradient grid response'")
+      call json%destroy()
+      if (allocated(error)) return
+      call check(error, index(slurp(work_dir//'/ksgrid.out'), 'no effect') == 0, "a warning for the Kohn-Sham gradient")
+      if (allocated(error)) return
+      ! with --hessian the Pulay-only gradient is not the energy's derivative: said, not silent
+      call terco('water.xyz -b basis_sets/6-31g.json --func pbe --hessian --iterations 1 --no-grad-grid-response', 'hessgrid', rc)
+      call check(error, index(slurp(work_dir//'/hessgrid.out'), 'not the derivative of the energy') > 0, &
+                 "no warning for the Pulay-only gradient under --hessian")
+   end subroutine test_grad_grid_response_scope
+
+   subroutine test_docs_list_codes(error)
+      !! docs/sphinx/output.md has one line for each error code and stage (trc_run's RUN_ERROR_CODES / RUN_STAGES).
+      type(error_type), allocatable, intent(out) :: error
+      character(len=:), allocatable :: text
+      character(len=26), parameter :: codes(13) = [character(len=26) :: "invalid_input", "run_failed", "invalid_option", &
+         "invalid_input_file", "no_geometry", "impossible_electron_count", "unknown_guess", "optimization_failed", &
+         "bad_argument", "unsupported", "invalid_state", "scf_not_converged", "library_error"]
+      character(len=16), parameter :: stages(12) = [character(len=16) :: "input", "setup", "scf", "rimp2", "ccsd", "tddft", &
+         "gradient", "polarizability", "hessian", "optimization", "analysis", "output"]
+      integer :: i
+      text = slurp('../docs/sphinx/output.md')
+      call check(error, len(text) > 0, "cannot read docs/sphinx/output.md")
+      if (allocated(error)) return
+      do i = 1, size(codes)
+         call check(error, index(text, '| `'//trim(codes(i))//'` |') > 0, "error code "//trim(codes(i))//" is not documented")
+         if (allocated(error)) return
+      end do
+      do i = 1, size(stages)
+         call check(error, index(text, '| `'//trim(stages(i))//'` |') > 0, "stage "//trim(stages(i))//" is not documented")
+         if (allocated(error)) return
+      end do
+   end subroutine test_docs_list_codes
 
 end module check_cli_json_suite
 

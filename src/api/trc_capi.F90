@@ -381,9 +381,9 @@ module trc_capi
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
    !! root's density has no U_ECP contraction yet.
    integer(c_int), parameter, public :: TRC_SCF_NEVENTS = 10
+   !! trc_scf_events: the length of its `events` array.
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
-   !! trc_scf_events: the length of its `events` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
    integer(c_int), parameter, public :: TRC_ABI_MINOR = 37
    !! 1.37: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history and trc_scf_events, new entry points (the
@@ -6095,6 +6095,14 @@ contains
             call eri%release()
             return
          end if
+         if (.not. allocated(cx%res%grid_w)) then
+            ! A result read with trc_load_scf has no grid; CPKS integrates over the SCF's own.
+            cx%message = "trc_run_polarizability: a Kohn-Sham result loaded from a file has no grid; run the SCF"
+            status = TRC_ERR_STATE
+            call pl%release()
+            call eri%release()
+            return
+         end if
          call xg%build(size(cx%res%grid_w), cx%res%grid_r, cx%res%grid_w, cx%bb%b, max_pts=cx%opts%grid_max_pts)
          call xg%to_device()
          call trc_scf_polarizability_rks(cx%bb%b, pl, eri, xg, func, cx%nalpha, cx%bb%cmo(:, :, 1), &
@@ -7532,6 +7540,26 @@ contains
       nalpha = (nelec + nunp)/2
       nbeta = nelec - nalpha
       call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
+      ! The file restores energies, orbitals and the density only. What an earlier trc_run_scf on this
+      ! handle recorded (iteration table, events, grid and counters) describes a different run: clear it,
+      ! so trc_scf_history_size, trc_scf_events and trc_diagnostics report an empty record.
+      cx%res%n_history = 0
+      cx%res%n_increments = 0
+      cx%res%gdm_steps = 0
+      cx%res%gdm_rejected = 0
+      cx%res%gdm_off_aufbau = 0
+      cx%res%gdm_declined = .false.
+      cx%res%shift_dropped = .false.
+      cx%res%soscf_switch = 0
+      cx%res%mom_kept_max = 0
+      cx%res%sym_declined = .false.
+      cx%res%sym_skeleton = .false.
+      cx%res%sym_atom_orbits = 0
+      cx%res%timings%n_fock = 0
+      if (allocated(cx%res%grid_r)) deallocate (cx%res%grid_r)
+      if (allocated(cx%res%grid_w)) deallocate (cx%res%grid_w)
+      if (allocated(cx%res%grid_r_nlc)) deallocate (cx%res%grid_r_nlc)
+      if (allocated(cx%res%grid_w_nlc)) deallocate (cx%res%grid_w_nlc)
       status = TRC_ERR_BADARG
       call trc_scf_load(c_path(path), cx%bb%b, cx%at_z, cx%at_r, cx%charge, cx%multiplicity, nspin, &
                         cx%opts%functional, cx%opts%pcm_model, cx%opts%pcm_eps, cx%res, msg, &
@@ -8003,7 +8031,8 @@ contains
    function trc_nelec_grid(handle, nelec) result(status) bind(c, name="trc_nelec_grid")
       !! The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
       !! DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
-      !! Hartree-Fock run, which has no grid, and for a result loaded with trc_load_scf from a file.
+      !! Hartree-Fock run, which has no grid. A result loaded with trc_load_scf reports the count the saved
+      !! run stored in the file (the history, events and diagnostics, which the file does not hold, are empty).
       type(c_ptr), value :: handle
       real(c_double), intent(out) :: nelec
       integer(c_int) :: status
@@ -8039,7 +8068,7 @@ contains
       bind(c, name="trc_scf_history")
       !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
       !! change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
-      !! has none), the largest element of the commutator FDS - SDF, the accelerator that stepped the orbitals
+      !! has none), the Frobenius norm of the commutator FDS - SDF, the accelerator that stepped the orbitals
       !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
       !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
       !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
