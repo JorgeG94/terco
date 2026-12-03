@@ -20,6 +20,7 @@ module check_rccsd_triples_vtile_suite
    !!     vtile runs and gives the uncapped E(T); below the width-1 plan vtile refuses naming its scratch
    !!
    use pic_types, only: dp, int64
+   use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
@@ -36,11 +37,14 @@ module check_rccsd_triples_vtile_suite
                                       rccsd_triples_vtile_canonical
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use trc_linalg, only: trc_linalg_t
+   use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_pblock, rccsd_vvtile_pblock_cols
+   use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_close, rccsd_vvstore_scatter, rccsd_vvstore_sync, &
+                                rccsd_vvstore_gather, rccsd_vvstore_pblock
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
    implicit none
    private
-   public :: collect_check_rccsd_triples_vtile
+   public :: collect_check_rccsd_triples_vtile, close_comm
 
    integer, parameter :: NCASE = 4
    integer, parameter :: NWIDTH = 6
@@ -52,6 +56,8 @@ module check_rccsd_triples_vtile_suite
    real(dp), parameter :: TOL_DEV_REL = 1.0e-13_dp      !! relative, for the random symmetric case
 
    logical :: computed = .false.
+   logical :: comm_ready = .false.
+   type(comm_t) :: run_comm
    logical :: ok_case(NCASE, NMOL)
    character(len=4800) :: msg_case(NCASE, NMOL)
 
@@ -70,7 +76,8 @@ contains
                   new_unittest("h2o2: refusals", h4), &
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
                   new_unittest("tiles dealt to parts: the sum of the parts is the one-part E(T), bitwise", parts_deal), &
-                  new_unittest("device memory cap between vtile and ijk", memory_cap) &
+                  new_unittest("device memory cap between vtile and ijk", memory_cap), &
+                  new_unittest("(vv|P) readers: row tiles and column blocks, private array and open store", vv_readers) &
                   ]
    end subroutine collect_check_rccsd_triples_vtile
 
@@ -491,6 +498,98 @@ contains
       x = 2.0_dp*real(seed, dp)/2147483648.0_dp - 1.0_dp
    end function lcg
 
+   function ensure_comm() result(comm)
+      !! pic-mpi's world of this one process (the serial backend, or MPI started here)
+      type(comm_t) :: comm
+
+      if (.not. comm_ready) then
+         call pic_mpi_init()
+         run_comm = comm_world()
+         comm_ready = .true.
+      end if
+      comm = run_comm
+   end function ensure_comm
+
+   subroutine close_comm()
+      !! Ends what `ensure_comm` started
+      if (comm_ready) call pic_mpi_finalize()
+      comm_ready = .false.
+   end subroutine close_comm
+
+   subroutine vv_readers(error)
+      !! The readers the streamed (T) sends from, against the index formula: a row tile (`rccsd_vvtile_gather`, rows row0.. of
+      !! every column) and a column block (`rccsd_vvtile_pblock`, all rows of columns p0..p1), from a plain array and from an
+      !! open store, for blocks of 1, 4 and all of the columns and a short last block
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NV = 6, NAUX = 11
+      type(trc_rccsd_vvstore_t) :: store
+      real(dp) :: src(NV*NV, NAUX), blk(NV*NV, NAUX), tile(NV*3, NAUX)
+      integer :: a, p, q, w, p0, p1, nblk, widths(3), row0
+      logical :: ok_plain, ok_store, ok_cols
+      real(dp) :: expect
+
+      do p = 1, NAUX
+         do a = 1, NV*NV
+            src(a, p) = real(a, dp) + 100.0_dp*real(p, dp)
+         end do
+      end do
+      call rccsd_vvstore_open(store, ensure_comm(), NV, NAUX)
+      call rccsd_vvstore_scatter(store, NV, 1, 1, NAUX, src)
+      call rccsd_vvstore_sync(store)
+      widths = [1, 4, NAUX]
+      ok_plain = .true.
+      ok_store = .true.
+      do w = 1, 3
+         nblk = 0
+         do p0 = 1, NAUX, widths(w)
+            p1 = min(p0 + widths(w) - 1, NAUX)
+            nblk = nblk + 1
+            blk = -1.0_dp
+            call rccsd_vvtile_pblock(NV, NAUX, p0, p1, src, blk)
+            do q = 1, p1 - p0 + 1
+               ok_plain = ok_plain .and. all(blk(:, q) == src(:, p0 + q - 1))
+            end do
+            blk = -1.0_dp
+            call rccsd_vvstore_pblock(store, p0, p1, blk)
+            do q = 1, p1 - p0 + 1
+               ok_store = ok_store .and. all(blk(:, q) == src(:, p0 + q - 1))
+            end do
+            ! the columns after the block are not touched
+            ok_plain = ok_plain .and. all(blk(:, p1 - p0 + 2:) == -1.0_dp)
+         end do
+         ok_plain = ok_plain .and. nblk == (NAUX + widths(w) - 1)/widths(w)
+      end do
+      ok_cols = rccsd_vvtile_pblock_cols(NV, NAUX, 0) == NAUX .and. rccsd_vvtile_pblock_cols(NV, NAUX, 4) == 4 .and. &
+                rccsd_vvtile_pblock_cols(NV, NAUX, 99) == NAUX .and. rccsd_vvtile_pblock_cols(1000, 2000, 0) == 134 .and. &
+                rccsd_vvtile_pblock_cols(5000, 100, 0) == 5
+      ! row tiles: tile(a + NV (r-1), P) = src(a + NV (row0+r-2), P)
+      do row0 = 1, NV - 2
+         tile = -1.0_dp
+         call rccsd_vvtile_gather(NV, 3, row0, NAUX, src, tile)
+         do p = 1, NAUX
+            do q = 1, 3
+               do a = 1, NV
+                  expect = src(a + NV*(row0 + q - 2), p)
+                  ok_plain = ok_plain .and. tile(a + NV*(q - 1), p) == expect
+               end do
+            end do
+         end do
+         tile = -1.0_dp
+         call rccsd_vvstore_gather(store, 3, row0, tile)
+         do p = 1, NAUX
+            do q = 1, 3
+               do a = 1, NV
+                  ok_store = ok_store .and. tile(a + NV*(q - 1), p) == src(a + NV*(row0 + q - 2), p)
+               end do
+            end do
+         end do
+      end do
+      call check(error, ok_plain .and. ok_store .and. ok_cols, "(vv|P) readers: plain array "//yn(ok_plain)// &
+                 ", open store "//yn(ok_store)//", block width rule "//yn(ok_cols))
+      call rccsd_vvstore_close(store)
+   end subroutine vv_readers
+
    subroutine random_problem(no, nv, seed, ints, amps)
       !! Random blocks with the permutation symmetry of real integrals ((ij|ka) = (ji|ka), (ia|jb) = (jb|ia), b_vv(bc,P) =
       !! b_vv(cb,P), t2(i,j,a,b) = t2(j,i,b,a)), canonical-order orbital energies, naux = nv + 3 (as check_rccsd_triples)
@@ -765,11 +864,12 @@ end module check_rccsd_triples_vtile_suite
 program check_rccsd_triples_vtile
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite
-   use check_rccsd_triples_vtile_suite, only: collect_check_rccsd_triples_vtile
+   use check_rccsd_triples_vtile_suite, only: collect_check_rccsd_triples_vtile, close_comm
    implicit none
    integer :: stat
    stat = 0
    call run_testsuite(collect_check_rccsd_triples_vtile, error_unit, stat, parallel=.false.)
+   call close_comm()
    if (stat > 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"
       error stop 1

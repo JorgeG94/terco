@@ -10,6 +10,7 @@ module trc_rccsd_vvtile
    private
 
    public :: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_rows, rccsd_vvtile_columns, rccsd_vvtile_runs
+   public :: rccsd_vvtile_pblock, rccsd_vvtile_pblock_cols
 
    integer(int64), parameter :: TILE_ELEMENTS = 134217728_int64
    !! default cap of a tile: 2^27 doubles, 1 GiB (the size `update device` and the GEMMs of the ladder take well)
@@ -71,6 +72,36 @@ contains
          end do
       end do
    end subroutine rccsd_vvtile_runs
+
+   subroutine rccsd_vvtile_pblock(nv, naux, p0, p1, src, blk)
+      !! blk(:, q) = src(:, p0+q-1), q = 1..p1-p0+1: a block of auxiliary functions, ALL rows, which is a contiguous column
+      !! range of the host array (the streamed (T) sends the whole of (vv|P) a block of columns at a time)
+      integer, intent(in) :: nv, naux, p0, p1
+      real(dp), intent(in) :: src(nv*nv, naux)
+      real(dp), intent(inout) :: blk(nv*nv, p1 - p0 + 1)
+      integer :: p
+
+      do p = p0, p1
+         blk(:, p - p0 + 1) = src(:, p)
+      end do
+   end subroutine rccsd_vvtile_pblock
+
+   pure function rccsd_vvtile_pblock_cols(nv, naux, requested) result(cols)
+      !! Auxiliary functions per block of `rccsd_vvtile_pblock`: the caller's `requested` (cut to 1..naux) or, at 0, as many
+      !! as keep a block of nv^2 rows within TILE_ELEMENTS (1 GiB), the whole array when it is smaller. Not a function of the
+      !! free device memory: the same on every rank and in every run. At least one column.
+      integer, intent(in) :: nv, naux, requested
+      integer :: cols
+
+      integer(int64) :: per_col
+
+      per_col = max(int(nv, int64)*nv, 1_int64)
+      if (requested > 0) then
+         cols = min(requested, max(naux, 1))
+         return
+      end if
+      cols = int(max(1_int64, min(int(max(naux, 1), int64), TILE_ELEMENTS/per_col)))
+   end function rccsd_vvtile_pblock_cols
 
    pure function rccsd_vvtile_rows(nv, naux, requested) result(rows)
       !! Rows c per tile of the streamed build: the caller's `requested` (cut to 1..nv) or, at 0, as many as keep a tile of

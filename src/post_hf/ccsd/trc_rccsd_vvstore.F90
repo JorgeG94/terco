@@ -31,7 +31,8 @@ module trc_rccsd_vvstore
    !! ends the program inside MPI. The host memory the copy-out needs is checked (`rccsd_vvstore_host_available`).
    use pic_types, only: dp, int32, int64
    use pic_mpi_lib, only: comm_t, win_t, win_allocate_shared, allreduce, MPI_MAX
-   use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_columns, rccsd_vvtile_runs
+   use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_columns, rccsd_vvtile_runs, &
+                               rccsd_vvtile_pblock
    use pic_blas_interfaces, only: pic_gemm_x
    implicit none
    private
@@ -41,6 +42,7 @@ module trc_rccsd_vvstore
    public :: rccsd_vvstore_host_available
    public :: rccsd_vvstore_elements, rccsd_vvstore_dims_ok
    public :: rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_columns, rccsd_vvstore_runs
+   public :: rccsd_vvstore_pblock
    public :: rccsd_vvstore_copy_out, rccsd_vvstore_ovvv
 
    type :: trc_rccsd_vvstore_t
@@ -240,6 +242,15 @@ contains
 
       call rccsd_vvtile_columns(store%nv, nrow, row0, store%naux, p0, p1, store%p, tile)
    end subroutine rccsd_vvstore_columns
+
+   subroutine rccsd_vvstore_pblock(store, p0, p1, blk)
+      !! The columns p0..p1 of (vv|P), all rows, into the packed `blk` (`rccsd_vvtile_pblock`): what the streamed (T) sends
+      type(trc_rccsd_vvstore_t), intent(in) :: store
+      integer, intent(in) :: p0, p1
+      real(dp), intent(inout) :: blk(store%nv*store%nv, p1 - p0 + 1)
+
+      call rccsd_vvtile_pblock(store%nv, store%naux, p0, p1, store%p, blk)
+   end subroutine rccsd_vvstore_pblock
 
    subroutine rccsd_vvstore_runs(store, nrun, runs, ncol, rows)
       !! The slab form's raw rows from the store (`rccsd_vvtile_runs`)
