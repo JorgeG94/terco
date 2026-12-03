@@ -69,21 +69,25 @@ module check_xc_energy_suite
    private
    public :: collect_xc_energy, select_functionals
 
-   ! The first 9 were here before the ExchCXX functional sweep; the other 9
-   ! are a representative sample of it (a full 34 would roughly quadruple
-   ! this test's run time for no more information: every new kernel is
-   ! already checked point-by-point, against libxc, in check_xc -- this
-   ! test is about the COMPOSITION and the grid/potential assembly around
-   ! it, which these nine already exercise in every shape that occurs:
-   ! plain LDA, one kernel (vwn5), plain GGA (pw91, bp86, rpbe), a global
-   ! hybrid with the plain VWN correlation (o3lyp) and with the VWN_RPA
-   ! override (revb3lyp, see tools/gen_xc_registry.py's OVERRIDES), a
-   ! 5-kernel hybrid (x3lyp), a pure HF/LDA mix (bhandh), and a kernel that
-   ! is itself libxc's "hybrid GGA X" class (sogga11x). (svwn3 was tried
-   ! here first: its point-by-point check_xc agreement is clean, but one
-   ! V_xc element at this test's own grid/density misses this test's 1e-9
-   ! by 16% while E_xc and N match to 1e-15/1e-13 -- recorded, not chased
-   ! further, since check_xc is the authoritative per-kernel check.)
+   ! The first 20 are the LDA/GGA/hybrid functionals, the last 32 every
+   ! meta-GGA the registry can run. Every kernel is already checked
+   ! point-by-point against libxc in check_xc; this test is about the
+   ! COMPOSITION and the grid/potential assembly around it, so the full list
+   ! (LONG, nightly) is what covers every shape, and `pr_names` below is a
+   ! per-PR sample that covers exactly these: plain LDA with two kernels
+   ! (svwn), plain GGA (pbe), a global hybrid (b3lyp), the VWN_RPA override
+   ! (revb3lyp, tools/gen_xc_registry.py's OVERRIDES), a range-separated
+   ! hybrid GGA with VV10's semilocal part (wb97x-v), a pure HF/LDA mix
+   ! (bhandh), libxc's "hybrid GGA X" class (sogga11x), a pure meta-GGA
+   ! (r2scan), a hybrid meta-GGA (m06), a hybrid meta-GGA with a GGA
+   ! exchange kernel inside the meta-GGA path (pw86b95) and a
+   ! range-separated meta-GGA (m06sx). NOT covered per PR: the other GGA
+   ! kernel arms of xc_eval_point_mgga (bmk's BMK_C, PBE_SOL_C), the 5-kernel
+   ! hybrid (x3lyp), the HF+LYP mix (hflyp), the other range-separated
+   ! meta-GGAs (m11, mn12sx) and the remaining meta-GGAs. (svwn3 was tried
+   ! as a sample first: its check_xc agreement is clean, but one V_xc element
+   ! at this test's own grid/density misses the 1e-9 by 16% while E_xc and N
+   ! match to 1e-15/1e-13 -- recorded, not chased further.)
    !
    ! The last 32 are every meta-GGA the registry can run, all of them rather
    ! than a sample: their compositions and hybrid splits come from
@@ -103,17 +107,12 @@ module check_xc_energy_suite
                                                   "mn15l", "pkzb", "pw86b95", "r2scan50", "r2scanh", "revm06l", "revtpssh", &
                                                   "rscan", "scan0", "tpss0"]
 
-   character(len=8), parameter :: pr_names(8) = [character(len=8) :: &
-                                                  "svwn", "pbe", "b3lyp", "wb97x-v", "bhandh", "sogga11x", &
-                                                  "r2scan", "m06"]
-   !! The pull-request subset, one functional per distinct path through the
-   !! composition and potential assembly (the kernels themselves are checked
-   !! point by point against libxc in check_xc): LDA (two kernels), GGA, a
-   !! global hybrid, a range-separated hybrid with VV10's semilocal part, an
-   !! HF/LDA mix, libxc's "hybrid GGA X" class, a pure meta-GGA and a hybrid
-   !! meta-GGA with tau and its potential term. The other 44 run in the
-   !! LONG (nightly) registration; the reference still carries all 52 so
-   !! the two registrations read the same file.
+   character(len=8), parameter :: pr_names(11) = [character(len=8) :: &
+                                                   "svwn", "pbe", "b3lyp", "revb3lyp", "wb97x-v", "bhandh", &
+                                                   "sogga11x", "r2scan", "m06", "pw86b95", "m06sx"]
+   !! The pull-request subset (shapes listed in the comment above). The other
+   !! 41 run in the LONG (nightly) registration; the reference still carries
+   !! all 52 so the two registrations read the same file.
 
    logical :: active(NFUNC) = .true.
    !! Which functionals this run computes and checks (select_functionals).
@@ -764,7 +763,8 @@ contains
                           maxval(abs(vxc - vxc2)) < 1.0e-10_dp*maxval(abs(vxc))
          val_screen(ifn) = max(abs(exc - exc2)/abs(exc), maxval(abs(vxc - vxc2))/maxval(abs(vxc)))
          call note(ok_screen(ifn), trim(names(ifn))//": density screening vs none", val_screen(ifn))
-         if (ifn == findloc(active, .true., dim=1)) print '(a,i0,a,i0,a)', "  density screening skips ", nsk, " of ", xg%nbatch, " batches"
+         if (ifn == findloc(active, .true., dim=1)) &
+            print '(a,i0,a,i0,a)', "  density screening skips ", nsk, " of ", xg%nbatch, " batches"
          ! Chunk boundaries everywhere: one batch per chunk.
          call trc_xc_rks(b, xg, func, dmat, vxc2, xr, trc_xc_options(budget=1_int64))
          exc2 = xr%exc

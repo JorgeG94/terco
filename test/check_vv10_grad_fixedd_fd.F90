@@ -1,8 +1,9 @@
 module check_vv10_grad_fixedd_fd_suite
    !!
    !! The VV10 gradient's own formula, isolated from the SCF entirely: a
-   !! central finite difference of E_nlc[D] alone, with D the converged wB97X-V
-   !! AO density matrix held FIXED (not reconverged) while the basis and the
+   !! central finite difference of E_nlc[D] alone, with D the AO density
+   !! matrix of ONE PBE Roothaan iteration (a smooth density of S-orthonormal
+   !! orbitals; it need not be converged, being held fixed) held FIXED (not reconverged) while the basis and the
    !! VV10 grid (points, weights, AND the Becke partition) are rebuilt at every
    !! displaced geometry.
    !!
@@ -102,10 +103,10 @@ contains
       type(unittest_type), allocatable :: full(:)
       integer :: k
       testsuite = [ &
-                  new_unittest("RKS wB97X-V water/6-31G*, VV10 only, fixed D, L1", test_rks_l1), &
-                  new_unittest("RKS wB97X-V water/6-31G*, VV10 only, fixed D, L2", test_rks_l2), &
-                  new_unittest("UKS wB97X-V NH2/6-31G*, VV10 only, fixed D, L1", test_uks_l1), &
-                  new_unittest("UKS wB97X-V NH2/6-31G*, VV10 only, fixed D, L2", test_uks_l2) &
+                  new_unittest("RKS water/6-31G*, VV10 only, fixed one-iteration PBE D, L1", test_rks_l1), &
+                  new_unittest("RKS water/6-31G*, VV10 only, fixed one-iteration PBE D, L2", test_rks_l2), &
+                  new_unittest("UKS NH2/6-31G*, VV10 only, fixed one-iteration PBE D, L1", test_uks_l1), &
+                  new_unittest("UKS NH2/6-31G*, VV10 only, fixed one-iteration PBE D, L2", test_uks_l2) &
                   ]
       if (pr_only) then
          full = testsuite
@@ -174,7 +175,9 @@ contains
       !! leading term of a smooth series. VERIFIED, not merely guessed:
       !! probing `vv10_density_tile`'s own survivor count (points with
       !! rho >= VV10_RHO_TOL) at the oxygen's z +/-1e-3 and +/-5e-4
-      !! displacements with the SAME converged D measures 18970 at -1e-3
+      !! displacements with the SAME D (then wB97X-V's converged one, not re-measured
+      !! for the one-iteration PBE density, which shows the same clean
+      !! O(H^2) series at 5e-4/2.5e-4) measures 18970 at -1e-3
       !! against 18966 everywhere else (+1e-3, +/-5e-4, and undisplaced)
       !! -- a discrete active-set change specific to that one step, not
       !! present at the smaller one, consistent in sign and scale with an
@@ -190,8 +193,9 @@ contains
       call bas%to_device()
       nao = bas%nao
 
-      ! The density this program holds fixed: wB97X-V's own converged D at
-      ! the UNDISPLACED geometry -- `res%dmat(:,:,1:nspin)` directly
+      ! The density this program holds fixed: one PBE Roothaan iteration at
+      ! the UNDISPLACED geometry (the VV10 formula under test does not care
+      ! which functional made D) -- `res%dmat(:,:,1:nspin)` directly
       ! (restricted holds the TOTAL density at nspin=1; unrestricted
       ! holds alpha/beta separately at nspin=2, trc_scf_driver.F90's own
       ! per-channel `guess_from` build), at the Cartesian `nao`
@@ -222,8 +226,10 @@ contains
       worst_abs_h = 0.0_dp; worst_rel_h = 0.0_dp
       worst_abs_rich = 0.0_dp; worst_rel_rich = 0.0_dp
       ! The pull-request run differences atoms 1 and 2 only (the heavy atom and
-      ! one hydrogen, all three directions each): the second hydrogen is the
-      ! first's mirror image in both molecules, so it adds 12 rebuilt grids
+      ! one hydrogen, all three directions each). Atom 3 is covered by the
+      ! exact mirror symmetry y -> -y of water and NH2 (it is atom 2's image,
+      ! so its gradient is atom 2's with y flipped), not by the
+      ! translational-invariance check; differencing it adds 12 rebuilt grids
       ! and no new term. The LONG run differences every atom.
       do a = 1, merge(2, nat, pr_only)
          do d = 1, 3
