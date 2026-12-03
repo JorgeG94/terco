@@ -8077,8 +8077,11 @@ contains
    function trc_scf_history(handle, nrows, energy, delta_e, rms_density, commutator, mode, flags) result(status) &
       bind(c, name="trc_scf_history")
       !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
-      !! change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
-      !! has none), the Frobenius norm of the commutator FDS - SDF, the accelerator that stepped the orbitals
+      !! change from the previous iteration (the first row's is the first energy itself: the table starts from 0),
+      !! the density change sqrt(sum dD^2)/nao, summed over both spins of an unrestricted run (the table's RMS(D);
+      !! -1 on a second-order step, which has none), the commutator norm sqrt(sum errv^2) of the orthogonalised
+      !! errv = X^T (FDS - SDF) X, summed over both spins of an unrestricted run (the DIIS error that
+      !! trc_set_convergence's conv_diis gates, not the AO-basis norm of FDS - SDF), the accelerator that stepped the orbitals
       !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
       !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
       !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is

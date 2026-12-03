@@ -523,10 +523,14 @@ module trc_scf_settings
       !! Rows of the iteration history below (the SCF's table, one row per iteration it printed, the
       !! second-order phase's included); 0 for a result loaded from a file.
       real(dp), allocatable :: hist_energy(:)       !! (n_history) total energy at the iteration
-      real(dp), allocatable :: hist_delta_e(:)      !! (n_history) energy minus the previous iteration's
-      real(dp), allocatable :: hist_rms_d(:)        !! (n_history) RMS density change; -1 for a second-order step
-      real(dp), allocatable :: hist_commutator(:)   !! (n_history) Frobenius norm of FDS - SDF
-      integer, allocatable :: hist_mode(:)          !! (n_history) HIST_MODE_* below
+      real(dp), allocatable :: hist_delta_e(:)
+      !! (n_history) energy minus the previous iteration's; the first row's is the first energy (the loop starts from 0)
+      real(dp), allocatable :: hist_rms_d(:)
+      !! (n_history) the table's RMS(D), sqrt(sum dD^2)/nao summed over both spins for UHF; -1 for a second-order step
+      real(dp), allocatable :: hist_commutator(:)
+      !! (n_history) sqrt(sum errv^2), errv = X^T (FDS - SDF) X summed over both spins for UHF: the DIIS error
+      !! `conv_diis` gates (`scf_fock_commutator_error`), not the AO-basis norm of FDS - SDF
+      integer, allocatable :: hist_mode(:)          !! (n_history) HIST_MODE_* above
       integer, allocatable :: hist_flags(:)         !! (n_history) sum of HIST_FLAG_*: the iteration's Fock build/shift/MOM
       real(dp), allocatable :: dmat(:, :, :)   !! (nao, nao, nspin); restricted holds the total
       real(dp), allocatable :: cmo(:, :, :)    !! (nao, nao, nspin) orbitals
