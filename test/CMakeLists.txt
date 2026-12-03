@@ -262,6 +262,13 @@ terco_add_check(check_rccsd_bt check_rccsd_bt.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_bt PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_bt PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The raw rows of b_vv of a rank's own virtuals (`rccsd_ints_keep_rows`) and the slab form's readers that moved onto them (the
+# rows of D and Wvovo, the T1 partials, the b_vv terms of Lvv and N1): bit for bit and against the whole-b_vv path, k ranks in one
+# process.
+terco_add_check(check_rccsd_vv_rows check_rccsd_vv_rows.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_vv_rows PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_vv_rows PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.

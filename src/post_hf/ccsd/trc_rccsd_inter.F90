@@ -105,7 +105,7 @@ module trc_rccsd_inter
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
-   use trc_linalg, only: trc_linalg_t
+   use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
    use pic_strings, only: to_string
@@ -120,7 +120,7 @@ module trc_rccsd_inter
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
    public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_pack_bovp
    public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
-   public :: rccsd_inter_energy_part
+   public :: rccsd_inter_energy_part, rccsd_inter_n1_rows, rccsd_inter_lvv_part
 
    type :: trc_rccsd_amps_t
       !! The amplitudes t1(i,a), t2(i,j,a,b) on host and device
@@ -887,6 +887,141 @@ contains
       call kernel_pack_kpa(no, nv, naux, scr%n1, scr%n1p)
       call la%gemm("T", "N", nv, nv, no*naux, -1.0_dp, scr%n1p, no*naux, scr%bovp, no*naux, 1.0_dp, inter%lvv, nv)
    end subroutine rccsd_inter_lvv
+
+   subroutine rccsd_inter_n1_rows(ints, amps, scr, la, rows)
+      !! The slab form's N1 (`scr%n1`, the layout `rccsd_inter_lvv` leaves) for the columns a of the scratch's slab ONLY, from
+      !! the slab's raw rows of b_vv (`rows`, v ncol by naux; `rccsd_ints_keep_rows`): N1(k,a;P) = sum_d t1(k,d) b_vv(d,a;P), one
+      !! batched GEMM per run of consecutive virtuals, written at the columns a of n1 and nowhere else. These are the only
+      !! columns the slab terms read (`rccsd_slab_integral_terms`). Lvv is not formed here (`rccsd_inter_lvv_part`).
+      !! The whole b_vv is not read.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in) :: rows(ints%nv*scr%slab%ncol, ints%naux)
+
+      type(trc_gemm_batch_t) :: shape
+      integer :: no, nv, naux, nrun, k, ncol
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      call scr%status%clear()
+      if (.not. rows_ready_inter(ints, amps, scr)) return
+      if (.not. allocated(scr%n1)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: n1 rows: n1 is not allocated")
+         return
+      end if
+      if (size(scr%n1, kind=int64) < int(ints%no, int64)*ints%nv*ints%naux) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the scratch was sized for another auxiliary count")
+         return
+      end if
+      ncol = scr%slab%ncol
+      if (ncol <= 0) return
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      call scr%slab%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         shape = trc_gemm_batch(no, vcount(k), nv, naux, lda=no, ldb=nv, ldc=no, &
+                                sa=0_int64, sb=int(nv, int64)*ncol, sc=int(no, int64)*nv, transa="N", transb="N")
+         call la%gemm_batched(shape, amps%t1, rows(1 + nv*col0(k), 1), scr%n1(1 + no*(vfirst(k) - 1)))
+      end do
+   end subroutine rccsd_inter_n1_rows
+
+   function rows_ready_inter(ints, amps, scr) result(ok)
+      !! `ready` for the routines that read the slab's rows of b_vv: the amplitudes' t1 and the sizes and the stamp, none of
+      !! the arrays the whole-b_vv forms need
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      logical :: ok
+
+      ok = .false.
+      if (scr%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(amps%t1)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rows: the scratch, the integrals or the amplitudes are not "// &
+                             "initialised")
+         return
+      end if
+      if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. scr%no /= ints%no .or. scr%nv /= ints%nv) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: (no, nv) differ between integrals, amplitudes and scratch")
+         return
+      end if
+      if (scr%stamp /= ints%stamp) then
+         call scr%status%set(ERROR_VALIDATION, STALE_MSG)
+         return
+      end if
+      ok = .true.
+   end function rows_ready_inter
+
+   subroutine rccsd_inter_lvv_part(ints, amps, scr, la, rows, part)
+      !! This rank's PARTIAL sum of the b_vv terms of Lvv, from the slab's raw rows of b_vv (`rows`, v ncol by naux) alone, into
+      !! the host array `part(v, v)` (the whole b_vv is not read). Lvv(a,c) = Fvv(a,c) + sum_ranks part(a,c): the ranks add the
+      !! partials (trc_rccsd_update, `front_inter`), the first rank adds Fvv. With c a virtual of the slab's column c',
+      !!   part(a,c)  = 2 sum_P b_vv(a,c;P) u(P),   u = b_ov^T t1          (the direct term, for the columns c of the slab)
+      !!   part(a,c) += - sum_(k,P) N1(k,a;P) b_ov(k,c;P)                  (the exchange term, for the rows a of the slab)
+      !! so each (a,c) is formed by exactly one rank in each term. N1 for the slab's a is made here directly in the
+      !! (k,P,a) order the GEMM wants, and b_ov permuted to (k,P,c): both, u and the partial are transients of this call
+      !! (o ncol naux + o v naux + naux + v^2 doubles), mapped and unmapped inside it on every path. A refusal (the sizes, no
+      !! room on the device) is in `scr%status` and `part` is zero. A slab without columns gives zeros.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in) :: rows(ints%nv*scr%slab%ncol, ints%naux)
+      real(dp), intent(out) :: part(ints%nv*ints%nv)
+
+      type(trc_gemm_batch_t) :: shape
+      real(dp), allocatable :: n1c(:), bovp(:), u(:), lv(:)
+      integer :: no, nv, naux, nov, nv2, nrun, k, ncol, stat
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      part = 0.0_dp
+      call scr%status%clear()
+      if (.not. rows_ready_inter(ints, amps, scr)) return
+      ncol = scr%slab%ncol
+      if (ncol <= 0) return
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      nov = no*nv
+      nv2 = nv*nv
+      if (int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o v naux array has more than 2^31-1 elements")
+         return
+      end if
+      if (.not. device_memory_fits(scr%status, "trc_rccsd_inter: the transients of the slab's Lvv terms (o "//to_string(no)// &
+                                   ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
+                                   8_int64*(int(no, int64)*naux*ncol + int(no, int64)*nv*naux + naux + int(nv2, int64)))) return
+      allocate (n1c(no*naux*ncol), bovp(nov*naux), u(naux), lv(nv2), stat=stat)
+      if (stat /= 0) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the transients of the slab's Lvv terms could not be allocated")
+         return
+      end if
+      !$acc enter data create(n1c, bovp, u, lv)
+      call scr%slab%merged(nrun, vfirst, vcount, col0)
+      call kernel_zero(nv2, lv)
+      call kernel_pack_kpa(no, nv, naux, ints%b_ov, bovp)
+      ! N1(k,P,a') = sum_d t1(k,d) b_vv(d,a';P) over the slab's a', P batched: the output is already (k,P,a')
+      do k = 1, nrun
+         shape = trc_gemm_batch(no, vcount(k), nv, naux, lda=no, ldb=nv, ldc=no*naux, &
+                                sa=0_int64, sb=int(nv, int64)*ncol, sc=int(no, int64), transa="N", transb="N")
+         call la%gemm_batched(shape, amps%t1, rows(1 + nv*col0(k), 1), n1c(1 + no*naux*col0(k)))
+      end do
+      ! direct: the columns c of the slab, contiguous in part
+      call la%gemm("T", "N", naux, 1, nov, 1.0_dp, ints%b_ov, nov, amps%t1, nov, 0.0_dp, u, naux)
+      do k = 1, nrun
+         call la%gemm("N", "N", nv*vcount(k), 1, naux, 2.0_dp, rows(1 + nv*col0(k), 1), nv*ncol, u, naux, 1.0_dp, &
+                      lv(1 + nv*(vfirst(k) - 1)), nv*vcount(k))
+      end do
+      ! exchange: the rows a of the slab
+      do k = 1, nrun
+         call la%gemm("T", "N", vcount(k), nv, no*naux, -1.0_dp, n1c(1 + no*naux*col0(k)), no*naux, bovp, no*naux, 1.0_dp, &
+                      lv(vfirst(k)), nv)
+      end do
+      !$acc update self(lv)
+      part = lv
+      !$acc exit data delete(n1c, bovp, u, lv)
+      deallocate (n1c, bovp, u, lv)
+   end subroutine rccsd_inter_lvv_part
 
    pure function rccsd_inter_flops(no, nv, naux) result(flops)
       !! Flops of one `rccsd_inter_one_particle`, 2 m n k of each of its GEMMs (the packs and tau are kernels, not counted):

@@ -735,7 +735,7 @@ contains
 
       clean = .not. allocated(upd%t2s) .and. .not. allocated(upd%ex%sbuf) .and. .not. allocated(upd%ex%rbuf) .and. &
               .not. allocated(upd%rows_f1) .and. .not. allocated(upd%rows_p2) .and. .not. allocated(upd%rows_da) .and. &
-              .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
+              .not. allocated(upd%vv_rows) .and. .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
               allocated(upd%ls%bt) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
       if (first .and. .not. upd%whole) then
@@ -760,7 +760,7 @@ contains
    function slab_holds(upd, no, nv, naux, first, extra) result(good)
       !! After `slab_enable`: the slab has the size of the columns, each array that has a donor is not allocated and each that
       !! has none is (the lend is real, and nothing else is held), the first rank's pack1 is a slab. `extra` is the bytes held
-      !! besides the slab: a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent. It is
+      !! besides the slab: the raw rows of b_vv (`vv_rows`, v ncol naux on every rank with columns), a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent. It is
       !! also required to equal the ledger of the module header of trc_rccsd_update (the sizes of exactly the arrays that
       !! have no donor, from o, v, naux and the exchange buffers' lengths, not from what is allocated) and not to exceed the
       !! most any rank could hold (every one of them allocated)
@@ -792,6 +792,10 @@ contains
       if (nf1 > ovn) want = want + nf1
       if (np2 > ovn) want = want + np2
       if (2*upd%slab%ncol > nv) want = want + 2_int64*nr
+      ! the raw rows of b_vv of the own virtuals, v ncol naux (`vv_rows`), on every rank with columns
+      good = good .and. (upd%slab%ncol > 0 .eqv. allocated(upd%vv_rows))
+      if (allocated(upd%vv_rows)) good = good .and. size(upd%vv_rows, kind=int64) == int(nv, int64)*upd%slab%ncol*naux
+      if (upd%slab%ncol > 0) want = want + int(nv, int64)*upd%slab%ncol*naux
       if (.not. first) then
          want = want + naux
          if (upd%donor(4) == 0) want = want + o3v
@@ -803,6 +807,7 @@ contains
       if (allocated(upd%rows_f1)) extra = extra + 8.0_dp*size(upd%rows_f1, kind=int64)
       if (allocated(upd%rows_p2)) extra = extra + 8.0_dp*size(upd%rows_p2, kind=int64)
       if (allocated(upd%rows_da)) extra = extra + 8.0_dp*size(upd%rows_da, kind=int64)
+      if (allocated(upd%vv_rows)) extra = extra + 8.0_dp*size(upd%vv_rows, kind=int64)
       if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then

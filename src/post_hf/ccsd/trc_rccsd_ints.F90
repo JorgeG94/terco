@@ -1,3 +1,5 @@
+#include "inc/trc_dc_index.inc"
+
 module trc_rccsd_ints
    !!
    !! The density-fitted integral blocks of a closed-shell RI-CCSD(T) calculation.
@@ -64,7 +66,7 @@ module trc_rccsd_ints
    !!
    !! RANKS. `build` makes no MPI call: every rank of a multi-rank run builds the whole of it from its own orbitals
    !! (replicated), see trc_rccsd_driver.
-   use pic_types, only: dp, int64
+   use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use pic_profiler, only: profiler_start, profiler_stop
    use pic_blas_interfaces, only: pic_gemm_x
@@ -79,13 +81,14 @@ module trc_rccsd_ints
    use trc_sph, only: sph_metric_cart_to_sph, sph_mo_to_cart, sph_aux3c_to_sph
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use pic_strings, only: to_string
    implicit none
    private
 
    integer :: build_counter = 0  !! last stamp handed out; only ever increases, so a rebuilt type never repeats one
 
-   public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
 
    type :: trc_rccsd_ints_options_t
       !! What `build` needs to know about the reference besides its orbitals. Plain values only.
@@ -125,6 +128,108 @@ module trc_rccsd_ints
    end type trc_rccsd_ints_t
 
 contains
+
+   subroutine rccsd_ints_keep_rows(ints, sl, rows, stat, from_host)
+      !! The raw rows of b_vv of the virtuals of the slab `sl`, as the allocatable `rows(nv ncol, naux)` the caller owns, mapped
+      !! (`enter data create`, host and device): rows(x + nv (al-1), P) = b_vv(x + nv (c-1), P) with c the virtual of the slab's
+      !! local column al (first block's, then second's), x all virtuals. b_vv is symmetric in its two virtuals, so these are
+      !! also the rows c of b_vv: the slab form's W rows, T1 and Lvv terms read them and not the whole b_vv. `stat` is 0 when
+      !! it worked, else nothing is allocated or mapped: 1 no b_vv, 2 more than 2^31-1 elements (default-integer index), or
+      !! the `allocate` stat. A slab without columns allocates nothing. The caller checks the device memory (`device_memory_fits`).
+      !!
+      !! Filled on the device from the device b_vv by default: the host mirror of `rows` is then NOT written (its pages stay
+      !! untouched; `update self` brings them if a test wants them). `from_host` true fills the host mirror from the HOST
+      !! b_vv, one contiguous column block per run of consecutive virtuals and per P, and sends it with `update device` in
+      !! column sections of about 1 GB: the way to fill it once the device b_vv is unmapped (a section of a mapped array is
+      !! sent at 17-18 GB/s where a gathered staging array and `update device` gets 6-10, A100, pageable memory). The host
+      !! gather is plain loops and array sections, which -stdpar=gpu leaves on the host.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), allocatable, intent(inout) :: rows(:, :)
+      integer, intent(out) :: stat
+      logical, intent(in), optional :: from_host
+
+      integer :: nv, ncol, naux, nrun, k, p, p0, p1, pstep
+      integer :: vfirst(2), vcount(2), col0(2)
+      logical :: host
+
+      stat = 0
+      call rccsd_ints_drop_rows(rows)
+      host = .false.
+      if (present(from_host)) host = from_host
+      ncol = sl%ncol
+      if (ncol <= 0) return
+      nv = ints%nv
+      naux = ints%naux
+      if (.not. allocated(ints%b_vv)) then
+         stat = 1
+         return
+      end if
+      if (int(nv, int64)*ncol*naux > int(huge(0_int32), int64)) then
+         stat = 2
+         return
+      end if
+      allocate (rows(nv*ncol, naux), stat=stat)
+      if (stat /= 0) return
+      !$acc enter data create(rows)
+      if (.not. host) then
+         call kernel_rows_gather(nv, ncol, naux, sl%first1, sl%count1, sl%first2, ints%b_vv, rows)
+         return
+      end if
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do p = 1, naux
+         do k = 1, nrun
+            rows(1 + nv*col0(k):nv*(col0(k) + vcount(k)), p) = &
+               ints%b_vv(1 + nv*(vfirst(k) - 1):nv*(vfirst(k) - 1 + vcount(k)), p)
+         end do
+      end do
+      pstep = max(1, int(1000000000_int64/(8_int64*nv*ncol)))
+      do p0 = 1, naux, pstep
+         p1 = min(naux, p0 + pstep - 1)
+         !$acc update device(rows(:, p0:p1))
+      end do
+   end subroutine rccsd_ints_keep_rows
+
+   subroutine rccsd_ints_drop_rows(rows)
+      !! Unmaps and frees `rows` of `rccsd_ints_keep_rows`; safe when it is not allocated
+      real(dp), allocatable, intent(inout) :: rows(:, :)
+
+      if (.not. allocated(rows)) return
+      !$acc exit data delete(rows)
+      deallocate (rows)
+   end subroutine rccsd_ints_drop_rows
+
+   subroutine kernel_rows_gather(nv, ncol, naux, f1, c1, f2, b_vv, rows)
+      !! rows(x, al, P) = b_vv(x, c, P), c the virtual of the slab's column al (f1, c1, f2: its first block's first virtual
+      !! and width, its second block's first virtual)
+      integer, intent(in) :: nv, ncol, naux, f1, c1, f2
+      real(dp), intent(in) :: b_vv(nv*nv, naux)
+      real(dp), intent(out) :: rows(nv*ncol, naux)
+      integer :: t
+
+      do concurrent(t=1:nv*ncol*naux)
+         rows(mod(t - 1, nv*ncol) + 1, (t - 1)/(nv*ncol) + 1) = rows_item(TRC_DC_INDEX(t), nv, ncol, naux, f1, c1, f2, b_vv)
+      end do
+   end subroutine kernel_rows_gather
+
+   pure function rows_item(t, nv, ncol, naux, f1, c1, f2, b_vv) result(v)
+      !! Element t of rows(nv, ncol, naux): b_vv(x + nv (c-1), P) of the virtual c of local column al
+      !$acc routine seq
+      integer, intent(in) :: t, nv, ncol, naux, f1, c1, f2
+      real(dp), intent(in) :: b_vv(nv*nv, naux)
+      real(dp) :: v
+      integer :: x, al, p, c
+
+      x = mod(t - 1, nv) + 1
+      al = mod((t - 1)/nv, ncol) + 1
+      p = (t - 1)/(nv*ncol) + 1
+      if (al <= c1) then
+         c = f1 + al - 1
+      else
+         c = f2 + (al - c1) - 1
+      end if
+      v = b_vv(x + nv*(c - 1), p)
+   end function rows_item
 
    subroutine rccsd_ints_release(ints)
       !! Frees the host and device copies; safe on a type that holds nothing

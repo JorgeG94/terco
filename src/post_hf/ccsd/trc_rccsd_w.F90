@@ -828,7 +828,7 @@ contains
               2_int64*rccsd_steps_gemm_flops(no*nv, no*ncol, no*nv)
    end function rccsd_w_wring_rows_flops
 
-   subroutine rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+   subroutine rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa, vv_rows)
       !! The rows a of the slab `sl` (the virtuals this rank owns) of what `rccsd_w_wring` leaves, in the (o v, o v) matrix
       !! layout the ring GEMMs take, a local (the slab's column order) and fastest:
       !!   da(a,i,k,c) = D(a i; k c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i)      (what `w%wvoov` holds after `rccsd_w_wring`)
@@ -838,28 +838,31 @@ contains
       !! amplitude products L(kc;ld) b1(ld;ia), a2(kc;ld) b3(ld;ia) run over the inner virtual d in batches of na, the packs
       !! of one batch only. Work arrays `wk` (sizes: `rccsd_w_wring_rows_sizes`), `da`, `xa` are on the device, mapped by the
       !! caller. A refusal (sizes, unbuilt blocks, a slab outside 1 .. v) sets `wk%status` and writes nothing.
+      !! With `vv_rows` (the slab's raw rows of b_vv, v ncol by naux, `rccsd_ints_keep_rows`, on the device) the two stages read
+      !! those and `ints%b_vv` is not touched (and need not exist); without it they read the whole b_vv as before.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
       real(dp), intent(inout), contiguous :: da(:), xa(:)
+      real(dp), intent(in), optional :: vv_rows(ints%nv*sl%ncol, ints%naux)
 
       integer :: no, nv, na, nrun
       integer :: vfirst(2), vcount(2), col0(2)
 
       call wk%status%clear()
-      if (.not. rows_ready(ints, amps, sl, wk, da, xa)) return
+      if (.not. rows_ready(ints, amps, sl, wk, da, xa, present(vv_rows))) return
       no = ints%no
       nv = ints%nv
       na = sl%ncol
       if (na <= 0) return
       call sl%merged(nrun, vfirst, vcount, col0)
       ! Wvovo's base and stage, which are D's -(base_vovo + stage_vovo)
-      call stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la)
+      call stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la, na, vv_rows)
       call kernel_rows_vovo_base(no, nv, na, sl%first1, sl%count1, sl%first2, ints%oovv, wk%r, da, xa)
       ! D += 2 (base_voov + stage_voov)
-      call stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la)
+      call stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la, vv_rows)
       call kernel_rows_d_voov(no, nv, na, sl%first1, sl%count1, sl%first2, ints%ovov, wk%r, da)
       ! D += L b1; Wvovo += a2 b3
       call amplitude_rows(ints, amps, sl, .true., wk, la)
@@ -868,7 +871,7 @@ contains
       call kernel_rows_acc(no, nv, na, wk%r, xa)
    end subroutine rccsd_w_wring_rows
 
-   function rows_ready(ints, amps, sl, wk, da, xa) result(ok)
+   function rows_ready(ints, amps, sl, wk, da, xa, have_rows) result(ok)
       !! True when everything `rccsd_w_wring_rows` reads is built at the sizes (no, nv) say and the arrays it writes and works in
       !! are large enough; else `wk%status` says which not
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -876,6 +879,7 @@ contains
       type(trc_rccsd_dslab_t), intent(in) :: sl
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       real(dp), intent(in) :: da(:), xa(:)
+      logical, intent(in) :: have_rows  !! the caller passed `vv_rows`: b_vv itself is not read
       logical :: ok
 
       integer :: no, nv
@@ -883,7 +887,7 @@ contains
 
       ok = .false.
       if (.not. allocated(ints%oovv) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. &
-          .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv)) then
+          .not. allocated(ints%b_ov) .or. (.not. have_rows .and. .not. allocated(ints%b_vv))) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the integral blocks are not built")
          return
       end if
@@ -901,11 +905,16 @@ contains
           size(ints%oovv, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%ovov, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%b_ov, kind=int64) /= elements(no, nv, ints%naux, 1) .or. &
-          size(ints%b_vv, kind=int64) /= elements(nv, nv, ints%naux, 1) .or. &
           size(amps%t1, kind=int64) /= elements(no, nv, 1, 1) .or. size(amps%t2, kind=int64) /= elements(no, no, nv, nv)) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: an integral or amplitude block does not have the size "// &
                             "(no, nv) says")
          return
+      end if
+      if (.not. have_rows) then
+         if (size(ints%b_vv, kind=int64) /= elements(nv, nv, ints%naux, 1)) then
+            call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: b_vv does not have the size (no, nv) says")
+            return
+         end if
       end if
       if (sl%count1 < 0 .or. sl%count2 < 0 .or. sl%ncol /= sl%count1 + sl%count2 .or. sl%ncol > nv) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the slab is not a set of at most v virtuals")
@@ -937,14 +946,17 @@ contains
       ok = .true.
    end function rows_ready
 
-   subroutine stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la)
+   subroutine stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la, nc, rows)
       !! wk%r(k,i,c,a) = sum_d (kd|ca) t1(i,d) - sum_l ooov(k,i,l,c) t1(l,a) for the local rows a: the vovo stage of the
-      !! virtuals of the slab (the (a,c) of `stage_vovo`, with b_vv(a,c) = b_vv(c,a), so the columns c + v (a-1) are contiguous)
+      !! virtuals of the slab (the (a,c) of `stage_vovo`, with b_vv(a,c) = b_vv(c,a), so the columns c + v (a-1) are contiguous).
+      !! With `rows` (v nc by naux, the slab's raw rows) the column block of a run is a section of it, at column col0 of the
+      !! slab, and b_vv is not read.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
-      integer, intent(in) :: nrun, vfirst(2), vcount(2), col0(2)
+      integer, intent(in) :: nrun, vfirst(2), vcount(2), col0(2), nc
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in), optional :: rows(ints%nv*nc, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, no2, naux, k
@@ -958,8 +970,13 @@ contains
                              sa=int(no, int64)*nv, sb=0_int64, sc=int(no2, int64), transa="N", transb="T")
       call la%gemm_batched(shape, ints%b_ov, amps%t1, wk%f1)
       do k = 1, nrun
-         call la%gemm("N", "T", no2, nv*vcount(k), naux, 1.0_dp, wk%f1, no2, ints%b_vv(1 + nv*(vfirst(k) - 1), 1), nv*nv, &
-                      0.0_dp, wk%r(1 + no2*nv*col0(k)), no2)
+         if (present(rows)) then
+            call la%gemm("N", "T", no2, nv*vcount(k), naux, 1.0_dp, wk%f1, no2, rows(1 + nv*col0(k), 1), nv*nc, &
+                         0.0_dp, wk%r(1 + no2*nv*col0(k)), no2)
+         else
+            call la%gemm("N", "T", no2, nv*vcount(k), naux, 1.0_dp, wk%f1, no2, ints%b_vv(1 + nv*(vfirst(k) - 1), 1), nv*nv, &
+                         0.0_dp, wk%r(1 + no2*nv*col0(k)), no2)
+         end if
          ! - sum_l ooov(k,i,l,c) t1(l,a), a batch over c into the columns (c, a) of r
          shape = trc_gemm_batch(no2, vcount(k), no, nv, lda=no2, ldb=no, ldc=no2*nv, &
                                 sa=int(no2, int64)*no, sb=0_int64, sc=int(no2, int64), transa="N", transb="N")
@@ -967,13 +984,16 @@ contains
       end do
    end subroutine stage_vovo_rows
 
-   subroutine stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la)
-      !! wk%r(k,c,a,i) = sum_d (kc|ad) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a) for the local rows a (`stage_voov` for those a)
+   subroutine stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la, rows)
+      !! wk%r(k,c,a,i) = sum_d (kc|ad) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a) for the local rows a (`stage_voov` for those a).
+      !! With `rows` (v na by naux) N1a reads b_vv(a,d) as b_vv(d,a) = rows(d + v (a'-1)): the same elements, the matrix of
+      !! a run transposed (d fastest), and b_vv is not read.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       integer, intent(in) :: na, nrun, vfirst(2), vcount(2), col0(2)
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in), optional :: rows(ints%nv*na, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, nov, naux, k
@@ -984,9 +1004,15 @@ contains
       naux = ints%naux
       ! N1a(a,i;P) = sum_d b_vv(a,d;P) t1(i,d) for the rows a of each run, over P
       do k = 1, nrun
-         shape = trc_gemm_batch(vcount(k), no, nv, naux, lda=nv, ldb=no, ldc=na, &
-                                sa=int(nv, int64)*nv, sb=0_int64, sc=int(na, int64)*no, transa="N", transb="T")
-         call la%gemm_batched(shape, ints%b_vv(vfirst(k), 1), amps%t1, wk%f1(1 + col0(k)))
+         if (present(rows)) then
+            shape = trc_gemm_batch(vcount(k), no, nv, naux, lda=nv, ldb=no, ldc=na, &
+                                   sa=int(nv, int64)*na, sb=0_int64, sc=int(na, int64)*no, transa="T", transb="T")
+            call la%gemm_batched(shape, rows(1 + nv*col0(k), 1), amps%t1, wk%f1(1 + col0(k)))
+         else
+            shape = trc_gemm_batch(vcount(k), no, nv, naux, lda=nv, ldb=no, ldc=na, &
+                                   sa=int(nv, int64)*nv, sb=0_int64, sc=int(na, int64)*no, transa="N", transb="T")
+            call la%gemm_batched(shape, ints%b_vv(vfirst(k), 1), amps%t1, wk%f1(1 + col0(k)))
+         end if
       end do
       call la%gemm("N", "T", nov, na*no, naux, 1.0_dp, ints%b_ov, nov, wk%f1, na*no, 0.0_dp, wk%r, nov)
       do k = 1, nrun

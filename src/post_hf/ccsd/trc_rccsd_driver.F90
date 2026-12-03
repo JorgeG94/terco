@@ -102,8 +102,8 @@ module trc_rccsd_driver
    !!          computes for them (no o^2 v^2 array of W), and adds them to S before its ladder passes, so no ring term is sent;
    !!          the transpose exchange gives each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact.
    !!          Rank 0 is made without W, its scratch and the whole new t2 where this path is wanted, and its pack1 is a slab.
-   !!          The slab form has its own setup and agreement after the history's (`slab_setup`): a rank without the memory for it keeps the distributed history and
-   !!          the unsplit new t2 on the first rank;
+   !!          The slab form has its own setup and agreement after the history's (`slab_setup`): a rank without the memory for it
+   !!          keeps the distributed history and the unsplit new t2 on the first rank;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
    !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
    !!          order and scatters each rank's segment (in the slab form every rank forms its segments from its slab, no
