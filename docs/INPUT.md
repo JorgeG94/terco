@@ -405,7 +405,7 @@ Meanings and defaults as in `terco --help`.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `json` | string | `--json` | JSON summary file. On the command line the value must follow (`--json file` or `--json=file`): a next argument that starts with `--` is refused (`invalid_option`) rather than taken as the file name. A TOML `[output] json` also gets the failure file for any error after the file is parsed; a TOML file that cannot be parsed cannot carry its own `json` path, so give `--json` on the command line to get a file for that |
+| `json` | string | `--json` | JSON summary file. On the command line the value must follow (`--json file` or `--json=file`): a next argument that starts with `--`, an empty one or an empty `--json=` is refused (`invalid_option`) rather than taken as the file name. A TOML `[output] json` also gets the failure file for any error after the file is parsed; a TOML file that cannot be parsed cannot carry its own `json` path, so give `--json` on the command line to get a file for that |
 | `save_scf` | string | `--save-scf` | write the SCF result for a later restart |
 | `silent` | bool | `--silent` | summary only |
 | `log_level` | string | `--logger` | `knowledge`, `error`, `warning`, `performance`, `info`, `large_info`, `verbose`, `debug` |

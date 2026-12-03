@@ -7,6 +7,7 @@ submodule (trc_run) trc_run_json
    use, intrinsic :: iso_c_binding, only: c_null_char
    use trc_capi, only: trc_timing, trc_timing_count, TRC_OK, TRC_TIMING_NAME_MAX
    use trc_run_input, only: run_input_echo
+   use trc_run_codes, only: RUN_CODE_TRIPLES_FAILED
    use trc_sym_run, only: sym_run_occupied_counts
    implicit none
 
@@ -26,13 +27,22 @@ contains
       type(run_t), intent(in) :: r
       character(len=*), intent(in) :: path
       type(json_core) :: json
-      type(json_value), pointer :: root
+      type(json_value), pointer :: root, eobj
       call json%initialize()
       call json%create_object(root, "")
       call json%add(root, "program", "terco")
       call json%add(root, "schema_version", SCHEMA_VERSION)
       call json%add(root, "version", VERSION)
       call json%add(root, "status", run_status(r))
+      if (r%cc_t_failed) then
+         ! The run exits 1 (app/main.F90): the file carries the error a failed run's file has, and the RI-CCSD
+         ! energies below with it, which still stand.
+         call json%create_object(eobj, "error")
+         call json%add(eobj, "code", RUN_CODE_TRIPLES_FAILED)
+         call json%add(eobj, "message", trim(r%cc_message))
+         call json%add(eobj, "stage", "ccsd")
+         call json%add(root, eobj)
+      end if
       call run_input_echo(r%cli, json, root)
       call json%add(root, "geometry", r%geom)
       call json%add(root, "method", method(r))
@@ -101,14 +111,17 @@ contains
 
    function run_status(r) result(status)
       !! "ok" for a run that did what it was asked, "not converged" for one whose SCF, RI-CCSD or optimisation did
-      !! not converge (the exit status is 2, the numbers are the last iterate); a failure writes "error" instead
-      !! (`run_write_error_json`).
+      !! not converge (the exit status is 2, the numbers are the last iterate), and "error" for a (T) that failed
+      !! after a converged RI-CCSD (the exit status is 1, as app/main.F90 decides it in that order); a failure that
+      !! stops the run writes "error" instead (`run_write_error_json`).
       type(run_t), intent(in) :: r
       character(len=:), allocatable :: status
       status = "ok"
       if (r%conv == 0) status = "not converged"
       if (r%cc_ran .and. .not. r%cc_converged) status = "not converged"
       if (r%opt .and. .not. r%opt_converged) status = "not converged"
+      ! Set only after a converged SCF and RI-CCSD, and --riccsd refuses --opt: nothing else can be unconverged here
+      if (r%cc_t_failed) status = "error"
    end function run_status
 
    module subroutine run_write_error_json(r, message, code)

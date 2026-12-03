@@ -470,8 +470,8 @@ program trc_main
    sval = ""
    ! Known before anything is parsed, so that an input the parser refuses still gets its JSON file.
    r%json = run_scan_json_arg(json_missing)
-   if (json_missing) call run_die(r, "--json needs a file name: the next argument is another option or there is none "// &
-                                  "(use --json file or --json=file)", RUN_CODE_INVALID_OPTION)
+   if (json_missing) call run_die(r, "--json needs a file name: it is empty, or the next argument is another option or "// &
+                                  "there is none (use --json file or --json=file)", RUN_CODE_INVALID_OPTION)
    if (ncmd >= 1) then
       call get_command_argument(1, length=arglen)
       deallocate (sval)

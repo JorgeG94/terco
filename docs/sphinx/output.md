@@ -19,8 +19,8 @@ run against a CPU build):
 | `it` | SCF iteration number |
 | `E(total)` | total energy, Eh, this iteration |
 | `dE` | change in total energy from the previous iteration, Eh (`--econv`'s own quantity) |
-| `RMS(D)` | RMS change in the density matrix |
-| \|FDS-SDF\| | norm of the orthogonalised DIIS commutator (`--gconv`'s own quantity) |
+| `RMS(D)` | change in the density matrix, sqrt(sum ΔD²)/nao (summed over both spins for UHF) |
+| \|FDS-SDF\| | norm of the orthogonalised DIIS commutator Xᵀ(FDS - SDF)X, summed over both spins for UHF (`--gconv`'s own quantity) |
 | `fock(s)` | wall time this iteration spent in the Fock build |
 | `linalg(s)` | wall time this iteration spent on the generalised eigenproblem/orthogonalisation |
 | trailing `i` | this iteration's Fock build was incremental (from the density difference), the default; absent on the first iteration and whenever a full rebuild ran |
@@ -234,12 +234,13 @@ defaults -- so the file written back as TOML reruns the same calculation.
 ```
 
 Every file has a `"status"`: `"ok"`, `"not converged"` (the SCF, RI-CCSD or optimisation did not converge; the
-exit status is 2) or `"error"`. A run that fails or refuses its input still writes the file when `--json` was given,
+exit status is 2) or `"error"` (the exit status is 1). A run that fails or refuses its input still writes the file when `--json` was given,
 holding `"status": "error"` and an `"error"` object with a `"code"`, the `"message"` and the `"stage"` it failed in; the
 exit status stays 1. The file is the one named by `--json file`, `--json=file` or the TOML `[output] json`; a TOML file
 that cannot be parsed has no `json` path to use, so only a command-line `--json` gets a file then, and `--json` with
-no file name after it (the next argument starts with `--`) is itself refused without one. Every real is written at 17
-significant digits.
+no file name after it (the next argument starts with `--`) or with an empty one (`--json=`) is itself refused without
+one. Every real is written at 17 significant digits; a NaN or an infinity is written as the string `"NaN"`,
+`"Infinity"` or `"-Infinity"` (json-fortran's default), so the file stays valid JSON but that value is not a number.
 
 `"code"` is a stable identifier; the `"message"` is for people:
 
@@ -258,6 +259,7 @@ significant digits.
 | `invalid_state` | the library call came in the wrong order (TRC_ERR_STATE) |
 | `scf_not_converged` | a step that needs a converged SCF found none (TRC_ERR_NOCONV) |
 | `library_error` | any other library error |
+| `triples_failed` | (T) failed after a converged RI-CCSD, whose energies the file keeps |
 
 `"stage"` says what the run was doing:
 
@@ -279,8 +281,13 @@ significant digits.
 A run with an SCF result adds `"orbital energies"` and `"orbital occupations"` (`"beta orbital energies"` and
 `"beta orbital occupations"` for an unrestricted run), `"grid electron count"` (Kohn-Sham: what the grid integrated the
 density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"` (the last step that moved the energy, so a second-order run that stopped on a rejected step does not read as 0), `"final
-commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"`, `"density rms
-change"` (-1 on a second-order step; a second-order step that was rejected is a row with `"energy change"` 0, the energy having stayed), `"commutator norm"` (the Frobenius norm of FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
+commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"` (as in the
+table, the first entry is the first energy itself, the loop starting from 0, so a one-iteration run's `"final energy
+change"` is its energy), `"density rms change"` (the table's RMS(D): sqrt(sum ΔD²)/nao, summed over both spins for UHF;
+-1 on a second-order step; a second-order step that was rejected is a row with `"energy change"` 0, the energy having
+stayed), `"commutator norm"` (the table's \|FDS-SDF\|: sqrt(sum e²) of the orthogonalised commutator
+e = Xᵀ(FDS - SDF)X, summed over both spins for UHF, the DIIS error `--gconv` gates; it is not the AO-basis norm of
+FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
 `gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm
 rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
@@ -296,7 +303,8 @@ energy"`, `"ri-ccsd correlation energy"`, `"ri-ccsd t1 diagnostic"` and, when th
 RI-CCSD converged, `"ri-ccsd total energy"` (and with (T) `"ri-ccsd triples
 correction"` and `"ri-ccsd triples total energy"`; `"total energy"` stays the
 SCF energy); a (T) that failed after a converged RI-CCSD adds `"ri-ccsd triples error"`
-with the library's message, in place of the two (T) keys; an RI-CCSD that did not converge has `"ri-ccsd converged": false`
+with the library's message, in place of the two (T) keys, and the run exits 1, so the file has `"status": "error"` and
+an `"error"` object (code `triples_failed`, stage `ccsd`) next to the RI-CCSD energies; an RI-CCSD that did not converge has `"ri-ccsd converged": false`
 and no totals; the SUMMARY rows show the same quantities under shorter labels that fit the
 block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...);
 `--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none), and with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys

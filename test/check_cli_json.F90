@@ -19,9 +19,11 @@ module check_cli_json_suite
    !!     from that reference by more than the Pulay-only run does.
    !!
    !! No external reference exists for the rest, so those are checked against what the run itself says: the history
-   !! has one row per iteration, its last energy is "scf energy" and its last commutator is below the --gconv given,
-   !! the grid electron count of a DFT water is the molecule's ten electrons to the quadrature error (1e-4), a
-   !! --soscf run switches and a --gdm run steps, and every refusal below writes its error.
+   !! has one row per iteration ("iterations" and "scf convergence"."iterations"), its last energy is "scf energy",
+   !! its last commutator is below the --gconv given and its density change is the RMS(D) the log prints, the grid
+   !! electron count of a DFT water is the molecule's ten electrons to the quadrature error (1e-4), a --soscf run
+   !! switches and a --gdm run steps, every refusal below writes its error, and so does a (T) that fails after a
+   !! converged RI-CCSD (the exit status is 1).
    !!
    !! A test-drive suite. Arguments: the terco executable and a scratch directory.
    !!
@@ -62,21 +64,62 @@ contains
                   new_unittest("a refused option writes status error from stage input", test_error_input), &
                   new_unittest("a refused TOML file writes status error", test_error_toml), &
                   new_unittest("--polarizability setups the library refuses are refused at input", test_error_stage), &
-                  new_unittest("--json without a file name is refused", test_json_missing_value), &
+                  new_unittest("--json without a file name or with an empty one is refused", test_json_missing_value), &
+                  new_unittest("a (T) that fails after a converged RI-CCSD writes status error", test_triples_failed), &
                   new_unittest("--no-grad-grid-response: warned where it does nothing, JSON key only where it applies", &
                                test_grad_grid_response_scope), &
                   new_unittest("every error code and stage is documented", test_docs_list_codes) &
                   ]
    end subroutine collect_cli_json
 
-   subroutine terco(args, name, rc)
-      !! `terco args` from the test directory, its output to <work_dir>/<name>.out and its JSON to <name>.json
+   subroutine terco(args, name, rc, logged)
+      !! `terco args` from the test directory, its output to <work_dir>/<name>.out and its JSON to <name>.json;
+      !! `--silent` unless `logged`, which keeps the iteration table in the output.
       character(len=*), intent(in) :: args, name
       integer, intent(out) :: rc
+      logical, intent(in), optional :: logged
+      character(len=:), allocatable :: quiet
+      quiet = ' --silent'
+      if (present(logged)) then
+         if (logged) quiet = ''
+      end if
       call execute_command_line('mkdir -p '//work_dir, exitstat=rc, wait=.true.)
-      call execute_command_line(cli_exe//' '//args//' --silent --json '//work_dir//'/'//name//'.json > '// &
+      call execute_command_line(cli_exe//' '//args//quiet//' --json '//work_dir//'/'//name//'.json > '// &
                                 work_dir//'/'//name//'.out 2>&1', exitstat=rc, wait=.true.)
    end subroutine terco
+
+   subroutine printed_rms(name, rms)
+      !! The RMS(D) column of the last SCF iteration table in <work_dir>/<name>.out (it, E, dE, RMS(D), ...).
+      character(len=*), intent(in) :: name
+      real(dp), allocatable, intent(out) :: rms(:)
+      character(len=512) :: line
+      real(dp) :: e, de, v
+      integer :: u, ios, it
+      logical :: in_table
+      allocate (rms(0))
+      in_table = .false.
+      open (newunit=u, file=work_dir//'/'//name//'.out', status="old", action="read", iostat=ios)
+      if (ios /= 0) return
+      do
+         read (u, "(a)", iostat=ios) line
+         if (ios /= 0) exit
+         if (index(line, 'E(total)') > 0 .and. index(line, 'RMS(D)') > 0) then
+            ! a later table (the final SCF's) replaces an earlier one
+            in_table = .true.
+            deallocate (rms)
+            allocate (rms(0))
+            cycle
+         end if
+         if (.not. in_table) cycle
+         read (line, *, iostat=ios) it, e, de, v
+         if (ios /= 0) then
+            in_table = .false.
+            cycle
+         end if
+         rms = [rms, v]
+      end do
+      close (u)
+   end subroutine printed_rms
 
    subroutine load(name, json, error)
       !! <work_dir>/<name>.json, loaded
@@ -146,16 +189,23 @@ contains
       close (u)
    end function slurp
 
-   subroutine check_table(error, json, gconv)
-      !! The iteration table is one row per iteration and ends at the energy the run reports.
+   subroutine check_table(error, json, gconv, name)
+      !! The iteration table is one row per iteration and ends at the energy the run reports; its density change is
+      !! the RMS(D) column the log of the run `name` printed (the run must be `logged`).
       type(error_type), allocatable, intent(out) :: error
       type(json_file), intent(inout) :: json
       real(dp), intent(in) :: gconv
-      real(dp), allocatable :: e(:), de(:), err(:), rms(:)
-      integer :: niter
+      character(len=*), intent(in) :: name
+      real(dp), allocatable :: e(:), de(:), err(:), rms(:), printed(:)
+      real(dp), parameter :: PRINT_ROUNDING = 1.0e-4_dp
+         !! relative: the table prints RMS(D) with five significant digits (es14.4)
+      integer :: niter, niter_conv, k
       logical :: found
       call json%get('iterations', niter, found)
       call check(error, found, "no iterations")
+      if (allocated(error)) return
+      call json%get('scf convergence.iterations', niter_conv, found)
+      call check(error, found, "no scf convergence.iterations")
       if (allocated(error)) return
       call json%get('scf convergence.history.energy', e, found)
       call check(error, found, "no scf convergence.history.energy")
@@ -172,6 +222,25 @@ contains
       call check(error, size(e) == niter, "the table has "//to_string(size(e))//" rows for "//to_string(niter)// &
                  " iterations")
       if (allocated(error)) return
+      call check(error, niter_conv == size(e), "scf convergence.iterations is "//to_string(niter_conv)//" for "// &
+                 to_string(size(e))//" rows")
+      if (allocated(error)) return
+      ! no second-order step here, so no -1 entry: every density change is a finite norm
+      call check(error, all(rms >= 0.0_dp .and. rms < huge(1.0_dp)), "a density change is negative or not finite")
+      if (allocated(error)) return
+      call check(error, rms(size(rms)) < 1.0e-5_dp, "the last density change "//to_string(rms(size(rms)), "es10.2")// &
+                 " is not that of a converged SCF")
+      if (allocated(error)) return
+      call printed_rms(name, printed)
+      call check(error, size(printed) == size(rms), "the log of "//name//" prints "//to_string(size(printed))// &
+                 " RMS(D) values for "//to_string(size(rms))//" rows")
+      if (allocated(error)) return
+      do k = 1, size(rms)
+         call check(error, abs(rms(k) - printed(k)) <= PRINT_ROUNDING*abs(printed(k)), "density change "// &
+                    to_string(k)//", "//to_string(rms(k), "es12.4")//", is not the log's RMS(D) "// &
+                    to_string(printed(k), "es12.4"))
+         if (allocated(error)) return
+      end do
       call check(error, abs(e(size(e)) - get_real(json, 'scf energy')) < 1.0e-12_dp, &
                  "the last row's energy is not the run's scf energy")
       if (allocated(error)) return
@@ -191,7 +260,7 @@ contains
       character(len=:), allocatable :: text
       integer :: rc
       logical :: found
-      call terco('water.xyz -b basis_sets/6-31g.json --econv 1e-11 --gconv 1e-9', 'rhf', rc)
+      call terco('water.xyz -b basis_sets/6-31g.json --econv 1e-11 --gconv 1e-9', 'rhf', rc, logged=.true.)
       call check(error, rc == 0, "the run failed, exit status "//to_string(rc))
       if (allocated(error)) return
       call load('rhf', json, error)
@@ -221,7 +290,7 @@ contains
       call json%get('beta orbital energies', eps, found)
       call check(error, .not. found, "a restricted run wrote beta orbital energies")
       if (allocated(error)) return
-      call check_table(error, json, 1.0e-9_dp)
+      call check_table(error, json, 1.0e-9_dp, 'rhf')
       if (allocated(error)) return
       call json%destroy()
       text = slurp(work_dir//'/rhf.json')
@@ -241,7 +310,7 @@ contains
       real(dp), allocatable :: ea(:), eb(:), oa(:), ob(:)
       integer :: rc
       logical :: found
-      call terco('water.xyz -b basis_sets/6-31g.json --econv 1e-11 --gconv 1e-9 --chrg 1 --uhf 1', 'uhf', rc)
+      call terco('water.xyz -b basis_sets/6-31g.json --econv 1e-11 --gconv 1e-9 --chrg 1 --uhf 1', 'uhf', rc, logged=.true.)
       call check(error, rc == 0, "the run failed, exit status "//to_string(rc))
       if (allocated(error)) return
       call load('uhf', json, error)
@@ -263,7 +332,7 @@ contains
       call check(error, abs(eb(4) + 1.0314319118318325_dp) < TOL_ORBITAL .and. &
                  abs(eb(5) + 0.3226565429822299_dp) < TOL_ORBITAL, "the beta HOMO or LUMO is not pyscf's")
       if (allocated(error)) return
-      call check_table(error, json, 1.0e-9_dp)
+      call check_table(error, json, 1.0e-9_dp, 'uhf')
       call json%destroy()
    end subroutine test_uhf
 
@@ -631,7 +700,7 @@ contains
    end subroutine test_error_stage
 
    subroutine test_json_missing_value(error)
-      !! `--json --guess bogus` used to write the error file to ./--guess.
+      !! `--json --guess bogus` used to write the error file to ./--guess; `--json=` ran and wrote nothing.
       type(error_type), allocatable, intent(out) :: error
       integer :: rc
       logical :: exists
@@ -644,11 +713,44 @@ contains
       if (allocated(error)) return
       call check(error, index(slurp(work_dir//'/json_missing.out'), '--json needs a file name') > 0, &
                  "the refusal does not name --json")
+      if (allocated(error)) return
+      ! an empty value is no file name either: refused, not a run that writes nothing
+      call execute_command_line(cli_exe//' water.xyz -b basis_sets/sto-3g.json --silent --json= > '//work_dir// &
+                                '/json_empty.out 2>&1', exitstat=rc, wait=.true.)
+      call check(error, rc == 1, "--json= exited "//to_string(rc)//", not 1")
+      if (allocated(error)) return
+      call check(error, index(slurp(work_dir//'/json_empty.out'), '--json needs a file name') > 0, &
+                 "the refusal of --json= does not name --json")
+      if (allocated(error)) return
       ! the other forms still work
       call execute_command_line(cli_exe//' water.xyz -b basis_sets/6-31g.json --silent --json='//work_dir// &
                                 '/eq.json > '//work_dir//'/eq.out 2>&1', exitstat=rc, wait=.true.)
       call check(error, rc == 0, "--json=path failed, exit status "//to_string(rc))
    end subroutine test_json_missing_value
+
+   subroutine test_triples_failed(error)
+      !! A (T) refused after a converged RI-CCSD exits 1, so the file says "error" (code triples_failed, stage ccsd)
+      !! and keeps the RI-CCSD energies. 1e-6 GiB is 1073 bytes, below one tiled water triple (48*4^3 bytes).
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      logical :: converged, found
+      integer :: rc
+      if (DF_LMAX < 1 .or. DF_LMAX_AUX < 3) then
+         print "(a)", "SKIP: this build's density-fitting ceilings are below cc-pVDZ-RIFIT"
+         return
+      end if
+      call terco('water.xyz -b basis_sets/6-31g.json --aux basis_sets/cc-pvdz-rifit.json --riccsd-t --cc-triples tiled '// &
+                 '--cc-triples-budget 1e-6', 't_failed', rc)
+      call expect_error(error, 't_failed', rc, 'ccsd', 'triples_failed')
+      if (allocated(error)) return
+      call load('t_failed', json, error)
+      if (allocated(error)) return
+      call json%get('ri-ccsd converged', converged, found)
+      call check(error, found .and. converged, "the RI-CCSD of a failed (T) is not reported as converged")
+      if (allocated(error)) return
+      call check(error, get_real(json, 'ri-ccsd correlation energy') < 0.0_dp, "the RI-CCSD energy of a failed (T) is gone")
+      call json%destroy()
+   end subroutine test_triples_failed
 
    subroutine test_grad_grid_response_scope(error)
       type(error_type), allocatable, intent(out) :: error

@@ -705,8 +705,9 @@ contains
       !! The value of `--json` on the raw command line (`--json file` or `--json=file`), or "". Used before the
       !! arguments are parsed, so that a refused input still gets its JSON file.
       logical, intent(out), optional :: missing
-         !! `--json` was the last argument or the next one starts with `--` (another option, not a file name:
-         !! pic_cli would take it as the value and write the file `--guess`). The path is "" then.
+         !! `--json` was the last argument, the next one starts with `--` (another option, not a file name:
+         !! pic_cli would take it as the value and write the file `--guess`) or is empty, or `--json=` has no
+         !! value. The path is "" then.
       character(len=:), allocatable :: path
       character(len=:), allocatable :: arg
       integer :: i, n, arglen
@@ -722,6 +723,11 @@ contains
             call get_command_argument(i + 1, length=arglen)
             allocate (character(len=arglen) :: arg)
             call get_command_argument(i + 1, arg)
+            if (len(arg) == 0) then
+               if (present(missing)) missing = .true.
+               deallocate (arg)
+               cycle
+            end if
             if (len(arg) >= 2) then
                if (arg(1:2) == "--") then
                   if (present(missing)) missing = .true.
@@ -730,7 +736,7 @@ contains
                end if
             end if
             path = arg
-         else if (arg == "--json") then
+         else if (arg == "--json" .or. arg == "--json=") then
             if (present(missing)) missing = .true.
          else if (len(arg) > 7) then
             if (arg(1:7) == "--json=") path = arg(8:)
