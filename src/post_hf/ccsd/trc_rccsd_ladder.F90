@@ -262,7 +262,7 @@ module trc_rccsd_ladder
 
    public :: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
-   public :: rccsd_ladder_tensor, rccsd_ladder_transposed
+   public :: rccsd_ladder_tensor, rccsd_ladder_transposed, rccsd_ladder_reserve_bt
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
@@ -1291,14 +1291,8 @@ contains
       nv = ints%nv
       naux = ints%naux
       nv2 = nv*nv
-      if (.not. allocated(ls%bt)) then
-         if (.not. device_memory_fits(ls%status, "trc_rccsd_ladder: the dressed factor of the transposed ladder (v "// &
-                                      to_string(nv)//", naux "//to_string(naux)//")", &
-                                      8_int64*int(nv2, int64)*naux)) return
-         allocate (ls%bt(int(nv2, int64)*naux))
-         !$acc enter data create(ls%bt)
-         ls%bytes = ls%bytes + 8_int64*int(nv2, int64)*naux
-      end if
+      call rccsd_ladder_reserve_bt(ints, ls)
+      if (ls%status%has_error()) return
       ! bT(:,:,P) = b_vv(:,:,P) - B_P^T t1 with B_P(k,a) = b_ov(k,a;P), one item per P, t1 shared
       call kernel_copy(int(nv2, int64)*naux, ints%b_vv, ls%bt)
       per_p = trc_gemm_batch(nv, nv, no, naux, lda=no, ldb=no, ldc=nv, sa=int(no, int64)*nv, sb=0_int64, &
@@ -1307,6 +1301,25 @@ contains
       ls%flops_dressing = rccsd_steps_gemm_flops(per_p%m, per_p%n, per_p%k, per_p%count)
       call ladder_pp_run(ints, t, lad, ls, la, sym, ls%bt)
    end subroutine rccsd_ladder_transposed
+
+   subroutine rccsd_ladder_reserve_bt(ints, ls)
+      !! Allocates `ls%bt` (v^2 naux doubles, host and device) if the plan in `ls` does not hold it: the assembled and
+      !! direct plans do not, the half one does. A caller that sizes other arrays from the free device memory calls it
+      !! first, so that the factor is in the count and a refusal comes with the setup (`ls%status`). Idempotent.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+
+      integer(int64) :: need
+
+      call ls%status%clear()
+      if (allocated(ls%bt)) return
+      need = 8_int64*int(ints%nv, int64)*ints%nv*ints%naux
+      if (.not. device_memory_fits(ls%status, "trc_rccsd_ladder: the dressed factor of the transposed ladder (v "// &
+                                   to_string(ints%nv)//", naux "//to_string(ints%naux)//")", need)) return
+      allocate (ls%bt(int(ints%nv, int64)*ints%nv*ints%naux))
+      !$acc enter data create(ls%bt)
+      ls%bytes = ls%bytes + need
+   end subroutine rccsd_ladder_reserve_bt
 
    function ready_tensor(ints, extent, lad, ls, tau_symmetric) result(ok)
       !! `ready`, and what a call on a caller's tensor of shape `extent` needs besides; else `ls%status` says what

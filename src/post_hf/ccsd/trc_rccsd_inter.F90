@@ -207,8 +207,8 @@ contains
          !$acc enter data copyin(this%t1, this%t2)
       else
          !$acc enter data create(this%t1, this%t2)
-         call kernel_zero(no*nv, this%t1)
-         call kernel_zero(no*no*nv*nv, this%t2)
+         call kernel_zero(int(no, int64)*nv, this%t1)
+         call kernel_zero(int(no, int64)*no*nv*nv, this%t2)
       end if
    end subroutine amps_make
 
@@ -286,12 +286,12 @@ contains
          !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
       else
          !$acc enter data create(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
-         call kernel_zero(no*no*nv*nv, this%tau)
-         call kernel_zero(no*no, this%foo)
-         call kernel_zero(nv*nv, this%fvv)
-         call kernel_zero(no*nv, this%fov)
-         call kernel_zero(no*no, this%loo)
-         call kernel_zero(nv*nv, this%lvv)
+         call kernel_zero(int(no, int64)*no*nv*nv, this%tau)
+         call kernel_zero(int(no, int64)*no, this%foo)
+         call kernel_zero(int(nv, int64)*nv, this%fvv)
+         call kernel_zero(int(no, int64)*nv, this%fov)
+         call kernel_zero(int(no, int64)*no, this%loo)
+         call kernel_zero(int(nv, int64)*nv, this%lvv)
       end if
    end subroutine inter_make
 
@@ -730,10 +730,10 @@ contains
    end subroutine rccsd_inter_mp2_guess
 
    subroutine kernel_zero(n, x)
-      !! x = 0
-      integer, intent(in) :: n
+      !! x = 0; the count is 64-bit, o^2 v^2 can pass 2^31-1 where only the byte check has looked
+      integer(int64), intent(in) :: n
       real(dp), intent(out) :: x(n)
-      integer :: t
+      integer(int64) :: t
 
       do concurrent(t=1:n)
          x(t) = 0.0_dp
