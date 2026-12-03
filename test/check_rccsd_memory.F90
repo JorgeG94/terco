@@ -65,6 +65,7 @@ contains
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
                   new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
                   new_unittest("update: refused, every part released", test_update), &
+                  new_unittest("update deferred: no W scratch, Woooo only, whole_enable refused cleanly", test_update_deferred), &
                   new_unittest("follower: tau-only scratch, same tau", test_follower_scratch), &
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
@@ -349,6 +350,81 @@ contains
       call upd%release()
       call ints%release()
    end subroutine test_update
+
+   function held_bytes(upd) result(bytes)
+      !! The bytes of the arrays that differ between the whole first rank and the deferred one (`defer_whole`): pack1, lq, the
+      !! ladder's taut, the W scratch and Wvoov and Wvovo
+      type(trc_rccsd_update_t), intent(in) :: upd
+      integer(int64) :: bytes
+
+      bytes = 0_int64
+      if (allocated(upd%scr%pack1)) bytes = bytes + size(upd%scr%pack1, kind=int64)
+      if (allocated(upd%scr%lq)) bytes = bytes + size(upd%scr%lq, kind=int64)
+      if (allocated(upd%ls%taut)) bytes = bytes + size(upd%ls%taut, kind=int64)
+      if (allocated(upd%w%wvoov)) bytes = bytes + size(upd%w%wvoov, kind=int64)
+      if (allocated(upd%w%wvovo)) bytes = bytes + size(upd%w%wvovo, kind=int64)
+      if (allocated(upd%ws%b1)) bytes = bytes + size(upd%ws%b1, kind=int64) + size(upd%ws%b2, kind=int64) + &
+                                        size(upd%ws%r, kind=int64) + size(upd%ws%f1, kind=int64)
+      bytes = 8_int64*bytes
+   end function held_bytes
+
+   subroutine test_update_deferred(error)
+      !! The first rank of the slab form (`defer_whole`) holds 8 (5 U + f1 - 2 s) bytes less than a whole one (U = o^2 v^2,
+      !! f1 = max(o, v) o naux, s = o^2 v ncol): no W scratch, no Wvoov and Wvovo, pack1 a slab instead of U, and it keeps its own
+      !! lq (a slab) and taut (U) where the whole one lent W's b2 and b1. `whole_enable` under a cap one byte below the W
+      !! scratch's request refuses and frees everything; without the cap it gives the state of a whole init.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_update_t) :: whole, deferred
+      integer(int64) :: u, f1, s, held_whole, held_def
+      logical :: ok
+
+      call ensure_computed()
+      call build_ints(ints)
+      call whole%init(ints, nranks=2, rank=0)
+      call deferred%init(ints, nranks=2, rank=0, defer_whole=.true.)
+      call check(error, .not. whole%status%has_error() .and. .not. deferred%status%has_error(), "both updates build")
+      if (allocated(error)) return
+      u = int(ints%no, int64)*ints%no*ints%nv*ints%nv
+      f1 = int(max(ints%no, ints%nv), int64)*ints%no*ints%naux
+      s = int(ints%no, int64)*ints%no*ints%nv*whole%slab%ncol
+      held_whole = held_bytes(whole)
+      held_def = held_bytes(deferred)
+      call check(error, held_whole - held_def == 8_int64*(5_int64*u + f1 - 2_int64*s), &
+                 "the deferred first rank holds "//to_string(held_whole - held_def)//" bytes less, not 8 (5 U + f1 - 2 s) = "// &
+                 to_string(8_int64*(5_int64*u + f1 - 2_int64*s)))
+      if (allocated(error)) return
+      call check(error, .not. deferred%whole .and. whole%whole .and. allocated(deferred%w%woooo) .and. &
+                 .not. allocated(deferred%w%wvoov) .and. .not. allocated(deferred%ws%b1) .and. &
+                 allocated(deferred%ls%taut) .and. allocated(deferred%scr%lq) .and. &
+                 size(deferred%scr%pack1, kind=int64) == s, "the deferred state: Woooo only, no scratch, own taut and lq, pack1 a slab")
+      if (allocated(error)) return
+      call whole%release()
+      ! the cap sits below the W scratch's request: refused, everything released
+      call device_memory_set_cap(8_int64*(3_int64*u + f1) - 1_int64)
+      call deferred%whole_enable(ints, ok)
+      call device_memory_set_cap(0_int64)
+      call check(error, .not. ok .and. deferred%status%has_error(), "whole_enable under the cap is refused")
+      if (allocated(error)) return
+      call names(error, deferred%status%get_message(), [character(len=60) :: "trc_rccsd_w: the W scratch", "GB are free"], &
+                 "whole_enable")
+      if (allocated(error)) return
+      call check(error, deferred%stamp == 0 .and. .not. allocated(deferred%scr%lov) .and. .not. allocated(deferred%w%woooo) .and. &
+                 .not. allocated(deferred%ls%taut) .and. .not. allocated(deferred%lad%h) .and. &
+                 .not. allocated(deferred%inter%tau) .and. .not. allocated(deferred%lamp), "everything is released after the refusal")
+      if (allocated(error)) return
+      call deferred%init(ints, nranks=2, rank=0, defer_whole=.true.)
+      call deferred%whole_enable(ints, ok)
+      call check(error, ok .and. deferred%whole .and. allocated(deferred%ws%b1) .and. allocated(deferred%w%wvoov) .and. &
+                 .not. allocated(deferred%scr%lq) .and. .not. allocated(deferred%ls%taut) .and. &
+                 size(deferred%scr%pack1, kind=int64) == u, "without the cap whole_enable gives the whole state")
+      if (allocated(error)) return
+      call whole%init(ints, nranks=2, rank=0)
+      call check(error, held_bytes(whole) == held_bytes(deferred), "and it holds what a whole init holds")
+      call whole%release()
+      call deferred%release()
+      call ints%release()
+   end subroutine test_update_deferred
 
    subroutine test_follower_scratch(error)
       !! A follower's intermediates scratch holds none of the arrays it never reads (lov, pack1, lq, lam, the o v naux

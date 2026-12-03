@@ -182,24 +182,39 @@ module trc_rccsd_inter
 
 contains
 
-   subroutine amps_init(this, no, nv)
+   subroutine amps_init(this, no, nv, t1_only)
       !! ---------------------------------------------------------------------
       !! the types
       !! ---------------------------------------------------------------------
-      !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is allocated)
+      !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is allocated).
+      !! With `t1_only` t2 is left unallocated: the new amplitudes of the first rank in the slab form of the update, which
+      !! never writes the whole t2 (trc_rccsd_update, SLABS). Calling `init` again without it gives the whole type.
       class(trc_rccsd_amps_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+      logical, intent(in), optional :: t1_only
 
+      logical :: only1
+
+      only1 = .false.
+      if (present(t1_only)) only1 = t1_only
       call this%release()
       call this%status%clear()
-      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the amplitudes (o "//to_string(no)//", v "//to_string(nv)//")", &
-                            8_int64*(int(no, int64)*nv + int(no, int64)*no*nv*nv))) return
+      if (only1) then
+         if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the amplitudes, t1 only (o "//to_string(no)//", v "// &
+                                      to_string(nv)//")", 8_int64*int(no, int64)*nv)) return
+      else
+         if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the amplitudes (o "//to_string(no)//", v "// &
+                                      to_string(nv)//")", 8_int64*(int(no, int64)*nv + int(no, int64)*no*nv*nv))) return
+      end if
       this%no = no
       this%nv = nv
-      allocate (this%t1(no, nv), this%t2(no, no, nv, nv))
+      allocate (this%t1(no, nv))
       this%t1 = 0.0_dp
+      !$acc enter data copyin(this%t1)
+      if (only1) return
+      allocate (this%t2(no, no, nv, nv))
       this%t2 = 0.0_dp
-      !$acc enter data copyin(this%t1, this%t2)
+      !$acc enter data copyin(this%t2)
    end subroutine amps_init
 
    subroutine amps_release(this)
@@ -303,7 +318,7 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed)
+   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed, pack1_slab)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
       !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
       !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
@@ -313,15 +328,18 @@ contains
       !! follower of trc_rccsd_update) pack1, lq and n1p are NOT allocated: they are dead between the iterations' partial
       !! sums, so the caller lends them buffers that are idle then (lq refilled by `rccsd_inter_pack_lq`), and only lov
       !! and the energy partials stay.
+      !! With `pack1_slab` (not lean) pack1 holds o^2 v ncol doubles, as a follower's does, instead of o^2 v^2: the first
+      !! rank of the slab form of the update never needs more (trc_rccsd_update, `defer_whole`).
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
       type(trc_rccsd_dslab_t), intent(in), optional :: slab
       logical, intent(in), optional :: lean
       logical, intent(in), optional :: borrowed
+      logical, intent(in), optional :: pack1_slab
 
       integer :: no, nv, naux, ncol
-      logical :: small, lent
+      logical :: small, lent, p1slab
 
       call this%release()
       call this%status%clear()
@@ -339,6 +357,8 @@ contains
       if (present(lean)) this%lean = lean
       lent = .false.
       if (present(borrowed)) lent = borrowed .and. this%lean
+      p1slab = .false.
+      if (present(pack1_slab)) p1slab = pack1_slab
       ncol = this%slab%ncol
       if (present(tau_only)) then
          if (tau_only) then
@@ -372,7 +392,9 @@ contains
       else
          if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)// &
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//")", &
-                                      8_int64*(int(no, int64)*no*nv*(2_int64*ncol + nv) + int(no, int64)*no*no*nv + &
+                                      8_int64*(int(no, int64)*no*nv*(2_int64*ncol + merge(int(ncol, int64), int(nv, int64), &
+                                                                                          p1slab)) + &
+                                               int(no, int64)*no*no*nv + &
                                                2_int64*no*nv + 3_int64*no*nv*naux + naux))) return
       end if
       this%no = no
@@ -384,7 +406,7 @@ contains
       call kernel_lov(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, ints%ovov, this%lov)
       if (lent) return
       allocate (this%lq(no*no*ncol*nv))
-      allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small)))
+      allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small .or. p1slab)))
       !$acc enter data create(this%pack1, this%lq)
       call kernel_pack_lq(no, nv, ncol, this%lov, this%lq)
       if (small) then

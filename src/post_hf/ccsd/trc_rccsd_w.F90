@@ -172,7 +172,7 @@ module trc_rccsd_w
 
    public :: trc_rccsd_w_t, trc_rccsd_wscratch_t
    public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, rccsd_w_build, rccsd_w_build_d, rccsd_w_flops
-   public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops
+   public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_woooo_base
    public :: trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
 
    type :: trc_rccsd_w_t
@@ -220,13 +220,22 @@ module trc_rccsd_w
 
 contains
 
-   subroutine w_init(this, no, nv)
+   subroutine w_init(this, no, nv, woooo_only)
       !! ---------------------------------------------------------------------
       !! the types
       !! ---------------------------------------------------------------------
-      !! Zeroed W on host and device. A block above 2^31-1 elements (o^4 or o^2 v^2) is refused in `status`.
+      !! Zeroed W on host and device. A block above 2^31-1 elements (o^4 or o^2 v^2) is refused in `status`. With
+      !! `woooo_only` Wvoov and Wvovo are not allocated (2 o^2 v^2 doubles that the first rank of the slab form of
+      !! trc_rccsd_update never forms: every rank builds the rows of its own virtuals); `init` again without it gives
+      !! the whole type.
       class(trc_rccsd_w_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+      logical, intent(in), optional :: woooo_only
+
+      logical :: only4
+
+      only4 = .false.
+      if (present(woooo_only)) only4 = woooo_only
 
       call this%release()
       call this%status%clear()
@@ -238,16 +247,24 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_w: a block has more than 2^31-1 elements")
          return
       end if
-      if (.not. device_memory_fits(this%status, "trc_rccsd_w: Woooo, Wvoov and Wvovo (o "//to_string(no)//", v "// &
-                                   to_string(nv)//")", &
-                                   8_int64*(elements(no, no, no, no) + 2_int64*elements(no, no, nv, nv)))) return
+      if (only4) then
+         if (.not. device_memory_fits(this%status, "trc_rccsd_w: Woooo only (o "//to_string(no)//", v "// &
+                                      to_string(nv)//")", 8_int64*elements(no, no, no, no))) return
+      else
+         if (.not. device_memory_fits(this%status, "trc_rccsd_w: Woooo, Wvoov and Wvovo (o "//to_string(no)//", v "// &
+                                      to_string(nv)//")", &
+                                      8_int64*(elements(no, no, no, no) + 2_int64*elements(no, no, nv, nv)))) return
+      end if
       this%no = no
       this%nv = nv
-      allocate (this%woooo(no, no, no, no), this%wvoov(nv, no, no, nv), this%wvovo(nv, no, nv, no))
+      allocate (this%woooo(no, no, no, no))
       this%woooo = 0.0_dp
+      !$acc enter data copyin(this%woooo)
+      if (only4) return
+      allocate (this%wvoov(nv, no, no, nv), this%wvovo(nv, no, nv, no))
       this%wvoov = 0.0_dp
       this%wvovo = 0.0_dp
-      !$acc enter data copyin(this%woooo, this%wvoov, this%wvovo)
+      !$acc enter data copyin(this%wvoov, this%wvovo)
    end subroutine w_init
 
    subroutine w_release(this)
@@ -275,7 +292,10 @@ contains
       class(trc_rccsd_w_t), intent(inout) :: this
 
       if (.not. allocated(this%woooo)) return
-      !$acc update device(this%woooo, this%wvoov, this%wvovo)
+      !$acc update device(this%woooo)
+      if (allocated(this%wvoov)) then
+         !$acc update device(this%wvoov, this%wvovo)
+      end if
    end subroutine w_push
 
    subroutine w_pull(this)
@@ -283,7 +303,10 @@ contains
       class(trc_rccsd_w_t), intent(inout) :: this
 
       if (.not. allocated(this%woooo)) return
-      !$acc update self(this%woooo, this%wvoov, this%wvovo)
+      !$acc update self(this%woooo)
+      if (allocated(this%wvoov)) then
+         !$acc update self(this%wvoov, this%wvovo)
+      end if
    end subroutine w_pull
 
    subroutine wscratch_init(this, ints)
@@ -472,6 +495,35 @@ contains
       ! akl into b2: Woooo runs before Wvoov and Wvovo, so no buffer of the scratch is live yet
       call rccsd_w_woooo_part(ints, inter%tau, merge_slab(nv, slab), ws%b2, w%woooo, 1.0_dp, la)
    end subroutine rccsd_w_woooo
+
+   subroutine rccsd_w_woooo_base(ints, amps, w)
+      !! The base of Woooo of the amplitudes `amps` into `w%woooo` (`kernel_woooo_base`: the oooo block and the two t1 terms), the
+      !! part `rccsd_w_woooo` writes before its tau term, for a caller that has no W scratch (the first rank of the slab form of
+      !! trc_rccsd_update) and adds the tau term itself with `rccsd_w_woooo_part` on its own pack. Only Woooo is needed in `w`.
+      !! A refusal is in `w%status` and nothing is written.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_w_t), intent(inout) :: w
+
+      call w%status%clear()
+      if (.not. allocated(ints%oooo) .or. .not. allocated(ints%ooov)) then
+         call w%status%set(ERROR_VALIDATION, "trc_rccsd_w: the integral blocks are not built")
+         return
+      end if
+      if (.not. allocated(amps%t1) .or. .not. allocated(w%woooo)) then
+         call w%status%set(ERROR_VALIDATION, "trc_rccsd_w: the amplitudes or Woooo are not initialised")
+         return
+      end if
+      if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. w%no /= ints%no .or. w%nv /= ints%nv .or. &
+          size(w%woooo, kind=int64) /= elements(ints%no, ints%no, ints%no, ints%no) .or. &
+          size(amps%t1, kind=int64) /= elements(ints%no, ints%nv, 1, 1) .or. &
+          size(ints%oooo, kind=int64) /= elements(ints%no, ints%no, ints%no, ints%no) .or. &
+          size(ints%ooov, kind=int64) /= elements(ints%no, ints%no, ints%no, ints%nv)) then
+         call w%status%set(ERROR_VALIDATION, "trc_rccsd_w: (no, nv) differ between integrals, amplitudes and W")
+         return
+      end if
+      call kernel_woooo_base(ints%no, ints%nv, ints%oooo, ints%ooov, amps%t1, w%woooo)
+   end subroutine rccsd_w_woooo_base
 
    pure function merge_slab(nv, slab) result(s)
       !! `slab`, or every virtual when it is absent

@@ -109,7 +109,9 @@
 !               and b2's last reader was the previous step's rings)
 !   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
 ! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch; its `scr` is made `tau_only` (nothing
-! allocated: it builds tau and never reads lov, pack1 or lq), so it keeps neither.
+! allocated: it builds tau and never reads lov, pack1 or lq), so it keeps neither. The first rank of a run that goes to the
+! slab form is `init(..., defer_whole=.true.)`: no W scratch either, so nothing to lend from; it keeps its own taut and lq
+! (`whole` false; MEMORY OF THE SLAB FORM).
 !
 ! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
 ! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`
@@ -132,7 +134,7 @@
 ! inside the same loop of the driver): there is no control word. Without `set_share` the type behaves
 ! as before and makes no MPI call.
 !
-! PARTIAL SUMS (over ranks; design: .claude/notes/RCCSD_DIST_AMPS_DESIGN.md, 4b). Every rank holds the whole t1 and t2
+! PARTIAL SUMS (over ranks). Every rank holds the whole t1 and t2
 ! and sums some terms over its OWN virtuals d, the two blocks of trc_rccsd_layout (`slab`), then the ranks add the sums:
 ! the first rank no longer builds the whole of them while the others wait. `init` is given the communicator, so the
 ! scratch of the intermediates holds this rank's columns of lov and lq only (a follower's `lean` scratch holds nothing
@@ -162,27 +164,28 @@
 ! ooov) are moved in from the ladder scratch's idle taut (U), bt (v^2 naux, 18.5 GB), cbuf, w2, gmat and the dressing's ovpack,
 ! zmat and cmat, the smallest that fits each (`donor`); one of its own is allocated only where none fits. Held the first way,
 ! before lending, a follower carried 4.03 GB for them; lent, 1.16 GB. The first rank holds, besides what it did, lov and lq over
-! its columns instead of over all v (it lends lq's buffer from W's b2 as before).
+! its columns instead of over all v (it lends lq's buffer from W's b2 as before, or owns it when made with `defer_whole`).
 !
-! SLABS (design 4c; trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
+! SLABS (trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
 ! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal gives up the slab form
-! and keeps the distributed history), and `slab_commit`: from then on the new t2 is never whole on any rank (the first rank still
-! holds the o^2 v^2 array `newamps%t2`, which the slab form does not write). Each rank forms S(o, o, v, nb_r) for its own last
+! and keeps the distributed history), and `slab_commit`: from then on the new t2 is never whole on any rank (the first rank has
+! no `newamps%t2` when it was made with `defer_whole`, as the driver does). Each rank forms S(o, o, v, nb_r) for its own last
 ! virtual index b (the two blocks of
 ! trc_rccsd_layout it owns), and t2n(:,:,:,B_r) = (S + S^T)/D with S^T from the transpose exchange: the symmetrised terms of
 ! `t2_*_terms` enter S once, the symmetric ones (the ovov base, Woooo's tau term) at weight 1/2. Per iteration, on every rank,
 ! in this order (each collective call in a statement of its own, the same whatever `ok` was):
 !   1. `front_inter`, `front_terms`: the two allreduces of the partial sums (above); now every rank that owns columns reads the
 !      summed Foo, Fvv and Woooo (Loo and Lvv, N1 and the base terms of S are replicated work: o v^2 naux and o^3 v^2)
-!   2. no communication, `slab_window`, on EVERY rank that owns columns, before its ladder passes: Loo, Lvv and S of the terms of
+!   2. no communication, after Loo and Lvv (the first rank's `step_front_dist`, a follower's `follow`), `slab_window` on EVERY
+!      rank that owns columns, before its ladder passes: S of the terms of
 !      the T2 equation that need only data every rank holds (`slab_terms`: base, A, B, Woooo, Lvv, Loo; a follower in the room
 !      its ladder's idle arrays lend, `lend_front(slab=.true.)`), then the ring terms of the rows of the rank's OWN virtuals:
 !      `rccsd_w_wring_rows` forms D and Wvovo for those rows (da and xa, o^2 v nb each; no o^2 v^2 array of W exists) and
 !      `rccsd_slab_ring_rows` adds the ring terms of the rows to S, each at the place S^T has it, so no rank sends another its
 !      columns. The window is before the ladder passes because the row kernels read ints%b_vv, which is the dressed factor bt
 !      between a rank's dressing and its restore (`bt_in_place`), and because da and xa live in lad%h, which the passes zero:
-!      the first rank runs it before `own_share`. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower) or W's b2
-!      (the first rank), f1 is n1p and p2, w3 are n1 (done with after the slab terms) where each is large enough, else owned
+!      the first rank runs it before `own_share`. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower, or the first rank made with
+!      `defer_whole`) or W's b2 (the first rank, `whole`), f1 is n1p and p2, w3 are n1 (done with after the slab terms) where each is large enough, else owned
 !      (`rows_plan`); da and xa are the first two slabs of lad%h when 2 nb <= v, else owned. A follower whose lq is its own
 !      array has it overwritten, and refills it from lov at the end of the window; a lent lq is refilled by `lend_front`
 !   3. the ladder passes into `lad%h` (the first rank adds the t1 t1 correction) and the agreement of `ladder_over_ranks`
@@ -201,10 +204,16 @@
 !
 ! MEMORY OF THE SLAB FORM, per rank at o = 24, v = 1002, naux = 2300, 4 ranks (U = o^2 v^2 = 4.63 GB, slab = o^2 v nb = 1.154 GB
 ! at nb = 250; GB = 1e9 bytes). THE FIRST RANK: pack1 is cut from U to a slab (-3.47 GB, freed BEFORE `t2s` is allocated, so the
-! setup never holds both) and gains `t2s` (+1.154): -2.32 GB net. It still ALLOCATES W (`w%wvoov`, `w%wvovo`), W's
-! scratch and `newamps%t2` (each U or more), which the slab form no longer writes: the rings are formed by rows on every rank
-! (`slab_window`) and nothing of them is sent. They are given back when the first rank stops allocating them. The exchange
-! buffers are lent from its idle `ls%bt` and friends, and the S^T/DIIS-step slab is `lad%h`.
+! setup never holds both) and gains `t2s` (+1.154): -2.32 GB net. A first rank made with `defer_whole` (the driver, when it
+! means to try the slab form) allocates none of W's Wvoov and Wvovo (2 U), W's scratch (3 U and f1, max(o, v) o naux) or
+! `newamps%t2` (U): the rings are formed by rows on every rank (`slab_window`) and nothing of them is sent. It owns what a
+! follower owns instead: pack1 as a slab from the start (no cut, no transient), scr%lq (a slab) and the ladder's taut (U,
+! the half ladder's accumulator, which W's b1 was lent as). Net against the whole form: -(5 U + f1 + (U - slab)) + U + slab,
+! 23.3 GB at o = 24, v = 1002, naux = 2300, 16 ranks. Where the slab form is refused (the history or the setup, agreed)
+! `whole_enable` builds what was left out, and the driver the whole `newamps`: the state is then the one a non-deferred `init`
+! gives, and a refusal for memory is agreed like any other. The exchange buffers are lent from its idle `ls%bt` and friends
+! (and taut), and the S^T/DIIS-step slab is `lad%h`. The ladder is planned from the memory the deferred first rank has, as a
+! follower plans its own.
 ! THE RING ROWS (`slab_window`, any rank): nothing is owned where n1p (f1: max(o, nb) o naux <= o v naux), n1 (p2, w3:
 ! o^2 nb^2 <= o v naux) and lad%h (da, xa: 2 nb <= v) hold the arrays, which is every rank count from 4 up at this size; at 2
 ! ranks (nb = 501) p2 is owned, o^2 nb^2 = 1.16 GB. The check `rccsd_mpi fail` (2j) counts them in its ledger.
@@ -238,6 +247,7 @@ module trc_rccsd_update
                               rccsd_inter_loo, rccsd_inter_lvv
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_build_d, rccsd_w_flops, &
                           rccsd_w_woooo, rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_wring, rccsd_w_wring_rows, &
+                          rccsd_w_woooo_base, &
                           rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
@@ -279,7 +289,9 @@ module trc_rccsd_update
       !! (the half ladder would otherwise return the ladder of the symmetrised tau)
       type(trc_rccsd_inter_t) :: inter     !! tau, Foo, Fvv, Fov, Loo, Lvv of the last `step`
       type(trc_rccsd_scratch_t) :: scr
-      type(trc_rccsd_w_t) :: w             !! Woooo, D = 2 Wvoov - Wvovo (in `w%wvoov`) and Wvovo of the last `step`
+      type(trc_rccsd_w_t) :: w
+      !! Woooo; and, unless `whole` is false (the slab form: Woooo alone is allocated, and the rows of D and Wvovo are formed
+      !! per rank), D = 2 Wvoov - Wvovo (in `w%wvoov`) and Wvovo of the last unsplit `step`
       type(trc_rccsd_wscratch_t) :: ws
       type(trc_rccsd_ladder_t) :: lad      !! the ladder of the last `step`
       type(trc_rccsd_lscratch_t) :: ls
@@ -287,6 +299,12 @@ module trc_rccsd_update
       real(dp), allocatable :: sm1(:)   !! o^3 v work
       real(dp), allocatable :: sm2(:)   !! o^3 v work
       logical :: follower_init = .false.  !! `init` was told this rank is a follower (`set_share` refuses `lead` then)
+      logical :: whole = .true.
+      !! W (Wvoov, Wvovo) and the W scratch `ws` exist: today's state of the first rank, and always the state of a one-rank run
+      !! and of the non-slab form. False after `init(defer_whole=.true.)` until `whole_enable`: the first rank of the slab
+      !! form owns none of them (nor `newamps%t2`), keeps its own `ls%taut` and `scr%lq`, and its pack1 is a slab (module header,
+      !! MEMORY OF THE SLAB FORM)
+      type(trc_rccsd_ladder_options_t) :: lopts  !! the options `init` planned the ladder with, for `whole_enable`'s second plan
       logical :: distributed = .false.
       !! the ladder is cut over the ranks of `comm` (`set_share`): `step` runs this rank's share, agrees on failure and
       !! sums the partial ladders; module header, RANKS
@@ -316,7 +334,7 @@ module trc_rccsd_update
       !! `step` and `follow` leave this rank's columns of it in `t2s`, and `newamps%t2` is not written
       type(trc_rccsd_exch_t) :: ex            !! (slab_t2) the transpose and the packed reduce of this layout
       real(dp), allocatable :: t2s(:, :, :, :)  !! (slab_t2) o o v nb_r: S, then the new t2 of this rank's columns b
-      !! The slab form owns no second slab: S^T, a received ring slab and the DIIS step are made in `lad%h`, which is idle
+      !! The slab form owns no second slab: S^T and the DIIS step are made in `lad%h`, which is idle
       !! once `slab_exchange` has packed it (module header, SLABS), as the section `lad%h(:, :, :, 1:nb)`.
       integer :: sdonor(2) = 0
       !! (a follower in the slab form) where scr%n1 and scr%bovp live between the slab terms: 0 = an allocation of their own,
@@ -344,6 +362,7 @@ module trc_rccsd_update
       procedure :: slab_enable => update_slab_enable
       procedure :: slab_commit => update_slab_commit
       procedure :: slab_disable => update_slab_disable
+      procedure :: whole_enable => update_whole_enable
       procedure :: lend_front => update_lend_front
       procedure :: return_front => update_return_front
       procedure :: init => update_init
@@ -355,7 +374,7 @@ module trc_rccsd_update
 
 contains
 
-   subroutine update_init(this, ints, ladder_options, follower, comm, nranks, rank, lend)
+   subroutine update_init(this, ints, ladder_options, follower, comm, nranks, rank, lend, defer_whole)
       !! ---------------------------------------------------------------------
       !! the type
       !! ---------------------------------------------------------------------
@@ -375,10 +394,15 @@ contains
       integer, intent(in), optional :: nranks, rank
       logical, intent(in), optional :: lend
       !! false: a follower allocates pack1, lq, n1p and lamp of its own instead of lending them (a test of that path)
+      logical, intent(in), optional :: defer_whole
+      !! true, for the first rank of a run over ranks that will form the new t2 as slabs: it allocates neither W's Wvoov and
+      !! Wvovo (Woooo only) nor the W scratch, cuts pack1 to a slab, keeps its own ladder `taut` and `lq` instead of lending
+      !! them out of W's scratch, and `whole` is false. `whole_enable` builds them where the slab form does not run. Ignored
+      !! for a follower and for a rank that is not cut over ranks.
       !! without `comm`, the split of the virtuals over `nranks` ranks as rank `rank` (0-based): for a check that runs the
       !! partial sums of several ranks one after the other in one process. A run over ranks passes `comm`.
 
-      logical :: only_ladder, cut, layout_ok
+      logical :: only_ladder, cut, layout_ok, defer
       integer(int64) :: nred
       integer :: nr, myrank
 
@@ -390,6 +414,9 @@ contains
       only_ladder = .false.
       if (present(follower)) only_ladder = follower
       this%follower_init = only_ladder
+      this%whole = .true.
+      this%lopts = trc_rccsd_ladder_options_t()
+      if (present(ladder_options)) this%lopts = ladder_options
       this%may_lend = .true.
       if (present(lend)) this%may_lend = lend
       if (.not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. ints%stamp == 0) then
@@ -408,6 +435,8 @@ contains
          myrank = rank
       end if
       cut = nr > 1
+      defer = .false.
+      if (present(defer_whole)) defer = defer_whole .and. cut .and. .not. only_ladder
       this%slab = rccsd_layout_dslab_full(nv)
       if (cut) then
          call this%layout%init(no, nv, nr, layout_ok)
@@ -424,17 +453,20 @@ contains
       if (only_ladder .and. .not. cut) then
          call this%scr%init(ints, tau_only=.true.)
       else if (cut) then
-         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder)
+         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder, pack1_slab=defer)
       else
          call this%scr%init(ints)
       end if
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
       if (.not. only_ladder) then
-         call this%ws%init(ints)
-         if (this%ws%status%has_error()) call fail(this, this%ws%status)
-         if (this%status%has_error()) return
-         call this%w%init(no, nv)
+         ! deferred: no W scratch and Woooo alone of W (`whole_enable` adds them where the slab form does not run)
+         if (.not. defer) then
+            call this%ws%init(ints)
+            if (this%ws%status%has_error()) call fail(this, this%ws%status)
+            if (this%status%has_error()) return
+         end if
+         call this%w%init(no, nv, woooo_only=defer)
          if (this%w%status%has_error()) call fail(this, this%w%status)
          if (this%status%has_error()) return
       end if
@@ -467,9 +499,12 @@ contains
          if (refusal%has_error()) call fail(this, refusal)
          return
       end if
-      ! LENT BUFFERS: `scr%lq` and `ls%taut` (o^2 v^2 each) are not kept; `step` lends them W's b2 and b1 (module header)
-      call rccsd_inter_drop_lq(this%scr)
-      call rccsd_ladder_drop_taut(this%ls)
+      ! LENT BUFFERS: `scr%lq` and `ls%taut` (o^2 v^2 each) are not kept; `step` lends them W's b2 and b1 (module header).
+      ! Deferred, there is no W scratch to lend from: the first rank keeps both, as a follower keeps its own arrays
+      if (.not. defer) then
+         call rccsd_inter_drop_lq(this%scr)
+         call rccsd_ladder_drop_taut(this%ls)
+      end if
       if (.not. device_memory_fits(refusal, "trc_rccsd_update: the o^3 v packs (o "//to_string(no)//", v "//to_string(nv)//")", &
                             24_int64*no*no*no*nv)) then
          call fail(this, refusal)
@@ -478,6 +513,7 @@ contains
       allocate (this%lamp(no*no*no*nv), this%sm1(no*no*no*nv), this%sm2(no*no*no*nv))
       !$acc enter data create(this%lamp, this%sm1, this%sm2)
       call kernel_pack_lamp(no, nv, this%scr%lam, this%lamp)
+      this%whole = .not. defer
    end subroutine update_init
 
    subroutine update_set_share(this, comm, lead, lo, hi)
@@ -854,6 +890,67 @@ contains
       this%slab_t2 = .false.
    end subroutine update_slab_disable
 
+   subroutine update_whole_enable(this, ints, ok)
+      !! The first rank of an update made with `defer_whole`, where the slab form does not run (the distributed history or the
+      !! slab setup was refused on some rank, agreed): builds what a `defer_whole` false `init` would have, so the update goes
+      !! on in its unsplit form. Frees the ladder scratch first (its plan is made again, from the memory that is left), grows
+      !! pack1 back to o^2 v^2, allocates W's scratch and the whole W, plans the ladder scratch anew from the options `init`
+      !! had and applies this rank's d range, then gives up `ls%taut` and `scr%lq` (W's b1 and b2 are lent in their place).
+      !! The caller also makes the whole `newamps` (`amps%init` without `t1_only`). NOT collective, so no MPI call: a refusal
+      !! (the reason in `status`, `ok` false) frees EVERYTHING the update holds, as `init` does, and is for the caller to agree
+      !! across the ranks. A no-op, `ok` true, when `whole` already. Needs the slab form off (`slab_disable` first).
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical, intent(out) :: ok
+
+      integer :: stat
+
+      ok = .false.
+      call this%status%clear()
+      if (this%whole) then
+         ok = .true.
+         return
+      end if
+      if (this%slab_t2 .or. this%lent .or. this%ex_lent .or. allocated(this%t2s)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: whole_enable while the slab form is on (slab_disable first)")
+         return
+      end if
+      if (this%stamp == 0 .or. ints%stamp /= this%stamp .or. this%follower_init) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: whole_enable needs an update of the first rank initialised "// &
+                              "for these integrals")
+         return
+      end if
+      call this%ls%release()
+      call this%scr%shrink_pack1(int(this%no, int64)*this%no*this%nv*this%nv, stat)
+      if (stat /= 0) then
+         call fail_text(this, "trc_rccsd_update: pack1 could not be given back its o^2 v^2 doubles for the unsplit form")
+         return
+      end if
+      call this%ws%init(ints)
+      if (this%ws%status%has_error()) then
+         call fail(this, this%ws%status)
+         return
+      end if
+      call this%w%init(this%no, this%nv)
+      if (this%w%status%has_error()) then
+         call fail(this, this%w%status)
+         return
+      end if
+      call this%ls%init(ints, this%lopts)
+      if (this%ls%status%has_error()) then
+         call fail(this, this%ls%status)
+         return
+      end if
+      if (this%distributed .and. allocated(this%range_lo)) then
+         this%ls%d_lo = this%range_lo(this%comm%rank() + 1)
+         this%ls%d_hi = this%range_hi(this%comm%rank() + 1)
+      end if
+      call rccsd_inter_drop_lq(this%scr)
+      call rccsd_ladder_drop_taut(this%ls)
+      this%whole = .true.
+      ok = .true.
+   end subroutine update_whole_enable
+
    subroutine update_slab_commit(this)
       !! After every rank's `slab_enable` succeeded (agreed): the slab form is on. The first rank's pack1 was cut to a slab by
       !! `slab_enable`; it no longer writes `newamps%t2` (module header, SLABS).
@@ -1191,6 +1288,8 @@ contains
       this%layout = trc_rccsd_layout_t()
       this%donor = 0
       this%lent = .false.
+      this%whole = .true.
+      this%lopts = trc_rccsd_ladder_options_t()
       this%slab = trc_rccsd_dslab_t()
    end subroutine update_release
 
@@ -1214,8 +1313,14 @@ contains
          call this%status%set(ERROR_VALIDATION, STALE_MSG)
          return
       end if
+      if (.not. this%whole .and. .not. this%slab_t2) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: initialised without W (defer_whole) and the slab form is "// &
+                              "not on: whole_enable first")
+         return
+      end if
+      ! the slab form never writes newamps%t2: its t1 is all it needs
       if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2) .or. .not. allocated(newamps%t1) .or. &
-          .not. allocated(newamps%t2)) then
+          (.not. allocated(newamps%t2) .and. .not. this%slab_t2)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the amplitudes are not initialised")
          return
       end if
@@ -1403,11 +1508,12 @@ contains
       type(step_table_t), intent(inout), optional :: stab
       logical, intent(out) :: ok
 
-      call move_alloc(this%ws%b1, this%ls%taut)
+      ! W's b1 is lent as taut; the first rank without W (`whole` false) owns its taut
+      if (this%whole) call move_alloc(this%ws%b1, this%ls%taut)
       call rccsd_ladder_partial(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
       ok = .not. sub_failed(this)
       if (ok) call rccsd_ladder_correct(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
-      call move_alloc(this%ls%taut, this%ws%b1)
+      if (this%whole) call move_alloc(this%ls%taut, this%ws%b1)
       ok = .not. sub_failed(this)
    end subroutine own_share
 
@@ -1542,7 +1648,8 @@ contains
          call front_inter(this, ints, amps, la, stab, ok)
          call front_terms(this, ints, amps, this%t1buf, la, stab, ok)
       end if
-      ! the slab form: Loo, Lvv and this rank's terms of S, in the room the ladder's idle arrays lend (before its passes)
+      ! the slab form: Loo and Lvv, then this rank's terms of S and the ring rows of its own virtuals (`slab_window`), in the
+      ! room the ladder's idle arrays lend (before its passes)
       if (this%slab_t2 .and. allocated(this%wbuf)) then
          if (ok .and. this%slab%ncol > 0) then
             call this%lend_front(ints, slab=.true.)
@@ -1593,7 +1700,7 @@ contains
       first = this%lead .and. .not. this%follower_init
       alias = .not. first .and. this%sm_alias
       call move_alloc(this%scr%pack1, wk%w1)
-      if (first) then
+      if (first .and. this%whole) then
          call move_alloc(this%ws%b1, wk%w2)
       else
          call move_alloc(this%scr%lq, wk%w2)
@@ -1622,7 +1729,7 @@ contains
          call move_alloc(wk%sm2, this%sm2)
          call move_alloc(wk%sm1, this%sm1)
       end if
-      if (first) then
+      if (first .and. this%whole) then
          call move_alloc(wk%w2, this%ws%b1)
       else
          call move_alloc(wk%w2, this%scr%lq)
@@ -1688,7 +1795,7 @@ contains
       f1_own = allocated(this%rows_f1)
       p2_own = allocated(this%rows_p2)
       call move_alloc(this%scr%pack1, ww%r)
-      if (first) then
+      if (first .and. this%whole) then
          call move_alloc(this%ws%b2, ww%p1)
       else
          call move_alloc(this%scr%lq, ww%p1)
@@ -1709,7 +1816,7 @@ contains
                                                                                       this%slab%ncol), 0_int64, ok))
       call move_alloc(ww%p2, wk%w3)
       call move_alloc(ww%r, wk%w1)
-      if (first) then
+      if (first .and. this%whole) then
          call move_alloc(ww%p1, this%ws%b2)
       else
          call move_alloc(ww%p1, this%scr%lq)
@@ -1967,9 +2074,18 @@ contains
       this%ls%y_given = .false.
       ! Woooo: the first rank adds its partial to the base; a follower's is the whole of its buffer
       call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
-      if (ok .and. this%lead) then
+      if (ok .and. this%lead .and. this%whole) then
          call rccsd_w_woooo(ints, amps, this%inter, this%w, this%ws, la, this%slab)
          ok = .not. sub_failed(this)
+      else if (ok .and. this%lead) then
+         ! no W scratch: the base of Woooo, then the tau term on this rank's own pack1 (a slab), as a follower forms it
+         call rccsd_w_woooo_base(ints, amps, this%w)
+         if (this%w%status%has_error()) then
+            ok = .false.
+            call this%status%set(ERROR_VALIDATION, this%w%status%get_message())
+         else
+            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la)
+         end if
       else if (ok) then
          call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la)
       end if
@@ -1990,9 +2106,9 @@ contains
       call this%return_front()
       ! the ladder's Y (rank 0's taut is lent for the call: `ready` wants it)
       if (ok) then
-         if (this%lead) call move_alloc(this%ws%b1, this%ls%taut)
+         if (this%lead .and. this%whole) call move_alloc(this%ws%b1, this%ls%taut)
          call rccsd_ladder_y_part(ints, this%inter, this%lad, this%ls, la, this%slab, stab)
-         if (this%lead) call move_alloc(this%ls%taut, this%ws%b1)
+         if (this%lead .and. this%whole) call move_alloc(this%ls%taut, this%ws%b1)
          ok = .not. sub_failed(this)
       end if
       ! the three partial sums in one buffer: Woooo, Y, T1
@@ -2085,7 +2201,8 @@ contains
    subroutine step_front_dist(this, ints, amps, newamps, la, stab, ok)
       !! `step_front` over ranks, for the first rank: the collective front (`front_inter`, `front_terms`: tau, the partial
       !! Foo, Fvv, Fov, Woooo, T1 and Y and their two allreduces) first, so the other ranks, which stop there and run their
-      !! ladder, are not kept waiting for W; then Loo and Lvv from the whole Foo and Fvv, then Wvoov and Wvovo. Every rank
+      !! ladder, are not kept waiting for W; then Loo and Lvv from the whole Foo and Fvv, then (not in the slab form, which forms the rows of D and Wvovo of its own
+      !! virtuals in `slab_window`) Wvoov and Wvovo. Every rank
       !! takes the collective calls whatever `ok` is; `ok` false after a refusal.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -2101,13 +2218,14 @@ contains
       no = this%no
       nv = this%nv
       naux = ints%naux
-      ! lq (Fvv's operand) is lent W's b2 for the partial sums, refilled from lov, and handed back
+      ! lq (Fvv's operand) is lent W's b2 for the partial sums, refilled from lov, and handed back. Without W (`whole` false)
+      ! it is the rank's own array, which `slab_window` wrote over as its work: refilled all the same
       if (ok) then
-         call move_alloc(this%ws%b2, this%scr%lq)
+         if (this%whole) call move_alloc(this%ws%b2, this%scr%lq)
          call rccsd_inter_pack_lq(this%scr)
       end if
       call front_inter(this, ints, amps, la, stab, ok)
-      if (allocated(this%scr%lq)) call move_alloc(this%scr%lq, this%ws%b2)
+      if (this%whole .and. allocated(this%scr%lq)) call move_alloc(this%scr%lq, this%ws%b2)
       call front_terms(this, ints, amps, newamps%t1, la, stab, ok)
       call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
       if (ok) then

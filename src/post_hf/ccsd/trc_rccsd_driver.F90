@@ -101,8 +101,8 @@ module trc_rccsd_driver
    !!          rank 0; every rank also forms the ring terms of the rows of ITS OWN virtuals, from the rows of D and Wvovo it
    !!          computes for them (no o^2 v^2 array of W), and adds them to S before its ladder passes, so no ring term is sent;
    !!          the transpose exchange gives each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact.
-   !!          Rank 0's pack1 shrinks to a slab. The slab form has its own setup and
-   !!          agreement after the history's (`slab_setup`): a rank without the memory for it keeps the distributed history and
+   !!          Rank 0 is made without W, its scratch and the whole new t2 where this path is wanted, and its pack1 is a slab.
+   !!          The slab form has its own setup and agreement after the history's (`slab_setup`): a rank without the memory for it keeps the distributed history and
    !!          the unsplit new t2 on the first rank;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
    !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
@@ -732,6 +732,7 @@ contains
 
       integer :: no, nv
       real(dp) :: e_start
+      logical :: defer
       type(trc_rccsd_ladder_options_t) :: ladder
 
       go = .false.
@@ -762,7 +763,10 @@ contains
             return
          end if
       end if
-      call work%newamps%init(no, nv)
+      ! A run that will try the distributed history and then the slab form of the new t2 never needs W, its scratch or the whole
+      ! new t2 on this rank: they are not allocated, and `lead_whole` builds them where those setups give up (`run_over_ranks`)
+      defer = dd_wanted(opts, work%upd%tau_symmetric)
+      call work%newamps%init(no, nv, t1_only=defer)
       if (work%newamps%status%has_error()) then
          call refuse(state%result, work%newamps%status%get_message())
          return
@@ -770,7 +774,7 @@ contains
       ! The update's work arrays after the amplitudes and newamps, which every run holds: what `upd%init` sizes from the
       ! free device memory (the ladder's form under AUTO) then sees them already taken, not memory it will lose to them.
       if (is_multi(opts)) then
-         call work%upd%init(state%ints, ladder, comm=opts%comm)
+         call work%upd%init(state%ints, ladder, comm=opts%comm, defer_whole=defer)
       else
          call work%upd%init(state%ints, ladder)
       end if
@@ -1011,7 +1015,9 @@ contains
             if (lead) then
                call global_logger%warning("trc_rccsd: the distributed DIIS could not be set up ("//trim(text)// &
                                           "); the first rank keeps the whole history")
-               call diis_setup(opts, state, work, state%ints%no, state%ints%nv)
+               ! the whole new t2 and W it was spared are needed now; a refusal is agreed below
+               call lead_whole(state, work)
+               if (.not. state%result%refused) call diis_setup(opts, state, work, state%ints%no, state%ints%nv)
             end if
          else
             ! the slab form of the new t2, its own agreement: a rank that cannot gives it up on every rank, the history stays
@@ -1023,6 +1029,7 @@ contains
                if (lead) then
                   call global_logger%warning("trc_rccsd: the slab form of the new t2 could not be set up ("//trim(slab_text)// &
                                              "); the first rank keeps the whole new t2, the DIIS history stays distributed")
+                  call lead_whole(state, work)
                end if
             else
                call work%upd%slab_commit()
@@ -1035,6 +1042,25 @@ contains
       if (words(5) == 1) call run_iterations(opts, la, state, work, e_start, words(6))
       if (lead) call stages_finish(state, work)
    end subroutine run_over_ranks
+
+   subroutine lead_whole(state, work)
+      !! The first rank, where the slab form does not run: the whole new t2 and the whole W, which `stages_setup` left out for
+      !! it (trc_rccsd_update `defer_whole`). Not collective. A refusal (memory: the distributed history was sized while this
+      !! rank held neither) is in `state%result`, for the agreement that follows on every rank.
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(inout) :: work
+
+      logical :: ok
+
+      if (work%upd%whole) return
+      call work%newamps%init(state%ints%no, state%ints%nv)
+      if (work%newamps%status%has_error()) then
+         call refuse(state%result, work%newamps%status%get_message())
+         return
+      end if
+      call work%upd%whole_enable(state%ints, ok)
+      if (.not. ok) call refuse(state%result, work%upd%status%get_message())
+   end subroutine lead_whole
 
    subroutine follower_setup(opts, state, work, use_start)
       !! A rank other than the first before the iterations: its part of the update (tau and the ladder, not W), its

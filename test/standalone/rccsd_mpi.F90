@@ -81,7 +81,7 @@ module rccsd_mpi_cases
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
    use trc_rccsd_dist, only: rccsd_dist_amps
-   use trc_rccsd_mpi, only: rccsd_mpi_sum
+   use trc_rccsd_mpi, only: rccsd_mpi_sum, rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
@@ -411,11 +411,11 @@ contains
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 11
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6, 6], &
-                            VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1, 1]
+      integer, parameter :: NVAR = 12
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6, 6, 6], &
+                            VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1]
       logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false., &
-                                              .false., .false.]
+                                              .false., .false., .false.]
       !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
       !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
       !! distributed DIIS; 3 the first rank has; 4 every rank has just the memory for the whole vector (the setup of
@@ -424,8 +424,10 @@ contains
       !! the memory for the distributed history and not for its slab of the new t2: every rank gives the slab form up
       !! (`slab_amps` false) and keeps the distributed history, the new t2 whole on the first rank; 6 every rank sets the slab
       !! form up with no donors (`slab_no_donors`: its exchange buffers and a follower's n1, bovp, sm1, sm2 are its own
-      !! allocations), and the run must still equal one rank
-      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6]
+      !! allocations), and the run must still equal one rank; 7 the FIRST rank has not the memory for its slab: it was made without
+      !! W and the whole new t2 (`defer_whole`), every rank gives the slab form up, and the first rank builds them
+      !! (`lead_whole`, `whole_enable`) and runs the unsplit update with the distributed history, equal to one rank
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -479,6 +481,7 @@ contains
          if (VAR_ODD(k) == 2 .and. rank == comm%size() - 1) opts%dd_free_cap = 1000_int64
          if (VAR_ODD(k) == 3 .and. rank == 0) opts%dd_free_cap = 1000_int64
          if (VAR_ODD(k) == 5 .and. rank == comm%size() - 1) opts%slab_free_cap = 1000_int64
+         if (VAR_ODD(k) == 7 .and. rank == 0) opts%slab_free_cap = 1000_int64
          fallback = .false.
          if (VAR_ODD(k) == 4 .and. comm%size() > 1) then
             call dd_memory_case(comm, no, nv, VAR_SIZE(k), opts%dd_free_cap, fallback, ok)
@@ -491,7 +494,7 @@ contains
                 (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. &
                                                        (VAR_ODD(k) < 2 .or. VAR_ODD(k) >= 5 .or. &
                                                         (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
-                (state%result%slab_amps .eqv. (state%result%diis_distributed .and. VAR_ODD(k) /= 5))
+                (state%result%slab_amps .eqv. (state%result%diis_distributed .and. VAR_ODD(k) /= 5 .and. VAR_ODD(k) /= 7))
          good = all_ranks(comm, good)
          if (rank == 0) print "(a,i0,a,i0,a,l1,a,a,i0,a,es9.2,a,l1)", "rccsd_mpi: DIIS size ", VAR_SIZE(k), " start ", VAR_START(k), &
             " host ", VAR_HOST(k), merge(" (slab, no donors)", "                  ", VAR_ODD(k) == 6), " over ", comm%size(), &
@@ -579,7 +582,10 @@ contains
       if (rank == 0) print "(a,i0,a,i0,a,es9.2,a,l1)", "rccsd_mpi: sto-3g water, o 4, v ", bas%nao_sph - nocc, ", ranks ", comm%size(), &
          "  |E_CCSD - one rank| ", gap, ": ", good
       ok = ok .and. good
-      if (comm%size() > 1) call slab_update_case(comm, multi, la, ok)
+      if (comm%size() > 1) then
+         call slab_update_case(comm, multi, la, .false., ok)
+         call slab_update_case(comm, multi, la, .true., ok)
+      end if
       call multi%release()
       call la%release()
       call pl%release()
@@ -719,7 +725,9 @@ contains
    function slab_clean(upd, no, nv, first) result(clean)
       !! True when `upd` holds nothing of the slab form: no slab, no exchange buffer, nothing lent, on a follower none of the
       !! arrays `slab_enable` makes for it (lam, n1, bovp, u, sm1, sm2) and every array that could be lent back in the ladder
-      !! scratch and the staging, none of the ring rows' own work arrays; on the first rank its pack1 back at o^2 v^2
+      !! scratch and the staging, none of the ring rows' own work arrays; on the first rank its pack1 back at o^2 v^2. A first
+      !! rank made with `defer_whole` (`upd%whole` false) holds no W scratch and nothing of Wvoov and Wvovo, keeps its own taut and
+      !! lq, and its pack1 is a slab from the start (and `slab_disable` leaves it so)
       type(trc_rccsd_update_t), intent(in) :: upd
       integer, intent(in) :: no, nv
       logical, intent(in) :: first
@@ -730,7 +738,15 @@ contains
               .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
               allocated(upd%ls%bt) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
-      if (first) then
+      if (first .and. .not. upd%whole) then
+         clean = clean .and. allocated(upd%scr%pack1) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%ws%b2) .and. &
+                 .not. allocated(upd%ws%r) .and. .not. allocated(upd%ws%f1) .and. .not. allocated(upd%w%wvoov) .and. &
+                 .not. allocated(upd%w%wvovo) .and. allocated(upd%w%woooo) .and. allocated(upd%ls%taut) .and. &
+                 allocated(upd%scr%lq)
+         if (clean) clean = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol .and. &
+                            size(upd%ls%taut, kind=int64) == int(no, int64)*no*nv*nv .and. &
+                            size(upd%scr%lq, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
+      else if (first) then
          clean = clean .and. allocated(upd%scr%pack1) .and. allocated(upd%ws%b1) .and. allocated(upd%ws%b2) .and. &
                  allocated(upd%ws%r)
          if (clean) clean = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*nv
@@ -790,7 +806,8 @@ contains
       if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then
-         good = good .and. allocated(upd%scr%pack1) .and. upd%pack1_cut
+         ! pack1 is a slab either way: cut by `slab_enable` (whole), or made one by `init` (deferred, nothing to cut)
+         good = good .and. allocated(upd%scr%pack1) .and. (upd%pack1_cut .eqv. upd%whole)
          if (good) good = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
          good = good .and. nint(extra, int64) == 8_int64*want
          return
@@ -807,7 +824,7 @@ contains
       good = good .and. nint(extra, int64) == 8_int64*want
    end function slab_holds
 
-   subroutine slab_update_case(comm, state, la, ok)
+   subroutine slab_update_case(comm, state, la, defer, ok)
       !! One iteration over the ranks in the SLAB form (trc_rccsd_slab; `slab_enable`, `slab_commit`, then `step` on rank 0 and
       !! `follow` on the others), from the converged `state` of every rank: the ranks' slabs of the new t2, put together
       !! (the columns are disjoint, so the sum is exact), must be
@@ -816,9 +833,13 @@ contains
       !!   - the new t2 of the whole update on rank 0 (no communicator), and the new t1, to 1e-13.
       !! A transpose that lost one off-diagonal block, a ring row added at the wrong place of S, or a ladder column summed onto the
       !! wrong rank fails the first and the second.
+      !! With `defer` rank 0 is made as the driver makes it for a run that tries the slab form (`defer_whole`: no W scratch,
+      !! Woooo alone of W, taut and lq its own, pack1 a slab) and is given the t1-only `newamps` the driver gives it; the ledger
+      !! of what it holds, the step and the slabs are checked all the same.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_state_t), intent(inout) :: state
       type(trc_linalg_t), intent(inout) :: la
+      logical, intent(in) :: defer
       logical, intent(inout) :: ok
 
       type(trc_rccsd_update_t) :: upd, ref
@@ -838,7 +859,7 @@ contains
       nv = state%ints%nv
       lopts%form = RCCSD_LADDER_HALF
       allocate (lo(n), hi(n))
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, defer_whole=defer)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       ! a rank without the device memory for its slabs refuses (the last one, a test-hook cap on it alone): `slab_enable` says so
@@ -897,7 +918,7 @@ contains
       ! init(lend=.false.): nothing is lent, so a follower has no donor for lam either and fills its own (alloc_front(4) and
       ! rccsd_inter_pack_lam); the ledger must hold for it as for the others
       call upd%release()
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=.false.)
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=.false., defer_whole=defer)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
@@ -912,7 +933,7 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, init(lend=.false.): the slab form owns every array including a follower's lam, as the ledger says, and frees them: ", good
       ok = ok .and. good
       call upd%release()
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm)
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, defer_whole=defer)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
@@ -924,7 +945,7 @@ contains
       end if
       call upd%slab_commit()
       if (rank == 0) then
-         call newamps%init(no, nv)
+         call newamps%init(no, nv, t1_only=defer)
          call upd%step(state%ints, state%amps, newamps, la)
       else
          call upd%follow(state%ints, state%amps, la)
@@ -975,16 +996,18 @@ contains
       call upd%release()
    end subroutine slab_update_case
 
-   subroutine slab_twice_case(comm, state, la, lend, ok)
+   subroutine slab_twice_case(comm, state, la, lend, defer, bt, ok)
       !! TWO iterations in a row of the slab form from the same amplitudes, each compared with the whole update on rank 0 (no
       !! communicator), as `slab_update_case` does for one. With `lend` false no rank lends an array, so a follower's scr%lq is
       !! its OWN array: the slab window uses it as a work array and the next iteration's partial Foo, Fvv, Fov read it again
       !! (`rccsd_inter_part`), so the second iteration is right only if lq was refilled from lov after the window. With `lend`
-      !! true lq is lent and refilled by `lend_front`. Tolerances as `slab_update_case`.
+      !! true lq is lent and refilled by `lend_front`. With `defer` rank 0 is the first rank of a run that tries the slab form (`defer_whole`,
+      !! a t1-only `newamps`): its lq is its own array too, the window writes over it, and `step_front_dist` must refill it for the
+      !! second iteration. Tolerances as `slab_update_case`.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_state_t), intent(inout) :: state
       type(trc_linalg_t), intent(inout) :: la
-      logical, intent(in) :: lend
+      logical, intent(in) :: lend, defer, bt
       logical, intent(inout) :: ok
 
       type(trc_rccsd_update_t) :: upd, ref
@@ -1002,8 +1025,11 @@ contains
       no = state%ints%no
       nv = state%ints%nv
       lopts%form = RCCSD_LADDER_HALF
+      ! with bt in place b_vv IS the dressed factor between a rank's dressing and its restore: a slab window that ran inside that
+      ! stretch would read it and the second iteration would differ
+      if (bt) lopts%bt_in_place = 1
       allocate (lo(n), hi(n))
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=lend)
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=lend, defer_whole=defer)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
@@ -1018,7 +1044,7 @@ contains
       gap = 0.0_dp
       gap1 = 0.0_dp
       if (rank == 0) then
-         call newamps%init(no, nv)
+         call newamps%init(no, nv, t1_only=defer)
          call ref%init(state%ints, lopts)
          call whole%init(no, nv)
          call ref%step(state%ints, state%amps, whole, la)
@@ -1055,11 +1081,130 @@ contains
       end if
       good = all_ranks(comm, good)
       call allreduce(comm, gap, op=MPI_MAX)
-      if (rank == 0) print "(a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, lend ", lend, &
+      if (rank == 0) print "(a,l1,a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, bt in place ", bt, ", lend ", lend, &
          ", ", n, " ranks: max |t2 - the whole update's| ", gap(1), " then ", gap(2), ", both within 1e-13: ", good
       ok = ok .and. good
       call upd%release()
    end subroutine slab_twice_case
+
+   subroutine whole_fallback_case(comm, state, la, ok)
+      !! The first rank made with `defer_whole` where the slab form does not run (case 2k), on the converged `state` of every
+      !! rank, in the order of the driver's fallback. Required:
+      !!   - a cap on rank 0 of one byte below the W scratch's request (3 o^2 v^2 + max(o, v) o naux doubles) still lets the slab
+      !!     form be enabled on every rank (its need is a slab and a few arrays), which the whole form could not be: the cap sits
+      !!     between the two needs;
+      !!   - `whole_enable` under that cap REFUSES on rank 0 and frees everything the update held (nothing mapped, no stamp), and
+      !!     the agreement every rank then makes (`rccsd_mpi_agree_text`, the call of the driver's `agree_refusal`) gives every
+      !!     rank rank 0's reason, none is left waiting;
+      !!   - without the cap, after the slab form was enabled and disabled, `whole_enable` gives the state a non-deferred `init`
+      !!     gives (W scratch and the whole W allocated, pack1 at o^2 v^2, taut and lq lent out of W's again), and the step that
+      !!     follows, with the whole new t2 on rank 0 and the other ranks' unsplit partial ladders, is the one-rank update's, to
+      !!     1e-13 as the slab cases.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_linalg_t), intent(inout) :: la
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_update_t) :: upd, ref
+      type(trc_rccsd_amps_t) :: newamps, whole
+      type(trc_rccsd_ladder_options_t) :: lopts
+      character(len=RCCSD_MPI_TEXT_LEN) :: text
+      integer, allocatable :: lo(:), hi(:)
+      integer :: rank, n, no, nv
+      integer(int64) :: u, cap
+      logical :: good, enabled, wok, anyone
+      real(dp) :: gap, gap1
+
+      rank = comm%rank()
+      n = comm%size()
+      if (n < 2) return
+      no = state%ints%no
+      nv = state%ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      allocate (lo(n), hi(n))
+      u = int(no, int64)*no*nv*nv
+      cap = 8_int64*(3_int64*u + int(max(no, nv), int64)*no*state%ints%naux) - 1_int64
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, defer_whole=.true.)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
+      call upd%set_share(comm, rank == 0, lo, hi)
+      good = rank /= 0 .or. (.not. upd%whole .and. slab_clean(upd, no, nv, .true.))
+      if (rank == 0) call device_memory_set_cap(cap)
+      call upd%slab_enable(state%ints, enabled)
+      call device_memory_set_cap(0_int64)
+      good = all_ranks(comm, good .and. enabled)
+      call upd%slab_disable()
+      good = all_ranks(comm, good .and. slab_clean(upd, no, nv, rank == 0))
+      if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2k, the first rank made with defer_whole is slab-clean, and a cap of ", cap, &
+         " bytes (one below the W scratch) still lets the slab form be enabled: ", good
+      ok = ok .and. good
+      ! the whole form under the same cap: refused on rank 0, everything freed, every rank hears rank 0's reason
+      wok = .true.
+      text = ""
+      if (rank == 0) then
+         call device_memory_set_cap(cap)
+         call upd%whole_enable(state%ints, wok)
+         call device_memory_set_cap(0_int64)
+         if (.not. wok) text = "rank 0: "//upd%status%get_message()
+      end if
+      anyone = rccsd_mpi_agree_text(comm, text, .not. wok)
+      good = anyone .and. index(text, "rank 0: trc_rccsd_w: the W scratch") == 1
+      if (rank == 0) good = good .and. .not. wok .and. upd%stamp == 0 .and. .not. allocated(upd%scr%lov) .and. &
+                            .not. allocated(upd%w%woooo) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%ls%taut) .and. &
+                            .not. allocated(upd%ls%bt) .and. .not. allocated(upd%lad%h) .and. .not. allocated(upd%inter%tau)
+      good = all_ranks(comm, good)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, whole_enable under that cap refuses on rank 0 with everything freed, and every "// &
+         "rank hears its reason: ", good
+      ok = ok .and. good
+      call upd%release()
+      ! the fallback that works: slab form enabled, given up (agreed in the driver), whole_enable, then a step
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, defer_whole=.true.)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
+      call upd%set_share(comm, rank == 0, lo, hi)
+      call upd%slab_enable(state%ints, enabled)
+      good = all_ranks(comm, enabled)
+      call upd%slab_disable()
+      wok = .true.
+      if (rank == 0) call upd%whole_enable(state%ints, wok)
+      good = good .and. wok
+      if (rank == 0) good = good .and. upd%whole .and. allocated(upd%ws%b1) .and. allocated(upd%ws%f1) .and. &
+                            allocated(upd%w%wvoov) .and. allocated(upd%w%wvovo) .and. .not. allocated(upd%scr%lq) .and. &
+                            .not. allocated(upd%ls%taut) .and. slab_clean(upd, no, nv, .true.)
+      good = all_ranks(comm, good)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, the slab form given up and whole_enable made: the state of a non-deferred init: ", good
+      ok = ok .and. good
+      if (.not. good) then
+         call upd%release()
+         return
+      end if
+      gap = 0.0_dp
+      gap1 = 0.0_dp
+      if (rank == 0) then
+         call newamps%init(no, nv)
+         call upd%step(state%ints, state%amps, newamps, la)
+      else
+         call upd%follow(state%ints, state%amps, la)
+      end if
+      good = .not. upd%agreed_stop .and. .not. upd%status%has_error()
+      if (rank == 0) then
+         call ref%init(state%ints, lopts)
+         call whole%init(no, nv)
+         call ref%step(state%ints, state%amps, whole, la)
+         call whole%pull()
+         call newamps%pull()
+         gap = maxval(abs(newamps%t2 - whole%t2))
+         gap1 = maxval(abs(newamps%t1 - whole%t1))
+         good = good .and. gap < 1.0e-13_dp .and. gap1 < 1.0e-13_dp
+         call whole%release()
+         call ref%release()
+         call newamps%release()
+      end if
+      good = all_ranks(comm, good)
+      call allreduce(comm, gap, op=MPI_MAX)
+      if (rank == 0) print "(a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2k, the step after whole_enable over ", n, &
+         " ranks: max |t2 - the whole update's| ", gap, ", |t1 ...| ", gap1, ": ", good
+      ok = ok .and. good
+      call upd%release()
+   end subroutine whole_fallback_case
 
    subroutine dist_amps_case(comm, state, la, ok)
       !! The amplitudes of iteration 1 to the ranks that need them (`rccsd_dist_amps`), on the converged `state` of every rank:
@@ -1408,9 +1553,15 @@ contains
       if (.not. state%result%converged) error stop "rccsd_mpi: the converged run did not converge"
       call iteration_failure_case(comm, state, la, ok)
       call dist_amps_case(comm, state, la, ok)
-      call slab_update_case(comm, state, la, ok)
-      call slab_twice_case(comm, state, la, .true., ok)
-      call slab_twice_case(comm, state, la, .false., ok)
+      call slab_update_case(comm, state, la, .false., ok)
+      call slab_update_case(comm, state, la, .true., ok)
+      call slab_twice_case(comm, state, la, .true., .false., .false., ok)
+      call slab_twice_case(comm, state, la, .false., .false., .false., ok)
+      call slab_twice_case(comm, state, la, .true., .true., .false., ok)
+      call slab_twice_case(comm, state, la, .true., .false., .true., ok)
+      call slab_twice_case(comm, state, la, .true., .true., .true., ok)
+      call slab_twice_case(comm, state, la, .false., .true., .false., ok)
+      call whole_fallback_case(comm, state, la, ok)
       if (nranks > 1) then
          ! a (T) routine one rank asks for differently: all refuse
          topts%device_routine = merge(RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, rank == nranks - 1)
