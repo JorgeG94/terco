@@ -71,18 +71,18 @@ module trc_rccsd_triples
    use pic_strings, only: to_string
    use pic_blas_interfaces, only: pic_gemm
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_set_cap
+   use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
    use pic_mpi_lib, only: comm_t, allreduce
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
-   use trc_rccsd_stream, only: rccsd_stream_from_env
+   use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_stats_t, rccsd_triples_vtile_run, &
-                                      rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, &
+                                      rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
@@ -273,6 +273,7 @@ contains
          end if
          call state%ints%map_vv(mapped)
       end if
+      if (vtile_routine(opts)) call vtile_prepare(state%ints, device_options(opts))
       call log_start(state, opts, ranks)
       if (ranks) then
          call finish_ranks(state, status, opts)
@@ -432,9 +433,9 @@ contains
       real(dp), allocatable :: tiles(:, :), buffer(:), share(:), load(:), sent(:)
       type(trc_rccsd_triples_vtile_stats_t) :: stats
       integer, allocatable :: owner(:)
-      integer(int32) :: widths(2), route(1)
+      integer(int32) :: widths(2)
       real(dp) :: e_local, seconds, e_t, flops
-      integer :: rank, nranks, mtile, ncap, q
+      integer :: rank, nranks, mtile, ncap, q, width_resident
       logical :: failed
 
       rank = opts%comm%rank()
@@ -443,15 +444,12 @@ contains
       dev%parts = nranks
       dev%part = rank
       dev%verbose = .false.
-      ! every rank must read (vv|P) the same way too (the plan, and so the tile width, depends on the route): the streamed
-      ! route unless every rank can read a mapped array, agreed before the widths. A rank that streams from its private host
-      ! array or from the node's window needs no other rank's agreement to do so; the others stream with it
-      route(1) = merge(0_int32, 1_int32, rccsd_triples_vtile_streamed(state%ints, dev))
-      call rccsd_mpi_min_ints(opts%comm, route)
-      if (route(1) == 0) dev%vv_stream = 1
+      ! each rank plans with its own route (streamed or resident, `vtile_prepare`): the tile width and group are the only
+      ! things the ranks must share, and the plans below are made with each rank's own staging
       ! every rank must tile the same way or tiles are lost or counted twice: the smallest width and group any rank's
       ! free device memory allows (a rank that cannot hold one virtual refuses in the run, below, for all)
       call rccsd_triples_vtile_plan_widths(state%ints, dev, mtile, ncap)
+      width_resident = rccsd_triples_vtile_resident_width(state%ints, dev)
       widths = [int(mtile, int32), int(ncap, int32)]
       call rccsd_mpi_min_ints(opts%comm, widths)
       dev%virtual_tile = int(widths(1))
@@ -497,6 +495,10 @@ contains
          q = dev%virtual_tile
          call global_logger%info("    tile width "//to_string(q)//", groups of "//to_string(dev%tile_triples)// &
                                  " occupied triples, agreed as the minimum over the ranks")
+         if (stats%streamed .and. width_resident > q) then
+            call global_logger%info("    the staging of the streamed (vv|P) narrowed the tile: rank 0's resident plan would take "// &
+                                    to_string(width_resident)//" virtuals")
+         end if
          if (stats%streamed) then
             source = "the private host array"
             if (state%ints%vv_store%is_open()) source = "the node's shared window"
@@ -583,6 +585,27 @@ contains
       device = DEFAULT_USE_DEVICE
       if (present(opts)) device = opts%use_device
    end function use_device
+
+   subroutine vtile_prepare(ints, dev)
+      !! Where this rank's (T) reads (vv|P) from, when the solve left a PRIVATE b_vv off the device (the slab form took it off)
+      !! and the stream is not forced on: it goes back on the device, for the resident route, when it is at most a quarter of
+      !! the free device memory (`rccsd_stream_decide`, the rule the CCSD's automatic stream uses), else the (T) streams it.
+      !! `vv_stream` = -1 (resident asked for) maps it whenever it fits. Nothing is mapped when the window is open (no private
+      !! copy exists: the (T) streams from it) or when (vv|P) is already mapped. A rank-local decision, no MPI call: the ranks
+      !! need not take the same route.
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: dev
+
+      type(trc_rccsd_stream_t) :: decided
+      logical :: mapped
+
+      if (.not. allocated(ints%b_vv) .or. ints%vv_mapped .or. dev%vv_stream > 0) return
+      if (dev%vv_stream == 0) then
+         call rccsd_stream_decide(0, 0, ints%nv, ints%naux, device_memory_free_bytes(), .false., decided)
+         if (decided%on) return
+      end if
+      call ints%map_vv(mapped)
+   end subroutine vtile_prepare
 
    pure function vtile_routine(opts) result(vtile)
       !! The device routine is the virtual-tiled one (and a device routine is wanted)

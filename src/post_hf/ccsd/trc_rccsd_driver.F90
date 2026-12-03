@@ -246,8 +246,8 @@ module trc_rccsd_driver
       !! TERCO_RCCSD_VV_STREAM stands in for 0
       logical :: remap_vv = .true.
       !! after the iterations, put a private (vv|P) that the slab form took off the device back on it, if it fits, for a device
-      !! (T) that reads it there (the occupied-driven routines). False for a caller whose (T) streams it from the host (the
-      !! virtual-tiled routine, trc_rccsd_triples_vtile, RESIDENCY): the array then stays where the iterations left it
+      !! (T) that reads it there (the occupied-driven routines). False for a caller whose (T) decides itself (the virtual-tiled
+      !! routine: `rccsd_triples_finish` maps it when it is at most a quarter of the free device memory, else streams it)
       integer(int64) :: host_avail_cap = 0_int64
       !! TEST HOOK: above 0, the host memory of a node, in bytes, that the copy out of the shared (vv|P) window sees instead of
       !! MemAvailable (trc_rccsd_ints `unshare`)

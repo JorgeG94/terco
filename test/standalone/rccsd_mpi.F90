@@ -86,7 +86,8 @@ module rccsd_mpi_cases
    use trc_rccsd_mpi, only: rccsd_mpi_sum, rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_VTILE
-   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_plan_bytes
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_run, trc_rccsd_triples_vtile_stats_t
+   use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
    use trc_basis_json, only: trc_basis_from_json
    use trc_df_kernels, only: DF_LMAX_AUX
@@ -1802,7 +1803,9 @@ contains
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
       integer :: nocc, rank, nranks, failing, k
-      real(dp) :: e_mixed
+      real(dp) :: e_mixed, e_local
+      type(trc_rccsd_triples_dev_options_t) :: dev
+      type(trc_rccsd_triples_vtile_stats_t) :: vstats
       logical :: supported, good
 
       rank = comm%rank()
@@ -2019,15 +2022,30 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, (vv|P) off the device on the last rank: the (T) is refused on all ranks, "// &
          "with the reason: ", good
       ok = ok .and. good
-      ! the virtual-tiled (T) with (vv|P) off the device on the last rank only: that rank streams from its private host array,
-      ! the others could read the mapped one, and the route is agreed: every rank streams, the same E(T) as when all read it
+      ! the virtual-tiled (T) with (vv|P) off the device on the last rank only, which is told to stream: each rank takes its own
+      ! route (no agreement), the others read the mapped array, and the energy is the same
       topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      topts%device%vv_stream = merge(1, 0, rank == nranks - 1)
       call rccsd_triples_finish(state, status, topts)
+      topts%device%vv_stream = 0
       good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
                        (state%ints%vv_mapped .eqv. (rank /= nranks - 1)))
       e_mixed = state%result%e_t
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, the vtile (T) with (vv|P) off the device on the last rank only: runs, "// &
-         "the route agreed over the ranks: ", good
+         "nothing mapped for the streaming rank: ", good
+      ok = ok .and. good
+      ! the routes themselves: one part per rank of the same width, the last rank (off the device) streams and sends bytes, the
+      ! others read in place and send none
+      dev = trc_rccsd_triples_dev_options_t()
+      dev%parts = nranks
+      dev%part = rank
+      dev%virtual_tile = 3
+      dev%tile_triples = 6
+      call rccsd_triples_vtile_run(state%ints, state%amps, e_local, status, dev, vstats)
+      good = all_ranks(comm, .not. status%has_error() .and. (vstats%streamed .eqv. (rank == nranks - 1)) .and. &
+                       ((vstats%bytes_sent > 0.0_dp) .eqv. (rank == nranks - 1)))
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, per-rank routes: the rank off the device streams (bytes sent), the "// &
+         "others read in place (none): ", good
       ok = ok .and. good
       topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
       state%result%has_triples = .false.

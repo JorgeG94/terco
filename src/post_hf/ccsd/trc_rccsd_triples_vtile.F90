@@ -131,7 +131,7 @@ module trc_rccsd_triples_vtile
    public :: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t
    public :: rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
    public :: rccsd_triples_vtile_y_bytes, rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_tile_deal
-   public :: rccsd_triples_vtile_canonical, rccsd_triples_vtile_streamed
+   public :: rccsd_triples_vtile_canonical, rccsd_triples_vtile_streamed, rccsd_triples_vtile_resident_width
 
    integer(int64), parameter :: DEFAULT_HOST_BUDGET = 17179869184_int64
    !! plan bytes on the host, or when the free memory is unknown
@@ -240,6 +240,21 @@ contains
 
       streamed = opts%vv_stream > 0 .or. (opts%vv_stream == 0 .and. .not. (ints%vv_mapped .and. allocated(ints%b_vv)))
    end function rccsd_triples_vtile_streamed
+
+   function rccsd_triples_vtile_resident_width(ints, opts) result(mtile)
+      !! The tile width this rank's plan would take on the resident route (no staging arrays), for the log of how much the
+      !! staging of the streamed route narrowed it
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      integer :: mtile
+
+      type(trc_rccsd_triples_dev_options_t) :: resident
+      integer(int64) :: budget, t
+
+      resident = opts
+      resident%vv_stream = -1
+      call plan_core(ints, resident, budget, t, mtile)
+   end function rccsd_triples_vtile_resident_width
 
    subroutine rccsd_triples_vtile_plan_widths(ints, opts, mtile, ncap)
       !! The tile width and group size this rank's device (or `opts`) would run with. Several ranks must run with the
@@ -381,6 +396,7 @@ contains
       integer(int64) :: no, nv, naux, budget, bytes, ncap
       integer :: ierr, m, pb
       logical :: streamed
+      character(len=:), allocatable :: how_with, how_comma
 
       call this%release()
       call this%status%clear()
@@ -434,13 +450,19 @@ contains
       this%ntotal = no*(no + 1)*(no + 2)/6
       call plan_core(ints, opts, budget, ncap, m)
       pb = 0
-      if (streamed) pb = rccsd_vvtile_pblock_cols(ints%nv, ints%naux, opts%vv_pblock)
+      how_with = ""
+      how_comma = ""
+      if (streamed) then
+         pb = rccsd_vvtile_pblock_cols(ints%nv, ints%naux, opts%vv_pblock)
+         how_with = " with (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions"
+         how_comma = ", (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions"
+      end if
       bytes = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, ncap, pb)
       if (bytes > budget .and. (opts%budget_bytes > 0)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the budget of "//to_string(budget)// &
                               " bytes does not hold the plan for a tile of "//to_string(m)//" virtuals and "// &
                               to_string(ncap)//" occupied triples"// &
-                              merge(" with (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions", "", streamed)// &
+                              how_with// &
                               ": "//to_string(bytes)//" bytes, of which Y "// &
                               to_string(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, m))//" (o "// &
                               to_string(ints%no)//", v "//to_string(ints%nv)//", naux "//to_string(ints%naux)//")")
@@ -466,7 +488,7 @@ contains
                             to_string(ints%nv)//", naux "//to_string(ints%naux)//", tiles of "//to_string(m)// &
                             " virtuals, "//to_string(ncap)//" triples a group, Y "// &
                             to_string(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, m))//" bytes"// &
-                            merge(", (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions", "", streamed)//")", &
+                            how_comma//")", &
                             bytes, &
                             hint="lower --cc-triples-budget or use --cc-triples reference (the host)")) then
          call scratch_free(this)
@@ -618,7 +640,7 @@ contains
             stats%bytes_sent = real(ts%bytes_sent, dp)
             stats%seconds_send = ts%seconds_send
          end if
-         if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
+         if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, o, e_t, clock%get_elapsed_time())
       end if
       call ts%release()
       call la%release()
@@ -1064,13 +1086,15 @@ contains
       call kernel_energy_sum(ts%nv, c0, nt, ts%ncap, ts%col, ts%etrip)
    end subroutine tile_energy
 
-   subroutine log_summary(ints, ts, e_t, seconds)
+   subroutine log_summary(ints, ts, opts, e_t, seconds)
       !! The verbose table: tiles, scratch, device time by stage, counted flops and the rates
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_vtile_scratch_t), intent(in) :: ts
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
       real(dp), intent(in) :: e_t, seconds
 
       character(len=320) :: line
+      integer :: m_resident
       character(len=80) :: source
       real(dp) :: flops_all, secs_all
 
@@ -1097,6 +1121,13 @@ contains
          line = "    (vv|P) read in place on the device"
       end if
       call global_logger%info(trim(line))
+      if (ts%streamed) then
+         m_resident = rccsd_triples_vtile_resident_width(ints, opts)
+         if (m_resident > ts%mtile) then
+            call global_logger%info("    the staging arrays narrowed the tile: the resident plan would take "// &
+                                    to_string(m_resident)//" virtuals, this one "//to_string(ts%mtile))
+         end if
+      end if
       if (ts%nparts > 1) then
          write (line, "(a,i0,a,i0,a,i0,a,f6.1,a)") "    part ", ts%my_part, " of ", ts%nparts, ": ", ts%ntiles_mine, &
             " tiles, modelled share ", 100.0_dp*ts%share, " %"

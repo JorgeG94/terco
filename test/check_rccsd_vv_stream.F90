@@ -26,7 +26,7 @@ module check_rccsd_vv_stream_suite
    use trc_error, only: error_t
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, &
                              rccsd_ints_peak_bytes
-   use trc_rccsd_vvtile, only: rccsd_vvtile_rows
+   use trc_rccsd_vvtile, only: rccsd_vvtile_rows, rccsd_vvtile_pblock_cols
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
@@ -35,7 +35,7 @@ module check_rccsd_vv_stream_suite
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_VTILE
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_scratch_t, trc_rccsd_triples_dev_options_t
-   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t
+   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, rccsd_triples_vtile_plan_bytes
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_wvoov, rccsd_w_wvovo, &
                           rccsd_w_wring, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_t1_partial
@@ -510,6 +510,7 @@ contains
       type(trc_rccsd_triples_options_t) :: topts
       type(error_t) :: status
       real(dp) :: e0, e_stream
+      integer(int64) :: vvp, plan_s
       logical :: mapped
 
       call ensure_molecule(1)
@@ -524,16 +525,45 @@ contains
       call check(error, status%has_error() .and. index(status%get_message(), "(vv|P) is not on the device") > 0 .and. &
                  .not. state%result%has_triples, "(T) refuses with (vv|P) off the device: '"//status%get_message()//"'")
       if (allocated(error)) return
-      ! the virtual-tiled (T) streams (vv|P) from the host copy: no refusal, nothing mapped, and the energy of the one that
-      ! reads it on the device after the map
+      ! the virtual-tiled (T) decides itself where it reads (vv|P) from. A device a quarter of whose free memory is below (vv|P)
+      ! (and that still holds the width-1 plan with the staging): it streams from the host copy and maps nothing
+      vvp = 8_int64*state%ints%nv*state%ints%nv*state%ints%naux
+      plan_s = rccsd_triples_vtile_plan_bytes(state%ints%no, state%ints%nv, state%ints%naux, 1, 1_int64, &
+                                              rccsd_vvtile_pblock_cols(state%ints%nv, state%ints%naux, 0))
       topts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      topts%device_free_cap = (plan_s + 4_int64*vvp)/2
       call rccsd_triples_finish(state, status, topts)
       e_stream = state%result%e_t
-      call check(error, .not. status%has_error() .and. state%result%has_triples .and. .not. state%ints%vv_mapped .and. &
-                 e_stream < 0.0_dp, "the vtile (T) runs with (vv|P) off the device: "//status%get_message())
+      call check(error, plan_s < 4_int64*vvp .and. .not. status%has_error() .and. state%result%has_triples .and. &
+                 .not. state%ints%vv_mapped .and. e_stream < 0.0_dp, &
+                 "the vtile (T) streams when (vv|P) is above a quarter of the free device memory: "//status%get_message())
       if (allocated(error)) return
+      ! with room for it (the host build has no free memory to look at) it maps it back and reads it there, the same energy
+      topts%device_free_cap = 0_int64
+      call rccsd_triples_finish(state, status, topts)
+      call check(error, .not. status%has_error() .and. state%ints%vv_mapped .and. &
+                 abs(state%result%e_t - e_stream) <= TOL_VTILE_STREAM, "the vtile (T) maps (vv|P) back when it fits: "// &
+                 status%get_message()//" "//to_string(state%result%e_t - e_stream, "es9.2"))
+      if (allocated(error)) return
+      ! a stream forced on leaves it mapped and unread; forced off with it off the device maps it
+      topts%device%vv_stream = 1
+      call rccsd_triples_finish(state, status, topts)
+      call check(error, .not. status%has_error() .and. state%ints%vv_mapped .and. &
+                 abs(state%result%e_t - e_stream) <= TOL_VTILE_STREAM, "the forced stream: "//status%get_message())
+      if (allocated(error)) return
+      call state%ints%unmap_vv()
+      topts%device%vv_stream = 0
+      topts%device_free_cap = (plan_s + 4_int64*vvp)/2
+      topts%device%vv_stream = -1
+      call rccsd_triples_finish(state, status, topts)
+      call check(error, .not. status%has_error() .and. state%ints%vv_mapped .and. &
+                 abs(state%result%e_t - e_stream) <= TOL_VTILE_STREAM, "the stream forced off maps (vv|P): "// &
+                 status%get_message())
+      if (allocated(error)) return
+      topts%device_free_cap = 0_int64
+      topts%device%vv_stream = 0
       topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
-      call state%ints%map_vv(mapped)
+      mapped = state%ints%vv_mapped
       call rccsd_triples_finish(state, status, topts)
       e0 = state%result%e_t
       call check(error, mapped .and. .not. status%has_error() .and. state%result%has_triples .and. e0 < 0.0_dp .and. &

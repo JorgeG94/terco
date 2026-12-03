@@ -522,6 +522,7 @@ contains
 
       integer :: no, nv, naux
       logical :: stream
+      character(len=:), allocatable :: how
 
       nct = 0
       call rccsd_ints_check(b, aux, cmo, eps, opts, status)
@@ -548,9 +549,11 @@ contains
          end if
          nct = rccsd_vvtile_rows(nv, naux, opts%vv_tile)
       end if
+      how = ""
+      if (stream) how = ", (vv|P) streamed in tiles of "//to_string(nct)//" rows"
       if (.not. device_memory_fits(status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
                                    to_string(nv)//", "//to_string(naux)//" auxiliary functions"// &
-                                   merge(", (vv|P) streamed in tiles of "//to_string(nct)//" rows", "", stream)//")", &
+                                   how//")", &
                                    rccsd_ints_peak_bytes(b, aux, merge(opts%aux_block, aux%nao, opts%aux_block > 0), no, nv, &
                                                          nct))) return
    end subroutine build_precheck
