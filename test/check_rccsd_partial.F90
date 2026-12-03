@@ -29,7 +29,7 @@ module check_rccsd_partial_suite
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_woooo, rccsd_w_woooo_part
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF, &
                                rccsd_ladder_y_part
-   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_split_t
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_t1_partial
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
@@ -445,7 +445,7 @@ contains
          k = KS(mod(ik - 1, size(KS)) + 1)
          t1sum = 0.0_dp
          do r = 0, k - 1
-            call upd%init(ints, lopts, follower=r > 0, nranks=k, rank=r, lend=ik <= size(KS))
+            call upd%init(ints, lopts, follower=r > 0, split=trc_rccsd_split_t(k, r), lend=ik <= size(KS))
             if (ik > size(KS) .and. r > 0) then
                if (any(upd%donor /= 0) .or. .not. allocated(upd%scr%pack1) .or. .not. allocated(upd%scr%lq) .or. &
                    .not. allocated(upd%scr%n1p) .or. .not. allocated(upd%lamp)) own_ok = .false.
@@ -522,7 +522,7 @@ contains
       call whole%release()
       ! the update of a follower over three ranks: its slab, lamp and the Woooo and T1 buffers; no W
       lopts%form = RCCSD_LADDER_HALF
-      call upd%init(ints, lopts, follower=.true., nranks=3, rank=1)
+      call upd%init(ints, lopts, follower=.true., split=trc_rccsd_split_t(3, 1))
       call check(error, .not. upd%status%has_error() .and. allocated(upd%wbuf) .and. &
                  allocated(upd%t1buf) .and. allocated(upd%red) .and. .not. allocated(upd%w%woooo) .and. &
                  upd%slab%ncol == lay%nb(1), "a follower over ranks holds the buffers of its sums, and no W")
@@ -552,11 +552,11 @@ contains
       call upd%release()
       call check(error, .not. upd%lent .and. .not. allocated(upd%ls%taut) .and. upd%stamp == 0, "release while lent")
       if (allocated(error)) return
-      call upd%init(ints, lopts, nranks=3, rank=0)
+      call upd%init(ints, lopts, split=trc_rccsd_split_t(3, 0))
       call check(error, .not. upd%status%has_error() .and. allocated(upd%w%woooo) .and. size(upd%scr%lov, 4) == lay%nb(0), &
                  "the first rank over ranks holds W and its slab of lov")
       call upd%release()
-      call upd%init(ints, lopts, nranks=3, rank=7)
+      call upd%init(ints, lopts, split=trc_rccsd_split_t(3, 7))
       call check(error, upd%status%has_error(), "a rank beyond the count is refused")
       call upd%release()
       call amps%release()

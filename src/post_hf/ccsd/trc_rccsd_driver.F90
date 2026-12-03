@@ -1455,7 +1455,8 @@ contains
       real(dp), allocatable :: col(:, :)
       type(trc_rccsd_job_rate_t) :: job
       character(len=300) :: line
-      character(len=*), parameter :: COLUMN(5) = [character(len=28) :: "ladder in all (s)", &
+      integer, parameter :: NCOLUMN = 5
+      character(len=*), parameter :: COLUMN(NCOLUMN) = [character(len=28) :: "ladder in all (s)", &
                                                   "compute per iteration (s)", "transfer per iteration (s)", &
                                                   "wait per iteration (s)", "rate (TFLOP/s)"]
 

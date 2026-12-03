@@ -43,7 +43,20 @@ module trc_rccsd_layout
    implicit none
    private
 
-   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
+             trc_rccsd_split_t
+
+   type :: trc_rccsd_dims_t
+      !! The orbital counts a routine's arrays are sized by, plain integers so a caller bundles them in one argument
+      integer :: no = 0  !! active occupied orbitals
+      integer :: nv = 0  !! virtual orbitals
+   end type trc_rccsd_dims_t
+
+   type :: trc_rccsd_split_t
+      !! A split of the virtuals over `nranks` ranks as rank `rank` (0-based), plain integers
+      integer :: nranks = 1  !! ranks
+      integer :: rank = 0    !! this rank
+   end type trc_rccsd_split_t
 
    type :: trc_rccsd_dslab_t
       !! The virtuals a rank owns as the columns of its slab, in LOCAL order: the first block's, then the second's. The

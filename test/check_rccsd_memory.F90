@@ -39,6 +39,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_packed_len
    use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_layout, only: trc_rccsd_split_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -381,8 +382,8 @@ contains
 
       call ensure_computed()
       call build_ints(ints)
-      call whole%init(ints, nranks=2, rank=0)
-      call deferred%init(ints, nranks=2, rank=0, defer_whole=.true.)
+      call whole%init(ints, split=trc_rccsd_split_t(2, 0))
+      call deferred%init(ints, split=trc_rccsd_split_t(2, 0), defer_whole=.true.)
       call check(error, .not. whole%status%has_error() .and. .not. deferred%status%has_error(), "both updates build")
       if (allocated(error)) return
       u = int(ints%no, int64)*ints%no*ints%nv*ints%nv
@@ -413,13 +414,13 @@ contains
                  .not. allocated(deferred%ls%taut) .and. .not. allocated(deferred%lad%h) .and. &
                  .not. allocated(deferred%inter%tau) .and. .not. allocated(deferred%lamp), "everything is released after the refusal")
       if (allocated(error)) return
-      call deferred%init(ints, nranks=2, rank=0, defer_whole=.true.)
+      call deferred%init(ints, split=trc_rccsd_split_t(2, 0), defer_whole=.true.)
       call deferred%whole_enable(ints, ok)
       call check(error, ok .and. deferred%whole .and. allocated(deferred%ws%b1) .and. allocated(deferred%w%wvoov) .and. &
                  .not. allocated(deferred%scr%lq) .and. .not. allocated(deferred%ls%taut) .and. &
                  size(deferred%scr%pack1, kind=int64) == u, "without the cap whole_enable gives the whole state")
       if (allocated(error)) return
-      call whole%init(ints, nranks=2, rank=0)
+      call whole%init(ints, split=trc_rccsd_split_t(2, 0))
       call check(error, held_bytes(whole) == held_bytes(deferred), "and it holds what a whole init holds")
       call whole%release()
       call deferred%release()

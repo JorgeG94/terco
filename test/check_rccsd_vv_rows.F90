@@ -22,7 +22,7 @@ module check_rccsd_vv_rows_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_build_tau, &
                               rccsd_inter_one_particle, rccsd_inter_n1_rows, rccsd_inter_lvv_part
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
-   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_split_t
    use trc_rccsd_w, only: trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_t1_partial
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
@@ -147,8 +147,12 @@ contains
                   !$acc update self(rows)
                else
                   ! filled from the host and sent: the device copy must hold it too (blank the host mirror, bring it back)
+                  ! (only where the device memory is separate: with OpenACC inert the host array IS the device copy, and
+                  ! blanking it would destroy what the call just filled)
+#ifdef _OPENACC
                   rows = 0.0_dp
                   !$acc update self(rows)
+#endif
                end if
                if (size(rows, 1) /= nv*sl%ncol .or. size(rows, 2) /= ints%naux) nbad = nbad + 1
                do al = 1, sl%ncol
@@ -238,7 +242,7 @@ contains
          tw = 0.0_dp
          tr = 0.0_dp
          do r = 0, k - 1
-            call upd%init(ints, lopts, follower=r > 0, nranks=k, rank=r, lend=.false.)
+            call upd%init(ints, lopts, follower=r > 0, split=trc_rccsd_split_t(k, r), lend=.false.)
             if (upd%status%has_error()) then
                pass = .false.
                exit

@@ -31,8 +31,8 @@ module check_rccsd_triples_vtile_suite
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: rccsd_triples_reference
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run
-   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, rccsd_triples_vtile_run, &
-                                      rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_tile_deal, &
+   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t, &
+                                      rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_tile_deal, &
                                       rccsd_triples_vtile_canonical
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use trc_linalg, only: trc_linalg_t
@@ -262,7 +262,8 @@ contains
       type(trc_rccsd_triples_dev_options_t) :: o
       type(error_t) :: status
       real(dp), allocatable :: t_ijk(:), t_v(:)
-      real(dp) :: e_ref, e_ijk, e_v, worst_ref, worst_py, worst_ijk, worst_trip, flops
+      real(dp) :: e_ref, e_ijk, e_v, worst_ref, worst_py, worst_ijk, worst_trip
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
       integer :: widths(NWIDTH), k, nv
       logical :: passed
 
@@ -277,7 +278,7 @@ contains
       worst_trip = 0.0_dp
       do k = 1, NWIDTH
          o%virtual_tile = widths(k)
-         call rccsd_triples_vtile_run(ints, fixed, e_v, status, o, triple_energies=t_v, flops=flops)
+         call rccsd_triples_vtile_run(ints, fixed, e_v, status, o, triple_energies=t_v, stats=stats)
          if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
          worst_ref = max(worst_ref, abs(e_v - e_ref))
          worst_py = max(worst_py, abs(e_v - e_py))

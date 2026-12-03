@@ -98,7 +98,7 @@ module trc_rccsd_triples_vtile
    implicit none
    private
 
-   public :: trc_rccsd_triples_vtile_scratch_t
+   public :: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t
    public :: rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
    public :: rccsd_triples_vtile_y_bytes, rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_tile_deal
    public :: rccsd_triples_vtile_canonical
@@ -110,6 +110,12 @@ module trc_rccsd_triples_vtile
    real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
    integer(int64), parameter :: DEFAULT_GROUP = 24_int64  !! occupied triples per group (T) when the options give none
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
+
+   type :: trc_rccsd_triples_vtile_stats_t
+      !! What one `rccsd_triples_vtile_run` measured
+      real(dp) :: seconds = 0.0_dp  !! device wall seconds of the whole call
+      real(dp) :: flops = 0.0_dp    !! the GEMM flops the call counted
+   end type trc_rccsd_triples_vtile_stats_t
 
    type :: trc_rccsd_triples_vtile_scratch_t
       !! The device arrays of one virtual-tiled (T) and the plan they were sized for, see the module header
@@ -473,7 +479,7 @@ contains
       call scratch_free(this)
    end subroutine scratch_release
 
-   subroutine rccsd_triples_vtile_run(ints, amps, e_t, status, opts, seconds, triple_energies, flops, tile_energies)
+   subroutine rccsd_triples_vtile_run(ints, amps, e_t, status, opts, stats, triple_energies, tile_energies)
       !! ---------------------------------------------------------------------
       !! the entry points
       !! ---------------------------------------------------------------------
@@ -490,9 +496,8 @@ contains
       real(dp), intent(out) :: e_t
       type(error_t), intent(out) :: status
       type(trc_rccsd_triples_dev_options_t), intent(in), optional :: opts
-      real(dp), intent(out), optional :: seconds  !! device wall seconds of the whole call
+      type(trc_rccsd_triples_vtile_stats_t), intent(out), optional :: stats  !! the seconds and GEMM flops of the call
       real(dp), intent(out), allocatable, optional :: triple_energies(:)
-      real(dp), intent(out), optional :: flops  !! the GEMM flops this call counted
       real(dp), intent(out), allocatable, optional :: tile_energies(:, :)
 
       type(trc_rccsd_triples_dev_options_t) :: o
@@ -501,8 +506,7 @@ contains
       type(trc_linalg_t) :: la
 
       e_t = 0.0_dp
-      if (present(seconds)) seconds = 0.0_dp
-      if (present(flops)) flops = 0.0_dp
+      if (present(stats)) stats = trc_rccsd_triples_vtile_stats_t(0.0_dp, 0.0_dp)
       if (present(opts)) o = opts
       call la%init(1)
       call clock%start()
@@ -512,8 +516,10 @@ contains
       else
          call rccsd_triples_vtile_run_scratch(ints, amps, ts, la, e_t, status, triple_energies, tile_energies)
          call la%sync()
-         if (present(seconds)) seconds = clock%get_elapsed_time()
-         if (present(flops)) flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+         if (present(stats)) then
+            stats%seconds = clock%get_elapsed_time()
+            stats%flops = ts%flops_y + ts%flops_slice + ts%flops_z12 + ts%flops_z3
+         end if
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if
       call ts%release()

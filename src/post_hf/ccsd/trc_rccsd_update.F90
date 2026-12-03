@@ -262,7 +262,8 @@ module trc_rccsd_update
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part
-   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
+                            trc_rccsd_split_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_rows, rccsd_slab_ring_rows_flops, rccsd_slab_finish
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_upper_add
@@ -390,7 +391,7 @@ module trc_rccsd_update
 
 contains
 
-   subroutine update_init(this, ints, ladder_options, follower, comm, nranks, rank, lend, defer_whole)
+   subroutine update_init(this, ints, ladder_options, follower, comm, split, lend, defer_whole)
       !! ---------------------------------------------------------------------
       !! the type
       !! ---------------------------------------------------------------------
@@ -407,9 +408,9 @@ contains
       type(trc_rccsd_ladder_options_t), intent(in), optional :: ladder_options
       logical, intent(in), optional :: follower
       type(comm_t), intent(in), optional :: comm
-      integer, intent(in), optional :: nranks, rank
-      !! without `comm`, the split of the virtuals over `nranks` ranks as rank `rank` (0-based): for a check that runs the
-      !! partial sums of several ranks one after the other in one process. A run over ranks passes `comm`.
+      type(trc_rccsd_split_t), intent(in), optional :: split
+      !! without `comm`, the split of the virtuals over `split%nranks` ranks as rank `split%rank` (0-based): for a check that
+      !! runs the partial sums of several ranks one after the other in one process. A run over ranks passes `comm`.
       logical, intent(in), optional :: lend
       !! false: a follower allocates pack1, lq, n1p and lamp of its own instead of lending them (a test of that path)
       logical, intent(in), optional :: defer_whole
@@ -446,9 +447,9 @@ contains
       if (present(comm)) then
          nr = comm%size()
          myrank = comm%rank()
-      else if (present(nranks) .and. present(rank)) then
-         nr = nranks
-         myrank = rank
+      else if (present(split)) then
+         nr = split%nranks
+         myrank = split%rank
       end if
       cut = nr > 1
       defer = .false.
@@ -1822,16 +1823,16 @@ contains
       call slab_terms(this, ints, amps, la)
       call rccsd_steps_close(stab, la, RCCSD_ST_T2, tc, slab_flops(this, ints, rccsd_update_t2_flops(this%no, this%nv, ints%naux)))
       if (allocated(this%rows_da)) then
-         call window_rows(this, ints, amps, la, stab, nslab, this%rows_da(1), this%rows_da(nslab + 1), ok)
+         call window_rows(this, ints, amps, la, stab, this%rows_da(1), this%rows_da(nslab + 1), ok)
       else
          ! da and xa are the first two slabs of lad%h (idle: the passes zero it), 2 ncol <= v
-         call window_rows(this, ints, amps, la, stab, nslab, this%lad%h(1, 1, 1, 1), this%lad%h(1, 1, 1, this%slab%ncol + 1), ok)
+         call window_rows(this, ints, amps, la, stab, this%lad%h(1, 1, 1, 1), this%lad%h(1, 1, 1, this%slab%ncol + 1), ok)
       end if
       if (.not. (this%lead .and. .not. this%follower_init) .and. this%donor(2) == 0 .and. allocated(this%scr%lq) .and. &
           ints%stamp == this%stamp) call rccsd_inter_pack_lq(this%scr)
    end subroutine slab_window
 
-   subroutine window_rows(this, ints, amps, la, stab, nslab, da, xa, ok)
+   subroutine window_rows(this, ints, amps, la, stab, da, xa, ok)
       !! The rows of `slab_window`: `rccsd_w_wring_rows` into da and xa, then `rccsd_slab_ring_rows` into `t2s`. Work arrays are
       !! lent to the work types with `move_alloc` (same allocation, same device mapping) and handed back before this returns,
       !! on every path: r and w1 are scr%pack1, p1 is scr%lq (a follower) or ws%b2 (the first rank, whole), f1 is scr%n1p
@@ -1841,15 +1842,17 @@ contains
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_linalg_t), intent(in) :: la
       type(step_table_t), intent(inout), optional :: stab
-      integer(int64), intent(in) :: nslab
-      real(dp), intent(inout) :: da(nslab), xa(nslab)
+      real(dp), intent(inout) :: da(*), xa(*)  !! o^2 v ncol each
       logical, intent(inout) :: ok
 
       type(trc_rccsd_wrows_work_t) :: ww
       type(trc_rccsd_slab_work_t) :: wk
       type(timer_type) :: tc
+      type(trc_rccsd_dims_t) :: dims
+      integer(int64) :: nslab
       logical :: first, f1_own, p2_own
 
+      nslab = int(this%no, int64)*this%no*this%nv*this%slab%ncol
       first = this%lead .and. .not. this%follower_init
       f1_own = allocated(this%rows_f1)
       p2_own = allocated(this%rows_p2)
@@ -1866,7 +1869,7 @@ contains
       end if
       call rows_p2_move(this, ww%p2, p2_own, .true.)
       call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
-      call rccsd_w_wring_rows(ints, amps, this%slab, ww, la, da, xa, this%vv_rows)
+      call rccsd_w_wring_rows(ints, amps, this%slab, ww, la, da(1:nslab), xa(1:nslab), this%vv_rows)
       if (ww%status%has_error()) then
          ok = .false.
          call this%status%set(ERROR_VALIDATION, ww%status%get_message())
@@ -1887,7 +1890,9 @@ contains
       end if
       call rccsd_steps_open(stab, la, RCCSD_ST_RING, tc)
       if (ok) then
-         call rccsd_slab_ring_rows(this%no, this%nv, da, xa, amps%t2, this%slab, wk, la, this%t2s)
+         dims%no = this%no
+         dims%nv = this%nv
+         call rccsd_slab_ring_rows(dims, da(1:nslab), xa(1:nslab), amps%t2, this%slab, wk, la, this%t2s)
          if (wk%status%has_error()) then
             ok = .false.
             call this%status%set(ERROR_VALIDATION, wk%status%get_message())

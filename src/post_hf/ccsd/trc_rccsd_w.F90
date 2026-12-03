@@ -848,8 +848,7 @@ contains
       real(dp), intent(inout), contiguous :: da(:), xa(:)
       real(dp), intent(in), optional :: vv_rows(ints%nv*sl%ncol, ints%naux)
 
-      integer :: no, nv, na, nrun
-      integer :: vfirst(2), vcount(2), col0(2)
+      integer :: no, nv, na
 
       call wk%status%clear()
       if (.not. rows_ready(ints, amps, sl, wk, da, xa, present(vv_rows))) return
@@ -857,12 +856,11 @@ contains
       nv = ints%nv
       na = sl%ncol
       if (na <= 0) return
-      call sl%merged(nrun, vfirst, vcount, col0)
       ! Wvovo's base and stage, which are D's -(base_vovo + stage_vovo)
-      call stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la, na, vv_rows)
+      call stage_vovo_rows(ints, amps, sl, wk, la, vv_rows)
       call kernel_rows_vovo_base(no, nv, na, sl%first1, sl%count1, sl%first2, ints%oovv, wk%r, da, xa)
       ! D += 2 (base_voov + stage_voov)
-      call stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la, vv_rows)
+      call stage_voov_rows(ints, amps, sl, wk, la, vv_rows)
       call kernel_rows_d_voov(no, nv, na, sl%first1, sl%count1, sl%first2, ints%ovov, wk%r, da)
       ! D += L b1; Wvovo += a2 b3
       call amplitude_rows(ints, amps, sl, .true., wk, la)
@@ -946,21 +944,24 @@ contains
       ok = .true.
    end function rows_ready
 
-   subroutine stage_vovo_rows(ints, amps, nrun, vfirst, vcount, col0, wk, la, nc, rows)
+   subroutine stage_vovo_rows(ints, amps, sl, wk, la, rows)
       !! wk%r(k,i,c,a) = sum_d (kd|ca) t1(i,d) - sum_l ooov(k,i,l,c) t1(l,a) for the local rows a: the vovo stage of the
       !! virtuals of the slab (the (a,c) of `stage_vovo`, with b_vv(a,c) = b_vv(c,a), so the columns c + v (a-1) are contiguous).
       !! With `rows` (v nc by naux, the slab's raw rows) the column block of a run is a section of it, at column col0 of the
       !! slab, and b_vv is not read.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
-      integer, intent(in) :: nrun, vfirst(2), vcount(2), col0(2), nc
+      type(trc_rccsd_dslab_t), intent(in) :: sl
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
-      real(dp), intent(in), optional :: rows(ints%nv*nc, ints%naux)
+      real(dp), intent(in), optional :: rows(ints%nv*sl%ncol, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
-      integer :: no, nv, no2, naux, k
+      integer :: no, nv, no2, naux, k, nc, nrun
+      integer :: vfirst(2), vcount(2), col0(2)
 
+      call sl%merged(nrun, vfirst, vcount, col0)
+      nc = sl%ncol
       no = ints%no
       nv = ints%nv
       no2 = no*no
@@ -984,20 +985,23 @@ contains
       end do
    end subroutine stage_vovo_rows
 
-   subroutine stage_voov_rows(ints, amps, na, nrun, vfirst, vcount, col0, wk, la, rows)
+   subroutine stage_voov_rows(ints, amps, sl, wk, la, rows)
       !! wk%r(k,c,a,i) = sum_d (kc|ad) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a) for the local rows a (`stage_voov` for those a).
       !! With `rows` (v na by naux) N1a reads b_vv(a,d) as b_vv(d,a) = rows(d + v (a'-1)): the same elements, the matrix of
       !! a run transposed (d fastest), and b_vv is not read.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
-      integer, intent(in) :: na, nrun, vfirst(2), vcount(2), col0(2)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
-      real(dp), intent(in), optional :: rows(ints%nv*na, ints%naux)
+      real(dp), intent(in), optional :: rows(ints%nv*sl%ncol, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
-      integer :: no, nv, nov, naux, k
+      integer :: no, nv, nov, naux, k, na, nrun
+      integer :: vfirst(2), vcount(2), col0(2)
 
+      call sl%merged(nrun, vfirst, vcount, col0)
+      na = sl%ncol
       no = ints%no
       nv = ints%nv
       nov = no*nv

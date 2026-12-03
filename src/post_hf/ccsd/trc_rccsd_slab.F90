@@ -36,7 +36,7 @@ module trc_rccsd_slab
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_w, only: trc_rccsd_w_t
-   use trc_rccsd_layout, only: trc_rccsd_dslab_t
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t, trc_rccsd_dims_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
@@ -250,7 +250,7 @@ contains
       flops = 2_int64*rccsd_steps_gemm_flops(no*ncol, no*nv, no*nv)
    end function rccsd_slab_ring_rows_flops
 
-   subroutine rccsd_slab_ring_rows(no, nv, da, xa, t2, sl, wk, la, s)
+   subroutine rccsd_slab_ring_rows(dims, da, xa, t2, sl, wk, la, s)
       !! ADDS to this rank's slab s(o,o,v,ncol) (the array `rccsd_slab_integral_terms` writes) the ring terms of the rows b of
       !! `sl`, from the rows `da` = D(b i; k c) and `xa` = Wvovo(b,k,c,i) of the same slab (`rccsd_w_wring_rows`, (b,i) rows
       !! with b local and fastest, o^2 v ncol each), so that summed over the ranks of a layout and symmetrised S + S^T it
@@ -263,7 +263,7 @@ contains
       !! `wk%w1` (o^2 v ncol) and the product (ncol o x o nb) in `wk%w3` (o^2 ncol^2), scattered into s before the next. No
       !! array of o^2 v^2 elements. `da`, `xa`, `wk`, `t2`, `s` are on the device. A refusal (a work array or `da`, `xa` below
       !! the sizes above, an invalid slab) sets `wk%status` and writes nothing.
-      integer, intent(in) :: no, nv
+      type(trc_rccsd_dims_t), intent(in) :: dims  !! o and v
       real(dp), intent(in), contiguous :: da(:), xa(:)
       real(dp), intent(in) :: t2(*)
       type(trc_rccsd_dslab_t), intent(in) :: sl
@@ -271,10 +271,12 @@ contains
       type(trc_linalg_t), intent(in) :: la
       real(dp), intent(inout) :: s(*)
 
-      integer :: nov, na, a0, nb
+      integer :: no, nv, nov, na, a0, nb
       integer(int64) :: nslab
 
       call wk%status%clear()
+      no = dims%no
+      nv = dims%nv
       na = sl%ncol
       if (na <= 0) return
       nslab = int(no, int64)*no*nv*na

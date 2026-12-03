@@ -80,7 +80,8 @@ module trc_rccsd_triples
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
-   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_run, rccsd_triples_vtile_plan_widths, &
+   use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_stats_t, rccsd_triples_vtile_run, &
+                                      rccsd_triples_vtile_plan_widths, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
@@ -232,6 +233,7 @@ contains
 
       character(len=MSG_LEN) :: reason
       real(dp) :: e_t, seconds
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
       logical :: ranks, failed, anyone
 
       ranks = .false.
@@ -256,7 +258,8 @@ contains
       if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK) then
          call rccsd_triples_ijk_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
-         call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
+         call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), stats)
+         seconds = stats%seconds
       else if (use_device(opts)) then
          call rccsd_triples_dev_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else
@@ -402,7 +405,8 @@ contains
       type(trc_rccsd_triples_dev_options_t) :: dev
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
-      real(dp), allocatable :: tiles(:, :), buf(:), share(:), load(:)
+      real(dp), allocatable :: tiles(:, :), buffer(:), share(:), load(:)
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
       integer, allocatable :: owner(:)
       integer(int32) :: widths(2)
       real(dp) :: e_local, seconds, e_t, flops
@@ -422,7 +426,9 @@ contains
       call rccsd_mpi_min_ints(opts%comm, widths)
       dev%virtual_tile = int(widths(1))
       dev%tile_triples = int(widths(2))
-      call rccsd_triples_vtile_run(state%ints, state%amps, e_local, mine, dev, seconds, flops=flops, tile_energies=tiles)
+      call rccsd_triples_vtile_run(state%ints, state%amps, e_local, mine, dev, stats, tile_energies=tiles)
+      seconds = stats%seconds
+      flops = stats%flops
       reason = ""
       failed = mine%has_error()
       if (failed) reason = mine%get_message()
@@ -430,10 +436,10 @@ contains
          call status%set(ERROR_VALIDATION, trim(reason))
          return
       end if
-      allocate (buf(size(tiles)))
-      buf = reshape(tiles, [size(tiles)])
-      call allreduce(opts%comm, buf)
-      tiles = reshape(buf, shape(tiles))
+      allocate (buffer(size(tiles)))
+      buffer = reshape(tiles, [size(tiles)])
+      call allreduce(opts%comm, buffer)
+      tiles = reshape(buffer, shape(tiles))
       call rccsd_triples_vtile_canonical(state%ints%no, tiles, e_t)
       call rccsd_triples_vtile_tile_deal(state%ints%nv, dev%virtual_tile, nranks, owner, load)
       allocate (share(3*nranks))

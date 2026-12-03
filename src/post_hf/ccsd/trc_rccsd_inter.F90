@@ -991,7 +991,10 @@ contains
       if (.not. device_memory_fits(scr%status, "trc_rccsd_inter: the transients of the slab's Lvv terms (o "//to_string(no)// &
                                    ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
                                    8_int64*(int(no, int64)*naux*ncol + int(no, int64)*nv*naux + naux + int(nv2, int64)))) return
-      allocate (n1c(no*naux*ncol), bovp(nov*naux), u(naux), lv(nv2), stat=stat)
+      allocate (n1c(no*naux*ncol), stat=stat)
+      if (stat == 0) allocate (bovp(nov*naux), stat=stat)
+      if (stat == 0) allocate (u(naux), stat=stat)
+      if (stat == 0) allocate (lv(nv2), stat=stat)
       if (stat /= 0) then
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the transients of the slab's Lvv terms could not be allocated")
          return

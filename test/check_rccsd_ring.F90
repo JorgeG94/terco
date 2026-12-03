@@ -23,7 +23,7 @@ module check_rccsd_ring_suite
    use trc_device_memory, only: device_memory_set_cap
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
-   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, &
                           trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
@@ -439,7 +439,7 @@ contains
             call ring_work_alloc(rk, no, nv, na, 0)
             !$acc enter data copyin(da, xa, sl_s)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
-            if (.not. wk%status%has_error()) call rccsd_slab_ring_rows(no, nv, da, xa, amps%t2, sl, rk, la, sl_s)
+            if (.not. wk%status%has_error()) call rccsd_slab_ring_rows(trc_rccsd_dims_t(no, nv), da, xa, amps%t2, sl, rk, la, sl_s)
             !$acc update self(sl_s)
             !$acc exit data delete(da, xa, sl_s)
             if (wk%status%has_error() .or. rk%status%has_error()) bad = .true.
@@ -519,7 +519,7 @@ contains
             sl_s = 7.0_dp
             !$acc update device(sl_s)
             call ring_work_alloc(rk, no, nv, na, short)
-            call rccsd_slab_ring_rows(no, nv, da, xa, amps%t2, sl, rk, la, sl_s)
+            call rccsd_slab_ring_rows(trc_rccsd_dims_t(no, nv), da, xa, amps%t2, sl, rk, la, sl_s)
             !$acc update self(sl_s)
             call ring_work_free(rk)
             call check(error, rk%status%has_error(), "rccsd_slab_ring_rows refuses wk%w"//to_string(short)// &

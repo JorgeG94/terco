@@ -150,7 +150,8 @@ contains
       type(trc_rccsd_layout_t) :: layout
       real(dp) :: unit, total, other, first, target_cols, goal, level, cum
       real(dp) :: oth(nranks), share(nranks), cuts(nranks)
-      logical :: active(nranks), slab, ok, again
+      logical :: active(nranks)
+      logical :: slab, ok, again
       integer :: r, previous, k, worst
 
       if (nranks <= 1) then
