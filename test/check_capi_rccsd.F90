@@ -50,7 +50,8 @@ module check_capi_rccsd_suite
                                trc_set_symmetry, trc_set_force_cartesian, trc_set_scf_stabilise, trc_set_guess, trc_nao, trc_mo_coefficients, &
                                trc_run_scf, trc_run_rimp2, trc_run_rccsd, trc_rccsd_energy, trc_run_gradient, &
                                trc_energy, trc_message, TRC_OK, TRC_ERR_NULL, TRC_ERR_BADARG, TRC_ERR_UNSUPPORTED, &
-                               TRC_ERR_NOCONV, TRC_ERR_STATE, TRC_GUESS_GIVEN
+                               TRC_ERR_NOCONV, TRC_ERR_STATE, TRC_GUESS_GIVEN, trc_set_df, trc_set_jkfit_json, &
+                               trc_set_tddft, trc_run_tddft
    implicit none
    private
    public :: collect_capi_rccsd, supported
@@ -97,6 +98,8 @@ contains
                   new_unittest("a gradient after a converged RI-CCSD is refused, after an unconverged one it is not", &
                                test_gradient_refused), &
                   new_unittest("RI-MP2 and RI-CCSD: the later run wins, a refusal changes nothing", test_methods_alternate), &
+                  new_unittest("--df: RI-CCSD releases the SCF's fit; TDDFT is a state error until the SCF reruns", &
+                               test_df_fit_released), &
                   new_unittest("(T) refused after a converged RI-CCSD: the CCSD result stands, the call says so", &
                                test_triples_refused), &
                   new_unittest("the reference and the tiled (T) routines agree; the routine and the budget are validated", &
@@ -897,6 +900,56 @@ contains
       call check(error, rc == TRC_OK, "a refused trc_run_rccsd dropped the RI-MP2 result")
       rc = trc_destroy(h)
    end subroutine test_methods_alternate
+
+   subroutine test_df_fit_released(error)
+      !! trc_run_rccsd gives the SCF's density fit back before the solve. What that changes for the caller: RI-MP2
+      !! no longer reuses the fit and still gives the energy it gave with it, trc_run_tddft is TRC_ERR_STATE (its
+      !! message names the fit) and a new SCF, which fits again, lifts that.
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: h
+      real(c_double) :: e_os, e_ss, e_chained
+      integer(c_int) :: rc
+
+      if (.not. supported()) return
+      call make_handle(h, WATER, "cc-pvdz", "cc-pvdz-rifit", 0, 1, rc)
+      ! the fitting basis of the SCF is the RI-MP2 one, by the same path: the case in which RI-MP2 reuses the fit
+      if (rc == TRC_OK) rc = trc_set_jkfit_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_df(h, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_rccsd(h, 0_c_int, 1_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_set_rimp2(h, 1_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_set_tddft(h, 1_c_int, 1_c_int, 1_c_int, 1_c_int, 0_c_int)
+      call check(error, rc == TRC_OK, "setting up the --df water handle failed: "//message(h))
+      if (allocated(error)) return
+      rc = trc_run_scf(h)
+      call check(error, rc == TRC_OK, "the --df water SCF failed: "//message(h))
+      if (allocated(error)) return
+      rc = trc_run_rimp2(h)
+      if (rc == TRC_OK) rc = trc_rimp2_energy_of(h, e_os, e_ss)
+      call check(error, rc == TRC_OK, "RI-MP2 over the SCF's fit: "//message(h))
+      if (allocated(error)) return
+      e_chained = e_os + e_ss
+      rc = trc_run_rccsd(h)
+      call check(error, rc == TRC_OK, "trc_run_rccsd on a --df handle: "//message(h))
+      if (allocated(error)) return
+      rc = trc_run_tddft(h)
+      call check(error, rc == TRC_ERR_STATE .and. index(message(h), "fit") > 0, "trc_run_tddft after RI-CCSD on a "// &
+                 "--df handle returned "//to_string(int(rc))//": "//message(h))
+      if (allocated(error)) return
+      rc = trc_run_rimp2(h)
+      if (rc == TRC_OK) rc = trc_rimp2_energy_of(h, e_os, e_ss)
+      call check(error, rc == TRC_OK, "RI-MP2 after the fit was released: "//message(h))
+      if (allocated(error)) return
+      call check(error, abs(e_os + e_ss - e_chained) < 1.0e-10_dp, "RI-MP2 with its own fit differs from the one "// &
+                 "over the SCF's by "//to_string(abs(e_os + e_ss - e_chained), "es9.2"))
+      if (allocated(error)) return
+      rc = trc_run_scf(h)
+      call check(error, rc == TRC_OK, "the second --df SCF failed: "//message(h))
+      if (allocated(error)) return
+      rc = trc_run_tddft(h)
+      call check(error, rc == TRC_OK, "trc_run_tddft after the SCF fitted again returned "//to_string(int(rc))//": "// &
+                 message(h))
+      rc = trc_destroy(h)
+   end subroutine test_df_fit_released
 
    subroutine ccsd_numbers(h, e_ccsd, e_t, converged, has_triples, rc)
       !! The correlation energies of the stored RI-CCSD result and its two flags

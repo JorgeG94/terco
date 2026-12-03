@@ -100,8 +100,9 @@
 ! DEVIATIONS FROM mqc, none of which changes a number beyond rounding:
 !   - a1 is `ints%ovov` itself read with "T", not mqc's pack ovov(l,d,k,c) (no copy of
 !     o^2 v^2 doubles; the stored block is symmetric only to rounding, which "T" respects);
-!   - the packs that depend on the integrals only (akl, a2) are built once by `init`
-!     of the scratch, not on every call; the a2 of Wvoov and of Wvovo is one array;
+!   - the packs akl and a2 are rebuilt from `ints%ovov` on every call, into a per-call
+!     buffer that is dead at that point (b2 for akl, b1 then b2 for a2; SCRATCH below),
+!     instead of being kept as two more o^2 v^2 arrays for the life of the integrals;
 !   - the two Wvoov products are chained in one R (second GEMM with beta = 1) and
 !     accumulated into W once, so W = base + (R1 + R2) where mqc has (base + R1) + R2;
 !   - Woooo takes tau from `inter` (built by `rccsd_inter_build_tau`), as mqc takes
@@ -119,22 +120,28 @@
 ! SCRATCH, allocated once by `trc_rccsd_wscratch_t%init` (o = active occupied,
 ! v = virtual, 8 bytes each, host and device; no = 25, nv = 130 in the last column):
 !
-!     akl      o^2 v^2   ovov(k,c,l,d) as (kl;cd), for life of the integrals     84.5 MB
-!     a2       o^2 v^2   ovov(l,c,k,d) as (kc;ld), for life of the integrals     84.5 MB
-!     b1       o^2 v^2   b1 (Wvoov), then b3 (Wvovo): per call
-!     b2       o^2 v^2   b2 (Wvoov): per call
+!     b1       o^2 v^2   b1 (Wvoov), then a2 for Wvoov's second GEMM, then b3 (Wvovo): per call
+!     b2       o^2 v^2   akl (Woooo), then b2 (Wvoov), then a2 for Wvovo's GEMM: per call
 !     r        o^2 v^2   T (the (ia|bc) t1 and ooov t1 terms) until the base kernel has read it,
 !                        then the GEMM result R(kc;ia): per call
 !     f1  max(o,v) o naux  N1a (Wvoov), then O1 (Wvovo): per call
 !
 ! and `trc_rccsd_w_t` holds Woooo (o^4), Wvoov, Wvovo (o^2 v^2 each). In all
-! 7 o^2 v^2 + o^4 + max(o,v) o naux doubles: 594.6 MB + 16.4 MB (naux 630) a side
-! at no = 25, nv = 130. A block above
+! 5 o^2 v^2 + o^4 + max(o,v) o naux doubles: 425.6 MB + 16.4 MB (naux 630) a side
+! at no = 25, nv = 130.
+!
+! akl(k,l,c,d) = ovov(k,c,l,d) and a2(k,c,l,d) = ovov(l,c,k,d) are packed where they are
+! used, from `ints%ovov`, into whichever of b1 and b2 is dead then: Woooo runs first,
+! with all three buffers free; Wvoov's first GEMM is the last reader of b1; Wvovo never
+! reads b2. Keeping them for the life of the integrals cost two more o^2 v^2 (9.3 GB at
+! o = 24, v = 1002), which is what a 96 GB device lacked at (H2O)6 aug-cc-pVQZ; the two
+! extra pack kernels are one pass over o^2 v^2 each per call. cuBLAS runs on the OpenACC
+! synchronous queue (trc_linalg), so a pack after a GEMM that read the same buffer waits
+! for it. A block above
 ! 2^31-1 elements is refused by either `init` (the scratch's in `ws%status`, W's in
 ! `w%status`), not wrapped.
 !
-! STALE PACKS. `init` of the scratch packs akl and a2 from the integrals once and
-! records `ints%stamp`. After `ints%build` is called again (new geometry or
+! STALE PACKS. `init` of the scratch records `ints%stamp`. After `ints%build` is called again (new geometry or
 ! orbitals, even with the same no and nv) every routine here refuses with a
 ! message and writes nothing: re-`init` the scratch after `ints%build`.
 !
@@ -181,11 +188,9 @@ module trc_rccsd_w
       type(error_t) :: status  !! set by `init` and by every routine that refuses its arguments
       integer :: no = 0
       integer :: nv = 0
-      integer :: stamp = 0  !! `ints%stamp` of the integrals `init` packed akl and a2 from
-      real(dp), allocatable :: akl(:)  !! o^2 v^2, akl(k,l,c,d) = ovov(k,c,l,d), built by `init`
-      real(dp), allocatable :: a2(:)   !! o^2 v^2, a2(k,c,l,d) = ovov(l,c,k,d), built by `init`
-      real(dp), allocatable :: b1(:)   !! o^2 v^2, b1(l,d,i,a) of Wvoov, then b3 of Wvovo
-      real(dp), allocatable :: b2(:)   !! o^2 v^2, b2(l,d,i,a)
+      integer :: stamp = 0  !! `ints%stamp` of the integrals `init` was given
+      real(dp), allocatable :: b1(:)   !! o^2 v^2, b1(l,d,i,a) of Wvoov, then a2 of Wvoov, then b3 of Wvovo
+      real(dp), allocatable :: b2(:)   !! o^2 v^2, akl of Woooo, then b2(l,d,i,a), then a2 of Wvovo
       real(dp), allocatable :: r(:)    !! o^2 v^2: the staged t1 terms T, then R(k,c,i,a)
       real(dp), allocatable :: f1(:)   !! max(o, v) o naux: N1a(a,i;P) (Wvoov), then O1(k,i;P) (Wvovo)
    contains
@@ -262,7 +267,7 @@ contains
    end subroutine w_pull
 
    subroutine wscratch_init(this, ints)
-      !! Allocates the work arrays for these integrals and builds akl and a2. Refusals go to `status`.
+      !! Allocates the work arrays for these integrals. Refusals go to `status`.
       class(trc_rccsd_wscratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
 
@@ -280,33 +285,23 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_w: a block has more than 2^31-1 elements")
          return
       end if
-      ! 5 o^2 v^2 and f1: the arrays `enter data create` maps below, which is where a device that is too small aborts
+      ! 3 o^2 v^2 and f1: the arrays `enter data create` maps below, which is where a device that is too small aborts
       if (.not. device_memory_fits(this%status, "trc_rccsd_w: the W scratch (o "//to_string(no)//", v "//to_string(nv)// &
                                    ", naux "//to_string(ints%naux)//")", &
-                                   8_int64*(5_int64*elements(no, no, nv, nv) + int(max(no, nv), int64)*no*ints%naux))) return
+                                   8_int64*(3_int64*elements(no, no, nv, nv) + int(max(no, nv), int64)*no*ints%naux))) return
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
-      allocate (this%akl(no*no*nv*nv), this%a2(no*no*nv*nv), this%b1(no*no*nv*nv), this%b2(no*no*nv*nv))
+      allocate (this%b1(no*no*nv*nv), this%b2(no*no*nv*nv))
       allocate (this%r(no*no*nv*nv))
       allocate (this%f1(int(max(no, nv), int64)*no*ints%naux))
-      !$acc enter data create(this%akl, this%a2, this%b1, this%b2, this%r, this%f1)
-      call kernel_pack_akl(no, nv, ints%ovov, this%akl)
-      call kernel_pack_a2(no, nv, ints%ovov, this%a2)
+      !$acc enter data create(this%b1, this%b2, this%r, this%f1)
    end subroutine wscratch_init
 
    subroutine wscratch_release(this)
       !! Frees both copies; safe on an empty type
       class(trc_rccsd_wscratch_t), intent(inout) :: this
 
-      if (allocated(this%akl)) then
-         !$acc exit data delete(this%akl)
-         deallocate (this%akl)
-      end if
-      if (allocated(this%a2)) then
-         !$acc exit data delete(this%a2)
-         deallocate (this%a2)
-      end if
       if (allocated(this%b1)) then
          !$acc exit data delete(this%b1)
          deallocate (this%b1)
@@ -357,8 +352,8 @@ contains
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: the integral blocks are not built")
          return
       end if
-      if (.not. allocated(ws%akl) .or. .not. allocated(ws%a2) .or. .not. allocated(ws%b1) .or. &
-          .not. allocated(ws%b2) .or. .not. allocated(ws%r) .or. .not. allocated(ws%f1)) then
+      if (.not. allocated(ws%b1) .or. .not. allocated(ws%b2) .or. .not. allocated(ws%r) .or. &
+          .not. allocated(ws%f1)) then
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: the scratch is not initialised")
          return
       end if
@@ -392,8 +387,7 @@ contains
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: an amplitude or W array does not have the size (no, nv) says")
          return
       end if
-      if (size(ws%akl, kind=int64) /= elements(no, no, nv, nv) .or. size(ws%a2, kind=int64) /= elements(no, no, nv, nv) .or. &
-          size(ws%b1, kind=int64) /= elements(no, no, nv, nv) .or. size(ws%b2, kind=int64) /= elements(no, no, nv, nv) .or. &
+      if (size(ws%b1, kind=int64) /= elements(no, no, nv, nv) .or. size(ws%b2, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ws%r, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ws%f1, kind=int64) /= elements(max(no, nv), no, ints%naux, 1)) then
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: a scratch array does not have the size (no, nv) says")
@@ -453,7 +447,9 @@ contains
       no = ints%no
       nv = ints%nv
       call kernel_woooo_base(no, nv, ints%oooo, ints%ooov, amps%t1, w%woooo)
-      call la%gemm("N", "T", no*no, no*no, nv*nv, 1.0_dp, ws%akl, no*no, inter%tau, no*no, 1.0_dp, w%woooo, no*no)
+      ! akl into b2: Woooo runs before Wvoov and Wvovo, so no buffer of the scratch is live yet
+      call kernel_pack_akl(no, nv, ints%ovov, ws%b2)
+      call la%gemm("N", "T", no*no, no*no, nv*nv, 1.0_dp, ws%b2, no*no, inter%tau, no*no, 1.0_dp, w%woooo, no*no)
    end subroutine rccsd_w_woooo
 
    subroutine rccsd_w_wvoov(ints, amps, w, ws, la)
@@ -479,7 +475,9 @@ contains
       call kernel_pack_b1(no, nv, amps%t1, amps%t2, ws%b1)
       call kernel_pack_b2(no, nv, amps%t2, ws%b2)
       call la%gemm("T", "N", nov, nov, nov, 1.0_dp, ints%ovov, nov, ws%b1, nov, 0.0_dp, ws%r, nov)
-      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%a2, nov, ws%b2, nov, 1.0_dp, ws%r, nov)
+      ! that GEMM was the last reader of b1: a2 goes there (same queue, so the pack waits for it)
+      call kernel_pack_a2(no, nv, ints%ovov, ws%b1)
+      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%b1, nov, ws%b2, nov, 1.0_dp, ws%r, nov)
       call kernel_acc_voov(no, nv, ws%r, w%wvoov)
    end subroutine rccsd_w_wvoov
 
@@ -505,7 +503,9 @@ contains
       call stage_vovo(ints, amps, ws, la)
       call kernel_vovo_base(no, nv, ints%oovv, ws%r, w%wvovo)
       call kernel_pack_b3(no, nv, amps%t1, amps%t2, ws%b1)
-      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%a2, nov, ws%b1, nov, 0.0_dp, ws%r, nov)
+      ! b2 is not read here: a2 goes there
+      call kernel_pack_a2(no, nv, ints%ovov, ws%b2)
+      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%b2, nov, ws%b1, nov, 0.0_dp, ws%r, nov)
       call kernel_acc_vovo(no, nv, ws%r, w%wvovo)
    end subroutine rccsd_w_wvovo
 

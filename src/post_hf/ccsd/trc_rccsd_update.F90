@@ -98,6 +98,14 @@
 !   lad%h    o^2 v^2 owner trc_rccsd_ladder_t. The ladder, read once by `kernel_add_ladder`.
 ! so this module adds 3 o^3 v doubles. The ladder's own work arrays (`ls`) are not used after rccsd_ladder_build.
 !
+! LENT BUFFERS. Two o^2 v^2 arrays of the modules below are never allocated (`init` asks for neither, so they are
+! not in its peak either); `step` lends them a dead buffer of W's with `move_alloc` (same allocation, same host
+! address, so the device mapping goes with it), handing it back right after the call on every path:
+!   scr%lq   <- ws%b2 around rccsd_inter_one_particle, refilled from lov by rccsd_inter_pack_lq (W has not run yet,
+!               and b2's last reader was the previous step's rings)
+!   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
+! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch and keeps both.
+!
 ! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
 ! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`
 ! leaves `newamps` on the device (pull it to read the host copy). A kernel gets an array only as an explicit-shape
@@ -125,7 +133,7 @@ module trc_rccsd_update
    use pic_timer, only: timer_type
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
-                              rccsd_inter_flops, rccsd_inter_build_tau
+                              rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_pack_lq
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_build, rccsd_w_flops
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF
@@ -215,7 +223,7 @@ contains
       end if
       no = ints%no
       nv = ints%nv
-      call this%scr%init(ints)
+      call this%scr%init(ints, lq_lent=.not. only_ladder)
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
       if (.not. only_ladder) then
@@ -229,7 +237,7 @@ contains
       call this%lad%init(no, nv)
       if (this%lad%status%has_error()) call fail(this, this%lad%status)
       if (this%status%has_error()) return
-      call this%ls%init(ints, ladder_options)
+      call this%ls%init(ints, ladder_options, taut_lent=.not. only_ladder)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
       call this%inter%init(no, nv)
@@ -466,7 +474,9 @@ contains
          if (this%distributed) then
             call own_share(this, ints, amps, la, stab, ok)
          else
+            call move_alloc(this%ws%b1, this%ls%taut)
             call rccsd_ladder_build(ints, amps, this%inter, this%lad, this%ls, la, stab, tau_symmetric=this%tau_symmetric)
+            call move_alloc(this%ls%taut, this%ws%b1)
             ok = .not. sub_failed(this)
          end if
       end if
@@ -504,7 +514,10 @@ contains
 
       ok = .false.
       call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
+      call move_alloc(this%ws%b2, this%scr%lq)
+      call rccsd_inter_pack_lq(this%scr)
       call rccsd_inter_one_particle(ints, amps, this%inter, this%scr, la)
+      call move_alloc(this%scr%lq, this%ws%b2)
       if (sub_failed(this)) then
          call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc)  ! a refusal still closes the NVTX range
          return
@@ -530,10 +543,11 @@ contains
       type(step_table_t), intent(inout), optional :: stab
       logical, intent(out) :: ok
 
+      call move_alloc(this%ws%b1, this%ls%taut)
       call rccsd_ladder_partial(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
       ok = .not. sub_failed(this)
-      if (.not. ok) return
-      call rccsd_ladder_correct(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
+      if (ok) call rccsd_ladder_correct(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
+      call move_alloc(this%ls%taut, this%ws%b1)
       ok = .not. sub_failed(this)
    end subroutine own_share
 

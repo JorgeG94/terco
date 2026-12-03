@@ -13,6 +13,7 @@ target_sources(
           trc_rccsd_xfer.F90           # RI-CCSD(T): amplitudes and partial ladders between ranks, packed, host or device buffers
           trc_rccsd_share.F90           # RI-CCSD(T): the d ranges of the ladder over the ranks of a run
           trc_rccsd_dist.F90            # RI-CCSD(T): the top of an iteration over ranks, and a follower's loop
+          trc_rccsd_report.F90        # RI-CCSD(T): the work, rate and per-GPU arithmetic of the multi-rank report
           trc_rccsd_driver.F90        # RI-CCSD(T): the iteration driver, convergence, result and handle
           trc_rccsd_lambda_update.F90  # RI-CCSD Lambda: one update of l1, l2, no o v^3 or v^4 array
           trc_rccsd_lambda.F90         # RI-CCSD Lambda: the iteration, DIIS, convergence, refusals
