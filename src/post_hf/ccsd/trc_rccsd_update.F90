@@ -161,7 +161,8 @@
 ! sum (o v) and the energy partials; nothing else of its own. The arrays that are dead between the iterations' sums and
 ! its ladder passes are LENT (`lend_front`, `return_front`, the way the first rank lends W's b1 and b2): pack1 and lq (o^2 v
 ! ncol, 1.16 GB each, lq refilled from lov each time) and n1p (o v naux, 0.44 GB) and lamp (o^3 v, 0.11 GB, refilled from
-! ooov) are moved in from the ladder scratch's idle taut (U), bt (v^2 naux, 18.5 GB), cbuf, w2, gmat and the dressing's ovpack,
+! ooov) are moved in from the ladder scratch's idle taut (U), ctile (v c_tile naux: 18.5 GB where untiled, the old bt's size),
+! cbuf, w2, gmat and the dressing's ovpack,
 ! zmat and cmat, the smallest that fits each (`donor`); one of its own is allocated only where none fits. Held the first way,
 ! before lending, a follower carried 4.03 GB for them; lent, 1.16 GB. The first rank holds, besides what it did, lov and lq over
 ! its columns instead of over all v (it lends lq's buffer from W's b2, or owns it when made with `defer_whole`).
@@ -235,7 +236,7 @@
 ! A FOLLOWER: +`t2s` (1.154 GB) and u (naux values, 18 kB); lam (0.11), N1 (0.44), b_ov permuted (0.44), sm1 and sm2 (0.11 each)
 ! and the exchange buffers (0.29 + 0.55) were allocated in the first version of the slab form and are lent now:
 ! `donor(4)`'s array (gmat, o^3 v exactly, refilled as lam instead of lamp: the two are never wanted together), `sdonor` (N1 from
-! the transfer staging, 2.31 GB, b_ov permuted from bt: `follower_front_arrays` takes the SMALLEST idle array that fits for pack1
+! the transfer staging, 2.31 GB, b_ov permuted from ctile: `follower_front_arrays` takes the SMALLEST idle array that fits for pack1
 ! (taut), lq (cbuf), n1p (w2) and lamp (gmat), so the large ones stay free for these), the exchange buffers from `exdonor` (any two
 ! idle arrays of the ladder scratch). sm1 and sm2 are n1p and b_ov permuted after Lvv has used them (`sm_alias`) ONLY when
 ! naux >= o^2 (each o v naux >= o^3 v). With naux < o^2 the follower owns sm1 and sm2, 2 o^3 v doubles (0.22 GB at o = 24, v = 1002;

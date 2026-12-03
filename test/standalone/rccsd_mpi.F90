@@ -1056,8 +1056,12 @@ contains
       no = state%ints%no
       nv = state%ints%nv
       lopts%form = RCCSD_LADDER_HALF
-      ! a ladder cut in blocks and tiles: the slab window must read b_vv whatever the ladder does with its own copies
-      if (bt) lopts%d_block = 2
+      ! a genuinely tiled ladder (blocks of 2 d, tiles of 3 rows c, so ctile and btd both fill and refill): the slab window
+      ! must read b_vv whatever the ladder does with its own copies of its rows
+      if (bt) then
+         lopts%d_block = 2
+         lopts%c_tile = 3
+      end if
       allocate (lo(n), hi(n))
       call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=lend, defer_whole=defer)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)

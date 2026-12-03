@@ -39,7 +39,11 @@ module trc_rccsd_share
    !! equal ncol on every rank and a first rank that only adds the correction, the first rank's range is smaller than a
    !! follower's by that correction alone, not by the whole of W and the rings as in the form above.
    !!
-   !! bt, the t1-dressed factor, is built by every rank and cancels. The rule counts flops, not seconds: the first
+   !! bt, the t1-dressed factor, is formed by every rank for the rows its passes take, 2 o v naux flops each: v - d_lo + 1
+   !! rows (the old whole bt, v rows, from d_lo = 1) in the untiled plan. That is rank-dependent, by at most one whole bt,
+   !! 2 o v^2 naux, which is 2 o / v^2 of the ladder of all (0.3 % at adenine, o 25, v 130; 0.03 % at (H2O)9): far below
+   !! the granularity of a cut (one d is 1 / v of the ladder), so the model leaves it out and `rccsd_share_ladder_flops`
+   !! counts columns only. The rule counts flops, not seconds: the first
    !! rank's stages run at other rates than the ladder's GEMMs (the kernels in them have a time and no count), so the
    !! result is a starting point, not a fit; the log shows each rank's ladder seconds to judge it.
    !! It is a pure function of (no, nv, naux, ranks, rows): the same on every rank, no run-time input, and independent of
