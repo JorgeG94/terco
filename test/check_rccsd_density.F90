@@ -75,7 +75,8 @@ contains
                    new_unittest("STO-3G, frozen core 0 and 1: the references", test_sto3g), &
                    new_unittest("cc-pVDZ, frozen core 0 and 1: the references", test_ccpvdz), &
                    new_unittest("slab sizes and scratch budgets give the same densities", test_batches), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("sizes with more than 2^31-1 elements of b_vv", test_large_factors)]
    end subroutine collect_check_rccsd_density
 
    subroutine setup()
@@ -402,6 +403,33 @@ contains
                  "a byte short was not refused: "//den%status%get_message())
       call den%release()
    end subroutine memory_budget
+
+   subroutine test_large_factors(error)
+      !! The plans of the build where v^2 naux passes 2^31-1 (v 1002 with 2139 auxiliary functions, v 660 with
+      !! 4930, as the CCSD takes them): not refused, the result larger than the 32-bit count. Only sizes are given.
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: V(2) = [1002, 660], X(2) = [2139, 4930]
+      integer(int64) :: held, temporary
+      type(error_t) :: err
+      integer :: k
+
+      do k = 1, 2
+         call err%clear()
+         call rccsd_density_bytes(6, V(k), X(k), 1, held, temporary, err)
+         call check(error, .not. err%has_error(), "v "//to_string(V(k))//", naux "//to_string(X(k))//": "// &
+                    err%get_message())
+         if (allocated(error)) return
+         call check(error, held > 8_int64*huge(0), "the result holds v^2 naux doubles")
+         if (allocated(error)) return
+      end do
+      ! a GEMM takes v naux as an extent: refused, by name, past 2^31-1
+      call err%clear()
+      call rccsd_density_bytes(6, 1002, 2200000, 1, held, temporary, err)
+      call check(error, err%has_error(), "v naux above 2^31-1 is refused")
+      if (allocated(error)) return
+      call check(error, index(err%get_message(), "more than 2^31-1 elements") > 0, err%get_message())
+   end subroutine test_large_factors
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error

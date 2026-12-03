@@ -32,7 +32,8 @@ module check_rccsd_lambda_update_suite
    use trc_rccsd_update, only: trc_rccsd_update_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_lambda_update, only: trc_rccsd_lambda_update_t, trc_rccsd_lambda_update_options_t
-   use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
+   use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, &
+                            trc_rccsd_ladder_options_t, trc_rccsd_lscratch_t, rccsd_ladder_reserve_bt
    use trc_device_memory, only: device_memory_set_cap
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: load_molecule, run_scf
@@ -73,7 +74,9 @@ contains
                    new_unittest("frozen 1: adjoint of the CCSD residual", test_adjoint_frozen1), &
                    new_unittest("frozen 0: adjoint of the CCSD residual", test_adjoint_frozen0), &
                    new_unittest("ladder forms and block sizes", test_forms), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("init holds no lq or taut and reserves bt", test_init_memory), &
+                   new_unittest("bt is reserved against the free memory", test_reserve_bt)]
    end subroutine collect_check_rccsd_lambda_update
 
    subroutine test_dense_frozen1(error)
@@ -375,6 +378,75 @@ contains
       call upd%release()
       call lnew%release()
    end subroutine run_update
+
+   subroutine test_init_memory(error)
+      !! What `init` holds: the one-particle scratch without lq, the ladder scratch without taut (lent w3 by each
+      !! `step`), and bt in every form, so that the caller's DIIS history is sized after it
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_lambda_update_options_t) :: opts
+      type(trc_rccsd_lambda_update_t) :: upd
+      type(trc_rccsd_amps_t) :: lnew
+      integer, parameter :: forms(3) = [RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF]
+      integer :: k
+
+      call ensure_fixture(1, error)
+      if (allocated(error) .or. .not. fix(1)%supported) return
+      associate (f => fix(1))
+         call lnew%init(f%ints%no, f%ints%nv)
+         do k = 1, 3
+            opts = trc_rccsd_lambda_update_options_t()
+            opts%ladder%form = forms(k)
+            call upd%init(f%ints, f%amps, la, opts)
+            call check(error, .not. upd%status%has_error(), "init: "//upd%status%get_message())
+            if (allocated(error)) return
+            call check(error, .not. allocated(upd%scr%lq) .and. .not. allocated(upd%ls%taut), &
+                       "lq and the ladder's taut are not held after init (form "//to_string(k)//")")
+            if (allocated(error)) return
+            call check(error, allocated(upd%ls%bt) .and. allocated(upd%w3), "bt exists at init (form "//to_string(k)//")")
+            if (allocated(error)) return
+            call upd%step(f%ints, f%amps, f%l, lnew, la)
+            call check(error, .not. upd%status%has_error() .and. allocated(upd%w3) .and. .not. allocated(upd%ls%taut), &
+                       "a step lends w3 and gives it back (form "//to_string(k)//"): "//upd%status%get_message())
+            if (allocated(error)) return
+            call upd%release()
+         end do
+         call lnew%release()
+      end associate
+   end subroutine test_init_memory
+
+   subroutine test_reserve_bt(error)
+      !! The ladder's bt is reserved against the free memory: a cap one double short refuses by name and allocates
+      !! nothing; without it the same call allocates, and a second call changes nothing
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(trc_rccsd_lscratch_t) :: ls
+      integer(int64) :: need
+
+      call ensure_fixture(1, error)
+      if (allocated(error) .or. .not. fix(1)%supported) return
+      associate (ints => fix(1)%ints)
+         lopts%form = RCCSD_LADDER_ASSEMBLED
+         call ls%init(ints, lopts)
+         call check(error, .not. ls%status%has_error() .and. .not. allocated(ls%bt), "assembled scratch holds no bt")
+         if (allocated(error)) return
+         need = 8_int64*ints%nv*ints%nv*ints%naux
+         call device_memory_set_cap(need - 8_int64)
+         call rccsd_ladder_reserve_bt(ints, ls)
+         call device_memory_set_cap(0_int64)
+         call check(error, ls%status%has_error() .and. .not. allocated(ls%bt) .and. &
+                    index(ls%status%get_message(), "the dressed factor") > 0, "a short cap refuses: "// &
+                    ls%status%get_message())
+         if (allocated(error)) return
+         call rccsd_ladder_reserve_bt(ints, ls)
+         call check(error, .not. ls%status%has_error() .and. allocated(ls%bt), "reserve_bt allocates")
+         if (allocated(error)) return
+         call rccsd_ladder_reserve_bt(ints, ls)
+         call check(error, .not. ls%status%has_error() .and. size(ls%bt, kind=int64) == need/8, "and is idempotent")
+         call ls%release()
+      end associate
+   end subroutine test_reserve_bt
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
