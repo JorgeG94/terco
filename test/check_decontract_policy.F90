@@ -379,10 +379,13 @@ contains
    logical function long_run()
       !! `check_decontract_policy long` (the nightly registration) runs the
       !! larger systems; the pull-request run the smallest that still hold
-      !! each shape.
-      character(len=16) :: a1
+      !! each shape. Any other argument stops the run: a misspelt "long"
+      !! would otherwise run the pull-request set.
+      character(len=32) :: a1
       a1 = ''
-      if (command_argument_count() >= 1) call get_command_argument(1, a1)
+      if (command_argument_count() > 1) error stop "usage: check_decontract_policy [long]"
+      if (command_argument_count() == 1) call get_command_argument(1, a1)
+      if (len_trim(a1) > 0 .and. trim(a1) /= "long") error stop "usage: check_decontract_policy [long]"
       long_run = trim(a1) == "long"
    end function long_run
 

@@ -990,8 +990,11 @@ set_tests_properties(terco/check_mdj_grad_ccpvtz PROPERTIES SKIP_REGULAR_EXPRESS
 # LONG: only the whole (density count, functional) matrix and the rank shares
 # on CH2Cl2 (~35 s of each basis's pull-request time before they moved here).
 # The pull-request run takes the rank shares on H2O2, whose high-l classes
-# (pd, dd) have a single MD chunk, so a chunk or segment taken twice or by no
-# rank there is only caught nightly, on CH2Cl2.
+# (pd, dd) have a single MD chunk by default: a chunk taken twice is still
+# caught there (every rank then takes that one chunk), but a wrong rank stride
+# that leaves a chunk past the first to no rank is not. The _qlen
+# registrations below force several chunks per class to catch that per PR. The
+# exchange segments' share of the rank-share test has not been checked this way.
 foreach(_case 631gs:basis_sets/6-31gs.json ccpvdz:basis_sets/cc-pvdz.json
               ccpvdz_split:basis_sets/cc-pvdz.json,split)
   string(REGEX REPLACE ":.*" "" _tag "${_case}")
@@ -1003,6 +1006,19 @@ foreach(_case 631gs:basis_sets/6-31gs.json ccpvdz:basis_sets/cc-pvdz.json
     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
     LABELS LONG)
 endforeach()
+# The pull-request executables again with the MD ket chunk length forced short
+# (TRC_MDJ_QLEN, trc_mdj's chunk_length), so H2O2's high-l classes have several
+# chunks and the rank-share test sees a chunk past the first that no rank takes.
+# 6-31G* needs 2 kets per chunk and cc-pVDZ 8 to catch a rank stride of
+# nranks+1 there; each run takes about as long as the default one.
+add_test(NAME terco/check_mdj_grad_631gs_qlen COMMAND check_mdj_grad_631gs basis_sets/6-31gs.json)
+set_tests_properties(terco/check_mdj_grad_631gs_qlen PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ_QLEN=2")
+add_test(NAME terco/check_mdj_grad_ccpvdz_qlen COMMAND check_mdj_grad_ccpvdz basis_sets/cc-pvdz.json)
+set_tests_properties(terco/check_mdj_grad_ccpvdz_qlen PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ_QLEN=8")
 
 #
 # The density screen of the two-electron gradient: only the density blocks of

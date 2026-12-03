@@ -80,9 +80,28 @@ contains
                   new_unittest("default route: MD without exchange, by size with it", test_size_rule), &
                  new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares) &
                   ]
-      ! The nightly run takes only what the pull-request run shrinks.
-      if (long_run()) testsuite = [testsuite(5), testsuite(11)]
+      ! The nightly run takes only what the pull-request run shrinks, picked
+      ! by name so that a test added above cannot change the set.
+      if (long_run()) call keep_named(testsuite, [character(len=64) :: &
+                                      "switch on: full gradient equals the fused one", &
+                                      "rank shares of the MD route sum to the whole gradient"])
    end subroutine collect_mdj_grad_tests
+
+   subroutine keep_named(testsuite, names)
+      !! Keep only the tests called names, in the suite's order. A name that
+      !! matches no test stops the run, so renaming a test cannot drop it
+      !! from the nightly set unnoticed.
+      type(unittest_type), allocatable, intent(inout) :: testsuite(:)
+      character(len=*), intent(in) :: names(:)
+      logical, allocatable :: keep(:)
+      integer :: i
+      allocate (keep(size(testsuite)))
+      do i = 1, size(testsuite)
+         keep(i) = any(names == testsuite(i)%name)
+      end do
+      if (count(keep) /= size(names)) error stop "check_mdj_grad: a long-run test name matches no test"
+      testsuite = pack(testsuite, keep)
+   end subroutine keep_named
 
    subroutine test_size_rule(error)
       !! The default's size rule (eri_mdj_grad_pays): a pure functional takes the
@@ -118,12 +137,18 @@ contains
 
    logical function long_run()
       !! An argument "long": only test_full and the rank shares, on CH2Cl2.
+      !! An argument after the basis other than "split" or "long" stops the
+      !! run: a misspelt "long" would otherwise run the pull-request set.
       integer :: i
-      character(len=16) :: a
+      character(len=32) :: a
       long_run = .false.
-      do i = 1, command_argument_count()
+      do i = 2, command_argument_count()
          call get_command_argument(i, a)
-         if (trim(a) == "long") long_run = .true.
+         if (trim(a) == "long") then
+            long_run = .true.
+         else if (trim(a) /= "split") then
+            error stop "usage: check_mdj_grad <basis.json> [split] [long]"
+         end if
       end do
    end function long_run
 
