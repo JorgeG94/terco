@@ -52,6 +52,7 @@ module check_rccsd_vv_stream_suite
    private
    public :: collect_check_rccsd_vv_stream, collect_check_rccsd_vv_stream_env, collect_check_rccsd_vv_shared_env, release_fixture
 
+   real(dp), parameter :: TOL_VTILE_STREAM = 1.0e-14_dp  !! E(T) of the streamed vtile against ijk, absolute (E(T) ~ 3e-3)
    real(dp), parameter :: TOL_ENERGY = 1.0e-14_dp  !! stream on against off, absolute: rccsd_mpi's TOL_ONE_RANK_E
    real(dp), parameter :: TOL_BUILD = 1.0e-12_dp
 #ifdef TRC_DEVICE
@@ -536,7 +537,7 @@ contains
       call rccsd_triples_finish(state, status, topts)
       e0 = state%result%e_t
       call check(error, mapped .and. .not. status%has_error() .and. state%result%has_triples .and. e0 < 0.0_dp .and. &
-                 abs(e_stream - e0) <= 1.0e-14_dp, "(T) runs once (vv|P) is back, and the streamed vtile gave its energy: "// &
+                 abs(e_stream - e0) <= TOL_VTILE_STREAM, "(T) runs once (vv|P) is back, and the streamed vtile gave its energy: "// &
                  status%get_message()//" "//to_string(e_stream - e0, "es9.2"))
       call state%release()
    end subroutine test_unmapped_triples
