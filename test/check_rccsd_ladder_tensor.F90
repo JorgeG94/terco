@@ -18,9 +18,12 @@ module check_rccsd_ladder_tensor_suite
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
    use trc_scf_driver, only: trc_scf_result_t
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_tensor, &
+                               rccsd_ladder_partial, rccsd_ladder_correct, rccsd_ladder_correction_flops, &
                                RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
+   use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_ST_DRESSING, rccsd_steps_gemm_flops
+   use trc_step_table, only: step_table_t
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
@@ -51,7 +54,8 @@ contains
                    new_unittest("direct", test_direct), &
                    new_unittest("half, one contraction", test_half_symmetric), &
                    new_unittest("half, two contractions", test_half_general), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("dressed flops tally", test_dressed_flops)]
    end subroutine collect_check_rccsd_ladder_tensor
 
    subroutine test_assembled(error)
@@ -205,6 +209,99 @@ contains
       call lad%release()
       call ls%release()
    end subroutine test_refusals
+
+   subroutine test_dressed_flops(error)
+      !! The dressing row of the step table. A follower rank runs `rccsd_ladder_partial` and never the correction, so
+      !! bt's GEMM (2 o v^2 naux flops) must be recorded by the partial itself: once per call, none for an empty
+      !! share. On one rank, partial then correct add up to `ls%flops_dressing`, bt's plus the correction's.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+      type(trc_rccsd_inter_t) :: inter
+      type(step_table_t) :: tab
+      integer(int64) :: bt_flops
+
+      call ensure_fixture()
+      if (.not. supported) return
+      opts%form = RCCSD_LADDER_HALF
+      call ls%init(ints, opts)
+      call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+      if (allocated(error)) then
+         call ls%release()
+         return
+      end if
+      call lad%init(ints%no, ints%nv)
+      call inter%init(ints%no, ints%nv)
+      inter%tau = t
+      !$acc update device(inter%tau)
+      call tab%init("t", RCCSD_STEP_NAME)
+      bt_flops = rccsd_steps_gemm_flops(ints%nv, ints%nv*ints%naux, ints%no)
+
+      ! a follower: a non-empty share, partial only
+      ls%d_lo = 1
+      ls%d_hi = max(1, ints%nv/2)
+      call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call check(error, .not. ls%status%has_error(), "partial: "//ls%status%get_message())
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+      call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == bt_flops, &
+                 "a follower's dressing row is bt's GEMM: "//to_string(tab%fl(RCCSD_ST_DRESSING)%get())//" against "// &
+                 to_string(bt_flops))
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+      call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == 2_int64*bt_flops, "bt's flops are added once per call")
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+
+      ! a rank whose share is empty runs no bt
+      call tab%reset()
+      ls%d_lo = 2
+      ls%d_hi = 1
+      call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call check(error, .not. ls%status%has_error(), "an empty share is not refused: "//ls%status%get_message())
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+      call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == 0_int64, "an empty share records no bt flops")
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+
+      ! one rank: partial + correct is the whole dressing
+      call tab%reset()
+      ls%d_lo = 1
+      ls%d_hi = ints%nv
+      call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call rccsd_ladder_correct(ints, amps, inter, lad, ls, la, stab=tab, tau_symmetric=.true.)
+      call check(error, tab%fl(RCCSD_ST_DRESSING)%get() == ls%flops_dressing, &
+                 "partial + correct record ls%flops_dressing: "//to_string(tab%fl(RCCSD_ST_DRESSING)%get())//" against "// &
+                 to_string(ls%flops_dressing))
+      if (allocated(error)) then
+         call cleanup()
+         return
+      end if
+      call check(error, ls%flops_dressing == bt_flops + rccsd_ladder_correction_flops(ints%no, ints%nv), &
+                 "the dressing is bt's GEMM plus the correction's three")
+      call cleanup()
+
+   contains
+
+      subroutine cleanup()
+         call inter%release()
+         call lad%release()
+         call ls%release()
+      end subroutine cleanup
+   end subroutine test_dressed_flops
 
    subroutine refuse_symmetric(error, form, lad)
       !! `tau_symmetric` with a form that has no one-contraction path: refused for that reason, undressed and
