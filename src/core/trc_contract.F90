@@ -39,8 +39,9 @@ module trc_contract
    !! eight-argument limit.) The refusal is also logged as an error, so that a caller who does not
    !! look still leaves a trace.
    !!
-   !! ONE PLAN PER THREAD. `apply` writes `plan%status`, so threads that apply the same contraction
-   !! each need a plan of their own (a copy of a built plan will do: a plan is plain values).
+   !! ONE PLAN PER THREAD. `apply` writes `plan%status`, whose message is allocatable: threads that
+   !! share a plan race on that allocation, so each needs a plan of its own. A copy by assignment of a
+   !! built plan will do. A plan holds no device data.
    !!
    !! HOW. `build` picks, among the layouts a GEMM can read, the one that reorders
    !! the fewest elements:
@@ -127,7 +128,7 @@ module trc_contract
    end type layout_t
 
    type :: trc_contract_plan_t
-      !! One contraction at one set of extents: plain values, no device data. Built by `build`, run by `apply`.
+      !! One contraction at one set of extents: no device data; copy by assignment. Built by `build`, run by `apply`.
       type(error_t) :: status  !! `apply`'s refusal, cleared by every `apply` and `build`
       logical :: ready = .false.
       integer(int64) :: extra_work_limit = EXTRA_WORK_LIMIT
@@ -305,7 +306,7 @@ contains
       at_a = 1
       at_b = at_a
       if (plan%reorders_a) at_b = at_a + plan%order_a%total
-      at_c = 1  ! unused unless C is reordered
+      at_c = 1  ! unused unless C is reordered: `gemm_into` may get it beside work(at_a) and never touches it then
       if (plan%reorders_c) then
          if (plan%reorders_a) at_c = at_c + plan%order_a%total
          if (plan%reorders_b) at_c = at_c + plan%order_b%total
@@ -649,6 +650,9 @@ contains
             arrays = arrays + 1
          end if
          if (trial%batch /= "") then
+            ! no tiebreak on arrays here: for positive extents, where batched layouts that reorder one array and two tie
+            ! on elements, an unbatched or a smaller batched layout reorders no more, so neither of the tied ones is
+            ! chosen (with an extent of 0 the reordered arrays are empty, a tie can stand, and the result is the same)
             if (elements < batched_elements) then
                batched_elements = elements
                batched = trial
