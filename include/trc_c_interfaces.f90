@@ -35,8 +35,10 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_AO_NORM_SHELL = 0
    integer(c_int), parameter :: TRC_AO_NORM_UNIT = 1
    integer(c_int), parameter :: TRC_TIMING_NAME_MAX = 64
+   integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
+   integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 36
+   integer(c_int), parameter :: TRC_ABI_MINOR = 37
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -2230,6 +2232,83 @@ module trc_c_interfaces
          type(c_ptr), value :: handle
          integer(c_int), intent(out) :: niter
       end function trc_iterations
+
+      integer(c_int) function trc_nelec_grid(handle, nelec) bind(c) result(res)
+         !! The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+         !! DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+         !! Hartree-Fock run, which has no grid, and for a result loaded with trc_load_scf from a file.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: nelec
+      end function trc_nelec_grid
+
+      integer(c_int) function trc_scf_history_size(handle, nrows) bind(c) result(res)
+         !! The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+         !! SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: nrows
+      end function trc_scf_history_size
+
+      integer(c_int) function trc_scf_history(handle, nrows, energy, delta_e, rms_density, commutator, mode, flags &
+                                              ) bind(c) result(res)
+         !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+         !! change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
+         !! has none), the largest element of the commutator FDS - SDF, the accelerator that stepped the orbitals
+         !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+         !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+         !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+         !! recomputed.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: nrows
+         real(c_double), intent(out) :: energy(*)
+         real(c_double), intent(out) :: delta_e(*)
+         real(c_double), intent(out) :: rms_density(*)
+         real(c_double), intent(out) :: commutator(*)
+         integer(c_int), intent(out) :: mode(*)
+         integer(c_int), intent(out) :: flags(*)
+      end function trc_scf_history
+
+      integer(c_int) function trc_scf_events(handle, events) bind(c) result(res)
+         !! What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+         !! trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+         !! at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+         !! the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+         !! orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+         !! symmetric run was declined and ran in C1. Flags are 0 or 1.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: events(*)
+      end function trc_scf_events
+
+      integer(c_int) function trc_diagnostics(handle, values) bind(c) result(res)
+         !! Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+         !! (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+         !! build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+         !! RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+         !! builds of the main loop, (8) an effective core potential is attached.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: values(*)
+      end function trc_diagnostics
+
+      integer(c_int) function trc_set_gradient_grid_response(handle, flag) bind(c) result(res)
+         !! Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+         !! differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+         !! never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+         !! pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+         !! RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: flag
+      end function trc_set_gradient_grid_response
 
       integer(c_int) function trc_density(handle, dmat) bind(c) result(res)
          !! (nao, nao, nspin), column-major; restricted holds the total. After a

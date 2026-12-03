@@ -38,8 +38,10 @@ typedef void* trc_handle_t;
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
+#define TRC_SCF_NEVENTS 10
+#define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 36
+#define TRC_ABI_MINOR 37
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1689,6 +1691,58 @@ int trc_energy_parts(trc_handle_t handle, double* e_nuc, double* e_one, double* 
 int trc_converged(trc_handle_t handle, int* flag);
 
 int trc_iterations(trc_handle_t handle, int* niter);
+
+/**
+ * The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+ * DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+ * Hartree-Fock run, which has no grid, and for a result loaded with trc_load_scf from a file.
+ */
+int trc_nelec_grid(trc_handle_t handle, double* nelec);
+
+/**
+ * The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+ * SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+ */
+int trc_scf_history_size(trc_handle_t handle, int* nrows);
+
+/**
+ * The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+ * change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
+ * has none), the largest element of the commutator FDS - SDF, the accelerator that stepped the orbitals
+ * (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+ * 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+ * shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+ * recomputed.
+ */
+int trc_scf_history(trc_handle_t handle, int nrows, double* energy, double* delta_e, double* rms_density, double* commutator, int* mode, int* flags);
+
+/**
+ * What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+ * trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+ * at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+ * the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+ * orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+ * symmetric run was declined and ran in C1. Flags are 0 or 1.
+ */
+int trc_scf_events(trc_handle_t handle, int* events);
+
+/**
+ * Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+ * (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+ * build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+ * RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+ * builds of the main loop, (8) an effective core potential is attached.
+ */
+int trc_diagnostics(trc_handle_t handle, int* values);
+
+/**
+ * Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+ * differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+ * never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+ * pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+ * RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+ */
+int trc_set_gradient_grid_response(trc_handle_t handle, int flag);
 
 /**
  * (nao, nao, nspin), column-major; restricted holds the total. After a

@@ -308,6 +308,7 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
    public :: trc_chelpg_charges
@@ -379,8 +380,16 @@ module trc_capi
                                                       "term yet (the ground-state gradient has one)"
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
    !! root's density has no U_ECP contraction yet.
+   integer(c_int), parameter, public :: TRC_SCF_NEVENTS = 10
+   integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
+   !! trc_diagnostics: the length of its `values` array.
+   !! trc_scf_events: the length of its `events` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 36
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 37
+   !! 1.37: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history and trc_scf_events, new entry points (the
+   !! electron count the DFT grid integrated, the SCF's per-iteration table and the convergence events the
+   !! run decided), and trc_set_gradient_grid_response (Pulay-only Kohn-Sham ground-state gradient, as
+   !! pyscf's). Additive: the default gradient still differentiates the grid.
    !! 1.36: trc_run_tddft and trc_check_tddft accept a --df (density-fitted) reference, solved over the
    !! fit its SCF converged with; the TDDFT trc_run_gradient over --df is refused (not implemented yet), and
    !! trc_run_tddft after the fit was dropped (trc_set_jkfit_*) returns TRC_ERR_STATE.
@@ -630,6 +639,9 @@ module trc_capi
       ! CPKS (RKS). Cleared by invalidate_runs, same as grad_ok.
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: polar_ok = .false.
+      ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
+      ! differentiates the grid (the default), or only the Pulay terms.
+      logical :: grad_grid_response = .true.
       ! `trc_run_scf`'s own DFT grid(s), kept alive (device-resident) for
       ! `trc_run_gradient` to reuse instead of rebuilding -- see
       ! trc_scf_context.F90's `trc_grid_cache_t` and trc_scf_driver.F90's
@@ -5410,6 +5422,7 @@ contains
                                   cx%bb%cmo, cx%bb%eps, cx%opts%eri_thresh, cx%grad, &
                                   func=gfunc, grid_level=cx%opts%grid_level, &
                                   grid_max_pts=cx%opts%grid_max_pts, rho_tol=cx%opts%rho_tol, &
+                                  grid_response=cx%grad_grid_response, &
                                   nlc_grid_level=cx%opts%nlc_grid_level, grid_rotation=reshape(cx%opts%grid_rotation, [3, 3]), &
                                   dfjk=cx%dfjk, aux=cx%jb%b, verbose=cx%opts%verbose, &
                                   grid_cache=cx%kgrid, grid_reuse=greuse, pair_eri_cache=cx%peri, sym=gsym, ecp=cx%ecp)
@@ -5418,6 +5431,7 @@ contains
                                   cx%bb%cmo, cx%bb%eps, scf_settings_eri_thresh_env(cx%opts%eri_thresh), cx%grad, &
                                   func=gfunc, grid_level=cx%opts%grid_level, &
                                   grid_max_pts=cx%opts%grid_max_pts, rho_tol=cx%opts%rho_tol, &
+                                  grid_response=cx%grad_grid_response, &
                                   nlc_grid_level=cx%opts%nlc_grid_level, grid_rotation=reshape(cx%opts%grid_rotation, [3, 3]), &
                                   verbose=cx%opts%verbose, &
                                   grid_cache=cx%kgrid, grid_reuse=greuse, pair_eri_cache=cx%peri, sym=gsym, ecp=cx%ecp)
@@ -7985,6 +7999,155 @@ contains
       niter = int(cx%res%iterations, c_int)
       status = TRC_OK
    end function trc_iterations
+
+   function trc_nelec_grid(handle, nelec) result(status) bind(c, name="trc_nelec_grid")
+      !! The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+      !! DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+      !! Hartree-Fock run, which has no grid, and for a result loaded with trc_load_scf from a file.
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: nelec
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      nelec = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      nelec = real(cx%res%nelec_grid, c_double)
+      status = TRC_OK
+   end function trc_nelec_grid
+
+   function trc_scf_history_size(handle, nrows) result(status) bind(c, name="trc_scf_history_size")
+      !! The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+      !! SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: nrows
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      nrows = 0
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      nrows = int(cx%res%n_history, c_int)
+      status = TRC_OK
+   end function trc_scf_history_size
+
+   function trc_scf_history(handle, nrows, energy, delta_e, rms_density, commutator, mode, flags) result(status) &
+      bind(c, name="trc_scf_history")
+      !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+      !! change from the previous iteration, the RMS change of the density (-1 on a second-order step, which
+      !! has none), the largest element of the commutator FDS - SDF, the accelerator that stepped the orbitals
+      !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+      !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+      !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+      !! recomputed.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nrows
+      real(c_double), intent(out) :: energy(*), delta_e(*), rms_density(*), commutator(*)
+      integer(c_int), intent(out) :: mode(*), flags(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      status = TRC_ERR_BADARG
+      n = cx%res%n_history
+      if (nrows < n) then
+         cx%message = "trc_scf_history: nrows is smaller than trc_scf_history_size"
+         return
+      end if
+      if (n > 0) then
+         energy(1:n) = real(cx%res%hist_energy(1:n), c_double)
+         delta_e(1:n) = real(cx%res%hist_delta_e(1:n), c_double)
+         rms_density(1:n) = real(cx%res%hist_rms_d(1:n), c_double)
+         commutator(1:n) = real(cx%res%hist_commutator(1:n), c_double)
+         mode(1:n) = int(cx%res%hist_mode(1:n), c_int)
+         flags(1:n) = int(cx%res%hist_flags(1:n), c_int)
+      end if
+      status = TRC_OK
+   end function trc_scf_history
+
+   function trc_scf_events(handle, events) result(status) bind(c, name="trc_scf_events")
+      !! What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+      !! trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+      !! at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+      !! the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+      !! orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+      !! symmetric run was declined and ran in C1. Flags are 0 or 1.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: events(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      events(1:TRC_SCF_NEVENTS) = 0_c_int
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      events(1) = int(cx%res%n_increments, c_int)
+      events(2) = int(cx%res%gdm_steps, c_int)
+      events(3) = int(cx%res%gdm_rejected, c_int)
+      events(4) = int(cx%res%gdm_off_aufbau, c_int)
+      events(5) = merge(1_c_int, 0_c_int, cx%res%gdm_declined)
+      events(6) = merge(1_c_int, 0_c_int, cx%res%shift_dropped)
+      events(7) = int(cx%res%soscf_switch, c_int)
+      events(8) = int(cx%res%mom_kept_max, c_int)
+      events(9) = int(cx%res%n_lindep, c_int)
+      events(10) = merge(1_c_int, 0_c_int, cx%res%sym_declined)
+      status = TRC_OK
+   end function trc_scf_events
+
+   function trc_diagnostics(handle, values) result(status) bind(c, name="trc_diagnostics")
+      !! Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+      !! (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+      !! build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+      !! RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+      !! builds of the main loop, (8) an effective core potential is attached.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: values(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      values(1:TRC_NDIAGNOSTICS) = 0_c_int
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      if (allocated(cx%res%grid_w)) values(1) = int(size(cx%res%grid_w), c_int)
+      if (allocated(cx%res%grid_w_nlc)) values(2) = int(size(cx%res%grid_w_nlc), c_int)
+      values(3) = merge(1_c_int, 0_c_int, cx%res%sym_skeleton)
+      values(4) = int(cx%res%sym_atom_orbits, c_int)
+      if (cx%have_aux) values(5) = int(scf_space_nao(cx%ab), c_int)
+      if (cx%jb%b%nao > 0) values(6) = int(scf_space_nao(cx%jb), c_int)
+      values(7) = int(cx%res%timings%n_fock, c_int)
+      values(8) = merge(1_c_int, 0_c_int, cx%ecp%has_ecp)
+      status = TRC_OK
+   end function trc_diagnostics
+
+   function trc_set_gradient_grid_response(handle, flag) result(status) bind(c, name="trc_set_gradient_grid_response")
+      !! Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+      !! differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+      !! never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+      !! pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+      !! RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: flag
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      cx%grad_grid_response = flag /= 0_c_int
+      cx%grad_ok = .false.
+      cx%hess_ok = .false.
+      status = TRC_OK
+   end function trc_set_gradient_grid_response
 
    function trc_density(handle, dmat) result(status) bind(c, name="trc_density")
       !! (nao, nao, nspin), column-major; restricted holds the total. After a
