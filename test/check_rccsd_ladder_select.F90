@@ -76,25 +76,29 @@ contains
 
    subroutine test_requested_batch(error)
       !! The plan `init` allocates has the caller's batches (d_batch is capped at 3 here by the default-integer index:
-      !! 2^31/(2 v^3 + 2 o^2 v)): at 40 GB free, half of it is 20 GB, and the working set is 14.3 GB at d_batch 1,
-      !! 18.9 GB at 2, 23.5 GB at 3 and 8 (capped to 3), and about 31 GB with virtual_batch 200
+      !! 2^31/(2 v^3 + 2 o^2 v)): at 40 GB free, half of it is 20 GB, and the working set is 19.4 GB at d_batch 1,
+      !! 24.0 GB at 2, 28.6 GB at 3 and 8 (capped to 3), and about 36 GB with virtual_batch 200 (each is the
+      !! pre-tile figure plus the 5.1 GB of the tile ctile, v^2 naux untiled, beside the block btd that held bt)
       type(error_type), allocatable, intent(out) :: error
       integer(int64), parameter :: FREE = 40_int64*GB
 
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=0) == RCCSD_LADDER_HALF, &
                  "d_batch 0 (planned): half")
       if (allocated(error)) return
-      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=2) == RCCSD_LADDER_HALF, &
-                 "d_batch 2 (18.9 GB) still fits half of 40 GB")
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=1) == RCCSD_LADDER_HALF, &
+                 "d_batch 1 (19.4 GB) still fits half of 40 GB")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=2) == RCCSD_LADDER_ASSEMBLED, &
+                 "d_batch 2 (24.0 GB) is over half of 40 GB: assembled")
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=3) == RCCSD_LADDER_ASSEMBLED, &
-                 "d_batch 3 (23.5 GB) is over half of 40 GB: assembled")
+                 "d_batch 3 (28.6 GB) is over half of 40 GB: assembled")
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, d_batch=8) == RCCSD_LADDER_ASSEMBLED, &
                  "d_batch 8 (capped to 3): assembled")
       if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(NO, NV, NAUX, 0_int64, FREE, virtual_batch=200) == RCCSD_LADDER_ASSEMBLED, &
-                 "virtual_batch 200 (about 31 GB): assembled")
+                 "virtual_batch 200 (about 36 GB): assembled")
    end subroutine test_requested_batch
 
    subroutine test_tiled(error)

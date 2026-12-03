@@ -182,8 +182,7 @@
 !      its ladder's idle arrays lend, `lend_front(slab=.true.)`), then the ring terms of the rows of the rank's OWN virtuals:
 !      `rccsd_w_wring_rows` forms D and Wvovo for those rows (da and xa, o^2 v nb each; no o^2 v^2 array of W exists) and
 !      `rccsd_slab_ring_rows` adds the ring terms of the rows to S, each at the place S^T has it, so no rank sends another its
-!      columns. The window is before the ladder passes because the row kernels read ints%b_vv, which is the dressed factor bt
-!      between a rank's dressing and its restore (`bt_in_place`), and because da and xa live in lad%h, which the passes zero:
+!      columns. The window is before the ladder passes because da and xa live in lad%h, which the passes zero:
 !      the first rank runs it before `own_share`. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower, or the first
 !      rank made
 !      with `defer_whole`) or W's b2 (the first rank, `whole`), f1 is n1p and p2, w3 are n1 (done with after the slab terms)
@@ -215,7 +214,7 @@
 ! formula: -(5 U + f1 + U + (U - slab)) + U + slab, f1 = max(o, v) o naux doubles; that is -27.6 GB at o = 24, v = 1002,
 ! naux = 2300, 16 ranks (nb = 63; not measured at that size). Where the slab form is refused (the history or the setup, agreed)
 ! `whole_enable` builds what was left out, and the driver the whole `newamps`: the state is then the one a non-deferred `init`
-! gives, and a refusal for memory is agreed like any other. The exchange buffers are lent from its idle `ls%bt` and friends
+! gives, and a refusal for memory is agreed like any other. The exchange buffers are lent from its idle `ls%ctile` and friends
 ! (and taut), and the S^T/DIIS-step slab is `lad%h`. The ladder is planned from the memory the deferred first rank has, as a
 ! follower plans its own.
 ! THE RING ROWS (`slab_window`, any rank): nothing is owned where n1p (f1: max(o, nb) o naux <= o v naux), n1 (p2, w3:
@@ -338,7 +337,7 @@ module trc_rccsd_update
       real(dp), allocatable :: red(:)       !! host: what an allreduce of the partial sums carries
       integer :: donor(4) = 0
       !! (a follower over ranks) where pack1, lq, n1p and lamp live between the partial sums: 0 = an allocation of their own,
-      !! else the idle array of the ladder scratch `lend_front` moves in (1 taut, 2 bt, 3 cbuf, 4 w2, 5 gmat), chosen by size
+      !! else the idle array of the ladder scratch `lend_front` moves in (1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat), chosen by size
       logical :: lent = .false.  !! the donors are lent now (between `lend_front` and `return_front`)
       logical :: slab_t2 = .false.
       !! the new t2 is formed as SLABS owned by the last virtual index (`slab_enable`, trc_rccsd_slab; module header, SLABS):
@@ -1030,14 +1029,14 @@ contains
    end subroutine fail_text
 
    subroutine donor_sizes(this, have)
-      !! The sizes of the arrays that can be lent while they are idle: 1 taut, 2 bt, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat,
+      !! The sizes of the arrays that can be lent while they are idle: 1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat,
       !! 8 cmat of the ladder scratch, 9 the transfer staging (0 where not allocated)
       class(trc_rccsd_update_t), intent(in) :: this
       integer(int64), intent(out) :: have(NDONOR)
 
       have = 0_int64
       if (allocated(this%ls%taut)) have(1) = size(this%ls%taut, kind=int64)
-      if (allocated(this%ls%bt)) have(2) = size(this%ls%bt, kind=int64)
+      if (allocated(this%ls%ctile)) have(2) = size(this%ls%ctile, kind=int64)
       if (allocated(this%ls%cbuf)) have(3) = size(this%ls%cbuf, kind=int64)
       if (allocated(this%ls%w2)) have(4) = size(this%ls%w2, kind=int64)
       if (allocated(this%ls%gmat)) have(5) = size(this%ls%gmat, kind=int64)
@@ -1071,7 +1070,7 @@ contains
    subroutine follower_front_arrays(this, ints, refusal, may_lend)
       !! The arrays of a follower's partial sums that are not borrowed: Woooo's buffer and the T1 sum (small), and, for each
       !! of pack1 (o^2 v ncol), lq (the same), n1p (o v naux) and lamp (o^3 v), an allocation of its own only when no idle
-      !! array of the ladder scratch is big enough to be lent it (`donor`): the idle ones are taut (o^2 v^2), bt (v^2 naux),
+      !! array of the ladder scratch is big enough to be lent it (`donor`): the idle ones are taut (o^2 v^2), ctile (v c_tile naux),
       !! cbuf, w2 and gmat (o^3 v), and the dressing's ovpack, zmat and cmat, dead between the iterations' partial sums and
       !! the ladder passes. The smallest that fits each, the largest need first, each donor lent once (`best_fit`): the big
       !! ones stay free for the slab form's arrays (`slab_enable`).
@@ -1208,7 +1207,7 @@ contains
    end subroutine exch_return
 
    subroutine move_donor(ls, xf, which, tgt, forward)
-      !! forward: the idle array `which` (1 taut, 2 bt, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat, 8 cmat of the ladder scratch,
+      !! forward: the idle array `which` (1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat, 8 cmat of the ladder scratch,
       !! 9 the transfer staging) becomes `tgt`; else back
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_rccsd_xfer_t), intent(inout) :: xf
@@ -1225,9 +1224,9 @@ contains
          end if
       case (2)
          if (forward) then
-            call move_alloc(ls%bt, tgt)
+            call move_alloc(ls%ctile, tgt)
          else
-            call move_alloc(tgt, ls%bt)
+            call move_alloc(tgt, ls%ctile)
          end if
       case (3)
          if (forward) then
@@ -1801,8 +1800,7 @@ contains
       !! What every rank that owns columns forms of S on its own (module header, SLABS), on the first rank and on a follower
       !! alike, before its ladder passes: `slab_terms` (step RCCSD_ST_T2), the rows a of this rank's own virtuals of D and Wvovo
       !! (`rccsd_w_wring_rows`, step RCCSD_ST_W) and the ring terms of those rows added into `t2s` (`rccsd_slab_ring_rows`, step
-      !! RCCSD_ST_RING). Before the passes because the row kernels read ints%b_vv, which `bt_in_place` makes the dressed factor
-      !! between a rank's dressing and its restore, and because lad%h, where da and xa live, is zeroed by the passes. A follower
+      !! RCCSD_ST_RING). Before the passes because lad%h, where da and xa live, is zeroed by the passes. A follower
       !! calls it between `lend_front(slab=.true.)` and `return_front`. A refusal of the rows or the rings is copied into
       !! `status` and clears `ok` (`sub_failed` does not see it). Not collective.
       !! A follower whose scr%lq is its own array (nothing lent) has it overwritten by the window, and refills it from lov at the

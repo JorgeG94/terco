@@ -538,7 +538,7 @@ contains
       if (allocated(error)) return
       call upd%return_front()
       call check(error, .not. upd%lent .and. .not. allocated(upd%scr%pack1) .and. .not. allocated(upd%lamp) .and. &
-                 allocated(upd%ls%taut) .and. allocated(upd%ls%bt) .and. allocated(upd%ls%gmat), "returned: the ladder scratch whole")
+                 allocated(upd%ls%taut) .and. allocated(upd%ls%ctile) .and. allocated(upd%ls%gmat), "returned: the ladder scratch whole")
       if (allocated(error)) return
       ! integrals rebuilt since `init` (another stamp): the lend still pairs with its return and refills nothing
       ints%stamp = ints%stamp + 1

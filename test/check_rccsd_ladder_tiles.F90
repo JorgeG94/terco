@@ -1,0 +1,448 @@
+module check_rccsd_ladder_tiles_suite
+   !!
+   !! The half-form ladder's block / tile / pass loop (src/post_hf/ccsd/trc_rccsd_ladder.F90, `ladder_half`) on water
+   !! cc-pVDZ with cc-pVDZ-RIFIT (frozen core 1, o = 4, v = 19): per block of d_block virtuals d the dressed rows
+   !! `btd`, per tile of c_tile rows c the dressed rows `ctile`, then the passes of the block that meet the tile. Fixed
+   !! pair-symmetric tau, random t1.
+   !!   untiled     with one d block and one c tile (the automatic plan) the ladder is the pre-change one BIT FOR BIT on a
+   !!               host build: the reference here is a private copy of the old whole-bt path (bt = b_vv - t1^T b_ov by one
+   !!               GEMM, then the passes over c = d0..v), for the dressed partial and the undressed ladder, the whole d range
+   !!               (a share d_lo > 1 dresses a part of the rows of b_ov by the strided batched GEMM, which rounds a last bit
+   !!               differently from the old single GEMM: not claimed bitwise, held by the tiled-agreement test and
+   !!               check_rccsd_ladder_tensor's share test)
+   !!               several pass sizes, both tau paths. A device build runs the reference's BLAS on the host
+   !!               against cuBLAS, so there it is held to TOL_BATCH
+   !!   tiled       c_tile in {1, 3, nv} x d_block in {1, 2, whole} agree with the untiled run to TOL_BATCH (a tile only
+   !!               regroups the sum over (c,d)), on both tau paths, dressed and undressed
+   !!   source      the host source (`ls%vv_source`: gather on the host, `update device` in column blocks) is the resident
+   !!               source bit for bit at every plan above
+   !!   planner     the bytes the planner counts are the bytes the scratch allocates, array by array, and no tile or block
+   !!               has more than 2^31 - 1 elements, at the plans above and at v 1002, naux 2300 on 80 GB
+   !!
+   use pic_types, only: dp, int64
+   use pic_strings, only: to_string
+   use pic_blas_interfaces, only: pic_gemm
+   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
+   use trc_scf_driver, only: trc_scf_result_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
+   use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_pp, &
+                               rccsd_ladder_partial, rccsd_ladder_half_plan_options, RCCSD_LADDER_HALF, RCCSD_VV_HOST, &
+                               RCCSD_VV_RESIDENT
+   use trc_linalg, only: trc_linalg_t
+   use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
+   implicit none
+   private
+   public :: collect_check_rccsd_ladder_tiles, release_fixture
+
+   real(dp), parameter :: TOL_BATCH = 1.0e-12_dp  !! any batch size against the default one, max abs: the constant of
+   !! check_rccsd_ladder (TOL_BATCH there)
+   integer(int64), parameter :: INDEX_MAX = int(huge(0), int64)
+
+   logical :: built = .false.
+   logical :: supported = .true.
+   type(trc_basis_t) :: bas, aux
+   type(trc_pairlist_t) :: pl
+   type(trc_rccsd_ints_t) :: ints
+   type(trc_rccsd_amps_t) :: amps
+   type(trc_rccsd_inter_t) :: inter
+   type(trc_linalg_t) :: la
+
+contains
+
+   subroutine collect_check_rccsd_ladder_tiles(testsuite)
+      type(unittest_type), allocatable, intent(out) :: testsuite(:)
+      testsuite = [new_unittest("one block, one tile: the old whole-bt path bit for bit", test_untiled_bitwise), &
+                   new_unittest("tiles and blocks agree with untiled", test_tiled_agree), &
+                   new_unittest("host source is the resident source bit for bit", test_host_source), &
+                   new_unittest("planner bytes are allocated bytes", test_planner_bytes)]
+   end subroutine collect_check_rccsd_ladder_tiles
+
+   subroutine test_untiled_bitwise(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+      real(dp), allocatable :: want(:, :, :, :)
+      real(dp) :: worst, tol
+      integer :: nv, g, dressed, db, dbs(3)
+      logical :: sym
+
+      call ensure_fixture()
+      if (.not. supported) return
+      nv = ints%nv
+      dbs = [nv, 3, 1]
+      tol = 0.0_dp
+#ifdef TRC_DEVICE
+      tol = TOL_BATCH
+#endif
+      call lad%init(ints%no, nv)
+      opts%form = RCCSD_LADDER_HALF
+      do g = 1, 2
+         sym = g == 1
+         do dressed = 0, 1
+            do db = 1, size(dbs)
+                  opts%d_batch = dbs(db)
+                  call ls%init(ints, opts)
+                  call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+                  if (allocated(error)) return
+                  if (dressed == 1) then
+                     call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
+                  else
+                     call rccsd_ladder_pp(ints, inter, lad, ls, la, sym)
+                  end if
+                  call check(error, .not. ls%status%has_error(), "ladder: "//ls%status%get_message())
+                  if (allocated(error)) return
+                  call lad%pull()
+                  call old_path(dressed == 1, sym, 1, nv, opts%d_batch, want)
+                  worst = maxval(abs(lad%h - want))
+                  call check(error, worst <= tol, "untiled against the old whole-bt path: "// &
+                             merge("dressed  ", "undressed", dressed == 1)//", sym "//to_string(sym)//", d_batch "// &
+                             to_string(opts%d_batch)//": max abs difference "//to_string(worst, "es9.2"))
+                  call ls%release()
+                  if (allocated(error)) return
+               end do
+            end do
+         end do
+      call lad%release()
+   end subroutine test_untiled_bitwise
+
+   subroutine old_path(dressed, sym, d_lo, d_hi, d_batch, h)
+      !! The half form as it was before the tiles, written out here on host arrays: bt by ONE GEMM over all of
+      !! (c,P) (a copy of b_vv, then bt = b_vv - t1^T b_ov), then per pass of d = d0.. the whole row range c = d0..v by one
+      !! GEMM, its c >= d columns re-sorted with their weight into W2, tau gathered on the same columns and contracted by
+      !! one GEMM (two for a general tau), and h from N (and N') at the end. The pass size is `half_pass_size` of the ladder
+      !! module for c_tile = v.
+      logical, intent(in) :: dressed, sym
+      integer, intent(in) :: d_lo, d_hi, d_batch
+      real(dp), allocatable, intent(out) :: h(:, :, :, :)
+
+      real(dp), allocatable :: bt(:, :), bt2(:, :), bov2(:, :), cb(:, :), w2(:, :), taus(:, :), taus2(:, :)
+      real(dp), allocatable :: nacc(:, :), nprime(:, :), hh(:, :)
+      integer :: no, nv, naux, no2, nv2, d0, nd, nvc, nct, ncol, col, a, b, c, d, i, j, cap
+
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      no2 = no*no
+      nv2 = nv*nv
+      allocate (bt(nv2, naux))
+      bt = ints%b_vv
+      if (dressed) then
+         bt2 = reshape(bt, [nv, nv*naux])
+         bov2 = reshape(ints%b_ov, [no, nv*naux])
+         call pic_gemm(amps%t1, bov2, bt2, "T", "N", -1.0_dp, 1.0_dp)
+         bt = reshape(bt2, [nv2, naux])
+      end if
+      allocate (nacc(no2, nv2), nprime(no2, nv2), hh(no2, nv2))
+      nacc = 0.0_dp
+      nprime = 0.0_dp
+      hh = 0.0_dp
+      cap = d_batch*nv - (d_batch*(d_batch - 1))/2
+      d0 = d_lo
+      do while (d0 <= d_hi)
+         nvc = nv - d0 + 1
+         nct = nvc
+         nd = min(nvc, (nv*d_batch)/nct)
+         ! half_pass_size of the module: a pass from d0 holds no more columns than the first pass of the plan
+         do while (nd > 1 .and. nd*nvc - (nd*(nd - 1))/2 > cap)
+            nd = nd - 1
+         end do
+         nd = max(nd, 1)
+         nd = min(nd, d_hi - d0 + 1)
+         ncol = nd*nct - (nd*(nd - 1))/2
+         allocate (cb(nv*nct, nv*nd), w2(nv2, ncol), taus(no2, ncol), taus2(no2, ncol))
+         call pic_gemm(bt(1 + nv*(d0 - 1):nv2, :), bt(1 + nv*(d0 - 1):nv*(d0 - 1 + nd), :), cb, "N", "T", 1.0_dp, 0.0_dp)
+         col = 0
+         do d = d0, d0 + nd - 1
+            do c = d, nv
+               col = col + 1
+               do b = 1, nv
+                  do a = 1, nv
+                     w2(a + nv*(b - 1), col) = cb(a + nv*(c - d0), b + nv*(d - d0))
+                  end do
+               end do
+               if (c == d) w2(:, col) = 0.5_dp*w2(:, col)
+               do j = 1, no
+                  do i = 1, no
+                     if (sym) then
+                        taus(i + no*(j - 1), col) = 0.5_dp*(tau_at(i, j, c, d) + tau_at(j, i, d, c))
+                     else
+                        taus(i + no*(j - 1), col) = tau_at(i, j, c, d)
+                        taus2(i + no*(j - 1), col) = tau_at(i, j, d, c)
+                     end if
+                  end do
+               end do
+            end do
+         end do
+         if (sym) then
+            call pic_gemm(taus, w2, nacc, "N", "T", 1.0_dp, 1.0_dp)
+         else
+            call pic_gemm(taus, w2, hh, "N", "T", 1.0_dp, 1.0_dp)
+            call pic_gemm(taus2, w2, nprime, "N", "T", 1.0_dp, 1.0_dp)
+         end if
+         deallocate (cb, w2, taus, taus2)
+         d0 = d0 + nd
+      end do
+      allocate (h(no, no, nv, nv))
+      h = 0.0_dp
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  if (sym) then
+                     h(i, j, a, b) = nacc(i + no*(j - 1), a + nv*(b - 1)) + nacc(j + no*(i - 1), b + nv*(a - 1))
+                  else
+                     h(i, j, a, b) = hh(i + no*(j - 1), a + nv*(b - 1)) + nprime(i + no*(j - 1), b + nv*(a - 1))
+                  end if
+               end do
+            end do
+         end do
+      end do
+   end subroutine old_path
+
+   function tau_at(i, j, c, d) result(v)
+      integer, intent(in) :: i, j, c, d
+      real(dp) :: v
+
+      v = inter%tau(i, j, c, d)
+   end function tau_at
+
+   subroutine run_plan(opts, d_lo, d_hi, sym, dressed, source, h)
+      !! One ladder (dressed partial or undressed) at the plan in `opts`, its result on the host
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer, intent(in) :: d_lo, d_hi, source
+      logical, intent(in) :: sym, dressed
+      real(dp), allocatable, intent(out) :: h(:, :, :, :)
+
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+
+      call ls%init(ints, opts)
+      if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: scratch: "//ls%status%get_message()
+      ls%d_lo = d_lo
+      ls%d_hi = d_hi
+      ls%vv_source = source
+      call lad%init(ints%no, ints%nv)
+      if (dressed) then
+         call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=sym)
+      else
+         call rccsd_ladder_pp(ints, inter, lad, ls, la, sym)
+      end if
+      if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: ladder: "//ls%status%get_message()
+      call lad%pull()
+      h = lad%h
+      call lad%release()
+      call ls%release()
+   end subroutine run_plan
+
+   subroutine test_tiled_agree(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      real(dp), allocatable :: want(:, :, :, :), got(:, :, :, :)
+      integer :: nv, tiles(3), blocks(3), k, m, g, dressed, r, lo(2), hi(2), dbat
+      real(dp) :: worst
+
+      call ensure_fixture()
+      if (.not. supported) return
+      nv = ints%nv
+      tiles = [1, 3, nv]
+      blocks = [1, 2, 0]
+      lo = [1, 3]
+      hi = [nv, nv - 2]
+      opts%form = RCCSD_LADDER_HALF
+      do dbat = 0, 2, 2
+         opts%d_batch = dbat
+         do g = 1, 2
+            do dressed = 0, 1
+               do r = 1, 2
+                  if (dressed == 0 .and. r == 2) cycle
+                  opts%c_tile = nv
+                  opts%d_block = 0
+                  call run_plan(opts, lo(r), hi(r), g == 1, dressed == 1, RCCSD_VV_RESIDENT, want)
+                  call check(error, maxval(abs(want)) > 1.0e-3_dp, "the ladder is not trivially small")
+                  if (allocated(error)) return
+                  do k = 1, size(tiles)
+                     do m = 1, size(blocks)
+                        opts%c_tile = tiles(k)
+                        opts%d_block = blocks(m)
+                        call run_plan(opts, lo(r), hi(r), g == 1, dressed == 1, RCCSD_VV_RESIDENT, got)
+                        worst = maxval(abs(got - want))
+                        call check(error, worst < TOL_BATCH, "c_tile "//to_string(tiles(k))//", d_block "// &
+                                   to_string(blocks(m))//", d_batch "//to_string(dbat)//", sym "//to_string(g == 1)// &
+                                   ", dressed "//to_string(dressed == 1)//", d "//to_string(lo(r))//".."// &
+                                   to_string(hi(r))//": max abs difference to untiled "//to_string(worst, "es9.2"))
+                        if (allocated(error)) return
+                     end do
+                  end do
+               end do
+            end do
+         end do
+      end do
+   end subroutine test_tiled_agree
+
+   subroutine test_host_source(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      real(dp), allocatable :: want(:, :, :, :), got(:, :, :, :)
+      integer :: nv, tiles(3), blocks(3), k, m, g, dressed
+      real(dp) :: worst
+
+      call ensure_fixture()
+      if (.not. supported) return
+      nv = ints%nv
+      tiles = [1, 3, nv]
+      blocks = [1, 2, 0]
+      opts%form = RCCSD_LADDER_HALF
+      opts%d_batch = 2
+      do g = 1, 2
+         do dressed = 0, 1
+            do k = 1, size(tiles)
+               do m = 1, size(blocks)
+                  opts%c_tile = tiles(k)
+                  opts%d_block = blocks(m)
+                  call run_plan(opts, 1, nv, g == 1, dressed == 1, RCCSD_VV_RESIDENT, want)
+                  call run_plan(opts, 1, nv, g == 1, dressed == 1, RCCSD_VV_HOST, got)
+                  worst = maxval(abs(got - want))
+                  call check(error, worst == 0.0_dp, "host source, c_tile "//to_string(tiles(k))//", d_block "// &
+                             to_string(blocks(m))//", sym "//to_string(g == 1)//", dressed "//to_string(dressed == 1)// &
+                             ": max abs difference to the resident source "//to_string(worst, "es9.2"))
+                  if (allocated(error)) return
+               end do
+            end do
+         end do
+      end do
+   end subroutine test_host_source
+
+   subroutine test_planner_bytes(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      integer(int64) :: held, nv8
+      integer :: nv, tiles(3), blocks(3), k, m, ct, db, dblk
+
+      call ensure_fixture()
+      if (.not. supported) return
+      nv = ints%nv
+      tiles = [1, 3, 0]
+      blocks = [1, 2, 0]
+      opts%form = RCCSD_LADDER_HALF
+      opts%d_batch = 2
+      do k = 1, size(tiles)
+         do m = 1, size(blocks)
+            opts%c_tile = tiles(k)
+            opts%d_block = blocks(m)
+            call ls%init(ints, opts)
+            call check(error, .not. ls%status%has_error(), "scratch: "//ls%status%get_message())
+            if (allocated(error)) return
+            held = 8_int64*(size(ls%taut, kind=int64) + size(ls%ovpack, kind=int64) + size(ls%zmat, kind=int64) + &
+                            size(ls%cmat, kind=int64) + size(ls%cbuf, kind=int64) + size(ls%w2, kind=int64) + &
+                            size(ls%taus, kind=int64) + size(ls%taus2, kind=int64) + size(ls%ctile, kind=int64) + &
+                            size(ls%btd, kind=int64) + size(ls%ovovp, kind=int64) + size(ls%ymat, kind=int64) + &
+                            size(ls%gmat, kind=int64))
+            call check(error, held == ls%bytes, "c_tile "//to_string(tiles(k))//", d_block "//to_string(blocks(m))// &
+                       ": the planner counts "//to_string(ls%bytes)//" bytes, the arrays hold "//to_string(held))
+            if (allocated(error)) return
+            nv8 = nv
+            call check(error, size(ls%ctile, kind=int64) == nv8*ls%c_tile*ls%naux .and. &
+                       size(ls%btd, kind=int64) == nv8*ls%d_block*ls%naux, "ctile is v c_tile naux and btd v d_block naux")
+            if (allocated(error)) return
+            call check(error, ls%d_block == merge(blocks(m), nv, blocks(m) > 0) .and. &
+                       ls%c_tile == merge(tiles(k), nv, tiles(k) > 0), "the plan is the caller's, else the whole range")
+            if (allocated(error)) return
+            call ls%release()
+         end do
+      end do
+      ! the index cap: at v 1002, naux 2300 neither buffer has more than 2^31 - 1 elements, whatever the tile asked for
+      opts = trc_rccsd_ladder_options_t()
+      opts%form = RCCSD_LADDER_HALF
+      call rccsd_ladder_half_plan_options(28, 1002, 2300, opts, 80_int64*1000000000_int64, ct, db, dblk)
+      call check(error, int(ct, int64)*1002*2300 <= INDEX_MAX .and. int(dblk, int64)*1002*2300 <= INDEX_MAX .and. &
+                 ct >= 1 .and. dblk >= 1 .and. dblk < 1002, "v 1002, naux 2300: tile "//to_string(ct)//" and block "// &
+                 to_string(dblk)//" rows are cut to an index")
+      if (allocated(error)) return
+      opts%c_tile = 1002
+      opts%d_block = 1002
+      call rccsd_ladder_half_plan_options(28, 1002, 2300, opts, 80_int64*1000000000_int64, ct, db, dblk)
+      call check(error, int(ct, int64)*1002*2300 <= INDEX_MAX .and. int(dblk, int64)*1002*2300 <= INDEX_MAX, &
+                 "a caller's whole tile and block are cut to an index too: "//to_string(ct)//", "//to_string(dblk))
+   end subroutine test_planner_bytes
+
+   subroutine ensure_fixture()
+      type(trc_scf_result_t) :: res
+      type(trc_rccsd_ints_options_t) :: bopts
+      integer, allocatable :: zint(:), seed(:)
+      integer :: nocc, nseed, dev, no, nv, a, b, i, j
+      real(dp), allocatable :: t0(:, :, :, :)
+
+      if (built) return
+      built = .true.
+      dev = trc_bind_device(0)
+      call load_molecule(1, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) then
+         print "(a)", "SKIP check_rccsd_ladder_tiles: this build's density-fitting kernels stop below the RIFIT shells"
+         return
+      end if
+      call run_scf(bas, nocc, res)
+      call la%init(2)
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(1)
+      call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+      if (ints%status%has_error()) error stop "check_rccsd_ladder_tiles: build: "//ints%status%get_message()
+      no = ints%no
+      nv = ints%nv
+      call random_seed(size=nseed)
+      allocate (seed(nseed))
+      seed = 20261203
+      call random_seed(put=seed)
+      allocate (t0(no, no, nv, nv))
+      call random_number(t0)
+      t0 = t0 - 0.5_dp
+      call inter%init(no, nv)
+      ! pair-symmetric tau(i,j,a,b) = tau(j,i,b,a), as every production tau is
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  inter%tau(i, j, a, b) = 0.5_dp*(t0(i, j, a, b) + t0(j, i, b, a))
+               end do
+            end do
+         end do
+      end do
+      !$acc update device(inter%tau)
+      call amps%init(no, nv)
+      call random_number(amps%t1)
+      amps%t1 = 0.2_dp*(amps%t1 - 0.5_dp)
+      call amps%push()
+   end subroutine ensure_fixture
+
+   subroutine release_fixture()
+      ! every release below is safe on what was never built
+      call inter%release()
+      call amps%release()
+      call ints%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine release_fixture
+
+end module check_rccsd_ladder_tiles_suite
+
+program check_rccsd_ladder_tiles
+   use, intrinsic :: iso_fortran_env, only: error_unit
+   use testdrive, only: run_testsuite
+   use check_rccsd_ladder_tiles_suite, only: collect_check_rccsd_ladder_tiles, release_fixture
+   implicit none
+   integer :: stat
+
+   stat = 0
+   call run_testsuite(collect_check_rccsd_ladder_tiles, error_unit, stat, parallel=.false.)
+   call release_fixture()
+   if (stat > 0) then
+      write (error_unit, "(i0, a)") stat, " test(s) failed"
+      error stop 1
+   end if
+end program check_rccsd_ladder_tiles

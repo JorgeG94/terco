@@ -322,14 +322,16 @@ contains
                              one_t1, one_t2, refs, good)
          if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the d_batch 2 case"
          ok = ok .and. good
-         ! bt formed in place of every rank's device copy of b_vv and restored after its passes (trc_rccsd_ladder,
-         ! `bt_in_place`): the same energies, and the (T), which reads b_vv after the iterations, the same too
-         opts%ladder%bt_in_place = 1
-         call run_over_ranks(comm, label//"bt in place, ", bas, aux, pl, cmo, res%eps(:, 1), opts, topts, la, single, &
+         ! every rank's d range cut in blocks of 2 d and its rows c in tiles of 3 (trc_rccsd_ladder, `d_block`, `c_tile`):
+         ! the same energies, and the (T), which reads b_vv after the iterations, the same too
+         opts%ladder%d_block = 2
+         opts%ladder%c_tile = 3
+         call run_over_ranks(comm, label//"d_block 2, c_tile 3, ", bas, aux, pl, cmo, res%eps(:, 1), opts, topts, la, single, &
                              one_t1, one_t2, refs, good)
-         if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the bt in place case"
+         if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the d_block 2, c_tile 3 case"
          ok = ok .and. good
-         opts%ladder%bt_in_place = 0
+         opts%ladder%d_block = 0
+         opts%ladder%c_tile = 0
       end if
       ! the virtual-tiled (T): the tiles of virtuals dealt to the ranks, E(T) against the ijk single-rank number at the
       ! same tolerance as above; then the last rank's device holds only a width-2 plan, so the width the ranks agree on
@@ -757,7 +759,7 @@ contains
       clean = .not. allocated(upd%t2s) .and. .not. allocated(upd%ex%sbuf) .and. .not. allocated(upd%ex%rbuf) .and. &
               .not. allocated(upd%rows_f1) .and. .not. allocated(upd%rows_p2) .and. .not. allocated(upd%rows_da) .and. &
               .not. allocated(upd%vv_rows) .and. .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
-              allocated(upd%ls%bt) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
+              allocated(upd%ls%ctile) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
       if (first .and. .not. upd%whole) then
          clean = clean .and. allocated(upd%scr%pack1) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%ws%b2) .and. &
@@ -1054,9 +1056,8 @@ contains
       no = state%ints%no
       nv = state%ints%nv
       lopts%form = RCCSD_LADDER_HALF
-      ! with bt in place b_vv IS the dressed factor between a rank's dressing and its restore: a slab window that ran inside that
-      ! stretch would read it and the second iteration would differ
-      if (bt) lopts%bt_in_place = 1
+      ! a ladder cut in blocks and tiles: the slab window must read b_vv whatever the ladder does with its own copies
+      if (bt) lopts%d_block = 2
       allocate (lo(n), hi(n))
       call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=lend, defer_whole=defer)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
@@ -1113,7 +1114,7 @@ contains
       end if
       good = all_ranks(comm, good)
       call allreduce(comm, gap, op=MPI_MAX)
-      if (rank == 0) print "(a,l1,a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, bt in place ", bt, ", lend ", lend, &
+      if (rank == 0) print "(a,l1,a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, d_block 2 ", bt, ", lend ", lend, &
          ", ", n, " ranks: max |t2 - the whole update's| ", gap(1), " then ", gap(2), ", both within 1e-13: ", good
       ok = ok .and. good
       call upd%release()
@@ -1182,7 +1183,7 @@ contains
       good = anyone .and. index(text, "rank 0: trc_rccsd_w: the W scratch") == 1
       if (rank == 0) good = good .and. .not. wok .and. upd%stamp == 0 .and. .not. allocated(upd%scr%lov) .and. &
                             .not. allocated(upd%w%woooo) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%ls%taut) .and. &
-                            .not. allocated(upd%ls%bt) .and. .not. allocated(upd%lad%h) .and. .not. allocated(upd%inter%tau)
+                            .not. allocated(upd%ls%ctile) .and. .not. allocated(upd%lad%h) .and. .not. allocated(upd%inter%tau)
       good = all_ranks(comm, good)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, whole_enable under that cap refuses on rank 0 with everything freed, and every "// &
          "rank hears its reason: ", good

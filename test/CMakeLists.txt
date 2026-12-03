@@ -217,6 +217,14 @@ terco_add_check(check_rccsd_ladder_tensor check_rccsd_ladder_tensor.F90 NEEDS_BA
 target_link_libraries(check_rccsd_ladder_tensor PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ladder_tensor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The half-form ladder's block / tile / pass loop (trc_rccsd_ladder `ladder_half`): one block and one tile is the pre-tile
+# whole-bt path bit for bit on a host build (a private copy of it is the reference), c_tile x d_block plans agree with the
+# untiled run to the batch tolerance, the host tile source is the resident one bit for bit, and the planner's bytes are
+# the allocated bytes. No reference file.
+terco_add_check(check_rccsd_ladder_tiles check_rccsd_ladder_tiles.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_ladder_tiles PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_ladder_tiles PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
 # form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
 terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)
@@ -255,12 +263,6 @@ set_tests_properties(terco/check_rccsd_slab PROPERTIES SKIP_REGULAR_EXPRESSION "
 terco_add_check(check_rccsd_ring check_rccsd_ring.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_ring PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ring PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
-
-# The half-form ladder with bt formed in place of the device copy of b_vv (trc_rccsd_ladder_options_t%bt_in_place,
-# src/post_hf/ccsd/trc_rccsd_ladder.F90): the same ladder as on a bt of its own, and b_vv restored bit for bit.
-terco_add_check(check_rccsd_bt check_rccsd_bt.F90 NEEDS_BASIS)
-target_link_libraries(check_rccsd_bt PRIVATE test-drive::test-drive terco_rccsd_test_support)
-set_tests_properties(terco/check_rccsd_bt PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 # The raw rows of b_vv of a rank's own virtuals (`rccsd_ints_keep_rows`) and the slab form's readers that moved onto them (the
 # rows of D and Wvovo, the T1 partials, the b_vv terms of Lvv and N1): bit for bit and against the whole-b_vv path, k ranks in one
