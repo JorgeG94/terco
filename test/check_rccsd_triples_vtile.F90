@@ -34,7 +34,7 @@ module check_rccsd_triples_vtile_suite
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t, &
                                       rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_tile_deal, &
-                                      rccsd_triples_vtile_canonical
+                                      rccsd_triples_vtile_canonical, rccsd_triples_vtile_streamed
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_pblock, rccsd_vvtile_pblock_cols
@@ -77,7 +77,10 @@ contains
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
                   new_unittest("tiles dealt to parts: the sum of the parts is the one-part E(T), bitwise", parts_deal), &
                   new_unittest("device memory cap between vtile and ijk", memory_cap), &
-                  new_unittest("(vv|P) readers: row tiles and column blocks, private array and open store", vv_readers) &
+                  new_unittest("(vv|P) readers: row tiles and column blocks, private array and open store", vv_readers), &
+                  new_unittest("streamed (vv|P) route equals the resident one: widths, P blocks, private array and store", &
+                               streamed_route), &
+                  new_unittest("streamed route: plan bytes are the scratch, bytes sent, refusals", streamed_plan) &
                   ]
    end subroutine collect_check_rccsd_triples_vtile
 
@@ -589,6 +592,224 @@ contains
                  ", open store "//yn(ok_store)//", block width rule "//yn(ok_cols))
       call rccsd_vvstore_close(store)
    end subroutine vv_readers
+
+   subroutine unmap_to_host(ints)
+      !! The state a run leaves after slab-form iterations: the private b_vv stays on the host and is off the device
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+
+      !$acc exit data delete(ints%b_vv)
+      ints%vv_mapped = .false.
+      ints%vv_why = "test: taken off the device"
+   end subroutine unmap_to_host
+
+   subroutine move_to_store(ints)
+      !! The state a run leaves with the node's window open: (vv|P) only in the store, no private array, off the device
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+
+      call unmap_to_host(ints)
+      call rccsd_vvstore_open(ints%vv_store, ensure_comm(), ints%nv, ints%naux)
+      call rccsd_vvstore_scatter(ints%vv_store, ints%nv, 1, 1, ints%naux, ints%b_vv)
+      call rccsd_vvstore_sync(ints%vv_store)
+      deallocate (ints%b_vv)
+   end subroutine move_to_store
+
+   subroutine streamed_route(error)
+      !! o = 3, nv = 24, naux = 27: E(T) of the streamed route against the resident route at widths 1, 2, 7, nv - 1 and nv, with
+      !! the P block of the Y send forced to 1, 7 (a short last block: 27 = 3 x 7 + 6) and naux columns, with the host source
+      !! the private array (off the device) and the open store; and the forced stream with the array still mapped. On the host
+      !! build `update device` does nothing, so what the GEMMs read is the staging arrays: a wrong gather changes E(T)
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NVV = 24
+      integer, parameter :: WIDTHS(5) = [1, 2, 7, NVV - 1, NVV]
+      integer, parameter :: BLOCKS(3) = [1, 7, NVV + 3]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
+      type(error_t) :: status
+      real(dp) :: e_res(5), e_str, worst_priv, worst_store, worst_forced, e_ref
+      integer(int64) :: seed
+      integer :: iw, ib
+      logical :: routes, mapped_kept
+
+      seed = 97531246_int64
+      call random_problem(3, NVV, seed, ints, amps)
+      ! amplitudes of a physical size (E(T) ~ 1e-3, not -27): the file's absolute tolerance for another tile is then about
+      ! 1e-13 of E(T), as in the molecule cases, and a P-block GEMM that the BLAS rounds differently (1 ulp) is not mistaken
+      ! for a wrong gather
+      amps%t1 = 0.01_dp*amps%t1
+      amps%t2 = 0.01_dp*amps%t2
+      call amps%push()
+      call rccsd_triples_reference(ints, amps, e_ref, status)
+      routes = .true.
+      do iw = 1, 5
+         o = trc_rccsd_triples_dev_options_t()
+         o%virtual_tile = WIDTHS(iw)
+         routes = routes .and. .not. rccsd_triples_vtile_streamed(ints, o)
+         call rccsd_triples_vtile_run(ints, amps, e_res(iw), status, o)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+      end do
+      ! the forced stream with b_vv mapped: the same numbers, the mapped array stays mapped
+      worst_forced = 0.0_dp
+      do iw = 1, 5
+         o = trc_rccsd_triples_dev_options_t()
+         o%virtual_tile = WIDTHS(iw)
+         o%vv_stream = 1
+         o%vv_pblock = 7
+         routes = routes .and. rccsd_triples_vtile_streamed(ints, o)
+         call rccsd_triples_vtile_run(ints, amps, e_str, status, o)
+         if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+         worst_forced = max(worst_forced, abs(e_str - e_res(iw)))
+      end do
+      mapped_kept = ints%vv_mapped .and. allocated(ints%b_vv)
+      ! the private host array, off the device: streamed whatever the option says unless it forces the resident route
+      call unmap_to_host(ints)
+      worst_priv = 0.0_dp
+      do iw = 1, 5
+         do ib = 1, 3
+            o = trc_rccsd_triples_dev_options_t()
+            o%virtual_tile = WIDTHS(iw)
+            o%vv_pblock = BLOCKS(ib)
+            routes = routes .and. rccsd_triples_vtile_streamed(ints, o)
+            call rccsd_triples_vtile_run(ints, amps, e_str, status, o)
+            if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+            worst_priv = max(worst_priv, abs(e_str - e_res(iw)))
+         end do
+      end do
+      call move_to_store(ints)
+      worst_store = 0.0_dp
+      do iw = 1, 5
+         do ib = 1, 3
+            o = trc_rccsd_triples_dev_options_t()
+            o%virtual_tile = WIDTHS(iw)
+            o%vv_pblock = BLOCKS(ib)
+            routes = routes .and. rccsd_triples_vtile_streamed(ints, o)
+            call rccsd_triples_vtile_run(ints, amps, e_str, status, o, stats)
+            if (status%has_error()) error stop "check_rccsd_triples_vtile: "//status%get_message()
+            worst_store = max(worst_store, abs(e_str - e_res(iw)))
+         end do
+      end do
+      routes = routes .and. .not. allocated(ints%b_vv) .and. ints%vv_store%is_open()
+      call amps%release()
+      call ints%release()
+      call check(error, routes .and. mapped_kept .and. worst_priv <= TOL_IJK_TILE .and. worst_store <= TOL_IJK_TILE .and. &
+                 worst_forced <= TOL_IJK_TILE .and. abs(e_ref) > 1.0e-6_dp .and. abs(e_res(1) - e_ref) < TOL_DEV_REL*abs(e_ref), &
+                 "streamed vs resident E(T): private array "//to_string(worst_priv, "es9.2")//", open store "// &
+                 to_string(worst_store, "es9.2")//", forced with the array mapped "//to_string(worst_forced, "es9.2")// &
+                 " (mapped array kept "//yn(mapped_kept)//", routes as expected "//yn(routes)//"), resident "// &
+                 to_string(e_res(1), "f20.14")//" reference "//to_string(e_ref, "f20.14"))
+   end subroutine streamed_route
+
+   function scratch_bytes(ts) result(bytes)
+      !! The bytes of every array of the scratch that is on the device
+      type(trc_rccsd_triples_vtile_scratch_t), intent(in) :: ts
+      integer(int64) :: bytes
+
+      bytes = 8_int64*(size(ts%tvb, kind=int64) + size(ts%bo, kind=int64) + size(ts%ya, kind=int64) + &
+                       size(ts%sl, kind=int64) + size(ts%stg, kind=int64) + size(ts%q, kind=int64) + &
+                       size(ts%part, kind=int64) + size(ts%vm, kind=int64) + size(ts%vt, kind=int64) + &
+                       size(ts%col, kind=int64) + size(ts%etrip, kind=int64)) + &
+              4_int64*(size(ts%trip, kind=int64) + size(ts%amap, kind=int64))
+      if (allocated(ts%ysrc)) bytes = bytes + 8_int64*size(ts%ysrc, kind=int64)
+      if (allocated(ts%rsrc)) bytes = bytes + 8_int64*size(ts%rsrc, kind=int64)
+   end function scratch_bytes
+
+   subroutine streamed_plan(error)
+      !! The planner for the streamed route: plan bytes equal the bytes the scratch allocates (so they are an upper bound),
+      !! the staging adds exactly 8 nv^2 pb + 8 nv m naux over the resident plan, a budget that holds the resident plan and not
+      !! the staging refuses the streamed route and not the resident one, the bytes sent in a run are Y once per tile plus the
+      !! rows of both layouts, and the route that cannot be taken is refused: resident with (vv|P) off the device, any route
+      !! with no (vv|P) at all
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NVV = 24
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_vtile_scratch_t) :: tr, ts
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(trc_linalg_t) :: la
+      type(error_t) :: status
+      integer(int64) :: seed, plan_r, plan_s, expect_sent, want_extra
+      integer :: m, pb, it, c0, c1, nl, mm, nt
+      real(dp) :: e_t
+      logical :: equal_r, equal_s, extra_ok, budget_ok, sent_ok, refused_ok, nonevv_ok, exact_ok
+
+      seed = 11223344_int64
+      call random_problem(3, NVV, seed, ints, amps)
+      call la%init(1)
+      m = 5
+      pb = 7
+      ! resident
+      o%virtual_tile = m
+      call tr%init(ints, o)
+      plan_r = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, tr%ncap)
+      equal_r = .not. tr%status%has_error() .and. tr%bytes == plan_r .and. scratch_bytes(tr) <= plan_r .and. &
+                scratch_bytes(tr) == tr%bytes .and. .not. tr%streamed
+      ! streamed
+      o%vv_stream = 1
+      o%vv_pblock = pb
+      call ts%init(ints, o)
+      plan_s = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, ts%ncap, pb)
+      want_extra = 8_int64*(int(NVV, int64)*NVV*pb + int(NVV, int64)*m*ints%naux)
+      equal_s = .not. ts%status%has_error() .and. ts%streamed .and. ts%bytes == plan_s .and. scratch_bytes(ts) <= plan_s .and. &
+                scratch_bytes(ts) == ts%bytes .and. size(ts%ysrc, 2) == pb .and. size(ts%rsrc, kind=int64) == &
+                int(NVV, int64)*m*ints%naux
+      extra_ok = plan_s - plan_r == want_extra .and. want_extra > 0
+      ! bytes sent: per tile Y (all of (vv|P)), the rows of C once, and the rows of L
+      call rccsd_triples_vtile_run_scratch(ints, amps, ts, la, e_t, status)
+      expect_sent = 0
+      do it = 1, ts%ntiles
+         c0 = (it - 1)*m + 1
+         c1 = min(c0 + m - 1, NVV)
+         nl = NVV - c0 + 1
+         mm = c1 - c0 + 1
+         expect_sent = expect_sent + 8_int64*ints%naux*(int(NVV, int64)*NVV + int(NVV, int64)*mm + int(NVV, int64)*nl)
+      end do
+      sent_ok = .not. status%has_error() .and. ts%bytes_sent == expect_sent .and. ts%seconds_send >= 0.0_dp
+      call ts%release()
+      call tr%release()
+      ! a budget between the resident and the streamed plan
+      o = trc_rccsd_triples_dev_options_t()
+      o%virtual_tile = m
+      o%tile_triples = 1
+      plan_r = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, 1_int64)
+      o%budget_bytes = plan_r + 1
+      call tr%init(ints, o)
+      budget_ok = .not. tr%status%has_error()
+      call tr%release()
+      o%vv_stream = 1
+      o%vv_pblock = pb
+      call ts%init(ints, o)
+      budget_ok = budget_ok .and. ts%status%has_error()
+      if (budget_ok) budget_ok = index(ts%status%get_message(), "streamed") > 0
+      call ts%release()
+      ! refusals of the route
+      o = trc_rccsd_triples_dev_options_t()
+      call unmap_to_host(ints)
+      o%vv_stream = -1
+      call tr%init(ints, o)
+      refused_ok = tr%status%has_error()
+      if (refused_ok) refused_ok = index(tr%status%get_message(), "not on the device") > 0
+      call tr%release()
+      o%vv_stream = 0
+      call ts%init(ints, o)
+      exact_ok = .not. ts%status%has_error() .and. ts%streamed
+      call ts%release()
+      deallocate (ints%b_vv)
+      call tr%init(ints, o)
+      nonevv_ok = tr%status%has_error()
+      call tr%release()
+      call amps%release()
+      call ints%release()
+      call la%release()
+      call check(error, equal_r .and. equal_s .and. extra_ok .and. sent_ok .and. budget_ok .and. refused_ok .and. exact_ok .and. &
+                 nonevv_ok, "plan bytes equal the scratch, resident "//yn(equal_r)//", streamed "//yn(equal_s)// &
+                 " (staging adds "//to_string(plan_s - plan_r)//" bytes: "//yn(extra_ok)//"), bytes sent "//to_string(expect_sent)// &
+                 " "//yn(sent_ok)//", a budget that holds the resident plan refuses the streamed "//yn(budget_ok)// &
+                 ", resident refused off the device "//yn(refused_ok)//", unmapped streams "//yn(exact_ok)// &
+                 ", no (vv|P) refused "//yn(nonevv_ok))
+   end subroutine streamed_plan
 
    subroutine random_problem(no, nv, seed, ints, amps)
       !! Random blocks with the permutation symmetry of real integrals ((ij|ka) = (ji|ka), (ia|jb) = (jb|ia), b_vv(bc,P) =

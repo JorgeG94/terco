@@ -67,7 +67,29 @@
 ! whose item loops a = b..nv, then column and triple sums added in index order; the partial energy of each (triple,
 ! tile) goes to the host, and E_ijk is the sum over the tiles in order, then the canonical sum with m_o as ijk.
 !
-! RESIDENCY AND INDICES, as the ijk module: `ints` and `amps` must be current on the device; the scratch maps its own
+! RESIDENCY OF (vv|P). Two routes, `rccsd_triples_vtile_streamed` decides:
+!  - RESIDENT: b_vv is mapped on the device (`ints%vv_mapped`) and the GEMMs read it in place. The default whenever it is mapped.
+!  - STREAMED: the GEMMs read two device staging arrays that are filled from the host (vv|P) a piece at a time, so that
+!    (vv|P) need not be on the device and no rank needs a private host copy: the host source is the rank's private b_vv when
+!    there is one (not mapped), else the node's shared window through the store (`ints%vv_store`, trc_rccsd_vvstore), which
+!    stays open. Taken when b_vv is not mapped, or when `opts%vv_stream` is 1 (a forced stream: the mapped array then stays
+!    mapped and unread, which is how a small molecule tests the route). The two reads of (vv|P) per tile, both in
+!    `tile_setup`, go through the staging arrays:
+!      Y: blocks of P columns (all nv^2 rows, `rccsd_vvtile_pblock`), ysrc (nv^2, pb) with pb = 1 GiB / (8 nv^2) columns or
+!         all naux, `update device`, and the same GEMM for the block writing its rows nv (p0 - 1) + 1 .. of Y (ldc nv naux);
+!      slices: row tiles (`rccsd_vvtile_gather`) in rsrc, nv m naux doubles: rows (f, y in C) once for layout 1, and rows
+!         (f, x in L) in chunks of m virtuals for layout 2 (the columns of its product are independent: a chunk is a column
+!         range of the slice GEMM's output).
+!    Every element of Y and of the slices is the same dot product as in the resident route.
+!    COST. Y sends the whole 8 nv^2 naux bytes of (vv|P) once per tile, and layout 2 sends the rows of L (up to the same
+!    again at c0 = 1) per tile: the streamed route is limited by the host-device link for the thin tiles (a tile of width m
+!    does 2 o^2 nv^2 naux m flops of Y against 8 nv^2 naux bytes sent), and it is the price of not holding (vv|P) on the device.
+!    The log gives the route, the bytes sent and the seconds in gather + `update device` apart from the GEMM times.
+!    MEMORY. The device (and the host, whose copies the arrays are) holds ysrc 8 nv^2 pb + rsrc 8 nv m naux bytes more; the
+!    plan (`rccsd_triples_vtile_plan_bytes`) counts them.
+!
+! DEVICE ARRAYS AND INDICES, as the ijk module: `ints` and `amps` must be current on the device (b_vv only on the resident
+! route); the scratch maps its own
 ! arrays (`enter data create` in `init`, `exit data delete` in `release`). Every flat index is 64-bit. The GEMM
 ! dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv, o^2 nv and nv^2; they are checked
 ! in `init` and refused when they pass 2^31 - 1.
@@ -97,6 +119,8 @@ module trc_rccsd_triples_vtile
    use trc_device_memory, only: device_memory_free_bytes, device_memory_fits
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_pblock, rccsd_vvtile_pblock_cols
+   use trc_rccsd_vvstore, only: rccsd_vvstore_gather, rccsd_vvstore_pblock
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    implicit none
@@ -105,7 +129,7 @@ module trc_rccsd_triples_vtile
    public :: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t
    public :: rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes
    public :: rccsd_triples_vtile_y_bytes, rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_tile_deal
-   public :: rccsd_triples_vtile_canonical
+   public :: rccsd_triples_vtile_canonical, rccsd_triples_vtile_streamed
 
    integer(int64), parameter :: DEFAULT_HOST_BUDGET = 17179869184_int64
    !! plan bytes on the host, or when the free memory is unknown
@@ -139,10 +163,16 @@ module trc_rccsd_triples_vtile
       integer(int64) :: bytes = 0        !! device bytes of the arrays below
       integer(int64) :: ncomputed = 0    !! occupied triples computed in the last run
       logical :: diagonal = .false.      !! compute the i = j = k triples
+      logical :: streamed = .false.      !! (vv|P) is read through the staging arrays `ysrc` and `rsrc` (module header, RESIDENCY)
+      integer :: pblock = 0              !! streamed route: auxiliary functions per block of the Y send
+      integer(int64) :: bytes_sent = 0   !! streamed route: bytes sent to the device in the last run
+      real(dp) :: seconds_send = 0.0_dp  !! streamed route: seconds in the host gathers and `update device`, last run
       real(dp) :: seconds_setup = 0.0_dp, seconds_y = 0.0_dp, seconds_slice1 = 0.0_dp, seconds_slice2 = 0.0_dp
       real(dp) :: seconds_z12 = 0.0_dp, seconds_z3 = 0.0_dp, seconds_hole = 0.0_dp, seconds_energy = 0.0_dp  !! last run
       real(dp) :: flops_y = 0.0_dp, flops_slice = 0.0_dp, flops_z12 = 0.0_dp, flops_z3 = 0.0_dp  !! counted GEMM flops
       real(dp) :: flops_hole = 0.0_dp  !! counted flops of the Z3 hole GEMMs
+      real(dp), allocatable :: ysrc(:, :)  !! streamed route: a block of columns of (vv|P), (nv^2, pblock)
+      real(dp), allocatable :: rsrc(:)   !! streamed route: a row tile of (vv|P), packed (nv m', naux) with m' <= m rows
       real(dp), allocatable :: tvb(:)    !! B' of every (o2,o3), (nv + no, nv, no, no): t2(o3,o2,w,f), then -ooov(o2,m,o3,w)
       real(dp), allocatable :: bo(:)     !! b_ov(o,x;P) as (x, P, o)
       real(dp), allocatable :: ya(:)     !! Y(y,P,r3,r2,w), w in the tile: (nv, naux, no, no, m)
@@ -173,10 +203,13 @@ contains
       bytes = 8_int64*no*no*nv*naux*m
    end function rccsd_triples_vtile_y_bytes
 
-   pure function rccsd_triples_vtile_plan_bytes(no, nv, naux, m, ncap) result(bytes)
-      !! Device bytes of the scratch for a tile width m and ncap occupied triples per group (module header, DEVICE MEMORY)
+   pure function rccsd_triples_vtile_plan_bytes(no, nv, naux, m, ncap, pblock) result(bytes)
+      !! Device bytes of the scratch for a tile width m and ncap occupied triples per group (module header, DEVICE MEMORY).
+      !! With `pblock` above 0 (the streamed route, that many auxiliary functions per block of the Y send) the two staging
+      !! arrays are counted too: 8 nv^2 pblock + 8 nv m naux
       integer, intent(in) :: no, nv, naux, m
       integer(int64), intent(in) :: ncap
+      integer, intent(in), optional :: pblock
       integer(int64) :: bytes
 
       integer(int64) :: o, v, x, k, mm
@@ -188,7 +221,20 @@ contains
       mm = m
       bytes = 8_int64*(k*v*o*o + v*x*o + v*x*o*o*mm + 2_int64*o*v*mm*k + o*v*v*mm + 9_int64*v*v*mm*ncap + &
                        3_int64*v*v*ncap + 3_int64*v*ncap + mm*v*ncap + v*ncap + ncap) + 28_int64*ncap
+      if (present(pblock)) then
+         if (pblock > 0) bytes = bytes + 8_int64*(v*v*pblock + v*mm*x)
+      end if
    end function rccsd_triples_vtile_plan_bytes
+
+   function rccsd_triples_vtile_streamed(ints, opts) result(streamed)
+      !! The route of a run on this rank: streamed when `opts%vv_stream` is 1, or 0 and b_vv is not on the device; resident
+      !! when it is -1 or (0 and mapped). A rank-local answer: the caller that runs over ranks agrees it (trc_rccsd_triples)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      logical :: streamed
+
+      streamed = opts%vv_stream > 0 .or. (opts%vv_stream == 0 .and. .not. (ints%vv_mapped .and. allocated(ints%b_vv)))
+   end function rccsd_triples_vtile_streamed
 
    subroutine rccsd_triples_vtile_plan_widths(ints, opts, mtile, ncap)
       !! The tile width and group size this rank's device (or `opts`) would run with. Several ranks must run with the
@@ -276,8 +322,11 @@ contains
       integer, intent(out) :: m
 
       integer(int64) :: nv, free, lo, hi, mid, ntotal
+      integer :: pb
 
       nv = ints%nv
+      pb = 0
+      if (rccsd_triples_vtile_streamed(ints, opts)) pb = rccsd_vvtile_pblock_cols(ints%nv, ints%naux, opts%vv_pblock)
       ntotal = int(ints%no, int64)*(ints%no + 1)*(ints%no + 2)/6
       ! the budget of the whole plan
       free = device_memory_free_bytes()
@@ -293,7 +342,7 @@ contains
          ncap = min(opts%tile_triples, ntotal)
       else
          ncap = min(DEFAULT_GROUP, ntotal)
-         do while (ncap > 1 .and. rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, ncap) > budget)
+         do while (ncap > 1 .and. rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, 1, ncap, pb) > budget)
             ncap = ncap/2
          end do
       end if
@@ -305,7 +354,7 @@ contains
          hi = nv
          do while (lo < hi)
             mid = (lo + hi + 1)/2
-            if (rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, int(mid), ncap) <= budget) then
+            if (rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, int(mid), ncap, pb) <= budget) then
                lo = mid
             else
                hi = mid - 1
@@ -325,23 +374,35 @@ contains
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
 
       integer(int64) :: no, nv, naux, budget, bytes, ncap
-      integer :: ierr, m
+      integer :: ierr, m, pb
+      logical :: streamed
 
       call this%release()
       call this%status%clear()
-      if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. .not. allocated(ints%ooov) .or. &
+      if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. .not. allocated(ints%ooov) .or. &
           .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the integral blocks are empty (no successful build)")
          return
       end if
-      if (.not. ints%vv_check("trc_rccsd_triples_vtile", this%status)) return
+      streamed = rccsd_triples_vtile_streamed(ints, opts)
+      if (.not. streamed) then
+         ! the resident route reads the mapped array: with the stream forced off and (vv|P) off the device it is refused
+         if (.not. allocated(ints%b_vv)) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: (vv|P) is not on the device and the resident "// &
+                                 "route was asked for (it is in the shared window; vv_stream must not be -1)")
+            return
+         end if
+         if (.not. ints%vv_check("trc_rccsd_triples_vtile", this%status)) return
+      end if
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, &
                               "trc_rccsd_triples_vtile: no occupied or no virtual orbitals: there are no triples")
          return
       end if
-      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%virtual_tile < 0) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: a negative budget, tile or virtual tile")
+      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%virtual_tile < 0 .or. opts%vv_pblock < 0 .or. &
+          opts%vv_stream < -1 .or. opts%vv_stream > 1) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: a negative budget, tile, virtual tile or "// &
+                              "block of auxiliary functions, or vv_stream outside -1..1")
          return
       end if
       if (opts%slice_bytes /= 0) then
@@ -367,11 +428,15 @@ contains
       end if
       this%ntotal = no*(no + 1)*(no + 2)/6
       call plan_core(ints, opts, budget, ncap, m)
-      bytes = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, ncap)
+      pb = 0
+      if (streamed) pb = rccsd_vvtile_pblock_cols(ints%nv, ints%naux, opts%vv_pblock)
+      bytes = rccsd_triples_vtile_plan_bytes(ints%no, ints%nv, ints%naux, m, ncap, pb)
       if (bytes > budget .and. (opts%budget_bytes > 0)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the budget of "//to_string(budget)// &
                               " bytes does not hold the plan for a tile of "//to_string(m)//" virtuals and "// &
-                              to_string(ncap)//" occupied triples: "//to_string(bytes)//" bytes, of which Y "// &
+                              to_string(ncap)//" occupied triples"// &
+                              merge(" with (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions", "", streamed)// &
+                              ": "//to_string(bytes)//" bytes, of which Y "// &
                               to_string(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, m))//" (o "// &
                               to_string(ints%no)//", v "//to_string(ints%nv)//", naux "//to_string(ints%naux)//")")
          return
@@ -381,6 +446,8 @@ contains
       this%naux = ints%naux
       this%mtile = m
       this%ncap = ncap
+      this%streamed = streamed
+      this%pblock = pb
       this%ntiles = int((nv + m - 1)/m)
       this%nparts = opts%parts
       this%my_part = opts%part
@@ -393,7 +460,9 @@ contains
       if (.not. device_memory_fits(this%status, "trc_rccsd_triples_vtile: the (T) scratch (o "//to_string(ints%no)//", v "// &
                             to_string(ints%nv)//", naux "//to_string(ints%naux)//", tiles of "//to_string(m)// &
                             " virtuals, "//to_string(ncap)//" triples a group, Y "// &
-                            to_string(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, m))//" bytes)", bytes, &
+                            to_string(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, m))//" bytes"// &
+                            merge(", (vv|P) streamed in blocks of "//to_string(pb)//" auxiliary functions", "", streamed)//")", &
+                            bytes, &
                             hint="lower --cc-triples-budget or use --cc-triples reference (the host)")) then
          call scratch_free(this)
          return
@@ -407,6 +476,9 @@ contains
       end if
       !$acc enter data create(this%tvb, this%bo, this%ya, this%sl, this%stg, this%q, this%part, this%vm, this%vt, this%col, &
       !$acc                   this%etrip, this%trip, this%amap)
+      if (streamed) then
+         !$acc enter data create(this%ysrc, this%rsrc)
+      end if
       this%stamp = ints%stamp
       this%bytes = bytes
    end subroutine scratch_init
@@ -424,7 +496,12 @@ contains
       k = v + o
       mm = this%mtile
       t = this%ncap
-      allocate (this%tvb(k*v*o*o), stat=ierr)
+      ierr = 0
+      if (this%streamed) then
+         allocate (this%ysrc(v*v, this%pblock), stat=ierr)
+         if (ierr == 0) allocate (this%rsrc(v*mm*x), stat=ierr)
+      end if
+      if (ierr == 0) allocate (this%tvb(k*v*o*o), stat=ierr)
       if (ierr == 0) allocate (this%bo(v*x*o), stat=ierr)
       if (ierr == 0) allocate (this%ya(v*x*o*o*mm), stat=ierr)
       if (ierr == 0) allocate (this%sl(2_int64*o*v*mm*k), stat=ierr)
@@ -447,7 +524,12 @@ contains
       if (this%stamp /= 0) then
          !$acc exit data delete(this%tvb, this%bo, this%ya, this%sl, this%stg, this%q, this%part, this%vm, this%vt, this%col, &
          !$acc                  this%etrip, this%trip, this%amap)
+         if (this%streamed) then
+            !$acc exit data delete(this%ysrc, this%rsrc)
+         end if
       end if
+      if (allocated(this%ysrc)) deallocate (this%ysrc)
+      if (allocated(this%rsrc)) deallocate (this%rsrc)
       if (allocated(this%tvb)) deallocate (this%tvb)
       if (allocated(this%bo)) deallocate (this%bo)
       if (allocated(this%ya)) deallocate (this%ya)
@@ -467,6 +549,8 @@ contains
       this%nv = 0
       this%naux = 0
       this%stamp = 0
+      this%streamed = .false.
+      this%pblock = 0
       this%mtile = 0
       this%ntiles = 0
       this%ntiles_mine = 0
@@ -567,6 +651,8 @@ contains
       ts%flops_z12 = 0.0_dp
       ts%flops_z3 = 0.0_dp
       ts%flops_hole = 0.0_dp
+      ts%seconds_send = 0.0_dp
+      ts%bytes_sent = 0
       ts%ncomputed = 0
       call la%sync()
       call clock%start()
@@ -641,12 +727,14 @@ contains
       why = ""
       if (ts%stamp == 0 .or. .not. allocated(ts%q)) then
          why = "the scratch is not initialised"
-      else if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. &
+      else if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. &
                .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. &
                .not. allocated(ints%eps_v)) then
          why = "the integral blocks are empty (no successful build)"
-      else if (.not. ints%vv_mapped) then
-         why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
+      else if (ts%streamed .and. .not. allocated(ts%rsrc)) then
+         why = "the scratch has no staging arrays for the streamed route"
+      else if (.not. ts%streamed .and. .not. (ints%vv_mapped .and. allocated(ints%b_vv))) then
+         why = "(vv|P) is not on the device ("//trim(ints%vv_why)//") and the scratch was planned for the resident route"
       else if (ts%stamp /= ints%stamp) then
          why = "the scratch was planned for an earlier build of the integrals (stale stamp): init it again"
       else if (ts%no /= ints%no .or. ts%nv /= ints%nv .or. ts%naux /= ints%naux) then
@@ -658,7 +746,7 @@ contains
       else if (any(shape(amps%t1) /= [ints%no, ints%nv]) .or. any(shape(amps%t2) /= [ints%no, ints%no, ints%nv, ints%nv])) then
          why = "the amplitude arrays do not have the shape (no, nv) and (no, no, nv, nv)"
       else if (any(shape(ints%b_ov) /= [ints%no*ints%nv, ints%naux]) .or. &
-               any(shape(ints%b_vv) /= [ints%nv*ints%nv, ints%naux]) .or. &
+               ints%vv_elements() /= int(ints%nv, int64)*ints%nv*ints%naux .or. &
                any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv]) .or. &
                any(shape(ints%ovov) /= [ints%no, ints%nv, ints%no, ints%nv]) .or. &
                size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then
@@ -710,7 +798,7 @@ contains
       integer, intent(in) :: c0, c1
 
       type(timer_type) :: clock
-      integer :: no, nv, naux, nl, mm
+      integer :: no, nv, naux, nl, mm, p0, np, x0, nx
       real(dp) :: v
 
       no = ts%no
@@ -723,22 +811,89 @@ contains
       call clock%start()
       ! Y(y,P,(r3,r2,w)) = sum_f b_vv(f,(y,P)) t2((r3,r2,w),f): "T","T", b_vv read in place as (nv, nv naux), the columns
       ! w of the tile of t2 as (no^2 mm, nv) with the leading dimension no^2 nv
-      call la%gemm("T", "T", nv*naux, no*no*mm, nv, 1.0_dp, ints%b_vv, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, ts%ya, &
-                   nv*naux)
-      call lap(la, clock, ts%seconds_y)
+      if (ts%streamed) then
+         ! a block of P columns at a time: the GEMM of the block writes the rows nv (p0 - 1) + 1 .. of Y (ldc nv naux)
+         do p0 = 1, naux, ts%pblock
+            np = min(ts%pblock, naux - p0 + 1)
+            call send_pblock(ints, ts, p0, np)
+            call lap(la, clock, ts%seconds_send)
+            call la%gemm("T", "T", nv*np, no*no*mm, nv, 1.0_dp, ts%ysrc, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, &
+                         ts%ya(1 + int(nv, int64)*(p0 - 1)), nv*naux)
+            call lap(la, clock, ts%seconds_y)
+         end do
+      else
+         call la%gemm("T", "T", nv*naux, no*no*mm, nv, 1.0_dp, ints%b_vv, nv, amps%t2(1, 1, c0, 1), no*no*nv, 0.0_dp, ts%ya, &
+                      nv*naux)
+         call lap(la, clock, ts%seconds_y)
+      end if
       ts%flops_y = ts%flops_y + 2.0_dp*v*naux*no*no*mm*v
       ! layout 1, Lc1_o(x,y,f) = (o x|f y), x in L, y in C: rows (o,x), columns (f,y)
-      call la%gemm("N", "T", no*nl, nv*mm, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ints%b_vv(1 + nv*(c0 - 1), 1), &
-                   nv*nv, 0.0_dp, ts%stg, no*nl)
+      if (ts%streamed) then
+         call send_rows(ints, ts, c0, mm)
+         call lap(la, clock, ts%seconds_send)
+         call la%gemm("N", "T", no*nl, nv*mm, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ts%rsrc, nv*mm, 0.0_dp, &
+                      ts%stg, no*nl)
+      else
+         call la%gemm("N", "T", no*nl, nv*mm, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, &
+                      ints%b_vv(1 + nv*(c0 - 1), 1), nv*nv, 0.0_dp, ts%stg, no*nl)
+      end if
       call kernel_perm_slice(no, nv, nl, mm, c0, 1, ts%stg, amps%t2, ts%sl)
       call lap(la, clock, ts%seconds_slice1)
-      ! layout 2, Lc2_o(x,y,f) = (o y|f x): rows (o,y), columns (f,x)
-      call la%gemm("N", "T", no*mm, nv*nl, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ints%b_vv(1 + nv*(c0 - 1), 1), &
-                   nv*nv, 0.0_dp, ts%stg, no*mm)
+      ! layout 2, Lc2_o(x,y,f) = (o y|f x): rows (o,y), columns (f,x), x in L. The columns of the product are independent,
+      ! so the streamed route does a chunk of at most m virtuals x at a time into the columns nv (x0 - c0) + 1 .. of stg
+      if (ts%streamed) then
+         do x0 = c0, nv, ts%mtile
+            nx = min(ts%mtile, nv - x0 + 1)
+            call send_rows(ints, ts, x0, nx)
+            call lap(la, clock, ts%seconds_send)
+            call la%gemm("N", "T", no*mm, nv*nx, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, ts%rsrc, nv*nx, 0.0_dp, &
+                         ts%stg(1 + int(no, int64)*mm*nv*(x0 - c0)), no*mm)
+            call lap(la, clock, ts%seconds_slice2)
+         end do
+      else
+         call la%gemm("N", "T", no*mm, nv*nl, naux, 1.0_dp, ints%b_ov(1 + no*(c0 - 1), 1), no*nv, &
+                      ints%b_vv(1 + nv*(c0 - 1), 1), nv*nv, 0.0_dp, ts%stg, no*mm)
+      end if
       call kernel_perm_slice(no, nv, nl, mm, c0, 2, ts%stg, amps%t2, ts%sl)
       call lap(la, clock, ts%seconds_slice2)
       ts%flops_slice = ts%flops_slice + 2.0_dp*no*(real(nl, dp)*nv*mm + real(mm, dp)*nv*nl)*naux
    end subroutine tile_setup
+
+   subroutine send_pblock(ints, ts, p0, np)
+      !! ysrc(:, 1:np) = the columns p0..p0+np-1 of (vv|P) from the host source (the store when its window is open, else the
+      !! private b_vv), then `update device` of exactly that section. The caller has synchronised the device (`lap`) so no
+      !! GEMM still reads ysrc
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_vtile_scratch_t), intent(inout) :: ts
+      integer, intent(in) :: p0, np
+
+      if (ints%vv_store%is_open()) then
+         call rccsd_vvstore_pblock(ints%vv_store, p0, p0 + np - 1, ts%ysrc)
+      else
+         call rccsd_vvtile_pblock(ts%nv, ts%naux, p0, p0 + np - 1, ints%b_vv, ts%ysrc)
+      end if
+      !$acc update device(ts%ysrc(:, 1:np))
+      ts%bytes_sent = ts%bytes_sent + 8_int64*ts%nv*ts%nv*np
+   end subroutine send_pblock
+
+   subroutine send_rows(ints, ts, row0, nrow)
+      !! rsrc(1:nv nrow naux) = the rows (a, row0..row0+nrow-1) of (vv|P), packed (nv nrow, naux), from the host source, then
+      !! `update device` of exactly that section. nrow <= the tile width the staging array was sized for
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_vtile_scratch_t), intent(inout) :: ts
+      integer, intent(in) :: row0, nrow
+
+      integer(int64) :: n
+
+      n = int(ts%nv, int64)*nrow*ts%naux
+      if (ints%vv_store%is_open()) then
+         call rccsd_vvstore_gather(ints%vv_store, nrow, row0, ts%rsrc(1))
+      else
+         call rccsd_vvtile_gather(ts%nv, nrow, row0, ts%naux, ints%b_vv, ts%rsrc(1))
+      end if
+      !$acc update device(ts%rsrc(1:n))
+      ts%bytes_sent = ts%bytes_sent + 8_int64*n
+   end subroutine send_rows
 
    subroutine run_group(ints, amps, ts, la, c0, c1, nt, e_col)
       !! The `nt` triples of ts%trip for the tile c0..c1: the slabs of each, then the energy kernels; the partial energy
@@ -911,7 +1066,8 @@ contains
       type(trc_rccsd_triples_vtile_scratch_t), intent(in) :: ts
       real(dp), intent(in) :: e_t, seconds
 
-      character(len=240) :: line
+      character(len=320) :: line
+      character(len=80) :: source
       real(dp) :: flops_all, secs_all
 
       write (line, "(a,i0,a,i0,a,f20.12,a,f9.2,a)") "  rccsd (T) device vtile: no ", ints%no, " nv ", ints%nv, &
@@ -921,6 +1077,21 @@ contains
          " virtuals, groups of up to ", ts%ncap, " of the ", ts%ntotal, " occupied triples, device scratch ", &
          real(ts%bytes, dp)/1.0e6_dp, " MB (Y ", real(rccsd_triples_vtile_y_bytes(ints%no, ints%nv, ints%naux, ts%mtile), dp)/ &
          1.0e6_dp, " MB)"
+      call global_logger%info(trim(line))
+      if (ts%streamed) then
+         if (ints%vv_store%is_open()) then
+            source = "the node's shared window"
+         else if (ints%vv_mapped) then
+            source = "the private host array (the mapped device array stays unread)"
+         else
+            source = "the private host array"
+         end if
+         write (line, "(a,f12.1,a,i0,a,f9.3,a)") "    (vv|P) streamed from "//trim(source)//": ", &
+            real(ts%bytes_sent, dp)/1.0e6_dp, " MB sent (Y in blocks of ", ts%pblock, " auxiliary functions), gather and "// &
+            "update device ", ts%seconds_send, " s (not in the stage times below)"
+      else
+         line = "    (vv|P) read in place on the device"
+      end if
       call global_logger%info(trim(line))
       if (ts%nparts > 1) then
          write (line, "(a,i0,a,i0,a,i0,a,f6.1,a)") "    part ", ts%my_part, " of ", ts%nparts, ": ", ts%ntiles_mine, &
