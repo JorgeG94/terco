@@ -1,0 +1,7 @@
+5
+CH2FCl (chlorofluoromethane), nonplanar Cs (the mirror swaps the two H atoms): C-Cl 1.78, C-F 1.35, C-H 1.10 Angstrom, built by hand (not optimized), Angstrom
+C   0.0000000000   0.0000000000   0.0000000000
+Cl  0.0000000000   0.0000000000   1.7800000000
+F   1.2700000000   0.0000000000  -0.4500000000
+H  -0.6000000000   0.8500000000  -0.3600000000
+H  -0.6000000000  -0.8500000000  -0.3600000000

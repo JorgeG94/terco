@@ -369,8 +369,10 @@ set_tests_properties(terco/check_sym_pairs_f PROPERTIES SKIP_REGULAR_EXPRESSION 
 
 # The skeleton Fock build (S14.2): symmetrized skeleton G against the full G for
 # every enabled group, Cartesian and spherical, J/K/J+K, tiles on and off,
-# incremental, random and converged densities, pentacene/hexacene so the
-# exchange tiles cut, and the plan's quartet counts against the S13 prototype.
+# incremental, random and converged densities, the exchange tiles (naphthalene
+# per pull request; pentacene/hexacene, LONG), and the plan's quartet counts
+# against the S13 prototype (water, B2H6; benzene and naphthalene, LONG).
+# check_sym_fock_long holds the large systems; see its comment below.
 # The quick variants rerun a small matrix under the engine routing (Rys / HGP),
 # an orbit-closed bin split (TRC_BIN_CAP) and the orbit-aware sort (TRC_BIN_SORT);
 # _f is the uncontracted l = 0..3 set (skipped below TERCO_LMAX=3).
@@ -393,7 +395,7 @@ endforeach()
 # uncontracted l = 0..3 set (skipped below TERCO_LMAX=3), MD J chosen by the
 # size rule on an extended system, and MD J + MD exchange on water cc-pVQZ
 # (skipped below TERCO_LMAX=4). Each checks the engine's own work counter.
-foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
+foreach(_v md:TRC_MDJ=1 mdq:TRC_MDJ=1 mdrule: mdg:)
   string(REPLACE ":" ";" _p "${_v}")
   list(GET _p 0 _n)
   list(LENGTH _p _np)
@@ -411,6 +413,43 @@ foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
+# mdq again with TRC_MDJ_SYM_LMAX=-1, in a TERCO_MDJ_GATHER_ALL build only (the
+# only build that reads that variable, trc_mdj's sym_lmax_choice). The skeleton
+# bra does not depend on it: mdj_skeleton_bra_available() is MDJ_GATHER_ALL .or.
+# MDJ_SYM_LMAX < 0, fixed at build time, and the skeleton J always runs the
+# gather kernels over the orbit representatives (bins_rep_weights). So in that
+# build the plain check_sym_fock_mdq already asserts the restricted bra (pq(2)
+# < pq(1)) and catches a wrong representative weight. What the variable changes
+# is the FULL build: every (lp, lq) runs the gather kernels in both orders, none
+# the symmetric ones, so this entry compares the skeleton against a full J from
+# the same kernels, and its (P, Q) count from that path. A
+# -DTERCO_MDJ_SYM_LMAX=-1 build has the restricted bra in plain mdq too; no CI
+# job configures one.
+if(TERCO_MDJ_GATHER_ALL)
+  terco_add_check(check_sym_fock_mdq_bra check_sym_fock.F90 NEEDS_BASIS ARGS mdq)
+  target_link_libraries(check_sym_fock_mdq_bra PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_fock_mdq_bra PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_mdq_bra)
+  set_tests_properties(terco/check_sym_fock_mdq_bra PROPERTIES ENVIRONMENT
+                       "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ=1;TRC_MDJ_SYM_LMAX=-1;TRC_DECON_SHELL_COST=0"
+                       SKIP_REGULAR_EXPRESSION "SKIP")
+endif()
+# What runs where for the skeleton MD J Fock build:
+#   mdq (every build, every pull request): MD J FORCED (TRC_MDJ=1) on contracted
+#     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function. In a
+#     default build (symmetric Hermite kernels only) the skeleton build falls
+#     back to the full MD J, and mdq asserts that fallback (pq(2) == pq(1));
+#     the restricted skeleton bra (pq(2) < pq(1)) is checked only in a
+#     TERCO_MDJ_GATHER_ALL build (the CI job that configures it) or a
+#     TERCO_MDJ_SYM_LMAX=-1 one.
+#   md (LMAX >= 3 only, skips below; every pull request): forced, the uncontracted
+#     l = 0..3 set, water in both AO spaces. B2H6 in that set is mdlong (LONG).
+#   mdrule (LONG, nightly only): eri%mdj_extended, the size rule choosing MD J
+#     with nothing forced. It needs an extended system: the smallest found is
+#     naphthalene in d-aug-cc-pVDZ (454 functions; benzene scores +0.23 against
+#     -0.06, so the rule declines it), 6-7 minutes on the host. No per-PR check
+#     reaches the size rule's choice, only the forced route.
+set_tests_properties(terco/check_sym_fock_mdrule PROPERTIES LABELS LONG)
 # The skeleton Fock build's size rule (sym_run_skeleton_size_rule): the atom
 # orbits and the verdict for every system it was measured on, and the same SCF
 # whichever path it takes. Three entries: the rule in charge, and
@@ -450,6 +489,28 @@ set_target_properties(check_sym_fock_f PROPERTIES Fortran_MODULE_DIRECTORY
                       ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_f)
 set_tests_properties(terco/check_sym_fock_f PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# B2H6 in the three l = 0..3 variants (check_sym_fock_f, check_sym_fock_md,
+# check_sym_parity_f): 4 of every 5 minutes of them on the host. Water in both
+# AO spaces stays on every pull request; B2H6 (the D2h orbits that move atoms)
+# runs here, LONG.
+foreach(_v fock_flong:check_sym_fock.F90:flong fock_mdlong:check_sym_fock.F90:mdlong
+           parity_flong:check_sym_parity.F90:flong)
+  string(REPLACE ":" ";" _p "${_v}")
+  list(GET _p 0 _n)
+  list(GET _p 1 _src)
+  list(GET _p 2 _mode)
+  set(_env "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+  if("${_mode}" STREQUAL "mdlong")
+    list(APPEND _env "TRC_MDJ=1")
+  endif()
+  terco_add_check(check_sym_${_n} ${_src} NEEDS_BASIS ARGS ${_mode})
+  target_link_libraries(check_sym_${_n} PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_n} PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_n})
+  set_tests_properties(terco/check_sym_${_n} PROPERTIES ENVIRONMENT "${_env}"
+                       SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG)
+endforeach()
+
 # The skeleton nuclear gradient (S16): the projected skeleton gradient against
 # the full one on the same engine, for every enabled group, Cartesian and
 # spherical, J/K/J+K/long-range, RHF and UHF, random and converged densities,
@@ -478,6 +539,21 @@ set_target_properties(check_sym_grad_f PROPERTIES Fortran_MODULE_DIRECTORY
 set_tests_properties(terco/check_sym_grad_f PROPERTIES ENVIRONMENT
                      "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_BIN_CAP=40"
                      SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The larger systems of the four checks above and of check_sym_unique: the
+# acenes, benzene, naphthalene, SF6 and the converged-density runs that took
+# most of their time (host, loaded: check_sym_fock 390 s, check_sym_grad 725 s,
+# check_sym_parity 305 s, check_sym_unique 300 s before the split). Each file's
+# "long" mode runs exactly those cases, so every mechanism is still covered on
+# every pull request by the small molecules and the large ones run nightly
+# (TERCO_LONG_TESTS=ON).
+foreach(_c fock grad parity unique)
+  terco_add_check(check_sym_${_c}_long check_sym_${_c}.F90 NEEDS_BASIS ARGS long)
+  target_link_libraries(check_sym_${_c}_long PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_c}_long PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_c}_long)
+  set_tests_properties(terco/check_sym_${_c}_long PROPERTIES LABELS LONG)
+endforeach()
 
 # Weighted-segment fusion in the bin Fock launch (W2 of the segment-fusion
 # plan): the launch count of a skeleton build equals the number of distinct
@@ -3492,7 +3568,8 @@ set_tests_properties(terco/check_sym_fock_nouniq PROPERTIES ENVIRONMENT
 # with every contraction split, the basis the numbers were taken on.
 # The symmetric SCF and gradient checks against pyscf run on the default policy.
 foreach(_t check_sym_pairs check_sym_fock check_sym_fock_hgp check_sym_fock_rys check_sym_fock_cap
-           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdrule check_sym_fock_mdg
-           check_sym_unique check_sym_fock_nouniq)
+           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdq check_sym_fock_mdrule check_sym_fock_mdg
+           check_sym_unique check_sym_fock_nouniq check_sym_fock_long check_sym_unique_long
+           check_sym_fock_mdlong)
   set_property(TEST terco/${_t} APPEND PROPERTY ENVIRONMENT "TRC_DECON_SHELL_COST=0")
 endforeach()
