@@ -167,7 +167,7 @@ module trc_rccsd_w
                                               "initialised; re-init the scratch after ints%build"
 
    public :: trc_rccsd_w_t, trc_rccsd_wscratch_t
-   public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_build, rccsd_w_flops
+   public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, rccsd_w_build, rccsd_w_build_d, rccsd_w_flops
    public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops
 
    type :: trc_rccsd_w_t
@@ -540,12 +540,16 @@ contains
       call kernel_acc_voov(no, nv, ws%r, w%wvoov)
    end subroutine rccsd_w_wvoov
 
-   subroutine rccsd_w_wvovo(ints, amps, w, ws, la)
-      !! Wvovo(a,k,c,i): the five terms of the module header
+   subroutine rccsd_w_wring(ints, amps, w, ws, la)
+      !! What the ring terms read, in two (o v)^3 GEMMs where `rccsd_w_wvoov` + `rccsd_w_wvovo` take three: Wvovo(a,k,c,i) in
+      !! `w%wvovo` (as `rccsd_w_wvovo`) and D(a,i,k,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i) in `w%wvoov`, the buffer of Wvoov,
+      !! which is never formed here. D comes in the (o v, o v) matrix layout (a,i;k,c) the ring GEMM takes without a pack.
       !!
-      !! pyscf cc_Wvovo. The base kernel writes the first three, one GEMM the two amplitude
-      !! terms, an accumulate kernel adds R. Overwrites the scratch b1 (with b3). Needs the
-      !! amplitudes on the device (the caller pushes after any host edit).
+      !! Both W share their base and their (ia|bc) t1, ooov t1 terms, which are one stage per W (not one per product). D is
+      !! 2 (base_voov + stage_voov) - (base_vovo + stage_vovo) plus the amplitude terms 2 Wvoov_amp - Wvovo_amp, which are ONE
+      !! product L(kc;ld) b1(ld;ia): L(k,c,l,d) = 2 (ld|kc) - (lc|kd) (packed from `ints%ovov` into b2, so a rank whose
+      !! `scr%lov` holds only its own columns can call it), b1 the Wvoov pack of `rccsd_w_wvoov`, t2(i,l,a,d) - 1/2 t2(i,l,d,a)
+      !! - t1(i,d) t1(l,a). Overwrites ws%b1, ws%b2, ws%r. Needs the amplitudes on the device.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_w_t), intent(inout) :: w
@@ -559,13 +563,62 @@ contains
       no = ints%no
       nv = ints%nv
       nov = no*nv
+      ! one stage of the vovo terms feeds Wvovo's base and D's -(base_vovo + stage_vovo)
       call stage_vovo(ints, amps, ws, la)
       call kernel_vovo_base(no, nv, ints%oovv, ws%r, w%wvovo)
+      call kernel_d_vovo(no, nv, ints%oovv, ws%r, w%wvoov)
+      ! + 2 (base_voov + stage_voov)
+      call stage_voov(ints, amps, ws, la)
+      call kernel_d_voov(no, nv, ints%ovov, ws%r, w%wvoov)
+      ! + the amplitude terms of 2 Wvoov - Wvovo, one GEMM
+      call kernel_pack_b1(no, nv, amps%t1, amps%t2, ws%b1)
+      call kernel_pack_l(no, nv, ints%ovov, ws%b2)
+      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%b2, nov, ws%b1, nov, 0.0_dp, ws%r, nov)
+      call kernel_d_acc(no, nv, ws%r, w%wvoov)
+      call wvovo_amplitude_terms(ints, amps, w, ws, la)
+   end subroutine rccsd_w_wring
+
+   subroutine wvovo_amplitude_terms(ints, amps, w, ws, la)
+      !! Wvovo(a,k,c,i) += the two amplitude terms (module header), one GEMM, onto the base already in `w%wvovo`
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_w_t), intent(inout) :: w
+      type(trc_rccsd_wscratch_t), intent(inout) :: ws
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: no, nv, nov
+
+      no = ints%no
+      nv = ints%nv
+      nov = no*nv
       call kernel_pack_b3(no, nv, amps%t1, amps%t2, ws%b1)
       ! b2 is not read here: a2 goes there
       call kernel_pack_a2(no, nv, ints%ovov, ws%b2)
       call la%gemm("N", "N", nov, nov, nov, 1.0_dp, ws%b2, nov, ws%b1, nov, 0.0_dp, ws%r, nov)
       call kernel_acc_vovo(no, nv, ws%r, w%wvovo)
+   end subroutine wvovo_amplitude_terms
+
+   subroutine rccsd_w_wvovo(ints, amps, w, ws, la)
+      !! Wvovo(a,k,c,i): the five terms of the module header
+      !!
+      !! pyscf cc_Wvovo. The base kernel writes the first three, one GEMM the two amplitude
+      !! terms, an accumulate kernel adds R. Overwrites the scratch b1 (with b3). Needs the
+      !! amplitudes on the device (the caller pushes after any host edit).
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_w_t), intent(inout) :: w
+      type(trc_rccsd_wscratch_t), intent(inout) :: ws
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: no, nv
+
+      call ws%status%clear()
+      if (.not. ready(ints, amps, w, ws)) return
+      no = ints%no
+      nv = ints%nv
+      call stage_vovo(ints, amps, ws, la)
+      call kernel_vovo_base(no, nv, ints%oovv, ws%r, w%wvovo)
+      call wvovo_amplitude_terms(ints, amps, w, ws, la)
    end subroutine rccsd_w_wvovo
 
    subroutine stage_voov(ints, amps, ws, la)
@@ -619,9 +672,9 @@ contains
    end subroutine stage_vovo
 
    pure function rccsd_w_flops(no, nv, naux) result(flops)
-      !! Flops of one `rccsd_w_build`, 2 m n k of each of its GEMMs (the kernels are not counted):
+      !! Flops of one `rccsd_w_build_d` (what the iteration runs), 2 m n k of each of its GEMMs (the kernels are not counted):
       !!   Woooo  (o o, o o, v v)                        2 o^4 v^2
-      !!   Wvoov  two (o v, o v, o v)                    4 (o v)^3
+      !!   D      one (o v, o v, o v)                    2 (o v)^3
       !!          N1a, naux of (v, o, v)                 2 o v^2 naux
       !!          b_ov N1a^T (o v, v o, naux)            2 o^2 v^2 naux
       !!          ooov t1, o of (o v, v, o)              2 o^3 v^2
@@ -632,7 +685,7 @@ contains
       integer, intent(in) :: no, nv, naux
       integer(int64) :: flops
 
-      flops = rccsd_steps_gemm_flops(no*no, no*no, nv*nv) + 3_int64*rccsd_steps_gemm_flops(no*nv, no*nv, no*nv) + &
+      flops = rccsd_steps_gemm_flops(no*no, no*no, nv*nv) + 2_int64*rccsd_steps_gemm_flops(no*nv, no*nv, no*nv) + &
               rccsd_steps_gemm_flops(nv, no, nv, naux) + rccsd_steps_gemm_flops(no*nv, nv*no, naux) + &
               rccsd_steps_gemm_flops(no*nv, nv, no, no) + &
               rccsd_steps_gemm_flops(no, no, nv, naux) + rccsd_steps_gemm_flops(no*no, nv*nv, naux) + &
@@ -659,6 +712,21 @@ contains
       if (ws%status%has_error()) return
       call rccsd_w_wvovo(ints, amps, w, ws, la)
    end subroutine rccsd_w_build
+
+   subroutine rccsd_w_build_d(ints, amps, inter, w, ws, la)
+      !! What the iteration needs of the intermediates: Woooo, D (in `w%wvoov`) and Wvovo (`rccsd_w_wring`). Two (o v)^3
+      !! GEMMs where `rccsd_w_build` takes three. Same input contract as `rccsd_w_build`.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(in) :: inter
+      type(trc_rccsd_w_t), intent(inout) :: w
+      type(trc_rccsd_wscratch_t), intent(inout) :: ws
+      type(trc_linalg_t), intent(in) :: la
+
+      call rccsd_w_woooo(ints, amps, inter, w, ws, la)
+      if (ws%status%has_error()) return
+      call rccsd_w_wring(ints, amps, w, ws, la)
+   end subroutine rccsd_w_build_d
 
    subroutine kernel_zero(n, x)
       !! x = 0
@@ -771,6 +839,55 @@ contains
          w(vovo_dst_kiac(TRC_DC_INDEX(t), no, nv)) = oovv(t) + stage(t)
       end do
    end subroutine kernel_vovo_base
+
+   subroutine kernel_pack_l(no, nv, ovov, l)
+      !! l(k,c,l,d) = 2 ovov(l,d,k,c) - ovov(l,c,k,d)
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp), intent(out) :: l(no*nv*no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*nv*no*nv)
+         l(t) = l_item(TRC_DC_INDEX(t), no, nv, ovov)
+      end do
+   end subroutine kernel_pack_l
+
+   subroutine kernel_d_vovo(no, nv, oovv, stage, d)
+      !! d(a,i,k,c) = -(oovv(k,i,a,c) + stage(k,i,a,c)); threads over the source (k,i,a,c), k fastest
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: oovv(no*no*nv*nv), stage(no*no*nv*nv)
+      real(dp), intent(out) :: d(nv*no*no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*nv)
+         d(d_dst_kiac(TRC_DC_INDEX(t), no, nv)) = -(oovv(t) + stage(t))
+      end do
+   end subroutine kernel_d_vovo
+
+   subroutine kernel_d_voov(no, nv, ovov, stage, d)
+      !! d(a,i,k,c) += 2 (ovov(k,c,i,a) + stage(k,c,a,i)); threads over the source (k,c,i,a), k fastest
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ovov(no*nv*no*nv), stage(no*nv*nv*no)
+      real(dp), intent(inout) :: d(nv*no*no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*nv*no*nv)
+         d(d_dst_kcia(TRC_DC_INDEX(t), no, nv)) = d(d_dst_kcia(TRC_DC_INDEX(t), no, nv)) + &
+                                                  2.0_dp*(ovov(t) + stage(voov_stage(TRC_DC_INDEX(t), no, nv)))
+      end do
+   end subroutine kernel_d_voov
+
+   subroutine kernel_d_acc(no, nv, r, d)
+      !! d(a,i,k,c) += R(k,c,i,a); threads over R in storage order
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: r(no*nv*no*nv)
+      real(dp), intent(inout) :: d(nv*no*no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*nv*no*nv)
+         d(d_dst_kcia(TRC_DC_INDEX(t), no, nv)) = d(d_dst_kcia(TRC_DC_INDEX(t), no, nv)) + r(t)
+      end do
+   end subroutine kernel_d_acc
 
    subroutine kernel_acc_voov(no, nv, r, w)
       !! w(a,k,i,c) += R(k,c,i,a); threads over R in storage order
@@ -891,6 +1008,19 @@ contains
       v = -0.5_dp*t2(i, l, d, a) - t1(i, d)*t1(l, a)
    end function b3_item
 
+   pure function l_item(t, no, nv, ovov) result(v)
+      !! L(k,c,l,d) = 2 (ld|kc) - (lc|kd), position t of (no, nv, no, nv)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp) :: v
+      integer :: k, c, l, d
+
+      call split4(t, no, nv, no, k, c, l, d)
+      v = 2.0_dp*ovov(l, d, k, c) - ovov(l, c, k, d)
+   end function l_item
+
    pure function woooo_item(t, no, nv, oooo, ooov, t1) result(v)
       !! The tau-free part of Woooo(k,l,i,j) at position t of (no, no, no, no); c ascending
       !$acc routine seq
@@ -930,6 +1060,30 @@ contains
       call split4(t, no, nv, no, k, c, i, a)
       j = k + no*((c - 1) + nv*((a - 1) + nv*(i - 1)))
    end function voov_stage
+
+   pure function d_dst_kcia(t, no, nv) result(j)
+      !! Position in D(a,i,k,c) of the element at position t of a (k,c,i,a) array (ovov, R)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv
+      integer :: j
+      integer :: a, k, i, c
+
+      call split4(t, no, nv, no, k, c, i, a)
+      j = a + nv*((i - 1) + no*((k - 1) + no*(c - 1)))
+   end function d_dst_kcia
+
+   pure function d_dst_kiac(t, no, nv) result(j)
+      !! Position in D(a,i,k,c) of the element at position t of a (k,i,a,c) array (oovv, stage)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv
+      integer :: j
+      integer :: a, k, c, i
+
+      call split4(t, no, no, nv, k, i, a, c)
+      j = a + nv*((i - 1) + no*((k - 1) + no*(c - 1)))
+   end function d_dst_kiac
 
    pure function vovo_dst_kiac(t, no, nv) result(j)
       !! Position in Wvovo(a,k,c,i) of the element at position t of a (k,i,a,c) array (oovv, stage)

@@ -182,13 +182,16 @@ contains
    end subroutine rccsd_slab_dressed_terms
 
    subroutine rccsd_slab_ring_terms(w, t2, sl, wk, la, c)
-      !! The three ring terms of the T2 equation, unsymmetrised, for the columns b of `sl`, OVERWRITING c(o,o,v,ncol):
-      !!   +R1(ai;jb)  with R1 = (2 Wvoov - Wvovo)(ai;kc) t2(k,j,c,b)         at c(i,j,a,b)
-      !!   -R2(ai;jb)  with R2 = Wvoov(ai;kc) t2(k,j,b,c)                     at c(i,j,a,b)
-      !!   -R3(bi;ja)  with R3 = Wvovo(ai;kc) t2(k,j,b,c), rows (b,i)          at c(i,j,a,b)
-      !! so S + c holds what `t2_ring_terms` adds to t2n, before the symmetrisation, for those columns. The first rank (which
-      !! holds W) calls it once per owner and sends the result. `wk%w1`, `wk%w2` are (o v)^2 packs, `wk%w3` holds the GEMM result
-      !! (o^2 v ncol at least; it is read in the layouts the scatters of this module expect).
+      !! The ring terms of the T2 equation, unsymmetrised, for the columns b of `sl`, OVERWRITING c(o,o,v,ncol):
+      !!   +RD(ai;jb)         with RD = D(ai;kc) (t2(k,j,c,b) - 1/2 t2(k,j,b,c)),  D = 2 Wvoov - Wvovo
+      !!   -1/2 Z(ai;jb)      with Z = Wvovo(ai;kc) t2(k,j,b,c)
+      !!   -Z(bi;ja)          the same Z, rows (b,i)
+      !! all at c(i,j,a,b); the three terms of the old form (2 Wvoov - Wvovo, Wvoov, Wvovo against two y packs) regrouped so
+      !! Wvoov is never needed. `w%wvoov` holds D (`rccsd_w_wring`), not Wvoov. S + c holds what `t2_ring_terms` adds to t2n,
+      !! before the symmetrisation, for those columns. The first rank (which holds W) calls it once per owner and sends the
+      !! result. `wk%w1`, `wk%w2` are (o v)^2 packs, `wk%w3` holds the GEMM result (o^2 v ncol at least; it is read in the
+      !! layouts the scatters of this module expect). Over the whole range (one run of every virtual) Z(bi;ja) is the product
+      !! Z already formed, read at the swapped position: two GEMMs. A partial slab needs its own rows (b,i) of Z, a third GEMM.
       type(trc_rccsd_w_t), intent(in) :: w
       real(dp), intent(in) :: t2(*)
       type(trc_rccsd_dslab_t), intent(in) :: sl
@@ -206,26 +209,30 @@ contains
       if (ncol <= 0) return
       call sl%merged(nrun, vfirst, vcount, col0)
       call kernel_slab_zero(int(no, int64)*no*nv*ncol, c)
-      ! '2 akic,kjcb->ijab' - 'akci,kjcb->ijab'
-      call kernel_pack_ring_x(no, nv, 1, w%wvoov, w%wvovo, wk%w1)
-      call kernel_pack_ring_y(no, nv, 1, t2, wk%w2)
+      ! RD: D is the (o v, o v) matrix as it stands
+      call kernel_pack_ring_y(no, nv, 3, t2, wk%w2)
       do k = 1, nrun
-         call la%gemm("N", "N", nov, no*vcount(k), nov, 1.0_dp, wk%w1, nov, wk%w2(1 + nov*no*(vfirst(k) - 1)), nov, 0.0_dp, &
+         call la%gemm("N", "N", nov, no*vcount(k), nov, 1.0_dp, w%wvoov, nov, wk%w2(1 + nov*no*(vfirst(k) - 1)), nov, 0.0_dp, &
                       wk%w3(1 + nov*no*col0(k)), nov)
       end do
       call kernel_ring_scatter(no, nv, ncol, 1, 1.0_dp, wk%w3, c)
-      ! '-akic,kjbc->ijab'
-      call kernel_pack_ring_x(no, nv, 2, w%wvoov, w%wvovo, wk%w1)
+      ! Z(ai;jb) for the columns b of the slab
+      call kernel_pack_ring_x(no, nv, w%wvovo, wk%w1)
       call kernel_pack_ring_y(no, nv, 2, t2, wk%w2)
       do k = 1, nrun
          call la%gemm("N", "N", nov, no*vcount(k), nov, 1.0_dp, wk%w1, nov, wk%w2(1 + nov*no*(vfirst(k) - 1)), nov, 0.0_dp, &
                       wk%w3(1 + nov*no*col0(k)), nov)
       end do
-      call kernel_ring_scatter(no, nv, ncol, 1, -1.0_dp, wk%w3, c)
-      ! '-bkci,kjac->ijab': the rows (b,i) of the product are this owner's, every column (a,j)
-      call kernel_pack_ring_x3(no, nv, ncol, sl%first1, sl%count1, sl%first2, w%wvovo, wk%w1)
-      call la%gemm("N", "N", ncol*no, nov, nov, 1.0_dp, wk%w1, ncol*no, wk%w2, nov, 0.0_dp, wk%w3, ncol*no)
-      call kernel_ring_scatter(no, nv, ncol, 2, -1.0_dp, wk%w3, c)
+      call kernel_ring_scatter(no, nv, ncol, 1, -0.5_dp, wk%w3, c)
+      if (nrun == 1 .and. vcount(1) == nv) then
+         ! every column: the rows (b,i) of the same product
+         call kernel_ring_scatter(no, nv, ncol, 2, -1.0_dp, wk%w3, c)
+      else
+         ! the rows (b,i) of this owner's, every column (a,j)
+         call kernel_pack_ring_x3(no, nv, ncol, sl%first1, sl%count1, sl%first2, w%wvovo, wk%w1)
+         call la%gemm("N", "N", ncol*no, nov, nov, 1.0_dp, wk%w1, ncol*no, wk%w2, nov, 0.0_dp, wk%w3, ncol*no)
+         call kernel_ring_scatter(no, nv, ncol, 2, -1.0_dp, wk%w3, c)
+      end if
    end subroutine rccsd_slab_ring_terms
 
    subroutine rccsd_slab_finish(no, nv, eps_o, eps_v, sl, t, s)
@@ -338,15 +345,15 @@ contains
       end do
    end subroutine kernel_pack_x_b
 
-   subroutine kernel_pack_ring_x(no, nv, which, wvoov, wvovo, x)
-      !! x(a,i,k,c): which = 1: 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i); 2: Wvoov(a,k,i,c)
-      integer, intent(in) :: no, nv, which
-      real(dp), intent(in) :: wvoov(nv, no, no, nv), wvovo(nv, no, nv, no)
+   subroutine kernel_pack_ring_x(no, nv, wvovo, x)
+      !! x(a,i,k,c) = Wvovo(a,k,c,i)
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: wvovo(nv, no, nv, no)
       real(dp), intent(out) :: x(nv*no*no*nv)
       integer :: t
 
       do concurrent(t=1:nv*no*no*nv)
-         x(t) = ring_x_item(TRC_DC_INDEX(t), no, nv, which, wvoov, wvovo)
+         x(t) = ring_x_item(TRC_DC_INDEX(t), no, nv, wvovo)
       end do
    end subroutine kernel_pack_ring_x
 
@@ -363,7 +370,7 @@ contains
    end subroutine kernel_pack_ring_x3
 
    subroutine kernel_pack_ring_y(no, nv, which, t2, y)
-      !! y(k,c,j,b): which = 1: t2(k,j,c,b); 2: t2(k,j,b,c)
+      !! y(k,c,j,b): which = 2: t2(k,j,b,c); 3: t2(k,j,c,b) - 1/2 t2(k,j,b,c)
       integer, intent(in) :: no, nv, which
       real(dp), intent(in) :: t2(no, no, nv, nv)
       real(dp), intent(out) :: y(no*nv*no*nv)
@@ -485,21 +492,17 @@ contains
       v = y(k, j, i, a) + ooov(j, k, i, a)
    end function x_b_item
 
-   pure function ring_x_item(t, no, nv, which, wvoov, wvovo) result(v)
-      !! x(a,i,k,c) at position t of (nv, no, no, nv)
+   pure function ring_x_item(t, no, nv, wvovo) result(v)
+      !! x(a,i,k,c) = Wvovo(a,k,c,i) at position t of (nv, no, no, nv)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, which
-      real(dp), intent(in) :: wvoov(nv, no, no, nv), wvovo(nv, no, nv, no)
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: wvovo(nv, no, nv, no)
       real(dp) :: v
       integer :: a, i, k, c
 
       call split4(t, nv, no, no, a, i, k, c)
-      if (which == 1) then
-         v = 2.0_dp*wvoov(a, k, i, c) - wvovo(a, k, c, i)
-      else
-         v = wvoov(a, k, i, c)
-      end if
+      v = wvovo(a, k, c, i)
    end function ring_x_item
 
    pure function ring_x3_item(t, no, nv, ncol, f1, c1, f2, wvovo) result(v)
@@ -525,8 +528,8 @@ contains
       integer :: k, c, j, b
 
       call split4(t, no, nv, no, k, c, j, b)
-      if (which == 1) then
-         v = t2(k, j, c, b)
+      if (which == 3) then
+         v = t2(k, j, c, b) - 0.5_dp*t2(k, j, b, c)
       else
          v = t2(k, j, b, c)
       end if

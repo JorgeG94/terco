@@ -249,6 +249,13 @@ terco_add_check(check_rccsd_slab check_rccsd_slab.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_slab PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_slab PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The regrouped ring terms (two (o v)^3 GEMMs instead of three, D = 2 Wvoov - Wvovo formed in one product,
+# src/post_hf/ccsd/trc_rccsd_w.F90 `rccsd_w_wring`, trc_rccsd_slab.F90 `rccsd_slab_ring_terms`) against the reference Wvoov and
+# Wvovo routines and the three-term sum of the PySCF lines, whole range and slabs.
+terco_add_check(check_rccsd_ring check_rccsd_ring.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_ring PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_ring PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.

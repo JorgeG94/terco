@@ -1231,9 +1231,9 @@ contains
          ! and the exchange N1 b_ov over (k,P) (v, v, o naux)
          f = 2*oo**3*vv**2 + 2*oo**2*vv**3 + 2*oo**2*vv**2 + 2*oo**3*vv + 4*oo*vv**2*px + 2*oo*vv*px + 2*vv**2*px
       case (RCCSD_ST_W)
-         ! Woooo, three rings, two ooov t1 batches; the (ia|bc) t1 terms from the factors: N1a (v, o, v) x naux and
+         ! Woooo, D and Wvovo (two (o v)^3 products), two ooov t1 batches; the (ia|bc) t1 terms from the factors: N1a (v, o, v) x naux and
          ! b_ov N1a^T (o v, v o, naux) for Wvoov, O1 (o, o, v) x naux and O1 b_vv^T (o^2, v^2, naux) for Wvovo
-         f = 2*oo**4*vv**2 + 6*oo**3*vv**3 + 4*oo**3*vv**2 + 2*oo*vv**2*px + 4*oo**2*vv**2*px + 2*oo**2*vv*px
+         f = 2*oo**4*vv**2 + 4*oo**3*vv**3 + 4*oo**3*vv**2 + 2*oo*vv**2*px + 4*oo**2*vv**2*px + 2*oo**2*vv*px
       case (RCCSD_ST_LADDER)
          if (form == RCCSD_LADDER_ASSEMBLED) then
             f = 2*(px + oo**2)*vv**4
@@ -1259,7 +1259,8 @@ contains
          ! term A's (ia|bc) t1 is b_ov N1^T (o v, o v, naux); the rest as before
          f = 2*oo**2*vv**3 + 2*oo**2*vv**2*px + 10*oo**3*vv**2 + 2*oo**4*vv**2
       case (RCCSD_ST_RING)
-         f = 6*oo**3*vv**3
+         ! two products, RD and Z
+         f = 4*oo**3*vv**3
       case default
          f = 0
       end select

@@ -65,12 +65,15 @@
 !                                a batch over b, m = o^2, n = v, K = v
 !   '-ki,kjab->ijab'             term(i;jab) = sum_k Loo(k,i) t2(k;jab); t2n -= term + term.T
 !                                ONE GEMM (m = o, n = o v^2, K = o)
-!   the three ring terms, each ONE GEMM m = n = K = o v (O(o^3 v^3)), as mqc packs them:
-!        '2 akic,kjcb->ijab' - 'akci,kjcb->ijab'   R1 = (2 Wvoov - Wvovo)(ai;kc) . t2(kc;jb)   y1(k,c,j,b) = t2(k,j,c,b)
-!        '-akic,kjbc->ijab'                        R2 = Wvoov(ai;kc) . y2(kc;jb)              y2(k,c,j,b) = t2(k,j,b,c)
-!        '-bkci,kjac->ijab'                        R3 = Wvovo(ai;kc) . y2(kc;jb), scattered with (b,i) against (j,a)
-!        x(a,i,k,c): x2 = Wvoov(a,k,i,c), x3 = Wvovo(a,k,c,i), x1 = 2 x2 - x3. Each R is scattered to (i,j,a,b) and added
-!        symmetrised in ONE kernel (the scatter and the symmetrisation of mqc fused: no intermediate array)
+!   the three ring terms, regrouped into TWO GEMMs m = n = K = o v (O(o^3 v^3)); the PySCF lines are
+!        '2 akic,kjcb->ijab' - 'akci,kjcb->ijab' - 'akic,kjbc->ijab' - 'bkci,kjac->ijab'
+!        and with D(a,k,i,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i) (what `rccsd_w_wring` forms; Wvoov never exists) they are
+!        sym[ RD(ai;jb) - 1/2 Z(ai;jb) - Z(bi;ja) ],   RD = D(ai;kc) . (t2(k,j,c,b) - 1/2 t2(k,j,b,c))(kc;jb),
+!        Z = Wvovo(ai;kc) . t2(k,j,b,c)(kc;jb): the -Wvoov t2(k,j,b,c) term of the old form is -1/2 (2 Wvoov - Wvovo) t2(b,c)
+!        - 1/2 Wvovo t2(b,c), and the first folds into RD. Z is read at two positions, (ai,jb) and (bi,ja)
+!        x(a,i,k,c): D is stored as it is (the buffer of Wvoov), x3 = Wvovo(a,k,c,i) is packed. Each product is scattered to
+!        (i,j,a,b) and added symmetrised in ONE kernel (the scatter and the symmetrisation of mqc fused: no intermediate
+!        array; the Z product's one kernel reads Z at both positions)
 !   t2n(i,j,a,b) /= e_i + e_j - e_a - e_b
 ! with `tmp + tmp.T` meaning tmp(i,j,a,b) + tmp(j,i,b,a) (`term` in the code, `tmp` in PySCF and mqc), the one
 ! symmetrisation of every PySCF line, written once in `kernel_add_sym`.
@@ -170,7 +173,7 @@
 !      summed Foo, Fvv and Woooo (Loo and Lvv, N1 and the base terms of S are replicated work: o v^2 naux and o^3 v^2)
 !   2. no communication: Loo, Lvv and S of the terms of the T2 equation that need only data every rank holds (`slab_terms`:
 !      base, A, B, Woooo, Lvv, Loo), a follower in the room its ladder's idle arrays lend (`lend_front(slab=.true.)`); the
-!      first rank then forms the three ring terms for EVERY column, once (`slab_ring_all`: four packs and three GEMMs, as before
+!      first rank then forms the three ring terms for EVERY column, once (`slab_ring_all`: three packs and two GEMMs, as before
 !      the slab form), into `newamps%t2`, which it keeps as their buffer, while the other ranks run their ladder passes
 !   3. the ladder passes into `lad%h` (the first rank adds the t1 t1 correction) and the agreement of `ladder_over_ranks`
 !   4. `slab_exchange`: the packed upper triangle of every rank's `lad%h` is summed onto the owners (`rccsd_exch_packed_reduce`,
@@ -224,8 +227,8 @@ module trc_rccsd_update
                               rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
                               rccsd_inter_pack_lam, rccsd_inter_pack_bovp, rccsd_inter_part, rccsd_inter_part_flops, &
                               rccsd_inter_loo, rccsd_inter_lvv
-   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_build, rccsd_w_flops, rccsd_w_woooo, rccsd_w_woooo_part, &
-                          rccsd_w_woooo_part_flops, rccsd_w_wvoov, rccsd_w_wvovo
+   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_build_d, rccsd_w_flops, rccsd_w_woooo, rccsd_w_woooo_part, &
+                          rccsd_w_woooo_part_flops, rccsd_w_wring
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part
@@ -1187,11 +1190,11 @@ contains
    end function rccsd_update_t2_flops
 
    pure function rccsd_update_ring_flops(no, nv) result(flops)
-      !! Flops of the three ring GEMMs of `t2_ring_terms`, each (o v, o v, o v): 6 (o v)^3
+      !! Flops of the two ring GEMMs of `t2_ring_terms`, each (o v, o v, o v): 4 (o v)^3
       integer, intent(in) :: no, nv
       integer(int64) :: flops
 
-      flops = 3_int64*rccsd_steps_gemm_flops(no*nv, no*nv, no*nv)
+      flops = 2_int64*rccsd_steps_gemm_flops(no*nv, no*nv, no*nv)
    end function rccsd_update_ring_flops
 
    subroutine update_step(this, ints, amps, newamps, la, stab)
@@ -1285,7 +1288,7 @@ contains
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, rccsd_inter_flops(this%no, this%nv, ints%naux))
       call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
-      call rccsd_w_build(ints, amps, this%inter, this%w, this%ws, la)
+      call rccsd_w_build_d(ints, amps, this%inter, this%w, this%ws, la)
       if (sub_failed(this)) then
          call rccsd_steps_close(stab, la, RCCSD_ST_W, tc)  ! a refusal still closes the NVTX range
          return
@@ -1549,7 +1552,7 @@ contains
 
    subroutine slab_ring_all(this, amps, newamps, la)
       !! The first rank, which alone holds W: the three ring terms of the T2 equation, unsymmetrised, for EVERY column b, once,
-      !! into `newamps%t2` (`rccsd_slab_ring_terms` over the whole range: four packs and three GEMMs, as `t2_ring_terms`),
+      !! into `newamps%t2` (`rccsd_slab_ring_terms` over the whole range: three packs and two GEMMs, as `t2_ring_terms`),
       !! W's scratch b1, b2, r lent to the work type for the call. Before the agreement of `ladder_over_ranks`, so the other
       !! ranks' ladder passes run meanwhile.
       class(trc_rccsd_update_t), intent(inout) :: this
@@ -1989,8 +1992,7 @@ contains
                                                                  rccsd_inter_part_flops(no, nv, nv), 0_int64, ok))
       call rccsd_steps_open(stab, la, RCCSD_ST_W, tc)
       if (ok) then
-         call rccsd_w_wvoov(ints, amps, this%w, this%ws, la)
-         if (.not. sub_failed(this)) call rccsd_w_wvovo(ints, amps, this%w, this%ws, la)
+         call rccsd_w_wring(ints, amps, this%w, this%ws, la)
          ok = .not. sub_failed(this)
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_flops(no, nv, naux) - &
@@ -2104,7 +2106,10 @@ contains
    end subroutine t2_one_body_terms
 
    subroutine t2_ring_terms(this, amps, newamps, la)
-      !! The three ring terms, from the OLD t2, each one GEMM and one fused scatter/symmetrise kernel
+      !! The ring terms, from the OLD t2: two GEMMs, each a fused scatter/symmetrise kernel (the three terms of the PySCF
+      !! lines regrouped, see `rccsd_slab_ring_terms`). `this%w%wvoov` holds D = 2 Wvoov - Wvovo (`rccsd_w_wring`):
+      !!   RD(ai;jb) = D(ai;kc) (t2(k,j,c,b) - 1/2 t2(k,j,b,c)),   Z(ai;jb) = Wvovo(ai;kc) t2(k,j,b,c)
+      !!   t2n += sym[RD(ai;jb) - 1/2 Z(ai;jb) - Z(bi;ja)]
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_amps_t), intent(inout) :: newamps
@@ -2115,20 +2120,13 @@ contains
       no = this%no
       nv = this%nv
       nov = no*nv
-      ! '2 akic,kjcb->ijab' - 'akci,kjcb->ijab'
-      call kernel_pack_ring_x(no, nv, 1, this%w%wvoov, this%w%wvovo, this%ws%b1)
-      call kernel_pack_ring_y(no, nv, 1, amps%t2, this%ws%b2)
-      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, this%ws%b1, nov, this%ws%b2, nov, 0.0_dp, this%ws%r, nov)
+      call kernel_pack_ring_y(no, nv, 3, amps%t2, this%ws%b2)
+      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, this%w%wvoov, nov, this%ws%b2, nov, 0.0_dp, this%ws%r, nov)
       call kernel_add_ring(no, nv, 1, 1.0_dp, this%ws%r, newamps%t2)
-      ! '-akic,kjbc->ijab'
-      call kernel_pack_ring_x(no, nv, 2, this%w%wvoov, this%w%wvovo, this%ws%b1)
+      call kernel_pack_ring_x(no, nv, this%w%wvovo, this%ws%b1)
       call kernel_pack_ring_y(no, nv, 2, amps%t2, this%ws%b2)
       call la%gemm("N", "N", nov, nov, nov, 1.0_dp, this%ws%b1, nov, this%ws%b2, nov, 0.0_dp, this%ws%r, nov)
-      call kernel_add_ring(no, nv, 1, -1.0_dp, this%ws%r, newamps%t2)
-      ! '-bkci,kjac->ijab': the same y2, and (b,i) against (j,a)
-      call kernel_pack_ring_x(no, nv, 3, this%w%wvoov, this%w%wvovo, this%ws%b1)
-      call la%gemm("N", "N", nov, nov, nov, 1.0_dp, this%ws%b1, nov, this%ws%b2, nov, 0.0_dp, this%ws%r, nov)
-      call kernel_add_ring(no, nv, 2, -1.0_dp, this%ws%r, newamps%t2)
+      call kernel_add_ring_z(no, nv, this%ws%r, newamps%t2)
    end subroutine t2_ring_terms
 
    subroutine kernel_zero(n, x)
@@ -2283,20 +2281,20 @@ contains
       end do
    end subroutine kernel_add_ladder
 
-   subroutine kernel_pack_ring_x(no, nv, which, wvoov, wvovo, x)
-      !! x(a,i,k,c): which = 1: 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i); 2: Wvoov(a,k,i,c); 3: Wvovo(a,k,c,i)
-      integer, intent(in) :: no, nv, which
-      real(dp), intent(in) :: wvoov(nv, no, no, nv), wvovo(nv, no, nv, no)
+   subroutine kernel_pack_ring_x(no, nv, wvovo, x)
+      !! x(a,i,k,c) = Wvovo(a,k,c,i)
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: wvovo(nv, no, nv, no)
       real(dp), intent(out) :: x(nv*no*no*nv)
       integer :: t
 
       do concurrent(t=1:nv*no*no*nv)
-         x(t) = ring_x_item(TRC_DC_INDEX(t), no, nv, which, wvoov, wvovo)
+         x(t) = ring_x_item(TRC_DC_INDEX(t), no, nv, wvovo)
       end do
    end subroutine kernel_pack_ring_x
 
    subroutine kernel_pack_ring_y(no, nv, which, t2, y)
-      !! y(k,c,j,b): which = 1: t2(k,j,c,b); 2: t2(k,j,b,c)
+      !! y(k,c,j,b): which = 2: t2(k,j,b,c); 3: t2(k,j,c,b) - 1/2 t2(k,j,b,c)
       integer, intent(in) :: no, nv, which
       real(dp), intent(in) :: t2(no, no, nv, nv)
       real(dp), intent(out) :: y(no*nv*no*nv)
@@ -2320,6 +2318,19 @@ contains
          t2n(t) = t2n(t) + ring_item(TRC_DC_INDEX(t), no, nv, which, factor, r)
       end do
    end subroutine kernel_add_ring
+
+   subroutine kernel_add_ring_z(no, nv, r, t2n)
+      !! t2n(i,j,a,b) += -1/2 [Z(ai;jb) + Z(bj;ia)] - [Z(bi;ja) + Z(aj;ib)], Z = r(ai,jb): the Z term of the rings, which reads
+      !! the one product at both positions, each with its (j,i,b,a) image from the symmetrisation
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: r(no*nv, no*nv)
+      real(dp), intent(inout) :: t2n(no*no*nv*nv)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*nv)
+         t2n(t) = t2n(t) + ring_z_item(TRC_DC_INDEX(t), no, nv, r)
+      end do
+   end subroutine kernel_add_ring_z
 
    subroutine rccsd_update_denominator_t2(no, nv, eps_o, eps_v, t2n)
       !! TEST ENTRY of the one-rank path's denominator: t2n(i,j,a,b) /= (e_i + e_j) - (e_a + e_b) through `kernel_denominator_t2`
@@ -2537,23 +2548,17 @@ contains
       v = h(i, j, a, b)
    end function ladder_item
 
-   pure function ring_x_item(t, no, nv, which, wvoov, wvovo) result(v)
-      !! x(a,i,k,c) at position t of (nv, no, no, nv)
+   pure function ring_x_item(t, no, nv, wvovo) result(v)
+      !! x(a,i,k,c) = Wvovo(a,k,c,i) at position t of (nv, no, no, nv)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, which
-      real(dp), intent(in) :: wvoov(nv, no, no, nv), wvovo(nv, no, nv, no)
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: wvovo(nv, no, nv, no)
       real(dp) :: v
       integer :: a, i, k, c
 
       call split4(t, nv, no, no, a, i, k, c)
-      if (which == 1) then
-         v = 2.0_dp*wvoov(a, k, i, c) - wvovo(a, k, c, i)
-      else if (which == 2) then
-         v = wvoov(a, k, i, c)
-      else
-         v = wvovo(a, k, c, i)
-      end if
+      v = wvovo(a, k, c, i)
    end function ring_x_item
 
    pure function ring_y_item(t, no, nv, which, t2) result(v)
@@ -2566,8 +2571,8 @@ contains
       integer :: k, c, j, b
 
       call split4(t, no, nv, no, k, c, j, b)
-      if (which == 1) then
-         v = t2(k, j, c, b)
+      if (which == 3) then
+         v = t2(k, j, c, b) - 0.5_dp*t2(k, j, b, c)
       else
          v = t2(k, j, b, c)
       end if
@@ -2590,6 +2595,18 @@ contains
          v = factor*(r((i - 1)*nv + b, (a - 1)*no + j) + r((j - 1)*nv + a, (b - 1)*no + i))
       end if
    end function ring_item
+
+   pure function ring_z_item(t, no, nv, r) result(v)
+      !! -1/2 [S1(i,j,a,b) + S1(j,i,b,a)] - [S2(i,j,a,b) + S2(j,i,b,a)] at position t of (no, no, nv, nv), S1 and S2 the two
+      !! reads of r in `ring_item` (which = 1 and 2)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: r(no*nv, no*nv)
+      real(dp) :: v
+
+      v = ring_item(t, no, nv, 1, -0.5_dp, r) + ring_item(t, no, nv, 2, -1.0_dp, r)
+   end function ring_z_item
 
    pure function denominator_item(t, no, nv, eps_o, eps_v) result(v)
       !! (e_i + e_j) - (e_a + e_b) at position t of (no, no, nv, nv): the pair-symmetric order, the same expression as
