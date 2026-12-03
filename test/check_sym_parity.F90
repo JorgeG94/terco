@@ -43,7 +43,9 @@ module check_sym_parity_suite
    private
    public :: collect_sym_parity, g_mode
 
-   character(len=8) :: g_mode = "main"
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "long", "f" or "flong", set from argv before
+      !! run_testsuite; any other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: TOL_REL = 5.0e-11_dp
@@ -77,7 +79,7 @@ contains
                      new_unittest("planar D2h naphthalene", test_naphthalene), &
                      new_unittest("planar D2h pentacene, banded density", test_pentacene) &
                      ]
-      else
+      else if (g_mode == "main") then
          testsuite = [ &
                      new_unittest("planar D2h ethylene, rotated and aligned input", test_ethylene), &
                      new_unittest("planar Cs HOCl", test_hocl), &
@@ -86,6 +88,10 @@ contains
                      new_unittest("no point group: nothing is masked, bit-identical", test_nosym), &
                      new_unittest("SCF energy with and without parity skipping", test_scf) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_parity: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "long, f and flong"
       end if
    end subroutine collect_sym_parity
 
@@ -376,9 +382,17 @@ contains
          ! sides had no variant.
          ! An AGGREGATE gate, and only that. Each caller's floor is under its
          ! own measured value and above what the earlier variant set reached
-         ! (0.47-0.50), so losing the whole new set fails here -- measured, by
-         ! making all seven unreachable with TRC_RYS_CLASSES: five of six cases
-         ! drop below their floor. It does NOT catch losing ONE variant.
+         ! (0.47-0.50), so losing the whole new set fails here. Measured by
+         ! making those variants unreachable with TRC_RYS_CLASSES: first on
+         ! the seven, with benzene and naphthalene (now LONG) among the six
+         ! cases, five of which dropped below their floor; again on the
+         ! per-PR molecules alone, with the six reachable today (2122 is held
+         ! out, below), TRC_RYS_CLASSES=2111,2120,2121,1022,1122 (the default
+         ! Rys set minus the four (dd|..) classes, plus (ps|dd) and (pp|dd)):
+         ! every one drops below its floor, ethylene 0.6997 -> 0.4011 (both
+         ! frames), HOCl 0.7907 -> 0.6304, water 0.7464 -> 0.4938, trans-N2H2
+         ! 0.7085 -> 0.3939, B2H6 0.7020 -> 0.4011 (host build, Cartesian).
+         ! It does NOT catch losing ONE variant.
          !
          ! Measured values: benzene 0.7157, naphthalene 0.7233, trans-N2H2
          ! 0.7085, b2h6 0.7020, against floors of 0.65. They were 0.75-0.80
@@ -663,9 +677,15 @@ program check_sym_parity
    use trc_tables, only: LMAX
    use check_sym_parity_suite, only: collect_sym_parity, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
    if ((trim(g_mode) == "f" .or. trim(g_mode) == "flong") .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0

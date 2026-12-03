@@ -413,13 +413,18 @@ foreach(_v md:TRC_MDJ=1 mdq:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
-# mdq again on the gather Hermite kernels: only a TERCO_MDJ_GATHER_ALL build has
-# them (trc_mdj's sym_lmax_choice ignores TRC_MDJ_SYM_LMAX otherwise, and
-# mdj_skeleton_bra_available() is false), and with TRC_MDJ_SYM_LMAX=-1 the MD J
-# bra is restricted to the orbit representatives (bins_rep_weights), which
-# compare_md then asserts: the skeleton's (P, Q) count is nonzero and below the
-# full build's. Runs in the CI job that configures GATHER_ALL=ON; in any other
-# build nothing can exercise that path, so the test is not registered.
+# mdq again with TRC_MDJ_SYM_LMAX=-1, in a TERCO_MDJ_GATHER_ALL build only (the
+# only build that reads that variable, trc_mdj's sym_lmax_choice). The skeleton
+# bra does not depend on it: mdj_skeleton_bra_available() is MDJ_GATHER_ALL .or.
+# MDJ_SYM_LMAX < 0, fixed at build time, and the skeleton J always runs the
+# gather kernels over the orbit representatives (bins_rep_weights). So in that
+# build the plain check_sym_fock_mdq already asserts the restricted bra (pq(2)
+# < pq(1)) and catches a wrong representative weight. What the variable changes
+# is the FULL build: every (lp, lq) runs the gather kernels in both orders, none
+# the symmetric ones, so this entry compares the skeleton against a full J from
+# the same kernels, and its (P, Q) count from that path. A
+# -DTERCO_MDJ_SYM_LMAX=-1 build has the restricted bra in plain mdq too; no CI
+# job configures one.
 if(TERCO_MDJ_GATHER_ALL)
   terco_add_check(check_sym_fock_mdq_bra check_sym_fock.F90 NEEDS_BASIS ARGS mdq)
   target_link_libraries(check_sym_fock_mdq_bra PRIVATE test-drive::test-drive)
@@ -431,7 +436,12 @@ if(TERCO_MDJ_GATHER_ALL)
 endif()
 # What runs where for the skeleton MD J Fock build:
 #   mdq (every build, every pull request): MD J FORCED (TRC_MDJ=1) on contracted
-#     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function.
+#     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function. In a
+#     default build (symmetric Hermite kernels only) the skeleton build falls
+#     back to the full MD J, and mdq asserts that fallback (pq(2) == pq(1));
+#     the restricted skeleton bra (pq(2) < pq(1)) is checked only in a
+#     TERCO_MDJ_GATHER_ALL build (the CI job that configures it) or a
+#     TERCO_MDJ_SYM_LMAX=-1 one.
 #   md (LMAX >= 3 only, skips below; every pull request): forced, the uncontracted
 #     l = 0..3 set, water in both AO spaces. B2H6 in that set is mdlong (LONG).
 #   mdrule (LONG, nightly only): eri%mdj_extended, the size rule choosing MD J

@@ -47,9 +47,10 @@ module check_sym_unique_suite
    private
    public :: collect_sym_unique, g_mode
 
-   character(len=8) :: g_mode = "main"
+   character(len=:), allocatable :: g_mode
       !! "main" (water, B2H6: every pull request) or "long" (benzene, naphthalene:
-      !! the larger systems, registered LONG).
+      !! the larger systems, registered LONG), set from argv before
+      !! run_testsuite; any other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: TOL_TABLE = 1.0e-13_dp
@@ -64,11 +65,14 @@ contains
                      new_unittest("benzene D2h (via S12)", test_benzene), &
                      new_unittest("naphthalene D2h", test_naphthalene) &
                      ]
-      else
+      else if (g_mode == "main") then
          testsuite = [ &
                      new_unittest("water C2v: unique pairs, tables, non-symmetric build", test_water), &
                      new_unittest("B2H6 D2h (nonplanar)", test_b2h6) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_unique: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default) and long"
       end if
    end subroutine collect_sym_unique
 
@@ -249,8 +253,14 @@ program check_sym_unique
    use testdrive, only: run_testsuite
    use check_sym_unique_suite, only: collect_sym_unique, g_mode
    implicit none
-   integer :: stat
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
+   integer :: stat, arg_len
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
    stat = 0
    call run_testsuite(collect_sym_unique, error_unit, stat, parallel=.false.)
    if (stat > 0) then

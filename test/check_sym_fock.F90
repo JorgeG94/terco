@@ -28,9 +28,10 @@ module check_sym_fock_suite
    !!   - the engine routing of the environment (TRC_RYS_CLASSES none / all runs
    !!     are separate ctest entries), TRC_BIN_CAP (the orbit-closed split) and
    !!     TRC_BIN_SORT (the orbit-aware sort).
-   !! Molecules: one or more for every enabled group (Cs CHFCl2, Ci, C2 H2O2,
-   !! C2v water, C2h N2H2, D2 twisted ethylene, D2h B2H6, naphthalene and
-   !! benzene, which is D6h detected as D2h). Pentacene and hexacene (D2h, banded
+   !! Molecules: one or more for every enabled group (Cs CHFCl2, Ci N2H2F2 and,
+   !! LONG, meso-CHFCl-CHFCl, C2 H2O2, C2v water, C2h N2H2, D2 twisted
+   !! ethylene, D2h B2H6, naphthalene and benzene, which is D6h detected as
+   !! D2h). Pentacene and hexacene (D2h, banded
    !! density) so that the exchange tiles cut: the K launch with tiles has fewer
    !! work items than without, in the full and in the skeleton plan alike.
    !!
@@ -48,18 +49,26 @@ module check_sym_fock_suite
    !! converged density, the chlorinated Ci molecule, naphthalene and benzene
    !! with 6-31G*, pentacene and hexacene, and the benzene and naphthalene counts.
    !!
-   !! Registered as check_sym_fock (mode "main"), check_sym_fock_quick/_hgp/_rys/
-   !! _cap/_sort (mode "quick" under the environment that names them) and
+   !! Registered as check_sym_fock (mode "main"), check_sym_fock_hgp/_rys/_cap/
+   !! _sort and _nouniq (mode "quick" under the environment that names them),
    !! check_sym_fock_f (mode "f": the uncontracted l = 0..3 set, which prints SKIP
-   !! when this build's LMAX is below 3).
+   !! when this build's LMAX is below 3), check_sym_fock_md, _mdq, _mdg and,
+   !! LONG, _mdrule (below), _mdq_bra (mode "mdq", TERCO_MDJ_GATHER_ALL builds
+   !! only) and, LONG, check_sym_fock_long, _flong and _mdlong (modes "long",
+   !! "flong", "mdlong"). Any other mode is an error.
    !!
    !! The McMurchie-Davidson engines (S14.4): their bra is restricted to the orbit
    !! representatives too, on the engines' own counters (`eri%md%npq`, the
    !! (P, Q) primitive pairs of the Hermite stage; `eri%mg%nquart`, the
    !! shell-pair quartets of the exchange windows), which a silent fall back to
-   !! the unrestricted engine would leave unchanged. check_sym_fock_md (mode
-   !! "md", TRC_MDJ=1: the resident entry's J from MD J on the uncontracted
-   !! l = 0..3 set; SKIP below LMAX 3), check_sym_fock_mdrule (mode "mdrule",
+   !! the unrestricted engine would leave unchanged. MD J has a skeleton bra
+   !! only where mdj_skeleton_bra_available() (a TERCO_MDJ_GATHER_ALL or
+   !! TERCO_MDJ_SYM_LMAX=-1 build); in any other build the skeleton build takes
+   !! the full MD J, and compare_md asserts that fallback (equal counts).
+   !! check_sym_fock_md (mode "md", TRC_MDJ=1: the resident entry's J from MD J
+   !! on the uncontracted l = 0..3 set; SKIP below LMAX 3), check_sym_fock_mdq
+   !! (mode "mdq", TRC_MDJ=1: the same on contracted water cc-pVDZ and B2H6
+   !! 6-31G*, every LMAX), check_sym_fock_mdrule (mode "mdrule",
    !! TRC_MDJ unset: a system for which eri_mdj_size_rule picks MD J by itself) and
    !! check_sym_fock_mdg (mode "mdg": water cc-pVQZ, whose g shell sends the
    !! classes above TERCO_RYS_G_LTOT to MD exchange and J to MD J; SKIP below
@@ -88,8 +97,10 @@ module check_sym_fock_suite
    private
    public :: collect_sym_fock, g_mode
 
-   character(len=8) :: g_mode = "main"
-      !! "main", "quick" or "f", set from argv before run_testsuite.
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "quick", "long", "f", "flong", "md", "mdq",
+      !! "mdlong", "mdrule" or "mdg", set from argv before run_testsuite; any
+      !! other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: TOL_REL = 5.0e-11_dp
@@ -185,7 +196,7 @@ contains
                      new_unittest("D2h pentacene and hexacene: the exchange tiles cut", test_acenes), &
                      new_unittest("quartet counts against the S13 prototype (benzene, naphthalene)", test_counts_large) &
                      ]
-      else
+      else if (g_mode == "main") then
          testsuite = [ &
                      new_unittest("Cs CHFCl2", test_cs), &
                      new_unittest("C2 H2O2", test_c2), &
@@ -197,6 +208,10 @@ contains
                      new_unittest("D2h naphthalene, banded density: the exchange tiles cut", test_tiles_small), &
                      new_unittest("quartet counts against the S13 prototype (water, B2H6)", test_counts_small) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_fock: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "quick, long, f, flong, md, mdq, mdlong, mdrule and mdg"
       end if
    end subroutine collect_sym_fock
 
@@ -1104,9 +1119,15 @@ program check_sym_fock
    use trc_tables, only: LMAX
    use check_sym_fock_suite, only: collect_sym_fock, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
    if ((trim(g_mode) == "f" .or. trim(g_mode) == "flong" .or. trim(g_mode) == "md" .or. trim(g_mode) == "mdlong") &
        .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."

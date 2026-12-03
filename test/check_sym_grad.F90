@@ -96,8 +96,9 @@ module check_sym_grad_suite
    private
    public :: collect_sym_grad, g_mode
 
-   character(len=8) :: g_mode = "main"
-      !! "main", "quick" or "f", set from argv before run_testsuite.
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "quick", "long" or "f", set from argv before
+      !! run_testsuite; any other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: THRESH_MD = 1.0e-12_dp
@@ -180,7 +181,7 @@ contains
                      new_unittest("D2h SF6", test_sf6), &
                      new_unittest("D6h benzene as D2h", test_benzene) &
                      ]
-      else
+      else if (g_mode == "main") then
          testsuite = [ &
                      new_unittest("Cs CH2FCl: the mirror swaps the two H", test_cs_ch2fcl), &
                      new_unittest("Cs HOCl: every pair orbit a singleton", test_cs_planar), &
@@ -196,6 +197,10 @@ contains
                      new_unittest("a DECLINED skeleton reuses the SCF's engine and still projects", test_declined), &
                      new_unittest("finite difference of the reconverged SCF energy", test_fd) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_grad: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "quick, long and f"
       end if
    end subroutine collect_sym_grad
 
@@ -1173,9 +1178,15 @@ program check_sym_grad
    use trc_tables, only: LMAX
    use check_sym_grad_suite, only: collect_sym_grad, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
    if (trim(g_mode) == "f" .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0
