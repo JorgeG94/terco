@@ -21,6 +21,9 @@ module trc_mult_kernels
    integer, parameter :: MULT_LMAX = 2
    integer, parameter :: TRC_NMULT = 39
    !! 3 dipole + 9 quadrupole + 27 octupole Cartesian components.
+   integer, parameter :: MULT_MODE_MATRICES = 0
+   integer, parameter :: MULT_MODE_DIPOLE = 1
+   !! As in the class modules.
 
 contains
 
@@ -42,8 +45,8 @@ contains
       dmat = 0.0_dp
       psum = 0.0_dp
       !$acc enter data copyin(dmat, psum)
-      call mult_run(0, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
-                    mmat, dmat, psum)
+      call mult_run(MULT_MODE_MATRICES, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, nao, TRC_NMULT, dmat, 1, psum, 1)
       !$acc exit data delete(dmat, psum)
    end subroutine mult_driver
 
@@ -64,23 +67,26 @@ contains
 
       mmat = 0.0_dp
       !$acc enter data copyin(mmat)
-      call mult_run(1, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
-                    mmat, dmat, psum)
+      call mult_run(MULT_MODE_DIPOLE, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, npair, p_i, p_j, orig, &
+                    mmat, 1, 1, dmat, nao, psum, npair)
       !$acc exit data delete(mmat)
    end subroutine mult_dipole_driver
 
    subroutine mult_run(mode, nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                       sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum)
-      !! The class-grouped launch both drivers share: mode 0 scatters the 39
-      !! matrices into `mmat`, mode 1 writes the contracted dipole into `psum`.
-      integer,  intent(in)  :: mode, nshell, nao, maxnp, npair
+                       sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, nao_m, ncomp_m, dmat, nao_d, psum, npair_p)
+      !! The class-grouped launch both drivers share: MULT_MODE_MATRICES scatters
+      !! the 39 matrices into `mmat`, MULT_MODE_DIPOLE writes the contracted dipole
+      !! into `psum` (every item still forms all 39 components of its block and
+      !! keeps three). The array not in use is a size-1 placeholder, its extents
+      !! (`nao_m`, `ncomp_m`, `nao_d`, `npair_p`) passed so every dummy is explicit-shape.
+      integer,  intent(in)  :: mode, nshell, nao, maxnp, npair, nao_m, ncomp_m, nao_d, npair_p
       integer,  intent(in)  :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
       real(dp), intent(in)  :: sh_e(maxnp, nshell), sh_c(maxnp, nshell)
       real(dp), intent(in)  :: sh_r(3, nshell), orig(3)
       integer,  intent(in)  :: p_i(npair), p_j(npair)
-      real(dp), intent(inout) :: mmat(nao, nao, *)
-      real(dp), intent(in)    :: dmat(nao, *)
-      real(dp), intent(inout) :: psum(3, *)
+      real(dp), intent(inout) :: mmat(nao_m, nao_m, ncomp_m)
+      real(dp), intent(in)    :: dmat(nao_d, nao_d)
+      real(dp), intent(inout) :: psum(3, npair_p)
       integer, parameter :: NCLS = 9
       integer :: ij, c, cnt(NCLS), off(NCLS), pos(NCLS)
       integer, allocatable :: idx(:)
@@ -107,31 +113,31 @@ contains
          select case (c - 1)
             case (0)
                call mult_launch_00(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (1)
                call mult_launch_01(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (2)
                call mult_launch_02(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (3)
                call mult_launch_10(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (4)
                call mult_launch_11(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (5)
                call mult_launch_12(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (6)
                call mult_launch_20(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (7)
                call mult_launch_21(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
             case (8)
                call mult_launch_22(cnt(c), idx(off(c) + 1), nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode)
+                                    sh_e, sh_c, sh_r, npair, p_i, p_j, orig, mmat, dmat, psum, mode, nao_m, ncomp_m, nao_d, npair_p)
          end select
       end do
       !$acc exit data delete(idx)

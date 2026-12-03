@@ -2361,7 +2361,8 @@ module trc_c_interfaces
          !! A PCM run reports the polarised solute's own dipole, without the
          !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
          !! occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
-         !! (the dipole integrals stop there), the message says so. A pure
+         !! (the dipole integrals stop there), or when host memory for the scratch
+         !! cannot be had; a device out-of-memory cannot be caught. A pure
          !! function of the converged density: a Cartesian or spherical basis
          !! and either AO normalisation give the same vector. (ABI 1.38.)
          import :: c_double, c_int, c_ptr

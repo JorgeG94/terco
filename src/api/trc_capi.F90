@@ -8305,20 +8305,32 @@ contains
       end if
    end subroutine state_hirshfeld_charges
 
-   subroutine state_total_density_cart(cx, d_total_cart)
+   subroutine state_total_density_cart(cx, d_total_cart, status)
       !! The converged total density (alpha plus beta) this context holds, in
       !! terco's Cartesian AO space -- what a charge analysis reads. The SCF's
       !! own space is spherical when `b%spherical`; sph_sph_to_cart is the
       !! transform trc_scf_fock's own XC call goes through (trc_sph.F90).
       type(context_box), intent(in) :: cx
       real(dp), allocatable, intent(out) :: d_total_cart(:, :)
+      integer, intent(out), optional :: status
+         !! When present, a failed host allocation is reported here (nonzero) instead of stopping the run
 
       real(dp), allocatable :: d_total_sph(:, :), dl(:, :, :)
-      integer :: n
+      integer :: n, ierr
       logical :: ok
 
       n = scf_space_nao(cx%bb)
-      allocate (d_total_sph(n, n))
+      ierr = 0
+      if (present(status)) then
+         status = 0
+         allocate (d_total_sph(n, n), stat=ierr)
+         if (ierr /= 0) then
+            status = ierr
+            return
+         end if
+      else
+         allocate (d_total_sph(n, n))
+      end if
       if (cx%res%nspin == 1) then
          d_total_sph = cx%res%dmat(:, :, 1)
       else
@@ -8334,7 +8346,15 @@ contains
          if (ok) call sym_frame_rotate_dmat(cx%bb%b, dl, d_total_sph)
       end if
       if (cx%bb%b%spherical) then
-         allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao))
+         if (present(status)) then
+            allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao), stat=ierr)
+            if (ierr /= 0) then
+               status = ierr
+               return
+            end if
+         else
+            allocate (d_total_cart(cx%bb%b%nao, cx%bb%b%nao))
+         end if
          call sph_sph_to_cart(cx%bb%b, d_total_sph, d_total_cart)
       else
          call move_alloc(d_total_sph, d_total_cart)
@@ -8352,7 +8372,8 @@ contains
       !! A PCM run reports the polarised solute's own dipole, without the
       !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
       !! occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
-      !! (the dipole integrals stop there), the message says so. A pure
+      !! (the dipole integrals stop there), or when host memory for the scratch
+      !! cannot be had; a device out-of-memory cannot be caught. A pure
       !! function of the converged density: a Cartesian or spherical basis
       !! and either AO normalisation give the same vector. (ABI 1.38.)
       type(c_ptr), value :: handle
@@ -8362,6 +8383,7 @@ contains
       type(trc_pairlist_t) :: pl
       real(dp), allocatable :: d_total_cart(:, :)
       real(dp) :: mu_host(3)
+      integer :: alloc_status
       character(len=:), allocatable :: why
       mu = 0.0_c_double
       status = TRC_ERR_NULL
@@ -8370,7 +8392,12 @@ contains
       status = TRC_ERR_STATE
       if (.not. cx%scf_ok) return
 
-      call state_total_density_cart(cx, d_total_cart)
+      call state_total_density_cart(cx, d_total_cart, alloc_status)
+      if (alloc_status /= 0) then
+         cx%message = "trc_dipole_moment: not enough host memory for the density"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
       if (report_input_frame(cx)) call refresh_input_basis(cx)
       if (report_input_frame(cx)) then
          call pl%build(cx%bb_in%b, 1.0e-12_dp)
@@ -8426,7 +8453,12 @@ contains
          return
       end if
 
-      allocate (da(cx%bb%b%nao, cx%bb%b%nao), db(cx%bb%b%nao, cx%bb%b%nao))
+      allocate (da(cx%bb%b%nao, cx%bb%b%nao), stat=scratch_status)
+      if (scratch_status == 0) allocate (db(cx%bb%b%nao, cx%bb%b%nao), stat=scratch_status)
+      if (scratch_status /= 0) then
+         cx%message = "trc_spin_square: not enough host memory for the densities"
+         return
+      end if
       if (cx%bb%b%spherical) then
          call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 1), da)
          call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 2), db)
