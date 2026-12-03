@@ -161,6 +161,13 @@ wins (a successful `trc_run_rccsd` drops a stored RI-MP2 result and the reverse)
 refused run leaves the other method's result alone and drops its own method's
 earlier one.
 
+On a handle with `trc_set_df`, `trc_run_rccsd` releases the SCF's density fit before
+the solve, converged or not: the solver fits its own integrals, and the amplitudes
+need the device memory (16 GB at (H2O)6 aug-cc-pVQZ). Until `trc_run_scf` runs
+again, which fits anew, `trc_run_tddft` and a `trc_run_gradient` that needs the fit
+return `TRC_ERR_STATE`, and `trc_run_rimp2` fits its own integrals where it would
+have reused the SCF's, for the same energy.
+
 What a call returns:
 
 - `TRC_ERR_STATE`: no SCF has run, it did not converge, or no auxiliary basis was set.
