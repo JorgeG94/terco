@@ -299,8 +299,9 @@ contains
       ! no key for a feature the run did not use
       call check(error, index(text, 'grid electron count') == 0, "an HF run wrote a grid electron count")
       if (allocated(error)) return
-      ! Full double precision: json-fortran's ES format writes 17 significant digits, enough to round-trip a double
-      call check(error, significant_digits(text, '"scf energy"') >= 16, "the scf energy is written with "// &
+      ! Full double precision: json-fortran's ES format writes up to 17 significant digits, enough to round-trip a
+      ! double; the compact form drops trailing zeros, hence the lower bound (see test_digits)
+      call check(error, significant_digits(text, '"scf energy"') >= 14, "the scf energy is written with "// &
                  to_string(significant_digits(text, '"scf energy"'))//" significant digits")
    end subroutine test_rhf
 
@@ -337,9 +338,9 @@ contains
    end subroutine test_uhf
 
    subroutine test_digits(error)
-      !! json-fortran writes 17 significant digits (ES format), the most a double needs: every real of the file reads
-      !! back to the same double. The check reads the text of several keys, counts their digits, and reads each
-      !! back with Fortran's own reader to compare with json-fortran's.
+      !! json-fortran writes up to 17 significant digits (ES format, compact: trailing zeros dropped), the most a
+      !! double needs: every real of the file reads back to the same double. The check reads the text of several
+      !! keys, counts their digits, and reads each back with Fortran's own reader to compare with json-fortran's.
       type(error_type), allocatable, intent(out) :: error
       type(json_file) :: json
       character(len=:), allocatable :: text
@@ -354,8 +355,13 @@ contains
       call load('digits', json, error)
       if (allocated(error)) return
       do k = 1, size(KEYS)
-         call check(error, significant_digits(text, trim(KEYS(k))) == 17, trim(KEYS(k))//" is written with "// &
-                    to_string(significant_digits(text, trim(KEYS(k))))//" significant digits, not 17")
+         ! json-fortran writes the compact form, which drops trailing zeros of the mantissa: a value whose 17th
+         ! digit is 0 has 16 digits, one with two trailing zeros 15 (the digits of an energy depend on the BLAS
+         ! the run used). So the count is bounded, and that the text reads back to the same double (below) is the
+         ! round-trip test proper.
+         call check(error, significant_digits(text, trim(KEYS(k))) >= 14 .and. &
+                           significant_digits(text, trim(KEYS(k))) <= 17, trim(KEYS(k))//" is written with "// &
+                    to_string(significant_digits(text, trim(KEYS(k))))//" significant digits, not 14 to 17")
          if (allocated(error)) exit
          v = get_real(json, KEYS(k)(2:index(KEYS(k), '"', back=.true.) - 1))
          call check(error, number_after(text, trim(KEYS(k))) == v, trim(KEYS(k))//" does not read back to the double "// &
