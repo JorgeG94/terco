@@ -19,8 +19,8 @@ run against a CPU build):
 | `it` | SCF iteration number |
 | `E(total)` | total energy, Eh, this iteration |
 | `dE` | change in total energy from the previous iteration, Eh (`--econv`'s own quantity) |
-| `RMS(D)` | RMS change in the density matrix |
-| \|FDS-SDF\| | norm of the orthogonalised DIIS commutator (`--gconv`'s own quantity) |
+| `RMS(D)` | change in the density matrix, sqrt(sum ΔD²)/nao (summed over both spins for UHF) |
+| \|FDS-SDF\| | norm of the orthogonalised DIIS commutator Xᵀ(FDS - SDF)X, summed over both spins for UHF (`--gconv`'s own quantity) |
 | `fock(s)` | wall time this iteration spent in the Fock build |
 | `linalg(s)` | wall time this iteration spent on the generalised eigenproblem/orthogonalisation |
 | trailing `i` | this iteration's Fock build was incremental (from the density difference), the default; absent on the first iteration and whenever a full rebuild ran |
@@ -233,8 +233,78 @@ defaults -- so the file written back as TOML reruns the same calculation.
 }
 ```
 
-A `--grad` run adds a `"gradient"` array; `--rimp2` adds an
-`"mp2 opposite spin"`/`"mp2 same spin"` pair and a correlated total;
+Every file has a `"status"`: `"ok"`, `"not converged"` (the SCF, RI-CCSD or optimisation did not converge; the
+exit status is 2) or `"error"` (the exit status is 1). A run that fails or refuses its input still writes the file when `--json` was given,
+holding `"status": "error"` and an `"error"` object with a `"code"`, the `"message"` and the `"stage"` it failed in; the
+exit status stays 1. The file is the one named by `--json file`, `--json=file` or the TOML `[output] json`; a TOML file
+that cannot be parsed has no `json` path to use, so only a command-line `--json` gets a file then, and `--json` with
+no file name after it (the next argument starts with `--`) or with an empty one (`--json=`) is itself refused without
+one. Every real is written at 17 significant digits; a NaN or an infinity is written as the string `"NaN"`,
+`"Infinity"` or `"-Infinity"` (json-fortran's default), so the file stays valid JSON but that value is not a number.
+
+`"code"` is a stable identifier; the `"message"` is for people:
+
+| code | meaning |
+|---|---|
+| `invalid_input` | an option or value was refused before the run started (the default at stage input) |
+| `run_failed` | a failure after the input was accepted that has no more specific code |
+| `invalid_option` | the command line could not be parsed: an unknown option or a missing value |
+| `invalid_input_file` | the TOML input file could not be read or holds an invalid key |
+| `no_geometry` | no geometry file was given |
+| `impossible_electron_count` | the charge and --uhf do not fit the molecule's electron count |
+| `unknown_guess` | --guess names no initial guess |
+| `optimization_failed` | the geometry optimiser failed (not merely unconverged) |
+| `bad_argument` | the library refused an argument (TRC_ERR_BADARG) |
+| `unsupported` | the library or the input check refused a combination that is not implemented |
+| `invalid_state` | the library call came in the wrong order (TRC_ERR_STATE) |
+| `scf_not_converged` | a step that needs a converged SCF found none (TRC_ERR_NOCONV) |
+| `library_error` | any other library error |
+| `triples_failed` | (T) failed after a converged RI-CCSD, whose energies the file keeps |
+
+`"stage"` says what the run was doing:
+
+| stage | meaning |
+|---|---|
+| `input` | reading and checking the command line, the TOML file and the geometry |
+| `setup` | handing the molecule, basis and settings to the library |
+| `scf` | the SCF |
+| `rimp2` | the RI-MP2 correlation energy, including reading it back after the gradient |
+| `ccsd` | RI-CCSD and (T) |
+| `tddft` | the excited states |
+| `gradient` | the analytic gradient |
+| `polarizability` | the static polarizability (CPHF/CPKS) |
+| `hessian` | the Hessian and the vibrational analysis |
+| `optimization` | the geometry optimiser, with the SCFs it runs |
+| `analysis` | the population, charge and Fukui analyses |
+| `output` | writing the summary and the other output files |
+
+A run with an SCF result adds `"orbital energies"` and `"orbital occupations"` (`"beta orbital energies"` and
+`"beta orbital occupations"` for an unrestricted run), `"grid electron count"` (Kohn-Sham: what the grid integrated the
+density to), and an `"scf convergence"` object: `"converged"`, `"iterations"`, `"final energy change"` (the last step that moved the energy, so a second-order run that stopped on a rejected step does not read as 0), `"final
+commutator norm"`, a `"history"` of arrays with one entry per iteration (`"energy"`, `"energy change"` (as in the
+table, the first entry is the first energy itself, the loop starting from 0, so a one-iteration run's `"final energy
+change"` is its energy), `"density rms change"` (the table's RMS(D): sqrt(sum ΔD²)/nao, summed over both spins for UHF;
+-1 on a second-order step; a second-order step that was rejected is a row with `"energy change"` 0, the energy having
+stayed), `"commutator norm"` (the table's \|FDS-SDF\|: sqrt(sum e²) of the orthogonalised commutator
+e = Xᵀ(FDS - SDF)X, summed over both spins for UHF, the DIIS error `--gconv` gates; it is not the AO-basis norm of
+FDS - SDF), `"accelerator"`: `plain`, `cdiis`, `adiis`, `gdm handover`,
+`gdm` or `soscf`, and the booleans `"incremental fock"`, `"level shift"`, `"mom"`), and `"events"` (`"gdm steps"`, `"gdm
+rejected steps"`, `"soscf switch iteration"`, `"level shift dropped"`, `"mom orbitals kept"`, ...). A converged run also
+adds `"dipole moment"`, `{"vector": [x, y, z], "magnitude": m, "units": "au"}`: the nuclei (the effective charge
+where an ECP replaces the core, nothing on a ghost atom) minus the electron density times r, origin at (0, 0, 0)
+of the frame the geometry is reported in (the input frame, except that an explicit `--symmetry` group reports the
+standard frame), as pyscf's `dip_moment`. Both describe the SCF determinant the run ended on, an excited one after
+MOM. The vector of a charged molecule depends on that origin. A PCM run gives the solute's own dipole, without the
+apparent surface charges. A basis with an f shell has no dipole integrals yet, and the key is then absent. An
+unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on the held orbitals, as pyscf's
+`spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
+spin-contaminated). `--polarizability`
+adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+
+A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
+`"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and
+`"mp2 total energy"` (the SCF energy plus it; a double hybrid adds `"pt2 correlation energy"`, its weighted part, and its
+`"total energy"` is the double-hybrid total);
 `--riccsd`/`--riccsd-t` add `"ri-ccsd converged"`, `"ri-ccsd iterations"`,
 `"ri-ccsd frozen core orbitals"`, `"ri-ccsd active occupied"`, `"ri-ccsd virtual
 orbitals"`, `"ri-ccsd auxiliary functions"`, `"ri-mp2 correlation
@@ -242,7 +312,8 @@ energy"`, `"ri-ccsd correlation energy"`, `"ri-ccsd t1 diagnostic"` and, when th
 RI-CCSD converged, `"ri-ccsd total energy"` (and with (T) `"ri-ccsd triples
 correction"` and `"ri-ccsd triples total energy"`; `"total energy"` stays the
 SCF energy); a (T) that failed after a converged RI-CCSD adds `"ri-ccsd triples error"`
-with the library's message, in place of the two (T) keys; an RI-CCSD that did not converge has `"ri-ccsd converged": false`
+with the library's message, in place of the two (T) keys, and the run exits 1, so the file has `"status": "error"` and
+an `"error"` object (code `triples_failed`, stage `ccsd`) next to the RI-CCSD energies; an RI-CCSD that did not converge has `"ri-ccsd converged": false`
 and no totals; an open shell (UHF reference) also has `"ri-ccsd unrestricted": true`, the spaces of each spin
 (`"ri-ccsd active occupied alpha"`/`"beta"`, `"ri-ccsd virtual orbitals alpha"`/`"beta"`; the keys without a
 spin are the alpha ones), the RI-MP2 parts `"ri-mp2 alpha-alpha energy"`, `"ri-mp2 beta-beta energy"`,

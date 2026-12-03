@@ -25,7 +25,8 @@ program trc_main
                        trc_run_scf, trc_run_rimp2, trc_nao, trc_is_spherical, trc_nspin, trc_energy, &
                        trc_energy_parts, trc_converged, trc_iterations, trc_rimp2_energy, &
                        trc_set_pcm, trc_pcm_energy, trc_save_scf, trc_load_scf, &
-                       trc_run_gradient, trc_gradient, trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
+                       trc_run_gradient, trc_gradient, trc_set_gradient_grid_response, trc_run_polarizability, trc_polarizability, &
+                       trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
@@ -46,10 +47,12 @@ program trc_main
    use trc_run_input, only: run_input_is_toml, run_input_args
    use trc_sym_run, only: trc_sym_request_t, sym_run_parse_request, SYM_OFF, SYM_EXPLICIT
    use trc_error, only: sym_err_t => error_t
+   use trc_run_codes, only: RUN_CODE_INVALID_INPUT_FILE, RUN_CODE_INVALID_OPTION, RUN_CODE_NO_GEOMETRY, &
+                       RUN_CODE_IMPOSSIBLE_ELECTRONS, RUN_CODE_UNKNOWN_GUESS, RUN_CODE_OPTIMIZATION_FAILED, RUN_CODE_UNSUPPORTED
    use trc_run, only: run_t, VERSION, BUILD_DEVICE, BUILD_GPU_ARCH, BUILD_LMAX, BUILD_DF_LMAX, BUILD_DF_LMAX_AUX, &
                    BUILD_CART_ORDER, BUILD_MPI, BUILD_MULTICORE, BUILD_COMMIT, BUILD_COMPILER, &
                    BUILD_COMPILER_VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, &
-                       run_note_noconv, run_summary, run_write_json, &
+                       run_note_noconv, run_summary, run_write_json, run_scf_record, run_properties, run_scan_json_arg, &
                        run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
                        run_fukui_summary, &
                        run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz, &
@@ -80,11 +83,13 @@ program trc_main
 
    type(run_t) :: r
    character(len=:), allocatable :: sval
+   logical :: json_missing
    type(string_type), allocatable :: cli_args(:), cli_grown(:)
    character(len=:), allocatable :: input_message
    integer :: iarg, arglen, ncmd
    real(dp), allocatable :: xyz(:, :)
    real(c_double), allocatable :: gradbuf(:), hessbuf(:), chargebuf(:)
+   real(c_double), allocatable :: alphabuf(:)
    real(c_double), allocatable :: fplusbuf(:), fminusbuf(:), fzerobuf(:), qnbuf(:), qnp1buf(:), qnm1buf(:)
    real(dp), allocatable :: mass(:), displacement(:, :, :)
    type(hess_err_t) :: herr
@@ -308,6 +313,12 @@ program trc_main
                        "KS + c RI-MP2 gradient (four-centre or --df reference, restricted, one rank); "// &
                        "refused for --rimp2/a double hybrid over an unrestricted or --pcm reference; "// &
                        "with more than one rank it is computed on rank 0 alone, with a warning")
+   call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
+                       "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
+   call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
+                       "derivative of terco's own energy, whose grid moves with the nuclei")
+   call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
+                       "pyscf's default; about 1e-5 Eh/Bohr away on water PBE)")
    call r%cli%add_flag("hessian", "finite-difference Cartesian Hessian (central differences of the "// &
                        "analytic gradient) after the SCF, then harmonic vibrational analysis and RRHO "// &
                        "thermochemistry; with --rimp2 or a double hybrid the RI-MP2 reruns at every "// &
@@ -463,6 +474,10 @@ program trc_main
    ! cli_t keeps an option's last value, so a flag overrides the file.
    ncmd = command_argument_count()
    sval = ""
+   ! Known before anything is parsed, so that an input the parser refuses still gets its JSON file.
+   r%json = run_scan_json_arg(json_missing)
+   if (json_missing) call run_die(r, "--json needs a file name: it is empty, or the next argument is another option or "// &
+                                  "there is none (use --json file or --json=file)", RUN_CODE_INVALID_OPTION)
    if (ncmd >= 1) then
       call get_command_argument(1, length=arglen)
       deallocate (sval)
@@ -471,7 +486,7 @@ program trc_main
    end if
    if (run_input_is_toml(sval)) then
       call run_input_args(sval, cli_args, input_message)
-      if (len(input_message) > 0) call run_die(r, input_message)
+      if (len(input_message) > 0) call run_die(r, input_message, RUN_CODE_INVALID_INPUT_FILE)
       do iarg = 2, ncmd
          call get_command_argument(iarg, length=arglen)
          deallocate (sval)
@@ -486,7 +501,8 @@ program trc_main
    else
       call r%cli%parse(r%err)
    end if
-   if (r%err%has_error()) call run_die(r, r%err%get_message()//new_line("a")//"try 'terco --help'")
+   if (r%err%has_error()) call run_die(r, r%err%get_message()//new_line("a")//"try 'terco --help'", RUN_CODE_INVALID_OPTION)
+   if (r%cli%is_set("json")) call r%cli%get("json", r%json, r%err)
    if (r%cli%help_requested()) then
       ! pic_cli's --help takes no value, so `--help opt` leaves "opt" in the
       ! geometry positional; read it back as the help topic.
@@ -520,7 +536,7 @@ program trc_main
                               "verbose or debug, got '"//trim(sval)//"'")
    call r%cli%get("geometry", r%geom, r%err)
    if (r%err%has_error() .or. len_trim(r%geom) == 0) then
-     call run_die(r, "no geometry given: terco molecule.xyz [options]"//new_line("a")//"try 'terco --help'")
+     call run_die(r, "no geometry given: terco molecule.xyz [options]"//new_line("a")//"try 'terco --help'", RUN_CODE_NO_GEOMETRY)
    end if
 
    ! ---- inputs ----------------------------------------------------------
@@ -562,7 +578,8 @@ program trc_main
 
    r%chrg = run_int_option(r, "chrg", ".CHRG", 0)
    r%nelec = sum(r%z) - r%ecp_core - r%chrg
-   if (r%nelec < 1) call run_die(r, "charge "//to_string(r%chrg)//" leaves "//to_string(r%nelec)//" electrons")
+   if (r%nelec < 1) call run_die(r, "charge "//to_string(r%chrg)//" leaves "//to_string(r%nelec)//" electrons", &
+                                           RUN_CODE_IMPOSSIBLE_ELECTRONS)
    r%uhf = run_int_option(r, "uhf", ".UHF", mod(r%nelec, 2))
    if (r%uhf < 0 .or. r%uhf > r%nelec .or. mod(r%nelec - r%uhf, 2) /= 0) then
      call run_die(r, "--uhf "//to_string(r%uhf)//" is impossible with "//to_string(r%nelec)//" electrons: the unpaired "// &
@@ -616,7 +633,7 @@ program trc_main
    case ("minao")
    guess_kind = TRC_GUESS_MINAO
    case default
-      call run_die(r, "unknown guess '"//r%guess//"': use sad, sadq, sap, minao, gwh or core")
+      call run_die(r, "unknown guess '"//r%guess//"': use sad, sadq, sap, minao, gwh or core", RUN_CODE_UNKNOWN_GUESS)
    end select
 
    r%charges = ""
@@ -706,6 +723,11 @@ program trc_main
    r%rimp2 = r%cli%is_set("rimp2") .or. r%dh
    r%df = r%cli%is_set("df")
    r%grad = r%cli%is_set("grad")
+   r%polar = r%cli%is_set("polarizability")
+   if (r%cli%is_set("grad-grid-response") .and. r%cli%is_set("no-grad-grid-response")) then
+      call run_die(r, "--grad-grid-response and --no-grad-grid-response contradict each other")
+   end if
+   r%grad_grid_response = .not. r%cli%is_set("no-grad-grid-response")
    r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq")
    cart = r%cli%is_set("cart")
    if (r%hessian) then
@@ -749,6 +771,24 @@ program trc_main
    ! Before the symmetry block: its refusal and its fall-back to C1 have to know that RI-CCSD was asked for.
    call run_cc_parse(r, nfrozen)
    call run_tddft_parse(r)
+   ! The switch is the Kohn-Sham ground-state gradient's (trc_run_gradient). Hartree-Fock has no grid, the RI-MP2 and
+   ! double-hybrid gradient always differentiates it, and the excited-state gradient has --no-tddft-grid-response.
+   if (.not. r%grad_grid_response .and. r%rank0) then
+      if (len(r%func) == 0) then
+         call global_logger%warning("--no-grad-grid-response has no effect for Hartree-Fock")
+      else if (r%rimp2 .and. (r%grad .or. r%opt .or. r%hessian)) then
+         call global_logger%warning("--no-grad-grid-response has no effect on the RI-MP2/double-hybrid gradient, "// &
+                                    "which always differentiates the grid")
+      else if (r%tddft .and. (r%grad .or. r%opt)) then
+         call global_logger%warning("--no-grad-grid-response has no effect on the excited-state gradient; "// &
+                                    "use --no-tddft-grid-response")
+      else if (r%opt .or. r%hessian) then
+         call global_logger%warning("--no-grad-grid-response with --opt/--hessian: the Pulay-only gradient is not the "// &
+                                    "derivative of the energy it is paired with (the energy has a grid), so the "// &
+                                    "optimiser and the finite-difference Hessian work from a gradient that is "// &
+                                    "slightly inconsistent (about 1e-5 Eh/Bohr)")
+      end if
+   end if
    ! ---- --symmetry ------------------------------------------------------
    ! Parsed here, before the --opt block, so a symmetry request with --opt (or
    ! anything else the symmetric SCF does not support yet) is refused by name
@@ -803,6 +843,29 @@ program trc_main
    if (r%sym_lenient) then
       r%sym_fallback = run_symmetry_unsupported(r)
       if (len(r%sym_fallback) > 0) r%sym_wanted = .false.
+   end if
+
+   ! --polarizability: what trc_run_polarizability would refuse, said before the SCF rather than after it. The library's
+   ! own refusals stay as the backstop (an aufbau-violating reference, a Cartesian-only basis: checked below, once the
+   ! basis is loaded).
+   if (r%polar) then
+      sval = ""
+      if (r%nranks > 1) then
+         sval = "the response path is not rank-split; run it on a single rank"
+      else if (r%rimp2) then
+         sval = "RI-MP2/double-hybrid response is not implemented"
+      else if (r%cc) then
+         sval = "the RI-CCSD response is not implemented"
+      else if (r%df) then
+         sval = "the density-fitted response is not implemented"
+      else if (len(r%pcm) > 0) then
+         sval = "the PCM response is not implemented"
+      else if (r%sym_wanted .and. .not. r%sym_lenient) then
+         sval = "symmetry is not supported with CPHF/CPKS; use --symmetry off"
+      else if (len(r%func) > 0 .and. r%mult /= 1) then
+         sval = "CPKS (a functional) is restricted only"
+      end if
+      if (len(sval) > 0) call run_die(r, "--polarizability: "//sval, RUN_CODE_UNSUPPORTED)
    end if
 
    if (r%rimp2 .or. r%cc) then
@@ -1312,6 +1375,7 @@ program trc_main
    else
       dev = trc_bind_device(0)
    end if
+   r%stage = "setup"
    st = trc_create(r%h)
    ! Every rank must make this call, with the same handle, before trc_run_scf
    ! -- trc_set_comm's own contract. One rank keeps today's path exactly:
@@ -1350,6 +1414,15 @@ program trc_main
    ! loaded, the same ordering trc_set_elements already requires.
    if (len_trim(r%ecp_path) > 0) call run_api(r, trc_set_ecp_json(r%h, app_c_string(r%ecp_path)))
    call run_api(r, trc_set_basis_json(r%h, app_c_string(r%basis_path)))
+   if (r%polar) then
+      ! The response is Cartesian-only (trc_cphf/trc_cpks know nothing of the spherical AO count). Known once the basis
+      ! is loaded, still before any SCF, so it is an input refusal.
+      call run_api(r, trc_is_spherical(r%h, r%sph))
+      r%stage = "input"
+      if (r%sph /= 0) call run_die(r, "--polarizability: the response is Cartesian-only and this basis is spherical; "// &
+                                   "add --cart", RUN_CODE_UNSUPPORTED)
+      r%stage = "setup"
+   end if
    if (r%rimp2 .or. r%cc) call run_api(r, trc_set_aux_json(r%h, app_c_string(r%aux_path)))
    if (r%df) then
       call run_api(r, trc_set_jkfit_json(r%h, app_c_string(r%jkfit_path)))
@@ -1357,6 +1430,7 @@ program trc_main
    end if
    call run_api(r, trc_set_method(r%h, app_c_string(r%func), int(r%grid, c_int)))
    call run_api(r, trc_set_nlc_grid(r%h, int(r%nlc_grid, c_int)))
+   if (.not. r%grad_grid_response) call run_api(r, trc_set_gradient_grid_response(r%h, 0_c_int))
    if (len(r%pcm) > 0) call run_api(r, trc_set_pcm(r%h, app_c_string(r%pcm), real(r%eps, c_double), 0_c_int, 0.0_c_double))
    call run_api(r, trc_set_convergence(r%h, real(r%econv, c_double), real(r%gconv, c_double), int(maxiter, c_int), &
                                    int(r%ndiis, c_int)))
@@ -1403,6 +1477,7 @@ program trc_main
       call run_api(r, trc_check_tddft(r%h, merge(1_c_int, 0_c_int, r%grad .or. r%opt)))
    end if
 
+   r%stage = merge("optimization", "scf         ", r%opt)
    if (r%opt) then
       allocate (opt_residues(r%natm))
       if (r%opt_coords_kind == TRC_OPT_COORDS_HDLC .or. r%opt_coords_kind == TRC_OPT_COORDS_HDLC_TC) then
@@ -1545,7 +1620,9 @@ program trc_main
       call trc_dlfind_optimize(r%h, r%natm, r%z, opt_residues, xyz, opt_opts, opt_res)
       if (opt_res%failed) then
          call run_api(r, trc_set_verbose(r%h, base_verbose))
-         call run_die(r, "--opt: "//opt_res%message)
+         ! The optimiser wrote its own failure block into --json: keep it and add the error to it.
+         r%json_prewritten = .true.
+         call run_die(r, "--opt: "//opt_res%message, RUN_CODE_OPTIMIZATION_FAILED)
       end if
 
       r%opt_converged = opt_res%converged
@@ -1625,6 +1702,8 @@ program trc_main
    call run_api(r, trc_converged(r%h, r%conv))
    call run_api(r, trc_iterations(r%h, r%niter))
    call run_frontier(r, nspin)
+   call run_scf_record(r)
+   if (r%conv /= 0) call run_properties(r)
    call run_symmetry_collect(r)
    call run_api(r, trc_pcm_energy(r%h, r%epcm, r%qpcm, r%npcm))
    r%eos = 0
@@ -1633,9 +1712,13 @@ program trc_main
    ! trc_run_rimp2 defers the pair energies, and an RI-MP2 gradient
    ! computes them from its own amplitudes, so asking for them first would
    ! run the energy step for nothing (trc_run_rimp2's own header).
+   r%stage = "rimp2"
    if (r%rimp2 .and. r%conv /= 0) call run_api(r, trc_run_rimp2(r%h))
+   r%stage = "ccsd"
    if (r%cc .and. r%conv /= 0) call run_cc_execute(r)
+   r%stage = "tddft"
    if (r%tddft .and. r%conv /= 0) call run_tddft_execute(r)
+   r%stage = "gradient"
    if (r%grad .and. r%conv /= 0) then
       ! trc_run_gradient's own refusals (an unrestricted RI-MP2 or
       ! double-hybrid reference, PCM) come
@@ -1654,6 +1737,7 @@ program trc_main
       deallocate (gradbuf)
    end if
    if (r%rimp2 .and. r%conv /= 0) then
+      r%stage = "rimp2"
       call run_api(r, trc_rimp2_energy(r%h, r%eos, r%ess))
       ! The double hybrid's own weighted total comes from trc_energy
       ! itself (now that RI-MP2 has run, cx%rimp2_ok is set and its
@@ -1664,6 +1748,18 @@ program trc_main
       if (r%dh) call run_api(r, trc_energy(r%h, r%etot_dh))
       call run_api(r, trc_energy(r%h, r%etot_total))
    end if
+   if (r%polar .and. r%conv /= 0) then
+      ! The setups it refuses are refused at input (above); what is left comes back through `api`, like --grad's (a
+      ! reference that is not aufbau). After the gradient and RI-MP2: it only reads the SCF.
+      r%stage = "polarizability"
+      allocate (alphabuf(size(r%alpha)))
+      call run_api(r, trc_run_polarizability(r%h))
+      call run_api(r, trc_polarizability(r%h, alphabuf))
+      r%alpha = reshape(real(alphabuf, dp), [3, 3])
+      r%polar_ran = .true.
+      deallocate (alphabuf)
+   end if
+   r%stage = "hessian"
    if (r%hessian .and. r%conv /= 0) then
       ! trc_run_hessian's own refusals (--pcm, an RI-MP2/double-hybrid
       ! reference outside the RI-MP2 gradient's scope, --df outside its
@@ -1698,6 +1794,7 @@ program trc_main
       r%hess_ok = .true.
    end if
 
+   r%stage = "analysis"
    if (r%want_hirshfeld .and. r%conv /= 0) then
       ! trc_hirshfeld_charges's own refusals (an element outside H-Kr) come
       ! back through `api`, same as --grad's/--hessian's.
@@ -1738,6 +1835,7 @@ program trc_main
       deallocate (fplusbuf, fminusbuf, fzerobuf, qnbuf, qnp1buf, qnm1buf)
    end if
 
+   r%stage = "output"
    if (r%rank0 .and. r%sym_ran) call run_symmetry_summary(r)
    if (r%rank0) call run_summary(r)
    if (r%rank0 .and. r%tddft_ran) call run_tddft_summary(r)

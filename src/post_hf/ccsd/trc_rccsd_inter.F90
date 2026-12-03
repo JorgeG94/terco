@@ -167,10 +167,10 @@ module trc_rccsd_inter
 
 contains
 
+   ! ---------------------------------------------------------------------
+   ! the types
+   ! ---------------------------------------------------------------------
    subroutine amps_init(this, no, nv)
-      !! ---------------------------------------------------------------------
-      !! the types
-      !! ---------------------------------------------------------------------
       !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is allocated)
       class(trc_rccsd_amps_t), intent(inout) :: this
       integer, intent(in) :: no, nv
