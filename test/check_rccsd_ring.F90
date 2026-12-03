@@ -8,6 +8,9 @@ module check_rccsd_ring_suite
    !!   2 `rccsd_slab_ring_terms` fed that W equals the three-term ring sum of the PySCF lines, written out with host loops from
    !!     the reference Wvoov and Wvovo, over the whole range (the two-GEMM form) and over the slabs of 3 and 5 ranks (the
    !!     partial form)
+   !!   3 `rccsd_w_wring_rows` and `rccsd_slab_ring_rows`, the per-rank form (no o^2 v^2 array): a slab's rows of D and Wvovo
+   !!     equal the rows of the whole arrays, the ring terms of every rank's rows summed and symmetrised (S + S^T) equal c + c^T
+   !!     of the three-term sum, and a work array one element short is refused with nothing written
    !! Rounding only (measured 1.1e-16 on the host, tolerance 1e-14 for 100x room): the two sides differ in the order of their sums. A wrong index or weight of any regrouped term moves the
    !! result at 1e-2 of its size.
    !!
@@ -21,8 +24,9 @@ module check_rccsd_ring_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
-   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms
-   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring
+   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows
+   use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, &
+                          trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
@@ -30,6 +34,7 @@ module check_rccsd_ring_suite
 
    integer, parameter :: WATER = 1
    real(dp), parameter :: TOL = 1.0e-14_dp
+   real(dp), parameter :: TOL_ROWS = 1.0e-13_dp  !! the rows and the per-rank rings sum in other orders (measured below)
    logical :: computed = .false.
    type(trc_basis_t) :: bas, aux
    type(trc_pairlist_t) :: pl
@@ -43,7 +48,10 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest("D = 2 Wvoov - Wvovo from one product, Wvovo unchanged", test_d_matrix), &
-                  new_unittest("the regrouped rings equal the three-term sum of the PySCF lines", test_rings) &
+                  new_unittest("the regrouped rings equal the three-term sum of the PySCF lines", test_rings), &
+                  new_unittest("the rows D and Wvovo of a slab equal the rows of the whole arrays", test_rows), &
+                  new_unittest("the rings of the rows, summed over ranks and symmetrised, equal the whole", test_rows_rings), &
+                  new_unittest("a work array one element short is refused and nothing is written", test_rows_refusal) &
                   ]
    end subroutine collect_check_rccsd_ring
 
@@ -113,6 +121,92 @@ contains
       call wnew%pull()
    end subroutine build_system
 
+   subroutine three_term_sum(no, nv, wref, amps, cold)
+      !! The three terms of the PySCF lines, unsymmetrised, c(i,j,a,b), from the reference Wvoov and Wvovo and the host t2
+      integer, intent(in) :: no, nv
+      type(trc_rccsd_w_t), intent(in) :: wref
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      real(dp), intent(out) :: cold(no, no, nv, nv)
+      integer :: a, b, i, j, k, cc
+
+      cold = 0.0_dp
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  do cc = 1, nv
+                     do k = 1, no
+                        cold(i, j, a, b) = cold(i, j, a, b) &
+                                           + (2.0_dp*wref%wvoov(a, k, i, cc) - wref%wvovo(a, k, cc, i))*amps%t2(k, j, cc, b) &
+                                           - wref%wvoov(a, k, i, cc)*amps%t2(k, j, b, cc) &
+                                           - wref%wvovo(b, k, cc, i)*amps%t2(k, j, a, cc)
+                     end do
+                  end do
+               end do
+            end do
+         end do
+      end do
+   end subroutine three_term_sum
+
+   subroutine rows_work_alloc(wk, no, nv, naux, na, short)
+      !! The work arrays of `rccsd_w_wring_rows` for a slab of `na` columns, mapped; `short` = 1 .. 4 makes f1, r, p1 or p2
+      !! one element too small
+      type(trc_rccsd_wrows_work_t), intent(inout) :: wk
+      integer, intent(in) :: no, nv, naux, na, short
+      integer(int64) :: nf1, nr, np1, np2
+
+      call rccsd_w_wring_rows_sizes(no, nv, naux, na, nf1, nr, np1, np2)
+      allocate (wk%f1(nf1 - merge(1, 0, short == 1)), wk%r(nr - merge(1, 0, short == 2)))
+      allocate (wk%p1(np1 - merge(1, 0, short == 3)), wk%p2(np2 - merge(1, 0, short == 4)))
+      !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2)
+   end subroutine rows_work_alloc
+
+   subroutine rows_work_free(wk)
+      type(trc_rccsd_wrows_work_t), intent(inout) :: wk
+
+      if (allocated(wk%f1)) then
+         !$acc exit data delete(wk%f1)
+         deallocate (wk%f1)
+      end if
+      if (allocated(wk%r)) then
+         !$acc exit data delete(wk%r)
+         deallocate (wk%r)
+      end if
+      if (allocated(wk%p1)) then
+         !$acc exit data delete(wk%p1)
+         deallocate (wk%p1)
+      end if
+      if (allocated(wk%p2)) then
+         !$acc exit data delete(wk%p2)
+         deallocate (wk%p2)
+      end if
+   end subroutine rows_work_free
+
+   subroutine ring_work_alloc(wk, no, nv, na, short)
+      !! The ring's work arrays for a slab of `na` columns: w1 (o^2 v na), w3 (o^2 na^2), mapped
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+      integer, intent(in) :: no, nv, na, short
+      integer :: n1, n3
+
+      n1 = no*no*nv*na
+      n3 = no*no*na*na
+      allocate (wk%w1(n1 - merge(1, 0, short == 1)), wk%w3(n3 - merge(1, 0, short == 3)))
+      !$acc enter data create(wk%w1, wk%w3)
+   end subroutine ring_work_alloc
+
+   subroutine ring_work_free(wk)
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+
+      if (allocated(wk%w1)) then
+         !$acc exit data delete(wk%w1)
+         deallocate (wk%w1)
+      end if
+      if (allocated(wk%w3)) then
+         !$acc exit data delete(wk%w3)
+         deallocate (wk%w3)
+      end if
+   end subroutine ring_work_free
+
    subroutine test_d_matrix(error)
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ints_t) :: ints
@@ -180,24 +274,7 @@ contains
       nv = ints%nv
       allocate (cold(no, no, nv, nv))
       call amps%pull()
-      ! the three terms of the PySCF lines, unsymmetrised, c(i,j,a,b)
-      cold = 0.0_dp
-      do b = 1, nv
-         do a = 1, nv
-            do j = 1, no
-               do i = 1, no
-                  do cc = 1, nv
-                     do k = 1, no
-                        cold(i, j, a, b) = cold(i, j, a, b) &
-                                           + (2.0_dp*wref%wvoov(a, k, i, cc) - wref%wvovo(a, k, cc, i))*amps%t2(k, j, cc, b) &
-                                           - wref%wvoov(a, k, i, cc)*amps%t2(k, j, b, cc) &
-                                           - wref%wvovo(b, k, cc, i)*amps%t2(k, j, a, cc)
-                     end do
-                  end do
-               end do
-            end do
-         end do
-      end do
+      call three_term_sum(no, nv, wref, amps, cold)
       scale = maxval(abs(cold))
       call check(error, scale > 1.0e-4_dp, "the ring sum is not trivially small (max "//to_string(scale, "es9.2")//")")
       allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv))
@@ -237,6 +314,230 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_rings
+
+   subroutine test_rows(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_wscratch_t) :: ws
+      type(trc_rccsd_w_t) :: wref, wnew
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_wrows_work_t) :: wk
+      real(dp), allocatable :: da(:), xa(:)
+      real(dp) :: gd, gx
+      integer, parameter :: KS(3) = [1, 3, 5]
+      integer :: ik, r, al, a, i, k, c, kk, no, nv, na, p
+      logical :: ok
+
+      call ensure_computed()
+      call build_system(ints, amps, ws, wref, wnew)
+      no = ints%no
+      nv = ints%nv
+      do ik = 1, size(KS)
+         if (allocated(error)) exit
+         kk = KS(ik)
+         call lay%init(no, nv, kk, ok)
+         do r = 0, kk - 1
+            sl = lay%dslab(r)
+            if (kk == 1) sl = rccsd_layout_dslab_full(nv)
+            na = sl%ncol
+            if (na == 0) cycle
+            allocate (da(no*no*nv*na), xa(no*no*nv*na))
+            da = 0.0_dp
+            xa = 0.0_dp
+            call rows_work_alloc(wk, no, nv, ints%naux, na, 0)
+            !$acc enter data copyin(da, xa)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+            !$acc update self(da, xa)
+            !$acc exit data delete(da, xa)
+            gd = 0.0_dp
+            gx = 0.0_dp
+            do c = 1, nv
+               do k = 1, no
+                  do i = 1, no
+                     do al = 1, na
+                        a = sl%global(al)
+                        p = al + na*((i - 1) + no*((k - 1) + no*(c - 1)))
+                        gd = max(gd, abs(da(p) - wnew%wvoov(a, i, k, c)))
+                        gx = max(gx, abs(xa(p) - wnew%wvovo(a, k, c, i)))
+                     end do
+                  end do
+               end do
+            end do
+            if (wk%status%has_error()) then
+               call check(error, .false., "rccsd_w_wring_rows refused: "//wk%status%get_message())
+            else
+               call check(error, gd < TOL_ROWS .and. gx < TOL_ROWS, "rows of slab "//to_string(r)//" of "//to_string(kk)// &
+                          " ranks against the whole D and Wvovo: max abs difference "//to_string(gd, "es9.2")//" (D), "// &
+                          to_string(gx, "es9.2")//" (Wvovo)")
+            end if
+            call rows_work_free(wk)
+            deallocate (da, xa)
+            if (allocated(error)) exit
+         end do
+      end do
+      call wref%release()
+      call wnew%release()
+      call ws%release()
+      call amps%release()
+      call ints%release()
+   end subroutine test_rows
+
+   subroutine test_rows_rings(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_wscratch_t) :: ws
+      type(trc_rccsd_w_t) :: wref, wnew
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_wrows_work_t) :: wk
+      type(trc_rccsd_slab_work_t) :: rk
+      real(dp), allocatable :: da(:), xa(:), cold(:, :, :, :), sfull(:, :, :, :), sl_s(:, :, :, :)
+      real(dp) :: gap, scale
+      integer, parameter :: KS(3) = [1, 3, 5]
+      integer :: ik, r, bl, b, a, i, j, kk, no, nv, na
+      logical :: ok, bad
+
+      call ensure_computed()
+      call build_system(ints, amps, ws, wref, wnew)
+      no = ints%no
+      nv = ints%nv
+      allocate (cold(no, no, nv, nv), sfull(no, no, nv, nv))
+      call amps%pull()
+      call three_term_sum(no, nv, wref, amps, cold)
+      ! c + c^T, c^T(i,j,a,b) = c(j,i,b,a): what the update adds once S + S^T is formed
+      scale = 0.0_dp
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  scale = max(scale, abs(cold(i, j, a, b) + cold(j, i, b, a)))
+               end do
+            end do
+         end do
+      end do
+      call check(error, scale > 1.0e-4_dp, "the symmetrised ring sum is not trivially small (max "// &
+                 to_string(scale, "es9.2")//")")
+      do ik = 1, size(KS)
+         if (allocated(error)) exit
+         kk = KS(ik)
+         call lay%init(no, nv, kk, ok)
+         sfull = 0.0_dp
+         bad = .false.
+         do r = 0, kk - 1
+            sl = lay%dslab(r)
+            if (kk == 1) sl = rccsd_layout_dslab_full(nv)
+            na = sl%ncol
+            if (na == 0) cycle
+            allocate (da(no*no*nv*na), xa(no*no*nv*na), sl_s(no, no, nv, na))
+            da = 0.0_dp
+            xa = 0.0_dp
+            sl_s = 0.0_dp
+            call rows_work_alloc(wk, no, nv, ints%naux, na, 0)
+            call ring_work_alloc(rk, no, nv, na, 0)
+            !$acc enter data copyin(da, xa, sl_s)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+            if (.not. wk%status%has_error()) call rccsd_slab_ring_rows(no, nv, da, xa, amps%t2, sl, rk, la, sl_s)
+            !$acc update self(sl_s)
+            !$acc exit data delete(da, xa, sl_s)
+            if (wk%status%has_error() .or. rk%status%has_error()) bad = .true.
+            do bl = 1, na
+               sfull(:, :, :, sl%global(bl)) = sl_s(:, :, :, bl)
+            end do
+            call ring_work_free(rk)
+            call rows_work_free(wk)
+            deallocate (da, xa, sl_s)
+         end do
+         if (bad) then
+            call check(error, .false., "a rows routine refused for "//to_string(kk)//" ranks")
+            exit
+         end if
+         gap = 0.0_dp
+         do b = 1, nv
+            do a = 1, nv
+               do j = 1, no
+                  do i = 1, no
+                     gap = max(gap, abs((sfull(i, j, a, b) + sfull(j, i, b, a)) - (cold(i, j, a, b) + cold(j, i, b, a))))
+                  end do
+               end do
+            end do
+         end do
+         call check(error, gap < TOL_ROWS, "S + S^T from the rows of "//to_string(kk)//" ranks against c + c^T of the "// &
+                    "three-term sum: max abs difference "//to_string(gap, "es9.2")//" (max term "//to_string(scale, "es9.2")//")")
+      end do
+      deallocate (cold, sfull)
+      call wref%release()
+      call wnew%release()
+      call ws%release()
+      call amps%release()
+      call ints%release()
+   end subroutine test_rows_rings
+
+   subroutine test_rows_refusal(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_wscratch_t) :: ws
+      type(trc_rccsd_w_t) :: wref, wnew
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_wrows_work_t) :: wk
+      type(trc_rccsd_slab_work_t) :: rk
+      real(dp), allocatable :: da(:), xa(:), sl_s(:, :, :, :)
+      integer :: short, no, nv, na
+      logical :: ok
+
+      call ensure_computed()
+      call build_system(ints, amps, ws, wref, wnew)
+      no = ints%no
+      nv = ints%nv
+      call lay%init(no, nv, 3, ok)
+      sl = lay%dslab(0)
+      na = sl%ncol
+      allocate (da(no*no*nv*na), xa(no*no*nv*na), sl_s(no, no, nv, na))
+      !$acc enter data create(da, xa, sl_s)
+      do short = 1, 4
+         da = 7.0_dp
+         xa = 7.0_dp
+         !$acc update device(da, xa)
+         call rows_work_alloc(wk, no, nv, ints%naux, na, short)
+         call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+         !$acc update self(da, xa)
+         call rows_work_free(wk)
+         call check(error, wk%status%has_error(), "rccsd_w_wring_rows refuses a work array "//to_string(short)// &
+                    " one element short")
+         if (.not. allocated(error)) then
+            call check(error, all(da == 7.0_dp) .and. all(xa == 7.0_dp), "and writes nothing (short array "// &
+                       to_string(short)//")")
+         end if
+         if (allocated(error)) exit
+      end do
+      if (.not. allocated(error)) then
+         do short = 1, 3, 2
+            sl_s = 7.0_dp
+            !$acc update device(sl_s)
+            call ring_work_alloc(rk, no, nv, na, short)
+            call rccsd_slab_ring_rows(no, nv, da, xa, amps%t2, sl, rk, la, sl_s)
+            !$acc update self(sl_s)
+            call ring_work_free(rk)
+            call check(error, rk%status%has_error(), "rccsd_slab_ring_rows refuses wk%w"//to_string(short)// &
+                       " one element short")
+            if (.not. allocated(error)) then
+               call check(error, all(sl_s == 7.0_dp), "and writes nothing (short array w"//to_string(short)//")")
+            end if
+            if (allocated(error)) exit
+         end do
+      end if
+      !$acc exit data delete(da, xa, sl_s)
+      deallocate (da, xa, sl_s)
+      call wref%release()
+      call wnew%release()
+      call ws%release()
+      call amps%release()
+      call ints%release()
+   end subroutine test_rows_refusal
 
 end module check_rccsd_ring_suite
 

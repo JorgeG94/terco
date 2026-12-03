@@ -21,6 +21,9 @@ module trc_rccsd_slab
    !!   rccsd_slab_dressed_terms   added to S: the tau term of Woooo (1/2), the Lvv and Loo terms
    !!   rccsd_slab_ring_terms      the slab of ANOTHER owner's columns from the three ring terms, for the first rank, which
    !!                              holds W: it sends this slab to that owner, who adds it to its S
+   !!   rccsd_slab_ring_rows       ADDS to this rank's own S the ring terms of its own rows (the rows D and Wvovo of
+   !!                              `rccsd_w_wring_rows`), the term of a row a at the transposed place S^T would have it:
+   !!                              no rank forms another's slab and no o^2 v^2 array exists
    !!   rccsd_slab_finish          (S + S^T)/D in place
    !!   rccsd_slab_step            the step new - old of the slab against the old t2's columns (the DIIS error), and its max
    !! Each routine takes the arrays it reads as arguments and the columns as a `trc_rccsd_dslab_t`, so a check runs the
@@ -34,16 +37,19 @@ module trc_rccsd_slab
    use trc_rccsd_w, only: trc_rccsd_w_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
+   use trc_error, only: error_t, ERROR_VALIDATION
+   use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    implicit none
    private
 
    public :: trc_rccsd_slab_work_t
    public :: rccsd_slab_integral_terms, rccsd_slab_dressed_terms, rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_step
-   public :: rccsd_slab_axpy
+   public :: rccsd_slab_axpy, rccsd_slab_ring_rows, rccsd_slab_ring_rows_flops
    public :: rccsd_slab_denominator, rccsd_slab_virtual, rccsd_slab_step_max
 
    type :: trc_rccsd_slab_work_t
       !! The work arrays of the routines below, lent by the caller (module header); none is allocated here
+      type(error_t) :: status  !! set by `rccsd_slab_ring_rows`: a refusal leaves its message here and writes nothing
       real(dp), allocatable :: w1(:)   !! o^2 v ncol or more: a term before it is added to S; the ring's X pack (o^2 v^2)
       real(dp), allocatable :: w2(:)   !! o^2 v ncol or more: R of term A; the ring Y pack
       real(dp), allocatable :: w3(:)   !! o^2 v ncol or more: the ring GEMM result
@@ -235,6 +241,74 @@ contains
       end if
    end subroutine rccsd_slab_ring_terms
 
+   pure function rccsd_slab_ring_rows_flops(no, nv, ncol) result(flops)
+      !! Flops of one `rccsd_slab_ring_rows` for a slab of `ncol` columns: two (o ncol, o v, o v) GEMMs, 2 m n k each
+      integer, intent(in) :: no, nv, ncol
+      integer(int64) :: flops
+
+      flops = 2_int64*rccsd_steps_gemm_flops(no*ncol, no*nv, no*nv)
+   end function rccsd_slab_ring_rows_flops
+
+   subroutine rccsd_slab_ring_rows(no, nv, da, xa, t2, sl, wk, la, s)
+      !! ADDS to this rank's slab s(o,o,v,ncol) (the array `rccsd_slab_integral_terms` writes) the ring terms of the rows b of
+      !! `sl`, from the rows `da` = D(b i; k c) and `xa` = Wvovo(b,k,c,i) of the same slab (`rccsd_w_wring_rows`, (b,i) rows
+      !! with b local and fastest, o^2 v ncol each), so that summed over the ranks of a layout and symmetrised S + S^T it
+      !! equals the symmetrised ring terms of `rccsd_slab_ring_terms`, c(i,j,a,b) = RD(ai;jb) - 1/2 Z(ai;jb) - Z(bi;ja):
+      !!   s(i,j,a,b) += -Z(b i; j a) + [RD - 1/2 Z](b j; i a),   RD = D Y3,  Z = Xr Y2
+      !! The first is c's own -Z(bi;ja) at its place; the second is the term [RD - 1/2 Z](a i; j b) of the row a = b of this
+      !! rank at the TRANSPOSED position (j,i,b,a): c^T(i,j,a,b) = c(j,i,b,a), and only S + S^T is ever used, so the owner of
+      !! the row b adds it where S^T would have it. Y3(kc;ja) = t2(k,j,c,a) - 1/2 t2(k,j,a,c), Y2(kc;ja) = t2(k,j,a,c). The two
+      !! GEMMs run over the column virtual a in batches of at most ncol, the pack of one batch of Y3 or Y2 (o v x o nb) in
+      !! `wk%w1` (o^2 v ncol) and the product (ncol o x o nb) in `wk%w3` (o^2 ncol^2), scattered into s before the next. No
+      !! array of o^2 v^2 elements. `da`, `xa`, `wk`, `t2`, `s` are on the device. A refusal (a work array or `da`, `xa` below
+      !! the sizes above, an invalid slab) sets `wk%status` and writes nothing.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in), contiguous :: da(:), xa(:)
+      real(dp), intent(in) :: t2(*)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(inout) :: s(*)
+
+      integer :: nov, na, a0, nb
+      integer(int64) :: nslab
+
+      call wk%status%clear()
+      na = sl%ncol
+      if (na <= 0) return
+      nslab = int(no, int64)*no*nv*na
+      if (sl%count1 < 0 .or. sl%count2 < 0 .or. na /= sl%count1 + sl%count2 .or. na > nv .or. &
+          nslab > int(huge(0_int32), int64)) then
+         call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: the slab is not a set of at most v virtuals")
+         return
+      end if
+      if (size(da, kind=int64) < nslab .or. size(xa, kind=int64) < nslab) then
+         call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: da or xa is smaller than o^2 v ncol")
+         return
+      end if
+      if (.not. allocated(wk%w1) .or. .not. allocated(wk%w3)) then
+         call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: a work array is not allocated")
+         return
+      end if
+      if (size(wk%w1, kind=int64) < nslab .or. size(wk%w3, kind=int64) < int(no, int64)*na*no*na) then
+         call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: wk%w1 (o^2 v ncol) or wk%w3 (o^2 ncol^2) is too small")
+         return
+      end if
+      nov = no*nv
+      do a0 = 1, nv, na
+         nb = min(na, nv - a0 + 1)
+         ! RD(bj; ia) = D Y3, added at (i,j,a,b)
+         call kernel_pack_ring_yb(no, nv, 3, a0, nb, t2, wk%w1)
+         call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, da, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
+         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, 1.0_dp, wk%w3, s)
+         ! Z(bi; ja) = Xr Y2: the direct -Z(bi;ja), and the -1/2 Z(bj;ia) of the transposed term
+         call kernel_pack_ring_yb(no, nv, 2, a0, nb, t2, wk%w1)
+         call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, xa, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
+         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 2, -1.0_dp, wk%w3, s)
+         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, -0.5_dp, wk%w3, s)
+      end do
+   end subroutine rccsd_slab_ring_rows
+
    subroutine rccsd_slab_finish(no, nv, eps_o, eps_v, sl, t, s)
       !! s(i,j,a,bl) = (s + t)/((e_i + e_j) - (e_a + e_b)) in place: `t` is S^T from the transpose exchange. The result is
       !! the new t2 of these columns, pair-exact (module header)
@@ -394,6 +468,33 @@ contains
          c(t) = c(t) + ring_scatter_item(TRC_DC_INDEX(t), no, nv, ncol, which, factor, r)
       end do
    end subroutine kernel_ring_scatter
+
+   subroutine kernel_pack_ring_yb(no, nv, which, a0, nb, t2, y)
+      !! y(k,c,j,ap) for the column virtual a = a0 + ap - 1: which = 2: t2(k,j,a,c); 3: t2(k,j,c,a) - 1/2 t2(k,j,a,c)
+      integer, intent(in) :: no, nv, which, a0, nb
+      real(dp), intent(in) :: t2(no, no, nv, nv)
+      real(dp), intent(out) :: y(no*nv*no*nb)
+      integer :: t
+
+      do concurrent(t=1:no*nv*no*nb)
+         y(t) = ring_yb_item(TRC_DC_INDEX(t), no, nv, which, a0, t2)
+      end do
+   end subroutine kernel_pack_ring_yb
+
+   subroutine kernel_ring_rows_scatter(no, nv, na, a0, nb, which, factor, r, s)
+      !! s(i,j,a,bl) += factor r(.,.) for the batch of columns a = a0 + ap - 1 (each element of s once): which = 1 reads the
+      !! (na o) x (o nb) product at (bl + na (j-1), i + o (ap-1)), which = 2 at (bl + na (i-1), j + o (ap-1))
+      integer, intent(in) :: no, nv, na, a0, nb, which
+      real(dp), intent(in) :: factor
+      real(dp), intent(in) :: r(na*no*no*nb)
+      real(dp), intent(inout) :: s(no*no*nv*na)
+      integer :: t
+
+      do concurrent(t=1:no*no*nb*na)
+         s(ring_rows_dst(TRC_DC_INDEX(t), no, nv, a0, nb)) = s(ring_rows_dst(TRC_DC_INDEX(t), no, nv, a0, nb)) + &
+                                                             ring_rows_item(TRC_DC_INDEX(t), no, na, nb, which, factor, r)
+      end do
+   end subroutine kernel_ring_rows_scatter
 
    subroutine kernel_slab_finish(no, nv, ncol, f1, c1, f2, eps_o, eps_v, t, s)
       !! s = (s + t)/D
@@ -595,5 +696,53 @@ contains
          v = max(v, abs(e(k)))
       end do
    end function chunk_max_item
+
+   pure function ring_yb_item(t, no, nv, which, a0, t2) result(v)
+      !! y(k,c,j,ap) at position t of (no, nv, no, nb)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, which, a0
+      real(dp), intent(in) :: t2(no, no, nv, nv)
+      real(dp) :: v
+      integer :: k, c, j, ap, a
+
+      call split4(t, no, nv, no, k, c, j, ap)
+      a = a0 + ap - 1
+      if (which == 3) then
+         v = t2(k, j, c, a) - 0.5_dp*t2(k, j, a, c)
+      else
+         v = t2(k, j, a, c)
+      end if
+   end function ring_yb_item
+
+   pure function ring_rows_dst(t, no, nv, a0, nb) result(p)
+      !! Position in s(i,j,a,bl) of the element at position t of (no, no, nb, na) = (i, j, ap, bl), a = a0 + ap - 1
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, a0, nb
+      integer :: p
+      integer :: i, j, ap, bl
+
+      call split4(t, no, no, nb, i, j, ap, bl)
+      p = i + no*((j - 1) + no*((a0 + ap - 2) + nv*(bl - 1)))
+   end function ring_rows_dst
+
+   pure function ring_rows_item(t, no, na, nb, which, factor, r) result(v)
+      !! factor r(...) at position t of (no, no, nb, na) = (i, j, ap, bl)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, na, nb, which
+      real(dp), intent(in) :: factor
+      real(dp), intent(in) :: r(na*no*no*nb)
+      real(dp) :: v
+      integer :: i, j, ap, bl
+
+      call split4(t, no, no, nb, i, j, ap, bl)
+      if (which == 1) then
+         v = factor*r(bl + na*((j - 1) + no*((i - 1) + no*(ap - 1))))
+      else
+         v = factor*r(bl + na*((i - 1) + no*((j - 1) + no*(ap - 1))))
+      end if
+   end function ring_rows_item
 
 end module trc_rccsd_slab
