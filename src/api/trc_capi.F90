@@ -159,7 +159,8 @@ module trc_capi
    !!     trc_mo_energies, trc_energy, trc_energy_parts, trc_converged,
    !!     trc_iterations, trc_rimp2_energy, trc_nao, trc_nmo, trc_nspin,
    !!     trc_mo_occupations (MO-indexed, like trc_mo_energies, not AO-indexed),
-   !!     trc_message, trc_set_pcm, trc_pcm_energy, trc_gradient, trc_polarizability
+   !!     trc_message, trc_set_pcm, trc_pcm_energy, trc_gradient, trc_polarizability,
+   !!     trc_dipole_moment, trc_spin_square
    !!     (a nuclear-coordinate array and a Cartesian response tensor, neither an
    !!     AO one -- an SCF energy derivative or response does not depend on
    !!     which AO normalisation convention computed it)
@@ -228,6 +229,7 @@ module trc_capi
    use trc_sph, only: sph_cart_to_sph, sph_sph_to_cart
    use trc_hirshfeld, only: trc_hirshfeld_populations
    use trc_chelpg, only: trc_chelpg_charges_from => trc_chelpg_charges
+   use trc_scf_properties, only: scf_properties_dipole_moment, scf_properties_spin_square, scf_properties_multiplicity
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
@@ -313,6 +315,7 @@ module trc_capi
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
    public :: trc_chelpg_charges
+   public :: trc_dipole_moment, trc_spin_square
    public :: trc_fukui_hirshfeld
    public :: trc_fukui_scheme
 
@@ -386,7 +389,8 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 37
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 38
+   !! 1.38: trc_dipole_moment and trc_spin_square, new getters (the ground-state dipole and the unrestricted <S^2>). Additive.
    !! 1.37: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history and trc_scf_events, new entry points (the
    !! electron count the DFT grid integrated, the SCF's per-iteration table and the convergence events the
    !! run decided), and trc_set_gradient_grid_response (Pulay-only Kohn-Sham ground-state gradient, as
@@ -8336,6 +8340,105 @@ contains
          call move_alloc(d_total_sph, d_total_cart)
       end if
    end subroutine state_total_density_cart
+
+   function trc_dipole_moment(handle, mu) result(status) bind(c, name="trc_dipole_moment")
+      !! The ground-state electric dipole moment of the converged SCF, atomic
+      !! units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+      !! origin at (0, 0, 0) of the frame the getters report (the input frame
+      !! when the molecule was moved to a standard one). Z_A is the charge the
+      !! SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
+      !! A PCM run reports the polarised solute's own dipole, without the
+      !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
+      !! occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
+      !! (the dipole integrals stop there), the message says so. A pure
+      !! function of the converged density: a Cartesian or spherical basis
+      !! and either AO normalisation give the same vector. (ABI 1.38.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: mu(3)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_pairlist_t) :: pl
+      real(dp), allocatable :: d_total_cart(:, :)
+      real(dp) :: mu_host(3)
+      character(len=:), allocatable :: why
+      mu = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+
+      call state_total_density_cart(cx, d_total_cart)
+      if (report_input_frame(cx)) call refresh_input_basis(cx)
+      if (report_input_frame(cx)) then
+         call pl%build(cx%bb_in%b, 1.0e-12_dp)
+         call pl%to_device()
+         call scf_properties_dipole_moment(cx%bb_in%b, pl, d_total_cart, cx%at_z, geometry_for_report(cx), mu_host, why)
+      else
+         call pl%build(cx%bb%b, 1.0e-12_dp)
+         call pl%to_device()
+         call scf_properties_dipole_moment(cx%bb%b, pl, d_total_cart, cx%at_z, cx%at_r, mu_host, why)
+      end if
+      call pl%release()
+      if (len(why) > 0) then
+         cx%message = "trc_dipole_moment: "//why
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      mu = real(mu_host, c_double)
+      status = TRC_OK
+   end function trc_dipole_moment
+
+   function trc_spin_square(handle, s2, multiplicity) result(status) bind(c, name="trc_spin_square")
+      !! <S^2> of the converged unrestricted determinant and the multiplicity
+      !! 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
+      !! Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
+      !! alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
+      !! restricted run (nspin 1: the value would be zero by construction, ask
+      !! only an unrestricted one) and for fractional occupations. A
+      !! property of the density matrices and the overlap, so it does not
+      !! depend on the report frame. (ABI 1.38.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: s2, multiplicity
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_pairlist_t) :: pl
+      real(dp), allocatable :: da(:, :), db(:, :)
+      real(dp) :: s2_host
+      s2 = 0.0_c_double
+      multiplicity = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok) return
+      status = TRC_ERR_UNSUPPORTED
+      if (cx%res%nspin /= 2) then
+         cx%message = "trc_spin_square: only an unrestricted run has a spin expectation to report"
+         return
+      end if
+      if (cx%opts%frac_occ) then
+         cx%message = "trc_spin_square: not defined for fractional occupations"
+         return
+      end if
+
+      allocate (da(cx%bb%b%nao, cx%bb%b%nao), db(cx%bb%b%nao, cx%bb%b%nao))
+      if (cx%bb%b%spherical) then
+         call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 1), da)
+         call sph_sph_to_cart(cx%bb%b, cx%res%dmat(:, :, 2), db)
+      else
+         da = cx%res%dmat(:, :, 1)
+         db = cx%res%dmat(:, :, 2)
+      end if
+      call cx%la%init(cx%bb%b%nao)
+      call pl%build(cx%bb%b, 1.0e-12_dp)
+      call pl%to_device()
+      call scf_properties_spin_square(cx%bb%b, pl, cx%la, da, db, cx%nalpha, cx%nbeta, s2_host)
+      call pl%release()
+      s2 = real(s2_host, c_double)
+      multiplicity = real(scf_properties_multiplicity(s2_host), c_double)
+      status = TRC_OK
+   end function trc_spin_square
 
    function trc_chelpg_charges(handle, charges) result(status) bind(c, name="trc_chelpg_charges")
       !! CHELPG atomic charges from the converged density, one per atom in

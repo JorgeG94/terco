@@ -92,6 +92,11 @@ contains
          if (r%has_lumo(2)) call json%add(root, "beta lumo energy", r%lumo(2))
       end if
       if (r%has_scf_record) call add_scf_record(json, root, r)
+      if (r%has_dipole) call add_dipole(json, root, r)
+      if (r%has_spin_square) then
+         call json%add(root, "s squared", r%spin_square)
+         call json%add(root, "spin multiplicity", r%spin_multiplicity)
+      end if
       if (r%polar_ran) call add_polarizability(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
@@ -254,6 +259,19 @@ contains
       call json%add(dobj, "ecp core electrons", r%ecp_core)
       call json%add(root, dobj)
    end subroutine add_diagnostics
+
+   subroutine add_dipole(json, root, r)
+      !! The ground-state dipole moment, atomic units, origin at zero: the x y z vector and its length.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: dobj
+      call json%create_object(dobj, "dipole moment")
+      call json%add(dobj, "vector", r%dipole)
+      call json%add(dobj, "magnitude", norm2(r%dipole))
+      call json%add(dobj, "units", "au")
+      call json%add(root, dobj)
+   end subroutine add_dipole
 
    subroutine add_polarizability(json, root, r)
       !! The static dipole polarizability, atomic units: the 3x3 tensor as rows, and the isotropic value (trace / 3).
