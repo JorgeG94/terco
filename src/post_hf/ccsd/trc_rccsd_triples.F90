@@ -74,6 +74,8 @@ module trc_rccsd_triples
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
+   use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
+   use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
                                     rccsd_triples_ijk_pair_index
@@ -327,7 +329,7 @@ contains
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
       real(dp), allocatable :: energies(:), share(:)
-      real(dp) :: e_local, seconds, e_t
+      real(dp) :: e_local, seconds, e_t, flops
       integer :: rank, nranks, i
       logical :: failed, share_ok
 
@@ -337,8 +339,8 @@ contains
       dev%parts = nranks
       dev%part = rank
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
-      call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, seconds, energies)
-      call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, seconds, share, share_ok)
+      call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, seconds, energies, flops)
+      call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, seconds, flops, share, share_ok)
       ! one agreed flag before any vector moves: every rank leaves together or none does
       reason = ""
       failed = mine%has_error() .or. .not. share_ok
@@ -370,23 +372,25 @@ contains
       if (opts%verbose .and. rank == 0) call log_ranks(e_t, share, nranks)
    end subroutine finish_ranks
 
-   subroutine rank_shares(no, nranks, rank, diagonal, seconds, share, ok)
-      !! A vector of 2 nranks: this rank's triple count at index rank + 1 and its seconds at nranks + rank + 1, zero
-      !! elsewhere, so that a sum over the ranks gathers every rank's. The count is that of the work-share table the run
-      !! itself used (trc_rccsd_triples_ijk, WORK SHARE), recomputed here: the routine does not hand its scratch back.
+   subroutine rank_shares(no, nranks, rank, diagonal, seconds, flops, share, ok)
+      !! A vector of 3 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1 and the GEMM
+      !! flops its (T) counted at 2 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
+      !! rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk, WORK SHARE),
+      !! recomputed here: the routine does not hand its scratch back.
       !! `ok` is false when the table could not be allocated (the caller agrees on that with the other ranks).
       integer, intent(in) :: no, nranks, rank
       logical, intent(in) :: diagonal
-      real(dp), intent(in) :: seconds
+      real(dp), intent(in) :: seconds, flops
       real(dp), allocatable, intent(out) :: share(:)
       logical, intent(out) :: ok
 
       integer, allocatable :: owner(:)
       integer :: i, j
 
-      allocate (share(2*nranks))
+      allocate (share(3*nranks))
       share = 0.0_dp
       share(nranks + rank + 1) = seconds
+      share(2*nranks + rank + 1) = flops
       call rccsd_triples_ijk_pair_owners(no, nranks, diagonal, owner)
       ok = allocated(owner)
       if (.not. ok) return
@@ -400,12 +404,15 @@ contains
    end subroutine rank_shares
 
    subroutine log_ranks(e_t, share, nranks)
-      !! Rank 0's report of a shared (T): E(T), then one line per rank with its triples and its seconds
+      !! Rank 0's report of a shared (T): E(T), one line per rank with its triples, its seconds and the GEMM flops it
+      !! counted at the rate over its seconds, then one line for the job: the flops of all ranks over the slowest rank's
+      !! seconds (the (T)'s wall time), and the mean per GPU. `share` is the gathered vector of `rank_shares`.
       real(dp), intent(in) :: e_t
       real(dp), intent(in) :: share(:)
       integer, intent(in) :: nranks
 
-      character(len=200) :: line
+      character(len=240) :: line
+      type(trc_rccsd_job_rate_t) :: job
       integer :: q
 
       write (line, "(a,i0,a,f20.12)") "  rccsd (T): shared over ", nranks, " ranks   E(T) ", e_t
@@ -413,8 +420,13 @@ contains
       do q = 1, nranks
          write (line, "(a,i0,a,i0,a,f9.2,a)") "    rank ", q - 1, ": ", nint(share(q)), " triples, ", &
             share(nranks + q), " s"
-         call global_logger%info(trim(line))
+         call global_logger%info(trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
+                                 si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s"))
       end do
+      job = rccsd_report_job(share(2*nranks + 1:3*nranks), maxval(share(nranks + 1:2*nranks)))
+      write (line, "(a,i0,a,f9.2,a)") "    all ", nranks, " ranks: ", job%seconds, " s wall, "
+      call global_logger%performance(trim(line)//" "//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
+                                     ", "//si_string(job%per_rank, "FLOP/s")//" per GPU")
    end subroutine log_ranks
 
    pure function use_device(opts) result(device)

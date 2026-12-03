@@ -15,7 +15,7 @@ module check_rccsd_memory_suite
    !! Cases:
    !!   1 `trc_rccsd_solve` with a cap of 1000 bytes: refused with the integral build's message, every type empty; the
    !!     same state then runs without the cap
-   !!   2 the W scratch: refused one byte below the bytes it maps (5 o^2 v^2 + max(o,v) o naux doubles, formed here from
+   !!   2 the W scratch: refused one byte below the bytes it maps (3 o^2 v^2 + max(o,v) o naux doubles, formed here from
    !!     the sizes), accepted at that many, nothing allocated after the refusal. This is the allocation that aborted a
    !!     V100 at caffeine cc-pVTZ
    !!   3 the amplitudes, and the DIIS history: refused, empty; the history on the host fits where the one on the device
@@ -153,7 +153,7 @@ contains
       call build_ints(ints)
       call check(error, .not. ints%status%has_error(), "the integrals build")
       if (allocated(error)) return
-      need = 8_int64*(5_int64*ints%no*ints%no*ints%nv*ints%nv + int(max(ints%no, ints%nv), int64)*ints%no*ints%naux)
+      need = 8_int64*(3_int64*ints%no*ints%no*ints%nv*ints%nv + int(max(ints%no, ints%nv), int64)*ints%no*ints%naux)
       call device_memory_set_cap(need - 1)
       call ws%init(ints)
       call device_memory_set_cap(0_int64)
@@ -161,12 +161,12 @@ contains
       if (allocated(error)) return
       call names(error, ws%status%get_message(), [character(len=60) :: "trc_rccsd_w: the W scratch", "GB of device memory"], "W")
       if (allocated(error)) return
-      call check(error, .not. allocated(ws%akl) .and. .not. allocated(ws%f1) .and. ws%stamp == 0, "nothing was allocated")
+      call check(error, .not. allocated(ws%b1) .and. .not. allocated(ws%f1) .and. ws%stamp == 0, "nothing was allocated")
       if (allocated(error)) return
       call device_memory_set_cap(need)
       call ws%init(ints)
       call device_memory_set_cap(0_int64)
-      call check(error, .not. ws%status%has_error() .and. allocated(ws%akl), "the exact size is accepted")
+      call check(error, .not. ws%status%has_error() .and. allocated(ws%b1), "the exact size is accepted")
       if (allocated(error)) return
       ! the formula is the bytes of the arrays that were mapped, counted from the arrays
       call check(error, need == ws_bytes(ws), "the bytes asked for are those of the arrays allocated: "//to_string(need)// &
@@ -179,7 +179,7 @@ contains
       type(trc_rccsd_wscratch_t), intent(in) :: ws
       integer(int64) :: bytes
 
-      bytes = 8_int64*(size(ws%akl, kind=int64) + size(ws%a2, kind=int64) + size(ws%b1, kind=int64) + &
+      bytes = 8_int64*(size(ws%b1, kind=int64) + &
                        size(ws%b2, kind=int64) + size(ws%r, kind=int64) + size(ws%f1, kind=int64))
    end function ws_bytes
 
@@ -187,7 +187,10 @@ contains
       type(trc_rccsd_scratch_t), intent(in) :: scr
       integer(int64) :: bytes
 
-      bytes = 8_int64*(size(scr%lov, kind=int64) + size(scr%pack1, kind=int64) + size(scr%lq, kind=int64) + &
+      bytes = 0
+      ! `lq` is lent by the update and not allocated in its scratch: `size` of it there is not defined
+      if (allocated(scr%lq)) bytes = 8_int64*size(scr%lq, kind=int64)
+      bytes = bytes + 8_int64*(size(scr%lov, kind=int64) + size(scr%pack1, kind=int64) + &
                        size(scr%lam, kind=int64) + size(scr%part_s, kind=int64) + size(scr%part_d, kind=int64) + &
                        size(scr%n1, kind=int64) + size(scr%n1p, kind=int64) + size(scr%bovp, kind=int64) + &
                        size(scr%u, kind=int64))
@@ -285,7 +288,7 @@ contains
       call names(error, upd%status%get_message(), [character(len=60) :: "trc_rccsd_ladder: the ladder's work arrays", &
                                                     "GB of device memory", "GB are free"], "update")
       if (allocated(error)) return
-      call check(error, .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ws%akl) .and. .not. allocated(upd%w%woooo) .and. &
+      call check(error, .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%woooo) .and. &
                  .not. allocated(upd%lad%h) .and. .not. allocated(upd%ls%taut) .and. .not. allocated(upd%inter%tau) .and. &
                  .not. allocated(upd%lamp) .and. upd%stamp == 0, "the parts mapped before the refusal are released")
       if (allocated(error)) return

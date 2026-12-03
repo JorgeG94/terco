@@ -13,6 +13,7 @@ target_sources(
           trc_rccsd_xfer.F90           # RI-CCSD(T): amplitudes and partial ladders between ranks, packed, host or device buffers
           trc_rccsd_share.F90           # RI-CCSD(T): the d ranges of the ladder over the ranks of a run
           trc_rccsd_dist.F90            # RI-CCSD(T): the top of an iteration over ranks, and a follower's loop
+          trc_rccsd_report.F90        # RI-CCSD(T): the work, rate and per-GPU arithmetic of the multi-rank report
           trc_rccsd_driver.F90        # RI-CCSD(T): the iteration driver, convergence, result and handle
           trc_rccsd_triples_dev.F90   # RI-CCSD(T): the (T) correction on the device, tiled gemms and one energy kernel
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
