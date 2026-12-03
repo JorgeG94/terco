@@ -15,9 +15,9 @@ module check_mdj_grad_suite
    !! The basis comes from the command line: argument 1 is a basis JSON, argument 2
    !! (optional) is "split", which forces the general contraction to be split
    !! into primitives (md_coulomb), the working basis the MD engines prefer. An
-   !! argument "long" (the nightly registrations) runs test_full on CH2Cl2 for
-   !! every density count and functional and the rank-share check on it; the
-   !! pull-request run takes CH2Cl2 for one RHF Hartree-Fock gradient there
+   !! argument "long" (the nightly registrations) runs only test_full on CH2Cl2
+   !! for every density count and functional, and the rank-share check on it;
+   !! the pull-request run takes CH2Cl2 for one RHF Hartree-Fock gradient there
    !! (the heavy-element contractions) and the rank shares on H2O2, and every
    !! (density count, functional) pair on water and H2O2, which is where the
    !! pairs differ.
@@ -80,6 +80,8 @@ contains
                   new_unittest("default route: MD without exchange, by size with it", test_size_rule), &
                  new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares) &
                   ]
+      ! The nightly run takes only what the pull-request run shrinks.
+      if (long_run()) testsuite = [testsuite(5), testsuite(11)]
    end subroutine collect_mdj_grad_tests
 
    subroutine test_size_rule(error)
@@ -115,7 +117,7 @@ contains
    end function nmol_for
 
    logical function long_run()
-      !! An argument "long": the whole matrix on every molecule.
+      !! An argument "long": only test_full and the rank shares, on CH2Cl2.
       integer :: i
       character(len=16) :: a
       long_run = .false.
@@ -327,6 +329,8 @@ contains
       call check(error, len_trim(basis_json) > 0, "usage: check_mdj_grad <basis.json> [split]")
       if (allocated(error)) return
       do im = 1, nmol_for(basis_json)
+         ! `long` runs CH2Cl2 alone: the others are the pull-request run's.
+         if (long_run() .and. im /= NMOL) cycle
          call setup(trim(MOLS(im)), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
          if (allocated(error)) return
          allocate (gmd(3, nat), grys(3, nat), gm2(3, nat), gr2(3, nat))

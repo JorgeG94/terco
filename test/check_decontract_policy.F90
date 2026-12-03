@@ -58,6 +58,10 @@ contains
                   new_unittest("a shell kept whole carries the split's primitive screen", test_whole_screen), &
                   new_unittest("kept whole gives the split's energy at a loose threshold", test_screen_invariant) &
                   ]
+      ! The nightly run takes only the larger systems the pull-request run
+      ! leaves out of the last test.
+      if (long_run()) testsuite = [new_unittest("kept whole gives the split's energy at a loose threshold, larger systems", &
+                                                test_screen_invariant_long)]
    end subroutine collect_decontract_policy
 
    subroutine load(xyz, json, b)
@@ -406,7 +410,12 @@ contains
       call screen_case(error, 'h2s2.xyz', 18, '(H2S)2/cc-pVDZ', bare, split)
       if (allocated(error)) return
       call screen_case(error, 'sih4.xyz', 9, 'SiH4/cc-pVDZ', bare, split)
-      if (allocated(error) .or. .not. long_run()) return
+   end subroutine test_screen_invariant
+
+   subroutine test_screen_invariant_long(error)
+      !! The `long` run of test_screen_invariant, alone: w5, (H2S)4, disiloxane.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp) :: bare, split
       call screen_case(error, 'w5.xyz', 25, 'w5/cc-pVDZ', bare, split)
       if (allocated(error)) return
       call check(error, bare > split*WHOLE_SLACK + WHOLE_FLOOR, "w5/cc-pVDZ: without screen_whole the "// &
@@ -416,7 +425,7 @@ contains
       call screen_case(error, 'h2s4.xyz', 36, '(H2S)4/cc-pVDZ', bare, split)
       if (allocated(error)) return
       call screen_case(error, 'disiloxane.xyz', 21, 'disiloxane/cc-pVDZ', bare, split)
-   end subroutine test_screen_invariant
+   end subroutine test_screen_invariant_long
 
    subroutine screen_case(error, xyz, nocc, label, bare, split)
       type(error_type), allocatable, intent(out) :: error

@@ -129,8 +129,9 @@ contains
 
    logical function long_run()
       !! A second command-line argument "long" (the nightly registration) runs
-      !! the full tripeptide and benzene; the pull-request run takes the
-      !! smaller systems below, which hold the same counts and bounds.
+      !! the cases the pull-request run shrinks, on the full tripeptide and
+      !! benzene; the pull-request run takes the smaller systems below, which
+      !! hold the same counts and bounds.
       character(len=16) :: a
       long_run = .false.
       if (command_argument_count() >= 2) then
@@ -140,16 +141,18 @@ contains
    end function long_run
 
    integer function screen_nat()
-      !! Atoms of the tripeptide kept: the first 18 of its 24 (all of them
-      !! when long). With screen_rate the screen still removes over 10% of the
-      !! Schwarz survivors and the product screen's UHF error stays within
-      !! twice the single-block one's, in about two thirds of the time.
-      screen_nat = merge(1000, 18, long_run())
+      !! Atoms of the tripeptide kept: the first 20 of its 24 (all of them
+      !! when long), at the same decay rate. Measured: the fused density
+      !! screen removes 12.5% of the Schwarz survivors (the check asks for over
+      !! 10%) and the product screen's error is 0.33 (RHF) and 0.06 (UHF) of
+      !! the single-block screen's (the check allows 2). 18 atoms gave 12.1%
+      !! and 0.35 / 0.22; a decay rate of 1.6 pushed the UHF ratio to 1.2.
+      screen_nat = merge(1000, 20, long_run())
    end function screen_nat
 
    real(dp) function screen_rate()
       !! Decay rate of the synthetic densities of the tripeptide cases.
-      screen_rate = merge(1.2_dp, 1.6_dp, long_run())
+      screen_rate = 1.2_dp
    end function screen_rate
 
    function tight_xyz() result(xyz)
@@ -177,6 +180,9 @@ contains
                   new_unittest("pair table: J-free, K-free and mixed sweeps", test_pairs), &
                   new_unittest("MD Coulomb switch: full gradients equal the fused ones", test_mdj_switch) &
                   ]
+      ! The nightly run repeats only what the pull-request run shrinks: the
+      ! chain tests (7 and 8) take the same input in both.
+      if (long_run()) testsuite = [testsuite(1:6), testsuite(9:10)]
    end subroutine collect_grad_screen_tests
 
    subroutine release_contexts()
