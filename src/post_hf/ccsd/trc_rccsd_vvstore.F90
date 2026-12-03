@@ -8,10 +8,11 @@ module trc_rccsd_vvstore
    !! map it, and the build writes disjoint parts of it from different ranks (`trc_rccsd_ints`, STREAMED BUILD).
    !!
    !! THE POINTER NEVER LEAVES THIS MODULE. The window's memory is a `real(dp), pointer, contiguous` (the language forces
-   !! one: it comes from `c_f_pointer` of MPI memory), a private component of the store; it is host memory only, never named
-   !! in an OpenACC directive and never mapped. Every reader and writer is a procedure of this module taking the store and
-   !! passing the array on as the explicit-shape `(nv nv, naux)` actual of a trc_rccsd_vvtile routine, as the private
-   !! `ints%b_vv` is passed everywhere else: one code path for both.
+   !! one: pic-mpi's `win_allocate_shared` hands it back as such), a private component of the store; it is host memory only,
+   !! never named in an OpenACC directive and never mapped. Its only appearances are as the pointer actual of that one call
+   !! and as the array passed on by the procedures of this module: each takes the store and passes the array as the
+   !! explicit-shape `(nv nv, naux)` actual of a trc_rccsd_vvtile routine, as the private `ints%b_vv` is passed everywhere
+   !! else: one code path for both. The state of the store (`is_open`, `node_size`, `node_rank`) is read through functions.
    !!
    !! COLLECTIVE CALLS. `open` (over the run communicator, then the node communicator), `sync` and `close` (over the node
    !! communicator) are collective: every rank of that communicator calls them, in the same order, or the others wait.
@@ -20,9 +21,14 @@ module trc_rccsd_vvstore
    !!
    !! VISIBILITY. A write by one rank is visible to the others after the writer's `win%sync()`, a barrier of the node and
    !! each reader's `win%sync()`; a barrier alone is not enough on weakly ordered hardware. `sync` is that whole sequence and
-   !! every rank calls it (a rank that wrote nothing makes the same calls). The store is zeroed by its owner at `open` (the
-   !! first touch puts the pages on the owner's NUMA domain) and published by the last step of `open`, so a writer's first
-   !! store cannot be overwritten by that zero.
+   !! every rank calls it (a rank that wrote nothing makes the same calls). `open` does not fill the array: the build writes
+   !! every element (the writers' first touch places the pages), and the tests assert that by comparing the whole array with
+   !! the private build's, which a missed element (not zero in the serial backend's plain allocation) would fail.
+   !!
+   !! BACKING MEMORY. Open MPI backs the window with a file in the node's /dev/shm, which must hold 8 nv^2 naux bytes (plus
+   !! the other jobs'). There is no standard-Fortran way to read the free space of a tmpfs, so it is NOT checked here: the
+   !! requirement is in the docs of the option and in the log line before the open, and an allocation the node cannot satisfy
+   !! ends the program inside MPI. The host memory the copy-out needs is checked (`rccsd_vvstore_host_available`).
    use pic_types, only: dp, int32, int64
    use pic_mpi_lib, only: comm_t, win_t, win_allocate_shared, allreduce, MPI_MAX
    use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_columns, rccsd_vvtile_runs
@@ -32,24 +38,53 @@ module trc_rccsd_vvstore
 
    public :: trc_rccsd_vvstore_t
    public :: rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, rccsd_vvstore_node_size
+   public :: rccsd_vvstore_host_available
    public :: rccsd_vvstore_elements, rccsd_vvstore_dims_ok
    public :: rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_columns, rccsd_vvstore_runs
    public :: rccsd_vvstore_copy_out, rccsd_vvstore_ovvv
 
    type :: trc_rccsd_vvstore_t
       !! The node communicator, the window and the array, with the sizes it was opened for
-      type(comm_t) :: node                !! the single-node communicator of the ranks sharing the window
-      type(win_t) :: win                  !! the window; its memory is `p`
+      type(comm_t), private :: node       !! the single-node communicator of the ranks sharing the window
+      type(win_t), private :: win         !! the window; its memory is `p`
       real(dp), pointer, contiguous, private :: p(:, :) => null()
       !! the (nv nv, naux) array, the same memory on every rank of the node
       integer :: nv = 0                   !! virtual orbitals
       integer :: naux = 0                 !! auxiliary functions
-      integer :: node_rank = 0            !! this rank in `node`; rank 0 owns the memory
-      integer :: node_size = 1            !! ranks sharing the window
-      logical :: is_open = .false.        !! the window exists on this rank
+      integer, private :: rank_ = 0       !! this rank in `node`; rank 0 owns the memory (`node_rank`)
+      integer, private :: size_ = 1       !! ranks sharing the window (`node_size`)
+      logical, private :: open_ = .false.  !! the window exists on this rank (`is_open`)
+   contains
+      procedure :: is_open => store_is_open
+      procedure :: node_rank => store_node_rank
+      procedure :: node_size => store_node_size
    end type trc_rccsd_vvstore_t
 
 contains
+
+   pure function store_is_open(store) result(open)
+      !! The window exists on this rank
+      class(trc_rccsd_vvstore_t), intent(in) :: store
+      logical :: open
+
+      open = store%open_
+   end function store_is_open
+
+   pure function store_node_rank(store) result(r)
+      !! This rank in the node communicator; rank 0 owns the memory (0 when not open)
+      class(trc_rccsd_vvstore_t), intent(in) :: store
+      integer :: r
+
+      r = store%rank_
+   end function store_node_rank
+
+   pure function store_node_size(store) result(n)
+      !! The ranks sharing the window (1 when not open)
+      class(trc_rccsd_vvstore_t), intent(in) :: store
+      integer :: n
+
+      n = store%size_
+   end function store_node_size
 
    pure function rccsd_vvstore_elements(nv, naux) result(n)
       !! nv^2 naux in 64 bits: the number of doubles of (vv|P)
@@ -87,8 +122,8 @@ contains
    end function rccsd_vvstore_node_size
 
    subroutine rccsd_vvstore_open(store, comm, nv, naux)
-      !! Opens the window for (nv nv, naux): the node communicator of `comm`, the shared allocation and the zero of its
-      !! owner, then one `sync`, so that every rank sees a zero array before any rank writes. Collective over `comm` (the
+      !! Opens the window for (nv nv, naux): the node communicator of `comm` and the shared allocation (not filled: see the
+      !! module header), then one `sync` so that every rank has mapped it before any rank writes. Collective over `comm` (the
       !! split) and then over the node. A store that is open is closed first (collective too). The caller has checked
       !! `rccsd_vvstore_dims_ok`; an allocation the node cannot satisfy ends the program inside MPI.
       type(trc_rccsd_vvstore_t), intent(inout) :: store
@@ -97,13 +132,12 @@ contains
 
       call rccsd_vvstore_close(store)
       store%node = comm%split()
-      store%node_rank = store%node%rank()
-      store%node_size = store%node%size()
+      store%rank_ = store%node%rank()
+      store%size_ = store%node%size()
       store%nv = nv
       store%naux = naux
       call win_allocate_shared(store%node, int(nv, int64)*int(nv, int64), int(naux, int64), store%p, store%win)
-      store%is_open = .true.
-      if (store%node_rank == 0) store%p = 0.0_dp
+      store%open_ = .true.
       call rccsd_vvstore_sync(store)
    end subroutine rccsd_vvstore_open
 
@@ -112,7 +146,7 @@ contains
       !! on a store that is not open. Collective over the node: every rank of it calls it, writers or not.
       type(trc_rccsd_vvstore_t), intent(inout) :: store
 
-      if (.not. store%is_open) return
+      if (.not. store%open_) return
       call store%win%sync()
       call store%node%barrier()
       call store%win%sync()
@@ -123,16 +157,60 @@ contains
       !! opened (then nothing is called). The pointer is nullified here, as `win%finalize` leaves it dangling.
       type(trc_rccsd_vvstore_t), intent(inout) :: store
 
-      if (.not. store%is_open) return
+      if (.not. store%open_) return
       nullify (store%p)
       call store%win%finalize()
       call store%node%finalize()
       store%nv = 0
       store%naux = 0
-      store%node_rank = 0
-      store%node_size = 1
-      store%is_open = .false.
+      store%rank_ = 0
+      store%size_ = 1
+      store%open_ = .false.
    end subroutine rccsd_vvstore_close
+
+   function rccsd_vvstore_host_available(store, cap) result(bytes)
+      !! The host memory available on this node (MemAvailable of /proc/meminfo, read by node rank 0 as plain Fortran text and
+      !! shared with the node by one allreduce), the same on every rank of the node; -1 when it cannot be read (no such file).
+      !! `cap` above 0 stands in for it (test hook). Collective over the node: every rank of it calls this.
+      type(trc_rccsd_vvstore_t), intent(in) :: store
+      integer(int64), intent(in), optional :: cap
+      integer(int64) :: bytes
+
+      real(dp) :: x
+
+      x = -1.0_dp
+      if (store%rank_ == 0) then
+         x = real(meminfo_available(), dp)
+         if (present(cap)) then
+            if (cap > 0) x = real(cap, dp)
+         end if
+      end if
+      call allreduce(store%node, x, op=MPI_MAX)
+      bytes = nint(x, int64)
+   end function rccsd_vvstore_host_available
+
+   function meminfo_available() result(bytes)
+      !! MemAvailable of /proc/meminfo in bytes, -1 when the file or the line is not there
+      integer(int64) :: bytes
+
+      character(len=128) :: line
+      integer :: unit, ios
+      integer(int64) :: kb
+
+      bytes = -1_int64
+      open (newunit=unit, file="/proc/meminfo", status="old", action="read", iostat=ios)
+      if (ios /= 0) return
+      do
+         read (unit, "(a)", iostat=ios) line
+         if (ios /= 0) exit
+         if (line(1:13) == "MemAvailable:") then
+            read (line(14:), *, iostat=ios) kb
+            if (ios == 0) bytes = kb*1024_int64
+            exit
+         end if
+      end do
+      close (unit)
+   end function meminfo_available
 
    subroutine rccsd_vvstore_gather(store, nrow, row0, tile)
       !! tile(a + nv (r-1), P) = (vv|P) row a + nv (row0+r-2), r = 1..nrow, all P (`rccsd_vvtile_gather`)

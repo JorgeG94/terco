@@ -110,14 +110,17 @@ module trc_rccsd_ints
    use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows, rccsd_vvtile_runs
    use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, &
                                 rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_runs, rccsd_vvstore_copy_out, &
-                                rccsd_vvstore_ovvv, rccsd_vvstore_elements, rccsd_vvstore_dims_ok
-   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
+                                rccsd_vvstore_ovvv, rccsd_vvstore_elements, rccsd_vvstore_dims_ok, rccsd_vvstore_host_available
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints, RCCSD_MPI_TEXT_LEN
    use pic_mpi_lib, only: comm_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use pic_strings, only: to_string
+   use pic_logger, only: global_logger
    implicit none
    private
 
+   integer(int64), parameter :: HOST_MARGIN_BYTES = 268435456_int64
+   !! host memory kept free beside the private copies of (vv|P) that `unshare` makes (256 MiB)
    integer :: build_counter = 0  !! last stamp handed out; only ever increases, so a rebuilt type never repeats one
 
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
@@ -128,6 +131,7 @@ module trc_rccsd_ints
       integer :: no = 0, nao = 0, nact = 0  !! occupied, AO and active counts
       integer :: np = 0, p0 = 0             !! functions in the block, its first column
       integer :: nct = 0, nxvv = 0          !! rows c per tile, size of the staging array
+      integer :: deal_rank = 0, deal_size = 1  !! this rank's place among the ranks dealing the (block, tile) pairs
    end type vv_block_t
 
    integer(int64), save :: ledger_live = 0_int64, ledger_peak = 0_int64
@@ -251,7 +255,7 @@ contains
          runs(:, k) = [vfirst(k), vcount(k), col0(k)]
       end do
       ! the host source is the node's shared copy where there is one, else this rank's private array: one loop either way
-      if (ints%vv_store%is_open) then
+      if (ints%vv_store%is_open()) then
          call rccsd_vvstore_runs(ints%vv_store, nrun, runs, ncol, rows)
       else
          call rccsd_vvtile_runs(nv, naux, nrun, runs, ints%b_vv, ncol, rows)
@@ -551,6 +555,36 @@ contains
                                                          nct))) return
    end subroutine build_precheck
 
+   subroutine agree_dealing(comm, vals, text)
+      !! Collective over `comm`. Blank `text` when every entry of `vals` is the same number on every rank, else the first entry
+      !! that is not, by name, with its smallest and largest value: the same text on every rank.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: vals(:)
+      character(len=*), intent(out) :: text
+
+      integer, parameter :: NDEAL = 7  !! the numbers `agree_dealing` compares
+      character(len=*), parameter :: NAMES(NDEAL) = [character(len=44) :: "virtual orbitals", "active occupied orbitals", &
+                                                  "auxiliary functions", "rows of a tile of (vv|P) (c_tile)", &
+                                                  "auxiliary functions per block (aux_block)", "auxiliary shells", &
+                                                  "functions of the largest block"]
+      integer(int32) :: lohi(2*size(vals))
+      integer :: k, n
+
+      n = size(vals)
+      lohi(1:n) = int(vals, int32)
+      lohi(n + 1:2*n) = -int(vals, int32)
+      call rccsd_mpi_min_ints(comm, lohi)
+      text = ""
+      do k = 1, n
+         if (lohi(k) /= -lohi(n + k)) then
+            text = "trc_rccsd_ints: the shared (vv|P) build deals its work by the "//trim(NAMES(k))//", which differs between "// &
+                   "ranks (from "//to_string(int(lohi(k)))//" to "//to_string(int(-lohi(n + k)))//"): every rank must be given "// &
+                   "the same"
+            return
+         end if
+      end do
+   end subroutine agree_dealing
+
    subroutine rccsd_ints_build(ints, b, aux, pl, cmo, eps, la, opts)
       !! Builds every block from the RHF orbitals. `cmo` (nmo, nmo) and `eps` (nmo) come from the SCF,
       !! occupied first, in the space of the basis (the SPHERICAL count for a spherical basis: no
@@ -572,8 +606,9 @@ contains
       type(timer_type) :: tc
       real(dp), allocatable :: xvv(:), vtile(:)
       integer :: nct, c0, nrow, npmax, npcmax
-      logical :: stream, mapped, shared, failed, anyone, writer
-      integer :: iblock, itile
+      logical :: stream, mapped, shared, failed, anyone
+      integer :: ipair, itile, npairs
+      integer(int64) :: bflops
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       type(vv_block_t) :: aux_part
 
@@ -595,6 +630,17 @@ contains
          anyone = rccsd_mpi_agree_text(opts%comm, text, failed)
          if (anyone) then
             call ints%status%clear()
+            call ints%status%set(ERROR_VALIDATION, trim(text))
+            return
+         end if
+         ! What defines the dealing must be the same number on every rank, or the ranks deal different work and read other
+         ! ranks' tiles at the wrong places: one more agreement (the same outcome on every rank), still before the open
+         nblk = aux%nao
+         if (opts%aux_block > 0) nblk = opts%aux_block
+         call aux_block_sizes(aux, nblk, npmax, npcmax)
+         call agree_dealing(opts%comm, [merge(b%nao_sph, b%nao, b%spherical) - opts%nalpha, opts%nalpha - opts%nfrozen, &
+                                        merge(aux%nao_sph, aux%nao, aux%spherical), nct, nblk, aux%nshell, npmax], text)
+         if (len_trim(text) > 0) then
             call ints%status%set(ERROR_VALIDATION, trim(text))
             return
          end if
@@ -707,7 +753,7 @@ contains
          call ledger_add(8_int64*nv*nct*npmax)
       end if
       s0 = 1
-      iblock = 0
+      ipair = 0
       do while (s0 <= aux%nshell)
          s1 = s0
          do ish = s0 + 1, aux%nshell
@@ -752,15 +798,17 @@ contains
          shape = trc_gemm_batch(no, nv, nao, np, lda=nact, ldb=nao, ldc=no, &
                                 sa=int(nact, int64)*nao, sb=0_int64, sc=int(no, int64)*nv)
          call la%gemm_batched(shape, half, cact(1, no + 1), ints%b_ov(1, p0))
-         ! Over the ranks of a node the (vv|P) columns of block k are made and written by node rank mod(k, node size) alone:
-         ! the others have the half transform for their own b_oo and b_ov and nothing more to do for (vv|P)
-         writer = .true.
-         if (shared) writer = mod(iblock, ints%vv_store%node_size) == ints%vv_store%node_rank
-         if (stream .and. writer) then
-            aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv))
-            call stage_vv_block(ints, la, half, cact, xvv, aux_part)
-         else if (stream) then
-            continue
+         ! Over the ranks of a node the (block, tile of rows) pairs of (vv|P) are dealt in turn: pair q is made and written by
+         ! node rank mod(q, node size) alone (every rank has the half transform of every block, for its own b_oo and b_ov), so
+         ! a run in one block of auxiliary functions is shared too. A private build is the one rank that does all of them.
+         bflops = 0_int64
+         if (stream) then
+            aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv), 0, 1)
+            if (shared) then
+               aux_part%deal_rank = ints%vv_store%node_rank()
+               aux_part%deal_size = ints%vv_store%node_size()
+            end if
+            call stage_vv_block(ints, la, half, cact, xvv, aux_part, ipair, bflops)
          else
             shape = trc_gemm_batch(nv, nv, nao, np, lda=nact, ldb=nao, ldc=nv, &
                                    sa=int(nact, int64)*nao, sb=0_int64, sc=int(nv, int64)*nv)
@@ -768,13 +816,12 @@ contains
          end if
          call piece_off(ints, la, RCCSD_ST_HALF, tc, rccsd_steps_gemm_flops(nact, nao*np, nao) + &
                         rccsd_steps_gemm_flops(no, no, nao, np) + rccsd_steps_gemm_flops(no, nv, nao, np) + &
-                        merge(rccsd_steps_gemm_flops(nv, nv, nao, np), 0_int64, writer))
+                        merge(bflops, rccsd_steps_gemm_flops(nv, nv, nao, np), stream))
          !$acc exit data delete(tens, half)
          deallocate (tens, half)
          call ledger_add(-8_int64*nao*nao*np - 8_int64*nact*nao*np)
          call aux_subset%release()
          s0 = s1 + 1
-         iblock = iblock + 1
       end do
       ! every column of (vv|P) is in the window: the writers' stores are published to the whole node (collective over it)
       if (shared) call rccsd_vvstore_sync(ints%vv_store)
@@ -825,7 +872,7 @@ contains
             itile = 0
             do c0 = 1, nv, nct
                nrow = min(nct, nv - c0 + 1)
-               if (mod(itile, ints%vv_store%node_size) == ints%vv_store%node_rank) then
+               if (mod(itile, ints%vv_store%node_size()) == ints%vv_store%node_rank()) then
                   call rccsd_vvstore_gather(ints%vv_store, nrow, c0, vtile)
                   call la%sync()
                   !$acc update device(vtile(1:nv*nrow*naux))
@@ -944,7 +991,7 @@ contains
       class(trc_rccsd_ints_t), intent(in) :: ints
       logical :: has
 
-      has = allocated(ints%b_vv) .or. ints%vv_store%is_open
+      has = allocated(ints%b_vv) .or. ints%vv_store%is_open()
    end function rccsd_ints_has_vv
 
    function rccsd_ints_vv_elements(ints) result(n)
@@ -955,33 +1002,62 @@ contains
       n = 0_int64
       if (allocated(ints%b_vv)) then
          n = size(ints%b_vv, kind=int64)
-      else if (ints%vv_store%is_open) then
+      else if (ints%vv_store%is_open()) then
          n = rccsd_vvstore_elements(ints%nv, ints%naux)
       end if
    end function rccsd_ints_vv_elements
 
-   subroutine rccsd_ints_unshare(ints)
-      !! A shared (vv|P) becomes this rank's private `b_vv` (allocated, filled from the window) and the window is closed:
-      !! what the readers of the whole array on the device (the (T), a run without the slab form) need. `b_vv` is left
-      !! unallocated, `vv_mapped` false and `vv_why` saying so, where the host has no room for a private copy (the (T) refuses
-      !! with that reason); the window is closed either way. COLLECTIVE over the node while the window is open, a no-op
-      !! when it is not: every rank of the node calls it.
+   subroutine rccsd_ints_unshare(ints, text, host_avail_cap)
+      !! A shared (vv|P) becomes this rank's private `b_vv` (allocated, filled from the window) and the window is closed: what
+      !! the readers of the whole array on the device (the device (T), a run that maps it) need. Every rank of the node holds a
+      !! private copy afterwards, so the host memory is CHECKED first: node rank 0 reads MemAvailable (`host_avail_cap` above 0
+      !! stands in for it, a test hook), the node needs `node_size` copies and a margin, and where it does not have them
+      !! nothing is copied and the window stays open (`text` says how many bytes against how many, the same on every rank of
+      !! the node; the caller agrees it over the run and refuses). An unreadable MemAvailable lets the copy go on, with a warning
+      !! from node rank 0. On success `vv_mapped` is false and `vv_why` says the copy is not mapped yet. COLLECTIVE over the
+      !! node while the window is open, a no-op when it is not (blank `text`): every rank of the node calls it.
       class(trc_rccsd_ints_t), intent(inout) :: ints
+      character(len=*), intent(out), optional :: text
+      integer(int64), intent(in), optional :: host_avail_cap
 
+      character(len=RCCSD_MPI_TEXT_LEN) :: why
+      integer(int64) :: need, avail, copy
       integer :: nv, naux, st
+      logical :: failed
 
-      if (.not. ints%vv_store%is_open) return
+      why = ""
+      if (present(text)) text = ""
+      if (.not. ints%vv_store%is_open()) return
       nv = ints%nv
       naux = ints%naux
-      allocate (ints%b_vv(nv*nv, naux), stat=st)
-      if (st == 0) then
-         call rccsd_vvstore_copy_out(ints%vv_store, ints%b_vv)
-         ints%vv_why = "the (vv|P) array was copied out of the node's shared window and is not mapped yet"
-      else
-         if (allocated(ints%b_vv)) deallocate (ints%b_vv)
-         ints%vv_why = "the host has no room for a private copy of (vv|P) ("//to_string(8.0e-9_dp*real(nv, dp)*nv*naux, "f0.2")// &
-                       " GB) beside the node's shared one"
+      copy = 8_int64*nv*nv*naux
+      need = int(ints%vv_store%node_size(), int64)*copy + HOST_MARGIN_BYTES
+      avail = rccsd_vvstore_host_available(ints%vv_store, host_avail_cap)
+      failed = avail >= 0_int64 .and. avail < need
+      if (avail < 0_int64 .and. ints%vv_store%node_rank() == 0) then
+         call global_logger%warning("trc_rccsd_ints: MemAvailable of this node could not be read: the private copies of (vv|P) "// &
+                                    "are made without checking the host memory")
       end if
+      if (failed) then
+         why = "the host of this node cannot hold the private copies of (vv|P) the device (T) needs: "// &
+               to_string(ints%vv_store%node_size())//" ranks x "//to_string(copy)//" bytes plus a margin of "// &
+               to_string(HOST_MARGIN_BYTES)//" is "//to_string(need)//" bytes and "//to_string(avail)// &
+               " are available (MemAvailable); the window stays open (--cc-vv-shared off keeps a private copy from the start)"
+      else
+         allocate (ints%b_vv(nv*nv, naux), stat=st)
+         if (st /= 0) then
+            if (allocated(ints%b_vv)) deallocate (ints%b_vv)
+            failed = .true.
+            why = "the host could not allocate a private copy of (vv|P) ("//to_string(copy)//" bytes); the window stays open"
+         end if
+      end if
+      if (failed) then
+         if (present(text)) text = why
+         ints%vv_why = trim(why)
+         return
+      end if
+      call rccsd_vvstore_copy_out(ints%vv_store, ints%b_vv)
+      ints%vv_why = "the (vv|P) array was copied out of the node's shared window and is not mapped yet"
       ints%vv_mapped = .false.
       call rccsd_vvstore_close(ints%vv_store)
    end subroutine rccsd_ints_unshare
@@ -1049,7 +1125,7 @@ contains
       end do
    end subroutine aux_block_sizes
 
-   subroutine stage_vv_block(ints, la, half, cact, xvv, aux_part)
+   subroutine stage_vv_block(ints, la, half, cact, xvv, aux_part, ipair, flops)
       !! The (vv|P) columns of one block of auxiliary functions, a tile of rows c at a time: a strided batch over P into the
       !! staging array `xvv` (packed (nv nrow, np)), then `update self` and a host copy into the block's columns of
       !! `ints%b_vv` or, over the ranks of a node, into the shared window (`ints%vv_store`: only this rank writes these columns).
@@ -1060,19 +1136,24 @@ contains
       type(vv_block_t), intent(in) :: aux_part
       real(dp), intent(in) :: half(aux_part%nact, aux_part%nao, aux_part%np), cact(aux_part%nao, aux_part%nact)
       real(dp), intent(inout) :: xvv(aux_part%nxvv)
+      integer, intent(inout) :: ipair     !! the running number of the (block, tile) pairs, the same on every rank that deals them
+      integer(int64), intent(inout) :: flops  !! the GEMM flops this rank did here, added to
 
       type(trc_gemm_batch_t) :: shape
       integer :: c0, nrow, nv
 
       nv = ints%nv
       do c0 = 1, nv, aux_part%nct
+         ipair = ipair + 1
+         if (mod(ipair - 1, aux_part%deal_size) /= aux_part%deal_rank) cycle
          nrow = min(aux_part%nct, nv - c0 + 1)
          shape = trc_gemm_batch(nv, nrow, aux_part%nao, aux_part%np, lda=aux_part%nact, ldb=aux_part%nao, ldc=nv, &
                                 sa=int(aux_part%nact, int64)*aux_part%nao, sb=0_int64, sc=int(nv, int64)*nrow)
          call la%gemm_batched(shape, half(aux_part%no + 1, 1, 1), cact(1, aux_part%no + c0), xvv)
+         flops = flops + rccsd_steps_gemm_flops(shape%m, shape%n, shape%k, shape%count)
          call la%sync()
          !$acc update self(xvv(1:nv*nrow*aux_part%np))
-         if (ints%vv_store%is_open) then
+         if (ints%vv_store%is_open()) then
             call rccsd_vvstore_scatter(ints%vv_store, nrow, c0, aux_part%p0, aux_part%np, xvv)
          else
             call rccsd_vvtile_scatter(nv, nrow, c0, aux_part%p0, aux_part%np, ints%naux, xvv, ints%b_vv)
@@ -1096,7 +1177,7 @@ contains
 
       nov = ints%no*ints%nv
       nv2 = ints%nv*ints%nv
-      if (ints%vv_store%is_open) then
+      if (ints%vv_store%is_open()) then
          ! the host (vv|P) is the node's shared one: the host GEMM reads it from the window, and a device caller gets the result
          call rccsd_vvstore_ovvv(ints%vv_store, nov, ints%b_ov, ovvv)
          if (present(la)) then

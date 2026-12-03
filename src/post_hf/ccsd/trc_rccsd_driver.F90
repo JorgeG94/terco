@@ -244,6 +244,9 @@ module trc_rccsd_driver
       !! device array is not read by it (trc_rccsd_stream). Auto streams where (vv|P) is more than a quarter of the free
       !! device memory. On needs the half form: an explicit assembled or direct form is refused. The environment variable
       !! TERCO_RCCSD_VV_STREAM stands in for 0
+      integer(int64) :: host_avail_cap = 0_int64
+      !! TEST HOOK: above 0, the host memory of a node, in bytes, that the copy out of the shared (vv|P) window sees instead of
+      !! MemAvailable (trc_rccsd_ints `unshare`)
       integer :: vv_shared = 0
       !! 0 auto, 1 on, -1 off: the host copy of the streamed (vv|P) is ONE array per node, in an MPI shared-memory window the
       !! ranks of the node map (trc_rccsd_vvstore), instead of a private copy on every rank. Auto shares it when the stream is on,
@@ -480,10 +483,8 @@ contains
       call la%sync()
       state%result%vv_stream_on = local%stream%on .and. .not. state%result%refused
       state%result%vv_shared = local%stream%shared .and. .not. state%result%refused
-      ! A shared (vv|P) becomes a private copy of every rank for the (T), which reads it whole on the device, and the window
-      ! is closed (collective over the node: every rank of a run that was not refused gets here). The tiled (T) reading its
-      ! tiles from the store is future work: until then the copy is the price of the (T).
-      if (.not. state%result%refused) call state%ints%unshare()
+      ! A shared (vv|P) stays in its window: the copy a device (T) needs is made by `rccsd_triples_finish`, after a check of
+      ! the host memory, and the window is closed by `release` (every caller of this routine releases on every rank).
       ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
       ! reason in `ints%vv_why`, which the (T) refuses with, agreed over the ranks by its own agreement)
       if (.not. state%result%refused .and. allocated(state%ints%b_vv)) call state%ints%map_vv(remapped)
@@ -569,44 +570,79 @@ contains
 
    subroutine shared_decide(opts, multi, res)
       !! Whether the host (vv|P) of a streamed run is the node's one shared window (`opts%stream%shared`), after the stream is
-      !! decided and agreed. `opts%vv_shared`, else TERCO_RCCSD_VV_SHARED for auto; over ranks the FIRST rank's mode is
-      !! everyone's (one broadcast, so ranks given different options still make the same collective calls). Off: private.
-      !! On needs the stream and a communicator, and is refused with the reason otherwise (the same on every rank: the stream
-      !! is agreed and a communicator comes with several ranks). Auto: shared when the stream is on, the run is over several
-      !! ranks and some node has more than one of them (a split into the node communicators and one allreduce, collective).
-      !! Collective over `opts%comm` when `multi`.
+      !! decided and agreed, and whether (vv|P) fits on the device of every rank (`opts%stream%fits`: each rank's own fit, the
+      !! minimum over the ranks, made BEFORE the build so that the decision can use it). `opts%vv_shared`, else
+      !! TERCO_RCCSD_VV_SHARED for auto; over ranks the FIRST rank's mode is everyone's (one broadcast, so ranks given different
+      !! options still make the same collective calls).
+      !!
+      !! DECISION TABLE (stream x shared mode x fits x slab form):
+      !!   stream off                     private, nothing else. An explicit option "on" with the stream explicitly off (option
+      !!                                  or environment off) is refused; with the stream off by auto, or the mode from the
+      !!                                  ENVIRONMENT, it is logged and the copy is private
+      !!   mode off                       private: fits -> mapped before the setups; not fits -> the slab form runs on host rows
+      !!                                  (stream_place), without it the run is refused (vv_settle)
+      !!   mode auto, stream on           shared only over several ranks, with some node of more than one AND (vv|P) not fitting
+      !!                                  on some rank. Fits everywhere -> private (a host copy per rank is then no bigger than a
+      !!                                  device's memory) and the private rows above apply
+      !!   mode on, stream on             the window is used (the test path; no communicator: logged, private). Fits ->
+      !!                                  `stream_place` copies it out and maps it BEFORE the setups and closes the window (the
+      !!                                  run is then the private one); not fits -> the window stays for the iterations, the slab
+      !!                                  form reads it, and without the slab form the run is refused (vv_settle)
+      !! An open window ends with the run's `release`; the (T) copies it out when it needs the whole array on the device
+      !! (rccsd_triples_finish). Collective over `opts%comm` when `multi`.
       type(trc_rccsd_options_t), intent(inout) :: opts
       logical, intent(in) :: multi
       type(trc_rccsd_result_t), intent(inout) :: res
 
       character(len=MESSAGE_LEN) :: text
       integer :: mode, env_mode
-      integer :: words(1)
+      integer :: words(2)
+      integer(int32) :: fit(1)
+      integer(int64) :: free
+      logical :: explicit
 
       opts%stream%shared = .false.
       mode = opts%vv_shared
+      explicit = mode /= 0
       if (mode == 0) then
          call rccsd_stream_shared_from_env(env_mode, text)
          mode = env_mode
       end if
       if (multi) then
-         words = rccsd_mpi_control_words(opts%comm, [mode])
+         words = rccsd_mpi_control_words(opts%comm, [mode, merge(1, 0, explicit)])
          mode = words(1)
+         explicit = words(2) == 1
+      end if
+      if (opts%stream%on) then
+         free = device_memory_free_bytes()
+         if (opts%vv_free_cap > 0) free = opts%vv_free_cap
+         fit(1) = merge(1_int32, 0_int32, free <= 0 .or. opts%stream%vvp_bytes <= free)
+         if (multi) call rccsd_mpi_min_ints(opts%comm, fit)
+         opts%stream%fits = fit(1) == 1
       end if
       if (mode < 0) return
-      if (mode > 0) then
-         if (.not. opts%stream%on) then
-            call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared, "//RCCSD_SHARED_ENV//") is the stream's "// &
-                        "host copy: it needs the (vv|P) stream on (--cc-vv-stream on)")
-         else if (.not. opts%has_comm) then
-            call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared, "//RCCSD_SHARED_ENV//") needs a "// &
-                        "communicator (one rank with the window is a run given its own)")
-         else
-            opts%stream%shared = .true.
+      if (.not. opts%stream%on) then
+         if (mode > 0 .and. explicit .and. opts%stream%why <= 1) then
+            call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared) is the stream's host copy: it needs the "// &
+                        "(vv|P) stream on, and the stream was switched off (opts%vv_stream, --cc-vv-stream)")
+         else if (mode > 0 .and. opts%verbose) then
+            call global_logger%info("  rccsd: the shared (vv|P) store does not apply (the stream is off): the host copy stays "// &
+                                    "private")
          end if
          return
       end if
-      if (.not. (opts%stream%on .and. multi)) return
+      if (mode > 0) then
+         if (.not. opts%has_comm) then
+            if (opts%verbose) then
+               call global_logger%info("  rccsd: the shared (vv|P) store does not apply (no communicator, one process: nothing "// &
+                                       "to share): the host copy stays private")
+            end if
+            return
+         end if
+         opts%stream%shared = .true.
+         return
+      end if
+      if (.not. multi .or. opts%stream%fits) return
       opts%stream%shared = rccsd_vvstore_node_size(opts%comm) > 1
    end subroutine shared_decide
 
@@ -624,11 +660,33 @@ contains
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(in) :: multi
 
+      character(len=MESSAGE_LEN) :: text
       integer(int32) :: fit(1)
       integer(int64) :: free, need
       logical :: ok
 
       if (state%ints%vv_mapped .or. .not. state%ints%has_vv()) return
+      if (state%ints%vv_store%is_open()) then
+         ! the node's window: the fit was agreed before the build (`shared_decide`). Not fitting: it stays, the slab form reads
+         ! its rows. Fitting (a forced window): the copy is made and mapped now, as a private run's is, and the window
+         ! is closed: the setups, the ladder's host tiles and the rows then read the private array
+         if (.not. opts%stream%fits) then
+            if (opts%verbose) then
+               call global_logger%info("  rccsd: (vv|P) does not fit on the device of every rank: it stays in the shared "// &
+                                       "window, the setups are sized without it and the run needs the slab form")
+            end if
+            return
+         end if
+         call state%ints%unshare(text, opts%host_avail_cap)
+         if (len_trim(text) > 0) then
+            call refuse(state%result, trim(text))
+            return
+         end if
+         call state%ints%map_vv(ok)
+         if (.not. ok) call refuse(state%result, "the (vv|P) stream could not map (vv|P) before the setups: "// &
+                                   trim(state%ints%vv_why))
+         return
+      end if
       free = device_memory_free_bytes()
       if (opts%vv_free_cap > 0) free = opts%vv_free_cap
       need = 8_int64*state%ints%vv_elements()
@@ -642,9 +700,6 @@ contains
          end if
          return
       end if
-      ! The node's shared window has no array of this rank to map: the fit is all it decides here (a run without the slab form
-      ! then copies the window out and maps the copy after the setups, `vv_settle`)
-      if (state%ints%vv_store%is_open) return
       call state%ints%map_vv(ok)
       if (.not. ok) call refuse(state%result, "the (vv|P) stream could not map (vv|P) before the setups: "// &
                                 trim(state%ints%vv_why))
@@ -909,6 +964,12 @@ contains
       bopts%vv_tile = opts%ladder%c_tile
       bopts%vv_shared = opts%stream%shared
       if (opts%has_comm) bopts%comm = opts%comm
+      if (opts%verbose .and. opts%stream%shared) then
+         write (line, "(a,f0.3,a)") "  rccsd: opening the shared (vv|P) window of ", &
+            1.0e-9_dp*bytes_vv(b, aux, opts%nocc), &
+            " GB per node: Open MPI backs it with a file in /dev/shm, which must hold it"
+         call global_logger%info(trim(line))
+      end if
       call state%ints%build(b, aux, pl, cmo, eps, la, bopts)
       if (state%ints%status%has_error()) then
          call refuse(state%result, state%ints%status%get_message())
@@ -921,10 +982,20 @@ contains
       if (opts%verbose) call log_header(state%result, opts)
       if (opts%verbose .and. opts%stream%on) then
          call rccsd_stream_describe_store(opts%stream%shared, 8_int64*state%ints%nv*state%ints%nv*state%ints%naux, &
-                                          state%ints%vv_store%node_size, line)
+                                          state%ints%vv_store%node_size(), line)
          call global_logger%info(trim(line))
       end if
    end subroutine build_integrals
+
+   pure function bytes_vv(b, aux, nocc) result(n)
+      !! 8 v^2 naux as a real number of bytes: what (vv|P) takes
+      type(trc_basis_t), intent(in) :: b, aux
+      integer, intent(in) :: nocc
+      real(dp) :: n
+
+      n = 8.0_dp*real(max(merge(b%nao_sph, b%nao, b%spherical) - nocc, 0), dp)**2* &
+          real(merge(aux%nao_sph, aux%nao, aux%spherical), dp)
+   end function bytes_vv
 
    subroutine run_stages(opts, la, state, work, use_start)
       !! From built integrals to the end of the iteration of a one-rank run; may return anywhere, `work` is released
@@ -962,15 +1033,12 @@ contains
       !! comes off the device. Without it, the readers of the whole array need it: a run that mapped it keeps it (only
       !! the ladder streams, which the log says), and a run that could not refuses, agreed by the caller's next agreement,
       !! saying that it does not fit and why the slab form is not there (`why`). A run whose host (vv|P) is the node's shared
-      !! window has no array to map: without the slab form it copies the window out into a private array, closes it (collective
-      !! over the node, every rank gets here with the same `slab`) and maps that where it fits, else refuses the same way.
-      !! A run that did not stream: nothing to do.
+      !! window (open only where it does not fit) is refused the same way without the slab form. A run that did not stream:
+      !! nothing to do.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(in) :: slab
       character(len=*), intent(in) :: why
-
-      logical :: ok
 
       if (.not. opts%stream%on) return
       if (slab) then
@@ -979,23 +1047,10 @@ contains
             call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array is off the device "// &
                                     "during the iterations")
          end if
-      else if (state%ints%vv_store%is_open .and. .not. opts%stream%fits) then
+      else if (state%ints%vv_store%is_open()) then
+         ! the window is open only where (vv|P) does not fit on the device (`stream_place` closes it where it does), and the
+         ! readers of the whole array have nowhere to read it
          call refuse(state%result, "(vv|P) does not fit on the device and the slab form is not available: "//why)
-      else if (state%ints%vv_store%is_open) then
-         ! The readers of the whole array need a private copy on the device, and the shared window held none before the setups
-         ! counted the free memory: copy it out (collective over the node: every rank reaches here with the same `slab`), close
-         ! the window and map the copy where it fits. Else the run is refused, agreed by the caller's next agreement.
-         call state%ints%unshare()
-         call state%ints%map_vv(ok)
-         if (ok .and. allocated(state%ints%b_vv)) then
-            if (opts%verbose) then
-               call global_logger%info("  rccsd: this run has no slab form ("//why//"), so (vv|P) is copied out of the "// &
-                                       "shared window and stays on the device")
-            end if
-         else
-            call refuse(state%result, "(vv|P) cannot be mapped for a run without the slab form ("//why//"): "// &
-                        trim(state%ints%vv_why)//"; --cc-vv-shared off keeps a private copy mapped from the start")
-         end if
       else if (state%ints%vv_mapped) then
          if (opts%verbose) then
             call global_logger%info("  rccsd: this run has no slab form ("//why//"), so (vv|P) stays on the device")

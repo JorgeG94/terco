@@ -88,7 +88,8 @@ if(TERCO_ENABLE_MPI)
     add_test(NAME terco/rccsd_mpi_np${np}
              COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_mpi>)
     set_tests_properties(terco/rccsd_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                                                           TIMEOUT 900)
+                                                           TIMEOUT 900
+                                                           ENVIRONMENT "TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=auto")
   endforeach()
   if(TERCO_ENABLE_GPU)
     # the transfers through the host (trc_mpi_device: TERCO_MPI_DEVICE=0); the default run uses MPI device buffers
@@ -108,7 +109,8 @@ if(TERCO_ENABLE_MPI)
     add_test(NAME terco/rccsd_mpi_fail_np${np}
              COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_mpi> fail)
     set_tests_properties(terco/rccsd_mpi_fail_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                                                                TIMEOUT 120)
+                                                                TIMEOUT 120
+                                                                ENVIRONMENT "TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=auto")
   endforeach()
 endif()
 

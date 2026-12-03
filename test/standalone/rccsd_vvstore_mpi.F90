@@ -6,7 +6,8 @@ module rccsd_vvstore_cases
    !!               (row, P), then the rows with mod(row, node size) = its node rank of a second pattern; after `sync` EVERY rank
    !!               reads EVERY element back bit for bit. A rank that got a private copy instead of the node's memory reads
    !!               the zeros of the others' columns and fails
-   !!   zero        a store is all zeros, bitwise, on every rank after `open` and before any write
+   !!   fill        `open` does not fill the array (the build writes every element): every element read back below was written
+!!               by a rank in this test, so a store that mapped less than all of its array, or another rank's memory, fails
    !!   checksum    the sum of the array, taken by each rank in one fixed order, is the same bits on every rank
    !!   reuse       open, use and close twice in one process, with other sizes; close twice; close on a store never opened
    !!   size        the element count and the index limit are 64-bit arithmetic: sizes whose product is above 2^31-1 are
@@ -18,7 +19,7 @@ module rccsd_vvstore_cases
    use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX, MPI_MIN
    use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, &
                                 rccsd_vvstore_node_size, rccsd_vvstore_elements, rccsd_vvstore_dims_ok, &
-                                rccsd_vvstore_gather, rccsd_vvstore_scatter
+                                rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_host_available
    implicit none
    private
    public :: run_all
@@ -61,7 +62,7 @@ contains
       integer :: p, r
 
       do p = 1, naux
-         if (mod(p, store%node_size) /= store%node_rank) cycle
+         if (mod(p, store%node_size()) /= store%node_rank()) cycle
          do r = 1, nv*nv
             col(r, 1) = pattern(r, p, 1)
          end do
@@ -79,7 +80,7 @@ contains
       integer :: c, a, p
 
       do c = 1, nv
-         if (mod(c, store%node_size) /= store%node_rank) cycle
+         if (mod(c, store%node_size()) /= store%node_rank()) cycle
          do p = 1, naux
             do a = 1, nv
                tile(a, p) = pattern(a + nv*(c - 1), p, 2)
@@ -141,12 +142,11 @@ contains
 
       call rccsd_vvstore_open(store, comm, nv, naux)
       call report(comm, "open: the store is open with the sizes asked", &
-                  store%is_open .and. store%nv == nv .and. store%naux == naux .and. store%node_size >= 1 .and. &
-                  store%node_rank >= 0 .and. store%node_rank < store%node_size, nbad)
-      call read_all(store, nv, naux, 0, good, sum1)
-      call report(comm, "a new store is zero, bit for bit, on every rank", good, nbad)
-      ! every rank has read its zeros before any rank writes: the sync is also the end of the readers' phase
-      call rccsd_vvstore_sync(store)
+                  store%is_open() .and. store%nv == nv .and. store%naux == naux .and. store%node_size() >= 1 .and. &
+                  store%node_rank() >= 0 .and. store%node_rank() < store%node_size(), nbad)
+      call report(comm, "host memory: the hook is what every rank of the node reads, and the real figure is the same on all", &
+                  rccsd_vvstore_host_available(store, 12345_int64) == 12345_int64 .and. &
+                  rccsd_vvstore_host_available(store) /= 0_int64, nbad)
       call write_columns(store, nv, naux)
       call rccsd_vvstore_sync(store)
       call read_all(store, nv, naux, 1, good, sum1)
@@ -163,9 +163,9 @@ contains
       call report(comm, "the checksum after the row writes is the same bits on every rank", same, nbad)
       call rccsd_vvstore_sync(store)
       call rccsd_vvstore_close(store)
-      call report(comm, "close: the store is closed", .not. store%is_open .and. store%nv == 0, nbad)
+      call report(comm, "close: the store is closed", .not. store%is_open() .and. store%nv == 0, nbad)
       call rccsd_vvstore_close(store)
-      call report(comm, "close twice is harmless", .not. store%is_open, nbad)
+      call report(comm, "close twice is harmless", .not. store%is_open(), nbad)
    end subroutine one_size
 
    subroutine run_all(comm, nbad)
@@ -180,9 +180,9 @@ contains
       nbad = 0
       ! close on a store that was never opened: nothing to free, nothing to call, and no collective
       call rccsd_vvstore_close(never)
-      call report(comm, "close on a store that was never opened", .not. never%is_open, nbad)
+      call report(comm, "close on a store that was never opened", .not. never%is_open(), nbad)
       call rccsd_vvstore_sync(never)
-      call report(comm, "sync on a store that is not open does nothing", .not. never%is_open, nbad)
+      call report(comm, "sync on a store that is not open does nothing", .not. never%is_open(), nbad)
       ! the sizes: 64-bit arithmetic and the index limit of the explicit-shape first extent
       n = rccsd_vvstore_elements(3000, 5000)
       call report(comm, "elements of (3000, 5000) is 4.5e10, above 2^31-1", n == 45000000000_int64 .and. n > huge(0_int32), &
@@ -199,14 +199,14 @@ contains
       call rccsd_vvstore_open(again, comm, 4, 9)
       call rccsd_vvstore_open(again, comm, 6, 11)
       call report(comm, "a second open of an open store reopens it with the new sizes", &
-                  again%is_open .and. again%nv == 6 .and. again%naux == 11, nbad)
+                  again%is_open() .and. again%nv == 6 .and. again%naux == 11, nbad)
       call rccsd_vvstore_close(again)
       call rccsd_vvstore_close(again)
       ! the node size the stores report is the largest node size of the run
       call rccsd_vvstore_open(again, comm, 3, 4)
       biggest = rccsd_vvstore_node_size(comm)
       call report(comm, "the largest node size is the size of a store's node on some rank and at most the run's", &
-                  biggest >= again%node_size .and. biggest <= comm%size(), nbad)
+                  biggest >= again%node_size() .and. biggest <= comm%size(), nbad)
       call rccsd_vvstore_close(again)
       call allreduce(comm, nbad, op=MPI_MAX)
    end subroutine run_all

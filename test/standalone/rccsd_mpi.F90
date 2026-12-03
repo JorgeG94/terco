@@ -1393,11 +1393,15 @@ contains
    end subroutine skew_amps
 
    subroutine stream_place_case(comm, im, ok)
-      !! Where (vv|P) goes in a streamed run (the driver's `stream_place`, `vv_settle`), the two branches. Mapped first, where it
-      !! fits on every rank: with no slab form (DIIS length 1) the run is the unforced run (E_CCSD to TOL_ONE_RANK_E) with the
-      !! array on the device; with it, the array comes off after the setups. Not fitting (`vv_free_cap`): the setups are sized
-      !! without it and the slab form runs on the rows made from the host copy, the same energy; without the slab form
-      !! (DIIS length 1, or one rank) every rank refuses, with the reason, and the same text.
+      !! Where (vv|P) goes in a streamed run (the driver's `shared_decide`, `stream_place`, `vv_settle`), the rows of the decision
+      !! table, each over the private copy (`vv_shared` -1) and the node's shared window (+1, forced):
+      !!   fits, no slab form (DIIS 1)   mapped before the setups, the unforced energy (E_CCSD to TOL_ONE_RANK_E); the window of
+      !!                                 a forced shared run is built, copied out and closed before the setups
+      !!   not fit, slab form            the slab form runs on the rows of the host copy, the same energy; private: no array
+      !!                                 on the device; shared (several ranks): the window stays open through the run and no rank
+      !!                                 has a private b_vv afterwards. One rank has no slab form: refused with the reason
+      !!   not fit, no slab form         every rank refuses with the reason, the same text, the state empty
+      !!   auto, not fit, several ranks  shared exactly when some node has more than one rank (all of them here)
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: im
       logical, intent(inout) :: ok
@@ -1409,61 +1413,87 @@ contains
       type(trc_rccsd_state_t) :: plain, state
       type(trc_rccsd_options_t) :: opts
       integer, allocatable :: zint(:)
-      integer :: nocc, nranks
+      integer :: nocc, nranks, m, mode
       logical :: supported, good
+      character(len=20) :: tag
 
       nranks = comm%size()
       call load_molecule(im, bas, aux, pl, zint, nocc, supported)
       if (.not. supported) return
       call scf_over_comm(comm, bas, nocc, res)
       call la%init(2)
-      ! fits, no slab form: DIIS length 1
-      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
-      opts%diis_size = 1
-      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
-      opts%vv_stream = 1
-      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-      good = plain%result%converged .and. state%result%converged .and. state%result%vv_streamed .and. &
-             .not. state%result%vv_unmapped .and. abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E
-      good = all_ranks(comm, good)
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it fits and there is no slab form (DIIS 1): mapped first, "// &
-         "the unforced energy: ", good
-      ok = ok .and. good
-      call plain%release()
-      call state%release()
-      ! does not fit, slab form: the rows from the host copy, the same energy as the run that has it mapped
+      do m = 1, 2
+         mode = merge(-1, 1, m == 1)
+         tag = merge("private, ", "shared,  ", m == 1)
+         ! fits, no slab form: DIIS length 1
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         opts%diis_size = 1
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+         opts%vv_stream = 1
+         opts%vv_shared = mode
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = plain%result%converged .and. state%result%converged .and. state%result%vv_streamed .and. &
+                .not. state%result%vv_unmapped .and. abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E .and. &
+                (state%result%vv_shared .eqv. (mode > 0)) .and. .not. state%ints%vv_store%is_open() .and. &
+                allocated(state%ints%b_vv)
+         good = all_ranks(comm, good)
+         if (comm%rank() == 0) print "(2a,l1)", "rccsd_mpi: stream place, "//trim(tag), "it fits and there is no slab form (DIIS 1): "// &
+            "mapped before the setups, the unforced energy: ", good
+         ok = ok .and. good
+         call plain%release()
+         call state%release()
+         ! does not fit, slab form: the rows from the host copy, the same energy as the run that has it mapped
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+         opts%vv_stream = 1
+         opts%vv_shared = mode
+         opts%vv_free_cap = 1000_int64
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         if (nranks > 1) then
+            good = state%result%converged .and. state%result%vv_unmapped .and. state%result%vv_streamed .and. &
+                   abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E .and. &
+                   (state%result%vv_shared .eqv. (mode > 0))
+            ! the window stays open through the run and no rank holds a private copy of (vv|P) (a private run holds its own)
+            if (mode > 0) good = good .and. state%ints%vv_store%is_open() .and. .not. allocated(state%ints%b_vv)
+            if (mode < 0) good = good .and. allocated(state%ints%b_vv) .and. .not. state%ints%vv_store%is_open()
+         else
+            good = state%result%refused .and. index(state%result%message, "does not fit on the device and the slab form is "// &
+                                                    "not available") > 0 .and. .not. state%ints%vv_store%is_open()
+         end if
+         good = all_ranks(comm, good)
+         if (comm%rank() == 0) print "(2a,l1)", "rccsd_mpi: stream place, "//trim(tag), "it does not fit: the slab form runs on the "// &
+            "host rows, the window open and no private copy where shared (one rank: refused with the reason): ", good
+         ok = ok .and. good
+         if (m == 2 .and. nranks > 1) call shared_triples_case(comm, state, plain, ok)
+         call plain%release()
+         call state%release()
+         ! does not fit, no slab form: refused on every rank, with the reason, whichever the copy
+         opts%diis_size = 1
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0 .and. &
+                .not. state%ints%vv_store%is_open()
+         good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "does not fit on the device and the slab "// &
+                                                     "form is not available")
+         if (nranks == 1) then
+            good = good .and. has_text(comm, state%result%message, "one rank has no slab form")
+         else
+            good = good .and. has_text(comm, state%result%message, "needs the pair-symmetric tau")
+         end if
+         if (comm%rank() == 0) print "(2a,l1)", "rccsd_mpi: stream place, "//trim(tag), "it does not fit and there is no slab form: "// &
+            "refused on every rank with the reason, the window closed: ", good
+         ok = ok .and. good
+         call state%release()
+      end do
+      ! auto, not fitting: shared exactly over several ranks (they share this node), and the same energy
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
       opts%vv_stream = 1
       opts%vv_free_cap = 1000_int64
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-      if (nranks > 1) then
-         good = state%result%converged .and. state%result%vv_unmapped .and. state%result%vv_streamed .and. &
-                abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E
-      else
-         good = state%result%refused .and. index(state%result%message, "does not fit on the device and the slab form is "// &
-                                                 "not available") > 0
-      end if
-      good = all_ranks(comm, good)
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it does not fit: the slab form runs on the host rows (one "// &
-         "rank: refused with the reason): ", good
+      good = all_ranks(comm, (state%result%refused .eqv. (nranks == 1)) .and. (state%result%vv_shared .eqv. (nranks > 1)))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, auto and not fitting: shared exactly over several ranks: ", good
       ok = ok .and. good
       call plain%release()
-      call state%release()
-      ! does not fit, no slab form: refused on every rank, with the reason
-      opts%diis_size = 1
-      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-      good = state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0
-      good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "does not fit on the device and the slab "// &
-                                                  "form is not available")
-      if (nranks == 1) then
-         good = good .and. has_text(comm, state%result%message, "one rank has no slab form")
-      else
-         good = good .and. has_text(comm, state%result%message, "needs the pair-symmetric tau")
-      end if
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, it does not fit and there is no slab form: refused on "// &
-         "every rank with the reason: ", good
-      ok = ok .and. good
       call state%release()
       call la%release()
       call pl%release()
@@ -1471,13 +1501,49 @@ contains
       call bas%release()
    end subroutine stream_place_case
 
+   subroutine shared_triples_case(comm, state, plain, ok)
+      !! A (vv|P) that is still in the node's window (a shared run that did not fit on the device): the device (T) copies it out
+      !! after a check of the host memory, agreed over the ranks. A node that is told it has 1000 bytes refuses on every rank,
+      !! with the bytes in the message, the window stays open and no private copy exists; asked again with the real memory the (T)
+      !! runs and gives the energy of the run that kept a private copy, and the window is closed afterwards.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state, plain
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: st, st_plain
+      logical :: good
+
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      topts%comm = comm
+      topts%has_comm = .true.
+      topts%host_avail_cap = 1000_int64
+      call rccsd_triples_finish(state, st, topts)
+      good = all_ranks(comm, st%has_error() .and. .not. state%result%has_triples .and. state%ints%vv_store%is_open() .and. &
+                       .not. allocated(state%ints%b_vv)) .and. has_text(comm, st%get_message(), "bytes")
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared (T), too little host memory: refused on every rank naming the bytes, "// &
+         "the window still open: ", good
+      ok = ok .and. good
+      topts%host_avail_cap = 0_int64
+      call rccsd_triples_finish(state, st, topts)
+      call rccsd_triples_finish(plain, st_plain, topts)
+      good = all_ranks(comm, .not. st%has_error() .and. .not. st_plain%has_error() .and. state%result%has_triples .and. &
+                       abs(state%result%e_t - plain%result%e_t) <= TOL_TRIPLES_ONE_RANK .and. &
+                       .not. state%ints%vv_store%is_open() .and. allocated(state%ints%b_vv))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared (T): copied out of the window, the private run's E(T), the window "// &
+         "closed: ", good
+      ok = ok .and. good
+   end subroutine shared_triples_case
+
+
    subroutine shared_case(comm, im, ok)
       !! The shared store of (vv|P) over the ranks (`opts%vv_shared` on, forced, over any rank count: one rank is the one-rank
       !! window). Against the PRIVATE streamed run (shared off, the same tile heights): the same energy and iterations and, on a
       !! host build, the same bits in E_CCSD, the amplitudes and E(T) (the per-tile solve is row independent, so the window
       !! holds the private array's numbers, and the ranks read their tiles and rows from it). Against the unforced run: E_CCSD
       !! to TOL_ONE_RANK_E. Every rank reports the run shared and has its window closed after the solve with a private (vv|P)
-      !! left for the (T). AUTO is shared exactly over several ranks (all of them are on this node). With no slab form
+      !! left for the (T). AUTO is private where (vv|P) fits on the device (`stream_place_case` has the rows where it does not). With no slab form
       !! (DIIS length 1) the run copies the array out of the window and maps it after its setups, the same energy.
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: im
@@ -1517,7 +1583,7 @@ contains
       opts%vv_shared = 1
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
       good = priv%result%converged .and. sh%result%converged .and. sh%result%vv_shared .and. .not. priv%result%vv_shared .and. &
-             sh%result%vv_stream_on .and. .not. sh%ints%vv_store%is_open .and. allocated(sh%ints%b_vv) .and. &
+             sh%result%vv_stream_on .and. .not. sh%ints%vv_store%is_open() .and. allocated(sh%ints%b_vv) .and. &
              sh%result%iterations == priv%result%iterations .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= tol_e
       good = all_ranks(comm, good)
       if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store forced: shared on every rank, the window closed after the "// &
@@ -1544,11 +1610,33 @@ contains
       call plain%release()
       call priv%release()
       call sh%release()
-      ! auto: shared exactly over several ranks (they share this node)
+      ! the work dealt over the node in many pieces: tiles of 3 rows and blocks of 30 auxiliary functions give the ranks several
+      ! (block, tile) pairs and several solve tiles each (the default is ONE pair, which one rank does alone). The private
+      ! stream at the same plan is the reference: the same bits on a host build
+      opts%ladder%c_tile = 3
+      opts%aux_block = 30
+      opts%vv_shared = -1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, priv)
+      opts%vv_shared = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
+      call sh%amps%pull()
+      call priv%amps%pull()
+      gap = max(maxval(abs(sh%amps%t1 - priv%amps%t1)), maxval(abs(sh%amps%t2 - priv%amps%t2)))
+      good = all_ranks(comm, priv%result%converged .and. sh%result%converged .and. sh%result%vv_shared .and. gap <= tol_amp .and. &
+                       abs(sh%result%e_ccsd - priv%result%e_ccsd) <= tol_e)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store, tiles of 3 rows and blocks of 30: the (block, tile) pairs and "// &
+         "the solve tiles dealt over the ranks, the private stream's amplitudes: ", good
+      ok = ok .and. good
+      opts%ladder%c_tile = 0
+      opts%aux_block = 0
+      call priv%release()
+      call sh%release()
+      ! auto, (vv|P) fits on the device: private
       opts%vv_shared = 0
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
-      good = all_ranks(comm, sh%result%converged .and. (sh%result%vv_shared .eqv. (nranks > 1)))
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store auto: shared exactly over several ranks: ", good
+      good = all_ranks(comm, sh%result%converged .and. .not. sh%result%vv_shared .and. allocated(sh%ints%b_vv))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store auto, (vv|P) fits on the device: private (the window is for a "// &
+         "(vv|P) that does not fit): ", good
       ok = ok .and. good
       call sh%release()
       ! no slab form (DIIS 1): the array is copied out of the window and mapped after the setups
@@ -1558,7 +1646,7 @@ contains
       opts%vv_shared = 1
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, sh)
       good = all_ranks(comm, sh%result%converged .and. sh%result%vv_shared .and. .not. sh%result%vv_unmapped .and. &
-                       .not. sh%ints%vv_store%is_open .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= TOL_ONE_RANK_E)
+                       .not. sh%ints%vv_store%is_open() .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= TOL_ONE_RANK_E)
       if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared store, no slab form (DIIS 1): copied out of the window and mapped, "// &
          "the private stream's energy: ", good
       ok = ok .and. good
@@ -1608,7 +1696,7 @@ contains
       opts%vv_stream = -1
       opts%vv_shared = 1
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-      good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. .not. state%ints%vv_store%is_open) .and. &
+      good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. .not. state%ints%vv_store%is_open()) .and. &
              has_text(comm, state%result%message, "stream")
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail shared a, shared on with the stream off: refused on every rank before "// &
          "the integrals: ", good
@@ -1622,14 +1710,16 @@ contains
          if (rank == merge(nranks - 1, 0, k == 1)) opts%device_free_cap = 1000_int64
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. state%ints%stamp == 0 .and. &
-                          .not. state%ints%vv_store%is_open) .and. has_text(comm, state%result%message, "device memory")
+                          .not. state%ints%vv_store%is_open()) .and. has_text(comm, state%result%message, "device memory")
          if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared b", k, ", one rank without the memory for the build: refused "// &
             "before the window opens, on every rank, with the reason: ", good
          ok = ok .and. good
          call state%release()
       end do
       opts%device_free_cap = 0_int64
-      ! after the window is open: the memory that passes the build's own check and fails the setups
+      ! after the build: the memory that passes the build's own check and fails the setups (a (vv|P) that fits was copied out
+      ! and its window closed before the setups, so the window is closed when the setups refuse; `stream_place_case` has the
+      ! refusals with the window open)
       do k = 1, 2
          opts%device_free_cap = 0_int64
          if (k == 1 .or. rank == nranks - 1) then
@@ -1637,8 +1727,8 @@ contains
          end if
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          good = all_ranks(comm, state%result%refused .and. state%result%no > 0 .and. state%ints%stamp == 0 .and. &
-                          .not. state%ints%vv_store%is_open .and. .not. state%ints%has_vv())
-         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared c", k, ", refused after the build with the window open "// &
+                          .not. state%ints%vv_store%is_open() .and. .not. state%ints%has_vv())
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail shared c", k, ", refused after the build (a (vv|P) that fits: window closed before the setups) "// &
             "(every rank, then the last only): the window is closed on every rank, the state empty: ", good
          ok = ok .and. good
          opts%device_free_cap = 0_int64
@@ -1649,6 +1739,20 @@ contains
          ok = ok .and. good
          call state%release()
       end do
+      ! a rank given another tile height (c_tile) than the others: the dealing would read tiles at the wrong places, so the
+      ! agreement before the open refuses every rank, naming it, and nothing is opened
+      if (nranks > 1) then
+         opts%ladder%c_tile = 0
+         if (rank == nranks - 1) opts%ladder%c_tile = 3
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%refused .and. state%result%no == 0 .and. state%ints%stamp == 0 .and. &
+                          .not. state%ints%vv_store%is_open()) .and. has_text(comm, state%result%message, "c_tile")
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail shared d, one rank with another tile height: refused on every rank before "// &
+            "the window opens, naming it: ", good
+         ok = ok .and. good
+         call state%release()
+         opts%ladder%c_tile = 0
+      end if
       call plain%release()
       call la%release()
       call pl%release()

@@ -53,6 +53,11 @@ module check_rccsd_vv_stream_suite
 
    real(dp), parameter :: TOL_ENERGY = 1.0e-14_dp  !! stream on against off, absolute: rccsd_mpi's TOL_ONE_RANK_E
    real(dp), parameter :: TOL_BUILD = 1.0e-12_dp
+#ifdef TRC_DEVICE
+   real(dp), parameter :: TOL_TRIPLES = 1.0e-14_dp  !! E(T) from the window's copy against the private run's: a device build's atomics
+#else
+   real(dp), parameter :: TOL_TRIPLES = 0.0_dp      !! the same bits on a host build
+#endif
    !! a streamed block against the whole one where the solve is cut in rows: check_rccsd_ints' TOL_ALGEBRA, the tightest
    !! tolerance of that file (measured 2.7e-14: the host BLAS blocks a triangular solve by its row count)
    real(dp), parameter :: TOL_AMPS = 1.0e-14_dp
@@ -768,8 +773,9 @@ contains
       !! `ints%build` with `vv_shared` (one rank and its window: (vv|P) is in the store and `b_vv` is not allocated) against the
       !! private streamed build at the same tile height and auxiliary blocks: every block bit for bit on a host build (the
       !! per-tile solve is row independent and the tile height is the same), the flops of the pieces, the slab form's raw rows
-      !! and the dense (ia|bc) block read from the store, and, after `unshare`, the private array. Mutating the window's fill
-      !! (a tile solved twice, a column block missed) shows in the blocks.
+      !! and the dense (ia|bc) block read from the store, and, after `unshare`, the private array. One rank deals all the
+      !! (block, tile) pairs and all the solve tiles to itself (mod(q, 1) = 0), so what is checked here is the window's fill, a
+      !! column block or a row range missed or written twice; the dealing over several ranks is `rccsd_mpi`'s (np >= 2).
       type(error_type), allocatable, intent(out) :: error
       integer, intent(in) :: im
 
@@ -805,7 +811,7 @@ contains
             call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error(), label//": builds: "// &
                        priv%status%get_message()//sh%status%get_message())
             if (allocated(error)) return
-            call check(error, sh%vv_store%is_open .and. .not. allocated(sh%b_vv) .and. sh%has_vv() .and. &
+            call check(error, sh%vv_store%is_open() .and. .not. allocated(sh%b_vv) .and. sh%has_vv() .and. &
                        sh%vv_elements() == priv%vv_elements() .and. .not. sh%vv_mapped .and. len_trim(sh%vv_why) > 0, &
                        label//": the shared build holds (vv|P) in the window only, off the device, with a reason")
             if (allocated(error)) return
@@ -838,11 +844,11 @@ contains
             if (k == 2) then
                ! the window is closed by `release` alone, and the type is empty
                call sh%release()
-               call check(error, .not. sh%vv_store%is_open .and. .not. sh%has_vv() .and. sh%stamp == 0, &
+               call check(error, .not. sh%vv_store%is_open() .and. .not. sh%has_vv() .and. sh%stamp == 0, &
                           label//": release closes the window")
             else
                call sh%unshare()
-               call check(error, .not. sh%vv_store%is_open .and. allocated(sh%b_vv) .and. .not. sh%vv_mapped, &
+               call check(error, .not. sh%vv_store%is_open() .and. allocated(sh%b_vv) .and. .not. sh%vv_mapped, &
                           label//": unshare closes the window and leaves a private array")
                if (.not. allocated(error)) call check(error, maxval(abs(sh%b_vv - priv%b_vv)) <= tol, &
                                                      label//": the private copy is the private build's (vv|P)")
@@ -874,7 +880,7 @@ contains
       bopts%vv_shared = .true.
       bopts%comm = ensure_comm()
       call sh%build(mol(1)%bas, mol(1)%aux, mol(1)%pl, mol(1)%res%cmo(:, :, 1), mol(1)%res%eps(:, 1), la, bopts)
-      call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error() .and. sh%vv_store%is_open, &
+      call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error() .and. sh%vv_store%is_open(), &
                  "builds: "//priv%status%get_message()//sh%status%get_message())
       if (allocated(error)) return
       call ladder_h(priv, hp)
@@ -885,7 +891,7 @@ contains
 #endif
       call check(error, size(hp) > 0 .and. maxval(abs(hp)) > 0.0_dp .and. maxval(abs(hp - hs)) <= tol, &
                  "the ladder with tiles read from the window is the private one: "//to_string(maxval(abs(hp - hs)), "es9.2"))
-      call check(error, sh%vv_store%is_open, "the ladder left the window open")
+      call check(error, sh%vv_store%is_open(), "the ladder left the window open")
       call sh%release()
       call priv%release()
    end subroutine test_shared_ladder
@@ -948,10 +954,10 @@ contains
 
    subroutine compare_shared_runs(error, im, symmetric)
       !! A whole run with the shared store (`vv_shared` on, one rank with its window) against the private stream at the same
-      !! tile height: the same energy, iterations and amplitudes (bit for bit on a host build), the window closed after the
-      !! solve and a private (vv|P) left for the (T), whose E(T) is the private run's. One rank has no slab form, so the
-      !! run takes a private copy out of the window after its setups (`vv_settle`): the log says nothing here, the numbers
-      !! and the state are what is checked.
+      !! tile height: the same energy, iterations and amplitudes (bit for bit on a host build). (vv|P) fits on the (host) device,
+      !! so the forced window is built, copied out and mapped before the setups and closed (`stream_place`): the run iterates
+      !! from a private array like the private stream, and the (T) is the private run's. Iterating from the window needs a
+      !! slab form, so it is `rccsd_mpi`'s (np >= 2).
       type(error_type), allocatable, intent(out) :: error
       integer, intent(in) :: im
       logical, intent(in) :: symmetric
@@ -976,8 +982,8 @@ contains
       if (allocated(error)) return
       call check(error, sh%result%vv_shared .and. .not. priv%result%vv_shared, label//": result%vv_shared says which ran")
       if (allocated(error)) return
-      call check(error, .not. sh%ints%vv_store%is_open .and. allocated(sh%ints%b_vv) .and. sh%ints%vv_mapped, &
-                 label//": after the solve the window is closed and a private (vv|P) is mapped for the (T)")
+      call check(error, .not. sh%ints%vv_store%is_open() .and. allocated(sh%ints%b_vv) .and. sh%ints%vv_mapped, &
+                 label//": a (vv|P) that fits was copied out and mapped before the setups, the window closed")
       if (allocated(error)) return
       call check(error, sh%result%iterations == priv%result%iterations .and. sh%result%converged .eqv. priv%result%converged &
                  .and. abs(sh%result%e_ccsd - priv%result%e_ccsd) <= tol, label//": E_CCSD differs by "// &
@@ -995,7 +1001,7 @@ contains
          call rccsd_triples_finish(priv, st_p, topts)
          call rccsd_triples_finish(sh, st_s, topts)
          call check(error, .not. st_p%has_error() .and. .not. st_s%has_error() .and. priv%result%has_triples .and. &
-                    sh%result%has_triples .and. abs(sh%result%e_t - priv%result%e_t) <= max(tol, 1.0e-14_dp*merge(1, 0, tol > 0.0_dp)) &
+                    sh%result%has_triples .and. abs(sh%result%e_t - priv%result%e_t) <= TOL_TRIPLES &
                     , label//": (T) after the copy out of the window is the private run's: "// &
                     to_string(sh%result%e_t - priv%result%e_t, "es9.2")//" "//st_p%get_message()//st_s%get_message())
       end if
@@ -1004,9 +1010,9 @@ contains
    end subroutine compare_shared_runs
 
    subroutine test_shared_refusals(error)
-      !! The shared store is the stream's host copy: asked for without the stream (here the option off, whatever the
-      !! environment's auto), without a communicator, or with a mode outside -1..1, the run is refused before any integral is
-      !! built, with the reason
+      !! The shared store is the stream's host copy. Asked for explicitly with the stream explicitly off the run is refused before
+      !! any integral is built, with the reason. Where it does not apply for another reason (the stream off by auto, no
+      !! communicator: the CLI of one process) the run goes on with a private copy; a mode outside -1..1 is refused
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_state_t) :: state
 
@@ -1015,12 +1021,19 @@ contains
       call run_ccsd(1, .true., 0, -1, state, shared=1)
       call check(error, state%result%refused .and. index(state%result%message, "stream on") > 0 .and. &
                  index(state%result%message, "shared") > 0 .and. state%result%no == 0, &
-                 "shared on with the stream off is refused before the build, saying so: '"//trim(state%result%message)//"'")
+                 "shared on with the stream explicitly off is refused before the build, saying so: '"// &
+                 trim(state%result%message)//"'")
+      call state%release()
+      if (allocated(error)) return
+      call run_ccsd(1, .true., 0, 0, state, shared=1)
+      call check(error, .not. state%result%refused .and. state%result%converged .and. .not. state%result%vv_shared, &
+                 "shared on with the stream off by auto runs on a private copy: '"//trim(state%result%message)//"'")
       call state%release()
       if (allocated(error)) return
       call run_ccsd(1, .true., 0, 1, state, shared=1, with_comm=.false.)
-      call check(error, state%result%refused .and. index(state%result%message, "communicator") > 0 .and. &
-                 state%result%no == 0, "shared on without a communicator is refused: '"//trim(state%result%message)//"'")
+      call check(error, .not. state%result%refused .and. state%result%converged .and. .not. state%result%vv_shared, &
+                 "shared on without a communicator has nothing to share: a private copy, no refusal: '"// &
+                 trim(state%result%message)//"'")
       call state%release()
       if (allocated(error)) return
       call run_ccsd(1, .true., 0, 1, state, shared=2)
@@ -1041,22 +1054,20 @@ contains
    end subroutine test_shared_refusals
 
    subroutine test_shared_after_open(error)
-      !! A device memory that passes the build's own check (its peak) and fails the setups refuses the run with the window
-      !! OPEN: it is closed on the way out, the state holds nothing, and the same state runs a correct solve afterwards
+      !! A (vv|P) that does not fit on the device (`vv_free_cap`) stays in the window; one rank has no slab form, so the run is
+      !! refused AFTER the build with the window open (`vv_settle`), the window is closed by the release on the way out, the
+      !! state holds nothing, and the same state runs a correct solve afterwards. (A memory that fails the setups of a (vv|P)
+      !! that fits is refused after the window was copied out and closed: `rccsd_mpi` fail c.)
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_state_t) :: state, plain
-      integer :: nv, naux, no
 
       call ensure_molecule(1)
       if (.not. mol(1)%supported) return
-      no = mol(1)%nocc - MOL_NFROZEN(1)
-      nv = mol(1)%bas%nao_sph - mol(1)%nocc
-      naux = mol(1)%aux%nao_sph
       call run_ccsd(1, .true., 0, 1, plain)
-      call run_ccsd(1, .true., 0, 1, state, shared=1, dev_cap=rccsd_ints_peak_bytes(mol(1)%bas, mol(1)%aux, mol(1)%aux%nao, no, &
-                                                                                   nv, rccsd_vvtile_rows(nv, naux, 0)))
+      call run_ccsd(1, .true., 0, 1, state, shared=1, cap=1000_int64)
       call check(error, state%result%refused .and. state%result%no > 0 .and. state%ints%stamp == 0 .and. &
-                 .not. state%ints%vv_store%is_open .and. .not. state%ints%has_vv(), &
+                 .not. state%ints%vv_store%is_open() .and. .not. state%ints%has_vv() .and. &
+                 index(state%result%message, "slab form is not available") > 0, &
                  "refused after the build with the window open, then closed and empty: '"//trim(state%result%message)//"'")
       if (allocated(error)) return
       call run_ccsd(1, .true., 0, 1, state, shared=1)
@@ -1129,6 +1140,21 @@ contains
       call run_ccsd(1, .true., 0, 1, explicit, shared=-1)
       call check(error, .not. explicit%result%refused .and. .not. explicit%result%vv_shared, "an explicit off is above the variable")
       call explicit%release()
+      if (want == 1) then
+         ! the environment never refuses a run: where the store does not apply (the stream off, no communicator) the copy is private
+         call run_ccsd(1, .true., 0, -1, explicit, shared=0)
+         call check(error, .not. explicit%result%refused .and. explicit%result%converged .and. .not. explicit%result%vv_shared, &
+                    "the variable's on with the stream off does not refuse: '"//trim(explicit%result%message)//"'")
+         call explicit%release()
+         if (allocated(error)) then
+            call state%release()
+            return
+         end if
+         call run_ccsd(1, .true., 0, 1, explicit, with_comm=.false.)
+         call check(error, .not. explicit%result%refused .and. explicit%result%converged .and. .not. explicit%result%vv_shared, &
+                    "the variable's on without a communicator does not refuse: '"//trim(explicit%result%message)//"'")
+         call explicit%release()
+      end if
       call state%release()
    end subroutine test_shared_env_run
 

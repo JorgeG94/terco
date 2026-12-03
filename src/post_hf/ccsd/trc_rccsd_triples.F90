@@ -144,6 +144,9 @@ module trc_rccsd_triples
       integer(int64) :: device_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory every size check of `rccsd_triples_finish` sees, in bytes
       !! (trc_device_memory); 0 asks the device. Lets a host build reach the refusal of a device that is too small
+      integer(int64) :: host_avail_cap = 0_int64
+      !! TEST HOOK: above 0, the host memory of a node, in bytes, that the copy out of the shared (vv|P) window checks against
+      !! instead of MemAvailable (`ints%unshare`)
       type(comm_t) :: comm
       !! The caller's communicator, a copy of its handle; read only by `rccsd_triples_finish` and only when `has_comm`
       logical :: has_comm = .false.               !! `rccsd_triples_finish` is collective over `comm` (module header, RANKS)
@@ -234,7 +237,8 @@ contains
       character(len=MSG_LEN) :: reason
       real(dp) :: e_t, seconds
       type(trc_rccsd_triples_vtile_stats_t) :: stats
-      logical :: ranks, failed, anyone
+      logical :: ranks, failed, anyone, mapped
+      integer(int64) :: hook
 
       ranks = .false.
       if (present(opts)) then
@@ -249,6 +253,23 @@ contains
       if (anyone) then
          call status%set(ERROR_VALIDATION, trim(reason))
          return
+      end if
+      ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine, which reads
+      ! the whole array on the device: after a check of the host memory, agreed over the ranks, and a refusal that names the
+      ! bytes. The host reference reads the window itself (`ints%fill_ovvv`).
+      if (state%ints%vv_store%is_open() .and. use_device(opts)) then
+         reason = ""
+         hook = 0_int64
+         if (present(opts)) hook = opts%host_avail_cap
+         call state%ints%unshare(reason, hook)
+         failed = len_trim(reason) > 0
+         anyone = failed
+         if (ranks) anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
+         if (anyone) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
+            return
+         end if
+         call state%ints%map_vv(mapped)
       end if
       call log_start(state, opts, ranks)
       if (ranks) then
@@ -567,7 +588,9 @@ contains
       character(len=:), allocatable :: why
 
       why = ""
-      if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. &
+      if (ints%stamp > 0 .and. .not. ints%has_vv() .and. len_trim(ints%vv_why) > 0) then
+         why = "(vv|P) is not on the host: "//trim(ints%vv_why)
+      else if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. &
           .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. &
           .not. allocated(ints%eps_v)) then
          why = "the integral blocks are empty (no successful build)"
@@ -583,7 +606,7 @@ contains
       else if (any(shape(amps%t1) /= [ints%no, ints%nv]) .or. any(shape(amps%t2) /= [ints%no, ints%no, ints%nv, ints%nv])) then
          why = "the amplitude arrays do not have the shape (no, nv) and (no, no, nv, nv)"
       else if (any(shape(ints%b_ov) /= [ints%no*ints%nv, ints%naux]) .or. &
-               any(shape(ints%b_vv) /= [ints%nv*ints%nv, ints%naux]) .or. &
+               ints%vv_elements() /= int(ints%nv, int64)*ints%nv*ints%naux .or. &
                any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv]) .or. &
                any(shape(ints%ovov) /= [ints%no, ints%nv, ints%no, ints%nv]) .or. &
                size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then

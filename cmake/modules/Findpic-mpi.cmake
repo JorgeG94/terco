@@ -7,7 +7,8 @@
 # pinned revision can be switched from the CMake command line
 # (-DPIC_MPI_GIT_TAG=...) without editing this file.
 #
-# v0.6.8 has both directions between a plain Fortran communicator handle
+# The pin below is NOT the v0.6.8 these notes describe: it is a commit on top of pic-mpi's v0.6.9 release merge, which
+# keeps everything v0.6.8 had. v0.6.8 has both directions between a plain Fortran communicator handle
 # and comm_t (since v0.6.7): `comm_from_handle` (handle -> comm_t),
 # which lets terco accept a caller's own communicator instead of only
 # MPI_COMM_WORLD, and `comm_t%fortran_handle()` (comm_t -> handle), which
@@ -17,8 +18,8 @@
 # configure summary, so a log shows whether the Perlmutter flags took.
 #
 # The commit below is the tip of pic-mpi's branch feat/win-allocate-shared (win_allocate_shared and
-# win_t%sync, the node-shared window of the RI-CCSD (vv|P) store). It becomes a release tag when that
-# pic-mpi PR is merged.
+# win_t%sync, the node-shared window of the RI-CCSD (vv|P) store), on top of the v0.6.9 release merge. It
+# becomes a release tag when that pic-mpi PR is merged.
 set(PIC_MPI_GIT_TAG
     "6ac2930c1b62f7428c9f0b7e052efe88d7b9dc4b"
     CACHE STRING "pic-mpi git ref (branch, tag or commit) to fetch")

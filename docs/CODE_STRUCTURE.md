@@ -73,10 +73,10 @@ New code must not add an upward edge. Removing one is always welcome.
   encouraged: they are what lets layers stay apart.
 - **No POINTERs**, except where the language forces one: C ABI handles
   (`c_f_pointer` in `src/api/` and `src/opt/trc_opt_capi.F90`), the MPI
-  shared-window memory of the RI-CCSD (vv|P) store (`c_f_pointer` of window
-  memory, `src/post_hf/ccsd/trc_rccsd_vvstore.F90`: a private component, host
-  only, never mapped, handed out only as an argument of that module's
-  procedures), json-fortran's `type(json_value), pointer`, and toml-f's
+  shared-window memory of the RI-CCSD (vv|P) store (the pointer pic-mpi's
+  `win_allocate_shared` fills, `src/post_hf/ccsd/trc_rccsd_vvstore.F90`: a
+  private component, host only, never mapped, and otherwise only the array
+  that module's procedures pass on as an argument), json-fortran's `type(json_value), pointer`, and toml-f's
   `type(toml_table)`/`type(toml_array), pointer` (how it returns a sub-table
   or an array). Pointer components and
   optional pointer dummies have been miscompiled by nvfortran, defeat

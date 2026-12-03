@@ -559,9 +559,16 @@ contains
                  has_text('alg_auto', "(vv|P) stream off (auto)"), "--cc-vv-stream on did not reach the run (its log line "// &
                  "says stream on, forced by the option; the default run's says off, auto)")
       if (allocated(error)) return
-      ! the shared host copy of (vv|P) is the stream's and needs a communicator, which a one-process run does not have: refused
-      ! with the reason; the stream-only run says its copy is private (the multi-rank runs are in cli_mpi_check.py)
+      ! the shared host copy of (vv|P) needs a communicator, which a one-process run does not have: it falls back to a private
+      ! copy with a log line (the multi-rank runs are in cli_mpi_check.py)
       call check(error, has_text('alg_stream', "(vv|P) private:"), "the stream-only run's log line says the copy is private")
+      if (allocated(error)) return
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-vv-stream on --cc-vv-shared on', 'alg_shared', ok)
+      if (.not. ok) return
+      call json_real('alg_shared', "ri-ccsd correlation energy", e, found)
+      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp .and. has_text('alg_shared', "(vv|P) private:") .and. &
+                 has_text('alg_shared', "nothing to share"), "--cc-vv-shared on in one process runs on a private copy and says why: "// &
+                 to_string(e - e_auto, "es9.2"))
       if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
@@ -786,7 +793,7 @@ contains
                    "--cc-vv-shared ([riccsd] vv_shared) must be on, off or auto")
       call refused(error, COMMON//' --cc-vv-shared on', 'b_shared2', "need --riccsd")
       call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream off', 'b_shared3', "needs the (vv|P) stream on")
-      call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream on', 'b_shared4', "needs a communicator")
+
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
                    "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk or vtile")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")

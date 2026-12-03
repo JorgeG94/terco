@@ -1522,7 +1522,7 @@ contains
          do p0 = 1, naux, np
             p1 = min(p0 + np - 1, naux)
             if (which == TILE_C) then
-               if (ints%vv_store%is_open) then
+               if (ints%vv_store%is_open()) then
                   call rccsd_vvstore_columns(ints%vv_store, nrow, row0, p0, p1, ls%ctile)
                else
                   call rccsd_vvtile_columns(nv, nrow, row0, naux, p0, p1, ints%b_vv, ls%ctile)
@@ -1530,7 +1530,7 @@ contains
                call la%sync()
                !$acc update device(ls%ctile(1 + nv*nrow*(p0 - 1):nv*nrow*p1))
             else
-               if (ints%vv_store%is_open) then
+               if (ints%vv_store%is_open()) then
                   call rccsd_vvstore_columns(ints%vv_store, nrow, row0, p0, p1, ls%btd)
                else
                   call rccsd_vvtile_columns(nv, nrow, row0, naux, p0, p1, ints%b_vv, ls%btd)

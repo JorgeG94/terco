@@ -248,18 +248,21 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             if dc > CC_TOL or dt > CC_TOL:
                 ok = False
 
-    # The host (vv|P) of the streamed run as one shared window per node (--cc-vv-shared): forced over 2 ranks, and automatic
-    # (stream on, several ranks on one node) over 3; the same energy as one rank, the run's log line saying it is shared and
-    # by how many ranks, and the private copy when it is switched off
+    # The host (vv|P) of the streamed run as one shared window per node (--cc-vv-shared): forced over 2 ranks, automatic over 3
+    # (where (vv|P) fits on the device, as it does on a host build, the copy stays PRIVATE: the window is for a (vv|P) that does
+    # not), and switched off; the same energy as one rank and the run's log line. The ranks of a node are read from the log
+    # line itself (all the ranks of a one-node test, but the test says what it saw and not what it assumed).
     with tempfile.TemporaryDirectory() as tmp:
-        for np, shared_args, word in ((2, ["--cc-vv-shared", "on"], "mapped by the 2 ranks of this node"),
-                                      (3, [], "mapped by the 3 ranks of this node"),
-                                      (2, ["--cc-vv-shared", "off"], "(vv|P) private:")):
-            js = os.path.join(tmp, f"shared{np}{len(shared_args)}.json")
+        for tag, np, shared_args, pattern in (("on", 2, ["--cc-vv-shared", "on"], r"\(vv\|P\) shared: .*mapped by the (\d+) ranks of this node"),
+                                              ("auto", 3, [], r"\(vv\|P\) private: "),
+                                              ("off", 2, ["--cc-vv-shared", "off"], r"\(vv\|P\) private: ")):
+            js = os.path.join(tmp, f"shared_{tag}_np{np}.json")
+            if os.path.exists(js):
+                os.remove(js)
             p = run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-vv-stream", "on", *shared_args,
                        "--json", js)
             if p.returncode != 0 or not os.path.exists(js):
-                print(f"cli_mpi_check: RI-CCSD(T) shared store np{np} {shared_args} did not run cleanly (rc={p.returncode})")
+                print(f"cli_mpi_check: RI-CCSD(T) shared store {tag} np{np} did not run cleanly (rc={p.returncode})")
                 print(p.stdout, p.stderr)
                 ok = False
                 continue
@@ -267,10 +270,13 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
                 d = json.load(fh)
             dc = abs(d["ri-ccsd correlation energy"] - res[1][0]) if 1 in res else 0.0
             dt = abs(d["ri-ccsd triples correction"] - res[1][1]) if 1 in res else 0.0
-            has = word in p.stdout
-            print(f"cli_mpi_check: RI-CCSD(T) shared store np{np} {shared_args}  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
-                  f"log line '{word}' {'found' if has else 'MISSING'}")
-            if dc > CC_TOL or dt > CC_TOL or not has:
+            m = re.search(pattern, p.stdout)
+            good = m is not None
+            if good and m.groups():
+                good = 2 <= int(m.group(1)) <= np
+            print(f"cli_mpi_check: RI-CCSD(T) shared store {tag} np{np}  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
+                  f"log line {'found' if good else 'MISSING or wrong'}" + (f" ({m.group(1)} ranks on the node)" if m and m.groups() else ""))
+            if dc > CC_TOL or dt > CC_TOL or not good:
                 ok = False
 
     # Refusals over ranks: non-zero exit, a reason, no hang.

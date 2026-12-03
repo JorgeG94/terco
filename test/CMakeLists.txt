@@ -245,23 +245,23 @@ set(_long_word "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 add_test(NAME terco/check_rccsd_vv_stream_env_long COMMAND check_rccsd_vv_stream env ${_long_word})
 set_tests_properties(terco/check_rccsd_vv_stream_env_long PROPERTIES
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
-  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${_long_word}")
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${_long_word};TERCO_RCCSD_VV_SHARED=auto")
 foreach(word on off maybe)
   add_test(NAME terco/check_rccsd_vv_stream_env_${word} COMMAND check_rccsd_vv_stream env ${word})
   set_tests_properties(terco/check_rccsd_vv_stream_env_${word} PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
-    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${word}")
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${word};TERCO_RCCSD_VV_SHARED=auto")
 endforeach()
 # the same for TERCO_RCCSD_VV_SHARED (the host copy of the streamed (vv|P) one per node): the `envshared` entries run its own suite
 add_test(NAME terco/check_rccsd_vv_stream_envshared_long COMMAND check_rccsd_vv_stream envshared ${_long_word})
 set_tests_properties(terco/check_rccsd_vv_stream_envshared_long PROPERTIES
   WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
-  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_SHARED=${_long_word}")
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=${_long_word}")
 foreach(word on off maybe)
   add_test(NAME terco/check_rccsd_vv_stream_envshared_${word} COMMAND check_rccsd_vv_stream envshared ${word})
   set_tests_properties(terco/check_rccsd_vv_stream_envshared_${word} PROPERTIES
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
-    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_SHARED=${word}")
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=${word}")
 endforeach()
 
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
