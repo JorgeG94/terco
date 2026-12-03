@@ -18,6 +18,7 @@ module trc_device_memory
    !! restores the real query. Not for production use: the value is never read from the environment.
    use pic_types, only: dp, int64
    use pic_format, only: to_string_fixed
+   use pic_logger, only: global_logger
    use trc_error, only: error_t, ERROR_VALIDATION
    implicit none
    private
@@ -74,6 +75,8 @@ contains
 
       free = device_memory_free_bytes()
       fits = free < 0 .or. need <= free
+      ! the ledger of a run: each request with what was free when it was made (--logger verbose)
+      if (free >= 0) call global_logger%verbose("  device memory: "//gb(need)//" GB asked, "//gb(free)//" GB free: "//what)
       if (fits) return
       remedy = DEFAULT_HINT
       if (present(hint)) remedy = hint
