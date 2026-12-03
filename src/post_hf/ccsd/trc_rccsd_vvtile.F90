@@ -9,7 +9,7 @@ module trc_rccsd_vvtile
    implicit none
    private
 
-   public :: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_rows
+   public :: rccsd_vvtile_gather, rccsd_vvtile_scatter, rccsd_vvtile_rows, rccsd_vvtile_columns, rccsd_vvtile_runs
 
    integer(int64), parameter :: TILE_ELEMENTS = 134217728_int64
    !! default cap of a tile: 2^27 doubles, 1 GiB (the size `update device` and the GEMMs of the ladder take well)
@@ -40,6 +40,37 @@ contains
          dst(1 + nv*(row0 - 1):nv*(row0 - 1 + nrow), p0 + q - 1) = tile(:, q)
       end do
    end subroutine rccsd_vvtile_scatter
+
+   subroutine rccsd_vvtile_columns(nv, nrow, row0, naux, p0, p1, src, tile)
+      !! The columns p0..p1 of `rccsd_vvtile_gather`: tile(:, p) = src(1 + nv (row0-1) : nv (row0-1+nrow), p) for the packed
+      !! (nv nrow, naux) `tile`, the rest of which is left alone (a send goes a block of columns at a time).
+      integer, intent(in) :: nv, nrow, row0, naux, p0, p1
+      real(dp), intent(in) :: src(nv*nv, naux)
+      real(dp), intent(inout) :: tile(nv*nrow, naux)
+      integer :: p
+
+      do p = p0, p1
+         tile(:, p) = src(1 + nv*(row0 - 1):nv*(row0 - 1 + nrow), p)
+      end do
+   end subroutine rccsd_vvtile_columns
+
+   subroutine rccsd_vvtile_runs(nv, naux, nrun, runs, src, ncol, rows)
+      !! rows(1 + nv c0 : nv (c0 + count), P) = src(1 + nv (first - 1) : nv (first - 1 + count), P) for each run k of consecutive
+      !! virtuals, (first, count, c0) = runs(:, k), and every P: the host fill of the slab form's raw rows
+      !! (`rccsd_ints_keep_rows`), one contiguous block per run and column.
+      integer, intent(in) :: nv, naux, nrun, ncol
+      integer, intent(in) :: runs(3, nrun)
+      real(dp), intent(in) :: src(nv*nv, naux)
+      real(dp), intent(inout) :: rows(nv*ncol, naux)
+      integer :: k, p
+
+      do p = 1, naux
+         do k = 1, nrun
+            rows(1 + nv*runs(3, k):nv*(runs(3, k) + runs(2, k)), p) = &
+               src(1 + nv*(runs(1, k) - 1):nv*(runs(1, k) - 1 + runs(2, k)), p)
+         end do
+      end do
+   end subroutine rccsd_vvtile_runs
 
    pure function rccsd_vvtile_rows(nv, naux, requested) result(rows)
       !! Rows c per tile of the streamed build: the caller's `requested` (cut to 1..nv) or, at 0, as many as keep a tile of

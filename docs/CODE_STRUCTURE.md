@@ -72,8 +72,11 @@ New code must not add an upward edge. Removing one is always welcome.
 - Leaf data modules with no procedures (settings, constants) are fine and
   encouraged: they are what lets layers stay apart.
 - **No POINTERs**, except where the language forces one: C ABI handles
-  (`c_f_pointer` in `src/api/` and `src/opt/trc_opt_capi.F90`),
-  json-fortran's `type(json_value), pointer`, and toml-f's
+  (`c_f_pointer` in `src/api/` and `src/opt/trc_opt_capi.F90`), the MPI
+  shared-window memory of the RI-CCSD (vv|P) store (`c_f_pointer` of window
+  memory, `src/post_hf/ccsd/trc_rccsd_vvstore.F90`: a private component, host
+  only, never mapped, handed out only as an argument of that module's
+  procedures), json-fortran's `type(json_value), pointer`, and toml-f's
   `type(toml_table)`/`type(toml_array), pointer` (how it returns a sub-table
   or an array). Pointer components and
   optional pointer dummies have been miscompiled by nvfortran, defeat
@@ -165,7 +168,7 @@ style and does not parse all of Fortran.
 | `proc-prefix` | a public procedure not starting with its module's name |
 | `short-name` | a procedure, argument, local or module variable containing a word from the `SHORT_NAMES` table (`ctx`, `cfg`, `dens`, ...) |
 | `proc-length` | a procedure over 300 code lines, excluding its initial declarations but counting declarations inside blocks |
-| `no-pointer` | a declaration with the `pointer` attribute, or a `pointer` statement, outside `src/api/`, `src/opt/trc_opt_capi.F90` and `type(json_value)` declarations (section 2) |
+| `no-pointer` | a declaration with the `pointer` attribute, or a `pointer` statement, outside `src/api/`, `src/opt/trc_opt_capi.F90`, `src/post_hf/ccsd/trc_rccsd_vvstore.F90` and `type(json_value)` declarations (section 2) |
 | `arg-count` | a procedure with more than 8 dummy arguments (`routine seq` item routines excepted, and thin `do concurrent` kernel drivers: a procedure with a `do concurrent` and at most `KERNEL_HOST_STMTS` (10) executable statements outside its `do concurrent` bodies, not `trc_`-prefixed. Both must take explicit-shape arrays, since a `do concurrent` body may not read derived-type components) |
 
 ```sh

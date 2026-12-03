@@ -16,8 +16,11 @@
 # v0.6.8 also prints the selected backend and PIC_MPICH_PERLMUTTER in its
 # configure summary, so a log shows whether the Perlmutter flags took.
 #
+# The commit below is the tip of pic-mpi's branch feat/win-allocate-shared (win_allocate_shared and
+# win_t%sync, the node-shared window of the RI-CCSD (vv|P) store). It becomes a release tag when that
+# pic-mpi PR is merged.
 set(PIC_MPI_GIT_TAG
-    "v0.6.8"
+    "6ac2930c1b62f7428c9f0b7e052efe88d7b9dc4b"
     CACHE STRING "pic-mpi git ref (branch, tag or commit) to fetch")
 #
 set(_lib "pic-mpi")

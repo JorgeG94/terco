@@ -142,6 +142,25 @@ if(TERCO_ENABLE_MPI)
   endif()
 endif()
 
+# The node-shared store of the RI-CCSD (vv|P) (src/post_hf/ccsd/trc_rccsd_vvstore.F90): ranks write disjoint columns and rows of
+# one MPI shared-memory window and every rank reads every element back bit for bit (the program's own header). It touches no
+# device, so a GPU build runs it on 1 to 4 ranks too; without MPI it is one rank through pic-mpi's serial backend.
+add_executable(rccsd_vvstore_mpi rccsd_vvstore_mpi.F90)
+target_compile_definitions(rccsd_vvstore_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_vvstore_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_vvstore_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  foreach(np 1 2 3 4)
+    add_test(NAME terco/rccsd_vvstore_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_vvstore_mpi>)
+    set_tests_properties(terco/rccsd_vvstore_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                   TIMEOUT 120)
+  endforeach()
+else()
+  add_test(NAME terco/rccsd_vvstore_mpi COMMAND rccsd_vvstore_mpi)
+  set_tests_properties(terco/rccsd_vvstore_mpi PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR} TIMEOUT 120)
+endif()
+
 # The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
 add_executable(demo_makefp demo_makefp.F90)
 target_compile_definitions(demo_makefp PRIVATE ${TERCO_TEST_DEFS})
