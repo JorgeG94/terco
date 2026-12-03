@@ -401,7 +401,7 @@ on the choice:
 - **vtile** (`vtile`): the same quantity in tiles of the smallest virtual index `c`, so that
   no array of size `v^3` exists: Z1/Z2 slabs from integral-and-amplitude slices of width
   `m`, Z3 slabs through the amplitude-contracted factors `Y`. About 2 times the ijk flops where naux is several times nv;
-  device memory set by `m` (module header); one rank.
+  device memory set by `m` (module header); the tiles are dealt over the ranks.
 
 `auto` is the ijk routine in a GPU build and, in any build, whenever there is more than
 one rank; it is the reference routine in a host build on one rank. The per-triple energies

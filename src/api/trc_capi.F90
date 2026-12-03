@@ -3902,7 +3902,7 @@ contains
       !! over virtual triples, which also runs on the host, more slowly, 3 for
       !! the ijk routine, the device one over occupied triples, 4 for the vtile
       !! routine, the device one over occupied triples in tiles of virtuals, whose
-      !! memory is set by the tile width and holds no array of v^3 (one rank; its
+      !! memory is set by the tile width and holds no array of v^3 (it shares the tiles over ranks; its
       !! budget is the whole plan, 0 sizes it from 80 % of the free device memory).
       !! `triples_budget_mib`
       !! is the memory, in MiB and not necessarily whole, of the working tile of

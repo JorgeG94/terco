@@ -67,32 +67,34 @@
 ! whose item loops a = b..nv, then column and triple sums added in index order; the partial energy of each (triple,
 ! tile) goes to the host, and E_ijk is the sum over the tiles in order, then the canonical sum with m_o as ijk.
 !
-! RESIDENCY OF (vv|P). Two routes, `rccsd_triples_vtile_streamed` decides:
+! RESIDENCY OF (vv|P). Two routes, `rccsd_triples_vtile_streamed` decides per rank:
 !  - RESIDENT: b_vv is mapped on the device (`ints%vv_mapped`) and the GEMMs read it in place. The default whenever it is mapped.
 !  - STREAMED: the GEMMs read two device staging arrays that are filled from the host (vv|P) a piece at a time, so that
 !    (vv|P) need not be on the device and no rank needs a private host copy: the host source is the rank's private b_vv when
 !    there is one (not mapped), else the node's shared window through the store (`ints%vv_store`, trc_rccsd_vvstore), which
 !    stays open. Taken when b_vv is not mapped, or when `opts%vv_stream` is 1 (a forced stream: the mapped array then stays
-!    mapped and unread, which is how a small molecule tests the route). The two reads of (vv|P) per tile, both in
-!    `tile_setup`, go through the staging arrays:
-!      Y: blocks of P columns (all nv^2 rows, `rccsd_vvtile_pblock`), ysrc (nv^2, pb) with pb = 1 GiB / (8 nv^2) columns or
-!         all naux, `update device`, and the same GEMM for the block writing its rows nv (p0 - 1) + 1 .. of Y (ldc nv naux);
-!      slices: row tiles (`rccsd_vvtile_gather`) in rsrc, nv m naux doubles: rows (f, y in C) once for layout 1, and rows
-!         (f, x in L) in chunks of m virtuals for layout 2 (the columns of its product are independent: a chunk is a column
-!         range of the slice GEMM's output).
-!    Every element of Y and of the slices is the same dot product as in the resident route.
-!    COST. Y sends the whole 8 nv^2 naux bytes of (vv|P) once per tile, and layout 2 sends the rows of L (up to the same
-!    again at c0 = 1) per tile: the streamed route is limited by the host-device link for the thin tiles (a tile of width m
-!    does 2 o^2 nv^2 naux m flops of Y against 8 nv^2 naux bytes sent), and it is the price of not holding (vv|P) on the device.
-!    The log gives the route, the bytes sent and the seconds in gather + `update device` apart from the GEMM times.
+!    mapped and unread, which is how a small molecule tests the route). Where the solve left a private b_vv off the device,
+!    `rccsd_triples_finish` maps it back when it is at most a quarter of the free device memory (`vtile_prepare`), else the
+!    route is streamed. Per tile, in `tile_setup`:
+!      Y and layout 2 of the slices: blocks of P columns (all nv^2 rows, `rccsd_vvtile_pblock`) go to ysrc (nv^2, pb) with
+!         pb = 1 GiB / (8 nv^2) columns or all naux, by `update device`. For each block the Y GEMM writes the rows
+!         nv (p0 - 1) + 1 .. of Y (ldc nv naux), and the layout-2 GEMM, whose B is the rows (f, x in L) of the same block, is
+!         accumulated into the slice GEMM's output (beta 0 for the first block, then 1);
+!      layout 1: the rows (f, y in C) (`rccsd_vvtile_gather`) go to rsrc, nv m naux doubles, and one GEMM reads them.
+!    The streamed GEMMs are the resident ones cut by P (Y, layout 2) or fed from a packed copy (layout 1): the same sums, equal
+!    to rounding and not bitwise, as the BLAS picks its kernel and its K accumulation by the shape of the product.
+!    COST. A tile sends 8 nv^2 naux bytes (all of (vv|P), in the P blocks) plus 8 nv m naux (the rows of C): the streamed
+!    route is limited by the host-device link for the thin tiles (a tile of width m does 2 o^2 nv^2 naux m flops of Y against
+!    8 nv^2 naux bytes sent), the price of not holding (vv|P) on the device. (vv|P) is symmetric in (f,y), so a send of its
+!    packed triangle would halve the Y traffic; it is not done. The log gives the route, the bytes sent and the seconds in
+!    gather + `update device` apart from the GEMM times, and where the staging narrowed the tile width.
 !    MEMORY. The device (and the host, whose copies the arrays are) holds ysrc 8 nv^2 pb + rsrc 8 nv m naux bytes more; the
 !    plan (`rccsd_triples_vtile_plan_bytes`) counts them.
 !
 ! DEVICE ARRAYS AND INDICES, as the ijk module: `ints` and `amps` must be current on the device (b_vv only on the resident
-! route); the scratch maps its own
-! arrays (`enter data create` in `init`, `exit data delete` in `release`). Every flat index is 64-bit. The GEMM
-! dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv, o^2 nv and nv^2; they are checked
-! in `init` and refused when they pass 2^31 - 1.
+! route); the scratch maps its own arrays (`enter data create` in `init`, `exit data delete` in `release`). Every flat index
+! is 64-bit. The GEMM dimensions and leading dimensions are 32-bit: the largest are nv naux (the Y GEMM), o nv, o^2 nv and
+! nv^2; they are checked in `init` and refused when they pass 2^31 - 1.
 !
 ! RANKS. `opts%parts` and `opts%part` share the work by tiles: every part computes ALL occupied triples for its own tiles of
 ! c, with no communication inside the routine. The deal (`rccsd_triples_vtile_tile_deal`) is greedy on a model of the cost
@@ -102,9 +104,9 @@
 ! and parts alone, so every rank derives the same one. It is not contiguous c ranges: those would need a tile width per
 ! rank, and the width is what must be the same everywhere. Every part MUST use the same m and T (the owner table depends on
 ! m, the groups on T): `rccsd_triples_vtile_plan_widths` is the local plan, the caller takes the MIN over the ranks and
-! forces it through `virtual_tile` and `tile_triples` (trc_rccsd_triples, finish_ranks). The route of RESIDENCY is agreed
-! first, as the plan depends on it: every rank streams unless every rank can read a mapped array (`vv_stream` = 1 forces
-! it on the others). A part stores the energy of each
+! forces it through `virtual_tile` and `tile_triples` (trc_rccsd_triples, finish_ranks). The route of RESIDENCY is each
+! rank's own (a rank that streams plans with its staging arrays, so its width may be the smaller one); nothing else depends
+! on it. A part stores the energy of each
 ! (triple, tile) it computed at its canonical position and zeros elsewhere; summing the matrices of all parts (each entry
 ! has one non-zero term: exact) and `rccsd_triples_vtile_canonical` give E(T) with the same bits as one part with the same
 ! m and T, as the tiles are added in ascending order in both. With parts above 1 the `e_t` and `triple_energies` a run
