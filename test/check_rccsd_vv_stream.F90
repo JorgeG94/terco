@@ -415,7 +415,11 @@ contains
          end select
          call check(error, ws%status%has_error() .and. index(ws%status%get_message(), TEXT) > 0, "W entry "// &
                     to_string(k)//" refuses: '"//ws%status%get_message()//"'")
-         if (allocated(error)) return
+         if (allocated(error)) then
+         call w%release()
+         call ws%release()
+         return
+      end if
       end do
       ! the rows routine without raw rows
       sl = rccsd_layout_dslab_full(nv)
@@ -426,7 +430,11 @@ contains
       call check(error, wk%status%has_error() .and. index(wk%status%get_message(), TEXT) > 0, &
                  "the W rows routine without raw rows refuses: '"//wk%status%get_message()//"'")
       !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa)
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call w%release()
+         call ws%release()
+         return
+      end if
       ! the T1 partial without raw rows, and a whole update step
       lopts%vv_host = .true.
       call newamps%init(no, nv)
@@ -442,14 +450,22 @@ contains
                  "the T1 partial without raw rows refuses: '"//upd%scr%status%get_message()//"'")
       !$acc exit data delete(t1new)
       call upd%release()
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call w%release()
+         call ws%release()
+         return
+      end if
       call upd%init(ints, lopts)
       call upd%step(ints, amps, newamps, la_in)
       call check(error, upd%status%has_error() .and. index(upd%status%get_message(), TEXT) > 0, &
                  "a whole update step refuses and says so: '"//upd%status%get_message()//"'")
       call upd%release()
       call newamps%release()
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call w%release()
+         call ws%release()
+         return
+      end if
       ! the dressing, whatever the form and the tile source
       call lad%init(no, nv)
       call ls%init(ints, lopts)
@@ -458,7 +474,11 @@ contains
                  "the dressing refuses even with host tiles: '"//ls%status%get_message()//"'")
       call ls%release()
       call lad%release()
-      if (allocated(error)) return
+      if (allocated(error)) then
+         call w%release()
+         call ws%release()
+         return
+      end if
       ! both device (T) scratches
       call dev%init(ints, dopts)
       call check(error, dev%status%has_error() .and. index(dev%status%get_message(), TEXT) > 0, &
@@ -468,6 +488,8 @@ contains
                                             "the vtile (T) scratch refuses: '"//vt%status%get_message()//"'")
       call dev%release()
       call vt%release()
+      call w%release()
+      call ws%release()
    end subroutine guarded_readers
 
    subroutine test_unmapped_triples(error)

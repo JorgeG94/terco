@@ -560,15 +560,18 @@ contains
                  "says stream on, forced by the option; the default run's says off, auto)")
       if (allocated(error)) return
       ! the shared host copy of (vv|P) needs a communicator, which a one-process run does not have: it falls back to a private
-      ! copy with a log line (the multi-rank runs are in cli_mpi_check.py)
+      ! copy with a log line (an MPI build has a communicator even for one process, and uses its one-rank window; the multi-rank
+      ! runs are in cli_mpi_check.py)
       call check(error, has_text('alg_stream', "(vv|P) private:"), "the stream-only run's log line says the copy is private")
       if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-vv-stream on --cc-vv-shared on', 'alg_shared', ok)
       if (.not. ok) return
       call json_real('alg_shared', "ri-ccsd correlation energy", e, found)
-      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp .and. has_text('alg_shared', "(vv|P) private:") .and. &
-                 has_text('alg_shared', "nothing to share"), "--cc-vv-shared on in one process runs on a private copy and says why: "// &
-                 to_string(e - e_auto, "es9.2"))
+      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp .and. &
+                 (has_text('alg_shared', "(vv|P) shared:") .or. &
+                  (has_text('alg_shared', "(vv|P) private:") .and. has_text('alg_shared', "nothing to share"))), &
+                 "--cc-vv-shared on in one process runs: in its one-rank window where the build has a communicator (an MPI "// &
+                 "build), on a private copy that says why where it has none: "//to_string(e - e_auto, "es9.2"))
       if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
