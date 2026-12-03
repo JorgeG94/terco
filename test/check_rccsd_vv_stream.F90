@@ -23,7 +23,13 @@ module check_rccsd_vv_stream_suite
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
    use trc_scf_driver, only: trc_scf_result_t
    use trc_linalg, only: trc_linalg_t
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   use trc_error, only: error_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
+                              rccsd_inter_lvv
+   use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_pp
+   use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
    use trc_rccsd_stream, only: trc_rccsd_stream_t, rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, &
@@ -65,6 +71,8 @@ contains
                    new_unittest("an explicit assembled or direct ladder with the stream on is refused", test_refusals), &
                    new_unittest("water: the streamed integral build equals the whole one", test_build_water), &
                    new_unittest("h2o2: the streamed integral build equals the whole one", test_build_h2o2), &
+                   new_unittest("readers of (vv|P) on the device refuse while it is off it", test_unmapped_readers), &
+                   new_unittest("(T) refuses while (vv|P) is off the device and runs once it is back", test_unmapped_triples), &
                    new_unittest("the decision rule", test_decision), &
                    new_unittest("the words of the environment variable", test_words), &
                    new_unittest("auto streams a (vv|P) above a quarter of the free device memory", test_auto_run)]
@@ -121,6 +129,9 @@ contains
          call run_ccsd(im, symmetric, tiles(k), 1, on)
          call check(error, .not. off%result%refused .and. .not. on%result%refused, label//": refused: "// &
                     trim(off%result%message)//trim(on%result%message))
+         if (allocated(error)) return
+         call check(error, .not. on%result%vv_unmapped .and. .not. off%result%vv_unmapped, label//": one rank has no slab "// &
+                    "form: (vv|P) is on the device during the iterations")
          if (allocated(error)) return
          call check(error, on%result%vv_streamed .and. .not. off%result%vv_streamed, label//", c_tile "// &
                     to_string(tiles(k))//": the stream ran (on: "//to_string(on%result%vv_streamed)//") and the other did "// &
@@ -194,8 +205,9 @@ contains
          do k = 1, size(tiles)
             bopts%vv_tile = tiles(k)
             call part%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
-            call check(error, .not. part%status%has_error() .and. part%vv_mapped, label//": streamed build: "// &
-                       part%status%get_message())
+            call check(error, .not. part%status%has_error() .and. .not. part%vv_mapped .and. len_trim(part%vv_why) > 0, &
+                       label//": streamed build: "//part%status%get_message()//", (vv|P) off the device with a reason: "// &
+                       part%vv_why)
             if (allocated(error)) return
             tol = TOL_BUILD
 #ifndef TRC_DEVICE
@@ -224,6 +236,132 @@ contains
       end do
       call whole%release()
    end subroutine compare_builds
+
+   subroutine test_unmapped_readers(error)
+      !! A streamed build leaves (vv|P) on the host. Every reader of it on the device then gives its refusal and does not
+      !! touch the array: Lvv (the first rank's whole-array reader), the ladder's resident half form, assembled and
+      !! direct forms (the half form with its tiles from the host does not read it); the dense (ia|bc) block is not refused
+      !! but made from the host copy and sent. Mapped again, the same calls run. (The host build cannot show an illegal
+      !! address, so the check is of the refusals and of the numbers.)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints, whole
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_inter_t) :: inter
+      type(trc_rccsd_scratch_t) :: scr
+      type(trc_rccsd_ladder_t) :: lad
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_options_t) :: lopts
+      real(dp), allocatable :: ovvv(:, :, :, :), want(:, :, :, :), rows(:, :), rows_whole(:, :)
+      type(trc_rccsd_dslab_t) :: slab
+      logical :: ok
+      integer :: k, forms(3), stat, stat_whole
+
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      bopts%nalpha = mol(1)%nocc
+      bopts%nbeta = mol(1)%nocc
+      bopts%nfrozen = MOL_NFROZEN(1)
+      call whole%build(mol(1)%bas, mol(1)%aux, mol(1)%pl, mol(1)%res%cmo(:, :, 1), mol(1)%res%eps(:, 1), la, bopts)
+      bopts%vv_stream = .true.
+      call ints%build(mol(1)%bas, mol(1)%aux, mol(1)%pl, mol(1)%res%cmo(:, :, 1), mol(1)%res%eps(:, 1), la, bopts)
+      call check(error, .not. ints%status%has_error() .and. .not. ints%vv_mapped, "streamed build: (vv|P) is off the device")
+      if (allocated(error)) return
+      call amps%init(ints%no, ints%nv)
+      call random_number(amps%t1)
+      call amps%push()
+      call inter%init(ints%no, ints%nv)
+      call scr%init(ints)
+      call rccsd_inter_one_particle(ints, amps, inter, scr, la)
+      call rccsd_inter_lvv(ints, amps, inter, scr, la)
+      call check(error, scr%status%has_error() .and. index(scr%status%get_message(), "(vv|P) is not on the device") > 0, &
+                 "Lvv refuses while (vv|P) is off the device: '"//scr%status%get_message()//"'")
+      if (allocated(error)) return
+      call lad%init(ints%no, ints%nv)
+      forms = [0, 1, 2]
+      do k = 1, 3
+         ! k 1: half form, tiles resident (refused); 2: assembled; 3: direct
+         lopts = trc_rccsd_ladder_options_t()
+         lopts%form = merge(3, forms(k), k == 1)
+         call ls%init(ints, lopts)
+         call rccsd_ladder_pp(ints, inter, lad, ls, la, .true.)
+         call check(error, ls%status%has_error() .and. index(ls%status%get_message(), "(vv|P) is not on the device") > 0, &
+                    "ladder form "//to_string(lopts%form)//" with the tiles resident refuses: '"// &
+                    ls%status%get_message()//"'")
+         call ls%release()
+         if (allocated(error)) return
+      end do
+      lopts = trc_rccsd_ladder_options_t()
+      lopts%vv_host = .true.
+      call ls%init(ints, lopts)
+      call rccsd_ladder_pp(ints, inter, lad, ls, la, .true.)
+      call check(error, .not. ls%status%has_error(), "the half form with its tiles from the host runs: "// &
+                 ls%status%get_message())
+      call ls%release()
+      if (allocated(error)) return
+      ! the raw rows of the slab form (driver path): with b_vv off the device they come from the host copy, with no
+      ! argument asking for it, and are the rows of the mapped build bit for bit
+      slab = rccsd_layout_dslab_full(ints%nv)
+      call rccsd_ints_keep_rows(ints, slab, rows, stat)
+      call rccsd_ints_keep_rows(whole, slab, rows_whole, stat_whole)
+      !$acc update self(rows, rows_whole)
+      call check(error, stat == 0 .and. stat_whole == 0 .and. maxval(abs(rows - rows_whole)) == 0.0_dp, &
+                 "keep_rows with the device off is the whole build's rows")
+      call rccsd_ints_drop_rows(rows)
+      call rccsd_ints_drop_rows(rows_whole)
+      if (allocated(error)) return
+      ! the dense block from the host copy equals the one of the mapped build
+      allocate (ovvv(ints%no, ints%nv, ints%nv, ints%nv), want(ints%no, ints%nv, ints%nv, ints%nv))
+      !$acc enter data create(ovvv)
+      call ints%fill_ovvv(ovvv, la)
+      !$acc update self(ovvv)
+      !$acc exit data delete(ovvv)
+      call whole%fill_ovvv(want)
+      call check(error, maxval(abs(ovvv - want)) <= TOL_BUILD, "fill_ovvv with the device off: "// &
+                 to_string(maxval(abs(ovvv - want)), "es9.2"))
+      if (allocated(error)) return
+      call ints%map_vv(ok)
+      call scr%init(ints)
+      call rccsd_inter_one_particle(ints, amps, inter, scr, la)
+      call rccsd_inter_lvv(ints, amps, inter, scr, la)
+      call check(error, ok .and. ints%vv_mapped .and. .not. scr%status%has_error(), "mapped again, Lvv runs: "// &
+                 scr%status%get_message())
+      call scr%release()
+      call inter%release()
+      call amps%release()
+      call lad%release()
+      call ints%release()
+      call whole%release()
+   end subroutine test_unmapped_readers
+
+   subroutine test_unmapped_triples(error)
+      !! The device (T) refuses, with the reason, while (vv|P) is off the device, and runs after `map_vv`
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: status
+      real(dp) :: e0
+      logical :: mapped
+
+      call ensure_molecule(1)
+      if (.not. mol(1)%supported) return
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      call run_ccsd(1, .true., 0, 1, state)
+      call check(error, state%result%converged .and. state%ints%vv_mapped, "the converged run leaves (vv|P) on the device for the (T)")
+      if (allocated(error)) return
+      call state%ints%unmap_vv()
+      call rccsd_triples_finish(state, status, topts)
+      call check(error, status%has_error() .and. index(status%get_message(), "(vv|P) is not on the device") > 0 .and. &
+                 .not. state%result%has_triples, "(T) refuses with (vv|P) off the device: '"//status%get_message()//"'")
+      if (allocated(error)) return
+      call state%ints%map_vv(mapped)
+      call rccsd_triples_finish(state, status, topts)
+      e0 = state%result%e_t
+      call check(error, mapped .and. .not. status%has_error() .and. state%result%has_triples .and. e0 < 0.0_dp, &
+                 "(T) runs once (vv|P) is back: "//status%get_message())
+      call state%release()
+   end subroutine test_unmapped_triples
 
    subroutine run_ccsd(im, symmetric, c_tile, stream, state, form, cap)
       !! One RI-CCSD run of molecule `im`: converged to 1e-11 on the symmetric path, three iterations from a start

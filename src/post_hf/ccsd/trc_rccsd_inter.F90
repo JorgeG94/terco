@@ -872,6 +872,7 @@ contains
 
       call scr%status%clear()
       if (.not. ready(ints, amps, inter, scr)) return
+      if (.not. ints%vv_check("trc_rccsd_inter", scr%status)) return
       no = ints%no
       nv = ints%nv
       naux = ints%naux

@@ -701,6 +701,7 @@ contains
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, nov, naux
 
+      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       nov = no*nv
@@ -726,6 +727,7 @@ contains
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, no2, naux
 
+      if (.not. ints%vv_check("trc_rccsd_w", ws%status)) return
       no = ints%no
       nv = ints%nv
       no2 = no*no
@@ -888,6 +890,10 @@ contains
           .not. allocated(ints%b_ov) .or. (.not. have_rows .and. .not. allocated(ints%b_vv))) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the integral blocks are not built")
          return
+      end if
+      if (.not. have_rows) then
+         ! without the raw rows the rows routines read b_vv itself, on the device
+         if (.not. ints%vv_check("trc_rccsd_w", wk%status)) return
       end if
       if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2)) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the amplitudes are not initialised")

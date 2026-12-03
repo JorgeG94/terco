@@ -329,6 +329,7 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: the integral blocks are empty (no successful build)")
          return
       end if
+      if (.not. ints%vv_check("trc_rccsd_triples_vtile", this%status)) return
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, &
                               "trc_rccsd_triples_vtile: no occupied or no virtual orbitals: there are no triples")
@@ -638,6 +639,8 @@ contains
                .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. &
                .not. allocated(ints%eps_v)) then
          why = "the integral blocks are empty (no successful build)"
+      else if (.not. ints%vv_mapped) then
+         why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
       else if (ts%stamp /= ints%stamp) then
          why = "the scratch was planned for an earlier build of the integrals (stale stamp): init it again"
       else if (ts%no /= ints%no .or. ts%nv /= ints%nv .or. ts%naux /= ints%naux) then

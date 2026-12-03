@@ -2254,6 +2254,10 @@ contains
       ncol = this%slab%ncol
       if (ncol <= 0) return
       call this%slab%merged(nrun, vfirst, vcount, col0)
+      ! without the raw rows (not the slab form) this reads b_vv itself, on the device
+      if (.not. allocated(this%vv_rows)) then
+         if (.not. ints%vv_check("trc_rccsd_update", this%scr%status)) return
+      end if
       if (allocated(this%vv_rows)) then
          ! the slab form: the sum over c cut to this rank's own virtuals (rows c of b_vv, `vv_rows`) and the one over d whole, so
          ! no d range is needed and b_vv is not read: Y((i,c'),P) = sum_(k,d) y((i,c'),(k,d)) b_ov((k,d),P), one GEMM, then
@@ -2379,6 +2383,7 @@ contains
       nv = this%nv
       nov = no*nv
       naux = ints%naux
+      if (.not. ints%vv_check("trc_rccsd_update", this%scr%status)) return
       call kernel_t1_small(no, nv, amps%t1, amps%t2, this%inter%fvv, this%inter%foo, this%inter%fov, &
                            ints%ovov, ints%oovv, newamps%t1)
       ! sum_kcd [2 (kd|ac) - (kc|ad)] tau(i,k,c,d) = sum_kcd (kd|ac) y(i,c,k,d), y = 2 tau(i,k,c,d) - tau(i,k,d,c):

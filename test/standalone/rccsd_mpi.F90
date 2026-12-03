@@ -230,6 +230,7 @@ contains
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
              (state%result%slab_amps .eqv. (comm%size() > 1)) .and. &
              (state%result%vv_streamed .eqv. (opts%vv_stream == 1)) .and. &
+             (state%result%vv_unmapped .eqv. (opts%vv_stream == 1 .and. comm%size() > 1)) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
              abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR .and. abs(state%result%e_t - refs%e_t) < TOL_T .and. &
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
@@ -1603,7 +1604,7 @@ contains
          end do
       end if
 
-      ! 2h. the (vv|P) stream is agreed: forced on on the LAST rank only (as a rank short of memory would decide it under
+      ! 2m. the (vv|P) stream is agreed: forced on on the LAST rank only (as a rank short of memory would decide it under
       ! auto), every rank streams, and the run is the right one
       if (nranks > 1) then
          call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
@@ -1612,10 +1613,31 @@ contains
          good = state%result%converged .and. .not. state%result%refused .and. state%result%vv_streamed .and. &
                 abs(state%result%e_ccsd - refs%e_ccsd_corr) < TOL_CORR
          good = all_ranks(comm, good) .and. same_on_ranks(comm, state%result%e_ccsd)
-         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2h, the stream forced on the last rank only is on for all: ", good
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2m, the stream forced on the last rank only is on for all: ", good
          ok = ok .and. good
          call state%release()
       end if
+
+      ! 2n. a reader of (vv|P) on the device that finds it off the device on ONE rank (the last: the (vv|P) taken off by
+      ! `unmap_vv`, as a streamed run keeps it during its iterations) refuses with the reason, and every rank reports that
+      ! refusal, none crashes or waits; once it is back the (T) runs
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      opts%vv_stream = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = state%result%converged .and. state%ints%vv_mapped .and. (state%result%vv_unmapped .eqv. (nranks > 1))
+      if (rank == nranks - 1) call state%ints%unmap_vv()
+      call rccsd_triples_finish(state, status, topts)
+      good = all_ranks(comm, good .and. status%has_error() .and. .not. state%result%has_triples) .and. &
+             has_text(comm, status%get_message(), "(vv|P) is not on the device")
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, (vv|P) off the device on the last rank: the (T) is refused on all ranks, "// &
+         "with the reason: ", good
+      ok = ok .and. good
+      call state%ints%map_vv(good)
+      call rccsd_triples_finish(state, status, topts)
+      good = all_ranks(comm, good .and. .not. status%has_error() .and. state%result%has_triples)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, and the (T) runs once it is back: ", good
+      ok = ok .and. good
+      call state%release()
 
       ! 3. converged state, then the (T) refusals
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)

@@ -65,7 +65,10 @@ module trc_rccsd_ints
    !! device holds a tile, not nv^2 naux (`rccsd_ints_peak_bytes`, which the build's own count of its arrays equals).
    !! Every host access to b_vv goes through explicit-shape `(nv nv, naux)` dummies (trc_rccsd_vvtile). The numbers are the
    !! whole build's up to the host BLAS blocking its solve by the row count (2.7e-14 at most, one tile of all rows: the same
-   !! bits). At the end `map_vv` puts b_vv on the device (until the iterations run without it) and `vv_mapped` says so.
+   !! bits). The streamed build leaves b_vv on the host only (`vv_mapped` false, `vv_why` the reason a device reader gives): the
+   !! driver maps it (`map_vv`) for a run whose iterations read it whole, leaves it off for the slab form, which reads its
+   !! own rows (`rccsd_ints_keep_rows`, from the host copy while it is off), and maps it before the (T). Every reader of b_vv on
+   !! the device calls `vv_check` and refuses, with that reason, when it is off.
    !!
    !! BUILD STAMP. Every successful `build` gives the type a new, nonzero `stamp`
    !! (`release` resets it to 0). A consumer that packs integral-only arrays once
@@ -135,6 +138,8 @@ module trc_rccsd_ints
       integer :: nfrozen = 0  !! frozen occupied orbitals, the lowest by index
       integer :: stamp = 0    !! 0 when empty, else a new value per successful `build`; scratch types compare it
       logical :: vv_mapped = .true.
+      character(len=200) :: vv_why = ""
+      !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
       !! b_vv is on the device (`map_vv`, `unmap_vv`); a device reader needs it true. True by default, so that a type whose
       !! b_vv a caller allocated and mapped itself is taken as mapped; the streamed build sets it false until `map_vv`
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
@@ -155,6 +160,7 @@ module trc_rccsd_ints
       procedure :: release => rccsd_ints_release
       procedure :: map_vv => rccsd_ints_map_vv
       procedure :: unmap_vv => rccsd_ints_unmap_vv
+      procedure :: vv_check => rccsd_ints_vv_check
       procedure :: mp2_energy => rccsd_ints_mp2_energy
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
    end type trc_rccsd_ints_t
@@ -187,8 +193,8 @@ contains
 
       stat = 0
       call rccsd_ints_drop_rows(rows)
-      host = .false.
-      if (present(from_host)) host = from_host
+      host = .not. ints%vv_mapped
+      if (present(from_host)) host = host .or. from_host
       ncol = sl%ncol
       if (ncol <= 0) return
       nv = ints%nv
@@ -745,11 +751,9 @@ contains
       end if
       build_counter = build_counter + 1
       ints%stamp = build_counter
-      if (stream) then
-         ! The iterations still read b_vv on the device: map it now, and refuse (the type left empty) where it does not fit.
-         call ints%map_vv(mapped)
-         if (.not. mapped) call ints%release()
-      end if
+      ! A streamed build leaves b_vv on the host only: the driver maps it (`map_vv`) for the runs whose iterations read it
+      ! whole and leaves it off the device where they do not; `vv_why` is what a device reader that finds it so says.
+      if (stream) ints%vv_why = "the streamed (vv|P) is kept on the host: it is mapped only for the readers that need it whole"
    end subroutine rccsd_ints_build
 
    subroutine rccsd_ints_map_vv(ints, ok)
@@ -758,13 +762,20 @@ contains
       class(trc_rccsd_ints_t), intent(inout) :: ints
       logical, intent(out) :: ok
 
+      type(error_t) :: why
+
       ok = .true.
       if (ints%vv_mapped .or. .not. allocated(ints%b_vv)) return
-      ok = device_memory_fits(ints%status, "trc_rccsd_ints: (vv|P) on the device (v "//to_string(ints%nv)//", "// &
+      ok = device_memory_fits(why, "trc_rccsd_ints: (vv|P) on the device (v "//to_string(ints%nv)//", "// &
                               to_string(ints%naux)//" auxiliary functions)", 8_int64*size(ints%b_vv, kind=int64))
-      if (.not. ok) return
+      if (.not. ok) then
+         ! not an error of the build: the reason a device reader gives while the array is off the device
+         ints%vv_why = why%get_message()
+         return
+      end if
       !$acc enter data copyin(ints%b_vv)
       ints%vv_mapped = .true.
+      ints%vv_why = ""
    end subroutine rccsd_ints_map_vv
 
    subroutine rccsd_ints_unmap_vv(ints)
@@ -774,7 +785,21 @@ contains
       if (.not. ints%vv_mapped) return
       !$acc exit data delete(ints%b_vv)
       ints%vv_mapped = .false.
+      ints%vv_why = "the (vv|P) array was taken off the device (unmap_vv)"
    end subroutine rccsd_ints_unmap_vv
+
+   function rccsd_ints_vv_check(ints, who, status) result(ok)
+      !! True when b_vv is on the device. Otherwise false and `status` says, naming `who`, that a device reader met it off the
+      !! device and why (`vv_why`): the one refusal every reader of b_vv on the device gives instead of an illegal address.
+      class(trc_rccsd_ints_t), intent(in) :: ints
+      character(len=*), intent(in) :: who
+      type(error_t), intent(inout) :: status
+      logical :: ok
+
+      ok = ints%vv_mapped
+      if (ok) return
+      call status%set(ERROR_VALIDATION, who//": (vv|P) is not on the device ("//trim(ints%vv_why)//")")
+   end function rccsd_ints_vv_check
 
    subroutine ledger_add(bytes)
       !! The device bytes the build holds change by `bytes` (negative: freed); the peak follows
@@ -868,7 +893,11 @@ contains
 
       nov = ints%no*ints%nv
       nv2 = ints%nv*ints%nv
-      if (present(la)) then
+      if (present(la) .and. .not. ints%vv_mapped) then
+         ! b_vv is off the device: the host fills the host copy of the caller's array, which is then sent
+         call pic_gemm_x("N", "T", nov, nv2, ints%naux, 1.0_dp, ints%b_ov, nov, ints%b_vv, nv2, 0.0_dp, ovvv, nov)
+         !$acc update device(ovvv)
+      else if (present(la)) then
          call la%gemm("N", "T", nov, nv2, ints%naux, 1.0_dp, ints%b_ov, nov, ints%b_vv, nv2, 0.0_dp, ovvv, nov)
       else
          call pic_gemm_x("N", "T", nov, nv2, ints%naux, 1.0_dp, ints%b_ov, nov, ints%b_vv, nv2, 0.0_dp, ovvv, nov)

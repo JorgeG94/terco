@@ -1182,6 +1182,10 @@ contains
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the scratch is not initialised")
          return
       end if
+      ! every form but the half one with its tiles from the host reads (vv|P) on the device
+      if (ls%form /= RCCSD_LADDER_HALF .or. ls%vv_source /= RCCSD_VV_HOST) then
+         if (.not. ints%vv_check("trc_rccsd_ladder", ls%status)) return
+      end if
       no = ints%no
       nv = ints%nv
       if (lad%no /= no .or. lad%nv /= nv .or. ls%no /= no .or. ls%nv /= nv .or. ls%naux /= ints%naux) then

@@ -264,6 +264,7 @@ module trc_rccsd_driver
       logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
       logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
+      logical :: vv_unmapped = .false.   !! (vv|P) was not on the device during the iterations: the slab form read its rows
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
       !! e_singles + e_doubles at the last iterate (the last finite one if a NaN
@@ -314,7 +315,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 12
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 13
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -386,7 +387,7 @@ contains
       type(timer_type) :: total, tc
       type(trc_rccsd_options_t) :: local
       real(dp), allocatable :: shared_cmo(:, :), shared_eps(:)
-      logical :: use_start, multi, agreed
+      logical :: use_start, multi, agreed, remapped
       integer :: rank, nranks
 
       rank = 0
@@ -455,6 +456,9 @@ contains
       end if
       call work%release()
       call la%sync()
+      ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
+      ! reason in `ints%vv_why`, which the (T) refuses with, agreed over the ranks by its own agreement)
+      if (.not. state%result%refused .and. allocated(state%ints%b_vv)) call state%ints%map_vv(remapped)
       state%result%seconds(RCCSD_TIME_TOTAL) = total%get_elapsed_time()
       call fill_seconds(state%steps, state%result)
       ! an agreed refusal already left every rank with the same result and nothing to share
@@ -619,7 +623,8 @@ contains
                                                   real(res%nfrozen, dp), real(res%diis_restarts, dp), &
                                                   merge(1.0_dp, 0.0_dp, res%diis_distributed), &
                                                   merge(1.0_dp, 0.0_dp, res%slab_amps), &
-                                                  merge(1.0_dp, 0.0_dp, res%vv_streamed)]
+                                                  merge(1.0_dp, 0.0_dp, res%vv_streamed), &
+                                                  merge(1.0_dp, 0.0_dp, res%vv_unmapped)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -655,6 +660,7 @@ contains
       res%diis_distributed = f(10) > 0.5_dp
       res%slab_amps = f(11) > 0.5_dp
       res%vv_streamed = f(12) > 0.5_dp
+      res%vv_unmapped = f(13) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -792,12 +798,45 @@ contains
       logical :: go
       real(dp) :: e_start
 
+      ! one rank has no slab form: every reader of the whole array runs, so it is mapped before the update's arrays are sized
+      call vv_settle(opts, state, .false.)
+      if (state%result%refused) return
       call stages_setup(opts, la, state, work, use_start, go)
       if (state%result%refused) return
       e_start = state%result%e_ccsd
       if (go) call run_iterations(opts, la, state, work, e_start, opts%max_iterations)
       call stages_finish(state, work)
    end subroutine run_stages
+
+   subroutine vv_settle(opts, state, slab)
+      !! Where (vv|P) is during the iterations. A streamed build left it on the host only. The slab form (`slab`) reads its
+      !! rows of it (`vv_rows`, made from the host copy), so the array stays off the device; every other run has readers of
+      !! the whole array on the device (the first rank's t1 and Lvv, W, a ladder form that is not the half one) and maps it,
+      !! with only the ladder streaming, which the log says. The refusal of a rank without the memory is in `state%result`,
+      !! for the agreement the callers take next. A run that did not stream already has it mapped: nothing to do.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      logical, intent(in) :: slab
+
+      logical :: ok
+
+      if (state%ints%vv_mapped) return
+      if (slab) then
+         if (opts%verbose) then
+            call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array stays off the "// &
+                                    "device during the iterations")
+         end if
+         return
+      end if
+      call state%ints%map_vv(ok)
+      if (.not. ok) then
+         call refuse(state%result, "the (vv|P) stream cannot keep (vv|P) off the device in a run without the slab form: "// &
+                     trim(state%ints%vv_why))
+         return
+      end if
+      if (opts%verbose) call global_logger%info("  rccsd: this run has no slab form, so the whole (vv|P) is on the device and "// &
+                                                "only the ladder streams")
+   end subroutine vv_settle
 
    subroutine stages_finish(state, work)
       !! The converged (or last) amplitudes to the host, and what is measured on them
@@ -810,6 +849,7 @@ contains
       state%result%diis_distributed = work%dd%active
       state%result%slab_amps = work%upd%slab_t2
       state%result%vv_streamed = work%upd%ls%vv_source == RCCSD_VV_HOST
+      state%result%vv_unmapped = .not. state%ints%vv_mapped
    end subroutine stages_finish
 
    subroutine stages_setup(opts, la, state, work, use_start, go)
@@ -1153,6 +1193,8 @@ contains
             end if
          end if
       end if
+      ! (vv|P) on or off the device for the iterations, from the outcome of the setups above (the same on every rank)
+      call vv_settle(opts, state, work%upd%slab_t2)
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
       e_start = state%result%e_ccsd
