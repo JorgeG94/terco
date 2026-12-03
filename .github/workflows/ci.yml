@@ -74,9 +74,25 @@ jobs:
         with:
           python-version: '3.x'
 
+      # apt.llvm.org's listing of a release sometimes comes back without
+      # llvm-toolchain-noble-23/ ("LLVM Flang 23 is not available on Ubuntu
+      # 24.04"), and the same job passes on the next attempt. One retry after
+      # a pause, so that this fails the job only when it is persistent.
       - name: Setup Fortran compiler
         uses: fortran-lang/setup-fortran@v1.11.0
         id: setup-fortran
+        continue-on-error: true
+        with:
+          compiler: ${{ matrix.toolchain.compiler }}
+          version: ${{ matrix.toolchain.version }}
+
+      - name: Setup Fortran compiler (retry)
+        if: steps.setup-fortran.outcome == 'failure'
+        run: sleep 120
+
+      - name: Setup Fortran compiler (second attempt)
+        if: steps.setup-fortran.outcome == 'failure'
+        uses: fortran-lang/setup-fortran@v1.11.0
         with:
           compiler: ${{ matrix.toolchain.compiler }}
           version: ${{ matrix.toolchain.version }}
