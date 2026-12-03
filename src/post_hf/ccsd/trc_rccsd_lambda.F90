@@ -19,11 +19,13 @@
 ! exist, a history above DIIS_FREE_FRACTION of the free device memory goes to the host (trc_rccsd_diis, HOST
 ! HISTORY). Whatever then does not fit is refused with the sizes, before the iterations. The CCSD's integrals and
 ! amplitudes stay resident (the solver reads them). Besides those, a solve of (no, nv, naux) = (25, 130, 630)
-! held 5.0 GB (sampled), 2.6 GB of it the half ladder's work arrays at their default budget
-! (`options%ladder%budget_bytes`). From the array sizes, integrals and amplitudes included: about 10 GB at
-! (20, 265, 705) and 37 GB at (30, 400, 1100), of which the DIIS history is 9 GB; neither was run.
-! A forced assembled or direct ladder also allocates v^2 naux at its first call, after the history has been sized
-! (about 1.4 GB at (v 400, naux 1100)); the default half form does not.
+! held 5.0 GB (sampled, before the two o^2 v^2 arrays the update no longer holds, 0.17 GB there), 2.6 GB of it
+! the half ladder's work arrays at their default budget (`options%ladder%budget_bytes`). From the array sizes,
+! integrals and amplitudes included: about 10 GB at (20, 265, 705) and 35 GB at (30, 400, 1100), of which the
+! DIIS history is 9 GB; neither was run. The update frees the one-particle scratch's lq once the intermediates
+! are built and lends the ladder w3 for its taut (trc_rccsd_lambda_update, SIZES): 2 o^2 v^2 less than the
+! 19 of them the solve would otherwise hold. A forced assembled or direct ladder's v^2 naux factor (about
+! 1.4 GB at (v 400, naux 1100)) is allocated by the update's `init`, before the history is sized.
 !
 ! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (25, 130, 630), nvfortran 26.9: 0.140 s an iteration
 ! against 0.183 s for a CCSD iteration of the same run, 11 iterations; the intermediates 0.097 s. With the DIIS

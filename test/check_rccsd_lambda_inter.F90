@@ -16,6 +16,8 @@ module check_rccsd_lambda_inter_suite
    !!   least scratch        the contraction plans with extra_work_limit = 0 on H2O2 (frozen 0), the smallest of these
    !!                        where that changes plans: more of them must run as batches of GEMMs than by default
    !!   refusals             each asserted by its message, with nothing written
+   !!   large plans          every contraction plan at extents whose b_vv holds more than 2^31-1 elements, as the
+   !!                        CCSD's does not refuse them (nothing is allocated)
    !!
    !! With TERCO_LAMBDA_WOOVO_CHUNK=<k> in the environment (a second ctest entry sets it) the block taken must be
    !! capped at k in every case.
@@ -26,8 +28,10 @@ module check_rccsd_lambda_inter_suite
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
    use trc_scf_driver, only: trc_scf_result_t
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
-   use trc_rccsd_lambda_inter, only: trc_rccsd_lambda_inter_t, trc_rccsd_lambda_options_t, rccsd_lambda_inter_build
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_drop_lq
+   use trc_rccsd_lambda_inter, only: trc_rccsd_lambda_inter_t, trc_rccsd_lambda_options_t, rccsd_lambda_inter_build, &
+                                      rccsd_lambda_inter_plans
+   use trc_error, only: error_t
    use trc_device_memory, only: device_memory_set_cap
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: load_molecule, run_scf
@@ -78,7 +82,8 @@ contains
                    new_unittest("frozen 0: against host loops", test_frozen0), &
                    new_unittest("woovo in blocks", test_blocks), &
                    new_unittest("least contraction scratch", test_least_scratch), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("plans above 2^31-1 elements of b_vv", test_large_plans)]
    end subroutine collect_check_rccsd_lambda_inter
 
    subroutine test_frozen1(error)
@@ -251,6 +256,12 @@ contains
       call rccsd_lambda_inter_build(ints, amps, inter, scr, im, la)
       call expect(error, im, "scratch are not initialised")
       if (allocated(error)) return
+      ! one-particle scratch without lq (rccsd_inter_one_particle reads it): refused here, before any temporary
+      call scr%init(ints)
+      call rccsd_inter_drop_lq(scr)
+      call rccsd_lambda_inter_build(ints, amps, inter, scr, im, la)
+      call expect(error, im, "trc_rccsd_lambda_inter: the one-particle intermediates or their scratch")
+      if (allocated(error)) return
       call scr%init(ints)
       opts%woovo_batch = -1
       call rccsd_lambda_inter_build(ints, amps, inter, scr, im, la, opts)
@@ -295,6 +306,36 @@ contains
       call inter%release()
       end associate
    end subroutine test_refusals
+
+   subroutine test_large_plans(error)
+      !! The plans of `build` where v^2 naux exceeds 2^31-1 (v 1002 with 2139 auxiliary functions, v 660 with
+      !! 4930): the two contractions with b_vv are GEMMs, so no plan sees that operand. Only the extents are set.
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(error_t) :: status
+      integer, parameter :: V(2) = [1002, 660], X(2) = [2139, 4930]
+      integer :: k
+
+      do k = 1, 2
+         ints%no = 6
+         ints%nv = V(k)
+         ints%naux = X(k)
+         call status%clear()
+         call rccsd_lambda_inter_plans(ints, status)
+         call check(error, .not. status%has_error(), "no plan refuses v "//to_string(V(k))//", naux "//to_string(X(k))// &
+                    ": "//status%get_message())
+         if (allocated(error)) return
+      end do
+      ! the GEMMs take v naux as a default integer: past that it is refused, by name
+      ints%nv = 1002
+      ints%naux = 2200000
+      call status%clear()
+      call rccsd_lambda_inter_plans(ints, status)
+      call check(error, status%has_error(), "v naux above 2^31-1 is refused")
+      if (allocated(error)) return
+      call check(error, index(status%get_message(), "v naux has more than 2^31-1") > 0, status%get_message())
+   end subroutine test_large_plans
 
    subroutine expect(error, im, fragment)
       type(error_type), allocatable, intent(out) :: error
