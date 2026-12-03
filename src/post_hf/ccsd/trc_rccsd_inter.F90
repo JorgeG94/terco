@@ -134,7 +134,6 @@ module trc_rccsd_inter
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
-      procedure :: drop_t2 => amps_drop_t2
    end type trc_rccsd_amps_t
 
    type :: trc_rccsd_inter_t
@@ -218,17 +217,6 @@ contains
       this%no = 0
       this%nv = 0
    end subroutine amps_release
-
-   subroutine amps_drop_t2(this)
-      !! Frees t2 on both sides and keeps t1: for the rank that no longer holds its new t2 whole (trc_rccsd_slab). Safe
-      !! on an empty type and when t2 is already gone
-      class(trc_rccsd_amps_t), intent(inout) :: this
-
-      if (allocated(this%t2)) then
-         !$acc exit data delete(this%t2)
-         deallocate (this%t2)
-      end if
-   end subroutine amps_drop_t2
 
    subroutine amps_push(this)
       !! Host copy to device (t2 too when it is held)
@@ -412,14 +400,20 @@ contains
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
 
-   subroutine scratch_alloc_front(this, which, n)
+   subroutine scratch_alloc_front(this, which, n, stat)
       !! Allocates and maps, under the names `scratch_release` unmaps them by, one of the arrays a `borrowed` scratch left out:
       !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; and, for the slab form of a follower (trc_rccsd_update, SLABS), 4 lam,
       !! 5 n1, 6 bovp, 7 u (not filled: the caller fills lam and bovp); n doubles. For a follower of trc_rccsd_update that has
-      !! no idle array to lend that size.
+      !! no idle array to lend that size. With `stat` a failed allocation of 4 to 7 is reported there (0 when it worked, and the
+      !! array stays unallocated) instead of aborting: the slab setup turns it into a refusal.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer, intent(in) :: which
       integer(int64), intent(in) :: n
+      integer, intent(out), optional :: stat
+
+      integer :: st
+
+      st = 0
 
       select case (which)
       case (1)
@@ -433,35 +427,59 @@ contains
          allocate (this%n1p(n))
          !$acc enter data create(this%n1p)
       case (4)
-         allocate (this%lam(n))
-         !$acc enter data create(this%lam)
+         allocate (this%lam(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%lam)
+         end if
       case (5)
-         allocate (this%n1(n))
-         !$acc enter data create(this%n1)
+         allocate (this%n1(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%n1)
+         end if
       case (6)
-         allocate (this%bovp(n))
-         !$acc enter data create(this%bovp)
+         allocate (this%bovp(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%bovp)
+         end if
       case (7)
-         allocate (this%u(n))
-         !$acc enter data create(this%u)
+         allocate (this%u(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%u)
+         end if
       case default
          error stop "trc_rccsd_inter: alloc_front: no such array"
       end select
+      if (present(stat)) then
+         stat = st
+      else if (st /= 0) then
+         error stop "trc_rccsd_inter: alloc_front: out of host memory"
+      end if
    end subroutine scratch_alloc_front
 
-   subroutine scratch_shrink_pack1(this, n)
+   subroutine scratch_shrink_pack1(this, n, stat)
       !! pack1 becomes n doubles (the slab's o^2 v ncol: the o^2 v^2 the first rank's scratch was made with is not needed
       !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. Freed
-      !! before the new one is allocated (no moment holds both). Under its own name on both sides.
+      !! before the new one is allocated (no moment holds both). Under its own name on both sides. With `stat`, a failed
+      !! allocation is reported there (pack1 is then unallocated, for the caller to regrow); without, it stops the run.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer(int64), intent(in) :: n
+      integer, intent(out), optional :: stat
+
+      integer :: st
 
       if (allocated(this%pack1)) then
          !$acc exit data delete(this%pack1)
          deallocate (this%pack1)
       end if
-      allocate (this%pack1(n))
-      !$acc enter data create(this%pack1)
+      allocate (this%pack1(n), stat=st)
+      if (st == 0) then
+         !$acc enter data create(this%pack1)
+      end if
+      if (present(stat)) then
+         stat = st
+      else if (st /= 0) then
+         error stop "trc_rccsd_inter: shrink_pack1: out of host memory"
+      end if
    end subroutine scratch_shrink_pack1
 
    subroutine scratch_release(this)

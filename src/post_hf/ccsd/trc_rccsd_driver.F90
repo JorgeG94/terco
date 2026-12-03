@@ -221,6 +221,9 @@ module trc_rccsd_driver
       !! TEST HOOK: above 0, the free device memory the setup of the SLAB form of the new t2 sees on this rank, in bytes
       !! (as `dd_free_cap`, for that check only): a rank that cannot set it up keeps every rank on the distributed history
       !! with the new t2 whole on the first rank (`slab_setup`), which is what a real shortage does
+      logical :: slab_no_donors = .false.
+      !! TEST HOOK: the slab form's setup lends nothing (`slab_enable(no_donors=.true.)`): its exchange buffers and a follower's
+      !! n1, bovp, sm1 and sm2 are allocations of their own, the paths of a rank that finds no idle array of the size
       integer :: refuse_iteration = 0
       !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
       !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank
@@ -912,7 +915,7 @@ contains
       failed = .false.
       why = ""
       if (opts%slab_free_cap > 0) call device_memory_set_cap(opts%slab_free_cap)
-      call work%upd%slab_enable(state%ints, ok)
+      call work%upd%slab_enable(state%ints, ok, no_donors=opts%slab_no_donors)
       if (opts%slab_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
       if (.not. ok) then
          failed = .true.

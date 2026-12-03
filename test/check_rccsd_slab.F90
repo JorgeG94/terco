@@ -29,7 +29,7 @@ module check_rccsd_slab_suite
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_axpy, rccsd_slab_step, &
                              rccsd_slab_step_max, rccsd_slab_denominator
-   use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_denominator_t2
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
@@ -148,7 +148,67 @@ contains
                  "this fails the compiler reassociates the reference expression)")
       if (allocated(error)) return
       call check(error, differs > 0, "the old order differs from it for some random inputs of 53 random bits")
+      if (allocated(error)) return
+      call check_update_kernel(error)
    end subroutine test_denominator
+
+   subroutine check_update_kernel(error)
+      !! The one-rank path's own denominator (trc_rccsd_update's `kernel_denominator_t2`, the one `step` runs, through its test
+      !! entry) against `rccsd_slab_denominator`, to the bit, on 53-random-bit energies and on the set where the old order
+      !! differs: the two copies of the expression cannot drift apart
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: NO = 3, NV = 4
+      real(dp) :: eo(NO), ev(NV), t2n(NO*NO*NV*NV), r(NV + NO), r2(NV + NO), want
+      real(dp) :: lo(2), lv(2), t2s(16), eps
+      integer :: i, j, a, b, t, nbad, nold
+
+      call random_number(r)
+      call random_number(r2)
+      eo = 4.0_dp*(r(1:NO) - 0.5_dp) + 2.0_dp**(-26)*(r2(1:NO) - 0.5_dp)
+      ev = 4.0_dp*(r(NO + 1:) - 0.5_dp) + 2.0_dp**(-26)*(r2(NO + 1:) - 0.5_dp)
+      t2n = 1.0_dp
+      call rccsd_update_denominator_t2(NO, NV, eo, ev, t2n)
+      nbad = 0
+      t = 0
+      do b = 1, NV
+         do a = 1, NV
+            do j = 1, NO
+               do i = 1, NO
+                  t = i + NO*(j - 1 + NO*(a - 1 + NV*(b - 1)))
+                  want = 1.0_dp/rccsd_slab_denominator(eo(i), eo(j), ev(a), ev(b))
+                  if (t2n(t) /= want) nbad = nbad + 1
+               end do
+            end do
+         end do
+      end do
+      call check(error, nbad == 0, "the update's denominator kernel equals rccsd_slab_denominator to the bit (random energies)")
+      if (allocated(error)) return
+      ! the set on which the two orders differ: e_i + e_j rounds to 1 + eps, e_a + e_b to 1, so the pair order gives eps and the
+      ! old one eps/2
+      eps = epsilon(1.0_dp)
+      lo = [1.0_dp, 0.75_dp*eps]
+      lv = [1.0_dp, 0.5_dp*eps]
+      t2s = 1.0_dp
+      call rccsd_update_denominator_t2(2, 2, lo, lv, t2s)
+      nbad = 0
+      nold = 0
+      t = 0
+      do b = 1, 2
+         do a = 1, 2
+            do j = 1, 2
+               do i = 1, 2
+                  t = t + 1
+                  if (t2s(t) /= 1.0_dp/rccsd_slab_denominator(lo(i), lo(j), lv(a), lv(b))) nbad = nbad + 1
+                  if (t2s(t) /= 1.0_dp/(((lo(i) + lo(j)) - lv(a)) - lv(b))) nold = nold + 1
+               end do
+            end do
+         end do
+      end do
+      call check(error, nbad == 0, "the update's denominator kernel equals rccsd_slab_denominator to the bit (the set where "// &
+                 "the old order differs)")
+      if (allocated(error)) return
+      call check(error, nold > 0, "the old order would have differed on that set (the check can tell the orders apart)")
+   end subroutine check_update_kernel
 
    subroutine test_slab_update(error)
       type(error_type), allocatable, intent(out) :: error

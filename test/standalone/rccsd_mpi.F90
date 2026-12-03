@@ -402,18 +402,21 @@ contains
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 10
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6], VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1]
+      integer, parameter :: NVAR = 11
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6, 6], &
+                            VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1, 1]
       logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false., &
-                                              .false.]
+                                              .false., .false.]
       !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
       !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
       !! distributed DIIS; 3 the first rank has; 4 every rank has just the memory for the whole vector (the setup of
       !! `dd%init` passes) and the segments' staging then does not fit on the ranks with the longest segments (the setup
       !! fails after `dd%init` succeeded: the fallback must release what it built, `dd_memory_case`); 5 the last rank has
       !! the memory for the distributed history and not for its slab of the new t2: every rank gives the slab form up
-      !! (`slab_amps` false) and keeps the distributed history, the new t2 whole on the first rank
-      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5]
+      !! (`slab_amps` false) and keeps the distributed history, the new t2 whole on the first rank; 6 every rank sets the slab
+      !! form up with no donors (`slab_no_donors`: its exchange buffers and a follower's n1, bovp, sm1, sm2 are its own
+      !! allocations), and the run must still equal one rank
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -441,6 +444,7 @@ contains
          opts%diis_host = VAR_HOST(k)
          opts%dd_free_cap = 0_int64
          opts%slab_free_cap = 0_int64
+         opts%slab_no_donors = VAR_ODD(k) == 6
          if (VAR_SIZE(k) == 12) then
             ! a history this long restarts on water when the iterations go on to a tight energy: stop after 30
             opts%conv_energy = 1.0e-15_dp
@@ -476,7 +480,7 @@ contains
                 state%result%diis_restarts == nint(one(4)) .and. &
                 abs(state%result%step_max - one(2)) <= 1.0e-12_dp .and. &
                 (state%result%diis_distributed .eqv. (comm%size() > 1 .and. VAR_SIZE(k) >= 2 .and. &
-                                                       (VAR_ODD(k) < 2 .or. VAR_ODD(k) == 5 .or. &
+                                                       (VAR_ODD(k) < 2 .or. VAR_ODD(k) >= 5 .or. &
                                                         (VAR_ODD(k) == 4 .and. .not. fallback)))) .and. &
                 (state%result%slab_amps .eqv. (state%result%diis_distributed .and. VAR_ODD(k) /= 5))
          good = all_ranks(comm, good)
@@ -726,26 +730,46 @@ contains
       end if
    end function slab_clean
 
-   function slab_holds(upd, no, nv, first, extra) result(good)
+   function slab_holds(upd, no, nv, naux, first, extra) result(good)
       !! After `slab_enable`: the slab has the size of the columns, each array that has a donor is not allocated and each that
       !! has none is (the lend is real, and nothing else is held), the first rank's pack1 is a slab. `extra` is the bytes held
-      !! besides the slab: a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent
+      !! besides the slab: a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent. It is
+      !! also required to equal the ledger of the module header of trc_rccsd_update (the sizes of exactly the arrays that
+      !! have no donor, from o, v, naux and the exchange buffers' lengths, not from what is allocated) and not to exceed the
+      !! most any rank could hold (every one of them allocated)
       type(trc_rccsd_update_t), intent(in) :: upd
       integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: naux
       logical, intent(in) :: first
       real(dp), intent(out) :: extra
       logical :: good
+      integer(int64) :: o3v, ovn, want, bound
 
       good = allocated(upd%t2s)
       if (good) good = size(upd%t2s, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
       good = good .and. (upd%exdonor(1) == 0 .eqv. allocated(upd%ex%sbuf)) .and. &
              (upd%exdonor(2) == 0 .eqv. allocated(upd%ex%rbuf))
+      o3v = int(no, int64)*no*no*nv
+      ovn = int(no, int64)*nv*naux
+      want = 0_int64
+      bound = upd%ex%sbuf_len + upd%ex%rbuf_len
+      if (upd%exdonor(1) == 0) want = want + upd%ex%sbuf_len
+      if (upd%exdonor(2) == 0) want = want + upd%ex%rbuf_len
+      if (.not. first) then
+         want = want + naux
+         bound = bound + naux + o3v + 2_int64*ovn + 2_int64*o3v
+         if (upd%donor(4) == 0) want = want + o3v
+         if (upd%sdonor(1) == 0) want = want + ovn
+         if (upd%sdonor(2) == 0) want = want + ovn
+         if (.not. upd%sm_alias) want = want + 2_int64*o3v
+      end if
       extra = 0.0_dp
       if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then
          good = good .and. allocated(upd%scr%pack1) .and. upd%pack1_cut
          if (good) good = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
+         good = good .and. nint(extra, int64) == 8_int64*want .and. nint(extra, int64) <= 8_int64*bound
          return
       end if
       good = good .and. (upd%donor(4) == 0 .eqv. allocated(upd%scr%lam)) .and. (upd%sdonor(1) == 0 .eqv. allocated(upd%scr%n1)) &
@@ -757,6 +781,7 @@ contains
       if (allocated(upd%scr%u)) extra = extra + 8.0_dp*size(upd%scr%u, kind=int64)
       if (allocated(upd%sm1)) extra = extra + 8.0_dp*size(upd%sm1, kind=int64)
       if (allocated(upd%sm2)) extra = extra + 8.0_dp*size(upd%sm2, kind=int64)
+      good = good .and. nint(extra, int64) == 8_int64*want .and. nint(extra, int64) <= 8_int64*bound
    end function slab_holds
 
    subroutine slab_update_case(comm, state, la, ok)
@@ -817,7 +842,7 @@ contains
          call upd%release()
          return
       end if
-      good = slab_holds(upd, no, nv, rank == 0, extra)
+      good = slab_holds(upd, no, nv, int(state%ints%naux, int64), rank == 0, extra)
       good = all_ranks(comm, good)
       call allreduce(comm, extra, op=MPI_MAX)
       if (rank == 0) print "(a,i0,a,i0,a,l1)", "rccsd_mpi: fail 2j, the slab form holds ", nint(extra, int64), " bytes besides the slab of ", &
@@ -826,6 +851,24 @@ contains
       call upd%slab_disable()
       good = all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, slab_disable frees every array slab_enable made and returns the donors: ", good
+      ok = ok .and. good
+      ! the same with no donors (the test hook): the exchange buffers, and a follower's n1, bovp, sm1, sm2 are allocated by this
+      ! rank (`alloc_ex_own`, `alloc_follower_slab`), held exactly as the ledger says, and `slab_disable` frees them
+      call upd%slab_enable(state%ints, enabled, no_donors=.true.)
+      good = all_ranks(comm, enabled)
+      if (good) then
+         good = all(upd%exdonor == 0) .and. allocated(upd%ex%sbuf) .and. allocated(upd%ex%rbuf) .and. .not. upd%sm_alias
+         if (rank /= 0) good = good .and. all(upd%sdonor == 0) .and. allocated(upd%sm1) .and. allocated(upd%sm2) .and. &
+                               allocated(upd%scr%n1) .and. allocated(upd%scr%bovp)
+         good = good .and. slab_holds(upd, no, nv, int(state%ints%naux, int64), rank == 0, extra)
+         good = all_ranks(comm, good)
+         call allreduce(comm, extra, op=MPI_MAX)
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2j, with no donors every exchange buffer and a follower's n1, bovp, sm1, sm2 &
+            &are its own, ", nint(extra, int64), " bytes besides the slab on the rank with the most, as the ledger says: ", good
+         call upd%slab_disable()
+         good = good .and. all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
+      end if
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, the no-donor slab form is enabled, held as the ledger says, and freed: ", good
       ok = ok .and. good
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
