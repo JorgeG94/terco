@@ -71,6 +71,7 @@ module rccsd_mpi_cases
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
    use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_share, only: rccsd_share_ranges
    use trc_rccsd_layout, only: trc_rccsd_layout_t
@@ -534,10 +535,10 @@ contains
    subroutine tiny_case(comm, ok)
       !! Water in STO-3G with the cc-pVDZ-RIFIT auxiliary basis (frozen core 1: o = 4, v = 2): fewer virtuals than the 2 N
       !! blocks of the layout from two ranks on, so some blocks are EMPTY, and from three ranks a rank owns NO column of
-      !! the new t2 (nb = 0: it still takes part in the reduce, the ring receive and the transpose, with nothing to hold).
+      !! the new t2 (nb = 0: it still takes part in the reduce and the transpose, with nothing to hold, and runs no ring rows).
       !! A full solve over the ranks against one rank (E_CCSD to TOL_ONE_RANK_E, the same iterations, the slab form used),
       !! then the slab iteration of `slab_update_case` on its converged state: bitwise pair-exact and the whole update's t2.
-      !! A ring send posted for a zero-width block, a transpose step that waits for a message nobody sends or an upper add
+      !! A ring-row window run for a rank without columns, a transpose step that waits for a message nobody sends or an upper add
       !! that reads past an empty slab fails or hangs here (ctest has a timeout).
       type(comm_t), intent(in) :: comm
       logical, intent(inout) :: ok
@@ -718,13 +719,14 @@ contains
    function slab_clean(upd, no, nv, first) result(clean)
       !! True when `upd` holds nothing of the slab form: no slab, no exchange buffer, nothing lent, on a follower none of the
       !! arrays `slab_enable` makes for it (lam, n1, bovp, u, sm1, sm2) and every array that could be lent back in the ladder
-      !! scratch and the staging; on the first rank its pack1 back at o^2 v^2
+      !! scratch and the staging, none of the ring rows' own work arrays; on the first rank its pack1 back at o^2 v^2
       type(trc_rccsd_update_t), intent(in) :: upd
       integer, intent(in) :: no, nv
       logical, intent(in) :: first
       logical :: clean
 
       clean = .not. allocated(upd%t2s) .and. .not. allocated(upd%ex%sbuf) .and. .not. allocated(upd%ex%rbuf) .and. &
+              .not. allocated(upd%rows_f1) .and. .not. allocated(upd%rows_p2) .and. .not. allocated(upd%rows_da) .and. &
               .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
               allocated(upd%ls%bt) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
@@ -752,7 +754,7 @@ contains
       logical, intent(in) :: first
       real(dp), intent(out) :: extra
       logical :: good
-      integer(int64) :: o3v, ovn, want
+      integer(int64) :: o3v, ovn, want, nf1, nr, np1, np2
 
       good = allocated(upd%t2s)
       if (good) good = size(upd%t2s, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
@@ -763,6 +765,17 @@ contains
       want = 0_int64
       if (upd%exdonor(1) == 0) want = want + upd%ex%sbuf_len
       if (upd%exdonor(2) == 0) want = want + upd%ex%rbuf_len
+      ! the ring rows' work arrays (`slab_window`): f1 lives in n1p, p2 in n1, da and xa in lad%h, each while it is large enough,
+      ! otherwise the rank owns it; the sizes are the work routine's own
+      nf1 = 0_int64
+      nr = 0_int64
+      np2 = 0_int64
+      if (upd%slab%ncol > 0) call rccsd_w_wring_rows_sizes(no, nv, int(naux), upd%slab%ncol, nf1, nr, np1, np2)
+      good = good .and. (nf1 > ovn .eqv. allocated(upd%rows_f1)) .and. (np2 > ovn .eqv. allocated(upd%rows_p2)) .and. &
+             (2*upd%slab%ncol > nv .eqv. allocated(upd%rows_da))
+      if (nf1 > ovn) want = want + nf1
+      if (np2 > ovn) want = want + np2
+      if (2*upd%slab%ncol > nv) want = want + 2_int64*nr
       if (.not. first) then
          want = want + naux
          if (upd%donor(4) == 0) want = want + o3v
@@ -771,6 +784,9 @@ contains
          if (.not. upd%sm_alias) want = want + 2_int64*o3v
       end if
       extra = 0.0_dp
+      if (allocated(upd%rows_f1)) extra = extra + 8.0_dp*size(upd%rows_f1, kind=int64)
+      if (allocated(upd%rows_p2)) extra = extra + 8.0_dp*size(upd%rows_p2, kind=int64)
+      if (allocated(upd%rows_da)) extra = extra + 8.0_dp*size(upd%rows_da, kind=int64)
       if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then
@@ -796,9 +812,9 @@ contains
       !! `follow` on the others), from the converged `state` of every rank: the ranks' slabs of the new t2, put together
       !! (the columns are disjoint, so the sum is exact), must be
       !!   - BITWISE pair-exact, t2n(i,j,a,b) == t2n(j,i,b,a), on every rank: the owner of b and the owner of a add the same
-      !!     two numbers (the ladder reduced onto its owners, the rings sent from rank 0, the transpose exchange);
+      !!     two numbers (the ladder reduced onto its owners, the ring rows each rank adds to its own S, the transpose exchange);
       !!   - the new t2 of the whole update on rank 0 (no communicator), and the new t1, to 1e-13.
-      !! A transpose that lost one off-diagonal block, a ring slab sent to the wrong owner, or a ladder column summed onto the
+      !! A transpose that lost one off-diagonal block, a ring row added at the wrong place of S, or a ladder column summed onto the
       !! wrong rank fails the first and the second.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_state_t), intent(inout) :: state
@@ -958,6 +974,92 @@ contains
       ok = ok .and. good
       call upd%release()
    end subroutine slab_update_case
+
+   subroutine slab_twice_case(comm, state, la, lend, ok)
+      !! TWO iterations in a row of the slab form from the same amplitudes, each compared with the whole update on rank 0 (no
+      !! communicator), as `slab_update_case` does for one. With `lend` false no rank lends an array, so a follower's scr%lq is
+      !! its OWN array: the slab window uses it as a work array and the next iteration's partial Foo, Fvv, Fov read it again
+      !! (`rccsd_inter_part`), so the second iteration is right only if lq was refilled from lov after the window. With `lend`
+      !! true lq is lent and refilled by `lend_front`. Tolerances as `slab_update_case`.
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_linalg_t), intent(inout) :: la
+      logical, intent(in) :: lend
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_update_t) :: upd, ref
+      type(trc_rccsd_amps_t) :: newamps, whole
+      type(trc_rccsd_ladder_options_t) :: lopts
+      integer, allocatable :: lo(:), hi(:)
+      real(dp), allocatable :: full(:, :, :, :), flat(:)
+      integer :: rank, n, no, nv, bl, it
+      logical :: good, enabled
+      real(dp) :: gap(2), gap1(2)
+
+      rank = comm%rank()
+      n = comm%size()
+      if (n < 2) return
+      no = state%ints%no
+      nv = state%ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      allocate (lo(n), hi(n))
+      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, lend=lend)
+      call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
+      call upd%set_share(comm, rank == 0, lo, hi)
+      call upd%slab_enable(state%ints, enabled)
+      good = all_ranks(comm, enabled)
+      if (.not. good) then
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j2, the slab form could not be enabled: ", good
+         ok = .false.
+         call upd%release()
+         return
+      end if
+      call upd%slab_commit()
+      gap = 0.0_dp
+      gap1 = 0.0_dp
+      if (rank == 0) then
+         call newamps%init(no, nv)
+         call ref%init(state%ints, lopts)
+         call whole%init(no, nv)
+         call ref%step(state%ints, state%amps, whole, la)
+         call whole%pull()
+      end if
+      good = .true.
+      allocate (full(no, no, nv, nv))
+      do it = 1, 2
+         if (rank == 0) then
+            call upd%step(state%ints, state%amps, newamps, la)
+         else
+            call upd%follow(state%ints, state%amps, la)
+         end if
+         good = good .and. .not. upd%agreed_stop .and. .not. upd%status%has_error()
+         full = 0.0_dp
+         !$acc update self(upd%t2s)
+         do bl = 1, upd%slab%ncol
+            full(:, :, :, upd%slab%global(bl)) = upd%t2s(:, :, :, bl)
+         end do
+         flat = reshape(full, [size(full)])
+         call rccsd_mpi_sum(comm, flat)
+         full = reshape(flat, shape(full))
+         if (rank == 0) then
+            call newamps%pull()
+            gap(it) = maxval(abs(full - whole%t2))
+            gap1(it) = maxval(abs(newamps%t1 - whole%t1))
+            good = good .and. gap(it) < 1.0e-13_dp .and. gap1(it) < 1.0e-13_dp
+         end if
+      end do
+      if (rank == 0) then
+         call whole%release()
+         call ref%release()
+         call newamps%release()
+      end if
+      good = all_ranks(comm, good)
+      call allreduce(comm, gap, op=MPI_MAX)
+      if (rank == 0) print "(a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, lend ", lend, &
+         ", ", n, " ranks: max |t2 - the whole update's| ", gap(1), " then ", gap(2), ", both within 1e-13: ", good
+      ok = ok .and. good
+      call upd%release()
+   end subroutine slab_twice_case
 
    subroutine dist_amps_case(comm, state, la, ok)
       !! The amplitudes of iteration 1 to the ranks that need them (`rccsd_dist_amps`), on the converged `state` of every rank:
@@ -1307,6 +1409,8 @@ contains
       call iteration_failure_case(comm, state, la, ok)
       call dist_amps_case(comm, state, la, ok)
       call slab_update_case(comm, state, la, ok)
+      call slab_twice_case(comm, state, la, .true., ok)
+      call slab_twice_case(comm, state, la, .false., ok)
       if (nranks > 1) then
          ! a (T) routine one rank asks for differently: all refuse
          topts%device_routine = merge(RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, rank == nranks - 1)

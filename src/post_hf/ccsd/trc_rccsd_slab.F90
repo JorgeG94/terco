@@ -19,11 +19,12 @@ module trc_rccsd_slab
    !!   rccsd_slab_integral_terms  S of the terms formed from the integrals and t1: the ovov base (1/2), terms A and B of the
    !!                              T2 equation
    !!   rccsd_slab_dressed_terms   added to S: the tau term of Woooo (1/2), the Lvv and Loo terms
-   !!   rccsd_slab_ring_terms      the slab of ANOTHER owner's columns from the three ring terms, for the first rank, which
-   !!                              holds W: it sends this slab to that owner, who adds it to its S
+   !!   rccsd_slab_ring_terms      the slab of any owner's columns from the three ring terms of a whole W (`rccsd_w_wring`):
+   !!                              the reference `rccsd_slab_ring_rows` is checked against; the update does not call it
    !!   rccsd_slab_ring_rows       ADDS to this rank's own S the ring terms of its own rows (the rows D and Wvovo of
    !!                              `rccsd_w_wring_rows`), the term of a row a at the transposed place S^T would have it:
-   !!                              no rank forms another's slab and no o^2 v^2 array exists
+   !!                              no rank forms another's slab and no o^2 v^2 array exists; the update calls it on every
+   !!                              rank, right after its terms and before its ladder passes (trc_rccsd_update, `slab_window`)
    !!   rccsd_slab_finish          (S + S^T)/D in place
    !!   rccsd_slab_step            the step new - old of the slab against the old t2's columns (the DIIS error), and its max
    !! Each routine takes the arrays it reads as arguments and the columns as a `trc_rccsd_dslab_t`, so a check runs the

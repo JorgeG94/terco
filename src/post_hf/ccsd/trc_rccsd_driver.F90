@@ -98,10 +98,10 @@ module trc_rccsd_driver
    !!          (`result%slab_amps`; trc_rccsd_update, SLABS, and trc_rccsd_slab): the new t2 is never whole on any rank. Every
    !!          rank forms S for its own last virtual index b (the base, terms A and B, Woooo's tau term, Lvv and Loo, after the
    !!          partial sums); the partial ladders, as packed upper triangles, are summed ONTO THEIR OWNERS instead of sent to
-   !!          rank 0; rank 0, which holds W, sends each owner its columns of the ring terms; the transpose exchange gives
-   !!          each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact. Rank 0 forms the three ring
-   !!          terms for every column once, before the agreement (while the others run their ladder passes), into `newamps%t2`,
-   !!          which it keeps as their buffer until step 4d; its pack1 shrinks to a slab. The slab form has its own setup and
+   !!          rank 0; every rank also forms the ring terms of the rows of ITS OWN virtuals, from the rows of D and Wvovo it
+   !!          computes for them (no o^2 v^2 array of W), and adds them to S before its ladder passes, so no ring term is sent;
+   !!          the transpose exchange gives each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact.
+   !!          Rank 0's pack1 shrinks to a slab. The slab form has its own setup and
    !!          agreement after the history's (`slab_setup`): a rank without the memory for it keeps the distributed history and
    !!          the unsplit new t2 on the first rank;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
