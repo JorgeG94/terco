@@ -26,6 +26,10 @@ module check_rccsd_triples_vblock_suite
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
+   use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
+   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole
+   use trc_rccsd_vvstore, only: rccsd_vvstore_open, rccsd_vvstore_scatter, rccsd_vvstore_sync
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_canonical
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
    use trc_scf_driver, only: trc_scf_result_t
@@ -46,12 +50,13 @@ module check_rccsd_triples_vblock_suite
                                        rccsd_triples_vblock_scratch_bytes, rccsd_triples_vblock_stage_tile, &
                                        rccsd_triples_vblock_stage_slice, rccsd_triples_vblock_stage_vmu, &
                                        rccsd_triples_vblock_update_host, rccsd_triples_vblock_run, &
-                                       trc_rccsd_triples_vblock_stats_t
+                                       trc_rccsd_triples_vblock_stats_t, trc_rccsd_triples_vblock_out_t, &
+                                       rccsd_triples_vblock_compute, rccsd_triples_vblock_run_scratch
    implicit none
    private
-   public :: collect_check_rccsd_triples_vblock
+   public :: collect_check_rccsd_triples_vblock, close_comm
 
-   integer, parameter :: NCASE = 4
+   integer, parameter :: NCASE = 5
    real(dp), parameter :: TOL_STAGE = 1.0e-12_dp  !! absolute, the staged arrays against explicit host sums
    real(dp), parameter :: TOL_PYSCF_FIXED = 1.0e-13_dp  !! as check_rccsd_triples_vtile
    real(dp), parameter :: TOL_PYSCF_CONV = 3.0e-12_dp   !! as check_rccsd_triples_vtile
@@ -60,6 +65,8 @@ module check_rccsd_triples_vblock_suite
    real(dp), parameter :: TOL_DEV_REL = 1.0e-13_dp      !! relative, for the random symmetric case, as check_rccsd_triples_vtile
 
    logical :: computed = .false.
+   logical :: comm_ready = .false.
+   type(comm_t) :: run_comm
    logical :: ok_case(NCASE, NMOL)
    character(len=2400) :: msg_case(NCASE, NMOL)
 
@@ -80,7 +87,10 @@ contains
                   new_unittest("h2o2: widths and blocks vs reference, pyscf and ijk per triple", h2), &
                   new_unittest("h2o2: converged and t1 = 0 vs pyscf", h3), &
                   new_unittest("h2o2: i = j = k triples and the unit energies", h4), &
-                  new_unittest("random symmetric integrals, nv = 40", random_symmetric) &
+                  new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
+                  new_unittest("random symmetric: resident, host-row, store and window routes, parts", routes_random), &
+                  new_unittest("water: resident, host-row and store routes, parts", water_routes), &
+                  new_unittest("h2o2: resident, host-row and store routes, parts", peroxide_routes) &
                   ]
    end subroutine collect_check_rccsd_triples_vblock
 
@@ -292,6 +302,14 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, 1, 2)
    end subroutine peroxide_staging
+   subroutine water_routes(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 1)
+   end subroutine water_routes
+   subroutine peroxide_routes(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 2)
+   end subroutine peroxide_routes
 
    subroutine run_case(error, ic, im)
       type(error_type), allocatable, intent(out) :: error
@@ -374,6 +392,7 @@ contains
       call width_case(im, state%ints, fixed, e_py_fixed)
       call converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
       call unit_case(im, state%ints, fixed)
+      call route_molecule(im, state)
       call no_t1%release()
       call fixed%release()
       call state%release()
@@ -604,6 +623,19 @@ contains
                   "); triple energies summed over the units, width 1 against width 2 "//to_string(worst_sum, "es9.2"))
    end subroutine unit_case
 
+   subroutine route_molecule(im, state)
+      !! Case 5: the routes and the parts on the converged amplitudes, to the tolerances of the file (the converged t2 is
+      !! symmetric to round-off, which the store route's panel layout relies on)
+      integer, intent(in) :: im
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      logical :: passed
+      character(len=1500) :: text
+
+      call route_case(state%ints, state%amps, [10, state%ints%nv], .false., passed, text)
+      call record(im, 5, passed, trim(MOL_LABEL(im))//": "//trim(text))
+   end subroutine route_molecule
+
    pure function rccsd_triples_vblock_count(nv, m) result(n)
       !! The units of tiles of width m
       integer, intent(in) :: nv, m
@@ -669,7 +701,7 @@ contains
       bytes_ok = .true.
       call la%init(1)
       do iw = 1, size(WIDTHS)
-         m = min(WIDTHS(iw), ints%nv)
+         m = min(widths(iw), ints%nv)
          o%virtual_tile = m
          o%occ_block = 2
          call ts%init(ints, o)
@@ -920,6 +952,340 @@ contains
       call amps%push()
    end subroutine random_problem
 
+   function ensure_comm() result(comm)
+      !! pic-mpi's world of this one process (the serial backend, or MPI started here)
+      type(comm_t) :: comm
+
+      if (.not. comm_ready) then
+         call pic_mpi_init()
+         run_comm = comm_world()
+         comm_ready = .true.
+      end if
+      comm = run_comm
+   end function ensure_comm
+
+   subroutine close_comm()
+      !! Ends what `ensure_comm` started
+      if (comm_ready) call pic_mpi_finalize()
+      comm_ready = .false.
+   end subroutine close_comm
+
+   function ieee_nan() result(x)
+      use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
+      real(dp) :: x
+      x = ieee_value(1.0_dp, ieee_quiet_nan)
+   end function ieee_nan
+
+   subroutine routes_random(error)
+      !! o = 3, nv = 14, widths 3 (a short last tile), 5 (a short last tile) and 14, blocks 2: the four routes bitwise equal
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      integer(int64) :: seed
+      logical :: passed
+      character(len=1500) :: text
+
+      seed = 20240417_int64
+      call random_problem(3, 14, seed, ints, amps)
+      call route_case(ints, amps, [3, 5, 14], .true., passed, text)
+      call amps%release()
+      call ints%release()
+      call check(error, passed, "random symmetric o = 3, nv = 14: "//trim(text))
+   end subroutine routes_random
+
+   pure subroutine replay_bytes(no, nv, naux, m, u1, u2, panel, oov, rows)
+      !! The bytes of t2 panels, of ooov rows and of (vv|P) rows the units u1..u2 stage, written down from the roles of the
+      !! tiles alone: slot r of the three holds the tile of role r of the unit before it, restaged when the tile changes
+      integer, intent(in) :: no, nv, naux, m, u1, u2
+      integer(int64), intent(out) :: panel, oov, rows
+
+      integer, allocatable :: units(:, :)
+      integer :: held(3), role_tile(3), u, j, k, nr, mx
+      logical :: seen
+
+      call rccsd_triples_vblock_units(nv, m, units)
+      held = 0
+      panel = 0
+      oov = 0
+      rows = 0
+      do u = u1, min(u2, size(units, 2))
+         nr = 0
+         do j = 1, 3
+            seen = .false.
+            do k = 1, nr
+               if (role_tile(k) == units(j, u)) seen = .true.
+            end do
+            if (.not. seen) then
+               nr = nr + 1
+               role_tile(nr) = units(j, u)
+            end if
+         end do
+         do j = 1, nr
+            if (held(j) /= role_tile(j)) then
+               held(j) = role_tile(j)
+               mx = rccsd_triples_vblock_tile_size(nv, m, role_tile(j))
+               panel = panel + 8_int64*nv*mx*no*no
+               oov = oov + 8_int64*no*no*no*mx
+               rows = rows + 8_int64*nv*mx*naux
+            end if
+         end do
+      end do
+   end subroutine replay_bytes
+
+   subroutine route_case(ints, amps, widths, strict, passed, text)
+      !! The four routes of the one-part routine on one problem and 3 tile widths, then the parts:
+      !!   1 resident (device t2, ooov, b_vv)  2 host rows ((vv|P) a private host array, off the device)
+      !!   3 store (t2 from the amplitude store, ooov rows from the host; t2 absent, (ov|ov) NaN, ooov and (vv|P) off the device)
+      !!   4 store and the rows from the node's (vv|P) window, with no private b_vv
+      !! E(T) and every unit energy of 2, 3, 4 against 1 (bitwise when `strict`: the data and the GEMM shapes are the same;
+      !! else to the tolerances of the file, bitwise or not reported), the plan bytes against the arrays of each route, a budget
+      !! one byte short refused naming the plan, the bytes read from the store and sent against the roles of the tiles, and for
+      !! 2, 3 parts the unit vectors summing BITWISE to the one-part matrix and E(T) of the sum bitwise, also on one scratch
+      !! reused for the parts with its caches poisoned between them
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      integer, intent(in) :: widths(:)
+      logical, intent(in) :: strict
+      logical, intent(out) :: passed
+      character(len=*), intent(out) :: text
+
+      integer, parameter :: NR = 4
+      integer, parameter :: PARTS(3) = [2, 3, 5]
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_out_t), allocatable :: res(:, :)
+      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_amps_t) :: t1_only
+      type(comm_t) :: comm
+      real(dp), allocatable :: ovov_keep(:, :, :, :)
+      real(dp) :: worst_e, worst_u, nan
+      integer :: ir, iw, nw, no, nv, naux
+      logical :: ok_plan, ok_bytes, ok_parts, ok_scratch, ok_close, bitwise, filled, opened
+      character(len=300) :: reason
+
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      nan = ieee_nan()
+      comm = ensure_comm()
+      worst_e = 0.0_dp
+      worst_u = 0.0_dp
+      ok_plan = .true.
+      ok_bytes = .true.
+      ok_parts = .true.
+      ok_scratch = .true.
+      ok_close = .true.
+      bitwise = .true.
+      nw = size(widths)
+      allocate (res(nw, NR))
+      allocate (ovov_keep(no, nv, no, nv))
+      ovov_keep = ints%ovov
+      call t1_only%init(no, nv, t1_only=.true.)
+      t1_only%t1 = amps%t1
+      call t1_only%push()
+      do ir = 1, NR
+         if (ir == 2) call ints%unmap_vv()
+         if (ir == 3) then
+            ! what the store route must not read on the device: t2 (absent), ooov and (vv|P) (off the device), (ov|ov) (NaN)
+            ints%ovov = nan
+            !$acc update device(ints%ovov)
+            call ints%unmap_oo()
+            call rccsd_t2store_open(store, comm, no, nv, reason)
+            opened = len_trim(reason) == 0
+            call rccsd_t2store_fill_from_whole(store, amps%t2, filled)
+            ok_close = ok_close .and. opened .and. filled
+         end if
+         if (ir == 4) then
+            call rccsd_vvstore_open(ints%vv_store, comm, nv, naux)
+            call rccsd_vvstore_scatter(ints%vv_store, nv, 1, 1, naux, ints%b_vv)
+            call rccsd_vvstore_sync(ints%vv_store)
+            deallocate (ints%b_vv)
+         end if
+         do iw = 1, nw
+            o = trc_rccsd_triples_vblock_options_t()
+            o%virtual_tile = widths(iw)
+            o%occ_block = 2
+            call route_run(ints, amps, t1_only, store, ir, o, res(iw, ir))
+            call route_plan(ints, ir >= 3, o, ok_plan)
+            call route_bytes(ir, widths(iw), no, nv, naux, 1, huge(1), res(iw, ir), ok_bytes)
+            if (ir > 1) then
+               call route_diff(res(iw, ir), res(iw, 1), worst_e, worst_u, bitwise)
+            end if
+            call route_parts(ints, amps, t1_only, store, ir, o, res(iw, ir), PARTS, ok_parts, ok_scratch)
+         end do
+      end do
+      call rccsd_t2store_close(store)
+      ints%ovov = ovov_keep
+      !$acc update device(ints%ovov)
+      call t1_only%release()
+      if (strict) then
+         passed = bitwise
+      else
+         passed = worst_e < TOL_IJK_REF .and. worst_u < TOL_IJK_TRIPLE
+      end if
+      passed = passed .and. ok_plan .and. ok_bytes .and. ok_parts .and. ok_scratch .and. ok_close
+      text = "widths "//to_string(widths(1))//" ... "//to_string(widths(nw))//", blocks 2; routes 2 (host rows), 3 (store, t2 absent, ooov and (vv|P) off the device, (ov|ov) NaN) "// &
+             "and 4 (store and window rows) against the resident one: E(T) "//to_string(worst_e, "es9.2")//", unit energies "// &
+             to_string(worst_u, "es9.2")//", bitwise "//yn(bitwise)//" (required "//yn(strict)//"); plan bytes are the arrays "// &
+             "and a short budget names them "//yn(ok_plan)//"; bytes read from the store and sent are those of the tile roles "// &
+             yn(ok_bytes)//"; parts 2, 3, 5 sum bitwise to the one-part units and E(T) "//yn(ok_parts)//"; parts on one "// &
+             "poisoned scratch "//yn(ok_scratch)//"; the stores opened and filled "//yn(ok_close)
+   end subroutine route_case
+
+   subroutine route_run(ints, amps, t1_only, store, ir, o, out)
+      !! One part of the routine by the route ir (1, 2 resident or host rows from `amps`; 3, 4 from the store with t1 only)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps, t1_only
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: ir
+      type(trc_rccsd_triples_vblock_options_t), intent(in) :: o
+      type(trc_rccsd_triples_vblock_out_t), intent(inout) :: out
+
+      type(error_t) :: status
+      real(dp) :: e
+
+      if (ir >= 3) then
+         call rccsd_triples_vblock_compute(ints, t1_only, e, status, o, out, store)
+      else
+         call rccsd_triples_vblock_compute(ints, amps, e, status, o, out)
+      end if
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      out%e_t = e
+   end subroutine route_run
+
+   subroutine route_plan(ints, fed, o, ok)
+      !! The scratch holds the plan's bytes and one byte less budget refuses naming them
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical, intent(in) :: fed
+      type(trc_rccsd_triples_vblock_options_t), intent(in) :: o
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_triples_vblock_options_t) :: oo
+      type(trc_rccsd_triples_vblock_scratch_t) :: ts
+      integer(int64) :: plan
+      integer :: m
+
+      oo = o
+      oo%store_fed = fed
+      m = min(o%virtual_tile, ints%nv)
+      plan = rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, m, o%occ_block, fed)
+      call ts%init(ints, oo)
+      if (ts%status%has_error()) error stop "check_rccsd_triples_vblock: "//ts%status%get_message()
+      ok = ok .and. ts%bytes == plan .and. rccsd_triples_vblock_scratch_bytes(ts) == plan
+      ok = ok .and. ((plan > rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, m, o%occ_block)) .eqv. fed)
+      call ts%release()
+      oo%budget_bytes = plan - 1
+      call ts%init(ints, oo)
+      ok = ok .and. ts%status%has_error() .and. index(ts%status%get_message(), to_string(plan)) > 0 .and. &
+           ts%bytes == 0 .and. .not. allocated(ts%q)
+      call ts%release()
+   end subroutine route_plan
+
+   subroutine route_bytes(ir, m, no, nv, naux, u1, u2, out, ok)
+      !! Bytes read from the store, gathered on the host and sent, against the tiles each route stages
+      integer, intent(in) :: ir, m, no, nv, naux, u1, u2
+      type(trc_rccsd_triples_vblock_out_t), intent(in) :: out
+      logical, intent(inout) :: ok
+
+      integer(int64) :: panel, oov, rows, sent_want, store_want, rows_want
+
+      call replay_bytes(no, nv, naux, min(m, nv), u1, u2, panel, oov, rows)
+      store_want = merge(panel, 0_int64, ir >= 3)
+      rows_want = merge(rows, 0_int64, ir /= 1)
+      sent_want = merge(panel + oov, 0_int64, ir >= 3) + rows_want
+      ok = ok .and. out%stats%bytes_store == store_want .and. out%stats%bytes_rows == rows_want .and. &
+           out%stats%bytes_sent == sent_want
+      ok = ok .and. (out%stats%store_fed .eqv. (ir >= 3)) .and. (out%stats%rows_host .eqv. (ir /= 1))
+   end subroutine route_bytes
+
+   subroutine route_diff(res, ref, worst_e, worst_u, bitwise)
+      !! The largest differences of E(T) and of the unit energies from the reference route
+      type(trc_rccsd_triples_vblock_out_t), intent(in) :: res, ref
+      real(dp), intent(inout) :: worst_e, worst_u
+      logical, intent(inout) :: bitwise
+
+      worst_e = max(worst_e, abs(res%e_t - ref%e_t))
+      worst_u = max(worst_u, maxval(abs(res%unit_energies - ref%unit_energies)))
+      bitwise = bitwise .and. res%e_t == ref%e_t .and. all(res%unit_energies == ref%unit_energies)
+   end subroutine route_diff
+
+   subroutine route_parts(ints, amps, t1_only, store, ir, o, whole, parts, ok_parts, ok_scratch)
+      !! For each number of parts: the parts' unit matrices add up bitwise to the one-part matrix, E(T) of the sum is the
+      !! one-part E(T) bitwise, and the bytes the parts stage add up to their own ranges'. Then the same on one scratch reused
+      !! for the parts, whose cached arrays are overwritten with NaN between runs
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps, t1_only
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: ir, parts(:)
+      type(trc_rccsd_triples_vblock_options_t), intent(in) :: o
+      type(trc_rccsd_triples_vblock_out_t), intent(in) :: whole
+      logical, intent(inout) :: ok_parts, ok_scratch
+
+      type(trc_rccsd_triples_vblock_options_t) :: op
+      type(trc_rccsd_triples_vblock_out_t) :: part
+      type(trc_rccsd_triples_vblock_scratch_t) :: ts
+      type(trc_linalg_t) :: la
+      type(error_t) :: status
+      real(dp), allocatable :: total(:, :)
+      real(dp) :: e, e_sum, nan
+      integer, allocatable :: first(:), last(:)
+      real(dp), allocatable :: load(:)
+      integer :: ip, p, np
+      logical :: bytes_ok
+
+      nan = ieee_nan()
+      do ip = 1, size(parts)
+         np = parts(ip)
+         allocate (total(size(whole%unit_energies, 1), size(whole%unit_energies, 2)))
+         total = 0.0_dp
+         call rccsd_triples_vblock_deal(ints%nv, min(o%virtual_tile, ints%nv), np, first, last, load)
+         bytes_ok = .true.
+         do p = 1, np
+            op = o
+            op%parts = np
+            op%part = p
+            call route_run(ints, amps, t1_only, store, ir, op, part)
+            total = total + part%unit_energies
+            call route_bytes(ir, o%virtual_tile, ints%no, ints%nv, ints%naux, first(p), last(p), part, bytes_ok)
+         end do
+         call rccsd_triples_vtile_canonical(ints%no, total, e_sum)
+         ok_parts = ok_parts .and. bytes_ok .and. all(total == whole%unit_energies) .and. e_sum == whole%e_t
+         deallocate (total)
+         ! one scratch for all parts: its cached tiles and slices are poisoned between them, so a range that trusted what
+         ! the last one left would read NaN
+         call la%init(1)
+         allocate (total(size(whole%unit_energies, 1), size(whole%unit_energies, 2)))
+         total = 0.0_dp
+         op = o
+         op%store_fed = ir >= 3
+         op%parts = np
+         op%part = 1
+         call ts%init(ints, op)
+         if (ts%status%has_error()) error stop "check_rccsd_triples_vblock: "//ts%status%get_message()
+         do p = 1, np
+            call ts%select_part(np, p)
+            if (ir >= 3) then
+               call rccsd_triples_vblock_run_scratch(ints, t1_only, ts, la, e, status, part, store)
+            else
+               call rccsd_triples_vblock_run_scratch(ints, amps, ts, la, e, status, part)
+            end if
+            if (status%has_error()) then
+               ok_scratch = .false.
+               exit
+            end if
+            total = total + part%unit_energies
+            ts%sl = nan
+            ts%bp = nan
+            ts%rows = nan
+            !$acc update device(ts%sl, ts%bp, ts%rows)
+         end do
+         ok_scratch = ok_scratch .and. all(total == whole%unit_energies)
+         call ts%release()
+         call la%release()
+         deallocate (total)
+      end do
+   end subroutine route_parts
+
    function lcg(seed) result(x)
       !! A deterministic number in (-1, 1)
       integer(int64), intent(inout) :: seed
@@ -933,11 +1299,12 @@ end module check_rccsd_triples_vblock_suite
 program check_rccsd_triples_vblock
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite
-   use check_rccsd_triples_vblock_suite, only: collect_check_rccsd_triples_vblock
+   use check_rccsd_triples_vblock_suite, only: collect_check_rccsd_triples_vblock, close_comm
    implicit none
    integer :: stat
    stat = 0
    call run_testsuite(collect_check_rccsd_triples_vblock, error_unit, stat, parallel=.false.)
+   call close_comm()
    if (stat > 0) then
       write (error_unit, "(i0, a)") stat, " test(s) failed"
       error stop 1
