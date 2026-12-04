@@ -1236,7 +1236,8 @@ contains
       !! of this module. No `x%name` appears in any of them.
       !! ---------------------------------------------------------------------
       !! lov(k,c,l,dl) = 2 ovov(k,c,l,d) - ovov(k,d,l,c), d the virtual of the slab's column dl (f1, c1, f2: the slab's
-      !! first block's first virtual and width and the second's first virtual; every virtual for c1 = nv)
+      !! first block's first virtual and width and the second's first virtual; every virtual for c1 = nv). Only ovov's last-index
+      !! columns d are read: ovov(k,d,l,c) as ovov(l,c,k,d)
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
       real(dp), intent(out) :: lov(no*nv*no*ncol)
@@ -1421,7 +1422,9 @@ contains
    end function slab_column
 
    pure function lov_item(t, no, nv, f1, c1, f2, ovov) result(v)
-      !! L(k,c,l,d) for the slab's column dl, at position t of (no, nv, no, ncol)
+      !! L(k,c,l,d) for the slab's column dl, at position t of (no, nv, no, ncol); ovov(k,d,l,c) is read as ovov(l,c,k,d)
+      !! ((kd|lc) = (lc|kd)), a column of the last index, the slab's own. Always, the whole scratch too: the ranks' partial
+      !! sums and the whole one then read the same elements (the energy's partials are bitwise the whole array)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
@@ -1431,7 +1434,7 @@ contains
 
       call split4(t, no, nv, no, k, c, l, dl)
       d = slab_virtual(dl, f1, c1, f2)
-      v = 2.0_dp*ovov(k, c, l, d) - ovov(k, d, l, c)
+      v = 2.0_dp*ovov(k, c, l, d) - ovov(l, c, k, d)
    end function lov_item
 
    pure function tau_item(t, no, nv, t1, t2) result(v)

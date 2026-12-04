@@ -10,7 +10,7 @@ module check_rccsd_vv_rows_suite
    !!     the sum of the whole-b_vv partials to 1e-13
    !!      and, with every column of tau outside the rank's slab (its last index) overwritten by 1e30, the same sums: the
    !!      (kd|ac) tau term (`kernel_pack_ycomb_rows`) and the lam tau term (`kernel_pack_taur`) read tau in the slab's own
-   !!      last-index columns only, through the pair symmetry of tau (item C2 of the large-scale plan)
+   !!      last-index columns only, through the pair symmetry of tau
    !!   4 the b_vv terms of Lvv (`rccsd_inter_lvv_part`) summed over the ranks plus Fvv equal `rccsd_inter_lvv`'s Lvv to 1e-13,
    !!     and N1 of the rows (`rccsd_inter_n1_rows`) equals N1 of the whole b_vv on the columns of the rank's slab
    !!
@@ -52,6 +52,7 @@ contains
                   new_unittest("the rows of D and Wvovo from the rows equal those from the whole b_vv", test_w_rows), &
                   new_unittest("the T1 partials from the rows sum to those from the whole b_vv", test_t1), &
                   new_unittest("the T1 partials from the rows read only tau's own columns", test_t1_own_slab), &
+                  new_unittest("the T1 partials from the rows refuse a tau without the pair symmetry", test_t1_needs_symmetry), &
                   new_unittest("the Lvv partials from the rows plus Fvv are Lvv, and N1 of the slab's columns", test_lvv) &
                   ]
    end subroutine collect_check_rccsd_vv_rows
@@ -351,6 +352,46 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_t1_own_slab
+
+   subroutine test_t1_needs_symmetry(error)
+      !! The T1 partials from the raw rows read tau through its pair symmetry, so an update told its tau is not symmetric refuses
+      !! them with a status and adds nothing
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_ladder_options_t) :: lopts
+      real(dp), allocatable :: t1new(:)
+      integer :: stat
+      logical :: refused, untouched, accepted
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      lopts%form = RCCSD_LADDER_HALF
+      allocate (t1new(ints%no*ints%nv))
+      !$acc enter data create(t1new)
+      call upd%init(ints, lopts, follower=.true., split=trc_rccsd_split_t(2, 1), lend=.false.)
+      call rccsd_inter_build_tau(ints, amps, upd%inter, upd%scr)
+      call rccsd_ints_keep_rows(ints, upd%slab, upd%vv_rows, stat)
+      t1new = 7.0_dp
+      !$acc update device(t1new)
+      upd%tau_symmetric = .false.
+      call upd%scr%status%clear()
+      call rccsd_update_t1_partial(upd, ints, t1new, la)
+      refused = upd%scr%status%has_error()
+      !$acc update self(t1new)
+      untouched = all(t1new == 7.0_dp)
+      upd%tau_symmetric = .true.
+      call upd%scr%status%clear()
+      call rccsd_update_t1_partial(upd, ints, t1new, la)
+      accepted = .not. upd%scr%status%has_error()
+      !$acc exit data delete(t1new)
+      call check(error, stat == 0 .and. refused .and. untouched .and. accepted, "rows with tau_symmetric false are refused and "// &
+                 "change nothing; with it true they run")
+      call upd%release()
+      call amps%release()
+      call ints%release()
+   end subroutine test_t1_needs_symmetry
 
    subroutine test_lvv(error)
       type(error_type), allocatable, intent(out) :: error

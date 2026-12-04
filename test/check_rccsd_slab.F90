@@ -15,7 +15,7 @@ module check_rccsd_slab_suite
    !!     not for every input
    !!   3 `rccsd_slab_step` (the old t2's OWN columns), `rccsd_slab_step_whole` (the whole old t2, every column outside the slab
    !!     overwritten by 1e30) and `rccsd_slab_step_max`: the step of a slab and its maximum, against loops
-   !!   4 the OWN-SLAB READERS (item C2 of the large-scale plan): `rccsd_slab_integral_terms` (the base, term A with oovv read at
+   !!   4 the OWN-SLAB READERS (each rank reads its own last-index columns only): `rccsd_slab_integral_terms` (the base, term A with oovv read at
    !!     (k,i,c,b), term B formed at the transposed place from ovov(k,c,j,b) and ooov(i,k,j,b)) with ovov, oovv, ooov and t2
    !!     overwritten by 1e30 outside the rank's last-index columns, against host loops of the update's whole terms
    !!     (S(i,j,a,b) = base + A(i,j,a,b) + B(j,i,b,a): term B is what the update adds at (j,i,b,a), and only S + S^T is used);
@@ -262,8 +262,8 @@ contains
             if (nb == 0) cycle
             allocate (s(no, no, nv, nb), c(no, no, nv, nb))
             ! the work arrays: the ring packs are (o v)^2, the others a slab or o^3 v
-            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv), wk%sm2(no*no*no*nv))
-            !$acc enter data create(s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv))
+            !$acc enter data create(s, c, wk%w1, wk%w2, wk%w3, wk%sm1)
             call rccsd_slab_integral_terms(ints, amps, ref%scr%n1, sl, wk, la, s)
             call rccsd_slab_dressed_terms(amps, ref%inter, ref%w%woooo, sl, wk, la, s)
             call rccsd_slab_ring_terms(ref%w, amps%t2, sl, wk, la, c)
@@ -288,8 +288,8 @@ contains
                end do
                sfull(:, :, :, b) = s(:, :, :, bl)
             end do
-            !$acc exit data delete(s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
-            deallocate (s, c, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            !$acc exit data delete(s, c, wk%w1, wk%w2, wk%w3, wk%sm1)
+            deallocate (s, c, wk%w1, wk%w2, wk%w3, wk%sm1)
          end do
          ! each rank's S + S^T, over the denominator
          tfull = 0.0_dp
@@ -514,18 +514,18 @@ contains
             nb = sl%ncol
             if (nb == 0) cycle
             allocate (s(no, no, nv, nb))
-            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv), wk%sm2(no*no*no*nv))
+            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv))
             s = 0.0_dp
             call poison_columns(sl, ints%ovov)
             call poison_columns(sl, ints%oovv)
             call poison_columns(sl, ints%ooov)
             call poison_columns(sl, amps%t2)
             !$acc update device(ints%ovov, ints%oovv, ints%ooov, amps%t2)
-            !$acc enter data copyin(s) create(wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            !$acc enter data copyin(s) create(wk%w1, wk%w2, wk%w3, wk%sm1)
             call rccsd_slab_integral_terms(ints, amps, n1, sl, wk, la, s)
             !$acc update self(s)
-            !$acc exit data delete(s, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
-            deallocate (wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            !$acc exit data delete(s, wk%w1, wk%w2, wk%w3, wk%sm1)
+            deallocate (wk%w1, wk%w2, wk%w3, wk%sm1)
             ints%ovov = ovov0
             ints%oovv = oovv0
             ints%ooov = ooov0

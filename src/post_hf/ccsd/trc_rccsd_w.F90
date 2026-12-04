@@ -842,8 +842,8 @@ contains
       !! of one batch only. Work arrays `wk` (sizes: `rccsd_w_wring_rows_sizes`), `da`, `xa` are on the device, mapped by the
       !! caller. A refusal (sizes, unbuilt blocks, a slab outside 1 .. v) sets `wk%status` and writes nothing.
       !! OWN-SLAB READS (the pair symmetries t2(i,l,a,d) = t2(l,i,d,a) and oovv(k,i,a,c) = oovv(k,i,c,a)): the vovo base reads
-      !! oovv, the voov base ovov and the b packs t2 only in the last-index columns a of the slab. NOT own-slab, and left
-      !! as they were: `amplitude_rows` packs L (`kernel_pack_l_rows`) and a2 (`kernel_pack_a2_rows`) from ovov(:,:,:,c) for
+      !! oovv, the voov base ovov and the b packs t2 only in the last-index columns a of the slab. NOT own-slab:
+      !! `amplitude_rows` packs L (`kernel_pack_l_rows`) and a2 (`kernel_pack_a2_rows`) from ovov(:,:,:,c) for
       !! EVERY c while it sweeps the inner virtual d: ovov(l,d,k,c), ovov(l,c,k,d), so ovov is read whole there.
       !! With `vv_rows` (the slab's raw rows of b_vv, v ncol by naux, `rccsd_ints_keep_rows`, on the device) the two stages read
       !! those and `ints%b_vv` is not touched (and need not exist); without it they read the whole b_vv as before.

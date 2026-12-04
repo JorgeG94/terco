@@ -29,7 +29,8 @@ module check_rccsd_ring_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t
-   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows, rccsd_slab_ring_rows_panel, trc_rccsd_panel_t
+   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows, &
+                             rccsd_slab_ring_rows_panel, trc_rccsd_panel_t
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, &
                           trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf

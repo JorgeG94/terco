@@ -469,7 +469,7 @@ contains
       !! fails after `dd%init` succeeded: the fallback must release what it built, `dd_memory_case`); 5 the last rank has
       !! the memory for the distributed history and not for its slab of the new t2: every rank gives the slab form up
       !! (`slab_amps` false) and keeps the distributed history, the new t2 whole on the first rank; 6 every rank sets the slab
-      !! form up with no donors (`slab_no_donors`: its exchange buffers and a follower's n1, bovp, sm1, sm2 are its own
+      !! form up with no donors (`slab_no_donors`: its exchange buffers and a follower's n1, bovp, sm1 are its own
       !! allocations), and the run must still equal one rank; 7 the FIRST rank has not the memory for its slab: it was made without
       !! W and the whole new t2 (`defer_whole`), every rank gives the slab form up, and the first rank builds them
       !! (`lead_whole`, `whole_enable`) and runs the unsplit update with the distributed history, equal to one rank
@@ -770,7 +770,7 @@ contains
 
    function slab_clean(upd, no, nv, first) result(clean)
       !! True when `upd` holds nothing of the slab form: no slab, no exchange buffer, nothing lent, on a follower none of the
-      !! arrays `slab_enable` makes for it (lam, n1, bovp, u, sm1, sm2) and every array that could be lent back in the ladder
+      !! arrays `slab_enable` makes for it (lam, n1, bovp, u, sm1) and every array that could be lent back in the ladder
       !! scratch and the staging, none of the ring rows' own work arrays; on the first rank its pack1 back at o^2 v^2. A first
       !! rank made with `defer_whole` (`upd%whole` false) holds no W scratch and nothing of Wvoov and Wvovo, keeps its own taut and
       !! lq, and its pack1 is a slab from the start (and `slab_disable` leaves it so)
@@ -784,6 +784,10 @@ contains
               .not. allocated(upd%vv_rows) .and. .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
               allocated(upd%ls%ctile) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
+      ! the first rank's o^3 v work arrays are back at their size
+      if (first) clean = clean .and. .not. upd%sm_cut .and. allocated(upd%sm1) .and. allocated(upd%sm2)
+      if (first .and. clean) clean = size(upd%sm1, kind=int64) == int(no, int64)**3*nv .and. &
+                                     size(upd%sm2, kind=int64) == int(no, int64)**3*nv
       if (first .and. .not. upd%whole) then
          clean = clean .and. allocated(upd%scr%pack1) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%ws%b2) .and. &
                  .not. allocated(upd%ws%r) .and. .not. allocated(upd%ws%f1) .and. .not. allocated(upd%w%wvoov) .and. &
@@ -806,7 +810,7 @@ contains
    function slab_holds(upd, no, nv, naux, first, extra) result(good)
       !! After `slab_enable`: the slab has the size of the columns, each array that has a donor is not allocated and each that
       !! has none is (the lend is real, and nothing else is held), the first rank's pack1 is a slab. `extra` is the bytes held
-      !! besides the slab: the raw rows of b_vv (`vv_rows`, v ncol naux on every rank with columns), a follower's own lam, n1, bovp, u, sm1, sm2 and exchange buffers that no idle array lent. It is
+      !! besides the slab: the raw rows of b_vv (`vv_rows`, v ncol naux on every rank with columns), a follower's own lam, n1, bovp, u, sm1 and exchange buffers that no idle array lent. It is
       !! also required to equal the ledger of the module header of trc_rccsd_update (the sizes of exactly the arrays that
       !! have no donor, from o, v, naux and the exchange buffers' lengths, not from what is allocated) and not to exceed the
       !! most any rank could hold (every one of them allocated)
@@ -847,7 +851,7 @@ contains
          if (upd%donor(4) == 0) want = want + o3v
          if (upd%sdonor(1) == 0) want = want + ovn
          if (upd%sdonor(2) == 0) want = want + ovn
-         if (.not. upd%sm_alias) want = want + 2_int64*o3v
+         if (.not. upd%sm_alias) want = want + int(no, int64)*no*no*upd%slab%ncol
       end if
       extra = 0.0_dp
       if (allocated(upd%rows_f1)) extra = extra + 8.0_dp*size(upd%rows_f1, kind=int64)
@@ -858,6 +862,9 @@ contains
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then
          ! pack1 is a slab either way: cut by `slab_enable` (whole), or made one by `init` (deferred, nothing to cut)
+         ! sm2 is gone and sm1 is o^3 ncol (the slab terms' work arrays)
+         good = good .and. upd%sm_cut .and. allocated(upd%sm1) .and. .not. allocated(upd%sm2)
+         if (good) good = size(upd%sm1, kind=int64) == int(no, int64)**3*max(upd%slab%ncol, 1)
          good = good .and. allocated(upd%scr%pack1) .and. (upd%pack1_cut .eqv. upd%whole)
          if (good) good = size(upd%scr%pack1, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol
          good = good .and. nint(extra, int64) == 8_int64*want
@@ -865,13 +872,12 @@ contains
       end if
       good = good .and. (upd%donor(4) == 0 .eqv. allocated(upd%scr%lam)) .and. (upd%sdonor(1) == 0 .eqv. allocated(upd%scr%n1)) &
              .and. (upd%sdonor(2) == 0 .eqv. allocated(upd%scr%bovp)) .and. allocated(upd%scr%u) .and. &
-             (upd%sm_alias .eqv. .not. allocated(upd%sm1)) .and. (upd%sm_alias .eqv. .not. allocated(upd%sm2))
+             (upd%sm_alias .eqv. .not. allocated(upd%sm1)) .and. .not. allocated(upd%sm2)
       if (allocated(upd%scr%lam)) extra = extra + 8.0_dp*size(upd%scr%lam, kind=int64)
       if (allocated(upd%scr%n1)) extra = extra + 8.0_dp*size(upd%scr%n1, kind=int64)
       if (allocated(upd%scr%bovp)) extra = extra + 8.0_dp*size(upd%scr%bovp, kind=int64)
       if (allocated(upd%scr%u)) extra = extra + 8.0_dp*size(upd%scr%u, kind=int64)
       if (allocated(upd%sm1)) extra = extra + 8.0_dp*size(upd%sm1, kind=int64)
-      if (allocated(upd%sm2)) extra = extra + 8.0_dp*size(upd%sm2, kind=int64)
       good = good .and. nint(extra, int64) == 8_int64*want
    end function slab_holds
 
@@ -927,7 +933,7 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, a rank without the memory for its slabs refuses, nothing is left allocated: ", good
       ok = ok .and. good
       ! enabled on every rank: a follower holds the one slab of its own and what has no donor; `slab_disable` then frees every
-      ! array `slab_enable` made (the slab, the exchange buffers, lam, n1, bovp, u, sm1, sm2) and gives the first rank its
+      ! array `slab_enable` made (the slab, the exchange buffers, lam, n1, bovp, u, sm1) and gives the first rank its
       ! pack1 back, and the ladder scratch the donors lent
       call upd%slab_enable(state%ints, enabled)
       good = all_ranks(comm, enabled)
@@ -947,18 +953,18 @@ contains
       good = all_ranks(comm, slab_clean(upd, no, nv, rank == 0))
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2j, slab_disable frees every array slab_enable made and returns the donors: ", good
       ok = ok .and. good
-      ! the same with no donors (the test hook): the exchange buffers, and a follower's n1, bovp, sm1, sm2 are allocated by this
+      ! the same with no donors (the test hook): the exchange buffers, and a follower's n1, bovp, sm1 are allocated by this
       ! rank (`alloc_ex_own`, `alloc_follower_slab`), held exactly as the ledger says, and `slab_disable` frees them
       call upd%slab_enable(state%ints, enabled, no_donors=.true.)
       good = all_ranks(comm, enabled)
       if (good) then
          good = all(upd%exdonor == 0) .and. allocated(upd%ex%sbuf) .and. allocated(upd%ex%rbuf) .and. .not. upd%sm_alias
-         if (rank /= 0) good = good .and. all(upd%sdonor == 0) .and. allocated(upd%sm1) .and. allocated(upd%sm2) .and. &
+         if (rank /= 0) good = good .and. all(upd%sdonor == 0) .and. allocated(upd%sm1) .and. .not. allocated(upd%sm2) .and. &
                                allocated(upd%scr%n1) .and. allocated(upd%scr%bovp)
          good = good .and. slab_holds(upd, no, nv, int(state%ints%naux, int64), rank == 0, extra)
          good = all_ranks(comm, good)
          call allreduce(comm, extra, op=MPI_MAX)
-         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2j, with no donors every exchange buffer and a follower's n1, bovp, sm1, sm2 &
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2j, with no donors every exchange buffer and a follower's n1, bovp, sm1 &
             &are its own, ", nint(extra, int64), " bytes besides the slab on the rank with the most, as the ledger says: ", good
       end if
       ! on every path, also when it was enabled on some ranks only: t2s must not stay allocated for the next `slab_enable`

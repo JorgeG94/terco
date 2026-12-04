@@ -56,7 +56,8 @@ contains
                   new_unittest("Woooo's tau term sums to the whole", test_woooo_partials), &
                   new_unittest("the ladder's Y sums to its definition", test_y_partials), &
                   new_unittest("the T1 tau terms sum to their definition", test_t1_partials), &
-                  new_unittest("a follower's scratch holds its columns alone", test_lean_scratch) &
+                  new_unittest("a follower's scratch holds its columns alone", test_lean_scratch), &
+                  new_unittest("lov of a slab reads only the slab's last-index columns of ovov", test_lov_own_slab) &
                   ]
    end subroutine collect_check_rccsd_partial
 
@@ -487,6 +488,65 @@ contains
       end function tau
 
    end subroutine test_t1_partials
+
+   subroutine test_lov_own_slab(error)
+      !! L(k,c,l,d) = 2 (kc|ld) - (kd|lc) of a rank's scratch, built with ovov overwritten by 1e30 outside the rank's last-index
+      !! columns, against host loops on the true ovov, for ranks 1, 2, 3, 5 and 12 ((kd|lc) is read as ovov(l,c,k,d)). Rounding only: ovov is symmetric to the GEMM's rounding
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_scratch_t) :: scr
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: ovov0(:, :, :, :)
+      real(dp) :: gap, want
+      integer :: ik, k, r, no, nv, b, dl, c, kk, l
+      logical :: ok
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      ovov0 = ints%ovov
+      gap = 0.0_dp
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            if (k == 1) sl = rccsd_layout_dslab_full(nv)
+            if (sl%ncol == 0) cycle
+            do b = 1, nv
+               if (sl%local(b) == 0) ints%ovov(:, :, :, b) = 1.0e30_dp
+            end do
+            !$acc update device(ints%ovov)
+            call scr%init(ints, slab=sl, lean=.true.)
+            ints%ovov = ovov0
+            !$acc update device(ints%ovov)
+            if (scr%status%has_error()) then
+               call check(error, .false., "scratch refused: "//scr%status%get_message())
+               return
+            end if
+            !$acc update self(scr%lov)
+            do dl = 1, sl%ncol
+               b = sl%global(dl)
+               do l = 1, no
+                  do c = 1, nv
+                     do kk = 1, no
+                        want = 2.0_dp*ovov0(kk, c, l, b) - ovov0(kk, b, l, c)
+                        gap = max(gap, abs(scr%lov(kk, c, l, dl) - want))
+                     end do
+                  end do
+               end do
+            end do
+            call scr%release()
+         end do
+      end do
+      call check(error, gap < TOL, "lov of every slab, built from its own ovov columns alone, against the host loops: "// &
+                 to_string(gap, "es9.2"))
+      call amps%release()
+      call ints%release()
+   end subroutine test_lov_own_slab
 
    subroutine test_lean_scratch(error)
       type(error_type), allocatable, intent(out) :: error

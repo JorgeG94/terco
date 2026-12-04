@@ -66,8 +66,7 @@ module trc_rccsd_slab
       real(dp), allocatable :: w1(:)   !! o^2 v ncol or more: a term before it is added to S; the ring's X pack (o^2 v^2)
       real(dp), allocatable :: w2(:)   !! o^2 v ncol or more: R of term A; the ring Y pack
       real(dp), allocatable :: w3(:)   !! o^2 v ncol or more: the ring GEMM result
-      real(dp), allocatable :: sm1(:)  !! o^3 v
-      real(dp), allocatable :: sm2(:)  !! o^3 v
+      real(dp), allocatable :: sm1(:)  !! o^3 ncol or more: U of term A, then x of term B
    end type trc_rccsd_slab_work_t
 
 contains
@@ -106,9 +105,9 @@ contains
       !! symmetric), and term B is formed at the TRANSPOSED place: the update's term B(i,j,a,b) = -sum_k x(k,i,j,a) t1(k,b) is
       !! summed over a, which no slab can read, so this rank adds B(j,i,b,a) at (i,j,a,b) instead, and S + S^T, the only thing
       !! ever used, is the same (x(k,j,i,b) is the update's x(k,i,j,a) with (i,a) <-> (j,b)). B's Y costs 2 o^3 v ncol flops
-      !! (a batch of o ncol GEMMs (o,o,v)), 1/N of the 2 o^3 v^2 the whole ovov took, so `rccsd_update_t2_flops` x ncol/v is now
-      !! the work done; the same Y from b_ov, O1(kj;P) b_ov(jb;P), would cost 2 o^3 ncol naux, more. Work arrays `wk%w1`, `wk%w2`
-      !! (o^2 v ncol each), `wk%sm1` (o^3 ncol), `wk%sm2` (o^3 v, not read now). All on the device; `la` runs the GEMMs.
+      !! (a batch of o ncol GEMMs (o,o,v)), 1/N of the 2 o^3 v^2 of the whole ovov, which is the `rccsd_update_t2_flops` x ncol/v
+      !! share the update counts; the same Y from b_ov, O1(kj;P) b_ov(jb;P), would cost 2 o^3 ncol naux, more. Work arrays
+      !! `wk%w1`, `wk%w2` (o^2 v ncol each), `wk%sm1` (o^3 ncol). All on the device; `la` runs the GEMMs.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       real(dp), intent(in) :: n1(*)
