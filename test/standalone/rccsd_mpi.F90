@@ -865,8 +865,6 @@ contains
       if (allocated(amps%t2own)) call put_item(names, bytes, n, "amps t2own", size(amps%t2own, kind=int64))
       if (allocated(upd%vis)) call put_item(names, bytes, n, "ring vis", size(upd%vis, kind=int64))
       if (allocated(upd%vv_rows)) call put_item(names, bytes, n, "vv rows", size(upd%vv_rows, kind=int64))
-      if (allocated(upd%rows_f1)) call put_item(names, bytes, n, "rows f1", size(upd%rows_f1, kind=int64))
-      if (allocated(upd%rows_p2)) call put_item(names, bytes, n, "rows p2", size(upd%rows_p2, kind=int64))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
                                                      ladder=upd%lopts), led)
       total_bytes = led%total

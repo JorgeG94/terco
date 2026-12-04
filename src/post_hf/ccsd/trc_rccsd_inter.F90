@@ -45,7 +45,8 @@
 !                                                       in `n1` for the T2 equation
 !              direct    2 b_vv(ac;P) u(P), u = b_ov^T t1   two matrix-vector products
 !              exchange  - sum_(k,P) N1(k,a;P) b_ov(k,c;P)   ONE GEMM (v, v, o naux) of
-!                        N1 and b_ov permuted to (k,P,.) (`n1p`, and `bovp` packed once);
+!                        N1 and b_ov permuted to (k,P,.) (`n1p`; `bovp` is b_ov packed once on
+!                        the whole form, in chunks of columns on the slab route);
 !                        2 o v^2 naux flops, o times fewer than one GEMM into an
 !                        o^2 v^2 R((k,c),(k',a)) followed by its trace over k = k'
 !

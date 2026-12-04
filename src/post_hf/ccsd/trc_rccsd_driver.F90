@@ -198,11 +198,11 @@ module trc_rccsd_driver
 
    integer, parameter :: MESSAGE_LEN = 300  !! length of `trc_rccsd_result_t%message`, and of the text a rank broadcasts
    real(dp), parameter :: DIIS_FREE_FRACTION = 0.7_dp
-   real(dp), parameter :: GATHER_HOST_FRACTION = 0.8_dp   !! of a node's available host memory the gathered whole arrays may take
    !! the DIIS history stays on the device when it takes at most this share of the free device memory at its start;
    !! the rest is for what the iterations allocate after it. GH200, (H2O)9 cc-pVTZ: a history of 18.9 GB with
    !! 41.0 GB free, and the run peaked 3.3 GB above the two (17% of the history, 8% of the free memory); (H2O)10, a
    !! history of 28.8 GB with 14.0 GB free, goes to the host at 9.02 s an iteration and fits
+   real(dp), parameter :: GATHER_HOST_FRACTION = 0.8_dp   !! of a node's available host memory the gathered whole arrays may take
    integer, parameter, public :: RCCSD_TIME_INTEGRALS = 1  !! `result%seconds`: the fitted integral blocks
    integer, parameter, public :: RCCSD_TIME_INTER = 2      !! tau and the one-particle intermediates
    integer, parameter, public :: RCCSD_TIME_W = 3          !! Woooo, Wvoov, Wvovo

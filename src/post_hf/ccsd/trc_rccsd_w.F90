@@ -867,12 +867,18 @@ contains
       !! The doubles of `scr%n1` and `scr%n1p` on the slab route for a slab of `ncol` columns (at least 1 each). n1 holds N1 of
       !! the own columns, o ncol naux (term A of the T2 equation), and is p2 of `rccsd_w_wring_rows` (o^2 ncol^2) and w3 of the
       !! ring rows; n1p is Y of the T1 term, o ncol naux, and f1 of `rccsd_w_wring_rows` (`rccsd_w_wring_rows_sizes`). Each is
-      !! the larger of its uses, where the whole form's o v naux each was sized for N1 of every column
+      !! the larger of its uses, where the whole form's o v naux each was sized for N1 of every column. A rank without columns
+      !! reads neither (every routine that does returns at ncol = 0): size 1, kept mapped, not the o^2 naux the rows' formulas give
       integer, intent(in) :: no, nv, naux, ncol
       integer(int64), intent(out) :: n1len, n1plen
 
       integer(int64) :: nf1, nr, np1, np2, own
 
+      if (ncol <= 0) then
+         n1len = 1_int64
+         n1plen = 1_int64
+         return
+      end if
       call rccsd_w_wring_rows_sizes(no, nv, naux, ncol, nf1, nr, np1, np2)
       own = int(no, int64)*max(ncol, 1)*naux
       n1len = max(own, np2, 1_int64)
