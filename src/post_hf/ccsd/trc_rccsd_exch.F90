@@ -349,7 +349,7 @@ contains
       right = mod(ex%rank + 1, nranks)
       left = mod(ex%rank - 1 + nranks, nranks)
       if (step == 0) then
-         if (.not. ex%direct) then
+         if (.not. ex%direct .and. nsend > 0) then
             !$acc update self(xr)
          end if
          call rccsd_xfer_post_array(comm, ex%direct, int(nsend, int64), xr, right, TAG_RING, reqs, nreq)
