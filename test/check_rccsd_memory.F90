@@ -42,7 +42,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF, rccsd_ladder_owned_plan
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
                                 rccsd_ledger_refusal_advice, rccsd_ledger_fits, RCCSD_LEDGER_MAX
-   use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t
+   use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_min_slab_ranks
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve, rccsd_driver_gather_verdict
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -76,6 +76,7 @@ contains
                   new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
                   new_unittest("update: refused, every part released", test_update), &
                   new_unittest("slab route: init holds the ledger, refused one byte short, none of the whole form", test_update_slab_route), &
+                  new_unittest("slab route: a slab above 2^31-1 elements is refused by init, naming the ranks", test_slab_limit), &
                   new_unittest("follower: tau-only scratch, same tau", test_follower_scratch), &
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
@@ -812,6 +813,40 @@ contains
       end do
       call ints%release()
    end subroutine test_update_slab_route
+
+   subroutine test_slab_limit(error)
+      !! `init(slab_route)` of a rank whose two slabs of o^2 v ncol pass 2^31-1 elements (the default-integer kernel index): refused
+      !! before anything is allocated, with the number of ranks that lifts it (`rccsd_layout_min_slab_ranks`). The sizes are
+      !! the integrals' own (no, nv) set to a size no kernel is run at: the refusal is a function of them alone
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_ladder_options_t) :: lopts
+      integer :: no0, nv0
+
+      call ensure_computed()
+      call build_ints(ints)
+      no0 = ints%no
+      nv0 = ints%nv
+      lopts%form = RCCSD_LADDER_HALF
+      ints%no = 2000
+      ints%nv = 2000
+      call upd%init(ints, lopts, follower=.false., split=trc_rccsd_split_t(2, 0), slab_route=.true.)
+      ints%no = no0
+      ints%nv = nv0
+      call check(error, upd%status%has_error() .and. upd%stamp == 0 .and. .not. allocated(upd%scr%lov), &
+                 "the slab above 2^31-1 elements is refused and nothing is allocated")
+      if (allocated(error)) then
+         call upd%release()
+         call ints%release()
+         return
+      end if
+      call check(error, index(upd%status%get_message(), "2^31-1") > 0 .and. &
+                 index(upd%status%get_message(), "use at least "//to_string(rccsd_layout_min_slab_ranks(2000, 2000))) > 0, &
+                 "the refusal names the limit and the ranks that lift it: "//upd%status%get_message())
+      call upd%release()
+      call ints%release()
+   end subroutine test_slab_limit
 
    subroutine test_follower_scratch(error)
       !! A follower's intermediates scratch holds none of the arrays it never reads (lov, pack1, lq, lam, the o v naux

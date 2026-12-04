@@ -2030,6 +2030,26 @@ contains
          deallocate (t2ref)
       end if
 
+      ! 2q. the first rank starts from a pair-symmetric t2 and the followers hold one that is not: the slab route is intended
+      ! (the first rank's start decides), every follower refuses in its own setup, and every rank ends refused with that reason
+      if (nranks > 1) then
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         if (rank == 0) then
+            call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+            state%amps%t2 = 0.0_dp
+            state%use_start = .true.
+         else
+            call skew_amps(state, nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+         end if
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%refused .and. .not. state%result%converged)
+         good = good .and. has_text(comm, state%result%message, "this rank's is not")
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2q, followers hold an asymmetric start under a symmetric first rank's: every rank "// &
+            "refuses with the follower's reason: ", good
+         ok = ok .and. good
+         call state%release()
+      end if
+
       ! 2f. one rank's device is too small for the (T) scratch: CCSD converged on every rank, every rank reports the
       ! (T) failure with that reason, the CCSD energy is intact and no (T) energy is set
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
