@@ -87,10 +87,16 @@ contains
       !! the amplitudes' t1 (module header): `amps` (t1 here; t2 is not read), N1 `n1` (o v naux, what `rccsd_inter_lvv` leaves
       !! in `scr%n1`):
       !!   1/2 ovov(i,a,j,b)                                                       the base
-      !!   A:  R(i,a,j,b) - sum_k t1(k,a) U(k,i,j,b),  R = sum_P b_ov(ia,P) N1(jb,P),  U = sum_c oovv(k,i,b,c) t1(j,c)
-      !!   B: -sum_k x(k,i,j,a) t1(k,b),  x(k,i,j,a) = sum_c ovov(k,c,i,a) t1(j,c) + ooov(j,k,i,a)
-      !! the update's T2 terms with `kernel_add_sym` left to the transpose. Work arrays `wk%w1`, `wk%w2` (o^2 v ncol each),
-      !! `wk%sm1`, `wk%sm2` (o^3 v). All on the device; `la` runs the GEMMs.
+      !!   A:  R(i,a,j,b) - sum_k t1(k,a) U(k,i,j,b),  R = sum_P b_ov(ia,P) N1(jb,P),  U = sum_c oovv(k,i,c,b) t1(j,c)
+      !!   B: -sum_k x(k,j,i,b) t1(k,a),  x(k,j,i,b) = sum_c ovov(k,c,j,b) t1(i,c) + ooov(i,k,j,b)
+      !! the update's T2 terms with `kernel_add_sym` left to the transpose. Every read of oovv, ovov and ooov is in a column b
+      !! of the LAST index, the slab's own: the oovv of term A is read at (k,i,c,b) for (k,i,b,c) (the virtuals of (ki|bc) are
+      !! symmetric), and term B is formed at the TRANSPOSED place: the update's term B(i,j,a,b) = -sum_k x(k,i,j,a) t1(k,b) is
+      !! summed over a, which no slab can read, so this rank adds B(j,i,b,a) at (i,j,a,b) instead, and S + S^T, the only thing
+      !! ever used, is the same (x(k,j,i,b) is the update's x(k,i,j,a) with (i,a) <-> (j,b)). B's Y costs 2 o^3 v ncol flops
+      !! (a batch of o ncol GEMMs (o,o,v)), 1/N of the 2 o^3 v^2 the whole ovov took, so `rccsd_update_t2_flops` x ncol/v is now
+      !! the work done; the same Y from b_ov, O1(kj;P) b_ov(jb;P), would cost 2 o^3 ncol naux, more. Work arrays `wk%w1`, `wk%w2`
+      !! (o^2 v ncol each), `wk%sm1` (o^3 ncol), `wk%sm2` (o^3 v, not read now). All on the device; `la` runs the GEMMs.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       real(dp), intent(in) :: n1(*)
@@ -120,26 +126,30 @@ contains
                       0.0_dp, wk%w2(1 + nov*no*col0(k)), nov)
       end do
       call kernel_perm_slab(no, nv, ncol, wk%w2, wk%w1)
-      ! U(k,i,j,b) = sum_c oovv(k,i,b,c) t1(j,c), the batch over this block's b, into sm1's local columns
+      ! U(k,i,j,b) = sum_c oovv(k,i,c,b) t1(j,c), the batch over this block's b (the matrix (ki; c) of one b is contiguous), into
+      ! sm1's local columns
       do k = 1, nrun
-         shape = trc_gemm_batch(no2, no, nv, vcount(k), lda=no2*nv, ldb=no, ldc=no2, &
-                                sa=int(no2, int64), sb=0_int64, sc=int(no2, int64)*no, transa="N", transb="T")
-         call la%gemm_batched(shape, ints%oovv(1, 1, vfirst(k), 1), amps%t1, wk%sm1(1 + no2*no*col0(k)))
+         shape = trc_gemm_batch(no2, no, nv, vcount(k), lda=no2, ldb=no, ldc=no2, &
+                                sa=int(no2, int64)*nv, sb=0_int64, sc=int(no2, int64)*no, transa="N", transb="T")
+         call la%gemm_batched(shape, ints%oovv(1, 1, 1, vfirst(k)), amps%t1, wk%sm1(1 + no2*no*col0(k)))
       end do
       ! term(ij,a,bl) -= sum_k U(k,ij,bl) t1(k,a), over the local columns
       shape = trc_gemm_batch(no2, nv, no, ncol, lda=no, ldb=no, ldc=no2, &
                              sa=int(no2, int64)*no, sb=0_int64, sc=int(no2, int64)*nv, transa="T", transb="N")
       call la%gemm_batched(shape, wk%sm1, amps%t1, wk%w1, -1.0_dp, 1.0_dp)
       call rccsd_slab_axpy(n, 1.0_dp, wk%w1, s)
-      ! B. Y(k,j,i,a) = sum_c ovov(k,c,i,a) t1(j,c) over (i,a): the same for every column, formed whole
-      shape = trc_gemm_batch(no, no, nv, nov, lda=no, ldb=no, ldc=no, &
-                             sa=int(nov, int64), sb=0_int64, sc=int(no2, int64), transa="N", transb="T")
-      call la%gemm_batched(shape, ints%ovov, amps%t1, wk%sm1)
-      call kernel_pack_x_b(no, nv, wk%sm1, ints%ooov, wk%sm2)
+      ! B at the transposed place: X(k,i,j,bl) = sum_c ovov(k,c,j,b) t1(i,c) + ooov(i,k,j,b), the batch over (j,b) of this run's
+      ! contiguous (k,c) blocks of ovov, into sm1's local columns
       do k = 1, nrun
-         call la%gemm("T", "N", no2*nv, vcount(k), no, 1.0_dp, wk%sm2, no, amps%t1(1, vfirst(k)), no, 0.0_dp, &
-                      wk%w1(1 + no2*nv*col0(k)), no2*nv)
+         shape = trc_gemm_batch(no, no, nv, no*vcount(k), lda=no, ldb=no, ldc=no, &
+                                sa=int(nov, int64), sb=0_int64, sc=int(no2, int64), transa="N", transb="T")
+         call la%gemm_batched(shape, ints%ovov(1, 1, 1, vfirst(k)), amps%t1, wk%sm1(1 + no2*no*col0(k)))
       end do
+      call kernel_add_ooov_b(no, nv, ncol, sl%first1, sl%count1, sl%first2, ints%ooov, wk%sm1)
+      ! term(ij,a,bl) = -sum_k X(k,ij,bl) t1(k,a)
+      shape = trc_gemm_batch(no2, nv, no, ncol, lda=no, ldb=no, ldc=no2, &
+                             sa=int(no2, int64)*no, sb=0_int64, sc=int(no2, int64)*nv, transa="T", transb="N")
+      call la%gemm_batched(shape, wk%sm1, amps%t1, wk%w1)
       call rccsd_slab_axpy(n, -1.0_dp, wk%w1, s)
    end subroutine rccsd_slab_integral_terms
 
@@ -410,17 +420,18 @@ contains
       end do
    end subroutine kernel_perm_slab
 
-   subroutine kernel_pack_x_b(no, nv, y, ooov, x)
-      !! x(k,i,j,a) = y(k,j,i,a) + ooov(j,k,i,a)     (tmp2b(a,k,i,j) of mqc)
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: y(no, no, no, nv), ooov(no, no, no, nv)
-      real(dp), intent(out) :: x(no*no*no*nv)
+   subroutine kernel_add_ooov_b(no, nv, ncol, f1, c1, f2, ooov, x)
+      !! x(k,i,j,bl) += ooov(i,k,j,b), b the virtual of the slab's column bl: the ooov half of term B at its own columns
+      !! (x(k,i,j,a) = y(k,j,i,a) + ooov(j,k,i,a) of mqc's tmp2b, with (i,a) <-> (j,b))
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      real(dp), intent(in) :: ooov(no, no, no, nv)
+      real(dp), intent(inout) :: x(no*no*no*ncol)
       integer :: t
 
-      do concurrent(t=1:no*no*no*nv)
-         x(t) = x_b_item(TRC_DC_INDEX(t), no, nv, y, ooov)
+      do concurrent(t=1:no*no*no*ncol)
+         x(t) = x(t) + ooov_b_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, ooov)
       end do
-   end subroutine kernel_pack_x_b
+   end subroutine kernel_add_ooov_b
 
    subroutine kernel_pack_ring_x(no, nv, wvovo, x)
       !! x(a,i,k,c) = Wvovo(a,k,c,i)
@@ -583,18 +594,18 @@ contains
       v = r1(i, a, j, bl)
    end function perm_item
 
-   pure function x_b_item(t, no, nv, y, ooov) result(v)
-      !! x(k,i,j,a) = y(k,j,i,a) + ooov(j,k,i,a), position t of (no, no, no, nv)
+   pure function ooov_b_item(t, no, nv, f1, c1, f2, ooov) result(v)
+      !! ooov(i,k,j,b) at x(k,i,j,bl), position t of (no, no, no, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: y(no, no, no, nv), ooov(no, no, no, nv)
+      integer, intent(in) :: no, nv, f1, c1, f2
+      real(dp), intent(in) :: ooov(no, no, no, nv)
       real(dp) :: v
-      integer :: k, i, j, a
+      integer :: k, i, j, bl
 
-      call split4(t, no, no, no, k, i, j, a)
-      v = y(k, j, i, a) + ooov(j, k, i, a)
-   end function x_b_item
+      call split4(t, no, no, no, k, i, j, bl)
+      v = ooov(i, k, j, rccsd_slab_virtual(bl, f1, c1, f2))
+   end function ooov_b_item
 
    pure function ring_x_item(t, no, nv, wvovo) result(v)
       !! x(a,i,k,c) = Wvovo(a,k,c,i) at position t of (nv, no, no, nv)

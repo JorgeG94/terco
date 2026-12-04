@@ -14,8 +14,11 @@ module check_rccsd_slab_suite
    !!   2 the denominator is symmetric to the bit under (i,a) <-> (j,b), which the old order ((e_i + e_j) - e_a) - e_b is
    !!     not for every input
    !!   3 `rccsd_slab_step` and `rccsd_slab_step_max`: the step of a slab against the whole old t2, and its maximum, against loops
-   !!   4 the OWN-SLAB READERS (item C2 of the large-scale plan): `rccsd_update_t1_small_own` summed over the ranks, with t2,
-   !!     ovov and oovv overwritten by 1e30 outside the rank's last-index columns, against the whole
+   !!   4 the OWN-SLAB READERS (item C2 of the large-scale plan): `rccsd_slab_integral_terms` (the base, term A with oovv read at
+   !!     (k,i,c,b), term B formed at the transposed place from ovov(k,c,j,b) and ooov(i,k,j,b)) with ovov, oovv, ooov and t2
+   !!     overwritten by 1e30 outside the rank's last-index columns, against host loops of the update's whole terms
+   !!     (S(i,j,a,b) = base + A(i,j,a,b) + B(j,i,b,a): term B is what the update adds at (j,i,b,a), and only S + S^T is used);
+   !!     `rccsd_update_t1_small_own` summed over the ranks, with t2, ovov and oovv poisoned the same way, against the whole
    !!     `rccsd_update_t1_small_whole`
    !!
    use pic_types, only: dp, int64
@@ -57,6 +60,7 @@ contains
                   new_unittest("the denominator is pair-symmetric to the bit", test_denominator), &
                   new_unittest("S of the moved terms, summed over ranks, is the whole update's t2, pair-exact", test_slab_update), &
                   new_unittest("the step of a slab and its maximum", test_step), &
+                  new_unittest("terms A and B read only the slab's own columns of oovv, ovov and ooov", test_own_terms), &
                   new_unittest("the small T1 terms of a rank's own virtuals sum to the whole", test_t1_small) &
                   ]
    end subroutine collect_check_rccsd_slab
@@ -405,6 +409,127 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_step
+
+   subroutine test_own_terms(error)
+      !! `rccsd_slab_integral_terms` on ovov, oovv, ooov and t2 holding 1e30 in every last-index column outside the rank's slab
+      !! (so nothing outside the slab is read) against host loops of the update's whole terms, ranks 1, 2, 3, 5, 12. N1 is random
+      !! (the routine only contracts it). Rounding only: the two sides sum in other orders (TOL)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_slab_work_t) :: wk
+      real(dp), allocatable :: n1(:), s(:, :, :, :), sref(:, :, :, :), ovov0(:, :, :, :), oovv0(:, :, :, :), ooov0(:, :, :, :)
+      real(dp), allocatable :: t20(:, :, :, :), x(:, :, :, :), u(:, :, :, :)
+      real(dp) :: gap, scale, acc
+      integer :: ik, k, r, bl, b, a, i, j, c, kk, p, no, nv, nov, nb, naux
+      logical :: ok
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      nov = no*nv
+      naux = ints%naux
+      allocate (n1(nov*naux))
+      call random_number(n1)
+      n1 = n1 - 0.5_dp
+      !$acc enter data copyin(n1)
+      ! the whole terms, from the definitions of the update: base, A, and B as the update adds it, at (i,j,a,b)
+      allocate (sref(no, no, nv, nv), x(no, no, no, nv), u(no, no, no, nv))
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  acc = 0.5_dp*ints%ovov(i, a, j, b)
+                  ! R(i,a,j,b) = sum_P b_ov(ia,P) N1(jb,P)
+                  do p = 1, naux
+                     acc = acc + ints%b_ov(i + no*(a - 1), p)*n1(j + no*(b - 1) + nov*(p - 1))
+                  end do
+                  ! - sum_k t1(k,a) U(k,i,j,b), U = sum_c oovv(k,i,b,c) t1(j,c)
+                  do kk = 1, no
+                     do c = 1, nv
+                        acc = acc - amps%t1(kk, a)*ints%oovv(kk, i, b, c)*amps%t1(j, c)
+                     end do
+                  end do
+                  sref(i, j, a, b) = acc
+               end do
+            end do
+         end do
+      end do
+      ! B(i,j,a,b) = - sum_k x(k,i,j,a) t1(k,b), x(k,i,j,a) = sum_c ovov(k,c,i,a) t1(j,c) + ooov(j,k,i,a), added at (j,i,b,a)
+      do a = 1, nv
+         do j = 1, no
+            do i = 1, no
+               do kk = 1, no
+                  acc = ints%ooov(j, kk, i, a)
+                  do c = 1, nv
+                     acc = acc + ints%ovov(kk, c, i, a)*amps%t1(j, c)
+                  end do
+                  x(kk, i, j, a) = acc
+               end do
+            end do
+         end do
+      end do
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  acc = 0.0_dp
+                  do kk = 1, no
+                     acc = acc + x(kk, j, i, b)*amps%t1(kk, a)
+                  end do
+                  ! B(j,i,b,a) = - sum_k x(k,j,i,b) t1(k,a)
+                  sref(i, j, a, b) = sref(i, j, a, b) - acc
+               end do
+            end do
+         end do
+      end do
+      scale = maxval(abs(sref))
+      ovov0 = ints%ovov
+      oovv0 = ints%oovv
+      ooov0 = ints%ooov
+      t20 = amps%t2
+      gap = 0.0_dp
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            nb = sl%ncol
+            if (nb == 0) cycle
+            allocate (s(no, no, nv, nb))
+            allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv), wk%sm2(no*no*no*nv))
+            s = 0.0_dp
+            call poison_columns(sl, ints%ovov)
+            call poison_columns(sl, ints%oovv)
+            call poison_columns(sl, ints%ooov)
+            call poison_columns(sl, amps%t2)
+            !$acc update device(ints%ovov, ints%oovv, ints%ooov, amps%t2)
+            !$acc enter data copyin(s) create(wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            call rccsd_slab_integral_terms(ints, amps, n1, sl, wk, la, s)
+            !$acc update self(s)
+            !$acc exit data delete(s, wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            deallocate (wk%w1, wk%w2, wk%w3, wk%sm1, wk%sm2)
+            ints%ovov = ovov0
+            ints%oovv = oovv0
+            ints%ooov = ooov0
+            amps%t2 = t20
+            !$acc update device(ints%ovov, ints%oovv, ints%ooov, amps%t2)
+            do bl = 1, nb
+               gap = max(gap, maxval(abs(s(:, :, :, bl) - sref(:, :, :, sl%global(bl)))))
+            end do
+            deallocate (s)
+         end do
+      end do
+      !$acc exit data delete(n1)
+      call check(error, scale > 1.0e-2_dp .and. gap < TOL, "the base, A and B (transposed) of every rank's slab, from the "// &
+                 "own columns alone, against the host loops of the whole terms: "//to_string(gap, "es9.2")// &
+                 " (largest element "//to_string(scale, "es9.2")//")")
+      call amps%release()
+      call ints%release()
+   end subroutine test_own_terms
 
    subroutine test_t1_small(error)
       !! `rccsd_update_t1_small_own` of every rank, on t2, ovov and oovv with 1e30 outside the rank's last-index columns, summed
