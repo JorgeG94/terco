@@ -445,6 +445,13 @@ picks ijk, except after a slab-route solve that did not gather t2, where it pick
 that reads the slabs).
 By default (`--cc-triples auto`) a host (CPU) build uses the reference routine, except over several ranks.
 
+The environment variable `TERCO_RCCSD_GATHER=off` makes a solve over several ranks that took the slab route end slabs-only
+(the converged t2 stays as the ranks' slabs, not gathered onto every rank; `--cc-triples auto` then picks vblock, the only
+routine that reads them) even where the whole arrays would fit, to exercise that ending at an affordable size, for example
+`TERCO_RCCSD_GATHER=off mpiexec -np 2 terco water.xyz --riccsd-t`. Rank 0 logs a line when it forces the ending. `auto`
+and unset keep the memory verdict, and `on` is the same: it cannot force a gather the verdict refused. Any other value
+refuses the run; with one rank it changes nothing; the energies do not depend on it.
+
 The coupled-cluster work is mostly matrix products, so link a
 threaded BLAS and set `OMP_NUM_THREADS`. With NVHPC, `-DTERCO_ENABLE_GPU=OFF
 -DTERCO_ENABLE_MULTICORE=ON` builds the host version with `do concurrent`

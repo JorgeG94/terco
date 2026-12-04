@@ -196,6 +196,15 @@ round-off; the run's log says which route ran and how many bytes it read from th
 the `terco` command line gives its single process one for the --riccsd-t call only, when the variable is `on`, and a caller of the C API must call
 `trc_set_comm` (a run without one is refused). The heme-CO-size case (o 130, v 858) on an 80 GB device is a (T)-only figure: the RI-CCSD iterations still map the whole t2 on every rank, so such a solve does not fit until the amplitudes are distributed there. There is no command-line flag.
 
+The environment variable `TERCO_RCCSD_GATHER` (`on`, `off` or `auto`, unset is `auto`; any other value, or one longer than the
+buffer that reads it, refuses the run on every rank before any work) applies to the slab route of a run over several ranks
+only. `off` ends the solve slabs-only, as when the whole t2 cannot be indexed or held on the node: the converged amplitudes
+stay as the ranks' slabs and are not gathered onto every rank, and only the `vblock` (T) (`triples = "vblock"`, which `auto`
+then picks) reads them; rank 0 logs one line saying so. It is the way to exercise that ending at sizes a test or a CLI run
+can afford. `auto`, unset and `on` keep the memory verdict: `on` does NOT force a gather the verdict refused. The ranks need
+not agree on it: the decision takes the worst over ranks. With one rank (no slab route) it changes nothing, and neither the
+energies nor the (T) depend on it.
+
 Both tolerances must be met. An RI-CCSD that does not converge is reported as
 `NOT CONVERGED` in the summary, `"ri-ccsd converged": false` in the JSON
 (without total energies), skips (T), and ends the run with exit status 2. A (T)

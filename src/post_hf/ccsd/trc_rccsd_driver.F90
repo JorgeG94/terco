@@ -172,7 +172,8 @@ module trc_rccsd_driver
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use pic_mpi_lib, only: comm_t, bcast
    use trc_rccsd_stream, only: trc_rccsd_stream_t, RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, rccsd_stream_from_env, &
-                               rccsd_stream_shared_from_env, rccsd_stream_decide, rccsd_stream_describe, &
+                               rccsd_stream_shared_from_env, rccsd_stream_gather_from_env, RCCSD_GATHER_ENV, &
+                               rccsd_stream_decide, rccsd_stream_describe, &
                                rccsd_stream_describe_store
    use trc_rccsd_vvstore, only: rccsd_vvstore_node_size, rccsd_vvstore_node_memory
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
@@ -620,7 +621,7 @@ contains
 
       character(len=MESSAGE_LEN) :: text
       integer(int64) :: free
-      integer :: env_mode, shared_env, nmo, naux
+      integer :: env_mode, shared_env, gather_env, nmo, naux
       logical :: explicit_form
 
       if (opts%vv_stream < -1 .or. opts%vv_stream > 1) then
@@ -637,6 +638,12 @@ contains
          return
       end if
       call rccsd_stream_shared_from_env(shared_env, text)
+      if (len_trim(text) > 0) then
+         call refuse(res, trim(text))
+         return
+      end if
+      ! a bad TERCO_RCCSD_GATHER is refused here, before any work, as the two above; gather_decide reads the good one
+      call rccsd_stream_gather_from_env(gather_env, text)
       if (len_trim(text) > 0) then
          call refuse(res, trim(text))
          return
@@ -1776,7 +1783,8 @@ contains
       !! COLLECTIVE, every rank, after the iterations of the slab route and before anything is allocated for the result: whether
       !! the converged t2 is gathered onto every rank's host (`gather_result`) and the whole (ia|jb) and (ij|ka) formed after the
       !! solve. Each rank's verdict (`rccsd_driver_gather_verdict`, from the node's available host memory and the number of ranks on
-      !! it) is agreed by taking the worst, so every rank takes the same branch. The test hook `gather_off` is the same refusal.
+      !! it) is agreed by taking the worst, so every rank takes the same branch. The test hook `gather_off` and
+      !! TERCO_RCCSD_GATHER=off (never `on`: it cannot force a gather the verdict refused) are the same refusal.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_state_t), intent(inout) :: state
       logical, intent(out) :: gather
@@ -1784,11 +1792,17 @@ contains
       integer(int64) :: avail
       integer :: nsize
       integer(int32) :: worst(1)
+      integer :: env_mode
       character(len=120) :: why
+      character(len=MESSAGE_LEN) :: text
 
       call rccsd_vvstore_node_memory(opts%comm, avail, nsize)
       worst(1) = -int(rccsd_driver_gather_verdict(state%ints%no, state%ints%nv, nsize, avail), int32)
       if (opts%gather_off) worst(1) = min(worst(1), -3_int32)
+      ! TERCO_RCCSD_GATHER=off is the same refusal, as a switch for the CLI and the C API; on and auto keep the verdict. A rank
+      ! whose environment differs cannot split the ranks: the worst over them is everyone's
+      call rccsd_stream_gather_from_env(env_mode, text)
+      if (env_mode < 0) worst(1) = min(worst(1), -4_int32)
       call rccsd_mpi_min_ints(opts%comm, worst)
       worst(1) = -worst(1)
       gather = worst(1) == 0
@@ -1799,6 +1813,8 @@ contains
          why = "the whole o^2 v^2 arrays are above 2^31-1 elements, so the whole t2 and (ia|jb) could not be used"
       case (2)
          why = "the host memory of a node does not hold the whole t2, (ia|jb) and (ij|ka) of every rank on it"
+      case (4)
+         why = RCCSD_GATHER_ENV//"=off"
       case default
          why = "the gather was switched off"
       end select
