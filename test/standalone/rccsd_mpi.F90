@@ -22,6 +22,8 @@ module rccsd_mpi_cases
    !!     iteration. Measured on water and h2o2, host and GPU builds, 2 to 4 ranks: 1.7e-16 at most. The bound is
    !!     TOL_ONE_RANK_E = 1e-14, two orders over that; a ladder lost, doubled or built from stale amplitudes moves the
    !!     energy by 1e-4 or more;
+   !!   - E_MP2 (`result%e_mp2`; over the ranks each holds only its columns of (ia|jb) and the energy is their summed shares)
+   !!     within TOL_MP2_ONE_RANK = 1e-12 of the single-rank value;
    !!   - EVERY element of t1 and t2, read back from the rank's device, within TOL_ONE_RANK_AMP = 1e-14 of rank 0's
    !!     single-rank amplitudes (the converged iterates; measured 4.2e-17 at most);
    !!   - E(T) within TOL_TRIPLES_ONE_RANK = 1e-14 of the single-rank value (measured 3.5e-18 at most; the amplitudes
@@ -101,6 +103,7 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_CORR = 1.0e-10_dp   !! E_CCSD against pyscf
    real(dp), parameter :: TOL_T = 3.0e-12_dp      !! E(T) against pyscf
    real(dp), parameter :: TOL_TOTAL = 3.0e-11_dp  !! the CCSD(T) total against pyscf
+   real(dp), parameter :: TOL_MP2_ONE_RANK = 1.0e-12_dp   !! E_MP2 over the ranks against one rank (header)
    real(dp), parameter :: TOL_ONE_RANK_E = 1.0e-14_dp    !! E_CCSD over the ranks against one rank; measured 1.7e-16 (header)
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
@@ -205,7 +208,7 @@ contains
 
    subroutine run_over_ranks(comm, label, bas, aux, pl, cmo, eps, opts, topts, la, single, one_t1, one_t2, refs, good)
       !! One solve and one (T) over the communicator from the orbitals `cmo`, `eps` of THIS rank, against the single-rank
-      !! numbers `single` = (E_CCSD, E(T), iterations, DIIS restarts) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
+      !! numbers `single` = (E_CCSD, E(T), iterations, DIIS restarts, E_MP2) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
       type(comm_t), intent(in) :: comm
       character(len=*), intent(in) :: label
       type(trc_basis_t), intent(in) :: bas, aux
@@ -214,7 +217,7 @@ contains
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_triples_options_t), intent(in) :: topts
       type(trc_linalg_t), intent(inout) :: la
-      real(dp), intent(in) :: single(4)
+      real(dp), intent(in) :: single(5)
       real(dp), intent(inout) :: one_t1(:, :), one_t2(:, :, :, :)
       type(rccsd_refs_t), intent(in) :: refs
       logical, intent(out) :: good
@@ -246,6 +249,7 @@ contains
       end if
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
+             abs(state%result%e_mp2 - single(5)) <= TOL_MP2_ONE_RANK .and. &
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
              (state%result%slab_amps .eqv. (comm%size() > 1)) .and. .not. state%result%whole_held .and. &
              allocated(state%amps%t2) .and. state%amps%t2_mapped .and. .not. allocated(state%amps%t2own) .and. &
@@ -278,7 +282,7 @@ contains
       real(dp), allocatable :: cmo(:, :), one_t1(:, :), one_t2(:, :, :, :)
       integer :: nocc, rank, no, nv
       logical :: supported, good
-      real(dp) :: single(4)
+      real(dp) :: single(5)
       character(len=:), allocatable :: label
 
       rank = comm%rank()
@@ -309,13 +313,14 @@ contains
          if (status%has_error() .or. .not. solo%result%converged) error stop "rccsd_mpi: the single-rank run failed: "// &
             status%get_message()
          call solo%amps%pull()
-         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp), real(solo%result%diis_restarts, dp)]
+         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp), real(solo%result%diis_restarts, dp), &
+                   solo%result%e_mp2]
          one_t1 = solo%amps%t1
          one_t2 = solo%amps%t2
          opts%has_comm = .true.
          call solo%release()
       end if
-      call bcast(comm, single, 4, 0)
+      call bcast(comm, single, 5, 0)
 
       ! over the ranks, with the orbitals of the collective SCF
       topts%comm = comm
@@ -1812,7 +1817,7 @@ contains
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
       integer :: nocc, rank, nranks, failing, k, l
-      real(dp) :: e_mixed, e_local, gap
+      real(dp) :: e_mixed, e_local, e_mp2_whole, gap
       real(dp), allocatable :: t2ref(:, :, :, :)
       type(trc_rccsd_layout_t) :: lay_n
       type(trc_rccsd_dslab_t) :: sl
@@ -2004,9 +2009,12 @@ contains
          call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          e_local = state%result%e_ccsd
+         ! E_MP2 from the WHOLE (ia|jb) the gathered solve left on every rank, not the route's summed shares
+         e_mp2_whole = merge(state%result%e_mp2, state%ints%mp2_energy(), state%ints%own_cols)
          allocate (t2ref(size(state%amps%t2, 1), size(state%amps%t2, 2), size(state%amps%t2, 3), size(state%amps%t2, 4)))
          t2ref = state%amps%t2
-         good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only)
+         good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only .and. &
+                                abs(state%result%e_mp2 - e_mp2_whole) <= TOL_MP2_ONE_RANK)
          call state%release()
          opts%gather_off = .true.
          ! variant 1 starts from MP2; variant 2 from a caller's whole zero t2 on every rank (a pair-symmetric start that is not
@@ -2029,6 +2037,7 @@ contains
             end if
             good = good .and. all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. &
                                         abs(state%result%e_ccsd - e_local) <= merge(TOL_ONE_RANK_E, 10.0_dp*opts%conv_energy, k == 1) .and. &
+                                        abs(state%result%e_mp2 - e_mp2_whole) <= TOL_MP2_ONE_RANK .and. &
                                         gap < 1.0e-9_dp .and. .not. allocated(state%amps%t2) .and. &
                                         (k == 2 .or. .not. state%result%whole_held) .and. &
                                         size(state%amps%t2own, 4) == sl%ncol .and. state%ints%own_cols .and. &

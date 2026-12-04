@@ -97,6 +97,7 @@ module trc_rccsd_ints
    !!
    !! RANKS. `build` makes no MPI call: every rank of a multi-rank run builds the whole of it from its own orbitals
    !! (replicated), see trc_rccsd_driver.
+   use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use pic_profiler, only: profiler_start, profiler_stop
@@ -212,6 +213,7 @@ module trc_rccsd_ints
       procedure :: vv_elements => rccsd_ints_vv_elements
       procedure :: unshare => rccsd_ints_unshare
       procedure :: mp2_energy => rccsd_ints_mp2_energy
+      procedure :: mp2_partial => rccsd_ints_mp2_partial
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
       procedure :: form_whole_ovov => rccsd_ints_form_whole_ovov
       procedure :: form_whole_ooov => rccsd_ints_form_whole_ooov
@@ -1498,13 +1500,23 @@ contains
       !! E_MP2 = sum_ijab (ia|jb) [2 (ia|jb) - (ib|ja)] / (e_i + e_j - e_a - e_b)
       !!
       !! From the host copy of `ovov`, summed in one fixed order (i fastest,
-      !! then a, j, b), so the number does not depend on the thread count.
+      !! then a, j, b), so the number does not depend on the thread count. Needs the WHOLE `ovov`: on the slab route
+      !! (`own_cols`, the array holds the rank's columns only) the sum would read past it, so the result is NaN and the
+      !! caller uses `mp2_partial` over the ranks
       class(trc_rccsd_ints_t), intent(in) :: ints
       real(dp) :: energy
 
       integer :: i, j, a, b
       real(dp) :: iajb
 
+      if (.not. allocated(ints%ovov) .or. ints%own_cols) then
+         energy = ieee_value(0.0_dp, ieee_quiet_nan)
+         return
+      end if
+      if (size(ints%ovov, 4) /= ints%nv) then
+         energy = ieee_value(0.0_dp, ieee_quiet_nan)
+         return
+      end if
       energy = 0.0_dp
       do b = 1, ints%nv
          do j = 1, ints%no
@@ -1518,5 +1530,34 @@ contains
          end do
       end do
    end function rccsd_ints_mp2_energy
+
+   subroutine rccsd_ints_mp2_partial(ints, part)
+      !! The slab route's share of E_MP2: part(b) for each virtual b of the rank's own columns (`own`), the sum over i, j, a
+      !! of (ia|jb) [2 (ia|jb) - (ib|ja)] / D, and zero for every other b, so the ranks' arrays add (exactly: disjoint
+      !! entries) to the whole sum. (ib|ja) = (ja|ib) is read from the own column b by the pair symmetry. A host loop over the
+      !! host copy of `ovov`, which `build` refreshed (`update self`) and the iterations do not touch; local
+      class(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(out) :: part(ints%nv)
+
+      integer :: i, j, a, bl, b
+      real(dp) :: iajb, s
+
+      part = 0.0_dp
+      if (.not. ints%own_cols .or. .not. allocated(ints%ovov)) return
+      do bl = 1, ints%own%ncol
+         b = ints%own%global(bl)
+         s = 0.0_dp
+         do j = 1, ints%no
+            do a = 1, ints%nv
+               do i = 1, ints%no
+                  iajb = ints%ovov(i, a, j, bl)
+                  s = s + iajb*(2.0_dp*iajb - ints%ovov(j, a, i, bl))/ &
+                      (ints%eps_o(i) + ints%eps_o(j) - ints%eps_v(a) - ints%eps_v(b))
+               end do
+            end do
+         end do
+         part(b) = s
+      end do
+   end subroutine rccsd_ints_mp2_partial
 
 end module trc_rccsd_ints

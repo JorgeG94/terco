@@ -1281,12 +1281,13 @@ contains
          if (state%result%refused) return
       end if
 
-      state%result%e_mp2 = state%ints%mp2_energy()
       if (defer) then
-         ! the slab route forms its start per slab and sums its energy over the ranks (`slab_start`): no whole t2 exists here
+         ! the slab route forms its start per slab and sums its energy and its E_MP2 over the ranks (`slab_start`): no whole
+         ! t2 or (ia|jb) exists here
          go = .true.
          return
       end if
+      state%result%e_mp2 = state%ints%mp2_energy()
       if (use_start) then
          ! the whole energy of the start, whatever slab of d the first rank's scratch holds
          call rccsd_inter_energy_ovov(state%ints, state%amps, work%upd%scr, state%result%e_singles, state%result%e_doubles)
@@ -1679,6 +1680,7 @@ contains
          call rccsd_inter_mp2_own(state%ints, state%amps, work%upd%slab)
       end if
       call energy_over_ranks(opts%comm, la, state, work, es, ed)
+      call mp2_over_ranks(opts%comm, state)
       e_start = es + ed
       ok = is_finite(e_start)
       if (ok) then
@@ -2027,6 +2029,25 @@ contains
                                      to_string(upd%ring_seconds, "f0.3")//" s in shifts, "//to_string(gb, "f0.3")//" GB sent, "// &
                                      to_string(gb/max(upd%ring_seconds, 1.0e-12_dp), "f0.2")//" GB/s")
    end subroutine log_ring
+
+   subroutine mp2_over_ranks(comm, state)
+      !! Collective, every rank: E_MP2 on the slab route, where no rank holds the whole (ia|jb). Each rank's share per own
+      !! virtual b (`ints%mp2_partial`, zero elsewhere) is allreduced and added in ascending b: disjoint partials, so the
+      !! same bits on every rank and for every rank count. The start's own energy is not E_MP2 under `use_start`
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      real(dp), allocatable :: part(:)
+      integer :: b
+
+      allocate (part(state%ints%nv))
+      call state%ints%mp2_partial(part)
+      call rccsd_mpi_sum(comm, part)
+      state%result%e_mp2 = 0.0_dp
+      do b = 1, state%ints%nv
+         state%result%e_mp2 = state%result%e_mp2 + part(b)
+      end do
+   end subroutine mp2_over_ranks
 
    subroutine energy_over_ranks(comm, la, state, work, es, ed)
       !! Collective, every rank in the same place of the iteration: the energy of the amplitudes every rank holds, from the
