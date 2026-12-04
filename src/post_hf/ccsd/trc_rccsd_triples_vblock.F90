@@ -113,8 +113,8 @@
 !                    rows of b_ov on the device, o^3 m naux flops per staging and nothing sent (`ts%oov_gemm`)
 ! A store-fed run reads none of amps%t2, ints%ooov, ints%ovov on the device; vmu comes from b_ov. It checks only what its route
 ! reads on the device (`amps%t2_check`, `ints%oo_check`, `ints%vv_check`). amps%t1, ints%b_ov, ints%eps_o and ints%eps_v are read
-! on the device in every route and are ASSUMED MAPPED: no public state records it, so only their allocation, shapes and (host)
-! finiteness are checked.
+! on the device in every route (b_oo too, for the GEMM route of the ooov rows) and are ASSUMED MAPPED: no public state
+! records it, so only their allocation, shapes and (host) finiteness are checked.
 !
 ! PARTS. `parts`/`part` in the options run the contiguous range of units `rccsd_triples_vblock_deal` gives that part; the unit
 ! vector is zero elsewhere, so the sum of the parts' vectors is the one-part vector and E(T) of the sum, in canonical order, the

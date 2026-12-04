@@ -410,6 +410,7 @@ contains
          anyone = failed
          if (ranks) anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
          if (anyone) then
+            ! t2own and the own-column integrals are put back by `rccsd_triples_finish`, on this exit as on every other
             call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
             return
          end if
