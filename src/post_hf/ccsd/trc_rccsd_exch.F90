@@ -351,13 +351,13 @@ contains
          if (.not. ex%direct) then
             !$acc update self(xr)
          end if
-         call rccsd_xfer_post_array(comm, ex%direct, int(nsend), xr, right, TAG_RING, reqs, nreq)
+         call rccsd_xfer_post_array(comm, ex%direct, int(nsend, int64), xr, right, TAG_RING, reqs, nreq)
       else
          ! no `update self` here: the visiting slab arrived through rccsd_xfer_recv_array, which on the host path
          ! receives into the host array and then updates the device, so the host copy is current on both paths
-         call rccsd_xfer_post_array(comm, ex%direct, int(nsend), vis(1:nsend, cur), right, TAG_RING, reqs, nreq)
+         call rccsd_xfer_post_array(comm, ex%direct, int(nsend, int64), vis(1:nsend, cur), right, TAG_RING, reqs, nreq)
       end if
-      if (nrecv > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nrecv), vis(1:nrecv, nxt), left, TAG_RING)
+      if (nrecv > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nrecv, int64), vis(1:nrecv, nxt), left, TAG_RING)
       call rccsd_xfer_wait_array(reqs, nreq)
       cur = nxt
    end subroutine rccsd_exch_ring_shift
@@ -415,11 +415,11 @@ contains
             !$acc update self(ex%sbuf(1:ns))
          end if
          if (ns > 0) then
-            call rccsd_xfer_post_array(comm, ex%direct, int(ns), ex%sbuf, dest, TAG_TRANS, reqs, nreq)
+            call rccsd_xfer_post_array(comm, ex%direct, int(ns, int64), ex%sbuf, dest, TAG_TRANS, reqs, nreq)
          else
             nreq = 0
          end if
-         if (nr > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nr), ex%rbuf, src, TAG_TRANS)
+         if (nr > 0) call rccsd_xfer_recv_array(comm, ex%direct, int(nr, int64), ex%rbuf, src, TAG_TRANS)
          do k = 1, 2
             call kernel_scatter_block(no8, nv8, nbr8, int(ex%lay%nb(src), int64), int(ex%lay%width(src, k), int64), &
                                     int(ex%lay%edge(ex%lay%block_index(src, k)), int64), col0(ex, src, k), ex%rbuf, t)
@@ -482,16 +482,16 @@ contains
          nreq1 = 0
          nreq2 = 0
          if (ld(1) >= fd(1)) then
-            call rccsd_xfer_post_array(comm, ex%direct, int(ld(1) - fd(1) + 1), part(fd(1):ld(1)), dest, &
+            call rccsd_xfer_post_array(comm, ex%direct, ld(1) - fd(1) + 1, part(fd(1):ld(1)), dest, &
                                        TAG_REDUCE + 1, reqs1, nreq1)
          end if
          if (ld(2) >= fd(2)) then
-            call rccsd_xfer_post_array(comm, ex%direct, int(ld(2) - fd(2) + 1), part(fd(2):ld(2)), dest, &
+            call rccsd_xfer_post_array(comm, ex%direct, ld(2) - fd(2) + 1, part(fd(2):ld(2)), dest, &
                                        TAG_REDUCE + 2, reqs2, nreq2)
          end if
          do k = 1, 2
             if (l(k) < f(k)) cycle
-            call rccsd_xfer_recv_array(comm, ex%direct, int(l(k) - f(k) + 1), ex%rbuf, src, TAG_REDUCE + k)
+            call rccsd_xfer_recv_array(comm, ex%direct, l(k) - f(k) + 1, ex%rbuf, src, TAG_REDUCE + k)
             call kernel_add_seg(l(k) - f(k) + 1, f(k), nhalf, ex%rbuf, part)
          end do
          if (nreq1 > 0) call rccsd_xfer_wait_array(reqs1, nreq1)
@@ -585,12 +585,12 @@ contains
          end if
          nreq1 = 0
          nreq2 = 0
-         if (ls(1) >= fs(1)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(1) - fs(1) + 1), full(fs(1):ls(1)), right, &
+         if (ls(1) >= fs(1)) call rccsd_xfer_post_array(comm, ex%direct, ls(1) - fs(1) + 1, full(fs(1):ls(1)), right, &
                                              TAG_GATHER + 1, reqs1, nreq1)
-         if (ls(2) >= fs(2)) call rccsd_xfer_post_array(comm, ex%direct, int(ls(2) - fs(2) + 1), full(fs(2):ls(2)), right, &
+         if (ls(2) >= fs(2)) call rccsd_xfer_post_array(comm, ex%direct, ls(2) - fs(2) + 1, full(fs(2):ls(2)), right, &
                                              TAG_GATHER + 2, reqs2, nreq2)
          do k = 1, 2
-            if (lr(k) >= fr(k)) call rccsd_xfer_recv_array(comm, ex%direct, int(lr(k) - fr(k) + 1), full(fr(k):lr(k)), left, &
+            if (lr(k) >= fr(k)) call rccsd_xfer_recv_array(comm, ex%direct, lr(k) - fr(k) + 1, full(fr(k):lr(k)), left, &
                                                 TAG_GATHER + k)
          end do
          if (nreq1 > 0) call rccsd_xfer_wait_array(reqs1, nreq1)
@@ -695,7 +695,7 @@ contains
                   if (.not. ex%direct) then
                      !$acc update self(vec(f:l))
                   end if
-                  call rccsd_xfer_send_array(comm, ex%direct, int(n), vec(f:l), q, TAG_SCATTER + k)
+                  call rccsd_xfer_send_array(comm, ex%direct, int(n, int64), vec(f:l), q, TAG_SCATTER + k)
                end if
             end do
          end do
@@ -706,7 +706,7 @@ contains
             n = l - f + 1
             if (n <= 0) cycle
             c0 = f + seg_off(ex, kind, rank, k)
-            call rccsd_xfer_recv_array(comm, ex%direct, int(n), seg(c0:c0 + n - 1), root, TAG_SCATTER + k)
+            call rccsd_xfer_recv_array(comm, ex%direct, int(n, int64), seg(c0:c0 + n - 1), root, TAG_SCATTER + k)
          end do
       end if
    end subroutine rccsd_exch_scatter_segments

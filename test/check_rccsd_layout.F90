@@ -14,13 +14,19 @@ module check_rccsd_layout_suite
    !! 2N DIIS blocks taken in block order are contiguous from position 1 to the whole vector's length (the DIIS's own
    !! `rccsd_diis_packed_len`), and each rank's segment fits a 32-bit count.
    !! The kernels run on the device in a GPU build, so the arrays given to the real packs are mapped here.
+   !! The index arithmetic of the packed vector at the sizes where a default integer overflows, with no array of that size:
+   !! (o, v, N) = (42, 1590, 16) (the uracil dimer, 2.23e9 elements) and (130, 858, 64) (heme, 6.2e9): every block's first and
+   !! last position, packed and DIIS, against a reference that adds the columns one by one in 64 bits, the blocks tiling
+   !! 1 .. total, the pack's and the DIIS's position of sampled elements of t2 (past 2^31-1 among them) against a
+   !! decoding by division, and the one extent that stays 32-bit, a rank's segment: where it is above 2^31-1 (heme on two ranks,
+   !! a one-rank history of the uracil dimer) the ranks must be more.
    !!
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pic_types, only: dp, int32, int64
    use pic_strings, only: to_string
    use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
-   use trc_rccsd_xfer, only: rccsd_xfer_pack
-   use trc_rccsd_diis, only: rccsd_diis_pack, rccsd_diis_packed_len
+   use trc_rccsd_xfer, only: rccsd_xfer_pack, rccsd_xfer_packed_position
+   use trc_rccsd_diis, only: rccsd_diis_pack, rccsd_diis_packed_len, rccsd_diis_pair_position
    implicit none
    private
    public :: collect_rccsd_layout
@@ -40,6 +46,10 @@ contains
                   new_unittest("packed segments are the positions kernel_pack writes", test_segments_vs_pack), &
                   new_unittest("DIIS segments are the positions the real DIIS pack writes, t1 on rank 0", test_diis_segments), &
                   new_unittest("DIIS segments at the production sizes (o v above 46340): 64-bit, contiguous", test_diis_production), &
+                  new_unittest("64-bit offsets of the packed vector at o 42 v 1590 and o 130 v 858 against column sums", &
+                               test_index64_blocks), &
+                  new_unittest("64-bit positions of t2 elements past 2^31-1 in the pack and the DIIS pack", test_index64_elements), &
+                  new_unittest("a segment above 2^31-1 elements is the one extent no 64-bit index helps", test_segment_limit), &
                   new_unittest("the worked example of the module header", test_worked_example), &
                   new_unittest("ring holder and refused sizes", test_misc) &
                   ]
@@ -312,6 +322,133 @@ contains
          if (allocated(error)) return
       end do
    end subroutine test_diis_production
+
+   subroutine test_index64_blocks(error)
+      !! Every block of (o, v, N) = (42, 1590, 16) and (130, 858, 64) against the sum over columns, in 64 bits
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer, parameter :: OS(*) = [42, 130], VS(*) = [1590, 858], NS(*) = [16, 64]
+      integer(int64), allocatable :: cumd(:), cump(:)
+      integer(int64) :: nov, q, next_d, next_p, f, l, fp, lp, sum_len
+      integer :: ic, j, r, k, b0, b1
+
+      do ic = 1, size(OS)
+         call make(lay, OS(ic), VS(ic), NS(ic))
+         nov = int(OS(ic), int64)*VS(ic)
+         allocate (cumd(0:nov), cump(0:nov))
+         ! column q of the DIIS lower triangle has N - q + 1 elements, column q of the packed upper triangle q
+         cumd(0) = 0
+         cump(0) = 0
+         do q = 1, nov
+            cumd(q) = cumd(q - 1) + nov - q + 1
+            cump(q) = cump(q - 1) + q
+         end do
+         call check(error, nov + cumd(nov) == lay%diis_total() .and. cump(nov) == lay%nhalf(), &
+                    "the totals are the sums of all columns at (o "//to_string(OS(ic))//", v "//to_string(VS(ic))//")")
+         if (allocated(error)) return
+         call check(error, lay%diis_total() > int(huge(0_int32), int64), "the vector is past 2^31-1 elements")
+         if (allocated(error)) return
+         next_d = 1
+         next_p = 1
+         sum_len = 0
+         do j = 0, 2*NS(ic) - 1
+            r = min(j, 2*NS(ic) - 1 - j)
+            k = merge(1, 2, j == r)
+            call lay%range(r, k, b0, b1)
+            f = nov + cumd(int(OS(ic), int64)*(b0 - 1)) + 1
+            if (r == 0 .and. k == 1) f = 1
+            l = nov + cumd(int(OS(ic), int64)*b1)
+            fp = cump(int(OS(ic), int64)*(b0 - 1)) + 1
+            lp = cump(int(OS(ic), int64)*b1)
+            call check(error, lay%diis_first(r, k) == f .and. lay%diis_last(r, k) == l, &
+                       "DIIS block "//to_string(j)//" first and last are the column sums")
+            if (allocated(error)) return
+            call check(error, lay%packed_first(r, k) == fp .and. lay%packed_last(r, k) == lp, &
+                       "packed block "//to_string(j)//" first and last are the column sums")
+            if (allocated(error)) return
+            call check(error, f == next_d .and. fp == next_p, "block "//to_string(j)//" starts where the one before ended")
+            if (allocated(error)) return
+            next_d = l + 1
+            next_p = lp + 1
+            sum_len = sum_len + (l - f + 1)
+         end do
+         call check(error, next_d == lay%diis_total() + 1 .and. next_p == lay%nhalf() + 1 .and. sum_len == lay%diis_total(), &
+                    "the blocks tile 1 .. total and their lengths add up")
+         if (allocated(error)) return
+         sum_len = 0
+         do r = 0, NS(ic) - 1
+            sum_len = sum_len + lay%diis_len(r)
+         end do
+         call check(error, sum_len == lay%diis_total(), "the segments of the ranks add up to the vector")
+         if (allocated(error)) return
+         call check(error, lay%diis_max_len() < int(huge(0_int32), int64), "the longest segment is a 32-bit extent")
+         if (allocated(error)) return
+         deallocate (cumd, cump)
+      end do
+   end subroutine test_index64_blocks
+
+   subroutine test_index64_elements(error)
+      !! The pack's and the DIIS pack's position of elements of t2 past 2^31-1 against a decoding by division
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: OS(*) = [42, 130], VS(*) = [1590, 858]
+      integer(int64) :: n2, t, ts(8), nov, p, q, i, j, a, b, tt, kref, rref, k, r, kx
+      integer :: ic, m
+
+      do ic = 1, size(OS)
+         nov = int(OS(ic), int64)*VS(ic)
+         n2 = nov*nov
+         call check(error, n2 > int(huge(0_int32), int64), "o^2 v^2 is past 2^31-1")
+         if (allocated(error)) return
+         ts = [1_int64, 2_int64, int(huge(0_int32), int64) - 1, int(huge(0_int32), int64), int(huge(0_int32), int64) + 1, &
+               n2/3 + 7, n2 - 1, n2]
+         do m = 1, size(ts)
+            t = ts(m)
+            ! (i,j,a,b) of position t by division, 0-based
+            tt = t - 1
+            i = mod(tt, int(OS(ic), int64))
+            tt = tt/OS(ic)
+            j = mod(tt, int(OS(ic), int64))
+            tt = tt/OS(ic)
+            a = mod(tt, int(VS(ic), int64))
+            b = tt/VS(ic)
+            p = i + 1 + OS(ic)*a
+            q = j + 1 + OS(ic)*b
+            kref = 0
+            if (p <= q) kref = p + q*(q - 1)/2
+            call check(error, rccsd_xfer_packed_position(t, OS(ic), VS(ic)) == kref, &
+                       "the pack's position of element "//to_string(t)//" at (o "//to_string(OS(ic))//")")
+            if (allocated(error)) return
+            ! the DIIS pack: lower triangle, column q has N - q + 1 elements (p >= q)
+            kx = 0
+            if (p >= q) kx = (q - 1)*nov - (q - 1)*(q - 2)/2 + (p - q + 1)
+            rref = 1 + j + OS(ic)*i + int(OS(ic), int64)*OS(ic)*(b + VS(ic)*a)
+            call rccsd_diis_pair_position(t, OS(ic), VS(ic), k, r)
+            call check(error, k == kx .and. r == rref, "the DIIS pack's position and partner of element "//to_string(t)// &
+                       " at (o "//to_string(OS(ic))//")")
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine test_index64_elements
+
+   subroutine test_segment_limit(error)
+      !! A rank's segment is a column of the history and one message: above 2^31-1 elements it cannot be represented, however
+      !! the whole vector is indexed. The ranks must be more
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer(int64), parameter :: LIM = int(huge(0_int32), int64)
+
+      call make(lay, 130, 858, 2)
+      call check(error, lay%diis_max_len() > LIM, "heme on two ranks: a segment is above 2^31-1 elements")
+      if (allocated(error)) return
+      call make(lay, 130, 858, 64)
+      call check(error, lay%diis_max_len() <= LIM, "heme on 64 ranks: every segment is a 32-bit extent")
+      if (allocated(error)) return
+      call make(lay, 42, 1590, 1)
+      call check(error, lay%diis_max_len() > LIM, "the uracil dimer on one rank: the whole vector is the segment")
+      if (allocated(error)) return
+      call make(lay, 42, 1590, 16)
+      call check(error, lay%diis_max_len() <= LIM, "the uracil dimer on 16 ranks: every segment is a 32-bit extent")
+   end subroutine test_segment_limit
 
    subroutine test_diis_segments(error)
       type(error_type), allocatable, intent(out) :: error

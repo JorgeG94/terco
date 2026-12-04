@@ -91,7 +91,9 @@ contains
 
    subroutine ddiis_init(this, comm, no, nv, diis_start, ok)
       !! The exchanges (no buffers), the whole-vector buffer and the segment length of this rank. `ok` false, with
-      !! `status`, for a vector above 2^31-1 elements, a message above the 32-bit count, or too little device memory.
+      !! `status`, for a segment (or a block of one) above 2^31-1 elements, which the history's columns and the messages
+      !! index with default integers, or too little device memory. The whole vector may pass 2^31-1 elements: it is
+      !! packed, scattered, gathered and unpacked with 64-bit indices.
       !! No MPI call: the caller agrees `ok` across the ranks before the first iteration.
       class(trc_rccsd_ddiis_t), intent(inout) :: this
       type(comm_t), intent(in) :: comm
@@ -111,9 +113,10 @@ contains
       end if
       ok = .false.
       np = this%ex%lay%diis_total()
-      if (np > int(huge(0_int32), int64)) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: the packed DIIS vector of (o "//to_string(no)//", v "// &
-                              to_string(nv)//") has "//to_string(np)//" elements, above the limit of 2^31-1")
+      if (this%ex%lay%diis_max_len() > int(huge(0_int32), int64)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: a segment of the packed DIIS vector of (o "// &
+                              to_string(no)//", v "//to_string(nv)//") on "//to_string(comm%size())//" ranks has "// &
+                              to_string(this%ex%lay%diis_max_len())//" elements, above the limit of 2^31-1: use more ranks")
          call this%release()
          return
       end if

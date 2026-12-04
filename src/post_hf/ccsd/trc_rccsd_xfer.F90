@@ -26,7 +26,7 @@
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_xfer
-   use pic_types, only: dp, int32, int64
+   use pic_types, only: dp, int64
    use pic_mpi_lib, only: comm_t, isend, recv, request_t, waitall, comm_isend_real_dp_array_n, comm_recv_real_dp_array_n
    use trc_mpi_device, only: trc_mpi_device_direct
    use trc_rccsd_inter, only: trc_rccsd_amps_t
@@ -42,7 +42,7 @@ module trc_rccsd_xfer
    public :: trc_rccsd_xfer_t
    public :: rccsd_xfer_amps_down, rccsd_xfer_ladder_up, rccsd_xfer_ladder_in
    public :: rccsd_xfer_amps_bytes, rccsd_xfer_ladder_bytes
-   public :: rccsd_xfer_pack
+   public :: rccsd_xfer_pack, rccsd_xfer_packed_position
    ! the message layer, shared with trc_rccsd_exch (the layout's exchanges): the same device-direct / host paths
    public :: rccsd_xfer_send_array, rccsd_xfer_post_array, rccsd_xfer_wait_array, rccsd_xfer_recv_array
 
@@ -51,7 +51,7 @@ module trc_rccsd_xfer
       type(error_t) :: status          !! set by `init` when the array does not fit on the device (`ok` is then false)
       integer :: no = 0
       integer :: nv = 0
-      integer :: nhalf = 0               !! N (N + 1) / 2, N = o v
+      integer(int64) :: nhalf = 0        !! N (N + 1) / 2, N = o v
       logical :: direct = .false.        !! MPI is handed device addresses (module header)
       real(dp), allocatable :: stage(:)  !! nhalf doubles
    contains
@@ -62,10 +62,10 @@ module trc_rccsd_xfer
 contains
 
    subroutine xfer_init(this, no, nv, ok)
-      !! Allocates the staging array for (no, nv) and reads the path switch; `ok` false when
-      !! o^2 v^2 (the full amplitudes, and with it the packed half) does not fit a default integer index, the
+      !! Allocates the staging array for (no, nv) and reads the path switch; `ok` false when the
       !! array does not fit in the free device memory (`status` says so) or the allocation failed (nothing is
-      !! left allocated)
+      !! left allocated). The kernels and the message counts are 64-bit: the packed half may pass 2^31-1 elements
+      !! (o v above 65535)
       class(trc_rccsd_xfer_t), intent(inout) :: this
       integer, intent(in) :: no, nv
       logical, intent(out) :: ok
@@ -77,16 +77,13 @@ contains
       call this%status%clear()
       ok = .false.
       n = int(no, int64)*nv
-      ! the kernels index the full o^2 v^2 amplitudes with default integers, the staging array with n (n + 1)/2 <= n^2
-      ! (n > huge/n is n^2 > huge without forming n^2, which an absurd n would overflow in 64 bits)
-      if (n > 0) then
-         if (n > int(huge(0_int32), int64)/n) return
-      end if
+      ! the bytes of the staging, 4 N (N + 1), must be a 64-bit number (a layout holds N up to 2^31 - 1, whose square is)
+      if (n > int(sqrt(real(huge(0_int64), dp)/4.0_dp), int64)) return
       if (.not. device_memory_fits(this%status, "trc_rccsd_xfer: the transfer staging array (o "//to_string(no)//", v "// &
                             to_string(nv)//")", 8_int64*(n*(n + 1)/2))) return
       this%no = no
       this%nv = nv
-      this%nhalf = int(n*(n + 1)/2)
+      this%nhalf = n*(n + 1)/2
       this%direct = trc_mpi_device_direct()
       allocate (this%stage(this%nhalf), stat=stat)
       if (stat /= 0) then
@@ -168,7 +165,7 @@ contains
             if (symmetric) then
                call rccsd_xfer_send_array(comm, xf%direct, xf%nhalf, xf%stage, f, TAG_T2)
             else
-               call rccsd_xfer_send_array(comm, xf%direct, size(amps%t2), amps%t2, f, TAG_T2)
+               call rccsd_xfer_send_array(comm, xf%direct, size(amps%t2, kind=int64), amps%t2, f, TAG_T2)
             end if
          end do
          return
@@ -179,7 +176,7 @@ contains
          call rccsd_xfer_recv_array(comm, xf%direct, xf%nhalf, xf%stage, 0, TAG_T2)
          call kernel_unpack(no, nv, xf%nhalf, xf%stage, amps%t2)
       else
-         call rccsd_xfer_recv_array(comm, xf%direct, size(amps%t2), amps%t2, 0, TAG_T2)
+         call rccsd_xfer_recv_array(comm, xf%direct, size(amps%t2, kind=int64), amps%t2, 0, TAG_T2)
       end if
    end subroutine rccsd_xfer_amps_down
 
@@ -201,7 +198,7 @@ contains
          if (.not. xf%direct) then
             !$acc update self(h)
          end if
-         call rccsd_xfer_send_array(comm, xf%direct, size(h), h, 0, TAG_LADDER)
+         call rccsd_xfer_send_array(comm, xf%direct, size(h, kind=int64), h, 0, TAG_LADDER)
       end if
    end subroutine rccsd_xfer_ladder_up
 
@@ -219,8 +216,8 @@ contains
          call rccsd_xfer_recv_array(comm, xf%direct, xf%nhalf, xf%stage, source, TAG_LADDER)
          call kernel_unpack_add(xf%no, xf%nv, xf%nhalf, xf%stage, h)
       else
-         call rccsd_xfer_recv_array(comm, xf%direct, size(h), whole, source, TAG_LADDER)
-         call kernel_add(size(h), whole, h)
+         call rccsd_xfer_recv_array(comm, xf%direct, size(h, kind=int64), whole, source, TAG_LADDER)
+         call kernel_add(size(h, kind=int64), whole, h)
       end if
    end subroutine rccsd_xfer_ladder_in
 
@@ -254,7 +251,8 @@ contains
       !! returning, as RI-MP2's ring does.
       type(comm_t), intent(in) :: comm
       logical, intent(in) :: direct
-      integer, intent(in) :: n, dest, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: dest, tag
       real(dp), intent(inout), target :: x(n)
 
       type(request_t), allocatable :: reqs(:)
@@ -270,12 +268,13 @@ contains
       !! or an all-to-all step posts its send first, so no order of ranks can deadlock.
       type(comm_t), intent(in) :: comm
       logical, intent(in) :: direct
-      integer, intent(in) :: n, dest, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: dest, tag
       real(dp), intent(inout), target :: x(n)
       type(request_t), allocatable, intent(out) :: reqs(:)
       integer, intent(out) :: nreq
 
-      nreq = int((int(n, int64) + MSG_CHUNK - 1)/MSG_CHUNK)
+      nreq = int((n + MSG_CHUNK - 1)/MSG_CHUNK)
       allocate (reqs(max(nreq, 1)))
       if (direct) then
          !$acc host_data use_device(x)
@@ -298,7 +297,8 @@ contains
       !! n doubles from `source` into the device array x (`direct`) or into its host copy, then to the device
       type(comm_t), intent(in) :: comm
       logical, intent(in) :: direct
-      integer, intent(in) :: n, source, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: source, tag
       real(dp), intent(inout), target :: x(n)
 
       if (direct) then
@@ -313,7 +313,8 @@ contains
 
    subroutine post_host(comm, n, x, dest, tag, reqs)
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: n, dest, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: dest, tag
       real(dp), intent(in), target :: x(n)
       type(request_t), intent(inout) :: reqs(:)
 
@@ -332,7 +333,8 @@ contains
 
    subroutine take_host(comm, n, x, source, tag)
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: n, source, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: source, tag
       real(dp), intent(inout) :: x(n)
 
       integer(int64) :: k, m
@@ -348,7 +350,8 @@ contains
    subroutine post_dev(comm, n, x, dest, tag, reqs)
       !! Called inside `host_data use_device`: pic-mpi's specific names, as RI-MP2's send_block_dev
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: n, dest, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: dest, tag
       real(dp), intent(in), target :: x(n)
       type(request_t), intent(inout) :: reqs(:)
 
@@ -368,7 +371,8 @@ contains
    subroutine take_dev(comm, n, x, source, tag)
       !! Called inside `host_data use_device`, as RI-MP2's recv_block_dev
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: n, source, tag
+      integer(int64), intent(in) :: n
+      integer, intent(in) :: source, tag
       real(dp), intent(inout), target :: x(n)
 
       integer(int64) :: k, m
@@ -387,57 +391,72 @@ contains
       !! layout's segment offsets with the positions it writes. A `do concurrent` kernel: on a device build `x` and
       !! `packed` must be device-present (mapped by the caller).
       integer, intent(in) :: no, nv
-      real(dp), intent(in) :: x(no*no*nv*nv)
+      real(dp), intent(in) :: x(int(no, int64)*no*nv*nv)
       real(dp), intent(out) :: packed(*)
 
-      call kernel_pack(no, nv, (no*nv)*(no*nv + 1)/2, x, packed)
+      integer(int64) :: n
+
+      n = int(no, int64)*nv
+      call kernel_pack(no, nv, n*(n + 1)/2, x, packed)
    end subroutine rccsd_xfer_pack
+
+   pure function rccsd_xfer_packed_position(t, no, nv) result(k)
+      !! The packed position the pack gives position t of t2(i,j,a,b) (0 when p > q), in 64 bits, for the index checks
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv
+      integer(int64) :: k
+
+      k = pair_first(t, no, nv)
+   end function rccsd_xfer_packed_position
 
    subroutine kernel_pack(no, nv, nhalf, x, packed)
       !! ---------------------------------------------------------------------
       !! the kernels: one flattened index each, items are pure `routine seq` with explicit-shape dummies
       !! ---------------------------------------------------------------------
       !! packed(p + q (q - 1) / 2) = x(i,j,a,b) for p = (i,a) <= q = (j,b)
-      integer, intent(in) :: no, nv, nhalf
-      real(dp), intent(in) :: x(no*no*nv*nv)
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nhalf
+      real(dp), intent(in) :: x(int(no, int64)*no*nv*nv)
       real(dp), intent(out) :: packed(nhalf)
-      integer :: t
+      integer(int64) :: t
 
-      do concurrent(t=1:no*no*nv*nv)
+      do concurrent(t=1:int(no, int64)*no*nv*nv)
          call pack_item(TRC_DC_INDEX(t), no, nv, nhalf, x, packed)
       end do
    end subroutine kernel_pack
 
    subroutine kernel_unpack(no, nv, nhalf, packed, x)
       !! x(i,j,a,b) = x(j,i,b,a) = the packed value of the pair
-      integer, intent(in) :: no, nv, nhalf
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nhalf
       real(dp), intent(in) :: packed(nhalf)
-      real(dp), intent(out) :: x(no*no*nv*nv)
-      integer :: t
+      real(dp), intent(out) :: x(int(no, int64)*no*nv*nv)
+      integer(int64) :: t
 
-      do concurrent(t=1:no*no*nv*nv)
+      do concurrent(t=1:int(no, int64)*no*nv*nv)
          x(t) = packed(pair_any(TRC_DC_INDEX(t), no, nv))
       end do
    end subroutine kernel_unpack
 
    subroutine kernel_unpack_add(no, nv, nhalf, packed, x)
       !! x(i,j,a,b) += the packed value of the pair (i,a),(j,b), for every element
-      integer, intent(in) :: no, nv, nhalf
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nhalf
       real(dp), intent(in) :: packed(nhalf)
-      real(dp), intent(inout) :: x(no*no*nv*nv)
-      integer :: t
+      real(dp), intent(inout) :: x(int(no, int64)*no*nv*nv)
+      integer(int64) :: t
 
-      do concurrent(t=1:no*no*nv*nv)
+      do concurrent(t=1:int(no, int64)*no*nv*nv)
          x(t) = x(t) + packed(pair_any(TRC_DC_INDEX(t), no, nv))
       end do
    end subroutine kernel_unpack_add
 
    subroutine kernel_add(n, x, h)
       !! h += x
-      integer, intent(in) :: n
+      integer(int64), intent(in) :: n
       real(dp), intent(in) :: x(n)
       real(dp), intent(inout) :: h(n)
-      integer :: t
+      integer(int64) :: t
 
       do concurrent(t=1:n)
          h(t) = h(t) + x(t)
@@ -445,19 +464,22 @@ contains
    end subroutine kernel_add
 
    pure subroutine pair_of(t, no, nv, p, q)
-      !! p = (i,a) and q = (j,b) of position t of (no, no, nv, nv), each as i + no (a - 1)
+      !! p = (i,a) and q = (j,b) of position t of (no, no, nv, nv), each as i + no (a - 1). The position is 64-bit
+      !! (o^2 v^2 passes 2^31-1), the decoding is not: after dividing by o^2 the rest is at most v^2
       !$acc routine seq
-      integer, intent(in) :: t, no, nv
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv
       integer, intent(out) :: p, q
-      integer :: r, i, j, a, b
+      integer(int64) :: r
+      integer :: i, j, a, b
 
       r = t - 1
-      i = mod(r, no) + 1
+      i = int(mod(r, int(no, int64))) + 1
       r = r/no
-      j = mod(r, no) + 1
+      j = int(mod(r, int(no, int64))) + 1
       r = r/no
-      a = mod(r, nv) + 1
-      b = r/nv + 1
+      a = int(mod(r, int(nv, int64))) + 1
+      b = int(r/nv) + 1
       p = i + no*(a - 1)
       q = j + no*(b - 1)
    end subroutine pair_of
@@ -467,25 +489,25 @@ contains
       !! see inc/trc_dc_index.inc (an ifx miscompilation of the plain variable).
       !! The packed position of position t when p <= q, else 0
       !$acc routine seq
-      integer, intent(in) :: t
+      integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv
-      integer :: k
+      integer(int64) :: k
       integer :: p, q
 
       call pair_of(t, no, nv, p, q)
       k = 0
-      if (p <= q) k = p + int((int(q, int64)*(q - 1))/2)
+      if (p <= q) k = p + (int(q, int64)*(q - 1))/2
    end function pair_first
 
    pure subroutine pack_item(t, no, nv, nhalf, x, packed)
       !! Position t of x to its packed place when p <= q: the one thread that owns t writes one element, so no two
       !! threads write the same one
       !$acc routine seq
-      integer, intent(in) :: t
-      integer, intent(in) :: no, nv, nhalf
-      real(dp), intent(in) :: x(no*no*nv*nv)
+      integer(int64), intent(in) :: t, nhalf
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: x(int(no, int64)*no*nv*nv)
       real(dp), intent(inout) :: packed(nhalf)
-      integer :: k
+      integer(int64) :: k
 
       k = pair_first(t, no, nv)
       if (k > 0) packed(k) = x(t)
@@ -494,13 +516,13 @@ contains
    pure function pair_any(t, no, nv) result(k)
       !! The packed position of the pair of position t, whichever of p, q is the larger
       !$acc routine seq
-      integer, intent(in) :: t
+      integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv
-      integer :: k
+      integer(int64) :: k
       integer :: p, q
 
       call pair_of(t, no, nv, p, q)
-      k = min(p, q) + int((int(max(p, q), int64)*(max(p, q) - 1))/2)
+      k = min(p, q) + (int(max(p, q), int64)*(max(p, q) - 1))/2
    end function pair_any
 
 end module trc_rccsd_xfer

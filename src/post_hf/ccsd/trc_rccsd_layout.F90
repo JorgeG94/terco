@@ -101,6 +101,7 @@ module trc_rccsd_layout
       procedure :: diis_first => layout_diis_first
       procedure :: diis_last => layout_diis_last
       procedure :: diis_len => layout_diis_len
+      procedure :: diis_max_len => layout_diis_max_len
    end type trc_rccsd_layout_t
 
 contains
@@ -451,6 +452,19 @@ contains
          n = n + this%diis_last(r, k) - this%diis_first(r, k) + 1
       end do
    end function layout_diis_len
+
+   pure function layout_diis_max_len(this) result(n)
+      !! The longest DIIS segment of any rank: the one extent of the packed vector that a default integer must hold (a
+      !! segment is a column of the history, its staging and its messages), the whole vector being 64-bit throughout
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer(int64) :: n
+      integer :: r
+
+      n = 0
+      do r = 0, this%nranks - 1
+         n = max(n, this%diis_len(r))
+      end do
+   end function layout_diis_max_len
 
    pure function rccsd_layout_ring_holder(rank, nranks, step) result(r)
       !! The rank whose slab a rank holds after `step` shifts of the ring (a shift passes the held slab to rank + 1 and

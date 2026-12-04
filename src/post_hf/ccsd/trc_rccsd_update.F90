@@ -585,7 +585,7 @@ contains
       end if
       if (.not. fits) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the transfer staging array does not fit "// &
-                              "(o v (o v + 1) / 2 above 2^31-1 elements) or could not be allocated")
+                              "(bytes above the free device memory or 64 bits) or could not be allocated")
          return
       end if
       this%comm = comm
