@@ -41,7 +41,8 @@ module check_rccsd_ladder_tiles_suite
    use trc_rccsd_ints, only: rccsd_ints_keep_rows, rccsd_ints_drop_rows
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_rccsd_ladder, only: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, &
-                               rccsd_ladder_owned_correct, rccsd_ladder_owned, rccsd_ladder_y_part
+                               rccsd_ladder_owned_correct, rccsd_ladder_owned, rccsd_ladder_y_part, rccsd_ladder_owned_alloc, &
+                               rccsd_ladder_owned_free
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
@@ -469,8 +470,8 @@ contains
          call ls%init(ints, opts)
          if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: scratch: "//ls%status%get_message()
          ls%vv_source = source
-         allocate (ls%bown(int(nv, int64)*nb*naux))
-         !$acc enter data create(ls%bown)
+         call rccsd_ladder_owned_alloc(ls, int(nv, int64)*nb*naux, stat)
+         if (stat /= 0) error stop "check_rccsd_ladder_tiles: bown"
          ! the whole Y of these amplitudes, for the correction
          call rccsd_ladder_y_part(ints, inter, lad, ls, la, rccsd_layout_dslab_full(nv))
          call rccsd_ints_keep_rows(ints, sl, rows, stat)
@@ -514,8 +515,7 @@ contains
          flops = flops + ls%flops_pp
          deallocate (sl_s)
          call rccsd_ints_drop_rows(rows)
-         !$acc exit data delete(ls%bown)
-         deallocate (ls%bown)
+         call rccsd_ladder_owned_free(ls)
          call ls%release()
       end do
       call lad%release()

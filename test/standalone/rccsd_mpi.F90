@@ -1161,10 +1161,13 @@ contains
    subroutine whole_fallback_case(comm, state, la, ok)
       !! The first rank made with `defer_whole` where the slab form does not run (case 2k), on the converged `state` of every
       !! rank, in the order of the driver's fallback. Required:
-      !!   - a cap on rank 0 of one byte below the W scratch's request (3 o^2 v^2 + max(o, v) o naux doubles) still lets the slab
-      !!     form be enabled on every rank (its need is a slab and a few arrays), which the whole form could not be: the cap sits
-      !!     between the two needs;
-      !!   - `whole_enable` under that cap REFUSES on rank 0 and frees everything the update held (nothing mapped, no stamp), and
+      !!   - the slab form is enabled on every rank under a cap on rank 0 of one byte below the W scratch's request (3 o^2 v^2 +
+      !!     max(o, v) o naux doubles) plus the dressed own rows it holds (v ncol naux doubles). At this size (o 4, v 19) the
+      !!     slab form's need is NOT below the whole form's: the ladder scratch's idle U-sized arrays (taut, lad%h, the staging)
+      !!     are still allocated in the slab form, so this case shows that the slab form fits in a memory of the whole form's
+      !!     order, not that it fits where the whole form cannot. The property "the cap sits strictly between the two needs"
+      !!     returns when those arrays are released in the slab form;
+      !!   - `whole_enable` under the whole form's own cap (one byte below the W scratch) REFUSES on rank 0 and frees everything the update held (nothing mapped, no stamp), and
       !!     the agreement every rank then makes (`rccsd_mpi_agree_text`, the call of the driver's `agree_refusal`) gives every
       !!     rank rank 0's reason, none is left waiting;
       !!   - without the cap, after the slab form was enabled and disabled, `whole_enable` gives the state a non-deferred `init`

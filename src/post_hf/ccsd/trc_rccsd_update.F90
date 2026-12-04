@@ -183,21 +183,21 @@
 !      its ladder's idle arrays lend, `lend_front(slab=.true.)`), then the ring terms of the rows of the rank's OWN virtuals:
 !      `rccsd_w_wring_rows` forms D and Wvovo for those rows (da and xa, o^2 v nb each; no o^2 v^2 array of W exists) and
 !      `rccsd_slab_ring_rows` adds the ring terms of the rows to S, each at the place S^T has it, so no rank sends another its
-!      columns. The window is before the ladder passes because da and xa live in lad%h, which the passes zero:
-!      the first rank runs it before `own_share`. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower, or the first
+!      columns. The window is before the ladder because da and xa live in lad%h, which the transpose
+!      overwrites later. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower, or the first
 !      rank made
 !      with `defer_whole`) or W's b2 (the first rank, `whole`), f1 is n1p and p2, w3 are n1 (done with after the slab terms)
 !      where each is large enough, else owned
 !      (`rows_plan`); da and xa are the first two slabs of lad%h when 2 nb <= v, else owned. A follower whose lq is its own
 !      array has it overwritten, and refills it from lov at the end of the window; a lent lq is refilled by `lend_front`
-!   3. the ladder passes into `lad%h` (the first rank adds the t1 t1 correction) and the agreement of `ladder_over_ranks`
-!   4. `slab_exchange`: the packed upper triangle of every rank's `lad%h` is summed onto the owners (`rccsd_exch_packed_reduce`,
-!      N - 1 pairwise steps of nhalf/N doubles) and added to S, the diagonal at 1/2; `rccsd_exch_transpose` (N - 1 steps of
-!      o^2 nb_r nb_q doubles) gives S^T; (S + S^T)/D in place
+!   3. `slab_ladder`: the OWNED half ladder of the rank's columns added into S at weight 1 (the dressed own rows, then each
+!      c-tile of tau once, then the t1 t1 correction at weight 1/2; trc_rccsd_ladder, THE OWNED FORM), and the agreement of
+!      `ladder_over_ranks`. Nothing is summed or sent: the ladder is S + S^T of the next step
+!   4. `slab_exchange`: `rccsd_exch_transpose` (N - 1 steps of o^2 nb_r nb_q doubles) gives S^T; (S + S^T)/D in place
 !   5. (the driver) the DIIS segments from the slab, no scatter (`rccsd_ddiis_push_slab`).
-! `lad%h` (U) is idle once step 4 has packed it: S^T and the DIIS step are made in its first nb columns
-! (`lad%h(:, :, :, 1:nb)`; there is no second slab). The exchange buffers are lent from idle arrays of the ladder
-! scratch for the call (`exch_lend`).
+! `lad%h` (U) is the transpose target and the DIIS step in its first nb columns (`lad%h(:, :, :, 1:nb)`), and holds da and xa
+! of the rows before. Nothing of `taut`, `lad%h` or `xf%stage` is an accumulator or a staging in the slab form. The exchange
+! buffers are lent from idle arrays of the ladder scratch for the call (`exch_lend`).
 ! PAIR-EXACT: the owner of b and the owner of a add the same two numbers, S(i,j,a,b) and S(j,i,b,a), in the two orders, and the
 ! denominator (e_i + e_j) - (e_a + e_b) is symmetric to the bit, so t2n(i,j,a,b) == t2n(j,i,b,a) to the last bit with no averaging.
 ! ONE-RANK ROUND-OFF: the one-rank (unsplit) path keeps its own terms; its only change is the denominator's order, which was
@@ -224,6 +224,8 @@
 ! THE EXCHANGE BUFFERS (any rank): sbuf holds nsub = max o^2 nb_r nb_q doubles (0.29 GB here) and rbuf max(nsub, nblk), nblk the
 ! largest packed block of the transpose (`exch_init`: rbuf_len): at this size block 7 (b = 877..1002) is about 68.2M doubles,
 ! 0.545 GB, so the two are 0.29 + 0.55 GB, not 2 x 0.29. Each is lent from an idle ladder array when one fits (`exdonor`).
+! THE DRESSED OWN ROWS (`ls%bown`, any rank with columns): v nb naux doubles again, the size of `vv_rows`, bt(b,d;P) for the
+! own b and every d, formed by `rccsd_ladder_owned_prepare` each iteration and read by the owned ladder.
 ! THE RAW ROWS OF b_vv (`vv_rows`, any rank with columns): 8 v nb naux bytes, 3.94 GB at o = 24, v = 1002, naux = 1968 with
 ! nb = 250 (4 ranks), 0.99 GB at 16 ranks (nb = 63); nothing for a rank without columns. They are the columns
 ! of b_vv of the rank's own virtuals (b_vv is symmetric), made by `slab_enable` from the whole b_vv where it is mapped, else (a
@@ -265,7 +267,7 @@ module trc_rccsd_update
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
-                               rccsd_ladder_owned_correct
+                               rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
                             trc_rccsd_split_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
@@ -619,8 +621,9 @@ contains
    end subroutine update_set_ranges
 
    subroutine update_slab_enable(this, ints, ok, no_donors)
-      !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose and
-      !! the packed reduce), the one slab `t2s`, and the room the rest needs. Everything but `t2s` that is the size of a slab or
+      !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose),
+      !! the one slab `t2s`, the dressed own rows `ls%bown`, and the room the rest needs. Everything but `t2s` that is the
+      !! size of a slab or
       !! more is LENT while it is wanted, from arrays the rank holds and has idle at that moment: the exchange buffers from the
       !! ladder scratch (`exdonor`), and, on a follower, scr%lam, n1 and bovp for the slab terms (`donor(4)`, `sdonor`;
       !! sm1 is n1p after Lvv, `sm_alias`). A rank without a fitting donor allocates that array itself,
@@ -631,7 +634,7 @@ contains
       !! Needs the half form and a tau with the pair symmetry. With `init`'s `lend` false, or `no_donors` (a test hook),
       !! the setup lends no exchange buffer, n1, bovp or sm1: they are allocations of their own (`sm_alias` off), the
       !! paths a run takes on a rank that finds no donor. `lend` false also leaves a follower's lam to itself (`donor(4)` is
-      !! 0); `no_donors` alone still has `donor(4)` lend lam (gmat), and `lad%h` is lent either way.
+      !! 0); `no_donors` alone still has `donor(4)` lend lam (gmat).
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(out) :: ok
@@ -671,8 +674,14 @@ contains
       end if
       ! the first rank's o^3 v work arrays of the unsplit form: the slab terms use sm1 as o^3 ncol and no sm2, so sm2 goes and sm1
       ! shrinks, before the memory check below counts what is free (`slab_disable` gives both back)
-      if (first .and. .not. this%sm_cut .and. allocated(this%sm1)) call cut_sm(this)
-      ! the exchange buffers: two idle arrays of the ladder scratch (not the staging, which the packed reduce reads)
+      if (first .and. .not. this%sm_cut .and. allocated(this%sm1)) then
+         call cut_sm(this, okx)
+         if (.not. okx) then
+            call this%slab_disable()
+            return
+         end if
+      end if
+      ! the exchange buffers: two idle arrays of the ladder scratch (the staging is not one of them)
       call donor_sizes(this, have)
       have(9) = 0_int64
       used = .false.
@@ -768,13 +777,12 @@ contains
       end if
       ! the dressed copy of those rows, v ncol naux, which the owned ladder meets the visiting panels with
       if (this%slab%ncol > 0) then
-         allocate (this%ls%bown(int(nv, int64)*this%slab%ncol*ints%naux), stat=stat)
+         call rccsd_ladder_owned_alloc(this%ls, int(nv, int64)*this%slab%ncol*ints%naux, stat)
          if (stat /= 0) then
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the dressed own rows of the ladder could not be allocated")
             call this%slab_disable()
             return
          end if
-         !$acc enter data create(this%ls%bown)
       end if
       ok = .true.
    end subroutine update_slab_enable
@@ -849,10 +857,7 @@ contains
          deallocate (this%rows_da)
       end if
       call rccsd_ints_drop_rows(this%vv_rows)
-      if (allocated(this%ls%bown)) then
-         !$acc exit data delete(this%ls%bown)
-         deallocate (this%ls%bown)
-      end if
+      call rccsd_ladder_owned_free(this%ls)
    end subroutine rows_free
 
    subroutine alloc_ex_own(this, stat)
@@ -913,9 +918,13 @@ contains
       end if
    end subroutine alloc_follower_slab
 
-   subroutine cut_sm(this)
-      !! The first rank's sm1 to o^3 ncol and sm2 freed (module header, THE FIRST RANK), both mapped under their own names
+   subroutine cut_sm(this, ok)
+      !! The first rank's sm1 to o^3 ncol and sm2 freed (module header, THE FIRST RANK), both mapped under their own names.
+      !! `ok` false, with the reason in `status`, when sm1 cannot be allocated at the smaller size (`slab_disable` then restores)
       class(trc_rccsd_update_t), intent(inout) :: this
+      logical, intent(out) :: ok
+
+      integer :: stat
 
       !$acc exit data delete(this%sm1)
       deallocate (this%sm1)
@@ -923,9 +932,14 @@ contains
          !$acc exit data delete(this%sm2)
          deallocate (this%sm2)
       end if
-      allocate (this%sm1(int(this%no, int64)*this%no*this%no*max(this%slab%ncol, 1)))
-      !$acc enter data create(this%sm1)
       this%sm_cut = .true.
+      allocate (this%sm1(int(this%no, int64)*this%no*this%no*max(this%slab%ncol, 1)), stat=stat)
+      ok = stat == 0
+      if (ok) then
+         !$acc enter data create(this%sm1)
+      else
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: sm1 of the slab terms could not be allocated")
+      end if
    end subroutine cut_sm
 
    subroutine update_slab_disable(this)
@@ -974,8 +988,10 @@ contains
       end if
       if (this%sm_cut) then
          ! the unsplit form cannot go on without them: a failure is a stop with its reason
-         !$acc exit data delete(this%sm1)
-         deallocate (this%sm1)
+         if (allocated(this%sm1)) then
+            !$acc exit data delete(this%sm1)
+            deallocate (this%sm1)
+         end if
          allocate (this%sm1(int(this%no, int64)*this%no*this%no*this%nv), stat=stat)
          if (stat == 0) allocate (this%sm2(int(this%no, int64)*this%no*this%no*this%nv), stat=stat)
          if (stat /= 0) error stop "trc_rccsd_update: slab_disable: sm1 and sm2 could not be given back their o^3 v doubles"
@@ -1541,7 +1557,7 @@ contains
       ! equation keeps it and DIIS mixes such t2 linearly. Start amplitudes of the caller's may not: the driver checks
       ! them and clears the flag.
       ! the slab form's terms of this rank's own columns, the rows of W and of the rings among them, come BEFORE the ladder
-      ! passes (module header, SLABS): the first rank's lad%h is idle until `own_share` zeroes it and ints%b_vv is still b_vv
+      ! ladder (module header, SLABS): da and xa live in lad%h, which the transpose overwrites afterwards
       if (ok .and. this%slab_t2) call slab_window(this, ints, amps, la, stab, ok)
       if (ok) then
          if (this%slab_t2) then
@@ -1630,7 +1646,7 @@ contains
       if (this%slab%ncol <= 0) return
       this%ls%flops_pp = 0_int64
       this%ls%flops_dressing = 0_int64
-      call rccsd_ladder_owned_prepare(ints, amps, this%slab, this%vv_rows, this%ls, la)
+      call rccsd_ladder_owned_prepare(ints, amps, this%slab, this%vv_rows, this%ls, la, stab)
       ok = .not. sub_failed(this)
       if (ok) then
          call rccsd_ladder_owned(ints, amps, this%inter%tau, this%ls, la, this%t2s, stab)
@@ -2204,8 +2220,9 @@ contains
       !!     the slab form every rank computes the small terms of its OWN virtuals a, from last-index columns a of t2, ovov
       !!     and oovv, and the first rank no more than the others),
       !!   - the Y of the ladder's t1 t1 correction over its d (`rccsd_ladder_y_part`),
-      !! then ONE allreduce of the three (o^4, o^4, o v doubles). Every rank leaves holding the whole Woooo and Y and the
-      !! whole sum of the T1 terms (before the denominators, which the first rank applies); `ls%y_given` is set.
+      !! then ONE allreduce of the three (o^4, o^4, o v doubles). The first rank leaves holding the whole Woooo, Y and sum of
+      !! the T1 terms (before the denominators, which it applies) and `ls%y_given` set; a follower with columns holds Woooo
+      !! and Y.
       !! `ok` false makes this rank contribute zeros; the call is made all the same.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -2287,8 +2304,9 @@ contains
          this%red(2*no4 + 1:nvals) = t1new
       end if
       call sum_over_ranks(this, la, stab, nvals)
-      ! only the first rank reads the sums (Woooo for T2, T1 for its denominators, Y for the correction); a follower's
-      ! `y_given` stays false, as `front_terms` left it
+      ! the first rank reads the sums (Woooo for T2, T1 for its denominators, Y for the correction) and sets `y_given`; a
+      ! follower that owns columns reads Woooo and Y (the slab form's tau term and the correction of its own columns of the
+      ! ladder) and leaves `y_given` false
       if (ok .and. this%lead) then
          this%w%woooo = reshape(this%red(1:no4), [no, no, no, no])
          call push_flat(no4, this%w%woooo)

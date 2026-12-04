@@ -29,9 +29,12 @@ module trc_rccsd_share
    !! THE SLAB FORM (`rows` present: trc_rccsd_update, SLABS). Every rank that owns columns (virtuals b of the layout, `ncol`
    !! of them) does ITS OWN rows of all that: the partial Foo, Fvv, Fov, the tau term of Woooo, the T1 terms and the ladder's Y,
    !! the replicated Loo, Lvv and N1, the terms of S (the T2 equation's GEMMs times ncol / v), the rows of D and Wvovo
-   !! (`rccsd_w_wring_rows_flops`) and the ring rows (`rccsd_slab_ring_rows_flops`). Only the first rank also does the G and X
-   !! of the t1 t1 correction. So the other work of a rank is a function of its ncol (`rccsd_share_other_flops(..., rows=.true.,
-   !! ncol=, first=)`) and the ranks differ: O_r. The aim is the same, equal flops in all, which is a water level T:
+   !! (`rccsd_w_wring_rows_flops`) and the ring rows (`rccsd_slab_ring_rows_flops`). The ladder itself is NOT cut by d in the
+   !! slab form: each rank forms the owned half ladder of its own columns (trc_rccsd_ladder, THE OWNED FORM), ncol / v of the
+   !! whole, G and X of the correction included, so these ranges are not what runs there. They are kept for the form without
+   !! slabs and for the ranks that receive amplitudes. The model below describes that cut: the other work of a rank is a
+   !! function of its ncol (`rccsd_share_other_flops(..., rows=.true., ncol=, first=)`) and the ranks differ: O_r. The aim is
+   !! the same, equal flops in all, which is a water level T:
    !!
    !!     rank r's ladder  s_r = max(0, T - O_r),   T = (L + sum of O_r over the ranks with s_r > 0) / their count
    !!

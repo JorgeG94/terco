@@ -121,10 +121,9 @@
 !              above has, for a tau with tau(j,i,d,c) = tau(i,j,c,d) (taus = tau on that path),
 !                N(i,j,a,b) = sum_{c >= d} w_cd W(a,b,c,d) tau(i,j,c,d),   w_cd = 1 (c > d), 1/2 (c = d),
 !                L(i,j,a,b) = N(i,j,a,b) + N(j,i,b,a),                    W(a,b,c,d) = sum_P bt(a,c;P) bt(b,d;P)
-!              and the slab form ends in S + S^T = (S + S^T)(i,j,a,b) = S(i,j,a,b) + S(j,i,b,a). So S += N, at weight 1 and the
-!              diagonal weight w_cc = 1/2 INSIDE N, makes S + S^T = L: no triangle, no packed half, no weight 1/2 on the diagonal of
-!              the sum (the old upper-triangle add had it: that was the same 1/2, applied to L instead of N). The rank forms N for
-!              its own b and every a: S(i,j,a,bl) += sum_{c >= d} w_cd [sum_P bt(a,c;P) bt(b,d;P)] tau(j,i,d,c), tau(i,j,c,d)
+!              and the slab form ends in (S + S^T)(i,j,a,b) = S(i,j,a,b) + S(j,i,b,a). So S += N, at weight 1 and the diagonal
+!              weight w_cc = 1/2 INSIDE N, makes S + S^T = L: no triangle and no packed half. The rank forms N for its own b and
+!              every a: S(i,j,a,bl) += sum_{c >= d} w_cd [sum_P bt(a,c;P) bt(b,d;P)] tau(j,i,d,c), tau(i,j,c,d)
 !              read as tau(j,i,d,c) so that c is the LAST index (the visiting panel's column). The dressed rows of the own b,
 !              bown(bl + ncol (d-1), P) = bt(b,d;P) for all d (`prepare`, once per iteration, from the slab's raw rows `vv_rows`
 !              and t1), are the B operand; the rows c of bt come tile by tile from `fill_rows` + `dress_rows` as in the d-range
@@ -140,7 +139,7 @@
 !              regroup), 2 (naux + o^2) v^2 per column (c,d), v (v + 1) / 2 columns, plus for a tile the rows c < d it computes
 !              and drops. Each rank does ncol/v of it: the ranks differ only by the width of their slabs (blocks of the 2N-block
 !              layout: at v 1590 on 16 ranks ncol is 99 or 100, 1 %); no zig-zag over c is needed, because every rank meets every
-!              (c,d). The G and X of the correction, formerly the first rank's alone, are now shared by columns. MEMORY: bown is
+!              (c,d). G and X of the correction are shared by columns too. MEMORY: bown is
 !              v ncol naux (one more copy of the raw rows: 4.2 GB at o 42, v 1590, naux 3328 on 16 ranks); the tile buffers are
 !              those of the d-range plan (cbuf holds v nct ncol nd <= v^2 c_tile d_batch, W2 and taus the columns of a pass), so
 !              `half_plan` bounds them. No array of o^2 v^2 elements is written: `taut`, `lad%h` and the packed stage are not
@@ -350,7 +349,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_drop_taut
    public :: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, rccsd_ladder_owned
-   public :: rccsd_ladder_owned_correct
+   public :: rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
 
    type :: trc_rccsd_ladder_options_t
       !! What `init` of the scratch needs to know besides the integrals. Plain values only. A zero is "choose".
@@ -1018,10 +1017,7 @@ contains
          end if
          deallocate (this%btd)
       end if
-      if (allocated(this%bown)) then
-         !$acc exit data delete(this%bown)
-         deallocate (this%bown)
-      end if
+      call rccsd_ladder_owned_free(this)
       if (allocated(this%ovovp)) then
          !$acc exit data delete(this%ovovp)
          deallocate (this%ovovp)
@@ -1542,7 +1538,7 @@ contains
       call rccsd_steps_close(stab, la, RCCSD_ST_LADDER, clock%tl, ls%flops_pp - clock%booked)
    end subroutine ladder_half
 
-   subroutine rccsd_ladder_owned_prepare(ints, amps, slab, rows, ls, la)
+   subroutine rccsd_ladder_owned_prepare(ints, amps, slab, rows, ls, la, stab)
       !! The dressed rows of the OWN columns b of `slab`: bt(b,d;P) = b_vv(b,d;P) - sum_k t1(k,b) b_ov(k,d;P) for every d, in
       !! `ls%bown` as bown(bl + ncol (d-1), P) (the rows (b,d) of the matrix the passes' GEMM reads), from `rows` = the slab's raw
       !! rows of b_vv (v ncol by naux, bt's first term is b_vv(b,d) = b_vv(d,b)). Per iteration, before the panels. The slab and
@@ -1553,7 +1549,9 @@ contains
       real(dp), intent(in) :: rows(ints%nv*slab%ncol, ints%naux)
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
 
+      type(timer_type) :: tc
       integer :: no, nv, naux, ncol, nrun, k
       integer :: vfirst(2), vcount(2), col0(2)
 
@@ -1579,6 +1577,8 @@ contains
          return
       end if
       ls%own = slab
+      ! the dressing is the RCCSD_ST_DRESSING step, 2 o v ncol naux flops
+      call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       call kernel_owned_bown(nv, ncol, naux, rows, ls%bown)
       call slab%merged(nrun, vfirst, vcount, col0)
       do k = 1, nrun
@@ -1586,7 +1586,31 @@ contains
                       ls%bown(1 + col0(k)), ncol)
       end do
       ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(ncol, nv*naux, no)
+      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, rccsd_steps_gemm_flops(ncol, nv*naux, no))
    end subroutine rccsd_ladder_owned_prepare
+
+   subroutine rccsd_ladder_owned_alloc(ls, n, stat)
+      !! Allocates and maps `ls%bown` (n doubles) under its own name; `stat` /= 0 when the allocation fails (nothing mapped)
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      integer(int64), intent(in) :: n
+      integer, intent(out) :: stat
+
+      stat = 0
+      call rccsd_ladder_owned_free(ls)
+      allocate (ls%bown(n), stat=stat)
+      if (stat /= 0) return
+      !$acc enter data create(ls%bown)
+   end subroutine rccsd_ladder_owned_alloc
+
+   subroutine rccsd_ladder_owned_free(ls)
+      !! Unmaps and frees `ls%bown`; safe when it is not allocated
+      class(trc_rccsd_lscratch_t), intent(inout) :: ls
+
+      if (allocated(ls%bown)) then
+         !$acc exit data delete(ls%bown)
+         deallocate (ls%bown)
+      end if
+   end subroutine rccsd_ladder_owned_free
 
    subroutine rccsd_ladder_owned(ints, amps, tau, ls, la, s, stab)
       !! The owned half ladder over the whole tau: `rccsd_ladder_owned_panel` for each c-tile of tau, each tile (a last-index
@@ -2319,7 +2343,7 @@ contains
       integer(int64) :: t
 
       do concurrent(t=1:int(ncol, int64)*nv*naux)
-         bown(t) = rows(owned_bown_src(t, nv, ncol))
+         bown(t) = rows(owned_bown_src(TRC_DC_INDEX(t), nv, ncol))
       end do
    end subroutine kernel_owned_bown
 

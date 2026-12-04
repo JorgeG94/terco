@@ -97,8 +97,9 @@ module trc_rccsd_driver
    !!          THE SLAB FORM replaces 2 to 5 (and the packing of step 6) whenever the DIIS history is distributed
    !!          (`result%slab_amps`; trc_rccsd_update, SLABS, and trc_rccsd_slab): the new t2 is never whole on any rank. Every
    !!          rank forms S for its own last virtual index b (the base, terms A and B, Woooo's tau term, Lvv and Loo, after the
-   !!          partial sums); the partial ladders, as packed upper triangles, are summed ONTO THEIR OWNERS instead of sent to
-   !!          rank 0; every rank also forms the ring terms of the rows of ITS OWN virtuals, from the rows of D and Wvovo it
+   !!          partial sums) and the owned half ladder of those columns (no partial ladder is packed, summed or sent: the
+   !!          transpose exchange's S + S^T is the ladder); every rank also forms the ring terms of the rows of ITS OWN
+   !!          virtuals, from the rows of D and Wvovo it
    !!          computes for them (no o^2 v^2 array of W), and adds them to S before its ladder passes, so no ring term is sent;
    !!          the transpose exchange gives each rank S^T of its columns and (S + S^T)/D is the new t2, BITWISE pair-exact.
    !!          Rank 0 is made without W, its scratch and the whole new t2 where this path is wanted, and its pack1 is a slab.
@@ -177,6 +178,7 @@ module trc_rccsd_driver
    use trc_rccsd_inter, only: trc_rccsd_amps_t, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_energy_ovov, &
                               rccsd_inter_energy_part, rccsd_inter_energy_sum
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_update, only: trc_rccsd_update_t
    use trc_rccsd_ladder, only: RCCSD_VV_HOST, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes
@@ -1804,7 +1806,8 @@ contains
    end subroutine log_summary
 
    subroutine log_ranks(state)
-      !! Over several ranks, one line per rank: its d range of the ladder and its share of the ladder's flops, the
+      !! Over several ranks, one line per rank: its ladder (d range, or in the slab form its own columns b) and its share of
+   !! the ladder's flops, the
       !! seconds of its ladder in all, per iteration the seconds it computed, transferred and waited (the rows
       !! tau to energy; `RCCSD_ST_BCAST` and `_REDUCE`; `_WAIT`), and the work it counted with its rate over its
       !! computing seconds. Above `RANK_LINES` ranks those lines go to the verbose log and the least, mean and
@@ -1821,6 +1824,9 @@ contains
       real(dp) :: all_flops, its
       real(dp), allocatable :: col(:, :)
       type(trc_rccsd_job_rate_t) :: job
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      logical :: laid
       character(len=300) :: line
       integer, parameter :: NCOLUMN = 5
       character(len=*), parameter :: COLUMN(NCOLUMN) = [character(len=28) :: "ladder in all (s)", &
@@ -1834,11 +1840,21 @@ contains
       call rccsd_share_ranges(state%result%no, state%result%nv, state%result%naux, n, lo, hi, &
                               rows=state%slab_share)
       all_flops = rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, 1, state%result%nv)
+      if (state%slab_share) call lay%init(state%result%no, state%result%nv, n, laid)
       do r = 1, n
-         write (line, "(a,i0,a,i0,a,i0,a,f6.1,a,f8.3,a,3f8.3,a)") "  rccsd: rank ", r - 1, ": ladder d = ", lo(r), "..", hi(r), &
-            " (", 100.0_dp*rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, lo(r), hi(r))/ &
-            max(all_flops, 1.0_dp), " % of its flops) ", state%rank_seconds(1, r), " s in all; per iteration compute, "// &
-            "transfer, wait:", state%rank_seconds(2:4, r)/its, " s"
+         if (state%slab_share .and. laid) then
+            ! the owned ladder: the rank's own columns b, ncol / v of the whole ladder
+            sl = lay%dslab(r - 1)
+            write (line, "(a,i0,a,i0,a,i0,a,i0,a,f6.1,a,f8.3,a,3f8.3,a)") "  rccsd: rank ", r - 1, ": ladder of its ", &
+               sl%ncol, " columns b ", merge(sl%first1, 0, sl%ncol > 0), "..", merge(sl%first2 + sl%count2 - 1, 0, sl%count2 > 0), &
+               " (", 100.0_dp*real(sl%ncol, dp)/real(max(state%result%nv, 1), dp), " % of its flops) ", &
+               state%rank_seconds(1, r), " s in all; per iteration compute, transfer, wait:", state%rank_seconds(2:4, r)/its, " s"
+         else
+            write (line, "(a,i0,a,i0,a,i0,a,f6.1,a,f8.3,a,3f8.3,a)") "  rccsd: rank ", r - 1, ": ladder d = ", lo(r), "..", hi(r), &
+               " (", 100.0_dp*rccsd_share_ladder_flops(state%result%no, state%result%nv, state%result%naux, lo(r), hi(r))/ &
+               max(all_flops, 1.0_dp), " % of its flops) ", state%rank_seconds(1, r), " s in all; per iteration compute, "// &
+               "transfer, wait:", state%rank_seconds(2:4, r)/its, " s"
+         end if
          line = trim(line)//"; "//si_string(state%rank_seconds(5, r), "FLOP")//" at "// &
                 si_string(rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r)), "FLOP/s")
          if (n <= RANK_LINES) then
