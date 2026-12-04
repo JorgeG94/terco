@@ -402,6 +402,11 @@ on the choice:
   no array of size `v^3` exists: Z1/Z2 slabs from integral-and-amplitude slices of width
   `m`, Z3 slabs through the amplitude-contracted factors `Y`. About 2 times the ijk flops where naux is several times nv;
   device memory set by `m` (module header); the tiles are dealt over the ranks.
+- **vblock** (`vblock`): the same quantity again, in units of three virtual tiles `C <= B <= A` of width `m` and blocks of `bo`
+  occupied orbitals, so that every device array depends on `m` and `bo` alone (no `Y`, no whole `B'` or `t2`, no array of `v^3`,
+  `o^2 v^2` or `v^2 naux`). The products of a block triple are batched GEMMs with `M = m^2`, `N = m bo`, `K = v + o`, so
+  the planner takes the largest `(m, bo)` the device holds. The units are dealt over the ranks in contiguous ranges and
+  the energies of the units are summed in canonical order, so E(T) does not depend on the rank count. `auto` does not pick it yet.
 
 `auto` is the ijk routine in a GPU build and, in any build, whenever there is more than
 one rank; it is the reference routine in a host build on one rank. The per-triple energies
