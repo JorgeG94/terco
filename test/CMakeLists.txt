@@ -1462,6 +1462,11 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
 
+  # TERCO_RCCSD_T_STORE=on must not change any run but --riccsd-t -- see check_cli_tstore_env.F90's own header.
+  terco_add_check(check_cli_tstore_env check_cli_tstore_env.F90
+                  ARGS $<TARGET_FILE:terco_cli> ${CMAKE_CURRENT_BINARY_DIR}/cli_tstore_env_probe)
+  target_link_libraries(check_cli_tstore_env PRIVATE test-drive::test-drive)
+
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP
   # alone, not TERCO_ENABLE_DLFIND) -- it is exactly the path the default
