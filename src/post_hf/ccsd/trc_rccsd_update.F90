@@ -181,8 +181,13 @@
 !     refuses, naming the bytes needed and free, before it allocates anything. A refusal anywhere in the setup (`init`,
 !     `slab_enable`) ENDS the run, agreed over the ranks (trc_rccsd_driver, SLAB ROUTE): there is no whole form to go back
 !     to and nothing to regrow. The ledger is printed per rank at the verbose log level.
-!   STILL WHOLE, per rank (what the next steps remove): `inter%tau` and `amps%t2` (o^2 v^2), the o^3 v arrays (`scr%lam`, `lamp`),
-!   `xf%stage` (o v (o v + 1)/2, the transfer of the amplitudes of iteration 1), and the integral blocks ovov and oovv.
+!   - TAU is the rank's own slab, tau(o, o, v, ncol) (`inter%own`): every reader of a rank (Foo, Fvv, the tau term of Woooo, the
+!     T1 partials from the raw rows, the Y of the t1 t1 correction, the tau term of S) reads its own virtuals in the last index,
+!     and the visiting panels of the owned ladder (c_tile columns of the last index) are formed from t2 and t1 on the fly into
+!     `ls%panel` (`rccsd_ladder_owned_from_amps`: the one place the panel source is chosen).
+!   STILL WHOLE, per rank (what the next steps remove): `amps%t2` (o^2 v^2; the panel source and the ring rows read it), the
+!   o^3 v arrays (`scr%lam`, `lamp`), `xf%stage` (o v (o v + 1)/2, the transfer of the amplitudes of iteration 1), and the
+!   integral blocks ovov and oovv.
 !
 ! SLABS (trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
 ! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal ends the run) and
@@ -243,7 +248,8 @@ module trc_rccsd_update
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
-                               rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
+                               rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free, &
+                               rccsd_ladder_owned_from_amps
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
                             trc_rccsd_split_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
@@ -485,7 +491,13 @@ contains
       end if
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
-      call this%inter%init(no, nv)
+      if (this%slab_route) then
+         ! tau of the own columns alone: every reader of a rank reads its own virtuals in the last index, and the visiting
+         ! panels of the owned ladder are formed on the fly (`rccsd_ladder_owned_from_amps`)
+         call this%inter%init(no, nv, ncols=this%slab%ncol)
+      else
+         call this%inter%init(no, nv)
+      end if
       if (this%inter%status%has_error()) call fail(this, this%inter%status)
       if (this%status%has_error()) return
       this%no = no
@@ -1322,7 +1334,7 @@ contains
       call rccsd_ladder_owned_prepare(ints, amps, this%slab, this%vv_rows, this%ls, la, stab)
       ok = .not. sub_failed(this)
       if (ok) then
-         call rccsd_ladder_owned(ints, amps, this%inter%tau, this%ls, la, this%t2s, stab)
+         call rccsd_ladder_owned_from_amps(ints, amps, this%ls, la, this%t2s, stab)
          ok = .not. sub_failed(this)
       end if
       if (ok) then
@@ -1904,10 +1916,10 @@ contains
             ok = .false.
             call this%status%set(ERROR_VALIDATION, this%w%status%get_message())
          else
-            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la)
+            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la, this%inter%own)
          end if
       else if (ok) then
-         call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la)
+         call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la, this%inter%own)
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_woooo_part_flops(no, nv, ncol), 0_int64, ok))
       ! T1
@@ -2043,8 +2055,8 @@ contains
          ! no d range is needed and b_vv is not read: Y((i,c'),P) = sum_(k,d) y((i,c'),(k,d)) b_ov((k,d),P), one GEMM, then
          ! C(i,a) += sum_(c',P) Y(i,(c',P)) b_vv(a,(c',P)). The ranks' sums are the same two terms, and the second GEMM is
          ! v / ncol times smaller than with the whole b_vv
-         call kernel_pack_ycomb_rows(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%tau, &
-                                     this%scr%pack1)
+         call kernel_pack_ycomb_rows(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%own, &
+                                     this%inter%tau, this%scr%pack1)
          call la%gemm("N", "N", no*ncol, naux, nov, 1.0_dp, this%scr%pack1, no*ncol, ints%b_ov, nov, 0.0_dp, this%scr%n1p, &
                       no*ncol)
          call la%gemm("N", "T", no, nv, ncol*naux, 1.0_dp, this%scr%n1p, no, this%vv_rows, nv, 1.0_dp, t1new, no)
@@ -2058,7 +2070,7 @@ contains
          call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
       end if
       call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, allocated(this%vv_rows), &
-                            this%inter%tau, this%scr%pack1)
+                            this%inter%own, this%inter%tau, this%scr%pack1)
       do k = 1, nrun
          call la%gemm("T", "N", no, vcount(k), no*no*nv, -1.0_dp, this%lamp, no*no*nv, &
                       this%scr%pack1(1 + no*no*nv*col0(k)), no*no*nv, 1.0_dp, t1new(1 + no*(vfirst(k) - 1)), no)
@@ -2172,7 +2184,7 @@ contains
       call la%gemm("N", "N", nov, naux, nov, 1.0_dp, this%ws%b1, nov, ints%b_ov, nov, 0.0_dp, this%scr%n1p, nov)
       call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, newamps%t1, no)
       ! - lam(k,i,l,c) tau(k,l,a,c)
-      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., this%inter%tau, this%ws%b2)
+      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., .false., this%inter%tau, this%ws%b2)
       call la%gemm("T", "N", no, nv, no*no*nv, -1.0_dp, this%lamp, no*no*nv, this%ws%b2, no*no*nv, 1.0_dp, &
                    newamps%t1, no)
       call kernel_denominator_t1(no, nv, ints%eps_o, ints%eps_v, newamps%t1)
@@ -2362,30 +2374,32 @@ contains
       end do
    end subroutine kernel_pack_ycomb
 
-   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, tau, y)
+   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, own, tau, y)
       !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), c the virtual of the slab's column cl (f1, c1, f2: its first block's
-      !! first virtual and width, its second block's first virtual), d every virtual
+      !! first virtual and width, its second block's first virtual), d every virtual. `own`: tau holds the slab's columns alone,
+      !! the column of c is cl (the slab form)
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp), intent(out) :: y(no*ncol*no*nv)
       integer :: t
 
       do concurrent(t=1:no*ncol*no*nv)
-         y(t) = ycomb_rows_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, tau)
+         y(t) = ycomb_rows_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_ycomb_rows
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, tau, taur)
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, own, tau, taur)
       !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al. `own_slab` (tau has the pair symmetry: the slab
       !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      logical, intent(in) :: own_slab
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own_slab, own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp), intent(out) :: taur(no*no*nv*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*nv*ncol)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, tau)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, own, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -2700,7 +2714,7 @@ contains
       v = 2.0_dp*tau(i, k, c, d) - tau(i, k, d, c)
    end function ycomb_item
 
-   pure function ycomb_rows_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
+   pure function ycomb_rows_item(t, no, nv, ncol, f1, c1, f2, own, tau) result(v)
       !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, ncol, no, nv), both read in a LAST-index column c (the
       !! slab's own): tau(i,k,c,d) = tau(k,i,d,c), the pair symmetry of tau. The slab form has it (`tau_symmetric`, checked by
       !! `rccsd_update_t1_partial`): t2 is pair-exact from the first DIIS unpack or finish on, and in iteration 1 on the first rank
@@ -2708,27 +2722,28 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: i, cl, k, d, c
 
       call split4(t, no, ncol, no, i, cl, k, d)
-      c = slab_virtual(cl, f1, c1, f2)
+      c = merge(cl, slab_virtual(cl, f1, c1, f2), own)
       v = 2.0_dp*tau(k, i, d, c) - tau(i, k, d, c)
    end function ycomb_rows_item
 
-   pure function taur_item(t, no, nv, f1, c1, f2, own_slab, tau) result(v)
+   pure function taur_item(t, no, nv, f1, c1, f2, own_slab, own, tau) result(v)
       !! taur(k,l,c,al) = tau(k,l,a,c), position t of (no, no, nv, ncol); with `own_slab` the pair-symmetric twin tau(l,k,c,a)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      logical, intent(in) :: own_slab
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own_slab, own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: k, l, c, al, a
 
       call split4(t, no, no, nv, k, l, c, al)
-      a = slab_virtual(al, f1, c1, f2)
+      a = merge(al, slab_virtual(al, f1, c1, f2), own)
       if (own_slab) then
          v = tau(l, k, c, a)
       else

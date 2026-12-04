@@ -448,6 +448,7 @@ contains
       if (allocated(upd%ls%ymat)) items(20) = size(upd%ls%ymat, kind=int64)
       if (allocated(upd%ls%gmat)) items(21) = size(upd%ls%gmat, kind=int64)
       if (allocated(upd%inter%tau)) items(22) = size(upd%inter%tau, kind=int64)
+      if (allocated(upd%ls%panel)) items(24) = size(upd%ls%panel, kind=int64)
       if (allocated(upd%inter%foo)) items(23) = size(upd%inter%foo, kind=int64) + size(upd%inter%fvv, kind=int64) + &
                                              size(upd%inter%fov, kind=int64) + size(upd%inter%loo, kind=int64) + &
                                              size(upd%inter%lvv, kind=int64)
@@ -484,7 +485,7 @@ contains
       integer(int64) :: held(RCCSD_LEDGER_MAX), total, o, v, nc
       integer :: nranks, rank, k, n
       logical :: follower
-      character(len=16) :: want(23), name
+      character(len=16) :: want(24), name
 
       call ensure_computed()
       call build_ints(ints)
@@ -492,7 +493,7 @@ contains
       ! the ledger's names of the items init allocates, at the positions init_bytes fills
       want = [character(len=16) :: "scr lov", "scr part", "scr lq", "scr pack1", "scr n1p", "scr lam", "scr n1", "scr bovp", &
                                    "scr u", "lamp", "sm1", "woooo", "t1buf", "lad h", "ls ctile", "ls cbuf", "ls w2", &
-                                   "ls taus", "ls ovovp", "ls ymat", "ls gmat", "inter tau", "inter small"]
+                                   "ls taus", "ls ovovp", "ls ymat", "ls gmat", "inter tau", "inter small", "ls panel"]
       o = ints%no
       v = ints%nv
       do nranks = 2, 4
@@ -531,8 +532,10 @@ contains
                        .not. allocated(upd%w%wvovo) .and. .not. allocated(upd%sm2), "none of the whole form's arrays exists")
             if (allocated(error)) return
             call check(error, size(upd%lad%h, kind=int64) == o*o*v*2_int64*nc .and. &
-                       size(upd%ls%ovovp, kind=int64) == o*o*v*nc .and. size(upd%ls%gmat, kind=int64) == o*o*o*nc, &
-                       "the ladder result is two slabs, ovov packed and G are over the own columns")
+                       size(upd%ls%ovovp, kind=int64) == o*o*v*nc .and. size(upd%ls%gmat, kind=int64) == o*o*o*nc .and. &
+                       size(upd%inter%tau, kind=int64) == o*o*v*nc .and. upd%inter%own .and. &
+                       size(upd%ls%panel, kind=int64) == o*o*v*upd%ls%c_tile, &
+                       "the ladder result is two slabs, ovov packed, tau and G are over the own columns, the panel is c_tile wide")
             if (allocated(error)) return
             call upd%release()
             ! one byte below the ledger: refused before anything is allocated, naming the bytes; at the ledger: built

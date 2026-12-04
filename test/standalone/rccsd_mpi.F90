@@ -848,6 +848,7 @@ contains
       if (allocated(upd%ls%ymat)) call put_item(names, bytes, n, "ls ymat", size(upd%ls%ymat, kind=int64))
       if (allocated(upd%ls%gmat)) call put_item(names, bytes, n, "ls gmat", size(upd%ls%gmat, kind=int64))
       if (allocated(upd%ls%bown)) call put_item(names, bytes, n, "ls bown", size(upd%ls%bown, kind=int64))
+      if (allocated(upd%ls%panel)) call put_item(names, bytes, n, "ls panel", size(upd%ls%panel, kind=int64))
       if (allocated(upd%inter%tau)) call put_item(names, bytes, n, "inter tau", size(upd%inter%tau, kind=int64))
       if (allocated(upd%inter%foo)) call put_item(names, bytes, n, "inter small", size(upd%inter%foo, kind=int64) + &
                                                   size(upd%inter%fvv, kind=int64) + size(upd%inter%fov, kind=int64) + &

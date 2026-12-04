@@ -539,7 +539,7 @@ contains
       if (present(slab)) s = slab
    end function merge_slab
 
-   subroutine rccsd_w_woooo_part(ints, tau, slab, pack, buffer, beta, la)
+   subroutine rccsd_w_woooo_part(ints, tau, slab, pack, buffer, beta, la, own_tau)
       !! buffer = beta buffer + sum_cd akl(k,l,c,d) tau(i,j,c,d) over the virtuals d of `slab` alone (the tau term of Woooo,
       !! module header). `pack` is the scratch the akl columns are packed to (o^2 v ncol doubles at least, any buffer; mapped),
       !! `buffer` the o^4 array Woooo(k,l,i,j) the partial goes into. A follower's call (no W): beta 0 and its own buffer; the
@@ -547,19 +547,24 @@ contains
       !! count, on the akl columns of the slab and the tau columns d of the run (K is (c,d), d the slow index of both). No
       !! status: the sizes are the caller's (`update`'s agreed checks).
       type(trc_rccsd_ints_t), intent(in) :: ints
-      real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
+      real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, *)
       type(trc_rccsd_dslab_t), intent(in) :: slab
       real(dp), intent(inout) :: pack(*)
       real(dp), intent(inout) :: buffer(*)
       real(dp), intent(in) :: beta
       type(trc_linalg_t), intent(in) :: la
+      logical, intent(in), optional :: own_tau
+      !! `tau` holds only the columns of `slab`, in its order (the slab form of the update): the run k starts at column col0(k) + 1
 
       integer :: nrun, k, no, nv, no2
       integer :: vfirst(2), vcount(2), col0(2)
+      logical :: own
 
       no = ints%no
       nv = ints%nv
       no2 = no*no
+      own = .false.
+      if (present(own_tau)) own = own_tau
       call slab%merged(nrun, vfirst, vcount, col0)
       if (nrun == 0) then
          if (beta == 0.0_dp) call kernel_zero(no2*no2, buffer)
@@ -567,7 +572,8 @@ contains
       end if
       call kernel_pack_akl(no, nv, slab%ncol, slab%first1, slab%count1, slab%first2, ints%ovov, pack)
       do k = 1, nrun
-         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, pack(1 + no2*nv*col0(k)), no2, tau(1, 1, 1, vfirst(k)), no2, &
+         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, pack(1 + no2*nv*col0(k)), no2, &
+                      tau(1, 1, 1, merge(col0(k) + 1, vfirst(k), own)), no2, &
                       merge(beta, 1.0_dp, k == 1), buffer, no2)
       end do
    end subroutine rccsd_w_woooo_part

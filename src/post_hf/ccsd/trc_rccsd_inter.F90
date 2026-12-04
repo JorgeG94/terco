@@ -141,7 +141,11 @@ module trc_rccsd_inter
       type(error_t) :: status  !! set by `init`: a refusal (tau does not fit on the device) leaves the type empty
       integer :: no = 0
       integer :: nv = 0
-      real(dp), allocatable :: tau(:, :, :, :)  !! t2(i,j,a,b) + t1(i,a) t1(j,b)
+      real(dp), allocatable :: tau(:, :, :, :)  !! t2(i,j,a,b) + t1(i,a) t1(j,b); with `own`, only the columns b of the slab
+      logical :: own = .false.
+      !! tau holds only the columns b of the rank's slab, tau(i,j,a,bl) for the slab's column bl (the slab form of the update: a
+      !! rank's readers of tau all read its own virtuals in the last index; the visiting panels of the owned ladder are formed from
+      !! t2 and t1 on the fly, `rccsd_ladder_owned_from_amps`). `init(ncols=)` makes it so
       real(dp), allocatable :: foo(:, :)        !! Foo(k,i), without the diagonal eps_o
       real(dp), allocatable :: fvv(:, :)        !! Fvv(a,c), without the diagonal eps_v
       real(dp), allocatable :: fov(:, :)        !! Fov(k,c)
@@ -255,19 +259,26 @@ contains
       end if
    end subroutine amps_pull
 
-   subroutine inter_init(this, no, nv)
-      !! Intermediates on host and device, zeroed; `status` says so when they do not fit on the device (nothing is allocated)
+   subroutine inter_init(this, no, nv, ncols)
+      !! Intermediates on host and device, zeroed; `status` says so when they do not fit on the device (nothing is allocated).
+      !! With `ncols` tau is the slab of that many columns (`own`), o o v ncols, not o o v v
       class(trc_rccsd_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+      integer, intent(in), optional :: ncols
+
+      integer :: nc
 
       call this%release()
       call this%status%clear()
+      nc = nv
+      if (present(ncols)) nc = ncols
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: tau and the one-particle intermediates (o "//to_string(no)// &
                             ", v "//to_string(nv)//")", &
-                            8_int64*(int(no, int64)*no*nv*nv + 2_int64*no*no + 2_int64*nv*nv + int(no, int64)*nv))) return
+                            8_int64*(int(no, int64)*no*nv*nc + 2_int64*no*no + 2_int64*nv*nv + int(no, int64)*nv))) return
       this%no = no
       this%nv = nv
-      allocate (this%tau(no, no, nv, nv), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
+      this%own = present(ncols)
+      allocate (this%tau(no, no, nv, nc), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
       allocate (this%loo(no, no), this%lvv(nv, nv))
       this%tau = 0.0_dp
       this%foo = 0.0_dp
@@ -308,6 +319,7 @@ contains
       end if
       this%no = 0
       this%nv = 0
+      this%own = .false.
    end subroutine inter_release
 
    subroutine inter_pull(this)
@@ -710,7 +722,8 @@ contains
       !! ---------------------------------------------------------------------
       !! the intermediates
       !! ---------------------------------------------------------------------
-      !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)       einsum 'ia,jb->ijab' + t2
+      !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)       einsum 'ia,jb->ijab' + t2. With `inter%own` the columns b of the
+      !! scratch's slab alone, into tau(i,j,a,bl)
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(inout) :: inter
@@ -718,7 +731,13 @@ contains
 
       call scr%status%clear()
       if (.not. ready_tau(ints, amps, inter, scr)) return
-      call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
+      if (inter%own) then
+         associate (s => scr%slab)
+            if (s%ncol > 0) call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, amps%t1, amps%t2, inter%tau)
+         end associate
+      else
+         call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
+      end if
    end subroutine rccsd_inter_build_tau
 
    subroutine rccsd_inter_foo(ints, inter, scr, la)
@@ -750,7 +769,7 @@ contains
             call kernel_zero(no*no, inter%foo)
             return
          end if
-         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, inter%tau, scr%pack1)
          call la%gemm("N", "T", no, no, nv*no*s%ncol, 1.0_dp, scr%lov, no, scr%pack1, no, 0.0_dp, inter%foo, no)
       end associate
    end subroutine foo_run
@@ -783,7 +802,7 @@ contains
             call kernel_zero(nv*nv, inter%fvv)
             return
          end if
-         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, inter%tau, scr%pack1)
          call la%gemm("T", "N", nv, nv, no*no*s%ncol, -1.0_dp, scr%pack1, no*no*s%ncol, scr%lq, no*no*s%ncol, 0.0_dp, &
                       inter%fvv, nv)
       end associate
@@ -1260,27 +1279,41 @@ contains
       end do
    end subroutine kernel_tau
 
-   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, tau, taup)
-      !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl
+   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, t1, t2, tau)
+      !! tau(i,j,a,bl) = t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(out) :: tau(no*no*nv*ncol)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*ncol)
+         tau(t) = tau_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, t1, t2)
+      end do
+   end subroutine kernel_tau_own
+
+   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, own, tau, taup)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl (tau(i,l,c,dl) with `own`: the slab's columns alone)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp), intent(out) :: taup(no*nv*no*ncol)
       integer :: t
 
       do concurrent(t=1:no*nv*no*ncol)
-         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
+         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_taup
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, tau, taur)
-      !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own, tau, taur)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl (tau(k,l,a,dl) with `own`: the slab's columns alone)
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp), intent(out) :: taur(no*no*ncol*nv)
       integer :: t
 
       do concurrent(t=1:no*no*ncol*nv)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, tau)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -1450,31 +1483,47 @@ contains
       v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
    end function tau_item
 
-   pure function taup_item(t, no, nv, f1, c1, f2, tau) result(v)
-      !! taup(i,c,l,dl) = tau(i,l,c,d), position t of (no, nv, no, ncol)
+   pure function tau_own_item(t, no, nv, f1, c1, f2, t1, t2) result(v)
+      !! tau(i,j,a,bl) at position t of (no, no, nv, ncol): t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      real(dp) :: v
+      integer :: i, j, a, bl, b
+
+      call split4(t, no, no, nv, i, j, a, bl)
+      b = slab_virtual(bl, f1, c1, f2)
+      v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
+   end function tau_own_item
+
+   pure function taup_item(t, no, nv, f1, c1, f2, own, tau) result(v)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), position t of (no, nv, no, ncol); `own`: tau holds the slab's columns, d is dl
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, f1, c1, f2
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: i, c, l, dl, d
 
       call split4(t, no, nv, no, i, c, l, dl)
-      d = slab_virtual(dl, f1, c1, f2)
+      d = merge(dl, slab_virtual(dl, f1, c1, f2), own)
       v = tau(i, l, c, d)
    end function taup_item
 
-   pure function taur_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
-      !! taur(k,l,dl,a) = tau(k,l,a,d), position t of (no, no, ncol, nv)
+   pure function taur_item(t, no, nv, ncol, f1, c1, f2, own, tau) result(v)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), position t of (no, no, ncol, nv); `own`: tau holds the slab's columns, d is dl
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: k, l, dl, d, a
 
       call split4(t, no, no, ncol, k, l, dl, a)
-      d = slab_virtual(dl, f1, c1, f2)
+      d = merge(dl, slab_virtual(dl, f1, c1, f2), own)
       v = tau(k, l, a, d)
    end function taur_item
 

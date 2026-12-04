@@ -191,7 +191,8 @@ contains
       call sl%merged(nrun, vfirst, vcount, col0)
       ! 1/2 Woooo(kl;ij) tau(kl;ab)
       do k = 1, nrun
-         call la%gemm("T", "N", no2, nv*vcount(k), no2, 0.5_dp, woooo, no2, inter%tau(1, 1, 1, vfirst(k)), no2, 1.0_dp, &
+         call la%gemm("T", "N", no2, nv*vcount(k), no2, 0.5_dp, woooo, no2, &
+                      inter%tau(1, 1, 1, merge(col0(k) + 1, vfirst(k), inter%own)), no2, 1.0_dp, &
                       s(1 + no2*nv*col0(k)), no2)
       end do
       ! Lvv: term(ij,a,b) = sum_c t2(ij,c,b) Lvv(a,c), the batch over this block's b
