@@ -137,6 +137,7 @@ module trc_rccsd_inter
       procedure :: init => amps_init
       procedure :: release => amps_release
       procedure :: push => amps_push
+      procedure :: push_t1 => amps_push_t1
       procedure :: pull => amps_pull
       procedure :: unmap_t2 => amps_unmap_t2
       procedure :: map_t2 => amps_map_t2
@@ -255,6 +256,14 @@ contains
          !$acc update device(this%t2)
       end if
    end subroutine amps_push
+
+   subroutine amps_push_t1(this)
+      !! t1 host copy to device, t2 left alone: for a t2 that `map_t2` has just copied in
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t1)) return
+      !$acc update device(this%t1)
+   end subroutine amps_push_t1
 
    subroutine amps_pull(this)
       !! Device copy to host (t2 too when it is held and on the device: while `t2_mapped` is false the host copy is the truth,
