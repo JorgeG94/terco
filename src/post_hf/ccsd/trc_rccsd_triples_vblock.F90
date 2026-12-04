@@ -586,7 +586,7 @@ contains
       call la%gemm("N", "T", no*mx, nv*my, naux, 1.0_dp, ints%b_ov(1 + no*(x0 - 1), 1), no*nv, ts%rows(rows_off + 1), nv*my, &
                    0.0_dp, ts%stg, no*mx)
       call kernel_perm_slice(no, nv, mx, my, x0, int(slot_y - 1, int64)*kd*m*no*no, int(sl_slot - 1, int64)*no*m*m*kd, &
-                             ts%stg, ts%bp, ts%sl)
+                             ts%stg, ts%bp, size(ts%bp, kind=int64), ts%sl, size(ts%sl, kind=int64))
       call lap(la, clock, ts%seconds_slice)
       ts%flops_slice = ts%flops_slice + 2.0_dp*no*mx*nv*my*naux
       ts%sl_key(:, sl_slot) = [tile_x, tile_y]
@@ -666,14 +666,14 @@ contains
       end do
    end subroutine kernel_gather_rows
 
-   subroutine kernel_perm_slice(no, nv, mx, my, x0, boff, soff, stg, bp, sl)
+   subroutine kernel_perm_slice(no, nv, mx, my, x0, boff, soff, stg, bp, nbp, sl, nsl)
       !! The slice of one (Tx, Ty): the integral columns from the GEMM output `stg`, the t2 columns from B'_Ty, whose slot
       !! starts at element boff + 1 of `bp`; written from element soff + 1 of `sl`
       integer, intent(in) :: no, nv, mx, my, x0
-      integer(int64), intent(in) :: boff, soff
+      integer(int64), intent(in) :: boff, soff, nbp, nsl
       real(dp), intent(in) :: stg(int(no, int64)*mx*nv*my)
-      real(dp), intent(in) :: bp(*)
-      real(dp), intent(inout) :: sl(*)
+      real(dp), intent(in) :: bp(nbp)
+      real(dp), intent(inout) :: sl(nsl)
       integer(int64) :: t, n
 
       n = int(mx, int64)*my*(nv + no)*no
@@ -1075,9 +1075,10 @@ contains
       call clock%start()
       call block_products(ts, la, plan, nbeta, betas, nk, kinds)
       call lap(la, clock, ts%seconds_gemm)
-      call kernel_energy_rows(no, ts%nv, ts%mtile, int(ts%mtile, int64)**3*bo*bo*bo, nrow, ntri, ts%q, ts%vmu, amps%t1, &
-                              ints%eps_o, ints%eps_v, ts%trip, ts%ctl, ts%part)
-      call kernel_energy_sum(nrow, ntri, ts%part, ts%etri)
+      call kernel_energy_rows(no, ts%nv, ts%mtile, int(ts%mtile, int64)**3*bo*bo*bo, nrow, ntri, ts%q, size(ts%q, kind=int64), &
+                              ts%vmu, size(ts%vmu, kind=int64), amps%t1, ints%eps_o, ints%eps_v, ts%trip, size(ts%trip, 2), &
+                              ts%ctl, ts%part, size(ts%part, kind=int64))
+      call kernel_energy_sum(nrow, ntri, ts%part, size(ts%part, kind=int64), ts%etri, size(ts%etri, kind=int64))
       call lap(la, clock, ts%seconds_energy)
       !$acc update self(ts%etri(1:ntri))
       do s = 1, ntri
@@ -1146,17 +1147,17 @@ contains
       end do
    end subroutine block_products
 
-   subroutine kernel_energy_rows(no, nv, mtile, qcap, nrow, ntri, q, vmu, t1, eps_o, eps_v, trip, ctl, part)
+   subroutine kernel_energy_rows(no, nv, mtile, qcap, nrow, ntri, q, nq, vmu, nvmu, t1, eps_o, eps_v, trip, ncap, ctl, part, npart)
       !! part(cl, bl, s) = sum over a of the energy of (a,b,c) for the occupied triple s of the block triple: the rows
       !! (c in the tile of C, b in the tile of B)
-      integer, intent(in) :: no, nv, mtile, nrow, ntri
-      integer(int64), intent(in) :: qcap
-      real(dp), intent(in) :: q(*)
-      real(dp), intent(in) :: vmu(*)
+      integer, intent(in) :: no, nv, mtile, nrow, ntri, ncap
+      integer(int64), intent(in) :: qcap, nq, nvmu, npart
+      real(dp), intent(in) :: q(nq)
+      real(dp), intent(in) :: vmu(nvmu)
       real(dp), intent(in) :: t1(no, nv), eps_o(no), eps_v(nv)
-      integer, intent(in) :: trip(3, *)
+      integer, intent(in) :: trip(3, ncap)
       integer, intent(in) :: ctl(CONTROL_INTS)
-      real(dp), intent(out) :: part(*)
+      real(dp), intent(out) :: part(npart)
       integer(int64) :: t, n
 
       n = int(nrow, int64)*ntri
@@ -1165,11 +1166,12 @@ contains
       end do
    end subroutine kernel_energy_rows
 
-   subroutine kernel_energy_sum(nrow, ntri, part, etri)
+   subroutine kernel_energy_sum(nrow, ntri, part, npart, etri, netri)
       !! etri(s) = the rows of the triple s added in index order
       integer, intent(in) :: nrow, ntri
-      real(dp), intent(in) :: part(*)
-      real(dp), intent(out) :: etri(*)
+      integer(int64), intent(in) :: npart, netri
+      real(dp), intent(in) :: part(npart)
+      real(dp), intent(out) :: etri(netri)
       integer(int64) :: s
 
       do concurrent(s=1:int(ntri, int64))
