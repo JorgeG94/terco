@@ -43,7 +43,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
                                 rccsd_ledger_refusal_advice, rccsd_ledger_fits, RCCSD_LEDGER_MAX
    use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_min_slab_ranks
-   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve, rccsd_driver_gather_verdict
+   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve, rccsd_driver_gather_verdict, rccsd_driver_apply_cap
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
@@ -69,6 +69,7 @@ contains
                   new_unittest("owned ladder plan: the free-memory cap on the tile arrays", test_owned_tile_cap), &
                   new_unittest("owned ladder plan: the agreed tile leaves the reserve of the free memory", test_tile_headroom), &
                   new_unittest("the converged t2 is gathered only where the whole arrays can be used and held", test_gather_verdict), &
+                  new_unittest("an agreed cap of 0 leaves the caller's tile cap", test_apply_cap), &
                   new_unittest("slab refusal: the advice names the dominating items", test_refusal_advice), &
                   new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
@@ -139,6 +140,19 @@ contains
       if (allocated(error)) return
       call check(error, rccsd_driver_gather_verdict(20, 100, 4, -1_int64) == 0, "unknown host memory does not refuse")
    end subroutine test_gather_verdict
+
+   subroutine test_apply_cap(error)
+      !! `rccsd_driver_apply_cap`: an agreed cap replaces the ladder's; 0 (host build, chosen tile or budget) keeps the caller's
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: lopts
+
+      lopts%tile_cap_bytes = 777_int64
+      call rccsd_driver_apply_cap(lopts, 0_int64)
+      call check(error, lopts%tile_cap_bytes == 777_int64, "an agreed cap of 0 keeps the caller's cap")
+      if (allocated(error)) return
+      call rccsd_driver_apply_cap(lopts, 1234_int64)
+      call check(error, lopts%tile_cap_bytes == 1234_int64, "an agreed cap replaces it")
+   end subroutine test_apply_cap
 
    subroutine test_tile_headroom(error)
       !! The tile the ranks agree on (`rccsd_update_tile_report`) leaves the rest of the free memory to what no ledger item

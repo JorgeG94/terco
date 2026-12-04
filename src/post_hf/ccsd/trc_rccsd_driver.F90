@@ -212,7 +212,7 @@ module trc_rccsd_driver
    integer, parameter, public :: RCCSD_TIME_TOTAL = 7      !! the whole run
    integer, parameter, public :: RCCSD_NTIME = 7
 
-   public :: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, rccsd_driver_gather_verdict
+   public :: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, rccsd_driver_gather_verdict, rccsd_driver_apply_cap
    public :: trc_rccsd_run, trc_rccsd_solve
 
    type :: trc_rccsd_options_t
@@ -1216,7 +1216,7 @@ contains
       ladder = opts%ladder
       if (is_multi(opts)) call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
-      if (present(tile_cap)) ladder%tile_cap_bytes = tile_cap
+      if (present(tile_cap)) call rccsd_driver_apply_cap(ladder, tile_cap)
       ! A run whose slab form is intended (agreed before the first allocation) never needs W, its scratch or the whole new t2 on
       ! this rank: they are not allocated, and there is no way back to them (module header, SLAB ROUTE)
       defer = .false.
@@ -1695,6 +1695,15 @@ contains
       end if
    end subroutine slab_start
 
+   pure subroutine rccsd_driver_apply_cap(ladder, cap)
+      !! The cap the ranks agreed on (`rccsd_update_tile_cap`) into the ladder options, only where there is one: 0 (a host
+      !! build, or a tile or budget the caller chose) leaves the `tile_cap_bytes` the caller set
+      type(trc_rccsd_ladder_options_t), intent(inout) :: ladder
+      integer(int64), intent(in) :: cap
+
+      if (cap > 0) ladder%tile_cap_bytes = cap
+   end subroutine rccsd_driver_apply_cap
+
    pure function rccsd_driver_gather_verdict(no, nv, nranks_node, avail) result(code)
       !! Whether the converged slabs are worth gathering onto every rank's host: 0 yes, 1 no because the whole arrays cannot be
       !! used (o^2 v^2 above 2^31-1 elements, the default-integer kernel index `form_whole_ovov` refuses at, so the whole t2 and
@@ -1831,7 +1840,7 @@ contains
       ladder = opts%ladder
       call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
-      ladder%tile_cap_bytes = tile_cap
+      call rccsd_driver_apply_cap(ladder, tile_cap)
       ladder%quiet = .true.
       call slab_cap_on(opts, intended)
       call work%upd%init(state%ints, ladder, follower=.true., comm=opts%comm, slab_route=intended)
