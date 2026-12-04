@@ -90,6 +90,11 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, &
                                       rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
+   use trc_rccsd_triples_vblock, only: trc_rccsd_triples_vblock_options_t, trc_rccsd_triples_vblock_out_t, &
+                                       rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_widths, &
+                                       rccsd_triples_vblock_budget, rccsd_triples_vblock_host_touched, &
+                                       rccsd_triples_vblock_canonical, rccsd_triples_vblock_deal, &
+                                       rccsd_triples_vblock_plan_bytes
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
                                     rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_stage_host_bytes, &
                                     rccsd_triples_ijk_plan_block, rccsd_triples_ijk_agree_deal
@@ -97,7 +102,8 @@ module trc_rccsd_triples
    private
 
    public :: trc_rccsd_triples_options_t, RCCSD_TRIPLES_C_BATCH, rccsd_triples_rank_shares
-   public :: RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE
+   public :: RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE, &
+                  RCCSD_TRIPLES_DEVICE_VBLOCK
    public :: rccsd_triples_reference, rccsd_triples_finish
    public :: RCCSD_TRIPLES_WMAP, rccsd_triples_energy_block
 
@@ -128,6 +134,10 @@ module trc_rccsd_triples
    integer, parameter :: RCCSD_TRIPLES_DEVICE_VTILE = 3
    !! the device routine in tiles of the smallest virtual index (trc_rccsd_triples_vtile), whose memory is set by the tile
    !! width and not by nv^3; over ranks the tiles are dealt to the ranks (its header, RANKS). Never the default
+   integer, parameter :: RCCSD_TRIPLES_DEVICE_VBLOCK = 4
+   !! the device routine in blocks of three virtual tiles and blocks of occupied orbitals (trc_rccsd_triples_vblock), whose
+   !! device memory is set by the tile and block widths alone; over ranks the units are dealt to the ranks (its header).
+   !! Takes t2 from the node's amplitude store (`TERCO_RCCSD_T_STORE=on`) or the device. Never the default (yet)
    integer, parameter :: DEFAULT_DEVICE_ROUTINE = RCCSD_TRIPLES_DEVICE_IJK
    !! the occupied-driven one: GEMMs sized by the virtual space (H10O5 cc-pVTZ, no 20, nv 265, GH200: see that module)
 
@@ -146,7 +156,7 @@ module trc_rccsd_triples
       !! version has no OpenMP over pairs and its batched gemm is a serial loop (h2o2 0.46 s against 0.17 s)
       integer :: device_routine = DEFAULT_DEVICE_ROUTINE
       !! which device routine `use_device` runs: RCCSD_TRIPLES_DEVICE_IJK (occupied triples), _ABC (virtual triples) or
-      !! _VTILE (occupied triples in tiles of virtuals, one rank)
+      !! _VTILE (occupied triples in tiles of virtuals, one rank) or _VBLOCK (blocks of three virtual tiles)
       type(trc_rccsd_triples_dev_options_t) :: device
       !! budget, forced tile size and verbosity of the device version; `parts` and `part` are `rccsd_triples_finish`'s
       !! to set from the communicator and are refused if the caller sets them
@@ -269,18 +279,21 @@ contains
       if (len_trim(message) > 0 .or. mode /= 1) return
       speaks = .true.
       if (ranks) speaks = opts%comm%rank() == 0
-      if (.not. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)) then
+      if (.not. (use_device(opts) .and. (device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK .or. &
+                                         device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK))) then
          if (speaks) then
             call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on is ignored: the (T) routine is "// &
-                                    "not the occupied-driven device one")
+                                    "neither the occupied-driven (ijk) nor the vblock device one")
          end if
          return
       end if
       if (state%result%refused .or. .not. state%result%converged) return
       opts%device%store_fed = .true.
       if (speaks .and. opts%has_comm) then
-         call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the occupied-driven (T) reads t2 from the node's "// &
-                                 "amplitude store (store-fed route)")
+         call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the "// &
+                                 merge("vblock", "occupied-driven", &
+                                       device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK)// &
+                                 " (T) reads t2 from the node's amplitude store (store-fed route)")
       end if
    end subroutine apply_t_store_env
 
@@ -327,9 +340,9 @@ contains
       end if
       ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
       ! whole array on the device (ijk, and the virtual-triple one): after a check of the host memory, agreed over the ranks,
-      ! and a refusal that names the bytes. The host reference reads the window itself (`ints%fill_ovvv`) and so does the
-      ! virtual-tiled routine, which streams what it needs from it: no private copy and no mapping for that one.
-      if (state%ints%vv_store%is_open() .and. use_device(opts) .and. .not. vtile_routine(opts)) then
+      ! and a refusal that names the bytes. The host reference reads the window itself (`ints%fill_ovvv`) and so do the
+      ! virtual-tiled and vblock routines, which stream what they need from it: no private copy and no mapping for those.
+      if (state%ints%vv_store%is_open() .and. use_device(opts) .and. .not. host_rows_routine(opts)) then
          reason = ""
          hook = opts%host_avail_cap
          call state%ints%unshare(reason, hook)
@@ -386,9 +399,11 @@ contains
 
       real(dp) :: e_t, seconds
       type(trc_rccsd_triples_vtile_stats_t) :: stats
+      type(trc_rccsd_triples_vblock_options_t) :: vopt
+      type(trc_rccsd_triples_vblock_out_t) :: vout
       type(trc_rccsd_triples_ijk_report_t) :: report
 
-      if (vtile_routine(opts)) call vtile_prepare(state%ints, device_options(opts))
+      if (host_rows_routine(opts)) call vtile_prepare(state%ints, device_options(opts))
       call log_start(state, opts, ranks)
       if (ranks) then
          call finish_ranks(state, status, opts, t2store)
@@ -400,6 +415,15 @@ contains
       else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
          call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), stats)
          seconds = stats%seconds
+      else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         call vblock_plan(state%ints, device_options(opts), vopt)
+         vopt%verbose = opts%verbose
+         if (vopt%store_fed) then
+            call rccsd_triples_vblock_compute(state%ints, state%amps, e_t, status, vopt, vout, t2store)
+         else
+            call rccsd_triples_vblock_compute(state%ints, state%amps, e_t, status, vopt, vout)
+         end if
+         seconds = vout%stats%seconds
       else if (use_device(opts)) then
          call rccsd_triples_dev_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else
@@ -447,6 +471,7 @@ contains
       logical :: filled, got
       integer(int64) :: bytes, extra
       type(trc_rccsd_t2store_hooks_t) :: hooks
+      type(trc_rccsd_triples_vblock_options_t) :: vopt
 
       reason = ""
       no = state%ints%no
@@ -463,7 +488,13 @@ contains
       end if
       call clock%start()
       extra = 0_int64
-      if (opts%device%store_fed) extra = rccsd_triples_ijk_stage_host_bytes(no, nv, opts%device%stage_bytes)
+      if (opts%device%store_fed .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         ! the host twins of the vblock scratch the run touches, with the rows on the host (the larger of the two sources)
+         call vblock_plan(state%ints, device_options(opts), vopt)
+         extra = rccsd_triples_vblock_host_touched(no, nv, state%ints%naux, vopt%virtual_tile, vopt%occ_block, .true., .true.)
+      else if (opts%device%store_fed) then
+         extra = rccsd_triples_ijk_stage_host_bytes(no, nv, opts%device%stage_bytes)
+      end if
       call rccsd_t2store_open(store, opts%comm, no, nv, reason, extra=extra, hooks=hooks)
       if (len_trim(reason) > 0) return
       call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
@@ -506,8 +537,9 @@ contains
       end if
       if (len_trim(reason) > 0 .or. .not. present(opts)) return
       if (opts%device%store_fed) then
-         if (.not. (opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK)) then
-            reason = "trc_rccsd_triples: the store-fed route is the occupied-driven device routine's (use_device, ijk)"
+         if (.not. (opts%use_device .and. (opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK .or. &
+                                           opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK))) then
+            reason = "trc_rccsd_triples: the store-fed route is the ijk or vblock device routine's (use_device)"
             return
          end if
       end if
@@ -520,15 +552,26 @@ contains
          reason = "trc_rccsd_triples: t2_store needs the whole host t2, which this state does not hold"
          return
       end if
+      if (opts%device%store_fed .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         ! the store holds one panel per occupied pair and the vblock routine builds the swapped pair's from it, which is the
+         ! amplitudes' own only for t2(i,j,a,b) = t2(j,i,b,a): a solve that did not keep that symmetry cannot take this route
+         if (.not. t2_pair_symmetric(state%amps%t2)) then
+            reason = "trc_rccsd_triples: the vblock store route needs pair-symmetric amplitudes, t2(i,j,a,b) = "// &
+                     "t2(j,i,b,a), which this state's t2 lacks (or is not finite); run the vblock routine without "// &
+                     RCCSD_TSTORE_ENV//"=on, on the device t2"
+            return
+         end if
+      end if
       if (opts%device%parts /= 1 .or. opts%device%part /= 0) then
          reason = "trc_rccsd_triples: device%parts is "//to_string(opts%device%parts)//" and device%part "// &
                   to_string(opts%device%part)//"; rccsd_triples_finish sets the work share from the communicator "// &
                   "(opts%comm), use the scratch API to run one part by hand"
       else if (ranks) then
          if (.not. (opts%use_device .and. (opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK .or. &
-                                           opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE))) then
-            reason = "trc_rccsd_triples: over several MPI ranks only the occupied-driven (--cc-triples ijk) and "// &
-                     "virtual-tiled (--cc-triples vtile) device routines share the work; the virtual-triple "// &
+                                           opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE .or. &
+                                           opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK))) then
+            reason = "trc_rccsd_triples: over several MPI ranks only the occupied-driven (--cc-triples ijk), "// &
+                     "virtual-tiled (vtile) and vblock device routines share the work; the virtual-triple "// &
                      "routine and the host reference run on one rank"
          end if
       end if
@@ -551,11 +594,13 @@ contains
          if (opts%comm%rank() /= 0) return
       end if
       no = state%ints%no
-      ijk = (ranks .and. .not. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE)) .or. &
+      ijk = (ranks .and. .not. host_rows_routine(opts)) .or. &
             (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)
       line = "  rccsd (T): starting, "
       if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
          line = line//"virtual-tiled routine"
+      else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         line = line//"vblock routine"
       else if (ijk) then
          line = line//"occupied-driven routine"
       else if (use_device(opts)) then
@@ -591,6 +636,10 @@ contains
       nranks = opts%comm%size()
       if (opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE) then
          call finish_ranks_vtile(state, status, opts)
+         return
+      end if
+      if (opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         call finish_ranks_vblock(state, status, opts, t2store)
          return
       end if
       dev = device_options(opts)
@@ -749,6 +798,101 @@ contains
       end if
    end subroutine finish_ranks_vtile
 
+   subroutine finish_ranks_vblock(state, status, opts, t2store)
+      !! `finish_ranks` for the vblock routine: the route (the store or the device t2) is agreed already; every rank plans the
+      !! tile width m from its own free device memory and the minimum is agreed, then the block bo for that m and its minimum:
+      !! a rank that held more would deal different units. The units are dealt in contiguous ranges (`parts` = ranks), each
+      !! rank's vector of unit energies has zeros outside its range, and one sum over the ranks gives every unit its single
+      !! non-zero term, so E(T) formed in canonical unit order is the one-part value (trc_rccsd_triples_vblock, RANKS).
+      !! Collective; no internal procedures (it calls MPI).
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(error_t), intent(out) :: status
+      type(trc_rccsd_triples_options_t), intent(in) :: opts
+      type(trc_rccsd_t2store_t), intent(in) :: t2store
+
+      type(trc_rccsd_triples_dev_options_t) :: dev
+      type(trc_rccsd_triples_vblock_options_t) :: vopt
+      type(trc_rccsd_triples_vblock_out_t) :: vout
+      type(error_t) :: mine
+      character(len=MSG_LEN) :: reason
+      real(dp), allocatable :: share(:), extra(:), load(:)
+      integer, allocatable :: first(:), last(:)
+      integer(int32) :: width(1)
+      real(dp) :: e_local, e_t
+      integer :: rank, nranks, q, m, bo
+      logical :: failed
+
+      rank = opts%comm%rank()
+      nranks = opts%comm%size()
+      dev = device_options(opts)
+      dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
+      ! every rank must tile and block the same way or units are lost or counted twice, and what a rank's device holds
+      ! differs: the smallest m any rank allows, then the largest block that tile lets each rank hold, and its minimum
+      call vblock_plan(state%ints, dev, vopt)
+      width(1) = int(vopt%virtual_tile, int32)
+      call rccsd_mpi_min_ints(opts%comm, width)
+      dev%virtual_tile = int(width(1))
+      call vblock_plan(state%ints, dev, vopt)
+      width(1) = int(vopt%occ_block, int32)
+      call rccsd_mpi_min_ints(opts%comm, width)
+      dev%occ_block = int(width(1))
+      call vblock_plan(state%ints, dev, vopt)
+      vopt%parts = nranks
+      vopt%part = rank + 1
+      vopt%verbose = .false.
+      if (vopt%store_fed) then
+         call rccsd_triples_vblock_compute(state%ints, state%amps, e_local, mine, vopt, vout, t2store)
+      else
+         call rccsd_triples_vblock_compute(state%ints, state%amps, e_local, mine, vopt, vout)
+      end if
+      reason = ""
+      failed = mine%has_error()
+      if (failed) reason = mine%get_message()
+      if (rccsd_mpi_agree_text(opts%comm, reason, failed)) then
+         call status%set(ERROR_VALIDATION, trim(reason))
+         return
+      end if
+      m = vopt%virtual_tile
+      bo = vopt%occ_block
+      call allreduce(opts%comm, vout%unit_energies)
+      e_t = rccsd_triples_vblock_canonical(vout%unit_energies)
+      call rccsd_triples_vblock_deal(state%ints%nv, min(m, state%ints%nv), nranks, first, last, load)
+      allocate (share(5*nranks), extra(3*nranks))
+      share = 0.0_dp
+      extra = 0.0_dp
+      share(rank + 1) = real(last(rank + 1) - first(rank + 1) + 1, dp)
+      share(nranks + rank + 1) = vout%stats%seconds
+      share(2*nranks + rank + 1) = vout%stats%flops
+      share(3*nranks + rank + 1) = real(vout%stats%bytes_store, dp)
+      share(4*nranks + rank + 1) = vout%stats%seconds_feed
+      extra(rank + 1) = real(vout%stats%bytes_sent, dp)
+      extra(nranks + rank + 1) = vout%stats%seconds_feed
+      extra(2*nranks + rank + 1) = real(vout%stats%stagings, dp)
+      call allreduce(opts%comm, share)
+      call allreduce(opts%comm, extra)
+      if (.not. abs(e_t) <= huge(1.0_dp)) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples: E(T) is NaN or infinite (a zero denominator or a "// &
+                         "non-finite amplitude or integral)")
+         return
+      end if
+      state%result%e_t = e_t
+      state%result%e_ccsd_t = state%result%e_ccsd + e_t
+      state%result%seconds_triples = maxval(share(nranks + 1:2*nranks))
+      state%result%has_triples = .true.
+      if (opts%verbose .and. rank == 0) then
+         call log_ranks(e_t, share, nranks, " units")
+         call global_logger%info("    tiles of "//to_string(m)//" virtuals and blocks of "//to_string(bo)// &
+                                 " occupied orbitals, each agreed as the minimum over the ranks; t2 from "// &
+                                 merge("the amplitude store", "the device t2      ", vopt%store_fed))
+         do q = 1, nranks
+            call global_logger%info("    rank "//to_string(q - 1)//": "//to_string(extra(q)/2.0_dp**30, "f0.3")// &
+                                    " GB sent to the device, gather and update device "// &
+                                    to_string(extra(nranks + q), "f0.2")//" s, "//to_string(nint(extra(2*nranks + q)))// &
+                                    " tile stagings")
+         end do
+      end if
+   end subroutine finish_ranks_vblock
+
    subroutine rccsd_triples_rank_shares(no, nranks, rank, diagonal, deal_block, report, share, ok)
       !! A vector of 8 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
       !! flops its (T) counted at 2 nranks + rank + 1, the bytes it read from the amplitude store at 3 nranks + rank + 1,
@@ -871,6 +1015,73 @@ contains
       fed = .false.
       if (present(opts)) fed = opts%device%store_fed .and. opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK
    end function store_fed_route
+
+   pure function vblock_routine(opts) result(vblock)
+      !! The device routine is the vblock one (and a device routine is wanted)
+      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      logical :: vblock
+
+      vblock = use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK
+   end function vblock_routine
+
+   pure function host_rows_routine(opts) result(host)
+      !! The routine reads (vv|P) from the host when it is not mapped (the virtual-tiled and vblock ones), so it needs
+      !! neither a private copy out of the window nor a mapping
+      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      logical :: host
+
+      host = vtile_routine(opts) .or. vblock_routine(opts)
+   end function host_rows_routine
+
+   subroutine vblock_plan(ints, dev, vopt)
+      !! The options of the vblock run of this rank: the forced tile width and block of `dev` (`virtual_tile`, `occ_block`), the
+      !! others the largest the budget (`budget_bytes`, else 80% of the free device memory) holds
+      !! (`rccsd_triples_vblock_plan_widths`); the store route and the rest from `dev`. No MPI call
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_dev_options_t), intent(in) :: dev
+      type(trc_rccsd_triples_vblock_options_t), intent(out) :: vopt
+
+      integer(int64) :: budget
+      integer :: m, bo
+
+      budget = dev%budget_bytes
+      if (budget <= 0) budget = rccsd_triples_vblock_budget(device_memory_free_bytes())
+      m = dev%virtual_tile
+      bo = dev%occ_block
+      call rccsd_triples_vblock_plan_widths(ints%no, ints%nv, ints%naux, budget, dev%store_fed, m, bo)
+      vopt%virtual_tile = m
+      vopt%occ_block = bo
+      vopt%budget_bytes = dev%budget_bytes
+      vopt%diagonal_triples = dev%diagonal_triples
+      vopt%store_fed = dev%store_fed
+      vopt%t2_symmetric = dev%store_fed  ! `refusal_reason` has checked it, agreed over the ranks, before the store was built
+      vopt%verbose = dev%verbose
+   end subroutine vblock_plan
+
+   function t2_pair_symmetric(t2) result(sym)
+      !! True when t2(i,j,a,b) = t2(j,i,b,a) to round-off (the driver's own test of the amplitudes it starts from) and t2 is
+      !! finite. Local; the amplitudes are the same on every rank
+      real(dp), intent(in) :: t2(:, :, :, :)
+      logical :: sym
+
+      real(dp), parameter :: REL = 1.0e-12_dp
+      integer :: i, j, a, b
+      real(dp) :: gap, big
+
+      gap = 0.0_dp
+      big = 0.0_dp
+      do b = 1, size(t2, 4)
+         do a = 1, size(t2, 3)
+            do j = 1, size(t2, 2)
+               do i = 1, size(t2, 1)
+                  gap = max(gap, abs(t2(i, j, a, b) - t2(j, i, b, a)))
+                  big = max(big, abs(t2(i, j, a, b)))
+               end do
+            end do
+         end do
+      end do
+      sym = gap <= REL*big .and. abs(sum(t2)) <= huge(1.0_dp)
+   end function t2_pair_symmetric
 
    pure function vtile_routine(opts) result(vtile)
       !! The device routine is the virtual-tiled one (and a device routine is wanted)

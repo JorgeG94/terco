@@ -282,7 +282,9 @@ contains
             do ist = 0, 1
                store = ist == 1
                fed = store
-               call rccsd_triples_vblock_plan_widths(SYS(1, is), SYS(2, is), SYS(3, is), FREE(jf), fed, m, bo)
+               m = 0
+               bo = 0
+      call rccsd_triples_vblock_plan_widths(SYS(1, is), SYS(2, is), SYS(3, is), rccsd_triples_vblock_budget(FREE(jf)), fed, m, bo)
                budget = rccsd_triples_vblock_budget(FREE(jf))
                bytes = rccsd_triples_vblock_plan_bytes(SYS(1, is), SYS(2, is), SYS(3, is), m, bo, fed)
                fits = bytes <= budget
@@ -312,21 +314,41 @@ contains
       pm = 0
       pbo = 0
       do jf = 1, 40
-         call rccsd_triples_vblock_plan_widths(42, 1590, 3328, int(jf, int64)*2_int64*GIB, .false., m, bo)
+         m = 0
+         bo = 0
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(int(jf, int64)*2_int64*GIB), .false., m, bo)
          if (rccsd_triples_vblock_plan_score(m, bo) < rccsd_triples_vblock_plan_score(pm, pbo)) monotone = .false.
          pm = m
          pbo = bo
       end do
       ! the points the measurements justify: ~(16-24, 4-8) in 14 GiB, (32, 8) in 30 GiB, wider in 70 GiB
-      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 14_int64*GIB, .false., m, bo)
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(14_int64*GIB), .false., m, bo)
       ok = ok .and. m >= 16 .and. m <= 24 .and. bo >= 4 .and. bo <= 8
-      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 30_int64*GIB, .false., m, bo)
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
       ok = ok .and. m >= 24 .and. m <= 40 .and. bo >= 4 .and. bo <= 8
-      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 70_int64*GIB, .false., m, bo)
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(70_int64*GIB), .false., m, bo)
       ok = ok .and. m >= 40 .and. bo >= 8
       ! a small system takes the whole of it
-      call rccsd_triples_vblock_plan_widths(3, 7, 10, 8_int64*GIB, .false., m, bo)
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(3, 7, 10, rccsd_triples_vblock_budget(8_int64*GIB), .false., m, bo)
       ok = ok .and. m == 7 .and. bo == 3
+      ! a forced width is kept and the other is the largest that fits it
+      m = 16
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
+      ok = ok .and. m == 16 .and. bo == 16 .and. &
+           rccsd_triples_vblock_plan_bytes(42, 1590, 3328, 16, bo) <= rccsd_triples_vblock_budget(30_int64*GIB)
+      m = 0
+      bo = 2
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
+      ok = ok .and. bo == 2 .and. m > 40
       call check(error, ok .and. monotone, "plan widths: fits and maximal "//yn(ok)//", monotone in the free memory "//yn(monotone))
    end subroutine plan_widths
 

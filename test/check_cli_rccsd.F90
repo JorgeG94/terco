@@ -628,6 +628,22 @@ contains
       call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_off', ENV//'off', rc)
       call check(error, rc == 0 .and. .not. has_text('tstore_off', "store-fed route"), "TERCO_RCCSD_T_STORE=off took the route")
       if (allocated(error)) return
+      ! the vblock routine takes the store too: the same E(T) and the log says t2 came from the store; unset it reads the device t2
+      call terco_env(COMMON//' --frozen 1 --riccsd-t --cc-triples vblock'//TIGHT, 'tstore_vb', ENV//'on', rc)
+      call check(error, rc == 0, "vblock with TERCO_RCCSD_T_STORE=on exited "//to_string(rc)//" (see case/tstore_vb.out)")
+      if (allocated(error)) return
+      call json_real('tstore_vb', "ri-ccsd triples correction", t_on, found)
+      call check(error, found .and. abs(t_on - t_off) < TOL_SAME, "vblock with TERCO_RCCSD_T_STORE=on moved E(T) by "// &
+                 to_string(t_on - t_off, "es9.2"))
+      if (allocated(error)) return
+      call check(error, has_text('tstore_vb', "store-fed route") .and. has_text('tstore_vb', "t2 from the amplitude store"), &
+                 "vblock with TERCO_RCCSD_T_STORE=on did not log the store route")
+      if (allocated(error)) return
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples vblock'//TIGHT, 'tstore_vb_off', ok)
+      if (.not. ok) return
+      call check(error, has_text('tstore_vb_off', "t2 from the device t2") .and. .not. has_text('tstore_vb_off', "store-fed route"), &
+                 "vblock without the store did not log the device t2")
+      if (allocated(error)) return
       ! another (T) routine ignores the variable, with a log line, and runs
       call terco_env(COMMON//' --frozen 1 --riccsd-t --cc-triples reference'//TIGHT, 'tstore_ign', ENV//'on', rc)
       call check(error, rc == 0 .and. has_text('tstore_ign', "TERCO_RCCSD_T_STORE=on is ignored") .and. &
@@ -780,6 +796,11 @@ contains
       call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples VTile'//TIGHT, 't_vtile', ok)
       if (.not. ok) return
       call compare_to_reference(error, 't_vtile', .true., "--cc-triples vtile")
+      if (allocated(error)) return
+      ! the vblock routine, by name: also pyscf's (T)
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples VBlock'//TIGHT, 't_vblock', ok)
+      if (.not. ok) return
+      call compare_to_reference(error, 't_vblock', .true., "--cc-triples vblock")
    end subroutine test_triples_failed
 
    subroutine test_silent(error)
@@ -865,7 +886,7 @@ contains
       call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream off', 'b_shared3', "needs the (vv|P) stream on")
 
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
-                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk or vtile")
+                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk, vtile or vblock")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget -1', 'b_budget2', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 2e6', 'b_budget3', "must be positive and at most 1e6 GiB")

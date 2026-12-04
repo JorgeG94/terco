@@ -149,6 +149,9 @@ module trc_rccsd_triples_vblock
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
    integer(int64), parameter :: MAX_UNITS = 16777216_int64  !! most units a run accepts: the unit list and vector cost 20 bytes each
    integer(int64), parameter :: PLAN_RESERVE = 2147483648_int64  !! the least device memory left free when the plan is sized from it
+   real(dp), parameter :: PROGRESS_SECONDS = 30.0_dp
+   !! part 1 logs its progress through its units no more often than this: the routine is otherwise silent from its plan to
+   !! its summary, minutes to hours
    real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
    integer(int64), parameter :: DEFAULT_BUDGET = 17179869184_int64  !! plan bytes when the free memory is unknown (the host)
    integer, parameter :: SCORE_M_CAP = 64  !! tile widths above this add no modelled rate
@@ -237,6 +240,7 @@ module trc_rccsd_triples_vblock
       integer :: nv = 0
       integer :: naux = 0
       integer :: stamp = 0      !! `ints%stamp` of the integrals `init` planned for
+      integer :: nparts = 1, which = 1  !! the units are dealt to this many parts; this scratch runs `which` (1-based)
       integer :: mtile = 0      !! virtuals per tile, m
       integer :: obl = 0        !! occupied orbitals per block, bo
       integer :: ntiles = 0     !! tiles, ceiling(nv / m)
@@ -508,46 +512,52 @@ contains
       score = int(min(m, SCORE_M_CAP), int64)**2*min(bo, SCORE_B_CAP)
    end function rccsd_triples_vblock_plan_score
 
-   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, free_bytes, fed, m, bo)
+   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, budget, fed, m, bo)
       !! The tile width m and occupied block bo of the largest modelled rate (`rccsd_triples_vblock_plan_score`, ties to
-      !! the larger m) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit the budget of
-      !! `free_bytes` (`rccsd_triples_vblock_budget`). m runs over 1..7 and the multiples of 8 and nv, never below
-      !! `rccsd_triples_vblock_min_tile`; bo over 1, 2, 4, 6, 8, 12, 16 clipped to no. Nothing fitting gives m = bo = 1: the
-      !! scratch then refuses with its own message
+      !! the larger m) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit `budget`
+      !! (`rccsd_triples_vblock_budget` of the free device memory). m runs over 1..7 and the multiples of 8 and nv, never
+      !! below `rccsd_triples_vblock_min_tile`; bo over 1, 2, 4, 6, 8, 12, 16 clipped to no. On entry an m or bo above 0 is
+      !! forced (clipped to nv, no) and only the other is searched. Nothing fitting gives m = bo = 1 for the unforced one:
+      !! the scratch then refuses with its own message
       integer, intent(in) :: no, nv, naux
-      integer(int64), intent(in) :: free_bytes
+      integer(int64), intent(in) :: budget
       logical, intent(in) :: fed
-      integer, intent(out) :: m, bo
+      integer, intent(inout) :: m, bo
 
-      integer(int64) :: budget, best, sc
-      integer :: cm, cb, mlo, ib
+      integer(int64) :: best, sc
+      integer :: cm, cb, mlo, ib, m_forced, bo_forced
 
-      budget = rccsd_triples_vblock_budget(free_bytes)
+      m_forced = min(max(m, 0), nv)
+      bo_forced = min(max(bo, 0), no)
       mlo = min(rccsd_triples_vblock_min_tile(nv), nv)
-      m = 1
-      bo = 1
+      m = max(m_forced, 1)
+      bo = max(bo_forced, 1)
       best = -1
       cm = 0
       do while (cm < nv)
          if (cm < 7) then
             cm = cm + 1
-         else if (mod(cm, 8) == 7 .or. mod(cm, 8) == 0) then
+         else
             cm = (cm/8 + 1)*8
          end if
          cm = min(cm, nv)
-         if (cm >= mlo) then
+         if (m_forced > 0) cm = m_forced
+         if (cm >= mlo .or. m_forced > 0) then
             do ib = 1, size(BLOCK_CHOICES)
                cb = min(BLOCK_CHOICES(ib), no)
-               if (rccsd_triples_vblock_plan_bytes(no, nv, naux, cm, cb, fed) > budget) cycle
-               sc = rccsd_triples_vblock_plan_score(cm, cb)
-               if (sc > best .or. (sc == best .and. cm > m)) then
-                  best = sc
-                  m = cm
-                  bo = cb
+               if (bo_forced > 0) cb = bo_forced
+               if (rccsd_triples_vblock_plan_bytes(no, nv, naux, cm, cb, fed) <= budget) then
+                  sc = rccsd_triples_vblock_plan_score(cm, cb)
+                  if (sc > best .or. (sc == best .and. cm > m)) then
+                     best = sc
+                     m = cm
+                     bo = cb
+                  end if
                end if
+               if (bo_forced > 0) exit
             end do
          end if
-         if (cm == nv) exit
+         if (cm == nv .or. m_forced > 0) exit
       end do
    end subroutine rccsd_triples_vblock_plan_widths
 
@@ -757,6 +767,8 @@ contains
       this%fed = opts%store_fed
       this%t2_symmetric = opts%t2_symmetric
       this%matrix = opts%unit_matrix
+      this%nparts = opts%parts
+      this%which = opts%part
       call this%select_part(opts%parts, opts%part)
       ierr = 0
       if (this%fed) allocate (this%oov(o*o*o*mm), stat=ierr)
@@ -1398,6 +1410,7 @@ contains
       call ts%status%clear()
       ts%rows_host = rows_from_host(ints)
       if (.not. device_inputs_ok(ints, amps, ts, status, store)) return
+      if (ts%which == 1) call log_plan(ts)
       call run_units(ints, amps, ts, la, sums, status, store)
       call la%sync()
       if (.not. status%has_error() .and. ts%status%has_error()) call status%set(ERROR_VALIDATION, ts%status%get_message())
@@ -1518,6 +1531,8 @@ contains
       integer :: u, nu, nblocks, ib, jb, kb
       type(unit_plan_t) :: plan
       integer(int64) :: ntotal
+      type(timer_type) :: run_clock
+      real(dp) :: last_log
 
       ts%seconds_pack = 0.0_dp
       ts%seconds_slice = 0.0_dp
@@ -1551,6 +1566,8 @@ contains
          sums%matrix = 0.0_dp
       end if
       nblocks = (ts%no + ts%obl - 1)/ts%obl
+      call run_clock%start()
+      last_log = 0.0_dp
       do u = ts%u_first, min(ts%u_last, nu)
          call stage_unit(ints, amps, ts, la, units(:, u), plan, store)
          if (ts%status%has_error()) return
@@ -1565,6 +1582,14 @@ contains
          sums%unit(u) = weighted_sum(ts%no, col)
          sums%triple = sums%triple + col
          if (ts%matrix) sums%matrix(:, u) = col
+         if (ts%which == 1 .and. u < min(ts%u_last, nu)) then
+            if (run_clock%get_elapsed_time() - last_log >= PROGRESS_SECONDS) then
+               last_log = run_clock%get_elapsed_time()
+               call global_logger%info("  rccsd (T) vblock: unit "//to_string(u - ts%u_first + 1)//" of "// &
+                                       to_string(min(ts%u_last, nu) - ts%u_first + 1)//" of part 1 done, "// &
+                                       to_string(last_log, "f0.0")//" s")
+            end if
+         end if
       end do
    end subroutine run_units
 
@@ -2291,6 +2316,19 @@ contains
       call scratch_free(ts)
       call la%release()
    end subroutine rccsd_triples_vblock_probe
+
+   subroutine log_plan(ts)
+      !! The plan, before the first unit: tile and block widths, units, device scratch and the route
+      type(trc_rccsd_triples_vblock_scratch_t), intent(in) :: ts
+
+      call global_logger%info("  rccsd (T) vblock plan: tiles of "//to_string(ts%mtile)//" virtuals ("//to_string(ts%ntiles)// &
+                              " tiles), blocks of "//to_string(ts%obl)//" occupied orbitals, "// &
+                              to_string(int(ts%ntiles, int64)*(ts%ntiles + 1)*(ts%ntiles + 2)/6)//" units ("// &
+                              to_string(ts%u_last - ts%u_first + 1)//" in part 1 of "//to_string(ts%nparts)//"), device scratch "// &
+                              to_string(real(ts%bytes, dp)/2.0_dp**30, "f0.2")//" GiB, t2 from "// &
+                              merge("the amplitude store", "the device t2      ", ts%fed)//", rows of (vv|P) from "// &
+                              merge("the host  ", "the device", ts%rows_host))
+   end subroutine log_plan
 
    subroutine log_summary(ts, e_t, seconds)
       !! The verbose table: units, block triples, scratch, device time by stage, counted flops and the rates

@@ -247,12 +247,16 @@ program trc_main
                          "slower there), ijk (the device routine over occupied triples, the GPU default) or vtile "// &
                          "(the device routine in tiles of virtuals: no array of v^3, its memory set by the tile "// &
                          "width; its tiles are dealt over ranks, and it streams (vv|P) from the host where it is not on "// &
-                         "the device); the energy does not depend on it (auto)")
+                         "the device) or vblock (the device routine over blocks of three virtual tiles and blocks of "// &
+                         "occupied orbitals: its device memory is set by those two widths, planned from the free device "// &
+                         "memory, whatever the number of ranks; its units are dealt over ranks; with "// &
+                         "TERCO_RCCSD_T_STORE=on it reads t2 from the node's amplitude store; for systems ijk does not "// &
+                         "hold; auto still picks ijk); the energy does not depend on it (auto)")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
-                         "orbitals), defaults to 2 GiB and raises that to one triple; for vtile it is the whole plan "// &
+                         "orbitals), defaults to 2 GiB and raises that to one triple; for vtile and vblock it is the whole plan "// &
                          "(Y, slices and slabs), by default 80% of the free device memory; no effect on the "// &
                          "reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &

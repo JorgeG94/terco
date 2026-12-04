@@ -80,7 +80,7 @@ contains
 
    pure integer function triples_code(word) result(code)
       !! The `--cc-triples` word as trc_set_rccsd_algorithm's `triples_routine` (0 auto, 1 reference, 2 tiled, 3 ijk,
-      !! 4 vtile), -1 for anything else, in any case. Fixed-size local and an integer result, for the reason given at
+      !! 4 vtile, 5 vblock), -1 for anything else, in any case. Fixed-size local and an integer result, for the reason given at
       !! `ladder_code`.
       character(len=*), intent(in) :: word
       character(len=16) :: low
@@ -103,6 +103,8 @@ contains
          code = 3
       else if (low == "vtile") then
          code = 4
+      else if (low == "vblock") then
+         code = 5
       end if
    end function triples_code
 
@@ -199,11 +201,11 @@ contains
          call r%cli%get("cc-triples", sval, r%err)
          call run_check(r, N_TRIPLES)
          r%cc_triples_routine = triples_code(sval)
-         if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled, ijk or vtile, got '"// &
+         if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled, ijk, vtile or vblock, got '"// &
                                                     trim(sval)//"'")
          if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2)) then
             call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &
-                         " ranks the (T) is shared by ijk and vtile (auto picks ijk)")
+                         " ranks the (T) is shared by ijk, vtile and vblock (auto picks ijk)")
          end if
       end if
       if (r%cli%is_set("cc-triples-budget")) then

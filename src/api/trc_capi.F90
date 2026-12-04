@@ -218,7 +218,7 @@ module trc_capi
                                trc_rimp2_options_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
-                                RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE
+                                RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE, RCCSD_TRIPLES_DEVICE_VBLOCK
    use trc_rccsd_triples_dev, only: rccsd_triples_dev_triple_bytes
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_triple_bytes
    use trc_scf_file, only: trc_scf_save, trc_scf_load
@@ -3903,7 +3903,11 @@ contains
       !! the ijk routine, the device one over occupied triples, 4 for the vtile
       !! routine, the device one over occupied triples in tiles of virtuals, whose
       !! memory is set by the tile width and holds no array of v^3 (it shares the tiles over ranks; its
-      !! budget is the whole plan, 0 sizes it from 80 % of the free device memory).
+      !! budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 for the vblock
+      !! routine, the device one over blocks of three virtual tiles and blocks of occupied orbitals, whose device
+      !! memory is set by the two widths alone (planned from the free device memory, or from the budget as the whole
+      !! plan); it shares its units over ranks, and reads t2 from the node's amplitude store when
+      !! `TERCO_RCCSD_T_STORE=on`. `auto` still picks ijk.
       !! `triples_budget_mib`
       !! is the memory, in MiB and not necessarily whole, of the working tile of
       !! the routine that runs: the tiled routine's W (6 o^3 doubles, 48 o^3
@@ -3941,9 +3945,9 @@ contains
          call refuse(cx, "trc_set_rccsd_algorithm: ladder must be 0 (auto), 1 (assembled) or 2 (direct)")
          return
       end if
-      if (triples_routine < 0 .or. triples_routine > 4) then
+      if (triples_routine < 0 .or. triples_routine > 5) then
          call refuse(cx, "trc_set_rccsd_algorithm: triples_routine must be 0 (the build's default), 1 (reference), "// &
-                     "2 (tiled), 3 (ijk) or 4 (vtile)")
+                     "2 (tiled), 3 (ijk), 4 (vtile) or 5 (vblock)")
          return
       end if
       ! Written so a NaN and an infinity fail: every comparison with a NaN is false. The upper bound keeps the byte
@@ -7033,8 +7037,8 @@ contains
          ! triples_routine 0 (auto) picks the first
          ! there, host build or not, so only an explicit reference or virtual-triple choice is refused.
          status = TRC_ERR_UNSUPPORTED
-         cx%message = "trc_run_rccsd: over "//trim(itoa(nranks))//" ranks the (T) runs only with the occupied-driven "// &
-                      "or virtual-tiled routine (trc_set_rccsd_algorithm triples_routine 0, 3 or 4); the "// &
+         cx%message = "trc_run_rccsd: over "//trim(itoa(nranks))//" ranks the (T) runs only with the occupied-driven, "// &
+                      "virtual-tiled or vblock routine (trc_set_rccsd_algorithm triples_routine 0, 3, 4 or 5); the "// &
                       "reference (1) and the virtual-triple routine (2) run on one rank"
       end if
    end subroutine rccsd_refusal
@@ -7063,7 +7067,7 @@ contains
       ! the virtual-tiled (T) decides itself where (vv|P) is read from (`rccsd_triples_finish`: a quarter of the free device
       ! memory maps it, else it streams), so the solve does not put it back; the stream forced on or off for the run is forced
       ! for the (T) too
-      if (cx%cc_triples .and. cx%cc_triples_routine == 4) opts%remap_vv = .false.
+      if (cx%cc_triples .and. (cx%cc_triples_routine == 4 .or. cx%cc_triples_routine == 5)) opts%remap_vv = .false.
       triples_opts%device%vv_stream = cx%cc_vv_stream
       if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
       if (cx%cc_triples_routine == 2) then
@@ -7077,6 +7081,10 @@ contains
       if (cx%cc_triples_routine == 4) then
          triples_opts%use_device = .true.
          triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      end if
+      if (cx%cc_triples_routine == 5) then
+         triples_opts%use_device = .true.
+         triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
       end if
       ! A positive budget never rounds to 0 bytes, which would mean the routine's default budget.
       if (cx%cc_triples_mib > 0.0_dp) then
@@ -7098,7 +7106,8 @@ contains
       budget = triples_opts%device%budget_bytes
       if (budget <= 0 .or. .not. triples_opts%use_device) return
       ! the virtual-tiled routine's plan depends on the tile width and the auxiliary count: its own refusal says it
-      if (triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE) return
+      if (triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE .or. &
+          triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) return
       no = cx%nalpha - frozen_core_count(cx%cc_nfrozen, cx)
       nv = size(cx%res%eps, 1) - cx%nalpha
       if (triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK) then

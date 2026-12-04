@@ -101,6 +101,9 @@ module trc_rccsd_triples_dev
       !! virtual-triple routine refuses a non-zero one)
       integer :: virtual_tile = 0          !! virtual-tiled routine only (trc_rccsd_triples_vtile): virtuals per tile; 0 takes the
       !! largest width `budget_bytes` (the whole plan, not a tile of Q) or 80% of the free device memory holds
+      integer :: occ_block = 0
+      !! vblock routine only (trc_rccsd_triples_vblock): occupied orbitals per block, bo; 0 plans it with the tile width
+      !! (`virtual_tile`, which it shares) from `budget_bytes` or 80% of the free device memory
       integer :: vv_stream = 0             !! virtual-tiled routine only: where it reads (vv|P) from. 0 takes the resident array
       !! when it is on the device and streams from the host otherwise; 1 streams from the host whatever is mapped (the mapped
       !! array stays unread); -1 reads the mapped array and is refused when there is none (trc_rccsd_triples_vtile, RESIDENCY).
