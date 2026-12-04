@@ -587,13 +587,18 @@ contains
          forced_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
                                  abs(e_first - single(2)) <= tol .and. same_on_ranks(comm, e_first) .and. &
                                  state%result%t2_store_bytes == rccsd_t2store_node_bytes(no, nv))
-         mapped_good = all_ranks(comm, state%amps%t2own_mapped .and. state%result%slabs_only .and. .not. allocated(state%amps%t2))
+         ! the state is as the solve left it: the own columns and the own-column integrals back on the device
+         mapped_good = all_ranks(comm, state%amps%t2own_mapped .and. state%ints%oo_mapped .and. state%result%slabs_only .and. &
+                                 .not. allocated(state%amps%t2))
          vt%device%virtual_tile = 0
          vt%device%occ_block = 0
          state%result%has_triples = .false.
          call rccsd_triples_finish(state, status, vt)
+         ! a second (T) on the same state: the same energy as the first (another tile width, so not to the bit), the state
+         ! restored again
          planned_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
-                                  abs(state%result%e_t - single(2)) <= tol)
+                                  abs(state%result%e_t - single(2)) <= tol .and. abs(state%result%e_t - e_first) <= tol .and. &
+                                  state%amps%t2own_mapped .and. state%ints%oo_mapped)
          if (rank == 0) print "(a,i0,a,2i4,a,es9.2,a,4l2)", "rccsd_mpi: "//label//"slabs-only state, case ", k, &
             " (1 MP2 start, 2 caller's start), columns per rank max/min ", nint(ncols(1)), -nint(ncols(2)), &
             ": vblock (T) from the store, |E(T) - one rank| ", abs(e_first - single(2)), "; solve, forced widths, planned "// &

@@ -264,17 +264,35 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       type(trc_rccsd_triples_options_t) :: eff
-      logical :: had_t2own
+      logical :: had_t2own, had_oo
 
       if (present(opts)) eff = opts
       call device_memory_set_cap(eff%device_free_cap)
       ! a slabs-only state is left as it was found: finish_run takes the own columns off the device for the store-fed run, and
       ! they go back here, on every way out of it (a refusal, a failed store, the run)
       had_t2own = state%result%slabs_only .and. state%amps%t2own_mapped
+      had_oo = state%result%slabs_only .and. state%ints%oo_mapped
       call finish_run(state, status, eff)
       if (had_t2own) call remap_t2own(state)
+      if (had_oo) call remap_oo(state)
       call device_memory_set_cap(0_int64)
    end subroutine rccsd_triples_finish
+
+   subroutine remap_oo(state)
+      !! The own columns of oooo, ooov, oovv and ovov back on the device after a (T) that took them off (`unmap_oo`), as
+      !! `remap_t2own`: when they do not fit they stay on the host, `oo_mapped` false (the device (T) routines refuse then,
+      !! `oo_check`), and one warning names the reason. Local, no MPI call
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      logical :: mapped
+      character(len=MSG_LEN) :: why
+
+      if (state%ints%oo_mapped .or. .not. allocated(state%ints%ovov)) return
+      call state%ints%map_oo(mapped, why)
+      if (mapped .and. state%ints%oo_mapped) return
+      call global_logger%warning("  rccsd (T): the own-column integrals do not map back onto the device after the (T): "// &
+                                 "they stay on the host (oo_mapped is false): "//trim(why))
+   end subroutine remap_oo
 
    subroutine remap_t2own(state)
       !! The own columns of t2 back on the device after a (T) that took them off. When they do not fit the amplitudes stay on
