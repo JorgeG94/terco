@@ -132,6 +132,7 @@ module trc_rccsd_triples_vblock
    public :: rccsd_triples_vblock_compute, rccsd_triples_vblock_run_scratch, trc_rccsd_triples_vblock_out_t
    public :: rccsd_triples_vblock_min_tile, rccsd_triples_vblock_unit_refusal, rccsd_triples_vblock_matrix_refusal
    public :: rccsd_triples_vblock_host_touched, rccsd_triples_vblock_canonical, rccsd_triples_vblock_probe
+   public :: rccsd_triples_vblock_plan_widths, rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
    public :: trc_rccsd_triples_vblock_probe_t
 
    integer, parameter :: MAX_KINDS = 6       !! arrangements of three distinct tiles
@@ -147,6 +148,12 @@ module trc_rccsd_triples_vblock
    integer, parameter :: CTL_BROLE = 69      !! ctl(70:72): the roles of the blocks I, J, K of the block triple
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
    integer(int64), parameter :: MAX_UNITS = 16777216_int64  !! most units a run accepts: the unit list and vector cost 20 bytes each
+   integer(int64), parameter :: PLAN_RESERVE = 2147483648_int64  !! the least device memory left free when the plan is sized from it
+   real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
+   integer(int64), parameter :: DEFAULT_BUDGET = 17179869184_int64  !! plan bytes when the free memory is unknown (the host)
+   integer, parameter :: SCORE_M_CAP = 64  !! tile widths above this add no modelled rate
+   integer, parameter :: SCORE_B_CAP = 16  !! occupied blocks above this add no modelled rate
+   integer, parameter :: BLOCK_CHOICES(7) = [1, 2, 4, 6, 8, 12, 16]  !! the occupied block widths the planner tries
    integer(int64), parameter :: MATRIX_MAX_BYTES = 268435456_int64  !! default bound of the (triple, unit) matrix, 2^28 bytes
 
    type :: trc_rccsd_triples_vblock_options_t
@@ -474,6 +481,74 @@ contains
       if (rows_host) touched = touched + 8_int64*3_int64*v*mm*x
       if (fed) touched = touched + 8_int64*(o*o*v*mm + o*o*o*mm)
    end function rccsd_triples_vblock_host_touched
+
+   pure function rccsd_triples_vblock_budget(free_bytes) result(budget)
+      !! The bytes a plan may take of `free_bytes` of free device memory: PLAN_FREE_FRACTION of it, but at least PLAN_RESERVE
+      !! stays free. Unknown free memory (<= 0, the host) gives a fixed 16 GiB
+      integer(int64), intent(in) :: free_bytes
+      integer(int64) :: budget
+
+      if (free_bytes > 0) then
+         budget = max(min(int(PLAN_FREE_FRACTION*real(free_bytes, dp), int64), free_bytes - PLAN_RESERVE), 0_int64)
+      else
+         budget = DEFAULT_BUDGET
+      end if
+   end function rccsd_triples_vblock_budget
+
+   pure function rccsd_triples_vblock_plan_score(m, bo) result(score)
+      !! The modelled rate of a (tile, block) pair, a relative number. The block triple's product sequence is a batched
+      !! GEMM with M = m^2, N = m bo and bo matrices, so its rate grows with the tile and the block alike. Measured on a V100
+      !! (o 42, v 1590, naux 3328; 7.1 TFLOP/s for a large square DGEMM): (m, bo) = (16, 4) 0.74 TFLOP/s, (24, 4) 2.47,
+      !! (32, 4) 3.08, (32, 8) 5.97. m^2 bo (1024, 2304, 4096, 8192) is monotone in all four and is what the planner
+      !! maximises, each factor capped where the rate saturates (the caps are a guess above the measured widths)
+      integer, intent(in) :: m, bo
+      integer(int64) :: score
+
+      score = int(min(m, SCORE_M_CAP), int64)**2*min(bo, SCORE_B_CAP)
+   end function rccsd_triples_vblock_plan_score
+
+   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, free_bytes, fed, m, bo)
+      !! The tile width m and occupied block bo of the largest modelled rate (`rccsd_triples_vblock_plan_score`, ties to
+      !! the larger m) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit the budget of
+      !! `free_bytes` (`rccsd_triples_vblock_budget`). m runs over 1..7 and the multiples of 8 and nv, never below
+      !! `rccsd_triples_vblock_min_tile`; bo over 1, 2, 4, 6, 8, 12, 16 clipped to no. Nothing fitting gives m = bo = 1: the
+      !! scratch then refuses with its own message
+      integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in) :: free_bytes
+      logical, intent(in) :: fed
+      integer, intent(out) :: m, bo
+
+      integer(int64) :: budget, best, sc
+      integer :: cm, cb, mlo, ib
+
+      budget = rccsd_triples_vblock_budget(free_bytes)
+      mlo = min(rccsd_triples_vblock_min_tile(nv), nv)
+      m = 1
+      bo = 1
+      best = -1
+      cm = 0
+      do while (cm < nv)
+         if (cm < 7) then
+            cm = cm + 1
+         else if (mod(cm, 8) == 7 .or. mod(cm, 8) == 0) then
+            cm = (cm/8 + 1)*8
+         end if
+         cm = min(cm, nv)
+         if (cm >= mlo) then
+            do ib = 1, size(BLOCK_CHOICES)
+               cb = min(BLOCK_CHOICES(ib), no)
+               if (rccsd_triples_vblock_plan_bytes(no, nv, naux, cm, cb, fed) > budget) cycle
+               sc = rccsd_triples_vblock_plan_score(cm, cb)
+               if (sc > best .or. (sc == best .and. cm > m)) then
+                  best = sc
+                  m = cm
+                  bo = cb
+               end if
+            end do
+         end if
+         if (cm == nv) exit
+      end do
+   end subroutine rccsd_triples_vblock_plan_widths
 
    pure function rccsd_triples_vblock_units_of(nv, m) result(n)
       !! The number of units of tiles of width m over nv virtuals

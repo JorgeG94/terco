@@ -61,7 +61,8 @@ module check_rccsd_triples_vblock_suite
                                        rccsd_triples_vblock_compute, rccsd_triples_vblock_run_scratch, &
                                        rccsd_triples_vblock_min_tile, rccsd_triples_vblock_unit_refusal, &
                                        rccsd_triples_vblock_matrix_refusal, rccsd_triples_vblock_host_touched, &
-                                       rccsd_triples_vblock_canonical
+                                       rccsd_triples_vblock_canonical, rccsd_triples_vblock_plan_widths, &
+                                       rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock, close_comm
@@ -89,6 +90,7 @@ contains
                   new_unittest("units and kinds cover the cube and the cells a >= b >= c once", units_kinds), &
                   new_unittest("deal: every unit once, contiguous, balanced, empty parts", deal), &
                   new_unittest("plan bytes: the itemised formula, clipped", plan_bytes), &
+                  new_unittest("plan widths: fit, maximal, monotone in the free memory", plan_widths), &
                   new_unittest("random symmetric: B', rows, slices and vmu against host sums", random_staging), &
                   new_unittest("water: B', rows, slices and vmu against host sums", water_staging), &
                   new_unittest("h2o2: B', rows, slices and vmu against host sums", peroxide_staging), &
@@ -261,6 +263,72 @@ contains
                  ", largest load within one unit of the mean "//yn(balanced)//" (worst excess "// &
                  to_string(worst, "f6.3")//" units), empty parts when parts > units "//yn(empty_ok))
    end subroutine deal
+
+   subroutine plan_widths(error)
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: SYS(3, 2) = reshape([42, 1590, 3328, 130, 858, 4431], [3, 2])
+      integer(int64), parameter :: GIB = 1073741824_int64
+      integer(int64), parameter :: FREE(6) = [14_int64*GIB, 30_int64*GIB, 38_int64*GIB, 70_int64*GIB, 16_int64*GIB, 80_int64*GIB]
+      integer, parameter :: BLOCKS(7) = [1, 2, 4, 6, 8, 12, 16]
+      integer :: is, jf, m, bo, pm, pbo, cm, ib, cb, min_m, ist
+      integer(int64) :: budget, bytes
+      logical :: fits, maximal, monotone, fed, ok, store
+      character(len=200) :: line
+
+      ok = .true.
+      do is = 1, 2
+         do jf = 1, size(FREE)
+            do ist = 0, 1
+               store = ist == 1
+               fed = store
+               call rccsd_triples_vblock_plan_widths(SYS(1, is), SYS(2, is), SYS(3, is), FREE(jf), fed, m, bo)
+               budget = rccsd_triples_vblock_budget(FREE(jf))
+               bytes = rccsd_triples_vblock_plan_bytes(SYS(1, is), SYS(2, is), SYS(3, is), m, bo, fed)
+               fits = bytes <= budget
+               ! maximal: no (m, bo) of the search space that fits has a larger modelled rate, or an equal rate and a larger m
+               maximal = .true.
+               min_m = rccsd_triples_vblock_min_tile(SYS(2, is))
+               do cm = max(min_m, 1), SYS(2, is)
+                  if (cm > 7 .and. mod(cm, 8) /= 0 .and. cm /= SYS(2, is)) cycle
+                  do ib = 1, size(BLOCKS)
+                     cb = min(BLOCKS(ib), SYS(1, is))
+                     if (rccsd_triples_vblock_plan_bytes(SYS(1, is), SYS(2, is), SYS(3, is), cm, cb, fed) > budget) cycle
+                     if (rccsd_triples_vblock_plan_score(cm, cb) > rccsd_triples_vblock_plan_score(m, bo)) maximal = .false.
+                  end do
+               end do
+               if (jf <= 4 .and. is == 1 .and. .not. store) then
+                  line = "o "//to_string(SYS(1, is))//" v "//to_string(SYS(2, is))//" naux "//to_string(SYS(3, is))//" free "// &
+                         to_string(int(FREE(jf)/GIB))//" GiB: m "//to_string(m)//" bo "//to_string(bo)//" plan "// &
+                         to_string(real(bytes, dp)/real(GIB, dp))//" GiB"
+                  print "(a)", trim(line)
+               end if
+               ok = ok .and. fits .and. maximal
+            end do
+         end do
+      end do
+      ! monotone: more free memory never lowers the modelled rate
+      monotone = .true.
+      pm = 0
+      pbo = 0
+      do jf = 1, 40
+         call rccsd_triples_vblock_plan_widths(42, 1590, 3328, int(jf, int64)*2_int64*GIB, .false., m, bo)
+         if (rccsd_triples_vblock_plan_score(m, bo) < rccsd_triples_vblock_plan_score(pm, pbo)) monotone = .false.
+         pm = m
+         pbo = bo
+      end do
+      ! the points the measurements justify: ~(16-24, 4-8) in 14 GiB, (32, 8) in 30 GiB, wider in 70 GiB
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 14_int64*GIB, .false., m, bo)
+      ok = ok .and. m >= 16 .and. m <= 24 .and. bo >= 4 .and. bo <= 8
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 30_int64*GIB, .false., m, bo)
+      ok = ok .and. m >= 24 .and. m <= 40 .and. bo >= 4 .and. bo <= 8
+      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, 70_int64*GIB, .false., m, bo)
+      ok = ok .and. m >= 40 .and. bo >= 8
+      ! a small system takes the whole of it
+      call rccsd_triples_vblock_plan_widths(3, 7, 10, 8_int64*GIB, .false., m, bo)
+      ok = ok .and. m == 7 .and. bo == 3
+      call check(error, ok .and. monotone, "plan widths: fits and maximal "//yn(ok)//", monotone in the free memory "//yn(monotone))
+   end subroutine plan_widths
 
    subroutine plan_bytes(error)
       type(error_type), allocatable, intent(out) :: error
