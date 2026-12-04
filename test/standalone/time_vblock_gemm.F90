@@ -5,7 +5,7 @@ module vblock_gemm_probe_support
    use pic_logger, only: global_logger
    implicit none
    private
-   public :: env_int, fill_synthetic, log_rate
+   public :: env_int, fill_synthetic, log_rate, log_energy
 
 contains
 
@@ -40,7 +40,8 @@ contains
    subroutine log_rate(name, dims, calls_seconds, flops)
       !! One line: the section, the shape, the best and the mean seconds of a call, GFLOP per call and TFLOP/s at the best time
       character(len=*), intent(in) :: name, dims
-      real(dp), intent(in) :: calls_seconds(:), flops
+      real(dp), intent(in) :: calls_seconds(:)
+      real(dp), intent(in) :: flops
 
       real(dp) :: best, mean
       character(len=400) :: line
@@ -52,6 +53,23 @@ contains
       call global_logger%info(trim(line))
    end subroutine log_rate
 
+   subroutine log_energy(name, dims, calls_seconds, entries)
+      !! One line for the energy kernel: the section, the shape, the best and the mean seconds and the entries per second at the
+      !! best time (an entry is one (a, b, c, occupied triple) cell: 36 strided reads of Q and the V/D/R algebra)
+      character(len=*), intent(in) :: name, dims
+      real(dp), intent(in) :: calls_seconds(:)
+      integer(int64), intent(in) :: entries
+
+      real(dp) :: best, mean
+      character(len=400) :: line
+
+      best = minval(calls_seconds)
+      mean = sum(calls_seconds)/real(size(calls_seconds), dp)
+      write (line, "(a,a,a,a,es10.3,a,es10.3,a,es10.3,a,es10.3,a)") trim(name), "  ", trim(dims), "  seconds best ", best, &
+         " mean ", mean, "  entries ", real(entries, dp), "  entries/s ", real(entries, dp)/max(best, tiny(1.0_dp)), " (at best)"
+      call global_logger%info(trim(line))
+   end subroutine log_energy
+
 end module vblock_gemm_probe_support
 
 program time_vblock_gemm
@@ -61,7 +79,7 @@ program time_vblock_gemm
    !! routine's `lap`), each section timed `repeats` times.
    !!
    !!   env (defaults fit a 16 GB V100):  VBLOCK_O 42, VBLOCK_V 1590, VBLOCK_NAUX 3328, VBLOCK_M 16, VBLOCK_BO 4,
-   !!                                      VBLOCK_REPEATS 3, VBLOCK_SQUARE 8192 (the reference DGEMM's n)
+   !!                                      VBLOCK_REPEATS 3, VBLOCK_SQUARE 8192 (the reference DGEMM's n, the "square" section)
    !!   sections:
    !!     products  ONE strided batched GEMM of the T product: M = m^2, N = m bo, K = v + o, count = bo, A stride m^2 K,
    !!               B stride 0 (K x m bo, shared), C stride m^2 m bo (what block_products issues per r3)
@@ -69,6 +87,12 @@ program time_vblock_gemm
    !!               (lda = o v), B the packed rows slot (v m, naux), as stage_slice
    !!     vmu       the (ov|ov) block of a unit: (3 o m) x (3 o m) x naux, A and B the same gathered rows (N, T)
    !!     square    one n x n x n DGEMM, the rate the others are read against
+   !!     block triple  the routine's own `block_products` of one block triple of three distinct tiles and three distinct blocks:
+   !!               the real sequence of 36 bo strided batched products (six arrangements, six kinds, bo values of r3) on arrays
+   !!               at their slot offsets, issued back to back and synced ONCE, so the launch overhead of small calls shows
+   !!               (0.21 GFLOP per call at m 16, bo 4). m and bo are clipped to nv/3 and no/3 for the three distinct tiles
+   !!     energy    the routine's own two energy kernels (`block_energy`) on synthetic Q and vmu of the sizes of that block
+   !!               triple: every one of the m^3 bo^3 cells reads 36 strided values of Q; seconds and entries per second
    !!   Run it directly on the device build, e.g. `CUDA_VISIBLE_DEVICES=1 VBLOCK_M=32 VBLOCK_BO=8 ./time_vblock_gemm`; on the
    !! host build it runs and the rates mean nothing.
    use pic_types, only: dp, int64
@@ -77,12 +101,14 @@ program time_vblock_gemm
    use pic_timer, only: timer_type
    use trc_api, only: trc_bind_device
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
-   use vblock_gemm_probe_support, only: env_int, fill_synthetic, log_rate
+   use trc_rccsd_triples_vblock, only: rccsd_triples_vblock_probe, trc_rccsd_triples_vblock_probe_t
+   use vblock_gemm_probe_support, only: env_int, fill_synthetic, log_rate, log_energy
    implicit none
 
    type(trc_linalg_t) :: la
    type(trc_gemm_batch_t) :: g
    type(timer_type) :: clock
+   type(trc_rccsd_triples_vblock_probe_t) :: probe
    real(dp), allocatable :: a(:), b(:), c(:), seconds(:)
    integer :: no, nv, naux, m, bo, repeats, nsq, kd, dev, call_index
    integer(int64) :: n_a, n_b, n_c
@@ -168,6 +194,17 @@ program time_vblock_gemm
                  2.0_dp*(3*no*m)*(3*no*m)*naux)
    !$acc exit data delete(b, c)
    deallocate (b, c)
+
+   ! one block triple: the real sequence of batched products back to back, then the real energy kernels
+   call rccsd_triples_vblock_probe(no, nv, m, bo, repeats, probe)
+   if (len_trim(probe%refusal) > 0) then
+      call global_logger%warning("block triple: not run: "//trim(probe%refusal))
+   else
+      call log_rate("block triple", to_string(probe%ngemm)//" batched products back to back (m "//to_string(probe%m)//", bo "// &
+                    to_string(probe%bo)//"), one sync", probe%seconds_products, probe%flops_products)
+      call log_energy("energy", "m^3 bo^3 cells, 36 reads of Q each (m "//to_string(probe%m)//", bo "//to_string(probe%bo)//")", &
+                      probe%seconds_energy, probe%cells)
+   end if
 
    ! the reference: one large square DGEMM
    n_a = int(nsq, int64)*nsq
