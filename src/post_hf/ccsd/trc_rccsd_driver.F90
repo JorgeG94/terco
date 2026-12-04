@@ -233,6 +233,10 @@ module trc_rccsd_driver
       !! TEST HOOK: above 0, the free device memory the setup of the DISTRIBUTED DIIS sees on this rank, in bytes (as
       !! `device_free_cap`, for these checks only): a rank that cannot set it up refuses the run on every rank, naming the
       !! bytes (the distributed history is part of the slab route), which is what a real shortage does
+      integer(int64) :: slab_enable_free_cap = 0_int64
+      !! TEST HOOK: above 0, the free device memory `slab_setup` (the allocations of `slab_enable` and of the own columns of t2)
+      !! sees on this rank, in bytes, the ledger check of `init` having passed: a rank short there refuses the run on every
+      !! rank (the allocations between the ledger and here are not in it)
       integer(int64) :: slab_free_cap = 0_int64
       !! TEST HOOK: above 0, the free device memory the setup of the SLAB form of the update sees on this rank (its ledger,
       !! trc_rccsd_ledger, is checked against it before anything is allocated), in bytes, as `dd_free_cap` for that check only:
@@ -1369,6 +1373,7 @@ contains
       failed = .false.
       why = ""
       call slab_cap_on(opts, .true.)
+      if (opts%slab_enable_free_cap > 0) call device_memory_set_cap(opts%slab_enable_free_cap)
       call work%upd%slab_enable(state%ints, ok)
       if (.not. ok) then
          failed = .true.
@@ -1378,10 +1383,11 @@ contains
          call state%amps%own_init(work%upd%slab%ncol, ok)
          if (.not. ok) then
             failed = .true.
-            why = "rank "//to_string(opts%comm%rank())//": the own columns of t2 could not be allocated"
+            why = "rank "//to_string(opts%comm%rank())//": "//state%amps%status%get_message()
          end if
       end if
       call slab_cap_off(opts)
+      if (opts%slab_enable_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
    end subroutine slab_setup
 
    function is_multi(opts) result(multi)

@@ -683,6 +683,7 @@ contains
 
       integer :: ct, db, k
       integer(int64) :: n(RCCSD_OWNED_NSIZE)
+      character(len=160) :: advice
       type(trc_rccsd_dslab_t) :: sl
 
       sl = opts%owned_slab
@@ -695,9 +696,12 @@ contains
       call rccsd_ladder_owned_sizes(this%no, this%nv, this%naux, sl%ncol, opts, ct, db, n)
       do k = 1, RCCSD_OWNED_NSIZE
          if (n(k) > INDEX_MAX) then
+            advice = "use more ranks"
+            if (k == 8) advice = "one column of the visiting panel is o^2 v elements and does not depend on the rank count: "// &
+                                 "this system is beyond the owned ladder"
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the owned scratch array "//trim(RCCSD_OWNED_NAMES(k))// &
                                  " would have "//to_string(n(k))//" elements, above 2^31-1 (default-integer kernel index): "// &
-                                 "use more ranks")
+                                 trim(advice))
             call this%release()
             return
          end if
@@ -870,8 +874,9 @@ contains
                     max(1_int64, OWNED_TILE_SHARE*budget/(8_int64*nv*(max(naux, 1) + int(no, int64)*no))))
       end if
       ! ctile and cbuf columns: v ct naux and v ncol ct, at most an index each
+      ! and the visiting panel o^2 v ct, which `kernel_tau_panel` indexes with a default integer
       ct64 = max(1_int64, min(ct64, INDEX_MAX/(int(nv, int64)*max(naux, 1)), INDEX_MAX/(int(nv, int64)*n), &
-                              INDEX_MAX/item))
+                              INDEX_MAX/item, INDEX_MAX/(int(no, int64)*no*nv)))
       if (opts%d_batch > 0) then
          db64 = int(opts%d_batch, int64)
       else

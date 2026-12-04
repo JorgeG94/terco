@@ -267,8 +267,14 @@ contains
       call this%own_free()
       ok = .false.
       if (this%no <= 0 .or. this%nv <= 0 .or. ncol < 0) return
+      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the own columns of t2 (o "//to_string(this%no)//", v "// &
+                                   to_string(this%nv)//", "//to_string(ncol)//" columns)", &
+                                   8_int64*this%no*this%no*this%nv*ncol)) return
       allocate (this%t2own(this%no, this%no, this%nv, ncol), stat=stat)
-      if (stat /= 0) return
+      if (stat /= 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the own columns of t2 could not be allocated")
+         return
+      end if
       this%t2own = 0.0_dp
       !$acc enter data copyin(this%t2own)
       ok = .true.
@@ -799,6 +805,11 @@ contains
       end if
       if (scr%stamp /= ints%stamp) then
          call scr%status%set(ERROR_VALIDATION, STALE_MSG)
+         return
+      end if
+      ! the size: o^2 v ncol of the scratch's slab for an own tau, o^2 v^2 for a whole one
+      if (size(inter%tau, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*merge(scr%slab%ncol, ints%nv, inter%own)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: tau does not have the size (no, nv) and the slab say")
          return
       end if
       ok = .true.

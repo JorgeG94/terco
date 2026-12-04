@@ -661,7 +661,7 @@ contains
 
       integer :: no, nv, nb, stat
       logical :: okx, own_f1, own_p2
-      integer(int64) :: nf1, nr, np2
+      integer(int64) :: nf1, nr, np2, need
 
       ok = .false.
       call this%status%clear()
@@ -683,6 +683,20 @@ contains
          call this%status%set(ERROR_VALIDATION, this%ex%status%get_message())
          return
       end if
+      ! Every device allocation below is preceded by this one fit check (a failed `enter data create` aborts under nvfortran, and
+      ! between `init`'s ledger check and here the rank may have allocated what the ledger does not count): the arrays of this
+      ! routine, as the ledger counts them, against the memory free NOW. The exchange buffers made by `ex%init` above have
+      ! their own check.
+      call rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
+      need = int(no, int64)*no*nv*nb + 2_int64*max(this%ex%max_slab, 1_int64)
+      if (this%follower_init) need = need + int(no, int64)*no*no*nv + 2_int64*no*nv*ints%naux + ints%naux + &
+                                     int(no, int64)*no*no*this%slab%ncol
+      if (own_f1) need = need + nf1
+      if (own_p2) need = need + np2
+      if (this%slab%ncol > 0) need = need + 2_int64*nv*this%slab%ncol*ints%naux
+      if (.not. device_memory_fits(this%status, "trc_rccsd_update: the slab form's arrays (the new t2 slab, visiting slabs, "// &
+                                   "rows and their work arrays; o "//to_string(no)//", v "//to_string(nv)//", "// &
+                                   to_string(this%slab%ncol)//" columns)", 8_int64*need)) return
       allocate (this%t2s(no, no, nv, nb), stat=stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the new t2 slab could not be allocated")
@@ -702,7 +716,6 @@ contains
             return
          end if
       end if
-      call rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
       call alloc_rows_own(this, own_f1, own_p2, nf1, np2, stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the work arrays of the ring rows could not be allocated")
@@ -2271,6 +2284,12 @@ contains
       if (allocated(this%vv_rows) .and. .not. this%tau_symmetric) then
          call this%scr%status%set(ERROR_VALIDATION, "trc_rccsd_update: the T1 partials from the raw rows of b_vv need a "// &
                                   "pair-symmetric tau (tau_symmetric)")
+         return
+      end if
+      ! an own tau (o^2 v ncol) is read by the raw-rows path only; a whole tau by the other (`kernel_pack_ycomb` would index
+      ! the own slab as if it were whole)
+      if (this%inter%own .and. .not. allocated(this%vv_rows)) then
+         call this%scr%status%set(ERROR_VALIDATION, "trc_rccsd_update: the T1 partials of an own tau need the raw rows of b_vv")
          return
       end if
       ! without the raw rows (not the slab form) this reads b_vv itself, on the device

@@ -475,11 +475,11 @@ contains
       integer, intent(in) :: im
       logical, intent(inout) :: ok
 
-      integer, parameter :: NVAR = 11
-      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6, 6], &
-                            VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1, 1]
+      integer, parameter :: NVAR = 13
+      integer, parameter :: VAR_SIZE(NVAR) = [2, 3, 6, 1, 12, 6, 6, 6, 6, 6, 6, 6, 1], &
+                            VAR_START(NVAR) = [1, 4, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1]
       logical, parameter :: VAR_HOST(NVAR) = [.false., .false., .true., .false., .false., .false., .false., .false., .false., &
-                                              .false., .false.]
+                                              .false., .false., .false., .false.]
       !! what is odd about a rank: 0 nothing; 1 the ranks after the first have another history length, first iteration
       !! and host choice of their own (the first rank's are the run's); 2 the last rank has too little device memory for the
       !! distributed DIIS: REFUSED on every rank; 3 the first rank has: refused; 4 every rank has just the memory for the whole
@@ -487,9 +487,10 @@ contains
       !! segments (the setup fails after `dd%init` succeeded: the history must release what it built, `dd_memory_case`, and the
       !! run is refused on every rank where some rank failed); 5 the last rank has the memory for the distributed history and not
       !! for its slab form (its ledger is refused in `init`, before it allocates): refused; 7 the FIRST rank has not the memory
-      !! for its slab form: refused. (6, a slab form set up with no donors, is not a case any more: nothing is ever lent.)
+      !! for its slab form: refused; 8 the last rank passes the ledger of `init` and has too little memory when `slab_setup` allocates
+      !! (the memory the ledger does not count): refused on every rank, by the fit check in `slab_enable`. (6, a slab form set up with no donors, is not a case any more: nothing is ever lent.)
       !! The cap of one byte below the ledger, on every rank, is `slab_refusal_case`.
-      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7]
+      integer, parameter :: VAR_ODD(NVAR) = [0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 7, 8, 1]
       type(trc_basis_t) :: bas, aux
       type(trc_pairlist_t) :: pl
       type(trc_scf_result_t) :: res
@@ -543,6 +544,7 @@ contains
          if (VAR_ODD(k) == 3 .and. rank == 0) opts%dd_free_cap = 1000_int64
          if (VAR_ODD(k) == 5 .and. rank == comm%size() - 1) opts%slab_free_cap = 1000_int64
          if (VAR_ODD(k) == 7 .and. rank == 0) opts%slab_free_cap = 1000_int64
+         if (VAR_ODD(k) == 8 .and. rank == comm%size() - 1) opts%slab_enable_free_cap = 1000_int64
          fallback = .false.
          if (VAR_ODD(k) == 4 .and. comm%size() > 1) then
             call dd_memory_case(comm, no, nv, VAR_SIZE(k), opts%dd_free_cap, fallback, ok)
@@ -551,7 +553,7 @@ contains
          ! the slab route is intended over several ranks with a history of two or more, and then a rank that cannot set it up
          ! refuses the run on every rank (VAR_ODD 2, 3, 4 where some rank failed, 5, 7)
          expect = comm%size() > 1 .and. VAR_SIZE(k) >= 2
-         refused = expect .and. (VAR_ODD(k) == 2 .or. VAR_ODD(k) == 3 .or. VAR_ODD(k) == 5 .or. VAR_ODD(k) == 7 .or. &
+         refused = expect .and. (VAR_ODD(k) == 2 .or. VAR_ODD(k) == 3 .or. VAR_ODD(k) == 5 .or. VAR_ODD(k) == 7 .or. VAR_ODD(k) == 8 .or. &
                                  (VAR_ODD(k) == 4 .and. fallback))
          if (refused) then
             good = state%result%refused .and. .not. state%result%converged .and. .not. state%result%diis_distributed .and. &
@@ -969,7 +971,7 @@ contains
       ! the host copy, and push/pull skip it; with room it maps and the check passes
       allocate (t1only%t2(no, no, nv, nv))
       t1only%t2 = 1.0_dp
-      call device_memory_set_cap(1000_int64)
+      call device_memory_set_cap(8_int64)
       call t1only%map_t2(enabled, text)
       call device_memory_set_cap(0_int64)
       call t1only%t2_check(mapped_ok, text2)

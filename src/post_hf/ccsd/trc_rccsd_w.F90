@@ -457,6 +457,10 @@ contains
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: the intermediates (tau) are not initialised")
          return
       end if
+      if (inter%own) then
+         call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: tau is the rank's own slab; this path reads the whole tau")
+         return
+      end if
       if (inter%no /= ints%no .or. inter%nv /= ints%nv .or. &
           size(inter%tau, kind=int64) /= elements(ints%no, ints%no, ints%nv, ints%nv)) then
          call ws%status%set(ERROR_VALIDATION, "trc_rccsd_w: tau does not have the size (no, nv) says")
