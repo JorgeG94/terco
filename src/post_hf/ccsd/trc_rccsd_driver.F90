@@ -1568,6 +1568,7 @@ contains
             state%result%message = "trc_rccsd: the amplitude update refused: "//work%upd%status%get_message()
             exit
          end if
+         if (opts%verbose .and. work%upd%slab_t2) call log_ring(opts%comm%rank(), it, work%upd)
          call state%steps%step_on(la, RCCSD_ST_DIIS, tc)
          extrapolated = .false.
          code = STOP_NONE
@@ -1670,6 +1671,20 @@ contains
       end if
       if (.not. converged .and. lead) call global_logger%warning(trim(state%result%message))
    end subroutine run_iterations
+
+   subroutine log_ring(rank, it, upd)
+      !! One line per rank and iteration: the seconds this rank spent in the shifts of the ring pass (apart from compute), the
+      !! bytes it sent and the rate
+      integer, intent(in) :: rank, it
+      type(trc_rccsd_update_t), intent(in) :: upd
+
+      real(dp) :: gb
+
+      gb = real(upd%ring_bytes, dp)/1.0e9_dp
+      call global_logger%performance("  rccsd ring pass, rank "//to_string(rank)//", iteration "//to_string(it)//": "// &
+                                     to_string(upd%ring_seconds, "f0.3")//" s in shifts, "//to_string(gb, "f0.3")//" GB sent, "// &
+                                     to_string(gb/max(upd%ring_seconds, 1.0e-12_dp), "f0.2")//" GB/s")
+   end subroutine log_ring
 
    subroutine energy_over_ranks(comm, la, state, work, es, ed)
       !! Collective, every rank in the same place of the iteration: the energy of the amplitudes every rank holds, from the

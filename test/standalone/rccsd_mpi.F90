@@ -859,6 +859,7 @@ contains
       if (allocated(upd%ex%rbuf)) call put_item(names, bytes, n, "ex rbuf", size(upd%ex%rbuf, kind=int64))
       if (allocated(upd%t2s)) call put_item(names, bytes, n, "t2s", size(upd%t2s, kind=int64))
       if (allocated(amps%t2own)) call put_item(names, bytes, n, "amps t2own", size(amps%t2own, kind=int64))
+      if (allocated(upd%vis)) call put_item(names, bytes, n, "ring vis", size(upd%vis, kind=int64))
       if (allocated(upd%vv_rows)) call put_item(names, bytes, n, "vv rows", size(upd%vv_rows, kind=int64))
       if (allocated(upd%rows_f1)) call put_item(names, bytes, n, "rows f1", size(upd%rows_f1, kind=int64))
       if (allocated(upd%rows_p2)) call put_item(names, bytes, n, "rows p2", size(upd%rows_p2, kind=int64))
@@ -912,7 +913,7 @@ contains
       type(trc_rccsd_ladder_options_t) :: lopts
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       integer, allocatable :: lo(:), hi(:)
-      real(dp), allocatable :: full(:, :, :, :), flat(:)
+      real(dp), allocatable :: full(:, :, :, :), flat(:), t2keep(:, :, :, :)
       integer :: rank, n, no, nv, nb, bl, b, i, j, a, nbad
       logical :: good, enabled, anyone
       real(dp) :: gap, gap1, extra
@@ -965,6 +966,11 @@ contains
       ok = ok .and. good
       call upd%slab_commit()
       call state%amps%own_fill(upd%slab)
+      ! the ranks' iteration reads t2 only through the ring pass and the own columns: the WHOLE device t2 is poisoned for it
+      call state%amps%pull()
+      t2keep = state%amps%t2
+      state%amps%t2 = 1.0e30_dp
+      !$acc update device(state%amps%t2)
       ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
       call upd%set_ranges(lo, hi)
@@ -974,6 +980,8 @@ contains
       else
          call upd%follow(state%ints, state%amps, la)
       end if
+      state%amps%t2 = t2keep
+      !$acc update device(state%amps%t2)
       good = .not. upd%agreed_stop .and. .not. upd%status%has_error()
       ! this rank's columns of the new t2 into the whole array, summed over the ranks
       allocate (full(no, no, nv, nv))
@@ -1040,7 +1048,7 @@ contains
       type(trc_rccsd_amps_t) :: newamps, whole
       type(trc_rccsd_ladder_options_t) :: lopts
       integer, allocatable :: lo(:), hi(:)
-      real(dp), allocatable :: full(:, :, :, :), flat(:)
+      real(dp), allocatable :: full(:, :, :, :), flat(:), t2keep(:, :, :, :)
       integer :: rank, n, no, nv, bl, it
       logical :: good, enabled
       real(dp) :: gap(2), gap1(2)
@@ -1084,6 +1092,10 @@ contains
       end if
       good = .true.
       allocate (full(no, no, nv, nv))
+      call state%amps%pull()
+      t2keep = state%amps%t2
+      state%amps%t2 = 1.0e30_dp
+      !$acc update device(state%amps%t2)
       do it = 1, 2
          if (rank == 0) then
             call upd%step(state%ints, state%amps, newamps, la)
@@ -1106,6 +1118,8 @@ contains
             good = good .and. gap(it) < 1.0e-13_dp .and. gap1(it) < 1.0e-13_dp
          end if
       end do
+      state%amps%t2 = t2keep
+      !$acc update device(state%amps%t2)
       if (rank == 0) then
          call whole%release()
          call ref%release()

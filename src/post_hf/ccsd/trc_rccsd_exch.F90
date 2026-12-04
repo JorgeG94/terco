@@ -330,7 +330,7 @@ contains
       !! is (max_slab, 2). At N = 1 the shift is a local copy of the own slab (nothing is sent). Collective at N > 1.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_exch_t), intent(inout) :: ex
-      real(dp), intent(inout), contiguous, target :: xr(:, :, :, :)
+      real(dp), intent(in), contiguous, target :: xr(:, :, :, :)
       real(dp), intent(inout), contiguous, target :: vis(:, :)
       integer, intent(inout) :: cur
       integer, intent(in) :: step

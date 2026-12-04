@@ -270,7 +270,7 @@ contains
       logical, intent(in) :: direct
       integer(int64), intent(in) :: n
       integer, intent(in) :: dest, tag
-      real(dp), intent(inout), target :: x(n)
+      real(dp), intent(in), target :: x(n)
       type(request_t), allocatable, intent(out) :: reqs(:)
       integer, intent(out) :: nreq
 

@@ -70,7 +70,7 @@ contains
 
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      integer(int64) :: o, v, o2, o3, nc, ovn, nov, nsub, nblk, nf1, nr, np1, np2
+      integer(int64) :: o, v, o2, o3, nc, ovn, nov, nsub, nblk, nf1, nr, np1, np2, nvis
       integer(int64) :: ns(RCCSD_OWNED_NSIZE)
       integer :: c, d, k, no, nv, naux
       logical :: lead
@@ -128,6 +128,14 @@ contains
       call add_item(led, "t2s", o2*v*nc)
       ! the rank's own columns of the old t2 (trc_rccsd_inter, `own_init`: the amplitudes' array, made by the driver's setup)
       call add_item(led, "amps t2own", o2*v*nc)
+      ! the two visiting buffers of the ring pass, each the widest slab (`slab_ring_pass`)
+      if (spec%nranks > 1) then
+         nvis = 0
+         do k = 0, spec%nranks - 1
+            nvis = max(nvis, lay%slab_elems(k))
+         end do
+         call add_item(led, "ring vis", 2_int64*max(nvis, 1_int64))
+      end if
       if (nc > 0) call add_item(led, "vv rows", v*nc*naux)
       if (nc > 0) then
          call rccsd_w_wring_rows_sizes(no, nv, naux, int(nc), nf1, nr, np1, np2)

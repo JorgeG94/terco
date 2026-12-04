@@ -358,7 +358,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_drop_taut
    public :: rccsd_ladder_owned_plan, rccsd_ladder_owned_sizes, RCCSD_OWNED_NSIZE, RCCSD_OWNED_NAMES
    public :: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, rccsd_ladder_owned
-   public :: rccsd_ladder_owned_from_amps
+   public :: rccsd_ladder_owned_visiting
    public :: rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
 
    type :: trc_rccsd_ladder_options_t
@@ -1808,41 +1808,51 @@ contains
       end do
    end subroutine rccsd_ladder_owned
 
-   subroutine rccsd_ladder_owned_from_amps(ints, amps, ls, la, s, stab)
-      !! THE PANEL SOURCE of the slab form, apart from the loop over tiles `rccsd_ladder_owned` makes of a whole tau: each visiting
-      !! panel tau(:,:,:,c0:c1), c_tile columns of the last index, is formed here from the whole device t2 and t1 into the
-      !! owned scratch's `ls%panel` (o^2 v c_tile, `rccsd_ladder_owned_sizes`), tau(i,j,a,c) = t2(i,j,a,c) + t1(i,a) t1(j,c), and
-      !! handed to `rccsd_ladder_owned_panel`. So no tau of more than a panel and the rank's own slab exists on a rank. When the
-      !! panels come from a ring pass the source is replaced and nothing else here changes.
+   subroutine rccsd_ladder_owned_visiting(ints, amps, sv, t2v, ls, la, s, stab)
+      !! THE PANEL SOURCE of the slab form, apart from the loop over tiles `rccsd_ladder_owned` makes of a whole tau: the t2
+      !! columns of ONE slab of the ring pass (`sv` = the layout of the slab of the rank that holds them, `t2v` = its t2(o,o,v,nb)
+      !! in that slab's local column order: the rank's own or a visiting one). Each run of consecutive virtuals of `sv` is cut in
+      !! panels of at most c_tile columns, tau(i,j,a,c) = t2(i,j,a,c) + t1(i,a) t1(j,c) is formed into the owned scratch's
+      !! `ls%panel` (o^2 v c_tile, `rccsd_ladder_owned_sizes`) and handed to `rccsd_ladder_owned_panel`. Over the N slabs of a
+      !! ring pass every column c is a panel exactly once, and no tau of more than a panel and the rank's own slab exists.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: sv
+      real(dp), intent(in) :: t2v(*)
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
       real(dp), intent(inout) :: s(*)
       type(step_table_t), intent(inout), optional :: stab
 
-      integer :: c0, nc
+      integer :: nrun, k, off, nc
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: col_elems
 
       call ls%status%clear()
-      if (ls%own%ncol <= 0) return
-      if (ls%owned_ncol < 0 .or. .not. allocated(ls%panel) .or. .not. allocated(amps%t1) .or. .not. allocated(amps%t2)) then
-         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the panel source needs the owned scratch and t2, t1")
+      if (ls%own%ncol <= 0 .or. sv%ncol <= 0) return
+      if (ls%owned_ncol < 0 .or. .not. allocated(ls%panel) .or. .not. allocated(amps%t1)) then
+         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the panel source needs the owned scratch and t1")
          return
       end if
-      c0 = 1
-      do while (c0 <= ints%nv)
-         nc = min(ls%c_tile, ints%nv - c0 + 1)
-         call kernel_tau_panel(ints%no, ints%nv, nc, c0, amps%t1, amps%t2, ls%panel)
-         call rccsd_ladder_owned_panel(ints, amps, trc_rccsd_ownpanel_t(c0, nc), ls%panel, ls, la, s, stab)
-         if (ls%status%has_error()) return
-         c0 = c0 + nc
+      col_elems = int(ints%no, int64)*ints%no*ints%nv
+      call sv%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         off = 0
+         do while (off < vcount(k))
+            nc = min(ls%c_tile, vcount(k) - off)
+            call kernel_tau_panel(ints%no, ints%nv, nc, vfirst(k) + off, amps%t1, t2v(1 + col_elems*(col0(k) + off)), ls%panel)
+            call rccsd_ladder_owned_panel(ints, amps, trc_rccsd_ownpanel_t(vfirst(k) + off, nc), ls%panel, ls, la, s, stab)
+            if (ls%status%has_error()) return
+            off = off + nc
+         end do
       end do
-   end subroutine rccsd_ladder_owned_from_amps
+   end subroutine rccsd_ladder_owned_visiting
 
    subroutine kernel_tau_panel(no, nv, nc, c0, t1, t2, panel)
-      !! panel(i,j,a,cl) = t2(i,j,a,c) + t1(i,a) t1(j,c), c = c0 + cl - 1: the columns c0 .. c0 + nc - 1 of tau
+      !! panel(i,j,a,cl) = t2(i,j,a,cl) + t1(i,a) t1(j,c), c = c0 + cl - 1: the columns c0 .. c0 + nc - 1 of tau, t2 holding
+      !! exactly those columns
       integer, intent(in) :: no, nv, nc, c0
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nc)
       real(dp), intent(out) :: panel(no*no*nv*nc)
       integer :: t
 
@@ -1852,17 +1862,17 @@ contains
    end subroutine kernel_tau_panel
 
    pure function tau_panel_item(t, no, nv, c0, t1, t2) result(v)
-      !! tau(i,j,a,c0+cl-1) at position t of (no, no, nv, nc)
+      !! tau(i,j,a,c0+cl-1) at position t of (no, no, nv, nc), from t2 holding those columns
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, c0
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
       real(dp) :: v
       integer :: i, j, a, cl, c
 
       call split4(t, no, no, nv, i, j, a, cl)
       c = c0 + cl - 1
-      v = t2(i, j, a, c) + t1(i, a)*t1(j, c)
+      v = t2(i, j, a, cl) + t1(i, a)*t1(j, c)
    end function tau_panel_item
 
    subroutine rccsd_ladder_owned_panel(ints, amps, pn, panel, ls, la, s, stab)
