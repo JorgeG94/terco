@@ -55,6 +55,11 @@ module check_grad_screen_suite
    !!     range-separated-hybrid gradients equal the fused ones to check_mdj_grad's
    !!     tolerance, RHF and UHF, with the exchange-only Rys pass keeping
    !!     fewer quartets than the fused pass.
+   !!   - The MD Coulomb gradient's bra bound weighted by the density
+   !!     (trc_mdj's `density_screen`): never above the density-free I'_P,
+   !!     below it somewhere, equal to it with the switch off; its (P, Q)
+   !!     screen drops strictly more pairs, and the two gradients differ by
+   !!     no more than the newly dropped pairs' own bound.
    !!
    !! The bound of the accuracy checks. A quartet dropped at Q*dmax <= thresh
    !! contributes 8 wq Gamma d(ab|cd)/dR with |Gamma| <= dmax (the blocks of
@@ -179,7 +184,9 @@ contains
                   new_unittest("exchange tiles: the product pass visits less and keeps the same", test_k_tiles), &
                   new_unittest("exchange tiles: dropped items fail the kernel's product test", test_k_tile_plan), &
                   new_unittest("pair table: J-free, K-free and mixed sweeps", test_pairs), &
-                  new_unittest("MD Coulomb switch: full gradients equal the fused ones", test_mdj_switch) &
+                  new_unittest("MD Coulomb switch: full gradients equal the fused ones", test_mdj_switch), &
+                  new_unittest("MD Coulomb: the density-weighted bra bound drops more, within its bound", &
+                               test_mdj_density_bound) &
                   ]
       ! The nightly run repeats only what the pull-request run shrinks: the
       ! chain tests (the two exchange-tile tests) take the same input in
@@ -1109,6 +1116,88 @@ contains
          deallocate (d)
       end do
    end subroutine test_mdj_switch
+
+   subroutine test_mdj_density_bound(error)
+      !! A Coulomb-only MD gradient (no Rys pass) with trc_mdj's density
+      !! screen on and off. On, mp_gipd = I'_P min(1, 2 max|D'_ab|): never
+      !! above mp_gip and below it for some pair of this decaying density;
+      !! off, equal to it. A (P, Q) the weighted screen alone drops,
+      !! mp_gipd mp_nq <= cut < mp_gip mp_nq, has 2 max|D'| < 1, so per
+      !! component pair it is at most 2 |D'_ab| I'_P ||rho_Q|| <= mp_gipd mp_nq
+      !! (trc_mdj's SCREENING): the gradients may differ by at most the sum,
+      !! over those pairs, of na nb mp_gipd mp_nq, plus round-off. And there
+      !! must be such pairs, or the weighting does nothing here.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), allocatable :: d(:, :, :), gon(:, :), goff(:, :), gip(:), gipd(:), gipd_off(:), nq(:)
+      real(dp), allocatable :: dmx(:)
+      integer, allocatable :: ncomp(:)
+      integer(int64) :: nkept, ndrop
+      integer :: t, k, kq, s, mu0, nu0, x1, x2, na, nb, nhp
+      real(dp) :: offd, bound, dmax, cut
+
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      if (allocated(error)) return
+      call densities(cache_screen, 1, d, 3.0_dp, width=0.3_dp)
+      allocate (gon(3, cache_screen%nat), goff(3, cache_screen%nat))
+      call run_gradient(cache_screen, d, 1.0_dp, 0.0_dp, 0.0_dp, 0, gon, nkept, md=.true.)
+      nhp = cache_screen%eri%md%nhp
+      cut = cache_screen%eri%md%cut
+      !$acc update self(cache_screen%eri%md%mp_gip, cache_screen%eri%md%mp_gipd, cache_screen%eri%md%mp_nq)
+      gip = cache_screen%eri%md%mp_gip(1:nhp)
+      gipd = cache_screen%eri%md%mp_gipd(1:nhp)
+      nq = cache_screen%eri%md%mp_nq(1:nhp)
+      call run_gradient(cache_screen, d, 1.0_dp, 0.0_dp, 0.0_dp, 2, goff, nkept, md=.true.)
+      !$acc update self(cache_screen%eri%md%mp_gipd)
+      gipd_off = cache_screen%eri%md%mp_gipd(1:nhp)
+      ! Each primitive pair's component count and 2 max|D'_ab|, as the bra weights it.
+      allocate (ncomp(nhp), dmx(nhp))
+      do t = 1, cache_screen%eri%md%ntype
+         na = cart_ncart_of(cache_screen%eri%md%ty_la(t))
+         nb = cart_ncart_of(cache_screen%eri%md%ty_lb(t))
+         do k = cache_screen%eri%md%ty_k0(t) + 1, cache_screen%eri%md%ty_k0(t) + cache_screen%eri%md%ty_nk(t)
+            s = cache_screen%eri%md%mp_sp(k)
+            mu0 = cache_screen%eri%md%sp_ao1(s) - 1
+            nu0 = cache_screen%eri%md%sp_ao2(s) - 1
+            offd = merge(0.0_dp, 1.0_dp, mu0 == nu0)
+            dmax = 0.0_dp
+            do x2 = 1, nb
+               do x1 = 1, na
+                  dmax = max(dmax, abs(d(mu0 + x1, nu0 + x2, 1) + offd*d(nu0 + x2, mu0 + x1, 1)))
+               end do
+            end do
+            ncomp(k) = na*nb
+            dmx(k) = 2.0_dp*dmax
+         end do
+      end do
+      call check(error, all(gipd <= gip), "the weighted bound exceeds I'_P somewhere")
+      if (allocated(error)) return
+      call check(error, any(gipd < gip), "the weighted bound is I'_P everywhere: the density does not reach it")
+      if (allocated(error)) return
+      call check(error, all(gipd_off == gip), "with the density screen off the bound is not I'_P")
+      if (allocated(error)) return
+      call check(error, all(abs(gipd - gip*min(1.0_dp, dmx)) <= 1.0e-14_dp*gip), &
+                 "the weighted bound is not I'_P min(1, 2 max|D'|)")
+      if (allocated(error)) return
+      ! Every (P, Q) the Hermite stage meets: each bra against every ket.
+      ndrop = 0
+      bound = 0.0_dp
+      do k = 1, nhp
+         do kq = 1, nhp
+            if (gipd(k)*nq(kq) <= cut .and. gip(k)*nq(kq) > cut) then
+               ndrop = ndrop + 1
+               bound = bound + ncomp(k)*gipd(k)*nq(kq)
+            end if
+         end do
+      end do
+      dmax = maxval(abs(gon - goff))
+      print '(a,i0,a,es10.2,a,es10.2)', '  MD density bound: newly dropped (P, Q) ', ndrop, &
+         ', max |on - off| ', dmax, ', their bound ', bound
+      call check(error, ndrop > 0, "the weighted screen drops no (P, Q) the density-free one keeps")
+      if (allocated(error)) return
+      call check(error, dmax <= bound + ROUNDOFF*max(1.0_dp, maxval(abs(goff))), &
+                 "max |on - off| "//to_string(dmax, "es10.2")//" above the dropped pairs' bound "// &
+                 to_string(bound, "es10.2"))
+   end subroutine test_mdj_density_bound
 
    subroutine md_and_fused(ctx, d, kfac, jfac, omega, gmd, gfu, nmd, nfu)
       !! One call per engine; nmd and nfu the Rys survivors of each.
