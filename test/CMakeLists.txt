@@ -336,6 +336,12 @@ terco_add_check(check_rccsd_triples_ijk_store check_rccsd_triples_ijk_store.F90 
 target_link_libraries(check_rccsd_triples_ijk_store PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_triples_ijk_store PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The block-pair deal of the occupied-driven (T): owner tables, E(T) independent of the deal, the slice builds against a
+# cache simulation, agreed blocks. Not on any .ref `# files:` line. Same SKIP guard.
+terco_add_check(check_rccsd_triples_deal check_rccsd_triples_deal.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_triples_deal PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_deal PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # RI-CCSD(T) through the C ABI (trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd,
 # trc_rccsd_energy): the energies against the same references, the setters' arguments, every refusal, the
 # invalidation of a stored result and a run that does not converge. Same SKIP guard.
@@ -1467,6 +1473,11 @@ if(TERCO_BUILD_APP)
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_hessian_probe})
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
+
+  # TERCO_RCCSD_T_STORE=on must not change any run but --riccsd-t -- see check_cli_tstore_env.F90's own header.
+  terco_add_check(check_cli_tstore_env check_cli_tstore_env.F90
+                  ARGS $<TARGET_FILE:terco_cli> ${CMAKE_CURRENT_BINARY_DIR}/cli_tstore_env_probe)
+  target_link_libraries(check_cli_tstore_env PRIVATE test-drive::test-drive)
 
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP

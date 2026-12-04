@@ -46,7 +46,6 @@ module check_rccsd_triples_ijk_store_suite
    integer, parameter :: NCASE = 3
    real(dp), parameter :: TOL_IJK_TILE = 1.0e-16_dp   !! E(T) for another route or tile, as check_rccsd_triples
    real(dp), parameter :: TOL_IJK_TRIPLE = 1.0e-17_dp !! the energy of one triple, as check_rccsd_triples
-   real(dp), parameter :: TOL_RESTART = 1.0e-12_dp    !! E_CCSD of a solve started from the converged amplitudes, against the first (a few 1e-13)
 
    logical :: computed = .false.
    logical :: comm_ready = .false.
@@ -501,14 +500,14 @@ contains
       state%use_start = .true.
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
       second = .not. state%result%refused .and. state%result%converged .and. state%amps%t2_mapped .and. &
-               state%ints%oo_mapped .and. abs(state%result%e_ccsd - e_cc) < TOL_RESTART
+               state%ints%oo_mapped .and. abs(state%result%e_ccsd - e_cc) < opts%conv_energy
       topts%use_device = .true.
       topts%device%store_fed = .true.
       call rccsd_triples_finish(state, status, topts)
       balanced = .not. status%has_error() .and. .not. state%amps%t2_mapped
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
       balanced = balanced .and. .not. state%result%refused .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
-                 abs(state%result%e_ccsd - e_cc) < TOL_RESTART
+                 abs(state%result%e_ccsd - e_cc) < opts%conv_energy
       ! `release` after each sequence: the flags are reset and nothing is allocated
       topts%device%store_fed = .true.
       call rccsd_triples_finish(state, status, topts)

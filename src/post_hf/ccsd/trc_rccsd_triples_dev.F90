@@ -111,6 +111,11 @@ module trc_rccsd_triples_dev
       !! (trc_rccsd_t2store) block by block instead of from the whole `amps%t2` and the repacks `tvb`, `tvb2` on the device, and
       !! the (ov|ov) blocks as products of the factors instead of from `ints%ovov`. The caller passes the open store
       integer(int64) :: stage_bytes = 0    !! store-fed route only: bytes of the staged B' blocks; 0 takes 2 GiB
+      integer :: deal_block = 1            !! occupied-driven routine only: the pairs are dealt to the parts in units of
+      !! deal_block x deal_block occupied orbitals (1 deals single pairs). IDENTICAL on every part: a part that deals
+      !! differently loses or doubles triples (`rccsd_triples_finish` agrees it)
+      integer :: block_cap = 0             !! occupied-driven routine only: at most this many occupied orbitals per block of
+      !! the loop; 0 leaves the block to the slice cache. The ranks of a shared (T) all run the same block
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s
    end type trc_rccsd_triples_dev_options_t
 

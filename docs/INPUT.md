@@ -189,12 +189,12 @@ build, where it is the default); with another routine it is ignored with a log l
 once per node in a shared-memory window on the host and the (T) reads what each block needs from it, so the repacks `tvb`
 and `tvb2`, t2 itself and the four integral blocks (ij|kl), (ij|ka), (ij|ab) and (ia|jb) are not on the device during the
 (T): the run takes t2 and the blocks off it before the (T) plans its memory (the host copies stay), and a later (T) that
-needs them maps them again. What stays on the device is (vv|P) and the b_ov and b_oo factors, which the slices and the
+needs them, or a second solve from the same amplitudes, maps them again. What stays on the device is (vv|P) and the b_ov and b_oo factors, which the slices and the
 (ov|ov) blocks are built from. The window lives in shared memory (`/dev/shm` under Open MPI and Cray MPICH), which must
 hold 8 o^2 v^2 bytes per node. It is for the runs where those arrays do not fit, does not change the energy beyond
 round-off; the run's log says which route ran and how many bytes it read from the store. It needs the run's communicator:
-the `terco` command line gives its single process one when the variable is `on`, and a caller of the C API must call
-`trc_set_comm` (a run without one is refused). There is no command-line flag.
+the `terco` command line gives its single process one for the --riccsd-t call only, when the variable is `on`, and a caller of the C API must call
+`trc_set_comm` (a run without one is refused). The heme-CO-size case (o 130, v 858) on an 80 GB device is a (T)-only figure: the RI-CCSD iterations still map the whole t2 on every rank, so such a solve does not fit until the amplitudes are distributed there. There is no command-line flag.
 
 Both tolerances must be met. An RI-CCSD that does not converge is reported as
 `NOT CONVERGED` in the summary, `"ri-ccsd converged": false` in the JSON
