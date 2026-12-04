@@ -59,7 +59,7 @@ module trc_rccsd_ddiis
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, SQRT2
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, &
                              rccsd_exch_slab_to_diis_seg, RCCSD_EXCH_SEG_DIIS
-   use trc_rccsd_slab, only: rccsd_slab_step, rccsd_slab_step_max
+   use trc_rccsd_slab, only: rccsd_slab_step_whole, rccsd_slab_step_max
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    implicit none
    private
@@ -256,7 +256,7 @@ contains
       smax = 0.0_dp
       ! the vector segment, then the step slab, its maximum and the error segment
       call rccsd_exch_slab_to_diis_seg(dd%ex, s, s, diis%sv, st_v)
-      call rccsd_slab_step(dd%no, dd%nv, sl, s, old%t2, work)
+      call rccsd_slab_step_whole(dd%no, dd%nv, sl, s, old%t2, work)
       if (n > 0) then
          np = int(min(int(diis%npart, int64), n))
          call rccsd_slab_step_max(int(n), work, diis%part, np)

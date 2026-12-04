@@ -13,7 +13,8 @@ module check_rccsd_slab_suite
    !!     checked as their sum: each is O(1e-2) and a wrong sign, weight or index of any one moves the sum by far more than 1e-13
    !!   2 the denominator is symmetric to the bit under (i,a) <-> (j,b), which the old order ((e_i + e_j) - e_a) - e_b is
    !!     not for every input
-   !!   3 `rccsd_slab_step` and `rccsd_slab_step_max`: the step of a slab against the whole old t2, and its maximum, against loops
+   !!   3 `rccsd_slab_step` (the old t2's OWN columns), `rccsd_slab_step_whole` (the whole old t2, every column outside the slab
+   !!     overwritten by 1e30) and `rccsd_slab_step_max`: the step of a slab and its maximum, against loops
    !!   4 the OWN-SLAB READERS (item C2 of the large-scale plan): `rccsd_slab_integral_terms` (the base, term A with oovv read at
    !!     (k,i,c,b), term B formed at the transposed place from ovov(k,c,j,b) and ooov(i,k,j,b)) with ovov, oovv, ooov and t2
    !!     overwritten by 1e30 outside the rank's last-index columns, against host loops of the update's whole terms
@@ -34,7 +35,7 @@ module check_rccsd_slab_suite
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_axpy, rccsd_slab_step, &
-                             rccsd_slab_step_max, rccsd_slab_denominator
+                             rccsd_slab_step_whole, rccsd_slab_step_max, rccsd_slab_denominator
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_denominator_t2, rccsd_update_t1_small_own, &
                                rccsd_update_t1_small_whole
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
@@ -360,8 +361,10 @@ contains
       type(trc_rccsd_amps_t) :: amps
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      real(dp), allocatable :: s(:, :, :, :), d(:, :, :, :), part(:), h(:, :, :, :)
-      integer :: k, r, bl, no, nv, nb, np, i, j, a
+      real(dp), allocatable :: s(:, :, :, :), d(:, :, :, :), d2(:, :, :, :), part(:), h(:, :, :, :), own(:, :, :, :)
+      real(dp), allocatable :: t20(:, :, :, :)
+      integer, parameter :: KSTEP(3) = [2, 3, 5]
+      integer :: ik, k, r, bl, no, nv, nb, np, i, j, a
       real(dp) :: want, got
       logical :: ok, exact
 
@@ -370,18 +373,18 @@ contains
       no = ints%no
       nv = ints%nv
       exact = .true.
-      do k = 2, 3
+      t20 = amps%t2
+      do ik = 1, size(KSTEP)
+         k = KSTEP(ik)
          call lay%init(no, nv, k, ok)
          do r = 0, k - 1
             sl = lay%dslab(r)
             nb = sl%ncol
-            allocate (s(no, no, nv, nb), d(no, no, nv, nb), h(no, no, nv, nb))
+            allocate (s(no, no, nv, nb), d(no, no, nv, nb), d2(no, no, nv, nb), h(no, no, nv, nb), own(no, no, nv, nb))
             call random_number(s)
-            !$acc enter data copyin(s) create(d)
-            call rccsd_slab_step(no, nv, sl, s, amps%t2, d)
-            !$acc update self(d)
             want = 0.0_dp
             do bl = 1, nb
+               own(:, :, :, bl) = amps%t2(:, :, :, sl%global(bl))
                do a = 1, nv
                   do j = 1, no
                      do i = 1, no
@@ -391,7 +394,17 @@ contains
                   end do
                end do
             end do
-            exact = exact .and. all(h == d)
+            !$acc enter data copyin(s, own) create(d, d2)
+            ! the old t2's own columns
+            call rccsd_slab_step(no, nv, sl, s, own, d)
+            ! the whole old t2, which holds 1e30 outside the slab's columns for the call
+            call poison_columns(sl, amps%t2)
+            !$acc update device(amps%t2)
+            call rccsd_slab_step_whole(no, nv, sl, s, amps%t2, d2)
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            !$acc update self(d, d2)
+            exact = exact .and. all(h == d) .and. all(h == d2)
             np = min(7, no*no*nv*nb)
             allocate (part(np))
             !$acc enter data create(part)
@@ -401,11 +414,12 @@ contains
             exact = exact .and. got == want
             !$acc exit data delete(part)
             deallocate (part)
-            !$acc exit data delete(s, d)
-            deallocate (s, d, h)
+            !$acc exit data delete(s, own, d, d2)
+            deallocate (s, d, d2, h, own)
          end do
       end do
-      call check(error, exact, "the step of a slab and its maximum are the loops' numbers, bitwise")
+      call check(error, exact, "the step of a slab from the own columns and from the whole old t2 poisoned outside them, and "// &
+                 "its maximum, are the loops' numbers, bitwise")
       call amps%release()
       call ints%release()
    end subroutine test_step

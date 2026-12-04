@@ -28,7 +28,8 @@ module trc_rccsd_slab
    !!                              no rank forms another's slab and no o^2 v^2 array exists; the update calls it on every
    !!                              rank, right after its terms and before its ladder passes (trc_rccsd_update, `slab_window`)
    !!   rccsd_slab_finish          (S + S^T)/D in place
-   !!   rccsd_slab_step            the step new - old of the slab against the old t2's columns (the DIIS error), and its max
+   !!   rccsd_slab_step            the step new - old of the slab against the old t2's OWN columns (the DIIS error), and its max
+   !!                              (`rccsd_slab_step_whole`: the same from the whole old t2)
    !! Each routine takes the arrays it reads as arguments and the columns as a `trc_rccsd_dslab_t`, so a check runs the
    !! ranks one after the other in one process. The work arrays travel in a `trc_rccsd_slab_work_t`, whose allocatables the
    !! caller fills with `move_alloc` from the arrays it lends (the same allocation, so the device mapping goes with it) and
@@ -48,6 +49,7 @@ module trc_rccsd_slab
    public :: trc_rccsd_slab_work_t, trc_rccsd_panel_t
    public :: rccsd_slab_integral_terms, rccsd_slab_dressed_terms, rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_step
    public :: rccsd_slab_axpy, rccsd_slab_ring_rows, rccsd_slab_ring_rows_panel, rccsd_slab_ring_rows_flops
+   public :: rccsd_slab_step_whole
    public :: rccsd_slab_denominator, rccsd_slab_virtual, rccsd_slab_step_max
 
    type :: trc_rccsd_panel_t
@@ -416,17 +418,40 @@ contains
    end subroutine rccsd_slab_finish
 
    subroutine rccsd_slab_step(no, nv, sl, new, old, d)
-      !! d(i,j,a,bl) = new(i,j,a,bl) - old(i,j,a,b), b the virtual of column bl: the step of the slab against the whole old
-      !! t2 (the DIIS error before its packing). `new` and `d` are slabs, `old` the whole t2
+      !! d(i,j,a,bl) = new(i,j,a,bl) - old(i,j,a,bl) for the columns of `sl`: the step of the slab against the old t2's OWN
+      !! columns `old` (o o v ncol, the slab's local column order, as `new` and `d`), the DIIS error before its packing. Every
+      !! array is a slab; nothing else of the old t2 exists in the call
+      integer, intent(in) :: no, nv
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(in) :: new(*)
+      real(dp), intent(in) :: old(*)
+      real(dp), intent(inout) :: d(*)
+
+      if (sl%ncol <= 0) return
+      call kernel_slab_step(int(no, int64)*no*nv*sl%ncol, new, old, d)
+   end subroutine rccsd_slab_step
+
+   subroutine rccsd_slab_step_whole(no, nv, sl, new, old, d)
+      !! `rccsd_slab_step` for an old t2 that is still WHOLE (o o v v): each run of the slab's columns is a contiguous section
+      !! of it, old(:,:,:,first:first+count-1), and that section is `rccsd_slab_step`'s own-columns argument. Only those
+      !! columns are read
       integer, intent(in) :: no, nv
       type(trc_rccsd_dslab_t), intent(in) :: sl
       real(dp), intent(in) :: new(*)
       real(dp), intent(in) :: old(no, no, nv, nv)
       real(dp), intent(inout) :: d(*)
 
+      integer :: nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: n0
+
       if (sl%ncol <= 0) return
-      call kernel_slab_step(no, nv, sl%ncol, sl%first1, sl%count1, sl%first2, new, old, d)
-   end subroutine rccsd_slab_step
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         n0 = int(no, int64)*no*nv*col0(k)
+         call kernel_slab_step(int(no, int64)*no*nv*vcount(k), new(1 + n0), old(1, 1, 1, vfirst(k)), d(1 + n0))
+      end do
+   end subroutine rccsd_slab_step_whole
 
    subroutine rccsd_slab_step_max(n, x, part, npart)
       !! part(1:npart) = the maxima of |x| over every npart-th element of x(1:n) (a kernel); the caller brings `part` to the
@@ -604,16 +629,16 @@ contains
       end do
    end subroutine kernel_slab_finish
 
-   subroutine kernel_slab_step(no, nv, ncol, f1, c1, f2, new, old, d)
-      !! d(i,j,a,bl) = new(i,j,a,bl) - old(i,j,a,b)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: new(no*no*nv*ncol)
-      real(dp), intent(in) :: old(no, no, nv, nv)
-      real(dp), intent(out) :: d(no*no*nv*ncol)
-      integer :: t
+   subroutine kernel_slab_step(n, new, old, d)
+      !! d = new - old over n elements (columns of a slab and the same columns of the old t2)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: new(n)
+      real(dp), intent(in) :: old(n)
+      real(dp), intent(out) :: d(n)
+      integer(int64) :: t
 
-      do concurrent(t=1:no*no*nv*ncol)
-         d(t) = step_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, new, old)
+      do concurrent(t=1:n)
+         d(t) = new(t) - old(t)
       end do
    end subroutine kernel_slab_step
 
@@ -762,20 +787,6 @@ contains
       call split4(t, no, no, nv, i, j, a, bl)
       v = (s(t) + tt(t))/rccsd_slab_denominator(eps_o(i), eps_o(j), eps_v(a), eps_v(rccsd_slab_virtual(bl, f1, c1, f2)))
    end function finish_item
-
-   pure function step_item(t, no, nv, f1, c1, f2, new, old) result(v)
-      !! new(t) - old(i,j,a,b) at position t of (no, no, nv, ncol)
-      !$acc routine seq
-      integer, intent(in) :: t
-      integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: new(*)
-      real(dp), intent(in) :: old(no, no, nv, nv)
-      real(dp) :: v
-      integer :: i, j, a, bl
-
-      call split4(t, no, no, nv, i, j, a, bl)
-      v = new(t) - old(i, j, a, rccsd_slab_virtual(bl, f1, c1, f2))
-   end function step_item
 
    pure function chunk_max_item(p, n, npart, e) result(v)
       !! max |e| over elements p, p + npart, p + 2 npart, ... <= n
