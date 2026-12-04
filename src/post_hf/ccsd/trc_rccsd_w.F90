@@ -174,6 +174,7 @@ module trc_rccsd_w
    public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, rccsd_w_build, rccsd_w_build_d, rccsd_w_flops
    public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_woooo_base, rccsd_w_woooo_ooov_part
    public :: trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
+   public :: rccsd_w_slab_scratch_sizes
 
    type :: trc_rccsd_w_t
       !! Woooo, Wvoov and Wvovo on host and device, valid after the matching routine. `wvoov` holds one of TWO tensors of
@@ -861,6 +862,22 @@ contains
       np1 = elements(no, nv, no, ncol)
       np2 = elements(no, ncol, no, ncol)
    end subroutine rccsd_w_wring_rows_sizes
+
+   pure subroutine rccsd_w_slab_scratch_sizes(no, nv, naux, ncol, n1len, n1plen)
+      !! The doubles of `scr%n1` and `scr%n1p` on the slab route for a slab of `ncol` columns (at least 1 each). n1 holds N1 of
+      !! the own columns, o ncol naux (term A of the T2 equation), and is p2 of `rccsd_w_wring_rows` (o^2 ncol^2) and w3 of the
+      !! ring rows; n1p is Y of the T1 term, o ncol naux, and f1 of `rccsd_w_wring_rows` (`rccsd_w_wring_rows_sizes`). Each is
+      !! the larger of its uses, where the whole form's o v naux each was sized for N1 of every column
+      integer, intent(in) :: no, nv, naux, ncol
+      integer(int64), intent(out) :: n1len, n1plen
+
+      integer(int64) :: nf1, nr, np1, np2, own
+
+      call rccsd_w_wring_rows_sizes(no, nv, naux, ncol, nf1, nr, np1, np2)
+      own = int(no, int64)*max(ncol, 1)*naux
+      n1len = max(own, np2, 1_int64)
+      n1plen = max(own, nf1, 1_int64)
+   end subroutine rccsd_w_slab_scratch_sizes
 
    pure function rccsd_w_wring_rows_flops(no, nv, naux, ncol) result(flops)
       !! Flops of one `rccsd_w_wring_rows` for a slab of `ncol` columns, 2 m n k of each GEMM (kernels not counted):

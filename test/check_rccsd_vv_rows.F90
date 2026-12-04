@@ -540,8 +540,8 @@ contains
       type(trc_rccsd_scratch_t) :: whole, scr
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      real(dp), allocatable :: rows(:, :), part(:), sum_part(:), n1w(:), n1r(:)
-      real(dp) :: gap, gap_n1
+      real(dp), allocatable :: rows(:, :), part(:), part2(:), sum_part(:), n1w(:), n1r(:)
+      real(dp) :: gap, gap_n1, gap_chunk
       integer :: ik, k, r, no, nv, naux, al, a, stat, nov, ip
       logical :: ok, refused
 
@@ -555,11 +555,12 @@ contains
       call whole%init(ints)
       call rccsd_inter_one_particle(ints, amps, inter, whole, la)
       call inter%pull()
-      allocate (part(nv*nv), sum_part(nv*nv), n1w(nov*naux), n1r(nov*naux))
+      allocate (part(nv*nv), part2(nv*nv), sum_part(nv*nv), n1w(nov*naux), n1r(nov*naux))
       !$acc update self(whole%n1)
       n1w = whole%n1
       gap = 0.0_dp
       gap_n1 = 0.0_dp
+      gap_chunk = 0.0_dp
       refused = .false.
       do ik = 1, size(KS)
          k = KS(ik)
@@ -574,15 +575,19 @@ contains
             call rccsd_inter_lvv_part(ints, amps, scr, la, rows, part)
             refused = refused .or. scr%status%has_error()
             sum_part = sum_part + part
+            ! b_ov packed in chunks of 3 columns c (here v = 19: one chunk of the default holds them all): the same partial
+            call rccsd_inter_lvv_part(ints, amps, scr, la, rows, part2, chunk=3)
+            refused = refused .or. scr%status%has_error()
+            gap_chunk = max(gap_chunk, maxval(abs(part2 - part)))
             call rccsd_inter_n1_rows(ints, amps, scr, la, rows)
             refused = refused .or. scr%status%has_error()
             !$acc update self(scr%n1)
             n1r = scr%n1
+            ! N1 of the own columns is (o, ncol, naux): column al of the slab is the whole N1's column a
             do al = 1, sl%ncol
                a = sl%global(al)
-               gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(a - 1):no*a) - n1w(1 + no*(a - 1):no*a))))
-               do ip = 1, naux - 1
-                  gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(a - 1) + nov*ip:no*a + nov*ip) - &
+               do ip = 0, naux - 1
+                  gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(al - 1) + no*sl%ncol*ip:no*al + no*sl%ncol*ip) - &
                                                   n1w(1 + no*(a - 1) + nov*ip:no*a + nov*ip))))
                end do
             end do
@@ -591,8 +596,8 @@ contains
          end do
          gap = max(gap, maxval(abs(reshape(inter%fvv, [nv*nv]) + sum_part - reshape(inter%lvv, [nv*nv]))))
       end do
-      call check(error, .not. refused .and. gap < TOL .and. gap_n1 < TOL, "Lvv = Fvv + sum of the partials from the rows: "// &
-                 to_string(gap, "es9.2")//", N1 on the slab's columns: "//to_string(gap_n1, "es9.2"))
+      call check(error, .not. refused .and. gap < TOL .and. gap_n1 < TOL .and. gap_chunk < TOL, "Lvv = Fvv + sum of the partials from the rows: "// &
+                 to_string(gap, "es9.2")//", N1 on the slab's columns: "//to_string(gap_n1, "es9.2")//", chunked: "//to_string(gap_chunk, "es9.2"))
       call inter%release()
       call whole%release()
       call amps%release()

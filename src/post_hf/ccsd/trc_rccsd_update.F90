@@ -246,13 +246,13 @@ module trc_rccsd_update
                              rccsd_ints_ooov_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
-                              rccsd_inter_pack_lam, rccsd_inter_pack_bovp, rccsd_inter_part, rccsd_inter_part_flops, &
+                              rccsd_inter_pack_lam, rccsd_inter_part, rccsd_inter_part_flops, &
                               rccsd_inter_loo_part, &
                               rccsd_inter_loo, rccsd_inter_lvv, rccsd_inter_n1_rows, rccsd_inter_lvv_part
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_build_d, rccsd_w_flops, &
                           rccsd_w_woooo, rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_wring, rccsd_w_wring_rows, &
                           rccsd_w_woooo_base, rccsd_w_woooo_ooov_part, &
-                          rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
+                          rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops, rccsd_w_slab_scratch_sizes
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
@@ -688,7 +688,7 @@ contains
 
       integer :: no, nv, nb, stat
       logical :: okx, own_f1, own_p2
-      integer(int64) :: nf1, nr, np2, need
+      integer(int64) :: nf1, nr, np2, need, n1len, n1plen
 
       ok = .false.
       call this%status%clear()
@@ -716,8 +716,12 @@ contains
       ! their own check.
       call rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
       need = int(no, int64)*no*nv*nb + 2_int64*max(this%ex%max_slab, 1_int64)
-      if (this%follower_init) need = need + int(no, int64)*no*no*nv + 2_int64*no*nv*ints%naux + ints%naux + &
-                                     int(no, int64)*no*no*this%slab%ncol
+      call rccsd_w_slab_scratch_sizes(no, nv, ints%naux, this%slab%ncol, n1len, n1plen)
+      if (this%follower_init) then
+         need = need + int(no, int64)*no*no*nv + n1len + ints%naux + int(no, int64)*no*no*this%slab%ncol
+      else
+         need = need + n1len + n1plen
+      end if
       if (own_f1) need = need + nf1
       if (own_p2) need = need + np2
       if (this%slab%ncol > 0) need = need + 2_int64*nv*this%slab%ncol*ints%naux
@@ -740,6 +744,14 @@ contains
          call alloc_follower_slab(this, ints, stat)
          if (stat /= 0) then
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the follower's slab arrays could not be allocated")
+            return
+         end if
+      else
+         ! the first rank's N1 of its own columns and the T1 term's Y (its scratch holds neither on this route)
+         call this%scr%alloc_front(5, n1len, stat)
+         if (stat == 0) call this%scr%alloc_front(3, n1plen, stat)
+         if (stat /= 0) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: N1 of the own columns could not be allocated")
             return
          end if
       end if
@@ -767,7 +779,7 @@ contains
 
    subroutine rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
       !! Which work arrays of the ring rows (`slab_window`) a rank must own, and their sizes: f1 (`nf1`) lives in scr%n1p and p2
-      !! (`np2`) in scr%n1, both o v naux, when they are large enough; da and xa (`nr` each) are the two slabs of lad%h. The
+      !! (`np2`) in scr%n1, which are sized to hold them (`rccsd_w_slab_scratch_sizes`), so none is owned; da and xa (`nr` each) are the two slabs of lad%h. The
       !! others are allocations of their own (`alloc_rows_own`). r and w1 are scr%pack1 (a slab), p1 is scr%lq (a follower, or
       !! the first rank of the slab form). Nothing for a rank without columns.
       class(trc_rccsd_update_t), intent(in) :: this
@@ -775,7 +787,7 @@ contains
       integer(int64), intent(out) :: nf1, nr, np2
       logical, intent(out) :: own_f1, own_p2
 
-      integer(int64) :: np1, ovn
+      integer(int64) :: np1, n1len, n1plen
 
       nf1 = 0_int64
       nr = 0_int64
@@ -784,9 +796,9 @@ contains
       own_p2 = .false.
       if (this%slab%ncol <= 0) return
       call rccsd_w_wring_rows_sizes(this%no, this%nv, ints%naux, this%slab%ncol, nf1, nr, np1, np2)
-      ovn = int(this%no, int64)*this%nv*ints%naux
-      own_f1 = nf1 > ovn
-      own_p2 = np2 > ovn
+      call rccsd_w_slab_scratch_sizes(this%no, this%nv, ints%naux, this%slab%ncol, n1len, n1plen)
+      own_f1 = nf1 > n1plen
+      own_p2 = np2 > n1len
    end subroutine rows_plan
 
    subroutine alloc_rows_own(this, own_f1, own_p2, nf1, np2, stat)
@@ -826,27 +838,24 @@ contains
    end subroutine rows_free
 
    subroutine alloc_follower_slab(this, ints, stat)
-      !! What a follower's slab terms read: lam, n1, bovp, u and sm1 (o^3 ncol), each an allocation of its own
+      !! What a follower's slab terms read: lam, n1, u and sm1 (o^3 ncol), each an allocation of its own
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       integer, intent(out) :: stat
 
       integer :: no, nv
-      integer(int64) :: ovn, o3v
+      integer(int64) :: n1len, n1plen, o3v
 
       stat = 0
       no = this%no
       nv = this%nv
-      ovn = int(no, int64)*nv*ints%naux
+      call rccsd_w_slab_scratch_sizes(no, nv, ints%naux, this%slab%ncol, n1len, n1plen)
       o3v = int(no, int64)*no*no*merge(this%slab%ncol, nv, this%scr%lam_own)
       call this%scr%alloc_front(4, o3v, stat)
       if (stat /= 0) return
       call rccsd_inter_pack_lam(ints, this%scr)
-      call this%scr%alloc_front(5, ovn, stat)
+      call this%scr%alloc_front(5, n1len, stat)
       if (stat /= 0) return
-      call this%scr%alloc_front(6, ovn, stat)
-      if (stat /= 0) return
-      call rccsd_inter_pack_bovp(ints, this%scr)
       call this%scr%alloc_front(7, int(ints%naux, int64), stat)
       if (stat /= 0) return
       allocate (this%sm1(int(no, int64)*no*no*this%slab%ncol), stat=stat)
@@ -1015,7 +1024,7 @@ contains
       logical, intent(in) :: may_lend
 
       integer, parameter :: NNEED = 4
-      integer(int64) :: own
+      integer(int64) :: own, n1len
       integer(int64) :: need(NNEED)
       integer(int64) :: have(NDONOR)
       logical :: used(NDONOR)
@@ -1025,6 +1034,7 @@ contains
       nv = this%nv
       need = [int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*nv*ints%naux, &
               int(no, int64)*no*no*lamp_columns(this, nv)]
+      if (this%slab_route) call rccsd_w_slab_scratch_sizes(no, nv, ints%naux, this%slab%ncol, n1len, need(3))
       call donor_sizes(this, have)
       used = .false.
       this%donor = 0

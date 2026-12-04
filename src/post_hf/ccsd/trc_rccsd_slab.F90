@@ -95,8 +95,8 @@ contains
 
    subroutine rccsd_slab_integral_terms(ints, amps, n1, sl, wk, la, s)
       !! S(o,o,v,ncol) for the columns of `sl`, OVERWRITTEN with the terms of the T2 equation formed from the integrals and
-      !! the amplitudes' t1 (module header): `amps` (t1 here; t2 is not read), N1 `n1` (o v naux, what `rccsd_inter_lvv` leaves
-      !! in `scr%n1`):
+      !! the amplitudes' t1 (module header): `amps` (t1 here; t2 is not read), N1 `n1` (o ncol naux, N1(j,b;P) of the
+      !! slab's own columns b: `rccsd_inter_n1_rows`, in `scr%n1`):
       !!   1/2 ovov(i,a,j,b)                                                       the base
       !!   A:  R(i,a,j,b) - sum_k t1(k,a) U(k,i,j,b),  R = sum_P b_ov(ia,P) N1(jb,P),  U = sum_c oovv(k,i,c,b) t1(j,c)
       !!   B: -sum_k x(k,j,i,b) t1(k,a),  x(k,j,i,b) = sum_c ovov(k,c,j,b) t1(i,c) + ooov(i,k,j,b)
@@ -134,7 +134,7 @@ contains
       call kernel_slab_base(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, s)
       ! A. R(i,a,j,bl) = sum_P b_ov(ia,P) N1(jb,P): rows (j,b) of N1 are contiguous per block of b
       do k = 1, nrun
-         call la%gemm("N", "T", nov, no*vcount(k), ints%naux, 1.0_dp, ints%b_ov, nov, n1(1 + no*(vfirst(k) - 1)), nov, &
+         call la%gemm("N", "T", nov, no*vcount(k), ints%naux, 1.0_dp, ints%b_ov, nov, n1(1 + no*col0(k)), no*ncol, &
                       0.0_dp, wk%w2(1 + nov*no*col0(k)), nov)
       end do
       call kernel_perm_slab(no, nv, ncol, wk%w2, wk%w1)

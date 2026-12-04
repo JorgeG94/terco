@@ -188,21 +188,21 @@ contains
       call check(error, sum(led%items(1:led%n)%bytes, mask=.not. led%items(1:led%n)%early .and. .not. led%items(1:led%n)%late) &
                  == led%total, "the reserve is not in the total the update holds")
       if (allocated(error)) return
-      ! the items that do not shrink (n1, n1p, bovp, the ladder's tile row and panel row, o^4) are 16.6 GB at these sizes since the
-      ! o^3 v arrays are own columns: 15 GB free is below them
-      text = rccsd_ledger_refusal_advice(spec, 15_int64*1000000000_int64)
+      ! the items that do not shrink (n1 and n1p at their floor, the ladder's tile row and panel row, o^4) are 4.7 GB at these
+      ! sizes since the o^3 v and o v naux arrays are own columns: 4 GB free is below them
+      text = rccsd_ledger_refusal_advice(spec, 4_int64*1000000000_int64)
       call check(error, index(text, "does not shrink with the ranks") > 0 .and. index(text, "no number of ranks fits") > 0, &
-                 "15 GB free: the fixed items alone are too big: "//text)
+                 "4 GB free: the fixed items alone are too big: "//text)
       if (allocated(error)) return
-      text = rccsd_ledger_refusal_advice(spec, 75_int64*1000000000_int64)
-      call check(error, index(text, "Use at least ") > 0, "75 GB free: a rank count is named: "//text)
+      text = rccsd_ledger_refusal_advice(spec, 20_int64*1000000000_int64)
+      call check(error, index(text, "Use at least ") > 0, "20 GB free: a rank count is named: "//text)
       if (allocated(error)) return
       n = index(text, "Use at least ") + len("Use at least ")
       read (text(n:), *) n
       spec%nranks = n
       spec%ladder%c_tile = 1
       call rccsd_ledger_slab(spec, led)
-      call check(error, led%ok .and. led%total + led%late <= 75_int64*1000000000_int64 .and. n > 64, &
+      call check(error, led%ok .and. led%total + led%late <= 20_int64*1000000000_int64 .and. n > 64, &
                  "the named count "//to_string(n)//" fits with a one-row tile")
    end subroutine test_refusal_advice
 
@@ -709,8 +709,11 @@ contains
             held = init_bytes(upd, follower)
             ! every item init allocates is the ledger's, every other item of the ledger is the ones set_share and slab_enable make
             do k = 1, size(want)
-               ! a follower's lam, n1, bovp, u and sm1 are made by `slab_enable`; the first rank has no partial T1 terms
-               if (follower .and. any(k == [6, 7, 8, 9, 11])) cycle
+               ! a follower's lam, n1, u and sm1 are made by `slab_enable`, and so are the first rank's n1 and n1p (their size is
+               ! what the ring rows need there); bovp is not held on the slab route; the first rank has no partial T1 terms
+               if (k == 8) cycle
+               if (follower .and. any(k == [6, 7, 9, 11])) cycle
+               if (.not. follower .and. any(k == [5, 7])) cycle
                if (.not. follower .and. k == 13) cycle
                name = trim(want(k))
                if (follower .and. k == 12) name = "wbuf"

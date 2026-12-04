@@ -21,7 +21,7 @@ module trc_rccsd_ledger
    !! BEFORE the update, so the free memory the update's fit check reads has them already taken, and `total` (what the check
    !! compares with the free bytes) leaves them out; `early` is their sum. No o^2 v^2 array is held on the route: the
    !! (ov|ov) the ring rows need for every d is formed from b_ov in panels of the batch (trc_rccsd_w, `amplitude_rows`) inside
-   !! `rows f1` (the intermediate it shares with n1p).
+   !! the f1 it shares with n1p (`scr n1p` is sized to hold it, `rccsd_w_slab_scratch_sizes`).
    !!
    !! `scr%lam` and `lamp` are o^3 ncol: the own columns c of 2 ooov(k,i,l,c) - ooov(l,i,k,c). Their readers are partial sums over
    !! the rank's c that the existing allreduces add (Loo, the T1 lam term, the base of Woooo). With `ints_own` the integral block
@@ -41,7 +41,7 @@ module trc_rccsd_ledger
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_exch, only: rccsd_exch_buffer_lengths
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, rccsd_ladder_owned_sizes, RCCSD_OWNED_NSIZE, RCCSD_OWNED_NAMES
-   use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
+   use trc_rccsd_w, only: rccsd_w_slab_scratch_sizes
    implicit none
    private
 
@@ -94,7 +94,7 @@ contains
 
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      integer(int64) :: o, v, o2, o3, nc, ovn, nov, nsub, nblk, nf1, nr, np1, np2, nvis
+      integer(int64) :: o, v, o2, o3, nc, nov, nsub, nblk, nvis, n1len, n1plen, n1len1, n1plen1
       integer(int64) :: ns(RCCSD_OWNED_NSIZE)
       integer :: c, d, k, no, nv, naux
       logical :: lead
@@ -112,7 +112,6 @@ contains
       o3 = o2*o
       sl = lay%dslab(spec%rank)
       nc = sl%ncol
-      ovn = o*v*naux
       nov = o*v
       call rccsd_ladder_owned_sizes(no, nv, naux, int(nc), spec%ladder, c, d, ns)
       led%c_tile = c
@@ -127,10 +126,13 @@ contains
       call add_item(led, "scr part", 2_int64*nov)
       call add_item(led, "scr lq", o2*v*nc)
       call add_item(led, "scr pack1", o2*v*nc)
-      call add_item(led, "scr n1p", ovn, fixed=.true.)
+      ! n1 and n1p hold o ncol naux and the ring rows' work arrays (`rccsd_w_slab_scratch_sizes`); at one column that is the
+      ! least, the rest of the item shrinks with the ranks. b_ov permuted (bovp) is not held on this route
+      call rccsd_w_slab_scratch_sizes(no, nv, naux, int(nc), n1len, n1plen)
+      call rccsd_w_slab_scratch_sizes(no, nv, naux, 1, n1len1, n1plen1)
+      call add_item(led, "scr n1p", n1plen, fixed=n1plen == n1plen1)
       call add_item(led, "scr lam", o3*nc)
-      call add_item(led, "scr n1", ovn, fixed=.true.)
-      call add_item(led, "scr bovp", ovn, fixed=.true.)
+      call add_item(led, "scr n1", n1len, fixed=n1len == n1len1)
       call add_item(led, "scr u", int(naux, int64), fixed=.true.)
       call add_item(led, "lamp", o3*nc)
       call add_item(led, "sm1", o3*max(nc, merge(1_int64, 0_int64, lead)))
@@ -171,11 +173,6 @@ contains
       ! (trc_rccsd_diis, HOST HISTORY): 4 segments, the least it ever takes
       if (spec%nranks > 1) call add_item(led, "diis seg", 4_int64*lay%diis_len(spec%rank), late=.true.)
       if (nc > 0) call add_item(led, "vv rows", v*nc*naux)
-      if (nc > 0) then
-         call rccsd_w_wring_rows_sizes(no, nv, naux, int(nc), nf1, nr, np1, np2)
-         if (nf1 > ovn) call add_item(led, "rows f1", nf1)
-         if (np2 > ovn) call add_item(led, "rows p2", np2)
-      end if
    end subroutine rccsd_ledger_slab
 
    pure subroutine add_item(led, name, elements, early, fixed, late)

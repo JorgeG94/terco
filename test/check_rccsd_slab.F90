@@ -32,7 +32,7 @@ module check_rccsd_slab_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_loo_part, &
                               rccsd_inter_build_tau
-   use trc_rccsd_w, only: rccsd_w_woooo_ooov_part
+   use trc_rccsd_w, only: rccsd_w_woooo_ooov_part, rccsd_w_slab_scratch_sizes
    use trc_error, only: error_t
    use trc_rccsd_layout, only: trc_rccsd_split_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
@@ -237,7 +237,8 @@ contains
       real(dp), allocatable :: s(:, :, :, :), c(:, :, :, :), t(:, :, :, :)
       type(trc_rccsd_slab_work_t) :: wk
       real(dp), allocatable :: sfull(:, :, :, :), tfull(:, :, :, :), t20(:, :, :, :)
-      integer :: ik, k, r, bl, b, i, j, a, no, nv, nb, nbad
+      real(dp), allocatable :: n1l(:)
+      integer :: ik, k, r, bl, b, i, j, a, no, nv, nb, nbad, pp
       integer(int64) :: p, q, n
       real(dp) :: gap
       logical :: ok, exact
@@ -256,6 +257,7 @@ contains
       if (allocated(error)) return
       call newamps%pull()
       call ref%lad%pull()
+      !$acc update self(ref%scr%n1)
       allocate (sfull(no, no, nv, nv), tfull(no, no, nv, nv))
       do ik = 1, size(KS)
          k = KS(ik)
@@ -270,7 +272,18 @@ contains
             ! the work arrays: the ring packs are (o v)^2, the others a slab or o^3 v
             allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv))
             !$acc enter data create(s, c, wk%w1, wk%w2, wk%w3, wk%sm1)
-            call rccsd_slab_integral_terms(ints, amps, ref%scr%n1, sl, wk, la, s)
+            ! N1 of the slab's own columns, (o, ncol, naux): the layout `rccsd_inter_n1_rows` leaves on the slab route
+            allocate (n1l(no*nb*ints%naux))
+            do bl = 1, nb
+               do pp = 1, ints%naux
+                  n1l(1 + no*(bl - 1) + no*nb*(pp - 1):no*bl + no*nb*(pp - 1)) = &
+                     ref%scr%n1(1 + no*(sl%global(bl) - 1) + no*nv*(pp - 1):no*sl%global(bl) + no*nv*(pp - 1))
+               end do
+            end do
+            !$acc enter data copyin(n1l)
+            call rccsd_slab_integral_terms(ints, amps, n1l, sl, wk, la, s)
+            !$acc exit data delete(n1l)
+            deallocate (n1l)
             ! the slab route: t2 is read from `t2own`, the whole device t2 is poisoned in every column for the call
             call amps%own_init(nb, ok)
             call amps%own_from_host(sl)
@@ -449,7 +462,7 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_slab_work_t) :: wk
-      real(dp), allocatable :: n1(:), s(:, :, :, :), sref(:, :, :, :), ovov0(:, :, :, :), oovv0(:, :, :, :), ooov0(:, :, :, :)
+      real(dp), allocatable :: n1(:), n1l(:), s(:, :, :, :), sref(:, :, :, :), ovov0(:, :, :, :), oovv0(:, :, :, :), ooov0(:, :, :, :)
       real(dp), allocatable :: t20(:, :, :, :), x(:, :, :, :), u(:, :, :, :)
       real(dp) :: gap, scale, acc
       integer :: ik, k, r, bl, b, a, i, j, c, kk, p, no, nv, nov, nb, naux
@@ -537,7 +550,17 @@ contains
             call poison_columns(sl, amps%t2)
             !$acc update device(ints%ovov, ints%oovv, ints%ooov, amps%t2)
             !$acc enter data copyin(s) create(wk%w1, wk%w2, wk%w3, wk%sm1)
-            call rccsd_slab_integral_terms(ints, amps, n1, sl, wk, la, s)
+            allocate (n1l(no*nb*naux))
+            do bl = 1, nb
+               do p = 1, naux
+                  n1l(1 + no*(bl - 1) + no*nb*(p - 1):no*bl + no*nb*(p - 1)) = &
+                     n1(1 + no*(sl%global(bl) - 1) + nov*(p - 1):no*sl%global(bl) + nov*(p - 1))
+               end do
+            end do
+            !$acc enter data copyin(n1l)
+            call rccsd_slab_integral_terms(ints, amps, n1l, sl, wk, la, s)
+            !$acc exit data delete(n1l)
+            deallocate (n1l)
             !$acc update self(s)
             !$acc exit data delete(s, wk%w1, wk%w2, wk%w3, wk%sm1)
             deallocate (wk%w1, wk%w2, wk%w3, wk%sm1)
@@ -611,6 +634,7 @@ contains
       real(dp), allocatable :: t1_ref(:), t1_sum(:), t1new(:), kdac(:, :, :, :)
       real(dp) :: gloo, gw, gt1, scale, lam
       integer :: ik, k, r, no, nv, i, j, l, kk, a, c, d, stat, mode
+      integer(int64) :: n1len, n1plen
       logical :: ok, pass
 
       call ensure_computed()
@@ -717,6 +741,11 @@ contains
             else
                call rccsd_ints_keep_rows(ints, upd%slab, upd%vv_rows, stat)
                if (stat /= 0) pass = .false.
+               ! the first rank's Y of the T1 term is made by `slab_enable` (a follower's at `init`): the size it makes it at
+               if (.not. allocated(upd%scr%n1p)) then
+                  call rccsd_w_slab_scratch_sizes(ints%no, ints%nv, ints%naux, upd%slab%ncol, n1len, n1plen)
+                  call upd%scr%alloc_front(3, n1plen)
+               end if
                call rccsd_inter_build_tau(ints, amps, upd%inter, upd%scr)
                t1new = 0.0_dp
                !$acc update device(t1new)
