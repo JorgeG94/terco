@@ -803,7 +803,7 @@ contains
       bytes(n) = 8_int64*elements
    end subroutine put_item
 
-   function slab_ledger_holds(upd, ints, nranks, rank, total_bytes) result(good)
+   function slab_ledger_holds(upd, ints, amps, nranks, rank, total_bytes) result(good)
       !! The slab ledger (trc_rccsd_ledger) of this rank is what the update HOLDS after `init(slab_route)`, `set_share` and
       !! `slab_enable`: every item of the ledger is the size of the array of that name that is allocated, item by item, and no
       !! allocated array of the update is outside the ledger (the sum of what is allocated is the ledger's total). Nothing is
@@ -811,6 +811,7 @@ contains
       !! `total_bytes` is the ledger's total.
       type(trc_rccsd_update_t), intent(in) :: upd
       type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps  !! its own columns of t2 (`own_init`) are an item of the ledger
       integer, intent(in) :: nranks, rank
       integer(int64), intent(out) :: total_bytes
       logical :: good
@@ -857,6 +858,7 @@ contains
       if (allocated(upd%ex%sbuf)) call put_item(names, bytes, n, "ex sbuf", size(upd%ex%sbuf, kind=int64))
       if (allocated(upd%ex%rbuf)) call put_item(names, bytes, n, "ex rbuf", size(upd%ex%rbuf, kind=int64))
       if (allocated(upd%t2s)) call put_item(names, bytes, n, "t2s", size(upd%t2s, kind=int64))
+      if (allocated(amps%t2own)) call put_item(names, bytes, n, "amps t2own", size(amps%t2own, kind=int64))
       if (allocated(upd%vv_rows)) call put_item(names, bytes, n, "vv rows", size(upd%vv_rows, kind=int64))
       if (allocated(upd%rows_f1)) call put_item(names, bytes, n, "rows f1", size(upd%rows_f1, kind=int64))
       if (allocated(upd%rows_p2)) call put_item(names, bytes, n, "rows p2", size(upd%rows_p2, kind=int64))
@@ -950,8 +952,11 @@ contains
          call upd%release()
          return
       end if
-      ! what is held is the ledger, item by item (and nothing is lent)
-      good = slab_ledger_holds(upd, state%ints, n, rank, total)
+      ! the rank's own columns of t2, as the driver's setup makes them, then what is held is the ledger, item by item (and
+      ! nothing is lent)
+      call state%amps%own_init(upd%slab%ncol, enabled)
+      good = enabled
+      good = good .and. slab_ledger_holds(upd, state%ints, state%amps, n, rank, total)
       extra = real(total, dp)
       good = all_ranks(comm, good)
       call allreduce(comm, extra, op=MPI_MAX)
@@ -959,6 +964,7 @@ contains
          " bytes on the rank with the most, of which the slab ", 8*no*no*nv*upd%slab%ncol, ": ", good
       ok = ok .and. good
       call upd%slab_commit()
+      call state%amps%own_fill(upd%slab)
       ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
       call upd%set_ranges(lo, hi)
@@ -1011,6 +1017,7 @@ contains
       if (rank == 0) print "(a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j, the new t2 as slabs over ", n, &
          " ranks: max |t2 - the whole update's| ", gap, ", |t1 ...| ", gap1, ", bitwise pair-exact on every rank: ", good
       ok = ok .and. good
+      call state%amps%own_free()
       call upd%release()
    end subroutine slab_update_case
 
@@ -1061,6 +1068,8 @@ contains
          return
       end if
       call upd%slab_commit()
+      call state%amps%own_init(upd%slab%ncol, enabled)
+      call state%amps%own_fill(upd%slab)
       ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
       call upd%set_ranges(lo, hi)
@@ -1107,6 +1116,7 @@ contains
       if (rank == 0) print "(a,l1,a,i0,a,es9.2,a,es9.2,a,l1)", "rccsd_mpi: fail 2j2, two slab iterations in a row, tiled ladder ", bt, &
          ", ", n, " ranks: max |t2 - the whole update's| ", gap(1), " then ", gap(2), ", both within 1e-13: ", good
       ok = ok .and. good
+      call state%amps%own_free()
       call upd%release()
    end subroutine slab_twice_case
 
@@ -1161,13 +1171,15 @@ contains
       if (.not. upd%status%has_error()) call upd%set_share(comm, rank == 0, lo, hi)
       enabled = .false.
       if (.not. upd%status%has_error()) call upd%slab_enable(state%ints, enabled)
+      if (enabled) call state%amps%own_init(upd%slab%ncol, enabled)
       call device_memory_set_cap(0_int64)
       good = enabled .and. .not. upd%status%has_error()
-      if (good) good = slab_ledger_holds(upd, state%ints, n, rank, held) .and. held == total
+      if (good) good = slab_ledger_holds(upd, state%ints, state%amps, n, rank, held) .and. held == total
       if (good .and. rank == 0) good = .not. upd%whole .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov)
       good = all_ranks(comm, good)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, at exactly its slab ledger every rank sets the slab form up and holds the ledger: ", good
       ok = ok .and. good
+      call state%amps%own_free()
       call upd%release()
    end subroutine slab_refusal_case
 

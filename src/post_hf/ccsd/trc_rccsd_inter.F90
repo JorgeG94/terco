@@ -129,11 +129,18 @@ module trc_rccsd_inter
       integer :: nv = 0  !! virtual orbitals
       real(dp), allocatable :: t1(:, :)        !! t1(i,a)
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
+      real(dp), allocatable :: t2own(:, :, :, :)
+      !! t2(i,j,a,bl) for the columns b of the rank's slab, in the slab's local column order, o o v ncol (the slab route of the
+      !! update: the readers of a rank's own columns read this, not `t2`). Made by `own_init`, filled by `own_fill` from the
+      !! whole `t2` wherever that is written (a temporary copy: the whole array leaves the route in a later step)
    contains
       procedure :: init => amps_init
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
+      procedure :: own_init => amps_own_init
+      procedure :: own_fill => amps_own_fill
+      procedure :: own_free => amps_own_free
    end type trc_rccsd_amps_t
 
    type :: trc_rccsd_inter_t
@@ -225,6 +232,7 @@ contains
       !! Frees both copies; safe on an empty type
       class(trc_rccsd_amps_t), intent(inout) :: this
 
+      call this%own_free()
       if (allocated(this%t1)) then
          !$acc exit data delete(this%t1)
          deallocate (this%t1)
@@ -236,6 +244,53 @@ contains
       this%no = 0
       this%nv = 0
    end subroutine amps_release
+
+   subroutine amps_own_init(this, ncol, ok)
+      !! The own-columns array `t2own` (o o v ncol), zeroed, on host and device, for a slab of `ncol` columns. `ok` is false
+      !! (nothing allocated) when the allocation fails
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: ncol
+      logical, intent(out) :: ok
+
+      integer :: stat
+
+      call this%own_free()
+      ok = .false.
+      if (this%no <= 0 .or. this%nv <= 0 .or. ncol < 0) return
+      allocate (this%t2own(this%no, this%no, this%nv, ncol), stat=stat)
+      if (stat /= 0) return
+      this%t2own = 0.0_dp
+      !$acc enter data copyin(this%t2own)
+      ok = .true.
+   end subroutine amps_own_init
+
+   subroutine amps_own_free(this)
+      !! Frees `t2own` (host and device); safe when it is not allocated
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (allocated(this%t2own)) then
+         !$acc exit data delete(this%t2own)
+         deallocate (this%t2own)
+      end if
+   end subroutine amps_own_free
+
+   subroutine amps_own_fill(this, sl)
+      !! t2own = the columns of the whole device `t2` that the slab `sl` holds, run by run (`sl%merged`). Device only: the host
+      !! copy of `t2own` is not touched. Needs `own_init` for a slab of `sl%ncol` columns
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+
+      integer :: nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: n0
+
+      if (sl%ncol <= 0 .or. .not. allocated(this%t2own) .or. .not. allocated(this%t2)) return
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         n0 = int(this%no, int64)*this%no*this%nv
+         call kernel_copy_columns(n0*vcount(k), this%t2(1, 1, 1, vfirst(k)), this%t2own(1, 1, 1, col0(k) + 1))
+      end do
+   end subroutine amps_own_fill
 
    subroutine amps_push(this)
       !! Host copy to device (t2 too when it is held)
@@ -733,7 +788,16 @@ contains
       if (.not. ready_tau(ints, amps, inter, scr)) return
       if (inter%own) then
          associate (s => scr%slab)
-            if (s%ncol > 0) call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, amps%t1, amps%t2, inter%tau)
+            if (s%ncol > 0) then
+               ! the own columns when the slab route holds them (`t2own`); a whole t2 is read at the slab's global columns
+               if (allocated(amps%t2own)) then
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .true., amps%t1, amps%t2own, &
+                                      inter%tau)
+               else
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .false., amps%t1, amps%t2, &
+                                      inter%tau)
+               end if
+            end if
          end associate
       else
          call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
@@ -1155,8 +1219,14 @@ contains
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy: amplitudes and scratch differ in (no, nv)")
          return
       end if
-      call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, scr%lov, &
-                         amps%t1, amps%t2, scr%part_s, scr%part_d)
+      if (allocated(amps%t2own)) then
+         ! the slab route: the energy reads the rank's own columns only
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .true., scr%lov, &
+                            amps%t1, amps%t2own, scr%part_s, scr%part_d)
+      else
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .false., scr%lov, &
+                            amps%t1, amps%t2, scr%part_s, scr%part_d)
+      end if
       !$acc update self(scr%part_s, scr%part_d)
    end subroutine rccsd_inter_energy_part
 
@@ -1267,6 +1337,18 @@ contains
       end do
    end subroutine kernel_lov
 
+   subroutine kernel_copy_columns(n, src, dst)
+      !! dst(1:n) = src(1:n)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: src(n)
+      real(dp), intent(out) :: dst(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         dst(t) = src(t)
+      end do
+   end subroutine kernel_copy_columns
+
    subroutine kernel_tau(no, nv, t1, t2, tau)
       !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)
       integer, intent(in) :: no, nv
@@ -1279,15 +1361,17 @@ contains
       end do
    end subroutine kernel_tau
 
-   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, t1, t2, tau)
-      !! tau(i,j,a,bl) = t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl
+   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, own, t1, t2, tau)
+      !! tau(i,j,a,bl) = t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl; with `own` t2 holds the slab's
+      !! columns (t2(i,j,a,bl)), else every column
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
       real(dp), intent(out) :: tau(no*no*nv*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*nv*ncol)
-         tau(t) = tau_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, t1, t2)
+         tau(t) = tau_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, t1, t2)
       end do
    end subroutine kernel_tau_own
 
@@ -1365,15 +1449,17 @@ contains
       end do
    end subroutine kernel_pack_kpa
 
-   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s, part_d)
-      !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own
+   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, own, lov, t1, t2, part_s, part_d)
+      !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own. With `own` t2 holds the slab's
+      !! columns
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, *)
       real(dp), intent(out) :: part_s(no*nv), part_d(no*nv)
       integer :: t
 
       do concurrent(t=1:no*nv)
-         call energy_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s(t), part_d(t))
+         call energy_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, lov, t1, t2, part_s(t), part_d(t))
       end do
    end subroutine kernel_energy
 
@@ -1483,18 +1569,20 @@ contains
       v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
    end function tau_item
 
-   pure function tau_own_item(t, no, nv, f1, c1, f2, t1, t2) result(v)
-      !! tau(i,j,a,bl) at position t of (no, no, nv, ncol): t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl
+   pure function tau_own_item(t, no, nv, f1, c1, f2, own, t1, t2) result(v)
+      !! tau(i,j,a,bl) at position t of (no, no, nv, ncol): t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column
+      !! bl; `own`: t2 holds the slab's columns, so its column is bl
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
       real(dp) :: v
       integer :: i, j, a, bl, b
 
       call split4(t, no, no, nv, i, j, a, bl)
       b = slab_virtual(bl, f1, c1, f2)
-      v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
+      v = t2(i, j, a, merge(bl, b, own)) + t1(i, a)*t1(j, b)
    end function tau_own_item
 
    pure function taup_item(t, no, nv, f1, c1, f2, own, tau) result(v)
@@ -1566,13 +1654,14 @@ contains
       v = x(k, a, p)
    end function kpa_item
 
-   pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, lov, t1, t2, es, ed)
+   pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, own, lov, t1, t2, es, ed)
       !! The (singles, doubles) partial of the pair t = j + no (b-1); a outer, i inner. Zero for a b the slab does not
-      !! hold (lov holds the slab's columns)
+      !! hold (lov holds the slab's columns; so does t2 with `own`)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, *)
       real(dp), intent(out) :: es, ed
       integer :: i, j, a, b, bl
       real(dp) :: l
@@ -1586,7 +1675,7 @@ contains
       do a = 1, nv
          do i = 1, no
             l = lov(i, a, j, bl)
-            ed = ed + l*t2(i, j, a, b)
+            ed = ed + l*t2(i, j, a, merge(bl, b, own))
             es = es + l*t1(i, a)*t1(j, b)
          end do
       end do

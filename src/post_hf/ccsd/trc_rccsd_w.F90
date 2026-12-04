@@ -1069,7 +1069,12 @@ contains
          else
             call kernel_pack_a2_rows(no, nv, d0, nb, ints%ovov, wk%p1)
          end if
-         call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, ring, d0, nb, amps%t1, amps%t2, wk%p2)
+         if (allocated(amps%t2own)) then
+            ! the slab route: t2 is read in the rank's own columns only, which `t2own` holds
+            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, amps%t1, amps%t2own, wk%p2)
+         else
+            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, amps%t1, amps%t2, wk%p2)
+         end if
          beta = merge(0.0_dp, 1.0_dp, d0 == 1)
          call la%gemm("N", "N", nov, no*na, no*nb, 1.0_dp, wk%p1, nov, wk%p2, no*nb, beta, wk%r, nov)
       end do
@@ -1136,16 +1141,17 @@ contains
       end do
    end subroutine kernel_pack_a2_rows
 
-   subroutine kernel_pack_b_rows(no, nv, na, f1, c1, f2, ring, d0, nb, t1, t2, b)
-      !! b(l,dd,i,al) = [t2(i,l,a,d)] - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a), the first term for `ring` only (b1; else b3)
+   subroutine kernel_pack_b_rows(no, nv, na, f1, c1, f2, own, ring, d0, nb, t1, t2, b)
+      !! b(l,dd,i,al) = [t2(i,l,a,d)] - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a), the first term for `ring` only (b1; else b3). With
+      !! `own` t2 holds the slab's columns (its last index is al)
       integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb
-      logical, intent(in) :: ring
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own, ring
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
       real(dp), intent(out) :: b(no*nb*no*na)
       integer :: t
 
       do concurrent(t=1:no*nb*no*na)
-         b(t) = b_rows_item(TRC_DC_INDEX(t), no, nv, na, f1, c1, f2, ring, d0, nb, t1, t2)
+         b(t) = b_rows_item(TRC_DC_INDEX(t), no, nv, na, f1, c1, f2, own, ring, d0, nb, t1, t2)
       end do
    end subroutine kernel_pack_b_rows
 
@@ -1610,22 +1616,24 @@ contains
       v = ovov(l, c, k, d0 + dd - 1)
    end function a2_rows_item
 
-   pure function b_rows_item(t, no, nv, na, f1, c1, f2, ring, d0, nb, t1, t2) result(v)
+   pure function b_rows_item(t, no, nv, na, f1, c1, f2, own, ring, d0, nb, t1, t2) result(v)
       !! b1 (`ring`) or b3 of (l,dd,i,al) at position t of (no, nb, no, na), d = d0 + dd - 1, a the virtual of column al. t2 is
-      !! read in the last-index column a only (the slab's own): t2(i,l,a,d) = t2(l,i,d,a), the pair symmetry of t2
+      !! read in the last-index column a only (the slab's own): t2(i,l,a,d) = t2(l,i,d,a), the pair symmetry of t2. `own`: t2
+      !! holds the slab's columns, so that column is al
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb
-      logical, intent(in) :: ring
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own, ring
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
       real(dp) :: v
-      integer :: l, dd, i, al, d, a
+      integer :: l, dd, i, al, d, a, ac
 
       call split4(t, no, nb, no, l, dd, i, al)
       d = d0 + dd - 1
       a = rows_virtual(al, f1, c1, f2)
-      v = -0.5_dp*t2(i, l, d, a) - t1(i, d)*t1(l, a)
-      if (ring) v = v + t2(l, i, d, a)
+      ac = merge(al, a, own)
+      v = -0.5_dp*t2(i, l, d, ac) - t1(i, d)*t1(l, a)
+      if (ring) v = v + t2(l, i, d, ac)
    end function b_rows_item
 
 end module trc_rccsd_w

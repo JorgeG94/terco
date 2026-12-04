@@ -181,7 +181,7 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
-      real(dp), allocatable :: rows(:, :), da(:), xa(:), db(:), xb(:)
+      real(dp), allocatable :: rows(:, :), da(:), xa(:), db(:), xb(:), dc(:), xc(:), t20(:, :, :, :)
       real(dp) :: gap
       integer :: ik, k, r, no, nv, na, stat
       integer(int64) :: nf1, nr, np1, np2
@@ -201,21 +201,32 @@ contains
             na = sl%ncol
             if (na == 0) cycle
             call rccsd_w_wring_rows_sizes(no, nv, ints%naux, na, nf1, nr, np1, np2)
-            allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr), db(nr), xb(nr))
-            !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb)
+            allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr), db(nr), xb(nr), dc(nr), xc(nr))
+            !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb, dc, xc)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
             refused = refused .or. wk%status%has_error()
+            ! the slab route: the b packs read `t2own`; the whole device t2 is poisoned in every column for the call
+            call amps%own_init(na, ok)
+            call amps%own_fill(sl)
+            t20 = amps%t2
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, dc, xc)
+            refused = refused .or. wk%status%has_error()
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
             call rccsd_ints_keep_rows(ints, sl, rows, stat)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, db, xb, rows)
             refused = refused .or. wk%status%has_error() .or. stat /= 0
-            !$acc update self(da, xa, db, xb)
-            gap = max(gap, maxval(abs(da - db)), maxval(abs(xa - xb)))
+            !$acc update self(da, xa, db, xb, dc, xc)
+            gap = max(gap, maxval(abs(da - db)), maxval(abs(xa - xb)), maxval(abs(da - dc)), maxval(abs(xa - xc)))
             call rccsd_ints_drop_rows(rows)
-            !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb)
-            deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb)
+            !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb, dc, xc)
+            deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb, dc, xc)
          end do
       end do
-      call check(error, .not. refused .and. gap < TOL, "rows of D and Wvovo from vv_rows against the whole b_vv: "// &
+      call check(error, .not. refused .and. gap < TOL, "rows of D and Wvovo from vv_rows and from the own columns of t2 (the whole poisoned) against the whole b_vv: "// &
                  to_string(gap, "es9.2"))
       call amps%release()
       call ints%release()

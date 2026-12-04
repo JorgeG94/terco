@@ -168,6 +168,7 @@ contains
       !! ADDS to S(o,o,v,ncol) of the columns of `sl` the terms of the T2 equation formed from tau and the intermediates of the
       !! amplitudes (`inter`: tau, Loo, Lvv; `amps`: t2) and the whole Woooo `woooo` (o^4):
       !!   1/2 sum_kl Woooo(kl;ij) tau(k,l,a,b)       +sum_c t2(i,j,c,b) Lvv(a,c)       -sum_k Loo(k,i) t2(k,j,a,b)
+      !! t2 is read in the slab's own columns only: `amps%t2own` when it is allocated (the slab route), else the whole `amps%t2`.
       !! Work array `wk%w1` (o^2 v ncol). On the device.
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
@@ -199,13 +200,22 @@ contains
       do k = 1, nrun
          shape = trc_gemm_batch(no2, nv, nv, vcount(k), lda=no2, ldb=nv, ldc=no2, &
                                 sa=int(no2, int64)*nv, sb=0_int64, sc=int(no2, int64)*nv, transa="N", transb="T")
-         call la%gemm_batched(shape, amps%t2(1, 1, 1, vfirst(k)), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         if (allocated(amps%t2own)) then
+            call la%gemm_batched(shape, amps%t2own(1, 1, 1, col0(k) + 1), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         else
+            call la%gemm_batched(shape, amps%t2(1, 1, 1, vfirst(k)), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         end if
       end do
       call rccsd_slab_axpy(n, 1.0_dp, wk%w1, s)
       ! Loo: term(i;jab) = sum_k Loo(k,i) t2(k;jab)
       do k = 1, nrun
-         call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2(1, 1, 1, vfirst(k)), no, 0.0_dp, &
-                      wk%w1(1 + no2*nv*col0(k)), no)
+         if (allocated(amps%t2own)) then
+            call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2own(1, 1, 1, col0(k) + 1), no, &
+                         0.0_dp, wk%w1(1 + no2*nv*col0(k)), no)
+         else
+            call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2(1, 1, 1, vfirst(k)), no, 0.0_dp, &
+                         wk%w1(1 + no2*nv*col0(k)), no)
+         end if
       end do
       call rccsd_slab_axpy(n, -1.0_dp, wk%w1, s)
    end subroutine rccsd_slab_dressed_terms

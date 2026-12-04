@@ -8,7 +8,8 @@ module trc_rccsd_ledger
    !!   - `--logger verbose` prints it per rank, and
    !!   - a check compares it with the sizes of the arrays the update really holds (test/standalone/rccsd_mpi.F90, the slab
    !!     ledger), which keeps it from drifting from the allocations.
-   !! Host copies are the same size again and are not counted. Not counted: the integral blocks, `amps`, `newamps` and the
+   !! Host copies are the same size again and are not counted. Not counted: the integral blocks, `amps` (but its own columns of t2,
+   !! `t2own`, are an item), `newamps` and the
    !! DIIS history (trc_rccsd_diis, trc_rccsd_ddiis), which the run allocates before and after the update, and the host array
    !! `red` of the partial sums.
    !!
@@ -125,6 +126,8 @@ contains
          call add_item(led, "ex rbuf", max(nsub, nblk))
       end if
       call add_item(led, "t2s", o2*v*nc)
+      ! the rank's own columns of the old t2 (trc_rccsd_inter, `own_init`: the amplitudes' array, made by the driver's setup)
+      call add_item(led, "amps t2own", o2*v*nc)
       if (nc > 0) call add_item(led, "vv rows", v*nc*naux)
       if (nc > 0) then
          call rccsd_w_wring_rows_sizes(no, nv, naux, int(nc), nf1, nr, np1, np2)

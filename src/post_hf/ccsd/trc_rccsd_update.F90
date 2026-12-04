@@ -2000,8 +2000,13 @@ contains
 
       call kernel_zero(ints%no*ints%nv, t1n)
       if (sl%ncol <= 0) return
-      call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, amps%t1, amps%t2, inter%fvv, &
-                               inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+      if (allocated(amps%t2own)) then
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., amps%t1, amps%t2own, &
+                                  inter%fvv, inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+      else
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., amps%t1, amps%t2, &
+                                  inter%fvv, inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+      end if
    end subroutine rccsd_update_t1_small_own
 
    subroutine rccsd_update_t1_small_whole(ints, amps, inter, t1n)
@@ -2346,18 +2351,20 @@ contains
       end do
    end subroutine kernel_t1_small
 
-   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
+   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
       !! t1n(i,a) of `kernel_t1_small` for the virtuals a of the slab's columns (f1, c1, f2: its first block's first virtual and
-      !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column))
+      !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column)).
+      !! With `own` t2 holds the slab's columns only
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *), fvv(nv, nv), foo(no, no), fov(no, nv)
       real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
       real(dp), intent(inout) :: t1n(no*nv)
       integer :: t
 
       do concurrent(t=1:no*ncol)
          t1n(t1_small_own_dst(TRC_DC_INDEX(t), no, f1, c1, f2)) = &
-            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv)
+            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv)
       end do
    end subroutine kernel_t1_small_own
 
@@ -2648,23 +2655,26 @@ contains
       p = i + no*(slab_virtual(al, f1, c1, f2) - 1)
    end function t1_small_own_dst
 
-   pure function t1_small_own_item(t, no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
+   pure function t1_small_own_item(t, no, nv, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
       !! `t1_small_item` at (i,a), a the virtual of the column al, position t of (no, ncol), with every read of t2, ovov and
       !! oovv in a LAST-index column a (the slab's own): the pair symmetries t2(i,k,c,a) is read as is, and
       !!   oovv(k,i,a,c) = oovv(k,i,c,a)   ((ki|ac) = (ki|ca), the two virtuals of b_vv are symmetric)
       !! The t2 reads of `t1_small_item` were t2(k,i,c,a) and t2(i,k,c,a) (last slot a already) and ovov(k,c,i,a) (last slot a):
-      !! only oovv's third slot changes. Equal to `t1_small_item` up to the rounding of the pair symmetry of oovv
+      !! only oovv's third slot changes. Equal to `t1_small_item` up to the rounding of the pair symmetry of oovv. With `own` t2
+      !! holds the slab's columns, so its last index is the column al
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *), fvv(nv, nv), foo(no, no), fov(no, nv)
       real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
       real(dp) :: v
-      integer :: i, a, c, k, al
+      integer :: i, a, c, k, al, ac
 
       i = mod(t - 1, no) + 1
       al = (t - 1)/no + 1
       a = slab_virtual(al, f1, c1, f2)
+      ac = merge(al, a, own)
       v = 0.0_dp
       ! 'ac,ic->ia' and '-ki,ka->ia'
       do c = 1, nv
@@ -2676,7 +2686,7 @@ contains
       ! '2 kc,kica->ia', '-kc,ikca->ia', 'kc,ic,ka->ia'
       do c = 1, nv
          do k = 1, no
-            v = v + fov(k, c)*(2.0_dp*t2(k, i, c, a) - t2(i, k, c, a)) + fov(k, c)*t1(i, c)*t1(k, a)
+            v = v + fov(k, c)*(2.0_dp*t2(k, i, c, ac) - t2(i, k, c, ac)) + fov(k, c)*t1(i, c)*t1(k, a)
          end do
       end do
       ! '2 kcai,kc->ia' with (kc|ai) = ovov(k,c,i,a); '-kiac,kc->ia' with oovv(k,i,a,c) read at (k,i,c,a)

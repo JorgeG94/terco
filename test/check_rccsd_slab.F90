@@ -230,7 +230,7 @@ contains
       type(trc_rccsd_dslab_t) :: sl
       real(dp), allocatable :: s(:, :, :, :), c(:, :, :, :), t(:, :, :, :)
       type(trc_rccsd_slab_work_t) :: wk
-      real(dp), allocatable :: sfull(:, :, :, :), tfull(:, :, :, :)
+      real(dp), allocatable :: sfull(:, :, :, :), tfull(:, :, :, :), t20(:, :, :, :)
       integer :: ik, k, r, bl, b, i, j, a, no, nv, nb, nbad
       integer(int64) :: p, q, n
       real(dp) :: gap
@@ -265,7 +265,16 @@ contains
             allocate (wk%w1(no*no*nv*nv), wk%w2(no*no*nv*nv), wk%w3(no*no*nv*nv), wk%sm1(no*no*no*nv))
             !$acc enter data create(s, c, wk%w1, wk%w2, wk%w3, wk%sm1)
             call rccsd_slab_integral_terms(ints, amps, ref%scr%n1, sl, wk, la, s)
+            ! the slab route: t2 is read from `t2own`, the whole device t2 is poisoned in every column for the call
+            call amps%own_init(nb, ok)
+            call amps%own_fill(sl)
+            t20 = amps%t2
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
             call rccsd_slab_dressed_terms(amps, ref%inter, ref%w%woooo, sl, wk, la, s)
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
             call rccsd_slab_ring_terms(ref%w, amps%t2, sl, wk, la, c)
             n = int(no, int64)*no*nv*nb
             call rccsd_slab_axpy(n, 1.0_dp, c, s)
@@ -554,7 +563,7 @@ contains
       type(trc_rccsd_inter_t) :: inter
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      real(dp), allocatable :: whole(:), part(:), total(:)
+      real(dp), allocatable :: whole(:), part(:), total(:), total2(:)
       real(dp), allocatable :: ovov0(:, :, :, :), oovv0(:, :, :, :), t20(:, :, :, :)
       real(dp) :: gap, scale
       integer :: ik, k, r, no, nv
@@ -564,7 +573,7 @@ contains
       call build_ints(ints, amps)
       no = ints%no
       nv = ints%nv
-      allocate (whole(no*nv), part(no*nv), total(no*nv))
+      allocate (whole(no*nv), part(no*nv), total(no*nv), total2(no*nv))
       call inter%init(no, nv)
       call random_number(inter%fvv)
       call random_number(inter%foo)
@@ -585,6 +594,7 @@ contains
          k = KS(ik)
          call lay%init(no, nv, k, ok)
          total = 0.0_dp
+         total2 = 0.0_dp
          do r = 0, k - 1
             sl = lay%dslab(r)
             call poison_columns(sl, ints%ovov)
@@ -598,8 +608,23 @@ contains
             amps%t2 = t20
             !$acc update device(ints%ovov, ints%oovv, amps%t2)
             total = total + part
+            ! the slab route: t2 is read from `t2own` and the WHOLE device t2 is poisoned in every column
+            call amps%own_init(sl%ncol, ok)
+            call amps%own_fill(sl)
+            call poison_columns(sl, ints%ovov)
+            call poison_columns(sl, ints%oovv)
+            amps%t2 = 1.0e30_dp
+            !$acc update device(ints%ovov, ints%oovv, amps%t2)
+            call rccsd_update_t1_small_own(ints, amps, inter, sl, part)
+            !$acc update self(part)
+            ints%ovov = ovov0
+            ints%oovv = oovv0
+            amps%t2 = t20
+            !$acc update device(ints%ovov, ints%oovv, amps%t2)
+            call amps%own_free()
+            total2 = total2 + part
          end do
-         gap = max(gap, maxval(abs(total - whole)))
+         gap = max(gap, maxval(abs(total - whole)), maxval(abs(total2 - whole)))
       end do
       !$acc exit data delete(whole, part)
       call inter%release()

@@ -1315,11 +1315,18 @@ contains
       why = ""
       call slab_cap_on(opts, .true.)
       call work%upd%slab_enable(state%ints, ok)
-      call slab_cap_off(opts)
       if (.not. ok) then
          failed = .true.
          why = "rank "//to_string(opts%comm%rank())//": "//work%upd%status%get_message()
+      else
+         ! the rank's own columns of t2 (trc_rccsd_inter, `own_init`; an item of the ledger)
+         call state%amps%own_init(work%upd%slab%ncol, ok)
+         if (.not. ok) then
+            failed = .true.
+            why = "rank "//to_string(opts%comm%rank())//": the own columns of t2 could not be allocated"
+         end if
       end if
+      call slab_cap_off(opts)
    end subroutine slab_setup
 
    function is_multi(opts) result(multi)
@@ -1549,6 +1556,8 @@ contains
          ed = 0.0_dp
          ! over ranks: the amplitudes to the followers (a statement of its own, on every rank)
          if (multi) call rccsd_dist_amps(opts%comm, lead, it, work%upd, state%amps, la, state%steps, work%dd)
+         ! TEMPORARY COPY: the own columns of the whole t2 the transfer just wrote
+         if (work%upd%slab_t2 .and. it == 1) call state%amps%own_fill(work%upd%slab)
          if (lead) then
             call work%upd%step(state%ints, state%amps, work%newamps, la, state%steps)
          else
@@ -1758,6 +1767,8 @@ contains
          return
       end if
       call rccsd_ddiis_next(opts%comm, work%dd, work%diis, la, state%amps, extrapolated)
+      ! TEMPORARY COPY: the own columns of the whole t2 the DIIS just unpacked
+      if (work%upd%slab_t2) call state%amps%own_fill(work%upd%slab)
       ! the gather's refusal, like the push's, is the same on every rank (a status before any message)
       if (work%dd%status%has_error()) code = STOP_DIIS
    end subroutine diis_distributed
