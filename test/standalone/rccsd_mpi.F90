@@ -70,7 +70,7 @@ module rccsd_mpi_cases
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
-   use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap
    use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, RCCSD_LEDGER_MAX
    use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
@@ -953,7 +953,7 @@ contains
       allocate (lo(n), hi(n))
       ! a rank without the device memory for its slab form refuses in `init`, before it allocates, naming the bytes
       if (rank == n - 1) call device_memory_set_cap(1000_int64)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
@@ -967,7 +967,7 @@ contains
          "holding nothing, and every rank hears it: ", good
       ok = ok .and. good
       call upd%release()
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
@@ -1112,7 +1112,7 @@ contains
          lopts%d_batch = 2
       end if
       allocate (lo(n), hi(n))
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
@@ -1183,6 +1183,21 @@ contains
       call upd%release()
    end subroutine slab_twice_case
 
+   subroutine init_agreed(upd, ints, lopts, comm)
+      !! `init` of the slab route over `comm` as the driver makes it: the cap on the owned plan's tile arrays agreed over the
+      !! ranks first (one collective call, every rank), then the rank's own `init`, which makes no collective call
+      type(trc_rccsd_update_t), intent(inout) :: upd
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ladder_options_t), intent(in) :: lopts
+      type(comm_t), intent(in) :: comm
+
+      type(trc_rccsd_ladder_options_t) :: agreed
+
+      agreed = lopts
+      agreed%tile_cap_bytes = rccsd_update_tile_cap(ints, lopts, comm%rank(), comm%size(), comm)
+      call upd%init(ints, agreed, follower=comm%rank() /= 0, comm=comm, slab_route=.true.)
+   end subroutine init_agreed
+
    subroutine slab_refusal_case(comm, state, ok)
       !! Case 2k, on the converged `state` of every rank: THERE IS NO FALLBACK from the slab form. Under a cap of ONE BYTE BELOW the
       !! rank's slab ledger (`rccsd_slab_ledger`, trc_rccsd_ledger) `init(slab_route)` refuses on EVERY rank, before it has
@@ -1222,7 +1237,7 @@ contains
       floor_total = led_floor%total + led_floor%late
       ! one byte below that: refused on every rank, nothing held, the bytes named
       call device_memory_set_cap(floor_total - 1_int64)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
@@ -1238,7 +1253,7 @@ contains
       call upd%release()
       ! at the ledger: the whole setup succeeds under the cap, on every rank, and holds exactly the ledger
       call device_memory_set_cap(total)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       if (.not. upd%status%has_error()) call upd%set_share(comm, rank == 0, lo, hi)
       enabled = .false.
@@ -1946,6 +1961,28 @@ contains
             if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2h, loop stop case ", k, &
                " (1 NaN start, 2 symmetric 1e200, 3 asymmetric 1e200, 4 fallback refusal on the last rank, "// &
                "5 distributed refusal on rank 0, 6 fallback iteration limit), same iteration and message on every rank: ", good
+            ok = ok .and. good
+            call state%release()
+         end do
+      end if
+
+      ! 2m. the first rank refuses in its setup, BEFORE the update (a start of the wrong sizes on every rank; then only its
+      ! amplitudes, through the memory hook): every other rank is already in the setup of its own update, and the agreed
+      ! refusal must reach them all, none left in a collective the first rank never makes (a hang is ctest's timeout)
+      if (nranks > 1) then
+         do k = 1, 2
+            call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+            if (k == 1) then
+               call state%amps%init(1, 2)
+               state%use_start = .true.
+            else if (rank == 0) then
+               opts%amps_free_cap = 100_int64
+            end if
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            good = all_ranks(comm, state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0)
+            good = good .and. has_text(comm, state%result%message, trim(merge("use_start ", "amplitudes", k == 1)))
+            if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2m, the first rank refuses before its update (1 a start of the wrong "// &
+               "sizes on every rank, 2 its amplitudes do not fit), case ", k, ": every rank refuses with the reason, none waits: ", good
             ok = ok .and. good
             call state%release()
          end do

@@ -285,6 +285,7 @@ module trc_rccsd_update
    integer, parameter :: NDONOR = 9
    !! the arrays that can be lent while idle (`donor_sizes`)
 
+   public :: rccsd_update_tile_cap
    public :: trc_rccsd_update_t, rccsd_update_t1_flops, rccsd_update_t2_flops, rccsd_update_ring_flops
    public :: rccsd_update_t1_part_flops, rccsd_update_t1_partial, rccsd_update_denominator_t2
    public :: rccsd_update_t1_small_own, rccsd_update_t1_small_whole
@@ -467,8 +468,13 @@ contains
          this%slab = this%layout%dslab(myrank)
       end if
       if (this%slab_route) then
-         ! one collective call, before any rank can refuse (a rank's slab limit below differs from the others')
-         call agree_tile_cap(this, ints, myrank, nr, comm)
+         ! the owned plan's cap on its tile arrays is `lopts%tile_cap_bytes`. Over `comm` it is the caller's, agreed over the
+         ! ranks before any rank can refuse (`rccsd_update_tile_cap`; absent, the plan is the default one, a function of the
+         ! sizes alone): no collective call here, a rank that refuses on a path of its own would leave the others in it. A split
+         ! of one process has no other rank to agree with: its own free memory
+         if (.not. present(comm) .and. this%lopts%tile_cap_bytes <= 0) then
+            this%lopts%tile_cap_bytes = rccsd_update_tile_cap(ints, this%lopts, myrank, nr)
+         end if
          ! the slab's kernels index o^2 v ncol (and the two slabs of `lad%h`) with default integers: the one limit that more
          ! ranks lift
          slab_elems = 2_int64*no*no*nv*this%slab%ncol
@@ -854,17 +860,20 @@ contains
       this%slab_t2 = .true.
    end subroutine update_slab_commit
 
-   subroutine agree_tile_cap(this, ints, myrank, nranks, comm)
-      !! Bounds the owned ladder's dressed tile and visiting panel (`tile_cap_bytes` of `this%lopts`) by the free device
-      !! memory of the SLOWEST rank: every rank reports its free bytes after the other items of its ledger (the tile arrays
-      !! are the only ones the plan can shrink) and the least is taken (ONE collective call over
-      !! `comm`, made by every rank of the route; without `comm` the rank's own). The plan is then a function of the sizes,
-      !! the options and that one number. Nothing is set when the device memory is unknown (host build), or the caller chose
-      !! the tile (`c_tile`) or a budget (`budget_bytes`): a rank that has nothing to report still takes part in the call.
-      class(trc_rccsd_update_t), intent(inout) :: this
+   function rccsd_update_tile_cap(ints, lopts, myrank, nranks, comm) result(cap)
+      !! COLLECTIVE over `comm`, EVERY rank of the slab route, called by the driver before any rank sets up (a rank that
+      !! refuses early must not leave the others in this call). Bounds the owned ladder's dressed tile and visiting panel
+      !! (`tile_cap_bytes` of the ladder options) by the free device memory of the SLOWEST rank: every rank reports its free
+      !! bytes after the other items of its ledger (the tile arrays are the only ones the plan can shrink) and the least is
+      !! taken (one allreduce). The plan is then a function of the sizes, the options and that one number. The result is 0
+      !! (no cap) when the device memory is unknown (host build), or the caller chose the tile (`c_tile`) or a budget
+      !! (`budget_bytes`): a rank that has nothing to report still takes part in the call. The caller puts it into the
+      !! `tile_cap_bytes` of the options it gives `init`.
       type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ladder_options_t), intent(in) :: lopts
       integer, intent(in) :: myrank, nranks
       type(comm_t), intent(in), optional :: comm
+      integer(int64) :: cap
 
       type(trc_rccsd_ledger_spec_t) :: spec
       type(trc_rccsd_ledger_t) :: led
@@ -873,15 +882,16 @@ contains
 
       report = huge(0.0_dp)
       free = device_memory_free_bytes()
-      if (free >= 0 .and. this%lopts%c_tile <= 0 .and. this%lopts%budget_bytes <= 0) then
+      if (free >= 0 .and. lopts%c_tile <= 0 .and. lopts%budget_bytes <= 0) then
          spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
-                                        ints_own=ints%own_cols, ladder=this%lopts)
+                                        ints_own=ints%own_cols, ladder=lopts)
          call rccsd_ledger_slab(spec, led)
          if (led%ok) report = real(max(free - (led%total + led%late - led%tile_bytes), 0_int64), dp)
       end if
       if (present(comm)) call rccsd_mpi_min_value(comm, report)
-      if (report < huge(0.0_dp)) this%lopts%tile_cap_bytes = max(1_int64, int(report, int64))
-   end subroutine agree_tile_cap
+      cap = 0
+      if (report < huge(0.0_dp)) cap = max(1_int64, int(report, int64))
+   end function rccsd_update_tile_cap
 
    function slab_fits(this, ints, myrank, nranks, total) result(fits)
       !! The slab route's one memory decision, before anything is allocated: this rank's ledger (trc_rccsd_ledger, every array

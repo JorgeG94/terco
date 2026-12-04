@@ -186,7 +186,7 @@ module trc_rccsd_driver
                               rccsd_inter_energy_ovov, rccsd_inter_energy_part, rccsd_inter_energy_sum
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
-   use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap
    use trc_rccsd_ladder, only: RCCSD_VV_HOST, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes
    implicit none
@@ -243,6 +243,10 @@ module trc_rccsd_driver
       !! trc_rccsd_ledger, is checked against it before anything is allocated), in bytes, as `dd_free_cap` for that check only:
       !! a rank that cannot set it up REFUSES the run, on every rank, naming the bytes (there is no whole form to fall back
       !! to: module header, SLAB ROUTE), which is what a real shortage does
+      integer(int64) :: amps_free_cap = 0_int64
+      !! TEST HOOK: above 0, the free device memory the first rank sees while it allocates the amplitudes and the new amplitudes
+      !! of its setup (`stages_setup`), in bytes: a rank short there refuses before the rest of the update is set up, which the
+      !! other ranks (already in their setups) must hear as a refusal and not wait for
       integer :: refuse_iteration = 0
       !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
       !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank
@@ -1170,7 +1174,7 @@ contains
       state%result%vv_unmapped = .not. state%ints%vv_mapped
    end subroutine stages_finish
 
-   subroutine stages_setup(opts, la, state, work, use_start, go, intended)
+   subroutine stages_setup(opts, la, state, work, use_start, go, intended, tile_cap)
       !! The first rank's part before the iterations: the update, the starting amplitudes, the DIIS history and the
       !! energy of the start. A refusal is in `state%result`. `go` is false when no iteration is to run (a refusal, or
       !! a start that has no finite energy: then `state%result` says so)
@@ -1182,6 +1186,8 @@ contains
       logical, intent(out) :: go
       logical, intent(in), optional :: intended
       !! the slab route is intended (`slab_intended`, agreed over the ranks before this rank's setup): absent, a one-rank run
+      integer(int64), intent(in), optional :: tile_cap
+      !! the cap on the owned ladder's tile arrays the ranks agreed on (`rccsd_update_tile_cap`, before any setup): absent, none
 
       integer :: no, nv
       real(dp) :: e_start
@@ -1195,6 +1201,7 @@ contains
       ladder = opts%ladder
       if (is_multi(opts)) call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
+      if (present(tile_cap)) ladder%tile_cap_bytes = tile_cap
       ! A run whose slab form is intended (agreed before the first allocation) never needs W, its scratch or the whole new t2 on
       ! this rank: they are not allocated, and there is no way back to them (module header, SLAB ROUTE)
       defer = .false.
@@ -1215,7 +1222,9 @@ contains
          end if
          call state%amps%push()
       else
+         if (opts%amps_free_cap > 0) call device_memory_set_cap(opts%amps_free_cap)
          call state%amps%init(no, nv, t1_only=defer)
+         if (opts%amps_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
          if (state%amps%status%has_error()) then
             call refuse(state%result, state%amps%status%get_message())
             return
@@ -1545,6 +1554,9 @@ contains
       real(dp) :: e_start
       character(len=RCCSD_MPI_TEXT_LEN) :: text, slab_text
       character(len=RCCSD_MPI_TEXT_LEN) :: slab_why
+      integer(int64) :: tile_cap
+      type(trc_rccsd_ladder_options_t) :: ladder
+      type(trc_rccsd_result_t) :: scratch
 
       lead = opts%comm%rank() == 0
       go = .false.
@@ -1557,10 +1569,20 @@ contains
       ! whole host array it holds, or the run is refused (agreed below)
       start_here = use_start
       if (intended) start_here = route(3) == 1
+      ! the cap on the owned ladder's tile arrays: one collective call that EVERY rank reaches here, before any setup that
+      ! can refuse and skip it (a start of the wrong sizes, an amplitude array that does not fit)
+      tile_cap = 0
+      if (intended) then
+         ladder = opts%ladder
+         call ladder_for_ranks(ladder, scratch)
+         call slab_cap_on(opts, .true.)
+         tile_cap = rccsd_update_tile_cap(state%ints, ladder, opts%comm%rank(), opts%comm%size(), opts%comm)
+         call slab_cap_off(opts)
+      end if
       if (lead) then
-         call stages_setup(opts, la, state, work, use_start, go, intended)
+         call stages_setup(opts, la, state, work, use_start, go, intended, tile_cap)
       else
-         call follower_setup(opts, state, work, start_here, intended)
+         call follower_setup(opts, state, work, start_here, intended, tile_cap)
       end if
       call agree_refusal(opts%comm, state%result)
       if (state%result%refused) return
@@ -1697,7 +1719,7 @@ contains
       sym = start_is_pair_symmetric(state%amps%t1, state%amps%t2, state%amps%no, state%amps%nv)
    end function lead_start_symmetric
 
-   subroutine follower_setup(opts, state, work, use_start, intended)
+   subroutine follower_setup(opts, state, work, use_start, intended, tile_cap)
       !! A rank other than the first before the iterations: its part of the update (tau and the ladder, not W), its
       !! share, and device-mapped amplitudes for the broadcast to fill. `intended`: the slab route, as the first rank decided
       type(trc_rccsd_options_t), intent(in) :: opts
@@ -1705,12 +1727,14 @@ contains
       type(run_work_t), intent(inout) :: work
       logical, intent(in) :: use_start
       logical, intent(in) :: intended
+      integer(int64), intent(in) :: tile_cap   !! what `rccsd_update_tile_cap` agreed (0: none)
 
       type(trc_rccsd_ladder_options_t) :: ladder
 
       ladder = opts%ladder
       call ladder_for_ranks(ladder, state%result)
       if (state%result%refused) return
+      ladder%tile_cap_bytes = tile_cap
       ladder%quiet = .true.
       call slab_cap_on(opts, intended)
       call work%upd%init(state%ints, ladder, follower=.true., comm=opts%comm, slab_route=intended)
