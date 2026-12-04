@@ -91,11 +91,12 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
-                                    rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_stage_host_bytes
+                                    rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_stage_host_bytes, &
+                                    rccsd_triples_ijk_plan_block, rccsd_triples_ijk_deal_block
    implicit none
    private
 
-   public :: trc_rccsd_triples_options_t, RCCSD_TRIPLES_C_BATCH
+   public :: trc_rccsd_triples_options_t, RCCSD_TRIPLES_C_BATCH, rccsd_triples_rank_shares
    public :: RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE
    public :: rccsd_triples_reference, rccsd_triples_finish
    public :: RCCSD_TRIPLES_WMAP, rccsd_triples_energy_block
@@ -341,6 +342,8 @@ contains
          end if
          call state%ints%map_vv(mapped)
       end if
+      ! (vv|P) was mapped above, before the blocks and t2 come back (below): a shortage refuses the blocks, with their own
+      ! reason, and never leaves the run without the array every routine needs
       state%result%t2_store_bytes = 0_int64
       if (opts%t2_store .or. opts%device%store_fed) then
          call t2store_build(state, opts, t2store, reason)
@@ -579,6 +582,7 @@ contains
       character(len=MSG_LEN) :: reason
       real(dp), allocatable :: energies(:), share(:)
       real(dp) :: e_local, e_t
+      integer(int32) :: agreed(1)
       integer :: rank, nranks, i
       logical :: failed, share_ok
 
@@ -592,8 +596,19 @@ contains
       dev%parts = nranks
       dev%part = rank
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
+      ! The pairs are dealt in blocks (trc_rccsd_triples_ijk, WORK SHARE) and every rank must deal the same way or triples are
+      ! lost or counted twice, while each rank's slice cache, so its block, depends on its own free memory: the smallest block
+      ! any rank allows, and the side of the unit that block lets the deal balance, are agreed and every rank runs them. A rank
+      ! whose plan is refused offers 0, which leaves its refusal to the run and the deal as it was
+      agreed(1) = int(rccsd_triples_ijk_plan_block(state%ints, dev), int32)
+      call rccsd_mpi_min_ints(opts%comm, agreed)
+      dev%deal_block = 1
+      if (agreed(1) > 0) then
+         dev%deal_block = rccsd_triples_ijk_deal_block(state%ints%no, nranks, dev%diagonal_triples, int(agreed(1)))
+         dev%block_cap = dev%deal_block
+      end if
       call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, report, energies, t2store)
-      call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, report, share, share_ok)
+      call rccsd_triples_rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, dev%deal_block, report, share, share_ok)
       ! one agreed flag before any vector moves: every rank leaves together or none does
       reason = ""
       failed = mine%has_error() .or. .not. share_ok
@@ -622,7 +637,11 @@ contains
       state%result%e_ccsd_t = state%result%e_ccsd + e_t
       state%result%seconds_triples = maxval(share(nranks + 1:2*nranks))
       state%result%has_triples = .true.
-      if (opts%verbose .and. rank == 0) call log_ranks(e_t, share, nranks)
+      if (opts%verbose .and. rank == 0) then
+         call log_ranks(e_t, share, nranks)
+         call global_logger%info("    pairs dealt in blocks of "//to_string(dev%deal_block)//" orbitals ("// &
+                                 to_string(max(agreed(1), 0))//" the slice caches allow, the smallest over the ranks)")
+      end if
    end subroutine finish_ranks
 
    subroutine finish_ranks_vtile(state, status, opts)
@@ -720,14 +739,15 @@ contains
       end if
    end subroutine finish_ranks_vtile
 
-   subroutine rank_shares(no, nranks, rank, diagonal, report, share, ok)
-      !! A vector of 5 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
-      !! flops its (T) counted at 2 nranks + rank + 1, the bytes it read from the amplitude store at 3 nranks + rank + 1 and
-      !! the seconds of its host gather and update device at 4 nranks + rank + 1, zero elsewhere, so that a sum over the
-      !! ranks gathers every rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk,
-      !! WORK SHARE), recomputed here: the routine does not hand its scratch back.
+   subroutine rccsd_triples_rank_shares(no, nranks, rank, diagonal, deal_block, report, share, ok)
+      !! A vector of 7 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
+      !! flops its (T) counted at 2 nranks + rank + 1, the bytes it read from the amplitude store at 3 nranks + rank + 1,
+      !! the seconds of its host gather and update device at 4 nranks + rank + 1, its slice builds by GEMM at
+      !! 5 nranks + rank + 1 and by copy at 6 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
+      !! rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk, WORK SHARE, dealt in
+      !! blocks of `deal_block`), recomputed here: the routine does not hand its scratch back.
       !! `ok` is false when the table could not be allocated (the caller agrees on that with the other ranks).
-      integer, intent(in) :: no, nranks, rank
+      integer, intent(in) :: no, nranks, rank, deal_block
       logical, intent(in) :: diagonal
       type(trc_rccsd_triples_ijk_report_t), intent(in) :: report
       real(dp), allocatable, intent(out) :: share(:)
@@ -736,13 +756,15 @@ contains
       integer, allocatable :: owner(:)
       integer :: i, j
 
-      allocate (share(5*nranks))
+      allocate (share(7*nranks))
       share = 0.0_dp
       share(nranks + rank + 1) = report%seconds
       share(2*nranks + rank + 1) = report%flops
       share(3*nranks + rank + 1) = real(report%store_bytes, dp)
       share(4*nranks + rank + 1) = report%seconds_stage
-      call rccsd_triples_ijk_pair_owners(no, nranks, diagonal, owner)
+      share(5*nranks + rank + 1) = real(report%ngemm_builds, dp)
+      share(6*nranks + rank + 1) = real(report%ncopy_builds, dp)
+      call rccsd_triples_ijk_pair_owners(no, nranks, diagonal, owner, deal_block)
       ok = allocated(owner)
       if (.not. ok) return
       do i = 1, no
@@ -752,12 +774,12 @@ contains
             end if
          end do
       end do
-   end subroutine rank_shares
+   end subroutine rccsd_triples_rank_shares
 
    subroutine log_ranks(e_t, share, nranks, unit, model)
       !! Rank 0's report of a shared (T): E(T), one line per rank with its triples, its seconds and the GEMM flops it
       !! counted at the rate over its seconds, then one line for the job: the flops of all ranks over the slowest rank's
-      !! seconds (the (T)'s wall time), and the mean per GPU. `share` is the gathered vector of `rank_shares`.
+      !! seconds (the (T)'s wall time), and the mean per GPU. `share` is the gathered vector of `rccsd_triples_rank_shares`.
       real(dp), intent(in) :: e_t
       real(dp), intent(in) :: share(:)
       integer, intent(in) :: nranks
@@ -781,6 +803,10 @@ contains
          end if
          line = trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
                 si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s")
+         if (size(share) >= 7*nranks) then
+            line = trim(line)//", slices: "//to_string(nint(share(5*nranks + q)))//" by GEMM, "// &
+                   to_string(nint(share(6*nranks + q)))//" by copy"
+         end if
          if (size(share) >= 5*nranks) then
             if (share(3*nranks + q) > 0.0_dp) then
                line = trim(line)//", store-fed: "//si_string(share(3*nranks + q), "B")//" read from the amplitude store in "// &
