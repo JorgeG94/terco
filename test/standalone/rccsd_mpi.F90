@@ -912,7 +912,8 @@ contains
       type(trc_rccsd_update_t) :: upd, ref
       type(trc_rccsd_amps_t) :: newamps, whole, t1only
       type(trc_rccsd_ladder_options_t) :: lopts
-      character(len=RCCSD_MPI_TEXT_LEN) :: text
+      character(len=RCCSD_MPI_TEXT_LEN) :: text, text2
+      logical :: mapped_ok
       integer, allocatable :: lo(:), hi(:)
       real(dp), allocatable :: full(:, :, :, :), flat(:), t2keep(:, :, :, :)
       integer :: rank, n, no, nv, nb, bl, b, i, j, a, nbad
@@ -964,6 +965,21 @@ contains
       good = good .and. upd%inter%own .and. size(upd%inter%tau, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol .and. &
              .not. allocated(upd%xf%stage) .and. allocated(t1only%t1) .and. .not. allocated(t1only%t2) .and. &
              .not. t1only%t2_mapped
+      ! the whole t2 on the host only (a result whose device copy did not fit): map_t2 refuses under a small free memory, keeps
+      ! the host copy, and push/pull skip it; with room it maps and the check passes
+      allocate (t1only%t2(no, no, nv, nv))
+      t1only%t2 = 1.0_dp
+      call device_memory_set_cap(1000_int64)
+      call t1only%map_t2(enabled, text)
+      call device_memory_set_cap(0_int64)
+      call t1only%t2_check(mapped_ok, text2)
+      good = good .and. .not. enabled .and. len_trim(text) > 0 .and. .not. t1only%t2_mapped .and. .not. mapped_ok .and. &
+             index(text2, "map_t2") > 0 .and. allocated(t1only%t2)
+      call t1only%push()
+      call t1only%pull()
+      call t1only%map_t2(enabled, text)
+      call t1only%t2_check(mapped_ok, text2)
+      good = good .and. enabled .and. t1only%t2_mapped .and. mapped_ok .and. all(t1only%t2 == 1.0_dp)
       call t1only%release()
       good = good .and. slab_ledger_holds(upd, state%ints, state%amps, n, rank, total)
       extra = real(total, dp)

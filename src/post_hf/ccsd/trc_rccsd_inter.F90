@@ -356,7 +356,7 @@ contains
          why = "trc_rccsd_inter: t2 is not allocated"
       else if (.not. this%t2_mapped) then
          ok = .false.
-         why = "trc_rccsd_inter: t2 is not on the device (host copy only)"
+         why = "trc_rccsd_inter: t2 is not on the device (host copy only): map_t2 puts it there"
       end if
    end subroutine amps_t2_check
 
