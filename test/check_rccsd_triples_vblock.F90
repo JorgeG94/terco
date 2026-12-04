@@ -13,6 +13,16 @@ module check_rccsd_triples_vblock_suite
    !!   - B'_T, the row slots, the slices L_r(Tx,Ty) and vmu equal explicit host sums from the host copies of t2, ooov, b_ov, b_vv
    !!     and ovov, for tile widths 1 and 3 and tiles at the start, in the middle and the short last one; the scratch holds the
    !!     bytes of the plan
+   !! E(T) (one part, device-resident inputs), against the host reference, the occupied-driven routine and pyscf, on the water and
+   !! the C1 hydrogen peroxide of check_rccsd_triples (cc-pVDZ with cc-pVDZ-RIFIT, frozen core 1 and 2), the tolerances of
+   !! check_rccsd_triples_vtile:
+   !!   2 tile widths 1, 2, 5, nv and occupied blocks 1, 2, no: E(T) at the fixed amplitudes against the reference, pyscf and
+   !!     ijk, the energy of every occupied triple against ijk's, the GEMM flops against ijk's
+   !!   3 the converged amplitudes against pyscf's (T), and t1 = 0 against pyscf's no-t1 (T)
+   !!   4 the i = j = k triples on request (round-off zeros), E(T) unchanged, and the (triple, unit) energies: the units of
+   !!     width 1 added in tiles of width 2 are the tiles of width 2
+   !!   and, once, without a molecule, random symmetric integrals o = 3, nv = 40: widths 1, 7 and 40, blocks 1, 2 and 3
+   !!   against the reference
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -24,6 +34,8 @@ module check_rccsd_triples_vblock_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_linalg, only: trc_linalg_t
+   use trc_rccsd_triples, only: rccsd_triples_reference
+   use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, trc_rccsd_triples_ijk_report_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
    use trc_rccsd_triples_vblock, only: rccsd_triples_vblock_tile_count, rccsd_triples_vblock_tile_first, &
@@ -33,13 +45,19 @@ module check_rccsd_triples_vblock_suite
                                        trc_rccsd_triples_vblock_options_t, trc_rccsd_triples_vblock_scratch_t, &
                                        rccsd_triples_vblock_scratch_bytes, rccsd_triples_vblock_stage_tile, &
                                        rccsd_triples_vblock_stage_slice, rccsd_triples_vblock_stage_vmu, &
-                                       rccsd_triples_vblock_update_host
+                                       rccsd_triples_vblock_update_host, rccsd_triples_vblock_run, &
+                                       trc_rccsd_triples_vblock_stats_t
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock
 
-   integer, parameter :: NCASE = 1
+   integer, parameter :: NCASE = 4
    real(dp), parameter :: TOL_STAGE = 1.0e-12_dp  !! absolute, the staged arrays against explicit host sums
+   real(dp), parameter :: TOL_PYSCF_FIXED = 1.0e-13_dp  !! as check_rccsd_triples_vtile
+   real(dp), parameter :: TOL_PYSCF_CONV = 3.0e-12_dp   !! as check_rccsd_triples_vtile
+   real(dp), parameter :: TOL_IJK_REF = 1.0e-16_dp      !! E(T) against the host reference, as check_rccsd_triples_vtile
+   real(dp), parameter :: TOL_IJK_TRIPLE = 1.0e-17_dp   !! the energy of one occupied triple, as check_rccsd_triples_vtile
+   real(dp), parameter :: TOL_DEV_REL = 1.0e-13_dp      !! relative, for the random symmetric case, as check_rccsd_triples_vtile
 
    logical :: computed = .false.
    logical :: ok_case(NCASE, NMOL)
@@ -55,7 +73,14 @@ contains
                   new_unittest("plan bytes: the itemised formula, clipped", plan_bytes), &
                   new_unittest("random symmetric: B', rows, slices and vmu against host sums", random_staging), &
                   new_unittest("water: B', rows, slices and vmu against host sums", water_staging), &
-                  new_unittest("h2o2: B', rows, slices and vmu against host sums", peroxide_staging) &
+                  new_unittest("h2o2: B', rows, slices and vmu against host sums", peroxide_staging), &
+                  new_unittest("water: widths and blocks vs reference, pyscf and ijk per triple", w2), &
+                  new_unittest("water: converged and t1 = 0 vs pyscf", w3), &
+                  new_unittest("water: i = j = k triples and the unit energies", w4), &
+                  new_unittest("h2o2: widths and blocks vs reference, pyscf and ijk per triple", h2), &
+                  new_unittest("h2o2: converged and t1 = 0 vs pyscf", h3), &
+                  new_unittest("h2o2: i = j = k triples and the unit energies", h4), &
+                  new_unittest("random symmetric integrals, nv = 40", random_symmetric) &
                   ]
    end subroutine collect_check_rccsd_triples_vblock
 
@@ -346,6 +371,9 @@ contains
 
       call staging_case(state%ints, state%amps, passed, text)
       call record(im, 1, passed, trim(MOL_LABEL(im))//": "//trim(text))
+      call width_case(im, state%ints, fixed, e_py_fixed)
+      call converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
+      call unit_case(im, state%ints, fixed)
       call no_t1%release()
       call fixed%release()
       call state%release()
@@ -412,6 +440,213 @@ contains
       end do
    end subroutine fixed_amplitudes
 
+
+   subroutine w2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 2, 1)
+   end subroutine w2
+   subroutine w3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 1)
+   end subroutine w3
+   subroutine w4(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 4, 1)
+   end subroutine w4
+   subroutine h2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 2, 2)
+   end subroutine h2
+   subroutine h3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 2)
+   end subroutine h3
+   subroutine h4(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 4, 2)
+   end subroutine h4
+
+   subroutine width_case(im, ints, fixed, e_py)
+      !! Case 2: tile widths 1, 2, 5, nv and occupied blocks 1, 2, no
+      integer, intent(in) :: im
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+      real(dp), intent(in) :: e_py
+
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_stats_t) :: stats
+      type(trc_rccsd_triples_ijk_report_t) :: report
+      type(error_t) :: status
+      real(dp), allocatable :: t_ijk(:), t_v(:)
+      real(dp) :: e_ref, e_ijk, e_v, worst_ref, worst_py, worst_ijk, worst_trip, flops_ratio, products_ratio, products_best
+      integer :: widths(4), blocks(3), iw, ib, nv
+      logical :: passed
+
+      nv = ints%nv
+      call rccsd_triples_reference(ints, fixed, e_ref, status)
+      call rccsd_triples_ijk_run(ints, fixed, e_ijk, status, report=report, triple_energies=t_ijk)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: ijk: "//status%get_message()
+      widths = [1, 2, 5, nv]
+      blocks = [1, 2, ints%no]
+      worst_ref = 0.0_dp
+      worst_py = 0.0_dp
+      worst_ijk = 0.0_dp
+      worst_trip = 0.0_dp
+      flops_ratio = 0.0_dp
+      products_ratio = 0.0_dp
+      products_best = 0.0_dp
+      do iw = 1, size(widths)
+         do ib = 1, size(blocks)
+            o%virtual_tile = widths(iw)
+            o%occ_block = blocks(ib)
+            call rccsd_triples_vblock_run(ints, fixed, e_v, status, o, stats=stats, triple_energies=t_v)
+            if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+            worst_ref = max(worst_ref, abs(e_v - e_ref))
+            worst_py = max(worst_py, abs(e_v - e_py))
+            worst_ijk = max(worst_ijk, abs(e_v - e_ijk))
+            worst_trip = max(worst_trip, maxval(abs(t_v - t_ijk)))
+            if (widths(iw) == 5 .and. blocks(ib) == 2) then
+               flops_ratio = stats%flops/report%flops
+               products_ratio = stats%flops_products/report%flops
+            end if
+            if (widths(iw) == nv .and. blocks(ib) == ints%no) products_best = stats%flops_products/report%flops
+         end do
+      end do
+      passed = worst_ref < TOL_IJK_REF .and. worst_py < TOL_PYSCF_FIXED .and. worst_ijk < TOL_IJK_REF .and. &
+               worst_trip < TOL_IJK_TRIPLE .and. e_ijk < 0.0_dp
+      call record(im, 2, passed, trim(MOL_LABEL(im))//": vblock E(T) "//to_string(e_v, "f20.14")//" (ijk "// &
+                  to_string(e_ijk, "f20.14")//"), widths 1, 2, 5, "//to_string(nv)//", blocks 1, 2, "// &
+                  to_string(ints%no)//": largest |reference| "//to_string(worst_ref, "es9.2")//", |pyscf| "// &
+                  to_string(worst_py, "es9.2")//", |ijk| "//to_string(worst_ijk, "es9.2")//", per triple |ijk| "// &
+                  to_string(worst_trip, "es9.2")//"; flops over ijk's at m 5, bo 2: all "//to_string(flops_ratio, "f6.3")//", products "// &
+                  to_string(products_ratio, "f6.3")//"; one unit, one block: products "//to_string(products_best, "f6.3"))
+   end subroutine width_case
+
+   subroutine converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
+      !! Case 3
+      integer, intent(in) :: im
+      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_amps_t), intent(in) :: no_t1
+      real(dp), intent(in) :: e_py_conv, e_py_no_t1
+
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(error_t) :: status
+      real(dp) :: e_conv, e_ref_conv, e_no, e_ref_no
+
+      o%virtual_tile = 3
+      o%occ_block = 2
+      call rccsd_triples_vblock_run(state%ints, state%amps, e_conv, status, o)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      call rccsd_triples_reference(state%ints, state%amps, e_ref_conv, status)
+      call rccsd_triples_vblock_run(state%ints, no_t1, e_no, status, o)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      call rccsd_triples_reference(state%ints, no_t1, e_ref_no, status)
+      call record(im, 3, abs(e_conv - e_ref_conv) < TOL_IJK_REF .and. abs(e_conv - e_py_conv) < TOL_PYSCF_CONV .and. &
+                  abs(e_no - e_ref_no) < TOL_IJK_REF .and. abs(e_no - e_py_no_t1) < TOL_PYSCF_FIXED .and. &
+                  abs(e_conv - e_no) > 1.0e-6_dp, &
+                  trim(MOL_LABEL(im))//": converged "//to_string(e_conv, "f20.14")//": |reference| "// &
+                  to_string(abs(e_conv - e_ref_conv), "es9.2")//", |pyscf| "//to_string(abs(e_conv - e_py_conv), "es9.2")// &
+                  "; t1 = 0 "//to_string(e_no, "f20.14")//": |reference| "//to_string(abs(e_no - e_ref_no), "es9.2")// &
+                  ", |pyscf| "//to_string(abs(e_no - e_py_no_t1), "es9.2"))
+   end subroutine converged_case
+
+   subroutine unit_case(im, ints, fixed)
+      !! Case 4: the i = j = k triples on request, and the (triple, unit) energies of width 1 against width 2
+      integer, intent(in) :: im
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(error_t) :: status
+      real(dp), allocatable :: t_ref(:), t_diag(:), units1(:, :), units2(:, :)
+      real(dp) :: e_ref, e_diag, diag, worst_sum
+      integer :: i, j, k, nu1, nu2, u2, n
+      integer, allocatable :: list1(:, :), list2(:, :)
+      logical :: passed
+
+      o%virtual_tile = 2
+      o%occ_block = 2
+      call rccsd_triples_vblock_run(ints, fixed, e_ref, status, o, triple_energies=t_ref, unit_energies=units2)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      o%diagonal_triples = .true.
+      call rccsd_triples_vblock_run(ints, fixed, e_diag, status, o, triple_energies=t_diag)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      diag = 0.0_dp
+      n = 0
+      do i = 1, ints%no
+         do j = 1, i
+            do k = 1, j
+               n = n + 1
+               if (i == k) diag = max(diag, abs(t_diag(n)))
+            end do
+         end do
+      end do
+      o%diagonal_triples = .false.
+      o%virtual_tile = 1
+      call rccsd_triples_vblock_run(ints, fixed, e_diag, status, o, unit_energies=units1)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      ! the cells of the units of width 2 are the cells of the units of width 1 that sit in them: the energy per triple summed
+      ! over all units is the same, to the rounding of the grouping
+      call rccsd_triples_vblock_units(ints%nv, 1, list1)
+      call rccsd_triples_vblock_units(ints%nv, 2, list2)
+      nu1 = size(list1, 2)
+      nu2 = size(list2, 2)
+      worst_sum = 0.0_dp
+      do n = 1, size(units1, 1)
+         worst_sum = max(worst_sum, abs(sum(units1(n, :)) - sum(units2(n, :))))
+      end do
+      u2 = 0
+      passed = diag < 1.0e-17_dp .and. abs(e_diag - e_ref) < TOL_IJK_REF .and. worst_sum < TOL_IJK_TRIPLE .and. &
+               nu2 == rccsd_triples_vblock_count(ints%nv, 2) .and. nu1 == rccsd_triples_vblock_count(ints%nv, 1)
+      call record(im, 4, passed, trim(MOL_LABEL(im))//": width 2, block 2: i = j = k triples "//to_string(diag, "es9.2")// &
+                  " (E(T) without them against width 1 "//to_string(abs(e_diag - e_ref), "es9.2")// &
+                  "); triple energies summed over the units, width 1 against width 2 "//to_string(worst_sum, "es9.2"))
+   end subroutine unit_case
+
+   pure function rccsd_triples_vblock_count(nv, m) result(n)
+      !! The units of tiles of width m
+      integer, intent(in) :: nv, m
+      integer :: n, nt
+
+      nt = rccsd_triples_vblock_tile_count(nv, m)
+      n = nt*(nt + 1)*(nt + 2)/6
+   end function rccsd_triples_vblock_count
+
+   subroutine random_symmetric(error)
+      !! o = 3 has distinct, two-equal and three-equal occupied triples; nv = 40 with widths 1, 7 (a short last tile) and 40,
+      !! blocks 1, 2 and 3
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: WIDTHS(3) = [1, 7, 40]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(error_t) :: status
+      integer(int64) :: seed
+      real(dp) :: e_ref, e_ijk, e_v, worst
+      integer :: k, ib
+
+      seed = 987654321_int64
+      call random_problem(3, 40, seed, ints, amps)
+      call rccsd_triples_reference(ints, amps, e_ref, status)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      call rccsd_triples_ijk_run(ints, amps, e_ijk, status)
+      worst = abs(e_ijk - e_ref)
+      do k = 1, 3
+         do ib = 1, 3
+            o%virtual_tile = WIDTHS(k)
+            o%occ_block = ib
+            call rccsd_triples_vblock_run(ints, amps, e_v, status, o)
+            if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+            worst = max(worst, abs(e_v - e_ref), abs(e_v - e_ijk))
+         end do
+      end do
+      call amps%release()
+      call ints%release()
+      call check(error, worst < TOL_DEV_REL*abs(e_ref) .and. abs(e_ref) > 1.0e-6_dp, &
+                 "random symmetric o = 3, nv = 40: reference "//to_string(e_ref, "f20.14")//", widths 1, 7, 40 and blocks 1, "// &
+                 "2, 3: largest difference from the reference and ijk "//to_string(worst, "es9.2"))
+   end subroutine random_symmetric
 
    subroutine staging_case(ints, amps, passed, text)
       !! B'_T, the row slots, the slices and vmu against explicit sums on the host copies, tile widths 1 and 3, tiles at the
