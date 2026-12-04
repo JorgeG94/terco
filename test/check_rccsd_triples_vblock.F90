@@ -348,7 +348,8 @@ contains
       m = 0
       bo = 2
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
-      ok = ok .and. bo == 2 .and. m > 40
+      ! the swapped slices (12 o m^2 K) cost more than the halved Q saves at bo 2: 40, not 48
+      ok = ok .and. bo == 2 .and. m >= 40
       call check(error, ok .and. monotone, "plan widths: fits and maximal "//yn(ok)//", monotone in the free memory "//yn(monotone))
    end subroutine plan_widths
 
@@ -369,8 +370,8 @@ contains
          b = CASES(5, ic)
          k = v + o
          ! the arrays of the module header, one by one
-         want = 8_int64*(o*o*v*m) + 8_int64*(3*k*m*o*o) + 8_int64*(3*v*m*x) + 8_int64*(6*o*m*m*k) + 8_int64*(o*v*m*m) + 8_int64*(3*o*m*x) + &
-                8_int64*(9*o*o*m*m) + 8_int64*(36*b**3*m**3) + 8_int64*(m*m*b**3) + 8_int64*(b**3) + 4_int64*(3*b**3 + 128)
+         want = 8_int64*(o*o*v*m) + 8_int64*(3*k*m*o*o) + 8_int64*(3*v*m*x) + 8_int64*(12*o*m*m*k) + 8_int64*(o*v*m*m) + 8_int64*(3*o*m*x) + &
+                8_int64*(9*o*o*m*m) + 8_int64*(18*b**3*m**3) + 8_int64*(m*m*b**3) + 8_int64*(b**3) + 4_int64*(3*b**3 + 128)
          got = rccsd_triples_vblock_plan_bytes(int(o), int(v), int(x), int(m), int(b))
          exact = exact .and. got == want
       end do
@@ -919,7 +920,7 @@ contains
                      else
                         want = -ints%ooov(o2, r - nv, o3, w0 + wl - 1)
                      end if
-                     got = ts%bp(off + r + int(kd, int64)*((wl - 1) + int(mx, int64)*((o2 - 1) + int(no, int64)*(o3 - 1))))
+                     got = ts%bp(off + r + int(kd, int64)*((wl - 1) + int(mx, int64)*((o3 - 1) + int(no, int64)*(o2 - 1))))
                      e_bp = max(e_bp, abs(got - want))
                   end do
                end do
@@ -958,6 +959,10 @@ contains
                         want = amps%t2(kc - nv, r, y, x)
                      end if
                      got = ts%sl(off + (xl + mxx*(yl - 1)) + int(mxx*myy, int64)*((kc - 1) + int(kd, int64)*(r - 1)))
+                     e_sl = max(e_sl, abs(got - want))
+                     ! the swapped copy (slot 6 + pair): the same numbers stored at (y + m_y (x-1))
+                     got = ts%sl(off + 6_int64*no*m*m*kd + (yl + myy*(xl - 1)) + int(mxx*myy, int64)*((kc - 1) + &
+                                                                                                         int(kd, int64)*(r - 1)))
                      e_sl = max(e_sl, abs(got - want))
                   end do
                end do

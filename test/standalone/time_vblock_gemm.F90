@@ -55,7 +55,7 @@ contains
 
    subroutine log_energy(name, dims, calls_seconds, entries)
       !! One line for the energy kernel: the section, the shape, the best and the mean seconds and the entries per second at the
-      !! best time (an entry is one (a, b, c, occupied triple) cell: 36 strided reads of Q and the V/D/R algebra)
+      !! best time (an entry is one (a, b, c, occupied triple) cell: 18 strided reads of Q and the V/D/R algebra)
       character(len=*), intent(in) :: name, dims
       real(dp), intent(in) :: calls_seconds(:)
       integer(int64), intent(in) :: entries
@@ -65,8 +65,9 @@ contains
 
       best = minval(calls_seconds)
       mean = sum(calls_seconds)/real(size(calls_seconds), dp)
-      write (line, "(a,a,a,a,es10.3,a,es10.3,a,es10.3,a,es10.3,a)") trim(name), "  ", trim(dims), "  seconds best ", best, &
-         " mean ", mean, "  entries ", real(entries, dp), "  entries/s ", real(entries, dp)/max(best, tiny(1.0_dp)), " (at best)"
+      write (line, "(a,a,a,a,es10.3,a,es10.3,a,es10.3,a,es10.3,a,f8.4)") trim(name), "  ", trim(dims), "  seconds best ", best, &
+         " mean ", mean, "  entries ", real(entries, dp), "  entries/s ", real(entries, dp)/max(best, tiny(1.0_dp)), " (at best)  ns/entry ", &
+         1.0e9_dp*best/real(max(entries, 1_int64), dp)
       call global_logger%info(trim(line))
    end subroutine log_energy
 
@@ -88,11 +89,11 @@ program time_vblock_gemm
    !!     vmu       the (ov|ov) block of a unit: (3 o m) x (3 o m) x naux, A and B the same gathered rows (N, T)
    !!     square    one n x n x n DGEMM, the rate the others are read against
    !!     block triple  the routine's own `block_products` of one block triple of three distinct tiles and three distinct blocks:
-   !!               the real sequence of 36 bo strided batched products (six arrangements, six kinds, bo values of r3) on arrays
+   !!               the real sequence of 36 bo strided batched products (the two terms of U: three frames, six kinds, bo values of r2 or r1) on arrays
    !!               at their slot offsets, issued back to back and synced ONCE, so the launch overhead of small calls shows
    !!               (0.21 GFLOP per call at m 16, bo 4). m and bo are clipped to nv/3 and no/3 for the three distinct tiles
    !!     energy    the routine's own two energy kernels (`block_energy`) on synthetic Q and vmu of the sizes of that block
-   !!               triple: every one of the m^3 bo^3 cells reads 36 strided values of Q; seconds and entries per second
+   !!               triple: every one of the m^3 bo^3 cells reads 18 strided values of Q; seconds, entries per second and ns per entry
    !!   Run it directly on the device build, e.g. `CUDA_VISIBLE_DEVICES=1 VBLOCK_M=32 VBLOCK_BO=8 ./time_vblock_gemm`; on the
    !! host build it runs and the rates mean nothing.
    use pic_types, only: dp, int64
@@ -202,7 +203,7 @@ program time_vblock_gemm
    else
       call log_rate("block triple", to_string(probe%ngemm)//" batched products back to back (m "//to_string(probe%m)//", bo "// &
                     to_string(probe%bo)//"), one sync", probe%seconds_products, probe%flops_products)
-      call log_energy("energy", "m^3 bo^3 cells, 36 reads of Q each (m "//to_string(probe%m)//", bo "//to_string(probe%bo)//")", &
+      call log_energy("energy", "m^3 bo^3 cells, 18 reads of Q each (m "//to_string(probe%m)//", bo "//to_string(probe%bo)//")", &
                       probe%seconds_energy, probe%cells)
    end if
 
