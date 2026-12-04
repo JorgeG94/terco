@@ -52,7 +52,7 @@ rely exclusively on do concurrent to do the parallelization of the quartets.
 | **Multipoles** | full Cartesian tensors through the **octupole** — 3 + 9 + 27 components |
 | **Density fitting** | two- and three-centre Coulomb integrals |
 | **Kohn-Sham DFT** | LDA, GGA and meta-GGA (tau-dependent: r2SCAN, SCAN, TPSS, the Minnesota M05-M15 family, ...) functionals, global, range-separated and double hybrids and VV10, RKS and UKS; every kernel checked against libxc ([docs/functionals.md](docs/functionals.md)) |
-| **Correlation methods** | RI-MP2 and double-hybrid DFT energies; closed-shell **RI-CCSD** and **RI-CCSD(T)** energies (`--riccsd`, `--riccsd-t`): RHF reference, an analytic gradient for RI-CCSD (`--riccsd --grad`, one rank; none for (T)), one GPU or several with one MPI rank per GPU (the particle-particle ladder of every iteration and the (T) are shared over the ranks; W, the ring terms and DIIS run on the first), validated against PySCF's DF-CCSD(T); theory and limits in [docs/sphinx/theory.md](docs/sphinx/theory.md) |
+| **Correlation methods** | RI-MP2 and double-hybrid DFT energies; **RI-CCSD** and **RI-CCSD(T)** energies (`--riccsd`, `--riccsd-t`): a closed shell on an RHF reference, one GPU or several with one MPI rank per GPU (the particle-particle ladder of every iteration and the (T) are shared over the ranks; W, the ring terms and DIIS run on the first), or an open shell on a UHF reference on one GPU; an analytic gradient for the closed-shell RI-CCSD (`--riccsd --grad`, one rank; none for (T) or an open shell); validated against PySCF's DF-CCSD(T) and DF-UCCSD(T); theory and limits in [docs/sphinx/theory.md](docs/sphinx/theory.md) |
 | **Excited states** | closed-shell singlet TDA/CIS and full-RPA (TDHF, Casida) excitation energies, oscillator strengths and \|\|Y\|\|^2 (`--tddft`), and the analytic gradient of a chosen root with the exact grid response (`--tddft-root N --grad`), so excited-state geometry optimisation works with `--opt`; RHF or RKS with an LDA, GGA or global-hybrid functional, validated against pyscf's tdscf and its excited-state gradients and against finite differences; Fortran (`trc_tddft_run`), C ABI (`trc_run_tddft`) and CLI |
 | **Solvation** | C-PCM and IEF-PCM SCF energies (pyscf's SWIG cavity, term for term), RKS and UKS, any functional, CPU and GPU |
 | **Analytic gradients** | HF/UHF, LDA/GGA/meta-GGA/hybrid/range-separated KS-DFT with VV10, the `--df` fitted RHF/RKS gradient (spherical or Cartesian orbital and auxiliary bases), RHF + RI-MP2 (`--rimp2 --grad`) and double hybrids (`-f b2plyp --grad`: KS + c RI-MP2, b2plyp/b2gp-plyp/mpw2plyp), four-centre or `--df` reference, the latter with a density-fitted Z-vector; frozen core, Cartesian or spherical, restricted, one GPU; with C-PCM/IEF-PCM, the continuum's own analytic term (grad_qv + grad_nuc + grad_solver) on top of the SCF gradient; validated against pyscf, metalquicha's RI-MP2 references and finite differences; single GPU (a multi-GPU run computes the SCF gradient on rank 0 and warns); no RI-MP2 or double-hybrid gradient over an unrestricted or PCM reference |
@@ -69,7 +69,7 @@ Terco will read the qcshema basis set format so if you have those, you can use t
 
 **The code has not been tested on AMD or Intel GPUs**. This is future work, if anyone is happy to try.
 
-- **RI-CCSD(T)** is closed-shell RHF only, energies only, with no point-group symmetry (a named group is refused, `--symmetry on` runs in C1), no effective core potential, an aufbau reference, and a system size bounded by the memory of one GPU. See [docs/sphinx/theory.md](docs/sphinx/theory.md).
+- **RI-CCSD(T)** is Hartree-Fock only (RHF for a closed shell, UHF for an open shell, which runs on one rank), energies only, with no point-group symmetry (a named group is refused, `--symmetry on` runs in C1), no effective core potential, an aufbau reference, and a system size bounded by the memory of one GPU. See [docs/sphinx/theory.md](docs/sphinx/theory.md).
 - **g functions** need `TERCO_LMAX=4` and are for energies (range-separated
   hybrids included): the non-symmetric Fock build and gradients refuse a g
   basis, and the multipole integrals stop at d. An LMAX=4 build compiles for about 50 minutes.
@@ -252,6 +252,7 @@ terco oh.xyz -u 1 -f b3lyp                   # UKS doublet
 terco nh4.xyz -c 1                           # cation: SADQ guess by default
 terco water.xyz -b 6-31g --rimp2             # RHF + RI-MP2 (cc-pvdz-rifit)
 terco water.xyz -b cc-pvdz --riccsd-t        # RHF + RI-CCSD(T), core counted by element, cc-pvdz-rifit
+terco nh2.xyz -b cc-pvdz --uhf 1 --riccsd-t  # UHF + open-shell RI-CCSD(T) of a doublet
 terco water.xyz --json result.json           # also write a JSON summary
 terco water.xyz -f b3lyp --pcm cpcm --eps 78.3553   # in water, C-PCM
 terco --help

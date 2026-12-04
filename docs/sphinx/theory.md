@@ -205,7 +205,13 @@ two-electron integrals density fitted. The equations are those of PySCF's
 
 The limits, stated plainly:
 
-- **Closed shell only.** An unrestricted or open-shell reference is refused.
+- **Closed shell, or an open shell on UHF.** This page describes the
+  closed-shell solver. An unrestricted (UHF) reference, open-shell or not,
+  runs a separate open-shell solver, PySCF's `uccsd` and `uccsd_t` on the
+  same density fitting (the headers of `src/post_hf/ccsd/trc_uccsd_*.F90`),
+  checked against PySCF's DF-UCCSD(T) (`test/pyscf_refs/uccsd_ints_*.ref`);
+  it runs on one rank, needs canonical UHF orbitals, and refuses a frozen core
+  that leaves a spin without a correlated occupied orbital.
 - **Hartree-Fock reference only.** A Kohn-Sham reference is refused.
 - **Energies and, for CCSD, the nuclear gradient.** The gradient needs an
   exact-ERI RHF reference and one rank (no PCM, no density-fitted SCF); (T) has
