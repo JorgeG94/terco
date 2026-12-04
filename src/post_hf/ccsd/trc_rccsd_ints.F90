@@ -174,10 +174,10 @@ module trc_rccsd_ints
       character(len=200) :: vv_why = ""
       !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
       logical :: oo_mapped = .true.
-      !! the device copies of oooo, ooov, oovv (when the build mapped it) and ovov are present (`unmap_oo`, `map_oo`); the host
-      !! arrays are kept either way. A (T) routine that reads them on the device needs it true (`oo_check`); the store-fed
-      !! occupied-driven (T) reads none of them there and takes them off the device before it plans its scratch
-      logical :: oovv_dev = .false.  !! the build mapped oovv (a streamed build does not): `map_oo` maps it again only then
+      !! the device copies of oooo, ooov, oovv and ovov are all present (`unmap_oo`, `map_oo`; every build maps the four, the
+      !! streamed one maps oovv first and the others after the solve); the host arrays are kept either way. A (T) routine that
+      !! reads them on the device needs it true (`oo_check`); the store-fed occupied-driven (T) reads none of them there and
+      !! takes them off the device before it plans its scratch
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
       real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab)
@@ -363,7 +363,6 @@ contains
       call rccsd_vvstore_close(ints%vv_store)
       ints%vv_mapped = .true.
       ints%oo_mapped = .true.
-      ints%oovv_dev = .false.
       if (allocated(ints%eps_o)) then
          !$acc exit data delete(ints%eps_o)
          deallocate (ints%eps_o)
@@ -964,7 +963,6 @@ contains
          !$acc update self(ints%b_vv)
       end if
       ints%oo_mapped = .true.
-      ints%oovv_dev = .not. stream
       build_counter = build_counter + 1
       ints%stamp = build_counter
       ! A streamed build leaves b_vv on the host only: the driver maps it (`map_vv`) for the runs whose iterations read it
@@ -1032,27 +1030,29 @@ contains
       ints%oo_mapped = .false.
    end subroutine rccsd_ints_unmap_oo
 
-   subroutine rccsd_ints_map_oo(ints, ok)
-      !! The inverse of `unmap_oo`: oooo, ooov, ovov (and oovv when the build had it on the device) onto the device from the
-      !! host arrays (`enter data copyin`). Not mapped, `ok` false, when they do not fit in the free device memory; a no-op
+   subroutine rccsd_ints_map_oo(ints, ok, why)
+      !! The inverse of `unmap_oo`: oooo, ooov, oovv and ovov onto the device from the host arrays (`enter data copyin`). Not
+      !! mapped, `ok` false and `why` the reason (the bytes against the free device memory), when they do not fit; a no-op
       !! when they are mapped
       class(trc_rccsd_ints_t), intent(inout) :: ints
       logical, intent(out) :: ok
+      character(len=*), intent(out), optional :: why
 
-      type(error_t) :: why
+      type(error_t) :: fit
       integer(int64) :: bytes
 
       ok = .true.
+      if (present(why)) why = ""
       if (ints%oo_mapped .or. .not. allocated(ints%ovov)) return
-      bytes = 8_int64*(size(ints%oooo, kind=int64) + size(ints%ooov, kind=int64) + size(ints%ovov, kind=int64))
-      if (ints%oovv_dev) bytes = bytes + 8_int64*size(ints%oovv, kind=int64)
-      ok = device_memory_fits(why, "trc_rccsd_ints: (ij|kl), (ij|ka), (ij|ab) and (ia|jb) on the device (o "// &
+      bytes = 8_int64*(size(ints%oooo, kind=int64) + size(ints%ooov, kind=int64) + size(ints%ovov, kind=int64) + &
+                       size(ints%oovv, kind=int64))
+      ok = device_memory_fits(fit, "trc_rccsd_ints: (ij|kl), (ij|ka), (ij|ab) and (ia|jb) on the device (o "// &
                               to_string(ints%no)//", v "//to_string(ints%nv)//")", bytes)
-      if (.not. ok) return
-      !$acc enter data copyin(ints%oooo, ints%ooov, ints%ovov)
-      if (ints%oovv_dev) then
-         !$acc enter data copyin(ints%oovv)
+      if (.not. ok) then
+         if (present(why)) why = fit%get_message()
+         return
       end if
+      !$acc enter data copyin(ints%oooo, ints%ooov, ints%oovv, ints%ovov)
       ints%oo_mapped = .true.
    end subroutine rccsd_ints_map_oo
 
@@ -1066,8 +1066,8 @@ contains
 
       ok = ints%oo_mapped
       if (.not. ok) then
-         call status%set(ERROR_VALIDATION, trim(who)//": (ij|kl), (ij|ka) and (ia|jb) are not on the device: a store-fed (T) "// &
-                         "took them off it (unmap_oo); map_oo puts them back")
+         call status%set(ERROR_VALIDATION, trim(who)//": (ij|kl), (ij|ka), (ij|ab) and (ia|jb) are not on the device: a "// &
+                         "store-fed (T) took them off it (unmap_oo); map_oo puts them back")
       end if
    end function rccsd_ints_oo_check
 

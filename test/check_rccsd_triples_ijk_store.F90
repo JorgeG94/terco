@@ -152,6 +152,40 @@ contains
       if (allocated(ts%bk)) bytes = bytes + 8_int64*size(ts%bk, kind=int64)
    end function scratch_bytes
 
+   pure function pair_bytes(no, nv, nblock) result(bytes)
+      !! Bytes of pair blocks one run reads from the store, written down independently of the scratch's own loops: for each block
+      !! triple IB >= JB >= KB of blocks of `nblock` orbitals, the arrays tvb(K,J), tvb(K,I), tvb(I,J), tvb(J,I) each read the
+      !! v x v block of every (row orbital, column orbital) pair of their two blocks; tvb2(K,J) and tvb2(K,I) read none (they are
+      !! built from those of tvb(K,J) and tvb(K,I))
+      integer, intent(in) :: no, nv, nblock
+      integer(int64) :: bytes
+
+      integer :: nb, ib, jb, kb
+      integer(int64) :: pairs
+
+      nb = (no + nblock - 1)/nblock
+      pairs = 0_int64
+      do ib = 1, nb
+         do jb = 1, ib
+            do kb = 1, jb
+               pairs = pairs + int(bsize(kb, no, nblock), int64)*bsize(jb, no, nblock) + &
+                       int(bsize(kb, no, nblock), int64)*bsize(ib, no, nblock) + &
+                       int(bsize(ib, no, nblock), int64)*bsize(jb, no, nblock) + &
+                       int(bsize(jb, no, nblock), int64)*bsize(ib, no, nblock)
+            end do
+         end do
+      end do
+      bytes = 8_int64*nv*nv*pairs
+   end function pair_bytes
+
+   pure function bsize(b, no, nblock) result(n)
+      !! Orbitals of block `b` when the `no` are cut into blocks of `nblock`
+      integer, intent(in) :: b, no, nblock
+      integer :: n
+
+      n = min(b*nblock, no) - (b - 1)*nblock
+   end function bsize
+
    subroutine compute_molecule(im)
       integer, intent(in) :: im
 
@@ -213,7 +247,8 @@ contains
       nv = state%ints%nv
       comm = ensure_comm()
       slice = 8_int64*nv*nv*(nv + no)
-      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv + int(no, int64)*nv)
+      ! bytes per B^2 of a staged block: four sets of pair blocks, six B' arrays, six sets of ooov rows (8 bytes each)
+      unit = 8_int64*(4_int64*nv*nv + 6_int64*(nv + no)*nv + 6_int64*no*nv)
       call rccsd_t2store_open(store, comm, no, nv, reason)
       ok = len_trim(reason) == 0
       call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
@@ -259,7 +294,7 @@ contains
                call ts%init(state%ints, dfed)
                if (ts%status%has_error()) error stop "check_rccsd_triples_ijk_store: "//ts%status%get_message()
                shape_ok = shape_ok .and. ts%fed .and. .not. allocated(ts%tvb) .and. .not. allocated(ts%tvb2) .and. &
-                          ts%nstage == ts%nblock .and. size(ts%rawh, kind=int64) == int(nv, int64)**2*ts%nstage**2*6 .and. &
+                          ts%nstage == ts%nblock .and. size(ts%rawh, kind=int64) == int(nv, int64)**2*ts%nstage**2*4 .and. &
                           size(ts%sb, kind=int64) == int(nv + no, int64)*nv*ts%nstage**2*6
                plan = rccsd_triples_ijk_plan_bytes(no, nv, state%ints%naux, ts%ncap, ts%nslot, ts%nstage)
                plan_ok = plan_ok .and. ts%bytes == plan .and. scratch_bytes(ts) == plan .and. ts%bytes > 0
@@ -272,11 +307,12 @@ contains
                if (status%has_error()) error stop "check_rccsd_triples_ijk_store: "//status%get_message()
                nblock_seen = ts%nblock
                nstage_seen = ts%nstage
-               ! a slice built by GEMM reads its orbital's run, a copy build none; the pair blocks are the rest
-               reads = ts%ngemm_builds*8_int64*nv*nv*no
+               ! The bytes read from the store, from the sizes alone: a slice built by GEMM reads its orbital's run of t2 (nv^2 no
+               ! doubles), a copy build none; and every block triple reads the four distinct sets of pair blocks once
+               reads = ts%ngemm_builds*8_int64*nv*nv*no + pair_bytes(no, nv, ts%nblock)
                avoided = ts%ncopy_builds
-               reads_ok = reads_ok .and. ts%store_bytes >= reads .and. ts%reads_avoided == avoided .and. &
-                          mod(ts%store_bytes - reads, 8_int64*nv*nv) == 0 .and. .not. ts%store_failed
+               reads_ok = reads_ok .and. ts%store_bytes == reads .and. ts%reads_avoided == avoided .and. &
+                          ts%ngathers == ts%ngemm_builds + ts%ncopy_builds .and. .not. ts%store_failed
                if (isl == 2) reads_ok = reads_ok .and. ts%ncopy_builds == no
                call ts%release()
                worst_e = max(worst_e, abs(e_one_fed - e_one_res))

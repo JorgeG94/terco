@@ -25,10 +25,10 @@ module trc_rccsd_stream
 
    character(len=*), parameter :: RCCSD_STREAM_ENV = "TERCO_RCCSD_VV_STREAM"
    character(len=*), parameter :: RCCSD_SHARED_ENV = "TERCO_RCCSD_VV_SHARED"
+   !! the same words as the stream's, for the one host copy per node (`opts%vv_shared`, trc_rccsd_vvstore)
    character(len=*), parameter :: RCCSD_TSTORE_ENV = "TERCO_RCCSD_T_STORE"
    !! the same words again: on makes the occupied-driven (T) read t2 from the node's amplitude store (trc_rccsd_t2store); auto and
    !! unset are off
-   !! the same words as the stream's, for the one host copy per node (`opts%vv_shared`, trc_rccsd_vvstore)
    real(dp), parameter :: STREAM_FREE_FRACTION = 0.25_dp
 
    type :: trc_rccsd_stream_t

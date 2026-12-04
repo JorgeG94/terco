@@ -628,6 +628,13 @@ contains
       call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_off', ENV//'off', rc)
       call check(error, rc == 0 .and. .not. has_text('tstore_off', "store-fed route"), "TERCO_RCCSD_T_STORE=off took the route")
       if (allocated(error)) return
+      ! another (T) routine ignores the variable, with a log line, and runs
+      call terco_env(COMMON//' --frozen 1 --riccsd-t --cc-triples reference'//TIGHT, 'tstore_ign', ENV//'on', rc)
+      call check(error, rc == 0 .and. has_text('tstore_ign', "TERCO_RCCSD_T_STORE=on is ignored") .and. &
+                 .not. has_text('tstore_ign', "store-fed route"), &
+                 "TERCO_RCCSD_T_STORE=on with --cc-triples reference exited "//to_string(rc)// &
+                 " or did not log that it is ignored (case/tstore_ign.out)")
+      if (allocated(error)) return
       do k = 1, 3
          if (k <= 2) then
             call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_bad', ENV//trim(BAD(k)), rc)

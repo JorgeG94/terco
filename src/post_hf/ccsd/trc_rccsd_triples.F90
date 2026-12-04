@@ -72,7 +72,7 @@ module trc_rccsd_triples
    use pic_blas_interfaces, only: pic_gemm
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
-   use pic_mpi_lib, only: comm_t, comm_world, allreduce, MPI_MAX
+   use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, rccsd_t2store_open, rccsd_t2store_close, &
@@ -242,73 +242,64 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       type(trc_rccsd_triples_options_t) :: eff
-      character(len=MSG_LEN) :: message
 
       if (present(opts)) eff = opts
       call device_memory_set_cap(eff%device_free_cap)
-      call apply_t_store_env(state, eff, message)
-      if (len_trim(message) > 0) then
-         ! a bad word is a refusal on every rank alike (every rank reads the same environment)
-         call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(message))
-      else
-         call finish_run(state, status, eff)
-      end if
+      call finish_run(state, status, eff)
       call device_memory_set_cap(0_int64)
    end subroutine rccsd_triples_finish
 
-   subroutine apply_t_store_env(state, opts, message)
+   subroutine apply_t_store_env(state, opts, ranks, message)
       !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T) (`opts%device%store_fed`, and so the store build) for
-      !! a run that uses the ijk device routine; for another routine it is ignored with a log line. A run without a
-      !! communicator gets the world of this one process (the store is collective), unless the world has several ranks: then
-      !! the run is refused, as a mixed setting would hang. `message` is blank, or the reason (a value that is none of on,
-      !! off, auto; no communicator that can be used)
+      !! a run that uses the ijk device routine; for another routine it is ignored with a log line. The variable is read here,
+      !! where `ranks` is known, and a bad value is `message` (blank otherwise), which the caller folds into the reason it
+      !! agrees over the ranks: a rank that returned early on it would leave the others in a collective call. Without a
+      !! communicator the store-fed route is refused (`refusal_reason`): the store is collective, and pic-mpi's `comm_world`
+      !! would be a collective duplicate of the world that a caller without MPI cannot make. The log lines are rank 0's
       type(trc_rccsd_state_t), intent(in) :: state
       type(trc_rccsd_triples_options_t), intent(inout) :: opts
+      logical, intent(in) :: ranks
       character(len=*), intent(out) :: message
 
       integer :: mode
-      type(comm_t) :: world
+      logical :: speaks
 
       call rccsd_stream_tstore_from_env(mode, message)
       if (len_trim(message) > 0 .or. mode /= 1) return
+      speaks = .true.
+      if (ranks) speaks = opts%comm%rank() == 0
       if (.not. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)) then
-         call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on is ignored: the (T) routine is "// &
-                                 "not the occupied-driven device one")
+         if (speaks) then
+            call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on is ignored: the (T) routine is "// &
+                                    "not the occupied-driven device one")
+         end if
          return
       end if
       if (state%result%refused .or. .not. state%result%converged) return
       opts%device%store_fed = .true.
-      if (.not. opts%has_comm) then
-         world = comm_world()
-         if (world%size() /= 1) then
-            message = RCCSD_TSTORE_ENV//"=on needs the run's communicator (trc_set_comm) over "//to_string(world%size())// &
-                      " ranks"
-            return
-         end if
-         opts%comm = world
-         opts%has_comm = .true.
+      if (speaks .and. opts%has_comm) then
+         call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the occupied-driven (T) reads t2 from the node's "// &
+                                 "amplitude store (store-fed route)")
       end if
-      call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the occupied-driven (T) reads t2 from the node's "// &
-                              "amplitude store (store-fed route)")
    end subroutine apply_t_store_env
 
    subroutine finish_run(state, status, opts)
       !! The body of `rccsd_triples_finish`, which sets and clears the test hook's cap around it
       type(trc_rccsd_state_t), intent(inout) :: state
       type(error_t), intent(out) :: status
-      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      type(trc_rccsd_triples_options_t), intent(inout) :: opts
 
-      character(len=MSG_LEN) :: reason
+      character(len=MSG_LEN) :: reason, env_reason
       logical :: ranks, failed, anyone, mapped, mixed
       integer(int64) :: hook
       type(trc_rccsd_t2store_t) :: t2store
 
       ranks = .false.
-      if (present(opts)) then
-         if (opts%has_comm) ranks = opts%comm%size() > 1
-      end if
+      if (opts%has_comm) ranks = opts%comm%size() > 1
+      call apply_t_store_env(state, opts, ranks, env_reason)
       call refusal_reason(state, opts, ranks, reason)
-      if (ranks .and. present(opts)) then
+      if (len_trim(env_reason) > 0) reason = "trc_rccsd_triples: "//trim(env_reason)
+      if (ranks) then
          ! the store option is collective: one rank with it and another without would leave the first in a collective call
          call t2_option_mixed(opts, mixed)
          if (mixed .and. len_trim(reason) == 0) then
@@ -324,14 +315,19 @@ contains
          call status%set(ERROR_VALIDATION, trim(reason))
          return
       end if
+      if (store_fed_route(opts)) then
+         ! the route reads none of oooo, ooov, oovv, ovov on the device: they go off it before anything else is mapped or planned,
+         ! so that the check of (vv|P) below and the planner see the memory (more integral slices). Local, no MPI call; a later
+         ! resident (T) maps them again
+         call state%ints%unmap_oo()
+      end if
       ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
       ! whole array on the device (ijk, and the virtual-triple one): after a check of the host memory, agreed over the ranks,
       ! and a refusal that names the bytes. The host reference reads the window itself (`ints%fill_ovvv`) and so does the
       ! virtual-tiled routine, which streams what it needs from it: no private copy and no mapping for that one.
       if (state%ints%vv_store%is_open() .and. use_device(opts) .and. .not. vtile_routine(opts)) then
          reason = ""
-         hook = 0_int64
-         if (present(opts)) hook = opts%host_avail_cap
+         hook = opts%host_avail_cap
          call state%ints%unshare(reason, hook)
          failed = len_trim(reason) > 0
          anyone = failed
@@ -343,25 +339,30 @@ contains
          call state%ints%map_vv(mapped)
       end if
       state%result%t2_store_bytes = 0_int64
-      if (present(opts)) then
-         if (opts%t2_store .or. opts%device%store_fed) then
-            call t2store_build(state, opts, t2store, reason)
-            failed = len_trim(reason) > 0
-            anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
-            if (anyone) then
-               call rccsd_t2store_close(t2store)
-               call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
-               return
-            end if
-            state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
+      if (opts%t2_store .or. opts%device%store_fed) then
+         call t2store_build(state, opts, t2store, reason)
+         failed = len_trim(reason) > 0
+         anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
+         if (anyone) then
+            call rccsd_t2store_close(t2store)
+            call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
+            return
          end if
+         state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
       end if
-      if (store_fed_route(opts)) then
-         ! the route reads none of oooo, ooov, oovv, ovov on the device: they go off it before the scratch is planned, so that the
-         ! planner sees the memory (more integral slices). Local, no MPI call; a later resident (T) maps them again
-         call state%ints%unmap_oo()
-      else if (use_device(opts) .and. .not. state%ints%oo_mapped) then
-         call state%ints%map_oo(mapped)   ! a refusal (they do not fit) is the device routine's, which names unmap_oo
+      if (use_device(opts) .and. .not. store_fed_route(opts)) then
+         ! a resident routine reads oooo, ooov, oovv and ovov on the device: back on it if a store-fed (T) took them off. A rank
+         ! that cannot map them says why, and the agreement is made on every rank, mapped or not, so that no rank is left in it
+         reason = ""
+         if (.not. state%ints%oo_mapped) call state%ints%map_oo(mapped, reason)
+         failed = len_trim(reason) > 0
+         anyone = failed
+         if (ranks) anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
+         if (anyone) then
+            call rccsd_t2store_close(t2store)
+            call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
+            return
+         end if
       end if
       call finish_compute(state, status, opts, ranks, t2store)
       call rccsd_t2store_close(t2store)
@@ -504,7 +505,8 @@ contains
          end if
       end if
       if ((opts%t2_store .or. opts%device%store_fed) .and. .not. opts%has_comm) then
-         reason = "trc_rccsd_triples: t2_store needs the communicator (has_comm): the store is collective"
+         reason = "trc_rccsd_triples: the amplitude store (t2_store, the store-fed route, "//RCCSD_TSTORE_ENV//"=on) needs the "// &
+                  "run's communicator (has_comm; trc_set_comm from the C API): the store is collective"
          return
       end if
       if ((opts%t2_store .or. opts%device%store_fed) .and. .not. allocated(state%amps%t2)) then

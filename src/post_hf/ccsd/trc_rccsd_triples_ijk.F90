@@ -146,19 +146,21 @@
 ! naux = 705, S = 40, T = 4: 484 MB + 6401 MB + 1787 MB + 7 MB + 3 MB + 1.5 MB = 8685 MB (logged as the device scratch).
 !
 ! STORE-FED ROUTE (`opts%store_fed`, with the open amplitude store of trc_rccsd_t2store passed to the run; internal). None
-! of tvb, tvb2, `amps%t2` and `ints%ovov` is on the device: what the triples need is read per block from the node's host
-! copy of t2 and from the factors. Three things used them:
+! of tvb, tvb2, oooo, ooov, oovv and ovov is read on the device (`amps%t2` is mapped but unread): what the triples need is
+! read per block from the node's host copy of t2, the host copy of ooov and the factors. Three things used them:
 !   - B'. tvb(f,w,a,b) = t2(b,a,w,f) (rows nv + m: -ooov(a,m,b,w)) and tvb2(f,w,a,b) = tvb(f,w,b,a) = t2(a,b,w,f) are, in
 !     their t2 rows, the TRANSPOSE (w,f) -> (f,w) of the pair block t2(o3,o2,:,:) that the store holds contiguous, with
 !     (o3,o2) = (b,a) for tvb and (a,b) for tvb2. For a block triple (IB,JB,KB), cut to `nstage` orbitals, the six arrays the
 !     products read are staged: tvb(K,J) tvb(K,I) tvb(I,J) tvb(J,I) tvb2(K,J) tvb2(K,I) (first index fastest, so a run of
-!     consecutive k is contiguous as before). `stage_block` reads their pair blocks from the store into one host array and
-!     the ooov rows they append from the HOST copy of ooov (`stage_ooov`: B^2 no nv doubles per array), sends both to the
-!     device (`update device`, the pair's own na x nb column blocks only) and `kernel_build_sb` transposes and appends there.
-!     So none of oooo, ooov, oovv, ovov is read on the device: `rccsd_triples_finish` takes them off it (`ints%unmap_oo`) before
-!     the scratch is planned and puts them back for a resident routine (`map_oo`).
-!     `nstage` (so the block size of the loop, min(that of the slice cache, nstage)) is the largest B with the six arrays
-!     and their raw blocks, 48 B^2 (nv^2 + (nv + no) nv) bytes, within `stage_bytes` (2 GiB by default).
+!     consecutive k is contiguous as before). tvb2(a,b) is tvb(b,a), so the t2 rows of the last two are those of the first two
+!     with the transpose undone (t2(a,b,w,f) = t2(b,a,f,w)): `stage_block` reads the four distinct sets of pair blocks from the
+!     store into one host array, and the ooov rows the six arrays append from the HOST copy of ooov (`stage_ooov`: B^2 no nv
+!     doubles per array), sends both to the device (`update device`, the pair's own na x nb column blocks only) and
+!     `kernel_build_sb` builds the six there. So none of oooo, ooov, oovv, ovov is read on the device:
+!     `rccsd_triples_finish` takes them off it (`ints%unmap_oo`) before the scratch is planned and puts them back for a
+!     resident routine (`map_oo`).
+!     `nstage` (so the block size of the loop, min(that of the slice cache, nstage)) is the largest B with the staged pair
+!     blocks, B' arrays and ooov rows, 8 B^2 (4 nv^2 + 6 (nv + no) nv + 6 no nv) bytes, within `stage_bytes` (2 GiB by default).
 !   - the t2 columns of a slice, A'((x,y), nv+m) = t2(m,o,y,x): the pairs (m,o) of one o are consecutive columns of the
 !     store, so `stage_orbital` reads t2(:,o,:,:) as one run and `kernel_gather_slice_t2s` builds the columns from it.
 !   - V: ovov(i,p,j,q) = sum_P b_ov(i,p;P) b_ov(j,q;P) is one GEMM of the gathered rows of two orbitals (`fed_vm`), three
@@ -199,6 +201,9 @@ module trc_rccsd_triples_ijk
    public :: rccsd_triples_ijk_stage_host_bytes
 
    integer, parameter :: NSTAGED = 6  !! staged B' arrays of the store-fed route (module header)
+   integer, parameter :: NRAW = 4
+   !! sets of pair blocks read from the store per block triple: the arrays 5 and 6 are the transposes of 1 and 2 (tvb2(a,b) =
+   !! tvb(b,a)), built on the device from the same raw blocks
    integer(int64), parameter :: DEFAULT_BUDGET = 2147483648_int64  !! bytes of the Q tile when `budget_bytes` is 0
    integer(int64), parameter :: DEFAULT_STAGE_BYTES = 2147483648_int64  !! bytes of the staged B' blocks when `stage_bytes` is 0
    integer(int64), parameter :: DEFAULT_SLICE_BYTES = 17179869184_int64
@@ -262,7 +267,8 @@ module trc_rccsd_triples_ijk
       integer, allocatable :: amap(:, :)
       !! per triple of the tile: for U1..U3 the array that holds it, then 1 (0 for a skipped i = j = k triple), 4 x ncap
       logical :: diagonal = .false.      !! compute the i = j = k triples (`diagonal_triples`)
-      logical :: fed = .false.           !! STORE-FED route (module header): no tvb, tvb2, `amps%t2` or `ints%ovov` on the device
+      logical :: fed = .false.
+      !! STORE-FED route (module header): no tvb or tvb2, and none of `amps%t2`, `ints%oooo`, `ooov`, `oovv`, `ovov` is read
       integer :: nstage = 0              !! store-fed: orbitals per block of staged B' (the loop's blocks are cut to it)
       integer :: sfirst(2, NSTAGED) = 0  !! store-fed: first row and column orbital of each staged array, this block triple
       integer :: snum(2, NSTAGED) = 0    !! store-fed: their counts
@@ -270,7 +276,7 @@ module trc_rccsd_triples_ijk
       integer(int64) :: reads_avoided = 0  !! store-fed: slice builds that copied the t2 columns of the other layout, not the store
       real(dp) :: seconds_stage = 0.0_dp  !! store-fed: seconds of host gather and `update device` in the last run
       logical :: store_failed = .false.  !! store-fed: a read of the store was refused (the run is then a refusal)
-      real(dp), allocatable :: rawh(:)   !! store-fed: six staged sets of pair blocks t2(o3, o2, :, :), (nv^2, nstage, nstage, 6)
+      real(dp), allocatable :: rawh(:)   !! store-fed: four staged sets of pair blocks t2(o3, o2, :, :), (nv^2, nstage, nstage, 4)
       real(dp), allocatable :: sb(:)     !! store-fed: the six B' arrays built from them and ooov, (nv + no, nv, nstage, nstage, 6)
       real(dp), allocatable :: rawo(:)   !! store-fed: t2(:, o, :, :) of one orbital for the slice being built, (nv^2, no)
       real(dp), allocatable :: og(:)     !! store-fed: the ooov rows of the six staged arrays, og(al, m, bl, w), (nstage^2 no nv, 6)
@@ -295,7 +301,8 @@ contains
 
    pure function rccsd_triples_ijk_stage_block(no, nv, stage_bytes) result(nstage)
       !! The orbitals per staged block the store-fed route's `stage_bytes` (0: 2 GiB) allows, before the slice cache cuts it:
-      !! the largest B with 48 B^2 (nv^2 + (nv + no) nv) bytes of staged pair blocks and B' arrays within the budget, 1 to no
+      !! the largest B with 8 B^2 (4 nv^2 + 6 (nv + no) nv + 6 no nv) bytes of staged pair blocks, B' arrays and ooov rows within
+      !! the budget, 1 to no
       integer, intent(in) :: no, nv
       integer(int64), intent(in) :: stage_bytes
       integer :: nstage
@@ -304,14 +311,14 @@ contains
 
       stage = stage_bytes
       if (stage <= 0) stage = DEFAULT_STAGE_BYTES
-      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv + int(no, int64)*nv)
+      unit = 8_int64*(int(NRAW, int64)*nv*nv + int(NSTAGED, int64)*(int(nv + no, int64)*nv + int(no, int64)*nv))
       nstage = int(max(1_int64, min(int(no, int64), int(sqrt(real(stage, dp)/real(unit, dp)), int64))))
    end function rccsd_triples_ijk_stage_block
 
    pure function rccsd_triples_ijk_stage_host_bytes(no, nv, stage_bytes) result(bytes)
-      !! The host bytes the store-fed scratch writes and reads at most: the six staged sets of pair blocks (B^2 nv^2 doubles
-      !! each, B the largest staged block) and the orbital run of a slice (nv^2 no). The device arrays' host mirrors are
-      !! allocated but never touched. What a caller adds to `extra` of `rccsd_t2store_open`
+      !! The host bytes the store-fed scratch writes and reads at most: the four staged sets of pair blocks (B^2 nv^2 doubles
+      !! each, B the largest staged block), the six sets of ooov rows (B^2 no nv each) and the orbital run of a slice (nv^2 no).
+      !! The device arrays' host mirrors are allocated but never touched. What a caller adds to `extra` of `rccsd_t2store_open`
       integer, intent(in) :: no, nv
       integer(int64), intent(in) :: stage_bytes
       integer(int64) :: bytes
@@ -319,14 +326,14 @@ contains
       integer(int64) :: b
 
       b = rccsd_triples_ijk_stage_block(no, nv, stage_bytes)
-      bytes = 8_int64*(int(NSTAGED, int64)*b*b*nv*nv + int(nv, int64)*nv*no + int(NSTAGED, int64)*b*b*no*nv)
+      bytes = 8_int64*(int(NRAW, int64)*b*b*nv*nv + int(nv, int64)*nv*no + int(NSTAGED, int64)*b*b*no*nv)
    end function rccsd_triples_ijk_stage_host_bytes
 
    pure function rccsd_triples_ijk_plan_bytes(no, nv, naux, ncap, nslot, nstage) result(bytes)
       !! Device bytes of the scratch, which `init` maps (and the same bytes again as the host mirrors the arrays are allocated
       !! with): `nslot` slices, a tile of `ncap` triples, and either the resident repacks tvb and tvb2 (`nstage` = 0) or, store-fed
-      !! (`nstage` > 0), the staged pair blocks and B' arrays of blocks of `nstage` orbitals (six of each), one orbital's t2 and
-      !! three rows of b_ov, instead of them
+      !! (`nstage` > 0), the staged pair blocks (four sets), B' arrays and ooov rows (six of each) of blocks of `nstage`
+      !! orbitals, one orbital's t2 and three rows of b_ov, instead of them
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: ncap
       integer, intent(in) :: nslot, nstage
@@ -345,7 +352,7 @@ contains
       if (nstage == 0) then
          bytes = bytes + 8_int64*2_int64*kk*v*n*n
       else
-         bytes = bytes + 8_int64*(6_int64*b2*(v2 + kk*v + n*v) + v2*n + 3_int64*v*naux)
+         bytes = bytes + 8_int64*(b2*(int(NRAW, int64)*v2 + int(NSTAGED, int64)*(kk*v + n*v)) + v2*n + 3_int64*v*naux)
       end if
    end function rccsd_triples_ijk_plan_bytes
 
@@ -421,7 +428,8 @@ contains
       this%nstage = 0
       nst = 0
       if (this%fed) then
-         ! blocks of B orbitals: six staged pair-block sets (nv^2 each) and six B' arrays ((nv + no) nv each) of B^2 columns
+         ! blocks of B orbitals: four staged pair-block sets (nv^2 each), six B' arrays ((nv + no) nv each) and six sets of ooov
+         ! rows (no nv each) of B^2 columns
          nst = rccsd_triples_ijk_stage_block(ints%no, ints%nv, opts%stage_bytes)
       end if
       ! The slice cache takes what the rest of the plan leaves, and its size cuts the loop's blocks (nslot / 4), which cut the
@@ -446,7 +454,7 @@ contains
       end if
       ierr = 0
       if (this%fed) then
-         allocate (this%rawh(nv*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
+         allocate (this%rawh(nv*nv*this%nstage*this%nstage*NRAW), stat=ierr)
          if (ierr == 0) allocate (this%sb((nv + no)*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
          if (ierr == 0) allocate (this%rawo(nv*nv*no), stat=ierr)
          if (ierr == 0) allocate (this%og(no*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
@@ -1227,11 +1235,12 @@ contains
    end function cache_slot
 
    subroutine stage_block(ints, ts, la, ib, jb, kb, store)
-      !! STORE-FED route, once per block triple (ib,jb,kb): the six sets of ordered pair blocks the block triple's B' need are read
+      !! STORE-FED route, once per block triple (ib,jb,kb): the four sets of ordered pair blocks the block triple's B' need are read
       !! from the store into the host staging array and sent to the device, and built there into the six B' arrays
-      !! (nv + no, nv, B, B): the t2 rows are the pair block transposed, the ooov rows come from the device `ints%ooov`.
+      !! (nv + no, nv, B, B): the t2 rows are the pair block transposed, the ooov rows come from the HOST `ints%ooov`.
       !! With IB, JB, KB the orbital ranges: 1 tvb(K,J), 2 tvb(K,I), 3 tvb(I,J), 4 tvb(J,I), 5 tvb2(K,J), 6 tvb2(K,I), where
-      !! tvb(a,b) = [t2(b,a,w,f) ; -ooov(a,m,b,w)] and tvb2(a,b) = tvb(b,a) = [t2(a,b,w,f) ; -ooov(b,m,a,w)]
+      !! tvb(a,b) = [t2(b,a,w,f) ; -ooov(a,m,b,w)] and tvb2(a,b) = tvb(b,a) = [t2(a,b,w,f) ; -ooov(b,m,a,w)]. The t2 rows of 5
+      !! and 6 are those of 1 and 2 without the transpose (t2(a,b,w,f) = t2(b,a,f,w)): each pair block is read once
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
@@ -1241,7 +1250,7 @@ contains
       type(timer_type) :: clock
       integer :: bx(NSTAGED), by(NSTAGED)
       integer :: c, al, bl, a, b, o3, o2, nv, no, nb
-      integer(int64) :: p0, q0, nraw, nsb, nog
+      integer(int64) :: p0, q0, rawsz, nsb, nog, raw0
       logical :: ok
 
       nv = ts%nv
@@ -1249,7 +1258,7 @@ contains
       nb = ts%nstage
       bx = [kb, kb, ib, jb, kb, kb]
       by = [jb, ib, jb, ib, jb, ib]
-      nraw = int(nv, int64)*nv*nb*nb
+      rawsz = int(nv, int64)*nv*nb*nb
       nsb = int(nv + no, int64)*nv*nb*nb
       nog = int(no, int64)*nv*nb*nb
       do c = 1, NSTAGED
@@ -1261,27 +1270,24 @@ contains
       call la%sync()
       call clock%start()
       do c = 1, NSTAGED
-         do bl = 1, ts%snum(2, c)
-            do al = 1, ts%snum(1, c)
-               a = ts%sfirst(1, c) + al - 1
-               b = ts%sfirst(2, c) + bl - 1
-               ! tvb(a,b) holds the block of t2(o3 = b, o2 = a), tvb2(a,b) that of t2(o3 = a, o2 = b)
-               if (c <= 4) then
+         if (c <= NRAW) then
+            do bl = 1, ts%snum(2, c)
+               do al = 1, ts%snum(1, c)
+                  a = ts%sfirst(1, c) + al - 1
+                  b = ts%sfirst(2, c) + bl - 1
+                  ! tvb(a,b) holds the block of t2(o3 = b, o2 = a)
                   o3 = b
                   o2 = a
-               else
-                  o3 = a
-                  o2 = b
-               end if
-               p0 = 1_int64 + nraw*(c - 1) + int(nv, int64)*nv*((al - 1) + int(ts%snum(1, c), int64)*(bl - 1))
-               call stage_pair(ts, store, o3, o2, ts%rawh(p0:p0 + int(nv, int64)*nv - 1), ok)
-               if (.not. ok) ts%store_failed = .true.
+                  p0 = 1_int64 + rawsz*(c - 1) + int(nv, int64)*nv*((al - 1) + int(ts%snum(1, c), int64)*(bl - 1))
+                  call stage_pair(ts, store, o3, o2, ts%rawh(p0:p0 + int(nv, int64)*nv - 1), ok)
+                  if (.not. ok) ts%store_failed = .true.
+               end do
             end do
-         end do
-         ! only the pair blocks of this block triple go to the device: the first snum(1,c) snum(2,c) of the array of c
-         p0 = 1_int64 + nraw*(c - 1)
-         q0 = p0 + int(nv, int64)*nv*ts%snum(1, c)*ts%snum(2, c) - 1
-         !$acc update device(ts%rawh(p0:q0))
+            ! only the pair blocks of this block triple go to the device: the first snum(1,c) snum(2,c) of the array of c
+            p0 = 1_int64 + rawsz*(c - 1)
+            q0 = p0 + int(nv, int64)*nv*ts%snum(1, c)*ts%snum(2, c) - 1
+            !$acc update device(ts%rawh(p0:q0))
+         end if
          ! the ooov rows of the same arrays, og(al, m, bl, w), from the HOST copy (the device one may be off the device)
          call stage_ooov(ints, ts, c)
          p0 = 1_int64 + nog*(c - 1)
@@ -1292,7 +1298,9 @@ contains
       ts%seconds_stage = ts%seconds_stage + clock%get_elapsed_time()
       call clock%start()
       do c = 1, NSTAGED
-         call kernel_build_sb(no, nv, ts%snum(1, c), ts%snum(2, c), ts%rawh(1_int64 + nraw*(c - 1)), ts%og(1_int64 + nog*(c - 1)), &
+         ! 5 and 6 take the raw blocks of 1 and 2 (the same orbital ranges), untransposed
+         raw0 = 1_int64 + rawsz*(mod(c - 1, NRAW))
+         call kernel_build_sb(no, nv, ts%snum(1, c), ts%snum(2, c), c > NRAW, ts%rawh(raw0), ts%og(1_int64 + nog*(c - 1)), &
                               ts%sb(1_int64 + nsb*(c - 1)))
       end do
       call la%sync()
@@ -1548,10 +1556,12 @@ contains
       end do
    end subroutine kernel_gather_slice_t2
 
-   subroutine kernel_build_sb(no, nv, na, nb, raw, og, sb)
+   subroutine kernel_build_sb(no, nv, na, nb, same, raw, og, sb)
       !! One staged B' array, (nv + no, nv, na, nb) (only the column blocks of this block pair): sb(r,w,al,bl) = raw(w + nv (r-1),
-      !! al, bl) for r <= nv, else -og(al, m, bl, w), m = r - nv (the staged ooov rows, `stage_ooov`)
+      !! al, bl) for r <= nv, or raw(r + nv (w-1), al, bl) when `same` (the pair block of the transposed array), else
+      !! -og(al, m, bl, w), m = r - nv (the staged ooov rows, `stage_ooov`)
       integer, intent(in) :: no, nv, na, nb
+      logical, intent(in) :: same
       real(dp), intent(in) :: raw(int(nv, int64)*nv*na*nb)
       real(dp), intent(in) :: og(int(no, int64)*nv*na*nb)
       real(dp), intent(out) :: sb(int(nv + no, int64)*nv*na*nb)
@@ -1559,7 +1569,7 @@ contains
 
       n = int(nv + no, int64)*nv*na*nb
       do concurrent(t=1:n)
-         sb(t) = sb_item(TRC_DC_INDEX(t), no, nv, na, nb, raw, og)
+         sb(t) = sb_item(TRC_DC_INDEX(t), no, nv, na, nb, same, raw, og)
       end do
    end subroutine kernel_build_sb
 
@@ -1772,11 +1782,12 @@ contains
       v = t2(m + int(no, int64)*(o - 1) + int(no, int64)*no*(w - 1) + int(no, int64)*no*nv*(u - 1))
    end function slice_t2_item
 
-   pure function sb_item(t, no, nv, na, nb, raw, og) result(v)
+   pure function sb_item(t, no, nv, na, nb, same, raw, og) result(v)
       !! Element t of a staged B' array (nv + no, nv, na, nb), see `kernel_build_sb`
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv, na, nb
+      logical, intent(in) :: same
       real(dp), intent(in) :: raw(int(nv, int64)*nv*na*nb)
       real(dp), intent(in) :: og(int(no, int64)*nv*na*nb)
       real(dp) :: v
@@ -1784,7 +1795,11 @@ contains
 
       call split4(t, nv + no, nv, na, r, w, al, bl)
       if (r <= nv) then
-         v = raw(w + int(nv, int64)*(r - 1) + int(nv, int64)*nv*((al - 1) + int(na, int64)*(bl - 1)))
+         if (same) then
+            v = raw(r + int(nv, int64)*(w - 1) + int(nv, int64)*nv*((al - 1) + int(na, int64)*(bl - 1)))
+         else
+            v = raw(w + int(nv, int64)*(r - 1) + int(nv, int64)*nv*((al - 1) + int(na, int64)*(bl - 1)))
+         end if
       else
          m = r - nv
          v = -og(al + int(na, int64)*((m - 1) + int(no, int64)*((bl - 1) + int(nb, int64)*(w - 1))))
