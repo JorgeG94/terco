@@ -866,10 +866,11 @@ contains
       !! Flops of one `rccsd_w_wring_rows` for a slab of `ncol` columns, 2 m n k of each GEMM (kernels not counted):
       !!   Wvovo stage  O1, naux of (o, o, v)               2 o^2 v naux
       !!                O1 b_vv^T (o^2, v na, naux)          2 o^2 v na naux
-      !!                ooov t1, v of (o^2, na, o)           2 o^3 v na
+      !!                Z of b_ov t1, naux of (v, na, o)     2 o v na naux
+      !!                b_oo Z^T (o^2, v na, naux)           2 o^2 v na naux      (the ooov t1 product, 2 o^3 v na)
       !!   Wvoov stage  N1a, naux of (na, o, v)              2 na o v naux
+      !!                Z2 = t1 b_oo, naux of (na, o, o)     2 o^2 na naux        (the ooov t1 product, 2 o^3 v na)
       !!                b_ov N1a^T (o v, na o, naux)         2 o^2 v na naux
-      !!                ooov t1, o of (o v, na, o)           2 o^3 v na
       !!   amplitudes   two (o v, o na, o v) GEMMs           4 o^3 v^2 na
       !!   (ov|ov)      the exchange panel (lc|kd) b_ov b_ov^T of every batch of d, for L and again for a2: 4 o^2 v^2 naux,
       !!                the direct 2 (kc|ld) of L as b_ov (b_ov^T b1): 2 o^2 v na naux + 2 o^2 v na naux
@@ -877,9 +878,9 @@ contains
       integer(int64) :: flops
 
       flops = rccsd_steps_gemm_flops(no, no, nv, naux) + rccsd_steps_gemm_flops(no*no, nv*ncol, naux) + &
-              rccsd_steps_gemm_flops(no*no, ncol, no, nv) + &
+              rccsd_steps_gemm_flops(nv, ncol, no, naux) + rccsd_steps_gemm_flops(no*no, nv*ncol, naux) + &
               rccsd_steps_gemm_flops(ncol, no, nv, naux) + rccsd_steps_gemm_flops(no*nv, ncol*no, naux) + &
-              rccsd_steps_gemm_flops(no*nv, ncol, no, no) + &
+              rccsd_steps_gemm_flops(ncol, no, no, naux) + &
               2_int64*rccsd_steps_gemm_flops(no*nv, no*ncol, no*nv) + &
               2_int64*rccsd_steps_gemm_flops(no*nv, no*nv, naux) + &
               rccsd_steps_gemm_flops(naux, no*ncol, no*nv) + rccsd_steps_gemm_flops(no*nv, no*ncol, naux)
@@ -946,7 +947,7 @@ contains
       integer(int64) :: nf1, nr, np1, np2
 
       ok = .false.
-      if (.not. allocated(ints%oovv) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. &
+      if (.not. allocated(ints%oovv) .or. .not. allocated(ints%b_oo) .or. .not. allocated(ints%ovov) .or. &
           .not. allocated(ints%b_ov) .or. (.not. have_rows .and. .not. ints%has_vv())) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the integral blocks are not built")
          return
@@ -965,7 +966,7 @@ contains
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: (no, nv) differ between integrals and amplitudes")
          return
       end if
-      if (size(ints%ooov, kind=int64) /= elements(no, no, no, nv) .or. &
+      if (size(ints%b_oo, kind=int64) /= elements(no, no, ints%naux, 1) .or. &
           size(ints%oovv, kind=int64) /= elements(no, no, nv, merge(ints%own%ncol, nv, ints%own_cols)) .or. &
           size(ints%ovov, kind=int64) /= elements(no, no, nv, merge(ints%own%ncol, nv, ints%own_cols)) .or. &
           size(ints%b_ov, kind=int64) /= elements(no, nv, ints%naux, 1) .or. &
@@ -1014,7 +1015,10 @@ contains
       !! wk%r(k,i,c,a) = sum_d (kd|ca) t1(i,d) - sum_l ooov(k,i,l,c) t1(l,a) for the local rows a: the vovo stage of the
       !! virtuals of the slab (the (a,c) of `stage_vovo`, with b_vv(a,c) = b_vv(c,a), so the columns c + v (a-1) are contiguous).
       !! With `rows` (v nc by naux, the slab's raw rows) the column block of a run is a section of it, at column col0 of the
-      !! slab, and b_vv is not read.
+      !! slab, and b_vv is not read. ooov is not read either: sum_l ooov(k,i,l,c) t1(l,a) = sum_P b_oo(ki,P) Z(c,a;P),
+      !! Z(c,a;P) = sum_l b_ov(l,c;P) t1(l,a), formed for a chunk of P at a time in `wk%f1` (free once O1 has been used; a chunk
+      !! is as many P as f1 holds Z columns of the run) and subtracted by one GEMM per chunk: 2 o v na naux + 2 o^2 v na naux
+      !! flops where the ooov product was 2 o^3 v na.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
@@ -1023,7 +1027,8 @@ contains
       real(dp), intent(in), optional :: rows(ints%nv*sl%ncol, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
-      integer :: no, nv, no2, naux, k, nc, nrun
+      integer :: no, nv, no2, naux, k, nc, nrun, p0, np, pc
+      integer(int64) :: nz
       integer :: vfirst(2), vcount(2), col0(2)
 
       call sl%merged(nrun, vfirst, vcount, col0)
@@ -1044,17 +1049,28 @@ contains
             call la%gemm("N", "T", no2, nv*vcount(k), naux, 1.0_dp, wk%f1, no2, ints%b_vv(1 + nv*(vfirst(k) - 1), 1), nv*nv, &
                          0.0_dp, wk%r(1 + no2*nv*col0(k)), no2)
          end if
-         ! - sum_l ooov(k,i,l,c) t1(l,a), a batch over c into the columns (c, a) of r
-         shape = trc_gemm_batch(no2, vcount(k), no, nv, lda=no2, ldb=no, ldc=no2*nv, &
-                                sa=int(no2, int64)*no, sb=0_int64, sc=int(no2, int64), transa="N", transb="N")
-         call la%gemm_batched(shape, ints%ooov, amps%t1(1, vfirst(k)), wk%r(1 + no2*nv*col0(k)), -1.0_dp, 1.0_dp)
+      end do
+      ! - sum_P b_oo(ki,P) Z(c,a;P), the columns (c, a) of r; O1 is dead, so f1 holds Z
+      do k = 1, nrun
+         nz = int(nv, int64)*vcount(k)
+         pc = int(max(1_int64, min(int(naux, int64), size(wk%f1, kind=int64)/nz)))
+         do p0 = 1, naux, pc
+            np = min(pc, naux - p0 + 1)
+            shape = trc_gemm_batch(nv, vcount(k), no, np, lda=no, ldb=no, ldc=nv, &
+                                   sa=int(no, int64)*nv, sb=0_int64, sc=nz, transa="T", transb="N")
+            call la%gemm_batched(shape, ints%b_ov(1, p0), amps%t1(1, vfirst(k)), wk%f1)
+            call la%gemm("N", "T", no2, int(nz), np, -1.0_dp, ints%b_oo(1, p0), no2, wk%f1, int(nz), 1.0_dp, &
+                         wk%r(1 + no2*nv*col0(k)), no2)
+         end do
       end do
    end subroutine stage_vovo_rows
 
    subroutine stage_voov_rows(ints, amps, sl, wk, la, rows)
       !! wk%r(k,c,a,i) = sum_d (kc|ad) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a) for the local rows a (`stage_voov` for those a).
       !! With `rows` (v na by naux) N1a reads b_vv(a,d) as b_vv(d,a) = rows(d + v (a'-1)): the same elements, the matrix of
-      !! a run transposed (d fastest), and b_vv is not read.
+      !! a run transposed (d fastest), and b_vv is not read. ooov is not read either: sum_l ooov(l,i,k,c) t1(l,a) =
+      !! sum_P b_ov(kc,P) Z2(a,i;P), Z2(a,i;P) = sum_l b_oo(l,i;P) t1(l,a), subtracted from N1a in f1 before the one GEMM
+      !! (2 o^2 na naux flops where the ooov product was 2 o^3 v na).
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
@@ -1084,12 +1100,13 @@ contains
             call la%gemm_batched(shape, ints%b_vv(vfirst(k), 1), amps%t1, wk%f1(1 + col0(k)))
          end if
       end do
-      call la%gemm("N", "T", nov, na*no, naux, 1.0_dp, ints%b_ov, nov, wk%f1, na*no, 0.0_dp, wk%r, nov)
+      ! N1a(a,i;P) -= Z2(a,i;P) = sum_l t1(l,a) b_oo(l,i;P)
       do k = 1, nrun
-         shape = trc_gemm_batch(nov, vcount(k), no, no, lda=no*no, ldb=no, ldc=nov, &
-                                sa=int(no, int64), sb=0_int64, sc=int(nov, int64)*na, transa="T", transb="N")
-         call la%gemm_batched(shape, ints%ooov, amps%t1(1, vfirst(k)), wk%r(1 + nov*col0(k)), -1.0_dp, 1.0_dp)
+         shape = trc_gemm_batch(vcount(k), no, no, naux, lda=no, ldb=no, ldc=na, &
+                                sa=0_int64, sb=int(no, int64)*no, sc=int(na, int64)*no, transa="T", transb="N")
+         call la%gemm_batched(shape, amps%t1(1, vfirst(k)), ints%b_oo, wk%f1(1 + col0(k)), -1.0_dp, 1.0_dp)
       end do
+      call la%gemm("N", "T", nov, na*no, naux, 1.0_dp, ints%b_ov, nov, wk%f1, na*no, 0.0_dp, wk%r, nov)
    end subroutine stage_voov_rows
 
    subroutine amplitude_rows(ints, amps, sl, ring, wk, la)

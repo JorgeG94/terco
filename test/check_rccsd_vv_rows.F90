@@ -242,7 +242,9 @@ contains
             call amps%own_init(na, ok)
             call amps%own_from_host(sl)
             amps%t2 = 1.0e30_dp
-            !$acc update device(amps%t2)
+            ! the stages read b_oo and b_ov, not ooov: poisoned whole for the call
+            own%ooov = 1.0e30_dp
+            !$acc update device(amps%t2, own%ooov)
             call rccsd_ints_keep_rows(own, sl, rows, stat)
             call rccsd_w_wring_rows(own, amps, sl, wk, la, dd, xd, rows)
             refused = refused .or. wk%status%has_error() .or. stat /= 0
@@ -260,7 +262,7 @@ contains
          end do
       end do
       call check(error, .not. refused .and. whole_absent .and. gap_own < TOL, "rows of D and Wvovo with ovov and oovv held "// &
-                 "only as the rank's columns (no whole o^2 v^2 array; t2 poisoned outside the own columns) against the whole "// &
+                 "only as the rank's columns (no whole o^2 v^2 array; t2 and ooov poisoned) against the whole "// &
                  "form: "//to_string(gap_own, "es9.2"))
       if (allocated(error)) return
       call check(error, .not. refused .and. gap < TOL, "rows of D and Wvovo from vv_rows and from the own columns of t2 (the whole poisoned) against the whole b_vv: "// &

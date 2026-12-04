@@ -349,7 +349,7 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
-      real(dp), allocatable :: da(:), xa(:), oovv0(:, :, :, :), t20(:, :, :, :)
+      real(dp), allocatable :: da(:), xa(:), oovv0(:, :, :, :), ooov0(:, :, :, :), t20(:, :, :, :)
       real(dp) :: gd, gx
       integer, parameter :: KS(3) = [1, 3, 5]
       integer :: ik, r, al, a, i, k, c, kk, no, nv, na, p, b
@@ -362,6 +362,7 @@ contains
       ! the rows read oovv and t2 in the slab's own last-index columns only (the vovo base, the b packs): the others are
       ! overwritten by 1e30 for each rank's call and restored after it
       oovv0 = ints%oovv
+      ooov0 = ints%ooov
       t20 = amps%t2
       do ik = 1, size(KS)
          if (allocated(error)) exit
@@ -382,14 +383,17 @@ contains
                   amps%t2(:, :, :, b) = 1.0e30_dp
                end if
             end do
-            !$acc update device(ints%oovv, amps%t2)
+            ! ooov is not read at all (the stages use b_oo and b_ov)
+            ints%ooov = 1.0e30_dp
+            !$acc update device(ints%oovv, amps%t2, ints%ooov)
             !$acc enter data copyin(da, xa)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
             !$acc update self(da, xa)
             !$acc exit data delete(da, xa)
             ints%oovv = oovv0
+            ints%ooov = ooov0
             amps%t2 = t20
-            !$acc update device(ints%oovv, amps%t2)
+            !$acc update device(ints%oovv, ints%ooov, amps%t2)
             gd = 0.0_dp
             gx = 0.0_dp
             do c = 1, nv
@@ -408,7 +412,7 @@ contains
                call check(error, .false., "rccsd_w_wring_rows refused: "//wk%status%get_message())
             else
                call check(error, gd < TOL_ROWS .and. gx < TOL_ROWS, "rows of slab "//to_string(r)//" of "//to_string(kk)// &
-                          " ranks (oovv and t2 poisoned outside the slab) against the whole D and Wvovo: max abs difference "// &
+                          " ranks (oovv and t2 poisoned outside the slab, ooov everywhere) against the whole D and Wvovo: max abs difference "// &
                           to_string(gd, "es9.2")//" (D), "// &
                           to_string(gx, "es9.2")//" (Wvovo)")
             end if
