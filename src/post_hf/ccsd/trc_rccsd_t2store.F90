@@ -57,7 +57,7 @@ module trc_rccsd_t2store
    public :: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES
    public :: rccsd_t2store_open, rccsd_t2store_sync, rccsd_t2store_close
    public :: rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, rccsd_t2store_get_panel
-   public :: rccsd_t2store_get_panel_pairs
+   public :: rccsd_t2store_get_panel_pairs, rccsd_t2store_get_orbital
    public :: rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs
    public :: rccsd_t2store_elements, rccsd_t2store_dims_ok, rccsd_t2store_block, rccsd_t2store_route, rccsd_t2store_inbound
    public :: rccsd_t2store_node_bytes
@@ -416,11 +416,11 @@ contains
       ok = pair_ok(store, o3, o2)
       if (.not. ok) return
       col = o3 + store%no*(o2 - 1)
-      call copy_run(store%nv*store%nv, store%p(:, col), block)
+      call copy_run(int(store%nv, int64)*store%nv, store%p(:, col), block)
    end subroutine rccsd_t2store_get_pair
 
    subroutine copy_run(n, src, dst)
-      integer, intent(in) :: n
+      integer(int64), intent(in) :: n
       real(dp), intent(in) :: src(n)
       real(dp), intent(out) :: dst(n)
 
@@ -473,9 +473,23 @@ contains
       ok = range_ok(store, f0, f1)
       if (.not. ok) return
       do c = 1, store%no*store%no
-         call copy_run(store%nv*(f1 - f0 + 1), store%p(1 + store%nv*(f0 - 1):store%nv*f1, c), block(:, c))
+         call copy_run(int(store%nv, int64)*(f1 - f0 + 1), store%p(1 + store%nv*(f0 - 1):store%nv*f1, c), block(:, c))
       end do
    end subroutine rccsd_t2store_get_panel_pairs
+
+   subroutine rccsd_t2store_get_orbital(store, o, block, ok)
+      !! block(w + nv (f-1), m) = t2(m, o, w, f) for m = 1..no: the pairs (m, o) of one second occupied index are consecutive
+      !! columns of the window, so this is ONE contiguous run of v^2 o doubles (what a slice of the (T) needs). `ok` false,
+      !! nothing read, when the store is not open or o is outside 1..no
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: o
+      real(dp), intent(out) :: block(store%nv*store%nv, store%no)
+      logical, intent(out) :: ok
+
+      ok = pair_ok(store, 1, o)
+      if (.not. ok) return
+      call copy_run(int(store%nv, int64)*store%nv*store%no, store%p(:, 1 + store%no*(o - 1):store%no*o), block)
+   end subroutine rccsd_t2store_get_orbital
 
    subroutine rccsd_t2store_fill_from_whole(store, t2, ok)
       !! Every rank holds the whole t2: each rank of the node writes its block of the columns f (`rccsd_t2store_block` over

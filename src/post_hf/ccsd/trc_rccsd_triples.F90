@@ -89,8 +89,8 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_plan_widths, rccsd_triples_vtile_streamed, &
                                       rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
-   use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, &
-                                    rccsd_triples_ijk_pair_index
+   use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
+                                    rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index
    implicit none
    private
 
@@ -263,7 +263,9 @@ contains
       if (ranks .and. present(opts)) then
          ! the store option is collective: one rank with it and another without would leave the first in a collective call
          call t2_option_mixed(opts, mixed)
-         if (mixed .and. len_trim(reason) == 0) reason = "trc_rccsd_triples: t2_store is set on some ranks and not on others"
+         if (mixed .and. len_trim(reason) == 0) then
+            reason = "trc_rccsd_triples: t2_store or the store-fed route is set on some ranks only"
+         end if
       end if
       failed = len_trim(reason) > 0
       anyone = failed
@@ -294,7 +296,7 @@ contains
       end if
       state%result%t2_store_bytes = 0_int64
       if (present(opts)) then
-         if (opts%t2_store) then
+         if (opts%t2_store .or. opts%device%store_fed) then
             call t2store_build(state, opts, t2store, reason)
             failed = len_trim(reason) > 0
             anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
@@ -306,29 +308,32 @@ contains
             state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
          end if
       end if
-      call finish_compute(state, status, opts, ranks)
+      call finish_compute(state, status, opts, ranks, t2store)
       call rccsd_t2store_close(t2store)
    end subroutine finish_run
 
-   subroutine finish_compute(state, status, opts, ranks)
+   subroutine finish_compute(state, status, opts, ranks, t2store)
       !! The (T) itself, once the run is accepted and, when asked, the amplitude store is built: the routine the options pick,
       !! over the ranks of `opts%comm` when `ranks`
       type(trc_rccsd_state_t), intent(inout) :: state
       type(error_t), intent(out) :: status
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
       logical, intent(in) :: ranks
+      type(trc_rccsd_t2store_t), intent(in) :: t2store  !! open when the store-fed route is asked for, else unused
 
       real(dp) :: e_t, seconds
       type(trc_rccsd_triples_vtile_stats_t) :: stats
+      type(trc_rccsd_triples_ijk_report_t) :: report
 
       if (vtile_routine(opts)) call vtile_prepare(state%ints, device_options(opts))
       call log_start(state, opts, ranks)
       if (ranks) then
-         call finish_ranks(state, status, opts)
+         call finish_ranks(state, status, opts, t2store)
          return
       end if
       if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK) then
-         call rccsd_triples_ijk_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
+         call rccsd_triples_ijk_run(state%ints, state%amps, e_t, status, device_options(opts), report, store=t2store)
+         seconds = report%seconds
       else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VTILE) then
          call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), stats)
          seconds = stats%seconds
@@ -345,17 +350,19 @@ contains
    end subroutine finish_compute
 
    subroutine t2_option_mixed(opts, mixed)
-      !! True on every rank when `opts%t2_store` is not the same on all ranks of `opts%comm`; collective over it
+      !! True on every rank when `opts%t2_store` or `opts%device%store_fed` is not the same on all ranks of `opts%comm`;
+      !! collective over it
       type(trc_rccsd_triples_options_t), intent(in) :: opts
       logical, intent(out) :: mixed
 
-      integer(int32) :: yes(1), no(1)
+      integer(int32) :: flags(4)
 
-      yes(1) = merge(1_int32, 0_int32, opts%t2_store)
-      no(1) = 1_int32 - yes(1)
-      call allreduce(opts%comm, yes, op=MPI_MAX)
-      call allreduce(opts%comm, no, op=MPI_MAX)
-      mixed = yes(1) == 1 .and. no(1) == 1
+      flags(1) = merge(1_int32, 0_int32, opts%t2_store)
+      flags(2) = 1_int32 - flags(1)
+      flags(3) = merge(1_int32, 0_int32, opts%device%store_fed)
+      flags(4) = 1_int32 - flags(3)
+      call allreduce(opts%comm, flags, op=MPI_MAX)
+      mixed = (flags(1) == 1 .and. flags(2) == 1) .or. (flags(3) == 1 .and. flags(4) == 1)
    end subroutine t2_option_mixed
 
    subroutine t2store_build(state, opts, store, reason)
@@ -371,7 +378,7 @@ contains
       real(dp), allocatable :: panel(:, :, :, :)
       integer :: no, nv, f0, f1
       logical :: filled, got
-      integer(int64) :: bytes
+      integer(int64) :: bytes, extra
       type(trc_rccsd_t2store_hooks_t) :: hooks
 
       reason = ""
@@ -388,7 +395,9 @@ contains
                                  "must hold them")
       end if
       call clock%start()
-      call rccsd_t2store_open(store, opts%comm, no, nv, reason, hooks=hooks)
+      extra = 0_int64
+      if (opts%device%store_fed) extra = merge(opts%device%stage_bytes, 2147483648_int64, opts%device%stage_bytes > 0)
+      call rccsd_t2store_open(store, opts%comm, no, nv, reason, extra=extra, hooks=hooks)
       if (len_trim(reason) > 0) return
       call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
       call clock%stop()
@@ -429,11 +438,17 @@ contains
          reason = "trc_rccsd_triples: the CCSD run did not converge; (T) needs its amplitudes"
       end if
       if (len_trim(reason) > 0 .or. .not. present(opts)) return
-      if (opts%t2_store .and. .not. opts%has_comm) then
+      if (opts%device%store_fed) then
+         if (.not. (opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK)) then
+            reason = "trc_rccsd_triples: the store-fed route is the occupied-driven device routine's (use_device, ijk)"
+            return
+         end if
+      end if
+      if ((opts%t2_store .or. opts%device%store_fed) .and. .not. opts%has_comm) then
          reason = "trc_rccsd_triples: t2_store needs the communicator (has_comm): the store is collective"
          return
       end if
-      if (opts%t2_store .and. .not. allocated(state%amps%t2)) then
+      if ((opts%t2_store .or. opts%device%store_fed) .and. .not. allocated(state%amps%t2)) then
          reason = "trc_rccsd_triples: t2_store needs the whole host t2, which this state does not hold"
          return
       end if
@@ -486,13 +501,15 @@ contains
       call global_logger%info(line)
    end subroutine log_start
 
-   subroutine finish_ranks(state, status, opts)
+   subroutine finish_ranks(state, status, opts, t2store)
       !! `rccsd_triples_finish` over the ranks of `opts%comm` once every rank has agreed it can run; collective
       type(trc_rccsd_state_t), intent(inout) :: state
       type(error_t), intent(out) :: status
       type(trc_rccsd_triples_options_t), intent(in) :: opts
+      type(trc_rccsd_t2store_t), intent(in) :: t2store
 
       type(trc_rccsd_triples_dev_options_t) :: dev
+      type(trc_rccsd_triples_ijk_report_t) :: report
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
       real(dp), allocatable :: energies(:), share(:)
@@ -510,7 +527,9 @@ contains
       dev%parts = nranks
       dev%part = rank
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
-      call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, seconds, energies, flops)
+      call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, report, energies, t2store)
+      seconds = report%seconds
+      flops = report%flops
       call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, seconds, flops, share, share_ok)
       ! one agreed flag before any vector moves: every rank leaves together or none does
       reason = ""

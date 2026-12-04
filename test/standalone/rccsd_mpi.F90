@@ -256,6 +256,19 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"t2 store built from the whole t2, verified on every rank, E(T) unchanged: ", &
          store_good
       good = good .and. store_good
+      ! the occupied-driven (T) fed from the store, over the ranks (each reads its own node's window): the same E(T) as the
+      ! resident arrays give, with the smallest staged blocks (one orbital) so that the block triples are many
+      if (topts%use_device .and. topts%device_routine == RCCSD_TRIPLES_DEVICE_IJK) then
+         store_opts%device%store_fed = .true.
+         store_opts%device%stage_bytes = 1_int64
+         call rccsd_triples_finish(state, status, store_opts)
+         store_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                                abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+         if (status%has_error()) print "(a,i0,a)", "rccsd_mpi: rank ", rank, ": store-fed (T) refused: "//status%get_message()
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"store-fed ijk (T), t2 and (ov|ov) read from the store: E(T) "// &
+            "equals the resident run's: ", store_good
+         good = good .and. store_good
+      end if
       call state%release()
    end subroutine run_over_ranks
 
