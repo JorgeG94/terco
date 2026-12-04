@@ -211,6 +211,38 @@ set_tests_properties(terco/check_rccsd_ladder PROPERTIES SKIP_REGULAR_EXPRESSION
 terco_add_check(check_rccsd_ladder_tensor check_rccsd_ladder_tensor.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_ladder_tensor PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ladder_tensor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_ladder_tensor_chunked COMMAND check_rccsd_ladder_tensor)
+set_tests_properties(
+  terco/check_rccsd_ladder_tensor_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_LADDER_D_CHUNK=1")
+
+# The once-per-solve intermediates of the CCSD Lambda equations (src/post_hf/ccsd/trc_rccsd_lambda_inter.F90) at
+# random amplitudes against host loops with the (ia|bc) formed from the factors, frozen core 1 and 0, forced blocks,
+# the least contraction scratch and the refusals. No reference file. The second entry runs it with the environment's
+# block cap.
+terco_add_check(check_rccsd_lambda_inter check_rccsd_lambda_inter.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_lambda_inter PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_lambda_inter PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_lambda_inter_chunked COMMAND check_rccsd_lambda_inter)
+set_tests_properties(
+  terco/check_rccsd_lambda_inter_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2")
+
+# One update of the CCSD Lambda equations (src/post_hf/ccsd/trc_rccsd_lambda_update.F90) at random amplitudes and
+# multipliers: against pyscf's dense update_lambda in host loops (rccsd_lambda_host), against a finite-difference
+# adjoint of terco's own CCSD residual, every ladder form and forced small blocks, and the refusals. No reference
+# file. The second entry caps the blocks of the intermediates and of the half ladder from the environment.
+terco_add_check(check_rccsd_lambda_update check_rccsd_lambda_update.F90 NEEDS_BASIS)
+target_sources(check_rccsd_lambda_update PRIVATE rccsd_lambda_host.F90)
+target_link_libraries(check_rccsd_lambda_update PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_lambda_update PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_lambda_update_chunked COMMAND check_rccsd_lambda_update)
+set_tests_properties(
+  terco/check_rccsd_lambda_update_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2;TERCO_RCCSD_LADDER_D_CHUNK=1")
 
 # AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
 # form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
@@ -258,6 +290,43 @@ set_target_properties(terco_ccsd_grad_support PROPERTIES Fortran_MODULE_DIRECTOR
 terco_add_check(check_ccsd_grad_ref check_ccsd_grad_ref.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_ref PRIVATE test-drive::test-drive terco_ccsd_grad_support)
 set_tests_properties(terco/check_ccsd_grad_ref PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The RI-CCSD Lambda solver (src/post_hf/ccsd/trc_rccsd_lambda.F90) against the Lambda norms and overlaps of the same
+# references (it reads them, it is not on their "# files:" lines), DIIS on device and host, non-convergence, refusals.
+terco_add_check(check_rccsd_lambda check_rccsd_lambda.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_lambda PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_lambda PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The unrelaxed RI-CCSD densities (src/post_hf/ccsd/trc_rccsd_density.F90) against the dense two-particle density
+# in host loops (rccsd_density_host) at random and at converged amplitudes, and against the density probes of the
+# same references (read, not on their "# files:" lines). The second entry caps the vvvv slabs from the environment.
+terco_add_check(check_rccsd_density check_rccsd_density.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_sources(check_rccsd_density PRIVATE rccsd_density_host.F90)
+target_link_libraries(check_rccsd_density PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_density PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_density_chunked COMMAND check_rccsd_density)
+set_tests_properties(
+  terco/check_rccsd_density_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_CCDENS_D_CHUNK=1")
+
+# The analytic RI-CCSD gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) against the same references' GRAD (read, not
+# on their "# files:" lines), against finite differences of terco's energy (degenerate and two-frozen-orbital cases)
+# and its refusals. One finite-difference coordinate a case; the LONG entry does all of them.
+terco_add_check(check_rccsd_grad check_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_grad_long COMMAND check_rccsd_grad long)
+set_tests_properties(
+  terco/check_rccsd_grad_long
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG
+             ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+
+# The same gradient through the C ABI (trc_run_gradient after trc_run_rccsd, trc_check_rccsd_gradient): the same
+# references, and the refusals the context decides.
+terco_add_check(check_capi_rccsd_grad check_capi_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_capi_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_capi_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 terco_add_check(check_ccsd_grad_fd check_ccsd_grad_fd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_fd PRIVATE test-drive::test-drive terco_ccsd_grad_support)
@@ -1471,7 +1540,7 @@ if(TERCO_BUILD_APP)
   set(_cli_rccsd_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_rccsd_work)
   terco_add_check(check_cli_rccsd check_cli_rccsd.F90 NEEDS_PYSCF_REF
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_rccsd_workdir})
-  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_ccsd_grad_support)
   set_tests_properties(terco/check_cli_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
   unset(_cli_rccsd_workdir)
   # The symmetry keywords through the CLI (--symmetry, --symmetry-tol,

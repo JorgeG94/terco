@@ -70,9 +70,13 @@ module rccsd_mpi_cases
                                 RCCSD_TRIPLES_DEVICE_ABC
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
+   use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_char, c_null_char
+   use trc_capi, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, trc_set_comm, &
+                       trc_set_rccsd, trc_run_scf, trc_run_rccsd, trc_run_gradient, trc_gradient, &
+                       trc_check_rccsd_gradient, trc_message, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE
    implicit none
    private
-   public :: success_case, failure_cases, skew_start_case, prefix_case
+   public :: success_case, failure_cases, skew_start_case, prefix_case, capi_gradient_case
 
    ! Mirrors of constants defined in the single-rank checks (test programs cannot share them without a module of their
    ! own): TOL_CORR, TOL_T, TOL_TOTAL are check_capi_rccsd's; TOL_TRIPLES is check_rccsd_triples' TOL_IJK_TILE.
@@ -700,13 +704,60 @@ contains
       call bas%release()
    end subroutine failure_cases
 
+   subroutine capi_gradient_case(comm, ok)
+      !! The RI-CCSD gradient through the C ABI over the communicator (H2, STO-3G): on one rank it runs; over more it
+      !! is refused on every rank, up front by trc_check_rccsd_gradient and by trc_run_gradient after the split
+      !! RI-CCSD, with no gradient left and no rank waiting.
+      type(comm_t), intent(in) :: comm
+      logical, intent(inout) :: ok
+
+      type(c_ptr) :: h
+      integer(c_int) :: rc, check_rc, grad_rc, get_rc
+      character(kind=c_char) :: buffer(512)
+      character(len=512) :: why
+      real(c_double) :: g(6)
+      logical :: good
+      integer :: i
+
+      rc = trc_create(h)
+      if (rc == TRC_OK) rc = trc_set_molecule(h, 2_c_int, [1.0_c_double, 1.0_c_double], &
+                                              [0.0_c_double, 0.0_c_double, 0.0_c_double, 0.0_c_double, 0.0_c_double, &
+                                               1.4_c_double], 0_c_int, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/sto-3g.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_aux_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_rccsd(h, 0_c_int, 0_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_set_comm(h, int(comm%fortran_handle(), c_int))
+      check_rc = trc_check_rccsd_gradient(h)
+      if (rc == TRC_OK) rc = trc_run_scf(h)
+      if (rc == TRC_OK) rc = trc_run_rccsd(h)
+      grad_rc = trc_run_gradient(h)
+      get_rc = trc_gradient(h, g)
+      why = ""
+      if (trc_message(h, buffer, 512_c_int) == TRC_OK) then
+         do i = 1, size(buffer)
+            if (buffer(i) == c_null_char) exit
+            why(i:i) = buffer(i)
+         end do
+      end if
+      if (comm%size() > 1) then
+         good = rc == TRC_OK .and. check_rc == TRC_ERR_UNSUPPORTED .and. grad_rc == TRC_ERR_UNSUPPORTED .and. &
+                get_rc == TRC_ERR_STATE .and. index(why, "one rank only") > 0
+      else
+         good = rc == TRC_OK .and. check_rc == TRC_OK .and. grad_rc == TRC_OK .and. get_rc == TRC_OK
+      end if
+      good = all_ranks(comm, good)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: the C ABI's RI-CCSD gradient (runs on one rank, refused over more): ", good
+      ok = ok .and. good
+      rc = trc_destroy(h)
+   end subroutine capi_gradient_case
+
 end module rccsd_mpi_cases
 
 program rccsd_mpi
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_api, only: trc_bind_device
    use rccsd_test_support, only: NMOL
-   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case
+   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, capi_gradient_case
    implicit none
 
    type(comm_t) :: comm
@@ -725,6 +776,7 @@ program rccsd_mpi
    ok = .true.
    if (fail_mode) then
       call failure_cases(comm, 1, ok)
+      call capi_gradient_case(comm, ok)
    else
       do im = 1, NMOL
          call success_case(comm, im, ok)

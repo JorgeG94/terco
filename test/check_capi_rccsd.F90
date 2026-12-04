@@ -24,7 +24,7 @@ module check_capi_rccsd_suite
    !!   - a second trc_run_scf, a new auxiliary basis and every RI-CCSD setter drop the stored result;
    !!   - max_iterations = 2 returns TRC_ERR_NOCONV with a message, the last energies stay readable with converged = 0,
    !!     (T) is not run, and trc_energy does not include the correlation;
-   !!   - after a converged run trc_run_gradient refuses and says why;
+   !!   - after a converged run trc_run_gradient runs (check_capi_rccsd_grad), and with (T) it refuses and says why;
    !!   - the (T) step refusing after a converged RI-CCSD: the tiled routine with a budget below one triple. The
    !!     call returns TRC_ERR_UNSUPPORTED with a message naming the budget, trc_rccsd_energy still gives the converged
    !!     RI-CCSD (has_triples = 0, e_t = 0) and trc_energy is its total; a run with enough budget, and one with the
@@ -95,7 +95,7 @@ contains
                   new_unittest("a second SCF, a new auxiliary basis and a setter drop the result", test_invalidation), &
                   new_unittest("each convergence threshold and the DIIS size reach the solver", test_convergence_settings), &
                   new_unittest("max_iterations 2: NOCONV, the last energies, no (T)", test_noconv), &
-                  new_unittest("a gradient after a converged RI-CCSD is refused, after an unconverged one it is not", &
+                  new_unittest("a gradient runs after RI-CCSD, is refused after (T), and is the SCF's after no convergence", &
                                test_gradient_refused), &
                   new_unittest("RI-MP2 and RI-CCSD: the later run wins, a refusal changes nothing", test_methods_alternate), &
                   new_unittest("--df: RI-CCSD releases the SCF's fit; TDDFT is a state error until the SCF reruns", &
@@ -811,11 +811,9 @@ contains
       call check(error, rc == TRC_OK, "trc_run_rccsd: "//message(h))
       if (allocated(error)) return
       rc = trc_run_gradient(h)
-      call expect(error, "gradient after RI-CCSD", rc, TRC_ERR_UNSUPPORTED, h, "RI-CCSD")
+      call check(error, rc == TRC_OK, "the RI-CCSD gradient (check_capi_rccsd_grad has its numbers): "//message(h))
       if (allocated(error)) return
-      call check(error, index(message(h), "RI-CCSD(T)") == 0, "the CCSD-only refusal names (T): "//message(h))
-      if (allocated(error)) return
-      ! with (T) the message says so
+      ! with (T) there is none, and the message says so
       rc = trc_set_rccsd(h, 1_c_int, 1_c_int, 0_c_int)
       rc = trc_run_rccsd(h)
       call check(error, rc == TRC_OK, "trc_run_rccsd with (T): "//message(h))

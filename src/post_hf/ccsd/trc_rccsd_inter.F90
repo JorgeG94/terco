@@ -110,7 +110,7 @@ module trc_rccsd_inter
 
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
-   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
+   public :: rccsd_inter_drop_lq, rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
    public :: rccsd_inter_pack_lq
 
    type :: trc_rccsd_amps_t
@@ -122,6 +122,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
    contains
       procedure :: init => amps_init
+      procedure :: init_device => amps_init_device
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
@@ -140,6 +141,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: lvv(:, :)        !! Lvv(a,c), without the diagonal eps_v
    contains
       procedure :: init => inter_init
+      procedure :: init_device => inter_init_device
       procedure :: release => inter_release
       procedure :: pull => inter_pull
    end type trc_rccsd_inter_t
@@ -175,6 +177,24 @@ contains
       class(trc_rccsd_amps_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call amps_make(this, no, nv, .true.)
+   end subroutine amps_init
+
+   subroutine amps_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`. For work arrays,
+      !! whose host copy is not read: writing it is a page fault per 4 KiB page (54 ms for 85 MB, measured)
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call amps_make(this, no, nv, .false.)
+   end subroutine amps_init_device
+
+   subroutine amps_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the amplitudes (o "//to_string(no)//", v "//to_string(nv)//")", &
@@ -182,10 +202,16 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%t1(no, nv), this%t2(no, no, nv, nv))
-      this%t1 = 0.0_dp
-      this%t2 = 0.0_dp
-      !$acc enter data copyin(this%t1, this%t2)
-   end subroutine amps_init
+      if (host_zero) then
+         this%t1 = 0.0_dp
+         this%t2 = 0.0_dp
+         !$acc enter data copyin(this%t1, this%t2)
+      else
+         !$acc enter data create(this%t1, this%t2)
+         call kernel_zero(int(no, int64)*nv, this%t1)
+         call kernel_zero(int(no, int64)*no*nv*nv, this%t2)
+      end if
+   end subroutine amps_make
 
    subroutine amps_release(this)
       !! Frees both copies; safe on an empty type
@@ -224,6 +250,24 @@ contains
       class(trc_rccsd_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call inter_make(this, no, nv, .true.)
+   end subroutine inter_init
+
+   subroutine inter_init_device(this, no, nv)
+      !! As `init`, but only the device copies are zeroed: the host copies hold nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call inter_make(this, no, nv, .false.)
+   end subroutine inter_init_device
+
+   subroutine inter_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: tau and the one-particle intermediates (o "//to_string(no)// &
@@ -233,14 +277,24 @@ contains
       this%nv = nv
       allocate (this%tau(no, no, nv, nv), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
       allocate (this%loo(no, no), this%lvv(nv, nv))
-      this%tau = 0.0_dp
-      this%foo = 0.0_dp
-      this%fvv = 0.0_dp
-      this%fov = 0.0_dp
-      this%loo = 0.0_dp
-      this%lvv = 0.0_dp
-      !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
-   end subroutine inter_init
+      if (host_zero) then
+         this%tau = 0.0_dp
+         this%foo = 0.0_dp
+         this%fvv = 0.0_dp
+         this%fov = 0.0_dp
+         this%loo = 0.0_dp
+         this%lvv = 0.0_dp
+         !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+      else
+         !$acc enter data create(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+         call kernel_zero(int(no, int64)*no*nv*nv, this%tau)
+         call kernel_zero(int(no, int64)*no, this%foo)
+         call kernel_zero(int(nv, int64)*nv, this%fvv)
+         call kernel_zero(int(no, int64)*nv, this%fov)
+         call kernel_zero(int(no, int64)*no, this%loo)
+         call kernel_zero(int(nv, int64)*nv, this%lvv)
+      end if
+   end subroutine inter_make
 
    subroutine inter_release(this)
       !! Frees both copies; safe on an empty type
@@ -336,6 +390,18 @@ contains
       call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
+
+   subroutine rccsd_inter_drop_lq(scr)
+      !! Frees `scr%lq` (host and device), o^2 v^2, which only `rccsd_inter_one_particle` reads. A caller that has
+      !! built its one-particle intermediates for good and keeps `scr` for the rest (the Lambda solver) gives the
+      !! memory back; a later `rccsd_inter_one_particle` with this `scr` is refused until it is initialised again.
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (allocated(scr%lq)) then
+         !$acc exit data delete(scr%lq)
+         deallocate (scr%lq)
+      end if
+   end subroutine rccsd_inter_drop_lq
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type
@@ -693,6 +759,17 @@ contains
       !$acc update self(amps%t1, amps%t2)
       call rccsd_inter_energy(amps, scr, e_singles, e_mp2)
    end subroutine rccsd_inter_mp2_guess
+
+   subroutine kernel_zero(n, x)
+      !! x = 0; the count is 64-bit, o^2 v^2 can pass 2^31-1 where only the byte check has looked
+      integer(int64), intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         x(t) = 0.0_dp
+      end do
+   end subroutine kernel_zero
 
    subroutine kernel_lov(no, nv, ovov, lov)
       !! ---------------------------------------------------------------------

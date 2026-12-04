@@ -499,7 +499,7 @@ on one GPU.
 ### RI-CCSD and RI-CCSD(T)
 
 `src/post_hf/ccsd/` holds the closed-shell RI-CCSD solver and its (T) correction
-(energies only; method and limits in `docs/sphinx/theory.md`). One module per
+(energies, and the RI-CCSD gradient; method and limits in `docs/sphinx/theory.md`). One module per
 stage, listed here in dependency order (each uses only modules above it, except
 the two device (T) routines, which use only `ints` and `inter`, and are listed
 with the (T) code):
@@ -529,7 +529,9 @@ under ifx and the plain variable elsewhere. This is a temporary workaround for a
 ifx compiler bug and is to be removed, macro and call sites, once ifx is fixed (see
 `.claude/context/gpu-pitfalls.md`). The entry points are `trc_set_rccsd*`,
 `trc_run_rccsd` and `trc_rccsd_energy` in `src/api/trc_capi.F90` and `--riccsd`,
-`--riccsd-t` in `app/`.
+`--riccsd-t` in `app/`. The gradient (`trc_rccsd_grad`, over `trc_rccsd_lambda`,
+`trc_rccsd_density` and `trc_rccsd_grad_fitted`) is reached through
+`trc_run_gradient` and `--riccsd --grad`.
 
 ## 10. Polarisable continuum
 

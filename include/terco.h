@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 38
+#define TRC_ABI_MINOR 39
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1006,6 +1006,27 @@ int trc_set_geometry(trc_handle_t handle, const double* xyz);
  *     multi-rank context, or dropped functions
  *     (gradient_capability_check's own messages).
  *
+ * RI-CCSD (ABI 1.37). After a converged trc_run_rccsd without (T) this
+ * is d(E_RHF + E_RI-CCSD)/dR, frozen core included, as the run's
+ * trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: Lambda,
+ * densities, Z-vector, derivative integrals). The integrals are rebuilt
+ * and the solver restarted from the amplitudes the run left on the host
+ * (one iteration on water/cc-pVDZ), so no device memory is held between
+ * the two calls. trc_set_rccsd_convergence's thresholds, iteration limit and
+ * DIIS size also drive the Lambda equations: the gradient is as
+ * converged as they are (water/cc-pVDZ with the SCF and amplitudes at
+ * their defaults: 1e-8 Eh/Bohr from pyscf). trc_set_rccsd's aux_block does not bound
+ * the gradient's own three-index blocks, which are sized from the free
+ * device memory. Refused, TRC_ERR_UNSUPPORTED (what the settings decide,
+ * trc_check_rccsd_gradient says before the SCF): RI-CCSD(T), an open-shell or Kohn-Sham
+ * reference, an effective core potential, PCM, a --df reference, an SCF
+ * taken from a file (trc_load_scf), a basis above the derivative
+ * kernels' ceilings, ghost atoms, a frozen orbital degenerate with a
+ * correlated one, more than one rank, device memory that does not fit.
+ * TRC_ERR_NOCONV when the Lambda or Z-vector equations do not converge.
+ * After a RI-CCSD that did not converge the gradient is the SCF's, as
+ * trc_energy is. trc_run_hessian still refuses after RI-CCSD.
+ *
  * RI-MP2 AND DOUBLE HYBRIDS. After a successful trc_run_rimp2 the
  * energy this context reports (trc_energy) is E_ref + c E_RI-MP2 --
  * E_ref the RHF or KS energy, c a double hybrid's PT2 fraction or one
@@ -1088,6 +1109,23 @@ int trc_run_gradient(trc_handle_t handle);
  * plays no role here.
  */
 int trc_gradient(trc_handle_t handle, double* grad);
+
+/**
+ * Whether an RI-CCSD gradient (trc_run_scf, trc_run_rccsd,
+ * trc_run_gradient) will be refused for this context's CURRENT
+ * settings, answered before any SCF runs: TRC_OK when nothing known up
+ * front refuses it, otherwise the status and message (trc_message) --
+ * TRC_ERR_STATE without a molecule, a basis or an auxiliary basis;
+ * TRC_ERR_UNSUPPORTED for RI-CCSD(T) (trc_set_rccsd), an open shell or
+ * trc_set_unrestricted, a functional, an effective core potential,
+ * PCM, density fitting (trc_set_df), an SCF loaded from a file,
+ * symmetry with a named group, l above the derivative kernels'
+ * ceilings, more than one rank. Collective over trc_set_comm's
+ * communicator. What only a finished run knows (convergence, dropped
+ * functions, the occupation, degeneracies, memory) is not checked.
+ * (ABI 1.37.)
+ */
+int trc_check_rccsd_gradient(trc_handle_t handle);
 
 /**
  * Whether an RI-MP2/double-hybrid gradient (trc_run_scf, trc_run_rimp2,
@@ -1458,16 +1496,21 @@ int trc_run_rimp2(trc_handle_t handle);
  * others, and the (T) is shared (only the occupied-driven device routine
  * does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
  * TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
- * energies. After a converged run trc_run_gradient, trc_run_hessian and
- * trc_run_polarizability refuse.
+ * energies. After a converged run trc_run_gradient is the RI-CCSD
+ * gradient (its own header: not with (T), and only for the references it
+ * takes), and trc_run_hessian and trc_run_polarizability refuse. When
+ * the gradient can follow, the converged amplitudes (o v + o^2 v^2
+ * doubles) stay in host memory until the result is dropped.
  *
  * On a handle with trc_set_df the call releases the SCF's density fit
  * before the solve, converged or not (the solver fits its own integrals
  * and the amplitudes need that device memory: 16 GB at (H2O)6
  * aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
- * trc_run_tddft and a trc_run_gradient that needs the fit return
- * TRC_ERR_STATE, and trc_run_rimp2 fits its own integrals where it
- * would have reused the SCF's (the same energy).
+ * trc_run_tddft returns TRC_ERR_STATE, and trc_run_rimp2 fits its own
+ * integrals where it would have reused the SCF's (the same energy). The
+ * RI-CCSD gradient does not use the fit; where no RI-CCSD result is held
+ * (the run did not converge), a trc_run_gradient that needs the fit
+ * returns TRC_ERR_STATE until then.
  */
 int trc_run_rccsd(trc_handle_t handle);
 

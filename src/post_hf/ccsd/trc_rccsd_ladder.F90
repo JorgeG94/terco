@@ -218,6 +218,19 @@
 ! AUTO picks the form by size and budget, so ignoring it would make the result of a t without the symmetry depend
 ! on the system and the memory. A caller of a symmetric t passes tau_symmetric = (ls%form == RCCSD_LADDER_HALF).
 !
+! TRANSPOSED DRESSING. `rccsd_ladder_transposed` runs the three forms on the factor
+!     bT(a,c;P) = b_vv(a,c;P) - sum_k b_ov(k,a;P) t1(k,c),
+! which is bt(c,a;P) of the dressed build: sum_P bT(a,c;P) bT(b,d;P) is the dressed build's Wt read as (cd|ab), what
+! contracts a tensor's LOWER pair. It is not Wvvvv of anything and has no t1 t1 correction; it keeps the one symmetry
+! the half form needs, (a,c) <-> (b,d), so all three forms and the one-contraction path apply. The CCSD Lambda
+! equations use it on l2: with l2(j,i,b,a) = l2(i,j,a,b), t2 likewise and tau = t2 + t1 t1,
+!     1/2 sum_cd (ac|bd) l2(ij;cd) + 1/2 sum_kl (ka|lb) [l2 tau](ij;kl) - sum_kc (kb|ac) sum_d l2(ij;cd) t1(k,d)
+!   = 1/2 R(i,j,a,b) + 1/2 sum_kl (ka|lb) [l2 t2](ij;kl),      [l2 x](ij;kl) = sum_cd l2(ij;cd) x(kl;cd),
+! after the symmetrisation (i,j,a,b) + (j,i,b,a), which the equations apply to it. The last term on the left,
+! 2 o^3 v^3 + 2 o v^3 naux flops with an o v^2 slab per c, is then never formed.
+! One V100, adenine cc-pVDZ (no 25, nv 130, naux 630), half form, symmetric: 0.068 s, against 0.071 s for the dressed
+! CCSD ladder of the same tensor.
+!
 ! SHARES (over the ranks of a run, trc_rccsd_driver RANKS). The half form's passes run over d = ls%d_lo..ls%d_hi
 ! (`init` sets 1..nv; an empty range, d_hi < d_lo, runs no pass), and the ladder is linear in that range: N, N' and the
 ! symmetrising or transposing kernel that finishes the passes (h = N + N^T) are linear in N, so the partial arrays of the
@@ -269,7 +282,7 @@ module trc_rccsd_ladder
 
    public :: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t
    public :: rccsd_ladder_pp, rccsd_ladder_dressing, rccsd_ladder_build, rccsd_ladder_partial, rccsd_ladder_correct
-   public :: rccsd_ladder_tensor
+   public :: rccsd_ladder_tensor, rccsd_ladder_transposed, rccsd_ladder_reserve_bt
    public :: rccsd_ladder_column_flops, rccsd_ladder_correction_flops
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
@@ -293,6 +306,7 @@ module trc_rccsd_ladder
       real(dp), allocatable :: h(:, :, :, :)  !! h(i,j,a,b), zeroed by `init`
    contains
       procedure :: init => ladder_init
+      procedure :: init_device => ladder_init_device
       procedure :: release => ladder_release
       procedure :: push => ladder_push
       procedure :: pull => ladder_pull
@@ -346,6 +360,24 @@ contains
       class(trc_rccsd_ladder_t), intent(inout) :: this
       integer, intent(in) :: no, nv
 
+      call ladder_make(this, no, nv, .true.)
+   end subroutine ladder_init
+
+   subroutine ladder_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call ladder_make(this, no, nv, .false.)
+   end subroutine ladder_init_device
+
+   subroutine ladder_make(this, no, nv, host_zero)
+      !! `init` and `init_device`
+      class(trc_rccsd_ladder_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+
       call this%release()
       call this%status%clear()
       if (no < 0 .or. nv < 0) then
@@ -361,9 +393,14 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%h(no, no, nv, nv))
-      this%h = 0.0_dp
-      !$acc enter data copyin(this%h)
-   end subroutine ladder_init
+      if (host_zero) then
+         this%h = 0.0_dp
+         !$acc enter data copyin(this%h)
+      else
+         !$acc enter data create(this%h)
+         call kernel_zero(no*no*nv*nv, this%h)
+      end if
+   end subroutine ladder_make
 
    subroutine ladder_release(this)
       !! Frees both copies; safe on an empty type
@@ -471,7 +508,7 @@ contains
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
          this%cd_batch = plan_batch(opts%cd_batch, budget, nv2, int(nv2))
       else if (this%form == RCCSD_LADDER_HALF) then
-         this%d_batch = plan_batch(opts%d_batch, half_budget, half_item, nv)
+         this%d_batch = forced_d_batch(plan_batch(opts%d_batch, half_budget, half_item, nv))
       else
          this%p_batch = plan_batch(opts%p_batch, budget, 2_int64*no2*nv2, naux)
       end if
@@ -494,7 +531,7 @@ contains
                                     " form instead")
             this%p_batch = 0
             if (this%form == RCCSD_LADDER_HALF) then
-               this%d_batch = plan_batch(opts%d_batch, half_budget, half_item, nv)
+               this%d_batch = forced_d_batch(plan_batch(opts%d_batch, half_budget, half_item, nv))
             else
                this%cd_batch = plan_batch(opts%cd_batch, budget, nv2, int(nv2))
             end if
@@ -519,6 +556,22 @@ contains
       ! The dressed build's correction reads ovov as ((k,l);(c,d)): it depends on the integrals only, so once here.
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
+
+   function forced_d_batch(planned) result(n)
+      !! `planned` capped by TERCO_RCCSD_LADDER_D_CHUNK when that is a positive integer (TESTING: forces several
+      !! passes of the half form on a small molecule)
+      integer, intent(in) :: planned
+      integer :: n
+
+      character(len=16) :: text
+      integer :: stat, cap
+
+      n = planned
+      call get_environment_variable("TERCO_RCCSD_LADDER_D_CHUNK", text, status=stat)
+      if (stat /= 0) return
+      read (text, *, iostat=stat) cap
+      if (stat == 0 .and. cap >= 1) n = min(planned, cap)
+   end function forced_d_batch
 
    pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, d_batch, virtual_batch, no_direct) &
       result(form)
@@ -982,37 +1035,42 @@ contains
       call ls%status%clear()
       if (.not. ready(ints, lad, ls)) return
       if (.not. ready_tau(ints, inter, ls)) return
-      call ladder_pp_run(ints, inter%tau, lad, ls, la, sym)
+      call ladder_pp_run(ints, inter%tau, lad, ls, la, sym, ints%b_vv)
    end subroutine rccsd_ladder_pp
 
-   subroutine ladder_pp_run(ints, tau, lad, ls, la, tau_symmetric)
-      !! `rccsd_ladder_pp` after its checks. Here and below `tau` is whatever o^2 v^2 tensor is being contracted,
-      !! present on the device.
+   subroutine ladder_pp_run(ints, tau, lad, ls, la, tau_symmetric, fac)
+      !! The undressed ladder after the checks. Here and below `tau` is whatever o^2 v^2 tensor is being contracted,
+      !! present on the device, and `fac` the factor whose products sum_P fac(a,c;P) fac(b,d;P) it is contracted
+      !! with, laid out as b_vv (a fastest), present too: b_vv for L, the transposed dressed factor for
+      !! `rccsd_ladder_transposed`.
       type(trc_rccsd_ints_t), intent(in) :: ints
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
       logical, intent(in) :: tau_symmetric
+      real(dp), intent(in) :: fac(ints%nv*ints%nv, ints%naux)
 
       ls%flops_pp = 0_int64
       call kernel_zero(ints%no*ints%no*ints%nv*ints%nv, lad%h)
       if (ls%form == RCCSD_LADDER_ASSEMBLED) then
-         call ladder_assembled(ints, tau, lad, ls, la)
+         call ladder_assembled(ints, tau, lad, ls, la, fac)
       else if (ls%form == RCCSD_LADDER_HALF) then
-         call ladder_half(ints, tau, lad, ls, la, tau_symmetric, ints%b_vv)
+         call ladder_half(ints, tau, lad, ls, la, tau_symmetric, fac)
       else
-         call ladder_direct(ints, tau, lad, ls, la)
+         call ladder_direct(ints, tau, lad, ls, la, fac)
       end if
    end subroutine ladder_pp_run
 
-   subroutine ladder_assembled(ints, tau, lad, ls, la)
-      !! The assembled form (module header): per batch of cd columns, W by batched GEMMs, then one GEMM with tau
+   subroutine ladder_assembled(ints, tau, lad, ls, la, fac)
+      !! The assembled form (module header): per batch of cd columns, W by batched GEMMs, then one GEMM with tau.
+      !! `fac` as in `ladder_pp_run`.
       type(trc_rccsd_ints_t), intent(in) :: ints
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in) :: fac(ints%nv*ints%nv, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, naux, nv2, cd0, cd1, cd, col, nb, c, d, nrun
@@ -1034,8 +1092,7 @@ contains
             nrun = min(nv - c + 1, cd1 - cd + 1)
             shape = trc_gemm_batch(nv, nv, naux, nrun, lda=nv2, ldb=nv2, ldc=nv, &
                                    sa=int(nv, int64), sb=0_int64, sc=int(nv2, int64), transb="T")
-            call la%gemm_batched(shape, ints%b_vv((c - 1)*nv + 1, 1), ints%b_vv((d - 1)*nv + 1, 1), &
-                                 ls%wbatch(col*nv2 + 1))
+            call la%gemm_batched(shape, fac((c - 1)*nv + 1, 1), fac((d - 1)*nv + 1, 1), ls%wbatch(col*nv2 + 1))
             ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(shape%m, shape%n, shape%k, shape%count)
             col = col + nrun
             cd = cd + nrun
@@ -1104,13 +1161,15 @@ contains
       end if
    end subroutine ladder_half
 
-   subroutine ladder_direct(ints, tau, lad, ls, la)
-      !! The direct form (module header): per batch of auxiliary functions, GEMM against tau, a pack, GEMM against b_vv
+   subroutine ladder_direct(ints, tau, lad, ls, la, fac)
+      !! The direct form (module header): per batch of auxiliary functions, GEMM against tau, a pack, GEMM against the
+      !! factor. `fac` as in `ladder_pp_run`.
       type(trc_rccsd_ints_t), intent(in) :: ints
       real(dp), intent(in) :: tau(ints%no, ints%no, ints%nv, ints%nv)
       type(trc_rccsd_ladder_t), intent(inout) :: lad
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(in) :: fac(ints%nv*ints%nv, ints%naux)
 
       type(trc_gemm_batch_t) :: shape
       integer :: no, nv, naux, p0, np
@@ -1124,12 +1183,11 @@ contains
          ! Y(a, d ij; P) = sum_c G_P(a,c) taut(c, d ij): G_P is the (v, v) column P of b_vv, taut is shared
          shape = trc_gemm_batch(nv, nv*no*no, nv, np, lda=nv, ldb=nv, ldc=nv, &
                                 sa=int(nv, int64)*nv, sb=0_int64, sc=int(nv, int64)*nv*no*no)
-         call la%gemm_batched(shape, ints%b_vv(1, p0), ls%taut, ls%gtau)
+         call la%gemm_batched(shape, fac(1, p0), ls%taut, ls%gtau)
          ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(shape%m, shape%n, shape%k, shape%count)
          call kernel_pack_y2(no, nv, np, ls%gtau, ls%gpack)
          ! L(ij a; b) += sum_{d,P} Y2(ij a; d P) b_vv(b, d; P): columns p0.. of b_vv are the matrix (v; d P), ld v
-         call la%gemm("N", "T", no*no*nv, nv, nv*np, 1.0_dp, ls%gpack, no*no*nv, ints%b_vv(1, p0), nv, 1.0_dp, &
-                      lad%h, no*no*nv)
+         call la%gemm("N", "T", no*no*nv, nv, nv*np, 1.0_dp, ls%gpack, no*no*nv, fac(1, p0), nv, 1.0_dp, lad%h, no*no*nv)
          ls%flops_pp = ls%flops_pp + rccsd_steps_gemm_flops(no*no*nv, nv, nv*np)
       end do
    end subroutine ladder_direct
@@ -1264,7 +1322,7 @@ contains
          call ladder_build_dressed(ints, amps, tau, lad, ls, la, tau_symmetric, stab)
       else
          call rccsd_steps_open(stab, la, RCCSD_ST_LADDER, tc)
-         call ladder_pp_run(ints, tau, lad, ls, la, tau_symmetric)
+         call ladder_pp_run(ints, tau, lad, ls, la, tau_symmetric, ints%b_vv)
          ! The tallies of the GEMMs actually called, not the formulas: the table then stays right when the
          ! GEMMs change (the check compares the tallies with the formulas).
          call rccsd_steps_close(stab, la, RCCSD_ST_LADDER, tc, ls%flops_pp)
@@ -1298,8 +1356,87 @@ contains
       sym = .false.
       if (present(tau_symmetric)) sym = tau_symmetric
       call ls%status%clear()
+      if (.not. ready_tensor(ints, shape(t), lad, ls, sym)) return
+      if (present(amps)) then
+         if (.not. ready_amps(ints, amps, ls)) return
+         call ladder_build_run(ints, amps, t, lad, ls, la, sym)
+      else
+         call ladder_pp_run(ints, t, lad, ls, la, sym, ints%b_vv)
+      end if
+   end subroutine rccsd_ladder_tensor
+
+   subroutine rccsd_ladder_transposed(ints, t, amps, lad, ls, la, tau_symmetric)
+      !! The ladder of an arbitrary o^2 v^2 tensor with the TRANSPOSED t1 dressing, overwriting `lad%h` (module
+      !! header, TRANSPOSED DRESSING):
+      !!     R(i,j,a,b) = sum_cd sum_P bT(a,c;P) bT(b,d;P) t(i,j,c,d),   bT(a,c;P) = b_vv(a,c;P) - sum_k b_ov(k,a;P) t1(k,c)
+      !!
+      !! What the CCSD Lambda equations contract with l2. NOT `rccsd_ladder_tensor` with `amps`, which dresses the
+      !! other index of each factor and subtracts nothing of this. `t`, `amps`, `lad%h` and `tau_symmetric` as for
+      !! `rccsd_ladder_tensor`; every form. bt goes into `ls%bt`, which the assembled and direct plans do not hold:
+      !! it is allocated at their first call (v^2 naux doubles, refused when it does not fit) and kept.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(in), contiguous :: t(:, :, :, :)
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_ladder_t), intent(inout) :: lad
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(in), optional :: tau_symmetric
+
+      type(trc_gemm_batch_t) :: per_p
+      integer :: no, nv, naux, nv2
+      logical :: sym
+
+      sym = .false.
+      if (present(tau_symmetric)) sym = tau_symmetric
+      call ls%status%clear()
+      if (.not. ready_tensor(ints, shape(t), lad, ls, sym)) return
+      if (.not. ready_amps(ints, amps, ls)) return
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      nv2 = nv*nv
+      call rccsd_ladder_reserve_bt(ints, ls)
+      if (ls%status%has_error()) return
+      ! bT(:,:,P) = b_vv(:,:,P) - B_P^T t1 with B_P(k,a) = b_ov(k,a;P), one item per P, t1 shared
+      call kernel_copy(int(nv2, int64)*naux, ints%b_vv, ls%bt)
+      per_p = trc_gemm_batch(nv, nv, no, naux, lda=no, ldb=no, ldc=nv, sa=int(no, int64)*nv, sb=0_int64, &
+                             sc=int(nv2, int64), transa="T", transb="N")
+      call la%gemm_batched(per_p, ints%b_ov, amps%t1, ls%bt, -1.0_dp, 1.0_dp)
+      ls%flops_dressing = rccsd_steps_gemm_flops(per_p%m, per_p%n, per_p%k, per_p%count)
+      call ladder_pp_run(ints, t, lad, ls, la, sym, ls%bt)
+   end subroutine rccsd_ladder_transposed
+
+   subroutine rccsd_ladder_reserve_bt(ints, ls)
+      !! Allocates `ls%bt` (v^2 naux doubles, host and device) if the plan in `ls` does not hold it: the assembled and
+      !! direct plans do not, the half one does. A caller that sizes other arrays from the free device memory calls it
+      !! first, so that the factor is in the count and a refusal comes with the setup (`ls%status`). Idempotent.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+
+      integer(int64) :: need
+
+      call ls%status%clear()
+      if (allocated(ls%bt)) return
+      need = 8_int64*int(ints%nv, int64)*ints%nv*ints%naux
+      if (.not. device_memory_fits(ls%status, "trc_rccsd_ladder: the dressed factor of the transposed ladder (v "// &
+                                   to_string(ints%nv)//", naux "//to_string(ints%naux)//")", need)) return
+      allocate (ls%bt(int(ints%nv, int64)*ints%nv*ints%naux))
+      !$acc enter data create(ls%bt)
+      ls%bytes = ls%bytes + need
+   end subroutine rccsd_ladder_reserve_bt
+
+   function ready_tensor(ints, extent, lad, ls, tau_symmetric) result(ok)
+      !! `ready`, and what a call on a caller's tensor of shape `extent` needs besides; else `ls%status` says what
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer, intent(in) :: extent(4)
+      type(trc_rccsd_ladder_t), intent(in) :: lad
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      logical, intent(in) :: tau_symmetric
+      logical :: ok
+
+      ok = .false.
       if (.not. ready(ints, lad, ls)) return
-      if (any(shape(t) /= [ints%no, ints%no, ints%nv, ints%nv])) then
+      if (any(extent /= [ints%no, ints%no, ints%nv, ints%nv])) then
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the tensor does not have the shape (no, no, nv, nv)")
          return
       end if
@@ -1307,17 +1444,12 @@ contains
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the ladder of a tensor takes no share of the d range")
          return
       end if
-      if (sym .and. ls%form /= RCCSD_LADDER_HALF) then
+      if (tau_symmetric .and. ls%form /= RCCSD_LADDER_HALF) then
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: tau_symmetric on a tensor needs the half form")
          return
       end if
-      if (present(amps)) then
-         if (.not. ready_amps(ints, amps, ls)) return
-         call ladder_build_run(ints, amps, t, lad, ls, la, sym)
-      else
-         call ladder_pp_run(ints, t, lad, ls, la, sym)
-      end if
-   end subroutine rccsd_ladder_tensor
+      ok = .true.
+   end function ready_tensor
 
    subroutine rccsd_ladder_partial(ints, amps, inter, lad, ls, la, stab, tau_symmetric)
       !! The first half of the dressed half-form build, for a RANK'S SHARE of the ladder (module header, SHARES): the
@@ -1411,7 +1543,7 @@ contains
       call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       ! (a rank whose share is empty runs no pass and has no use for bt)
       if (ls%d_hi >= ls%d_lo) then
-         call kernel_copy(nv2*naux, ints%b_vv, ls%bt)
+         call kernel_copy(int(nv2, int64)*naux, ints%b_vv, ls%bt)
          call la%gemm("T", "N", nv, nv*naux, no, -1.0_dp, amps%t1, no, ints%b_ov, no, 1.0_dp, ls%bt, nv)
          ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(nv, nv*naux, no)
       end if
@@ -1544,13 +1676,13 @@ contains
    end subroutine kernel_half_general
 
    subroutine kernel_copy(n, x, y)
-      !! y = x
-      integer, intent(in) :: n
+      !! y = x. 64-bit count: v^2 naux can pass 2^31-1 while every o^2 v^2 array is still in range
+      integer(int64), intent(in) :: n
       real(dp), intent(in) :: x(n)
       real(dp), intent(out) :: y(n)
-      integer :: t
+      integer(int64) :: t
 
-      do concurrent(t=1:n)
+      do concurrent(t=1_int64:n)
          y(t) = x(t)
       end do
    end subroutine kernel_copy

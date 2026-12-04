@@ -185,7 +185,39 @@ What a call returns:
   `trc_rccsd_energy` still gives the converged CCSD with `has_triples` 0 and
   `trc_energy` is the CCSD total.
 
-After a converged run `trc_run_gradient`, `trc_run_hessian` and
+### The RI-CCSD gradient
+
+Since ABI 1.37, `trc_run_gradient` after a converged `trc_run_rccsd` without (T)
+is the analytic gradient of E_RHF + E_RI-CCSD, frozen core included:
+
+```c
+trc_set_rccsd(h, /*triples=*/0, -1, 0);
+trc_set_rccsd_convergence(h, 1.0e-10, 1.0e-9, 0, 0);
+rc = trc_check_rccsd_gradient(h);   /* before the SCF: will it be refused? */
+trc_run_scf(h);
+trc_run_rccsd(h);
+trc_run_gradient(h);
+trc_gradient(h, grad);
+```
+
+It takes an exact-ERI RHF reference on one rank. `TRC_ERR_UNSUPPORTED`, with the
+reason in `trc_message`: RI-CCSD(T), an open shell, a Kohn-Sham reference, an
+effective core potential, PCM, a `trc_set_df` reference, an SCF taken from a file
+(`trc_load_scf`), a basis above the derivative kernels' ceilings, ghost atoms, a
+frozen orbital degenerate with a correlated one, more than one rank, or device
+memory that does not fit. `TRC_ERR_NOCONV` when the Lambda or Z-vector equations
+do not converge. `trc_check_rccsd_gradient` answers what the settings alone
+decide.
+
+The convergence settings of `trc_set_rccsd_convergence` (amplitude threshold,
+iteration limit, DIIS size) also drive the Lambda equations, so the gradient is
+as converged as they are. The integrals are rebuilt for the gradient and the
+solver restarts from the converged amplitudes, which the handle keeps in host
+memory (o v + o^2 v^2 doubles) when the gradient can follow; no device memory is
+held between the two calls. `aux_block` of `trc_set_rccsd` does not bound the
+gradient's own three-index blocks. `libterco_opt` has no RI-CCSD optimisation.
+
+After a converged run `trc_run_hessian` and
 `trc_run_polarizability` refuse. Over MPI ranks (`trc_set_comm`, one rank per device,
 every rank calling `trc_run_rccsd` together) the ladder of every iteration and the (T)
 are shared and every rank returns the same status and energies; see {doc}`theory`.
