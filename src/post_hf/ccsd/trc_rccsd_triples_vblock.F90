@@ -90,8 +90,8 @@
 ! host and are not initialised there. `rccsd_triples_vblock_host_touched` gives both numbers and `stats%bytes_host_touched` what
 ! the run touched. At o 42, v 1590, naux 3328 (GB of 10^9 bytes):
 !                          allocated   touched: device rows   host rows   host rows and store
-!     m 48, bo 8           36.1        0                      6.1         7.2
-!     m 16, bo 4            4.6        0                      2.0         2.4
+!     m 48, bo 8           35.6        0                      6.1         7.2
+!     m 16, bo 4            5.5        0                      2.0         2.4
 ! (the control tables, a few kB, are added to each).
 !
 ! ROUTES. Where the inputs of a unit come from is chosen by the state of the integrals and the call, not by the numbers:
@@ -190,8 +190,8 @@ module trc_rccsd_triples_vblock
 
    type :: trc_rccsd_triples_vblock_options_t
       !! Plain values only. Not trc_rccsd_triples_dev_options_t: it has no occupied block
-      integer :: virtual_tile = 0   !! virtuals per tile, m; 0 takes min(nv, 16) until the planner exists
-      integer :: occ_block = 0      !! occupied orbitals per block, bo; 0 takes min(no, 4) until the planner exists
+      integer :: virtual_tile = 0   !! virtuals per tile, m; 0 takes min(nv, 16) (the driver plans its own)
+      integer :: occ_block = 0      !! occupied orbitals per block, bo; 0 takes min(no, 4) (the driver plans its own)
       logical :: diagonal_triples = .false.  !! also compute the i = j = k triples (round-off zeros), tests
       integer(int64) :: budget_bytes = 0     !! bytes the scratch may take; 0 takes whatever the device has free
       logical :: verbose = .false.  !! the summary: tiles, blocks, scratch, seconds and flops by stage
@@ -542,8 +542,8 @@ contains
    pure function rccsd_triples_vblock_plan_budget(requested, free_bytes) result(budget)
       !! The bytes the plan of one rank may take: `requested` (the user's budget, 0 for none) never above what
       !! `rccsd_triples_vblock_budget` allows of the free memory, so a request beyond the device is planned for the device
-      !! rather than refused at the mapping. Unknown free memory (<= 0): a small conservative budget on a device build (the
-      !! plan is mapped; 16 GiB there is a crash on a 16 GiB card), the requested bytes or 16 GiB on the host build
+      !! rather than refused at the mapping. Unknown free memory (<= 0): the requested bytes, else a small conservative budget on a
+      !! device build (the plan is mapped; 16 GiB there is a crash on a 16 GiB card) or 16 GiB on the host build
       integer(int64), intent(in) :: requested, free_bytes
       integer(int64) :: budget
 
@@ -553,7 +553,7 @@ contains
       else
 #ifdef TRC_DEVICE
          budget = UNKNOWN_DEVICE_BUDGET
-         if (requested > 0) budget = min(requested, budget)
+         if (requested > 0) budget = requested
 #else
          budget = DEFAULT_BUDGET
          if (requested > 0) budget = requested
@@ -607,6 +607,8 @@ contains
 
       integer :: nt, last
 
+      m = 0
+      if (nv < 1) return
       m = max(min(PLAN_MIN_TILE, nv), min(rccsd_triples_vblock_min_tile(nv), nv))
       do while (m < nv)
          nt = rccsd_triples_vblock_tile_count(nv, m)
@@ -645,6 +647,11 @@ contains
       integer :: cm, cb, mlo, ib, m_forced, bo_forced, nt, last, bm, bb
       logical :: found, better
 
+      if (nv < 1 .or. no < 1) then
+         m = 0
+         bo = 0
+         return
+      end if
       m_forced = min(max(m, 0), nv)
       bo_forced = min(max(bo, 0), no)
       mlo = rccsd_triples_vblock_plan_floor(nv)

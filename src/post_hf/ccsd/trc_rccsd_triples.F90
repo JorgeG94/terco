@@ -1151,29 +1151,47 @@ contains
    end subroutine vblock_plan
 
    function vblock_floor_refusal(ints, vopt, free_gb) result(text)
-      !! The refusal of a rank whose budget does not hold the smallest accepted plan: the plan's bytes (tiles of the floor
-      !! width and blocks of one occupied orbital, or the forced widths) and every rank's free device memory in GiB
+      !! The refusal of a rank whose budget does not hold the smallest accepted plan. The text is cut at MSG_LEN characters when
+      !! ranks agree on it, so what the reader needs comes first: the plan's bytes (tiles of the floor width and blocks of one
+      !! occupied orbital, or the forced widths) and the remedy; then a summary of the ranks' free device memory in GiB (the
+      !! lowest and its rank, how many ranks' budgets cannot hold the need, how many did not know), never one entry per rank
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_vblock_options_t), intent(in) :: vopt
       real(dp), intent(in) :: free_gb(:)
       character(len=:), allocatable :: text
 
       integer(int64) :: need
-      integer :: q
+      real(dp) :: need_gb, lowest
+      integer :: q, nbelow, nunknown, lowest_rank
 
       need = rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, vopt%virtual_tile, vopt%occ_block, vopt%store_fed)
-      text = "trc_rccsd_triples: the vblock (T) needs "//to_string(need)//" bytes ("// &
-             to_string(real(need, dp)/2.0_dp**30, "f0.3")//" GiB) of device memory at the least (tiles of "// &
-             to_string(vopt%virtual_tile)//" virtuals, blocks of "//to_string(vopt%occ_block)// &
-             " occupied orbitals) and a rank's budget holds less; free GiB by rank:"
+      need_gb = real(need, dp)/2.0_dp**30
+      nbelow = 0
+      nunknown = 0
+      lowest_rank = 0
+      lowest = huge(1.0_dp)
       do q = 1, size(free_gb)
          if (free_gb(q) < 0.0_dp) then
-            text = text//" unknown"
+            nunknown = nunknown + 1
          else
-            text = text//" "//to_string(free_gb(q), "f0.2")
+            if (rccsd_triples_vblock_plan_budget(vopt%budget_bytes, nint(free_gb(q)*2.0_dp**30, int64)) < need) nbelow = nbelow + 1
+            if (free_gb(q) < lowest) then
+               lowest = free_gb(q)
+               lowest_rank = q - 1
+            end if
          end if
       end do
-      text = text//"; give the ranks more device memory or use --cc-triples reference"
+      text = "trc_rccsd_triples: the vblock (T) needs "//to_string(need)//" B ("//trim(adjustl(to_string(need_gb, "f9.2")))// &
+             " GiB) of device memory (tiles of "//to_string(vopt%virtual_tile)//", blocks of "//to_string(vopt%occ_block)// &
+             "): give ranks more, raise --cc-triples-budget or use --cc-triples reference."
+      if (lowest < huge(1.0_dp)) then
+         text = text//" Lowest free "//trim(adjustl(to_string(lowest, "f9.2")))//" GiB on rank "//to_string(lowest_rank)//", "// &
+                to_string(nbelow)//" of "//to_string(size(free_gb))//" ranks short."
+      end if
+      if (nunknown > 0) then
+         text = text//" Free memory unknown on "//to_string(nunknown)//" ranks, budget "// &
+                to_string(rccsd_triples_vblock_plan_budget(vopt%budget_bytes, -1_int64))//" B."
+      end if
    end function vblock_floor_refusal
 
    function t2_pair_symmetric(t2) result(sym)

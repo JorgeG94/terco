@@ -1049,6 +1049,14 @@ contains
       call check(error, abs(e_t_ref - e_t_vblock) < TOL_ROUTINES, "E(T) vblock "//to_string(e_t_vblock, "f20.14")// &
                  " against the reference "//to_string(e_t_ref, "f20.14")//": |difference| "// &
                  to_string(abs(e_t_ref - e_t_vblock), "es9.2"))
+      ! a budget below the floor plan (1 MiB against 1.2 MB) is refused, with the bytes the plan needs and the remedy first
+      call set_triples(error, h, 5_c_int, 1.0_c_double)
+      if (allocated(error)) return
+      rc = trc_run_rccsd(h)
+      call check(error, rc /= TRC_OK .and. index(message(h), "the vblock (T) needs") > 0 .and. &
+                 index(message(h), "--cc-triples-budget") > 0, "vblock with a 1 MiB budget below the floor plan: rc "// &
+                 to_string(int(rc))//": "//message(h))
+      if (allocated(error)) return
       call run_for_triples(error, h, 5_c_int, 2.0_c_double, e_ccsd, e_t_vblock)
       if (allocated(error)) return
       call check(error, abs(e_t_ref - e_t_vblock) < TOL_ROUTINES, "E(T) vblock with a 2 MiB plan "// &

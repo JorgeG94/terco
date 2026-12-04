@@ -447,7 +447,7 @@ contains
       state%result%has_triples = .false.
       call rccsd_triples_finish(state, status, st)
       good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "needs") > 0 .and. &
-                       (index(status%get_message(), "free GiB by rank") > 0 .or. nranks == 1) .and. state%result%triples_units == 0 .and. &
+                       (index(status%get_message(), "Lowest free") > 0 .and. index(status%get_message(), "--cc-triples-budget") > 0) .and. state%result%triples_units == 0 .and. &
                        .not. state%result%has_triples)
       if (rank == 0) print "(a,l1,a)", "rccsd_mpi: "//label//"vblock (T), one device below the smallest plan: every rank refuses: ", good, &
          " ["//trim(status%get_message())//"]"

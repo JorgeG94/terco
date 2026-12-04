@@ -384,6 +384,13 @@ contains
       bo = 0
       call rccsd_triples_vblock_plan_widths(3, 7, 10, rccsd_triples_vblock_budget(8_int64*GIB), .false., m, bo)
       ok = ok .and. m == 7 .and. bo == 3
+      ! no virtual (or no occupied) orbital: nothing to plan, no division by zero
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(3, 0, 10, rccsd_triples_vblock_budget(8_int64*GIB), .false., m, bo)
+      ok = ok .and. m == 0 .and. bo == 0 .and. rccsd_triples_vblock_plan_floor(0) == 0
+      call rccsd_triples_vblock_plan_widths(0, 7, 10, rccsd_triples_vblock_budget(8_int64*GIB), .false., m, bo)
+      ok = ok .and. m == 0 .and. bo == 0
       ! a forced width is kept and the other is the best that fits it
       ! (bo is SCORE_B_CAP: the larger blocks score the same and the tie goes to the smaller one)
       m = 16
