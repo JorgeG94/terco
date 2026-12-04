@@ -81,6 +81,7 @@ module trc_rccsd_exch
    public :: rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab
    public :: rccsd_exch_upper_seg_to_slab, rccsd_exch_packed_upper_add
    public :: RCCSD_EXCH_SEG_UPPER, RCCSD_EXCH_SEG_DIIS
+   public :: rccsd_exch_buffer_lengths
 
    integer, parameter :: RCCSD_EXCH_SEG_UPPER = 1  !! the packing of trc_rccsd_xfer: upper triangle p <= q, no t1
    integer, parameter :: RCCSD_EXCH_SEG_DIIS = 2   !! the packing of trc_rccsd_diis: t1, then the lower triangle p >= q
@@ -105,6 +106,30 @@ module trc_rccsd_exch
 
 contains
 
+   pure subroutine rccsd_exch_buffer_lengths(lay, nsub, nblk)
+      !! The doubles of the exchange buffers of a layout: `nsub`, the largest sub-slab of the transpose (o^2 nb(r) nb(q) over
+      !! the pairs of ranks: the send buffer's length, and the receive buffer's at least), and `nblk`, the largest packed block
+      !! (or DIIS block) of the segment calls (the receive buffer is max(nsub, nblk)). One place for `init` and for the ledger of
+      !! the slab form (trc_rccsd_ledger)
+      type(trc_rccsd_layout_t), intent(in) :: lay
+      integer(int64), intent(out) :: nsub, nblk
+
+      integer :: r, k
+      integer(int64) :: nbmax
+
+      nsub = 0
+      nblk = 0
+      nbmax = 0
+      do r = 0, lay%nranks - 1
+         nbmax = max(nbmax, int(lay%nb(r), int64))
+         do k = 1, 2
+            nblk = max(nblk, lay%packed_last(r, k) - lay%packed_first(r, k) + 1, &
+                       lay%diis_last(r, k) - lay%diis_first(r, k) + 1)
+         end do
+      end do
+      nsub = int(lay%no, int64)*lay%no*nbmax*nbmax
+   end subroutine rccsd_exch_buffer_lengths
+
    subroutine exch_init(this, comm, no, nv, ok, direct, light, lend)
       !! Sets up the exchanges of rank `comm%rank()` of `comm%size()` for (no, nv): the layout, the path, and the two
       !! buffers (one transpose step's sub-slab; one transpose step's receive or one packed block's, whichever is the
@@ -126,7 +151,7 @@ contains
       logical, intent(in), optional :: light
       logical, intent(in), optional :: lend
 
-      integer :: n, r, q, k, stat
+      integer :: n, r, stat
       integer(int64) :: nsub, nblk, lim
       logical :: lay_ok, bare, lent
 
@@ -148,19 +173,11 @@ contains
       lent = .false.
       if (present(lend)) lent = lend
       lim = int(huge(0_int32), int64)
-      nsub = 0
-      nblk = 0
+      call rccsd_exch_buffer_lengths(this%lay, nsub, nblk)
       do r = 0, n - 1
          this%max_slab = max(this%max_slab, this%lay%slab_elems(r))
-         do k = 1, 2
-            nblk = max(nblk, this%lay%packed_last(r, k) - this%lay%packed_first(r, k) + 1, &
-                       this%lay%diis_last(r, k) - this%lay%diis_first(r, k) + 1)
-         end do
-         if (bare) cycle
-         do q = 0, n - 1
-            nsub = max(nsub, int(no, int64)*no*this%lay%nb(r)*this%lay%nb(q))
-         end do
       end do
+      if (bare) nsub = 0
       if (bare) this%max_slab = 0
       if (n > 1) then
          ! one message is one 32-bit count (rccsd_xfer_post_array chunks above MSG_CHUNK, but the buffers are indexed by it)

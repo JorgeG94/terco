@@ -35,7 +35,8 @@ module trc_rccsd_ddiis
    !!
    !! MEMORY. `full` (the whole vector) and the two staged segments are device buffers, not zeroed (the host copy of
    !! np doubles is never touched): they are written before they are read. If any rank cannot hold them or its segment,
-   !! the driver agrees on it and every rank goes back to the first rank's history (a warning, not a refusal).
+   !! the driver agrees on it and ends the run with a refusal on every rank, naming the bytes (the slab route has no
+   !! first-rank history to go back to: trc_rccsd_driver, SLAB ROUTE).
    !!
    !! COMMUNICATION IS TRANSFER. The seconds the scatters, the allreduces and the allgather take, and the bytes this rank
    !! sent in them, are moved by `rccsd_ddiis_account` from the DIIS row to the transfer row of the step table, so the
