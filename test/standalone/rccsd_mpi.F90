@@ -781,7 +781,7 @@ contains
 
       clean = .not. allocated(upd%t2s) .and. .not. allocated(upd%ex%sbuf) .and. .not. allocated(upd%ex%rbuf) .and. &
               .not. allocated(upd%rows_f1) .and. .not. allocated(upd%rows_p2) .and. .not. allocated(upd%rows_da) .and. &
-              .not. allocated(upd%vv_rows) .and. .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
+              .not. allocated(upd%vv_rows) .and. .not. allocated(upd%ls%bown) .and. .not. upd%slab_t2 .and. .not. upd%lent .and. .not. upd%ex_lent .and. .not. upd%pack1_cut .and. &
               allocated(upd%ls%ctile) .and. allocated(upd%ls%cbuf) .and. allocated(upd%ls%w2) .and. allocated(upd%ls%gmat) .and. &
               allocated(upd%ls%ovpack) .and. allocated(upd%ls%zmat) .and. allocated(upd%ls%cmat) .and. allocated(upd%xf%stage)
       ! the first rank's o^3 v work arrays are back at their size
@@ -846,6 +846,10 @@ contains
       good = good .and. (upd%slab%ncol > 0 .eqv. allocated(upd%vv_rows))
       if (allocated(upd%vv_rows)) good = good .and. size(upd%vv_rows, kind=int64) == int(nv, int64)*upd%slab%ncol*naux
       if (upd%slab%ncol > 0) want = want + int(nv, int64)*upd%slab%ncol*naux
+      ! and their dressed copy the owned ladder reads (`ls%bown`, the same size), on every rank with columns
+      good = good .and. (upd%slab%ncol > 0 .eqv. allocated(upd%ls%bown))
+      if (allocated(upd%ls%bown)) good = good .and. size(upd%ls%bown, kind=int64) == int(nv, int64)*upd%slab%ncol*naux
+      if (upd%slab%ncol > 0) want = want + int(nv, int64)*upd%slab%ncol*naux
       if (.not. first) then
          want = want + naux
          if (upd%donor(4) == 0) want = want + o3v
@@ -858,6 +862,7 @@ contains
       if (allocated(upd%rows_p2)) extra = extra + 8.0_dp*size(upd%rows_p2, kind=int64)
       if (allocated(upd%rows_da)) extra = extra + 8.0_dp*size(upd%rows_da, kind=int64)
       if (allocated(upd%vv_rows)) extra = extra + 8.0_dp*size(upd%vv_rows, kind=int64)
+      if (allocated(upd%ls%bown)) extra = extra + 8.0_dp*size(upd%ls%bown, kind=int64)
       if (allocated(upd%ex%sbuf)) extra = extra + 8.0_dp*size(upd%ex%sbuf, kind=int64)
       if (allocated(upd%ex%rbuf)) extra = extra + 8.0_dp*size(upd%ex%rbuf, kind=int64)
       if (first) then
@@ -1194,14 +1199,16 @@ contains
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       good = rank /= 0 .or. (.not. upd%whole .and. slab_clean(upd, no, nv, .true.))
-      if (rank == 0) call device_memory_set_cap(cap)
+      ! the slab form asks for the dressed copy of its raw rows too (`ls%bown`, v ncol naux: the owned ladder): the cap for it is the
+      ! whole form's plus that copy; the whole form is refused under `cap` itself below
+      if (rank == 0) call device_memory_set_cap(cap + 8_int64*nv*upd%slab%ncol*state%ints%naux)
       call upd%slab_enable(state%ints, enabled)
       call device_memory_set_cap(0_int64)
       good = all_ranks(comm, good .and. enabled)
       call upd%slab_disable()
       good = all_ranks(comm, good .and. slab_clean(upd, no, nv, rank == 0))
       if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2k, the first rank made with defer_whole is slab-clean, and a cap of ", cap, &
-         " bytes (one below the W scratch) still lets the slab form be enabled: ", good
+         " bytes (one below the W scratch) plus the dressed own rows still lets the slab form be enabled: ", good
       ok = ok .and. good
       ! the whole form under the same cap: refused on rank 0, everything freed, every rank hears rank 0's reason
       wok = .true.

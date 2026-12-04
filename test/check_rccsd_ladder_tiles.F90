@@ -18,6 +18,11 @@ module check_rccsd_ladder_tiles_suite
    !!               source bit for bit at every plan above
    !!               (one tile that holds the block's rows d is also the B operand: btd is then empty, so the untiled plan holds
    !!               the v^2 naux the old bt did)
+   !!   owned       the OWNED form (`rccsd_ladder_owned_panel`: the rank owns the output columns b of a last-index slab and
+   !!               meets one visiting panel tau(:,:,:,c0:c1) at a time): ranks 1, 2, 3 in one process, each handed every panel
+   !!               ALONE (no whole tau in the call, and the fixture's tau overwritten by 1e30 meanwhile), S + S^T of the
+   !!               slabs equals the whole dressed ladder `rccsd_ladder_build` to TOL_BATCH, at c_tile in {1, 3, nv} x d_batch in
+   !!               {1, 2}, both tile sources; at c_tile 1 and d_batch 1 the ranks' GEMM flops add up to the d-range form's
    !!   planner     the bytes the planner counts are the bytes the scratch allocates, array by array, and no tile or block
    !!               has more than 2^31 - 1 elements, at the plans above and at v 1002, naux 2300 on 80 GB
    !!
@@ -33,6 +38,10 @@ module check_rccsd_ladder_tiles_suite
                                rccsd_ladder_partial, rccsd_ladder_half_plan_options, RCCSD_LADDER_HALF, RCCSD_VV_HOST, &
                                RCCSD_VV_RESIDENT, rccsd_ladder_build, rccsd_ladder_dressing, ladder_send_elements
    use trc_linalg, only: trc_linalg_t
+   use trc_rccsd_ints, only: rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_ladder, only: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, &
+                               rccsd_ladder_owned_correct, rccsd_ladder_owned, rccsd_ladder_y_part
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
@@ -59,6 +68,7 @@ contains
                    new_unittest("tiles and blocks agree with untiled", test_tiled_agree), &
                    new_unittest("host source is the resident source bit for bit", test_host_source), &
                    new_unittest("build with the correction, b_vv untouched", test_build), &
+                   new_unittest("owned ladder from one visiting panel at a time equals the whole ladder", test_owned), &
                    new_unittest("a row of (vv|P) above an index is refused", test_row_refused), &
                    new_unittest("planner bytes are allocated bytes", test_planner_bytes)]
    end subroutine collect_check_rccsd_ladder_tiles
@@ -424,6 +434,172 @@ contains
       end do
       call lad%release()
    end subroutine test_build
+
+   subroutine owned_slabs(opts, source, k, panel_width, sfull, flops)
+      !! The owned ladder of every rank of k, each in its own scratch: dressed own rows, the t1 t1 correction from the whole Y,
+      !! and every panel of tau of `panel_width` columns handed ALONE (a copy on the device; the fixture's tau holds 1e30
+      !! meanwhile). The slabs go to `sfull` (o, o, v, v) by global column; `flops` is the sum of the ranks' GEMM tallies
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer, intent(in) :: source, k, panel_width
+      real(dp), allocatable, intent(out) :: sfull(:, :, :, :)
+      integer(int64), intent(out) :: flops
+
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+      real(dp), allocatable :: rows(:, :), sl_s(:, :, :, :), pan(:, :, :, :), tau0(:, :, :, :)
+      integer :: no, nv, naux, r, nb, bl, c0, nc, stat
+      logical :: ok
+
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      allocate (sfull(no, no, nv, nv))
+      sfull = 0.0_dp
+      flops = 0_int64
+      call lay%init(no, nv, k, ok)
+      call lad%init(no, nv)
+      tau0 = inter%tau
+      do r = 0, k - 1
+         sl = lay%dslab(r)
+         if (k == 1) sl = rccsd_layout_dslab_full(nv)
+         nb = sl%ncol
+         if (nb == 0) cycle
+         call ls%init(ints, opts)
+         if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: scratch: "//ls%status%get_message()
+         ls%vv_source = source
+         allocate (ls%bown(int(nv, int64)*nb*naux))
+         !$acc enter data create(ls%bown)
+         ! the whole Y of these amplitudes, for the correction
+         call rccsd_ladder_y_part(ints, inter, lad, ls, la, rccsd_layout_dslab_full(nv))
+         call rccsd_ints_keep_rows(ints, sl, rows, stat)
+         if (stat /= 0) error stop "check_rccsd_ladder_tiles: raw rows"
+         call rccsd_ladder_owned_prepare(ints, amps, sl, rows, ls, la)
+         allocate (sl_s(no, no, nv, nb))
+         sl_s = 0.0_dp
+         !$acc enter data copyin(sl_s)
+         ! no whole tau from here on: the fixture's tau is overwritten, and the panels come from copies of the host's
+         inter%tau = 1.0e30_dp
+         !$acc update device(inter%tau)
+         c0 = 1
+         if (panel_width == 0) then
+            ! the loop over the whole tau (the update's call), the fixture's tau back
+            inter%tau = tau0
+            !$acc update device(inter%tau)
+            call rccsd_ladder_owned(ints, amps, inter%tau, ls, la, sl_s)
+            if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: owned loop: "//ls%status%get_message()
+            c0 = nv + 1
+         end if
+         do while (c0 <= nv)
+            nc = min(panel_width, nv - c0 + 1)
+            allocate (pan(no, no, nv, nc))
+            pan = tau0(:, :, :, c0:c0 + nc - 1)
+            !$acc enter data copyin(pan)
+            call rccsd_ladder_owned_panel(ints, amps, trc_rccsd_ownpanel_t(c0, nc), pan, ls, la, sl_s)
+            !$acc exit data delete(pan)
+            deallocate (pan)
+            if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: owned: "//ls%status%get_message()
+            c0 = c0 + nc
+         end do
+         inter%tau = tau0
+         !$acc update device(inter%tau)
+         call rccsd_ladder_owned_correct(ints, amps, ls, la, sl_s)
+         if (ls%status%has_error()) error stop "check_rccsd_ladder_tiles: owned correction: "//ls%status%get_message()
+         !$acc update self(sl_s)
+         !$acc exit data delete(sl_s)
+         do bl = 1, nb
+            sfull(:, :, :, sl%global(bl)) = sl_s(:, :, :, bl)
+         end do
+         flops = flops + ls%flops_pp
+         deallocate (sl_s)
+         call rccsd_ints_drop_rows(rows)
+         !$acc exit data delete(ls%bown)
+         deallocate (ls%bown)
+         call ls%release()
+      end do
+      call lad%release()
+   end subroutine owned_slabs
+
+   subroutine test_owned(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ladder_t) :: lad
+      real(dp), allocatable :: want(:, :, :, :), sfull(:, :, :, :), got(:, :, :, :)
+      integer(int64) :: flops
+      real(dp) :: worst
+      integer :: nv, no, ks(3), kk, db, ct, src, i, j, a, b, widths(3), w
+      integer :: tiles(3), dbs(2)
+
+      call ensure_fixture()
+      if (.not. supported) return
+      nv = ints%nv
+      no = ints%no
+      ks = [1, 2, 3]
+      tiles = [1, 3, nv]
+      dbs = [1, 2]
+      opts%form = RCCSD_LADDER_HALF
+      ! the whole dressed ladder, d range 1 .. v
+      call lad%init(no, nv)
+      call ls%init(ints, opts)
+      call rccsd_ladder_build(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+      call check(error, .not. ls%status%has_error(), "the whole ladder: "//ls%status%get_message())
+      if (allocated(error)) return
+      call lad%pull()
+      want = lad%h
+      call ls%release()
+      call lad%release()
+      call check(error, maxval(abs(want)) > 1.0e-3_dp, "the ladder is not trivially small")
+      if (allocated(error)) return
+      allocate (got(no, no, nv, nv))
+      do src = 0, 1
+         do ct = 1, size(tiles)
+            do db = 1, size(dbs)
+               opts%c_tile = tiles(ct)
+               opts%d_batch = dbs(db)
+               widths = [tiles(ct), nv, 0]
+               do w = 1, 3
+                  ! a wider panel than c_tile is cut in tiles inside the call; the tile-wide panel is what the loop over tau hands
+                  if (w == 2 .and. tiles(ct) == nv) cycle
+                  ! 0: the loop over the whole tau, whose tiles are c_tile wide: the same as the first width
+                  if (w == 3 .and. (db == 2 .or. src == 1)) cycle
+                  do kk = 1, size(ks)
+                     call owned_slabs(opts, src, ks(kk), widths(w), sfull, flops)
+                     ! S + S^T: S^T(i,j,a,b) = S(j,i,b,a)
+                     do b = 1, nv
+                        do a = 1, nv
+                           do j = 1, no
+                              do i = 1, no
+                                 got(i, j, a, b) = sfull(i, j, a, b) + sfull(j, i, b, a)
+                              end do
+                           end do
+                        end do
+                     end do
+                     worst = maxval(abs(got - want))
+                     call check(error, worst < TOL_BATCH, "owned ladder, "//to_string(ks(kk))//" ranks, source "// &
+                                to_string(src)//", c_tile "//to_string(tiles(ct))//", d_batch "//to_string(dbs(db))// &
+                                ", panels of "//to_string(widths(w))//" (0: the loop over tau): S + S^T against the whole dressed ladder, max abs "// &
+                                "difference "//to_string(worst, "es9.2"))
+                     if (allocated(error)) return
+                  end do
+               end do
+            end do
+         end do
+      end do
+      ! the work is the d-range form's, cut by output columns: at c_tile 1 and d_batch 1 every (c,d) column is one pass of each
+      ! form, and the tallies of the ranks add up to the d-range form's
+      opts%c_tile = 1
+      opts%d_batch = 1
+      call lad%init(no, nv)
+      call ls%init(ints, opts)
+      call rccsd_ladder_partial(ints, amps, inter, lad, ls, la, tau_symmetric=.true.)
+      call owned_slabs(opts, 0, 3, 1, sfull, flops)
+      call check(error, flops == ls%flops_pp, "GEMM flops of the three ranks' owned passes, "//to_string(flops)// &
+                 ", against the d-range form's "//to_string(ls%flops_pp))
+      call ls%release()
+      call lad%release()
+   end subroutine test_owned
 
    subroutine test_row_refused(error)
       !! v naux above 2^31 - 1: even a one-row tile has no default-integer index (kernel_gather_rows), so the half form is
