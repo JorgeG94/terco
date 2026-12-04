@@ -381,11 +381,12 @@ contains
       bo = 0
       call rccsd_triples_vblock_plan_widths(3, 7, 10, rccsd_triples_vblock_budget(8_int64*GIB), .false., m, bo)
       ok = ok .and. m == 7 .and. bo == 3
-      ! a forced width is kept and the other is the largest that fits it
+      ! a forced width is kept and the other is the best that fits it
+      ! (bo is SCORE_B_CAP: the larger blocks score the same and the tie goes to the smaller one)
       m = 16
       bo = 0
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
-      ok = ok .and. m == 16 .and. bo >= 8 .and. &
+      ok = ok .and. m == 16 .and. bo == 8 .and. &
            rccsd_triples_vblock_plan_bytes(42, 1590, 3328, 16, bo) <= rccsd_triples_vblock_budget(30_int64*GIB)
       m = 0
       bo = 2
