@@ -47,7 +47,7 @@ module check_capi_uccsd_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_convergence, trc_set_incremental, trc_set_rccsd, trc_set_rccsd_convergence, &
                                trc_set_rccsd_algorithm, trc_set_method, trc_set_unrestricted, trc_run_scf, &
-                               trc_run_rccsd, trc_rccsd_energy, trc_rccsd_spin_energies, trc_rccsd_dimensions, &
+                               trc_run_rccsd, trc_run_gradient, trc_rccsd_energy, trc_rccsd_spin_energies, trc_rccsd_dimensions, &
                                trc_rccsd_spin_dimensions, trc_energy, trc_message, TRC_OK, TRC_ERR_BADARG, &
                                TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV
    implicit none
@@ -222,6 +222,12 @@ contains
                  nvb == refs%nvb, "nh2: trc_rccsd_spin_dimensions "//to_string(int(noa))//" "//to_string(int(nob))// &
                  " "//to_string(int(nva))//" "//to_string(int(nvb))//", not the anchor's "//to_string(refs%noa)//" "// &
                  to_string(refs%nob)//" "//to_string(refs%nva)//" "//to_string(refs%nvb))
+      if (allocated(error)) return
+      ! The open-shell result has no gradient: trc_run_gradient must refuse it, not differentiate stale closed-shell
+      ! state, and trc_check_rccsd_gradient says so up front.
+      rc = trc_run_gradient(h)
+      call check(error, rc == TRC_ERR_UNSUPPORTED .and. index(message(h), "open-shell RI-CCSD has no analytic gradient") > 0, &
+                 "nh2: trc_run_gradient after an open-shell RI-CCSD returned "//to_string(int(rc))//": "//message(h))
       rc = trc_destroy(h)
    end subroutine test_nh2
 

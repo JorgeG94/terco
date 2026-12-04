@@ -485,7 +485,7 @@ contains
                    "while the alpha spin keeps 3")
       call refused(error, NH2//' --riccsd --frozen 5', 'r_frozen', "--frozen 5 leaves no correlated orbital")
       call refused(error, NH2//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
-      call refused(error, NH2//' --riccsd --grad', 'r_grad', "has no gradient")
+      call refused(error, NH2//' --riccsd --grad', 'r_grad', "has no analytic gradient")
       ! triplet H2: two alpha electrons, no beta one
       call refused(error, ' h2.xyz'//BASIS//' --uhf 2 --riccsd', 'r_h2_triplet', &
                    "this open shell (--uhf 2) has no beta electron and 2 correlated alpha ones; a spin without an "// &

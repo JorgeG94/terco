@@ -213,9 +213,10 @@ The limits, stated plainly:
   it runs on one rank, needs canonical UHF orbitals, and refuses a frozen core
   that leaves a spin without a correlated occupied orbital.
 - **Hartree-Fock reference only.** A Kohn-Sham reference is refused.
-- **Energies only.** There are no gradients, so no optimisation, Hessian or
-  response after a converged RI-CCSD (those calls refuse), and no restart of
-  the RI-CCSD itself.
+- **Energies and, for CCSD, the nuclear gradient.** The gradient needs an
+  exact-ERI RHF reference and one rank (no PCM, no density-fitted SCF); (T) has
+  none. There is no optimisation, Hessian or response after a converged
+  RI-CCSD (those are refused), and no restart of the RI-CCSD itself.
 - **No point-group symmetry.** A named group (`--symmetry c2v`) is refused;
   `--symmetry on` runs in C1 and says so.
 - **An aufbau reference is required.** A converged SCF that holds a non-aufbau

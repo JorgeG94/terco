@@ -191,8 +191,12 @@ RI-CCSD is Hartree-Fock only: a closed shell on RHF (over several ranks the ladd
 an open shell (`[molecule] unpaired`, or an odd electron count) on UHF, on one rank, where a frozen core that
 leaves the beta spin no correlated orbital while the alpha spin keeps two or more is refused (fewer than two
 correlated electrons in all, the H atom or Li with its core frozen, give exactly zero); with no effective core
-potential and no gradient. It is refused with `[scf] functional`, `[driver]` `gradient`, `hessian` or `optimize`, and with `method =
-"rimp2"` (it reports the RI-MP2 correlation energy itself). A basis in which
+potential. It is refused with `[scf] functional`, `[driver]` `hessian` or `optimize`, and with `method =
+"rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
+= true` with `method = "ri-ccsd"` is the analytic gradient of E_RHF +
+E_RI-CCSD (`--grad`; a closed shell only, one rank, no `solvation.model`, `scf.density_fitted` or
+`scf.restart`, and not with `"ri-ccsd(t)"`); `amplitude_tol`, `max_iterations`
+and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
 the method needs every orbital: lower the threshold (0 drops none). See
 `docs/sphinx/cli.md` for the memory it needs and what has been measured.
