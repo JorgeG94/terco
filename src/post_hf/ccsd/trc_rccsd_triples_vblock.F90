@@ -2324,7 +2324,8 @@ contains
       call global_logger%info("  rccsd (T) vblock plan: tiles of "//to_string(ts%mtile)//" virtuals ("//to_string(ts%ntiles)// &
                               " tiles), blocks of "//to_string(ts%obl)//" occupied orbitals, "// &
                               to_string(int(ts%ntiles, int64)*(ts%ntiles + 1)*(ts%ntiles + 2)/6)//" units ("// &
-                              to_string(ts%u_last - ts%u_first + 1)//" in part 1 of "//to_string(ts%nparts)//"), device scratch "// &
+                              to_string(ts%u_last - ts%u_first + 1)//" in part 1 of "//to_string(ts%nparts)// &
+                              "), device scratch "// &
                               to_string(real(ts%bytes, dp)/2.0_dp**30, "f0.2")//" GiB, t2 from "// &
                               merge("the amplitude store", "the device t2      ", ts%fed)//", rows of (vv|P) from "// &
                               merge("the host  ", "the device", ts%rows_host))
