@@ -549,7 +549,7 @@ contains
       real(dp), allocatable :: keep(:, :, :, :)
       real(dp) :: ncols(2), e_first, bump, tol
       integer :: rank, nranks, no, nv, k, ncol, route
-      logical :: good, solve_good, forced_good, planned_good, mapped_good, restore_good
+      logical :: good, solve_good, forced_good, planned_good, mapped_good, restore_good, mapped_ok
 
       rank = comm%rank()
       nranks = comm%size()
@@ -657,19 +657,27 @@ contains
             ok = ok .and. good .and. restore_good
             ! one rank's slab has the wrong width: every rank refuses before the store is opened
             if (rank == nranks - 1) then
+               ! off the device before the free and back on after the allocation: a freed array left in the present table
+               ! overlaps the next one (the host build cannot show it)
+               call state%amps%unmap_t2own()
                deallocate (state%amps%t2own)
                allocate (state%amps%t2own(no, no, nv, ncol - 1))
                state%amps%t2own = 0.0_dp
+               call state%amps%map_t2own(mapped_ok)
+               if (.not. mapped_ok) error stop "rccsd_mpi: the wrong-width slab could not be mapped"
             end if
             state%result%has_triples = .false.
             call rccsd_triples_finish(state, status, vt)
             good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "columns of t2") > 0 .and. &
                              .not. state%result%has_triples)
             if (rank == nranks - 1) then
+               call state%amps%unmap_t2own()
                deallocate (state%amps%t2own)
                allocate (state%amps%t2own(no, no, nv, ncol))
             end if
             state%amps%t2own = keep
+            call state%amps%map_t2own(mapped_ok)
+            if (.not. mapped_ok) error stop "rccsd_mpi: the own columns could not be mapped"
             call rccsd_triples_finish(state, status, vt)
             restore_good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= tol)
             if (rank == 0) print "(a,2l2)", "rccsd_mpi: "//label//"slabs-only state, one rank's slab of the wrong width: every "// &
