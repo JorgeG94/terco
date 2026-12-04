@@ -50,6 +50,10 @@ contains
                                test_index64_blocks), &
                   new_unittest("64-bit positions of t2 elements past 2^31-1 in the pack and the DIIS pack", test_index64_elements), &
                   new_unittest("a segment above 2^31-1 elements is the one extent no 64-bit index helps", test_segment_limit), &
+                  new_unittest("ring schedule: every (rank, slab) pair meets exactly once, N = 1..6, empty slabs too", &
+                               test_ring_schedule), &
+                  new_unittest("per-slab extents at o 42 v 1590 (16 ranks) and o 130 v 858 (64): 32-bit, the whole array is not", &
+                               test_slab_extents), &
                   new_unittest("the worked example of the module header", test_worked_example), &
                   new_unittest("ring holder and refused sizes", test_misc) &
                   ]
@@ -449,6 +453,70 @@ contains
       call make(lay, 42, 1590, 16)
       call check(error, lay%diis_max_len() <= LIM, "the uracil dimer on 16 ranks: every segment is a 32-bit extent")
    end subroutine test_segment_limit
+
+   subroutine test_ring_schedule(error)
+      !! The visiting schedule of the ring pass is `rccsd_layout_ring_holder`: at step s rank r holds the slab of rank
+      !! (r - s) mod N. Over the N steps every rank meets every slab exactly once (step 0 is its own), whatever the widths,
+      !! including ranks without columns (v < N); and at each step the holders are a permutation of the ranks, so every
+      !! slab is on exactly one rank and a shift moves each slab one rank on
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer :: n, v, r, s, h, seen(0:5, 0:5), cols
+      integer :: at_step(0:5)
+
+      do n = 1, 6
+         do v = 1, 9, 4
+            call make(lay, 2, v, n)
+            seen = 0
+            cols = 0
+            do s = 0, n - 1
+               at_step = -1
+               do r = 0, n - 1
+                  h = rccsd_layout_ring_holder(r, n, s)
+                  seen(r, h) = seen(r, h) + 1
+                  at_step(r) = h
+                  if (s == 0) call check(error, h == r, "step 0 is the rank's own slab")
+                  if (allocated(error)) return
+               end do
+               call check(error, all([(count(at_step(0:n - 1) == h) == 1, h=0, n - 1)]), "each slab is held once per step")
+               if (allocated(error)) return
+            end do
+            call check(error, all(seen(0:n - 1, 0:n - 1) == 1), "every (rank, slab) pair meets exactly once, N = "// &
+                       to_string(n)//", v = "//to_string(v))
+            if (allocated(error)) return
+            do r = 0, n - 1
+               cols = cols + lay%nb(r)
+            end do
+            call check(error, cols == v, "the slabs hold every column once (some ranks hold none when v < N)")
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine test_ring_schedule
+
+   subroutine test_slab_extents(error)
+      !! o^2 v ncol (a slab, a visiting buffer) is a 32-bit extent at the production sizes where o^2 v^2 is not; the buffers of
+      !! the ring pass are sized for the widest slab
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer, parameter :: OS(*) = [42, 130], VS(*) = [1590, 858], NS(*) = [16, 64]
+      integer(int64), parameter :: LIM = int(huge(0_int32), int64)
+      integer(int64) :: widest, whole
+      integer :: ic, r
+
+      do ic = 1, 2
+         call make(lay, OS(ic), VS(ic), NS(ic))
+         whole = int(OS(ic), int64)**2*VS(ic)**2
+         widest = 0
+         do r = 0, NS(ic) - 1
+            widest = max(widest, lay%slab_elems(r))
+         end do
+         call check(error, whole > LIM, "o^2 v^2 is past 2^31-1")
+         if (allocated(error)) return
+         call check(error, widest > 0 .and. widest <= LIM .and. widest == int(OS(ic), int64)**2*VS(ic)*maxval([(lay%nb(r), r=0, NS(ic) - 1)]), &
+                    "the widest slab o^2 v nb is a 32-bit extent")
+         if (allocated(error)) return
+      end do
+   end subroutine test_slab_extents
 
    subroutine test_diis_segments(error)
       type(error_type), allocatable, intent(out) :: error
