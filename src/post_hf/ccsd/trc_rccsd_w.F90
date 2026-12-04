@@ -841,6 +841,10 @@ contains
       !! amplitude products L(kc;ld) b1(ld;ia), a2(kc;ld) b3(ld;ia) run over the inner virtual d in batches of na, the packs
       !! of one batch only. Work arrays `wk` (sizes: `rccsd_w_wring_rows_sizes`), `da`, `xa` are on the device, mapped by the
       !! caller. A refusal (sizes, unbuilt blocks, a slab outside 1 .. v) sets `wk%status` and writes nothing.
+      !! OWN-SLAB READS (the pair symmetries t2(i,l,a,d) = t2(l,i,d,a) and oovv(k,i,a,c) = oovv(k,i,c,a)): the vovo base reads
+      !! oovv, the voov base ovov and the b packs t2 only in the last-index columns a of the slab. NOT own-slab, and left
+      !! as they were: `amplitude_rows` packs L (`kernel_pack_l_rows`) and a2 (`kernel_pack_a2_rows`) from ovov(:,:,:,c) for
+      !! EVERY c while it sweeps the inner virtual d: ovov(l,d,k,c), ovov(l,c,k,d), so ovov is read whole there.
       !! With `vv_rows` (the slab's raw rows of b_vv, v ncol by naux, `rccsd_ints_keep_rows`, on the device) the two stages read
       !! those and `ints%b_vv` is not touched (and need not exist); without it they read the whole b_vv as before.
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -1534,7 +1538,8 @@ contains
    end function rows_virtual
 
    pure function rows_vovo_item(t, no, nv, na, f1, c1, f2, oovv, stage) result(v)
-      !! oovv(k,i,a,c) + stage(k,i,c,al) at position t of (na, no, no, nv) = (al, i, k, c)
+      !! oovv(k,i,a,c) + stage(k,i,c,al) at position t of (na, no, no, nv) = (al, i, k, c), the oovv read at (k,i,c,a), a column of
+      !! its LAST index (the slab's own; (ki|ac) = (ki|ca))
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, na, f1, c1, f2
@@ -1543,7 +1548,7 @@ contains
       integer :: al, i, k, c
 
       call split4(t, na, no, no, al, i, k, c)
-      v = oovv(k, i, rows_virtual(al, f1, c1, f2), c) + stage(k + no*((i - 1) + no*((c - 1) + nv*(al - 1))))
+      v = oovv(k, i, c, rows_virtual(al, f1, c1, f2)) + stage(k + no*((i - 1) + no*((c - 1) + nv*(al - 1))))
    end function rows_vovo_item
 
    pure function rows_voov_item(t, no, nv, na, f1, c1, f2, ovov, stage) result(v)
@@ -1600,7 +1605,8 @@ contains
    end function a2_rows_item
 
    pure function b_rows_item(t, no, nv, na, f1, c1, f2, ring, d0, nb, t1, t2) result(v)
-      !! b1 (`ring`) or b3 of (l,dd,i,al) at position t of (no, nb, no, na), d = d0 + dd - 1, a the virtual of column al
+      !! b1 (`ring`) or b3 of (l,dd,i,al) at position t of (no, nb, no, na), d = d0 + dd - 1, a the virtual of column al. t2 is
+      !! read in the last-index column a only (the slab's own): t2(i,l,a,d) = t2(l,i,d,a), the pair symmetry of t2
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb
@@ -1613,7 +1619,7 @@ contains
       d = d0 + dd - 1
       a = rows_virtual(al, f1, c1, f2)
       v = -0.5_dp*t2(i, l, d, a) - t1(i, d)*t1(l, a)
-      if (ring) v = v + t2(i, l, a, d)
+      if (ring) v = v + t2(l, i, d, a)
    end function b_rows_item
 
 end module trc_rccsd_w

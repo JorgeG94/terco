@@ -2,7 +2,8 @@ module check_rccsd_ring_suite
    !!
    !! The ring terms of the RI-CCSD T2 equation in the regrouped form (two (o v)^3 GEMMs where the PySCF lines take three, and
    !! two for W where Wvoov and Wvovo took three), on water cc-pVDZ with cc-pVDZ-RIFIT (frozen core 1, o = 4, v = 19) and
-   !! random amplitudes with NO pair symmetry (the identities do not need it):
+   !! fixed amplitudes with NO pair symmetry (the identities of 1 and 2 do not need it; 3 reads the amplitudes through their pair
+   !! symmetry t2(i,j,a,b) = t2(j,i,b,a), as the slab form does, and gets the symmetric ones):
    !!   1 `rccsd_w_wring`: its Wvovo equals `rccsd_w_wvovo`'s, and the buffer it leaves in `w%wvoov` is
    !!     D(a,i,k,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i) of the reference routines `rccsd_w_wvoov` and `rccsd_w_wvovo`
    !!   2 `rccsd_slab_ring_terms` fed that W equals the three-term ring sum of the PySCF lines, written out with host loops from
@@ -10,7 +11,9 @@ module check_rccsd_ring_suite
    !!     partial form)
    !!   3 `rccsd_w_wring_rows` and `rccsd_slab_ring_rows`, the per-rank form (no o^2 v^2 array): a slab's rows of D and Wvovo
    !!     equal the rows of the whole arrays, the ring terms of every rank's rows summed and symmetrised (S + S^T) equal c + c^T
-   !!     of the three-term sum, and a work array one element short is refused with nothing written
+   !!     of the three-term sum, and a work array one element short is refused with nothing written. The rows read t2 and oovv
+   !!     in the slab's own last-index columns only (the b packs of `rccsd_w_wring_rows`, its vovo base), checked with those
+   !!     columns outside the slab overwritten by 1e30
    !! Rounding only (measured 1.1e-16 on the host, tolerance 1e-14 for 100x room): the two sides differ in the order of their sums. A wrong index or weight of any regrouped term moves the
    !! result at 1e-2 of its size.
    !!
@@ -72,13 +75,17 @@ contains
       computed = .true.
    end subroutine ensure_computed
 
-   subroutine build_system(ints, amps, ws, wref, wnew)
-      !! The integrals, fixed non-symmetric amplitudes on the device, the scratch, and W of the reference routines (`wref`) and of
-      !! `rccsd_w_wring` (`wnew`), both pulled to the host
+   subroutine build_system(ints, amps, ws, wref, wnew, symmetric)
+      !! The integrals, fixed amplitudes on the device (non-symmetric unless `symmetric`: then t2(i,j,a,b) = t2(j,i,b,a) to the
+      !! bit, as the slab form has them), the scratch, and W of the reference routines (`wref`) and of `rccsd_w_wring`
+      !! (`wnew`), both pulled to the host
       type(trc_rccsd_ints_t), intent(out) :: ints
       type(trc_rccsd_amps_t), intent(out) :: amps
       type(trc_rccsd_wscratch_t), intent(out) :: ws
       type(trc_rccsd_w_t), intent(out) :: wref, wnew
+      logical, intent(in), optional :: symmetric
+
+      real(dp), allocatable :: h(:, :, :, :)
 
       type(trc_rccsd_ints_options_t) :: bopts
       integer :: i, j, a, b
@@ -106,6 +113,20 @@ contains
             end do
          end do
       end do
+      if (present(symmetric)) then
+         if (symmetric) then
+            h = amps%t2
+            do b = 1, ints%nv
+               do a = 1, ints%nv
+                  do j = 1, ints%no
+                     do i = 1, ints%no
+                        amps%t2(i, j, a, b) = 0.5_dp*(h(i, j, a, b) + h(j, i, b, a))
+                     end do
+                  end do
+               end do
+            end do
+         end if
+      end if
       call amps%push()
       call ws%init(ints)
       if (ws%status%has_error()) error stop "check_rccsd_ring: W scratch: "//ws%status%get_message()
@@ -324,16 +345,20 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
-      real(dp), allocatable :: da(:), xa(:)
+      real(dp), allocatable :: da(:), xa(:), oovv0(:, :, :, :), t20(:, :, :, :)
       real(dp) :: gd, gx
       integer, parameter :: KS(3) = [1, 3, 5]
-      integer :: ik, r, al, a, i, k, c, kk, no, nv, na, p
+      integer :: ik, r, al, a, i, k, c, kk, no, nv, na, p, b
       logical :: ok
 
       call ensure_computed()
-      call build_system(ints, amps, ws, wref, wnew)
+      call build_system(ints, amps, ws, wref, wnew, symmetric=.true.)
       no = ints%no
       nv = ints%nv
+      ! the rows read oovv and t2 in the slab's own last-index columns only (the vovo base, the b packs): the others are
+      ! overwritten by 1e30 for each rank's call and restored after it
+      oovv0 = ints%oovv
+      t20 = amps%t2
       do ik = 1, size(KS)
          if (allocated(error)) exit
          kk = KS(ik)
@@ -347,10 +372,20 @@ contains
             da = 0.0_dp
             xa = 0.0_dp
             call rows_work_alloc(wk, no, nv, ints%naux, na, 0)
+            do b = 1, nv
+               if (sl%local(b) == 0) then
+                  ints%oovv(:, :, :, b) = 1.0e30_dp
+                  amps%t2(:, :, :, b) = 1.0e30_dp
+               end if
+            end do
+            !$acc update device(ints%oovv, amps%t2)
             !$acc enter data copyin(da, xa)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
             !$acc update self(da, xa)
             !$acc exit data delete(da, xa)
+            ints%oovv = oovv0
+            amps%t2 = t20
+            !$acc update device(ints%oovv, amps%t2)
             gd = 0.0_dp
             gx = 0.0_dp
             do c = 1, nv
@@ -369,7 +404,8 @@ contains
                call check(error, .false., "rccsd_w_wring_rows refused: "//wk%status%get_message())
             else
                call check(error, gd < TOL_ROWS .and. gx < TOL_ROWS, "rows of slab "//to_string(r)//" of "//to_string(kk)// &
-                          " ranks against the whole D and Wvovo: max abs difference "//to_string(gd, "es9.2")//" (D), "// &
+                          " ranks (oovv and t2 poisoned outside the slab) against the whole D and Wvovo: max abs difference "// &
+                          to_string(gd, "es9.2")//" (D), "// &
                           to_string(gx, "es9.2")//" (Wvovo)")
             end if
             call rows_work_free(wk)
@@ -401,7 +437,7 @@ contains
       logical :: ok, bad
 
       call ensure_computed()
-      call build_system(ints, amps, ws, wref, wnew)
+      call build_system(ints, amps, ws, wref, wnew, symmetric=.true.)
       no = ints%no
       nv = ints%nv
       allocate (cold(no, no, nv, nv), sfull(no, no, nv, nv))
@@ -490,7 +526,7 @@ contains
       logical :: ok
 
       call ensure_computed()
-      call build_system(ints, amps, ws, wref, wnew)
+      call build_system(ints, amps, ws, wref, wnew, symmetric=.true.)
       no = ints%no
       nv = ints%nv
       call lay%init(no, nv, 3, ok)
