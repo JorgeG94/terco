@@ -89,7 +89,7 @@ program time_vblock_gemm
    !!     vmu       the (ov|ov) block of a unit: (3 o m) x (3 o m) x naux, A and B the same gathered rows (N, T)
    !!     square    one n x n x n DGEMM, the rate the others are read against
    !!     block triple  the routine's own `block_products` of one block triple of three distinct tiles and three distinct blocks:
-   !!               the real sequence of 36 bo strided batched products (the two terms of U: three frames, six kinds, bo values of r2 or r1) on arrays
+   !!               the real sequence of 18 (1 + bo) strided batched products (the two terms of U: three frames, six kinds, 1 + bo products each) on arrays
    !!               at their slot offsets, issued back to back and synced ONCE, so the launch overhead of small calls shows
    !!               (0.21 GFLOP per call at m 16, bo 4). m and bo are clipped to nv/3 and no/3 for the three distinct tiles
    !!     energy    the routine's own two energy kernels (`block_energy`) on synthetic Q and vmu of the sizes of that block

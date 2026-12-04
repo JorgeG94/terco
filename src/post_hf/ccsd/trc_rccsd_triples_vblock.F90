@@ -26,20 +26,19 @@
 ! three pairs that differ by the exchange of the first two). The occupied orbitals are cut into blocks of bo and the triples
 ! of blocks I >= J >= K visited in canonical order. U is computed for the three frames of the blocks, beta = (I,J,K), (I,K,J)
 ! and (J,K,I) (`frame_blocks`: 3, 2 or 1 distinct), and each kind (Tx,Ty,Tz); X, Y, Z are the blocks of beta, r1 in X, r2 in Y
-! and r3 in Z. B' is packed (K, w, o3, o2), r3 next to w, so that for one o2 the columns (w, r3 in Z) are contiguous. Per
-! (beta, kind) two sets of strided batched GEMMs, both into Q(beta, kind)(xy, z, r3, r1, r2):
-!   first term   for each r2 in Y, over r1 in X:  A = L_r1(Tx,Ty), (m_x m_y) x K, stride m_x m_y K;  B = B'_Tz(:, :, Z, r2),
-!                K x (m_z b_z), shared (stride 0), ldb = K;  C = Q(:, :, :, r1, r2), (m_x m_y) x (m_z b_z), stride m_x m_y m_z b_z;
-!                beta = 0 (the whole array is written)
-!   second term  for each r1 in X, over r2 in Y:  A = L2_r2(Tx,Ty)(x,y,K) = L_r2(Ty,Tx)(y,x,K), the swapped slice in the order
-!                (x,y) (slots 7..12 of `sl`, one more permuting copy when a slice is staged); B = B'_Tz(:, :, Z, r1), shared;
-!                C = Q(:, :, :, r1, r2), stride m_x m_y m_z b_z b_x;  beta = 1
-! which `trc_gemm_batch_t` expresses exactly (sb = 0). Launches 2 bo per (beta, kind) over 3 betas and 6 kinds = 36 bo per block
-! triple, the flops of the six-array form (each T is computed once), N = m_z b_z. The T of every ordered triple of the
-! arrangement is computed, so the occupied triples i = j and the arrangements of equal blocks need no special case; a canonical
-! triple (i >= j >= k) is energised once, and the i = j = k triples only on request (`diagonal_triples`). A merged product with
-! N = m b^2 (B' packed per pair of blocks, one launch per kind for the first term) exists only for the first term: the second
-! needs the columns (z, r3, r1) at fixed r2, which the layout (z, r3, r2, r1) the first would need does not have as one matrix.
+! and r3 in Z. B' is packed (K, w, o3, o2), r3 next to w. Per (beta, kind), both into Q(beta, kind)(xy, z, r3, r2, r1):
+!   first term   ONE batched GEMM over r1 in X:  A = L_r1(Tx,Ty), (m_x m_y) x K, stride m_x m_y K;  B = B'_Tz(:, :, Z, Y), the
+!                columns (w, r3 in Z, r2 in Y) packed contiguously for the pair of blocks (`bpp`, K x (m_z b_z b_y), shared by the
+!                batch: stride 0, ldb = K);  C = Q(:, :, :, :, r1), (m_x m_y) x (m_z b_z b_y), stride m_x m_y m_z b_z b_y;  beta = 0
+!   second term  for each r1 in X, ONE batched GEMM over r2 in Y:  A = L2_r2(Tx,Ty)(x,y,K) = L_r2(Ty,Tx)(y,x,K), the swapped
+!                slice in the order (x,y) (slots 7..12 of `sl`, one more permuting copy when a slice is staged);  B = B'_Tz at
+!                o2 = r1, (w, r3 in Z) contiguous in place, (K) x (m_z b_z), shared;  C = Q(:, :, :, r2, r1), stride m_x m_y m_z b_z;
+!                beta = 1
+! which `trc_gemm_batch_t` expresses exactly (sb = 0). Launches 1 + bo per (beta, kind) over 3 betas and 6 kinds, 18 (1 + bo) per
+! block triple, N = m b^2 and m b, the flops of the six-array form (each T is computed once). The second term cannot take the
+! pair-packed columns: (z, r3, r1) at fixed r2 is not one matrix of the layout (z, r3, r2, r1). The T of every ordered triple of
+! the arrangement is computed, so the occupied triples i = j and the arrangements of equal blocks need no special case; a canonical
+! triple (i >= j >= k) is energised once, and the i = j = k triples only on request (`diagonal_triples`).
 !
 ! THE ENERGY. vtile's V/D/R/s_v algebra (`row_energy_item` there), one `do concurrent` over the flattened (c in C, b in B,
 ! occupied triple), each item looping a in A with a >= b: its six W are 18 reads of Q (`u_base` places them once per row), the energy of the rows is added
@@ -64,6 +63,7 @@
 ! with at a fixed (m, bo): the tile arrays grow with the system sizes o, v, naux, none with the rank count (each rank holds the
 ! whole plan; parts only cut the unit list) and none is nv^3:
 !     panel            o^2 v m            linear in v, quadratic in o: the t2 columns (f, w in T; pair) of the tile
+!     B' pair slots    3 K m bo^2         independent of the system but K: B'_T(K, w, o3 in Z, o2 in Y) of one pair of blocks
 !     B' slots         3 K m o^2          linear in v, quadratic in o: B'_T(K, w in T, o3, o2) = [t2(o3,o2,w,f) ; -ooov(o2,m',o3,w)]
 !     row slots        3 v m naux         linear in v and naux: the rows (f, y in T) of (vv|P), packed (v m, naux)
 !     slices           12 o m^2 K         linear in o and v: L_r(Tx,Ty)(x,y,K) = [(r x|f y) | t2(m',r,y,x)], a slot per ordered pair, and the
@@ -220,7 +220,7 @@ module trc_rccsd_triples_vblock
    type :: trc_rccsd_triples_vblock_probe_t
       !! What `rccsd_triples_vblock_probe` measured: one block triple of the largest kind
       integer :: m = 0, bo = 0   !! the tile width and block the probe ran (clipped to nv/3 and no/3)
-      integer :: ngemm = 0       !! batched products issued back to back per block triple: 36 bo (3 frames, 6 kinds, 2 bo)
+      integer :: ngemm = 0       !! batched products issued back to back per block triple: 18 (1 + bo) (3 frames, 6 kinds)
       real(dp) :: flops_products = 0.0_dp   !! GEMM flops of those products
       integer(int64) :: cells = 0  !! (a, b, c, occupied triple) entries the energy kernel evaluates: m^3 bo^3
       real(dp), allocatable :: seconds_products(:), seconds_energy(:)  !! device seconds of each repeat
@@ -280,6 +280,7 @@ module trc_rccsd_triples_vblock
       real(dp), allocatable :: oov(:)    !! store route: ooov(:, :, :, w in the tile) of the host copy, (no^3, m)
       real(dp), allocatable :: panel(:)  !! the t2 columns of a tile, (nv m, no^2): panel(f + nv (w - w0), o2 + no (o3 - 1))
       real(dp), allocatable :: bp(:)     !! 3 slots of B'_T(K, w, o3, o2), K = nv + no
+      real(dp), allocatable :: bpp(:)    !! 3 slots of B'_T(K, w, o3 in Z, o2 in Y) of one pair of blocks (Y, Z), K m bo^2 each
       real(dp), allocatable :: rows(:)   !! 3 slots of the rows (f, y in T) of (vv|P), packed (nv m_T, naux)
       real(dp), allocatable :: sl(:)
       !! 12 slots: 1..6 the slices L_r(Tx,Ty), (m_x m_y, K, no), and 7..12 the same numbers with the two tile indices exchanged,
@@ -472,7 +473,7 @@ contains
       k = v + o
       mm = min(m, nv)
       b = min(bo, no)
-      bytes = 8_int64*(o*o*v*mm + 3_int64*k*mm*o*o + 3_int64*v*mm*x + 12_int64*o*mm*mm*k + o*v*mm*mm + 3_int64*o*mm*x + &
+      bytes = 8_int64*(o*o*v*mm + 3_int64*k*mm*o*o + 3_int64*k*mm*b*b + 3_int64*v*mm*x + 12_int64*o*mm*mm*k + o*v*mm*mm + 3_int64*o*mm*x + &
                        9_int64*o*o*mm*mm + 18_int64*b*b*b*mm*mm*mm + mm*mm*b*b*b + b*b*b) + &
               4_int64*(3_int64*b*b*b + CONTROL_INTS)
       if (present(fed)) then
@@ -667,6 +668,7 @@ contains
       if (allocated(ts%panel)) bytes = bytes + 8_int64*size(ts%panel, kind=int64)
       if (allocated(ts%oov)) bytes = bytes + 8_int64*size(ts%oov, kind=int64)
       if (allocated(ts%bp)) bytes = bytes + 8_int64*size(ts%bp, kind=int64)
+      if (allocated(ts%bpp)) bytes = bytes + 8_int64*size(ts%bpp, kind=int64)
       if (allocated(ts%rows)) bytes = bytes + 8_int64*size(ts%rows, kind=int64)
       if (allocated(ts%sl)) bytes = bytes + 8_int64*size(ts%sl, kind=int64)
       if (allocated(ts%stg)) bytes = bytes + 8_int64*size(ts%stg, kind=int64)
@@ -787,6 +789,7 @@ contains
       if (this%fed) allocate (this%oov(o*o*o*mm), stat=ierr)
       if (ierr == 0) allocate (this%panel(o*o*v*mm), stat=ierr)
       if (ierr == 0) allocate (this%bp(3_int64*k*mm*o*o), stat=ierr)
+      if (ierr == 0) allocate (this%bpp(3_int64*k*mm*b*b), stat=ierr)
       if (ierr == 0) allocate (this%rows(3_int64*v*mm*x), stat=ierr)
       if (ierr == 0) allocate (this%sl(12_int64*o*mm*mm*k), stat=ierr)
       if (ierr == 0) allocate (this%stg(o*v*mm*mm), stat=ierr)
@@ -804,7 +807,7 @@ contains
       end if
       this%ctl = 0
       this%trip = 0
-      !$acc enter data create(this%panel, this%bp, this%rows, this%sl, this%stg, this%bv, this%vmu, this%q, this%part, &
+      !$acc enter data create(this%panel, this%bp, this%bpp, this%rows, this%sl, this%stg, this%bv, this%vmu, this%q, this%part, &
       !$acc                   this%etri, this%trip, this%ctl)
       if (this%fed) then
          !$acc enter data create(this%oov)
@@ -817,7 +820,7 @@ contains
       class(trc_rccsd_triples_vblock_scratch_t), intent(inout) :: this
 
       if (this%stamp /= 0) then
-         !$acc exit data delete(this%panel, this%bp, this%rows, this%sl, this%stg, this%bv, this%vmu, this%q, this%part, &
+         !$acc exit data delete(this%panel, this%bp, this%bpp, this%rows, this%sl, this%stg, this%bv, this%vmu, this%q, this%part, &
          !$acc                  this%etri, this%trip, this%ctl)
          if (this%fed) then
             !$acc exit data delete(this%oov)
@@ -826,6 +829,7 @@ contains
       if (allocated(this%oov)) deallocate (this%oov)
       if (allocated(this%panel)) deallocate (this%panel)
       if (allocated(this%bp)) deallocate (this%bp)
+      if (allocated(this%bpp)) deallocate (this%bpp)
       if (allocated(this%rows)) deallocate (this%rows)
       if (allocated(this%sl)) deallocate (this%sl)
       if (allocated(this%stg)) deallocate (this%stg)
@@ -898,7 +902,7 @@ contains
       !! `update self` of the staged arrays: for a test that reads them on the host
       type(trc_rccsd_triples_vblock_scratch_t), intent(inout) :: ts
 
-      !$acc update self(ts%panel, ts%bp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri)
+      !$acc update self(ts%panel, ts%bp, ts%bpp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri)
    end subroutine rccsd_triples_vblock_update_host
 
    subroutine rccsd_triples_vblock_stage_tile(ints, amps, ts, la, slot, tile, store)
@@ -1181,6 +1185,21 @@ contains
       end do
    end subroutine kernel_perm_slice
 
+   subroutine kernel_pack_pair(no, kd, mz, bz, by, oz, oy, off, nbp, bp, nbpp, bpp, boff)
+      !! B'_Tz(K, w, r3 in Z, r2 in Y) of the pair of blocks (Y, Z) into `bpp` from element boff + 1, from the slot of B' that
+      !! starts at element off + 1 of `bp`: the columns (w, r3, r2) contiguous, so that one product has N = m_z b_z b_y
+      integer, intent(in) :: no, kd, mz, bz, by, oz, oy
+      integer(int64), intent(in) :: off, nbp, nbpp, boff
+      real(dp), intent(in) :: bp(nbp)
+      real(dp), intent(inout) :: bpp(nbpp)
+      integer(int64) :: t, n
+
+      n = int(kd, int64)*mz*bz*by
+      do concurrent(t=1:n)
+         bpp(boff + t) = pair_item(TRC_DC_INDEX(t), no, kd, mz, bz, by, oz, oy, off, bp)
+      end do
+   end subroutine kernel_pack_pair
+
    subroutine kernel_swap_slice(no, nv, mx, my, soff, poff, nsl, sl)
       !! The swapped copy of the slice of one (Tx, Ty): slot `soff` is read and slot `poff` written, both offsets into `sl`
       integer, intent(in) :: no, nv, mx, my
@@ -1301,6 +1320,19 @@ contains
          v = bp(boff + (x0 - 1 + xl) + int(kd, int64)*((yl - 1) + int(my, int64)*((kc - nv - 1) + o64*(r - 1))))
       end if
    end function slice_item
+
+   pure function pair_item(t, no, kd, mz, bz, by, oz, oy, off, bp) result(v)
+      !! B'(K, w, r3, r2), position t of (K, m_z, b_z, b_y): the element of the slot at o3 = oz + r3 - 1, o2 = oy + r2 - 1
+      !$acc routine seq
+      integer(int64), intent(in) :: t, off
+      integer, intent(in) :: no, kd, mz, bz, by, oz, oy
+      real(dp), intent(in) :: bp(*)
+      real(dp) :: v
+      integer :: r, w, r3, r2
+
+      call split4(t, kd, mz, bz, r, w, r3, r2)
+      v = bp(off + r + int(kd, int64)*((w - 1) + int(mz, int64)*((oz + r3 - 2) + int(no, int64)*(oy + r2 - 2))))
+   end function pair_item
 
    pure function swap_item(t, no, nv, mx, my, soff, sl) result(v)
       !! P(y + m_y (x-1), K, r), position t of (m_y m_x, nv + no, no): L_r(Tx,Ty)(x, y, K), the slice stored at (x + m_x (y-1)).
@@ -1954,17 +1986,18 @@ contains
    end function block_role
 
    subroutine block_products(ts, la, plan, nbeta, betas, nk, kinds)
-      !! Q(beta, kind)(xy, z, r3, r1, r2) = U_(r1,r2,r3)(x,y,z) = T_(r1,r2,r3)(x,y,z) + T_(r2,r1,r3)(y,x,z), the six T of the
+      !! Q(beta, kind)(xy, z, r3, r2, r1) = U_(r1,r2,r3)(x,y,z) = T_(r1,r2,r3)(x,y,z) + T_(r2,r1,r3)(y,x,z), the six T of the
       !! energy folded into three U: for every frame beta = (X, Y, Z) of the blocks (`frame_blocks`) and every kind
       !! (Tx, Ty, Tz), with T_(r1,r2,r3)(x,y,z) = sum_K L_r1(Tx,Ty)(xy, K) B'_Tz(K, z, r3, r2):
-      !!   first term, for every r2 in Y, ONE strided batched GEMM over r1 in X: A = the slices of r1 ((m_x m_y) x K, stride
-      !!   m_x m_y K), B = the columns (z, r3 in Z) of B'_Tz at r2 ((K) x (m_z b_z), contiguous because r3 is next to z, shared
-      !!   by the batch: stride 0), C = Q(xy, (z, r3), r1) at r2, stride m_x m_y m_z b_z, beta = 0
+      !!   first term, ONE strided batched GEMM over r1 in X: A = the slices of r1 ((m_x m_y) x K, stride m_x m_y K), B = the
+      !!   columns (z, r3 in Z, r2 in Y) of B'_Tz packed for the pair of blocks (`kernel_pack_pair`, (K) x (m_z b_z b_y),
+      !!   shared by the batch: stride 0), C = Q(:, :, :, :, r1) ((m_x m_y) x (m_z b_z b_y), stride m_x m_y m_z b_z b_y), beta = 0
       !!   second term, for every r1 in X, ONE batched GEMM over r2 in Y: A = the swapped slices L_r2(Ty,Tx)(y,x) stored in the
-      !!   order (x,y) (slots 7..12 of `sl`), B = the columns (z, r3) of B'_Tz at r1, C = Q(xy, (z, r3), r1) at each r2,
-      !!   stride m_x m_y m_z b_z b_x, beta = 1
-      !! 2 bo GEMMs per (frame, kind): 36 bo per block triple, as many as the unfolded form had, and 18 reads of Q per (a,b,c)
-      !! entry and occupied triple instead of 36
+      !!   order (x,y) (slots 7..12 of `sl`), B = the columns (z, r3 in Z) of B'_Tz at o2 = r1 (in place), C = Q(:, :, :, r2, r1)
+      !!   (stride m_x m_y m_z b_z), beta = 1
+      !! 1 + bo GEMMs per (frame, kind) instead of the 2 bo of a layout with N = m b both ways: the second term cannot take the
+      !! pair-packed columns, its columns (z, r3, r1) would not be one matrix of the layout (z, r3, r2, r1). 18 reads of Q per
+      !! (a,b,c) entry and occupied triple instead of 36
       type(trc_rccsd_triples_vblock_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
       type(unit_plan_t), intent(in) :: plan
@@ -1974,6 +2007,7 @@ contains
       type(trc_gemm_batch_t) :: g1, g2
       integer :: no, nv, m, bo, kd, ib, ik, r, mx, my, mz, bx, by, bz, ox, oy, oz, rx, ry, rz, nr
       integer(int64) :: qcap, a_off, b_off, c_off, slab
+      logical :: packed(3)
 
       no = ts%no
       nv = ts%nv
@@ -1989,6 +2023,7 @@ contains
          bx = min(bo, no - ox + 1)
          by = min(bo, no - oy + 1)
          bz = min(bo, no - oz + 1)
+         packed = .false.
          do ik = 1, nk
             mx = rccsd_triples_vblock_tile_size(nv, m, kinds(1, ik))
             my = rccsd_triples_vblock_tile_size(nv, m, kinds(2, ik))
@@ -1997,21 +2032,24 @@ contains
             ry = role_of(kinds(2, ik), plan%role_tile, nr)
             rz = plan%slot_of(role_of(kinds(3, ik), plan%role_tile, nr))
             slab = int(mx*my, int64)*mz*bz
-            g1 = trc_gemm_batch(mx*my, mz*bz, kd, bx, lda=mx*my, ldb=kd, ldc=mx*my, sa=int(mx*my, int64)*kd, sb=0_int64, sc=slab)
-            g2 = trc_gemm_batch(mx*my, mz*bz, kd, by, lda=mx*my, ldb=kd, ldc=mx*my, sa=int(mx*my, int64)*kd, sb=0_int64, &
-                                sc=slab*bx)
-            do r = oy, oy + by - 1
-               a_off = int(plan%slice_of(rx, ry) - 1, int64)*no*m*m*kd + int(ox - 1, int64)*mx*my*kd
-               b_off = int(rz - 1, int64)*kd*m*no*no + int(kd, int64)*mz*((oz - 1) + int(no, int64)*(r - 1))
-               c_off = (int(ib - 1, int64)*MAX_KINDS + (ik - 1))*qcap + int(r - oy, int64)*slab*bx
-               call la%gemm_batched(g1, ts%sl(a_off + 1), ts%bp(b_off + 1), ts%q(c_off + 1), beta=0.0_dp)
-               ts%flops_gemm = ts%flops_gemm + 2.0_dp*mx*my*mz*bz*kd*bx
-            end do
+            if (.not. packed(rz)) then
+               call kernel_pack_pair(no, kd, mz, bz, by, oz, oy, int(rz - 1, int64)*kd*m*no*no, size(ts%bp, kind=int64), ts%bp, &
+                                     size(ts%bpp, kind=int64), ts%bpp, int(rz - 1, int64)*kd*m*bo*bo)
+               packed(rz) = .true.
+            end if
+            c_off = (int(ib - 1, int64)*MAX_KINDS + (ik - 1))*qcap
+            a_off = int(plan%slice_of(rx, ry) - 1, int64)*no*m*m*kd + int(ox - 1, int64)*mx*my*kd
+            b_off = int(rz - 1, int64)*kd*m*bo*bo
+            g1 = trc_gemm_batch(mx*my, mz*bz*by, kd, bx, lda=mx*my, ldb=kd, ldc=mx*my, sa=int(mx*my, int64)*kd, sb=0_int64, &
+                                sc=slab*by)
+            call la%gemm_batched(g1, ts%sl(a_off + 1), ts%bpp(b_off + 1), ts%q(c_off + 1), beta=0.0_dp)
+            ts%flops_gemm = ts%flops_gemm + 2.0_dp*mx*my*mz*bz*by*kd*bx
+            g2 = trc_gemm_batch(mx*my, mz*bz, kd, by, lda=mx*my, ldb=kd, ldc=mx*my, sa=int(mx*my, int64)*kd, sb=0_int64, sc=slab)
             do r = ox, ox + bx - 1
                a_off = int(SLICE_SLOTS + plan%slice_of(ry, rx) - 1, int64)*no*m*m*kd + int(oy - 1, int64)*mx*my*kd
                b_off = int(rz - 1, int64)*kd*m*no*no + int(kd, int64)*mz*((oz - 1) + int(no, int64)*(r - 1))
-               c_off = (int(ib - 1, int64)*MAX_KINDS + (ik - 1))*qcap + int(r - ox, int64)*slab
-               call la%gemm_batched(g2, ts%sl(a_off + 1), ts%bp(b_off + 1), ts%q(c_off + 1), beta=1.0_dp)
+               call la%gemm_batched(g2, ts%sl(a_off + 1), ts%bp(b_off + 1), ts%q(c_off + int(r - ox, int64)*slab*by + 1), &
+                                    beta=1.0_dp)
                ts%flops_gemm = ts%flops_gemm + 2.0_dp*mx*my*mz*bz*kd*by
             end do
          end do
@@ -2066,7 +2104,7 @@ contains
    end function run_sum_item
 
    pure subroutine u_base(n1, n2, n3, u1, u2, u3, vl, rv, ol, br, qcap, ctl, base, stride)
-      !! Where U_(o_n1,o_n2,o_n3)(v_u1,v_u2,v_u3) sits in Q(beta, kind)(xy, z, r3, r1, r2) with the virtual a (u = 1) at its
+      !! Where U_(o_n1,o_n2,o_n3)(v_u1,v_u2,v_u3) sits in Q(beta, kind)(xy, z, r3, r2, r1) with the virtual a (u = 1) at its
       !! first position of its tile: `base` is the 1-based element and `stride` the elements one more position of a adds
       !! (1, m_x or m_x m_y by where a stands among u1..u3). n1..n3 pick among the occupied (i,j,k) = 1, 2, 3 and u1..u3 among
       !! the virtuals (a,b,c) = 1, 2, 3; `vl` are their positions in their tiles (the entry for a is not read: it is the
@@ -2079,7 +2117,7 @@ contains
       integer(int64), intent(out) :: base
       integer, intent(out) :: stride
 
-      integer :: beta, kind, mx, my, mz, bx, bz, v1, v2, v3
+      integer :: beta, kind, mx, my, mz, by, bz, v1, v2, v3
       integer(int64) :: mxy
 
       beta = ctl(CTL_BID + 1 + (br(n1) - 1) + 3*(br(n2) - 1) + 9*(br(n3) - 1))
@@ -2087,14 +2125,14 @@ contains
       mx = ctl(CTL_SZ + rv(u1))
       my = ctl(CTL_SZ + rv(u2))
       mz = ctl(CTL_SZ + rv(u3))
-      bx = ctl(CTL_BS + br(n1))
+      by = ctl(CTL_BS + br(n2))
       bz = ctl(CTL_BS + br(n3))
       v1 = merge(1, vl(u1), u1 == 1)
       v2 = merge(1, vl(u2), u2 == 1)
       v3 = merge(1, vl(u3), u3 == 1)
       mxy = int(mx, int64)*my
       base = (int(beta - 1, int64)*MAX_KINDS + (kind - 1))*qcap + 1 + (v1 - 1) + mx*(v2 - 1) + &
-             mxy*((v3 - 1) + int(mz, int64)*((ol(n3) - 1) + int(bz, int64)*((ol(n1) - 1) + int(bx, int64)*(ol(n2) - 1))))
+             mxy*((v3 - 1) + int(mz, int64)*((ol(n3) - 1) + int(bz, int64)*((ol(n2) - 1) + int(by, int64)*(ol(n1) - 1))))
       stride = merge(1, merge(mx, mx*my, u2 == 1), u1 == 1)
    end subroutine u_base
 
@@ -2288,7 +2326,7 @@ contains
       !! block triple of three distinct full blocks (3, 2, 1), the largest case (three frames, six kinds, all rows live).
       !! `m_in` and `bo_in` are clipped to nv/3 and no/3 for that; a refusal (too small a problem, no memory) is in
       !! `res%refusal`. Each repeat syncs the device before and after the section; the products are the whole sequence of
-      !! 36 bo batched GEMMs (the two terms of U) issued back to back (one sync), the energy the two kernels of `block_energy`. Host data are the
+      !! 18 (1 + bo) batched GEMMs (the two terms of U) issued back to back (one sync), the energy the two kernels of `block_energy`. Host data are the
       !! values of a plain host loop sent with `update device`; the numbers are meaningless, the timings are not
       integer, intent(in) :: no, nv, m_in, bo_in, repeats
       type(trc_rccsd_triples_vblock_probe_t), intent(out) :: res
@@ -2323,6 +2361,7 @@ contains
       if (ierr == 0) allocate (ts%stg(1), stat=ierr)
       if (ierr == 0) allocate (ts%bv(1), stat=ierr)
       if (ierr == 0) allocate (ts%bp(3_int64*kd*m*no*no), stat=ierr)
+      if (ierr == 0) allocate (ts%bpp(3_int64*kd*m*bo*bo), stat=ierr)
       if (ierr == 0) allocate (ts%sl(12_int64*no*m*m*kd), stat=ierr)
       if (ierr == 0) allocate (ts%vmu(9_int64*no*no*m*m), stat=ierr)
       if (ierr == 0) allocate (ts%q(18_int64*bo*bo*bo*m*m*m), stat=ierr)
@@ -2365,7 +2404,7 @@ contains
       do j = 1, nv
          eps_v(j) = 1.0_dp + 0.001_dp*real(j, dp)
       end do
-      !$acc enter data create(ts%panel, ts%bp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri, ts%trip, ts%ctl)
+      !$acc enter data create(ts%panel, ts%bp, ts%bpp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri, ts%trip, ts%ctl)
       !$acc enter data copyin(t1, eps_o, eps_v)
       ts%stamp = -1
       !$acc update device(ts%bp, ts%sl, ts%vmu, ts%q, ts%part, ts%etri)
@@ -2395,7 +2434,7 @@ contains
       !$acc update device(ts%ctl(1:CONTROL_INTS))
       !$acc update device(ts%trip(1:3, 1:ntri))
       call la%init(1)
-      res%ngemm = nbeta*nk*2*bo
+      res%ngemm = nbeta*nk*(1 + bo)
       res%cells = int(m, int64)**3*bo*bo*bo
       allocate (res%seconds_products(repeats), res%seconds_energy(repeats))
       ! one warm-up of each, then the timed repeats

@@ -370,7 +370,7 @@ contains
          b = CASES(5, ic)
          k = v + o
          ! the arrays of the module header, one by one
-         want = 8_int64*(o*o*v*m) + 8_int64*(3*k*m*o*o) + 8_int64*(3*v*m*x) + 8_int64*(12*o*m*m*k) + 8_int64*(o*v*m*m) + 8_int64*(3*o*m*x) + &
+         want = 8_int64*(o*o*v*m) + 8_int64*(3*k*m*o*o) + 8_int64*(3*k*m*b*b) + 8_int64*(3*v*m*x) + 8_int64*(12*o*m*m*k) + 8_int64*(o*v*m*m) + 8_int64*(3*o*m*x) + &
                 8_int64*(9*o*o*m*m) + 8_int64*(18*b**3*m**3) + 8_int64*(m*m*b**3) + 8_int64*(b**3) + 4_int64*(3*b**3 + 128)
          got = rccsd_triples_vblock_plan_bytes(int(o), int(v), int(x), int(m), int(b))
          exact = exact .and. got == want
