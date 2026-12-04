@@ -46,7 +46,8 @@ module check_rccsd_triples_vblock_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_linalg, only: trc_linalg_t
-   use trc_rccsd_triples, only: rccsd_triples_reference
+   use trc_rccsd_triples, only: rccsd_triples_reference, trc_rccsd_triples_options_t, rccsd_triples_finish, &
+                                RCCSD_TRIPLES_DEVICE_VBLOCK
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, trc_rccsd_triples_ijk_report_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
@@ -108,6 +109,7 @@ contains
                   new_unittest("refusals: too many units, the matrix above its bound", refusals), &
                   new_unittest("non-symmetric t2: the store route is refused, the resident route is exact", nonsymmetric), &
                   new_unittest("tile slots: staging counts at 34, 50, 100 tiles", staging_counts), &
+                  new_unittest("driver: the store route refuses asymmetric t2, the device route is exact", driver_symmetry), &
                   new_unittest("water: resident, host-row and store routes, parts", water_routes), &
                   new_unittest("h2o2: resident, host-row and store routes, parts", peroxide_routes) &
                   ]
@@ -1362,6 +1364,71 @@ contains
                  " "//yn(ok_res)//", store route refused without t2_symmetric "//yn(ok_refused)// &
                  ", with it (a lie) the number moves by "//to_string(abs(e_wrong - e_ref), "es9.2")//" "//yn(ok_wrong))
    end subroutine nonsymmetric
+
+   subroutine driver_symmetry(error)
+      !! Through `rccsd_triples_finish` (one rank): the store route takes the stored panel of the swapped occupied pair, which is
+      !! B' only for t2(i,j,a,b) = t2(j,i,b,a). The driver's own test of the host t2 (`t2_pair_symmetric`) is the only guard, since
+      !! it tells the routine the amplitudes are symmetric: for symmetric amplitudes the store route runs and gives the reference;
+      !! for asymmetric ones it is refused with the reason and no energy, and the device-t2 route, exact for any t2, gives the
+      !! reference of the asymmetric amplitudes
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: status, st_ref
+      integer(int64) :: seed
+      real(dp) :: e_sym, e_asym, e_store_sym, e_device
+      integer :: i, j, a, b
+      logical :: ok_sym, ok_refused, ok_device
+
+      seed = 27182818_int64
+      call random_problem(3, 14, seed, state%ints, state%amps)
+      state%result%converged = .true.
+      state%result%finite = .true.
+      state%result%refused = .false.
+      state%result%no = 3
+      state%result%nv = 14
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      topts%comm = ensure_comm()
+      topts%has_comm = .true.
+      topts%device%virtual_tile = 5
+      topts%device%occ_block = 2
+      topts%device%store_fed = .true.
+      call rccsd_triples_reference(state%ints, state%amps, e_sym, st_ref)
+      if (st_ref%has_error()) error stop "check_rccsd_triples_vblock: "//st_ref%get_message()
+      call rccsd_triples_finish(state, status, topts)
+      e_store_sym = state%result%e_t
+      ok_sym = .not. status%has_error() .and. state%result%has_triples .and. abs(e_store_sym - e_sym) < TOL_DEV_REL*abs(e_sym)
+      ! every element gets its own noise: t2(i,j,a,b) /= t2(j,i,b,a)
+      do b = 1, 14
+         do a = 1, 14
+            do j = 1, 3
+               do i = 1, 3
+                  state%amps%t2(i, j, a, b) = state%amps%t2(i, j, a, b) + 0.05_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      call rccsd_triples_reference(state%ints, state%amps, e_asym, st_ref)
+      if (st_ref%has_error()) error stop "check_rccsd_triples_vblock: "//st_ref%get_message()
+      state%result%has_triples = .false.
+      state%result%e_t = 0.0_dp
+      call rccsd_triples_finish(state, status, topts)
+      ok_refused = status%has_error() .and. index(status%get_message(), "pair-symmetric") > 0 .and. &
+                   .not. state%result%has_triples .and. state%result%e_t == 0.0_dp
+      topts%device%store_fed = .false.
+      call rccsd_triples_finish(state, status, topts)
+      e_device = state%result%e_t
+      ok_device = .not. status%has_error() .and. state%result%has_triples .and. abs(e_device - e_asym) < TOL_DEV_REL*abs(e_asym) &
+                  .and. abs(e_asym - e_sym) > 1.0e-6_dp*abs(e_sym)
+      call state%amps%release()
+      call state%ints%release()
+      call check(error, ok_sym .and. ok_refused .and. ok_device, "driver, o = 3, nv = 14: symmetric t2 on the store route "// &
+                 yn(ok_sym)//" (|E - reference| "//to_string(abs(e_store_sym - e_sym), "es9.2")//"), asymmetric t2 refused with "// &
+                 "the reason and no energy "//yn(ok_refused)//", device route "//yn(ok_device)//" (|E - reference| "// &
+                 to_string(abs(e_device - e_asym), "es9.2")//")")
+   end subroutine driver_symmetry
 
    subroutine staging_counts(error)
       !! The tile-keyed slots against the roles' scheme at 34, 50 and 100 tiles (width 1): the counts the replay gives, which

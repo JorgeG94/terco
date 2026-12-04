@@ -103,7 +103,8 @@
 !                    t2(i,j,a,b) = t2(j,i,b,a) it is the stored block of the swapped pair, a plain copy, but only for pair-
 !                    symmetric amplitudes: for others the copy is E(T)[P t2], off by 1e-1 Eh in a random test with no error. So
 !                    the store route REFUSES unless `opts%t2_symmetric` says the amplitudes have the symmetry (the driver sets
-!                    it from the solve's `tau_symmetric`; a converged closed-shell CCSD t2 has it to round-off)
+!                    it after its own test of the host t2, `t2_pair_symmetric`, which every rank agrees on before the store is
+!                    built; a converged closed-shell CCSD t2 has it to round-off)
 ! A store-fed run reads none of amps%t2, ints%ooov, ints%ovov on the device; vmu comes from b_ov. It checks only what its route
 ! reads on the device (`amps%t2_check`, `ints%oo_check`, `ints%vv_check`). amps%t1, ints%b_ov, ints%eps_o and ints%eps_v are read
 ! on the device in every route and are ASSUMED MAPPED: no public state records it, so only their allocation, shapes and (host)
@@ -193,7 +194,7 @@ module trc_rccsd_triples_vblock
       logical :: store_fed = .false.  !! the t2 panels come from an open amplitude store (an argument of the run), not the device t2
       logical :: t2_symmetric = .false.
       !! t2(i,j,a,b) = t2(j,i,b,a) holds. The store route copies the stored panel of the swapped pair, which is B' only for
-      !! symmetric amplitudes, so it refuses unless this is true (the driver passes the solve's `tau_symmetric`); the resident
+      !! symmetric amplitudes, so it refuses unless this is true (the driver passes it after its own test of the amplitudes, `t2_pair_symmetric`); the resident
       !! route is exact either way
       logical :: unit_matrix = .false.  !! also build `out%unit_matrix`, the (triple, unit) matrix (small problems, tests)
       integer(int64) :: matrix_max_bytes = MATRIX_MAX_BYTES  !! the matrix is refused above this many bytes

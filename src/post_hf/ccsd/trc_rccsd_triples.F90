@@ -1099,27 +1099,31 @@ contains
 
    function t2_pair_symmetric(t2) result(sym)
       !! True when t2(i,j,a,b) = t2(j,i,b,a) to round-off (the driver's own test of the amplitudes it starts from) and t2 is
-      !! finite. Local; the amplitudes are the same on every rank
+      !! finite: one pass over t2, a non-finite element (a NaN is not <= huge) ends it. Local; the amplitudes are the same on
+      !! every rank
       real(dp), intent(in) :: t2(:, :, :, :)
       logical :: sym
 
       real(dp), parameter :: REL = 1.0e-12_dp
       integer :: i, j, a, b
-      real(dp) :: gap, big
+      real(dp) :: gap, big, x
 
       gap = 0.0_dp
       big = 0.0_dp
+      sym = .false.
       do b = 1, size(t2, 4)
          do a = 1, size(t2, 3)
             do j = 1, size(t2, 2)
                do i = 1, size(t2, 1)
-                  gap = max(gap, abs(t2(i, j, a, b) - t2(j, i, b, a)))
-                  big = max(big, abs(t2(i, j, a, b)))
+                  x = t2(i, j, a, b)
+                  if (.not. abs(x) <= huge(1.0_dp)) return
+                  gap = max(gap, abs(x - t2(j, i, b, a)))
+                  big = max(big, abs(x))
                end do
             end do
          end do
       end do
-      sym = gap <= REL*big .and. abs(sum(t2)) <= huge(1.0_dp)
+      sym = gap <= REL*big
    end function t2_pair_symmetric
 
    pure function vtile_routine(opts) result(vtile)
