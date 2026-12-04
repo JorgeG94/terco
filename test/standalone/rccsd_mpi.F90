@@ -1806,7 +1806,7 @@ contains
       type(error_t) :: status
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
-      integer :: nocc, rank, nranks, failing, k
+      integer :: nocc, rank, nranks, failing, k, l
       real(dp) :: e_mixed, e_local, gap
       real(dp), allocatable :: t2ref(:, :, :, :)
       type(trc_rccsd_layout_t) :: lay_n
@@ -2004,29 +2004,40 @@ contains
          good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only)
          call state%release()
          opts%gather_off = .true.
-         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-         call lay_n%init(size(t2ref, 1), size(t2ref, 4), nranks, supported)
-         sl = lay_n%dslab(rank)
-         gap = huge(0.0_dp)
-         if (allocated(state%amps%t2own)) then
-            gap = 0.0_dp
-            do k = 1, sl%ncol
-               gap = max(gap, maxval(abs(state%amps%t2own(:, :, :, k) - t2ref(:, :, :, sl%global(k)))))
-            end do
-         end if
-         good = good .and. all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. &
-                                     abs(state%result%e_ccsd - e_local) <= TOL_ONE_RANK_E .and. gap < 1.0e-9_dp .and. &
-                                     .not. allocated(state%amps%t2) .and. .not. state%result%whole_held .and. &
-                                     size(state%amps%t2own, 4) == sl%ncol .and. state%ints%own_cols .and. &
-                                     size(state%ints%ovov, 4) == sl%ncol)
-         call rccsd_triples_finish(state, status, topts)
-         good = good .and. all_ranks(comm, status%has_error() .and. .not. state%result%has_triples)
-         ! the refusal is the (T) routine's own, that its amplitudes are not allocated (it does not know of `slabs_only`)
-         good = good .and. has_text(comm, status%get_message(), "amplitudes are not allocated")
-         if (rank == 0) print "(a,es9.2,a,l1)", "rccsd_mpi: fail 2p, the converged t2 not gathered: same E_CCSD, t2own is the gathered t2's columns (", &
-            gap, "), nothing whole is held, the (T) is refused on every rank: ", good
+         ! variant 1 starts from MP2; variant 2 from a caller's whole zero t2 on every rank (a pair-symmetric start that is not
+         ! the solution): the converged slabs must be the result, not the start the caller's array still holds
+         do k = 1, 2
+            if (k == 2) then
+               call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+               state%amps%t2 = 0.0_dp
+               state%use_start = .true.
+            end if
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            call lay_n%init(size(t2ref, 1), size(t2ref, 4), nranks, supported)
+            sl = lay_n%dslab(rank)
+            gap = huge(0.0_dp)
+            if (allocated(state%amps%t2own)) then
+               gap = 0.0_dp
+               do l = 1, sl%ncol
+                  gap = max(gap, maxval(abs(state%amps%t2own(:, :, :, l) - t2ref(:, :, :, sl%global(l)))))
+               end do
+            end if
+            good = good .and. all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. &
+                                        abs(state%result%e_ccsd - e_local) <= merge(TOL_ONE_RANK_E, 10.0_dp*opts%conv_energy, k == 1) .and. &
+                                        gap < 1.0e-9_dp .and. .not. allocated(state%amps%t2) .and. &
+                                        (k == 2 .or. .not. state%result%whole_held) .and. &
+                                        size(state%amps%t2own, 4) == sl%ncol .and. state%ints%own_cols .and. &
+                                        size(state%ints%ovov, 4) == sl%ncol)
+            call rccsd_triples_finish(state, status, topts)
+            good = good .and. all_ranks(comm, status%has_error() .and. .not. state%result%has_triples)
+            ! the refusal is the (T) routine's own, for a state that holds its amplitudes as the ranks' slabs
+            good = good .and. has_text(comm, status%get_message(), "held as per-rank slabs")
+            if (rank == 0) print "(a,i0,a,es9.2,a,l1)", "rccsd_mpi: fail 2p, the converged t2 not gathered, case ", k, &
+               " (1 MP2 start, 2 caller's start): same E_CCSD, t2own is the gathered t2's columns (", gap, &
+               "), nothing whole is held, the (T) is refused on every rank: ", good
+            call state%release()
+         end do
          ok = ok .and. good
-         call state%release()
          deallocate (t2ref)
       end if
 

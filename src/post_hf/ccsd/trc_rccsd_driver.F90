@@ -523,8 +523,9 @@ contains
       call work%release()
       ! the slab route held no whole t2 on the device during the iterations (`amps%t2` is the host array of the gathered
       ! result, or the caller's start): the device copy is made now that the update's arrays are given back, where it fits.
-      ! Where it does not the solve still succeeds, the host copy is current and the device copy absent (`t2_mapped` false)
-      if (allocated(state%amps%t2) .and. .not. state%amps%t2_mapped) then
+      ! Where it does not the solve still succeeds, the host copy is current and the device copy absent (`t2_mapped` false).
+      ! A slabs_only end has no whole t2 (`keep_slabs` dropped the caller's start): `t2own` is the result and stays
+      if (allocated(state%amps%t2) .and. .not. state%amps%t2_mapped .and. .not. state%result%slabs_only) then
          call state%amps%own_free()
          call state%amps%map_t2(remapped, remap_why)
          if (.not. remapped .and. local%verbose) then
@@ -1756,12 +1757,18 @@ contains
 
    subroutine keep_slabs(state, work)
       !! The slab route's converged t2 as it stays when it is not gathered: the host copy of each rank's columns `t2own` is
-      !! refreshed from the device (the iterations wrote the device), and nothing whole is allocated. Not collective
+      !! refreshed from the device (the iterations wrote the device), and nothing whole is allocated. A whole t2 the caller
+      !! supplied as a start (`use_start`; `slab_start` took the rank's columns from it and unmapped it) is the START, not the
+      !! result: it is freed here, so no whole array that looks like one survives. Not collective
       type(trc_rccsd_state_t), intent(inout) :: state
       type(run_work_t), intent(in) :: work
 
       if (allocated(state%amps%t2own) .and. work%upd%slab%ncol > 0) then
          !$acc update self(state%amps%t2own)
+      end if
+      if (allocated(state%amps%t2)) then
+         call state%amps%unmap_t2()
+         deallocate (state%amps%t2)
       end if
    end subroutine keep_slabs
 
