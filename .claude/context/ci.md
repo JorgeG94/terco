@@ -6,12 +6,12 @@ directives are inert.
 
 | Job | What it checks |
 |---|---|
-| `host gcc-15`, `host intel-2025.0`, `host nvidia-hpc-latest`, `host flang-23` | host build and the full ctest suite, then the "Golden spread" report |
+| `host gcc-15`, `host intel-2025.0`, `host nvidia-hpc-latest`, `host flang-23` | host build, the unit tests (ctest) and the checks (`test/validation.sh`), then the "Golden spread" report |
 | `host gcc-15 (TERCO_LMAX=3)`, `(TERCO_DF_LMAX=3)` | the f-function and f/g-auxiliary builds; regenerates kernels at configure |
 | `host gcc-15 (TERCO_LMAX=4, -O0)` | g functions: builds only the command line at -O0 (about a minute) and runs water/def2-QZVP against pyscf (`terco/cli_library_def2qzvp_g`) |
 | `generated sources are up to date` | reruns the generators and requires no diff in `src/generated/` |
 | `Rys root tables are up to date` | regenerates the Rys root tables (1..11 roots) and the Boys table with mpmath 1.3.0 |
-| `OpenACC to OpenMP conversion` | converts the source to OpenMP, builds with `-fopenmp`, runs ctest at 4 threads |
+| `OpenACC to OpenMP conversion` | converts the source to OpenMP, builds with `-fopenmp`, runs ctest and `test/validation.sh` at 4 threads |
 | `fortitude lint` | `fortitude check`, fortitude-lint 0.9.2 |
 | `style (system_clock, MPI, Doxygen, kinds, console output)` | `tools/check_style.py src app test` (and its pytest): no `system_clock`, no MPI outside pic-mpi (`use mpi`, `MPI_*(` calls), no Doxygen (`!>`, `!<`, `@param`), no `real(8)` or `1.0d0`, no bare `print`/`write(*, ...)` in `src/` and `app/`. Reproduce: `python3 tools/check_style.py src app test` |
 | `no AI-session links in commits or the PR body` (own workflow, `session-links.yml`, so a body edit reruns only it) | pull requests only: `tools/check_session_links.py` fails on a `Claude-Session:` trailer or a claude.ai/code/session URL in the PR's commit messages or body. Reproduce: `python3 tools/check_session_links.py origin/main HEAD` |
@@ -23,19 +23,24 @@ directives are inert.
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -S . -B build
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+test/validation.sh -B build --parallel 2 -LE LONG
 python3 test/goldens/compare_goldens.py --report build/test/golden_out
 ```
 
 Add `-DTERCO_LMAX=3` or `-DTERCO_DF_LMAX=3` for the f builds. They take far
 longer to compile.
 
-Pull requests and pushes run ctest with `-LE LONG`. Tests labelled `LONG`
-in `test/CMakeLists.txt` (`check_xc_grad_fd`, over half the suite's time) run
+`ctest --test-dir build` runs only the unit tests (`test/unit/`); the
+checks (`test/validation/`) run through `test/validation.sh`, a wrapper over
+`ctest --test-dir build/test/validation` that takes ctest's own arguments.
+
+Pull requests and pushes run the checks with `-LE LONG`. Checks labelled `LONG`
+in `test/validation/CMakeLists.txt` (`check_xc_grad_fd`, over half the suite's time) run
 only in the nightly scheduled run on main (13:00 UTC, midnight AEDT) and in a
 run started by hand (`workflow_dispatch`). They are off by default
 locally: `TERCO_LONG_TESTS` (OFF) registers them DISABLED, so a plain
-`ctest` lists them as not run. Configure with `-DTERCO_LONG_TESTS=ON` and
-run `ctest -L LONG` when you touch the XC gradient or another LONG check.
+`test/validation.sh` lists them as not run. Configure with `-DTERCO_LONG_TESTS=ON` and
+run `test/validation.sh -L LONG` when you touch the XC gradient or another LONG check.
 
 ## RI-CCSD changes
 
@@ -86,6 +91,7 @@ python3 tools/dc_to_omp.py  --target cpu --write build-omp/generated_*
 python3 tools/acc_to_omp.py --target cpu --translate-atomics --write build-omp/generated_*
 cmake --build build-omp --parallel
 OMP_NUM_THREADS=4 ctest --test-dir build-omp --output-on-failure
+OMP_NUM_THREADS=4 test/validation.sh -B build-omp -LE LONG
 git checkout -- src        # undo the conversion
 ```
 

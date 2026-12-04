@@ -141,7 +141,8 @@ crap on the CPU. Don't quote me on this (Jorge).
 ```sh
 cmake -S . -B build -DCMAKE_Fortran_COMPILER=nvfortran -DTERCO_GPU_ARCH=cc70
 cmake --build build -j
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure   # unit tests
+test/validation.sh -B build                  # whole-molecule checks against pyscf
 ```
 
 | Option | Default | |

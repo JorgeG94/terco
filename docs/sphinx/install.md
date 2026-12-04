@@ -94,7 +94,8 @@ independent of the offload model.
 ```sh
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -S . -B build
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+ctest --test-dir build --output-on-failure   # unit tests
+test/validation.sh -B build                  # whole-molecule checks against pyscf
 ```
 
 ## GPU build
@@ -107,6 +108,7 @@ outright rather than silently building a slow CPU library.
 cmake -S . -B build -DCMAKE_Fortran_COMPILER=nvfortran -DTERCO_GPU_ARCH=cc70
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+test/validation.sh -B build
 ```
 
 `TERCO_GPU_ARCH` is spelled as nvfortran spells it (`cc70`, `cc80`, ...).
