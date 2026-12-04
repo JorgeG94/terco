@@ -31,7 +31,7 @@ module check_rccsd_triples_deal_suite
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, trc_rccsd_triples_ijk_report_t, &
                                     rccsd_triples_ijk_run_scratch, rccsd_triples_ijk_pair_owners, &
                                     rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_deal_block, &
-                                    rccsd_triples_ijk_plan_block
+                                    rccsd_triples_ijk_plan_block, rccsd_triples_ijk_agree_deal
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole
    use trc_linalg, only: trc_linalg_t
@@ -62,13 +62,15 @@ contains
                   new_unittest("cache simulation: block deal builds fewer slices at 60 occupied, 16 parts", test_sim_large), &
                   new_unittest("h2o2: E(T) and triples independent of D and the parts, resident and store-fed", test_energy), &
                   new_unittest("h2o2: slice builds equal the cache simulation; block deal builds fewer", test_builds), &
-                  new_unittest("h2o2: parts with different blocks run the smallest, no triple lost", test_agreed), &
+                  new_unittest("h2o2: parts with different blocks run the agreed block (2), no triple lost", test_agreed), &
+                  new_unittest("h2o2: every slice fits: pairs dealt singly, blocks uncapped, same E(T)", test_all_fit), &
                   new_unittest("h2o2: rccsd_triples_rank_shares counts what each part computed", test_shares) &
                   ]
    end subroutine collect_check_rccsd_triples_deal
 
    subroutine legacy_owners(no, parts, diagonal, owner)
-      !! The single-pair deal as it was before `deal_block` existed (a copy of the old routine's logic)
+      !! The single-pair deal restated independently of `rccsd_triples_ijk_pair_owners`: the unit is the pair, each pair
+      !! goes to the least loaded part
       integer, intent(in) :: no, parts
       logical, intent(in) :: diagonal
       integer, intent(out), allocatable :: owner(:)
@@ -516,7 +518,7 @@ contains
       real(dp), allocatable :: t_ref(:), t_part(:), t_sum(:)
       real(dp) :: e_ref, e_part, e_sum
       integer(int64) :: computed_sum
-      integer :: parts, ip, own, agreed, d, ifed
+      integer :: parts, ip, own, agreed, d, cap, ifed
       integer(int64) :: expect
       logical :: ok, blocks_ok
 
@@ -526,15 +528,17 @@ contains
       parts = 3
       expect = state%ints%no*(state%ints%no + 1)*(state%ints%no + 2)/6 - state%ints%no
       do ifed = 1, 2
-         ! the parts' own blocks: a small cache on part 1 (4 slots, block 1), a large one on the others
+         ! the parts' own blocks: a small cache on part 0 (8 slots, block 2), a larger one on the others (12 slots, block 3)
          agreed = huge(1)
          do ip = 0, parts - 1
-            call options(o, merge(4, 12, ip == 1), ifed == 2, parts, ip, 1, 0)
+            call options(o, merge(8, 12, ip == 0), ifed == 2, parts, ip, 1, 0)
             own = rccsd_triples_ijk_plan_block(state%ints, o)
             agreed = min(agreed, own)
          end do
-         blocks_ok = blocks_ok .and. agreed == 1
-         d = rccsd_triples_ijk_deal_block(state%ints%no, parts, .false., agreed)
+         ! the larger caches would run blocks of 3 on their own: a cap that bites is a run at d, not at their own block
+         blocks_ok = blocks_ok .and. agreed == 2
+         call rccsd_triples_ijk_agree_deal(state%ints%no, parts, .false., agreed, d, cap)
+         blocks_ok = blocks_ok .and. d == 2 .and. cap == d
          call options(o, 12, ifed == 2, 1, 0, 1, agreed)
          call run_part(o, e_ref, t_ref, ts)
          call ts%release()
@@ -543,7 +547,7 @@ contains
          e_sum = 0.0_dp
          computed_sum = 0
          do ip = 0, parts - 1
-            call options(o, merge(4, 12, ip == 1), ifed == 2, parts, ip, d, d)
+            call options(o, merge(8, 12, ip == 0), ifed == 2, parts, ip, d, cap)
             call run_part(o, e_part, t_part, ts)
             blocks_ok = blocks_ok .and. ts%nblock == d
             computed_sum = computed_sum + ts%ncomputed
@@ -558,6 +562,63 @@ contains
       call check(error, ok .and. blocks_ok, "agreed block "//merge("ok", "NO", blocks_ok)//", no triple lost or doubled "// &
                  merge("yes", "NO ", ok))
    end subroutine test_agreed
+
+   subroutine test_all_fit(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_triples_dev_options_t) :: o
+      type(trc_rccsd_triples_ijk_scratch_t) :: ts
+      real(dp), allocatable :: t_ref(:), t_part(:), t_sum(:)
+      real(dp) :: e_ref, e_part, e_sum
+      integer(int64) :: computed_sum, expect
+      integer :: parts, ip, own, agreed, d, cap, no, ifed
+      logical :: ok, blocks_ok
+
+      call ensure_computed()
+      no = state%ints%no
+      ok = store_ok
+      blocks_ok = .true.
+      parts = 3
+      expect = int(no, int64)*(no + 1)*(no + 2)/6 - no
+      ! the pure rule: a cache that holds the occupied space deals singly and leaves the blocks to the cache
+      call rccsd_triples_ijk_agree_deal(no, parts, .false., no, d, cap)
+      blocks_ok = blocks_ok .and. d == 1 .and. cap == 0
+      call rccsd_triples_ijk_agree_deal(no, parts, .false., 0, d, cap)
+      blocks_ok = blocks_ok .and. d == 1 .and. cap == 0
+      do ifed = 1, 2
+         agreed = huge(1)
+         do ip = 0, parts - 1
+            call options(o, 2*no, ifed == 2, parts, ip, 1, 0)
+            own = rccsd_triples_ijk_plan_block(state%ints, o)
+            agreed = min(agreed, own)
+         end do
+         ! a store-fed block is cut to the staged block (stage budget), so only the resident route reaches `no`
+         if (ifed == 1) blocks_ok = blocks_ok .and. agreed == no
+         call rccsd_triples_ijk_agree_deal(no, parts, .false., agreed, d, cap)
+         if (agreed == no) blocks_ok = blocks_ok .and. d == 1 .and. cap == 0
+         call options(o, 2*no, ifed == 2, 1, 0, 1, 0)
+         call run_part(o, e_ref, t_ref, ts)
+         call ts%release()
+         allocate (t_sum(size(t_ref)))
+         t_sum = 0.0_dp
+         e_sum = 0.0_dp
+         computed_sum = 0
+         do ip = 0, parts - 1
+            call options(o, 2*no, ifed == 2, parts, ip, d, cap)
+            call run_part(o, e_part, t_part, ts)
+            ! no cap: the block is the cache's, every slice built once
+            if (ifed == 1) blocks_ok = blocks_ok .and. ts%nblock == no .and. ts%ngemm_builds + ts%ncopy_builds <= 2*no
+            computed_sum = computed_sum + ts%ncomputed
+            call ts%release()
+            e_sum = e_sum + e_part
+            t_sum = t_sum + t_part
+         end do
+         ok = ok .and. computed_sum == expect .and. abs(e_sum - e_ref) < TOL_IJK_TILE .and. &
+              maxval(abs(t_sum - t_ref)) < TOL_IJK_TRIPLE
+         deallocate (t_sum)
+      end do
+      call check(error, ok .and. blocks_ok, "all slices fit: single pairs, no cap "//merge("ok", "NO", blocks_ok)// &
+                 ", no triple lost or doubled "//merge("yes", "NO ", ok))
+   end subroutine test_all_fit
 
    subroutine test_shares(error)
       type(error_type), allocatable, intent(out) :: error

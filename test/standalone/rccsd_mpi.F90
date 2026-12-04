@@ -105,7 +105,6 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
    real(dp), parameter :: TOL_TRIPLES_SAME = 1.0e-16_dp  !! E(T) from bitwise the same amplitudes (one rank in the communicator)
-   !! E_CCSD of a solve started from the converged amplitudes against the first; measured 1.2e-13 (water), 5.5e-13 (h2o2)
 
 contains
 
@@ -260,15 +259,15 @@ contains
       ! the occupied-driven (T) fed from the store, over the ranks (each reads its own node's window): the same E(T) as the
       ! resident arrays give, with the smallest staged blocks (one orbital) so that the block triples are many
       if (topts%use_device .and. topts%device_routine == RCCSD_TRIPLES_DEVICE_IJK) then
-         ! the pairs are dealt in blocks of the smallest block any rank's slice cache allows: rank 0 holds 4 slices (blocks of
-         ! one orbital), the others all of them. A rank that dealt by its own block would lose or double triples
+         ! the pairs are dealt in blocks of the smallest block any rank's slice cache allows: rank 0 holds 8 slices (blocks of
+         ! two orbitals), the others 12. A rank that dealt by its own block would lose or double triples
          deal_opts = topts
-         deal_opts%device%slice_bytes = int(merge(4, 2*state%ints%no, rank == 0), int64)*8_int64*state%ints%nv**2* &
+         deal_opts%device%slice_bytes = int(merge(8, 12, rank == 0), int64)*8_int64*state%ints%nv**2* &
                                         (state%ints%nv + state%ints%no)
          call rccsd_triples_finish(state, status, deal_opts)
          deal_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
                                abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
-         if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"ijk (T), the ranks' slice caches differ (rank 0: 4 slices): "// &
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"ijk (T), the ranks' slice caches differ (rank 0: 8 slices, the others 12): "// &
             "E(T) equals the resident run's: ", deal_good
          good = good .and. deal_good
          store_opts%device%store_fed = .true.

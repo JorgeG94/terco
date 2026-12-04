@@ -92,7 +92,7 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
                                     rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_stage_host_bytes, &
-                                    rccsd_triples_ijk_plan_block, rccsd_triples_ijk_deal_block
+                                    rccsd_triples_ijk_plan_block, rccsd_triples_ijk_agree_deal
    implicit none
    private
 
@@ -583,7 +583,8 @@ contains
       real(dp), allocatable :: energies(:), share(:)
       real(dp) :: e_local, e_t
       integer(int32) :: agreed(1)
-      integer :: rank, nranks, i
+      integer(int64) :: planned_bytes
+      integer :: rank, nranks, i, expect
       logical :: failed, share_ok
 
       rank = opts%comm%rank()
@@ -600,13 +601,13 @@ contains
       ! lost or counted twice, while each rank's slice cache, so its block, depends on its own free memory: the smallest block
       ! any rank allows, and the side of the unit that block lets the deal balance, are agreed and every rank runs them. A rank
       ! whose plan is refused offers 0, which leaves its refusal to the run and the deal as it was
-      agreed(1) = int(rccsd_triples_ijk_plan_block(state%ints, dev), int32)
+      ! The slots are planned once, here: the run takes the planned slice cache as its own (a second read of the free device
+      ! memory, after the linear algebra handles exist, could leave a rank a slot short of the plan it agreed)
+      agreed(1) = int(rccsd_triples_ijk_plan_block(state%ints, dev, planned_bytes), int32)
       call rccsd_mpi_min_ints(opts%comm, agreed)
-      dev%deal_block = 1
-      if (agreed(1) > 0) then
-         dev%deal_block = rccsd_triples_ijk_deal_block(state%ints%no, nranks, dev%diagonal_triples, int(agreed(1)))
-         dev%block_cap = dev%deal_block
-      end if
+      if (dev%slice_bytes == 0) dev%slice_bytes = planned_bytes
+      call rccsd_triples_ijk_agree_deal(state%ints%no, nranks, dev%diagonal_triples, int(agreed(1)), dev%deal_block, &
+                                        dev%block_cap)
       call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, report, energies, t2store)
       call rccsd_triples_rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, dev%deal_block, report, share, share_ok)
       ! one agreed flag before any vector moves: every rank leaves together or none does
@@ -641,6 +642,15 @@ contains
          call log_ranks(e_t, share, nranks)
          call global_logger%info("    pairs dealt in blocks of "//to_string(dev%deal_block)//" orbitals ("// &
                                  to_string(max(agreed(1), 0))//" the slice caches allow, the smallest over the ranks)")
+         expect = merge(state%ints%no, dev%deal_block, dev%block_cap == 0)
+         do i = 1, nranks
+            if (nint(share(7*nranks + i)) /= expect) then
+               call global_logger%warning("    rank "//to_string(i - 1)//" ran blocks of "// &
+                                          to_string(nint(share(7*nranks + i)))//" orbitals, not the agreed "// &
+                                          to_string(expect)//": correct, but it builds more slices by GEMM (its free "// &
+                                          "device memory fell between the plan and the run)")
+            end if
+         end do
       end if
    end subroutine finish_ranks
 
@@ -740,10 +750,11 @@ contains
    end subroutine finish_ranks_vtile
 
    subroutine rccsd_triples_rank_shares(no, nranks, rank, diagonal, deal_block, report, share, ok)
-      !! A vector of 7 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
+      !! A vector of 8 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
       !! flops its (T) counted at 2 nranks + rank + 1, the bytes it read from the amplitude store at 3 nranks + rank + 1,
       !! the seconds of its host gather and update device at 4 nranks + rank + 1, its slice builds by GEMM at
-      !! 5 nranks + rank + 1 and by copy at 6 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
+      !! 5 nranks + rank + 1 and by copy at 6 nranks + rank + 1, the orbitals per block it ran at
+      !! 7 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
       !! rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk, WORK SHARE, dealt in
       !! blocks of `deal_block`), recomputed here: the routine does not hand its scratch back.
       !! `ok` is false when the table could not be allocated (the caller agrees on that with the other ranks).
@@ -756,7 +767,7 @@ contains
       integer, allocatable :: owner(:)
       integer :: i, j
 
-      allocate (share(7*nranks))
+      allocate (share(8*nranks))
       share = 0.0_dp
       share(nranks + rank + 1) = report%seconds
       share(2*nranks + rank + 1) = report%flops
@@ -764,6 +775,7 @@ contains
       share(4*nranks + rank + 1) = report%seconds_stage
       share(5*nranks + rank + 1) = real(report%ngemm_builds, dp)
       share(6*nranks + rank + 1) = real(report%ncopy_builds, dp)
+      share(7*nranks + rank + 1) = real(report%nblock, dp)
       call rccsd_triples_ijk_pair_owners(no, nranks, diagonal, owner, deal_block)
       ok = allocated(owner)
       if (.not. ok) return

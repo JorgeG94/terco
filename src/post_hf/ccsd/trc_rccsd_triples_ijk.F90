@@ -150,8 +150,13 @@
 ! AGREED DEAL. D must be the same on every rank (a rank that dealt differently loses or doubles triples) while each rank's
 ! block comes from its own free memory. `rccsd_triples_finish` takes the smallest block any rank's plan allows
 ! (`rccsd_triples_ijk_plan_block`, `rccsd_mpi_min_ints`), `rccsd_triples_ijk_deal_block` turns it into the side of the unit
-! (the largest d <= block that leaves the busiest part within 2% of the pair deal's; a block as large as the occupied space
-! is one unit), and every rank runs blocks of d (`block_cap`) dealt in d (`deal_block`). One rank has nothing to deal.
+! (the largest d <= block that leaves the busiest part within 2% of the pair deal's), and every rank runs blocks of d
+! (`block_cap`) dealt in d (`deal_block`). When every rank's cache holds every slice (the agreed block is the occupied
+! space) each slice is built once whatever the deal: the pairs are dealt singly and the blocks are left uncapped
+! (`rccsd_triples_ijk_agree_deal`). The slots are planned once, before the agreement, and the run takes those slots
+! (`slice_bytes`), so the block a rank runs is the one it offered. A rank whose block is nevertheless smaller than the dealt
+! one (the allocation did not fit and the run was refused, or a caller's own options) is safe, ownership being per pair, but
+! slow: it builds slices by GEMM that the others copy, and the rank table warns of it. One rank has nothing to deal.
 !
 ! TILES. Q is 3 nv^3 T doubles (24 nv^3 bytes per triple); T = budget / (24 nv^3), `tile_triples` forces it
 ! (tests). `budget_bytes` = 0 means 2 GiB, raised to one triple if that is more (a default must not refuse a large
@@ -215,7 +220,7 @@ module trc_rccsd_triples_ijk
    public :: trc_rccsd_triples_ijk_scratch_t, trc_rccsd_triples_ijk_report_t
    public :: rccsd_triples_ijk_run, rccsd_triples_ijk_run_scratch
    public :: rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index
-   public :: rccsd_triples_ijk_plan_block, rccsd_triples_ijk_deal_block
+   public :: rccsd_triples_ijk_plan_block, rccsd_triples_ijk_deal_block, rccsd_triples_ijk_agree_deal
    public :: rccsd_triples_ijk_triple_bytes, rccsd_triples_ijk_plan_bytes, rccsd_triples_ijk_stage_block
    public :: rccsd_triples_ijk_stage_host_bytes
 
@@ -1287,12 +1292,32 @@ contains
       end do
    end function rccsd_triples_ijk_deal_block
 
-   function rccsd_triples_ijk_plan_block(ints, opts) result(nblock)
+   pure subroutine rccsd_triples_ijk_agree_deal(no, parts, diagonal, agreed, deal_block, block_cap)
+      !! What every rank of a shared (T) runs once the smallest block any rank's plan allows (`agreed`) is known: the side of
+      !! the dealt unit and the cap on the loop's blocks. A cache that holds every slice on every rank (`agreed` = no) builds
+      !! each slice once whatever the deal, so the cap would only narrow the GEMM tiles: the pairs are dealt singly (the best
+      !! balance) and the blocks are left to the cache (`block_cap` 0). Otherwise the unit is the side
+      !! `rccsd_triples_ijk_deal_block` gives and the blocks are capped to it. `agreed` <= 0 (a refused plan) deals singly, uncapped
+      integer, intent(in) :: no, parts, agreed
+      logical, intent(in) :: diagonal
+      integer, intent(out) :: deal_block, block_cap
+
+      deal_block = 1
+      block_cap = 0
+      if (agreed <= 0 .or. agreed >= no) return
+      deal_block = rccsd_triples_ijk_deal_block(no, parts, diagonal, agreed)
+      block_cap = deal_block
+   end subroutine rccsd_triples_ijk_agree_deal
+
+   function rccsd_triples_ijk_plan_block(ints, opts, slice_bytes) result(nblock)
       !! The orbitals per block of the loop this rank's slice cache allows (`nblock` of the plan `scratch_init` makes for
       !! `opts`, `opts%block_cap` included), nothing allocated or mapped; 0 when the plan is refused. The ranks of a
-      !! shared (T) take the minimum of these (`rccsd_triples_finish`)
+      !! shared (T) take the minimum of these (`rccsd_triples_finish`). `slice_bytes`, when present, is the bytes of the
+      !! slice cache of that plan (0 when refused): passed back in `opts%slice_bytes` it makes the run plan the same slots
+      !! without asking the device for its free memory again
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      integer(int64), intent(out), optional :: slice_bytes
       integer :: nblock
 
       type(trc_rccsd_triples_ijk_scratch_t) :: plan
@@ -1301,7 +1326,10 @@ contains
       call plan%status%clear()
       call plan_blocks(plan, ints, opts, slice, other)
       nblock = 0
-      if (.not. plan%status%has_error()) nblock = plan%nblock
+      if (present(slice_bytes)) slice_bytes = 0
+      if (plan%status%has_error()) return
+      nblock = plan%nblock
+      if (present(slice_bytes)) slice_bytes = int(plan%nslot, int64)*slice
    end function rccsd_triples_ijk_plan_block
 
    function block_owned(ts, ib, jb, kb) result(owned)
