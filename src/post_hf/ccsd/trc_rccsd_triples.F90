@@ -264,12 +264,33 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       type(trc_rccsd_triples_options_t) :: eff
+      logical :: had_t2own
 
       if (present(opts)) eff = opts
       call device_memory_set_cap(eff%device_free_cap)
+      ! a slabs-only state is left as it was found: finish_run takes the own columns off the device for the store-fed run, and
+      ! they go back here, on every way out of it (a refusal, a failed store, the run)
+      had_t2own = state%result%slabs_only .and. state%amps%t2own_mapped
       call finish_run(state, status, eff)
+      if (had_t2own) call remap_t2own(state)
       call device_memory_set_cap(0_int64)
    end subroutine rccsd_triples_finish
+
+   subroutine remap_t2own(state)
+      !! The own columns of t2 back on the device after a (T) that took them off. When they do not fit the amplitudes stay on
+      !! the host, `t2own_mapped` false, and one warning names the bytes. Local, no MPI call: nothing branches on the flag
+      !! across ranks (the iterations that read `t2own` on the device are not run again on a slabs-only state)
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      logical :: mapped
+
+      if (state%amps%t2own_mapped .or. .not. allocated(state%amps%t2own)) return
+      call state%amps%map_t2own(mapped)
+      if (mapped) return
+      call global_logger%warning("  rccsd (T): the own columns of t2 ("// &
+                                 to_string(8_int64*size(state%amps%t2own, kind=int64))//" bytes) do not fit back on the "// &
+                                 "device after the (T): the amplitudes stay on the host (t2own_mapped is false)")
+   end subroutine remap_t2own
 
    subroutine apply_t_store_env(state, opts, ranks, message)
       !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T) (`opts%device%store_fed`, and so the store build) for
@@ -355,8 +376,8 @@ contains
          ! the store is filled from below
          call state%ints%unmap_oo()
          call state%amps%unmap_t2()
-         ! the slabs' own columns are on the host (`keep_slabs`) and in the store from here: off the device, then back on it at
-         ! the end of the run on every path
+         ! the slabs' own columns are on the host (`keep_slabs`) and in the store from here: off the device, back on it by
+         ! `rccsd_triples_finish` on every path out
          if (state%result%slabs_only) call state%amps%unmap_t2own()
       end if
       ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
@@ -385,7 +406,6 @@ contains
          anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
          if (anyone) then
             call rccsd_t2store_close(t2store)
-            if (state%result%slabs_only) call state%amps%map_t2own(mapped)
             call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
             return
          end if
@@ -408,7 +428,6 @@ contains
       end if
       call finish_compute(state, status, opts, ranks, t2store)
       call rccsd_t2store_close(t2store)
-      if (state%result%slabs_only) call state%amps%map_t2own(mapped)
    end subroutine finish_run
 
    subroutine finish_compute(state, status, opts, ranks, t2store)

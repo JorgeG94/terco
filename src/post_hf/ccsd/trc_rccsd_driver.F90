@@ -304,7 +304,9 @@ module trc_rccsd_driver
       !! the slab route's converged t2 was NOT gathered (`rccsd_driver_gather_verdict`): the amplitudes are
       !! the ranks' slabs (`amps%t2own`, host and device), and the whole t2, (ia|jb) and (ij|ka) are absent, so a resident (T)
       !! on this state is refused; the vblock (T) reads the slabs through the node's amplitude store (trc_rccsd_triples,
-      !! `t2store_build_slabs`). The same on every rank
+      !! `t2store_build_slabs`). The same on every rank.
+      !! `amps%t2own` is on the device (`t2own_mapped`) unless a (T) took it off and could not map it back (a warning says
+      !! so; the host copy is whole): that is rank-local and nothing reads it on the device after the solve
       logical :: whole_held = .false.    !! THIS rank, local and never sent: after the iterations a whole o^2 v^2 array was
       !! still on it (the amplitudes' t2, the update's tau or transfer staging, or a DIIS history of whole vectors)
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
