@@ -109,9 +109,17 @@ contains
                          "(charge "//to_string(r%chrg)//") cannot all be paired: check --charge")
          end if
       end if
-      if (r%grad .or. r%hessian .or. r%opt) call run_die(r, "--riccsd has no gradient: it cannot be combined with "// &
-                                                      "--grad, --hessian or --opt")
+      if (r%hessian .or. r%opt) call run_die(r, "--riccsd cannot be combined with --hessian or --opt: only the "// &
+                                             "gradient (--grad) is wired for it")
       if (r%ecp_core > 0) call run_die(r, "--riccsd does not support an effective core potential")
+      ! What the RI-CCSD gradient does not take, before the SCF; trc_check_rccsd_gradient names the rest.
+      if (r%grad) then
+         if (r%cc_triples) call run_die(r, "--grad: RI-CCSD(T) has no analytic gradient; use --riccsd")
+         if (len(r%pcm) > 0) call run_die(r, "--grad: the RI-CCSD gradient does not take a --pcm reference")
+         if (r%df) call run_die(r, "--grad: the RI-CCSD gradient does not take a --df reference")
+         if (r%cli%is_set("restart")) call run_die(r, "--grad: the RI-CCSD gradient does not take a --restart SCF")
+         if (r%nranks > 1) call run_die(r, "--grad: the RI-CCSD gradient runs on one rank only")
+      end if
       if (nfrozen >= r%nelec/2) call run_die(r, "--frozen "//to_string(nfrozen)//" leaves no correlated orbital: this "// &
                                          "molecule has "//to_string(r%nelec/2)//" occupied orbitals")
       if (len(r%pcm) > 0 .and. r%rank0) then

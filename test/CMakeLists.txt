@@ -160,6 +160,11 @@ target_link_libraries(check_exchange_screen PRIVATE test-drive::test-drive)
 terco_add_check(check_si check_si.F90)
 target_link_libraries(check_si PRIVATE test-drive::test-drive)
 
+# The work, rate and per-GPU arithmetic of the multi-rank RI-CCSD(T) report (src/post_hf/ccsd/trc_rccsd_report.F90):
+# the job's work is the sum over every rank, not rank 0's.
+terco_add_check(check_rccsd_report check_rccsd_report.F90)
+target_link_libraries(check_rccsd_report PRIVATE test-drive::test-drive)
+
 # The fitted integral blocks of RI-CCSD(T) (src/post_hf/ccsd/trc_rccsd_ints.F90)
 # against pyscf's DF-RCCSD integrals, as sign-invariant dipole probes of each
 # block (test/pyscf_refs/rccsd_ints_*.ref, generate.py's gen_rccsd_ints), plus
@@ -201,10 +206,48 @@ set_tests_properties(terco/check_rccsd_ladder PROPERTIES SKIP_REGULAR_EXPRESSION
 
 # The ladder of an arbitrary o^2 v^2 tensor (rccsd_ladder_tensor, what the Lambda equations take of l2): a random
 # tensor without symmetry and a pair-symmetric one in every form, dressed and undressed, against host loops over b_vv
-# and b_ov; tau_symmetric refused outside the half form. No reference file.
+# and b_ov; tau_symmetric refused outside the half form; the dressing row of the step table (a follower records bt). No
+# reference file.
 terco_add_check(check_rccsd_ladder_tensor check_rccsd_ladder_tensor.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_ladder_tensor PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ladder_tensor PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_ladder_tensor_chunked COMMAND check_rccsd_ladder_tensor)
+set_tests_properties(
+  terco/check_rccsd_ladder_tensor_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_LADDER_D_CHUNK=1")
+
+# The once-per-solve intermediates of the CCSD Lambda equations (src/post_hf/ccsd/trc_rccsd_lambda_inter.F90) at
+# random amplitudes against host loops with the (ia|bc) formed from the factors, frozen core 1 and 0, forced blocks,
+# the least contraction scratch and the refusals. No reference file. The second entry runs it with the environment's
+# block cap.
+terco_add_check(check_rccsd_lambda_inter check_rccsd_lambda_inter.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_lambda_inter PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_lambda_inter PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_lambda_inter_chunked COMMAND check_rccsd_lambda_inter)
+set_tests_properties(
+  terco/check_rccsd_lambda_inter_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2")
+
+# One update of the CCSD Lambda equations (src/post_hf/ccsd/trc_rccsd_lambda_update.F90) at random amplitudes and
+# multipliers: against pyscf's dense update_lambda in host loops (rccsd_lambda_host), against a finite-difference
+# adjoint of terco's own CCSD residual, every ladder form and forced small blocks, and the refusals. No reference
+# file. The second entry caps the blocks of the intermediates and of the half ladder from the environment.
+terco_add_check(check_rccsd_lambda_update check_rccsd_lambda_update.F90 NEEDS_BASIS)
+target_sources(check_rccsd_lambda_update PRIVATE rccsd_lambda_host.F90)
+target_link_libraries(check_rccsd_lambda_update PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_lambda_update PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_lambda_update_chunked COMMAND check_rccsd_lambda_update)
+set_tests_properties(
+  terco/check_rccsd_lambda_update_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2;TERCO_RCCSD_LADDER_D_CHUNK=1")
+
+# AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
+# form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
+terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)
+target_link_libraries(check_rccsd_ladder_select PRIVATE test-drive::test-drive)
 
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
 # _driver.F90) against pyscf's update_amps, the converged DF-CCSD energy and amplitudes of the same references,
@@ -247,6 +290,43 @@ set_target_properties(terco_ccsd_grad_support PROPERTIES Fortran_MODULE_DIRECTOR
 terco_add_check(check_ccsd_grad_ref check_ccsd_grad_ref.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_ref PRIVATE test-drive::test-drive terco_ccsd_grad_support)
 set_tests_properties(terco/check_ccsd_grad_ref PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The RI-CCSD Lambda solver (src/post_hf/ccsd/trc_rccsd_lambda.F90) against the Lambda norms and overlaps of the same
+# references (it reads them, it is not on their "# files:" lines), DIIS on device and host, non-convergence, refusals.
+terco_add_check(check_rccsd_lambda check_rccsd_lambda.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_lambda PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_lambda PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The unrelaxed RI-CCSD densities (src/post_hf/ccsd/trc_rccsd_density.F90) against the dense two-particle density
+# in host loops (rccsd_density_host) at random and at converged amplitudes, and against the density probes of the
+# same references (read, not on their "# files:" lines). The second entry caps the vvvv slabs from the environment.
+terco_add_check(check_rccsd_density check_rccsd_density.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_sources(check_rccsd_density PRIVATE rccsd_density_host.F90)
+target_link_libraries(check_rccsd_density PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_density PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_density_chunked COMMAND check_rccsd_density)
+set_tests_properties(
+  terco/check_rccsd_density_chunked
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
+             "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_CCDENS_D_CHUNK=1")
+
+# The analytic RI-CCSD gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) against the same references' GRAD (read, not
+# on their "# files:" lines), against finite differences of terco's energy (degenerate and two-frozen-orbital cases)
+# and its refusals. One finite-difference coordinate a case; the LONG entry does all of them.
+terco_add_check(check_rccsd_grad check_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+add_test(NAME terco/check_rccsd_grad_long COMMAND check_rccsd_grad long)
+set_tests_properties(
+  terco/check_rccsd_grad_long
+  PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG
+             ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+
+# The same gradient through the C ABI (trc_run_gradient after trc_run_rccsd, trc_check_rccsd_gradient): the same
+# references, and the refusals the context decides.
+terco_add_check(check_capi_rccsd_grad check_capi_rccsd_grad.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_capi_rccsd_grad PRIVATE test-drive::test-drive terco_ccsd_grad_support)
+set_tests_properties(terco/check_capi_rccsd_grad PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 terco_add_check(check_ccsd_grad_fd check_ccsd_grad_fd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_ccsd_grad_fd PRIVATE test-drive::test-drive terco_ccsd_grad_support)
@@ -358,8 +438,10 @@ set_tests_properties(terco/check_sym_pairs_f PROPERTIES SKIP_REGULAR_EXPRESSION 
 
 # The skeleton Fock build (S14.2): symmetrized skeleton G against the full G for
 # every enabled group, Cartesian and spherical, J/K/J+K, tiles on and off,
-# incremental, random and converged densities, pentacene/hexacene so the
-# exchange tiles cut, and the plan's quartet counts against the S13 prototype.
+# incremental, random and converged densities, the exchange tiles (naphthalene
+# per pull request; pentacene/hexacene, LONG), and the plan's quartet counts
+# against the S13 prototype (water, B2H6; benzene and naphthalene, LONG).
+# check_sym_fock_long holds the large systems; see its comment below.
 # The quick variants rerun a small matrix under the engine routing (Rys / HGP),
 # an orbit-closed bin split (TRC_BIN_CAP) and the orbit-aware sort (TRC_BIN_SORT);
 # _f is the uncontracted l = 0..3 set (skipped below TERCO_LMAX=3).
@@ -382,7 +464,7 @@ endforeach()
 # uncontracted l = 0..3 set (skipped below TERCO_LMAX=3), MD J chosen by the
 # size rule on an extended system, and MD J + MD exchange on water cc-pVQZ
 # (skipped below TERCO_LMAX=4). Each checks the engine's own work counter.
-foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
+foreach(_v md:TRC_MDJ=1 mdq:TRC_MDJ=1 mdrule: mdg:)
   string(REPLACE ":" ";" _p "${_v}")
   list(GET _p 0 _n)
   list(LENGTH _p _np)
@@ -400,6 +482,43 @@ foreach(_v md:TRC_MDJ=1 mdrule: mdg:)
   set_tests_properties(terco/check_sym_fock_${_n} PROPERTIES ENVIRONMENT
                        "${_env}" SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
+# mdq again with TRC_MDJ_SYM_LMAX=-1, in a TERCO_MDJ_GATHER_ALL build only (the
+# only build that reads that variable, trc_mdj's sym_lmax_choice). The skeleton
+# bra does not depend on it: mdj_skeleton_bra_available() is MDJ_GATHER_ALL .or.
+# MDJ_SYM_LMAX < 0, fixed at build time, and the skeleton J always runs the
+# gather kernels over the orbit representatives (bins_rep_weights). So in that
+# build the plain check_sym_fock_mdq already asserts the restricted bra (pq(2)
+# < pq(1)) and catches a wrong representative weight. What the variable changes
+# is the FULL build: every (lp, lq) runs the gather kernels in both orders, none
+# the symmetric ones, so this entry compares the skeleton against a full J from
+# the same kernels, and its (P, Q) count from that path. A
+# -DTERCO_MDJ_SYM_LMAX=-1 build has the restricted bra in plain mdq too; no CI
+# job configures one.
+if(TERCO_MDJ_GATHER_ALL)
+  terco_add_check(check_sym_fock_mdq_bra check_sym_fock.F90 NEEDS_BASIS ARGS mdq)
+  target_link_libraries(check_sym_fock_mdq_bra PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_fock_mdq_bra PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_mdq_bra)
+  set_tests_properties(terco/check_sym_fock_mdq_bra PROPERTIES ENVIRONMENT
+                       "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ=1;TRC_MDJ_SYM_LMAX=-1;TRC_DECON_SHELL_COST=0"
+                       SKIP_REGULAR_EXPRESSION "SKIP")
+endif()
+# What runs where for the skeleton MD J Fock build:
+#   mdq (every build, every pull request): MD J FORCED (TRC_MDJ=1) on contracted
+#     water cc-pVDZ (both AO spaces) and B2H6 6-31G*. Needs no f function. In a
+#     default build (symmetric Hermite kernels only) the skeleton build falls
+#     back to the full MD J, and mdq asserts that fallback (pq(2) == pq(1));
+#     the restricted skeleton bra (pq(2) < pq(1)) is checked only in a
+#     TERCO_MDJ_GATHER_ALL build (the CI job that configures it) or a
+#     TERCO_MDJ_SYM_LMAX=-1 one.
+#   md (LMAX >= 3 only, skips below; every pull request): forced, the uncontracted
+#     l = 0..3 set, water in both AO spaces. B2H6 in that set is mdlong (LONG).
+#   mdrule (LONG, nightly only): eri%mdj_extended, the size rule choosing MD J
+#     with nothing forced. It needs an extended system: the smallest found is
+#     naphthalene in d-aug-cc-pVDZ (454 functions; benzene scores +0.23 against
+#     -0.06, so the rule declines it), 6-7 minutes on the host. No per-PR check
+#     reaches the size rule's choice, only the forced route.
+set_tests_properties(terco/check_sym_fock_mdrule PROPERTIES LABELS LONG)
 # The skeleton Fock build's size rule (sym_run_skeleton_size_rule): the atom
 # orbits and the verdict for every system it was measured on, and the same SCF
 # whichever path it takes. Three entries: the rule in charge, and
@@ -439,6 +558,28 @@ set_target_properties(check_sym_fock_f PROPERTIES Fortran_MODULE_DIRECTORY
                       ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_fock_f)
 set_tests_properties(terco/check_sym_fock_f PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# B2H6 in the three l = 0..3 variants (check_sym_fock_f, check_sym_fock_md,
+# check_sym_parity_f): 4 of every 5 minutes of them on the host. Water in both
+# AO spaces stays on every pull request; B2H6 (the D2h orbits that move atoms)
+# runs here, LONG.
+foreach(_v fock_flong:check_sym_fock.F90:flong fock_mdlong:check_sym_fock.F90:mdlong
+           parity_flong:check_sym_parity.F90:flong)
+  string(REPLACE ":" ";" _p "${_v}")
+  list(GET _p 0 _n)
+  list(GET _p 1 _src)
+  list(GET _p 2 _mode)
+  set(_env "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+  if("${_mode}" STREQUAL "mdlong")
+    list(APPEND _env "TRC_MDJ=1")
+  endif()
+  terco_add_check(check_sym_${_n} ${_src} NEEDS_BASIS ARGS ${_mode})
+  target_link_libraries(check_sym_${_n} PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_n} PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_n})
+  set_tests_properties(terco/check_sym_${_n} PROPERTIES ENVIRONMENT "${_env}"
+                       SKIP_REGULAR_EXPRESSION "SKIP" LABELS LONG)
+endforeach()
+
 # The skeleton nuclear gradient (S16): the projected skeleton gradient against
 # the full one on the same engine, for every enabled group, Cartesian and
 # spherical, J/K/J+K/long-range, RHF and UHF, random and converged densities,
@@ -467,6 +608,21 @@ set_target_properties(check_sym_grad_f PROPERTIES Fortran_MODULE_DIRECTORY
 set_tests_properties(terco/check_sym_grad_f PROPERTIES ENVIRONMENT
                      "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_BIN_CAP=40"
                      SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The larger systems of the four checks above and of check_sym_unique: the
+# acenes, benzene, naphthalene, SF6 and the converged-density runs that took
+# most of their time (host, loaded: check_sym_fock 390 s, check_sym_grad 725 s,
+# check_sym_parity 305 s, check_sym_unique 300 s before the split). Each file's
+# "long" mode runs exactly those cases, so every mechanism is still covered on
+# every pull request by the small molecules and the large ones run nightly
+# (TERCO_LONG_TESTS=ON).
+foreach(_c fock grad parity unique)
+  terco_add_check(check_sym_${_c}_long check_sym_${_c}.F90 NEEDS_BASIS ARGS long)
+  target_link_libraries(check_sym_${_c}_long PRIVATE test-drive::test-drive)
+  set_target_properties(check_sym_${_c}_long PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${CMAKE_CURRENT_BINARY_DIR}/mod_check_sym_${_c}_long)
+  set_tests_properties(terco/check_sym_${_c}_long PROPERTIES LABELS LONG)
+endforeach()
 
 # Weighted-segment fusion in the bin Fock launch (W2 of the segment-fusion
 # plan): the launch count of a skeleton build equals the number of distinct
@@ -714,6 +870,13 @@ set_tests_properties(terco/check_decontract_si PROPERTIES WORKING_DIRECTORY ${CM
 # same under every policy.
 terco_add_check(check_decontract_policy check_decontract_policy.F90 NEEDS_BASIS)
 target_link_libraries(check_decontract_policy PRIVATE test-drive::test-drive)
+# Only the kept-whole energy on the larger systems (w5, (H2S)4, disiloxane):
+# the pull-request run takes (H2O)3, (H2S)2 and SiH4, which hold each shape.
+add_test(NAME terco/check_decontract_policy_long COMMAND check_decontract_policy long)
+set_tests_properties(terco/check_decontract_policy_long PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+  LABELS LONG)
 # Dropping a general contraction's redundant primitives (trc_basis_json's
 # prune_block) against pyscf's cc-pVDZ counts and against the energy the
 # unpruned (BSE-literal) basis gives.
@@ -969,6 +1132,38 @@ target_link_libraries(check_mdj_grad_ccpvtz PRIVATE test-drive::test-drive)
 set_target_properties(check_mdj_grad_ccpvtz PROPERTIES Fortran_MODULE_DIRECTORY
                       ${CMAKE_CURRENT_BINARY_DIR}/mod_check_mdj_grad_ccpvtz)
 set_tests_properties(terco/check_mdj_grad_ccpvtz PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+# LONG: only the whole (density count, functional) matrix and the rank shares
+# on CH2Cl2 (~35 s of each basis's pull-request time before they moved here).
+# The pull-request run takes the rank shares on H2O2, whose high-l classes
+# (pd, dd) have a single MD chunk by default: a chunk taken twice is still
+# caught there (every rank then takes that one chunk), but a wrong rank stride
+# that leaves a chunk past the first to no rank is not. The _qlen
+# registrations below force several chunks per class to catch that per PR. The
+# exchange segments' share of the rank-share test has not been checked this way.
+foreach(_case 631gs:basis_sets/6-31gs.json ccpvdz:basis_sets/cc-pvdz.json
+              ccpvdz_split:basis_sets/cc-pvdz.json,split)
+  string(REGEX REPLACE ":.*" "" _tag "${_case}")
+  string(REGEX REPLACE "^[^:]*:" "" _args "${_case}")
+  string(REPLACE "," ";" _args "${_args}")
+  add_test(NAME terco/check_mdj_grad_${_tag}_long COMMAND check_mdj_grad_${_tag} ${_args} long)
+  set_tests_properties(terco/check_mdj_grad_${_tag}_long PROPERTIES
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+    LABELS LONG)
+endforeach()
+# The pull-request executables again with the MD ket chunk length forced short
+# (TRC_MDJ_QLEN, trc_mdj's chunk_length), so H2O2's high-l classes have several
+# chunks and the rank-share test sees a chunk past the first that no rank takes.
+# 6-31G* needs 2 kets per chunk and cc-pVDZ 8 to catch a rank stride of
+# nranks+1 there; each run takes about as long as the default one.
+add_test(NAME terco/check_mdj_grad_631gs_qlen COMMAND check_mdj_grad_631gs basis_sets/6-31gs.json)
+set_tests_properties(terco/check_mdj_grad_631gs_qlen PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ_QLEN=2")
+add_test(NAME terco/check_mdj_grad_ccpvdz_qlen COMMAND check_mdj_grad_ccpvdz basis_sets/cc-pvdz.json)
+set_tests_properties(terco/check_mdj_grad_ccpvdz_qlen PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_MDJ_QLEN=8")
 
 #
 # The density screen of the two-electron gradient: only the density blocks of
@@ -979,13 +1174,21 @@ set_tests_properties(terco/check_mdj_grad_ccpvtz PROPERTIES SKIP_REGULAR_EXPRESS
 # tables with no Coulomb or no exchange weight; the MD Coulomb switch's full
 # gradients against the fused ones; the exchange tiles of the MD route's
 # exchange-only pass (same survivors, smaller plan, RHF and UHF, on the head of
-# gly40). Glycine tripeptide, STO-3G.
+# gly40). Glycine tripeptide (its first 20 atoms; all 24 in the LONG run), STO-3G.
 #
 terco_add_check(check_grad_screen check_grad_screen.F90 NEEDS_BASIS
                 ARGS basis_sets/sto-3g.json)
 target_link_libraries(check_grad_screen PRIVATE test-drive::test-drive)
 set_tests_properties(terco/check_grad_screen PROPERTIES
   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_RYS_CLASSES=none")
+# LONG: only the tests whose input the pull-request run shrinks (not the chain
+# tile tests), on the full tripeptide (24 atoms) and benzene for the MD switch;
+# the pull-request run takes its first 20 atoms and trans glyoxal.
+add_test(NAME terco/check_grad_screen_long COMMAND check_grad_screen basis_sets/sto-3g.json long)
+set_tests_properties(terco/check_grad_screen_long PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_RYS_CLASSES=none"
+  LABELS LONG)
 
 #
 # eri%gradient_pairs (one gradient per column from a pool of densities and a
@@ -1311,13 +1514,33 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_input PRIVATE test-drive::test-drive)
   unset(_cli_input_workdir)
 
+  # What --json carries beyond the energies: orbital sets, the SCF's iteration table and events, the RI-MP2
+  # total, the polarizability, the Pulay-only gradient and the file a failed run still writes -- see
+  # check_cli_json.F90's own header.
+  set(_cli_json_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_json_work)
+  terco_add_check(check_cli_json check_cli_json.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_json_workdir})
+  target_link_libraries(check_cli_json PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  # The error codes and stages the CLI writes, compared with docs/sphinx/output.md
+  target_sources(check_cli_json PRIVATE ${PROJECT_SOURCE_DIR}/src/cli/trc_run_codes.F90)
+  unset(_cli_json_workdir)
+
+  # The dipole moment and the unrestricted <S^2> in --json against pyscf's dip_moment and spin_square (spherical and
+  # Cartesian bases, DFT, an ECP, a charged molecule, UHF/UKS, a spin-contaminated radical) -- see
+  # check_cli_properties.F90's own header.
+  set(_cli_properties_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_properties_work)
+  terco_add_check(check_cli_properties check_cli_properties.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_properties_workdir})
+  target_link_libraries(check_cli_properties PRIVATE test-drive::test-drive)
+  unset(_cli_properties_workdir)
+
   # RI-CCSD(T) through the CLI: the flags, a TOML file, the summary and the JSON against pyscf's DF-CCSD(T),
   # the convergence flags, a CCSD that does not converge and every refusal -- see check_cli_rccsd.F90's own
   # header. Same SKIP guard as the integral-level checks.
   set(_cli_rccsd_workdir ${CMAKE_CURRENT_BINARY_DIR}/cli_rccsd_work)
   terco_add_check(check_cli_rccsd check_cli_rccsd.F90 NEEDS_PYSCF_REF
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_rccsd_workdir})
-  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies)
+  target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_ccsd_grad_support)
   set_tests_properties(terco/check_cli_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
   unset(_cli_rccsd_workdir)
   # The symmetry keywords through the CLI (--symmetry, --symmetry-tol,
@@ -1625,6 +1848,14 @@ set_tests_properties(terco/check_xc_grad_fd PROPERTIES LABELS LONG)
 # gate than check_xc_grad_fd's reconverged-SCF wB97X-V case.
 terco_add_check(check_vv10_grad_fixedd_fd check_vv10_grad_fixedd_fd.F90 NEEDS_BASIS)
 target_link_libraries(check_vv10_grad_fixedd_fd PRIVATE test-drive::test-drive)
+# LONG: the L2 (denser VV10 grid) cases and the second hydrogen; the full four-case
+# run takes about 90 s (host, one thread).
+# check_vv10_grad_fixedd_fd_short runs the two L1 cases (RKS and UKS) on every PR.
+set_tests_properties(terco/check_vv10_grad_fixedd_fd PROPERTIES LABELS LONG)
+add_test(NAME terco/check_vv10_grad_fixedd_fd_short COMMAND check_vv10_grad_fixedd_fd short)
+set_tests_properties(terco/check_vv10_grad_fixedd_fd_short PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 
 # trc_xc_grad's basis-function (Pulay) term ALONE, against a finite
 # difference that holds the grid itself fixed too -- no SCF, no grid
@@ -1655,6 +1886,14 @@ target_link_libraries(check_ao PRIVATE test-drive::test-drive)
 # UKS, against test/pyscf_refs/xc_energy.ref.
 terco_add_check(check_xc_energy check_xc_energy.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_xc_energy PRIVATE test-drive::test-drive)
+# LONG: all 52 functionals, 246 s (host, ctest -j 10). check_xc_energy_short runs
+# 11 of them on every PR, one per distinct composition path (see pr_names in
+# check_xc_energy.F90); the nightly run keeps the full list.
+set_tests_properties(terco/check_xc_energy PROPERTIES LABELS LONG)
+add_test(NAME terco/check_xc_energy_short COMMAND check_xc_energy short)
+set_tests_properties(terco/check_xc_energy_short PROPERTIES
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 
 # VV10's E_nlc and potential on the same grid and density, against
 # test/pyscf_refs/vv10.ref: water/6-31G* and water/cc-pVDZ (RKS), the OH
@@ -2556,6 +2795,17 @@ add_test(NAME terco/check_capi_timing COMMAND check_capi_timing)
 set_tests_properties(terco/check_capi_timing PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
                                                   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
+# The SCF record of the C ABI after a run and then a load on one handle: the loaded result has an empty table, no
+# events and no counters. See check_capi_scf_record.F90's own header.
+add_executable(check_capi_scf_record check_capi_scf_record.F90)
+target_compile_definitions(check_capi_scf_record PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_scf_record PRIVATE ${main_lib} terco_test_basis terco_c_interfaces
+                                                    test-drive::test-drive)
+add_test(NAME terco/check_capi_scf_record COMMAND check_capi_scf_record
+         ${CMAKE_CURRENT_BINARY_DIR}/check_capi_scf_record_scf.tmp)
+set_tests_properties(terco/check_capi_scf_record PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                                                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
 #
 # trc_run_hessian/trc_hessian (the finite-difference Cartesian Hessian),
 # through the context API, against pyscf's own ANALYTIC RHF/STO-3G
@@ -3241,6 +3491,12 @@ foreach(_f svwn pbe b3lyp)
   target_link_libraries(check_xc_grad_response_${_f} PRIVATE test-drive::test-drive)
   set_target_properties(check_xc_grad_response_${_f} PROPERTIES Fortran_MODULE_DIRECTORY
                         ${CMAKE_CURRENT_BINARY_DIR}/mod_check_xc_grad_response_${_f})
+  # b3lyp is LONG: its semilocal part runs the same GGA path as pbe (a different
+  # kernel mix, scaled by the exact-exchange fraction), at 31 s of the 100 s the
+  # three took on the host; svwn (no gradient part) and pbe run on every PR.
+  if(_f STREQUAL "b3lyp")
+    set_tests_properties(terco/check_xc_grad_response_${_f} PROPERTIES LABELS LONG)
+  endif()
 endforeach()
 
 #
@@ -3381,7 +3637,8 @@ set_tests_properties(terco/check_sym_fock_nouniq PROPERTIES ENVIRONMENT
 # with every contraction split, the basis the numbers were taken on.
 # The symmetric SCF and gradient checks against pyscf run on the default policy.
 foreach(_t check_sym_pairs check_sym_fock check_sym_fock_hgp check_sym_fock_rys check_sym_fock_cap
-           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdrule check_sym_fock_mdg
-           check_sym_unique check_sym_fock_nouniq)
+           check_sym_fock_sort check_sym_fock_md check_sym_fock_mdq check_sym_fock_mdrule check_sym_fock_mdg
+           check_sym_unique check_sym_fock_nouniq check_sym_fock_long check_sym_unique_long
+           check_sym_fock_mdlong)
   set_property(TEST terco/${_t} APPEND PROPERTY ENVIRONMENT "TRC_DECON_SHELL_COST=0")
 endforeach()

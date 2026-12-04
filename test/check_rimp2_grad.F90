@@ -49,9 +49,13 @@ module check_rimp2_grad_suite
    !! give against trc_rimp2_run's (same B, same pairs) and translational
    !! invariance -- necessary, not sufficient.
    !!
+   !! E. A device too small for the Z-vector and derivative step (the free
+   !!    memory capped): refused by message, no gradient, and the next call,
+   !!    uncapped, gives metalquicha's gradient.
+   !!
    !! A test-drive suite.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_pairlist_t
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
@@ -65,11 +69,17 @@ module check_rimp2_grad_suite
    use trc_sph, only: sph_mo_to_cart
    use trc_test_basis, only: read_xyz
    use trc_error, only: error_t
+   use trc_device_memory, only: device_memory_set_cap
    implicit none
    private
    public :: collect_rimp2_grad
 
    real(dp), parameter :: MQC_GRAD_TOL = 5.0e-9_dp
+   !! metalquicha's gradient of water cc-pVDZ (frozen core off), (xyz, atom)
+   real(dp), parameter :: G_MQC_WATER_CCPVDZ(3, 3) = reshape([ &
+                                                             -0.0_dp, 2.31e-10_dp, -0.015717146972_dp, &
+                                                             0.0_dp, 0.002913907061_dp, 0.007858573573_dp, &
+                                                             -0.0_dp, -0.002913907293_dp, 0.0078585734_dp], [3, 3])
    !! Analytic against analytic, two codes, same basis files and settings.
    real(dp), parameter :: MQC_ENERGY_TOL = 1.0e-8_dp
    real(dp), parameter :: FD_STEP = 1.0e-4_dp
@@ -140,7 +150,9 @@ contains
                                test_df_refuses_frozen_core), &
                   new_unittest("--df: the AO fallback of the fitted orbital Hessian agrees with the MO one", &
                                test_df_response_ao), &
-                  new_unittest("the pair-symmetric amplitude pass agrees with the full one", test_pair_symmetry) &
+                  new_unittest("the pair-symmetric amplitude pass agrees with the full one", test_pair_symmetry), &
+                  new_unittest("no device memory for the Z-vector is refused, and the next gradient is right", &
+                               test_refuses_device_memory) &
                   ]
    end subroutine collect_rimp2_grad
 
@@ -152,10 +164,7 @@ contains
       c%xyz = "water_mqc.xyz"
       c%basis = "basis_sets/cc-pvdz.json"
       c%aux = "basis_sets/cc-pvdz-rifit.json"
-      call against_mqc(error, c, -76.230257623889_dp, reshape([ &
-                       -0.0_dp, 2.31e-10_dp, -0.015717146972_dp, &
-                       0.0_dp, 0.002913907061_dp, 0.007858573573_dp, &
-                       -0.0_dp, -0.002913907293_dp, 0.0078585734_dp], [3, 3]))
+      call against_mqc(error, c, -76.230257623889_dp, G_MQC_WATER_CCPVDZ)
    end subroutine test_mqc_water_ccpvdz
 
    subroutine test_mqc_water_631g_fc1(error)
@@ -376,6 +385,46 @@ contains
       call check(error, maxval(abs(g_ao - g_mo)) < BILINEAR_TOL, trim(c%name)// &
                  ": the two forms of the fitted orbital Hessian give different gradients")
    end subroutine test_df_response_ao
+
+   subroutine test_refuses_device_memory(error)
+      !! ---- E. device memory ---------------------------------------------------
+      !! test_mqc_water_ccpvdz's case with the free memory capped at 1000
+      !! bytes, then without the cap on the same bases and orbitals.
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      type(system_t) :: sys
+      type(trc_rimp2_grad_t) :: job
+      real(dp), allocatable :: r(:, :)
+      integer, allocatable :: z(:)
+      integer :: nat
+      real(dp) :: e_tot
+
+      c%name = "water cc-pVDZ fc0 capped"
+      c%xyz = "water_mqc.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      call read_xyz(trim(c%xyz), nat, z, r)
+      call setup_system(error, c, nat, z, r, sys, e_tot)
+      if (allocated(error)) return
+      job%opts%nocc = sys%nocc
+      call device_memory_set_cap(1000_int64)
+      call trc_rimp2_gradient(sys%bas, sys%aux, sys%res%cmo(:, :, 1), sys%res%eps(:, 1), job, la=sys%lp)
+      call device_memory_set_cap(0_int64)
+      call check(error, .not. job%res%ok .and. index(job%res%message, "the Z-vector and derivative step") > 0 &
+                 .and. index(job%res%message, "GB are free") > 0, &
+                 trim(c%name)//": expected a device-memory refusal, got '"//trim(job%res%message)//"'")
+      if (allocated(error)) return
+      call check(error, .not. allocated(job%grad), trim(c%name)//": a refused gradient left a gradient allocated")
+      if (allocated(error)) return
+      call check(error, .not. job%res%has_energy, trim(c%name)//": the correlation stage ran before the refusal")
+      if (allocated(error)) return
+      call trc_rimp2_gradient(sys%bas, sys%aux, sys%res%cmo(:, :, 1), sys%res%eps(:, 1), job, la=sys%lp)
+      call check(error, job%res%ok, trim(c%name)//": after the refusal: "//trim(job%res%message))
+      if (allocated(error)) return
+      call check(error, maxval(abs(job%grad - G_MQC_WATER_CCPVDZ)) < MQC_GRAD_TOL, &
+                 trim(c%name)//": after the refusal the gradient differs from metalquicha's")
+      call release_system(sys)
+   end subroutine test_refuses_device_memory
 
    subroutine test_pair_symmetry(error)
       !! trc_rimp2_relax's amplitude pass with the pair symmetry -- K only for

@@ -91,6 +91,9 @@ module trc_rimp2_relax
    private
 
    public :: trc_rimp2_relax_t
+   public :: rimp2_relax_metric_factor, rimp2_relax_z_to_cart
+   public :: rimp2_relax_next_aux_block, rimp2_relax_reorder_last_two, rimp2_relax_zero_vector
+   ! The five above serve the RI-CCSD gradient's fitted side too (trc_rccsd_grad_fitted).
 
    integer, parameter :: ST_METRIC = 1, ST_3C = 2, ST_TRANS = 3, ST_TRSM = 4, ST_KGEMM = 5, ST_AMP = 6, &
                          ST_TILE = 7, ST_PAIR = 8, ST_GAMMA = 9, ST_DENSITY = 10, ST_FIT = 11, ST_D2C = 12, &
@@ -262,9 +265,9 @@ contains
                 w%grad(3, w%natm))
       !$acc enter data copyin(w%cmo, w%cocc, w%cvir, w%eo, w%ev)
       !$acc enter data create(w%jm, w%xr, w%gam, w%doo, w%dvv, w%lag_o, w%lag_v, w%grad)
-      call zero_vector(int(w%no, int64)**2, w%doo)
-      call zero_vector(int(w%nv, int64)**2, w%dvv)
-      call zero_vector(3_int64*int(w%natm, int64), w%grad)
+      call rimp2_relax_zero_vector(int(w%no, int64)**2, w%doo)
+      call rimp2_relax_zero_vector(int(w%nv, int64)**2, w%dvv)
+      call rimp2_relax_zero_vector(3_int64*int(w%natm, int64), w%grad)
 
       ! --- 1. M = L L^T and B = (ia|P) L^-T --------------------------------
       call fitted_b(w, b, aux, pl, la)
@@ -318,7 +321,7 @@ contains
       type(trc_pairlist_t), intent(in) :: pl
       type(trc_linalg_t), intent(inout) :: la
       type(trc_basis_t) :: aux_subset
-      real(dp), allocatable :: jmc(:, :), tens(:, :, :), tcart3(:, :, :), half(:, :, :)
+      real(dp), allocatable :: tens(:, :, :), tcart3(:, :, :), half(:, :, :)
       type(trc_gemm_batch_t) :: gemm_shape
       type(timer_type) :: tc
       integer :: n, no, nv, s0, s1, p0, np, p0c, npc
@@ -327,23 +330,13 @@ contains
       no = w%no
       nv = w%nv
       call w%tbl%step_on(la, ST_METRIC, tc)
-      if (aux%spherical) then
-         allocate (jmc(w%naux_c, w%naux_c))
-         !$acc enter data create(jmc)
-         call trc_df_2c(aux, jmc)
-         call sph_metric_cart_to_sph(aux, la, jmc, w%jm)
-         !$acc exit data delete(jmc)
-         deallocate (jmc)
-      else
-         call trc_df_2c(aux, w%jm)
-      end if
-      call la%potrf(w%naux, w%jm, w%naux)
+      call rimp2_relax_metric_factor(aux, la, w%naux, w%naux_c, w%jm)
       call w%tbl%step_off(la, ST_METRIC, tc)
       call w%tbl%add_flop(ST_METRIC, int(w%naux, int64)**3/3)
 
       s0 = 1
       do while (s0 <= aux%nshell)
-         call next_aux_block(aux, s0, w%nblk, s1, p0c, npc)
+         call rimp2_relax_next_aux_block(aux, s0, w%nblk, s1, p0c, npc)
          call aux%subset(s0, s1, aux_subset)
          call aux_subset%to_device()
          if (aux%spherical) then
@@ -385,6 +378,53 @@ contains
       call w%tbl%step_off(la, ST_TRSM, tc)
       call w%tbl%add_flop(ST_TRSM, w%nov8*int(w%naux, int64)**2)
    end subroutine fitted_b
+
+   subroutine rimp2_relax_metric_factor(aux, la, naux, naux_c, jm)
+      !! jm := L, the lower Cholesky factor of the auxiliary metric (P|Q), over
+      !! the spherical functions when `aux` is spherical: the calls
+      !! trc_rimp2_run and trc_rccsd_ints make, so the same factor. `jm`
+      !! device-resident.
+      type(trc_basis_t), intent(in) :: aux
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: naux, naux_c
+      real(dp), intent(inout) :: jm(naux, naux)
+      real(dp), allocatable :: jmc(:, :)
+      if (aux%spherical) then
+         allocate (jmc(naux_c, naux_c))
+         !$acc enter data create(jmc)
+         call trc_df_2c(aux, jmc)
+         call sph_metric_cart_to_sph(aux, la, jmc, jm)
+         !$acc exit data delete(jmc)
+         deallocate (jmc)
+      else
+         call trc_df_2c(aux, jm)
+      end if
+      call la%potrf(naux, jm, naux)
+   end subroutine rimp2_relax_metric_factor
+
+   subroutine rimp2_relax_z_to_cart(aux, la, naux, naux_c, zfit, zmat)
+      !! zmat := the symmetric two-index density `zfit` of the fitted space on
+      !! the Cartesian auxiliary functions the derivative kernels run over:
+      !! T Z T^T for a spherical `aux`, a copy otherwise. Both device-resident.
+      type(trc_basis_t), intent(in) :: aux
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: naux, naux_c
+      real(dp), intent(in) :: zfit(naux, naux)
+      real(dp), intent(inout) :: zmat(naux_c, naux_c)
+      real(dp), allocatable :: zhalf(:, :), zhalf_t(:, :)
+      if (aux%spherical) then
+         ! T Z T^T as two column expansions around a transpose (Z symmetric).
+         allocate (zhalf(naux, naux_c), zhalf_t(naux_c, naux))
+         !$acc enter data create(zhalf, zhalf_t)
+         call sph_cols_sph_to_cart(aux, naux, zfit, zhalf)
+         call la%transpose(naux, naux_c, zhalf, naux, zhalf_t, naux_c)
+         call sph_cols_sph_to_cart(aux, naux_c, zhalf_t, zmat)
+         !$acc exit data delete(zhalf, zhalf_t)
+         deallocate (zhalf, zhalf_t)
+      else
+         call copy_vector(int(naux, int64)**2, zfit, zmat)
+      end if
+   end subroutine rimp2_relax_z_to_cart
 
    subroutine amplitude_pass(w, la)
       !! Step 2 of the header: w%gam := Gamma' = X B (rows a + (i-1) nv, the
@@ -578,7 +618,7 @@ contains
       type(relax_work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: aux
       type(trc_linalg_t), intent(inout) :: la
-      real(dp), allocatable :: gpq(:, :), gpq_t(:, :), zmat(:, :), zhalf(:, :), zhalf_t(:, :)
+      real(dp), allocatable :: gpq(:, :), gpq_t(:, :), zmat(:, :)
       type(timer_type) :: tc
       integer :: naux, naux_c, nov
 
@@ -603,18 +643,7 @@ contains
       ! gpq_t now holds Z = -(gamma + gamma^T), in the fitted space.
       allocate (zmat(naux_c, naux_c))
       !$acc enter data create(zmat)
-      if (aux%spherical) then
-         ! T Z T^T as two column expansions around a transpose (Z symmetric).
-         allocate (zhalf(naux, naux_c), zhalf_t(naux_c, naux))
-         !$acc enter data create(zhalf, zhalf_t)
-         call sph_cols_sph_to_cart(aux, naux, gpq_t, zhalf)
-         call la%transpose(naux, naux_c, zhalf, naux, zhalf_t, naux_c)
-         call sph_cols_sph_to_cart(aux, naux_c, zhalf_t, zmat)
-         !$acc exit data delete(zhalf, zhalf_t)
-         deallocate (zhalf, zhalf_t)
-      else
-         call copy_vector(int(naux, int64)**2, gpq_t, zmat)
-      end if
+      call rimp2_relax_z_to_cart(aux, la, naux, naux_c, gpq_t, zmat)
       call w%tbl%step_on(la, ST_D2C, tc)
       call df_grad_2c_driver(aux%nshell, naux_c, aux%maxnp, aux%sh_l, aux%sh_np, aux%sh_ao, aux%sh_at, &
                              aux%sh_e, aux%sh_c, aux%sh_r, w%natm, zmat, w%grad)
@@ -646,9 +675,9 @@ contains
       nv = w%nv
       allocate (ro(n, no), uu(nv, n), cq0(w%naux_c))
       !$acc enter data create(ro, uu, cq0)
-      call zero_vector(int(n, int64)*int(no, int64), ro)
-      call zero_vector(int(nv, int64)*int(n, int64), uu)
-      call zero_vector(int(w%naux_c, int64), cq0)
+      call rimp2_relax_zero_vector(int(n, int64)*int(no, int64), ro)
+      call rimp2_relax_zero_vector(int(nv, int64)*int(n, int64), uu)
+      call rimp2_relax_zero_vector(int(w%naux_c, int64), cq0)
       ! The three-centre kernels' pair plan over the energy's own pair list.
       call df_grad_3c_plan(b%nshell, b%maxnp, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, pl%npair, pl%p_i, &
                            pl%p_j, coff, q_a, q_b, q_o, q_n, pd)
@@ -656,7 +685,7 @@ contains
 
       s0 = 1
       do while (s0 <= aux%nshell)
-         call next_aux_block(aux, s0, w%nblk, s1, p0c, npc)
+         call rimp2_relax_next_aux_block(aux, s0, w%nblk, s1, p0c, npc)
          call aux%subset(s0, s1, aux_subset)
          call aux_subset%to_device()
          allocate (tens(n, n, npc), gg(n, no, npc), gp(n, npc, no), mm(n, n, npc), hh(n, no, npc))
@@ -671,7 +700,7 @@ contains
          gemm_shape = trc_gemm_batch(n, n, no, npc, sa=0_int64, transb="T")
          call la%gemm_batched(gemm_shape, w%cocc, gg, mm, alpha=2.0_dp)
          ! R_o(mu, i) += sum_(nu, q) (mu nu|q) G(nu, i, q), G reordered to (nu, q, i)
-         call reorder_last_two(n, no, npc, gg, gp)
+         call rimp2_relax_reorder_last_two(n, no, npc, gg, gp)
          call la%gemm("N", "N", n, no, n*npc, 1.0_dp, tens, n, gp, n*npc, 1.0_dp, ro, n)
          ! H(nu, i, q) = sum_mu (mu nu|q) C_act(mu, i); U(a, nu) += sum_(i, q) Gamma(a, i, q) H(nu, i, q)
          gemm_shape = trc_gemm_batch(n, no, n, npc, sb=0_int64, transa="T")
@@ -704,7 +733,7 @@ contains
       deallocate (q_a, q_b, q_o, q_n, pd, ro, uu, cq0)
    end subroutine lagrangian_pass
 
-   subroutine next_aux_block(aux, s0, nblk, s1, p0, np)
+   subroutine rimp2_relax_next_aux_block(aux, s0, nblk, s1, p0, np)
       !! The run of whole auxiliary shells from s0 holding at most `nblk`
       !! Cartesian functions (at least one shell): last shell s1, first
       !! Cartesian function p0, Cartesian width np.
@@ -719,7 +748,7 @@ contains
       end do
       p0 = aux%sh_ao(s0)
       np = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - p0
-   end subroutine next_aux_block
+   end subroutine rimp2_relax_next_aux_block
 
    subroutine amplitude_group(no, nv, group_size, tile_slots, ng, nslot)
       !! Occupied orbitals per group, `ng`: `group_size` when positive, else
@@ -922,7 +951,7 @@ contains
       end do
    end subroutine pair_energy_kernel
 
-   subroutine reorder_last_two(n, no, np, gg, gp)
+   subroutine rimp2_relax_reorder_last_two(n, no, np, gg, gp)
       !! gp(nu, q, i) = gg(nu, i, q).
       integer, intent(in) :: n, no, np
       real(dp), intent(in) :: gg(n, no, np)
@@ -937,7 +966,7 @@ contains
          i = int(t/(n8*np8)) + 1
          gp(nu, q, i) = gg(nu, i, q)
       end do
-   end subroutine reorder_last_two
+   end subroutine rimp2_relax_reorder_last_two
 
    subroutine negated_sum(n, x, y)
       !! y := -(x + y), elementwise.
@@ -950,7 +979,7 @@ contains
       end do
    end subroutine negated_sum
 
-   subroutine zero_vector(n, x)
+   subroutine rimp2_relax_zero_vector(n, x)
       !! x := 0, on the device.
       integer(int64), intent(in) :: n
       real(dp), intent(out) :: x(n)
@@ -958,7 +987,7 @@ contains
       do concurrent(t=1:n)
          x(t) = 0.0_dp
       end do
-   end subroutine zero_vector
+   end subroutine rimp2_relax_zero_vector
 
    subroutine copy_vector(n, x, y)
       !! y := x, on the device.

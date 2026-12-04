@@ -44,7 +44,7 @@ module trc_eri
    use trc_parity, only: parity_choose_axis, parity_axperm, parity_ao_perm, parity_mode_env, &
                          PARITY_OFF, PARITY_FORCE_FRAME
    use trc_bin_tiles, only: bin_tiles_build, bin_tiles_env_off, bin_tiles_share_env
-   use trc_grad, only: grad_bins, trc_grad_pair_t, trc_grad_pairtab_t, RYSG_PAIRS_NCB
+   use trc_grad, only: grad_bins, trc_grad_pair_t, trc_grad_pairtab_t, RYSG_PAIRS_NCB, GRAD_COMPACT_CAP
    use trc_rys_grad_kernels, only: RYSG_LMAX
    use trc_mdj, only: trc_mdj_t
    use trc_mdg, only: trc_mdg_t, trc_mdg_scales_t
@@ -386,6 +386,7 @@ module trc_eri
       procedure :: fock_resident_lent => eri_fock_resident_lent
       procedure :: fock_resident_many_lent => eri_fock_resident_many_lent
       procedure :: fock_work_size => eri_fock_work_size
+      procedure :: gradient_work_bytes => eri_gradient_work_bytes
       procedure :: gradient => eri_gradient
       procedure :: gradient_pairs => eri_gradient_pairs
       procedure :: coulomb => eri_coulomb
@@ -2203,6 +2204,23 @@ contains
       !$acc exit data delete(work)
       deallocate (work)
    end subroutine eri_fock_resident
+
+   pure function eri_gradient_work_bytes(this, ndens) result(bytes)
+      !! The device memory `gradient` needs for `ndens` densities, at most: them in the working basis, the MD J
+      !! engine's copy of their sum, and the kernels' survivor lists (three default integers per work item, at
+      !! most one item per shell-pair quartet and GRAD_COMPACT_CAP per batch). The lists are counted TWICE: they
+      !! are allocated per batch, and the device runtime keeps the freed lists of earlier, smaller batches
+      !! (gly10/cc-pVDZ on a V100, lists of up to 0.40 GB: aborted with 0.63 GB free, ran with 0.67). The MD
+      !! pair list, built on first use, is not counted.
+      class(trc_eri_t), intent(in) :: this
+      integer, intent(in) :: ndens
+      integer(int64) :: bytes
+      integer(int64) :: npair
+
+      npair = int(this%nbas, int64)*int(this%nbas + 1, int64)/2
+      bytes = 8_int64*int(ndens + 1, int64)*int(this%nao_w, int64)**2 + &
+              6_int64*int(storage_size(0)/8, int64)*min(GRAD_COMPACT_CAP, npair*(npair + 1)/2)
+   end function eri_gradient_work_bytes
 
    pure function eri_fock_work_size(this, ndens) result(nelem)
       !! Doubles of scratch `fock_resident_lent` (ndens = 1) and

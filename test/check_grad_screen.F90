@@ -91,9 +91,11 @@ module check_grad_screen_suite
    private
    public :: collect_grad_screen_tests, release_contexts
 
-   character(len=*), parameter :: XYZ_SCREEN = "gly3.xyz", XYZ_TIGHT = "benzene.xyz", XYZ_CHAIN = "gly40.xyz"
+   character(len=*), parameter :: XYZ_SCREEN = "gly3.xyz", XYZ_CHAIN = "gly40.xyz"
    real(dp), parameter :: THRESH_SCREEN = 1.0e-4_dp
    !! Where the screen bites on the tripeptide.
+   real(dp), parameter :: SCREEN_RATE = 1.2_dp
+   !! Decay rate of the synthetic densities of the tripeptide cases.
    integer, parameter :: NAT_CHAIN = 100
    !! Atoms of the chain: the head of gly40, 14 glycine residues of 7 atoms,
    !! about 210 shells, 1.7 tile spans (TILE_SPAN 32 x TILE_BLOCK 4 = 128 shells).
@@ -132,6 +134,44 @@ module check_grad_screen_suite
 
 contains
 
+   logical function long_run()
+      !! A second command-line argument "long" (the nightly registration) runs
+      !! the cases the pull-request run shrinks, on the full tripeptide and
+      !! benzene; the pull-request run takes the smaller systems below, which
+      !! hold the same counts and bounds.
+      !! Any other second argument, or a third, stops the run: a misspelt
+      !! "long" would otherwise run the pull-request set.
+      character(len=32) :: a
+      long_run = .false.
+      if (command_argument_count() > 2) error stop "usage: check_grad_screen <basis.json> [long]"
+      if (command_argument_count() == 2) then
+         call get_command_argument(2, a)
+         if (trim(a) /= "long") error stop "usage: check_grad_screen <basis.json> [long]"
+         long_run = .true.
+      end if
+   end function long_run
+
+   integer function screen_nat()
+      !! Atoms of the tripeptide kept: the first 20 of its 24 (all of them
+      !! when long), at the same decay rate. Measured: the fused density
+      !! screen removes 12.5% of the Schwarz survivors (the check asks for over
+      !! 10%) and the product screen's error is 0.33 (RHF) and 0.06 (UHF) of
+      !! the single-block screen's (the check allows 2). 18 atoms gave 12.1%
+      !! and 0.35 / 0.22; a decay rate of 1.6 pushed the UHF ratio to 1.2.
+      screen_nat = merge(1000, 20, long_run())
+   end function screen_nat
+
+   function tight_xyz() result(xyz)
+      !! The molecule of the MD-switch comparison: benzene (long) or trans
+      !! glyoxal, where the exchange-only Rys pass keeps 11% fewer quartets.
+      character(len=:), allocatable :: xyz
+      if (long_run()) then
+         xyz = "benzene.xyz"
+      else
+         xyz = "glyoxal_trans.xyz"
+      end if
+   end function tight_xyz
+
    subroutine collect_grad_screen_tests(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
@@ -148,7 +188,35 @@ contains
                   new_unittest("MD Coulomb: the density-weighted bra bound drops more, within its bound", &
                                test_mdj_density_bound) &
                   ]
+      ! The nightly run repeats only what the pull-request run shrinks: the
+      ! chain tests (the two exchange-tile tests) take the same input in
+      ! both. Picked by name, so a test added above cannot change the set.
+      if (long_run()) call keep_named(testsuite, [character(len=64) :: &
+                                      "fused launches (J and K) keep the six-block screen", &
+                                      "exchange-only launch screens on the exchange blocks", &
+                                      "Coulomb-only launch screens on the Coulomb blocks", &
+                                      "exchange bound: |Gamma_K| <= c*max(D_ac D_bd, D_ad D_bc)", &
+                                      "MD route: exchange-only pass takes the product screen", &
+                                      "UHF margin: Da = Db = D/2 keeps the RHF survivors", &
+                                      "pair table: J-free, K-free and mixed sweeps", &
+                                      "MD Coulomb switch: full gradients equal the fused ones"])
    end subroutine collect_grad_screen_tests
+
+   subroutine keep_named(testsuite, names)
+      !! Keep only the tests called names, in the suite's order. A name that
+      !! matches no test stops the run, so renaming a test cannot drop it
+      !! from the nightly set unnoticed.
+      type(unittest_type), allocatable, intent(inout) :: testsuite(:)
+      character(len=*), intent(in) :: names(:)
+      logical, allocatable :: keep(:)
+      integer :: i
+      allocate (keep(size(testsuite)))
+      do i = 1, size(testsuite)
+         keep(i) = any(names == testsuite(i)%name)
+      end do
+      if (count(keep) /= size(names)) error stop "check_grad_screen: a long-run test name matches no test"
+      testsuite = pack(testsuite, keep)
+   end subroutine keep_named
 
    subroutine release_contexts()
       if (cache_screen%plan_built) call cache_screen%plan%release()
@@ -451,11 +519,11 @@ contains
       real(dp), parameter :: JF(2) = [1.0_dp, 1.0e-9_dp]
       real(dp), parameter :: KF(2) = [1.0_dp, 0.25_dp]
 
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       allocate (gn(3, cache_screen%nat), go(3, cache_screen%nat), gp(3, cache_screen%nat))
       do ndens = 1, 2
-         call densities(cache_screen, ndens, d, 1.2_dp)
+         call densities(cache_screen, ndens, d, SCREEN_RATE)
          ncase = merge(2, 1, ndens == 1)
          do ic = 1, ncase
             call run_gradient(cache_screen, d, JF(ic), KF(ic), 0.0_dp, 0, gn, nn)
@@ -496,7 +564,7 @@ contains
       type(count_t) :: cnt
       real(dp) :: diff, tol, scale
 
-      call densities(cache_screen, ndens, d, 1.2_dp)
+      call densities(cache_screen, ndens, d, SCREEN_RATE)
       allocate (gn(3, cache_screen%nat), go(3, cache_screen%nat), gp(3, cache_screen%nat))
       call run_gradient(cache_screen, d, jfac, kfac, 0.0_dp, 0, gn, nn)
       dsh = cache_screen%eri%dsh
@@ -527,14 +595,14 @@ contains
       real(dp), allocatable :: d(:, :, :), g(:, :)
       integer(int64) :: nk
 
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       call one_term_launch("exchange only RHF", 1, 0.0_dp, 0.8_dp, .false., .true., error)
       if (allocated(error)) return
       call one_term_launch("exchange only UHF", 2, 0.0_dp, 0.8_dp, .false., .true., error)
       if (allocated(error)) return
       ! Neither term: nothing to contract, nothing launched.
-      call densities(cache_screen, 1, d, 1.2_dp)
+      call densities(cache_screen, 1, d, SCREEN_RATE)
       allocate (g(3, cache_screen%nat))
       call run_gradient(cache_screen, d, 0.0_dp, 0.0_dp, 0.0_dp, 0, g, nk)
       call check(error, nk == 0 .and. cache_screen%eri%nwork == 0 .and. all(g == 0.0_dp), &
@@ -543,7 +611,7 @@ contains
 
    subroutine test_coulomb_only(error)
       type(error_type), allocatable, intent(out) :: error
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       call one_term_launch("Coulomb only UHF", 2, 1.0_dp, 0.0_dp, .true., .false., error)
    end subroutine test_coulomb_only
@@ -562,11 +630,11 @@ contains
       integer :: ndens, si, sj, sk, sl, ia, ib, ic, id, a, b, c, dd, s, nviol
       integer(int64) :: nq
       real(dp) :: gam, pp, cst, ratio, rmax, t
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       allocate (g(3, cache_screen%nat))
       do ndens = 1, 2
-         call densities(cache_screen, ndens, d, 1.2_dp)
+         call densities(cache_screen, ndens, d, SCREEN_RATE)
          call run_gradient(cache_screen, d, 0.0_dp, KF, 0.0_dp, 0, g, nk)
          dsh = cache_screen%eri%dsh
          cst = k_constant(ndens, KF)
@@ -637,11 +705,11 @@ contains
       integer :: ndens
       real(dp) :: ep, es, m
       type(count_t) :: cnt, cnt1
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       allocate (gp(3, cache_screen%nat), gs(3, cache_screen%nat), g0(3, cache_screen%nat), gd(3, cache_screen%nat))
       do ndens = 1, 2
-         call densities(cache_screen, ndens, d, 1.2_dp)
+         call densities(cache_screen, ndens, d, SCREEN_RATE)
          m = merge(M_RHF, 0.25_dp*M_RHF, ndens == 1)
          ! Default route, jfac = 0: the single-block count.
          call run_gradient(cache_screen, d, 0.0_dp, KF, 0.0_dp, 0, gd, ndflt)
@@ -693,10 +761,10 @@ contains
       type(error_type), allocatable, intent(out) :: error
       real(dp), allocatable :: d(:, :, :), du(:, :, :), gr(:, :), gu(:, :)
       integer(int64) :: nr, nu
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
       allocate (gr(3, cache_screen%nat), gu(3, cache_screen%nat))
-      call densities(cache_screen, 1, d, 1.2_dp)
+      call densities(cache_screen, 1, d, SCREEN_RATE)
       allocate (du(size(d, 1), size(d, 2), 2))
       du(:, :, 1) = 0.5_dp*d(:, :, 1)
       du(:, :, 2) = 0.5_dp*d(:, :, 1)
@@ -977,9 +1045,9 @@ contains
       real(dp), allocatable :: pool(:, :, :)
       type(trc_grad_pair_t) :: ps(3)
 
-      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error)
+      call get_ctx(cache_screen, XYZ_SCREEN, THRESH_SCREEN, error, screen_nat())
       if (allocated(error)) return
-      call densities(cache_screen, 2, pool, 1.2_dp)
+      call densities(cache_screen, 2, pool, SCREEN_RATE)
       ! Exchange only: every Coulomb weight zero.
       ps(1) = trc_grad_pair_t(left=1, right=1, column=1, coulomb=0.0_dp, exchange=0.8_dp)
       ps(2) = trc_grad_pair_t(left=2, right=2, column=1, coulomb=0.0_dp, exchange=0.8_dp)
@@ -1020,7 +1088,7 @@ contains
       real(dp) :: dmax
       character(len=24), parameter :: NAMES(3) = [character(len=24) :: "HF", "global hybrid", "RSH (SR + LR calls)"]
 
-      call get_ctx(cache_tight, XYZ_TIGHT, THRESH_TIGHT, error)
+      call get_ctx(cache_tight, tight_xyz(), THRESH_TIGHT, error)
       if (allocated(error)) return
       allocate (gmd(3, cache_tight%nat), gfu(3, cache_tight%nat), gm2(3, cache_tight%nat), gf2(3, cache_tight%nat))
       do ndens = 1, 2

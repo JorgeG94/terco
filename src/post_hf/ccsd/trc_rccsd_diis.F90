@@ -86,6 +86,13 @@
 ! the device copy of the amplitudes the caller hands in; the coefficients go up through a
 ! small mapped array.
 !
+! PINNED. After zeroing, `init` page-locks `err`, `vec` and `comb` (`device_memory_pin`; `release` unpins). Zeroing
+! alone did not keep the copies fast in a real run: at (H2O)6 aug-cc-pVQZ (o 24, v 1002, 39 GB of ring) on GH200,
+! NVHPC 26.11, the first push's copy down of one 2.3 GB column spun inside libcuda for over an hour (no page faults,
+! no system time), rewriting the slot just before the copy did not help, and a standalone push of this module at the
+! same size took 0.04 s right after `init` but 293 s after a 150 s pause. A page-locked buffer is copied by DMA,
+! without the pageable path. If registration fails the ring stays pageable, with a warning.
+!
 ! A stored vector is addressed with default integers: a stored length (np packed, n full) above 2^31-1 is
 ! refused by `init` (status); the full amplitudes are indexed with 64-bit integers.
 ! No MPI call: over several ranks the first rank alone holds the history (trc_rccsd_driver, RANKS).
@@ -97,8 +104,9 @@ module trc_rccsd_diis
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use pic_strings, only: to_string
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_pin, device_memory_unpin
    use pic_blas_interfaces, only: pic_gemv
+   use pic_logger, only: global_logger
    implicit none
    private
 
@@ -119,6 +127,7 @@ module trc_rccsd_diis
       integer(int64) :: nfull = 0  !! length of the full vector, o v + o^2 v^2
       logical :: packed = .false.  !! t2 kept as the unique half (pair-symmetric amplitudes only, see the header)
       logical :: host = .false.   !! the history lives on the host, a slot on the device only while used (header)
+      logical :: pinned = .false.  !! err, vec and comb of the host ring are page-locked (`device_memory_pin`)
       integer :: size = 0         !! history length asked for; below 2 there is no extrapolation
       integer :: nstored = 0      !! entries in the history
       integer :: newest = 0       !! slot of the newest entry
@@ -227,6 +236,7 @@ contains
          this%comb = 0.0_dp
          this%overlap = 0.0_dp
          this%unit = 1.0_dp
+         call pin_ring(this)
          !$acc enter data create(this%part, this%coef)
          !$acc enter data copyin(this%unit)
          call this%reset()
@@ -248,6 +258,7 @@ contains
 
       if (this%host) then
          ! nothing of the ring is mapped between calls
+         call unpin_ring(this)
          if (allocated(this%err)) deallocate (this%err)
          if (allocated(this%vec)) deallocate (this%vec)
          if (allocated(this%comb)) deallocate (this%comb)
@@ -449,6 +460,47 @@ contains
       !$acc exit data delete(this%err(:, slot))
    end subroutine push_host
 
+   subroutine pin_ring(this)
+      !! Page-locks err, vec and comb of a host ring (`device_memory_pin`: nothing on a host or HIP build). A failure
+      !! is logged and the ring stays pageable, which works, slowly on GH200 (header, PINNED)
+      type(trc_rccsd_diis_t), intent(inout), target :: this
+
+      logical :: done(3)
+      integer :: code(3)
+
+      done = .false.
+      code = 0
+      if (allocated(this%err)) call device_memory_pin(this%err, size(this%err, kind=int64), done(1), code(1))
+      if (allocated(this%vec)) call device_memory_pin(this%vec, size(this%vec, kind=int64), done(2), code(2))
+      if (allocated(this%comb)) call device_memory_pin(this%comb, size(this%comb, kind=int64), done(3), code(3))
+      this%pinned = all(done)
+      if (.not. this%pinned) then
+         if (any(code /= 0)) then
+            call global_logger%warning("trc_rccsd_diis: page-locking the host DIIS history failed (status "// &
+                                       to_string(maxval(abs(code)))//"); it stays pageable, and its copies can be slow")
+         end if
+         call unpin_ring(this, done)
+      end if
+   end subroutine pin_ring
+
+   subroutine unpin_ring(this, registered)
+      !! Undoes pin_ring; with `registered` (what each `device_memory_pin` reported) only what succeeded
+      type(trc_rccsd_diis_t), intent(inout) :: this
+      logical, intent(in), optional :: registered(3)
+
+      logical :: done(3)
+
+      if (present(registered)) then
+         done = registered
+      else
+         done = this%pinned
+      end if
+      if (done(1) .and. allocated(this%err)) call device_memory_unpin(this%err)
+      if (done(2) .and. allocated(this%vec)) call device_memory_unpin(this%vec)
+      if (done(3) .and. allocated(this%comb)) call device_memory_unpin(this%comb)
+      this%pinned = .false.
+   end subroutine unpin_ring
+
    pure function slot_of_age(this, age) result(slot)
       !! Slot of the age-th oldest entry, age = 1 .. nstored (the history is a ring, nothing is shifted)
       class(trc_rccsd_diis_t), intent(in) :: this
@@ -601,12 +653,12 @@ contains
       end do
    end subroutine eliminate
 
+   ! ---------------------------------------------------------------------
+   ! the kernels. Each takes its arrays as explicit-shape dummies and runs one
+   ! `do concurrent` over ONE flattened index, whose body calls an item routine
+   ! of this module. No `x%name` appears in any of them.
+   ! ---------------------------------------------------------------------
    subroutine kernel_step(n1, n2, old1, old2, new1, new2, e)
-      !! ---------------------------------------------------------------------
-      !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
-      !! `do concurrent` over ONE flattened index, whose body calls an item routine
-      !! of this module. No `x%name` appears in any of them.
-      !! ---------------------------------------------------------------------
       !! e = (new1 - old1, new2 - old2) as one vector
       integer, intent(in) :: n1, n2
       real(dp), intent(in) :: old1(n1), old2(n2), new1(n1), new2(n2)

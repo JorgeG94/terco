@@ -421,7 +421,7 @@ contains
       call s2%init(empty)
       if (.not. s2%status%has_error()) why = trim(why)//" [scratch of empty integrals not refused]"
       if (len_trim(s2%status%get_message()) == 0) why = trim(why)//" [empty-integral refusal has no message]"
-      if (allocated(s2%akl)) why = trim(why)//" [scratch of empty integrals allocated]"
+      if (allocated(s2%b1)) why = trim(why)//" [scratch of empty integrals allocated]"
       call small%init(ints%no - 1, ints%nv)
       call small_inter%init(ints%no - 1, ints%nv)
       call small_w%init(ints%no - 1, ints%nv)
