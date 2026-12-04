@@ -102,10 +102,10 @@ def run_group(cmd, env, timeout):
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, *args, timeout=300):
+def run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, *args, timeout=300, extra_env=None):
     cmd = [mpiexec, npflag, str(np), terco_cli, xyz, "-b", os.path.join(basis_dir, "cc-pvdz.json"),
            "--aux", os.path.join(basis_dir, "cc-pvdz-rifit.json"), *CC_ARGS, *args]
-    env = {**os.environ, "TERCO_BASIS_PATH": basis_dir}
+    env = {**os.environ, "TERCO_BASIS_PATH": basis_dir, **(extra_env or {})}
     return run_group(cmd, env, timeout)
 
 
@@ -278,6 +278,41 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
                   f"log line {'found' if good else 'MISSING or wrong'}" + (f" ({m.group(1)} ranks on the node)" if m and m.groups() else ""))
             if dc > CC_TOL or dt > CC_TOL or not good:
                 ok = False
+
+    # TERCO_RCCSD_GATHER over 2 ranks: off ends the slab-route solve slabs-only (rank 0's log line, the vblock (T) the only one that
+    # reads the slabs) with the same E_CCSD and E(T) as one rank; on (like unset) keeps the verdict, so no such line and no
+    # vblock; a bad value is refused with its name. The np-2 energies of the runs above are the reference.
+    forced = "the converged t2 is not gathered onto the ranks (TERCO_RCCSD_GATHER=off)"
+    with tempfile.TemporaryDirectory() as tmp:
+        for word, want in (("off", True), ("on", False)):
+            js = os.path.join(tmp, f"gather_{word}.json")
+            p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", "--json", js,
+                       extra_env={"TERCO_RCCSD_GATHER": word})
+            if p.returncode != 0 or not os.path.exists(js):
+                print(f"cli_mpi_check: RI-CCSD(T) TERCO_RCCSD_GATHER={word} np2 did not run cleanly (rc={p.returncode})")
+                print(p.stdout, p.stderr)
+                ok = False
+                continue
+            with open(js) as fh:
+                d = json.load(fh)
+            dc = abs(d["ri-ccsd correlation energy"] - res[1][0]) if 1 in res else 0.0
+            dt = abs(d["ri-ccsd triples correction"] - res[1][1]) if 1 in res else 0.0
+            has_line = p.stdout.count(forced) == 1
+            vblock = "vblock routine" in p.stdout
+            good = has_line == want and vblock == want
+            print(f"cli_mpi_check: RI-CCSD(T) TERCO_RCCSD_GATHER={word} np2  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
+                  f"slabs-only {'yes' if has_line else 'no'} (expected {'yes' if want else 'no'}), vblock (T) {'yes' if vblock else 'no'}")
+            if dc > CC_TOL or dt > CC_TOL or not good:
+                ok = False
+        p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", timeout=120,
+                   extra_env={"TERCO_RCCSD_GATHER": "maybe"})
+        text = p.stdout + p.stderr
+        good = p.returncode not in (0, -999) and "TERCO_RCCSD_GATHER is 'maybe'" in text and "TOTAL RI-CCSD" not in p.stdout
+        print(f"cli_mpi_check: refusal (TERCO_RCCSD_GATHER=maybe at np 2)  rc = {p.returncode}  "
+              f"{'ok' if good else 'NOT REFUSED AS EXPECTED'}")
+        if not good:
+            print(p.stdout, p.stderr)
+            ok = False
 
     # Refusals over ranks: non-zero exit, a reason, no hang.
     # each matched against a distinctive fragment of the refusal itself (src/cli/trc_run_cc.F90 for the first two,

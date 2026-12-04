@@ -76,8 +76,9 @@ module trc_rccsd_triples
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, rccsd_t2store_open, rccsd_t2store_close, &
-                                rccsd_t2store_fill_from_whole, rccsd_t2store_get_panel, rccsd_t2store_sync, &
-                                rccsd_t2store_node_bytes
+                                rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_blocks, rccsd_t2store_pair_gap, &
+                                rccsd_t2store_get_panel, rccsd_t2store_sync, rccsd_t2store_node_bytes
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_vvstore, only: rccsd_vvstore_elements
    use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t, rccsd_stream_tstore_from_env, &
                                RCCSD_TSTORE_ENV
@@ -112,6 +113,9 @@ module trc_rccsd_triples
    public :: RCCSD_TRIPLES_WMAP, rccsd_triples_energy_block
 
    integer, parameter :: N_TRIPLE_PERMS = 6
+   real(dp), parameter :: PAIR_SYM_REL = 1.0e-12_dp
+   !! t2(i,j,a,b) = t2(j,i,b,a) holds when the largest gap is at most this fraction of the largest amplitude: the test of the
+   !! whole t2 (`t2_pair_symmetric`) and of the store the slabs were filled into (`t2store_build_slabs`) alike
    integer, parameter :: NFLAGS = 6  !! option flags `t2_option_mixed` compares over the ranks (each with its complement)
    integer, parameter :: MSG_LEN = 300  !! the length of a refusal message exchanged between ranks (trc_rccsd_result_t%message's)
    integer, parameter :: RCCSD_TRIPLES_C_BATCH = 32
@@ -246,9 +250,11 @@ contains
    subroutine rccsd_triples_finish(state, status, opts)
       !! (T) for a state `trc_rccsd_solve` left: fills `state%result%e_t`, `e_ccsd_t` and `seconds_triples`
       !!
-      !! Refused, with the result untouched, when the run was refused, did not converge, is not finite or holds its
-      !! amplitudes as per-rank slabs only (`result%slabs_only`, the whole arrays the (T) reads do not exist): (T) of
-      !! amplitudes that are not a CCSD solution is not the (T) correction. Also refused: a caller that sets
+      !! Refused, with the result untouched, when the run was refused, did not converge or is not finite: (T) of
+      !! amplitudes that are not a CCSD solution is not the (T) correction. A run that holds its amplitudes as per-rank slabs
+      !! only (`result%slabs_only`, the whole arrays the (T) reads do not exist) is refused too, except for the vblock routine
+      !! over the run's communicator: it fills the node's amplitude store from the slabs (`t2store_build_slabs`) and reads
+      !! the amplitudes from it, the ooov rows of a tile from one GEMM of b_oo and b_ov. Also refused: a caller that sets
       !! `device%parts` or `device%part` (the share is set from the communicator), and, over several ranks, any (T)
       !! routine but the occupied-driven device one. Over several ranks every one of these is folded into one agreed
       !! failure flag that every rank reaches before anything else is collective: if any rank refuses, all do, and
@@ -258,12 +264,51 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       type(trc_rccsd_triples_options_t) :: eff
+      logical :: had_t2own, had_oo
 
       if (present(opts)) eff = opts
       call device_memory_set_cap(eff%device_free_cap)
+      ! a slabs-only state is left as it was found: finish_run takes the own columns off the device for the store-fed run, and
+      ! they go back here, on every way out of it (a refusal, a failed store, the run)
+      had_t2own = state%result%slabs_only .and. state%amps%t2own_mapped
+      had_oo = state%result%slabs_only .and. state%ints%oo_mapped
       call finish_run(state, status, eff)
+      if (had_t2own) call remap_t2own(state)
+      if (had_oo) call remap_oo(state)
       call device_memory_set_cap(0_int64)
    end subroutine rccsd_triples_finish
+
+   subroutine remap_oo(state)
+      !! The own columns of oooo, ooov, oovv and ovov back on the device after a (T) that took them off (`unmap_oo`), as
+      !! `remap_t2own`: when they do not fit they stay on the host, `oo_mapped` false (the device (T) routines refuse then,
+      !! `oo_check`), and one warning names the reason. Local, no MPI call
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      logical :: mapped
+      character(len=MSG_LEN) :: why
+
+      if (state%ints%oo_mapped .or. .not. allocated(state%ints%ovov)) return
+      call state%ints%map_oo(mapped, why)
+      if (mapped .and. state%ints%oo_mapped) return
+      call global_logger%warning("  rccsd (T): the own-column integrals do not map back onto the device after the (T): "// &
+                                 "they stay on the host (oo_mapped is false): "//trim(why))
+   end subroutine remap_oo
+
+   subroutine remap_t2own(state)
+      !! The own columns of t2 back on the device after a (T) that took them off. When they do not fit the amplitudes stay on
+      !! the host, `t2own_mapped` false, and one warning names the bytes. Local, no MPI call: nothing branches on the flag
+      !! across ranks (the iterations that read `t2own` on the device are not run again on a slabs-only state)
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      logical :: mapped
+
+      if (state%amps%t2own_mapped .or. .not. allocated(state%amps%t2own)) return
+      call state%amps%map_t2own(mapped)
+      if (mapped) return
+      call global_logger%warning("  rccsd (T): the own columns of t2 ("// &
+                                 to_string(8_int64*size(state%amps%t2own, kind=int64))//" bytes) do not fit back on the "// &
+                                 "device after the (T): the amplitudes stay on the host (t2own_mapped is false)")
+   end subroutine remap_t2own
 
    subroutine apply_t_store_env(state, opts, ranks, message)
       !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T) (`opts%device%store_fed`, and so the store build) for
@@ -321,6 +366,8 @@ contains
       ranks = .false.
       if (opts%has_comm) ranks = opts%comm%size() > 1
       call apply_t_store_env(state, opts, ranks, env_reason)
+      ! the amplitudes are the ranks' slabs: only the store-fed vblock routine reads them (refusal_reason says so otherwise)
+      if (state%result%slabs_only .and. vblock_routine(opts) .and. opts%has_comm) opts%device%store_fed = .true.
       call refusal_reason(state, opts, ranks, reason)
       if (len_trim(env_reason) > 0) reason = "trc_rccsd_triples: "//trim(env_reason)
       if (ranks) then
@@ -347,6 +394,9 @@ contains
          ! the store is filled from below
          call state%ints%unmap_oo()
          call state%amps%unmap_t2()
+         ! the slabs' own columns are on the host (`keep_slabs`) and in the store from here: off the device, back on it by
+         ! `rccsd_triples_finish` on every path out
+         if (state%result%slabs_only) call state%amps%unmap_t2own()
       end if
       ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
       ! whole array on the device (ijk, and the virtual-triple one): after a check of the host memory, agreed over the ranks,
@@ -360,6 +410,7 @@ contains
          anyone = failed
          if (ranks) anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
          if (anyone) then
+            ! t2own and the own-column integrals are put back by `rccsd_triples_finish`, on this exit as on every other
             call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
             return
          end if
@@ -498,6 +549,10 @@ contains
       type(trc_rccsd_triples_vblock_options_t) :: vopt
 
       reason = ""
+      if (state%result%slabs_only) then
+         call t2store_build_slabs(state, opts, store, reason)
+         return
+      end if
       no = state%ints%no
       nv = state%ints%nv
       hooks%avail_cap = opts%host_avail_cap
@@ -544,6 +599,107 @@ contains
       end if
    end subroutine t2store_build
 
+   subroutine t2store_build_slabs(state, opts, store, reason)
+      !! `t2store_build` for amplitudes that are the ranks' slabs only (`result%slabs_only`): open the node's store and fill it
+      !! from `amps%t2own`, each rank's two runs of columns of the slab route's layout (trc_rccsd_layout), with the slabs sent
+      !! between nodes (`rccsd_t2store_fill_from_blocks`): no rank ever holds a whole o^2 v^2 array, the node holds one window.
+      !! A rank whose `t2own` is not the slab its place in the layout owns refuses (agreed before anything collective), which
+      !! also catches a (T) over another communicator than the solve's. The vblock route reads the store as the amplitudes of
+      !! the swapped occupied pair, which needs t2(i,j,a,b) = t2(j,i,b,a): the whole-t2 test (`t2_pair_symmetric`) cannot run
+      !! here, no rank has the array and a pair's two halves are on different ranks, so the window is tested after the fill,
+      !! every rank of every node reading its share of the pairs (`rccsd_t2store_pair_gap`), the three numbers reduced over the
+      !! run communicator, with the same bound and the same finiteness rule. `reason` is blank on success, the same text on every
+      !! rank when it is not; the store is open exactly then. Collective over `opts%comm`; no internal procedures.
+      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_triples_options_t), intent(in) :: opts
+      type(trc_rccsd_t2store_t), intent(inout) :: store
+      character(len=*), intent(out) :: reason
+
+      type(timer_type) :: clock
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_t2store_hooks_t) :: hooks
+      type(trc_rccsd_triples_vblock_options_t) :: vopt
+      real(dp) :: gap, big
+      real(dp), allocatable :: x(:)
+      integer(int64) :: extra
+      integer(int32) :: flag(1)
+      integer :: no, nv, rank, nranks, r
+      integer, allocatable :: cols(:)
+      logical :: failed, anyone, laid, filled, finite
+
+      no = state%ints%no
+      nv = state%ints%nv
+      rank = opts%comm%rank()
+      nranks = opts%comm%size()
+      reason = ""
+      call lay%init(no, nv, nranks, laid)
+      if (laid) sl = lay%dslab(rank)
+      if (.not. laid) then
+         reason = "the slab layout of "//to_string(nranks)//" ranks is not valid for o "//to_string(no)//", v "//to_string(nv)
+      else if (.not. allocated(state%amps%t2own)) then
+         reason = "rank "//to_string(rank)//" holds no own columns of t2 (t2own)"
+      else if (any(shape(state%amps%t2own) /= [no, no, nv, sl%ncol])) then
+         reason = "rank "//to_string(rank)//" holds "//to_string(size(state%amps%t2own, 4))//" columns of t2, the layout of "// &
+                  to_string(nranks)//" ranks gives it "//to_string(sl%ncol)//" (the (T) must run over the communicator of "// &
+                  "the solve)"
+      else if (state%ints%own_cols) then
+         if (state%ints%own%first1 /= sl%first1 .or. state%ints%own%count1 /= sl%count1 .or. &
+             state%ints%own%first2 /= sl%first2 .or. state%ints%own%count2 /= sl%count2) then
+            reason = "rank "//to_string(rank)//": the columns of the integrals are not the layout's (another communicator?)"
+         end if
+      end if
+      failed = len_trim(reason) > 0
+      anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
+      if (anyone) return
+      if (rank == 0) then
+         call global_logger%info("  rccsd (T): the amplitudes are the ranks' slabs: the shared-memory window of this node "// &
+                                 "will hold "//to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")// &
+                                 " GiB (amplitudes t2); it lives in shared memory (/dev/shm under Open MPI and Cray MPICH), "// &
+                                 "which must hold it")
+      end if
+      call clock%start()
+      hooks%avail_cap = opts%host_avail_cap
+      call vblock_plan(state%ints, device_options(opts), vopt)
+      ! the host twins the run touches: the rows of (vv|P) and the panel, not the ooov rows (a GEMM on the device makes them)
+      extra = rccsd_triples_vblock_host_touched(no, nv, state%ints%naux, vopt%virtual_tile, vopt%occ_block, .true., .true., &
+                                                .false.)
+      ! each rank receives the largest slab of another node's ranks routed to it (`fill_from_blocks`), and none on one node:
+      ! the host check counts exactly that buffer, from the columns of every rank's slab
+      allocate (cols(nranks))
+      do r = 0, nranks - 1
+         cols(r + 1) = lay%nb(r)
+      end do
+      call rccsd_t2store_open(store, opts%comm, no, nv, reason, extra=extra, hooks=hooks, cols_of_rank=cols)
+      if (len_trim(reason) > 0) return
+      call rccsd_t2store_fill_from_blocks(store, opts%comm, sl, state%amps%t2own, filled, reason)
+      ! `filled` is the same on every rank by the fill's own agreements; one more reduction makes it certain before the next
+      ! collective call, so that a rank that did not fill cannot leave the others in it
+      flag(1) = merge(0_int32, 1_int32, filled)
+      call allreduce(opts%comm, flag, op=MPI_MAX)
+      if (flag(1) /= 0) then
+         if (len_trim(reason) == 0) reason = "the amplitude store could not be filled from the slabs"
+         call rccsd_t2store_close(store)
+         return
+      end if
+      call rccsd_t2store_pair_gap(store, gap, big, finite)
+      x = [gap, big, merge(0.0_dp, 1.0_dp, finite)]
+      call allreduce(opts%comm, x, op=MPI_MAX)
+      if (x(3) > 0.5_dp .or. .not. x(1) <= PAIR_SYM_REL*x(2)) then
+         reason = "the vblock store route needs pair-symmetric amplitudes, t2(i,j,a,b) = t2(j,i,b,a), which the converged "// &
+                  "slabs lack (largest gap "//to_string(x(1), "es9.2")//", largest amplitude "//to_string(x(2), "es9.2")// &
+                  "), or they are not finite"
+         call rccsd_t2store_close(store)
+         return
+      end if
+      call clock%stop()
+      if (rank == 0) then
+         call global_logger%performance("  rccsd (T): amplitude store filled from the slabs in "// &
+                                        to_string(clock%get_elapsed_time(), "f9.3")//" s (pair symmetry checked, gap "// &
+                                        to_string(x(1), "es9.2")//")")
+      end if
+   end subroutine t2store_build_slabs
+
    subroutine refusal_reason(state, opts, ranks, reason)
       !! Why this rank cannot run (T): blank when it can. Local, no MPI call.
       type(trc_rccsd_state_t), intent(in) :: state
@@ -559,8 +715,18 @@ contains
       else if (.not. state%result%converged) then
          reason = "trc_rccsd_triples: the CCSD run did not converge; (T) needs its amplitudes"
       else if (state%result%slabs_only) then
-         reason = "trc_rccsd_triples: the amplitudes are held as per-rank slabs (the converged t2 was not gathered) and the "// &
-                  "(T) needs the whole arrays"
+         ! only the store-fed vblock routine over the run's communicator reads the slabs (`finish_run` set `store_fed` for it)
+         if (.not. present(opts)) then
+            reason = "trc_rccsd_triples: the amplitudes are held as per-rank slabs (the converged t2 was not gathered) and the "// &
+                     "(T) needs the whole arrays"
+         else if (.not. (opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK)) then
+            reason = "trc_rccsd_triples: the amplitudes are held as per-rank slabs (the converged t2 was not gathered) and "// &
+                     "this (T) routine needs the whole arrays: run --cc-triples vblock, which reads them from the node's "// &
+                     "amplitude store"
+         else if (.not. opts%has_comm) then
+            reason = "trc_rccsd_triples: the amplitudes are held as per-rank slabs and the vblock (T) reads them from the "// &
+                     "node's amplitude store, which needs the run's communicator (has_comm; trc_set_comm from the C API)"
+         end if
       end if
       if (len_trim(reason) > 0 .or. .not. present(opts)) return
       if (opts%device%store_fed) then
@@ -575,11 +741,14 @@ contains
                   "run's communicator (has_comm; trc_set_comm from the C API): the store is collective"
          return
       end if
-      if ((opts%t2_store .or. opts%device%store_fed) .and. .not. allocated(state%amps%t2)) then
+      if ((opts%t2_store .or. opts%device%store_fed) .and. .not. allocated(state%amps%t2) .and. &
+          .not. state%result%slabs_only) then
          reason = "trc_rccsd_triples: t2_store needs the whole host t2, which this state does not hold"
          return
       end if
-      if (opts%device%store_fed .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+      if (opts%device%store_fed .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK .and. &
+          .not. state%result%slabs_only) then
+         ! (the slabs' symmetry is tested on the filled store, `t2store_build_slabs`)
          ! the store holds one panel per occupied pair and the vblock routine builds the swapped pair's from it, which is the
          ! amplitudes' own only for t2(i,j,a,b) = t2(j,i,b,a): a solve that did not keep that symmetry cannot take this route
          if (.not. t2_pair_symmetric(state%amps%t2)) then
@@ -1205,7 +1374,7 @@ contains
       real(dp), intent(in) :: t2(:, :, :, :)
       logical :: sym
 
-      real(dp), parameter :: REL = 1.0e-12_dp
+      real(dp), parameter :: REL = PAIR_SYM_REL
       integer :: i, j, a, b
       real(dp) :: gap, big, x
 

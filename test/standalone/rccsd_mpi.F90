@@ -35,6 +35,11 @@ module rccsd_mpi_cases
    !!   - the energies against pyscf;
    !!   - E_CCSD, E(T), their sum and the iteration count equal over the ranks (MIN equals MAX), and the amplitudes bitwise
    !!     equal among the ranks (their sums are: the final broadcast copies the first rank's).
+   !! `slabs_triples_case` (no argument mode, np >= 2): the solve forced to end slabs-only (`gather_off`) and the vblock (T) on
+   !! it, read from the node's amplitude store that the ranks fill from their slabs: E(T) is the one-rank value, from the MP2
+   !! start and from a caller's start; the other (T) routines are refused naming `--cc-triples vblock`; a node too small for
+   !! the window, an asymmetric element in one rank's slab and a slab of the wrong width are each refused on every rank with
+   !! no rank left waiting, and the next (T) on the same state is right.
    !! Water is run once more with the sign of one occupied and one virtual orbital column flipped on every rank but the
    !! first (the GUARD case: a caller that hands ranks different orbitals). The same energies and amplitudes are required;
    !! without the orbital broadcast of trc_rccsd_solve the (T) of the other ranks is wrong and this case fails.
@@ -82,6 +87,7 @@ module rccsd_mpi_cases
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_set_fit_cap, device_memory_free_bytes
    use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_peak_bytes
+   use trc_rccsd_t2store, only: rccsd_t2store_node_bytes
    use trc_rccsd_vvtile, only: rccsd_vvtile_rows
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
@@ -111,6 +117,11 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_ONE_RANK_E = 1.0e-14_dp    !! E_CCSD over the ranks against one rank; measured 1.7e-16 (header)
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
+   real(dp), parameter :: TOL_TRIPLES_START_PER_CONV = 0.3_dp
+   !! E(T) of a solve that started from a caller's amplitudes, against the one-rank value of the MP2 start, as a multiple of
+   !! the solve's `conv_energy` (the bound is 0.3 conv_energy = 3e-13 at the 1e-12 of these runs): both stop at
+   !! |dE| < conv_energy, so the amplitudes differ by about 10 conv_energy and E(T) by 1.5e-14 (water) and 4.6e-14 (h2o2) at
+   !! 1e-12, 3 ranks. The difference scales with the threshold, so does the bound
    real(dp), parameter :: TOL_TRIPLES_SAME = 1.0e-16_dp  !! E(T) from bitwise the same amplitudes (one rank in the communicator)
 
 contains
@@ -507,6 +518,185 @@ contains
       call state%release()
    end subroutine vblock_case
 
+   subroutine slabs_triples_case(comm, label, bas, aux, pl, cmo, eps, opts, la, single, ok)
+      !! The vblock (T) on a state that holds the converged amplitudes as the ranks' slabs only (`gather_off`, the test hook of
+      !! the branch a node without the host memory takes): the (T) fills the node's amplitude store from `t2own` and reads t2
+      !! from it, the ooov rows of a tile from b_oo and b_ov. Required, on every rank, over two solves (1 the MP2 start, 2 a
+      !! caller's whole zero t2 as the start, which must not be what the store holds):
+      !!   - the solve ends slabs_only with no whole t2 on any rank and the same E_CCSD as the gathered run;
+      !!   - E(T) of the single-rank resident (T), with forced widths and with the planned ones, the same on every rank, within
+      !!     TOL_TRIPLES_ONE_RANK after the MP2 start (solve 1) and within TOL_TRIPLES_START_PER_CONV conv_energy after the
+      !!     caller's start (solve 2), whose amplitudes differ from the converged ones by the threshold; `t2own` is on the device again afterwards and `t2_store_bytes` is the window's;
+      !!   - the other routines (ijk, vtile, the host reference) refuse, with the reason naming `--cc-triples vblock`, and a
+      !!     state without a communicator for the store refuses saying so;
+      !!   - one rank's host memory too small for the window (the hook, on rank 0 only): every rank refuses naming the bytes,
+      !!     nobody waits, and the next (T) is right;
+      !!   - one rank's slab with one element made asymmetric (its partner is in another rank's slab): every rank refuses, naming
+      !!     the symmetry, and the next (T) is right; one rank's slab of the wrong width: every rank refuses, and the next is right.
+      !! The ranks own different numbers of columns when the layout makes them (v = 19 over 3 or 4 ranks), reported. Prints one
+      !! line per property
+      type(comm_t), intent(in) :: comm
+      character(len=*), intent(in) :: label
+      type(trc_basis_t), intent(in) :: bas, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in) :: cmo(:, :), eps(:)
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: single(5)
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_options_t) :: sopts
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: vt, other
+      type(error_t) :: status
+      real(dp), allocatable :: keep(:, :, :, :)
+      real(dp) :: ncols(2), e_first, bump, tol
+      integer :: rank, nranks, no, nv, k, ncol, route
+      logical :: good, solve_good, forced_good, planned_good, mapped_good, restore_good, mapped_ok
+
+      rank = comm%rank()
+      nranks = comm%size()
+      if (nranks < 2) return
+      sopts = opts
+      sopts%gather_off = .true.
+      no = opts%nocc - opts%nfrozen
+      nv = bas%nao_sph - opts%nocc
+      vt%use_device = .true.
+      vt%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      vt%comm = comm
+      vt%has_comm = .true.
+      vt%verbose = .true.
+      do k = 1, 2
+         if (k == 2) then
+            ! the caller's start: a whole zero t2 on every rank (pair-symmetric, not the solution)
+            call state%amps%init(no, nv)
+            state%amps%t2 = 0.0_dp
+            state%use_start = .true.
+         end if
+         call trc_rccsd_solve(bas, aux, pl, cmo, eps, sopts, la, state)
+         tol = merge(TOL_TRIPLES_ONE_RANK, TOL_TRIPLES_START_PER_CONV*opts%conv_energy, k == 1)
+         ncol = size(state%amps%t2own, 4)
+         ncols = [real(ncol, dp), -real(ncol, dp)]
+         call allreduce(comm, ncols, op=MPI_MAX)
+         solve_good = all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. .not. allocated(state%amps%t2) &
+                                .and. allocated(state%amps%t2own) .and. abs(state%result%e_ccsd - single(1)) <= &
+                                merge(TOL_ONE_RANK_E, 10.0_dp*opts%conv_energy, k == 1))
+         ! 1. forced widths, then the planned ones
+         vt%device%virtual_tile = 3
+         vt%device%occ_block = 2
+         call rccsd_triples_finish(state, status, vt)
+         if (status%has_error()) print "(a,i0,a)", "rccsd_mpi: rank ", rank, ": slabs vblock (T) refused: "//status%get_message()
+         e_first = state%result%e_t
+         forced_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                                 abs(e_first - single(2)) <= tol .and. same_on_ranks(comm, e_first) .and. &
+                                 state%result%t2_store_bytes == rccsd_t2store_node_bytes(no, nv))
+         ! the state is as the solve left it: the own columns and the own-column integrals back on the device
+         mapped_good = all_ranks(comm, state%amps%t2own_mapped .and. state%ints%oo_mapped .and. state%result%slabs_only .and. &
+                                 .not. allocated(state%amps%t2))
+         vt%device%virtual_tile = 0
+         vt%device%occ_block = 0
+         state%result%has_triples = .false.
+         call rccsd_triples_finish(state, status, vt)
+         ! a second (T) on the same state: the same energy as the first (another tile width, so not to the bit), the state
+         ! restored again
+         planned_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                                  abs(state%result%e_t - single(2)) <= tol .and. abs(state%result%e_t - e_first) <= tol .and. &
+                                  state%amps%t2own_mapped .and. state%ints%oo_mapped)
+         if (rank == 0) print "(a,i0,a,2i4,a,es9.2,a,4l2)", "rccsd_mpi: "//label//"slabs-only state, case ", k, &
+            " (1 MP2 start, 2 caller's start), columns per rank max/min ", nint(ncols(1)), -nint(ncols(2)), &
+            ": vblock (T) from the store, |E(T) - one rank| ", abs(e_first - single(2)), "; solve, forced widths, planned "// &
+            "widths, t2own back on the device: ", solve_good, forced_good, planned_good, mapped_good
+         good = solve_good .and. forced_good .and. planned_good .and. mapped_good
+         ok = ok .and. good
+         if (k == 2) then
+            ! the other routines cannot read slabs: each refuses, on every rank, and says what to run
+            do route = 1, 4
+               other = vt
+               other%device%virtual_tile = 0
+               other%device%occ_block = 0
+               other%verbose = .false.
+               if (route == 1) other%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+               if (route == 2) other%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+               if (route == 3) other%use_device = .false.
+               if (route == 4) other%device_routine = RCCSD_TRIPLES_DEVICE_ABC
+               state%result%has_triples = .false.
+               call rccsd_triples_finish(state, status, other)
+               good = all_ranks(comm, status%has_error() .and. .not. state%result%has_triples)
+               good = good .and. has_text(comm, status%get_message(), "held as per-rank slabs") .and. &
+                      has_text(comm, status%get_message(), "--cc-triples vblock")
+               if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: "//label//"slabs-only state, (T) routine ", route, &
+                  " (1 ijk, 2 vtile, 3 host reference, 4 virtual-triple) is refused naming --cc-triples vblock: ", good
+               ok = ok .and. good
+            end do
+            ! no communicator: the store cannot be made
+            other = vt
+            other%has_comm = .false.
+            call rccsd_triples_finish(state, status, other)
+            good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "communicator") > 0)
+            if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"slabs-only state without a communicator: refused: ", good
+            ok = ok .and. good
+            ! one rank's node memory is too small for the window: the store's open refuses on every rank, with the bytes
+            other = vt
+            other%host_avail_cap = merge(1000_int64, 0_int64, rank == 0)
+            state%result%has_triples = .false.
+            call rccsd_triples_finish(state, status, other)
+            good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "bytes of host memory") > 0 .and. &
+                             .not. state%result%has_triples .and. state%amps%t2own_mapped)
+            state%result%has_triples = .false.
+            call rccsd_triples_finish(state, status, vt)
+            restore_good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= tol)
+            if (rank == 0) print "(a,2l2)", "rccsd_mpi: "//label//"slabs-only state, the host memory of rank 0's node holds no "// &
+               "window: every rank refuses naming the bytes, no rank waits; the next (T) is right: ", good, restore_good
+            ok = ok .and. good .and. restore_good
+            ! the amplitudes of one rank's slab made asymmetric: the pair is checked in the store, where its halves meet
+            keep = state%amps%t2own
+            bump = 1.0e-3_dp
+            if (rank == nranks - 1) state%amps%t2own(1, 2, 1, 1) = state%amps%t2own(1, 2, 1, 1) + bump
+            state%result%has_triples = .false.
+            call rccsd_triples_finish(state, status, vt)
+            good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "pair-symmetric") > 0 .and. &
+                             .not. state%result%has_triples .and. state%amps%t2own_mapped)
+            state%amps%t2own = keep
+            call rccsd_triples_finish(state, status, vt)
+            restore_good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= tol)
+            if (rank == 0) print "(a,2l2)", "rccsd_mpi: "//label//"slabs-only state, one element of one rank's slab made "// &
+               "asymmetric (its partner is on another rank): every rank refuses naming the symmetry; the next (T) is right: ", &
+               good, restore_good
+            ok = ok .and. good .and. restore_good
+            ! one rank's slab has the wrong width: every rank refuses before the store is opened
+            if (rank == nranks - 1) then
+               ! off the device before the free and back on after the allocation: a freed array left in the present table
+               ! overlaps the next one (the host build cannot show it)
+               call state%amps%unmap_t2own()
+               deallocate (state%amps%t2own)
+               allocate (state%amps%t2own(no, no, nv, ncol - 1))
+               state%amps%t2own = 0.0_dp
+               call state%amps%map_t2own(mapped_ok)
+               if (.not. mapped_ok) error stop "rccsd_mpi: the wrong-width slab could not be mapped"
+            end if
+            state%result%has_triples = .false.
+            call rccsd_triples_finish(state, status, vt)
+            good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "columns of t2") > 0 .and. &
+                             .not. state%result%has_triples)
+            if (rank == nranks - 1) then
+               call state%amps%unmap_t2own()
+               deallocate (state%amps%t2own)
+               allocate (state%amps%t2own(no, no, nv, ncol))
+            end if
+            state%amps%t2own = keep
+            call state%amps%map_t2own(mapped_ok)
+            if (.not. mapped_ok) error stop "rccsd_mpi: the own columns could not be mapped"
+            call rccsd_triples_finish(state, status, vt)
+            restore_good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= tol)
+            if (rank == 0) print "(a,2l2)", "rccsd_mpi: "//label//"slabs-only state, one rank's slab of the wrong width: every "// &
+               "rank refuses; the next (T) is right: ", good, restore_good
+            ok = ok .and. good .and. restore_good
+            deallocate (keep)
+         end if
+         call state%release()
+      end do
+   end subroutine slabs_triples_case
+
    subroutine success_case(comm, im, ok)
       !! Molecule `im`, no argument mode (program header); `ok` is the same on every rank
       type(comm_t), intent(in) :: comm
@@ -646,6 +836,11 @@ contains
       good = .true.
       call vblock_case(comm, label, bas, aux, pl, cmo, res%eps(:, 1), opts, la, single, good)
       if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the vblock case"
+      ok = ok .and. good
+      ! the vblock (T) on amplitudes that exist only as the ranks' slabs
+      good = .true.
+      call slabs_triples_case(comm, label, bas, aux, pl, cmo, res%eps(:, 1), opts, la, single, good)
+      if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the slabs-only (T) case"
       ok = ok .and. good
       call la%release()
       call pl%release()
@@ -2265,7 +2460,8 @@ contains
 
       ! 2p. the converged t2 is not gathered (the test hook; the same branch as a node without the memory or an o^2 v^2 above
       ! 2^31-1): the solve SUCCEEDS with the same E_CCSD, each rank's `t2own` holds its columns of the gathered solve's t2, no
-      ! whole t2 and no whole (ia|jb) exists, the result says so on every rank, and a (T) on that state is refused on all
+      ! whole t2 and no whole (ia|jb) exists, the result says so on every rank, and a (T) of another routine than vblock on that
+      ! state is refused on all (the vblock one reads the slabs: `slabs_triples_case`)
       if (nranks > 1) then
          call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)

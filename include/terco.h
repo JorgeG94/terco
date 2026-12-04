@@ -914,7 +914,9 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * routine, the device one over blocks of three virtual tiles and blocks of occupied orbitals, whose device
  * memory is set by the two widths alone (planned from the free device memory, or from the budget as the whole
  * plan); it shares its units over ranks, and reads t2 from the node's amplitude store when
- * `TERCO_RCCSD_T_STORE=on`. `auto` still picks ijk.
+ * `TERCO_RCCSD_T_STORE=on`. `auto` still picks ijk, except for the slabs-only state of a
+ * slab-route solve (the converged t2 was not gathered), where vblock is the only routine that
+ * runs and `auto` takes it.
  * `triples_budget_mib`
  * is the memory, in MiB and not necessarily whole, of the working tile of
  * the routine that runs: the tiled routine's W (6 o^3 doubles, 48 o^3

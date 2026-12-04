@@ -11,6 +11,11 @@ module rccsd_t2store_cases
    !!   slabs      the sentinel again, then `fill_from_slabs` of the ranks' slabs (a partition of 1..v with empty slabs when
    !!              ranks > v), with the default message size and with a tiny one that cuts every slab into ragged pieces: the
    !!              same bits everywhere, so nothing of the sentinel is left on any node
+   !!   blocks     the same with the slab route's own layout (`trc_rccsd_layout`: a rank owns the blocks r and 2N-1-r of the
+   !!              columns, two runs, either possibly empty), default and tiny messages: the same bits everywhere; runs that
+   !!              overlap, leave a hole or reach past v are refused on every rank; `pair_gap` is 0 on the symmetric reference
+   !!              (every pair read by some rank of every node) and is the size of the perturbation when one element of ONE
+   !!              rank's slab is made asymmetric (its partner element is in another rank's slab)
    !!   guard      only the columns 2..3 are written over the sentinel: they, and only they, change
    !!   refusals   columns that are no partition, a node short of host memory (the hook, on one node only) and sizes that
    !!              overflow the window extents: `ok` false on EVERY rank, nothing opened
@@ -24,10 +29,12 @@ module rccsd_t2store_cases
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_sync, rccsd_t2store_close, &
                                 rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, &
                                 rccsd_t2store_get_panel, rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs, &
-                                rccsd_t2store_block, rccsd_t2store_get_panel_pairs, rccsd_t2store_node_bytes, &
+                                rccsd_t2store_block, rccsd_t2store_get_panel_pairs, rccsd_t2store_fill_from_blocks, &
+                                rccsd_t2store_pair_gap, rccsd_t2store_node_bytes, &
                                 trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES, rccsd_t2store_get_orbital
    implicit none
    private
@@ -174,6 +181,110 @@ contains
       call rccsd_t2store_sync(store)
    end subroutine fill_sentinel
 
+   subroutine blocks_case(comm, store, no, nv, t2r, tag, nbad)
+      !! `fill_from_blocks` of the slab route's zig-zag layout, its refusals and `pair_gap` (module header, blocks)
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_t2store_t), intent(inout) :: store
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: t2r(no, no, nv, nv)
+      character(len=*), intent(in) :: tag
+      integer(int32), intent(inout) :: nbad
+
+      real(dp) :: t2(no, no, nv, nv)
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl, bad
+      real(dp), allocatable :: slab(:, :, :, :), junk(:, :, :, :)
+      real(dp) :: x(2), y(2), gap, big
+      character(len=200) :: reason
+      logical :: laid, ok, finite, mine
+      integer :: l, f, pass, c1, c2, f1, f2
+
+      ! the reference is not pair-symmetric (its docstring says so, the terms i*3 + a say otherwise): its symmetrisation is, to
+      ! the bit (a sum of two numbers is commutative), which is what `pair_gap` is asked about
+      do f = 1, nv
+         do l = 1, nv
+            do pass = 1, no
+               do c1 = 1, no
+                  t2(c1, pass, l, f) = 0.5_dp*(t2r(c1, pass, l, f) + t2r(pass, c1, f, l))
+               end do
+            end do
+         end do
+      end do
+      call lay%init(no, nv, comm%size(), laid)
+      sl = lay%dslab(comm%rank())
+      allocate (slab(no, no, nv, sl%ncol))
+      do l = 1, sl%ncol
+         slab(:, :, :, l) = t2(:, :, :, sl%global(l))
+      end do
+      do f = 1, 2
+         call fill_sentinel(store, no, nv)
+         if (f == 1) then
+            call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason)
+         else
+            call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, chunk=5_int64)
+         end if
+         call report(comm, trim(tag)//": fill_from_blocks is accepted", ok .and. len_trim(reason) == 0, nbad)
+         call check_store(comm, store, no, nv, t2, trim(tag)//" fill_from_blocks"//merge(" chunk 5", "        ", f == 2), nbad)
+         call rccsd_t2store_sync(store)
+      end do
+      ! the filled store of a symmetric t2 has no gap, and the reduction over the ranks reads every pair somewhere
+      call rccsd_t2store_pair_gap(store, gap, big, finite)
+      x = [gap, big]
+      call allreduce(comm, x, op=MPI_MAX)
+      call report(comm, trim(tag)//": pair_gap of the symmetric reference is zero, the amplitudes are seen and finite", &
+                  x(1) == 0.0_dp .and. x(2) > 0.0_dp .and. finite, nbad)
+      ! one element of one rank's slab made asymmetric: its partner t2(2,1,b,1) is in the slab of another rank (or the same
+      ! column), and the gap the ranks reduce to is the size of the change
+      if (no >= 2) then
+         mine = comm%rank() == comm%size() - 1 .and. sl%count1 > 0
+         if (mine) slab(1, 2, 1, 1) = slab(1, 2, 1, 1) + 0.25_dp
+         x = [merge(1.0_dp, 0.0_dp, mine), 0.0_dp]
+         call allreduce(comm, x, op=MPI_MAX)
+         call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason)
+         call rccsd_t2store_pair_gap(store, gap, big, finite)
+         y = [gap, big]
+         call allreduce(comm, y, op=MPI_MAX)
+         call report(comm, trim(tag)//": pair_gap sees one asymmetric element of one rank's slab", &
+                     ok .and. merge(abs(y(1) - 0.25_dp) <= 1.0e-12_dp, y(1) == 0.0_dp, x(1) > 0.5_dp), nbad)
+         if (mine) slab(1, 2, 1, 1) = slab(1, 2, 1, 1) - 0.25_dp
+         ! restore the store for the cases after this one
+         call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason)
+         call rccsd_t2store_sync(store)
+      end if
+      ! runs that are no cover of 1..v: an overlap (rank 0 claims one column more), a hole (one less, or two when it has them),
+      ! a run past v. Every rank refuses with a reason and the store is as the last fill left it
+      do pass = 1, 3
+         c1 = sl%count1
+         c2 = sl%count2
+         f1 = sl%first1
+         f2 = sl%first2
+         if (comm%rank() == 0) then
+            if (pass == 1) c1 = c1 + 1
+            ! rank 0 always owns a column (the last block holds v): one fewer leaves a hole
+            if (pass == 2 .and. c1 > 0) c1 = c1 - 1
+            if (pass == 2 .and. c1 == 0 .and. sl%count1 == 0) c2 = c2 - 1
+            if (pass == 3) f2 = nv + 1
+            if (pass == 3) c2 = 1
+         end if
+         allocate (junk(no, no, nv, max(c1 + c2, 0)))
+         junk = 0.0_dp
+         bad = sl
+         bad%first1 = f1
+         bad%count1 = c1
+         bad%first2 = f2
+         bad%count2 = c2
+         bad%ncol = c1 + c2
+         call rccsd_t2store_fill_from_blocks(store, comm, bad, junk, ok, reason)
+         deallocate (junk)
+         call report(comm, trim(tag)//": runs that are no cover of 1..v are refused on every rank (case "//to_string(pass)//")", &
+                     .not. ok .and. len_trim(reason) > 0, nbad)
+         call check_store(comm, store, no, nv, t2, trim(tag)//" after a refused block fill", nbad)
+         call rccsd_t2store_sync(store)
+      end do
+      ! the store holds the reference again for the cases that follow
+      call rccsd_t2store_fill_from_whole(store, t2r, ok)
+   end subroutine blocks_case
+
    subroutine one_case(comm, no, nv, node_div, cyclic, nbad)
       !! `cyclic`: the node of rank r is mod(r, node_div) (node_div nodes), else r/node_div (nodes of node_div ranks)
       type(comm_t), intent(in) :: comm
@@ -196,7 +307,7 @@ contains
       call fill_reference(no, nv, t2)
       color = merge(mod(comm%rank(), node_div), comm%rank()/node_div, cyclic)
       hooks%node_color = color
-      call rccsd_t2store_open(store, comm, no, nv, reason, slab_cols=(nv + comm%size() - 1)/comm%size(), hooks=hooks)
+      call rccsd_t2store_open(store, comm, no, nv, reason, hooks=hooks, cols_of_rank=[(nv/comm%size() + 1, k=0, comm%size() - 1)])
       ok = len_trim(reason) == 0
       call report(comm, trim(tag)//": open succeeds", ok .and. store%is_open() .and. store%no == no .and. store%nv == nv, nbad)
       call report(comm, trim(tag)//": the node is the ranks of one color", &
@@ -223,6 +334,7 @@ contains
          call check_store(comm, store, no, nv, t2, trim(tag)//" fill_from_slabs"//merge(" chunk 5", "        ", f == 2), nbad)
          call rccsd_t2store_sync(store)  ! every rank is done reading before the next write
       end do
+      call blocks_case(comm, store, no, nv, t2, tag, nbad)
       ! columns that are not a partition: refused everywhere, the store keeps what it had
       call rccsd_t2store_block(nv, comm%size(), comm%rank(), b0, b1)
       if (comm%rank() == 0) b1 = b1 - 1
@@ -370,6 +482,63 @@ contains
       call report(comm, "a store that is not open refuses every read, write and fill", good, nbad)
    end subroutine refusals
 
+   subroutine buffer_case(comm, node_div, nbad)
+      !! The host-memory charge of `open` for the receive buffers (`cols_of_rank`) is what `fill_from_blocks` allocates: none on
+      !! one node, per rank the largest slab of another node routed to it otherwise. The allocation is read back from the fill
+      !! (`staged_bytes`), not recomputed here; and a node whose memory holds the window and the reserve only opens when no
+      !! buffer is charged
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: node_div
+      integer(int32), intent(inout) :: nbad
+
+      integer, parameter :: NO = 2, NV = 9
+      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_t2store_hooks_t) :: hooks
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: t2(:, :, :, :), slab(:, :, :, :)
+      integer, allocatable :: cols(:)
+      character(len=200) :: reason
+      character(len=48) :: tag
+      integer(int64) :: charged, staged
+      integer(int32) :: flags(2)
+      logical :: laid, ok, one_node, charged_ok, opened
+      integer :: k
+
+      one_node = node_div >= comm%size()
+      tag = "buffers, nodes of "//to_string(node_div)
+      allocate (t2(NO, NO, NV, NV))
+      call fill_reference(NO, NV, t2)
+      call lay%init(NO, NV, comm%size(), laid)
+      sl = lay%dslab(comm%rank())
+      allocate (slab(NO, NO, NV, sl%ncol), cols(comm%size()))
+      cols = [(lay%nb(k), k=0, comm%size() - 1)]
+      do k = 1, sl%ncol
+         slab(:, :, :, k) = t2(:, :, :, sl%global(k))
+      end do
+      hooks%node_color = comm%rank()/node_div
+      call rccsd_t2store_open(store, comm, NO, NV, reason, hooks=hooks, cols_of_rank=cols)
+      charged = store%buffer_bytes
+      call report(comm, trim(tag)//": open succeeds", len_trim(reason) == 0 .and. store%is_open(), nbad)
+      call fill_sentinel(store, NO, NV)
+      call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, staged_bytes=staged)
+      charged_ok = charged == staged
+      flags = [merge(0_int32, 1_int32, charged_ok), merge(1_int32, 0_int32, staged > 0)]
+      call allreduce(comm, flags, op=MPI_MAX)
+      call report(comm, trim(tag)//": the bytes charged are the bytes the fill allocated, on every rank", ok .and. flags(1) == 0, &
+                  nbad)
+      call report(comm, trim(tag)//": a receive buffer exists exactly when there is another node", &
+                  merge(flags(2) == 0, flags(2) == 1, one_node), nbad)
+      call rccsd_t2store_close(store)
+      ! MemAvailable of each node: the window and the reserve and nothing more
+      hooks%avail_cap = rccsd_t2store_node_bytes(NO, NV) + T2STORE_RESERVE_BYTES
+      call rccsd_t2store_open(store, comm, NO, NV, reason, hooks=hooks, cols_of_rank=cols)
+      opened = store%is_open()
+      call rccsd_t2store_close(store)
+      call report(comm, trim(tag)//": the window plus the reserve opens only when no buffer is charged", &
+                  merge(opened, .not. opened, one_node) .and. merge(len_trim(reason) == 0, len_trim(reason) > 0, one_node), nbad)
+   end subroutine buffer_case
+
    subroutine run_all(comm, nbad)
       !! Every case; `nbad` is the largest failure count over the ranks
       type(comm_t), intent(in) :: comm
@@ -396,6 +565,9 @@ contains
          if (n >= 4) call one_case(comm, sizes(1, k), sizes(2, k), 3, .true., nbad)
       end do
       if (n >= 2) call refusals(comm, nbad)
+      call buffer_case(comm, n, nbad)
+      if (n >= 3) call buffer_case(comm, 2, nbad)
+      if (n >= 3) call buffer_case(comm, 1, nbad)
       call allreduce(comm, nbad, op=MPI_MAX)
    end subroutine run_all
 
