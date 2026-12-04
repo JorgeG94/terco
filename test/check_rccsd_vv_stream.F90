@@ -306,7 +306,8 @@ contains
       integer, parameter :: RANKS(4) = [1, 2, 3, 5]
       integer :: tiles(3), route, k, nr, r, c, d, nv, no, ncase
       real(dp) :: worst, tol
-      logical :: ok
+      logical :: ok, formed
+      character(len=200) :: why
       character(len=:), allocatable :: label
 
       call ensure_molecule(im)
@@ -343,8 +344,9 @@ contains
                call part%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
                call check(error, .not. part%status%has_error(), label//": slab build: "//part%status%get_message())
                if (allocated(error)) return
-               call check(error, part%own_cols .and. allocated(part%ovov) .and. allocated(part%oovv) .and. &
+               call check(error, part%own_cols .and. part%ooov_own .and. allocated(part%ovov) .and. allocated(part%oovv) .and. &
                           size(part%ovov, 4) == own%ncol .and. size(part%oovv, 4) == own%ncol .and. &
+                          size(part%ooov, 4) == own%ncol .and. size(part%ooov, 1) == no .and. &
                           size(part%ovov, 1) == no .and. size(part%ovov, 2) == nv .and. size(part%oovv, 3) == nv, &
                           label//": the slab build holds no more than the rank's "//to_string(own%ncol)//" columns")
                if (allocated(error)) return
@@ -352,12 +354,18 @@ contains
                do c = 1, own%ncol
                   d = own%global(c)
                   worst = max(worst, maxval(abs(part%ovov(:, :, :, c) - whole%ovov(:, :, :, d))), &
-                              maxval(abs(part%oovv(:, :, :, c) - whole%oovv(:, :, :, d))))
+                              maxval(abs(part%oovv(:, :, :, c) - whole%oovv(:, :, :, d))), &
+                              maxval(abs(part%ooov(:, :, :, c) - whole%ooov(:, :, :, d))))
                end do
-               worst = max(worst, maxval(abs(part%ooov - whole%ooov)), maxval(abs(part%oooo - whole%oooo)), &
+               worst = max(worst, maxval(abs(part%oooo - whole%oooo)), &
                            maxval(abs(part%b_ov - whole%b_ov)))
                call check(error, worst <= tol, label//", route "//to_string(route)//", "//to_string(merge(0, RANKS(nr), nr == 0))// &
                           " ranks, rank "//to_string(r)//": a column differs from the whole build by "//to_string(worst, "es9.2"))
+               if (allocated(error)) return
+               ! after the solve the whole (ij|ka) is formed from the factors for the (T), and the own columns are gone
+               call part%form_whole_ooov(la, formed, why)
+               call check(error, formed .and. .not. part%ooov_own .and. size(part%ooov, 4) == nv .and. &
+                          maxval(abs(part%ooov - whole%ooov)) <= tol, label//": form_whole_ooov: "//trim(why))
                if (allocated(error)) return
                ncase = ncase + 1
                call part%release()

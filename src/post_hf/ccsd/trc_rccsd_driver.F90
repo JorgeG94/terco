@@ -523,6 +523,13 @@ contains
             call global_logger%warning("trc_rccsd: the whole (ia|jb) is not formed after the solve: "//trim(remap_why))
          end if
       end if
+      ! the same for the rank's columns of (ij|ka)
+      if (state%slab_route .and. state%ints%ooov_own) then
+         call state%ints%form_whole_ooov(la, remapped, remap_why)
+         if (.not. remapped .and. local%verbose) then
+            call global_logger%warning("trc_rccsd: the whole (ij|ka) is not formed after the solve: "//trim(remap_why))
+         end if
+      end if
       call la%sync()
       state%result%vv_stream_on = local%stream%on .and. .not. state%result%refused
       state%result%vv_shared = local%stream%shared .and. .not. state%result%refused
@@ -1142,6 +1149,10 @@ contains
       if (allocated(work%upd%inter%tau)) held = held .or. size(work%upd%inter%tau, kind=int64) >= whole
       if (allocated(state%ints%ovov)) held = held .or. size(state%ints%ovov, kind=int64) >= whole
       if (allocated(state%ints%oovv)) held = held .or. size(state%ints%oovv, kind=int64) >= whole
+      ! the o^3 v arrays: the integrals' ooov, the scratch's lam and the update's lamp are own columns on the route
+      if (allocated(state%ints%ooov)) held = held .or. .not. state%ints%ooov_own
+      if (allocated(work%upd%scr%lam)) held = held .or. .not. work%upd%scr%lam_own
+      if (allocated(work%upd%lamp)) held = held .or. .not. work%upd%lamp_own
       if (work%dd%active) held = held .or. work%dd%seg_len >= whole
    end function whole_held
 

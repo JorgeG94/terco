@@ -560,6 +560,36 @@ contains
       call ints%release()
    end subroutine test_own_terms
 
+   subroutine own_ooov(ints, sl, ooov0)
+      !! `ints%ooov` replaced by the slab's columns only, in the slab's local order (`ooov_own`), as the slab route's build holds it
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(in) :: ooov0(:, :, :, :)
+      integer :: c
+
+      !$acc exit data delete(ints%ooov)
+      deallocate (ints%ooov)
+      allocate (ints%ooov(ints%no, ints%no, ints%no, sl%ncol))
+      do c = 1, sl%ncol
+         ints%ooov(:, :, :, c) = ooov0(:, :, :, sl%global(c))
+      end do
+      ints%ooov_own = .true.
+      !$acc enter data copyin(ints%ooov)
+   end subroutine own_ooov
+
+   subroutine whole_ooov(ints, ooov0)
+      !! the whole `ints%ooov` back
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      real(dp), intent(in) :: ooov0(:, :, :, :)
+
+      !$acc exit data delete(ints%ooov)
+      deallocate (ints%ooov)
+      allocate (ints%ooov(ints%no, ints%no, ints%no, ints%nv))
+      ints%ooov = ooov0
+      ints%ooov_own = .false.
+      !$acc enter data copyin(ints%ooov)
+   end subroutine whole_ooov
+
    subroutine test_ooov_readers(error)
       !! The three readers of ooov that sum over c (Loo's lam term, the base of Woooo, the lam term of T1) on the slab route are
       !! partial sums over the rank's own columns c. Each rank's partial is formed with ooov holding 1e30 in every last-index
@@ -580,7 +610,7 @@ contains
       real(dp), allocatable :: ooov0(:, :, :, :), loo_ref(:), loo_sum(:), part(:), w_ref(:), w_sum(:), buf(:)
       real(dp), allocatable :: t1_ref(:), t1_sum(:), t1new(:), kdac(:, :, :, :)
       real(dp) :: gloo, gw, gt1, scale, lam
-      integer :: ik, k, r, no, nv, i, j, l, kk, a, c, d, stat
+      integer :: ik, k, r, no, nv, i, j, l, kk, a, c, d, stat, mode
       logical :: ok, pass
 
       call ensure_computed()
@@ -652,6 +682,8 @@ contains
       gt1 = 0.0_dp
       scale = min(maxval(abs(loo_ref)), maxval(abs(w_ref)), maxval(abs(t1_ref)))
       pass = .true.
+      ! mode 1: ooov whole, 1e30 outside the rank's columns; mode 2: ooov held as the rank's columns only (`ooov_own`)
+      do mode = 1, 2
       do ik = 1, size(KS)
          k = KS(ik)
          call lay%init(no, nv, k, ok)
@@ -660,8 +692,12 @@ contains
          t1_sum = 0.0_dp
          do r = 0, k - 1
             sl = lay%dslab(r)
-            call poison_columns(sl, ints%ooov)
-            !$acc update device(ints%ooov)
+            if (mode == 1) then
+               call poison_columns(sl, ints%ooov)
+               !$acc update device(ints%ooov)
+            else
+               call own_ooov(ints, sl, ooov0)
+            end if
             ! Loo's partial from the own-column lam
             call scr%init(ints, slab=sl, own_lam=.true.)
             if (scr%status%has_error()) pass = .false.
@@ -690,17 +726,22 @@ contains
                t1_sum = t1_sum + t1new
             end if
             call upd%release()
-            ints%ooov = ooov0
-            !$acc update device(ints%ooov)
+            if (mode == 1) then
+               ints%ooov = ooov0
+               !$acc update device(ints%ooov)
+            else
+               call whole_ooov(ints, ooov0)
+            end if
          end do
          if (.not. pass) exit
          gloo = max(gloo, maxval(abs(loo_sum - loo_ref)))
          gw = max(gw, maxval(abs(w_sum - w_ref)))
          gt1 = max(gt1, maxval(abs(t1_sum - t1_ref)))
       end do
+      end do
       !$acc exit data delete(buf, t1new)
       call check(error, pass .and. scale > 1.0e-4_dp .and. gloo < TOL .and. gw < TOL .and. gt1 < TOL, &
-                 "partial sums over own columns of ooov (1e30 elsewhere) against the definitions, Loo "// &
+                 "partial sums over own columns of ooov (1e30 elsewhere, and held as own columns only) against the definitions, Loo "// &
                  to_string(gloo, "es9.2")//", Woooo "//to_string(gw, "es9.2")//", T1 "//to_string(gt1, "es9.2")// &
                  " (smallest reference element "//to_string(scale, "es9.2")//"; update: "//upd%status%get_message()//")")
       call amps%release()

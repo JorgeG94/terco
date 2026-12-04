@@ -214,6 +214,7 @@ module trc_rccsd_ints
       procedure :: mp2_energy => rccsd_ints_mp2_energy
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
       procedure :: form_whole_ovov => rccsd_ints_form_whole_ovov
+      procedure :: form_whole_ooov => rccsd_ints_form_whole_ooov
       procedure :: form_whole_oovv => rccsd_ints_form_whole_oovv
    end type trc_rccsd_ints_t
 
@@ -484,7 +485,7 @@ contains
       if (aux%spherical) stage_metric = stage_metric + 8_int64*naux_c*naux_c + 8_int64*naux_c*naux8
       stage_3c = fixed + cact + blocks + 8_int64*naux8*naux8 + 8_int64*(nao8*nao8*npmax + nact8*nao8*npmax)
       if (aux%spherical) stage_3c = stage_3c + 8_int64*nao8*nao8*npcmax
-      stage_blocks = fixed + blocks + 8_int64*(no8**4 + no8**3*nv8 + 2_int64*no8*no8*nv8*ocols)
+      stage_blocks = fixed + blocks + 8_int64*(no8**4 + no8**3*ocols + 2_int64*no8*no8*nv8*ocols)
       if (tile_rows > 0) then
          ! no b_vv on the device: take its bytes out of every stage that held it, add the staging and the solve's tile
          stage_vv = 8_int64*naux8*nv8*nv8
@@ -651,9 +652,10 @@ contains
       nv = ints%nv
       naux = ints%naux
       call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, ints%b_oo, no*no, ints%b_oo, no*no, 0.0_dp, ints%oooo, no*no)
-      call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
-      flops = rccsd_steps_gemm_flops(no*no, no*no, naux) + rccsd_steps_gemm_flops(no*no, no*nv, naux)
+      flops = rccsd_steps_gemm_flops(no*no, no*no, naux)
       if (.not. ints%own_cols) then
+         call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
+         flops = flops + rccsd_steps_gemm_flops(no*no, no*nv, naux)
          if (.not. stream) then
             call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
             flops = flops + rccsd_steps_gemm_flops(no*no, nv*nv, naux)
@@ -664,6 +666,10 @@ contains
       end if
       call ints%own%merged(nrun, ofirst, ocount, ocol0)
       do k = 1, nrun
+         ! ooov(:,:,:,b) = b_oo b_ov(rows (l,b))^T: the columns (l,b) of a run are contiguous rows of b_ov
+         call la%gemm("N", "T", no*no, no*ocount(k), naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov(1 + no*(ofirst(k) - 1), 1), &
+                      no*nv, 0.0_dp, ints%ooov(1, 1, 1, 1 + ocol0(k)), no*no)
+         flops = flops + rccsd_steps_gemm_flops(no*no, no*ocount(k), naux)
          call la%gemm("N", "T", no*nv, no*ocount(k), naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov(1 + no*(ofirst(k) - 1), 1), &
                       no*nv, 0.0_dp, ints%ovov(1, 1, 1, 1 + ocol0(k)), no*nv)
          flops = flops + rccsd_steps_gemm_flops(no*nv, no*ocount(k), naux)
@@ -1002,7 +1008,8 @@ contains
       if (opts%own_cols) ncolo = opts%own%ncol
       ints%own_cols = opts%own_cols
       if (opts%own_cols) ints%own = opts%own
-      allocate (ints%oooo(no, no, no, no), ints%ooov(no, no, no, nv), ints%oovv(no, no, nv, ncolo))
+      ints%ooov_own = opts%own_cols
+      allocate (ints%oooo(no, no, no, no), ints%ooov(no, no, no, ncolo), ints%oovv(no, no, nv, ncolo))
       allocate (ints%ovov(no, nv, no, ncolo))
       ! The host pages must exist before the `update self` below. On a GH200 a
       ! pageable device-to-host copy into memory that was allocated but never
@@ -1079,7 +1086,7 @@ contains
       if (.not. stream) then
          !$acc enter data create(ints%oovv)
       end if
-      call ledger_add(8_int64*(int(no, int64)**4 + int(no, int64)**3*nv + int(no, int64)*no*nv*ncolo))
+      call ledger_add(8_int64*(int(no, int64)**4 + int(no, int64)**3*ncolo + int(no, int64)*no*nv*ncolo))
       if (.not. stream) call ledger_add(8_int64*no*no*nv*ncolo)
       call piece_on(la, RCCSD_ST_BLOCKS, tc)
       call block_gemms(ints, la, stream, bflops)
@@ -1152,6 +1159,54 @@ contains
       call la%sync()
       !$acc update self(ints%ovov)
    end subroutine rccsd_ints_form_whole_ovov
+
+   subroutine rccsd_ints_form_whole_ooov(ints, la, ok, why)
+      !! After the iterations of the slab route: the rank's own columns of ooov are given back (`ooov_own` ends) and the WHOLE
+      !! ooov (o^3 v, host and device, the one GEMM b_oo b_ov^T, 2 o^3 v naux flops) is formed for the readers that sweep every
+      !! column after the solve (the (T)). When it does not fit the free device memory or the host, `ok` is false with the reason
+      !! in `why`, ooov is NOT allocated and the (T) refuses ("not built"); the own columns are gone either way. A type whose
+      !! ooov is whole is left as it is. Like `form_whole_ovov`, a rank that fails here fails alone: the caller makes the (T)'s
+      !! agreement.
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      type(error_t) :: fit
+      integer :: no, nv, st
+
+      ok = .true.
+      why = ""
+      if (.not. ints%ooov_own) return
+      no = ints%no
+      nv = ints%nv
+      if (allocated(ints%ooov)) then
+         !$acc exit data delete(ints%ooov)
+         deallocate (ints%ooov)
+      end if
+      ints%ooov_own = .false.
+      if (int(no, int64)*no*no*nv > int(huge(0_int32), int64)) then
+         ok = .false.
+         why = "the whole (ij|ka) has more than 2^31-1 elements (default-integer kernel index)"
+         return
+      end if
+      ok = device_memory_fits(fit, "trc_rccsd_ints: the whole (ij|ka) after the slab route", 8_int64*no*no*no*nv)
+      if (.not. ok) then
+         why = fit%get_message()
+         return
+      end if
+      allocate (ints%ooov(no, no, no, nv), stat=st)
+      if (st /= 0) then
+         ok = .false.
+         why = "the host allocation of the whole (ij|ka) failed"
+         return
+      end if
+      ints%ooov = 0.0_dp
+      !$acc enter data create(ints%ooov)
+      call la%gemm("N", "T", no*no, no*nv, ints%naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
+      call la%sync()
+      !$acc update self(ints%ooov)
+   end subroutine rccsd_ints_form_whole_ooov
 
    subroutine rccsd_ints_form_whole_oovv(ints, la, ok, why)
       !! The WHOLE oovv (o^2 v^2, host and device, one GEMM b_oo b_vv^T) formed from the factors, for a type whose `oovv` is

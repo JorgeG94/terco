@@ -171,7 +171,7 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_ledger_t) :: led, led0
       integer(int64) :: formula, counted
-      integer :: no, nv, route, nranks, rank, n1, n2
+      integer :: no, nv, route, nranks, rank, n1, n2, n3
       logical :: ok
 
       call ensure_computed()
@@ -208,13 +208,16 @@ contains
                                                               rank=min(rank, max(nranks, 2) - 1)), led0)
                n1 = ledger_index(led%items, led%n, "ints ovov")
                n2 = ledger_index(led%items, led%n, "ints oovv")
-               call check(error, n1 > 0 .and. n2 > 0 .and. led%total == led0%total .and. led%n == led0%n + 2 .and. &
-                          led%early == led%items(n1)%bytes + led%items(n2)%bytes, "the ledger's integral slabs are early items")
+               n3 = ledger_index(led%items, led%n, "ints ooov")
+               call check(error, n1 > 0 .and. n2 > 0 .and. n3 > 0 .and. led%total == led0%total .and. led%n == led0%n + 3 .and. &
+                          led%early == led%items(n1)%bytes + led%items(n2)%bytes + led%items(n3)%bytes, &
+                          "the ledger's integral slabs are early items")
                if (allocated(error)) return
                if (nranks > 1) then
                   call check(error, led%items(n1)%bytes == 8_int64*size(ints%ovov, kind=int64) .and. &
-                             led%items(n2)%bytes == 8_int64*size(ints%oovv, kind=int64), "the ledger's ints ovov and ints oovv "// &
-                             "are the bytes of the arrays the build holds")
+                             led%items(n2)%bytes == 8_int64*size(ints%oovv, kind=int64) .and. &
+                             led%items(n3)%bytes == 8_int64*size(ints%ooov, kind=int64), "the ledger's ints ovov, oovv and "// &
+                             "ooov are the bytes of the arrays the build holds")
                   if (allocated(error)) return
                end if
                call ints%release()

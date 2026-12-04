@@ -16,16 +16,16 @@ module trc_rccsd_ledger
    !! panels of the owned ladder (o^2 v c_tile, `ls panel`) are formed on the fly from t2 and t1.
    !!
    !! THE INTEGRAL SLABS. With `spec%ints_own` (the integral build made `ovov` and `oovv` as the rank's own columns,
-   !! `own_cols`) the two slabs, o^2 v ncol each, are items too (`ints ovov`, `ints oovv`, `early`): the build allocated them
+   !! `own_cols`) the two slabs, o^2 v ncol each, and ooov, o^3 ncol, are items too (`ints ovov`, `ints oovv`, `ints ooov`,
+   !! `early`): the build allocated them
    !! BEFORE the update, so the free memory the update's fit check reads has them already taken, and `total` (what the check
    !! compares with the free bytes) leaves them out; `early` is their sum. No o^2 v^2 array is held on the route: the
    !! (ov|ov) the ring rows need for every d is formed from b_ov in panels of the batch (trc_rccsd_w, `amplitude_rows`) inside
    !! `rows f1` (the intermediate it shares with n1p).
    !!
    !! `scr%lam` and `lamp` are o^3 ncol: the own columns c of 2 ooov(k,i,l,c) - ooov(l,i,k,c). Their readers are partial sums over
-   !! the rank's c that the existing allreduces add (Loo, the T1 lam term, the base of Woooo).
-   !!
-   !! WHAT IS STILL WHOLE (the next step removes it): the integral block ooov.
+   !! the rank's c that the existing allreduces add (Loo, the T1 lam term, the base of Woooo). With `ints_own` the integral block
+   !! ooov is the own columns too (`ints ooov`, o^3 ncol, `early`). No o^3 v array is held on the route.
    !! The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
    !!
    !! THE DIIS HISTORY is allocated after the update. Its least device size (the host ring's two columns and the two staging
@@ -75,7 +75,7 @@ module trc_rccsd_ledger
       integer :: n = 0                  !! how many items
       integer(int64) :: total = 0       !! the sum of the items the UPDATE allocates (not the `early` ones)
       integer(int64) :: late = 0        !! the sum of the `late` items: the least the DIIS history takes on the device
-      integer(int64) :: early = 0       !! the sum of the items the integral build allocated before it (`ints ovov`, `ints oovv`)
+      integer(int64) :: early = 0       !! the sum of the items the integral build made before it (`ints ovov`, `oovv`, `ooov`)
       integer(int64) :: tile_bytes = 0  !! of `total`, the dressed tile and the visiting panel (`ls ctile`, `ls panel`): the
                                         !! only items a free-memory bound (`tile_cap_bytes` of the ladder options) shrinks
       integer :: c_tile = 0             !! the owned ladder's plan: rows c per tile
@@ -121,6 +121,7 @@ contains
       if (spec%ints_own) then
          call add_item(led, "ints ovov", o2*v*nc, early=.true.)
          call add_item(led, "ints oovv", o2*v*nc, early=.true.)
+         call add_item(led, "ints ooov", o3*nc, early=.true.)
       end if
       call add_item(led, "scr lov", o2*v*nc)
       call add_item(led, "scr part", 2_int64*nov)
