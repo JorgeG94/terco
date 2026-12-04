@@ -288,6 +288,7 @@ module trc_rccsd_update
 
    public :: trc_rccsd_update_t, rccsd_update_t1_flops, rccsd_update_t2_flops, rccsd_update_ring_flops
    public :: rccsd_update_t1_part_flops, rccsd_update_t1_partial, rccsd_update_denominator_t2
+   public :: rccsd_update_t1_small_own, rccsd_update_t1_small_whole
 
    type :: trc_rccsd_update_t
       !! Everything one amplitude update needs besides the integrals and the amplitudes
@@ -2141,7 +2142,9 @@ contains
       !!   - the tau term of Woooo over its virtuals d (the first rank on its base, in `w%woooo`; a follower from zero, in
       !!     its buffer `wbuf`),
       !!   - the T1 terms (kd|ac) tau over its d (the partial Y contracted at once with b_vv) and lam tau over its a, into
-      !!     `t1new` (the first rank on the small terms of its Foo, Fvv, Fov, which it computes here; the others from zero),
+      !!     `t1new` (the first rank on the small terms of its Foo, Fvv, Fov, which it computes here; the others from zero. In the
+   !!     slab form every rank computes the small terms of its OWN virtuals a, from last-index columns a of t2, ovov and oovv, and
+   !!     the first rank no more than the others),
       !!   - the Y of the ladder's t1 t1 correction over its d (`rccsd_ladder_y_part`),
       !! then ONE allreduce of the three (o^4, o^4, o v doubles). Every rank leaves holding the whole Woooo and Y and the
       !! whole sum of the T1 terms (before the denominators, which the first rank applies); `ls%y_given` is set.
@@ -2186,7 +2189,12 @@ contains
       ! T1
       call rccsd_steps_open(stab, la, RCCSD_ST_T1, tc)
       if (ok) then
-         if (this%lead) then
+         if (this%slab_t2) then
+            ! the slab form: the small T1 lines of this rank's own virtuals a only, read through the pair symmetry from the
+            ! last-index columns a of t2, ovov and oovv (`t1_small_own_item`); the others are zero here and the allreduce below
+            ! adds the ranks' disjoint columns. A rank without columns adds none
+            call rccsd_update_t1_small_own(ints, amps, this%inter, this%slab, t1new)
+         else if (this%lead) then
             call kernel_t1_small(no, nv, amps%t1, amps%t2, this%inter%fvv, this%inter%foo, this%inter%fov, ints%ovov, &
                                  ints%oovv, t1new)
          else
@@ -2238,6 +2246,35 @@ contains
       end if
    end subroutine front_terms
 
+   subroutine rccsd_update_t1_small_own(ints, amps, inter, sl, t1n)
+      !! OVERWRITES t1n(i,a) with the four small T1 lines of the module header for the virtuals a of the slab `sl` and zero for
+      !! every other a, from `amps` (t1, t2), `inter` (Foo, Fvv, Fov, the sums over the ranks) and the integrals' ovov and oovv,
+      !! reading t2, ovov and oovv only in their last-index columns a (the slab's own; the pair symmetry of oovv:
+      !! `t1_small_own_item`). The ranks' results are disjoint, so their sum is `rccsd_update_t1_small_whole`'s. All arrays are on
+      !! the device; a slab without columns gives zeros.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(in) :: inter
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(inout) :: t1n(*)
+
+      call kernel_zero(ints%no*ints%nv, t1n)
+      if (sl%ncol <= 0) return
+      call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, amps%t1, amps%t2, inter%fvv, &
+                               inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+   end subroutine rccsd_update_t1_small_own
+
+   subroutine rccsd_update_t1_small_whole(ints, amps, inter, t1n)
+      !! OVERWRITES t1n(i,a) with the four small T1 lines of the module header for every a, reading the whole of t2, ovov and
+      !! oovv (the one-rank path's, and the reference of `rccsd_update_t1_small_own`). On the device
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_inter_t), intent(in) :: inter
+      real(dp), intent(inout) :: t1n(*)
+
+      call kernel_t1_small(ints%no, ints%nv, amps%t1, amps%t2, inter%fvv, inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+   end subroutine rccsd_update_t1_small_whole
+
    subroutine rccsd_update_t1_partial(this, ints, t1new, la)
       !! ADDS to t1new(i,a) this rank's part of the two tau terms of the T1 equation (module header), over its virtuals:
       !!   sum_kcd [2 (kd|ac) - (kc|ad)] tau(i,k,c,d) on its d: Y((i,c),P) = sum_(k,d) y((i,c),(k,d)) b_ov((k,d),P), one GEMM
@@ -2284,8 +2321,8 @@ contains
          end do
          call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
       end if
-      call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%tau, &
-                            this%scr%pack1)
+      call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, allocated(this%vv_rows), &
+                            this%inter%tau, this%scr%pack1)
       do k = 1, nrun
          call la%gemm("T", "N", no, vcount(k), no*no*nv, -1.0_dp, this%lamp, no*no*nv, &
                       this%scr%pack1(1 + no*no*nv*col0(k)), no*no*nv, 1.0_dp, t1new(1 + no*(vfirst(k) - 1)), no)
@@ -2399,7 +2436,7 @@ contains
       call la%gemm("N", "N", nov, naux, nov, 1.0_dp, this%ws%b1, nov, ints%b_ov, nov, 0.0_dp, this%scr%n1p, nov)
       call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, newamps%t1, no)
       ! - lam(k,i,l,c) tau(k,l,a,c)
-      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, this%inter%tau, this%ws%b2)
+      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., this%inter%tau, this%ws%b2)
       call la%gemm("T", "N", no, nv, no*no*nv, -1.0_dp, this%lamp, no*no*nv, this%ws%b2, no*no*nv, 1.0_dp, &
                    newamps%t1, no)
       call kernel_denominator_t1(no, nv, ints%eps_o, ints%eps_v, newamps%t1)
@@ -2561,6 +2598,21 @@ contains
       end do
    end subroutine kernel_t1_small
 
+   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
+      !! t1n(i,a) of `kernel_t1_small` for the virtuals a of the slab's columns (f1, c1, f2: its first block's first virtual and
+      !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column))
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      real(dp), intent(inout) :: t1n(no*nv)
+      integer :: t
+
+      do concurrent(t=1:no*ncol)
+         t1n(t1_small_own_dst(TRC_DC_INDEX(t), no, f1, c1, f2)) = &
+            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv)
+      end do
+   end subroutine kernel_t1_small_own
+
    subroutine kernel_pack_ycomb(no, nv, ncol, f1, c1, f2, tau, y)
       !! y(i,c,k,dl) = 2 tau(i,k,c,d) - tau(i,k,d,c), d the virtual of the slab's column dl (f1, c1, f2: its first block's
       !! first virtual and width, its second block's first virtual)
@@ -2587,15 +2639,17 @@ contains
       end do
    end subroutine kernel_pack_ycomb_rows
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, tau, taur)
-      !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, tau, taur)
+      !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al. `own_slab` (tau has the pair symmetry: the slab
+      !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      logical, intent(in) :: own_slab
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp), intent(out) :: taur(no*no*nv*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*nv*ncol)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -2832,6 +2886,57 @@ contains
       end do
    end function t1_small_item
 
+   pure function t1_small_own_dst(t, no, f1, c1, f2) result(p)
+      !! Position in t1n(i,a) of the element at position t of (no, ncol) = (i, al), a the virtual of the column al
+      !$acc routine seq
+      integer, intent(in) :: t, no, f1, c1, f2
+      integer :: p
+      integer :: i, al
+
+      i = mod(t - 1, no) + 1
+      al = (t - 1)/no + 1
+      p = i + no*(slab_virtual(al, f1, c1, f2) - 1)
+   end function t1_small_own_dst
+
+   pure function t1_small_own_item(t, no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
+      !! `t1_small_item` at (i,a), a the virtual of the column al, position t of (no, ncol), with every read of t2, ovov and
+      !! oovv in a LAST-index column a (the slab's own): the pair symmetries t2(i,k,c,a) is read as is, and
+      !!   oovv(k,i,a,c) = oovv(k,i,c,a)   ((ki|ac) = (ki|ca), the two virtuals of b_vv are symmetric)
+      !! The t2 reads of `t1_small_item` were t2(k,i,c,a) and t2(i,k,c,a) (last slot a already) and ovov(k,c,i,a) (last slot a):
+      !! only oovv's third slot changes. Equal to `t1_small_item` up to the rounding of the pair symmetry of oovv
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, f1, c1, f2
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      real(dp) :: v
+      integer :: i, a, c, k, al
+
+      i = mod(t - 1, no) + 1
+      al = (t - 1)/no + 1
+      a = slab_virtual(al, f1, c1, f2)
+      v = 0.0_dp
+      ! 'ac,ic->ia' and '-ki,ka->ia'
+      do c = 1, nv
+         v = v + fvv(a, c)*t1(i, c)
+      end do
+      do k = 1, no
+         v = v - foo(k, i)*t1(k, a)
+      end do
+      ! '2 kc,kica->ia', '-kc,ikca->ia', 'kc,ic,ka->ia'
+      do c = 1, nv
+         do k = 1, no
+            v = v + fov(k, c)*(2.0_dp*t2(k, i, c, a) - t2(i, k, c, a)) + fov(k, c)*t1(i, c)*t1(k, a)
+         end do
+      end do
+      ! '2 kcai,kc->ia' with (kc|ai) = ovov(k,c,i,a); '-kiac,kc->ia' with oovv(k,i,a,c) read at (k,i,c,a)
+      do c = 1, nv
+         do k = 1, no
+            v = v + (2.0_dp*ovov(k, c, i, a) - oovv(k, i, c, a))*t1(k, c)
+         end do
+      end do
+   end function t1_small_own_item
+
    pure function slab_virtual(dl, f1, c1, f2) result(d)
       !! The virtual of column dl of a slab: the first block's f1 .. f1 + c1 - 1, then the second's from f2
       !$acc routine seq
@@ -2860,7 +2965,9 @@ contains
    end function ycomb_item
 
    pure function ycomb_rows_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
-      !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, ncol, no, nv)
+      !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, ncol, no, nv), both read in a LAST-index column c (the
+      !! slab's own): tau(i,k,c,d) = tau(k,i,d,c), the pair symmetry of tau (the slab form has it: t2 is pair-exact and
+      !! tau(i,k,c,d) - t2(i,k,c,d) = t1(i,c) t1(k,d) is symmetric to the bit)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
@@ -2870,21 +2977,26 @@ contains
 
       call split4(t, no, ncol, no, i, cl, k, d)
       c = slab_virtual(cl, f1, c1, f2)
-      v = 2.0_dp*tau(i, k, c, d) - tau(i, k, d, c)
+      v = 2.0_dp*tau(k, i, d, c) - tau(i, k, d, c)
    end function ycomb_rows_item
 
-   pure function taur_item(t, no, nv, f1, c1, f2, tau) result(v)
-      !! taur(k,l,c,al) = tau(k,l,a,c), position t of (no, no, nv, ncol)
+   pure function taur_item(t, no, nv, f1, c1, f2, own_slab, tau) result(v)
+      !! taur(k,l,c,al) = tau(k,l,a,c), position t of (no, no, nv, ncol); with `own_slab` the pair-symmetric twin tau(l,k,c,a)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
+      logical, intent(in) :: own_slab
       real(dp), intent(in) :: tau(no, no, nv, nv)
       real(dp) :: v
       integer :: k, l, c, al, a
 
       call split4(t, no, no, nv, k, l, c, al)
       a = slab_virtual(al, f1, c1, f2)
-      v = tau(k, l, a, c)
+      if (own_slab) then
+         v = tau(l, k, c, a)
+      else
+         v = tau(k, l, a, c)
+      end if
    end function taur_item
 
    pure function base_item(t, no, nv, ovov) result(v)

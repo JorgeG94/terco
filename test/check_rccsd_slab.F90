@@ -14,6 +14,9 @@ module check_rccsd_slab_suite
    !!   2 the denominator is symmetric to the bit under (i,a) <-> (j,b), which the old order ((e_i + e_j) - e_a) - e_b is
    !!     not for every input
    !!   3 `rccsd_slab_step` and `rccsd_slab_step_max`: the step of a slab against the whole old t2, and its maximum, against loops
+   !!   4 the OWN-SLAB READERS (item C2 of the large-scale plan): `rccsd_update_t1_small_own` summed over the ranks, with t2,
+   !!     ovov and oovv overwritten by 1e30 outside the rank's last-index columns, against the whole
+   !!     `rccsd_update_t1_small_whole`
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -23,13 +26,14 @@ module check_rccsd_slab_suite
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_axpy, rccsd_slab_step, &
                              rccsd_slab_step_max, rccsd_slab_denominator
-   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_denominator_t2
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_denominator_t2, rccsd_update_t1_small_own, &
+                               rccsd_update_t1_small_whole
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
    private
@@ -52,7 +56,8 @@ contains
       testsuite = [ &
                   new_unittest("the denominator is pair-symmetric to the bit", test_denominator), &
                   new_unittest("S of the moved terms, summed over ranks, is the whole update's t2, pair-exact", test_slab_update), &
-                  new_unittest("the step of a slab and its maximum", test_step) &
+                  new_unittest("the step of a slab and its maximum", test_step), &
+                  new_unittest("the small T1 terms of a rank's own virtuals sum to the whole", test_t1_small) &
                   ]
    end subroutine collect_check_rccsd_slab
 
@@ -334,6 +339,17 @@ contains
       call ints%release()
    end subroutine test_slab_update
 
+   subroutine poison_columns(sl, x)
+      !! x(:,:,:,b) = 1e30 for every b outside the slab (the last index of the array)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(inout) :: x(:, :, :, :)
+      integer :: b
+
+      do b = 1, size(x, 4)
+         if (sl%local(b) == 0) x(:, :, :, b) = 1.0e30_dp
+      end do
+   end subroutine poison_columns
+
    subroutine test_step(error)
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ints_t) :: ints
@@ -389,6 +405,71 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_step
+
+   subroutine test_t1_small(error)
+      !! `rccsd_update_t1_small_own` of every rank, on t2, ovov and oovv with 1e30 outside the rank's last-index columns, summed
+      !! over the ranks, against `rccsd_update_t1_small_whole` on the true arrays. fvv, foo, fov are random
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_inter_t) :: inter
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: whole(:), part(:), total(:)
+      real(dp), allocatable :: ovov0(:, :, :, :), oovv0(:, :, :, :), t20(:, :, :, :)
+      real(dp) :: gap, scale
+      integer :: ik, k, r, no, nv
+      logical :: ok
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      allocate (whole(no*nv), part(no*nv), total(no*nv))
+      call inter%init(no, nv)
+      call random_number(inter%fvv)
+      call random_number(inter%foo)
+      call random_number(inter%fov)
+      inter%fvv = inter%fvv - 0.5_dp
+      inter%foo = inter%foo - 0.5_dp
+      inter%fov = inter%fov - 0.5_dp
+      !$acc update device(inter%fvv, inter%foo, inter%fov)
+      !$acc enter data create(whole, part)
+      call rccsd_update_t1_small_whole(ints, amps, inter, whole)
+      !$acc update self(whole)
+      scale = maxval(abs(whole))
+      ovov0 = ints%ovov
+      oovv0 = ints%oovv
+      t20 = amps%t2
+      gap = 0.0_dp
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         total = 0.0_dp
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            call poison_columns(sl, ints%ovov)
+            call poison_columns(sl, ints%oovv)
+            call poison_columns(sl, amps%t2)
+            !$acc update device(ints%ovov, ints%oovv, amps%t2)
+            call rccsd_update_t1_small_own(ints, amps, inter, sl, part)
+            !$acc update self(part)
+            ints%ovov = ovov0
+            ints%oovv = oovv0
+            amps%t2 = t20
+            !$acc update device(ints%ovov, ints%oovv, amps%t2)
+            total = total + part
+         end do
+         gap = max(gap, maxval(abs(total - whole)))
+      end do
+      !$acc exit data delete(whole, part)
+      call inter%release()
+      call check(error, scale > 1.0e-2_dp .and. gap < TOL, "the small T1 terms of the ranks' own virtuals, from the own "// &
+                 "columns alone, summed, against the whole: "//to_string(gap, "es9.2")//" (largest element "// &
+                 to_string(scale, "es9.2")//")")
+      call amps%release()
+      call ints%release()
+   end subroutine test_t1_small
 
 end module check_rccsd_slab_suite
 
