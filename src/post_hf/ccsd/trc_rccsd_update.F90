@@ -779,7 +779,8 @@ contains
 
    subroutine rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
       !! Which work arrays of the ring rows (`slab_window`) a rank must own, and their sizes: f1 (`nf1`) lives in scr%n1p and p2
-      !! (`np2`) in scr%n1, which are sized to hold them (`rccsd_w_slab_scratch_sizes`), so none is owned; da and xa (`nr` each) are the two slabs of lad%h. The
+      !! (`np2`) in scr%n1, which are sized to hold them (`rccsd_w_slab_scratch_sizes`), so none is owned;
+      !! da and xa (`nr` each) are the two slabs of lad%h. The
       !! others are allocations of their own (`alloc_rows_own`). r and w1 are scr%pack1 (a slab), p1 is scr%lq (a follower, or
       !! the first rank of the slab form). Nothing for a rank without columns.
       class(trc_rccsd_update_t), intent(in) :: this

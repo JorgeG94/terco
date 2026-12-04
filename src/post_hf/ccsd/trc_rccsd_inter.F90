@@ -1158,7 +1158,8 @@ contains
       !!   part(a,c) += - sum_(k,P) N1(k,a;P) b_ov(k,c;P)                  (the exchange term, for the rows a of the slab)
       !! so each (a,c) is formed by exactly one rank in each term. N1 for the slab's a is made here directly in the
       !! (k,P,a) order the GEMM wants, and b_ov permuted to (k,P,c): both, u and the partial are transients of this call
-      !! (o ncol naux + o naux cw + naux + v^2 doubles, cw the columns c of a chunk of b_ov, `lvv_chunk`), mapped and unmapped inside it on every path. A refusal (the sizes, no
+      !! (o ncol naux + o naux cw + naux + v^2 doubles, cw the columns c of a chunk of b_ov, `lvv_chunk`),
+      !! mapped and unmapped inside it on every path. A refusal (the sizes, no
       !! room on the device) is in `scr%status` and `part` is zero. A slab without columns gives zeros.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps

@@ -1157,33 +1157,33 @@ contains
          ! G(l,c;k,dd) = (lc|kd), d = d0 + dd - 1: the rows (k,d) of b_ov of the batch are contiguous
          call la%gemm("N", "T", nov, no*nb, naux, 1.0_dp, ints%b_ov, nov, ints%b_ov(1 + no*(d0 - 1), 1), nov, 0.0_dp, wk%p1, nov)
          call kernel_perm_panel(no, nv, nb, 1.0_dp, wk%p1, wk%f1(1 + nz))
-         call pack_b_batch(amps, sl, .true., d0, nb, no, nv, na, wk%p2)
+         call pack_b_batch(amps, sl, .true., d0, nb, wk%p2)
          call la%gemm("T", "T", na*no, nov, no*nb, -1.0_dp, wk%p2, no*nb, wk%f1(1 + nz), nov, 1.0_dp, da, na*no)
          beta = merge(0.0_dp, 1.0_dp, d0 == 1)
          call la%gemm("T", "N", naux, na*no, no*nb, 1.0_dp, ints%b_ov(1 + no*(d0 - 1), 1), nov, wk%p2, no*nb, beta, &
                       wk%f1, naux)
-         call pack_b_batch(amps, sl, .false., d0, nb, no, nv, na, wk%p2)
+         call pack_b_batch(amps, sl, .false., d0, nb, wk%p2)
          call la%gemm("T", "T", na*no, nov, no*nb, 1.0_dp, wk%p2, no*nb, wk%f1(1 + nz), nov, 1.0_dp, xa, na*no)
       end do
       call la%gemm("T", "T", na*no, nov, naux, 2.0_dp, wk%f1, naux, ints%b_ov, nov, 1.0_dp, da, na*no)
 
    end subroutine amplitude_rows
 
-   subroutine pack_b_batch(amps, sl, ring, d0, nb, no, nv, na, b)
-      !! b(l,dd,al,i) of the batch d0 .. d0 + nb - 1 (`kernel_pack_b_rows`): b1 for `ring`, else b3, from the rank's own columns of
-      !! t2 on the slab route (`t2own`), else from the whole t2
+   subroutine pack_b_batch(amps, sl, ring, d0, nb, b)
+      !! b(l,dd,al,i) of the batch d0 .. d0 + nb - 1 (`kernel_pack_b_rows`, o nb na o doubles): b1 for `ring`, else b3, from the
+      !! rank's own columns of t2 on the slab route (`t2own`), else from the whole t2
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
       logical, intent(in) :: ring
-      integer, intent(in) :: d0, nb, no, nv, na
-      real(dp), intent(inout) :: b(no*nb*no*na)
+      integer, intent(in) :: d0, nb
+      real(dp), intent(inout) :: b(*)
 
       if (allocated(amps%t2own)) then
-         call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, size(amps%t2own, 4), &
-                                 amps%t1, amps%t2own, b)
+         call kernel_pack_b_rows(amps%no, amps%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, &
+                                 size(amps%t2own, 4), amps%t1, amps%t2own, b)
       else
-         call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, size(amps%t2, 4), &
-                                 amps%t1, amps%t2, b)
+         call kernel_pack_b_rows(amps%no, amps%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, &
+                                 size(amps%t2, 4), amps%t1, amps%t2, b)
       end if
    end subroutine pack_b_batch
 
