@@ -26,6 +26,18 @@ the same history. This file adds the debugging side.
   module and take explicit-shape dummies.** Cross-module device calls and
   assumed-shape dummies are measured slowdowns, and cross-module calls do
   not inline.
+- **No assumed-size dummy in a routine that contains a `do concurrent`.**
+  With `arr(n1,n2,*)` or `arr(*)` nvfortran (26.9, `mem:separate`) sizes
+  the loop's implicit data clause with extent 1 in the `*` dimension
+  (`NVCOMPILER_ACC_DEBUG=1`: `size=..x1 ... inexact+implicit`). A
+  non-empty actual hides it. A zero-size actual (an empty slab) makes the
+  range run into the next host allocation: the runtime copies
+  out-of-bounds host memory and, at region exit, decrements a
+  neighbour's entry: `Negative static present counter for '<another
+  array>'`. Pass the true extent (`size(actual, 4)`) and declare an
+  explicit shape. Item routines called inside the loop may keep
+  assumed-size dummies: they create no data clause. Test each kernel
+  with an empty block on the device; the CPU build cannot show this.
 - **No CUDA Fortran and no streams.** Fill the GPU from inside one kernel.
 
 ## Data lifetime
