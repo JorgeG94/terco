@@ -217,7 +217,7 @@ command line, in the input file and in the output, says RI-CCSD.
 | `--cc-ladder` | how `--riccsd` forms the particle ladder: auto (by operation count), assembled or direct; the energy does not depend on it (auto); over several ranks only auto (the half form) is accepted |
 | `--cc-vv-stream` | whether `--riccsd` streams the fitted (vv\|P) from the host to the device in tiles for the particle ladder: auto (when (vv\|P) is more than a quarter of the free device memory), on or off; on needs the half ladder form (an explicit assembled or direct one is refused) and also makes the vtile (T) stream (vv|P) from the host instead of reading it on the device, off makes it read it on the device; the environment variable `TERCO_RCCSD_VV_STREAM` stands in for auto (`on` only: it forces the streaming of the vtile (T) too); the energy does not depend on it |
 | `--cc-vv-shared` | whether `--riccsd` keeps ONE host copy of the streamed (vv\|P) per node, in an MPI shared-memory window mapped by the ranks of the node, instead of a private copy on every rank (8 v^2 naux bytes each): auto (when the stream is on and some node has more than one rank), on (needs the stream on and a communicator) or off; auto shares it only where (vv\|P) does not fit on the device (a (vv\|P) that fits is private and mapped before the setups, as without the option), over several ranks of a node; the ranks of a node build it together and deal the work over themselves, and the device (T) copies it out into a private array per rank after a check of the host memory (refused, naming the bytes, where the node cannot hold the copies); Open MPI backs the window with a file in the node's /dev/shm, which must hold 8 v^2 naux bytes (not checked: an allocation the node cannot satisfy ends the run); on without the stream, or without a communicator, keeps a private copy and says so (only an explicit on with the stream explicitly off is refused); the environment variable `TERCO_RCCSD_VV_SHARED` stands in for auto; the energy does not depend on it |
-| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there), ijk (the device routine over occupied triples, the default in a GPU build) or vtile (the device routine over occupied triples in tiles of virtuals: no array of `v^3`, its device memory is set by the tile width; over several ranks the tiles are dealt to the ranks; where (vv|P) is not on the device, or is in the shared host window, it streams it from the host); the energy does not depend on it (auto) |
+| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there), ijk (the device routine over occupied triples, the default in a GPU build) or vtile (the device routine over occupied triples in tiles of virtuals: no array of `v^3`, its device memory is set by the tile width; over several ranks the tiles are dealt to the ranks; where (vv|P) is not on the device, or is in the shared host window, it streams it from the host) or vblock (the device routine over blocks of three virtual tiles and blocks of occupied orbitals: its device memory is set by the tile width `m` and the block width `bo` alone, nothing by the number of ranks, planned as the largest pair the free device memory holds; its units are dealt over the ranks; with `TERCO_RCCSD_T_STORE=on` it reads t2 from the node's amplitude store; for systems where ijk does not fit, and the routine `auto` will pick for them once it is the default there; `auto` still picks ijk); the energy does not depend on it (auto) |
 | `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below) |
 
 `--aux`, `--frozen` and `--aux-block` (above) apply to `--riccsd` and
@@ -330,9 +330,9 @@ with the reason, on every rank before any integral is built. The (T) energy is
 the same on every rank. Output (tables, summary, JSON) comes from the first rank,
 and with `--logger verbose` the (T) step lists each rank's triples and seconds.
 
-Only the ijk and vtile (T) routines share the work. `--cc-triples auto` picks it whenever
+Only the ijk, vtile and vblock (T) routines share the work. `--cc-triples auto` picks it whenever
 there is more than one rank, in a host build too; an explicit `reference` or
-`tiled` is refused over several ranks, before any work (`vtile` shares the work too: its tiles of virtuals are dealt to the ranks). A failure on one rank (an
+`tiled` is refused over several ranks, before any work (`vtile` and `vblock` share the work too: their tiles of virtuals, or units of tile triples, are dealt to the ranks). A failure on one rank (an
 allocation, a refused setting) stops all ranks with the reason of the
 lowest-numbered rank that met it; it does not leave the others waiting.
 
@@ -403,6 +403,14 @@ v 130, naux 630)**. The (T) step adds, by routine:
   of `v^3`. `--cc-triples-budget` is the whole of it; unset, the largest `m` that fits 80 % of the free
   device memory (at least 2 GiB short of all of it; 16 GiB on the host) is taken. For o 24, v 1002, naux 1968
   that is 17.1 GB at `m = 1` and 28.5 GB at `m = 2`, against 66.6 GB for ijk.
+- vblock: the device memory depends on the tile width `m` and the occupied block `bo` only, and on no
+  number of ranks: `o^2 v m + 3 (v + o) m o^2 + 3 v m naux + 6 o m^2 (v + o) + o v m^2 + 3 o m naux + 9 o^2 m^2 +
+  36 bo^3 m^3 + m^2 bo^3` doubles (`o^3 m` more on the store route), no array of `v^3`, `o^2 v^2` or `v^2 naux`.
+  The planner takes the largest pair that fits 80 % of the free device memory (at least 2 GiB short of all of
+  it) and maximises `min(m, 64)^2 min(bo, 16)`, because its product GEMMs run at a rate that grows with both
+  (V100, o 42, v 1590, naux 3328: 0.74 TFLOP/s at `m, bo` = 16, 4; 2.47 at 24, 4; 3.08 at 32, 4; 5.97 at 32, 8; 7.1 for a
+  large square DGEMM). That system takes 4.6 GB at 16, 4, 16.0 GB at 32, 8 and 36.1 GB at 48, 8.
+  `--cc-triples-budget` is the whole plan and replaces the share of the free memory.
 - reference (host only): no tile; it holds the host copy of the `(ia|bc)` block.
 
 In a GPU build the host keeps a copy of the same arrays; in a host (CPU) build this
@@ -412,15 +420,21 @@ One measured data point (adenine, cc-pVDZ with cc-pVDZ-RIFIT, frozen core: 25
 active occupied, 130 virtual, 630 auxiliary functions; one V100, untuned): 0.43
 s per RI-CCSD iteration, 15 iterations, 13.3 s for (T).
 
-The (T) step has four routines. The ijk one (`--cc-triples ijk`) is the device routine over
-occupied triples, the default in a GPU build and the only one that shares the work over ranks; it also
-runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
+The (T) step has five routines. The ijk one (`--cc-triples ijk`) is the device routine over
+occupied triples, the default in a GPU build; it, the vtile one and the vblock one share the work over ranks;
+it also runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
 the host, more slowly there. `--cc-triples-budget` sizes the tile of either (their triples differ in
 size, see the option). The reference one runs on the host from the host copies and has no budget; a
 GPU build can be forced to it with `--cc-triples reference` to cross-check. The vtile one
 (`--cc-triples vtile`) is the ijk routine's quantity computed in tiles of the smallest virtual index, so
 that its memory is set by the tile width and not by `v^3`; it costs 2.1 times the flops of ijk at (H2O)12 cc-pVDZ (see its module header), shares
-its tiles over ranks, reads (vv|P) on the device when it is there and otherwise (or with `--cc-vv-stream on`) streams it from the host copy or the node's shared window, and is never chosen by `auto`.
+its tiles over ranks, reads (vv|P) on the device when it is there and otherwise (or with `--cc-vv-stream on`) streams it from the host copy or the node's shared window, and is never chosen by `auto`. The vblock one (`--cc-triples vblock`) computes the same quantity in
+units of three virtual tiles and blocks of occupied orbitals: its device memory is a function of the two widths
+(planned from the free device memory, see above) and of nothing else, it shares its units over ranks, takes (vv|P) from the
+device when it is mapped and otherwise from the host array or the node's shared window, and with
+`TERCO_RCCSD_T_STORE=on` reads t2 from the node's amplitude store (refused when the amplitudes are not
+pair-symmetric). It is the routine for systems where ijk does not fit and will become the default for them; `auto` still
+picks ijk.
 By default (`--cc-triples auto`) a host (CPU) build uses the reference routine, except over several ranks.
 
 The coupled-cluster work is mostly matrix products, so link a

@@ -26,5 +26,6 @@ target_sources(
           trc_rccsd_triples_dev.F90   # RI-CCSD(T): the (T) correction on the device, tiled gemms and one energy kernel
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
           trc_rccsd_triples_vtile.F90 # RI-CCSD(T): the (T) correction on the device in tiles of virtuals, no nv^3 array
+          trc_rccsd_triples_vblock.F90 # RI-CCSD(T): the (T) correction on the device in blocks of three virtual tiles
           trc_rccsd_triples.F90       # RI-CCSD(T): the (T) correction, host reference (Rendell-Lee-Komornicki)
 )

@@ -326,6 +326,12 @@ module trc_rccsd_driver
       real(dp) :: e_ccsd_t = 0.0_dp       !! e_ccsd + e_t, the CCSD(T) correlation energy; set with e_t
       real(dp) :: seconds_triples = 0.0_dp  !! host wall seconds of the (T), set with e_t
       integer(int64) :: t2_store_bytes = 0_int64  !! host bytes per node of the amplitude store the last (T) built (0: none)
+      integer :: triples_tile = 0   !! vblock (T): the tile width every rank ran (the minimum over ranks); 0 unless it ran
+      integer :: triples_block = 0  !! vblock (T): the occupied block every rank ran (minimum for that tile); 0 unless it ran
+      integer :: triples_units = 0  !! vblock (T): the units this rank's part ran (all on one rank); 0 unless it ran
+      integer(int64) :: triples_free_bytes = -1_int64  !! vblock (T): the free device bytes this rank planned with; -1 unless it ran
+      !! The four are reset by every `rccsd_triples_finish` and set only when the vblock (T) succeeded on every rank: a
+      !! refusal, a run that failed on any rank or another routine leaves 0 (-1 for the bytes)
       character(len=MESSAGE_LEN) :: message = ""
    end type trc_rccsd_result_t
 

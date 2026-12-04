@@ -324,6 +324,12 @@ terco_add_check(check_rccsd_triples_vtile check_rccsd_triples_vtile.F90 NEEDS_BA
 target_link_libraries(check_rccsd_triples_vtile PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_triples_vtile PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The (T) by blocks of three virtual tiles (src/post_hf/ccsd/trc_rccsd_triples_vblock.F90): units, kinds, deal and plan bytes,
+# then the packs, slices and E(T) against the host reference, the occupied-driven routine and pyscf. Same SKIP guard.
+terco_add_check(check_rccsd_triples_vblock check_rccsd_triples_vblock.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_triples_vblock PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_vblock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The store-fed route of the occupied-driven (T) (src/post_hf/ccsd/trc_rccsd_triples_ijk.F90) against the resident one, with t2
 # and ints%ovov poisoned and no tvb or tvb2. Not on any .ref `# files:` line. Same SKIP guard.
 terco_add_check(check_rccsd_triples_ijk_store check_rccsd_triples_ijk_store.F90 NEEDS_BASIS)

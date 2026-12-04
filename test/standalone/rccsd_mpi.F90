@@ -80,14 +80,18 @@ module rccsd_mpi_cases
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
-   use trc_device_memory, only: device_memory_set_cap
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_device_memory, only: device_memory_set_cap, device_memory_set_fit_cap, device_memory_free_bytes
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_peak_bytes
+   use trc_rccsd_vvtile, only: rccsd_vvtile_rows
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_MULTI_STEP_NAME
    use trc_rccsd_dist, only: rccsd_dist_amps
    use trc_rccsd_mpi, only: rccsd_mpi_sum, rccsd_mpi_agree_text, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
-                                RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_VTILE
+                                RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_VTILE, RCCSD_TRIPLES_DEVICE_VBLOCK
+   use trc_rccsd_triples_vblock, only: rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_bytes, &
+                                       rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_plan_widths, &
+                                       rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_budget, trc_rccsd_triples_vblock_options_t
    use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_run, trc_rccsd_triples_vtile_stats_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
@@ -332,6 +336,177 @@ contains
       call state%release()
    end subroutine run_over_ranks
 
+   subroutine vblock_case(comm, label, bas, aux, pl, cmo, eps, opts, la, single, ok)
+      !! The vblock (T) over the ranks (trc_rccsd_triples_vblock, RANKS) on one converged solve: with the widths forced it equals
+      !! the one-part routine on this rank with the same widths (bitwise on the host: the unit vectors have one non-zero term
+      !! per entry, summed in canonical order), and the single-rank E(T) to the (T) tolerance; the planned widths too; the store
+      !! route gives the same energy and takes t2 and the oo blocks off the device, a resident (T) after it maps them back; the
+      !! last rank's device holds a narrower tile, which every rank then uses (a rank-local tile loses or doubles units); a
+      !! tile as wide as the virtual space leaves every rank but the first without a unit. Prints one line per property
+      type(comm_t), intent(in) :: comm
+      character(len=*), intent(in) :: label
+      type(trc_basis_t), intent(in) :: bas, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in) :: cmo(:, :), eps(:)
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: single(4)
+      logical, intent(inout) :: ok
+
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: vt, st
+      type(trc_rccsd_triples_vblock_options_t) :: one
+      type(error_t) :: status, status_one
+      real(dp) :: e_ranks, e_one, e_store
+      integer :: rank, nranks, no, nv, m_last, bo_last, m_q, bo_q, q, m_agreed, bo_agreed
+      real(dp), allocatable :: planned_free(:)
+      logical :: good, bitwise, off_good, back_good, any_error
+
+      rank = comm%rank()
+      nranks = comm%size()
+      call trc_rccsd_solve(bas, aux, pl, cmo, eps, opts, la, state)
+      no = state%ints%no
+      nv = state%ints%nv
+      vt%use_device = .true.
+      vt%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      vt%comm = comm
+      vt%has_comm = .true.
+      vt%verbose = .true.
+      ! 1. forced widths: the ranks' E(T) is the one-part routine's with the same widths
+      vt%device%virtual_tile = 3
+      vt%device%occ_block = 2
+      call rccsd_triples_finish(state, status, vt)
+      e_ranks = state%result%e_t
+      one%virtual_tile = 3
+      one%occ_block = 2
+      call rccsd_triples_vblock_compute(state%ints, state%amps, e_one, status_one, one)
+#ifdef TRC_DEVICE
+      bitwise = abs(e_ranks - e_one) <= TOL_TRIPLES_SAME
+#else
+      bitwise = e_ranks == e_one
+#endif
+      good = all_ranks(comm, .not. status%has_error() .and. .not. status_one%has_error() .and. state%result%has_triples .and. &
+                       bitwise .and. abs(e_ranks - single(2)) <= TOL_TRIPLES_ONE_RANK .and. same_on_ranks(comm, e_ranks))
+      if (rank == 0) print "(a,i0,a,es9.2,a,l1)", "rccsd_mpi: "//label//"vblock (T) over ", nranks, " ranks, tiles of 3, blocks of 2: "// &
+         "|E(T) - the one-part value| ", abs(e_ranks - e_one), ", equal as required: ", good
+      if (status%has_error()) print "(a,i0,a)", "rccsd_mpi: rank ", rank, ": vblock (T) refused: "//status%get_message()
+      ok = ok .and. good
+      ! 2. the planned widths, no forced value
+      vt%device%virtual_tile = 0
+      vt%device%occ_block = 0
+      call rccsd_triples_finish(state, status, vt)
+      good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"vblock (T), planned widths: E(T) equals the single-rank value: ", good
+      ok = ok .and. good
+      ! 3. the store route: the same E(T); t2 and the oo blocks off the device; a resident (T) maps them back
+      st = vt
+      st%device%store_fed = .true.
+      st%device%virtual_tile = 3
+      st%device%occ_block = 2
+      call rccsd_triples_finish(state, status, st)
+      e_store = state%result%e_t
+      off_good = all_ranks(comm, .not. status%has_error() .and. .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped)
+      good = all_ranks(comm, .not. status%has_error() .and. abs(e_store - e_ranks) <= TOL_TRIPLES_ONE_RANK)
+      if (status%has_error()) print "(a,i0,a)", "rccsd_mpi: rank ", rank, ": vblock store (T) refused: "//status%get_message()
+      st%device%store_fed = .false.
+      call rccsd_triples_finish(state, status, st)
+      back_good = all_ranks(comm, .not. status%has_error() .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
+                            abs(state%result%e_t - e_ranks) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,3l2)", "rccsd_mpi: "//label//"vblock store route: E(T) equals the device-t2 run's, t2 and the oo "// &
+         "blocks off the device, a resident (T) maps them back: ", good, off_good, back_good
+      ok = ok .and. good .and. off_good .and. back_good
+      ! 4. the last rank's device holds a narrower tile: the minimum is agreed and no unit is lost
+      st%device%virtual_tile = 0
+      st%device%occ_block = 0
+      st%device%store_fed = .false.
+      st%device_free_cap = merge(2147483648_int64 + (rccsd_triples_vblock_plan_bytes(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_floor(nv), 1)*5_int64)/4_int64 + &
+                                 1_int64, 0_int64, rank == nranks - 1)
+      call rccsd_triples_finish(state, status, st)
+      good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"vblock (T), the last rank's device holds a narrow tile: the agreed "// &
+         "minimum width loses no unit, E(T) equals the single-rank value: ", good
+      ok = ok .and. good
+      ! the (m, bo) every rank ran are the minima of the ranks' own plans (m first, then bo for that m). Each rank's plan is
+      ! recomputed here from the free device bytes it planned with (`triples_free_bytes`, gathered over the ranks): the memory
+      ! after the run can differ from that at planning time on a real device. A one-part run at the agreed pair is bitwise the
+      ! ranks' E(T) on the host. A rank that kept its own block would report it (the unit lists depend on m alone, so the
+      ! energy does not show it)
+      allocate (planned_free(nranks))
+      planned_free = 0.0_dp
+      planned_free(rank + 1) = real(state%result%triples_free_bytes, dp)
+      call allreduce(comm, planned_free)
+      m_agreed = nv
+      bo_agreed = no
+      do q = 1, nranks
+         m_q = 0
+         bo_q = 0
+         call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, nint(planned_free(q), int64)), &
+                                               .false., m_q, bo_q, nranks)
+         m_agreed = min(m_agreed, m_q)
+         if (q == nranks) m_last = m_q
+      end do
+      do q = 1, nranks
+         m_q = m_agreed
+         bo_q = 0
+         call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, nint(planned_free(q), int64)), &
+                                               .false., m_q, bo_q, nranks)
+         bo_agreed = min(bo_agreed, bo_q)
+         if (q == nranks) bo_last = bo_q
+      end do
+      one%virtual_tile = m_agreed
+      one%occ_block = bo_agreed
+      call rccsd_triples_vblock_compute(state%ints, state%amps, e_one, status_one, one)
+#ifdef TRC_DEVICE
+      bitwise = abs(state%result%e_t - e_one) <= TOL_TRIPLES_SAME
+#else
+      bitwise = state%result%e_t == e_one
+#endif
+      good = all_ranks(comm, state%result%triples_tile == min(m_agreed, nv) .and. state%result%triples_block == min(bo_agreed, no) &
+                       .and. bitwise)
+      if (rank == 0) print "(a,2i4,a,2i4,a,l1)", "rccsd_mpi: "//label//"vblock (T), agreed (m, bo) ", m_agreed, bo_agreed, &
+         " (the last rank's own: ", m_last, bo_last, "), every rank ran it and E(T) is the one-part run's at it: ", good
+      ok = ok .and. good
+      st%device_free_cap = 0_int64
+      ! 5a. the last rank's device cannot hold even the smallest accepted plan: every rank refuses before it plans, tiles or maps
+      ! anything, the reason names the plan's bytes and each rank's free memory
+      st%device_free_cap = merge(2147483649_int64, 0_int64, rank == nranks - 1)
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, st)
+      good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "needs") > 0 .and. &
+                       (index(status%get_message(), "Lowest free") > 0 .and. index(status%get_message(), "--cc-triples-budget") > 0) .and. state%result%triples_units == 0 .and. &
+                       .not. state%result%has_triples)
+      if (rank == 0) print "(a,l1,a)", "rccsd_mpi: "//label//"vblock (T), one device below the smallest plan: every rank refuses: ", good, &
+         " ["//trim(status%get_message())//"]"
+      ok = ok .and. good
+      st%device_free_cap = 0_int64
+      ! 5. one rank's scratch refuses after its plan accepted it (the allocation test of `scratch_init` alone sees a device that
+      ! holds nothing: no other check reaches it): every rank refuses with that reason and none has run a unit. The units start
+      ! at a sentinel, so a rank that ran some, or one that never reset them, fails
+      if (rank == nranks - 1) call device_memory_set_fit_cap(1000_int64)
+      st%device%virtual_tile = 3
+      st%device%occ_block = 2
+      state%result%has_triples = .false.
+      state%result%triples_units = merge(-7, 0, nranks > 1)
+      call rccsd_triples_finish(state, status, st)
+      call device_memory_set_fit_cap(0_int64)
+      good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "of device memory and") > 0 .and. &
+                       state%result%triples_units == 0 .and. .not. state%result%has_triples)
+      if (rank == 0) print "(a,l1,a)", "rccsd_mpi: "//label//"vblock (T), one rank's scratch refuses: every rank refuses before it "// &
+         "runs a unit: ", good, " ["//trim(status%get_message())//"]"
+      ok = ok .and. good
+      st%device%virtual_tile = 0
+      st%device%occ_block = 0
+      ! 6. more ranks than units: one tile of the whole virtual space is one unit, so every rank but the first has none
+      st%device%virtual_tile = nv
+      call rccsd_triples_finish(state, status, st)
+      any_error = status%has_error()
+      good = all_ranks(comm, .not. any_error .and. abs(state%result%e_t - single(2)) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"vblock (T), one unit over the ranks (parts without units): E(T) "// &
+         "equals the single-rank value: ", good
+      ok = ok .and. good
+      call state%release()
+   end subroutine vblock_case
+
    subroutine success_case(comm, im, ok)
       !! Molecule `im`, no argument mode (program header); `ok` is the same on every rank
       type(comm_t), intent(in) :: comm
@@ -466,6 +641,11 @@ contains
                           topts, la, single, one_t1, one_t2, refs, good)
       topts%device_free_cap = 0_int64
       if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the vtile case with a smaller device on one rank"
+      ok = ok .and. good
+      ! the vblock (T), one more solve: the properties of `vblock_case`
+      good = .true.
+      call vblock_case(comm, label, bas, aux, pl, cmo, res%eps(:, 1), opts, la, single, good)
+      if (rank == 0 .and. .not. good) print "(a)", "rccsd_mpi: "//label//"FAILED: the vblock case"
       ok = ok .and. good
       call la%release()
       call pl%release()
@@ -1597,7 +1777,7 @@ contains
 
       type(trc_rccsd_triples_options_t) :: topts
       type(error_t) :: st, st_plain
-      real(dp) :: e_vtile
+      real(dp) :: e_vtile, e_vblock
       logical :: good
 
       topts%use_device = .true.
@@ -1622,10 +1802,22 @@ contains
       if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vtile (T): streamed from the open window, no private copy of (vv|P) "// &
          "on any rank, the window still open: ", good
       ok = ok .and. good
+      ! the vblock (T) likewise: its rows of (vv|P) come from the window, no private copy and no mapping
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      call rccsd_triples_finish(state, st, topts)
+      e_vblock = state%result%e_t
+      good = all_ranks(comm, .not. st%has_error() .and. state%result%has_triples .and. state%ints%vv_store%is_open() .and. &
+                       .not. allocated(state%ints%b_vv) .and. .not. state%ints%vv_mapped)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vblock (T): rows read from the open window, no private copy of "// &
+         "(vv|P) on any rank, the window still open: ", good
+      ok = ok .and. good
       topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
       topts%host_avail_cap = 0_int64
       call rccsd_triples_finish(state, st, topts)
       call rccsd_triples_finish(plain, st_plain, topts)
+      good = all_ranks(comm, abs(e_vblock - plain%result%e_t) <= TOL_TRIPLES_ONE_RANK)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vblock (T): E(T) equals the private run's value: ", good
+      ok = ok .and. good
       good = all_ranks(comm, abs(e_vtile - plain%result%e_t) <= TOL_TRIPLES_ONE_RANK)
       if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: shared vtile (T): E(T) equals the private run's value: ", good
       ok = ok .and. good
