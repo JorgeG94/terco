@@ -51,6 +51,14 @@ the same history. This file adds the debugging side.
   illegal address at run time, or worse, a silent implicit copy that works
   until the compiler changes. Map arrays explicitly, as the neighbouring
   pass does.
+- **No procedure references inside an OpenACC clause.** nvfortran 26.9
+  compiles a type-bound function used as a section bound in a clause,
+  `!$acc update self(a(1:obj%lay%count(r), k))`, without the passed
+  object's hidden class-descriptor argument: the callee dispatches through
+  garbage and faults at a small address inside a trivial accessor. The same
+  call in an assignment is compiled correctly, and the CPU build never
+  evaluates the clause. Put every bound or extent in a plain local integer
+  before the directive.
 - **Derived types mapped whole.** Adding allocatable components to a type
   that is mapped with `enter data copyin(obj)` has triggered an nvfortran
   internal compiler error. Prefer flat arrays.
