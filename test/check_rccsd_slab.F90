@@ -29,14 +29,19 @@ module check_rccsd_slab_suite
    use trc_scf_driver, only: trc_scf_result_t
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
-   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows
+   use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_loo_part, &
+                              rccsd_inter_build_tau
+   use trc_rccsd_w, only: rccsd_w_woooo_ooov_part
+   use trc_error, only: error_t
+   use trc_rccsd_layout, only: trc_rccsd_split_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_axpy, rccsd_slab_step, &
                              rccsd_slab_step_whole, rccsd_slab_step_max, rccsd_slab_denominator
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_denominator_t2, rccsd_update_t1_small_own, &
+                               rccsd_update_t1_partial, &
                                rccsd_update_t1_small_whole
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
@@ -62,7 +67,8 @@ contains
                   new_unittest("S of the moved terms, summed over ranks, is the whole update's t2, pair-exact", test_slab_update), &
                   new_unittest("the step of a slab and its maximum", test_step), &
                   new_unittest("terms A and B read only the slab's own columns of oovv, ovov and ooov", test_own_terms), &
-                  new_unittest("the small T1 terms of a rank's own virtuals sum to the whole", test_t1_small) &
+                  new_unittest("the small T1 terms of a rank's own virtuals sum to the whole", test_t1_small), &
+                  new_unittest("Loo, the base of Woooo and the T1 lam term read ooov at the own columns only", test_ooov_readers) &
                   ]
    end subroutine collect_check_rccsd_slab
 
@@ -553,6 +559,164 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_own_terms
+
+   subroutine test_ooov_readers(error)
+      !! The three readers of ooov that sum over c (Loo's lam term, the base of Woooo, the lam term of T1) on the slab route are
+      !! partial sums over the rank's own columns c. Each rank's partial is formed with ooov holding 1e30 in every last-index
+      !! column outside its slab (`lam`, `lamp` are packed from it and the base reads it), and the ranks' sums, 1, 2, 3, 5 and 12
+      !! ranks (12 leaves empty slabs), are compared with host loops of the definitions on the true arrays: Loo(k,i) =
+      !! sum_lc [2 ooov(k,i,l,c) - ooov(l,i,k,c)] t1(l,c), Woooo(k,l,i,j) = oooo(k,i,l,j) + sum_c [ooov(k,i,l,c) t1(j,c) +
+      !! ooov(l,j,k,c) t1(i,c)], and T1(i,a) = sum_klc [2 (kd|ac) - (kc|ad)] tau(i,k,c,d) - lam(k,i,l,c) tau(k,l,a,c). Rounding
+      !! only (TOL): the partial sums regroup the sum over c, which the one-rank order does not
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_scratch_t) :: scr
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(error_t) :: wst
+      real(dp), allocatable :: ooov0(:, :, :, :), loo_ref(:), loo_sum(:), part(:), w_ref(:), w_sum(:), buf(:)
+      real(dp), allocatable :: t1_ref(:), t1_sum(:), t1new(:), kdac(:, :, :, :)
+      real(dp) :: gloo, gw, gt1, scale, lam
+      integer :: ik, k, r, no, nv, i, j, l, kk, a, c, d, stat
+      logical :: ok, pass
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      ooov0 = ints%ooov
+      allocate (loo_ref(no*no), loo_sum(no*no), part(no*no), w_ref(no**4), w_sum(no**4), buf(no**4))
+      allocate (t1_ref(no*nv), t1_sum(no*nv), t1new(no*nv), kdac(no, nv, nv, nv))
+      ! the references, from the definitions
+      loo_ref = 0.0_dp
+      do i = 1, no
+         do kk = 1, no
+            do c = 1, nv
+               do l = 1, no
+                  lam = 2.0_dp*ooov0(kk, i, l, c) - ooov0(l, i, kk, c)
+                  loo_ref(kk + no*(i - 1)) = loo_ref(kk + no*(i - 1)) + lam*amps%t1(l, c)
+               end do
+            end do
+         end do
+      end do
+      do j = 1, no
+         do i = 1, no
+            do l = 1, no
+               do kk = 1, no
+                  lam = ints%oooo(kk, i, l, j)
+                  do c = 1, nv
+                     lam = lam + ooov0(kk, i, l, c)*amps%t1(j, c) + ooov0(l, j, kk, c)*amps%t1(i, c)
+                  end do
+                  w_ref(kk + no*(l - 1 + no*(i - 1 + no*(j - 1)))) = lam
+               end do
+            end do
+         end do
+      end do
+      do c = 1, nv
+         do a = 1, nv
+            do d = 1, nv
+               do kk = 1, no
+                  kdac(kk, d, a, c) = dot_product(ints%b_ov(kk + no*(d - 1), :), ints%b_vv(a + nv*(c - 1), :))
+               end do
+            end do
+         end do
+      end do
+      t1_ref = 0.0_dp
+      do a = 1, nv
+         do i = 1, no
+            do d = 1, nv
+               do c = 1, nv
+                  do kk = 1, no
+                     t1_ref(i + no*(a - 1)) = t1_ref(i + no*(a - 1)) + kdac(kk, d, a, c)* &
+                                              (2.0_dp*tau(i, kk, c, d) - tau(i, kk, d, c))
+                  end do
+               end do
+            end do
+            do c = 1, nv
+               do l = 1, no
+                  do kk = 1, no
+                     lam = 2.0_dp*ooov0(kk, i, l, c) - ooov0(l, i, kk, c)
+                     t1_ref(i + no*(a - 1)) = t1_ref(i + no*(a - 1)) - lam*tau(kk, l, a, c)
+                  end do
+               end do
+            end do
+         end do
+      end do
+      lopts%form = RCCSD_LADDER_HALF
+      !$acc enter data create(buf, t1new)
+      gloo = 0.0_dp
+      gw = 0.0_dp
+      gt1 = 0.0_dp
+      scale = min(maxval(abs(loo_ref)), maxval(abs(w_ref)), maxval(abs(t1_ref)))
+      pass = .true.
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         loo_sum = 0.0_dp
+         w_sum = 0.0_dp
+         t1_sum = 0.0_dp
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            call poison_columns(sl, ints%ooov)
+            !$acc update device(ints%ooov)
+            ! Loo's partial from the own-column lam
+            call scr%init(ints, slab=sl, own_lam=.true.)
+            if (scr%status%has_error()) pass = .false.
+            call rccsd_inter_loo_part(ints, amps, scr, la, part)
+            if (scr%status%has_error()) pass = .false.
+            loo_sum = loo_sum + part
+            call scr%release()
+            ! the base of Woooo (the first rank adds oooo)
+            call rccsd_w_woooo_ooov_part(ints, amps, sl, r == 0, buf, wst)
+            if (wst%has_error()) pass = .false.
+            !$acc update self(buf)
+            w_sum = w_sum + buf
+            ! the T1 terms of the slab route: lamp from the own columns, the own tau, the raw rows
+            call upd%init(ints, lopts, follower=r > 0, split=trc_rccsd_split_t(k, r), slab_route=.true.)
+            if (upd%status%has_error()) then
+               pass = .false.
+            else
+               call rccsd_ints_keep_rows(ints, upd%slab, upd%vv_rows, stat)
+               if (stat /= 0) pass = .false.
+               call rccsd_inter_build_tau(ints, amps, upd%inter, upd%scr)
+               t1new = 0.0_dp
+               !$acc update device(t1new)
+               call rccsd_update_t1_partial(upd, ints, t1new, la)
+               if (upd%scr%status%has_error()) pass = .false.
+               !$acc update self(t1new)
+               t1_sum = t1_sum + t1new
+            end if
+            call upd%release()
+            ints%ooov = ooov0
+            !$acc update device(ints%ooov)
+         end do
+         if (.not. pass) exit
+         gloo = max(gloo, maxval(abs(loo_sum - loo_ref)))
+         gw = max(gw, maxval(abs(w_sum - w_ref)))
+         gt1 = max(gt1, maxval(abs(t1_sum - t1_ref)))
+      end do
+      !$acc exit data delete(buf, t1new)
+      call check(error, pass .and. scale > 1.0e-4_dp .and. gloo < TOL .and. gw < TOL .and. gt1 < TOL, &
+                 "partial sums over own columns of ooov (1e30 elsewhere) against the definitions, Loo "// &
+                 to_string(gloo, "es9.2")//", Woooo "//to_string(gw, "es9.2")//", T1 "//to_string(gt1, "es9.2")// &
+                 " (smallest reference element "//to_string(scale, "es9.2")//"; update: "//upd%status%get_message()//")")
+      call amps%release()
+      call ints%release()
+
+   contains
+
+      pure function tau(i, j, a, b) result(v)
+         !! t2(i,j,a,b) + t1(i,a) t1(j,b) of the amplitudes of this test
+         integer, intent(in) :: i, j, a, b
+         real(dp) :: v
+
+         v = amps%t2(i, j, a, b) + amps%t1(i, a)*amps%t1(j, b)
+      end function tau
+
+   end subroutine test_ooov_readers
 
    subroutine test_t1_small(error)
       !! `rccsd_update_t1_small_own` of every rank, on t2, ovov and oovv with 1e30 outside the rank's last-index columns, summed

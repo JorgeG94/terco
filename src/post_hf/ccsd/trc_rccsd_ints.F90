@@ -129,7 +129,7 @@ module trc_rccsd_ints
    integer :: build_counter = 0  !! last stamp handed out; only ever increases, so a rebuilt type never repeats one
 
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
-   public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak, rccsd_ints_cols
+   public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak, rccsd_ints_cols, rccsd_ints_ooov_cols
 
    type :: vv_block_t
       !! One block of auxiliary functions of the streamed build: plain sizes
@@ -186,6 +186,8 @@ module trc_rccsd_ints
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
       real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab); with `own_cols` (no, no, nv, ncol): the columns b of `own`
       real(dp), allocatable :: ovov(:, :, :, :)   !! (ia|jb); with `own_cols` (no, nv, no, ncol): the columns b of `own`
+      logical :: ooov_own = .false.
+      !! `ooov` holds only the columns of `own` (o^3 ncol, in the slab's LOCAL order); `rccsd_ints_ooov_cols` indexes it
       logical :: own_cols = .false.
       !! `ovov` and `oovv` hold only the slab route's own columns, in the slab's LOCAL order (`own%local`); a reader of them
       !! indexes the column with `rccsd_ints_cols` and offsets runs by `col0`, not by the virtual. False: the whole arrays
@@ -370,6 +372,7 @@ contains
          deallocate (ints%eps_v)
       end if
       ints%own_cols = .false.
+      ints%ooov_own = .false.
       ints%own = trc_rccsd_dslab_t()
       ints%no = 0
       ints%nv = 0
@@ -401,6 +404,26 @@ contains
          nvc = ints%nv
       end if
    end subroutine rccsd_ints_cols
+
+   subroutine rccsd_ints_ooov_cols(ints, sl, f1, c1, f2, nvc)
+      !! `rccsd_ints_cols` for `ints%ooov`. With `ooov_own` the array holds the slab's columns and a local column maps to
+      !! itself; otherwise it is whole and the slab's own triple and v say which virtual a local column is
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      integer, intent(out) :: f1, c1, f2, nvc
+
+      if (ints%ooov_own) then
+         f1 = 1
+         c1 = sl%ncol
+         f2 = 1
+         nvc = sl%ncol
+      else
+         f1 = sl%first1
+         c1 = sl%count1
+         f2 = sl%first2
+         nvc = ints%nv
+      end if
+   end subroutine rccsd_ints_ooov_cols
 
    function rccsd_ints_peak_bytes(b, aux, nblk, no, nv, tile_rows, ncol) result(peak)
       !! Device bytes the largest stage of `build` holds at once: the orbitals, then with the fitted factors (b_oo,

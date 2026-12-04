@@ -22,7 +22,10 @@ module trc_rccsd_ledger
    !! (ov|ov) the ring rows need for every d is formed from b_ov in panels of the batch (trc_rccsd_w, `amplitude_rows`) inside
    !! `rows f1` (the intermediate it shares with n1p).
    !!
-   !! WHAT IS STILL WHOLE (the next steps remove them): the o^3 v arrays (`scr%lam`, `lamp`) and the integral block ooov.
+   !! `scr%lam` and `lamp` are o^3 ncol: the own columns c of 2 ooov(k,i,l,c) - ooov(l,i,k,c). Their readers are partial sums over
+   !! the rank's c that the existing allreduces add (Loo, the T1 lam term, the base of Woooo).
+   !!
+   !! WHAT IS STILL WHOLE (the next step removes it): the integral block ooov.
    !! The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
    !!
    !! THE DIIS HISTORY is allocated after the update. Its least device size (the host ring's two columns and the two staging
@@ -124,11 +127,11 @@ contains
       call add_item(led, "scr lq", o2*v*nc)
       call add_item(led, "scr pack1", o2*v*nc)
       call add_item(led, "scr n1p", ovn, fixed=.true.)
-      call add_item(led, "scr lam", o3*v, fixed=.true.)
+      call add_item(led, "scr lam", o3*nc)
       call add_item(led, "scr n1", ovn, fixed=.true.)
       call add_item(led, "scr bovp", ovn, fixed=.true.)
       call add_item(led, "scr u", int(naux, int64), fixed=.true.)
-      call add_item(led, "lamp", o3*v, fixed=.true.)
+      call add_item(led, "lamp", o3*nc)
       call add_item(led, "sm1", o3*max(nc, merge(1_int64, 0_int64, lead)))
       if (lead) then
          call add_item(led, "woooo", o2*o2, fixed=.true.)

@@ -242,14 +242,16 @@
 module trc_rccsd_update
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, rccsd_ints_cols
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, rccsd_ints_cols, &
+                             rccsd_ints_ooov_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
                               rccsd_inter_pack_lam, rccsd_inter_pack_bovp, rccsd_inter_part, rccsd_inter_part_flops, &
+                              rccsd_inter_loo_part, &
                               rccsd_inter_loo, rccsd_inter_lvv, rccsd_inter_n1_rows, rccsd_inter_lvv_part
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, trc_rccsd_wrows_work_t, rccsd_w_build_d, rccsd_w_flops, &
                           rccsd_w_woooo, rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_wring, rccsd_w_wring_rows, &
-                          rccsd_w_woooo_base, &
+                          rccsd_w_woooo_base, rccsd_w_woooo_ooov_part, &
                           rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
@@ -305,7 +307,9 @@ module trc_rccsd_update
       type(trc_rccsd_wscratch_t) :: ws
       type(trc_rccsd_ladder_t) :: lad      !! the ladder of the last `step`
       type(trc_rccsd_lscratch_t) :: ls
-      real(dp), allocatable :: lamp(:)  !! o^3 v, lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c)
+      real(dp), allocatable :: lamp(:)
+      !! o^3 v, lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c); with `lamp_own` o^3 ncol, the columns c of `slab`
+      logical :: lamp_own = .false.  !! `lamp` holds the slab's own columns c only (the slab route)
       real(dp), allocatable :: sm1(:)   !! o^3 v work
       real(dp), allocatable :: sm2(:)   !! o^3 v work
       logical :: follower_init = .false.  !! `init` was told this rank is a follower (`set_share` refuses `lead` then)
@@ -482,7 +486,8 @@ contains
       if (only_ladder .and. .not. cut) then
          call this%scr%init(ints, tau_only=.true.)
       else if (cut) then
-         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder, pack1_slab=defer)
+         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder, pack1_slab=defer, &
+                            own_lam=this%slab_route)
       else
          call this%scr%init(ints)
       end if
@@ -529,10 +534,11 @@ contains
       this%no = no
       this%nv = nv
       this%stamp = ints%stamp
+      this%lamp_own = this%slab_route
       if (cut) then
          ! the default-integer products of the partial sums' arrays, refused here and not wrapped
          ! (o^2 + 2 v^2 + o v: the slab form's front sum carries the partial b_vv terms of Lvv as well)
-         nred = max(int(no, int64)*no + 2_int64*nv*nv + int(no, int64)*nv, 2_int64*no*no*no*no + int(no, int64)*nv, &
+         nred = max(2_int64*no*no + 2_int64*nv*nv + int(no, int64)*nv, 2_int64*no*no*no*no + int(no, int64)*nv, &
                     2_int64*no*nv)
          if (int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. nred > int(huge(0_int32), int64)) then
             call fail_text(this, "trc_rccsd_update: an o^3 v, o^4 or v^2 array of the partial sums has more than 2^31-1 "// &
@@ -554,21 +560,30 @@ contains
          call rccsd_ladder_drop_taut(this%ls)
       end if
       if (.not. device_memory_fits(refusal, "trc_rccsd_update: the o^3 v packs (o "//to_string(no)//", v "//to_string(nv)//")", &
-                            24_int64*no*no*no*nv)) then
+                            8_int64*no*no*no*merge(2_int64*max(this%slab%ncol, 1), 3_int64*nv, this%lamp_own))) then
          call fail(this, refusal)
          return
       end if
       if (this%slab_route) then
          ! the slab terms' work array alone (o^3 ncol: term A's U and term B's x), no second one
-         allocate (this%lamp(no*no*no*nv), this%sm1(int(no, int64)*no*no*max(this%slab%ncol, 1)))
+         allocate (this%lamp(no*no*no*lamp_columns(this, nv)), this%sm1(int(no, int64)*no*no*max(this%slab%ncol, 1)))
          !$acc enter data create(this%lamp, this%sm1)
       else
          allocate (this%lamp(no*no*no*nv), this%sm1(no*no*no*nv), this%sm2(no*no*no*nv))
          !$acc enter data create(this%lamp, this%sm1, this%sm2)
       end if
-      call kernel_pack_lamp(no, nv, this%scr%lam, this%lamp)
+      call kernel_pack_lamp(no, lamp_columns(this, nv), this%scr%lam, this%lamp)
       this%whole = .not. defer
    end subroutine update_init
+
+   pure function lamp_columns(this, nv) result(n)
+      !! The columns c `lamp` (and `scr%lam`) holds: the slab's own on the slab route, every virtual otherwise
+      class(trc_rccsd_update_t), intent(in) :: this
+      integer, intent(in) :: nv
+      integer :: n
+
+      n = merge(this%slab%ncol, nv, this%lamp_own)
+   end function lamp_columns
 
    subroutine update_set_share(this, comm, lead, lo, hi)
       !! Cuts the ladder over the ranks of `comm`: rank r runs the passes d = lo(r+1)..hi(r+1) (an empty range has
@@ -814,7 +829,7 @@ contains
       no = this%no
       nv = this%nv
       ovn = int(no, int64)*nv*ints%naux
-      o3v = int(no, int64)*no*no*nv
+      o3v = int(no, int64)*no*no*merge(this%slab%ncol, nv, this%scr%lam_own)
       call this%scr%alloc_front(4, o3v, stat)
       if (stat /= 0) return
       call rccsd_inter_pack_lam(ints, this%scr)
@@ -976,12 +991,12 @@ contains
       integer(int64) :: need(NNEED)
       integer(int64) :: have(NDONOR)
       logical :: used(NDONOR)
-      integer :: no, nv, k
+      integer :: no, nv, k, lf1, lc1, lf2, lnc
 
       no = this%no
       nv = this%nv
       need = [int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*no*nv*this%slab%ncol, int(no, int64)*nv*ints%naux, &
-              int(no, int64)*no*no*nv]
+              int(no, int64)*no*no*lamp_columns(this, nv)]
       call donor_sizes(this, have)
       used = .false.
       this%donor = 0
@@ -1000,7 +1015,8 @@ contains
       if (this%donor(4) == 0) then
          allocate (this%lamp(need(4)))
          !$acc enter data create(this%lamp)
-         call kernel_pack_lamp_ooov(no, nv, ints%ooov, this%lamp)
+         call lamp_triple(this, ints, lf1, lc1, lf2, lnc)
+         call kernel_pack_lamp_ooov(no, lamp_columns(this, nv), lf1, lc1, lf2, lnc, ints%ooov, this%lamp)
       end if
    end subroutine follower_front_arrays
 
@@ -1014,6 +1030,7 @@ contains
       logical, intent(in), optional :: refill
 
       logical :: fresh
+      integer :: lf1, lc1, lf2, lnc
 
       if (this%lent .or. all(this%donor == 0)) return
       if (this%donor(1) > 0) call move_donor(this%ls, this%xf, this%donor(1), this%scr%pack1, .true.)
@@ -1028,8 +1045,28 @@ contains
       if (this%stamp == 0 .or. ints%stamp /= this%stamp .or. .not. allocated(ints%ooov)) return
       if (.not. fresh) return
       if (this%donor(2) > 0) call rccsd_inter_pack_lq(this%scr)
-      if (this%donor(4) > 0) call kernel_pack_lamp_ooov(this%no, this%nv, ints%ooov, this%lamp)
+      if (this%donor(4) > 0) then
+         call lamp_triple(this, ints, lf1, lc1, lf2, lnc)
+         call kernel_pack_lamp_ooov(this%no, lamp_columns(this, this%nv), lf1, lc1, lf2, lnc, ints%ooov, this%lamp)
+      end if
    end subroutine update_lend_front
+
+   subroutine lamp_triple(this, ints, f1, c1, f2, nvc)
+      !! How `kernel_pack_lamp_ooov` indexes ooov's last index for the columns `lamp` holds: the slab's own (read through
+      !! `rccsd_ints_ooov_cols`) or every virtual
+      class(trc_rccsd_update_t), intent(in) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer, intent(out) :: f1, c1, f2, nvc
+
+      if (this%lamp_own) then
+         call rccsd_ints_ooov_cols(ints, this%slab, f1, c1, f2, nvc)
+      else
+         f1 = 1
+         c1 = this%nv
+         f2 = this%nv + 1
+         nvc = this%nv
+      end if
+   end subroutine lamp_triple
 
    subroutine update_return_front(this)
       !! Gives the lent arrays back to the ladder scratch (nothing when none is lent)
@@ -1141,6 +1178,7 @@ contains
       call rows_free(this)
       this%slab_t2 = .false.
       this%slab_route = .false.
+      this%lamp_own = .false.
       this%may_lend = .true.
       if (allocated(this%lamp)) then
          !$acc exit data delete(this%lamp)
@@ -1788,7 +1826,7 @@ contains
       if (this%slab_t2 .and. allocated(this%wbuf)) then
          if (ok .and. this%slab%ncol > 0) then
             call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
-            call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
+            if (.not. this%scr%lam_own) call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
             if (.not. sub_failed(this)) call lvv_or_n1_rows(this, ints, amps, la)
             ok = .not. sub_failed(this)
             call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, merge(rccsd_inter_flops(this%no, this%nv, ints%naux) - &
@@ -2044,8 +2082,8 @@ contains
       logical, intent(inout) :: ok
 
       type(timer_type) :: tc
-      real(dp), allocatable :: lvvb(:)
-      integer :: no, nv, n1, n2, n3, nvals
+      real(dp), allocatable :: lvvb(:), loob(:)
+      integer :: no, nv, n1, n2, n3, nvals, nloo
       logical :: have
 
       no = this%no
@@ -2057,6 +2095,9 @@ contains
       ! the slab form adds the partial b_vv terms of Lvv (from this rank's raw rows) to the sum, v^2 doubles: every rank takes
       ! the same call with the same size, as slab_commit is agreed
       if (this%slab_t2) nvals = nvals + n2
+      ! lam holds the own columns (the slab route): the lam term of Loo is a partial sum too, o^2 more doubles at the end
+      nloo = merge(n1, 0, this%scr%lam_own)
+      nvals = nvals + nloo
       ! a rank with no virtual d and no ladder range was sent no amplitudes: no tau, zero partials. The first rank always has
       ! them
       have = this%lead .or. this%slab%ncol > 0 .or. this%ls%d_hi >= this%ls%d_lo
@@ -2071,8 +2112,9 @@ contains
          call rccsd_inter_part(ints, amps, this%inter, this%scr, la)
          ok = .not. sub_failed(this)
       end if
-      allocate (lvvb(n2))
+      allocate (lvvb(n2), loob(max(nloo, 1)))
       lvvb = 0.0_dp
+      loob = 0.0_dp
       if (ok .and. this%slab_t2 .and. this%slab%ncol > 0) then
          if (allocated(this%vv_rows)) then
             call rccsd_inter_lvv_part(ints, amps, this%scr, la, this%vv_rows, lvvb)
@@ -2081,7 +2123,13 @@ contains
          end if
          ok = .not. sub_failed(this)
       end if
-      call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, merge(rccsd_inter_part_flops(no, nv, this%slab%ncol), 0_int64, ok))
+      if (ok .and. this%scr%lam_own .and. this%slab%ncol > 0) then
+         call rccsd_inter_loo_part(ints, amps, this%scr, la, loob)
+         ok = .not. sub_failed(this)
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_INTER, tc, merge(rccsd_inter_part_flops(no, nv, this%slab%ncol) + &
+                                                                 2_int64*no*no*no*merge(this%slab%ncol, 0, this%scr%lam_own), &
+                                                                 0_int64, ok))
       this%red(1:nvals) = 0.0_dp
       if (ok) then
          call pull_flat(n1, this%inter%foo)
@@ -2090,9 +2138,10 @@ contains
          this%red(1:n1) = reshape(this%inter%foo, [n1])
          this%red(n1 + 1:n1 + n2) = reshape(this%inter%fvv, [n2])
          this%red(n1 + n2 + 1:n1 + n2 + n3) = reshape(this%inter%fov, [n3])
-         if (this%slab_t2) this%red(n1 + n2 + n3 + 1:nvals) = lvvb
+         if (this%slab_t2) this%red(n1 + n2 + n3 + 1:nvals - nloo) = lvvb
+         if (nloo > 0) this%red(nvals - nloo + 1:nvals) = loob
       end if
-      deallocate (lvvb)
+      deallocate (lvvb, loob)
       call sum_over_ranks(this, la, stab, nvals)
       ! only the first rank reads the sums (the others' own copies are not used again), unless the slab form's replicated
       ! terms (Loo, Lvv) need them on every rank that owns a column
@@ -2105,8 +2154,13 @@ contains
          call push_flat(n3, this%inter%fov)
          if (this%slab_t2) then
             ! Lvv = Fvv + the ranks' b_vv terms, on the host (v^2 values), then to the device where the slab terms read it
-            this%inter%lvv = this%inter%fvv + reshape(this%red(n1 + n2 + n3 + 1:nvals), [nv, nv])
+            this%inter%lvv = this%inter%fvv + reshape(this%red(n1 + n2 + n3 + 1:nvals - nloo), [nv, nv])
             call push_flat(n2, this%inter%lvv)
+         end if
+         if (nloo > 0) then
+            ! Loo = Foo + the ranks' lam terms, the same way
+            this%inter%loo = this%inter%foo + reshape(this%red(nvals - nloo + 1:nvals), [no, no])
+            call push_flat(n1, this%inter%loo)
          end if
       end if
    end subroutine front_inter
@@ -2133,6 +2187,7 @@ contains
       logical, intent(inout) :: ok
 
       type(timer_type) :: tc
+      type(error_t) :: wst
       integer :: no, nv, naux, nov, no4, nvals, ncol
 
       no = this%no
@@ -2148,6 +2203,22 @@ contains
       if (ok .and. this%lead .and. this%whole) then
          call rccsd_w_woooo(ints, amps, this%inter, this%w, this%ws, la, this%slab)
          ok = .not. sub_failed(this)
+      else if (ok .and. this%lamp_own) then
+         ! the slab route: ooov is read at the rank's own columns c only, so the base (the first rank adds oooo) is this rank's
+         ! partial like the tau term, written first; the tau term then adds onto it (beta 1)
+         if (this%lead) then
+            call rccsd_w_woooo_ooov_part(ints, amps, this%slab, .true., this%w%woooo, wst)
+         else
+            call rccsd_w_woooo_ooov_part(ints, amps, this%slab, .false., this%wbuf, wst)
+         end if
+         if (wst%has_error()) then
+            ok = .false.
+            call this%status%set(ERROR_VALIDATION, wst%get_message())
+         else if (this%lead) then
+            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la, this%inter%own)
+         else
+            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 1.0_dp, la, this%inter%own)
+         end if
       else if (ok .and. this%lead) then
          ! no W scratch: the base of Woooo, then the tau term on this rank's own pack1 (a slab), as a follower forms it
          call rccsd_w_woooo_base(ints, amps, this%w)
@@ -2321,6 +2392,19 @@ contains
          end do
          call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
       end if
+      if (this%lamp_own) then
+         ! lamp holds the own columns c: tau(k,l,a,c) is read at its stored own columns for EVERY a, so this rank's sum over its
+         ! c is a partial of the whole t1new, which the ranks' allreduce adds (no a-column of another rank's tau is needed):
+         ! t1new(i,a) -= sum_(k,l,c own) lam(k,i,l,c) tau(k,l,a,c), one GEMM of K = o^2 ncol
+         if (.not. this%inter%own) then
+            call this%scr%status%set(ERROR_VALIDATION, "trc_rccsd_update: the own-column lam term needs the rank's own tau")
+            return
+         end if
+         call kernel_pack_taur_own(no, nv, ncol, this%inter%tau, this%scr%pack1)
+         call la%gemm("T", "N", no, nv, no*no*ncol, -1.0_dp, this%lamp, no*no*ncol, this%scr%pack1, no*no*ncol, 1.0_dp, &
+                      t1new, no)
+         return
+      end if
       call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, allocated(this%vv_rows), &
                             this%inter%own, size(this%inter%tau, 4), this%inter%tau, this%scr%pack1)
       do k = 1, nrun
@@ -2396,7 +2480,7 @@ contains
       call front_terms(this, ints, amps, newamps%t1, la, stab, ok)
       call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
       if (ok) then
-         call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
+         if (.not. this%scr%lam_own) call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
          if (.not. sub_failed(this)) call lvv_or_n1_rows(this, ints, amps, la)
          ok = .not. sub_failed(this)
       end if
@@ -2555,33 +2639,34 @@ contains
       end do
    end subroutine kernel_zero
 
-   subroutine kernel_pack_lamp_ooov(no, nv, ooov, lamp)
-      !! lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c): the `lam` of trc_rccsd_inter packed as `kernel_pack_lamp` does,
-      !! in one step, for a rank that holds no `lam`
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: ooov(no, no, no, nv)
-      real(dp), intent(out) :: lamp(no*no*nv*no)
+   subroutine kernel_pack_lamp_ooov(no, ncl, f1, c1, f2, nvc, ooov, lamp)
+      !! lamp(k,l,cl,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), c the column of ooov that the local column cl is (f1, c1, f2; whole:
+      !! f1 = 1, c1 = v): the `lam` of trc_rccsd_inter packed as `kernel_pack_lamp` does, in one step, for a rank that holds no
+      !! `lam`. ooov's last extent is nvc
+      integer, intent(in) :: no, ncl, f1, c1, f2, nvc
+      real(dp), intent(in) :: ooov(no, no, no, nvc)
+      real(dp), intent(out) :: lamp(no*no*ncl*no)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*no)
-         lamp(t) = lamp_ooov_item(TRC_DC_INDEX(t), no, nv, ooov)
+      do concurrent(t=1:no*no*ncl*no)
+         lamp(t) = lamp_ooov_item(TRC_DC_INDEX(t), no, ncl, f1, c1, f2, ooov)
       end do
    end subroutine kernel_pack_lamp_ooov
 
-   subroutine kernel_pack_lamp(no, nv, lam, lamp)
+   subroutine kernel_pack_lamp(no, ncl, lam, lamp)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
       !! `do concurrent` over ONE flattened index, whose body calls an item routine
       !! of this module. No `x%name` appears in any of them.
       !! ---------------------------------------------------------------------
-      !! lamp(k,l,c,i) = lam(k,i,l,c)
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: lam(no, no, no, nv)
-      real(dp), intent(out) :: lamp(no*no*nv*no)
+      !! lamp(k,l,cl,i) = lam(k,i,l,cl), over the ncl columns lam holds
+      integer, intent(in) :: no, ncl
+      real(dp), intent(in) :: lam(no, no, no, ncl)
+      real(dp), intent(out) :: lamp(no*no*ncl*no)
       integer :: t
 
-      do concurrent(t=1:no*no*nv*no)
-         lamp(t) = lamp_item(TRC_DC_INDEX(t), no, nv, lam)
+      do concurrent(t=1:no*no*ncl*no)
+         lamp(t) = lamp_item(TRC_DC_INDEX(t), no, ncl, lam)
       end do
    end subroutine kernel_pack_lamp
 
@@ -2656,6 +2741,19 @@ contains
          taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, own, tau)
       end do
    end subroutine kernel_pack_taur
+
+   subroutine kernel_pack_taur_own(no, nv, ncol, tau, taur)
+      !! taur(k,l,cl,a) = tau(k,l,a,cl): the rank's own columns cl of tau with the virtual a last, the operand that meets
+      !! lamp(k,l,cl,i) in the own-column lam term of T1
+      integer, intent(in) :: no, nv, ncol
+      real(dp), intent(in) :: tau(no, no, nv, ncol)
+      real(dp), intent(out) :: taur(no*no*ncol*nv)
+      integer :: t
+
+      do concurrent(t=1:no*no*ncol*nv)
+         taur(t) = taur_own_item(TRC_DC_INDEX(t), no, nv, ncol, tau)
+      end do
+   end subroutine kernel_pack_taur_own
 
    subroutine kernel_denominator_t1(no, nv, eps_o, eps_v, t1n)
       !! t1n(i,a) /= e_i - e_a
@@ -2830,16 +2928,17 @@ contains
       i4 = q/n3 + 1
    end subroutine split4
 
-   pure function lamp_ooov_item(t, no, nv, ooov) result(v)
-      !! lamp(k,l,c,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), position t of (no, no, nv, no)
+   pure function lamp_ooov_item(t, no, ncl, f1, c1, f2, ooov) result(v)
+      !! lamp(k,l,cl,i) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), position t of (no, no, ncl, no)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: ooov(no, no, no, nv)
+      integer, intent(in) :: no, ncl, f1, c1, f2
+      real(dp), intent(in) :: ooov(no, no, no, *)
       real(dp) :: v
-      integer :: k, l, c, i
+      integer :: k, l, cl, c, i
 
-      call split4(t, no, no, nv, k, l, c, i)
+      call split4(t, no, no, ncl, k, l, cl, i)
+      c = slab_virtual(cl, f1, c1, f2)
       v = 2.0_dp*ooov(k, i, l, c) - ooov(l, i, k, c)
    end function lamp_ooov_item
 
@@ -3008,6 +3107,19 @@ contains
          v = tau(k, l, a, c)
       end if
    end function taur_item
+
+   pure function taur_own_item(t, no, nv, ncol, tau) result(v)
+      !! taur(k,l,cl,a) = tau(k,l,a,cl), position t of (no, no, ncol, nv)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, ncol
+      real(dp), intent(in) :: tau(no, no, nv, *)
+      real(dp) :: v
+      integer :: k, l, cl, a
+
+      call split4(t, no, no, ncol, k, l, cl, a)
+      v = tau(k, l, a, cl)
+   end function taur_own_item
 
    pure function base_item(t, no, nv, ovov) result(v)
       !! ovov(i,a,j,b) at t2n(i,j,a,b), position t of (no, no, nv, nv)

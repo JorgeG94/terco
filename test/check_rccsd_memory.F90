@@ -143,9 +143,11 @@ contains
       call check(error, sum(led%items(1:led%n)%bytes, mask=.not. led%items(1:led%n)%early .and. .not. led%items(1:led%n)%late) &
                  == led%total, "the reserve is not in the total the update holds")
       if (allocated(error)) return
-      text = rccsd_ledger_refusal_advice(spec, 20_int64*1000000000_int64)
+      ! the items that do not shrink (n1, n1p, bovp, the ladder's tile row and panel row, o^4) are 16.6 GB at these sizes since the
+      ! o^3 v arrays are own columns: 15 GB free is below them
+      text = rccsd_ledger_refusal_advice(spec, 15_int64*1000000000_int64)
       call check(error, index(text, "does not shrink with the ranks") > 0 .and. index(text, "no number of ranks fits") > 0, &
-                 "20 GB free: the fixed items alone are too big: "//text)
+                 "15 GB free: the fixed items alone are too big: "//text)
       if (allocated(error)) return
       text = rccsd_ledger_refusal_advice(spec, 75_int64*1000000000_int64)
       call check(error, index(text, "Use at least ") > 0, "75 GB free: a rank count is named: "//text)

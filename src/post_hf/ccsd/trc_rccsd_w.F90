@@ -156,7 +156,7 @@
 
 module trc_rccsd_w
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols, rccsd_ints_ooov_cols
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
@@ -172,7 +172,7 @@ module trc_rccsd_w
 
    public :: trc_rccsd_w_t, trc_rccsd_wscratch_t
    public :: rccsd_w_woooo, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, rccsd_w_build, rccsd_w_build_d, rccsd_w_flops
-   public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_woooo_base
+   public :: rccsd_w_woooo_part, rccsd_w_woooo_part_flops, rccsd_w_woooo_base, rccsd_w_woooo_ooov_part
    public :: trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops
 
    type :: trc_rccsd_w_t
@@ -584,6 +584,41 @@ contains
                       merge(beta, 1.0_dp, k == 1), buffer, no2)
       end do
    end subroutine rccsd_w_woooo_part
+
+   subroutine rccsd_w_woooo_ooov_part(ints, amps, slab, with_oooo, woooo, status)
+      !! OVERWRITES woooo(k,l,i,j) with this rank's PARTIAL base of Woooo over the columns c of `slab` (the slab route, where
+      !! ooov is not read at any other column):
+      !!   [oooo(k,i,l,j) if `with_oooo`] + sum_(c in slab) [ooov(k,i,l,c) t1(j,c) + ooov(l,j,k,c) t1(i,c)].
+      !! The ranks' sums are `rccsd_w_woooo_base` (oooo is added by one rank only, the first). The tau term follows on the
+      !! same buffer (`rccsd_w_woooo_part`, beta 1). 4 o^4 ncol flops by one thread per element; a slab without columns
+      !! gives the oooo block or zeros. A refusal is in `status` and nothing is written. `woooo` is the o^4 array, mapped.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: slab
+      logical, intent(in) :: with_oooo
+      real(dp), intent(inout) :: woooo(*)
+      type(error_t), intent(inout) :: status
+
+      integer :: f1, c1, f2, g1, h1, g2, nvc
+
+      call status%clear()
+      if (.not. allocated(ints%oooo) .or. .not. allocated(ints%ooov) .or. .not. allocated(amps%t1)) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_w: the integral blocks or the amplitudes are not built")
+         return
+      end if
+      if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. &
+          size(amps%t1, kind=int64) /= elements(ints%no, ints%nv, 1, 1) .or. &
+          size(ints%oooo, kind=int64) /= elements(ints%no, ints%no, ints%no, ints%no)) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_w: (no, nv) differ between integrals and amplitudes")
+         return
+      end if
+      f1 = slab%first1
+      c1 = slab%count1
+      f2 = slab%first2
+      call rccsd_ints_ooov_cols(ints, slab, g1, h1, g2, nvc)
+      call kernel_woooo_ooov_part(ints%no, ints%nv, slab%ncol, f1, c1, f2, g1, h1, g2, nvc, with_oooo, ints%oooo, ints%ooov, &
+                                  amps%t1, woooo)
+   end subroutine rccsd_w_woooo_ooov_part
 
    pure function rccsd_w_woooo_part_flops(no, nv, ncol) result(flops)
       !! Flops of the tau term of Woooo over `ncol` virtuals d: (o o, o o, v ncol)
@@ -1260,6 +1295,20 @@ contains
       end do
    end subroutine kernel_woooo_base
 
+   subroutine kernel_woooo_ooov_part(no, nv, ncol, f1, c1, f2, g1, h1, g2, nvc, with_oooo, oooo, ooov, t1, w)
+      !! w(k,l,i,j) = [oooo(k,i,l,j)] + sum_cl [ooov(k,i,l,c) t1(j,v) + ooov(l,j,k,c) t1(i,v)], v the virtual of the slab's
+      !! column cl (f1, c1, f2) and c the column of ooov it is (g1, h1, g2; ooov's last extent is nvc)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, g1, h1, g2, nvc
+      logical, intent(in) :: with_oooo
+      real(dp), intent(in) :: oooo(no, no, no, no), ooov(no, no, no, nvc), t1(no, nv)
+      real(dp), intent(out) :: w(no*no*no*no)
+      integer :: t
+
+      do concurrent(t=1:no*no*no*no)
+         w(t) = woooo_part_item(TRC_DC_INDEX(t), no, ncol, f1, c1, f2, g1, h1, g2, with_oooo, oooo, ooov, t1)
+      end do
+   end subroutine kernel_woooo_ooov_part
+
    subroutine kernel_voov_base(no, nv, ovov, stage, w)
       !! w(a,k,i,c) = ovov(k,c,i,a) + stage(k,c,a,i); threads over the source (k,c,i,a), k fastest
       integer, intent(in) :: no, nv
@@ -1480,6 +1529,26 @@ contains
          v = v + ooov(k, i, l, c)*t1(j, c) + ooov(l, j, k, c)*t1(i, c)
       end do
    end function woooo_item
+
+   pure function woooo_part_item(t, no, ncol, f1, c1, f2, g1, h1, g2, with_oooo, oooo, ooov, t1) result(v)
+      !! The own-column part of Woooo(k,l,i,j) at position t of (no, no, no, no); the columns of the slab ascending
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, ncol, f1, c1, f2, g1, h1, g2
+      logical, intent(in) :: with_oooo
+      real(dp), intent(in) :: oooo(no, no, no, no), ooov(no, no, no, *), t1(no, *)
+      real(dp) :: v
+      integer :: k, l, i, j, cl, c, d
+
+      call split4(t, no, no, no, k, l, i, j)
+      v = 0.0_dp
+      if (with_oooo) v = oooo(k, i, l, j)
+      do cl = 1, ncol
+         d = rows_virtual(cl, f1, c1, f2)
+         c = rows_virtual(cl, g1, h1, g2)
+         v = v + ooov(k, i, l, c)*t1(j, d) + ooov(l, j, k, c)*t1(i, d)
+      end do
+   end function woooo_part_item
 
    pure function voov_dst(t, no, nv) result(j)
       !! Position in Wvoov(a,k,i,c) of the element at position t of a (k,c,i,a) array (ovov, R)
