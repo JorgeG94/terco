@@ -170,7 +170,7 @@ module trc_rccsd_driver
    use trc_rccsd_stream, only: trc_rccsd_stream_t, RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, rccsd_stream_from_env, &
                                rccsd_stream_shared_from_env, rccsd_stream_decide, rccsd_stream_describe, &
                                rccsd_stream_describe_store
-   use trc_rccsd_vvstore, only: rccsd_vvstore_node_size
+   use trc_rccsd_vvstore, only: rccsd_vvstore_node_size, rccsd_vvstore_node_memory
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
                             rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_min_ints, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
@@ -194,6 +194,7 @@ module trc_rccsd_driver
 
    integer, parameter :: MESSAGE_LEN = 300  !! length of `trc_rccsd_result_t%message`, and of the text a rank broadcasts
    real(dp), parameter :: DIIS_FREE_FRACTION = 0.7_dp
+   real(dp), parameter :: GATHER_HOST_FRACTION = 0.8_dp   !! of a node's available host memory the gathered whole arrays may take
    !! the DIIS history stays on the device when it takes at most this share of the free device memory at its start;
    !! the rest is for what the iterations allocate after it. GH200, (H2O)9 cc-pVTZ: a history of 18.9 GB with
    !! 41.0 GB free, and the run peaked 3.3 GB above the two (17% of the history, 8% of the free memory); (H2O)10, a
@@ -207,7 +208,7 @@ module trc_rccsd_driver
    integer, parameter, public :: RCCSD_TIME_TOTAL = 7      !! the whole run
    integer, parameter, public :: RCCSD_NTIME = 7
 
-   public :: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t
+   public :: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, rccsd_driver_gather_verdict
    public :: trc_rccsd_run, trc_rccsd_solve
 
    type :: trc_rccsd_options_t
@@ -247,6 +248,9 @@ module trc_rccsd_driver
       !! TEST HOOK: above 0, the free device memory the first rank sees while it allocates the amplitudes and the new amplitudes
       !! of its setup (`stages_setup`), in bytes: a rank short there refuses before the rest of the update is set up, which the
       !! other ranks (already in their setups) must hear as a refusal and not wait for
+      logical :: gather_off = .false.
+      !! TEST HOOK: the converged t2 is not gathered onto the ranks' hosts, as when the whole arrays cannot be used or held
+      !! (`rccsd_driver_gather_verdict`): the solve succeeds with the amplitudes as the ranks' slabs (`result%slabs_only`)
       integer :: refuse_iteration = 0
       !! TEST HOOK, MULTI-RANK ONLY (the injection lives in the agreement of `trc_rccsd_update`, which a one-rank run has
       !! not): above 0, this rank refuses inside that iteration of the update, as if its ladder share failed; every rank
@@ -292,6 +296,10 @@ module trc_rccsd_driver
       integer :: diis_restarts = 0       !! DIIS breakdowns (singular or non-finite B)
       logical :: diis_distributed = .false.  !! the DIIS history was split over the ranks (module header, RANKS, step 7)
       logical :: slab_amps = .false.     !! the new t2 was formed as slabs by the last virtual index (trc_rccsd_slab)
+      logical :: slabs_only = .false.
+      !! the slab route's converged t2 was NOT gathered (`rccsd_driver_gather_verdict`): the amplitudes are
+      !! the ranks' slabs (`amps%t2own`, host and device), and the whole t2, (ia|jb) and (ij|ka) are absent, so a resident (T)
+      !! on this state is refused. The same on every rank
       logical :: whole_held = .false.    !! THIS rank, local and never sent: after the iterations a whole o^2 v^2 array was
       !! still on it (the amplitudes' t2, the update's tau or transfer staging, or a DIIS history of whole vectors)
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
@@ -351,7 +359,7 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 15
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 16
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -521,14 +529,14 @@ contains
       end if
       ! the slab route held only the rank's columns of (ia|jb): the (T) and the other readers after the solve read it whole, so it
       ! is formed now from b_ov where it fits (else it is absent and they refuse)
-      if (state%slab_route .and. allocated(state%ints%ovov)) then
+      if (state%slab_route .and. allocated(state%ints%ovov) .and. .not. state%result%slabs_only) then
          call state%ints%form_whole_ovov(la, remapped, remap_why)
          if (.not. remapped .and. local%verbose) then
             call global_logger%warning("trc_rccsd: the whole (ia|jb) is not formed after the solve: "//trim(remap_why))
          end if
       end if
       ! the same for the rank's columns of (ij|ka)
-      if (state%slab_route .and. state%ints%ooov_own) then
+      if (state%slab_route .and. state%ints%ooov_own .and. .not. state%result%slabs_only) then
          call state%ints%form_whole_ooov(la, remapped, remap_why)
          if (.not. remapped .and. local%verbose) then
             call global_logger%warning("trc_rccsd: the whole (ij|ka) is not formed after the solve: "//trim(remap_why))
@@ -877,7 +885,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%vv_streamed), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_unmapped), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_stream_on), &
-                                                  merge(1.0_dp, 0.0_dp, res%vv_shared)]
+                                                  merge(1.0_dp, 0.0_dp, res%vv_shared), &
+                                                  merge(1.0_dp, 0.0_dp, res%slabs_only)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -916,6 +925,7 @@ contains
       res%vv_unmapped = f(13) > 0.5_dp
       res%vv_stream_on = f(14) > 0.5_dp
       res%vv_shared = f(15) > 0.5_dp
+      res%slabs_only = f(16) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -1549,7 +1559,7 @@ contains
       logical, intent(in) :: use_start
       integer, intent(in) :: route(3)   !! what `route_decide` agreed
 
-      logical :: go, lead, dd_failed, slab_failed, anyone, intended, start_here, start_ok
+      logical :: go, lead, dd_failed, slab_failed, anyone, intended, start_here, start_ok, gather
       integer :: words(WORDS_LEN)
       real(dp) :: e_start
       character(len=RCCSD_MPI_TEXT_LEN) :: text, slab_text
@@ -1629,9 +1639,14 @@ contains
       state%result%whole_held = whole_held(state, work)
       ! the converged slabs to the whole host t2 of every rank, which the (T), the properties and the C API read
       if (work%upd%slab_t2) then
-         call gather_result(opts, state, work)
-         call agree_refusal(opts%comm, state%result)
-         if (state%result%refused) return
+         call gather_decide(opts, state, gather)
+         if (gather) then
+            call gather_result(opts, state, work)
+            call agree_refusal(opts%comm, state%result)
+            if (state%result%refused) return
+         else
+            call keep_slabs(state, work)
+         end if
       end if
       if (lead) call stages_finish(state, work)
    end subroutine run_over_ranks
@@ -1674,6 +1689,77 @@ contains
          if (opts%comm%rank() == 0) call global_logger%warning(trim(state%result%message))
       end if
    end subroutine slab_start
+
+   pure function rccsd_driver_gather_verdict(no, nv, nranks_node, avail) result(code)
+      !! Whether the converged slabs are worth gathering onto every rank's host: 0 yes, 1 no because the whole arrays cannot be
+      !! used (o^2 v^2 above 2^31-1 elements, the default-integer kernel index `form_whole_ovov` refuses at, so the whole t2 and
+      !! (ia|jb) the gather would make serve nothing), 2 no because the host memory of the node does not hold `nranks_node` ranks'
+      !! copies of the three whole arrays (t2, (ia|jb) formed from b_ov, (ij|ka)) within GATHER_HOST_FRACTION of what it has
+      !! available (`avail`, bytes, negative: unknown, which does not refuse). A function of numbers every rank can agree on
+      integer, intent(in) :: no, nv, nranks_node
+      integer(int64), intent(in) :: avail
+      integer :: code
+
+      real(dp) :: need
+
+      code = 0
+      if (int(no, int64)*no*nv*nv > int(huge(0_int32), int64)) then
+         code = 1
+         return
+      end if
+      need = 8.0_dp*(2.0_dp*real(no, dp)**2*real(nv, dp)**2 + real(no, dp)**3*real(nv, dp))
+      if (avail >= 0) then
+         if (real(nranks_node, dp)*need > GATHER_HOST_FRACTION*real(avail, dp)) code = 2
+      end if
+   end function rccsd_driver_gather_verdict
+
+   subroutine gather_decide(opts, state, gather)
+      !! COLLECTIVE, every rank, after the iterations of the slab route and before anything is allocated for the result: whether
+      !! the converged t2 is gathered onto every rank's host (`gather_result`) and the whole (ia|jb) and (ij|ka) formed after the
+      !! solve. Each rank's verdict (`rccsd_driver_gather_verdict`, from the node's available host memory and the number of ranks on
+      !! it) is agreed by taking the worst, so every rank takes the same branch. The test hook `gather_off` is the same refusal.
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      logical, intent(out) :: gather
+
+      integer(int64) :: avail
+      integer :: nsize
+      integer(int32) :: worst(1)
+      character(len=120) :: why
+
+      call rccsd_vvstore_node_memory(opts%comm, avail, nsize)
+      worst(1) = -int(rccsd_driver_gather_verdict(state%ints%no, state%ints%nv, nsize, avail), int32)
+      if (opts%gather_off) worst(1) = min(worst(1), -3_int32)
+      call rccsd_mpi_min_ints(opts%comm, worst)
+      worst(1) = -worst(1)
+      gather = worst(1) == 0
+      if (gather) return
+      state%result%slabs_only = .true.
+      select case (worst(1))
+      case (1)
+         why = "the whole o^2 v^2 arrays are above 2^31-1 elements, so the whole t2 and (ia|jb) could not be used"
+      case (2)
+         why = "the host memory of a node does not hold the whole t2, (ia|jb) and (ij|ka) of every rank on it"
+      case default
+         why = "the gather was switched off"
+      end select
+      if (opts%comm%rank() == 0) then
+         call global_logger%info("  rccsd: the converged t2 is not gathered onto the ranks ("//trim(why)//"); the amplitudes "// &
+                                 "stay as the ranks' slabs (t2own), and the (T) that reads the whole t2, (ia|jb) and (ij|ka) "// &
+                                 "is not available on this state")
+      end if
+   end subroutine gather_decide
+
+   subroutine keep_slabs(state, work)
+      !! The slab route's converged t2 as it stays when it is not gathered: the host copy of each rank's columns `t2own` is
+      !! refreshed from the device (the iterations wrote the device), and nothing whole is allocated. Not collective
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(run_work_t), intent(in) :: work
+
+      if (allocated(state%amps%t2own) .and. work%upd%slab%ncol > 0) then
+         !$acc update self(state%amps%t2own)
+      end if
+   end subroutine keep_slabs
 
    subroutine gather_result(opts, state, work)
       !! COLLECTIVE, every rank, after the iterations of the slab route: the converged slabs into the whole HOST t2 of every

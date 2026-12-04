@@ -75,7 +75,7 @@ module rccsd_mpi_cases
    use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_share, only: rccsd_share_ranges
-   use trc_rccsd_layout, only: trc_rccsd_layout_t
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap
@@ -1807,7 +1807,10 @@ contains
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
       integer :: nocc, rank, nranks, failing, k
-      real(dp) :: e_mixed, e_local
+      real(dp) :: e_mixed, e_local, gap
+      real(dp), allocatable :: t2ref(:, :, :, :)
+      type(trc_rccsd_layout_t) :: lay_n
+      type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_triples_dev_options_t) :: dev
       type(trc_rccsd_triples_vtile_stats_t) :: vstats
       logical :: supported, good
@@ -1987,6 +1990,44 @@ contains
             ok = ok .and. good
             call state%release()
          end do
+      end if
+
+      ! 2p. the converged t2 is not gathered (the test hook; the same branch as a node without the memory or an o^2 v^2 above
+      ! 2^31-1): the solve SUCCEEDS with the same E_CCSD, each rank's `t2own` holds its columns of the gathered solve's t2, no
+      ! whole t2 and no whole (ia|jb) exists, the result says so on every rank, and a (T) on that state is refused on all
+      if (nranks > 1) then
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         e_local = state%result%e_ccsd
+         allocate (t2ref(size(state%amps%t2, 1), size(state%amps%t2, 2), size(state%amps%t2, 3), size(state%amps%t2, 4)))
+         t2ref = state%amps%t2
+         good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only)
+         call state%release()
+         opts%gather_off = .true.
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         call lay_n%init(size(t2ref, 1), size(t2ref, 4), nranks, supported)
+         sl = lay_n%dslab(rank)
+         gap = huge(0.0_dp)
+         if (allocated(state%amps%t2own)) then
+            gap = 0.0_dp
+            do k = 1, sl%ncol
+               gap = max(gap, maxval(abs(state%amps%t2own(:, :, :, k) - t2ref(:, :, :, sl%global(k)))))
+            end do
+         end if
+         good = good .and. all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. &
+                                     abs(state%result%e_ccsd - e_local) <= TOL_ONE_RANK_E .and. gap < 1.0e-9_dp .and. &
+                                     .not. allocated(state%amps%t2) .and. .not. state%result%whole_held .and. &
+                                     size(state%amps%t2own, 4) == sl%ncol .and. state%ints%own_cols .and. &
+                                     size(state%ints%ovov, 4) == sl%ncol)
+         call rccsd_triples_finish(state, status, topts)
+         good = good .and. all_ranks(comm, status%has_error() .and. .not. state%result%has_triples)
+         ! the refusal is the (T) routine's own, that its amplitudes are not allocated (it does not know of `slabs_only`)
+         good = good .and. has_text(comm, status%get_message(), "amplitudes are not allocated")
+         if (rank == 0) print "(a,es9.2,a,l1)", "rccsd_mpi: fail 2p, the converged t2 not gathered: same E_CCSD, t2own is the gathered t2's columns (", &
+            gap, "), nothing whole is held, the (T) is refused on every rank: ", good
+         ok = ok .and. good
+         call state%release()
+         deallocate (t2ref)
       end if
 
       ! 2f. one rank's device is too small for the (T) scratch: CCSD converged on every rank, every rank reports the

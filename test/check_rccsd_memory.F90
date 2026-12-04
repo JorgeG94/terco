@@ -43,7 +43,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
                                 rccsd_ledger_refusal_advice, rccsd_ledger_fits, RCCSD_LEDGER_MAX
    use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t
-   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
+   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve, rccsd_driver_gather_verdict
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
@@ -68,6 +68,7 @@ contains
                   new_unittest("integral build: the peak formula is the bytes it allocates, whole and streamed", test_build_peak), &
                   new_unittest("owned ladder plan: the free-memory cap on the tile arrays", test_owned_tile_cap), &
                   new_unittest("owned ladder plan: the agreed tile leaves the reserve of the free memory", test_tile_headroom), &
+                  new_unittest("the converged t2 is gathered only where the whole arrays can be used and held", test_gather_verdict), &
                   new_unittest("slab refusal: the advice names the dominating items", test_refusal_advice), &
                   new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
@@ -118,6 +119,25 @@ contains
       call rccsd_ladder_owned_plan(NO, NV, NAUX, NC, opts, ct1, db)
       call check(error, ct1 == ct2, "an explicit budget wins over the cap")
    end subroutine test_owned_tile_cap
+
+   subroutine test_gather_verdict(error)
+      !! `rccsd_driver_gather_verdict`: no gather where o^2 v^2 passes 2^31-1 (both targets: heme-CO and the uracil dimer, whatever the
+      !! memory), none where the node's available memory does not hold its ranks' copies of t2, (ia|jb) and (ij|ka), yes where
+      !! it does or where the memory is unknown
+      type(error_type), allocatable, intent(out) :: error
+      integer(int64), parameter :: HUGE_MEM = 100_int64*1000000000000_int64
+
+      call check(error, rccsd_driver_gather_verdict(130, 858, 4, HUGE_MEM) == 1, "heme-CO: the whole arrays pass 2^31-1")
+      if (allocated(error)) return
+      call check(error, rccsd_driver_gather_verdict(42, 1590, 1, HUGE_MEM) == 1, "the uracil dimer: the whole arrays pass 2^31-1")
+      if (allocated(error)) return
+      ! o 20 v 100: 8 (2 o^2 v^2 + o^3 v) = 70.4 MB per rank
+      call check(error, rccsd_driver_gather_verdict(20, 100, 4, 400_int64*1000000_int64) == 0, "4 ranks fit 400 MB (80% = 320 MB)")
+      if (allocated(error)) return
+      call check(error, rccsd_driver_gather_verdict(20, 100, 4, 300_int64*1000000_int64) == 2, "4 ranks (282 MB) do not fit 300 MB (80% = 240 MB)")
+      if (allocated(error)) return
+      call check(error, rccsd_driver_gather_verdict(20, 100, 4, -1_int64) == 0, "unknown host memory does not refuse")
+   end subroutine test_gather_verdict
 
    subroutine test_tile_headroom(error)
       !! The tile the ranks agree on (`rccsd_update_tile_report`) leaves the rest of the free memory to what no ledger item
