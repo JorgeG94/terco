@@ -15,6 +15,11 @@ module trc_rccsd_ints
    !!     i, j, k, l   the ACTIVE occupied orbitals   (no = nocc - nfrozen)
    !!     a, b, c      the virtual orbitals           (nv)
    !!
+   !! SLAB ROUTE (`opts%own_cols`, the driver's multi-rank run): ovov and oovv are built and held ONLY as the columns of the last
+   !! virtual index the rank owns (o v o ncol, o o v ncol, the slab's local column order), from b_ov and the rank's rows of
+   !! (vv|P); no whole o^2 v^2 array exists on the rank. `rccsd_ints_cols` tells a reader how to index them; `form_whole_ovov`
+   !! makes the whole (ia|jb) after the solve, for the (T).
+   !!
    !! The blocks, as Fortran arrays (first index fastest), are
    !!
    !!     oooo(i,j,k,l) = (ij|kl)      ooov(i,j,k,a) = (ij|ka)
@@ -124,7 +129,7 @@ module trc_rccsd_ints
    integer :: build_counter = 0  !! last stamp handed out; only ever increases, so a rebuilt type never repeats one
 
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
-   public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak
+   public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak, rccsd_ints_cols
 
    type :: vv_block_t
       !! One block of auxiliary functions of the streamed build: plain sizes
@@ -155,6 +160,10 @@ module trc_rccsd_ints
       !! `ints%b_vv` is not allocated (see STREAMED BUILD, SHARED). The build is then COLLECTIVE over `comm`: every rank of it
       !! calls it together, with the same sizes
       type(comm_t) :: comm                   !! the run's communicator, read when `vv_shared`
+      logical :: own_cols = .false.
+      !! the SLAB ROUTE: `ovov` and `oovv` are built and held only as the columns of the last virtual index `own` names (see
+      !! `trc_rccsd_ints_t`); no whole o^2 v^2 array exists on the rank, on the host or the device
+      type(trc_rccsd_dslab_t) :: own   !! the virtuals this rank owns, read when `own_cols`
       character(len=RCCSD_MPI_TEXT_LEN) :: refused = ""
       !! read when `vv_shared`: a refusal the caller already has on this rank (blank: none). The build then takes part in the
       !! agreement every rank makes before the window is opened, and refuses on every rank with the lowest rank's text
@@ -175,13 +184,18 @@ module trc_rccsd_ints
       !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
       logical :: oo_mapped = .true.
       !! the device copies of oooo, ooov, oovv and ovov are all present (`unmap_oo`, `map_oo`; every build maps the four, the
-      !! streamed one maps oovv first and the others after the solve); the host arrays are kept either way. A (T) routine that
+      !! streamed one maps oovv first and the others after the solve; after the slab route oovv is not held and the flag covers
+      !! the three that are); the host arrays are kept either way. A (T) routine that
       !! reads them on the device needs it true (`oo_check`); the store-fed occupied-driven (T) reads none of them there and
       !! takes them off the device before it plans its scratch
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
-      real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab)
-      real(dp), allocatable :: ovov(:, :, :, :)   !! (ia|jb)
+      real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab); with `own_cols` (no, no, nv, ncol): the columns b of `own`
+      real(dp), allocatable :: ovov(:, :, :, :)   !! (ia|jb); with `own_cols` (no, nv, no, ncol): the columns b of `own`
+      logical :: own_cols = .false.
+      !! `ovov` and `oovv` hold only the slab route's own columns, in the slab's LOCAL order (`own%local`); a reader of them
+      !! indexes the column with `rccsd_ints_cols` and offsets runs by `col0`, not by the virtual. False: the whole arrays
+      type(trc_rccsd_dslab_t) :: own    !! the columns held when `own_cols`
       real(dp), allocatable :: b_oo(:, :)         !! (ij, P), i fastest
       real(dp), allocatable :: b_ov(:, :)         !! (ia, P), i fastest
       real(dp), allocatable :: b_vv(:, :)         !! (ab, P), a fastest; NOT allocated while `vv_store` is open
@@ -206,6 +220,8 @@ module trc_rccsd_ints
       procedure :: unshare => rccsd_ints_unshare
       procedure :: mp2_energy => rccsd_ints_mp2_energy
       procedure :: fill_ovvv => rccsd_ints_fill_ovvv
+      procedure :: form_whole_ovov => rccsd_ints_form_whole_ovov
+      procedure :: form_whole_oovv => rccsd_ints_form_whole_oovv
    end type trc_rccsd_ints_t
 
 contains
@@ -371,6 +387,8 @@ contains
          !$acc exit data delete(ints%eps_v)
          deallocate (ints%eps_v)
       end if
+      ints%own_cols = .false.
+      ints%own = trc_rccsd_dslab_t()
       ints%no = 0
       ints%nv = 0
       ints%naux = 0
@@ -380,7 +398,29 @@ contains
       ints%flops = 0_int64
    end subroutine rccsd_ints_release
 
-   function rccsd_ints_peak_bytes(b, aux, nblk, no, nv, tile_rows) result(peak)
+   subroutine rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      !! How a reader indexes the last index of `ints%ovov` and `ints%oovv` for the columns of the slab `sl`: the triple
+      !! (f1, c1, f2) `rccsd_slab_virtual` turns a local column into a column of the array with, and `nvc`, the array's last
+      !! extent (what a kernel declares its dummy with). Whole arrays: the slab's own triple and v, the column is the virtual.
+      !! `own_cols`: the arrays hold the slab's columns only, so the column is the local one, (1, ncol, 1) maps it to itself
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      integer, intent(out) :: f1, c1, f2, nvc
+
+      if (ints%own_cols) then
+         f1 = 1
+         c1 = sl%ncol
+         f2 = 1
+         nvc = sl%ncol
+      else
+         f1 = sl%first1
+         c1 = sl%count1
+         f2 = sl%first2
+         nvc = ints%nv
+      end if
+   end subroutine rccsd_ints_cols
+
+   function rccsd_ints_peak_bytes(b, aux, nblk, no, nv, tile_rows, ncol) result(peak)
       !! Device bytes the largest stage of `build` holds at once: the orbitals, then with the fitted factors (b_oo,
       !! b_ov, b_vv) the metric (jm, and jmc and the fold's intermediate while the Cartesian one is
       !! transformed), then jm with the batch of 3c integrals and their half transform (and the Cartesian batch when
@@ -389,18 +429,23 @@ contains
       !! With `tile_rows` above 0 (the streamed build) b_vv is not on the device: the factors are b_oo and b_ov, the aux loop
       !! also holds a staging tile of nv tile_rows npmax doubles, the solve one tile of nv tile_rows naux doubles with the
       !! (ij|ab) block, and the last stage the four blocks without b_vv. Mapping b_vv afterwards (`map_vv`) is not part of it.
+      !! With `ncol` (the slab route, `own_cols`) ovov and oovv are the o^2 v ncol doubles of the rank's own columns each, not
+      !! o^2 v^2.
       type(trc_basis_t), intent(in) :: b, aux
       integer, intent(in) :: nblk, no, nv, tile_rows
+      integer, intent(in), optional :: ncol
       integer(int64) :: peak
 
       integer :: s0, s1, ish, np, npc, npmax, npcmax, nao, nact, naux, naux_c
       integer(int64) :: fixed, blocks, cact, nao8, nact8, naux8, no8, nv8, stage_start, stage_metric, stage_3c, stage_blocks
-      integer(int64) :: stage_solve, stage_vv
+      integer(int64) :: stage_solve, stage_vv, ocols
 
       nao = b%nao
       nact = no + nv
       naux_c = aux%nao
       naux = merge(aux%nao_sph, aux%nao, aux%spherical)
+      ocols = nv
+      if (present(ncol)) ocols = ncol
       nao8 = nao
       nact8 = nact
       naux8 = naux
@@ -434,14 +479,14 @@ contains
       if (aux%spherical) stage_metric = stage_metric + 8_int64*naux_c*naux_c + 8_int64*naux_c*naux8
       stage_3c = fixed + cact + blocks + 8_int64*naux8*naux8 + 8_int64*(nao8*nao8*npmax + nact8*nao8*npmax)
       if (aux%spherical) stage_3c = stage_3c + 8_int64*nao8*nao8*npcmax
-      stage_blocks = fixed + blocks + 8_int64*(no8**4 + no8**3*nv8 + 2_int64*no8*no8*nv8*nv8)
+      stage_blocks = fixed + blocks + 8_int64*(no8**4 + no8**3*nv8 + 2_int64*no8*no8*nv8*ocols)
       if (tile_rows > 0) then
          ! no b_vv on the device: take its bytes out of every stage that held it, add the staging and the solve's tile
          stage_vv = 8_int64*naux8*nv8*nv8
          stage_metric = stage_metric - stage_vv
          stage_3c = stage_3c - stage_vv + 8_int64*nv8*tile_rows*npmax
          stage_solve = fixed + blocks - stage_vv + 8_int64*naux8*naux8 + 8_int64*nv8*tile_rows*naux8 + &
-                       8_int64*no8*no8*nv8*nv8
+                       8_int64*no8*no8*nv8*ocols
          stage_blocks = stage_blocks - stage_vv
          peak = max(stage_start, stage_metric, stage_3c, stage_solve, stage_blocks)
       else
@@ -566,14 +611,98 @@ contains
          end if
          nct = rccsd_vvtile_rows(nv, naux, opts%vv_tile)
       end if
+      if (opts%own_cols) then
+         ! the readers of the slabs index o^2 v ncol (ovov, oovv) with default integers
+         if (int(no, int64)*no*nv*opts%own%ncol > int(huge(0_int32), int64)) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_ints: the rank's slab of (ia|jb) and (ij|ab), o^2 v x "// &
+                            to_string(opts%own%ncol)//" columns = "//to_string(int(no, int64)*no*nv*opts%own%ncol)// &
+                            " elements, is above 2^31-1 (default-integer kernel index): add ranks, which narrows the slab")
+            return
+         end if
+      end if
       how = ""
       if (stream) how = ", (vv|P) streamed in tiles of "//to_string(nct)//" rows"
       if (.not. device_memory_fits(status, "trc_rccsd_ints: the fitted integral blocks (o "//to_string(no)//", v "// &
                                    to_string(nv)//", "//to_string(naux)//" auxiliary functions"// &
                                    how//")", &
                                    rccsd_ints_peak_bytes(b, aux, merge(opts%aux_block, aux%nao, opts%aux_block > 0), no, nv, &
-                                                         nct))) return
+                                                         nct, merge(opts%own%ncol, nv, opts%own_cols)))) return
    end subroutine build_precheck
+
+   subroutine block_gemms(ints, la, stream, flops)
+      !! The rank-four blocks of the build from the fitted factors, one GEMM each, into the arrays `build` allocated and mapped;
+      !! `flops` the GEMMs' 2 m n k. oovv is not formed here when `stream` (the tiles of the solve did it). With `own_cols`
+      !! ovov and oovv are the runs of the rank's own virtuals only: ovov(:,:,:,b) = b_ov b_ov(rows (j,b))^T, the rows (j,b) of a
+      !! run contiguous in b_ov, and oovv(:,:,:,b) = b_oo b_vv(rows (a,b))^T, the rows of a run contiguous in b_vv
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(in) :: stream
+      integer(int64), intent(out) :: flops
+
+      integer :: no, nv, naux, k, nrun
+      integer :: ofirst(2), ocount(2), ocol0(2)
+
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, ints%b_oo, no*no, ints%b_oo, no*no, 0.0_dp, ints%oooo, no*no)
+      call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
+      flops = rccsd_steps_gemm_flops(no*no, no*no, naux) + rccsd_steps_gemm_flops(no*no, no*nv, naux)
+      if (.not. ints%own_cols) then
+         if (.not. stream) then
+            call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
+            flops = flops + rccsd_steps_gemm_flops(no*no, nv*nv, naux)
+         end if
+         call la%gemm("N", "T", no*nv, no*nv, naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov, no*nv, 0.0_dp, ints%ovov, no*nv)
+         flops = flops + rccsd_steps_gemm_flops(no*nv, no*nv, naux)
+         return
+      end if
+      call ints%own%merged(nrun, ofirst, ocount, ocol0)
+      do k = 1, nrun
+         call la%gemm("N", "T", no*nv, no*ocount(k), naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov(1 + no*(ofirst(k) - 1), 1), &
+                      no*nv, 0.0_dp, ints%ovov(1, 1, 1, 1 + ocol0(k)), no*nv)
+         flops = flops + rccsd_steps_gemm_flops(no*nv, no*ocount(k), naux)
+         if (stream) cycle
+         call la%gemm("N", "T", no*no, nv*ocount(k), naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv(1 + nv*(ofirst(k) - 1), 1), &
+                      nv*nv, 0.0_dp, ints%oovv(1, 1, 1, 1 + ocol0(k)), no*no)
+         flops = flops + rccsd_steps_gemm_flops(no*no, nv*ocount(k), naux)
+      end do
+   end subroutine block_gemms
+
+   subroutine tile_oovv(ints, la, nrow, c0, vtile, flops)
+      !! The (ij|ab) columns of one tile of the streamed build: oovv(:,:,:,c0:c0+nrow-1) = B_oo tile^T (the columns of the
+      !! (o o, v v) matrix are the rows of the tile) for a whole array; with `own_cols` only the part of each of the rank's
+      !! runs of virtuals that lies in the tile, into the run's local columns. `flops`: what the GEMMs did
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: nrow, c0
+      real(dp), intent(in) :: vtile(*)
+      integer(int64), intent(out) :: flops
+
+      integer :: no, nv, naux, k, nrun, lo, hi
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      no = ints%no
+      nv = ints%nv
+      naux = ints%naux
+      flops = 0_int64
+      if (.not. ints%own_cols) then
+         ! oovv(:,:,:,c0:c1) = B_oo tile^T: the columns c0..c1 of the (o o, v v) matrix are these rows
+         call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
+                      ints%oovv(1, 1, 1, c0), no*no)
+         flops = rccsd_steps_gemm_flops(no*no, nv*nrow, naux)
+         return
+      end if
+      call ints%own%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         lo = max(vfirst(k), c0)
+         hi = min(vfirst(k) + vcount(k) - 1, c0 + nrow - 1)
+         if (lo > hi) cycle
+         call la%gemm("N", "T", no*no, nv*(hi - lo + 1), naux, 1.0_dp, ints%b_oo, no*no, vtile(1 + nv*(lo - c0)), nv*nrow, &
+                      0.0_dp, ints%oovv(1, 1, 1, 1 + col0(k) + lo - vfirst(k)), no*no)
+         flops = flops + rccsd_steps_gemm_flops(no*no, nv*(hi - lo + 1), naux)
+      end do
+   end subroutine tile_oovv
 
    subroutine agree_dealing(comm, vals, text)
       !! Collective over `comm`. Blank `text` when every entry of `vals` is the same number on every rank, else the first entry
@@ -625,7 +754,7 @@ contains
       type(trc_gemm_batch_t) :: shape
       type(timer_type) :: tc
       real(dp), allocatable :: xvv(:), vtile(:)
-      integer :: nct, c0, nrow, npmax, npcmax
+      integer :: nct, c0, nrow, npmax, npcmax, ncolo
       logical :: stream, mapped, shared, failed, anyone
       integer :: ipair, itile, npairs
       integer(int64) :: bflops
@@ -864,8 +993,12 @@ contains
 
       ! (pq|rs) = sum_P B_pq,P B_rs,P. The rank-four destinations go to the
       ! GEMM by sequence association: no reshaping temporary.
-      allocate (ints%oooo(no, no, no, no), ints%ooov(no, no, no, nv), ints%oovv(no, no, nv, nv))
-      allocate (ints%ovov(no, nv, no, nv))
+      ncolo = nv
+      if (opts%own_cols) ncolo = opts%own%ncol
+      ints%own_cols = opts%own_cols
+      if (opts%own_cols) ints%own = opts%own
+      allocate (ints%oooo(no, no, no, no), ints%ooov(no, no, no, nv), ints%oovv(no, no, nv, ncolo))
+      allocate (ints%ovov(no, nv, no, ncolo))
       ! The host pages must exist before the `update self` below. On a GH200 a
       ! pageable device-to-host copy into memory that was allocated but never
       ! touched faults the pages in from the GPU side: the 2.98 GB (ia|bc) of a
@@ -880,7 +1013,7 @@ contains
       if (stream) then
          ! the streamed solve forms oovv a tile at a time, so it is mapped while the tiles pass; the other three after them
          !$acc enter data create(ints%oovv)
-         call ledger_add(8_int64*no*no*nv*nv)
+         call ledger_add(8_int64*no*no*nv*ncolo)
          allocate (vtile(int(nv, int64)*nct*naux))
          !$acc enter data create(vtile)
          call ledger_add(8_int64*nv*nct*naux)
@@ -911,9 +1044,8 @@ contains
                call la%sync()
                !$acc update device(vtile(1:nv*nrow*naux))
                call piece_on(la, RCCSD_ST_BLOCKS, tc)
-               call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
-                            ints%oovv(1, 1, 1, c0), no*no)
-               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
+               call tile_oovv(ints, la, nrow, c0, vtile, bflops)
+               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, bflops)
             end do
          else
             do c0 = 1, nv, nct
@@ -925,10 +1057,8 @@ contains
                call la%trsm("R", "L", "T", nv*nrow, naux, 1.0_dp, jm, naux, vtile, nv*nrow)
                call piece_off(ints, la, RCCSD_ST_TRSM, tc, rccsd_steps_trsm_flops(nv*nrow, naux))
                call piece_on(la, RCCSD_ST_BLOCKS, tc)
-               ! oovv(:,:,:,c0:c1) = B_oo tile^T: the columns c0..c1 of the (o o, v v) matrix are these rows
-               call la%gemm("N", "T", no*no, nv*nrow, naux, 1.0_dp, ints%b_oo, no*no, vtile, nv*nrow, 0.0_dp, &
-                            ints%oovv(1, 1, 1, c0), no*no)
-               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, nv*nrow, naux))
+               call tile_oovv(ints, la, nrow, c0, vtile, bflops)
+               call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, bflops)
                !$acc update self(vtile(1:nv*nrow*naux))
                call rccsd_vvtile_scatter(nv, nrow, c0, 1, naux, naux, vtile, ints%b_vv)
             end do
@@ -944,19 +1074,11 @@ contains
       if (.not. stream) then
          !$acc enter data create(ints%oovv)
       end if
-      call ledger_add(8_int64*(int(no, int64)**4 + int(no, int64)**3*nv + int(no, int64)*no*nv*nv))
-      if (.not. stream) call ledger_add(8_int64*no*no*nv*nv)
+      call ledger_add(8_int64*(int(no, int64)**4 + int(no, int64)**3*nv + int(no, int64)*no*nv*ncolo))
+      if (.not. stream) call ledger_add(8_int64*no*no*nv*ncolo)
       call piece_on(la, RCCSD_ST_BLOCKS, tc)
-      call la%gemm("N", "T", no*no, no*no, naux, 1.0_dp, ints%b_oo, no*no, ints%b_oo, no*no, 0.0_dp, ints%oooo, no*no)
-      call la%gemm("N", "T", no*no, no*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_ov, no*nv, 0.0_dp, ints%ooov, no*no)
-      if (.not. stream) then
-         call la%gemm("N", "T", no*no, nv*nv, naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
-      end if
-      call la%gemm("N", "T", no*nv, no*nv, naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov, no*nv, 0.0_dp, ints%ovov, no*nv)
-      call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, rccsd_steps_gemm_flops(no*no, no*no, naux) + &
-                     rccsd_steps_gemm_flops(no*no, no*nv, naux) + &
-                     merge(0_int64, rccsd_steps_gemm_flops(no*no, nv*nv, naux), stream) + &
-                     rccsd_steps_gemm_flops(no*nv, no*nv, naux))
+      call block_gemms(ints, la, stream, bflops)
+      call piece_off(ints, la, RCCSD_ST_BLOCKS, tc, bflops)
       ! Into host pages already touched at allocation (why: at the rank-four blocks).
       !$acc update self(ints%b_oo, ints%b_ov, ints%oooo, ints%ooov, ints%oovv, ints%ovov)
       if (.not. stream) then
@@ -974,6 +1096,110 @@ contains
          ints%vv_why = "the streamed (vv|P) is kept on the host: it is mapped only for the readers that need it whole"
       end if
    end subroutine rccsd_ints_build
+
+   subroutine rccsd_ints_form_whole_ovov(ints, la, ok, why)
+      !! After the iterations of the slab route: the rank's own columns of ovov and oovv are given back (`own_cols` ends) and the
+      !! WHOLE ovov (o^2 v^2, host and device, the one GEMM b_ov b_ov^T) is formed from b_ov for the readers that sweep every
+      !! column after the solve (the (T) gather of vm). oovv is not formed: nothing after the solve reads it. When the whole
+      !! array does not fit the free device memory or the host, `ok` is false with the reason in `why`, ovov is NOT allocated
+      !! and the (T) refuses ("not built"); the slabs are gone either way. A type that is not `own_cols` is left as it is.
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      type(error_t) :: fit
+      integer :: no, nv, st
+
+      ok = .true.
+      why = ""
+      if (.not. ints%own_cols) return
+      no = ints%no
+      nv = ints%nv
+      if (allocated(ints%oovv)) then
+         !$acc exit data delete(ints%oovv)
+         deallocate (ints%oovv)
+      end if
+      if (allocated(ints%ovov)) then
+         !$acc exit data delete(ints%ovov)
+         deallocate (ints%ovov)
+      end if
+      ints%own_cols = .false.
+      ints%own = trc_rccsd_dslab_t()
+      if (int(no, int64)*no*nv*nv > int(huge(0_int32), int64)) then
+         ok = .false.
+         why = "the whole (ia|jb) has more than 2^31-1 elements (default-integer kernel index)"
+         return
+      end if
+      ok = device_memory_fits(fit, "trc_rccsd_ints: the whole (ia|jb) after the slab route", 8_int64*no*nv*no*nv)
+      if (.not. ok) then
+         why = fit%get_message()
+         return
+      end if
+      allocate (ints%ovov(no, nv, no, nv), stat=st)
+      if (st /= 0) then
+         ok = .false.
+         why = "the host allocation of the whole (ia|jb) failed"
+         return
+      end if
+      ints%ovov = 0.0_dp
+      !$acc enter data create(ints%ovov)
+      call la%gemm("N", "T", no*nv, no*nv, ints%naux, 1.0_dp, ints%b_ov, no*nv, ints%b_ov, no*nv, 0.0_dp, ints%ovov, no*nv)
+      call la%sync()
+      !$acc update self(ints%ovov)
+   end subroutine rccsd_ints_form_whole_ovov
+
+   subroutine rccsd_ints_form_whole_oovv(ints, la, ok, why)
+      !! The WHOLE oovv (o^2 v^2, host and device, one GEMM b_oo b_vv^T) formed from the factors, for a type whose `oovv` is
+      !! not held (after `form_whole_ovov`): what a reader of the whole update needs after the slab route (the checks that run
+      !! more iterations from the solve's state). Needs (vv|P) on the device (`vv_mapped`) and in `b_vv`. `ok` false with the
+      !! reason in `why` when it is not, or does not fit; a type that holds an `oovv` is left as it is
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      type(error_t) :: fit
+      integer :: no, nv, st
+
+      ok = .true.
+      why = ""
+      if (allocated(ints%oovv)) return
+      no = ints%no
+      nv = ints%nv
+      if (.not. ints%oo_mapped) then
+         ! the new oovv would be mapped while `oo_mapped` says the blocks are off: a later `map_oo` would enter it twice
+         ok = .false.
+         why = "(ij|kl), (ij|ka) and (ia|jb) are off the device (unmap_oo): map_oo first"
+         return
+      end if
+      if (.not. allocated(ints%b_vv) .or. .not. ints%vv_mapped) then
+         ok = .false.
+         why = "(vv|P) is not held on the device"
+         return
+      end if
+      if (int(no, int64)*no*nv*nv > int(huge(0_int32), int64)) then
+         ok = .false.
+         why = "the whole (ij|ab) has more than 2^31-1 elements (default-integer kernel index)"
+         return
+      end if
+      ok = device_memory_fits(fit, "trc_rccsd_ints: the whole (ij|ab)", 8_int64*no*no*nv*nv)
+      if (.not. ok) then
+         why = fit%get_message()
+         return
+      end if
+      allocate (ints%oovv(no, no, nv, nv), stat=st)
+      if (st /= 0) then
+         ok = .false.
+         why = "the host allocation of the whole (ij|ab) failed"
+         return
+      end if
+      ints%oovv = 0.0_dp
+      !$acc enter data create(ints%oovv)
+      call la%gemm("N", "T", no*no, nv*nv, ints%naux, 1.0_dp, ints%b_oo, no*no, ints%b_vv, nv*nv, 0.0_dp, ints%oovv, no*no)
+      call la%sync()
+      !$acc update self(ints%oovv)
+   end subroutine rccsd_ints_form_whole_oovv
 
    subroutine rccsd_ints_map_vv(ints, ok)
       !! b_vv onto the device (`enter data copyin`), from the host array, which holds it whole. Not mapped, with `ints%vv_why`
@@ -1031,9 +1257,10 @@ contains
    end subroutine rccsd_ints_unmap_oo
 
    subroutine rccsd_ints_map_oo(ints, ok, why)
-      !! The inverse of `unmap_oo`: oooo, ooov, oovv and ovov onto the device from the host arrays (`enter data copyin`). Not
-      !! mapped, `ok` false and `why` the reason (the bytes against the free device memory), when they do not fit; a no-op
-      !! when they are mapped
+      !! The inverse of `unmap_oo`: those of oooo, ooov, oovv and ovov that are held onto the device from the host arrays
+      !! (`enter data copyin`, each on the name `unmap_oo` deleted). After the slab route oovv is not held (`form_whole_ovov`
+      !! gives it back), so only the held arrays are counted and mapped. Not mapped, `ok` false and `why` the reason (the bytes
+      !! against the free device memory), when they do not fit; a no-op when they are mapped
       class(trc_rccsd_ints_t), intent(inout) :: ints
       logical, intent(out) :: ok
       character(len=*), intent(out), optional :: why
@@ -1044,15 +1271,26 @@ contains
       ok = .true.
       if (present(why)) why = ""
       if (ints%oo_mapped .or. .not. allocated(ints%ovov)) return
-      bytes = 8_int64*(size(ints%oooo, kind=int64) + size(ints%ooov, kind=int64) + size(ints%ovov, kind=int64) + &
-                       size(ints%oovv, kind=int64))
+      bytes = 8_int64*size(ints%ovov, kind=int64)
+      if (allocated(ints%oooo)) bytes = bytes + 8_int64*size(ints%oooo, kind=int64)
+      if (allocated(ints%ooov)) bytes = bytes + 8_int64*size(ints%ooov, kind=int64)
+      if (allocated(ints%oovv)) bytes = bytes + 8_int64*size(ints%oovv, kind=int64)
       ok = device_memory_fits(fit, "trc_rccsd_ints: (ij|kl), (ij|ka), (ij|ab) and (ia|jb) on the device (o "// &
                               to_string(ints%no)//", v "//to_string(ints%nv)//")", bytes)
       if (.not. ok) then
          if (present(why)) why = fit%get_message()
          return
       end if
-      !$acc enter data copyin(ints%oooo, ints%ooov, ints%oovv, ints%ovov)
+      if (allocated(ints%oooo)) then
+         !$acc enter data copyin(ints%oooo)
+      end if
+      if (allocated(ints%ooov)) then
+         !$acc enter data copyin(ints%ooov)
+      end if
+      if (allocated(ints%oovv)) then
+         !$acc enter data copyin(ints%oovv)
+      end if
+      !$acc enter data copyin(ints%ovov)
       ints%oo_mapped = .true.
    end subroutine rccsd_ints_map_oo
 

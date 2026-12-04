@@ -434,7 +434,7 @@ contains
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
       type(trc_rccsd_slab_work_t) :: rk
-      real(dp), allocatable :: da(:), xa(:), cold(:, :, :, :), sfull(:, :, :, :), sl_s(:, :, :, :)
+      real(dp), allocatable :: da(:), xa(:), cold(:, :, :, :), sfull(:, :, :, :), sl_s(:, :, :, :), t20(:, :, :, :)
       real(dp) :: gap, scale
       integer, parameter :: KS(3) = [1, 3, 5]
       integer :: ik, r, bl, b, a, i, j, kk, no, nv, na
@@ -478,7 +478,16 @@ contains
             call rows_work_alloc(wk, no, nv, ints%naux, na, 0)
             call ring_work_alloc(rk, no, nv, na, 0)
             !$acc enter data copyin(da, xa, sl_s)
+            ! the rows of D and Wvovo read t2 in the own columns only (`t2own`): the whole device t2 is poisoned for that call
+            call amps%own_init(na, ok)
+            call amps%own_from_host(sl)
+            t20 = amps%t2
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
             if (.not. wk%status%has_error()) call rccsd_slab_ring_rows(trc_rccsd_dims_t(no, nv), da, xa, amps%t2, sl, rk, la, sl_s)
             !$acc update self(sl_s)
             !$acc exit data delete(da, xa, sl_s)

@@ -102,7 +102,7 @@
 
 module trc_rccsd_inter
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
@@ -117,7 +117,7 @@ module trc_rccsd_inter
 
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
-   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
+   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_mp2_own, rccsd_inter_flops
    public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_pack_bovp
    public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
    public :: rccsd_inter_energy_part, rccsd_inter_n1_rows, rccsd_inter_lvv_part
@@ -129,16 +129,24 @@ module trc_rccsd_inter
       integer :: nv = 0  !! virtual orbitals
       real(dp), allocatable :: t1(:, :)        !! t1(i,a)
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
-      logical :: t2_mapped = .true.
-      !! the device copy of t2 is present (`unmap_t2`, `map_t2`); the host copy is kept either way and is the truth while this is
-      !! false. `init` sets it; `push` and `pull` leave t2 alone while it is false, and a device (T) that reads t2 needs it true
-      !! (`t2_check`)
+      real(dp), allocatable :: t2own(:, :, :, :)
+      !! t2(i,j,a,bl) for the columns b of the rank's slab, in the slab's local column order, o o v ncol (the slab route of the
+      !! update: the readers of a rank's own columns read this, and on the route the whole `t2` is not allocated during the
+      !! iterations). Made by `own_init`, written by the MP2 start, `own_from_host`, the DIIS and the iterations' own slab
+      logical :: t2_mapped = .false.
+      !! `t2` is allocated AND present on the device (`init` sets it; `unmap_t2` and `map_t2` change it); the host copy is kept
+      !! either way and is the truth while this is false: a store-fed (T) takes t2 off the device, and the slab route leaves it
+      !! off when the gathered whole t2 does not fit. `push`, `pull` and `release` touch the device copy only when it is, and a
+      !! device reader of the whole t2 (the resident (T) routines) needs it (`t2_check`)
    contains
       procedure :: init => amps_init
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: push_t1 => amps_push_t1
       procedure :: pull => amps_pull
+      procedure :: own_init => amps_own_init
+      procedure :: own_from_host => amps_own_from_host
+      procedure :: own_free => amps_own_free
       procedure :: unmap_t2 => amps_unmap_t2
       procedure :: map_t2 => amps_map_t2
       procedure :: t2_check => amps_t2_check
@@ -149,7 +157,11 @@ module trc_rccsd_inter
       type(error_t) :: status  !! set by `init`: a refusal (tau does not fit on the device) leaves the type empty
       integer :: no = 0
       integer :: nv = 0
-      real(dp), allocatable :: tau(:, :, :, :)  !! t2(i,j,a,b) + t1(i,a) t1(j,b)
+      real(dp), allocatable :: tau(:, :, :, :)  !! t2(i,j,a,b) + t1(i,a) t1(j,b); with `own`, only the columns b of the slab
+      logical :: own = .false.
+      !! tau holds only the columns b of the rank's slab, tau(i,j,a,bl) for the slab's column bl (the slab form of the update: a
+      !! rank's readers of tau all read its own virtuals in the last index; the visiting panels of the owned ladder are formed from
+      !! t2 and t1 on the fly, `rccsd_ladder_owned_from_amps`). `init(ncols=)` makes it so
       real(dp), allocatable :: foo(:, :)        !! Foo(k,i), without the diagonal eps_o
       real(dp), allocatable :: fvv(:, :)        !! Fvv(a,c), without the diagonal eps_v
       real(dp), allocatable :: fov(:, :)        !! Fov(k,c)
@@ -230,6 +242,7 @@ contains
       !! Frees both copies; safe on an empty type
       class(trc_rccsd_amps_t), intent(inout) :: this
 
+      call this%own_free()
       if (allocated(this%t1)) then
          !$acc exit data delete(this%t1)
          deallocate (this%t1)
@@ -240,10 +253,123 @@ contains
          end if
          deallocate (this%t2)
       end if
-      this%t2_mapped = .true.
+      this%t2_mapped = .false.
       this%no = 0
       this%nv = 0
    end subroutine amps_release
+
+   subroutine amps_own_init(this, ncol, ok)
+      !! The own-columns array `t2own` (o o v ncol), zeroed, on host and device, for a slab of `ncol` columns. `ok` is false
+      !! (nothing allocated) when the allocation fails
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: ncol
+      logical, intent(out) :: ok
+
+      integer :: stat
+
+      call this%own_free()
+      ok = .false.
+      if (this%no <= 0 .or. this%nv <= 0 .or. ncol < 0) return
+      if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the own columns of t2 (o "//to_string(this%no)//", v "// &
+                                   to_string(this%nv)//", "//to_string(ncol)//" columns)", &
+                                   8_int64*this%no*this%no*this%nv*ncol)) return
+      allocate (this%t2own(this%no, this%no, this%nv, ncol), stat=stat)
+      if (stat /= 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the own columns of t2 could not be allocated")
+         return
+      end if
+      this%t2own = 0.0_dp
+      !$acc enter data copyin(this%t2own)
+      ok = .true.
+   end subroutine amps_own_init
+
+   subroutine amps_own_free(this)
+      !! Frees `t2own` (host and device); safe when it is not allocated
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (allocated(this%t2own)) then
+         !$acc exit data delete(this%t2own)
+         deallocate (this%t2own)
+      end if
+   end subroutine amps_own_free
+
+   subroutine amps_own_from_host(this, sl)
+      !! t2own = the columns of the whole HOST `t2` that the slab `sl` holds, run by run (`sl%merged`), then to the device. The
+      !! start a caller supplies (`use_start`): every rank holds the whole host array and takes its own columns from it. Needs
+      !! `own_init` for a slab of `sl%ncol` columns
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+
+      integer :: nrun, k
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      if (sl%ncol <= 0 .or. .not. allocated(this%t2own) .or. .not. allocated(this%t2)) return
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         this%t2own(:, :, :, col0(k) + 1:col0(k) + vcount(k)) = this%t2(:, :, :, vfirst(k):vfirst(k) + vcount(k) - 1)
+      end do
+      !$acc update device(this%t2own)
+   end subroutine amps_own_from_host
+
+   subroutine amps_unmap_t2(this)
+      !! Takes the whole `t2` off the device (`exit data delete` on the name `init` entered it with) and keeps the host array:
+      !! the slab route holds the amplitudes as `t2own` during the iterations, and a store-fed (T) reads t2 from the node's host
+      !! store (t2 is the biggest array on the device after (vv|P)). The host copy is NOT refreshed from the device first: `pull`
+      !! before it when the device is newer. A no-op when it is not mapped
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t2) .or. .not. this%t2_mapped) return
+      !$acc exit data delete(this%t2)
+      this%t2_mapped = .false.
+   end subroutine amps_unmap_t2
+
+   subroutine amps_map_t2(this, ok, why)
+      !! The inverse of `unmap_t2`: puts the host `t2` on the device (copy in) when it fits in the free device memory; `ok`
+      !! false, with `why`, when it does not (the host copy stays current, nothing is mapped). A no-op with ok true when it is
+      !! mapped already; ok false when `t2` is not allocated
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      logical, intent(out) :: ok
+      character(len=*), intent(out), optional :: why
+
+      type(error_t) :: st
+
+      if (present(why)) why = ""
+      ok = .false.
+      if (.not. allocated(this%t2)) then
+         if (present(why)) why = "trc_rccsd_inter: map_t2: t2 is not allocated"
+         return
+      end if
+      if (this%t2_mapped) then
+         ok = .true.
+         return
+      end if
+      if (.not. device_memory_fits(st, "trc_rccsd_inter: the whole t2 (o "//to_string(this%no)//", v "//to_string(this%nv)//")", &
+                                   8_int64*size(this%t2, kind=int64))) then
+         if (present(why)) why = st%get_message()
+         return
+      end if
+      !$acc enter data copyin(this%t2)
+      this%t2_mapped = .true.
+      ok = .true.
+   end subroutine amps_map_t2
+
+   subroutine amps_t2_check(this, ok, why)
+      !! `ok` when the whole `t2` is allocated and on the device (what the device readers of the whole array need, the resident
+      !! (T) routines among them); else `why` says which, naming `map_t2`
+      class(trc_rccsd_amps_t), intent(in) :: this
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      ok = allocated(this%t2)
+      why = ""
+      if (.not. ok) then
+         why = "trc_rccsd_inter: t2 is not allocated (nothing for map_t2 to put on the device)"
+      else if (.not. this%t2_mapped) then
+         ok = .false.
+         why = "trc_rccsd_inter: t2 is not on the device (host copy only: a store-fed (T) took it off with unmap_t2, or "// &
+               "the slab route's whole t2 did not fit): map_t2 puts it there"
+      end if
+   end subroutine amps_t2_check
 
    subroutine amps_push(this)
       !! Host copy to device (t2 too when it is held and on the device: an `update device` of an array that is not mapped is a
@@ -277,67 +403,26 @@ contains
       end if
    end subroutine amps_pull
 
-   subroutine amps_unmap_t2(this)
-      !! t2 off the device (`exit data delete` on the name `init` entered it with); the host array is kept and is current when
-      !! the solve ended with `pull`. A no-op when it is off or not held. What a store-fed (T) does: it reads t2 from the node's
-      !! host store, and the array is the biggest on the device after (vv|P)
-      class(trc_rccsd_amps_t), intent(inout) :: this
-
-      if (.not. allocated(this%t2) .or. .not. this%t2_mapped) return
-      !$acc exit data delete(this%t2)
-      this%t2_mapped = .false.
-   end subroutine amps_unmap_t2
-
-   subroutine amps_map_t2(this, ok, why)
-      !! The inverse of `unmap_t2`: t2 onto the device from the host copy (`enter data copyin`). Not mapped, `ok` false and `why`
-      !! the reason (the bytes against the free device memory), when it does not fit; a no-op when it is mapped or not held
-      class(trc_rccsd_amps_t), intent(inout) :: this
-      logical, intent(out) :: ok
-      character(len=*), intent(out), optional :: why
-
-      type(error_t) :: fit
-
-      ok = .true.
-      if (present(why)) why = ""
-      if (.not. allocated(this%t2) .or. this%t2_mapped) return
-      ok = device_memory_fits(fit, "trc_rccsd_inter: the amplitudes t2 on the device (o "//to_string(this%no)//", v "// &
-                              to_string(this%nv)//")", 8_int64*size(this%t2, kind=int64))
-      if (.not. ok) then
-         if (present(why)) why = fit%get_message()
-         return
-      end if
-      !$acc enter data copyin(this%t2)
-      this%t2_mapped = .true.
-   end subroutine amps_map_t2
-
-   function amps_t2_check(this, who, status) result(ok)
-      !! True when t2 is on the device; else false with `status` set to a refusal of `who` that names `unmap_t2` (a store-fed (T)
-      !! took it off) and `map_t2`
-      class(trc_rccsd_amps_t), intent(in) :: this
-      character(len=*), intent(in) :: who
-      type(error_t), intent(inout) :: status
-      logical :: ok
-
-      ok = this%t2_mapped
-      if (.not. ok) then
-         call status%set(ERROR_VALIDATION, trim(who)//": t2 is not on the device: a store-fed (T) took it off it (unmap_t2); "// &
-                         "map_t2 puts it back")
-      end if
-   end function amps_t2_check
-
-   subroutine inter_init(this, no, nv)
-      !! Intermediates on host and device, zeroed; `status` says so when they do not fit on the device (nothing is allocated)
+   subroutine inter_init(this, no, nv, ncols)
+      !! Intermediates on host and device, zeroed; `status` says so when they do not fit on the device (nothing is allocated).
+      !! With `ncols` tau is the slab of that many columns (`own`), o o v ncols, not o o v v
       class(trc_rccsd_inter_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+      integer, intent(in), optional :: ncols
+
+      integer :: nc
 
       call this%release()
       call this%status%clear()
+      nc = nv
+      if (present(ncols)) nc = ncols
       if (.not. device_memory_fits(this%status, "trc_rccsd_inter: tau and the one-particle intermediates (o "//to_string(no)// &
                             ", v "//to_string(nv)//")", &
-                            8_int64*(int(no, int64)*no*nv*nv + 2_int64*no*no + 2_int64*nv*nv + int(no, int64)*nv))) return
+                            8_int64*(int(no, int64)*no*nv*nc + 2_int64*no*no + 2_int64*nv*nv + int(no, int64)*nv))) return
       this%no = no
       this%nv = nv
-      allocate (this%tau(no, no, nv, nv), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
+      this%own = present(ncols)
+      allocate (this%tau(no, no, nv, nc), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
       allocate (this%loo(no, no), this%lvv(nv, nv))
       this%tau = 0.0_dp
       this%foo = 0.0_dp
@@ -378,6 +463,7 @@ contains
       end if
       this%no = 0
       this%nv = 0
+      this%own = .false.
    end subroutine inter_release
 
    subroutine inter_pull(this)
@@ -410,6 +496,7 @@ contains
 
       integer :: no, nv, naux, ncol
       logical :: small, lent, p1slab
+      integer :: f1, c1, f2, nvc
 
       call this%release()
       call this%status%clear()
@@ -445,7 +532,7 @@ contains
       end if
       ! the kernels index o^2 v^2 (o^2 v ncol), o^3 v and o v naux arrays with default integers
       small = this%lean
-      if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small) > int(huge(0_int32), int64) .or. &
+      if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small .or. p1slab) > int(huge(0_int32), int64) .or. &
           int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. &
           int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o^2 v^2, o^3 v or o v naux array has more than "// &
@@ -473,7 +560,8 @@ contains
       allocate (this%lov(no, nv, no, ncol))
       allocate (this%part_s(no*nv), this%part_d(no*nv))
       !$acc enter data create(this%lov, this%part_s, this%part_d)
-      call kernel_lov(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, ints%ovov, this%lov)
+      call rccsd_ints_cols(ints, this%slab, f1, c1, f2, nvc)
+      call kernel_lov(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, this%lov)
       if (lent) return
       allocate (this%lq(no*no*ncol*nv))
       allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small .or. p1slab)))
@@ -736,6 +824,11 @@ contains
          call scr%status%set(ERROR_VALIDATION, STALE_MSG)
          return
       end if
+      ! the size: o^2 v ncol of the scratch's slab for an own tau, o^2 v^2 for a whole one
+      if (size(inter%tau, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*merge(scr%slab%ncol, ints%nv, inter%own)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: tau does not have the size (no, nv) and the slab say")
+         return
+      end if
       ok = .true.
    end function ready_tau
 
@@ -780,7 +873,8 @@ contains
       !! ---------------------------------------------------------------------
       !! the intermediates
       !! ---------------------------------------------------------------------
-      !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)       einsum 'ia,jb->ijab' + t2
+      !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)       einsum 'ia,jb->ijab' + t2. With `inter%own` the columns b of the
+      !! scratch's slab alone, into tau(i,j,a,bl)
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(inout) :: inter
@@ -788,7 +882,22 @@ contains
 
       call scr%status%clear()
       if (.not. ready_tau(ints, amps, inter, scr)) return
-      call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
+      if (inter%own) then
+         associate (s => scr%slab)
+            if (s%ncol > 0) then
+               ! the own columns when the slab route holds them (`t2own`); a whole t2 is read at the slab's global columns
+               if (allocated(amps%t2own)) then
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .true., &
+                                      size(amps%t2own, 4), amps%t1, amps%t2own, inter%tau)
+               else
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .false., &
+                                      size(amps%t2, 4), amps%t1, amps%t2, inter%tau)
+               end if
+            end if
+         end associate
+      else
+         call kernel_tau(ints%no, ints%nv, amps%t1, amps%t2, inter%tau)
+      end if
    end subroutine rccsd_inter_build_tau
 
    subroutine rccsd_inter_foo(ints, inter, scr, la)
@@ -820,7 +929,8 @@ contains
             call kernel_zero(no*no, inter%foo)
             return
          end if
-         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
+                               scr%pack1)
          call la%gemm("N", "T", no, no, nv*no*s%ncol, 1.0_dp, scr%lov, no, scr%pack1, no, 0.0_dp, inter%foo, no)
       end associate
    end subroutine foo_run
@@ -853,7 +963,8 @@ contains
             call kernel_zero(nv*nv, inter%fvv)
             return
          end if
-         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%tau, scr%pack1)
+         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
+                               scr%pack1)
          call la%gemm("T", "N", nv, nv, no*no*s%ncol, -1.0_dp, scr%pack1, no*no*s%ncol, scr%lq, no*no*s%ncol, 0.0_dp, &
                       inter%fvv, nv)
       end associate
@@ -1206,8 +1317,14 @@ contains
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_energy: amplitudes and scratch differ in (no, nv)")
          return
       end if
-      call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, scr%lov, &
-                         amps%t1, amps%t2, scr%part_s, scr%part_d)
+      if (allocated(amps%t2own)) then
+         ! the slab route: the energy reads the rank's own columns only
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .true., &
+                            size(amps%t2own, 4), scr%lov, amps%t1, amps%t2own, scr%part_s, scr%part_d)
+      else
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .false., &
+                            size(amps%t2, 4), scr%lov, amps%t1, amps%t2, scr%part_s, scr%part_d)
+      end if
       !$acc update self(scr%part_s, scr%part_d)
    end subroutine rccsd_inter_energy_part
 
@@ -1288,6 +1405,44 @@ contains
       call rccsd_inter_energy_ovov(ints, amps, scr, e_singles, e_mp2)
    end subroutine rccsd_inter_mp2_guess
 
+   subroutine rccsd_inter_mp2_own(ints, amps, sl)
+      !! The MP2 start of the slab route: t1 = 0 and, in `amps%t2own`, t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b) for the
+      !! columns b of the slab `sl` only (the same expression per element as `rccsd_inter_mp2_guess`, so the columns are its
+      !! columns bit for bit). Local; the whole t2 is never formed. Device and host copies of t1 are zero, `t2own` is on the
+      !! device (its host copy is not refreshed)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+
+      integer :: f1, c1, f2, nvc
+
+      if (.not. allocated(amps%t2own) .or. .not. allocated(amps%t1) .or. .not. allocated(ints%ovov)) then
+         call amps%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_mp2_own before the own columns, amplitudes "// &
+                              "and integrals exist")
+         return
+      end if
+      amps%t1 = 0.0_dp
+      !$acc update device(amps%t1)
+      if (sl%ncol <= 0) return
+      call rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_mp2_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, ints%own_cols, nvc, ints%eps_o, &
+                          ints%eps_v, ints%ovov, amps%t2own)
+   end subroutine rccsd_inter_mp2_own
+
+   subroutine kernel_mp2_own(no, nv, ncol, f1, c1, f2, iown, nvc, eps_o, eps_v, ovov, t2)
+      !! t2(i,j,a,bl) = ovov(i,a,j,b) / (e_i + e_j - e_a - e_b), b the virtual of the slab's column bl (f1, c1, f2). `iown`:
+      !! ovov holds the slab's columns only (its last extent nvc = ncol), so it is read at bl and eps_v at b
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nvc
+      logical, intent(in) :: iown
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nvc)
+      real(dp), intent(out) :: t2(no*no*nv*ncol)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*ncol)
+         t2(t) = mp2_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, iown, eps_o, eps_v, ovov)
+      end do
+   end subroutine kernel_mp2_own
+
    subroutine kernel_zero(n, x)
       !! x = 0
       integer, intent(in) :: n
@@ -1299,7 +1454,7 @@ contains
       end do
    end subroutine kernel_zero
 
-   subroutine kernel_lov(no, nv, ncol, f1, c1, f2, ovov, lov)
+   subroutine kernel_lov(no, nv, ncol, f1, c1, f2, nvc, ovov, lov)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
       !! `do concurrent` over ONE flattened index, whose body calls an item routine
@@ -1308,8 +1463,8 @@ contains
       !! lov(k,c,l,dl) = 2 ovov(k,c,l,d) - ovov(k,d,l,c), d the virtual of the slab's column dl (f1, c1, f2: the slab's
       !! first block's first virtual and width and the second's first virtual; every virtual for c1 = nv). Only ovov's last-index
       !! columns d are read: ovov(k,d,l,c) as ovov(l,c,k,d)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nvc
+      real(dp), intent(in) :: ovov(no, nv, no, nvc)
       real(dp), intent(out) :: lov(no*nv*no*ncol)
       integer :: t
 
@@ -1330,27 +1485,43 @@ contains
       end do
    end subroutine kernel_tau
 
-   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, tau, taup)
-      !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, own, nt, t1, t2, tau)
+      !! tau(i,j,a,bl) = t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl; with `own` t2 holds the slab's
+      !! columns (t2(i,j,a,bl)), else every column. `nt`: t2's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt)
+      real(dp), intent(out) :: tau(no*no*nv*ncol)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*ncol)
+         tau(t) = tau_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, t1, t2)
+      end do
+   end subroutine kernel_tau_own
+
+   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, own, nt, tau, taup)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl (tau(i,l,c,dl) with `own`: the slab's columns alone)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taup(no*nv*no*ncol)
       integer :: t
 
       do concurrent(t=1:no*nv*no*ncol)
-         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, tau)
+         taup(t) = taup_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_taup
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, tau, taur)
-      !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own, nt, tau, taur)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl (tau(k,l,a,dl) with `own`: the slab's columns alone)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taur(no*no*ncol*nv)
       integer :: t
 
       do concurrent(t=1:no*no*ncol*nv)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, tau)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -1402,15 +1573,17 @@ contains
       end do
    end subroutine kernel_pack_kpa
 
-   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s, part_d)
-      !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
+   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, own, nt, lov, t1, t2, part_s, part_d)
+      !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own. With `own` t2 holds the slab's
+      !! columns. `nt`: t2's last extent (ncol with `own`, else nv)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nt)
       real(dp), intent(out) :: part_s(no*nv), part_d(no*nv)
       integer :: t
 
       do concurrent(t=1:no*nv)
-         call energy_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, lov, t1, t2, part_s(t), part_d(t))
+         call energy_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, lov, t1, t2, part_s(t), part_d(t))
       end do
    end subroutine kernel_energy
 
@@ -1498,7 +1671,7 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *)
       real(dp) :: v
       integer :: k, c, l, dl, d
 
@@ -1520,31 +1693,49 @@ contains
       v = t2(i, j, a, b) + t1(i, a)*t1(j, b)
    end function tau_item
 
-   pure function taup_item(t, no, nv, f1, c1, f2, tau) result(v)
-      !! taup(i,c,l,dl) = tau(i,l,c,d), position t of (no, nv, no, ncol)
+   pure function tau_own_item(t, no, nv, f1, c1, f2, own, t1, t2) result(v)
+      !! tau(i,j,a,bl) at position t of (no, no, nv, ncol): t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column
+      !! bl; `own`: t2 holds the slab's columns, so its column is bl
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
+      real(dp) :: v
+      integer :: i, j, a, bl, b
+
+      call split4(t, no, no, nv, i, j, a, bl)
+      b = slab_virtual(bl, f1, c1, f2)
+      v = t2(i, j, a, merge(bl, b, own)) + t1(i, a)*t1(j, b)
+   end function tau_own_item
+
+   pure function taup_item(t, no, nv, f1, c1, f2, own, tau) result(v)
+      !! taup(i,c,l,dl) = tau(i,l,c,d), position t of (no, nv, no, ncol); `own`: tau holds the slab's columns, d is dl
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, f1, c1, f2
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: i, c, l, dl, d
 
       call split4(t, no, nv, no, i, c, l, dl)
-      d = slab_virtual(dl, f1, c1, f2)
+      d = merge(dl, slab_virtual(dl, f1, c1, f2), own)
       v = tau(i, l, c, d)
    end function taup_item
 
-   pure function taur_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
-      !! taur(k,l,dl,a) = tau(k,l,a,d), position t of (no, no, ncol, nv)
+   pure function taur_item(t, no, nv, ncol, f1, c1, f2, own, tau) result(v)
+      !! taur(k,l,dl,a) = tau(k,l,a,d), position t of (no, no, ncol, nv); `own`: tau holds the slab's columns, d is dl
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: k, l, dl, d, a
 
       call split4(t, no, no, ncol, k, l, dl, a)
-      d = slab_virtual(dl, f1, c1, f2)
+      d = merge(dl, slab_virtual(dl, f1, c1, f2), own)
       v = tau(k, l, a, d)
    end function taur_item
 
@@ -1587,13 +1778,14 @@ contains
       v = x(k, a, p)
    end function kpa_item
 
-   pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, lov, t1, t2, es, ed)
+   pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, own, lov, t1, t2, es, ed)
       !! The (singles, doubles) partial of the pair t = j + no (b-1); a outer, i inner. Zero for a b the slab does not
-      !! hold (lov holds the slab's columns)
+      !! hold (lov holds the slab's columns; so does t2 with `own`)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, *)
       real(dp), intent(out) :: es, ed
       integer :: i, j, a, b, bl
       real(dp) :: l
@@ -1607,7 +1799,7 @@ contains
       do a = 1, nv
          do i = 1, no
             l = lov(i, a, j, bl)
-            ed = ed + l*t2(i, j, a, b)
+            ed = ed + l*t2(i, j, a, merge(bl, b, own))
             es = es + l*t1(i, a)*t1(j, b)
          end do
       end do
@@ -1648,5 +1840,20 @@ contains
       call split4(t, no, no, nv, i, j, a, b)
       v = ovov(i, a, j, b)/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
    end function mp2_item
+
+   pure function mp2_own_item(t, no, nv, f1, c1, f2, iown, eps_o, eps_v, ovov) result(v)
+      !! t2(i,j,a,bl) at position t of (no, no, nv, ncol)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, f1, c1, f2
+      logical, intent(in) :: iown
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, *)
+      real(dp) :: v
+      integer :: i, j, a, bl, b
+
+      call split4(t, no, no, nv, i, j, a, bl)
+      b = slab_virtual(bl, f1, c1, f2)
+      v = ovov(i, a, j, merge(bl, b, iown))/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
+   end function mp2_own_item
 
 end module trc_rccsd_inter

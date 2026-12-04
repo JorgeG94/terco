@@ -36,7 +36,7 @@ module trc_rccsd_slab
    !! takes back after the call.
    !!
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_w, only: trc_rccsd_w_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, trc_rccsd_dims_t
@@ -117,7 +117,7 @@ contains
       real(dp), intent(inout) :: s(*)
 
       type(trc_gemm_batch_t) :: shape
-      integer :: no, nv, nov, no2, ncol, nrun, k
+      integer :: no, nv, nov, no2, ncol, nrun, k, f1, c1, f2, nvc, c0
       integer :: vfirst(2), vcount(2), col0(2)
       integer(int64) :: n
 
@@ -130,7 +130,8 @@ contains
       n = int(no2, int64)*nv*ncol
       call sl%merged(nrun, vfirst, vcount, col0)
       ! the base
-      call kernel_slab_base(no, nv, ncol, sl%first1, sl%count1, sl%first2, ints%ovov, s)
+      call rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_slab_base(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, s)
       ! A. R(i,a,j,bl) = sum_P b_ov(ia,P) N1(jb,P): rows (j,b) of N1 are contiguous per block of b
       do k = 1, nrun
          call la%gemm("N", "T", nov, no*vcount(k), ints%naux, 1.0_dp, ints%b_ov, nov, n1(1 + no*(vfirst(k) - 1)), nov, &
@@ -140,9 +141,10 @@ contains
       ! U(k,i,j,b) = sum_c oovv(k,i,c,b) t1(j,c), the batch over this block's b (the matrix (ki; c) of one b is contiguous), into
       ! sm1's local columns
       do k = 1, nrun
+         c0 = merge(col0(k) + 1, vfirst(k), ints%own_cols)
          shape = trc_gemm_batch(no2, no, nv, vcount(k), lda=no2, ldb=no, ldc=no2, &
                                 sa=int(no2, int64)*nv, sb=0_int64, sc=int(no2, int64)*no, transa="N", transb="T")
-         call la%gemm_batched(shape, ints%oovv(1, 1, 1, vfirst(k)), amps%t1, wk%sm1(1 + no2*no*col0(k)))
+         call la%gemm_batched(shape, ints%oovv(1, 1, 1, c0), amps%t1, wk%sm1(1 + no2*no*col0(k)))
       end do
       ! term(ij,a,bl) -= sum_k U(k,ij,bl) t1(k,a), over the local columns
       shape = trc_gemm_batch(no2, nv, no, ncol, lda=no, ldb=no, ldc=no2, &
@@ -152,9 +154,10 @@ contains
       ! B at the transposed place: X(k,i,j,bl) = sum_c ovov(k,c,j,b) t1(i,c) + ooov(i,k,j,b), the batch over (j,b) of this run's
       ! contiguous (k,c) blocks of ovov, into sm1's local columns
       do k = 1, nrun
+         c0 = merge(col0(k) + 1, vfirst(k), ints%own_cols)
          shape = trc_gemm_batch(no, no, nv, no*vcount(k), lda=no, ldb=no, ldc=no, &
                                 sa=int(nov, int64), sb=0_int64, sc=int(no2, int64), transa="N", transb="T")
-         call la%gemm_batched(shape, ints%ovov(1, 1, 1, vfirst(k)), amps%t1, wk%sm1(1 + no2*no*col0(k)))
+         call la%gemm_batched(shape, ints%ovov(1, 1, 1, c0), amps%t1, wk%sm1(1 + no2*no*col0(k)))
       end do
       call kernel_add_ooov_b(no, nv, ncol, sl%first1, sl%count1, sl%first2, ints%ooov, wk%sm1)
       ! term(ij,a,bl) = -sum_k X(k,ij,bl) t1(k,a)
@@ -168,6 +171,7 @@ contains
       !! ADDS to S(o,o,v,ncol) of the columns of `sl` the terms of the T2 equation formed from tau and the intermediates of the
       !! amplitudes (`inter`: tau, Loo, Lvv; `amps`: t2) and the whole Woooo `woooo` (o^4):
       !!   1/2 sum_kl Woooo(kl;ij) tau(k,l,a,b)       +sum_c t2(i,j,c,b) Lvv(a,c)       -sum_k Loo(k,i) t2(k,j,a,b)
+      !! t2 is read in the slab's own columns only: `amps%t2own` when it is allocated (the slab route), else the whole `amps%t2`.
       !! Work array `wk%w1` (o^2 v ncol). On the device.
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter
@@ -191,20 +195,30 @@ contains
       call sl%merged(nrun, vfirst, vcount, col0)
       ! 1/2 Woooo(kl;ij) tau(kl;ab)
       do k = 1, nrun
-         call la%gemm("T", "N", no2, nv*vcount(k), no2, 0.5_dp, woooo, no2, inter%tau(1, 1, 1, vfirst(k)), no2, 1.0_dp, &
+         call la%gemm("T", "N", no2, nv*vcount(k), no2, 0.5_dp, woooo, no2, &
+                      inter%tau(1, 1, 1, merge(col0(k) + 1, vfirst(k), inter%own)), no2, 1.0_dp, &
                       s(1 + no2*nv*col0(k)), no2)
       end do
       ! Lvv: term(ij,a,b) = sum_c t2(ij,c,b) Lvv(a,c), the batch over this block's b
       do k = 1, nrun
          shape = trc_gemm_batch(no2, nv, nv, vcount(k), lda=no2, ldb=nv, ldc=no2, &
                                 sa=int(no2, int64)*nv, sb=0_int64, sc=int(no2, int64)*nv, transa="N", transb="T")
-         call la%gemm_batched(shape, amps%t2(1, 1, 1, vfirst(k)), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         if (allocated(amps%t2own)) then
+            call la%gemm_batched(shape, amps%t2own(1, 1, 1, col0(k) + 1), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         else
+            call la%gemm_batched(shape, amps%t2(1, 1, 1, vfirst(k)), inter%lvv, wk%w1(1 + no2*nv*col0(k)))
+         end if
       end do
       call rccsd_slab_axpy(n, 1.0_dp, wk%w1, s)
       ! Loo: term(i;jab) = sum_k Loo(k,i) t2(k;jab)
       do k = 1, nrun
-         call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2(1, 1, 1, vfirst(k)), no, 0.0_dp, &
-                      wk%w1(1 + no2*nv*col0(k)), no)
+         if (allocated(amps%t2own)) then
+            call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2own(1, 1, 1, col0(k) + 1), no, &
+                         0.0_dp, wk%w1(1 + no2*nv*col0(k)), no)
+         else
+            call la%gemm("T", "N", no, no*nv*vcount(k), no, 1.0_dp, inter%loo, no, amps%t2(1, 1, 1, vfirst(k)), no, 0.0_dp, &
+                         wk%w1(1 + no2*nv*col0(k)), no)
+         end if
       end do
       call rccsd_slab_axpy(n, -1.0_dp, wk%w1, s)
    end subroutine rccsd_slab_dressed_terms
@@ -500,10 +514,10 @@ contains
       end do
    end subroutine kernel_axpy
 
-   subroutine kernel_slab_base(no, nv, ncol, f1, c1, f2, ovov, s)
-      !! s(i,j,a,bl) = ovov(i,a,j,b)/2, b the virtual of column bl
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+   subroutine kernel_slab_base(no, nv, ncol, f1, c1, f2, nvc, ovov, s)
+      !! s(i,j,a,bl) = ovov(i,a,j,b)/2, b the virtual of column bl (`rccsd_ints_cols`: f1, c1, f2 and ovov's last extent nvc)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nvc
+      real(dp), intent(in) :: ovov(no, nv, no, nvc)
       real(dp), intent(out) :: s(no*no*nv*ncol)
       integer :: t
 
@@ -578,7 +592,7 @@ contains
       !! (ncol o) x (o v) product of the rows (b,i), r((i-1) ncol + bl, (a-1)o+j)
       integer, intent(in) :: no, nv, ncol, which
       real(dp), intent(in) :: factor
-      real(dp), intent(in) :: r(*)
+      real(dp), intent(in) :: r(no*nv*no*ncol)
       real(dp), intent(inout) :: c(no*no*nv*ncol)
       integer :: t
 
@@ -678,7 +692,7 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *)
       real(dp) :: v
       integer :: i, j, a, bl
 

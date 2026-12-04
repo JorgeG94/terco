@@ -110,8 +110,8 @@
 !   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
 ! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch; its `scr` is made `tau_only` (nothing
 ! allocated: it builds tau and never reads lov, pack1 or lq), so it keeps neither. The first rank of a run that goes to the
-! slab form is `init(..., defer_whole=.true.)`: no W scratch either, so nothing to lend from; it keeps its own taut and lq
-! (`whole` false; MEMORY OF THE SLAB FORM).
+! slab form is `init(..., slab_route=.true.)`: no W scratch either, so nothing to lend from, and nothing is lent in the slab
+! route at all (`whole` false; SLAB ROUTE).
 !
 ! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
 ! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`
@@ -165,12 +165,36 @@
 ! cbuf, w2, gmat and the dressing's ovpack,
 ! zmat and cmat, the smallest that fits each (`donor`); one of its own is allocated only where none fits. Held the first way,
 ! before lending, a follower carried 4.03 GB for them; lent, 1.16 GB. The first rank holds, besides what it did, lov and lq over
-! its columns instead of over all v (it lends lq's buffer from W's b2, or owns it when made with `defer_whole`).
+! its columns instead of over all v (it lends lq's buffer from W's b2, or owns it when `init` was told `slab_route`).
+!
+! SLAB ROUTE. When the slab form is INTENDED (several ranks, pair-symmetric start, distributed DIIS wanted: the driver decides
+! it once, before any large allocation, and agrees it over the ranks) every rank calls `init(..., slab_route=.true.)` and:
+!   - NOTHING IS LENT. `may_lend` is false, so a follower's pack1, lq, n1p and lamp are its own arrays, and so are the exchange
+!     buffers and its lam, n1, bovp, u and sm1 (`slab_enable`): every array is counted in the ledger below, with its size.
+!   - the arrays only the whole form needs are NEVER allocated: the ladder's `taut`, `taus2`, `btd` and the dressing's `ovpack`,
+!     `zmat`, `cmat` (the owned scratch, trc_rccsd_ladder, `options%owned`: its plan is a function of the sizes alone), `ovovp`
+!     over the own columns (o^2 v ncol) and `gmat` over them (o^3 ncol), `lad%h` of two slabs (o^2 v 2 ncol: S^T and the DIIS
+!     step, and da and xa of the ring rows), `sm1` of o^3 ncol and no `sm2`; on the first rank also W's Wvoov and Wvovo, its
+!     scratch, and (the caller's) the whole `newamps%t2`.
+!   - `init` first checks the LEDGER of the rank (trc_rccsd_ledger: every device array `init`, `set_share` and `slab_enable`
+!     allocate, itemised, a pure function of (o, v, naux, ranks, rank, the ladder options)) against the free device memory and
+!     refuses, naming the bytes needed and free, before it allocates anything. A refusal anywhere in the setup (`init`,
+!     `slab_enable`) ENDS the run, agreed over the ranks (trc_rccsd_driver, SLAB ROUTE): there is no whole form to go back
+!     to and nothing to regrow. The ledger is printed per rank at the verbose log level.
+!   - TAU is the rank's own slab, tau(o, o, v, ncol) (`inter%own`): every reader of a rank (Foo, Fvv, the tau term of Woooo, the
+!     T1 partials from the raw rows, the Y of the t1 t1 correction, the tau term of S) reads its own virtuals in the last index,
+!     and the visiting panels of the owned ladder (c_tile columns of the last index) are formed from t2 and t1 on the fly into
+!     `ls%panel` (`rccsd_ladder_owned_visiting`, fed by the RING PASS, SLABS below).
+!   - t2 of the old amplitudes is the rank's own columns `amps%t2own` (the whole `amps%t2` is not allocated during the iterations;
+!     the start is formed per slab, the DIIS writes `t2own`, and the converged slabs are gathered at the end,
+!     `slab_gather_t2`). No amplitudes are sent down (`xf%stage` is not allocated).
+!   STILL WHOLE, per rank (what the next steps remove): the o^3 v arrays (`scr%lam`, `lamp`) and the integral blocks ovov,
+!   oovv and ooov.
 !
 ! SLABS (trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
-! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal gives up the slab form
-! and keeps the distributed history), and `slab_commit`: from then on the new t2 is never whole on any rank (the first rank has
-! no `newamps%t2` when it was made with `defer_whole`, as the driver does). Each rank forms S(o, o, v, nb_r) for its own last
+! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal ends the run) and
+! `slab_commit`: from then on the new t2 is never whole on any rank (the first rank has
+! no `newamps%t2`, as the driver makes it). Each rank forms S(o, o, v, nb_r) for its own last
 ! virtual index b (the two blocks of
 ! trc_rccsd_layout it owns), and t2n(:,:,:,B_r) = (S + S^T)/D with S^T from the transpose exchange: the symmetrised terms of
 ! `t2_*_terms` enter S once, the symmetric ones (the ovov base, Woooo's tau term) at weight 1/2. Per iteration, on every rank,
@@ -179,81 +203,46 @@
 !      summed Foo, Fvv and Woooo (Loo and Lvv, N1 and the base terms of S are replicated work: o v^2 naux and o^3 v^2)
 !   2. no communication, after Loo and Lvv (the first rank's `step_front_dist`, a follower's `follow`), `slab_window` on EVERY
 !      rank that owns columns, before its ladder passes: S of the terms of
-!      the T2 equation that need only data every rank holds (`slab_terms`: base, A, B, Woooo, Lvv, Loo; a follower in the room
-!      its ladder's idle arrays lend, `lend_front(slab=.true.)`), then the ring terms of the rows of the rank's OWN virtuals:
+!      the T2 equation that need only data every rank holds (`slab_terms`: base, A, B, Woooo, Lvv, Loo), then the ring terms of
+!      the rows of the rank's OWN virtuals:
 !      `rccsd_w_wring_rows` forms D and Wvovo for those rows (da and xa, o^2 v nb each; no o^2 v^2 array of W exists) and
-!      `rccsd_slab_ring_rows` adds the ring terms of the rows to S, each at the place S^T has it, so no rank sends another its
-!      columns. The window is before the ladder passes because da and xa live in lad%h, which the passes zero:
-!      the first rank runs it before `own_share`. Work arrays: r and w1 are pack1 (a slab), p1 is lq (a follower, or the first
-!      rank made
-!      with `defer_whole`) or W's b2 (the first rank, `whole`), f1 is n1p and p2, w3 are n1 (done with after the slab terms)
-!      where each is large enough, else owned
-!      (`rows_plan`); da and xa are the first two slabs of lad%h when 2 nb <= v, else owned. A follower whose lq is its own
-!      array has it overwritten, and refills it from lov at the end of the window; a lent lq is refilled by `lend_front`
-!   3. the ladder passes into `lad%h` (the first rank adds the t1 t1 correction) and the agreement of `ladder_over_ranks`
-!   4. `slab_exchange`: the packed upper triangle of every rank's `lad%h` is summed onto the owners (`rccsd_exch_packed_reduce`,
-!      N - 1 pairwise steps of nhalf/N doubles) and added to S, the diagonal at 1/2; `rccsd_exch_transpose` (N - 1 steps of
-!      o^2 nb_r nb_q doubles) gives S^T; (S + S^T)/D in place
+!      the ring pass (step 3) adds the ring terms of the rows to S, each at the place S^T has it, so no rank sends another its
+!      columns. The window is before the ring pass because da and xa live in lad%h, which the transpose
+!      overwrites later. Work arrays: r and w1 are pack1 (a slab), p1 is lq, f1 is n1p and p2, w3 are n1 (done with after the
+!      slab terms) where each is large enough, else owned (`rows_plan`); da and xa are the two slabs of lad%h. A follower's lq
+!      is its own array: the window overwrites it and refills it from lov at its end
+!   3. `slab_ring_pass` (collective, every rank): the RING PASS. Each rank gives its own slab `amps%t2own` and then, after each
+!      of the N - 1 shifts of `rccsd_exch_ring_shift` (two visiting buffers of the widest slab, `vis`), the slab it holds to BOTH
+!      consumers before the next shift: the rows of the ring terms (`rccsd_slab_ring_rows_panel`) and the owned half ladder
+!      (`rccsd_ladder_owned_visiting`). The ladder is the OWNED half ladder of the rank's columns added into S at weight 1 (the
+!      dressed own rows, then each c-tile of tau once, then the t1 t1 correction at weight 1/2; trc_rccsd_ladder, THE OWNED
+!      FORM), then the agreement of `ladder_over_ranks`. Per iteration a rank sends (N - 1) slabs of o^2 v nb doubles (the
+!      slabs pass through it): nothing else is summed or sent for the ladder, which is S + S^T of the next step
+!   4. `slab_exchange`: `rccsd_exch_transpose` (N - 1 steps of o^2 nb_r nb_q doubles) gives S^T; (S + S^T)/D in place
 !   5. (the driver) the DIIS segments from the slab, no scatter (`rccsd_ddiis_push_slab`).
-! `lad%h` (U) is idle once step 4 has packed it: S^T and the DIIS step are made in its first nb columns
-! (`lad%h(:, :, :, 1:nb)`; there is no second slab). The exchange buffers are lent from idle arrays of the ladder
-! scratch for the call (`exch_lend`).
+! `lad%h` (two slabs) is the transpose target and the DIIS step in its first nb columns (`lad%h(:, :, :, 1:nb)`), and holds da
+! and xa of the rows before. Nothing of `lad%h` or `xf%stage` is an accumulator or a staging in the slab form.
 ! PAIR-EXACT: the owner of b and the owner of a add the same two numbers, S(i,j,a,b) and S(j,i,b,a), in the two orders, and the
 ! denominator (e_i + e_j) - (e_a + e_b) is symmetric to the bit, so t2n(i,j,a,b) == t2n(j,i,b,a) to the last bit with no averaging.
 ! ONE-RANK ROUND-OFF: the one-rank (unsplit) path keeps its own terms; its only change is the denominator's order, which was
 ! ((e_i + e_j) - e_a) - e_b: the quotient differs from before in the last bit of some elements (water: E_CCSD identical in all
 ! digits and 16 iterations as before; h2o2: 5.6e-16 and 24 iterations).
 !
-! MEMORY OF THE SLAB FORM, per rank at o = 24, v = 1002, naux = 2300, 4 ranks (U = o^2 v^2 = 4.63 GB, slab = o^2 v nb = 1.154 GB
-! at nb = 250; GB = 1e9 bytes). THE FIRST RANK, made without `defer_whole`: pack1 is cut from U to a slab (-3.47 GB, freed
-! BEFORE `t2s` is allocated, so the setup never holds both) and gains `t2s` (+1.154): -2.32 GB net. A first rank made with
-! `defer_whole` (the driver, when it
-! means to try the slab form) allocates none of W's Wvoov and Wvovo (2 U), W's scratch (3 U and f1, max(o, v) o naux) or
-! `newamps%t2` (U): the rings are formed by rows on every rank (`slab_window`) and nothing of them is sent. It owns what a
-! follower owns instead: pack1 as a slab from the start (no cut, no transient), scr%lq (a slab) and the ladder's taut (U,
-! the half ladder's accumulator, which W's b1 was lent as). Net against the whole form, `newamps%t2` included, by this
-! formula: -(5 U + f1 + U + (U - slab)) + U + slab, f1 = max(o, v) o naux doubles; that is -27.6 GB at o = 24, v = 1002,
-! naux = 2300, 16 ranks (nb = 63; not measured at that size). Where the slab form is refused (the history or the setup, agreed)
-! `whole_enable` builds what was left out, and the driver the whole `newamps`: the state is then the one a non-deferred `init`
-! gives, and a refusal for memory is agreed like any other. The exchange buffers are lent from its idle `ls%ctile` and friends
-! (and taut), and the S^T/DIIS-step slab is `lad%h`. The ladder is planned from the memory the deferred first rank has, as a
-! follower plans its own.
-! THE RING ROWS (`slab_window`, any rank): nothing is owned where n1p (f1: max(o, nb) o naux <= o v naux), n1 (p2, w3:
-! o^2 nb^2 <= o v naux) and lad%h (da, xa: 2 nb <= v) hold the arrays, which is every rank count from 4 up at this size; at 2
-! ranks (nb = 501) p2 is owned, o^2 nb^2 = 1.16 GB. The check `rccsd_mpi fail` (2j) counts them in its ledger.
-! THE EXCHANGE BUFFERS (any rank): sbuf holds nsub = max o^2 nb_r nb_q doubles (0.29 GB here) and rbuf max(nsub, nblk), nblk the
-! largest packed block of the transpose (`exch_init`: rbuf_len): at this size block 7 (b = 877..1002) is about 68.2M doubles,
-! 0.545 GB, so the two are 0.29 + 0.55 GB, not 2 x 0.29. Each is lent from an idle ladder array when one fits (`exdonor`).
-! THE RAW ROWS OF b_vv (`vv_rows`, any rank with columns): 8 v nb naux bytes, 3.94 GB at o = 24, v = 1002, naux = 1968 with
-! nb = 250 (4 ranks), 0.99 GB at 16 ranks (nb = 63); nothing for a rank without columns. They are the columns
-! of b_vv of the rank's own virtuals (b_vv is symmetric), made by `slab_enable` from the whole b_vv where it is mapped, else (a
-! streamed run) from the host copy: the ladder's tiles come from the host then.
-! The rows of W and of the rings, the T1 terms and the b_vv terms of Lvv read them and not the whole
-! b_vv. Lvv's b_vv part is a partial sum per rank in the front's allreduce (+v^2 doubles), formed with transients of
-! 8 (o nb naux + o v naux + naux + v^2) bytes (0.47 GB at 4 ranks), mapped and unmapped inside the call.
-! SETUP TRANSIENT (first rank only): the slab-sized pack1 is allocated before the o^2 v^2 one is freed, so for that moment the
-! rank holds one pack1 slab (1.154 GB here, at most U/2 for ncol <= v/2) more than before; the setup checks max(that, the net)
-! and a failed allocation leaves the first rank's pack1 whole (a refusal, not a stop).
-! A FOLLOWER: +`t2s` (1.154 GB) and u (naux values, 18 kB); lam (0.11), N1 (0.44), b_ov permuted (0.44), sm1 (o^3 ncol)
-! and the exchange buffers (0.29 + 0.55) were allocated in the first version of the slab form and are lent now:
-! `donor(4)`'s array (gmat, o^3 v exactly, refilled as lam instead of lamp: the two are never wanted together), `sdonor` (N1 from
-! the transfer staging, 2.31 GB, b_ov permuted from ctile: `follower_front_arrays` takes the SMALLEST idle array that fits for pack1
-! (taut), lq (cbuf), n1p (w2) and lamp (gmat), so the large ones stay free for these), the exchange buffers from `exdonor` (any two
-! idle arrays of the ladder scratch). sm1 (o^3 ncol, term A's U and term B's x) is n1p after Lvv has used it (`sm_alias`) ONLY when
-! naux >= o^2 (o v naux >= o^3 v >= o^3 ncol). With naux < o^2 the follower owns sm1, o^3 ncol doubles (o^3 nb: 0.007 GB at o = 24,
-! nb = 63). At this size (naux >= o^2) every array has a donor and a follower holds 1.154 GB more than before the slab form; with
-! naux < o^2, 1.154 GB + o^3 ncol doubles. THE FIRST RANK made its sm1 and sm2 at o^3 v for the unsplit form: `slab_enable` frees
-! sm2 and shrinks sm1 to o^3 ncol before its memory check (`cut_sm`; 2 o^3 v - o^3 ncol doubles freed), `slab_disable` gives them
-! back. A rank that finds no donor of the size
-! allocates that array itself (`slab_enable` counts it in the memory it asks for). The check `rccsd_mpi fail` (2j) asserts
-! the bytes a rank holds besides the slab against this ledger.
+! MEMORY OF THE SLAB FORM: the ledger of trc_rccsd_ledger, per rank, device bytes (U = o^2 v^2). The one-slab arrays are
+! o^2 v nb (the slab `t2s`, lov, lq, pack1, ovov over the own columns, two of lad%h), the own rows of (vv|P) are v nb naux
+! (twice: the raw rows `vv_rows` and their dressed copy `ls%bown`, which the owned ladder reads), the exchange buffers are
+! o^2 nb^2 and the largest packed block, the ring rows' work arrays f1 and p2 live in n1p and n1 (o v naux) where they fit. Both
+! o^3 v arrays, n1, n1p and bovp (o v naux each) and the transfer staging U/2 are on every rank. THE LADDER's tile arrays are the
+! owned plan's: cbuf and W2 hold v nb values per column (c,d) of a pass, not v^2, so c_tile d_batch is v/nb times the d-range
+! form's within the same half budget (`rccsd_ladder_owned_plan`). `rccsd_mpi fail` (2j, 2k) asserts that what a rank holds is
+! the ledger, item by item, and that a cap one byte below it refuses.
 ! `newamps` must not be `amps` (no check can see an alias; the result would be wrong).
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_update
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, rccsd_ints_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
                               rccsd_inter_pack_lam, rccsd_inter_pack_bovp, rccsd_inter_part, rccsd_inter_part_flops, &
@@ -265,12 +254,14 @@ module trc_rccsd_update
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
-                               rccsd_ladder_owned_correct
+                               rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free, &
+                               rccsd_ladder_owned_visiting
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
-                            trc_rccsd_split_t
+                            trc_rccsd_split_t, rccsd_layout_ring_holder, rccsd_layout_min_slab_ranks
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
-                             rccsd_slab_ring_rows, rccsd_slab_ring_rows_flops, rccsd_slab_finish
-   use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_upper_add
+                             rccsd_slab_ring_rows_panel, trc_rccsd_panel_t, rccsd_slab_ring_rows_flops, rccsd_slab_finish
+   use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_upper_add, &
+                             rccsd_exch_ring_shift
    use trc_rccsd_steps, only: RCCSD_ST_INTER, RCCSD_ST_W, RCCSD_ST_T1, RCCSD_ST_T2, RCCSD_ST_RING, RCCSD_ST_WAIT, &
                               RCCSD_ST_REDUCE, RCCSD_NSTEP_MULTI, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
@@ -281,7 +272,9 @@ module trc_rccsd_update
    use trc_step_table, only: step_table_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
+   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab
+   use pic_logger, only: global_logger
    implicit none
    private
 
@@ -317,10 +310,9 @@ module trc_rccsd_update
       logical :: follower_init = .false.  !! `init` was told this rank is a follower (`set_share` refuses `lead` then)
       logical :: whole = .true.
       !! W (Wvoov, Wvovo) and the W scratch `ws` exist: today's state of the first rank, and always the state of a one-rank run
-      !! and of the non-slab form. False after `init(defer_whole=.true.)` until `whole_enable`: the first rank of the slab
-      !! form owns none of them (nor `newamps%t2`), keeps its own `ls%taut` and `scr%lq`, and its pack1 is a slab (module header,
-      !! MEMORY OF THE SLAB FORM)
-      type(trc_rccsd_ladder_options_t) :: lopts  !! the options `init` planned the ladder with, for `whole_enable`'s second plan
+      !! and of the non-slab form. False after `init(slab_route=.true.)`, for good: the first rank of the slab route owns none of
+      !! them (nor `newamps%t2`), keeps its own `scr%lq`, and its pack1 is a slab (module header, SLAB ROUTE)
+      type(trc_rccsd_ladder_options_t) :: lopts  !! the options `init` planned the ladder with (and the ledger of the slab route)
       logical :: distributed = .false.
       !! the ladder is cut over the ranks of `comm` (`set_share`): `step` runs this rank's share, agrees on failure and
       !! sums the partial ladders; module header, RANKS
@@ -350,33 +342,24 @@ module trc_rccsd_update
       !! `step` and `follow` leave this rank's columns of it in `t2s`, and `newamps%t2` is not written
       type(trc_rccsd_exch_t) :: ex            !! (slab_t2) the transpose and the packed reduce of this layout
       real(dp), allocatable :: t2s(:, :, :, :)  !! (slab_t2) o o v nb_r: S, then the new t2 of this rank's columns b
+      real(dp), allocatable :: vis(:, :)
+      !! (slab_t2) the visiting slabs of the ring pass (`slab_ring_pass`): two buffers, each sized for the widest slab
+      type(trc_rccsd_slab_work_t) :: ring_wk  !! the ring rows' work arrays, lent for the length of a ring pass
+      real(dp) :: ring_seconds = 0.0_dp  !! the seconds this rank spent in the shifts of the last ring pass, apart from compute
+      integer(int64) :: ring_bytes = 0   !! the bytes this rank sent in the shifts of the last ring pass
       !! The slab form owns no second slab: S^T and the DIIS step are made in `lad%h`, which is idle
       !! once `slab_exchange` has packed it (module header, SLABS), as the section `lad%h(:, :, :, 1:nb)`.
-      integer :: sdonor(2) = 0
-      !! (a follower in the slab form) where scr%n1 and scr%bovp live between the slab terms: 0 = an allocation of their own,
-      !! else the idle array `lend_front(slab=.true.)` moves in (ids of `donor`, 9 the transfer staging); scr%lam is lent from
-      !! `donor(4)`'s array (`lamp` is not needed then) and sm1 is scr%n1p after Lvv (`sm_alias`)
-      integer :: exdonor(2) = 0
-      !! where ex%sbuf and ex%rbuf live between the exchanges of `slab_exchange` (0 = an allocation of their own)
-      logical :: slab_lent = .false.   !! the slab window's arrays are lent now (`lend_front(slab=.true.)` .. `return_front`)
-      logical :: ex_lent = .false.     !! ex%sbuf and ex%rbuf are lent now
-      logical :: sm_alias = .false.
-      !! (a follower in the slab form) sm1 is scr%n1p, idle after Lvv, o v naux >= o^3 ncol
+      logical :: slab_route = .false.
+      !! `init` was told the slab form is INTENDED (`init(..., slab_route=.true.)`, over several ranks): nothing is lent, the
+      !! arrays only the whole form needs are never allocated and there is no way back to it (module header, SLAB ROUTE)
       logical :: may_lend = .true.
-      !! `init`'s `lend`: false keeps every buffer a donor could lend in an allocation of its own (the partial sums', and
-      !! the slab form's exchange buffers and follower arrays)
-      logical :: sm_cut = .false.
-      !! (the first rank, slab form enabled) sm1 was cut to o^3 ncol and sm2 freed (the slab terms need no more) and both go
-      !! back to o^3 v at `slab_disable`
-      logical :: pack1_cut = .false.
-      !! (the first rank, slab form enabled) pack1 was cut to a slab and goes back to o^2 v^2 at `slab_disable`
+      !! `init`'s `lend`: false keeps every buffer a donor could lend in an allocation of its own (the partial sums' arrays
+      !! of a follower). Always false in the slab route
       real(dp), allocatable :: rows_f1(:)
       !! (slab form) f1 of `rccsd_w_wring_rows` where scr%n1p is too small for it (max(o, ncol) o naux > o v naux); else scr%n1p
       real(dp), allocatable :: rows_p2(:)
       !! (slab form) p2 of `rccsd_w_wring_rows` and w3 of `rccsd_slab_ring_rows` (o^2 ncol^2) where scr%n1 is too small
       !! (o^2 ncol^2 > o v naux); else scr%n1
-      real(dp), allocatable :: rows_da(:)
-      !! (slab form) da and xa of the rows, 2 o^2 v ncol, where lad%h cannot hold them (2 ncol > v); else sections of lad%h
       real(dp), allocatable :: vv_rows(:, :)
       !! (slab form, a rank with columns) the raw rows of b_vv of this rank's own virtuals, v ncol by naux (8 v ncol naux bytes;
       !! `slab_enable` makes it, `slab_disable` and `release` free it): the rows of W and of the rings, the T1 terms and the
@@ -385,9 +368,8 @@ module trc_rccsd_update
    contains
       procedure :: slab_enable => update_slab_enable
       procedure :: slab_commit => update_slab_commit
+      procedure :: gather_t2 => update_gather_t2
       procedure :: set_ranges => update_set_ranges
-      procedure :: slab_disable => update_slab_disable
-      procedure :: whole_enable => update_whole_enable
       procedure :: lend_front => update_lend_front
       procedure :: return_front => update_return_front
       procedure :: init => update_init
@@ -399,7 +381,7 @@ module trc_rccsd_update
 
 contains
 
-   subroutine update_init(this, ints, ladder_options, follower, comm, split, lend, defer_whole)
+   subroutine update_init(this, ints, ladder_options, follower, comm, split, lend, slab_route)
       !! ---------------------------------------------------------------------
       !! the type
       !! ---------------------------------------------------------------------
@@ -421,15 +403,19 @@ contains
       !! runs the partial sums of several ranks one after the other in one process. A run over ranks passes `comm`.
       logical, intent(in), optional :: lend
       !! false: a follower allocates pack1, lq, n1p and lamp of its own instead of lending them (a test of that path)
-      logical, intent(in), optional :: defer_whole
-      !! true, for the first rank of a run over ranks that will form the new t2 as slabs: it allocates neither W's Wvoov and
-      !! Wvovo (Woooo only) nor the W scratch, makes pack1 a slab, keeps its own ladder `taut` and `lq` instead of lending
-      !! them out of W's scratch, and `whole` is false. `whole_enable` builds them where the slab form does not run. Ignored
-      !! for a follower and for a rank that is not cut over ranks.
+      logical, intent(in), optional :: slab_route
+      !! true, over several ranks, when the slab form of the new t2 is INTENDED (module header, SLAB ROUTE; the driver decides it
+      !! before any large allocation, from what every rank agrees on): nothing is lent, no array only the whole form needs is
+      !! allocated (the ladder's `taut`, `taus2`, `btd` and dressing arrays, `lad%h` beyond two slabs, W's Wvoov and Wvovo and
+      !! its scratch, `newamps%t2` is the caller's), the ladder scratch is the owned form's, and a rank whose ledger
+      !! (trc_rccsd_ledger) does not fit the free device memory REFUSES here, naming the bytes, before it allocates. The first rank
+      !! (not a follower) is made without W's scratch, with pack1 a slab and `whole` false. Ignored for a rank that is not cut
+      !! over ranks.
 
       logical :: only_ladder, cut, layout_ok, defer
-      integer(int64) :: nred
+      integer(int64) :: nred, total, slab_elems
       integer :: nr, myrank
+      type(trc_rccsd_ladder_options_t) :: lopts_owned
 
       integer :: no, nv
       type(error_t) :: refusal
@@ -461,7 +447,9 @@ contains
       end if
       cut = nr > 1
       defer = .false.
-      if (present(defer_whole)) defer = defer_whole .and. cut .and. .not. only_ladder
+      if (present(slab_route)) this%slab_route = slab_route .and. cut
+      if (this%slab_route) this%may_lend = .false.
+      if (this%slab_route .and. .not. only_ladder) defer = .true.
       this%slab = rccsd_layout_dslab_full(nv)
       if (cut) then
          call this%layout%init(no, nv, nr, layout_ok)
@@ -472,6 +460,19 @@ contains
             return
          end if
          this%slab = this%layout%dslab(myrank)
+      end if
+      if (this%slab_route) then
+         ! the slab's kernels index o^2 v ncol (and the two slabs of `lad%h`) with default integers: the one limit that more
+         ! ranks lift
+         slab_elems = 2_int64*no*no*nv*this%slab%ncol
+         if (slab_elems > int(huge(0_int32), int64)) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: a rank's two slabs of o^2 v ncol = "// &
+                                 to_string(slab_elems)//" elements (o "//to_string(no)//", v "//to_string(nv)//", "// &
+                                 to_string(this%slab%ncol)//" columns on "//to_string(nr)//" ranks) pass 2^31-1, the default-"// &
+                                 "integer kernel index: use at least "//to_string(rccsd_layout_min_slab_ranks(no, nv))//" ranks")
+            return
+         end if
+         if (.not. slab_fits(this, ints, myrank, nr, total)) return
       end if
       ! an older follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads; one that is
       ! cut over ranks holds its slab of them (it runs its partial sums)
@@ -485,7 +486,7 @@ contains
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
       if (.not. only_ladder) then
-         ! deferred: no W scratch and Woooo alone of W (`whole_enable` adds them where the slab form does not run)
+         ! the slab route: no W scratch and Woooo alone of W (there is no whole form to build them for)
          if (.not. defer) then
             call this%ws%init(ints)
             if (this%ws%status%has_error()) call fail(this, this%ws%status)
@@ -495,13 +496,31 @@ contains
          if (this%w%status%has_error()) call fail(this, this%w%status)
          if (this%status%has_error()) return
       end if
-      call this%lad%init(no, nv)
+      if (this%slab_route) then
+         ! two slabs: S^T and the DIIS step in the first, da and xa of the ring rows in the two together
+         call this%lad%init(no, nv, ncols=2*this%slab%ncol)
+      else
+         call this%lad%init(no, nv)
+      end if
       if (this%lad%status%has_error()) call fail(this, this%lad%status)
       if (this%status%has_error()) return
-      call this%ls%init(ints, ladder_options)
+      if (this%slab_route) then
+         lopts_owned = this%lopts
+         lopts_owned%owned = .true.
+         lopts_owned%owned_slab = this%slab
+         call this%ls%init(ints, lopts_owned)
+      else
+         call this%ls%init(ints, ladder_options)
+      end if
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
-      call this%inter%init(no, nv)
+      if (this%slab_route) then
+         ! tau of the own columns alone: every reader of a rank reads its own virtuals in the last index, and the visiting
+         ! panels of the owned ladder are formed on the fly (`rccsd_ladder_owned_from_amps`)
+         call this%inter%init(no, nv, ncols=this%slab%ncol)
+      else
+         call this%inter%init(no, nv)
+      end if
       if (this%inter%status%has_error()) call fail(this, this%inter%status)
       if (this%status%has_error()) return
       this%no = no
@@ -536,8 +555,14 @@ contains
          call fail(this, refusal)
          return
       end if
-      allocate (this%lamp(no*no*no*nv), this%sm1(no*no*no*nv), this%sm2(no*no*no*nv))
-      !$acc enter data create(this%lamp, this%sm1, this%sm2)
+      if (this%slab_route) then
+         ! the slab terms' work array alone (o^3 ncol: term A's U and term B's x), no second one
+         allocate (this%lamp(no*no*no*nv), this%sm1(int(no, int64)*no*no*max(this%slab%ncol, 1)))
+         !$acc enter data create(this%lamp, this%sm1)
+      else
+         allocate (this%lamp(no*no*no*nv), this%sm1(no*no*no*nv), this%sm2(no*no*no*nv))
+         !$acc enter data create(this%lamp, this%sm1, this%sm2)
+      end if
       call kernel_pack_lamp(no, nv, this%scr%lam, this%lamp)
       this%whole = .not. defer
    end subroutine update_init
@@ -576,15 +601,19 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: set_share needs one range per rank")
          return
       end if
-      call this%xf%init(this%no, this%nv, fits)
-      if (.not. fits .and. this%xf%status%has_error()) then
-         call this%status%set(ERROR_VALIDATION, this%xf%status%get_message())
-         return
-      end if
-      if (.not. fits) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the transfer staging array does not fit "// &
-                              "(o v (o v + 1) / 2 above 2^31-1 elements) or could not be allocated")
-         return
+      ! the slab route sends no amplitudes down (the start is formed per slab and the DIIS gives every rank its own columns):
+      ! no staging array of o v (o v + 1)/2 doubles
+      if (.not. this%slab_route) then
+         call this%xf%init(this%no, this%nv, fits)
+         if (.not. fits .and. this%xf%status%has_error()) then
+            call this%status%set(ERROR_VALIDATION, this%xf%status%get_message())
+            return
+         end if
+         if (.not. fits) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the transfer staging array does not fit "// &
+                                 "(bytes above the free device memory or 64 bits) or could not be allocated")
+            return
+         end if
       end if
       this%comm = comm
       this%lead = lead
@@ -618,178 +647,106 @@ contains
       this%ls%d_hi = hi(this%comm%rank() + 1)
    end subroutine update_set_ranges
 
-   subroutine update_slab_enable(this, ints, ok, no_donors)
-      !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose and
-      !! the packed reduce), the one slab `t2s`, and the room the rest needs. Everything but `t2s` that is the size of a slab or
-      !! more is LENT while it is wanted, from arrays the rank holds and has idle at that moment: the exchange buffers from the
-      !! ladder scratch (`exdonor`), and, on a follower, scr%lam, n1 and bovp for the slab terms (`donor(4)`, `sdonor`;
-      !! sm1 is n1p after Lvv, `sm_alias`). A rank without a fitting donor allocates that array itself,
-      !! and a follower always the naux values of u. The first rank cuts its pack1 to a slab FIRST, then allocates `t2s` (no
-      !! moment holds both), and `slab_disable` gives it back (a first rank made with `defer_whole` has a slab pack1 from the start,
-      !! and nothing is cut or given back). NOT collective: a refusal (the reason in `status`, the rank
-      !! as `slab_disable` leaves it) is for the caller to agree across the ranks before any of them calls `slab_commit`.
-      !! Needs the half form and a tau with the pair symmetry. With `init`'s `lend` false, or `no_donors` (a test hook),
-      !! the setup lends no exchange buffer, n1, bovp or sm1: they are allocations of their own (`sm_alias` off), the
-      !! paths a run takes on a rank that finds no donor. `lend` false also leaves a follower's lam to itself (`donor(4)` is
-      !! 0); `no_donors` alone still has `donor(4)` lend lam (gmat), and `lad%h` is lent either way.
+   subroutine update_slab_enable(this, ints, ok)
+      !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose), the
+      !! exchange buffers, the one slab `t2s`, a follower's lam, n1, bovp, u and sm1, the work arrays of the ring rows no idle
+      !! array holds, the raw rows of b_vv of the own virtuals and their dressed copy `ls%bown`. Every one is an allocation of
+      !! its own (nothing is lent), counted in the ledger the update checked at `init` (trc_rccsd_ledger), so a refusal here is
+      !! an allocation that failed in spite of it. NOT collective: a refusal (the reason in `status`; the arrays made so far are
+      !! the update's, freed by `release`) is for the caller to agree across the ranks, which then END the run (there is no
+      !! whole form to go back to). Needs `init(slab_route)`, `set_share`, the half form and a tau with the pair symmetry.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(out) :: ok
-      logical, intent(in), optional :: no_donors
 
-      integer :: no, nv, nb, r, stat
-      logical :: okx, first, lend, own_f1, own_p2, own_da
-      integer(int64) :: own, credit, ovn, o3v, need, nf1, nr, np2
-      integer(int64) :: have(NDONOR)
-      logical :: used(NDONOR)
+      integer :: no, nv, nb, stat
+      logical :: okx, own_f1, own_p2
+      integer(int64) :: nf1, nr, np2, need
 
       ok = .false.
       call this%status%clear()
-      lend = this%may_lend
-      if (present(no_donors)) then
-         if (no_donors) lend = .false.
-      end if
       if (this%slab_t2) then
          ok = .true.
          return
       end if
-      if (.not. this%distributed .or. this%stamp == 0 .or. .not. this%tau_symmetric .or. this%ls%form /= RCCSD_LADDER_HALF) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the slab form needs set_share, the half form and a "// &
-                              "pair-symmetric start")
+      if (.not. this%slab_route .or. .not. this%distributed .or. this%stamp == 0 .or. .not. this%tau_symmetric .or. &
+          this%ls%form /= RCCSD_LADDER_HALF) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the slab form needs init(slab_route), set_share, the half "// &
+                              "form and a pair-symmetric start")
          return
       end if
       no = this%no
       nv = this%nv
       nb = this%layout%nb(this%comm%rank())
-      first = this%lead .and. .not. this%follower_init
-      ovn = int(no, int64)*nv*ints%naux
-      o3v = int(no, int64)*no*no*nv
-      call this%ex%init(this%comm, no, nv, okx, lend=.true.)
+      call this%ex%init(this%comm, no, nv, okx)
       if (.not. okx) then
          call this%status%set(ERROR_VALIDATION, this%ex%status%get_message())
          return
       end if
-      ! the first rank's o^3 v work arrays of the unsplit form: the slab terms use sm1 as o^3 ncol and no sm2, so sm2 goes and sm1
-      ! shrinks, before the memory check below counts what is free (`slab_disable` gives both back)
-      if (first .and. .not. this%sm_cut .and. allocated(this%sm1)) call cut_sm(this)
-      ! the exchange buffers: two idle arrays of the ladder scratch (not the staging, which the packed reduce reads)
-      call donor_sizes(this, have)
-      have(9) = 0_int64
-      used = .false.
-      this%exdonor = 0
-      if (lend .and. this%ex%sbuf_len > 0) this%exdonor(1) = best_fit(have, used, this%ex%sbuf_len)
-      if (lend .and. this%ex%rbuf_len > 0) this%exdonor(2) = best_fit(have, used, this%ex%rbuf_len)
-      own = int(no, int64)*no*nv*nb
-      if (this%exdonor(1) == 0) own = own + this%ex%sbuf_len
-      if (this%exdonor(2) == 0) own = own + this%ex%rbuf_len
-      ! a follower's slab terms: lam, n1, bovp lent in the window of `lend_front(slab=.true.)` (its donors are taken by the
-      ! partial sums' arrays there), u and what has no donor allocated
-      this%sdonor = 0
-      this%sm_alias = .false.
-      if (this%follower_init) then
-         call donor_sizes(this, have)
-         used = .false.
-         do r = 1, 4
-            if (this%donor(r) > 0) used(this%donor(r)) = .true.
-         end do
-         if (lend) this%sdonor(1) = best_fit(have, used, ovn)
-         if (lend) this%sdonor(2) = best_fit(have, used, ovn)
-         own = own + int(ints%naux, int64)
-         if (this%donor(4) == 0) own = own + o3v
-         if (this%sdonor(1) == 0) own = own + ovn
-         if (this%sdonor(2) == 0) own = own + ovn
-         this%sm_alias = lend .and. ints%naux >= int(no, int64)*no
-         if (.not. this%sm_alias) own = own + int(no, int64)*no*no*this%slab%ncol
-      end if
-      ! the rows of the ring terms (`slab_window`): what has no idle array to live in is owned
-      call rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2, own_da)
-      if (own_f1) own = own + nf1
-      if (own_p2) own = own + np2
-      if (own_da) own = own + 2_int64*nr
-      ! the raw rows of b_vv of the own virtuals
-      ! (twice: the raw rows and the dressed copy of them the owned ladder reads, `ls%bown`)
-      if (this%slab%ncol > 0) own = own + 2_int64*nv*this%slab%ncol*ints%naux
-      ! the first rank's pack1 goes back to the allocator before t2s is asked for: its credit counts in the check
-      credit = 0_int64
-      if (first .and. allocated(this%scr%pack1)) credit = size(this%scr%pack1, kind=int64) - int(no, int64)*no*nv*nb
-      ! the setup transient: on the first rank the slab-sized pack1 exists next to the o^2 v^2 one for the moment of the cut
-      need = own - max(credit, 0_int64)
-      if (credit > 0) need = max(need, int(no, int64)*no*nv*nb)
-      if (8_int64*need > 0_int64) then
-         if (.not. device_memory_fits(this%status, "trc_rccsd_update: the new t2 slab (o "//to_string(no)//", v "// &
-                                      to_string(nv)//", "//to_string(nb)//" columns)", 8_int64*need)) then
-            call this%slab_disable()
-            return
-         end if
-      end if
-      if (first .and. credit > 0) then
-         ! the slab-sized pack1 is allocated before the o^2 v^2 one is freed: a failure leaves pack1 whole, a real refusal
-         call this%scr%shrink_pack1(int(no, int64)*no*nv*nb, stat)
-         if (stat /= 0) then
-            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the slab-sized pack1 could not be allocated")
-            call this%slab_disable()
-            return
-         end if
-         this%pack1_cut = .true.
-      end if
+      ! Every device allocation below is preceded by this one fit check (a failed `enter data create` aborts under nvfortran, and
+      ! between `init`'s ledger check and here the rank may have allocated what the ledger does not count): the arrays of this
+      ! routine, as the ledger counts them, against the memory free NOW. The exchange buffers made by `ex%init` above have
+      ! their own check.
+      call rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
+      need = int(no, int64)*no*nv*nb + 2_int64*max(this%ex%max_slab, 1_int64)
+      if (this%follower_init) need = need + int(no, int64)*no*no*nv + 2_int64*no*nv*ints%naux + ints%naux + &
+                                     int(no, int64)*no*no*this%slab%ncol
+      if (own_f1) need = need + nf1
+      if (own_p2) need = need + np2
+      if (this%slab%ncol > 0) need = need + 2_int64*nv*this%slab%ncol*ints%naux
+      if (.not. device_memory_fits(this%status, "trc_rccsd_update: the slab form's arrays (the new t2 slab, visiting slabs, "// &
+                                   "rows and their work arrays; o "//to_string(no)//", v "//to_string(nv)//", "// &
+                                   to_string(this%slab%ncol)//" columns)", 8_int64*need)) return
       allocate (this%t2s(no, no, nv, nb), stat=stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the new t2 slab could not be allocated")
-         call this%slab_disable()
          return
       end if
       !$acc enter data create(this%t2s)
-      if (this%exdonor(1) == 0 .or. this%exdonor(2) == 0) call alloc_ex_own(this, stat)
+      allocate (this%vis(max(this%ex%max_slab, 1_int64), 2), stat=stat)
       if (stat /= 0) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the exchange buffers could not be allocated")
-         call this%slab_disable()
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the visiting slabs of the ring pass could not be allocated")
          return
       end if
+      !$acc enter data create(this%vis)
       if (this%follower_init) then
          call alloc_follower_slab(this, ints, stat)
          if (stat /= 0) then
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the follower's slab arrays could not be allocated")
-            call this%slab_disable()
             return
          end if
       end if
-      call alloc_rows_own(this, own_f1, own_p2, own_da, nf1, nr, np2, stat)
+      call alloc_rows_own(this, own_f1, own_p2, nf1, np2, stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the work arrays of the ring rows could not be allocated")
-         call this%slab_disable()
          return
       end if
       ! filled on the device from the whole b_vv where it is mapped (a streamed run maps it for the setups), else from the host copy
       call rccsd_ints_keep_rows(ints, this%slab, this%vv_rows, stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the raw rows of b_vv of the slab could not be made")
-         call this%slab_disable()
          return
       end if
       ! the dressed copy of those rows, v ncol naux, which the owned ladder meets the visiting panels with
       if (this%slab%ncol > 0) then
-         allocate (this%ls%bown(int(nv, int64)*this%slab%ncol*ints%naux), stat=stat)
+         call rccsd_ladder_owned_alloc(this%ls, int(nv, int64)*this%slab%ncol*ints%naux, stat)
          if (stat /= 0) then
             call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the dressed own rows of the ladder could not be allocated")
-            call this%slab_disable()
             return
          end if
-         !$acc enter data create(this%ls%bown)
       end if
       ok = .true.
    end subroutine update_slab_enable
 
-   subroutine rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2, own_da)
+   subroutine rows_plan(this, ints, nf1, nr, np2, own_f1, own_p2)
       !! Which work arrays of the ring rows (`slab_window`) a rank must own, and their sizes: f1 (`nf1`) lives in scr%n1p and p2
-      !! (`np2`) in scr%n1, both o v naux, when they are large enough; da and xa (`nr` each) are two slabs of lad%h, idle before
-      !! the ladder passes, when 2 ncol <= v. The others are allocations of their own (`alloc_rows_own`). r and w1 are scr%pack1
-      !! (a slab), p1 is scr%lq (a follower, or the first rank made with `defer_whole`) or ws%b2 (the first rank, `whole`).
-      !! Nothing for a
-      !! rank without columns.
+      !! (`np2`) in scr%n1, both o v naux, when they are large enough; da and xa (`nr` each) are the two slabs of lad%h. The
+      !! others are allocations of their own (`alloc_rows_own`). r and w1 are scr%pack1 (a slab), p1 is scr%lq (a follower, or
+      !! the first rank of the slab form). Nothing for a rank without columns.
       class(trc_rccsd_update_t), intent(in) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       integer(int64), intent(out) :: nf1, nr, np2
-      logical, intent(out) :: own_f1, own_p2, own_da
+      logical, intent(out) :: own_f1, own_p2
 
       integer(int64) :: np1, ovn
 
@@ -798,20 +755,18 @@ contains
       np2 = 0_int64
       own_f1 = .false.
       own_p2 = .false.
-      own_da = .false.
       if (this%slab%ncol <= 0) return
       call rccsd_w_wring_rows_sizes(this%no, this%nv, ints%naux, this%slab%ncol, nf1, nr, np1, np2)
       ovn = int(this%no, int64)*this%nv*ints%naux
       own_f1 = nf1 > ovn
       own_p2 = np2 > ovn
-      own_da = 2*this%slab%ncol > this%nv
    end subroutine rows_plan
 
-   subroutine alloc_rows_own(this, own_f1, own_p2, own_da, nf1, nr, np2, stat)
+   subroutine alloc_rows_own(this, own_f1, own_p2, nf1, np2, stat)
       !! The arrays `rows_plan` says this rank owns, allocated and mapped under their own names
       class(trc_rccsd_update_t), intent(inout) :: this
-      logical, intent(in) :: own_f1, own_p2, own_da
-      integer(int64), intent(in) :: nf1, nr, np2
+      logical, intent(in) :: own_f1, own_p2
+      integer(int64), intent(in) :: nf1, np2
       integer, intent(out) :: stat
 
       stat = 0
@@ -824,11 +779,6 @@ contains
          allocate (this%rows_p2(np2), stat=stat)
          if (stat /= 0) return
          !$acc enter data create(this%rows_p2)
-      end if
-      if (own_da) then
-         allocate (this%rows_da(2_int64*nr), stat=stat)
-         if (stat /= 0) return
-         !$acc enter data create(this%rows_da)
       end if
    end subroutine alloc_rows_own
 
@@ -844,38 +794,12 @@ contains
          !$acc exit data delete(this%rows_p2)
          deallocate (this%rows_p2)
       end if
-      if (allocated(this%rows_da)) then
-         !$acc exit data delete(this%rows_da)
-         deallocate (this%rows_da)
-      end if
       call rccsd_ints_drop_rows(this%vv_rows)
-      if (allocated(this%ls%bown)) then
-         !$acc exit data delete(this%ls%bown)
-         deallocate (this%ls%bown)
-      end if
+      call rccsd_ladder_owned_free(this%ls)
    end subroutine rows_free
 
-   subroutine alloc_ex_own(this, stat)
-      !! The exchange buffers that have no donor, allocated and mapped under their own names (`ex%release` unmaps them)
-      class(trc_rccsd_update_t), intent(inout) :: this
-      integer, intent(out) :: stat
-
-      stat = 0
-      if (this%exdonor(1) == 0) then
-         allocate (this%ex%sbuf(this%ex%sbuf_len), stat=stat)
-         if (stat /= 0) return
-         !$acc enter data create(this%ex%sbuf)
-      end if
-      if (this%exdonor(2) == 0) then
-         allocate (this%ex%rbuf(this%ex%rbuf_len), stat=stat)
-         if (stat /= 0) return
-         !$acc enter data create(this%ex%rbuf)
-      end if
-   end subroutine alloc_ex_own
-
    subroutine alloc_follower_slab(this, ints, stat)
-      !! What a follower's slab terms read that no donor lends: lam (when `donor(4)` is 0), n1, bovp, always u, and sm1, sm2
-      !! when they are not n1p and bovp
+      !! What a follower's slab terms read: lam, n1, bovp, u and sm1 (o^3 ncol), each an allocation of its own
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       integer, intent(out) :: stat
@@ -888,185 +812,68 @@ contains
       nv = this%nv
       ovn = int(no, int64)*nv*ints%naux
       o3v = int(no, int64)*no*no*nv
-      if (this%donor(4) == 0 .and. .not. allocated(this%scr%lam)) then
-         call this%scr%alloc_front(4, o3v, stat)
-         if (stat /= 0) return
-         call rccsd_inter_pack_lam(ints, this%scr)
-      end if
-      if (this%sdonor(1) == 0 .and. .not. allocated(this%scr%n1)) then
-         call this%scr%alloc_front(5, ovn, stat)
-         if (stat /= 0) return
-      end if
-      if (this%sdonor(2) == 0 .and. .not. allocated(this%scr%bovp)) then
-         call this%scr%alloc_front(6, ovn, stat)
-         if (stat /= 0) return
-         call rccsd_inter_pack_bovp(ints, this%scr)
-      end if
-      if (.not. allocated(this%scr%u)) then
-         call this%scr%alloc_front(7, int(ints%naux, int64), stat)
-         if (stat /= 0) return
-      end if
-      if (.not. this%sm_alias .and. .not. allocated(this%sm1)) then
-         allocate (this%sm1(int(no, int64)*no*no*this%slab%ncol), stat=stat)
-         if (stat /= 0) return
-         !$acc enter data create(this%sm1)
-      end if
+      call this%scr%alloc_front(4, o3v, stat)
+      if (stat /= 0) return
+      call rccsd_inter_pack_lam(ints, this%scr)
+      call this%scr%alloc_front(5, ovn, stat)
+      if (stat /= 0) return
+      call this%scr%alloc_front(6, ovn, stat)
+      if (stat /= 0) return
+      call rccsd_inter_pack_bovp(ints, this%scr)
+      call this%scr%alloc_front(7, int(ints%naux, int64), stat)
+      if (stat /= 0) return
+      allocate (this%sm1(int(no, int64)*no*no*this%slab%ncol), stat=stat)
+      if (stat /= 0) return
+      !$acc enter data create(this%sm1)
    end subroutine alloc_follower_slab
 
-   subroutine cut_sm(this)
-      !! The first rank's sm1 to o^3 ncol and sm2 freed (module header, THE FIRST RANK), both mapped under their own names
-      class(trc_rccsd_update_t), intent(inout) :: this
-
-      !$acc exit data delete(this%sm1)
-      deallocate (this%sm1)
-      if (allocated(this%sm2)) then
-         !$acc exit data delete(this%sm2)
-         deallocate (this%sm2)
-      end if
-      allocate (this%sm1(int(this%no, int64)*this%no*this%no*max(this%slab%ncol, 1)))
-      !$acc enter data create(this%sm1)
-      this%sm_cut = .true.
-   end subroutine cut_sm
-
-   subroutine update_slab_disable(this)
-      !! Frees everything `slab_enable` allocated and puts back what it took, on every path that gives the slab form up (a
-      !! refusal of this rank or another's, agreed): the slab, the exchanges, a follower's lam, n1, bovp, u, sm1 and sm2 (what
-      !! was lent has gone back to its donor first) and, where `slab_enable` cut it, the first rank's pack1, which gets its o^2 v^2
-      !! again (a first rank made with `defer_whole` keeps its slab pack1). The update goes on
-      !! in its unsplit form. Safe when nothing was enabled.
-      class(trc_rccsd_update_t), intent(inout) :: this
-
-      integer :: stat
-
-      call this%return_front()
-      call exch_return(this)
-      if (allocated(this%t2s)) then
-         !$acc exit data delete(this%t2s)
-         deallocate (this%t2s)
-      end if
-      call this%ex%release()
-      call rows_free(this)
-      if (this%follower_init) then
-         if (allocated(this%scr%lam)) then
-            !$acc exit data delete(this%scr%lam)
-            deallocate (this%scr%lam)
-         end if
-         if (allocated(this%scr%n1)) then
-            !$acc exit data delete(this%scr%n1)
-            deallocate (this%scr%n1)
-         end if
-         if (allocated(this%scr%bovp)) then
-            !$acc exit data delete(this%scr%bovp)
-            deallocate (this%scr%bovp)
-         end if
-         if (allocated(this%scr%u)) then
-            !$acc exit data delete(this%scr%u)
-            deallocate (this%scr%u)
-         end if
-         if (allocated(this%sm1)) then
-            !$acc exit data delete(this%sm1)
-            deallocate (this%sm1)
-         end if
-         if (allocated(this%sm2)) then
-            !$acc exit data delete(this%sm2)
-            deallocate (this%sm2)
-         end if
-      end if
-      if (this%sm_cut) then
-         ! the unsplit form cannot go on without them: a failure is a stop with its reason
-         !$acc exit data delete(this%sm1)
-         deallocate (this%sm1)
-         allocate (this%sm1(int(this%no, int64)*this%no*this%no*this%nv), stat=stat)
-         if (stat == 0) allocate (this%sm2(int(this%no, int64)*this%no*this%no*this%nv), stat=stat)
-         if (stat /= 0) error stop "trc_rccsd_update: slab_disable: sm1 and sm2 could not be given back their o^3 v doubles"
-         !$acc enter data create(this%sm1, this%sm2)
-         this%sm_cut = .false.
-      end if
-      if (this%pack1_cut) then
-         ! no refusal is possible here (the unsplit form cannot go on without pack1): t2s and the exchange arrays were freed
-         ! just above, so a failure is a stop with its reason, not a refusal
-         call this%scr%shrink_pack1(int(this%no, int64)*this%no*this%nv*this%nv, stat)
-         if (stat /= 0) error stop "trc_rccsd_update: slab_disable: pack1 could not be given back its o^2 v^2 doubles"
-         this%pack1_cut = .false.
-      end if
-      this%exdonor = 0
-      this%sdonor = 0
-      this%sm_alias = .false.
-      this%slab_t2 = .false.
-   end subroutine update_slab_disable
-
-   subroutine update_whole_enable(this, ints, ok)
-      !! The first rank of an update made with `defer_whole`, where the slab form does not run (the distributed history or the
-      !! slab setup was refused on some rank, agreed): builds what a `defer_whole` false `init` would have, so the update goes
-      !! on in its unsplit form. Frees the ladder scratch first (its plan is made again, from the memory that is left), grows
-      !! pack1 back to o^2 v^2, allocates W's scratch and the whole W, plans the ladder scratch anew from the options `init`
-      !! had and applies this rank's d range, then gives up `ls%taut` and `scr%lq` (W's b1 and b2 are lent in their place).
-      !! The caller also makes the whole `newamps` (`amps%init` without `t1_only`). NOT collective, so no MPI call: a refusal
-      !! (the reason in `status`, `ok` false) frees EVERYTHING the update holds, as `init` does, and is for the caller to agree
-      !! across the ranks. A no-op, `ok` true, when `whole` already: after a refusal `release` has reset the update (`whole`
-      !! true, `stamp`
-      !! 0), so a second call returns `ok` true with nothing built; the caller must not call it again but check `status`. Needs
-      !! the slab form off (`slab_disable` first).
-      class(trc_rccsd_update_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
-      logical, intent(out) :: ok
-
-      integer :: stat
-
-      ok = .false.
-      call this%status%clear()
-      if (this%whole) then
-         ok = .true.
-         return
-      end if
-      if (this%slab_t2 .or. this%lent .or. this%ex_lent .or. allocated(this%t2s)) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: whole_enable while the slab form is on (slab_disable first)")
-         return
-      end if
-      if (this%stamp == 0 .or. ints%stamp /= this%stamp .or. this%follower_init) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: whole_enable needs an update of the first rank initialised "// &
-                              "for these integrals")
-         return
-      end if
-      call this%ls%release()
-      call this%scr%shrink_pack1(int(this%no, int64)*this%no*this%nv*this%nv, stat)
-      if (stat /= 0) then
-         call fail_text(this, "trc_rccsd_update: pack1 could not be given back its o^2 v^2 doubles for the unsplit form")
-         return
-      end if
-      call this%ws%init(ints)
-      if (this%ws%status%has_error()) then
-         call fail(this, this%ws%status)
-         return
-      end if
-      call this%w%init(this%no, this%nv)
-      if (this%w%status%has_error()) then
-         call fail(this, this%w%status)
-         return
-      end if
-      call this%ls%init(ints, this%lopts)
-      if (this%ls%status%has_error()) then
-         call fail(this, this%ls%status)
-         return
-      end if
-      if (this%distributed .and. allocated(this%range_lo)) then
-         this%ls%d_lo = this%range_lo(this%comm%rank() + 1)
-         this%ls%d_hi = this%range_hi(this%comm%rank() + 1)
-      end if
-      call rccsd_inter_drop_lq(this%scr)
-      call rccsd_ladder_drop_taut(this%ls)
-      this%whole = .true.
-      ok = .true.
-   end subroutine update_whole_enable
-
    subroutine update_slab_commit(this)
-      !! After every rank's `slab_enable` succeeded (agreed): the slab form is on. The first rank's pack1 is a slab (cut by
-      !! `slab_enable`, or from `init` with `defer_whole`); it no longer writes `newamps%t2` (module header, SLABS).
+      !! After every rank's `slab_enable` succeeded (agreed): the slab form is on. The first rank's pack1 is a slab (from
+      !! `init` with `slab_route`); it no longer writes `newamps%t2` (module header, SLABS).
       class(trc_rccsd_update_t), intent(inout) :: this
 
       if (.not. allocated(this%t2s)) return
       this%slab_t2 = .true.
    end subroutine update_slab_commit
+
+   function slab_fits(this, ints, myrank, nranks, total) result(fits)
+      !! The slab route's one memory decision, before anything is allocated: this rank's ledger (trc_rccsd_ledger, every array
+      !! `init`, `set_share` and `slab_enable` allocate) against the free device memory. False, with the reason in `status` (the
+      !! update is released), when it does not fit: the bytes it needs and the bytes free, and what to run instead. There is no
+      !! whole form to fall back to (module header, SLAB ROUTE). The ledger is logged at the verbose level by the first rank.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer, intent(in) :: myrank, nranks
+      integer(int64), intent(out) :: total
+      logical :: fits
+
+      type(trc_rccsd_ledger_spec_t) :: spec
+      type(trc_rccsd_ledger_t) :: led
+      integer :: k
+      integer(int64) :: free
+
+      fits = .true.
+      spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
+                                       ints_own=ints%own_cols, ladder=this%lopts)
+      call rccsd_ledger_slab(spec, led)
+      total = led%total
+      if (.not. led%ok) return
+      if (.not. this%lopts%quiet) then
+         do k = 1, led%n
+            call global_logger%verbose("  rccsd: slab ledger, rank "//to_string(myrank)//": "//trim(led%items(k)%name)//" "// &
+                                       to_string(real(led%items(k)%bytes, dp)/1.0e9_dp, "f0.3")//" GB")
+         end do
+         call global_logger%verbose("  rccsd: slab ledger, rank "//to_string(myrank)//": total "// &
+                                    to_string(real(total, dp)/1.0e9_dp, "f0.3")//" GB")
+      end if
+      free = device_memory_free_bytes()
+      if (free < 0 .or. total <= free) return
+      fits = .false.
+      call fail_text(this, "trc_rccsd_update: the slab form of the update on rank "//to_string(myrank)//" of "// &
+                     to_string(nranks)//" needs "//to_string(total)//" bytes ("//to_string(real(total, dp)/1.0e9_dp, "f0.3")// &
+                     " GB) of device memory and "//to_string(free)//" bytes ("//to_string(real(free, dp)/1.0e9_dp, "f0.3")// &
+                     " GB) are free: use more ranks, one rank, or --cc-diis 1")
+   end function slab_fits
 
    subroutine fail_text(this, text)
       !! `fail` with a text
@@ -1163,51 +970,28 @@ contains
       end if
    end subroutine follower_front_arrays
 
-   subroutine update_lend_front(this, ints, refill, slab)
-      !! A follower over ranks: moves the idle ladder arrays chosen by `donor` in as pack1, lq, n1p and lamp (the same
-      !! allocation, so its device mapping goes with it), and refills what they must hold: lq from lov, lamp from ooov (not
-      !! with `refill` false). A rank without donors, or already lent, does nothing. `return_front` hands them back, on
-      !! every path.
-      !! With `slab` (the slab terms of a follower, `follow`): pack1 and lq become the work of the slab terms (not refilled),
-      !! `donor(4)`'s array becomes scr%lam instead of lamp (refilled from ooov: Loo reads it) and the donors `sdonor` become
-      !! scr%n1 (Lvv writes it) and scr%bovp (refilled from b_ov); what has no donor was allocated by `slab_enable`. Rank 0
-      !! lends nothing here.
+   subroutine update_lend_front(this, ints, refill)
+      !! A follower over ranks, outside the slab route: moves the idle ladder arrays chosen by `donor` in as pack1, lq, n1p and
+      !! lamp (the same allocation, so its device mapping goes with it), and refills what they must hold: lq from lov, lamp from
+      !! ooov (not with `refill` false). A rank without donors (every rank of the slab route, which lends nothing), or already
+      !! lent, does nothing. `return_front` hands them back, on every path.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: refill
-      logical, intent(in), optional :: slab
 
-      logical :: win, fresh
+      logical :: fresh
 
-      win = .false.
-      if (present(slab)) win = slab
-      if (this%lent .or. (all(this%donor == 0) .and. all(this%sdonor == 0))) return
+      if (this%lent .or. all(this%donor == 0)) return
       if (this%donor(1) > 0) call move_donor(this%ls, this%xf, this%donor(1), this%scr%pack1, .true.)
       if (this%donor(2) > 0) call move_donor(this%ls, this%xf, this%donor(2), this%scr%lq, .true.)
       if (this%donor(3) > 0) call move_donor(this%ls, this%xf, this%donor(3), this%scr%n1p, .true.)
-      if (this%donor(4) > 0) then
-         if (win) then
-            call move_donor(this%ls, this%xf, this%donor(4), this%scr%lam, .true.)
-         else
-            call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .true.)
-         end if
-      end if
-      if (win) then
-         if (this%sdonor(1) > 0) call move_donor(this%ls, this%xf, this%sdonor(1), this%scr%n1, .true.)
-         if (this%sdonor(2) > 0) call move_donor(this%ls, this%xf, this%sdonor(2), this%scr%bovp, .true.)
-      end if
+      if (this%donor(4) > 0) call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .true.)
       this%lent = .true.
-      this%slab_lent = win
       fresh = .true.
       if (present(refill)) fresh = refill
       ! the refills read the integrals: not when they were rebuilt or released since `init` (the iteration is refused, agreed,
       ! and the borrowed arrays go back unchanged)
       if (this%stamp == 0 .or. ints%stamp /= this%stamp .or. .not. allocated(ints%ooov)) return
-      if (win) then
-         if (this%donor(4) > 0) call rccsd_inter_pack_lam(ints, this%scr)
-         if (this%sdonor(2) > 0) call rccsd_inter_pack_bovp(ints, this%scr)
-         return
-      end if
       if (.not. fresh) return
       if (this%donor(2) > 0) call rccsd_inter_pack_lq(this%scr)
       if (this%donor(4) > 0) call kernel_pack_lamp_ooov(this%no, this%nv, ints%ooov, this%lamp)
@@ -1221,41 +1005,9 @@ contains
       if (this%donor(1) > 0) call move_donor(this%ls, this%xf, this%donor(1), this%scr%pack1, .false.)
       if (this%donor(2) > 0) call move_donor(this%ls, this%xf, this%donor(2), this%scr%lq, .false.)
       if (this%donor(3) > 0) call move_donor(this%ls, this%xf, this%donor(3), this%scr%n1p, .false.)
-      if (this%donor(4) > 0) then
-         if (this%slab_lent) then
-            call move_donor(this%ls, this%xf, this%donor(4), this%scr%lam, .false.)
-         else
-            call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .false.)
-         end if
-      end if
-      if (this%slab_lent) then
-         if (this%sdonor(1) > 0) call move_donor(this%ls, this%xf, this%sdonor(1), this%scr%n1, .false.)
-         if (this%sdonor(2) > 0) call move_donor(this%ls, this%xf, this%sdonor(2), this%scr%bovp, .false.)
-      end if
+      if (this%donor(4) > 0) call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .false.)
       this%lent = .false.
-      this%slab_lent = .false.
    end subroutine update_return_front
-
-   subroutine exch_lend(this)
-      !! The exchange buffers `slab_exchange` reads, from the idle arrays chosen by `exdonor` (the same allocations, so their
-      !! device mappings go with them); `exch_return` gives them back. Nothing for a buffer that has its own storage.
-      class(trc_rccsd_update_t), intent(inout) :: this
-
-      if (this%ex_lent) return
-      if (this%exdonor(1) > 0) call move_donor(this%ls, this%xf, this%exdonor(1), this%ex%sbuf, .true.)
-      if (this%exdonor(2) > 0) call move_donor(this%ls, this%xf, this%exdonor(2), this%ex%rbuf, .true.)
-      this%ex_lent = .true.
-   end subroutine exch_lend
-
-   subroutine exch_return(this)
-      !! Gives the exchange buffers back (nothing when none is lent)
-      class(trc_rccsd_update_t), intent(inout) :: this
-
-      if (.not. this%ex_lent) return
-      if (this%exdonor(1) > 0) call move_donor(this%ls, this%xf, this%exdonor(1), this%ex%sbuf, .false.)
-      if (this%exdonor(2) > 0) call move_donor(this%ls, this%xf, this%exdonor(2), this%ex%rbuf, .false.)
-      this%ex_lent = .false.
-   end subroutine exch_return
 
    subroutine move_donor(ls, xf, which, tgt, forward)
       !! forward: the idle array `which` (1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat, 8 cmat of the ladder scratch,
@@ -1343,19 +1095,19 @@ contains
       class(trc_rccsd_update_t), intent(inout) :: this
 
       call this%return_front()   ! lent arrays go back under their own names before anything is deleted
-      call exch_return(this)
       if (allocated(this%t2s)) then
          !$acc exit data delete(this%t2s)
          deallocate (this%t2s)
       end if
+      if (allocated(this%vis)) then
+         !$acc exit data delete(this%vis)
+         deallocate (this%vis)
+      end if
       call this%ex%release()
       call rows_free(this)
       this%slab_t2 = .false.
-      this%pack1_cut = .false.
-      this%sm_cut = .false.
-      this%sm_alias = .false.
-      this%exdonor = 0
-      this%sdonor = 0
+      this%slab_route = .false.
+      this%may_lend = .true.
       if (allocated(this%lamp)) then
          !$acc exit data delete(this%lamp)
          deallocate (this%lamp)
@@ -1423,18 +1175,20 @@ contains
          return
       end if
       if (.not. this%whole .and. .not. this%slab_t2) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: initialised without W (defer_whole) and the slab form is "// &
-                              "not on: whole_enable first")
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: initialised for the slab form (no W) and the slab form is "// &
+                              "not on: slab_enable and slab_commit first")
          return
       end if
       ! the slab form never writes newamps%t2: its t1 is all it needs
-      if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2) .or. .not. allocated(newamps%t1) .or. &
+      ! the amplitudes of the slab route are t1 and the rank's own columns `t2own`: there is no whole t2
+      if (.not. allocated(amps%t1) .or. .not. allocated(newamps%t1) .or. &
+          (.not. allocated(amps%t2) .and. .not. (this%slab_t2 .and. allocated(amps%t2own))) .or. &
           (.not. allocated(newamps%t2) .and. .not. this%slab_t2)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the amplitudes are not initialised")
          return
       end if
       if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. newamps%no /= ints%no .or. newamps%nv /= ints%nv .or. &
-          size(amps%t2, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*ints%nv .or. &
+          t2_size_wrong(this, amps, ints) .or. &
           size(amps%t1, kind=int64) /= int(ints%no, int64)*ints%nv .or. &
           size(newamps%t1, kind=int64) /= int(ints%no, int64)*ints%nv) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: (no, nv) differ between integrals and amplitudes")
@@ -1448,6 +1202,22 @@ contains
       end if
       ok = .true.
    end function step_ready
+
+   function t2_size_wrong(this, amps, ints) result(wrong)
+      !! The amplitudes' t2 has not the size the integrals say: the whole array (o o v v) off the slab route, `t2own` (o o v ncol)
+      !! on it
+      type(trc_rccsd_update_t), intent(in) :: this
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical :: wrong
+
+      wrong = .false.
+      if (this%slab_t2 .and. allocated(amps%t2own)) then
+         wrong = size(amps%t2own, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*this%slab%ncol
+      else
+         wrong = size(amps%t2, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*ints%nv
+      end if
+   end function t2_size_wrong
 
    function sub_failed(this) result(failed)
       !! True, with `this%status` set, when a module `step` drives reported a refusal
@@ -1541,11 +1311,13 @@ contains
       ! equation keeps it and DIIS mixes such t2 linearly. Start amplitudes of the caller's may not: the driver checks
       ! them and clears the flag.
       ! the slab form's terms of this rank's own columns, the rows of W and of the rings among them, come BEFORE the ladder
-      ! passes (module header, SLABS): the first rank's lad%h is idle until `own_share` zeroes it and ints%b_vv is still b_vv
+      ! ladder (module header, SLABS): da and xa live in lad%h, which the transpose overwrites afterwards
       if (ok .and. this%slab_t2) call slab_window(this, ints, amps, la, stab, ok)
+      ! the ring pass is collective: every rank takes it, whatever `ok` says
+      if (this%slab_t2) call slab_ring_pass(this, ints, amps, la, stab, ok)
       if (ok) then
          if (this%slab_t2) then
-            call slab_ladder(this, ints, amps, la, stab, ok)
+            ok = .not. sub_failed(this)
          else if (this%distributed) then
             call own_share(this, ints, amps, la, stab, ok)
          else
@@ -1613,34 +1385,217 @@ contains
       ok = .true.
    end subroutine step_front
 
-   subroutine slab_ladder(this, ints, amps, la, stab, ok)
-      !! The slab form's ladder of this rank, into its own S: the OWNED half ladder (trc_rccsd_ladder, THE OWNED FORM). The dressed
-      !! own rows of b_vv, then the panels of the whole tau (`rccsd_ladder_owned`: the one place that reads tau's columns, each
-      !! tile once) added to `t2s` at weight 1, then the t1 t1 correction of the own columns at weight 1/2; the transpose
-      !! exchange's S + S^T is the ladder. Nothing is summed over ranks and no array of o^2 v^2 elements is written. A rank
-      !! without columns does nothing. `ok` false, the reason in `status`, after a refusal. Not collective.
+   subroutine slab_ring_pass(this, ints, amps, la, stab, ok)
+      !! THE RING PASS of the slab form (module header, SLABS), COLLECTIVE: every rank calls it in the same place of the iteration,
+      !! whatever `ok` says and whether it owns columns (a refused rank and a rank without columns take every shift). Each rank
+      !! gives its own slab `amps%t2own` and then, after each of the N - 1 shifts of `rccsd_exch_ring_shift`, the slab of the
+      !! rank `rccsd_layout_ring_holder` names, to BOTH consumers before the next shift: the rows of the ring terms
+      !! (`rccsd_slab_ring_rows_panel`, added into `t2s`) and the owned half ladder (`rccsd_ladder_owned_visiting`, the dressed
+      !! own rows first, the t1 t1 correction after the last slab), both added into `t2s`. So no rank reads t2 outside its own
+      !! slab and the slab it holds at the moment. The seconds in the shifts and the bytes sent are `ring_seconds`, `ring_bytes`.
+      !! A shift that refused (a function of arguments every rank shares) ends the pass on every rank alike.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_linalg_t), intent(in) :: la
       type(step_table_t), intent(inout), optional :: stab
-      logical, intent(out) :: ok
+      logical, intent(inout) :: ok
 
-      ok = .true.
-      if (this%slab%ncol <= 0) return
-      this%ls%flops_pp = 0_int64
-      this%ls%flops_dressing = 0_int64
-      call rccsd_ladder_owned_prepare(ints, amps, this%slab, this%vv_rows, this%ls, la)
-      ok = .not. sub_failed(this)
-      if (ok) then
-         call rccsd_ladder_owned(ints, amps, this%inter%tau, this%ls, la, this%t2s, stab)
+      type(trc_rccsd_dslab_t) :: sh
+      type(error_t) :: st
+      type(timer_type) :: ts
+      integer :: step, cur, nranks, rank, holder
+      logical :: p2_own, mine
+
+      this%ring_seconds = 0.0_dp
+      this%ring_bytes = 0
+      if (.not. allocated(amps%t2own) .or. .not. allocated(this%vis)) then
+         error stop "trc_rccsd_update: the ring pass needs amps%t2own and the visiting buffers"
+      end if
+      nranks = this%comm%size()
+      rank = this%comm%rank()
+      mine = this%slab%ncol > 0
+      p2_own = allocated(this%rows_p2)
+      if (ok .and. mine) then
+         this%ls%flops_pp = 0_int64
+         this%ls%flops_dressing = 0_int64
+         call rccsd_ladder_owned_prepare(ints, amps, this%slab, this%vv_rows, this%ls, la, stab)
          ok = .not. sub_failed(this)
       end if
-      if (ok) then
+      ! the ring rows' work arrays are lent for the pass: w1 is pack1 (a slab), w3 is p2 (scr%n1 or `rows_p2`)
+      if (mine) then
+         call move_alloc(this%scr%pack1, this%ring_wk%w1)
+         call rows_p2_move(this, this%ring_wk%w3, p2_own, .true.)
+      end if
+      if (ok) call ring_consume(this, ints, amps, la, stab, this%slab, amps%t2own, ok)
+      cur = 1
+      do step = 0, nranks - 2
+         call la%sync()
+         call ts%start()
+         call rccsd_exch_ring_shift(this%comm, this%ex, amps%t2own, this%vis, cur, step, st)
+         call la%sync()
+         this%ring_seconds = this%ring_seconds + ts%get_elapsed_time()
+         if (st%has_error()) then
+            ok = .false.
+            this%agreed_stop = .true.
+            call this%status%set(ERROR_VALIDATION, st%get_message())
+            exit
+         end if
+         holder = rccsd_layout_ring_holder(rank, nranks, step)
+         this%ring_bytes = this%ring_bytes + 8_int64*this%ex%lay%slab_elems(holder)
+         sh = this%ex%lay%dslab(rccsd_layout_ring_holder(rank, nranks, step + 1))
+         if (ok) call ring_consume(this, ints, amps, la, stab, sh, this%vis(1, cur), ok)
+      end do
+      if (mine) then
+         call rows_p2_move(this, this%ring_wk%w3, p2_own, .false.)
+         call move_alloc(this%ring_wk%w1, this%scr%pack1)
+      end if
+      if (ok .and. mine) then
          call rccsd_ladder_owned_correct(ints, amps, this%ls, la, this%t2s, stab)
          ok = .not. sub_failed(this)
       end if
-   end subroutine slab_ladder
+      if (present(stab)) then
+         if (stab%n >= RCCSD_ST_REDUCE) then
+            call stab%add_time(RCCSD_ST_REDUCE, this%ring_seconds)
+            call stab%add_bytes(RCCSD_ST_REDUCE, this%ring_bytes)
+         end if
+      end if
+   end subroutine slab_ring_pass
+
+   subroutine update_gather_t2(this, amps, ok)
+      !! THE RESULT of the slab route, COLLECTIVE (every rank calls it, in the same place): the converged slabs `amps%t2own` of
+      !! all ranks into the whole HOST `amps%t2` on every rank, which (T), the properties and the C API read. The slabs go
+      !! round the ring of the iterations (`rccsd_exch_ring_shift`, N - 1 shifts, the visiting buffers `vis`), and each rank
+      !! puts every slab it meets, its own first, at that rank's columns. The whole array is allocated here, on the host only
+      !! and not mapped (`amps%map_t2` puts it on the device once the update's arrays are given back). `ok` false (the same on
+      !! every rank: it follows from the allocation of the whole array, which every rank agrees on through the shifts' status
+      !! only when a rank cannot allocate; such a rank still takes every shift) when the host array could not be made. The host
+      !! copy of `t2own` is refreshed from the device first: the device wrote it.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+      logical, intent(out) :: ok
+
+      type(trc_rccsd_dslab_t) :: sh
+      type(error_t) :: st
+      integer :: no, nv, step, cur, nranks, rank, holder, stat
+      integer(int64) :: nvis
+      logical :: place
+
+      ok = .true.
+      if (.not. this%slab_t2) return
+      no = this%no
+      nv = this%nv
+      nranks = this%comm%size()
+      rank = this%comm%rank()
+      if (allocated(amps%t2)) then
+         call amps%unmap_t2()
+         if (size(amps%t2, 1) /= no .or. size(amps%t2, 4) /= nv) deallocate (amps%t2)
+      end if
+      if (.not. allocated(amps%t2)) allocate (amps%t2(no, no, nv, nv), stat=stat)
+      place = allocated(amps%t2)
+      ok = place
+      if (place .and. this%slab%ncol > 0) then
+         !$acc update self(amps%t2own)
+         call place_slab(amps%t2, this%slab, amps%t2own, no, nv)
+      end if
+      cur = 1
+      do step = 0, nranks - 2
+         call rccsd_exch_ring_shift(this%comm, this%ex, amps%t2own, this%vis, cur, step, st)
+         if (st%has_error()) then
+            ok = .false.
+            place = .false.
+         end if
+         holder = rccsd_layout_ring_holder(rank, nranks, step + 1)
+         sh = this%ex%lay%dslab(holder)
+         if (place .and. sh%ncol > 0) then
+            ! the bound is a local: nvfortran 26.9 drops the passed-object descriptor of a type-bound call inside a data clause
+            nvis = this%ex%lay%slab_elems(holder)
+            !$acc update self(this%vis(1:nvis, cur))
+            call place_slab(amps%t2, sh, this%vis(:, cur), no, nv)
+         end if
+      end do
+   end subroutine update_gather_t2
+
+   subroutine place_slab(t2, sl, slab, no, nv)
+      !! The columns of the slab `sl` (its t2(o, o, v, ncol), a flat array) into the whole host t2, run by run of consecutive
+      !! virtuals (`sl%merged`)
+      real(dp), intent(inout) :: t2(:, :, :, :)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(in) :: slab(*)
+      integer, intent(in) :: no, nv
+
+      integer :: nrun, k, c
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: n3, off
+
+      n3 = int(no, int64)*no*nv
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         do c = 1, vcount(k)
+            off = n3*(col0(k) + c - 1)
+            t2(:, :, :, vfirst(k) + c - 1) = reshape(slab(off + 1:off + n3), [no, no, nv])
+         end do
+      end do
+   end subroutine place_slab
+
+   subroutine ring_consume(this, ints, amps, la, stab, sh, t2v, ok)
+      !! The two consumers of one slab of the ring pass (`slab_ring_pass`): the slab `sh` (the layout of the rank that holds it)
+      !! with its t2(o,o,v,nb) `t2v`. The rows of the ring terms take it in batches of at most ncol columns of one run of
+      !! consecutive virtuals, the ladder in panels of at most c_tile. Not collective; a rank without columns does nothing.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
+      type(trc_rccsd_dslab_t), intent(in) :: sh
+      real(dp), intent(in) :: t2v(*)
+      logical, intent(inout) :: ok
+
+      type(timer_type) :: tc
+      integer(int64) :: nslab
+
+      if (this%slab%ncol <= 0 .or. sh%ncol <= 0) return
+      nslab = int(this%no, int64)*this%no*this%nv*this%slab%ncol
+      call rccsd_steps_open(stab, la, RCCSD_ST_RING, tc)
+      call ring_rows_run(this, sh, t2v, this%lad%h(1, 1, 1, 1), this%lad%h(1, 1, 1, this%slab%ncol + 1), nslab, la)
+      if (this%ring_wk%status%has_error()) then
+         ok = .false.
+         call this%status%set(ERROR_VALIDATION, this%ring_wk%status%get_message())
+      end if
+      call rccsd_steps_close(stab, la, RCCSD_ST_RING, tc, merge(rccsd_slab_ring_rows_flops(this%no, this%nv, this%slab%ncol)* &
+                                                                sh%ncol/this%nv, 0_int64, ok))
+      if (.not. ok) return
+      call rccsd_ladder_owned_visiting(ints, amps, sh, t2v, this%ls, la, this%t2s, stab)
+      ok = .not. sub_failed(this)
+   end subroutine ring_consume
+
+   subroutine ring_rows_run(this, sh, t2v, da, xa, nslab, la)
+      !! `rccsd_slab_ring_rows_panel` for every batch of the slab `sh` (runs of consecutive virtuals, at most ncol columns at a
+      !! time), added into `t2s`; da, xa are the rows of D and Wvovo (`lad%h`'s two slabs)
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_dslab_t), intent(in) :: sh
+      real(dp), intent(in) :: t2v(*)
+      real(dp), intent(in) :: da(*), xa(*)
+      integer(int64), intent(in) :: nslab
+      type(trc_linalg_t), intent(in) :: la
+
+      integer :: nrun, k, off, nb
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: col_elems
+
+      col_elems = int(this%no, int64)*this%no*this%nv
+      call sh%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         off = 0
+         do while (off < vcount(k))
+            nb = min(this%slab%ncol, vcount(k) - off)
+            call rccsd_slab_ring_rows_panel(trc_rccsd_panel_t(this%no, this%nv, vfirst(k) + off, nb), da(1:nslab), xa(1:nslab), &
+                                            t2v(1 + col_elems*(col0(k) + off)), this%slab, this%ring_wk, la, this%t2s)
+            if (this%ring_wk%status%has_error()) return
+            off = off + nb
+         end do
+      end do
+   end subroutine ring_rows_run
 
    subroutine own_share(this, ints, amps, la, stab, ok)
       !! The first rank's own share of the ladder with the t1 t1 correction already subtracted (the correction is linear,
@@ -1783,7 +1738,7 @@ contains
       ok = this%stamp /= 0 .and. this%distributed .and. ints%stamp == this%stamp
       if (.not. ok) call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: follow before init and set_share, or after "// &
                                          "the integrals were rebuilt")
-      if (ok) ok = allocated(amps%t1) .and. allocated(amps%t2)
+      if (ok) ok = allocated(amps%t1) .and. (allocated(amps%t2) .or. (this%slab_t2 .and. allocated(amps%t2own)))
       if (ok) ok = amps%no == ints%no .and. amps%nv == ints%nv
       if (.not. ok .and. .not. this%status%has_error()) call this%status%set(ERROR_VALIDATION, &
                                                                              "trc_rccsd_update: the amplitudes are not sized")
@@ -1794,11 +1749,10 @@ contains
          call front_inter(this, ints, amps, la, stab, ok)
          call front_terms(this, ints, amps, this%t1buf, la, stab, ok)
       end if
-      ! the slab form: Loo and Lvv, then this rank's terms of S and the ring rows of its own virtuals (`slab_window`), in the
-      ! room the ladder's idle arrays lend (before its passes)
+      ! the slab form: Loo and Lvv, then this rank's terms of S and the ring rows of its own virtuals (`slab_window`), before
+      ! its ladder passes
       if (this%slab_t2 .and. allocated(this%wbuf)) then
          if (ok .and. this%slab%ncol > 0) then
-            call this%lend_front(ints, slab=.true.)
             call rccsd_steps_open(stab, la, RCCSD_ST_INTER, tc)
             call rccsd_inter_loo(ints, amps, this%inter, this%scr, la)
             if (.not. sub_failed(this)) call lvv_or_n1_rows(this, ints, amps, la)
@@ -1807,11 +1761,10 @@ contains
                                                                        rccsd_inter_part_flops(this%no, this%nv, this%nv), &
                                                                        0_int64, ok))
             if (ok) call slab_window(this, ints, amps, la, stab, ok)
-            call this%return_front()
          end if
       end if
-      if (ok .and. this%slab_t2) then
-         call slab_ladder(this, ints, amps, la, stab, ok)
+      if (this%slab_t2) then
+         call slab_ring_pass(this, ints, amps, la, stab, ok)
       else if (ok .and. .not. empty) then
          call rccsd_ladder_partial(ints, amps, this%inter, this%lad, this%ls, la, stab, this%tau_symmetric)
          ok = .not. sub_failed(this)
@@ -1832,45 +1785,33 @@ contains
    subroutine slab_terms(this, ints, amps, la)
       !! S of this rank's columns from the terms of the T2 equation that need only data every rank holds (trc_rccsd_slab,
       !! `rccsd_slab_integral_terms`, `rccsd_slab_dressed_terms`), into `t2s`: the base, A, B, Woooo's tau term, Lvv, Loo. The first
-      !! rank works in its slab pack1 and W's b1 (its own lq when made with `defer_whole`); a follower in the room its ladder's
-      !! idle arrays lend (pack1, lq), so this is
-      !! called between `lend_front` and `return_front`; the arrays go to the work type with `move_alloc` (the same allocation, so
-      !! the device mapping goes with it) and come back before this returns. Needs Loo, Lvv, N1 and Woooo of the amplitudes
-      !! `amps`. Not collective.
+      !! rank works in its slab pack1 and its own lq, a follower in its own pack1 and lq; the arrays go to the work type with
+      !! `move_alloc` (the same allocation, so the device mapping goes with it) and come back before this returns. Needs Loo,
+      !! Lvv, N1 and Woooo of the amplitudes `amps`. Not collective.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_linalg_t), intent(in) :: la
 
       type(trc_rccsd_slab_work_t) :: wk
-      logical :: first, alias
+      logical :: first
 
       if (this%slab%ncol <= 0) return
       first = this%lead .and. .not. this%follower_init
-      alias = .not. first .and. this%sm_alias
       call move_alloc(this%scr%pack1, wk%w1)
       if (first .and. this%whole) then
          call move_alloc(this%ws%b1, wk%w2)
       else
          call move_alloc(this%scr%lq, wk%w2)
       end if
-      if (alias) then
-         ! a follower: N1 permuted is done with (Lvv has run) and holds o v naux >= o^3 ncol values
-         call move_alloc(this%scr%n1p, wk%sm1)
-      else
-         call move_alloc(this%sm1, wk%sm1)
-      end if
+      call move_alloc(this%sm1, wk%sm1)
       call rccsd_slab_integral_terms(ints, amps, this%scr%n1, this%slab, wk, la, this%t2s)
       if (first) then
          call rccsd_slab_dressed_terms(amps, this%inter, this%w%woooo, this%slab, wk, la, this%t2s)
       else
          call rccsd_slab_dressed_terms(amps, this%inter, this%wbuf, this%slab, wk, la, this%t2s)
       end if
-      if (alias) then
-         call move_alloc(wk%sm1, this%scr%n1p)
-      else
-         call move_alloc(wk%sm1, this%sm1)
-      end if
+      call move_alloc(wk%sm1, this%sm1)
       if (first .and. this%whole) then
          call move_alloc(wk%w2, this%ws%b1)
       else
@@ -1883,9 +1824,8 @@ contains
       !! What every rank that owns columns forms of S on its own (module header, SLABS), on the first rank and on a follower
       !! alike, before its ladder passes: `slab_terms` (step RCCSD_ST_T2), the rows a of this rank's own virtuals of D and Wvovo
       !! (`rccsd_w_wring_rows`, step RCCSD_ST_W) and the ring terms of those rows added into `t2s` (`rccsd_slab_ring_rows`, step
-      !! RCCSD_ST_RING). Before the passes because lad%h, where da and xa live, is zeroed by the passes. A follower
-      !! calls it between `lend_front(slab=.true.)` and `return_front`. A refusal of the rows or the rings is copied into
-      !! `status` and clears `ok` (`sub_failed` does not see it). Not collective.
+      !! RCCSD_ST_RING). Before the passes because lad%h, where da and xa live, is zeroed by the passes. A refusal of the rows
+      !! or the rings is copied into `status` and clears `ok` (`sub_failed` does not see it). Not collective.
       !! A follower whose scr%lq is its own array (nothing lent) has it overwritten by the window, and refills it from lov at the
       !! end: the next iteration's partial Foo, Fvv, Fov read it.
       class(trc_rccsd_update_t), intent(inout) :: this
@@ -1896,28 +1836,22 @@ contains
       logical, intent(inout) :: ok
 
       type(timer_type) :: tc
-      integer(int64) :: nslab
-
       if (this%slab%ncol <= 0) return
-      nslab = int(this%no, int64)*this%no*this%nv*this%slab%ncol
       call rccsd_steps_open(stab, la, RCCSD_ST_T2, tc)
       call slab_terms(this, ints, amps, la)
       call rccsd_steps_close(stab, la, RCCSD_ST_T2, tc, slab_flops(this, ints, rccsd_update_t2_flops(this%no, this%nv, ints%naux)))
-      if (allocated(this%rows_da)) then
-         call window_rows(this, ints, amps, la, stab, this%rows_da(1), this%rows_da(nslab + 1), ok)
-      else
-         ! da and xa are the first two slabs of lad%h (idle: the passes zero it), 2 ncol <= v
-         call window_rows(this, ints, amps, la, stab, this%lad%h(1, 1, 1, 1), this%lad%h(1, 1, 1, this%slab%ncol + 1), ok)
-      end if
+      ! da and xa are the two slabs of lad%h (made 2 ncol wide for them; the transpose overwrites it afterwards)
+      call window_rows(this, ints, amps, la, stab, this%lad%h(1, 1, 1, 1), this%lad%h(1, 1, 1, this%slab%ncol + 1), ok)
       if (.not. (this%lead .and. .not. this%follower_init) .and. this%donor(2) == 0 .and. allocated(this%scr%lq) .and. &
           ints%stamp == this%stamp) call rccsd_inter_pack_lq(this%scr)
    end subroutine slab_window
 
    subroutine window_rows(this, ints, amps, la, stab, da, xa, ok)
-      !! The rows of `slab_window`: `rccsd_w_wring_rows` into da and xa, then `rccsd_slab_ring_rows` into `t2s`. Work arrays are
-      !! lent to the work types with `move_alloc` (same allocation, same device mapping) and handed back before this returns,
-      !! on every path: r and w1 are scr%pack1, p1 is scr%lq (a follower) or ws%b2 (the first rank, whole), f1 is scr%n1p
-      !! unless `rows_f1`, p2 and w3 are scr%n1 (done with after `slab_terms`; Lvv writes it again next iteration) unless `rows_p2`.
+      !! The rows of `slab_window`: `rccsd_w_wring_rows` into da and xa (the ring terms they feed are added by the ring pass,
+      !! `slab_ring_pass`). Work arrays are lent to the work type with `move_alloc` (same allocation, same device mapping) and
+      !! handed back before this returns, on every path: r is scr%pack1, p1 is scr%lq (a follower) or ws%b2 (the first rank,
+      !! whole), f1 is scr%n1p unless `rows_f1`, p2 is scr%n1 (done with after `slab_terms`; Lvv writes it again next
+      !! iteration) unless `rows_p2`.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
@@ -1927,9 +1861,7 @@ contains
       logical, intent(inout) :: ok
 
       type(trc_rccsd_wrows_work_t) :: ww
-      type(trc_rccsd_slab_work_t) :: wk
       type(timer_type) :: tc
-      type(trc_rccsd_dims_t) :: dims
       integer(int64) :: nslab
       logical :: first, f1_own, p2_own
 
@@ -1957,8 +1889,8 @@ contains
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_wring_rows_flops(this%no, this%nv, ints%naux, &
                                                                                       this%slab%ncol), 0_int64, ok))
-      call move_alloc(ww%p2, wk%w3)
-      call move_alloc(ww%r, wk%w1)
+      call rows_p2_move(this, ww%p2, p2_own, .false.)
+      call move_alloc(ww%r, this%scr%pack1)
       if (first .and. this%whole) then
          call move_alloc(ww%p1, this%ws%b2)
       else
@@ -1969,20 +1901,6 @@ contains
       else
          call move_alloc(ww%f1, this%scr%n1p)
       end if
-      call rccsd_steps_open(stab, la, RCCSD_ST_RING, tc)
-      if (ok) then
-         dims%no = this%no
-         dims%nv = this%nv
-         call rccsd_slab_ring_rows(dims, da(1:nslab), xa(1:nslab), amps%t2, this%slab, wk, la, this%t2s)
-         if (wk%status%has_error()) then
-            ok = .false.
-            call this%status%set(ERROR_VALIDATION, wk%status%get_message())
-         end if
-      end if
-      call rccsd_steps_close(stab, la, RCCSD_ST_RING, tc, merge(rccsd_slab_ring_rows_flops(this%no, this%nv, this%slab%ncol), &
-                                                                0_int64, ok))
-      call rows_p2_move(this, wk%w3, p2_own, .false.)
-      call move_alloc(wk%w1, this%scr%pack1)
    end subroutine window_rows
 
    subroutine rows_p2_move(this, tgt, own, forward)
@@ -2013,8 +1931,8 @@ contains
       !!   1. `rccsd_exch_transpose`: S^T of this rank's columns, into `lad%h`;
       !!   2. (S + S^T) / D into `t2s`, the new t2 (`rccsd_slab_finish`).
       !! The ladder is already in S (`slab_ladder`, the owned half ladder of the rank's columns: no partial ladder is packed,
-      !! reduced or sent, and `xf%stage` is not used); so are the ring terms (`slab_window`). The exchange buffers are lent from
-      !! idle ladder arrays for the call (`exch_lend`). A status of the exchanges is a function of arguments every rank shares,
+      !! reduced or sent, and `xf%stage` is not used); so are the ring terms (`slab_window`). A status of the exchanges is a
+      !! function of arguments every rank shares,
       !! set before a message: every rank sets `agreed_stop` alike and the later calls are skipped alike.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -2022,9 +1940,7 @@ contains
       type(step_table_t), intent(inout), optional :: stab
       logical, intent(in) :: timed
 
-      call exch_lend(this)
       call slab_exchange_run(this, ints, la, stab, timed)
-      call exch_return(this)
    end subroutine slab_exchange
 
    subroutine slab_exchange_run(this, ints, la, stab, timed)
@@ -2204,8 +2120,9 @@ contains
       !!     the slab form every rank computes the small terms of its OWN virtuals a, from last-index columns a of t2, ovov
       !!     and oovv, and the first rank no more than the others),
       !!   - the Y of the ladder's t1 t1 correction over its d (`rccsd_ladder_y_part`),
-      !! then ONE allreduce of the three (o^4, o^4, o v doubles). Every rank leaves holding the whole Woooo and Y and the
-      !! whole sum of the T1 terms (before the denominators, which the first rank applies); `ls%y_given` is set.
+      !! then ONE allreduce of the three (o^4, o^4, o v doubles). The first rank leaves holding the whole Woooo, Y and sum of
+      !! the T1 terms (before the denominators, which it applies) and `ls%y_given` set; a follower with columns holds Woooo
+      !! and Y.
       !! `ok` false makes this rank contribute zeros; the call is made all the same.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -2238,10 +2155,10 @@ contains
             ok = .false.
             call this%status%set(ERROR_VALIDATION, this%w%status%get_message())
          else
-            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la)
+            call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%w%woooo, 1.0_dp, la, this%inter%own)
          end if
       else if (ok) then
-         call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la)
+         call rccsd_w_woooo_part(ints, this%inter%tau, this%slab, this%scr%pack1, this%wbuf, 0.0_dp, la, this%inter%own)
       end if
       call rccsd_steps_close(stab, la, RCCSD_ST_W, tc, merge(rccsd_w_woooo_part_flops(no, nv, ncol), 0_int64, ok))
       ! T1
@@ -2287,8 +2204,9 @@ contains
          this%red(2*no4 + 1:nvals) = t1new
       end if
       call sum_over_ranks(this, la, stab, nvals)
-      ! only the first rank reads the sums (Woooo for T2, T1 for its denominators, Y for the correction); a follower's
-      ! `y_given` stays false, as `front_terms` left it
+      ! the first rank reads the sums (Woooo for T2, T1 for its denominators, Y for the correction) and sets `y_given`; a
+      ! follower that owns columns reads Woooo and Y (the slab form's tau term and the correction of its own columns of the
+      ! ladder) and leaves `y_given` false
       if (ok .and. this%lead) then
          this%w%woooo = reshape(this%red(1:no4), [no, no, no, no])
          call push_flat(no4, this%w%woooo)
@@ -2321,8 +2239,15 @@ contains
 
       call kernel_zero(ints%no*ints%nv, t1n)
       if (sl%ncol <= 0) return
-      call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, amps%t1, amps%t2, inter%fvv, &
-                               inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+      if (allocated(amps%t2own)) then
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., ints%own_cols, &
+                                  size(amps%t2own, 4), size(ints%ovov, 4), amps%t1, amps%t2own, inter%fvv, inter%foo, &
+                                  inter%fov, ints%ovov, ints%oovv, t1n)
+      else
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., ints%own_cols, &
+                                  size(amps%t2, 4), size(ints%ovov, 4), amps%t1, amps%t2, inter%fvv, inter%foo, &
+                                  inter%fov, ints%ovov, ints%oovv, t1n)
+      end if
    end subroutine rccsd_update_t1_small_own
 
    subroutine rccsd_update_t1_small_whole(ints, amps, inter, t1n)
@@ -2367,6 +2292,12 @@ contains
                                   "pair-symmetric tau (tau_symmetric)")
          return
       end if
+      ! an own tau (o^2 v ncol) is read by the raw-rows path only; a whole tau by the other (`kernel_pack_ycomb` would index
+      ! the own slab as if it were whole)
+      if (this%inter%own .and. .not. allocated(this%vv_rows)) then
+         call this%scr%status%set(ERROR_VALIDATION, "trc_rccsd_update: the T1 partials of an own tau need the raw rows of b_vv")
+         return
+      end if
       ! without the raw rows (not the slab form) this reads b_vv itself, on the device
       if (.not. allocated(this%vv_rows)) then
          if (.not. ints%vv_check("trc_rccsd_update", this%scr%status)) return
@@ -2376,8 +2307,8 @@ contains
          ! no d range is needed and b_vv is not read: Y((i,c'),P) = sum_(k,d) y((i,c'),(k,d)) b_ov((k,d),P), one GEMM, then
          ! C(i,a) += sum_(c',P) Y(i,(c',P)) b_vv(a,(c',P)). The ranks' sums are the same two terms, and the second GEMM is
          ! v / ncol times smaller than with the whole b_vv
-         call kernel_pack_ycomb_rows(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%tau, &
-                                     this%scr%pack1)
+         call kernel_pack_ycomb_rows(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%own, &
+                                     size(this%inter%tau, 4), this%inter%tau, this%scr%pack1)
          call la%gemm("N", "N", no*ncol, naux, nov, 1.0_dp, this%scr%pack1, no*ncol, ints%b_ov, nov, 0.0_dp, this%scr%n1p, &
                       no*ncol)
          call la%gemm("N", "T", no, nv, ncol*naux, 1.0_dp, this%scr%n1p, no, this%vv_rows, nv, 1.0_dp, t1new, no)
@@ -2391,7 +2322,7 @@ contains
          call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
       end if
       call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, allocated(this%vv_rows), &
-                            this%inter%tau, this%scr%pack1)
+                            this%inter%own, size(this%inter%tau, 4), this%inter%tau, this%scr%pack1)
       do k = 1, nrun
          call la%gemm("T", "N", no, vcount(k), no*no*nv, -1.0_dp, this%lamp, no*no*nv, &
                       this%scr%pack1(1 + no*no*nv*col0(k)), no*no*nv, 1.0_dp, t1new(1 + no*(vfirst(k) - 1)), no)
@@ -2505,7 +2436,7 @@ contains
       call la%gemm("N", "N", nov, naux, nov, 1.0_dp, this%ws%b1, nov, ints%b_ov, nov, 0.0_dp, this%scr%n1p, nov)
       call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, newamps%t1, no)
       ! - lam(k,i,l,c) tau(k,l,a,c)
-      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., this%inter%tau, this%ws%b2)
+      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., .false., size(this%inter%tau, 4), this%inter%tau, this%ws%b2)
       call la%gemm("T", "N", no, nv, no*no*nv, -1.0_dp, this%lamp, no*no*nv, this%ws%b2, no*no*nv, 1.0_dp, &
                    newamps%t1, no)
       call kernel_denominator_t1(no, nv, ints%eps_o, ints%eps_v, newamps%t1)
@@ -2667,18 +2598,20 @@ contains
       end do
    end subroutine kernel_t1_small
 
-   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
+   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, iown, nt, nvc, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
       !! t1n(i,a) of `kernel_t1_small` for the virtuals a of the slab's columns (f1, c1, f2: its first block's first virtual and
-      !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column))
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
-      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column)).
+      !! With `own` t2 holds the slab's columns only, with `iown` so do ovov and oovv. `nt`, `nvc`: t2's and ovov's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt, nvc
+      logical, intent(in) :: own, iown
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt), fvv(nv, nv), foo(no, no), fov(no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, nvc), oovv(no, no, nv, nvc)
       real(dp), intent(inout) :: t1n(no*nv)
       integer :: t
 
       do concurrent(t=1:no*ncol)
          t1n(t1_small_own_dst(TRC_DC_INDEX(t), no, f1, c1, f2)) = &
-            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv)
+            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, iown, t1, t2, fvv, foo, fov, ovov, oovv)
       end do
    end subroutine kernel_t1_small_own
 
@@ -2695,30 +2628,32 @@ contains
       end do
    end subroutine kernel_pack_ycomb
 
-   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, tau, y)
+   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, own, nt, tau, y)
       !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), c the virtual of the slab's column cl (f1, c1, f2: its first block's
-      !! first virtual and width, its second block's first virtual), d every virtual
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      !! first virtual and width, its second block's first virtual), d every virtual. `own`: tau holds the slab's columns alone,
+      !! the column of c is cl (the slab form). `nt`: tau's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: y(no*ncol*no*nv)
       integer :: t
 
       do concurrent(t=1:no*ncol*no*nv)
-         y(t) = ycomb_rows_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, tau)
+         y(t) = ycomb_rows_item(TRC_DC_INDEX(t), no, nv, ncol, f1, c1, f2, own, tau)
       end do
    end subroutine kernel_pack_ycomb_rows
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, tau, taur)
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, own, nt, tau, taur)
       !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al. `own_slab` (tau has the pair symmetry: the slab
-      !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      logical, intent(in) :: own_slab
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written. `nt`: tau's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
+      logical, intent(in) :: own_slab, own
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taur(no*no*nv*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*nv*ncol)
-         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, tau)
+         taur(t) = taur_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own_slab, own, tau)
       end do
    end subroutine kernel_pack_taur
 
@@ -2967,23 +2902,27 @@ contains
       p = i + no*(slab_virtual(al, f1, c1, f2) - 1)
    end function t1_small_own_dst
 
-   pure function t1_small_own_item(t, no, nv, f1, c1, f2, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
+   pure function t1_small_own_item(t, no, nv, f1, c1, f2, own, iown, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
       !! `t1_small_item` at (i,a), a the virtual of the column al, position t of (no, ncol), with every read of t2, ovov and
       !! oovv in a LAST-index column a (the slab's own): the pair symmetries t2(i,k,c,a) is read as is, and
       !!   oovv(k,i,a,c) = oovv(k,i,c,a)   ((ki|ac) = (ki|ca), the two virtuals of b_vv are symmetric)
       !! The t2 reads of `t1_small_item` were t2(k,i,c,a) and t2(i,k,c,a) (last slot a already) and ovov(k,c,i,a) (last slot a):
-      !! only oovv's third slot changes. Equal to `t1_small_item` up to the rounding of the pair symmetry of oovv
+      !! only oovv's third slot changes. Equal to `t1_small_item` up to the rounding of the pair symmetry of oovv. With `own` t2
+      !! holds the slab's columns, so its last index is the column al
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nv), fvv(nv, nv), foo(no, no), fov(no, nv)
-      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      logical, intent(in) :: own, iown   !! t2 holds only the slab's columns; ovov and oovv do
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *), fvv(nv, nv), foo(no, no), fov(no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *), oovv(no, no, nv, *)
       real(dp) :: v
-      integer :: i, a, c, k, al
+      integer :: i, a, c, k, al, ac, ai
 
       i = mod(t - 1, no) + 1
       al = (t - 1)/no + 1
       a = slab_virtual(al, f1, c1, f2)
+      ac = merge(al, a, own)
+      ai = merge(al, a, iown)
       v = 0.0_dp
       ! 'ac,ic->ia' and '-ki,ka->ia'
       do c = 1, nv
@@ -2995,13 +2934,13 @@ contains
       ! '2 kc,kica->ia', '-kc,ikca->ia', 'kc,ic,ka->ia'
       do c = 1, nv
          do k = 1, no
-            v = v + fov(k, c)*(2.0_dp*t2(k, i, c, a) - t2(i, k, c, a)) + fov(k, c)*t1(i, c)*t1(k, a)
+            v = v + fov(k, c)*(2.0_dp*t2(k, i, c, ac) - t2(i, k, c, ac)) + fov(k, c)*t1(i, c)*t1(k, a)
          end do
       end do
       ! '2 kcai,kc->ia' with (kc|ai) = ovov(k,c,i,a); '-kiac,kc->ia' with oovv(k,i,a,c) read at (k,i,c,a)
       do c = 1, nv
          do k = 1, no
-            v = v + (2.0_dp*ovov(k, c, i, a) - oovv(k, i, c, a))*t1(k, c)
+            v = v + (2.0_dp*ovov(k, c, i, ai) - oovv(k, i, c, ai))*t1(k, c)
          end do
       end do
    end function t1_small_own_item
@@ -3033,7 +2972,7 @@ contains
       v = 2.0_dp*tau(i, k, c, d) - tau(i, k, d, c)
    end function ycomb_item
 
-   pure function ycomb_rows_item(t, no, nv, ncol, f1, c1, f2, tau) result(v)
+   pure function ycomb_rows_item(t, no, nv, ncol, f1, c1, f2, own, tau) result(v)
       !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), position t of (no, ncol, no, nv), both read in a LAST-index column c (the
       !! slab's own): tau(i,k,c,d) = tau(k,i,d,c), the pair symmetry of tau. The slab form has it (`tau_symmetric`, checked by
       !! `rccsd_update_t1_partial`): t2 is pair-exact from the first DIIS unpack or finish on, and in iteration 1 on the first rank
@@ -3041,27 +2980,28 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: i, cl, k, d, c
 
       call split4(t, no, ncol, no, i, cl, k, d)
-      c = slab_virtual(cl, f1, c1, f2)
+      c = merge(cl, slab_virtual(cl, f1, c1, f2), own)
       v = 2.0_dp*tau(k, i, d, c) - tau(i, k, d, c)
    end function ycomb_rows_item
 
-   pure function taur_item(t, no, nv, f1, c1, f2, own_slab, tau) result(v)
+   pure function taur_item(t, no, nv, f1, c1, f2, own_slab, own, tau) result(v)
       !! taur(k,l,c,al) = tau(k,l,a,c), position t of (no, no, nv, ncol); with `own_slab` the pair-symmetric twin tau(l,k,c,a)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      logical, intent(in) :: own_slab
-      real(dp), intent(in) :: tau(no, no, nv, nv)
+      logical, intent(in) :: own_slab, own
+      real(dp), intent(in) :: tau(no, no, nv, *)
       real(dp) :: v
       integer :: k, l, c, al, a
 
       call split4(t, no, no, nv, k, l, c, al)
-      a = slab_virtual(al, f1, c1, f2)
+      a = merge(al, slab_virtual(al, f1, c1, f2), own)
       if (own_slab) then
          v = tau(l, k, c, a)
       else

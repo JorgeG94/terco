@@ -93,8 +93,9 @@
 ! same size took 0.04 s right after `init` but 293 s after a 150 s pause. A page-locked buffer is copied by DMA,
 ! without the pageable path. If registration fails the ring stays pageable, with a warning.
 !
-! A stored vector is addressed with default integers: a stored length (np packed, n full) above 2^31-1 is
-! refused by `init` (status); the full amplitudes are indexed with 64-bit integers.
+! A STORED vector is addressed with default integers: its length (np packed, n full, or a SEGMENT's) above 2^31-1 is
+! refused by `init` (status). The whole packed vector, which only the pack, unpack and scatter of the distributed history
+! see, and the full amplitudes are indexed with 64-bit integers: no limit but the segment's.
 ! No MPI call. Over several ranks either the first rank alone holds the history (trc_rccsd_driver, RANKS), or the
 ! history is DISTRIBUTED (SEGMENTS below).
 !
@@ -156,6 +157,7 @@ module trc_rccsd_diis
 
    public :: trc_rccsd_diis_t, SQRT2
    public :: rccsd_diis_history_bytes, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
+   public :: rccsd_diis_pair_position
 
 
    type :: trc_rccsd_diis_t
@@ -436,7 +438,7 @@ contains
       n1 = this%no*this%nv
       n2 = this%nfull - n1
       if (this%packed) then
-         call kernel_step_packed(this%no, this%nv, n2, this%n, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
+         call kernel_step_packed(this%no, this%nv, n2, int(this%n, int64), old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
          ! the maximum of the full step, not of the averaged and sqrt(2)-scaled half
          call kernel_chunk_max_diff(n1, n2, this%npart, old%t1, old%t2, new%t1, new%t2, this%part)
       else
@@ -456,7 +458,7 @@ contains
       if (.not. keep .or. this%size < 2) return
 
       if (this%packed) then
-         call kernel_pack_amps(this%no, this%nv, n2, this%n, new%t1, new%t2, this%vec(1, slot))
+         call kernel_pack_amps(this%no, this%nv, n2, int(this%n, int64), new%t1, new%t2, this%vec(1, slot))
       else
          call kernel_copy_amps(n1, this%n - n1, new%t1, new%t2, this%vec(1, slot))
       end if
@@ -494,7 +496,7 @@ contains
       slot = modulo(this%newest, this%size) + 1
       !$acc enter data create(this%err(:, slot), this%vec(:, slot))
       if (this%packed) then
-         call kernel_step_packed(this%no, this%nv, n2, this%n, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
+         call kernel_step_packed(this%no, this%nv, n2, int(this%n, int64), old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
          call kernel_chunk_max_diff(n1, n2, this%npart, old%t1, old%t2, new%t1, new%t2, this%part)
       else
          call kernel_step(n1, this%n - n1, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
@@ -516,7 +518,7 @@ contains
       this%step_norm2 = sqrt(ee)
       this%step_max = maxval(this%part)
       if (this%packed) then
-         call kernel_pack_amps(this%no, this%nv, n2, this%n, new%t1, new%t2, this%vec(1, slot))
+         call kernel_pack_amps(this%no, this%nv, n2, int(this%n, int64), new%t1, new%t2, this%vec(1, slot))
       else
          call kernel_copy_amps(n1, this%n - n1, new%t1, new%t2, this%vec(1, slot))
       end if
@@ -628,7 +630,7 @@ contains
                          0.0_dp, amps%t1, n1)
             if (this%packed) then
                ! the half, combined and written to (i,j,a,b) and (j,i,b,a) in one pass: no packed scratch
-               call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, this%n, this%nstored, this%vec, &
+               call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, int(this%n, int64), this%nstored, this%vec, &
                                               this%coef, amps%t2)
             else
                call la%gemm("N", "N", n2, 1, this%nstored, 1.0_dp, this%vec(n1 + 1, 1), this%n, this%coef, &
@@ -821,7 +823,7 @@ contains
       !$acc enter data copyin(this%comb)
       call la%gemm("N", "N", n1, 1, 1, 1.0_dp, this%comb, this%n, this%unit, 1, 0.0_dp, amps%t1, n1)
       if (this%packed) then
-         call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, this%n, 1, this%comb, this%unit, amps%t2)
+         call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, int(this%n, int64), 1, this%comb, this%unit, amps%t2)
       else
          call la%gemm("N", "N", n2, 1, 1, 1.0_dp, this%comb(n1 + 1), this%n, this%unit, 1, 0.0_dp, amps%t2, n2)
       end if
@@ -941,8 +943,8 @@ contains
 
    subroutine kernel_step_packed(no, nv, n2, nstore, old1, old2, new1, new2, e)
       !! e = (new1 - old1, the packed half of the symmetrised t2 step scaled by sqrt(2) off the diagonal)
-      integer, intent(in) :: no, nv, nstore
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: old1(no*nv), old2(n2), new1(no*nv), new2(n2)
       real(dp), intent(out) :: e(nstore)
       integer :: t
@@ -990,7 +992,7 @@ contains
       integer :: t
 
       do concurrent(t=1:n)
-         out(t) = combine_item(int(TRC_DC_INDEX(t), int64), n, nuse, vec, coef)
+         out(t) = combine_item(int(TRC_DC_INDEX(t), int64), int(n, int64), nuse, vec, coef)
       end do
    end subroutine kernel_combine_seg
 
@@ -1010,8 +1012,8 @@ contains
       !! The packed history vector of the amplitudes (a1, a2) as `push` stores it: a1, then the lower triangle of the
       !! pair-averaged t2. For the layout's DIIS segments to be tested against the real packing, and for the first rank
       !! of a distributed history to pack the vector it scatters. A kernel: on a device build the arrays must be
-      !! device-present. The sizes are 64-bit (o v o v overflows 32 bits at o v > 46340); a vector of more than 2^31-1
-      !! elements stops the program.
+      !! device-present. The sizes and the indices are 64-bit (o v o v overflows 32 bits at o v > 46340, and the packed
+      !! vector passes 2^31-1 elements at o v = 65536): no limit on the length.
       integer, intent(in) :: no, nv
       real(dp), intent(in) :: a1(no*nv), a2(int(no, int64)*no*nv*nv)
       real(dp), intent(out) :: v(rccsd_diis_packed_len(no, nv))
@@ -1020,8 +1022,7 @@ contains
 
       nov = int(no, int64)*nv
       np = rccsd_diis_packed_len(no, nv)
-      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_pack: the packed vector exceeds 2^31-1 elements"
-      call kernel_pack_amps(no, nv, nov*nov, int(np), a1, a2, v)
+      call kernel_pack_amps(no, nv, nov*nov, np, a1, a2, v)
    end subroutine rccsd_diis_pack
 
    subroutine rccsd_diis_pack_err(no, nv, old1, old2, new1, new2, e)
@@ -1036,8 +1037,7 @@ contains
 
       nov = int(no, int64)*nv
       np = rccsd_diis_packed_len(no, nv)
-      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_pack_err: the packed vector exceeds 2^31-1 elements"
-      call kernel_step_packed(no, nv, nov*nov, int(np), old1, old2, new1, new2, e)
+      call kernel_step_packed(no, nv, nov*nov, np, old1, old2, new1, new2, e)
    end subroutine rccsd_diis_pack_err
 
    subroutine rccsd_diis_unpack(no, nv, v, unit, t1, t2)
@@ -1056,15 +1056,24 @@ contains
 
       nov = int(no, int64)*nv
       np = rccsd_diis_packed_len(no, nv)
-      if (np > int(huge(0), int64)) error stop "trc_rccsd_diis: rccsd_diis_unpack: the packed vector exceeds 2^31-1 elements"
       call kernel_copy_t1(no*nv, v, t1)
-      call kernel_extrapolate_unpack(no, nv, nov*nov, int(np), 1, v, unit, t2)
+      call kernel_extrapolate_unpack(no, nv, nov*nov, np, 1, v, unit, t2)
    end subroutine rccsd_diis_unpack
+
+   pure subroutine rccsd_diis_pair_position(s, no, nv, k, r)
+      !! The pack's own decoding of position s of t2(i,j,a,b), in 64 bits (o^2 v^2 passes 2^31-1): k, the position of the pair
+      !! in the packed lower half (0 for p < q), r, the position of the partner t2(j,i,b,a). For the index checks
+      integer(int64), intent(in) :: s
+      integer, intent(in) :: no, nv
+      integer(int64), intent(out) :: k, r
+
+      call pair_indices(s, no, nv, k, r)
+   end subroutine rccsd_diis_pair_position
 
    subroutine kernel_pack_amps(no, nv, n2, nstore, a1, a2, v)
       !! v = (a1, the packed half of (a2(i,j,a,b) + a2(j,i,b,a))/2)
-      integer, intent(in) :: no, nv, nstore
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: a1(no*nv), a2(n2)
       real(dp), intent(out) :: v(nstore)
       integer :: t
@@ -1081,8 +1090,8 @@ contains
 
    subroutine kernel_extrapolate_unpack(no, nv, n2, nstore, nuse, vec, coef, t2)
       !! t2(i,j,a,b) = t2(j,i,b,a) = sum_m coef(m) vec(o v + k, m), m = 1 .. nuse, k the packed position of the pair
-      integer, intent(in) :: no, nv, nstore, nuse
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv, nuse
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: vec(nstore, nuse), coef(nuse)
       real(dp), intent(inout) :: t2(n2)
       integer(int64) :: s, k, r
@@ -1210,8 +1219,8 @@ contains
    pure function combine_item(row, nstore, nuse, vec, coef) result(v)
       !! sum_m coef(m) vec(row, m), m = 1 .. nuse in ascending order
       !$acc routine seq
-      integer(int64), intent(in) :: row
-      integer, intent(in) :: nstore, nuse
+      integer(int64), intent(in) :: row, nstore
+      integer, intent(in) :: nuse
       real(dp), intent(in) :: vec(nstore, nuse), coef(nuse)
       real(dp) :: v
       integer :: m

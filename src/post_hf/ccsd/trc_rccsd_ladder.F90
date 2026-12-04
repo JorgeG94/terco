@@ -121,10 +121,9 @@
 !              above has, for a tau with tau(j,i,d,c) = tau(i,j,c,d) (taus = tau on that path),
 !                N(i,j,a,b) = sum_{c >= d} w_cd W(a,b,c,d) tau(i,j,c,d),   w_cd = 1 (c > d), 1/2 (c = d),
 !                L(i,j,a,b) = N(i,j,a,b) + N(j,i,b,a),                    W(a,b,c,d) = sum_P bt(a,c;P) bt(b,d;P)
-!              and the slab form ends in S + S^T = (S + S^T)(i,j,a,b) = S(i,j,a,b) + S(j,i,b,a). So S += N, at weight 1 and the
-!              diagonal weight w_cc = 1/2 INSIDE N, makes S + S^T = L: no triangle, no packed half, no weight 1/2 on the diagonal of
-!              the sum (the old upper-triangle add had it: that was the same 1/2, applied to L instead of N). The rank forms N for
-!              its own b and every a: S(i,j,a,bl) += sum_{c >= d} w_cd [sum_P bt(a,c;P) bt(b,d;P)] tau(j,i,d,c), tau(i,j,c,d)
+!              and the slab form ends in (S + S^T)(i,j,a,b) = S(i,j,a,b) + S(j,i,b,a). So S += N, at weight 1 and the diagonal
+!              weight w_cc = 1/2 INSIDE N, makes S + S^T = L: no triangle and no packed half. The rank forms N for its own b and
+!              every a: S(i,j,a,bl) += sum_{c >= d} w_cd [sum_P bt(a,c;P) bt(b,d;P)] tau(j,i,d,c), tau(i,j,c,d)
 !              read as tau(j,i,d,c) so that c is the LAST index (the visiting panel's column). The dressed rows of the own b,
 !              bown(bl + ncol (d-1), P) = bt(b,d;P) for all d (`prepare`, once per iteration, from the slab's raw rows `vv_rows`
 !              and t1), are the B operand; the rows c of bt come tile by tile from `fill_rows` + `dress_rows` as in the d-range
@@ -140,7 +139,7 @@
 !              regroup), 2 (naux + o^2) v^2 per column (c,d), v (v + 1) / 2 columns, plus for a tile the rows c < d it computes
 !              and drops. Each rank does ncol/v of it: the ranks differ only by the width of their slabs (blocks of the 2N-block
 !              layout: at v 1590 on 16 ranks ncol is 99 or 100, 1 %); no zig-zag over c is needed, because every rank meets every
-!              (c,d). The G and X of the correction, formerly the first rank's alone, are now shared by columns. MEMORY: bown is
+!              (c,d). G and X of the correction are shared by columns too. MEMORY: bown is
 !              v ncol naux (one more copy of the raw rows: 4.2 GB at o 42, v 1590, naux 3328 on 16 ranks); the tile buffers are
 !              those of the d-range plan (cbuf holds v nct ncol nd <= v^2 c_tile d_batch, W2 and taus the columns of a pass), so
 !              `half_plan` bounds them. No array of o^2 v^2 elements is written: `taut`, `lad%h` and the packed stage are not
@@ -297,7 +296,7 @@
 
 module trc_rccsd_ladder
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_vvtile, only: rccsd_vvtile_columns
    use trc_rccsd_vvstore, only: rccsd_vvstore_columns
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
@@ -337,6 +336,14 @@ module trc_rccsd_ladder
    !! `ls%vv_source`: tiles are gathered on the host from the host (vv|P) and sent to the device
    integer, parameter :: TILE_C = 1, TILE_D = 2          ! which buffer of the scratch `fill_rows` fills: ctile or btd
    integer(int64), parameter :: INDEX_MAX = int(huge(0_int32), int64)  ! the largest element count a kernel or GEMM index holds
+   integer, parameter :: RCCSD_OWNED_NSIZE = 8
+   !! the arrays of the owned scratch `rccsd_ladder_owned_sizes` counts
+   character(len=6), parameter :: RCCSD_OWNED_NAMES(RCCSD_OWNED_NSIZE) = &
+                                  ["ctile ", "cbuf  ", "w2    ", "taus  ", "ovovp ", "ymat  ", "gmat  ", "panel "]
+   integer(int64), parameter :: OWNED_TILE_SHARE = 4_int64
+   !! the dressed tile `ctile` and the visiting panel `panel` together may take this many half budgets (10 GiB at the default):
+   !! a row c costs v naux doubles of the first and o^2 v of the second, and a tile is a reread of the contraction. UNMEASURED
+   !! on a GPU
    integer(int64), public :: ladder_send_elements = 125000000_int64
    !! doubles per `update device` of a host tile (about 1 GB); a module variable so that a test can lower it and cross
    !! several column blocks on a small system
@@ -349,8 +356,10 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_prefers_direct, rccsd_ladder_auto_form, rccsd_ladder_macs, rccsd_ladder_flops
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_drop_taut
+   public :: rccsd_ladder_owned_plan, rccsd_ladder_owned_sizes, RCCSD_OWNED_NSIZE, RCCSD_OWNED_NAMES
    public :: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, rccsd_ladder_owned
-   public :: rccsd_ladder_owned_correct
+   public :: rccsd_ladder_owned_visiting
+   public :: rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
 
    type :: trc_rccsd_ladder_options_t
       !! What `init` of the scratch needs to know besides the integrals. Plain values only. A zero is "choose".
@@ -373,6 +382,11 @@ module trc_rccsd_ladder
                                            !! takes the half form, an explicit assembled or direct form is refused
       logical :: quiet = .false.           !! no line in the log about the plan: set on every rank but the first, whose
                                            !! line would otherwise be printed once per rank (16 identical lines on 16)
+      logical :: owned = .false.           !! the scratch of the slab form only (module header, THE OWNED FORM): the half form
+                                           !! with no `taut`, `taus2`, `btd` and dressing arrays, `ovovp` and `gmat` over the
+                                           !! rank's own columns `owned_slab`, and a plan made for those columns
+                                           !! (`rccsd_ladder_owned_plan`), the same on every call and independent of the free memory
+      type(trc_rccsd_dslab_t) :: owned_slab  !! the columns the owned scratch is made for
    end type trc_rccsd_ladder_options_t
 
    type :: trc_rccsd_ladder_t
@@ -423,6 +437,7 @@ module trc_rccsd_ladder
       logical :: tau_symmetric = .false.  !! the call in progress takes the one-contraction path (set by its entry points)
       integer :: p_batch = 0        !! auxiliary functions per pass, direct form
       integer :: virtual_batch = 0  !! virtuals per pass, dressing
+      integer :: owned_ncol = -1    !! >= 0: the scratch of the slab form (`options%owned`), made for that many own columns
       integer :: d_lo = 1           !! the half form runs the passes over d = d_lo..d_hi: this rank's SHARE of the ladder
       integer :: d_hi = 0           !! (module header, SHARES). `init` sets the whole range 1..nv; an empty range has d_hi < d_lo
       integer(int64) :: bytes = 0   !! bytes of the work arrays, host and device each
@@ -442,6 +457,7 @@ module trc_rccsd_ladder
       real(dp), allocatable :: ctile(:)   !! v c_tile naux, rows c of the t1-dressed factor bt(a,c;P), the tile's (half only)
       real(dp), allocatable :: btd(:)     !! v d_block naux, rows d of bt, the block's (half only)
       real(dp), allocatable :: bown(:)    !! v ncol naux, bt(b,d;P) of the own columns b as bown(bl + ncol (d-1), P) (owned form)
+      real(dp), allocatable :: panel(:)   !! o^2 v c_tile, the visiting panel tau(:,:,:,c0:c1) formed from t2 and t1 (owned form)
       type(trc_rccsd_dslab_t) :: own      !! the columns `bown` was prepared for (`rccsd_ladder_owned_prepare`)
       real(dp), allocatable :: ovovp(:)   !! o^2 v^2, ovov(k,c,l,d) as ((k,l);(c,d)), packed by `init` (half only)
       real(dp), allocatable :: ymat(:)    !! o^4, Y(ij; k,l) = sum_cd tau(i,j,c,d) ovov(k,c,l,d) (half only)
@@ -456,13 +472,17 @@ module trc_rccsd_ladder
 
 contains
 
-   subroutine ladder_init(this, no, nv)
+   subroutine ladder_init(this, no, nv, ncols)
       !! ---------------------------------------------------------------------
       !! the types
       !! ---------------------------------------------------------------------
-      !! A zeroed result on host and device. A block above 2^31-1 elements is refused in `status`.
+      !! A zeroed result on host and device. A block above 2^31-1 elements is refused in `status`. With `ncols` the result
+      !! is the o o v ncols slab of the slab form (the transpose target, the DIIS step and the rows of the rings), not o^2 v^2.
       class(trc_rccsd_ladder_t), intent(inout) :: this
       integer, intent(in) :: no, nv
+      integer, intent(in), optional :: ncols
+
+      integer :: nc
 
       call this%release()
       call this%status%clear()
@@ -470,15 +490,17 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: negative orbital count")
          return
       end if
-      if (elements(no, no, nv, nv) > int(huge(0_int32), int64)) then
+      nc = nv
+      if (present(ncols)) nc = ncols
+      if (elements(no, no, nv, nc) > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: a block has more than 2^31-1 elements")
          return
       end if
       if (.not. device_memory_fits(this%status, "trc_rccsd_ladder: the ladder result (o "//to_string(no)//", v "// &
-                                   to_string(nv)//")", 8_int64*elements(no, no, nv, nv))) return
+                                   to_string(nv)//")", 8_int64*elements(no, no, nv, nc))) return
       this%no = no
       this%nv = nv
-      allocate (this%h(no, no, nv, nv))
+      allocate (this%h(no, no, nv, nc))
       this%h = 0.0_dp
       !$acc enter data copyin(this%h)
    end subroutine ladder_init
@@ -574,8 +596,9 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: no active occupied or no virtual orbitals")
          return
       end if
-      ! the kernels index o^2 v^2 arrays (tau, the result, the packs) with default integers
-      if (no2*nv2 > int(huge(0_int32), int64)) then
+      ! the kernels of the whole forms index o^2 v^2 arrays (tau, the result, the packs) with default integers; the owned form
+      ! (the slab route) holds o^2 v ncol slabs and o^2 v c_tile panels, refused where they are made (`update_init`, the plan)
+      if (.not. opts%owned .and. no2*nv2 > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an o^2 v^2 array has more than 2^31-1 elements "// &
                               "(default-integer kernel index)")
          return
@@ -592,6 +615,10 @@ contains
       this%form = opts%form
       if (this%form == RCCSD_LADDER_AUTO) then
          this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), opts)
+      end if
+      if (opts%owned) then
+         call owned_init(this, ints, opts)
+         return
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
       if (this%form == RCCSD_LADDER_ASSEMBLED) then
@@ -645,6 +672,66 @@ contains
       ! The dressed build's correction reads ovov as ((k,l);(c,d)): it depends on the integrals only, so once here.
       if (this%form == RCCSD_LADDER_HALF) call kernel_pack_ovov(no, nv, ints%ovov, this%ovovp)
    end subroutine lscratch_init
+
+   subroutine owned_init(this, ints, opts)
+      !! The owned scratch (module header, THE OWNED FORM; `options%owned`): the half form's arrays that the slab form reads,
+      !! sized for the rank's own columns, and none of the others (no taut, taus2, btd, dressing arrays). `this%no`, `nv`,
+      !! `naux` and `form` are set by the caller. A refusal goes to `status` and leaves the type empty.
+      class(trc_rccsd_lscratch_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+
+      integer :: ct, db, k, f1, c1, f2, nvc
+      integer(int64) :: n(RCCSD_OWNED_NSIZE)
+      character(len=160) :: advice
+      type(trc_rccsd_dslab_t) :: sl
+
+      sl = opts%owned_slab
+      if (this%form /= RCCSD_LADDER_HALF .or. sl%ncol < 0 .or. sl%ncol > this%nv .or. sl%ncol /= sl%count1 + sl%count2) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the owned scratch needs the half form and a slab of "// &
+                              "the virtuals")
+         call this%release()
+         return
+      end if
+      call rccsd_ladder_owned_sizes(this%no, this%nv, this%naux, sl%ncol, opts, ct, db, n)
+      do k = 1, RCCSD_OWNED_NSIZE
+         if (n(k) > INDEX_MAX) then
+            advice = "use more ranks"
+            if (k == 8) advice = "one column of the visiting panel is o^2 v elements and does not depend on the rank count: "// &
+                                 "this system is beyond the owned ladder"
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the owned scratch array "//trim(RCCSD_OWNED_NAMES(k))// &
+                                 " would have "//to_string(n(k))//" elements, above 2^31-1 (default-integer kernel index): "// &
+                                 trim(advice))
+            call this%release()
+            return
+         end if
+      end do
+      this%c_tile = ct
+      this%d_batch = db
+      this%d_block = ct
+      this%owned_ncol = sl%ncol
+      this%stamp = ints%stamp
+      this%d_lo = 1
+      this%d_hi = this%nv
+      this%vv_source = merge(RCCSD_VV_HOST, RCCSD_VV_RESIDENT, opts%vv_host)
+      this%bytes = 8_int64*sum(n)
+      if (.not. opts%quiet) then
+         call global_logger%info("  rccsd: the owned ladder plan: c_tile "//to_string(ct)//", d_batch "//to_string(db)// &
+                                 ", "//to_string(sl%ncol)//" own columns, "//to_string(real(this%bytes, dp)/1.0e9_dp, "f0.2")// &
+                                 " GB of scratch")
+      end if
+      if (.not. device_memory_fits(this%status, "trc_rccsd_ladder: the owned ladder's work arrays (o "//to_string(this%no)// &
+                                   ", v "//to_string(this%nv)//", naux "//to_string(this%naux)//", "//to_string(sl%ncol)// &
+                                   " columns)", this%bytes)) then
+         call this%release()
+         return
+      end if
+      allocate (this%ctile(n(1)), this%cbuf(n(2)), this%w2(n(3)), this%taus(n(4)), this%ovovp(n(5)), this%ymat(n(6)), &
+                this%gmat(n(7)), this%panel(n(8)))
+      !$acc enter data create(this%ctile, this%cbuf, this%w2, this%taus, this%ovovp, this%ymat, this%gmat, this%panel)
+      call rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_pack_ovov_own(this%no, this%nv, sl%ncol, f1, c1, f2, nvc, ints%ovov, this%ovovp)
+   end subroutine owned_init
 
    pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, requested) &
       result(form)
@@ -762,6 +849,68 @@ contains
 
       b = merge(budget_bytes, DEFAULT_HALF_BUDGET, budget_bytes > 0)
    end function half_budget_of
+
+   pure subroutine rccsd_ladder_owned_plan(no, nv, naux, ncol, opts, ct, db)
+      !! The tile and pass plan of the OWNED scratch (`options%owned`) of a rank with `ncol` own columns: `ct` rows c per tile
+      !! and `db` virtuals d per pass. One pass holds C and W2 of v ncol doubles per column (c,d) and the gathered tau of o^2,
+      !! so the half budget (`budget_bytes`, else 2.5 GiB) holds v/ncol times as many columns (c,d) as the d-range form's
+      !! (which holds v^2 each); the plan spends that on c_tile d_batch, never on the dressed tile `ctile` (v ct naux) and the
+      !! visiting panel (o^2 v ct) beyond OWNED_TILE_SHARE half budgets. A caller's c_tile and d_batch win. A function of
+      !! the sizes and the options ONLY, not of the free device memory: every rank of a run, and a ledger computed before
+      !! the run, get the same numbers. Each array at most 2^31 - 1 elements.
+      integer, intent(in) :: no, nv, naux, ncol
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer, intent(out) :: ct, db
+
+      integer(int64) :: budget, item, pairs, n, ct64, db64
+
+      n = max(int(ncol, int64), 1_int64)
+      budget = half_budget_of(opts%budget_bytes)
+      item = 2_int64*nv*n + int(no, int64)*no
+      pairs = max(1_int64, budget/(8_int64*item))
+      if (opts%c_tile > 0) then
+         ct64 = min(int(opts%c_tile, int64), int(nv, int64))
+      else
+         ct64 = min(int(nv, int64), pairs, &
+                    max(1_int64, OWNED_TILE_SHARE*budget/(8_int64*nv*(max(naux, 1) + int(no, int64)*no))))
+      end if
+      ! ctile and cbuf columns: v ct naux and v ncol ct, at most an index each
+      ! and the visiting panel o^2 v ct, which `kernel_tau_panel` indexes with a default integer
+      ct64 = max(1_int64, min(ct64, INDEX_MAX/(int(nv, int64)*max(naux, 1)), INDEX_MAX/(int(nv, int64)*n), &
+                              INDEX_MAX/item, INDEX_MAX/(int(no, int64)*no*nv)))
+      if (opts%d_batch > 0) then
+         db64 = int(opts%d_batch, int64)
+      else
+         db64 = max(1_int64, pairs/ct64)
+      end if
+      db64 = max(1_int64, min(db64, int(nv, int64), INDEX_MAX/(int(nv, int64)*n*ct64), INDEX_MAX/(item*ct64)))
+      ct = int(ct64)
+      db = int(db64)
+   end subroutine rccsd_ladder_owned_plan
+
+   pure subroutine rccsd_ladder_owned_sizes(no, nv, naux, ncol, opts, ct, db, n)
+      !! The plan of `rccsd_ladder_owned_plan` and the doubles of each array of the owned scratch (`RCCSD_OWNED_NAMES`: the
+      !! dressed tile, C, W2 and the gathered tau of a pass, ovov and G of the own columns, Y), host and device each
+      integer, intent(in) :: no, nv, naux, ncol
+      type(trc_rccsd_ladder_options_t), intent(in) :: opts
+      integer, intent(out) :: ct, db
+      integer(int64), intent(out) :: n(RCCSD_OWNED_NSIZE)
+
+      integer(int64) :: no2, nc, ncw
+
+      call rccsd_ladder_owned_plan(no, nv, naux, ncol, opts, ct, db)
+      no2 = int(no, int64)*no
+      nc = max(int(ncol, int64), 0_int64)
+      ncw = w2_columns(db, ct, nv)
+      n(1) = int(nv, int64)*ct*naux
+      n(2) = int(nv, int64)*nc*ct*db
+      n(3) = int(nv, int64)*nc*ncw
+      n(4) = no2*ncw
+      n(5) = no2*nv*nc
+      n(6) = no2*no2
+      n(7) = no2*no*nc
+      n(8) = no2*nv*ct
+   end subroutine rccsd_ladder_owned_sizes
 
    pure function half_item_per_c(no, nv) result(n)
       !! Doubles per (row c, virtual d) of a half-form pass: C and W2 (v^2 each, at most) and the two tau gathers
@@ -1018,10 +1167,7 @@ contains
          end if
          deallocate (this%btd)
       end if
-      if (allocated(this%bown)) then
-         !$acc exit data delete(this%bown)
-         deallocate (this%bown)
-      end if
+      call rccsd_ladder_owned_free(this)
       if (allocated(this%ovovp)) then
          !$acc exit data delete(this%ovovp)
          deallocate (this%ovovp)
@@ -1033,6 +1179,10 @@ contains
       if (allocated(this%gmat)) then
          !$acc exit data delete(this%gmat)
          deallocate (this%gmat)
+      end if
+      if (allocated(this%panel)) then
+         !$acc exit data delete(this%panel)
+         deallocate (this%panel)
       end if
       this%no = 0
       this%nv = 0
@@ -1046,6 +1196,7 @@ contains
       this%vv_source = RCCSD_VV_RESIDENT
       this%p_batch = 0
       this%virtual_batch = 0
+      this%owned_ncol = -1
       this%d_lo = 1
       this%d_hi = 0
       this%bytes = 0
@@ -1225,10 +1376,12 @@ contains
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the result is not initialised")
          return
       end if
-      if (.not. allocated(ls%taut) .or. .not. allocated(ls%ovpack) .or. .not. allocated(ls%zmat) .or. &
-          .not. allocated(ls%cmat)) then
-         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the scratch is not initialised")
-         return
+      if (ls%owned_ncol < 0) then
+         if (.not. allocated(ls%taut) .or. .not. allocated(ls%ovpack) .or. .not. allocated(ls%zmat) .or. &
+             .not. allocated(ls%cmat)) then
+            call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the scratch is not initialised")
+            return
+         end if
       end if
       ! every form but the half one with its tiles from the host reads (vv|P) on the device
       if (ls%form /= RCCSD_LADDER_HALF .or. ls%vv_source /= RCCSD_VV_HOST) then
@@ -1244,12 +1397,17 @@ contains
       nv2 = int(nv, int64)*nv
       if (ints%vv_elements() /= nv2*ints%naux .or. &
           size(ints%b_ov, kind=int64) /= int(no, int64)*nv*ints%naux .or. &
-          size(ints%ovov, kind=int64) /= elements(no, nv, no, nv)) then
+          size(ints%ovov, kind=int64) /= elements(no, nv, no, merge(ints%own%ncol, nv, ints%own_cols))) then
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an integral block does not have the size (no, nv) says")
          return
       end if
-      if (size(lad%h, kind=int64) /= no2*nv2) then
-         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the result does not have the size (no, nv) says")
+      if (ls%owned_ncol < 0) then
+         if (size(lad%h, kind=int64) /= no2*nv2) then
+            call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the result does not have the size (no, nv) says")
+            return
+         end if
+      else if (size(lad%h, kind=int64) < no2*nv*ls%owned_ncol) then
+         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the slab form's result is smaller than its own columns")
          return
       end if
       if (.not. scratch_sized(ls, no2, nv2)) then
@@ -1280,7 +1438,25 @@ contains
       logical :: ok
 
       integer(int64) :: no, vb, ncol
+      integer(int64) :: ns(RCCSD_OWNED_NSIZE)
+      integer :: ct, db
 
+      if (ls%owned_ncol >= 0) then
+         ! the owned scratch: the sizes `rccsd_ladder_owned_sizes` gives for the plan it was made with
+         ok = allocated(ls%ctile) .and. allocated(ls%cbuf) .and. allocated(ls%w2) .and. allocated(ls%taus) .and. &
+              allocated(ls%ovovp) .and. allocated(ls%ymat) .and. allocated(ls%gmat) .and. allocated(ls%panel) .and. &
+              .not. allocated(ls%taut) .and. &
+              .not. allocated(ls%btd) .and. .not. allocated(ls%taus2)
+         if (ok) then
+            call rccsd_ladder_owned_sizes(ls%no, ls%nv, ls%naux, ls%owned_ncol, trc_rccsd_ladder_options_t( &
+                                          c_tile=ls%c_tile, d_batch=ls%d_batch), ct, db, ns)
+            ok = size(ls%ctile, kind=int64) == ns(1) .and. size(ls%cbuf, kind=int64) == ns(2) .and. &
+                 size(ls%w2, kind=int64) == ns(3) .and. size(ls%taus, kind=int64) == ns(4) .and. &
+                 size(ls%ovovp, kind=int64) == ns(5) .and. size(ls%ymat, kind=int64) == ns(6) .and. &
+                 size(ls%gmat, kind=int64) == ns(7) .and. size(ls%panel, kind=int64) == ns(8)
+         end if
+         return
+      end if
       no = ls%no
       vb = ls%virtual_batch
       ok = size(ls%taut, kind=int64) == no2*nv2 .and. size(ls%ovpack, kind=int64) == no*nv2*vb .and. &
@@ -1321,7 +1497,7 @@ contains
          return
       end if
       if (inter%no /= ints%no .or. inter%nv /= ints%nv .or. &
-          size(inter%tau, kind=int64) /= elements(ints%no, ints%no, ints%nv, ints%nv)) then
+          (.not. inter%own .and. size(inter%tau, kind=int64) /= elements(ints%no, ints%no, ints%nv, ints%nv))) then
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: tau does not have the size (no, nv) says")
          return
       end if
@@ -1542,7 +1718,7 @@ contains
       call rccsd_steps_close(stab, la, RCCSD_ST_LADDER, clock%tl, ls%flops_pp - clock%booked)
    end subroutine ladder_half
 
-   subroutine rccsd_ladder_owned_prepare(ints, amps, slab, rows, ls, la)
+   subroutine rccsd_ladder_owned_prepare(ints, amps, slab, rows, ls, la, stab)
       !! The dressed rows of the OWN columns b of `slab`: bt(b,d;P) = b_vv(b,d;P) - sum_k t1(k,b) b_ov(k,d;P) for every d, in
       !! `ls%bown` as bown(bl + ncol (d-1), P) (the rows (b,d) of the matrix the passes' GEMM reads), from `rows` = the slab's raw
       !! rows of b_vv (v ncol by naux, bt's first term is b_vv(b,d) = b_vv(d,b)). Per iteration, before the panels. The slab and
@@ -1553,7 +1729,9 @@ contains
       real(dp), intent(in) :: rows(ints%nv*slab%ncol, ints%naux)
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
       type(trc_linalg_t), intent(in) :: la
+      type(step_table_t), intent(inout), optional :: stab
 
+      type(timer_type) :: tc
       integer :: no, nv, naux, ncol, nrun, k
       integer :: vfirst(2), vcount(2), col0(2)
 
@@ -1579,6 +1757,8 @@ contains
          return
       end if
       ls%own = slab
+      ! the dressing is the RCCSD_ST_DRESSING step, 2 o v ncol naux flops
+      call rccsd_steps_open(stab, la, RCCSD_ST_DRESSING, tc)
       call kernel_owned_bown(nv, ncol, naux, rows, ls%bown)
       call slab%merged(nrun, vfirst, vcount, col0)
       do k = 1, nrun
@@ -1586,7 +1766,31 @@ contains
                       ls%bown(1 + col0(k)), ncol)
       end do
       ls%flops_dressing = ls%flops_dressing + rccsd_steps_gemm_flops(ncol, nv*naux, no)
+      call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, rccsd_steps_gemm_flops(ncol, nv*naux, no))
    end subroutine rccsd_ladder_owned_prepare
+
+   subroutine rccsd_ladder_owned_alloc(ls, n, stat)
+      !! Allocates and maps `ls%bown` (n doubles) under its own name; `stat` /= 0 when the allocation fails (nothing mapped)
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      integer(int64), intent(in) :: n
+      integer, intent(out) :: stat
+
+      stat = 0
+      call rccsd_ladder_owned_free(ls)
+      allocate (ls%bown(n), stat=stat)
+      if (stat /= 0) return
+      !$acc enter data create(ls%bown)
+   end subroutine rccsd_ladder_owned_alloc
+
+   subroutine rccsd_ladder_owned_free(ls)
+      !! Unmaps and frees `ls%bown`; safe when it is not allocated
+      class(trc_rccsd_lscratch_t), intent(inout) :: ls
+
+      if (allocated(ls%bown)) then
+         !$acc exit data delete(ls%bown)
+         deallocate (ls%bown)
+      end if
+   end subroutine rccsd_ladder_owned_free
 
    subroutine rccsd_ladder_owned(ints, amps, tau, ls, la, s, stab)
       !! The owned half ladder over the whole tau: `rccsd_ladder_owned_panel` for each c-tile of tau, each tile (a last-index
@@ -1610,6 +1814,73 @@ contains
          c0 = c0 + nc
       end do
    end subroutine rccsd_ladder_owned
+
+   subroutine rccsd_ladder_owned_visiting(ints, amps, sv, t2v, ls, la, s, stab)
+      !! THE PANEL SOURCE of the slab form, apart from the loop over tiles `rccsd_ladder_owned` makes of a whole tau: the t2
+      !! columns of ONE slab of the ring pass (`sv` = the layout of the slab of the rank that holds them, `t2v` = its t2(o,o,v,nb)
+      !! in that slab's local column order: the rank's own or a visiting one). Each run of consecutive virtuals of `sv` is cut in
+      !! panels of at most c_tile columns, tau(i,j,a,c) = t2(i,j,a,c) + t1(i,a) t1(j,c) is formed into the owned scratch's
+      !! `ls%panel` (o^2 v c_tile, `rccsd_ladder_owned_sizes`) and handed to `rccsd_ladder_owned_panel`. Over the N slabs of a
+      !! ring pass every column c is a panel exactly once, and no tau of more than a panel and the rank's own slab exists.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: sv
+      real(dp), intent(in) :: t2v(*)
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(inout) :: s(*)
+      type(step_table_t), intent(inout), optional :: stab
+
+      integer :: nrun, k, off, nc
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: col_elems
+
+      call ls%status%clear()
+      if (ls%own%ncol <= 0 .or. sv%ncol <= 0) return
+      if (ls%owned_ncol < 0 .or. .not. allocated(ls%panel) .or. .not. allocated(amps%t1)) then
+         call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: the panel source needs the owned scratch and t1")
+         return
+      end if
+      col_elems = int(ints%no, int64)*ints%no*ints%nv
+      call sv%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         off = 0
+         do while (off < vcount(k))
+            nc = min(ls%c_tile, vcount(k) - off)
+            call kernel_tau_panel(ints%no, ints%nv, nc, vfirst(k) + off, amps%t1, t2v(1 + col_elems*(col0(k) + off)), ls%panel)
+            call rccsd_ladder_owned_panel(ints, amps, trc_rccsd_ownpanel_t(vfirst(k) + off, nc), ls%panel, ls, la, s, stab)
+            if (ls%status%has_error()) return
+            off = off + nc
+         end do
+      end do
+   end subroutine rccsd_ladder_owned_visiting
+
+   subroutine kernel_tau_panel(no, nv, nc, c0, t1, t2, panel)
+      !! panel(i,j,a,cl) = t2(i,j,a,cl) + t1(i,a) t1(j,c), c = c0 + cl - 1: the columns c0 .. c0 + nc - 1 of tau, t2 holding
+      !! exactly those columns
+      integer, intent(in) :: no, nv, nc, c0
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nc)
+      real(dp), intent(out) :: panel(no*no*nv*nc)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*nc)
+         panel(t) = tau_panel_item(TRC_DC_INDEX(t), no, nv, c0, t1, t2)
+      end do
+   end subroutine kernel_tau_panel
+
+   pure function tau_panel_item(t, no, nv, c0, t1, t2) result(v)
+      !! tau(i,j,a,c0+cl-1) at position t of (no, no, nv, nc), from t2 holding those columns
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, c0
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
+      real(dp) :: v
+      integer :: i, j, a, cl, c
+
+      call split4(t, no, no, nv, i, j, a, cl)
+      c = c0 + cl - 1
+      v = t2(i, j, a, cl) + t1(i, a)*t1(j, c)
+   end function tau_panel_item
 
    subroutine rccsd_ladder_owned_panel(ints, amps, pn, panel, ls, la, s, stab)
       !! ADDS to the slab s(o,o,v,ncol) of the OWN columns b the part of the symmetric half ladder that the visiting panel
@@ -2121,9 +2392,12 @@ contains
       call slab%merged(nrun, vfirst, vcount, col0)
       if (nrun == 0) call kernel_zero(no2*no2, ls%ymat)
       do k = 1, nrun
-         ! tau(ij; c,d) and ovovp(kl; c,d) have d as their slow index: a run of d is a contiguous range of K
-         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, inter%tau(1, 1, 1, vfirst(k)), no2, &
-                      ls%ovovp(1 + no2*nv*(vfirst(k) - 1)), no2, merge(0.0_dp, 1.0_dp, k == 1), ls%ymat, no2)
+         ! tau(ij; c,d) and ovovp(kl; c,d) have d as their slow index: a run of d is a contiguous range of K. The owned
+         ! scratch packs ovovp over the own columns only: the run starts at its slab column, not its virtual
+         call la%gemm("N", "T", no2, no2, nv*vcount(k), 1.0_dp, &
+                      inter%tau(1, 1, 1, merge(col0(k) + 1, vfirst(k), inter%own)), no2, &
+                      ls%ovovp(1 + no2*nv*merge(col0(k), vfirst(k) - 1, ls%owned_ncol >= 0)), no2, &
+                      merge(0.0_dp, 1.0_dp, k == 1), ls%ymat, no2)
       end do
       call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, rccsd_ladder_y_part_flops(no, nv, slab%ncol))
    end subroutine rccsd_ladder_y_part
@@ -2319,7 +2593,7 @@ contains
       integer(int64) :: t
 
       do concurrent(t=1:int(ncol, int64)*nv*naux)
-         bown(t) = rows(owned_bown_src(t, nv, ncol))
+         bown(t) = rows(owned_bown_src(TRC_DC_INDEX(t), nv, ncol))
       end do
    end subroutine kernel_owned_bown
 
@@ -2397,6 +2671,19 @@ contains
          ovovp(t) = ovovp_item(TRC_DC_INDEX(t), no, nv, ovov)
       end do
    end subroutine kernel_pack_ovov
+
+   subroutine kernel_pack_ovov_own(no, nv, ncol, first1, count1, first2, nvc, ovov, ovovp)
+      !! ovovp(k,l,c,dl) = ovov(k,c,l,d) for the own columns dl = 1 .. ncol, d the virtual of the slab column dl (the first
+      !! block's, then the second's): `kernel_pack_ovov` over those d only
+      integer, intent(in) :: no, nv, ncol, first1, count1, first2, nvc
+      real(dp), intent(in) :: ovov(no, nv, no, nvc)
+      real(dp), intent(out) :: ovovp(int(no, int64)*no*nv*ncol)
+      integer(int64) :: t
+
+      do concurrent(t=1:int(no, int64)*no*nv*ncol)
+         ovovp(t) = ovovp_own_item(TRC_DC_INDEX(t), no, nv, first1, count1, first2, ovov)
+      end do
+   end subroutine kernel_pack_ovov_own
 
    subroutine kernel_sub_x(n, x, h)
       !! h -= x
@@ -2650,6 +2937,27 @@ contains
       call split4(t, no, no, nv, k, l, c, d)
       v = ovov(k, c, l, d)
    end function ovovp_item
+
+   pure function ovovp_own_item(t, no, nv, first1, count1, first2, ovov) result(v)
+      !! ovov(k,c,l,d) at position t of (no[k], no[l], nv[c], ncol[own d]), d the virtual of slab column dl
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv, first1, count1, first2
+      real(dp), intent(in) :: ovov(no, nv, no, *)
+      real(dp) :: v
+      integer(int64) :: r
+      integer :: k, l, c, dl, d
+
+      r = t - 1
+      k = int(mod(r, int(no, int64))) + 1
+      r = r/no
+      l = int(mod(r, int(no, int64))) + 1
+      r = r/no
+      c = int(mod(r, int(nv, int64))) + 1
+      dl = int(r/nv) + 1
+      d = merge(first1 + dl - 1, first2 + (dl - count1) - 1, dl <= count1)
+      v = ovov(k, c, l, d)
+   end function ovovp_own_item
 
    pure function swap_pair(t, no, nv) result(s)
       !! Position of (j,i,b,a) for position t of (i,j,a,b) in (no, no, nv, nv)

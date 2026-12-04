@@ -43,8 +43,9 @@ module trc_rccsd_layout
    implicit none
    private
 
-   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
-             trc_rccsd_split_t
+   public :: trc_rccsd_layout_t, rccsd_layout_ring_holder, rccsd_layout_min_slab_ranks, &
+             trc_rccsd_dslab_t, rccsd_layout_dslab_full, &
+             trc_rccsd_dims_t, trc_rccsd_split_t
 
    type :: trc_rccsd_dims_t
       !! The orbital counts a routine's arrays are sized by, plain integers so a caller bundles them in one argument
@@ -101,6 +102,7 @@ module trc_rccsd_layout
       procedure :: diis_first => layout_diis_first
       procedure :: diis_last => layout_diis_last
       procedure :: diis_len => layout_diis_len
+      procedure :: diis_max_len => layout_diis_max_len
    end type trc_rccsd_layout_t
 
 contains
@@ -451,6 +453,28 @@ contains
          n = n + this%diis_last(r, k) - this%diis_first(r, k) + 1
       end do
    end function layout_diis_len
+
+   pure function layout_diis_max_len(this) result(n)
+      !! The longest DIIS segment of any rank: the one extent of the packed vector that a default integer must hold (a
+      !! segment is a column of the history, its staging and its messages), the whole vector being 64-bit throughout
+      class(trc_rccsd_layout_t), intent(in) :: this
+      integer(int64) :: n
+      integer :: r
+
+      n = 0
+      do r = 0, this%nranks - 1
+         n = max(n, this%diis_len(r))
+      end do
+   end function layout_diis_max_len
+
+   pure function rccsd_layout_min_slab_ranks(no, nv) result(n)
+      !! The fewest ranks for which the two slabs of the slab route (2 o^2 v ncol, the widest rank's) stay below 2^31-1 elements,
+      !! the default-integer kernel index: 2 o^2 v^2/(2^31-1) rounded up, plus one for the uneven split of the columns
+      integer, intent(in) :: no, nv
+      integer :: n
+
+      n = int((2_int64*no*no*nv*nv)/int(huge(0_int32), int64)) + 2
+   end function rccsd_layout_min_slab_ranks
 
    pure function rccsd_layout_ring_holder(rank, nranks, step) result(r)
       !! The rank whose slab a rank holds after `step` shifts of the ring (a shift passes the held slab to rank + 1 and

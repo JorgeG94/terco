@@ -53,6 +53,7 @@ contains
       testsuite = [ &
                   new_unittest("slab: columns, runs, empty blocks", test_slab), &
                   new_unittest("Foo, Fvv, Fov and the energy partials sum to the whole", test_inter_partials), &
+                  new_unittest("tau and the energy of a slab read only its own columns of t2", test_own_t2), &
                   new_unittest("Woooo's tau term sums to the whole", test_woooo_partials), &
                   new_unittest("the ladder's Y sums to its definition", test_y_partials), &
                   new_unittest("the T1 tau terms sum to their definition", test_t1_partials), &
@@ -248,6 +249,84 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_inter_partials
+
+   subroutine test_own_t2(error)
+      !! The slab route's readers of a rank's own columns of t2 read `t2own` and nothing of the whole array: tau of the slab
+      !! (`rccsd_inter_build_tau` with an own tau) and the energy's partials, with the whole device t2 poisoned in every column
+      !! after `t2own` is filled, equal the whole ones bitwise
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_inter_t) :: ref, part
+      type(trc_rccsd_scratch_t) :: sref, spart
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: ps(:), pd(:), t20(:, :, :, :)
+      integer :: ik, k, r, bl, no, nv, nzero
+      integer, allocatable :: ranks(:)
+      logical :: ok, same_tau
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      call ref%init(no, nv)
+      call sref%init(ints)
+      call rccsd_inter_build_tau(ints, amps, ref, sref)
+      call check(error, .not. sref%status%has_error(), "the whole tau")
+      if (allocated(error)) return
+      call ref%pull()
+      call rccsd_inter_energy_part(amps, sref)
+      t20 = amps%t2
+      allocate (ps(no*nv), pd(no*nv))
+      ! more ranks than 2 v leave ranks with NO columns: their zero-size t2own, tau and lov go through every kernel (the only
+      ! configuration in which an assumed-size dummy's one-column implicit data range runs past the allocation on a device)
+      ranks = [KS, 2*nv + 3]
+      nzero = 0
+      same_tau = .true.
+      do ik = 1, size(ranks)
+         k = ranks(ik)
+         call lay%init(no, nv, k, ok)
+         ps = 0.0_dp
+         pd = 0.0_dp
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            if (sl%ncol == 0) nzero = nzero + 1
+            call part%init(no, nv, ncols=sl%ncol)
+            call spart%init(ints, slab=sl, lean=r > 0)
+            call amps%own_init(sl%ncol, ok)
+            call amps%own_from_host(sl)
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
+            call rccsd_inter_build_tau(ints, amps, part, spart)
+            call rccsd_inter_energy_part(amps, spart)
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
+            call check(error, .not. spart%status%has_error(), "own tau and energy of rank "//to_string(r)//" of "//to_string(k))
+            if (allocated(error)) return
+            call part%pull()
+            do bl = 1, sl%ncol
+               same_tau = same_tau .and. all(part%tau(:, :, :, bl) == ref%tau(:, :, :, sl%global(bl)))
+            end do
+            ps = ps + spart%part_s
+            pd = pd + spart%part_d
+            call spart%release()
+            call part%release()
+         end do
+         call check(error, same_tau, "tau of the own columns equals the whole tau's columns, bitwise, over "//to_string(k)//" ranks")
+         if (allocated(error)) return
+         call check(error, all(ps == sref%part_s) .and. all(pd == sref%part_d), "the energy's partials from the own columns "// &
+                    "over "//to_string(k)//" ranks are the whole array, bitwise")
+         if (allocated(error)) return
+      end do
+      call sref%release()
+      call ref%release()
+      call amps%release()
+      call ints%release()
+      call check(error, nzero > 0, "ranks without columns were run through the own-column kernels")
+      if (allocated(error)) return
+   end subroutine test_own_t2
 
    subroutine test_woooo_partials(error)
       type(error_type), allocatable, intent(out) :: error

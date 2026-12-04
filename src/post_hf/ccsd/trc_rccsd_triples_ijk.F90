@@ -670,11 +670,17 @@ contains
       type(trc_rccsd_triples_ijk_scratch_t) :: ts
       type(timer_type) :: clock
       type(trc_linalg_t) :: la
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
       if (present(opts)) o = opts
       if (.not. o%store_fed) then
-         if (.not. amps%t2_check("trc_rccsd_triples_ijk", status)) return
+         call amps%t2_check(t2ok, t2why)
+         if (.not. t2ok) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: "//trim(t2why))
+            return
+         end if
       end if
       call la%init(1)
       call clock%start()
@@ -721,10 +727,16 @@ contains
       integer :: s, i, j, k, nt, ib, jb, kb, nblocks, k1
       real(dp) :: mo, e_sum
       logical :: cached
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
       if (.not. ts%fed) then
-         if (.not. amps%t2_check("trc_rccsd_triples_ijk", status)) return
+         call amps%t2_check(t2ok, t2why)
+         if (.not. t2ok) then
+            call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: "//trim(t2why))
+            return
+         end if
       end if
       why = inputs_refusal(ints, amps, ts, store)
       if (len(why) > 0) then

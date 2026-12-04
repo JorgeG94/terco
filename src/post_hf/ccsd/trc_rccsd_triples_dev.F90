@@ -300,11 +300,17 @@ contains
       type(trc_rccsd_triples_scratch_t) :: ts
       type(timer_type) :: clock
       type(trc_linalg_t) :: la
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
       if (present(seconds)) seconds = 0.0_dp
       if (present(opts)) o = opts
-      if (.not. amps%t2_check("trc_rccsd_triples_dev", status)) return
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//trim(t2why))
+         return
+      end if
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -337,9 +343,15 @@ contains
       integer(int64) :: done, ipair, npair
       integer :: cursor(3)
       integer :: nt, nseg, s, a, b
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
-      if (.not. amps%t2_check("trc_rccsd_triples_dev", status)) return
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//trim(t2why))
+         return
+      end if
       why = inputs_refusal(ints, amps, ts)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//why)

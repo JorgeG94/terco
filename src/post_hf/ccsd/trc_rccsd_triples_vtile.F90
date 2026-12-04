@@ -627,11 +627,17 @@ contains
       type(trc_rccsd_triples_vtile_scratch_t) :: ts
       type(timer_type) :: clock
       type(trc_linalg_t) :: la
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
       if (present(stats)) stats = trc_rccsd_triples_vtile_stats_t()
       if (present(opts)) o = opts
-      if (.not. amps%t2_check("trc_rccsd_triples_vtile", status)) return
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: "//trim(t2why))
+         return
+      end if
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -669,9 +675,15 @@ contains
       real(dp), allocatable :: e_tile(:, :)
       real(dp) :: elapsed, logged
       integer :: it, c0, c1, i, j, k, nt, ndone
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
-      if (.not. amps%t2_check("trc_rccsd_triples_vtile", status)) return
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: "//trim(t2why))
+         return
+      end if
       why = inputs_refusal(ints, amps, ts)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: "//why)

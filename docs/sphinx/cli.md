@@ -266,52 +266,63 @@ response of its own (as `--rimp2`); terco warns.
 `mpiexec -n 4 terco water.xyz -b cc-pvdz --riccsd-t` runs on four ranks, one
 rank per GPU (terco binds each rank to its own device; do not put two ranks on
 one GPU). Every rank builds the density-fitted integrals (replicated, so each
-GPU needs the memory of a one-GPU run). What is distributed is the particle-particle
-ladder of every CCSD iteration, which is 66 % of the counted flops of an
-iteration at (H2O)9 cc-pVTZ, and the (T) correction. W, the ring terms, the T1
-and T2 equations, DIIS and the energy run on the first rank.
+GPU holds the integral blocks of a one-GPU run).
 
-Each iteration the first rank sends the current amplitudes to each other rank
-(o^2 v^2 doubles, half of them when the amplitudes are pair symmetric, which they
-are in every production run), every rank runs the ladder for its own range of
-the virtual index d, and each other rank sends its partial ladder (again half) to
-the first rank, which adds them on its device. The first rank does all its other
-work (W, the T1 and T2 equations, the rings) while the others run their passes,
-and adds the ladder last. The transfers are point to point and go straight
-between the devices when the MPI library takes device buffers (the build's
-default on GPU builds with MPI, `TERCO_MPI_DEVICE=0` forces the host path);
-otherwise they go through the host. The ranges are cut from the counted flops: the first rank also
-does everything that is not the ladder, so it gets the smaller share, and no
-ladder at all when its other work alone is more than an equal share (adenine
-cc-pVDZ, whose ladder is a third of an iteration, on any rank count). The cut is
-a function of the problem size and the rank count only. `--logger verbose`
-prints each rank's range, ladder seconds and, per iteration, the seconds it
-computed, transferred and waited, and the step table gains three rows,
-`amplitudes to ranks`, `ladder wait (idle)` and `sums over ranks` (the transfers
-with their bytes and rate: the partial ladders to rank 0 and the allreduces of the partial intermediates, T1 terms and energy), so the transfers and the idle time of the
-iteration are measured.
+With several ranks, a DIIS history of two entries or more (`--cc-diis`, 8 by default) and a
+pair-symmetric start (the MP2 start is), the iteration runs on the SLAB ROUTE.
+Each rank owns the columns of the last virtual index b, a share of the virtuals
+cut evenly, and holds its own columns of everything that has a virtual pair:
+t2(i,j,a,b) (`t2own`), the new t2, tau, the DIIS history (each rank keeps its own
+segment of the packed vector, so the history is spread over the ranks) and the
+ladder's work arrays. No rank holds the whole t2 during the iterations: the
+start is formed per rank from its own columns of (ia|jb) and the energy of the
+start is summed over the ranks; the DIIS gives each rank its columns directly
+(the segment's lower triangle plus its pair transpose, one exchange of o^2 nb nb'
+blocks between each pair of ranks); t1 (o v numbers) is broadcast. A start
+given by the caller is read from the whole array every rank holds, and the run is
+refused, on every rank, if one rank has none or its start is not pair symmetric.
 
-The ladder is summed in another order than one rank sums it (and is added to
-t2 after the rings in every run), so the RI-CCSD energy over several ranks
-agrees with the one-rank value to rounding (about 1e-16 Eh in the checks), not
-bitwise, and the iteration count is the same. The
+The ladder and the ring terms read the columns of the other ranks through a RING
+PASS: each rank sends its own slab to the next rank and takes the previous
+rank's, N - 1 times, and each slab it holds is consumed at once, by the rows of
+the ring terms and by the half ladder of its own columns (dressed with the
+integrals of the visiting slab's columns), before the next shift. Each rank
+therefore sends and receives (N - 1) slabs of o^2 v v/N doubles per iteration,
+about o^2 v^2 doubles whatever N is, point to point and straight between the
+devices when the MPI library takes device buffers (the default on GPU builds
+with MPI, `TERCO_MPI_DEVICE=0` forces the host path). `--logger verbose` prints
+each rank's ring seconds, bytes and rate per iteration, its ledger of device
+arrays at setup, and the step table gains the rows of the transfers (the ring
+pass, the DIIS exchange, the sums over ranks) and `ladder wait (idle)`.
+
+When the iterations are over every rank gathers the converged slabs into the
+whole t2 on its host (the (T), the properties and the C API read it; the seconds
+and bytes are logged), and puts it on its device where it fits. Where it does not
+fit the run still succeeds, with the host copy current.
+
+A run is REFUSED, on every rank at once and before the first iteration, when any
+rank cannot hold its part: the message names the bytes the rank needs and has
+free, the largest items of its ledger and what to do. More ranks shrink every
+item that has a virtual pair (the slabs, tau, the history, the ladder's tile and
+pass arrays, the visiting buffers); they do not shrink the o^3 v arrays, the
+integral blocks (ovov, oovv, ooov), the o v naux arrays or the (vv|P) rows (set
+`--cc-vv-stream` for that). A slab above 2^31-1 elements (two of them, o^2 v v/N
+each) is refused with the number of ranks to use; one column of the visiting panel,
+o^2 v elements, above it is refused whatever the rank count. `--cc-diis 1` (no DIIS)
+selects the older scheme (the first rank holds the whole amplitudes, W, the T1 and
+T2 equations and DIIS, and sends them to the others, which share the ladder), which
+needs the whole o^2 v^2 arrays on the first rank.
+
+The ladder is summed in another order than one rank sums it, so the RI-CCSD
+energy over several ranks agrees with the one-rank value to rounding (about
+1e-16 Eh in the checks), not bitwise, and the iteration count is the same. The
 multi-rank SCF that precedes it in the CLI differs from a one-rank SCF at about
 1e-14 Eh, and so does everything after it. The ladder is cut by its form: only
 the half form can be shared, so over several ranks `--cc-ladder auto` ALWAYS takes
-the half form (even where the operation count favours the direct form), and an
-explicit `--cc-ladder assembled` or `direct` is refused, with the reason, on every
-rank before any integral is built. The (T) energy is the same on every rank. Output (tables, summary, JSON)
-comes from the first rank, and with `--logger verbose` the (T) step lists each
-rank's triples and seconds.
-
-How much an iteration gains levels off with the rank count: W, the ring terms, the
-T1 and T2 equations and DIIS stay on the first rank and are not shared. The first
-rank gets no ladder passes at all once its other work exceeds an equal share of
-the iteration (adenine cc-pVDZ at any rank count; (H2O)9 cc-pVTZ from four ranks),
-and the iteration then cannot get shorter than that work plus the transfers.
-Measured on V100s: the CCSD iteration of adenine cc-pVDZ takes 0.183 s on one GPU
-and 0.119 s on two; that of the water hexamer with aug-cc-pVDZ 0.748 s and 0.414 s;
-the water hexamer with cc-pVTZ is 2.87 times faster on four GPUs than on one.
+the half form, and an explicit `--cc-ladder assembled` or `direct` is refused,
+with the reason, on every rank before any integral is built. The (T) energy is
+the same on every rank. Output (tables, summary, JSON) comes from the first rank,
+and with `--logger verbose` the (T) step lists each rank's triples and seconds.
 
 Only the ijk and vtile (T) routines share the work. `--cc-triples auto` picks it whenever
 there is more than one rank, in a host build too; an explicit `reference` or

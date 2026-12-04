@@ -39,7 +39,10 @@ module check_rccsd_memory_suite
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_packed_len
    use trc_rccsd_update, only: trc_rccsd_update_t
-   use trc_rccsd_layout, only: trc_rccsd_split_t
+   use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
+   use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
+                                RCCSD_LEDGER_MAX
+   use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -63,15 +66,78 @@ contains
       testsuite = [ &
                   new_unittest("solve refused: the integral blocks do not fit", test_solve_refused), &
                   new_unittest("integral build: the peak formula is the bytes it allocates, whole and streamed", test_build_peak), &
+                  new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
                   new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
                   new_unittest("update: refused, every part released", test_update), &
-                  new_unittest("update deferred: no W scratch, Woooo only, whole_enable refused cleanly", test_update_deferred), &
+                  new_unittest("slab route: init holds the ledger, refused one byte short, none of the whole form", test_update_slab_route), &
                   new_unittest("follower: tau-only scratch, same tau", test_follower_scratch), &
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
    end subroutine collect_check_rccsd_memory
+
+   subroutine test_own_ints_ledger(error)
+      !! The slab route's integral build (`own_cols`): `rccsd_ints_peak_bytes` with `ncol` is the bytes the build counts it
+      !! holds at once, whole and streamed, for the ranks of 2 and 3 and a rank with no column; the two slabs are the ledger's
+      !! `early` items (`ints_own`) at exactly the size of the arrays the type holds, and are in `early`, not in `total`
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_ledger_t) :: led, led0
+      integer(int64) :: formula, counted
+      integer :: no, nv, route, nranks, rank, n1, n2
+      logical :: ok
+
+      call ensure_computed()
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(WATER)
+      no = nocc - MOL_NFROZEN(WATER)
+      nv = bas%nao_sph - nocc
+      bopts%own_cols = .true.
+      do route = 0, 1
+         bopts%vv_stream = route == 1
+         bopts%vv_tile = merge(3, 0, route == 1)
+         do nranks = 1, 4
+            if (nranks == 1) then
+               call lay%init(no, nv, 2, ok)
+            else
+               call lay%init(no, nv, nranks, ok)
+            end if
+            do rank = 0, merge(0, nranks - 1, nranks == 1)
+               ! nranks 1: a rank with no column
+               bopts%own = lay%dslab(rank)
+               if (nranks == 1) bopts%own = trc_rccsd_dslab_t()
+               call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+               call check(error, .not. ints%status%has_error(), "slab build: "//ints%status%get_message())
+               if (allocated(error)) return
+               formula = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, merge(3, 0, route == 1), bopts%own%ncol)
+               counted = rccsd_ints_ledger_peak()
+               call check(error, counted == formula, "slab build, "//to_string(bopts%own%ncol)//" columns: counted "// &
+                          to_string(counted)//" bytes, formula "//to_string(formula))
+               if (allocated(error)) return
+               call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=ints%naux, nranks=max(nranks, 2), &
+                                                              rank=min(rank, max(nranks, 2) - 1), ints_own=.true.), led)
+               call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=ints%naux, nranks=max(nranks, 2), &
+                                                              rank=min(rank, max(nranks, 2) - 1)), led0)
+               n1 = ledger_index(led%items, led%n, "ints ovov")
+               n2 = ledger_index(led%items, led%n, "ints oovv")
+               call check(error, n1 > 0 .and. n2 > 0 .and. led%total == led0%total .and. led%n == led0%n + 2 .and. &
+                          led%early == led%items(n1)%bytes + led%items(n2)%bytes, "the ledger's integral slabs are early items")
+               if (allocated(error)) return
+               if (nranks > 1) then
+                  call check(error, led%items(n1)%bytes == 8_int64*size(ints%ovov, kind=int64) .and. &
+                             led%items(n2)%bytes == 8_int64*size(ints%oovv, kind=int64), "the ledger's ints ovov and ints oovv "// &
+                             "are the bytes of the arrays the build holds")
+                  if (allocated(error)) return
+               end if
+               call ints%release()
+            end do
+         end do
+      end do
+   end subroutine test_own_ints_ledger
 
    subroutine test_build_peak(error)
       !! `rccsd_ints_peak_bytes` is the largest set of device arrays `build` holds at once. `build` counts its own creations and
@@ -412,80 +478,150 @@ contains
       call ints%release()
    end subroutine test_update
 
-   function held_bytes(upd) result(bytes)
-      !! The bytes of the arrays that differ between the whole first rank and the deferred one (`defer_whole`): pack1, lq, the
-      !! ladder's taut, the W scratch and Wvoov and Wvovo
+   function init_bytes(upd, follower) result(items)
+      !! The bytes of the arrays `init` of the slab route allocates, by the ledger's names (trc_rccsd_ledger): only what is
+      !! allocated counts, so an array that should not exist adds nothing here and shows as a missing name in the comparison
       type(trc_rccsd_update_t), intent(in) :: upd
-      integer(int64) :: bytes
+      logical, intent(in) :: follower
+      integer(int64) :: items(RCCSD_LEDGER_MAX)
 
-      bytes = 0_int64
-      if (allocated(upd%scr%pack1)) bytes = bytes + size(upd%scr%pack1, kind=int64)
-      if (allocated(upd%scr%lq)) bytes = bytes + size(upd%scr%lq, kind=int64)
-      if (allocated(upd%ls%taut)) bytes = bytes + size(upd%ls%taut, kind=int64)
-      if (allocated(upd%w%wvoov)) bytes = bytes + size(upd%w%wvoov, kind=int64)
-      if (allocated(upd%w%wvovo)) bytes = bytes + size(upd%w%wvovo, kind=int64)
-      if (allocated(upd%ws%b1)) bytes = bytes + size(upd%ws%b1, kind=int64) + size(upd%ws%b2, kind=int64) + &
-                                        size(upd%ws%r, kind=int64) + size(upd%ws%f1, kind=int64)
-      bytes = 8_int64*bytes
-   end function held_bytes
+      items = 0_int64
+      if (allocated(upd%scr%lov)) items(1) = size(upd%scr%lov, kind=int64)
+      if (allocated(upd%scr%part_s)) items(2) = size(upd%scr%part_s, kind=int64) + size(upd%scr%part_d, kind=int64)
+      if (allocated(upd%scr%lq)) items(3) = size(upd%scr%lq, kind=int64)
+      if (allocated(upd%scr%pack1)) items(4) = size(upd%scr%pack1, kind=int64)
+      if (allocated(upd%scr%n1p)) items(5) = size(upd%scr%n1p, kind=int64)
+      if (.not. follower) then
+         if (allocated(upd%scr%lam)) items(6) = size(upd%scr%lam, kind=int64)
+         if (allocated(upd%scr%n1)) items(7) = size(upd%scr%n1, kind=int64)
+         if (allocated(upd%scr%bovp)) items(8) = size(upd%scr%bovp, kind=int64)
+         if (allocated(upd%scr%u)) items(9) = size(upd%scr%u, kind=int64)
+      end if
+      if (allocated(upd%lamp)) items(10) = size(upd%lamp, kind=int64)
+      if (.not. follower .and. allocated(upd%sm1)) items(11) = size(upd%sm1, kind=int64)
+      if (allocated(upd%w%woooo)) items(12) = size(upd%w%woooo, kind=int64)
+      if (allocated(upd%wbuf)) items(12) = size(upd%wbuf, kind=int64)
+      if (allocated(upd%t1buf)) items(13) = size(upd%t1buf, kind=int64)
+      if (allocated(upd%lad%h)) items(14) = size(upd%lad%h, kind=int64)
+      if (allocated(upd%ls%ctile)) items(15) = size(upd%ls%ctile, kind=int64)
+      if (allocated(upd%ls%cbuf)) items(16) = size(upd%ls%cbuf, kind=int64)
+      if (allocated(upd%ls%w2)) items(17) = size(upd%ls%w2, kind=int64)
+      if (allocated(upd%ls%taus)) items(18) = size(upd%ls%taus, kind=int64)
+      if (allocated(upd%ls%ovovp)) items(19) = size(upd%ls%ovovp, kind=int64)
+      if (allocated(upd%ls%ymat)) items(20) = size(upd%ls%ymat, kind=int64)
+      if (allocated(upd%ls%gmat)) items(21) = size(upd%ls%gmat, kind=int64)
+      if (allocated(upd%inter%tau)) items(22) = size(upd%inter%tau, kind=int64)
+      if (allocated(upd%ls%panel)) items(24) = size(upd%ls%panel, kind=int64)
+      if (allocated(upd%inter%foo)) items(23) = size(upd%inter%foo, kind=int64) + size(upd%inter%fvv, kind=int64) + &
+                                             size(upd%inter%fov, kind=int64) + size(upd%inter%loo, kind=int64) + &
+                                             size(upd%inter%lvv, kind=int64)
+      items = 8_int64*items
+   end function init_bytes
 
-   subroutine test_update_deferred(error)
-      !! The first rank of the slab form (`defer_whole`) holds 8 (5 U + f1 - 2 s) bytes less than a whole one (U = o^2 v^2,
-      !! f1 = max(o, v) o naux, s = o^2 v ncol): no W scratch, no Wvoov and Wvovo, pack1 a slab instead of U, and it keeps its own
-      !! lq (a slab) and taut (U) where the whole one lent W's b2 and b1. `whole_enable` under a cap one byte below the W
-      !! scratch's request refuses and frees everything; without the cap it gives the state of a whole init.
+   pure function ledger_index(items, n, name) result(k)
+      !! The position of the item `name` of a ledger (0: none)
+      type(trc_rccsd_ledger_item_t), intent(in) :: items(:)
+      integer, intent(in) :: n
+      character(len=*), intent(in) :: name
+      integer :: k
+
+      integer :: j
+
+      k = 0
+      do j = 1, n
+         if (trim(items(j)%name) == trim(name)) k = j
+      end do
+   end function ledger_index
+
+   subroutine test_update_slab_route(error)
+      !! `init(slab_route)` of every rank of N = 2, 3, 4 (a split in one process): it holds exactly what the ledger
+      !! (trc_rccsd_ledger, `rccsd_slab_ledger`) says it allocates, item by item (the ledger's names, in its order: the items
+      !! `set_share` and `slab_enable` add are checked by `rccsd_mpi`), nothing of the whole form exists (no taut, taus2, btd,
+      !! dressing arrays, W scratch, Wvoov, Wvovo, sm2, ladder result beyond two slabs, ovov pack beyond the own columns), and
+      !! `init` under a cap of one byte below its ledger REFUSES, naming the bytes, and allocates nothing, while at the ledger
+      !! it builds. The ledger of a rank is the same function of the sizes whatever the free memory is.
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ints_t) :: ints
-      type(trc_rccsd_update_t) :: whole, deferred
-      integer(int64) :: u, f1, s, held_whole, held_def
-      logical :: ok
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(trc_rccsd_ledger_t) :: led
+      integer(int64) :: held(RCCSD_LEDGER_MAX), total, o, v, nc
+      integer :: nranks, rank, k, n
+      logical :: follower
+      character(len=16) :: want(24), name
 
       call ensure_computed()
       call build_ints(ints)
-      call whole%init(ints, split=trc_rccsd_split_t(2, 0))
-      call deferred%init(ints, split=trc_rccsd_split_t(2, 0), defer_whole=.true.)
-      call check(error, .not. whole%status%has_error() .and. .not. deferred%status%has_error(), "both updates build")
-      if (allocated(error)) return
-      u = int(ints%no, int64)*ints%no*ints%nv*ints%nv
-      f1 = int(max(ints%no, ints%nv), int64)*ints%no*ints%naux
-      s = int(ints%no, int64)*ints%no*ints%nv*whole%slab%ncol
-      held_whole = held_bytes(whole)
-      held_def = held_bytes(deferred)
-      call check(error, held_whole - held_def == 8_int64*(5_int64*u + f1 - 2_int64*s), &
-                 "the deferred first rank holds "//to_string(held_whole - held_def)//" bytes less, not 8 (5 U + f1 - 2 s) = "// &
-                 to_string(8_int64*(5_int64*u + f1 - 2_int64*s)))
-      if (allocated(error)) return
-      call check(error, .not. deferred%whole .and. whole%whole .and. allocated(deferred%w%woooo) .and. &
-                 .not. allocated(deferred%w%wvoov) .and. .not. allocated(deferred%ws%b1) .and. &
-                 allocated(deferred%ls%taut) .and. allocated(deferred%scr%lq) .and. &
-                 size(deferred%scr%pack1, kind=int64) == s, "the deferred state: Woooo only, no scratch, own taut and lq, pack1 a slab")
-      if (allocated(error)) return
-      call whole%release()
-      ! the cap sits below the W scratch's request: refused, everything released
-      call device_memory_set_cap(8_int64*(3_int64*u + f1) - 1_int64)
-      call deferred%whole_enable(ints, ok)
-      call device_memory_set_cap(0_int64)
-      call check(error, .not. ok .and. deferred%status%has_error(), "whole_enable under the cap is refused")
-      if (allocated(error)) return
-      call names(error, deferred%status%get_message(), [character(len=60) :: "trc_rccsd_w: the W scratch", "GB are free"], &
-                 "whole_enable")
-      if (allocated(error)) return
-      call check(error, deferred%stamp == 0 .and. .not. allocated(deferred%scr%lov) .and. .not. allocated(deferred%w%woooo) .and. &
-                 .not. allocated(deferred%ls%taut) .and. .not. allocated(deferred%lad%h) .and. &
-                 .not. allocated(deferred%inter%tau) .and. .not. allocated(deferred%lamp), "everything is released after the refusal")
-      if (allocated(error)) return
-      call deferred%init(ints, split=trc_rccsd_split_t(2, 0), defer_whole=.true.)
-      call deferred%whole_enable(ints, ok)
-      call check(error, ok .and. deferred%whole .and. allocated(deferred%ws%b1) .and. allocated(deferred%w%wvoov) .and. &
-                 .not. allocated(deferred%scr%lq) .and. .not. allocated(deferred%ls%taut) .and. &
-                 size(deferred%scr%pack1, kind=int64) == u, "without the cap whole_enable gives the whole state")
-      if (allocated(error)) return
-      call whole%init(ints, split=trc_rccsd_split_t(2, 0))
-      call check(error, held_bytes(whole) == held_bytes(deferred), "and it holds what a whole init holds")
-      call whole%release()
-      call deferred%release()
+      lopts%form = RCCSD_LADDER_HALF
+      ! the ledger's names of the items init allocates, at the positions init_bytes fills
+      want = [character(len=16) :: "scr lov", "scr part", "scr lq", "scr pack1", "scr n1p", "scr lam", "scr n1", "scr bovp", &
+                                   "scr u", "lamp", "sm1", "woooo", "t1buf", "lad h", "ls ctile", "ls cbuf", "ls w2", &
+                                   "ls taus", "ls ovovp", "ls ymat", "ls gmat", "inter tau", "inter small", "ls panel"]
+      o = ints%no
+      v = ints%nv
+      do nranks = 2, 4
+         do rank = 0, nranks - 1
+            follower = rank > 0
+            call upd%init(ints, lopts, follower=follower, split=trc_rccsd_split_t(nranks, rank), slab_route=.true.)
+            call check(error, .not. upd%status%has_error(), "init(slab_route) builds: "// &
+                       merge(upd%status%get_message(), "", upd%status%has_error()))
+            if (allocated(error)) return
+            call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
+                                                           ladder=lopts), led)
+            total = led%total
+            call check(error, led%ok .and. upd%slab_route .and. upd%ls%owned_ncol == upd%slab%ncol .and. &
+                       upd%ls%c_tile == led%c_tile .and. upd%ls%d_batch == led%d_batch, &
+                       "the ledger and the update plan the same ladder")
+            if (allocated(error)) return
+            held = init_bytes(upd, follower)
+            ! every item init allocates is the ledger's, every other item of the ledger is the ones set_share and slab_enable make
+            do k = 1, size(want)
+               ! a follower's lam, n1, bovp, u and sm1 are made by `slab_enable`; the first rank has no partial T1 terms
+               if (follower .and. any(k == [6, 7, 8, 9, 11])) cycle
+               if (.not. follower .and. k == 13) cycle
+               name = trim(want(k))
+               if (follower .and. k == 12) name = "wbuf"
+               n = ledger_index(led%items, led%n, name)
+               call check(error, n > 0, "the ledger has an item for "//trim(want(k)))
+               if (allocated(error)) return
+               call check(error, held(k) == led%items(n)%bytes, "rank "//to_string(rank)//" of "//to_string(nranks)//": "// &
+                          trim(want(k))//" holds "//to_string(held(k))//" bytes, the ledger says "//to_string(led%items(n)%bytes))
+               if (allocated(error)) return
+            end do
+            nc = upd%slab%ncol
+            call check(error, .not. allocated(upd%ls%taut) .and. .not. allocated(upd%ls%taus2) .and. &
+                       .not. allocated(upd%ls%btd) .and. .not. allocated(upd%ls%ovpack) .and. .not. allocated(upd%ls%zmat) .and. &
+                       .not. allocated(upd%ls%cmat) .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov) .and. &
+                       .not. allocated(upd%w%wvovo) .and. .not. allocated(upd%sm2), "none of the whole form's arrays exists")
+            if (allocated(error)) return
+            call check(error, size(upd%lad%h, kind=int64) == o*o*v*2_int64*nc .and. &
+                       size(upd%ls%ovovp, kind=int64) == o*o*v*nc .and. size(upd%ls%gmat, kind=int64) == o*o*o*nc .and. &
+                       size(upd%inter%tau, kind=int64) == o*o*v*nc .and. upd%inter%own .and. &
+                       size(upd%ls%panel, kind=int64) == o*o*v*upd%ls%c_tile, &
+                       "the ladder result is two slabs, ovov packed, tau and G are over the own columns, the panel is c_tile wide")
+            if (allocated(error)) return
+            call upd%release()
+            ! one byte below the ledger: refused before anything is allocated, naming the bytes; at the ledger: built
+            call device_memory_set_cap(total - 1_int64)
+            call upd%init(ints, lopts, follower=follower, split=trc_rccsd_split_t(nranks, rank), slab_route=.true.)
+            call device_memory_set_cap(0_int64)
+            call check(error, upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%inter%tau), &
+                       "one byte below the ledger the slab form refuses and holds nothing")
+            if (allocated(error)) return
+            call names(error, upd%status%get_message(), [character(len=60) :: "slab form of the update", "needs "// &
+                       to_string(total)//" bytes", "are free"], "slab refusal")
+            if (allocated(error)) return
+            call device_memory_set_cap(total)
+            call upd%init(ints, lopts, follower=follower, split=trc_rccsd_split_t(nranks, rank), slab_route=.true.)
+            call device_memory_set_cap(0_int64)
+            call check(error, .not. upd%status%has_error(), "at the ledger the slab form builds: "// &
+                       merge(upd%status%get_message(), "", upd%status%has_error()))
+            if (allocated(error)) return
+            call upd%release()
+         end do
+      end do
       call ints%release()
-   end subroutine test_update_deferred
+   end subroutine test_update_slab_route
 
    subroutine test_follower_scratch(error)
       !! A follower's intermediates scratch holds none of the arrays it never reads (lov, pack1, lq, lam, the o v naux

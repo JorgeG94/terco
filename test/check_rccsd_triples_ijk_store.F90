@@ -508,11 +508,12 @@ contains
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
       balanced = balanced .and. .not. state%result%refused .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
                  abs(state%result%e_ccsd - e_cc) < opts%conv_energy
-      ! `release` after each sequence: the flags are reset and nothing is allocated
+      ! `release` after each sequence: the flags are reset and nothing is allocated (`t2_mapped` means allocated AND on the
+      ! device, so it resets to false; `oo_mapped` resets to true)
       topts%device%store_fed = .true.
       call rccsd_triples_finish(state, status, topts)
       call state%release()
-      balanced = balanced .and. .not. allocated(state%amps%t2) .and. state%amps%t2_mapped .and. state%ints%oo_mapped
+      balanced = balanced .and. .not. allocated(state%amps%t2) .and. .not. state%amps%t2_mapped .and. state%ints%oo_mapped
       call record(im, 3, off .and. refused_t2 .and. refused_oo .and. pushpull .and. remapped .and. again .and. plain .and. &
                   second .and. balanced, trim(MOL_LABEL(im))//": after the store-fed (T) t2 and the blocks are off the "// &
                   "device: "//merge("yes", "no ", off)//"; the three resident routines refuse naming map_t2: "// &

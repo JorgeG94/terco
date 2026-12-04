@@ -7,37 +7,29 @@ module trc_rccsd_ddiis
    !! pair symmetry (the packed history exists only then) and the history has two entries or more; otherwise the first
    !! rank keeps the whole history and sends the amplitudes down as before (trc_rccsd_dist).
    !!
-   !! SLAB FORM. When the new t2 is formed as slabs (trc_rccsd_slab; `rccsd_ddiis_push_slab`) step 1 below is local: every
-   !! rank forms its error and vector segments from its own slab and nothing is packed on the first rank or scattered; steps 2
-   !! to 4 are the same.
-   !!
    !! PER ITERATION, after the update (collective, a statement of its own for every collective call on every rank):
-   !!   1. the first rank measures the whole step (`step_of`: max |new - old| over t1 and t2, bitwise what `push`
-   !!      measures), packs the ERROR vector in DIIS order and SCATTERS it: each rank receives its segment of it
-   !!      (`rccsd_exch_scatter_segments`, root 0); then the same for the new amplitudes' packed VECTOR. The first rank
-   !!      holds both whole vectors in turn in `full`;
+   !!   1. every rank forms its error and vector segments from its own slab of the new t2 (`rccsd_ddiis_push_slab`);
    !!   2. every rank forms its partial inner products (`seg_partial`: <e, e> and <e, e_j> over its segment) and the
    !!      ranks sum them (one allreduce of at most diis_size + 1 doubles); the step maximum goes through an allreduce
-   !!      MAX (the first rank's value, the others' 0), so every rank holds the same `step_max`, `step_norm2`, B;
+   !!      MAX, so every rank holds the same `step_max`, `step_norm2`, B;
    !!   3. every rank decides from that alone whether the step is finite, appends its segments, solves the same small
    !!      system and restarts the history alike (`seg_commit`);
-   !!   4. every rank extrapolates its segment (`seg_next`), and the extrapolated segments are ALLGATHERED into the whole
-   !!      vector on every rank, which unpacks it into the amplitudes (`rccsd_diis_unpack`): t1 and t2 of the next
-   !!      iteration, on the first rank and on the followers alike. This replaces the amplitudes' broadcast of every
-   !!      iteration but the first (trc_rccsd_dist).
-   !! Memory of a rank, o v = N: the history 2 size N (N + 1)/2/ranks doubles, the two staged segments N (N + 1)/2/ranks
-   !! each, and `full`, N + N (N + 1)/2 doubles (the first rank packs into it, every rank gathers into it: the whole
-   !! vector, once). The staging and `full` go with the slabs of the next steps.
+   !!   4. every rank extrapolates its segment (`seg_next`), and `rccsd_ddiis_next` turns it into the next amplitudes:
+   !!      t1 (rank 0's head of the segment) is broadcast, and t2 is the rank's own slab, the segment's lower triangle
+   !!      plus its pair transpose. No whole vector and no whole t2 is formed on any rank.
+   !! Memory of a rank, o v = N: the history 2 size N (N + 1)/2/ranks doubles and the two staged segments N (N + 1)/2/ranks
+   !! each; the slab scratch of step 4 is the update's.
    !!
    !! WHAT THE RANKS SHARE. The history length and the first iteration of the history are rank 0's (they travel with the
    !! decision to distribute, trc_rccsd_driver): a rank's own options would give the allreduce of the inner products
    !! different counts. Whether the history sits on the device or the host is each rank's own choice from its own memory.
    !!
-   !! MEMORY. `full` (the whole vector) and the two staged segments are device buffers, not zeroed (the host copy of
-   !! np doubles is never touched): they are written before they are read. If any rank cannot hold them or its segment,
-   !! the driver agrees on it and every rank goes back to the first rank's history (a warning, not a refusal).
+   !! MEMORY. The two staged segments are device buffers, not zeroed: they are written before they are read. If any rank
+   !! cannot hold them or its segment,
+   !! the driver agrees on it and ends the run with a refusal on every rank, naming the bytes (the slab route has no
+   !! first-rank history to go back to: trc_rccsd_driver, SLAB ROUTE).
    !!
-   !! COMMUNICATION IS TRANSFER. The seconds the scatters, the allreduces and the allgather take, and the bytes this rank
+   !! COMMUNICATION IS TRANSFER. The seconds the allreduces, the t1 broadcast and the transpose take, and the bytes this rank
    !! sent in them, are moved by `rccsd_ddiis_account` from the DIIS row to the transfer row of the step table, so the
    !! per-rank report does not count them as compute.
    !!
@@ -53,28 +45,25 @@ module trc_rccsd_ddiis
    use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
-   use trc_device_memory, only: device_memory_fits
    use pic_strings, only: to_string
    use trc_rccsd_inter, only: trc_rccsd_amps_t
-   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, SQRT2
-   use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_scatter_segments, rccsd_exch_allgather_segments, &
-                             rccsd_exch_slab_to_diis_seg, RCCSD_EXCH_SEG_DIIS
-   use trc_rccsd_slab, only: rccsd_slab_step_whole, rccsd_slab_step_max
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, SQRT2
+   use trc_rccsd_mpi, only: rccsd_mpi_bcast_values
+   use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_slab_to_diis_seg, rccsd_exch_diis_seg_to_slab, rccsd_exch_transpose
+   use trc_rccsd_slab, only: rccsd_slab_step, rccsd_slab_step_whole, rccsd_slab_step_max
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    implicit none
    private
 
-   public :: trc_rccsd_ddiis_t, rccsd_ddiis_push, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
+   public :: trc_rccsd_ddiis_t, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
 
 
    type :: trc_rccsd_ddiis_t
-      !! The exchanges and the whole-vector buffer of the distributed history; the history itself is a segmented
+      !! The exchanges of the distributed history (no whole vector exists on any rank); the history itself is a segmented
       !! `trc_rccsd_diis_t` the caller owns
       type(error_t) :: status                 !! set by `init`, and by `push` when an exchange refused
       type(trc_rccsd_exch_t) :: ex
       type(comm_t) :: comm                    !! the communicator `init` was given (`rccsd_ddiis_push_slab` reduces over it)
-      real(dp), allocatable :: full(:)        !! the whole packed DIIS vector, o v + o v (o v + 1)/2, on the device
-      real(dp), allocatable :: unit(:)        !! (1) the weight 1 of the unpack, on the device
       logical :: active = .false.             !! `init` succeeded: this run's DIIS is distributed
       integer :: diis_start = 1               !! the first iteration whose step enters the history
       integer(int64) :: seg_len = 0           !! this rank's segment, for `trc_rccsd_diis_t%init(seg_len=)`
@@ -90,16 +79,15 @@ module trc_rccsd_ddiis
 contains
 
    subroutine ddiis_init(this, comm, no, nv, diis_start, ok)
-      !! The exchanges (no buffers), the whole-vector buffer and the segment length of this rank. `ok` false, with
-      !! `status`, for a vector above 2^31-1 elements, a message above the 32-bit count, or too little device memory.
+      !! The exchanges (no buffers) and the segment length of this rank. `ok` false, with `status`, for a segment (or a
+      !! block of one) above 2^31-1 elements, which the history's columns and the messages index with default integers.
+      !! The whole vector is never held: it may pass 2^31-1 elements.
       !! No MPI call: the caller agrees `ok` across the ranks before the first iteration.
       class(trc_rccsd_ddiis_t), intent(inout) :: this
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv, diis_start
       logical, intent(out) :: ok
 
-      integer(int64) :: np
-      integer :: stat
 
       call this%release()
       call this%status%clear()
@@ -110,30 +98,13 @@ contains
          return
       end if
       ok = .false.
-      np = this%ex%lay%diis_total()
-      if (np > int(huge(0_int32), int64)) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: the packed DIIS vector of (o "//to_string(no)//", v "// &
-                              to_string(nv)//") has "//to_string(np)//" elements, above the limit of 2^31-1")
+      if (this%ex%lay%diis_max_len() > int(huge(0_int32), int64)) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: a segment of the packed DIIS vector of (o "// &
+                              to_string(no)//", v "//to_string(nv)//") on "//to_string(comm%size())//" ranks has "// &
+                              to_string(this%ex%lay%diis_max_len())//" elements, above the limit of 2^31-1: use more ranks")
          call this%release()
          return
       end if
-      if (.not. device_memory_fits(this%status, "trc_rccsd_ddiis: the whole DIIS vector (o "//to_string(no)//", v "// &
-                                   to_string(nv)//")", 8_int64*np)) then
-         call this%release()
-         return
-      end if
-      allocate (this%full(np), stat=stat)
-      if (stat == 0) allocate (this%unit(1), stat=stat)
-      if (stat /= 0) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: the whole DIIS vector could not be allocated")
-         call this%release()
-         return
-      end if
-      ! `full` is written before it is read (the first rank packs it, the allgather fills every position) and is not
-      ! zeroed: the host copy of np doubles is never touched
-      this%unit = 1.0_dp
-      !$acc enter data create(this%full)
-      !$acc enter data copyin(this%unit)
       this%no = no
       this%nv = nv
       this%comm = comm
@@ -148,14 +119,6 @@ contains
       class(trc_rccsd_ddiis_t), intent(inout) :: this
 
       call this%ex%release()
-      if (allocated(this%full)) then
-         !$acc exit data delete(this%full)
-         deallocate (this%full)
-      end if
-      if (allocated(this%unit)) then
-         !$acc exit data delete(this%unit)
-         deallocate (this%unit)
-      end if
       this%active = .false.
       this%seg_len = 0
       this%no = 0
@@ -163,64 +126,6 @@ contains
       this%comm_seconds = 0.0_dp
       this%comm_bytes = 0
    end subroutine ddiis_release
-
-   subroutine rccsd_ddiis_push(comm, dd, diis, la, old, new, keep)
-      !! Steps 1 to 3 of the module header, collective on every rank. `old` and `new` are read on the first rank only
-      !! (a follower may pass any amplitudes of its own). On return every rank has the same `diis%finite`,
-      !! `step_max`, `step_norm2` and overlap table; a refused exchange (the same on every rank) is `dd%status`, with
-      !! `diis%finite` false.
-      type(comm_t), intent(in) :: comm
-      type(trc_rccsd_ddiis_t), intent(inout) :: dd
-      type(trc_rccsd_diis_t), intent(inout) :: diis
-      type(trc_linalg_t), intent(in) :: la
-      type(trc_rccsd_amps_t), intent(in) :: old, new
-      logical, intent(in) :: keep
-
-      type(error_t) :: st_e, st_v
-      type(timer_type) :: tc
-      real(dp) :: smax
-      logical :: lead
-      integer(int64) :: total
-
-      lead = comm%rank() == 0
-      call dd%status%clear()
-      smax = 0.0_dp
-      total = dd%ex%lay%diis_total()
-      if (lead) then
-         smax = diis%step_of(old, new)
-         call rccsd_diis_pack_err(dd%no, dd%nv, old%t1, old%t2, new%t1, new%t2, dd%full)
-      end if
-      ! the communication is timed apart from the arithmetic around it (rccsd_ddiis_account moves it to the transfer row)
-      call la%sync()
-      call tc%start()
-      call rccsd_exch_scatter_segments(comm, dd%ex, 0, RCCSD_EXCH_SEG_DIIS, dd%full, diis%se, st_e)
-      call la%sync()
-      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
-      if (lead) call rccsd_diis_pack(dd%no, dd%nv, new%t1, new%t2, dd%full)
-      call la%sync()
-      call tc%start()
-      call rccsd_exch_scatter_segments(comm, dd%ex, 0, RCCSD_EXCH_SEG_DIIS, dd%full, diis%sv, st_v)
-      call la%sync()
-      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
-      if (lead) dd%comm_bytes = dd%comm_bytes + 16_int64*(total - dd%ex%lay%diis_len(0))
-      call diis%seg_partial(la, keep)
-      call tc%start()
-      ! each collective call in a statement of its own
-      call allreduce(comm, diis%red)
-      call allreduce(comm, smax, op=MPI_MAX)
-      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
-      ! the payload of the two allreduces, not what MPI moves (a tree or a ring sends it several times)
-      dd%comm_bytes = dd%comm_bytes + 8_int64*(size(diis%red) + 1)
-      call diis%seg_commit(keep, smax)
-      if (st_e%has_error() .or. st_v%has_error()) then
-         if (st_e%has_error()) then
-            call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_e%get_message())
-         else
-            call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_v%get_message())
-         end if
-         diis%finite = .false.
-      end if
-   end subroutine rccsd_ddiis_push
 
    subroutine rccsd_ddiis_push_slab(dd, diis, la, old, t1n, s, work, keep)
       !! Steps 1 to 3 of the module header for the SLAB form of the new amplitudes (trc_rccsd_slab), collective on every
@@ -256,7 +161,12 @@ contains
       smax = 0.0_dp
       ! the vector segment, then the step slab, its maximum and the error segment
       call rccsd_exch_slab_to_diis_seg(dd%ex, s, s, diis%sv, st_v)
-      call rccsd_slab_step_whole(dd%no, dd%nv, sl, s, old%t2, work)
+      if (allocated(old%t2own)) then
+         ! the slab route: the old columns are the rank's own
+         call rccsd_slab_step(dd%no, dd%nv, sl, s, old%t2own, work)
+      else
+         call rccsd_slab_step_whole(dd%no, dd%nv, sl, s, old%t2, work)
+      end if
       if (n > 0) then
          np = int(min(int(diis%npart, int64), n))
          call rccsd_slab_step_max(int(n), work, diis%part, np)
@@ -301,31 +211,74 @@ contains
       end do
    end subroutine kernel_t1_segment
 
-   subroutine rccsd_ddiis_next(comm, dd, diis, la, amps, extrapolated)
-      !! Step 4 of the module header, collective on every rank, called by every rank when `rccsd_ddiis_push` left
-      !! `diis%finite` true (the same on every rank): the next amplitudes into `amps` on every rank
+   subroutine rccsd_ddiis_next(comm, dd, diis, la, ex, amps, work, extrapolated)
+      !! Step 4 of the module header, collective on every rank, called by every rank when `rccsd_ddiis_push_slab` left
+      !! `diis%finite` true (the same on every rank): the next amplitudes. t1 is the first o v entries of rank 0's extrapolated
+      !! segment, broadcast to every rank; t2 is the rank's own slab `amps%t2own`: the lower triangle of its segment
+      !! (`rccsd_exch_diis_seg_to_slab`, the diagonal at 1/2) plus its pair transpose (`rccsd_exch_transpose`, which needs the
+      !! update's exchange `ex`, made with its transpose buffers), so the whole t2 is neither formed nor sent. `work` is a
+      !! slab-shaped scratch (o, o, v, ncol), overwritten.
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_ddiis_t), intent(inout) :: dd
       type(trc_rccsd_diis_t), intent(inout) :: diis
       type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_exch_t), intent(inout) :: ex
       type(trc_rccsd_amps_t), intent(inout) :: amps
+      real(dp), intent(inout), contiguous :: work(:, :, :, :)
       logical, intent(out) :: extrapolated
 
-      type(error_t) :: st
+      type(error_t) :: st_s, st_t
       type(timer_type) :: tc
+      integer(int64) :: nov, n, no8, sent
+      real(dp), allocatable :: t1flat(:)
+      integer :: r, me
 
       call diis%seg_next(la, extrapolated)
+      me = comm%rank()
+      nov = int(dd%no, int64)*dd%nv
+      allocate (t1flat(nov))
+      t1flat = 0.0_dp
+      if (me == 0) then
+         !$acc update self(diis%sv(1:nov))
+         t1flat = diis%sv(1:nov)
+      end if
       call la%sync()
       call tc%start()
-      call rccsd_exch_allgather_segments(comm, dd%ex, RCCSD_EXCH_SEG_DIIS, diis%sv, dd%full, st)
+      call rccsd_mpi_bcast_values(comm, t1flat)
+      dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
+      amps%t1 = reshape(t1flat, [dd%no, dd%nv])
+      !$acc update device(amps%t1)
+      call rccsd_exch_diis_seg_to_slab(ex, diis%sv, 0.5_dp, amps%t2own, st_s)
+      call la%sync()
+      call tc%start()
+      call rccsd_exch_transpose(comm, ex, amps%t2own, work, st_t)
       call la%sync()
       dd%comm_seconds = dd%comm_seconds + tc%get_elapsed_time()
-      ! the ring forwards every segment but the one it receives last, that of rank + 1
-      dd%comm_bytes = dd%comm_bytes + 8_int64*(dd%ex%lay%diis_total() - &
-                                               dd%ex%lay%diis_len(mod(comm%rank() + 1, comm%size())))
-      if (st%has_error()) call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st%get_message())
-      call rccsd_diis_unpack(dd%no, dd%nv, dd%full, dd%unit, amps%t1, amps%t2)
+      ! the sub-slabs this rank sent in the transpose, and t1 where it was the root
+      no8 = dd%no
+      sent = 0
+      do r = 0, comm%size() - 1
+         if (r /= me) sent = sent + no8*no8*ex%lay%nb(r)*ex%lay%nb(me)
+      end do
+      dd%comm_bytes = dd%comm_bytes + 8_int64*sent
+      if (me == 0) dd%comm_bytes = dd%comm_bytes + 8_int64*nov*(comm%size() - 1)
+      if (st_s%has_error()) call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_s%get_message())
+      if (st_t%has_error()) call dd%status%set(ERROR_VALIDATION, "trc_rccsd_ddiis: "//st_t%get_message())
+      n = size(amps%t2own, kind=int64)
+      if (n > 0) call kernel_add_slab(n, work, amps%t2own)
    end subroutine rccsd_ddiis_next
+
+   subroutine kernel_add_slab(n, x, y)
+      !! y = y + x
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         y(t) = y(t) + x(t)
+      end do
+   end subroutine kernel_add_slab
 
    subroutine rccsd_ddiis_account(dd, stab)
       !! After the DIIS step of the table has closed: the seconds the DIIS spent in communication move from its row to the
