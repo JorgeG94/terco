@@ -84,7 +84,8 @@ EXEMPT = ("src/xc/functionals/",)
 # (`type(json_value), pointer`) and toml-f's (`type(toml_table)` /
 # `type(toml_array)`, pointer: how it hands back a sub-table or an array) are
 # allowed everywhere, by type.
-POINTER_ALLOWED = ("src/api/", "src/opt/trc_opt_capi.F90", "src/post_hf/ccsd/trc_rccsd_vvstore.F90")
+POINTER_ALLOWED = ("src/api/", "src/opt/trc_opt_capi.F90", "src/post_hf/ccsd/trc_rccsd_vvstore.F90",
+                   "src/post_hf/ccsd/trc_rccsd_t2store.F90")
 RE_POINTER_ATTR = re.compile(r"\bpointer\b", re.I)
 RE_POINTER_STMT = re.compile(r"^\s*pointer\b", re.I)
 RE_JSON_VALUE = re.compile(r"^\s*type\s*\(\s*(?:json_value|toml_table|toml_array)\s*\)", re.I)

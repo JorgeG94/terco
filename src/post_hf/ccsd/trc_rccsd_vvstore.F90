@@ -39,7 +39,7 @@ module trc_rccsd_vvstore
 
    public :: trc_rccsd_vvstore_t
    public :: rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, rccsd_vvstore_node_size
-   public :: rccsd_vvstore_host_available
+   public :: rccsd_vvstore_host_available, rccsd_vvstore_meminfo_available
    public :: rccsd_vvstore_elements, rccsd_vvstore_dims_ok
    public :: rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_columns, rccsd_vvstore_runs
    public :: rccsd_vvstore_pblock
@@ -182,7 +182,7 @@ contains
 
       x = -1.0_dp
       if (store%rank_ == 0) then
-         x = real(meminfo_available(), dp)
+         x = real(rccsd_vvstore_meminfo_available(), dp)
          if (present(cap)) then
             if (cap > 0) x = real(cap, dp)
          end if
@@ -191,8 +191,9 @@ contains
       bytes = nint(x, int64)
    end function rccsd_vvstore_host_available
 
-   function meminfo_available() result(bytes)
-      !! MemAvailable of /proc/meminfo in bytes, -1 when the file or the line is not there
+   function rccsd_vvstore_meminfo_available() result(bytes)
+      !! MemAvailable of /proc/meminfo in bytes, -1 when the file or the line is not there (the one reader: the (T) amplitude
+      !! store, trc_rccsd_t2store, calls it too)
       integer(int64) :: bytes
 
       character(len=128) :: line
@@ -212,7 +213,7 @@ contains
          end if
       end do
       close (unit)
-   end function meminfo_available
+   end function rccsd_vvstore_meminfo_available
 
    subroutine rccsd_vvstore_gather(store, nrow, row0, tile)
       !! tile(a + nv (r-1), P) = (vv|P) row a + nv (row0+r-2), r = 1..nrow, all P (`rccsd_vvtile_gather`)

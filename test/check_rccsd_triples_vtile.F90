@@ -14,6 +14,11 @@ module check_rccsd_triples_vtile_suite
    !!     the (triple, tile) energies: the tiles of width 2 are the sums of the tiles of width 1 that they hold
    !!   4 refusals: a negative tile, a slice size, a part outside the parts, a budget below the plan (the message names Y), amplitudes
    !!     of another size, a NaN amplitude, a stale scratch
+   !!   5 the STORE-FED occupied-driven route (t2 from the node's amplitude store, B' staged block by block, the (ov|ov) blocks
+   !!     from the factors) with `amps%t2` and `ints%ovov` POISONED (NaN) and no tvb or tvb2 allocated, against the resident
+   !!     route on the same inputs: slice caches of 4 and all, staged blocks of 1, 2 and the default orbitals, the i = j = k
+   !!     triples on and off, E(T) and every triple's energy to TOL_IJK_TILE and TOL_IJK_TRIPLE (bitwise or not is
+   !!     reported); the device bytes inside `rccsd_triples_ijk_plan_bytes`; `rccsd_triples_finish` with the route
    !! and, once, without a molecule:
    !!   - random symmetric integrals, o = 3, nv = 40: widths 1, 7 and 40 against the reference
    !!   - a device memory cap between the scratch of the vtile routine at width 1 and the ijk routine's: ijk refuses,
@@ -30,8 +35,11 @@ module check_rccsd_triples_vtile_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
-   use trc_rccsd_triples, only: rccsd_triples_reference
-   use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run
+   use trc_rccsd_triples, only: rccsd_triples_reference, trc_rccsd_triples_options_t, rccsd_triples_finish, &
+                                RCCSD_TRIPLES_DEVICE_IJK
+   use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run, rccsd_triples_ijk_run_scratch, &
+                                    rccsd_triples_ijk_plan_bytes
+   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_scratch_t, trc_rccsd_triples_vtile_stats_t, &
                                       rccsd_triples_vtile_run, rccsd_triples_vtile_run_scratch, rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_tile_deal, &
                                       rccsd_triples_vtile_canonical, rccsd_triples_vtile_streamed
@@ -46,7 +54,7 @@ module check_rccsd_triples_vtile_suite
    private
    public :: collect_check_rccsd_triples_vtile, close_comm
 
-   integer, parameter :: NCASE = 4
+   integer, parameter :: NCASE = 5
    integer, parameter :: NWIDTH = 6
    real(dp), parameter :: TOL_PYSCF_FIXED = 1.0e-13_dp  !! as check_rccsd_triples
    real(dp), parameter :: TOL_PYSCF_CONV = 3.0e-12_dp   !! as check_rccsd_triples
@@ -74,6 +82,8 @@ contains
                   new_unittest("h2o2: converged and t1 = 0 vs pyscf", h2), &
                   new_unittest("h2o2: groups, i = j = k triples and the tile energies", h3), &
                   new_unittest("h2o2: refusals", h4), &
+                  new_unittest("water: ijk store-fed route equals the resident one, t2 and (ov|ov) poisoned", w5), &
+                  new_unittest("h2o2: ijk store-fed route equals the resident one, t2 and (ov|ov) poisoned", h5), &
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
                   new_unittest("tiles dealt to parts: the sum of the parts is the one-part E(T), bitwise", parts_deal), &
                   new_unittest("device memory cap between vtile and ijk", memory_cap), &
@@ -116,6 +126,15 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, 4, 2)
    end subroutine h4
+
+   subroutine w5(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 1)
+   end subroutine w5
+   subroutine h5(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 5, 2)
+   end subroutine h5
 
    subroutine run_case(error, ic, im)
       type(error_type), allocatable, intent(out) :: error
@@ -253,6 +272,7 @@ contains
       call converged_case(im, state, no_t1, e_py_conv, e_py_no_t1)
       call group_case(im, state%ints, fixed)
       call refusal_case(im, state%ints, fixed)
+      call ijk_store_cases(im, state, fixed)
       call no_t1%release()
       call fixed%release()
       call state%release()
@@ -261,6 +281,122 @@ contains
       call aux%release()
       call bas%release()
    end subroutine compute_molecule
+
+   subroutine ijk_store_cases(im, state, fixed)
+      !! Case 5: the store-fed route against the resident one. The inputs it must not read are poisoned: the amplitudes given
+      !! to it have a NaN t2 and `ints%ovov` is NaN (and put on the device) while it runs; no tvb or tvb2 is allocated. A
+      !! stray read of t2 or of (ov|ov) turns E(T) into NaN.
+      integer, intent(in) :: im
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_rccsd_amps_t), intent(in) :: fixed
+
+      integer, parameter :: NSTAGE = 3, NSLOT = 2
+      type(trc_rccsd_triples_dev_options_t) :: dres, dfed
+      type(trc_rccsd_triples_ijk_scratch_t) :: ts
+      type(trc_rccsd_triples_options_t) :: topts
+      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_amps_t) :: poisoned
+      type(trc_linalg_t) :: la
+      type(error_t) :: status
+      type(comm_t) :: comm
+      real(dp), allocatable :: ovov_keep(:, :, :, :), e_res(:), e_fed(:)
+      real(dp) :: e_one_res, e_one_fed, worst_e, worst_t, e_fin, e_fin_res
+      integer(int64) :: slice, unit, plan, nonbit
+      integer :: id, isl, ist, no, nv, nblocks_seen
+      logical :: ok, bitwise, fine, filled, allocs, plan_ok
+      character(len=:), allocatable :: text, reason_text
+      character(len=300) :: reason
+
+      no = state%ints%no
+      nv = state%ints%nv
+      comm = ensure_comm()
+      slice = 8_int64*nv*nv*(nv + no)
+      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv)
+      call rccsd_t2store_open(store, comm, no, nv, reason)
+      ok = len_trim(reason) == 0
+      call rccsd_t2store_fill_from_whole(store, fixed%t2, filled)
+      ok = ok .and. filled
+      call poisoned%init(no, nv)
+      poisoned%t1 = fixed%t1
+      poisoned%t2 = ieee_nan()
+      call poisoned%push()
+      allocate (ovov_keep(no, nv, no, nv))
+      ovov_keep = state%ints%ovov
+      state%ints%ovov = ieee_nan()
+      !$acc update device(state%ints%ovov)
+      call la%init(1)
+      text = trim(MOL_LABEL(im))//": ijk store-fed, t2 and (ov|ov) poisoned:"
+      worst_e = 0.0_dp
+      worst_t = 0.0_dp
+      bitwise = .true.
+      allocs = .true.
+      plan_ok = .true.
+      nonbit = 0
+      do id = 1, 2
+         dres%diagonal_triples = id == 2
+         dfed = dres
+         dfed%store_fed = .true.
+         do isl = 1, NSLOT
+            dres%slice_bytes = merge(4_int64, 2_int64*no, isl == 1)*slice
+            dfed%slice_bytes = dres%slice_bytes
+            ! the resident reference needs the good ovov: restore it for that run only
+            state%ints%ovov = ovov_keep
+            !$acc update device(state%ints%ovov)
+            call ts%init(state%ints, dres)
+            if (ts%status%has_error()) error stop "check_rccsd_triples: "//ts%status%get_message()
+            call rccsd_triples_ijk_run_scratch(state%ints, fixed, ts, la, e_one_res, status, e_res)
+            if (status%has_error()) error stop "check_rccsd_triples: "//status%get_message()
+            call ts%release()
+            state%ints%ovov = ieee_nan()
+            !$acc update device(state%ints%ovov)
+            do ist = 1, NSTAGE
+               dfed%stage_bytes = merge(1_int64, merge(4_int64*unit, 0_int64, ist == 2), ist == 1)
+               call ts%init(state%ints, dfed)
+               if (ts%status%has_error()) error stop "check_rccsd_triples: "//ts%status%get_message()
+               allocs = allocs .and. .not. allocated(ts%tvb) .and. .not. allocated(ts%tvb2) .and. ts%fed
+               plan = rccsd_triples_ijk_plan_bytes(no, nv, state%ints%naux, ts%ncap, ts%nslot, ts%nstage)
+               plan_ok = plan_ok .and. ts%bytes <= plan .and. ts%bytes > 0
+               call rccsd_triples_ijk_run_scratch(state%ints, poisoned, ts, la, e_one_fed, status, e_fed, store)
+               if (status%has_error()) error stop "check_rccsd_triples: "//status%get_message()
+               nblocks_seen = ts%nstage
+               allocs = allocs .and. ts%store_bytes > 0 .and. .not. ts%store_failed
+               call ts%release()
+               worst_e = max(worst_e, abs(e_one_fed - e_one_res))
+               worst_t = max(worst_t, maxval(abs(e_fed - e_res)))
+               bitwise = bitwise .and. e_one_fed == e_one_res .and. all(e_fed == e_res)
+               if (.not. (abs(e_one_fed) < huge(1.0_dp))) allocs = .false.
+            end do
+         end do
+      end do
+      ! `rccsd_triples_finish` with the route, over this one rank, against the same finish with the resident arrays
+      state%ints%ovov = ovov_keep
+      !$acc update device(state%ints%ovov)
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      topts%comm = comm
+      topts%has_comm = .true.
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      if (status%has_error()) error stop "check_rccsd_triples: "//status%get_message()
+      e_fin_res = state%result%e_t
+      topts%device%store_fed = .true.
+      topts%device%stage_bytes = 4_int64*unit
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      if (status%has_error()) error stop "check_rccsd_triples: "//status%get_message()
+      e_fin = state%result%e_t
+      fine = abs(e_fin - e_fin_res) < TOL_IJK_TILE .and. state%result%t2_store_bytes == 8_int64*no*no*nv*nv
+      call la%release()
+      call poisoned%release()
+      call rccsd_t2store_close(store)
+      ok = ok .and. allocs .and. plan_ok .and. worst_e < TOL_IJK_TILE .and. worst_t < TOL_IJK_TRIPLE .and. fine
+      call record(im, 5, ok, text//" slices 4 and "//to_string(2*no)//", staged blocks of 1, 2 and the default ("// &
+                  to_string(nblocks_seen)//" orbitals), diagonal off and on: |E(T) - resident| "// &
+                  to_string(worst_e, "es9.2")//", worst triple "//to_string(worst_t, "es9.2")//", bitwise "// &
+                  merge("yes", "no ", bitwise)//"; no tvb, tvb2 and bytes within the plan: "// &
+                  merge("yes", "no ", allocs .and. plan_ok)//"; finish with the route |difference| "// &
+                  to_string(abs(e_fin - e_fin_res), "es9.2"))
+   end subroutine ijk_store_cases
 
    subroutine width_case(im, ints, fixed, e_py)
       !! Case 1

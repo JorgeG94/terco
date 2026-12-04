@@ -163,6 +163,31 @@ else()
   set_tests_properties(terco/rccsd_vvstore_mpi PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR} TIMEOUT 120)
 endif()
 
+# The node-shared store of the converged RI-CCSD amplitudes (src/post_hf/ccsd/trc_rccsd_t2store.F90): fake nodes made of
+# ranks of one real node, both fills (from the whole t2 and from slabs, exchanged between nodes) against a reference t2
+# bit for bit on every rank, the guard, the agreed refusals (the program's own header). TERCO_T2STORE_BENCH=1 adds the
+# window-to-device timing. A GPU build registers np 1 and 2 (one rank per device), a host build np 1 to 4.
+add_executable(rccsd_t2store_mpi rccsd_t2store_mpi.F90)
+target_compile_definitions(rccsd_t2store_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_t2store_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_t2store_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_t2store_nps 1 2)
+  else()
+    set(_rccsd_t2store_nps 1 2 3 4)
+  endif()
+  foreach(np ${_rccsd_t2store_nps})
+    add_test(NAME terco/rccsd_t2store_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_t2store_mpi>)
+    set_tests_properties(terco/rccsd_t2store_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                   TIMEOUT 120)
+  endforeach()
+else()
+  add_test(NAME terco/rccsd_t2store_mpi COMMAND rccsd_t2store_mpi)
+  set_tests_properties(terco/rccsd_t2store_mpi PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR} TIMEOUT 120)
+endif()
+
 # The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
 add_executable(demo_makefp demo_makefp.F90)
 target_compile_definitions(demo_makefp PRIVATE ${TERCO_TEST_DEFS})

@@ -145,6 +145,27 @@
 ! vt 3 nv T, row sums nv^2 T, column sums nv T, bo nv naux, plus T energies and 7 T integers. At no = 20, nv = 265,
 ! naux = 705, S = 40, T = 4: 484 MB + 6401 MB + 1787 MB + 7 MB + 3 MB + 1.5 MB = 8685 MB (logged as the device scratch).
 !
+! STORE-FED ROUTE (`opts%store_fed`, with the open amplitude store of trc_rccsd_t2store passed to the run; internal). None
+! of tvb, tvb2, `amps%t2` and `ints%ovov` is on the device: what the triples need is read per block from the node's host
+! copy of t2 and from the factors. Three things used them:
+!   - B'. tvb(f,w,a,b) = t2(b,a,w,f) (rows nv + m: -ooov(a,m,b,w)) and tvb2(f,w,a,b) = tvb(f,w,b,a) = t2(a,b,w,f) are, in
+!     their t2 rows, the TRANSPOSE (w,f) -> (f,w) of the pair block t2(o3,o2,:,:) that the store holds contiguous, with
+!     (o3,o2) = (b,a) for tvb and (a,b) for tvb2. For a block triple (IB,JB,KB), cut to `nstage` orbitals, the six arrays the
+!     products read are staged: tvb(K,J) tvb(K,I) tvb(I,J) tvb(J,I) tvb2(K,J) tvb2(K,I) (first index fastest, so a run of
+!     consecutive k is contiguous as before). `stage_block` reads their pair blocks from the store into one host array,
+!     sends it to the device (`update device`) and `kernel_build_sb` transposes and appends the ooov rows there.
+!     `nstage` (so the block size of the loop, min(that of the slice cache, nstage)) is the largest B with the six arrays
+!     and their raw blocks, 48 B^2 (nv^2 + (nv + no) nv) bytes, within `stage_bytes` (2 GiB by default).
+!   - the t2 columns of a slice, A'((x,y), nv+m) = t2(m,o,y,x): the pairs (m,o) of one o are consecutive columns of the
+!     store, so `stage_orbital` reads t2(:,o,:,:) as one run and `kernel_gather_slice_t2s` builds the columns from it.
+!   - V: ovov(i,p,j,q) = sum_P b_ov(i,p;P) b_ov(j,q;P) is one GEMM of the gathered rows of two orbitals (`fed_vm`), three
+!     per triple: 2 nv^2 naux flops each against 12 nv^3 (nv + no) for the products of the triple. These rows differ from
+!     the dense block's by the order of the sum over P: E(T) agrees with the resident route to round-off, not bitwise
+!     (tested; per-triple differences are 5e-20 in the tests).
+! The loads are logged per run (bytes read from the store, seconds of host gather and `update device`, apart from the compute
+! stages). `rccsd_triples_ijk_plan_bytes` is the scratch's device bytes (the same again as host mirrors). Over ranks each
+! rank reads its own node's window.
+!
 ! RESIDENCY, as trc_rccsd_triples_dev: `ints` and `amps` must be current on the device; the scratch maps its own
 ! arrays (`enter data create` in `init`, `exit data delete` in `release`) and records `ints%stamp`.
 !
@@ -164,15 +185,18 @@ module trc_rccsd_triples_ijk
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
+   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_get_pair, rccsd_t2store_get_orbital
    implicit none
    private
 
-   public :: trc_rccsd_triples_ijk_scratch_t
+   public :: trc_rccsd_triples_ijk_scratch_t, trc_rccsd_triples_ijk_report_t
    public :: rccsd_triples_ijk_run, rccsd_triples_ijk_run_scratch
    public :: rccsd_triples_ijk_pair_owners, rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index
-   public :: rccsd_triples_ijk_triple_bytes
+   public :: rccsd_triples_ijk_triple_bytes, rccsd_triples_ijk_plan_bytes
 
+   integer, parameter :: NSTAGED = 6  !! staged B' arrays of the store-fed route (module header)
    integer(int64), parameter :: DEFAULT_BUDGET = 2147483648_int64  !! bytes of the Q tile when `budget_bytes` is 0
+   integer(int64), parameter :: DEFAULT_STAGE_BYTES = 2147483648_int64  !! bytes of the staged B' blocks when `stage_bytes` is 0
    integer(int64), parameter :: DEFAULT_SLICE_BYTES = 17179869184_int64
    !! bytes of cached slices when `slice_bytes` is 0 on the host, or when the free device memory is unknown (header)
    real(dp), parameter :: SLICE_FREE_FRACTION = 0.8_dp
@@ -181,6 +205,12 @@ module trc_rccsd_triples_ijk
    integer(int64), parameter :: SLICE_RESERVE = 2147483648_int64
    !! the least device memory left free when the slice cache is sized from free memory (the floor of the 20% margin
    !! on small devices)
+
+   type :: trc_rccsd_triples_ijk_report_t
+      !! What `rccsd_triples_ijk_run` reports besides the energy
+      real(dp) :: seconds = 0.0_dp  !! device wall seconds of the whole call
+      real(dp) :: flops = 0.0_dp    !! the GEMM flops this call counted (wide and per-array, as the verbose table)
+   end type trc_rccsd_triples_ijk_report_t
 
    type :: trc_rccsd_triples_ijk_scratch_t
       !! The device arrays of one occupied-driven (T) and the plan they were sized for, see the module header
@@ -224,6 +254,19 @@ module trc_rccsd_triples_ijk
       integer, allocatable :: amap(:, :)
       !! per triple of the tile: for U1..U3 the array that holds it, then 1 (0 for a skipped i = j = k triple), 4 x ncap
       logical :: diagonal = .false.      !! compute the i = j = k triples (`diagonal_triples`)
+      logical :: fed = .false.           !! STORE-FED route (module header): no tvb, tvb2, `amps%t2` or `ints%ovov` on the device
+      integer :: nstage = 0              !! store-fed: orbitals per block of staged B' (the loop's blocks are cut to it)
+      integer :: sfirst(2, NSTAGED) = 0  !! store-fed: first row and column orbital of each staged array, this block triple
+      integer :: snum(2, NSTAGED) = 0    !! store-fed: their counts
+      integer(int64) :: store_bytes = 0  !! store-fed: bytes read from the store in the last run
+      real(dp) :: seconds_stage = 0.0_dp  !! store-fed: seconds of host gather and `update device` in the last run
+      logical :: store_failed = .false.  !! store-fed: a read of the store was refused (the run is then a refusal)
+      real(dp), allocatable :: rawh(:)   !! store-fed: six staged sets of pair blocks t2(o3, o2, :, :), (nv^2, nstage, nstage, 6)
+      real(dp), allocatable :: sb(:)     !! store-fed: the six B' arrays built from them and ooov, (nv + no, nv, nstage, nstage, 6)
+      real(dp), allocatable :: rawo(:)   !! store-fed: t2(:, o, :, :) of one orbital for the slice being built, (nv^2, no)
+      real(dp), allocatable :: bi(:)     !! store-fed: b_ov rows of the first, second and third orbital of a triple, (nv, naux) each
+      real(dp), allocatable :: bj(:)
+      real(dp), allocatable :: bk(:)
    contains
       procedure :: init => scratch_init
       procedure :: release => scratch_release
@@ -240,6 +283,33 @@ contains
       bytes = 24_int64*nv*nv*nv
    end function rccsd_triples_ijk_triple_bytes
 
+   pure function rccsd_triples_ijk_plan_bytes(no, nv, naux, ncap, nslot, nstage) result(bytes)
+      !! Device bytes of the scratch, which `init` maps (and the same bytes again as the host mirrors the arrays are allocated
+      !! with): `nslot` slices, a tile of `ncap` triples, and either the resident repacks tvb and tvb2 (`nstage` = 0) or, store-fed
+      !! (`nstage` > 0), the staged pair blocks and B' arrays of blocks of `nstage` orbitals (six of each), one orbital's t2 and
+      !! three rows of b_ov, instead of them
+      integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in) :: ncap
+      integer, intent(in) :: nslot, nstage
+      integer(int64) :: bytes
+
+      integer(int64) :: n, v, kk, v2, v3, b2
+
+      n = no
+      v = nv
+      kk = v + n
+      v2 = v*v
+      v3 = v2*v
+      b2 = int(nstage, int64)**2
+      bytes = 8_int64*(3_int64*v3*ncap + v*naux + v2*ncap + 3_int64*v2*ncap + 4_int64*v*ncap + ncap) + 28_int64*ncap + &
+              8_int64*int(nslot, int64)*v2*kk
+      if (nstage == 0) then
+         bytes = bytes + 8_int64*2_int64*kk*v*n*n
+      else
+         bytes = bytes + 8_int64*(6_int64*b2*(v2 + kk*v) + v2*n + 3_int64*v*naux)
+      end if
+   end function rccsd_triples_ijk_plan_bytes
+
    subroutine scratch_init(this, ints, opts)
       !! ---------------------------------------------------------------------
       !! the scratch
@@ -249,13 +319,14 @@ contains
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
 
-      integer(int64) :: no, nv, nv3, budget, per_triple, slice, other
+      integer(int64) :: no, nv, nv3, budget, per_triple, slice, other, stage
       integer :: ierr
 
       call this%release()
       call this%status%clear()
       if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. .not. allocated(ints%ooov) .or. &
-          .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v)) then
+          .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v) .or. &
+          (.not. opts%store_fed .and. .not. allocated(ints%ovov))) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: the integral blocks are empty (no successful build)")
          return
       end if
@@ -304,14 +375,22 @@ contains
       end if
       ! every device byte of the plan but the slices (module header, DEVICE MEMORY); the slice cache takes what is left
       slice = 8_int64*nv*nv*(nv + no)
-      other = 8_int64*(2*(nv + no)*nv*no*no + 3_int64*nv3*this%ncap + nv*ints%naux + nv*nv*this%ncap + &
-                       3*nv*nv*this%ncap + 4*nv*this%ncap + this%ncap) + 28_int64*this%ncap
+      this%fed = opts%store_fed
+      this%nstage = 0
+      if (this%fed) then
+         ! blocks of B orbitals: six staged pair-block sets (nv^2 each) and six B' arrays ((nv + no) nv each) of B^2 columns
+         stage = opts%stage_bytes
+         if (stage <= 0) stage = DEFAULT_STAGE_BYTES
+         this%nstage = int(max(1_int64, min(no, int(sqrt(real(stage, dp)/real(48_int64*(nv*nv + (nv + no)*nv), dp)), int64))))
+      end if
+      other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, this%nstage)
       this%nslot = int(min(max(slice_cache_bytes(opts%slice_bytes, other)/slice, 4_int64), 2*no))
       if (this%nslot >= 2*no) then
          this%nblock = this%no
       else
          this%nblock = max(1, this%nslot/4)
       end if
+      if (this%fed) this%nblock = min(this%nblock, this%nstage)
       if (.not. device_memory_fits(this%status, "trc_rccsd_triples_ijk: the (T) scratch (o "//to_string(ints%no)//", v "// &
                             to_string(ints%nv)//", "//to_string(this%nslot)//" slices, "//to_string(this%ncap)// &
                             " triples a tile)", other + this%nslot*slice, &
@@ -319,8 +398,18 @@ contains
          call scratch_free(this)
          return
       end if
-      allocate (this%tvb((nv + no)*nv*no*no), stat=ierr)
-      if (ierr == 0) allocate (this%tvb2((nv + no)*nv*no*no), stat=ierr)
+      ierr = 0
+      if (this%fed) then
+         allocate (this%rawh(nv*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
+         if (ierr == 0) allocate (this%sb((nv + no)*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
+         if (ierr == 0) allocate (this%rawo(nv*nv*no), stat=ierr)
+         if (ierr == 0) allocate (this%bi(nv*ints%naux), stat=ierr)
+         if (ierr == 0) allocate (this%bj(nv*ints%naux), stat=ierr)
+         if (ierr == 0) allocate (this%bk(nv*ints%naux), stat=ierr)
+      else
+         allocate (this%tvb((nv + no)*nv*no*no), stat=ierr)
+         if (ierr == 0) allocate (this%tvb2((nv + no)*nv*no*no), stat=ierr)
+      end if
       if (ierr == 0) allocate (this%gs(this%nslot*nv*nv*(nv + no)), stat=ierr)
       if (ierr == 0) allocate (this%bo(nv*ints%naux), stat=ierr)
       if (ierr == 0) allocate (this%orb_slot(2*no), stat=ierr)
@@ -346,8 +435,12 @@ contains
          call scratch_free(this)
          return
       end if
-      !$acc enter data create(this%tvb, this%tvb2, this%gs, this%q, this%part, this%vm, this%vt, this%col, this%etrip, this%trip, &
-      !$acc                   this%amap, this%bo)
+      !$acc enter data create(this%gs, this%q, this%part, this%vm, this%vt, this%col, this%etrip, this%trip, this%amap, this%bo)
+      if (this%fed) then
+         !$acc enter data create(this%rawh, this%sb, this%rawo, this%bi, this%bj, this%bk)
+      else
+         !$acc enter data create(this%tvb, this%tvb2)
+      end if
       this%stamp = ints%stamp
       this%bytes = other + this%nslot*slice
    end subroutine scratch_init
@@ -378,10 +471,21 @@ contains
       class(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: this
 
       if (this%stamp /= 0) then
-         !$acc exit data delete(this%tvb, this%tvb2, this%gs, this%q, this%part, this%vm, this%vt, this%col, &
-         !$acc                  this%etrip, this%trip, &
-         !$acc                  this%amap, this%bo)
+         !$acc exit data delete(this%gs, this%q, this%part, this%vm, this%vt, this%col, this%etrip, this%trip, this%amap, this%bo)
+         if (this%fed) then
+            !$acc exit data delete(this%rawh, this%sb, this%rawo, this%bi, this%bj, this%bk)
+         else
+            !$acc exit data delete(this%tvb, this%tvb2)
+         end if
       end if
+      if (allocated(this%rawh)) deallocate (this%rawh)
+      if (allocated(this%sb)) deallocate (this%sb)
+      if (allocated(this%rawo)) deallocate (this%rawo)
+      if (allocated(this%bi)) deallocate (this%bi)
+      if (allocated(this%bj)) deallocate (this%bj)
+      if (allocated(this%bk)) deallocate (this%bk)
+      this%fed = .false.
+      this%nstage = 0
       if (allocated(this%tvb)) deallocate (this%tvb)
       if (allocated(this%bo)) deallocate (this%bo)
       if (allocated(this%tvb2)) deallocate (this%tvb2)
@@ -417,7 +521,7 @@ contains
       call scratch_free(this)
    end subroutine scratch_release
 
-   subroutine rccsd_triples_ijk_run(ints, amps, e_t, status, opts, seconds, triple_energies, flops)
+   subroutine rccsd_triples_ijk_run(ints, amps, e_t, status, opts, report, triple_energies, store)
       !! ---------------------------------------------------------------------
       !! the entry points
       !! ---------------------------------------------------------------------
@@ -433,9 +537,9 @@ contains
       real(dp), intent(out) :: e_t
       type(error_t), intent(out) :: status
       type(trc_rccsd_triples_dev_options_t), intent(in), optional :: opts
-      real(dp), intent(out), optional :: seconds  !! device wall seconds of the whole call
+      type(trc_rccsd_triples_ijk_report_t), intent(out), optional :: report  !! seconds and flops of the call
       real(dp), intent(out), allocatable, optional :: triple_energies(:)
-      real(dp), intent(out), optional :: flops  !! the GEMM flops this call counted (wide and per-array, as the verbose table)
+      type(trc_rccsd_t2store_t), intent(in), optional :: store  !! the open amplitude store, read when `opts%store_fed` (header)
 
       type(trc_rccsd_triples_dev_options_t) :: o
       type(trc_rccsd_triples_ijk_scratch_t) :: ts
@@ -443,8 +547,6 @@ contains
       type(trc_linalg_t) :: la
 
       e_t = 0.0_dp
-      if (present(seconds)) seconds = 0.0_dp
-      if (present(flops)) flops = 0.0_dp
       if (present(opts)) o = opts
       call la%init(1)
       call clock%start()
@@ -452,17 +554,19 @@ contains
       if (ts%status%has_error()) then
          call status%set(ERROR_VALIDATION, ts%status%get_message())
       else
-         call rccsd_triples_ijk_run_scratch(ints, amps, ts, la, e_t, status, triple_energies)
+         call rccsd_triples_ijk_run_scratch(ints, amps, ts, la, e_t, status, triple_energies, store)
          call la%sync()
-         if (present(seconds)) seconds = clock%get_elapsed_time()
-         if (present(flops)) flops = ts%flops_wide + ts%flops_per
+         if (present(report)) then
+            report%seconds = clock%get_elapsed_time()
+            report%flops = ts%flops_wide + ts%flops_per
+         end if
          if (o%verbose .and. .not. status%has_error()) call log_summary(ints, ts, e_t, clock%get_elapsed_time())
       end if
       call ts%release()
       call la%release()
    end subroutine rccsd_triples_ijk_run
 
-   subroutine rccsd_triples_ijk_run_scratch(ints, amps, ts, la, e_t, status, triple_energies)
+   subroutine rccsd_triples_ijk_run_scratch(ints, amps, ts, la, e_t, status, triple_energies, store)
       !! One (T) with a scratch that `ts%init` planned for these integrals; see `rccsd_triples_ijk_run`
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
@@ -471,6 +575,7 @@ contains
       real(dp), intent(out) :: e_t
       type(error_t), intent(out) :: status
       real(dp), intent(out), allocatable, optional :: triple_energies(:)
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
 
       character(len=:), allocatable :: why
       type(timer_type) :: clock
@@ -481,7 +586,7 @@ contains
       logical :: cached
 
       e_t = 0.0_dp
-      why = inputs_refusal(ints, amps, ts)
+      why = inputs_refusal(ints, amps, ts, store)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: "//why)
          return
@@ -494,6 +599,9 @@ contains
       ts%seconds_per = 0.0_dp
       ts%seconds_energy = 0.0_dp
       ts%seconds_gather = 0.0_dp
+      ts%seconds_stage = 0.0_dp
+      ts%store_bytes = 0
+      ts%store_failed = .false.
       ts%flops_wide = 0.0_dp
       ts%flops_per = 0.0_dp
       ts%ntiles = 0
@@ -503,8 +611,10 @@ contains
       ts%ncomputed = 0
       call la%sync()
       call clock%start()
-      call kernel_pack_tvb(ts%no, ts%nv, amps%t2, ints%ooov, ts%tvb)
-      call kernel_pack_tvb2(ts%no, ts%nv, ts%tvb, ts%tvb2)
+      if (.not. ts%fed) then
+         call kernel_pack_tvb(ts%no, ts%nv, amps%t2, ints%ooov, ts%tvb)
+         call kernel_pack_tvb2(ts%no, ts%nv, ts%tvb, ts%tvb2)
+      end if
       call la%sync()
       ts%seconds_gather = ts%seconds_gather + clock%get_elapsed_time()
       ! The cache starts empty on every call: the amplitudes or integrals may have changed since the last.
@@ -521,7 +631,8 @@ contains
             do kb = 1, jb
                if (.not. block_owned(ts, ib, jb, kb)) cycle   ! no slice is built for another part's block triple
                ! every slice the block triple reads is cached before its first tile, and none is evicted until its end
-               call pin_block(ints, amps, ts, la, ib, jb, kb, cached)
+               call pin_block(ints, amps, ts, la, [ib, jb, kb], cached, store)
+               if (cached .and. ts%fed) call stage_block(ints, ts, la, ib, jb, kb, store)
                if (.not. cached) then
                   call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: the slice cache cannot hold the "// &
                                   "slices of a block triple ("//to_string(ts%nslot)//" slots, blocks of "// &
@@ -555,6 +666,10 @@ contains
             end do
          end do
       end do
+      if (ts%store_failed) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: a read of the amplitude store was refused")
+         return
+      end if
       ! Added in triple order (i, then j, then k fastest) with the multiplicity of the ordered triples each one stands for.
       e_sum = 0.0_dp
       n = 0
@@ -581,19 +696,21 @@ contains
       end if
    end subroutine rccsd_triples_ijk_run_scratch
 
-   function inputs_refusal(ints, amps, ts) result(why)
-      !! Empty when the inputs can be used with the scratch, else the reason
+   function inputs_refusal(ints, amps, ts, store) result(why)
+      !! Empty when the inputs can be used with the scratch, else the reason. Store-fed, `amps%t2` and `ints%ovov` are not
+      !! looked at (they may be absent or poisoned) and the open store must have the sizes of the integrals
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_ijk_scratch_t), intent(in) :: ts
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
       character(len=:), allocatable :: why
 
       why = ""
       if (ts%stamp == 0 .or. .not. allocated(ts%q)) then
          why = "the scratch is not initialised"
       else if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. allocated(ints%b_vv) .or. &
-               .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. &
-               .not. allocated(ints%eps_v)) then
+               .not. allocated(ints%ooov) .or. .not. allocated(ints%eps_o) .or. &
+               .not. allocated(ints%eps_v) .or. (.not. ts%fed .and. .not. allocated(ints%ovov))) then
          why = "the integral blocks are empty (no successful build)"
       else if (.not. ints%vv_mapped) then
          why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
@@ -601,18 +718,32 @@ contains
          why = "the scratch was planned for an earlier build of the integrals (stale stamp): init it again"
       else if (ts%no /= ints%no .or. ts%nv /= ints%nv) then
          why = "the scratch has the sizes of other integrals"
-      else if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2)) then
+      else if (.not. allocated(amps%t1) .or. (.not. ts%fed .and. .not. allocated(amps%t2))) then
          why = "the amplitudes are not allocated"
       else if (amps%no /= ints%no .or. amps%nv /= ints%nv) then
          why = "the amplitudes are of another size than the integrals"
-      else if (any(shape(amps%t1) /= [ints%no, ints%nv]) .or. any(shape(amps%t2) /= [ints%no, ints%no, ints%nv, ints%nv])) then
+      else if (any(shape(amps%t1) /= [ints%no, ints%nv])) then
          why = "the amplitude arrays do not have the shape (no, nv) and (no, no, nv, nv)"
-      else if (any(shape(ints%b_ov) /= [ints%no*ints%nv, ints%naux]) .or. &
-               any(shape(ints%b_vv) /= [ints%nv*ints%nv, ints%naux]) .or. &
-               any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv]) .or. &
-               any(shape(ints%ovov) /= [ints%no, ints%nv, ints%no, ints%nv]) .or. &
-               size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then
-         why = "the integral blocks do not have the shapes of (no, nv)"
+      else if (.not. ts%fed) then
+         if (any(shape(amps%t2) /= [ints%no, ints%no, ints%nv, ints%nv])) then
+            why = "the amplitude arrays do not have the shape (no, nv) and (no, no, nv, nv)"
+         else if (any(shape(ints%ovov) /= [ints%no, ints%nv, ints%no, ints%nv])) then
+            why = "the integral blocks do not have the shapes of (no, nv)"
+         end if
+      else if (.not. present(store)) then
+         why = "the store-fed route needs the amplitude store"
+      else if (.not. store%is_open()) then
+         why = "the amplitude store is not open"
+      else if (store%no /= ints%no .or. store%nv /= ints%nv) then
+         why = "the amplitude store has the sizes of other amplitudes"
+      end if
+      if (len(why) == 0) then
+         if (any(shape(ints%b_ov) /= [ints%no*ints%nv, ints%naux]) .or. &
+             any(shape(ints%b_vv) /= [ints%nv*ints%nv, ints%naux]) .or. &
+             any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv]) .or. &
+             size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then
+            why = "the integral blocks do not have the shapes of (no, nv)"
+         end if
       end if
       if (len(why) > 0) why = trim(why)//" ("//to_string(ints%no)//" occupied, "//to_string(ints%nv)//" virtual)"
    end function inputs_refusal
@@ -658,13 +789,23 @@ contains
       sc = ts%orb_slot(j + no)
       call la%sync()
       call clock%start()
-      ! U1 = T(i,j,k) nat [A'(i), tvb(j,k)] + T(j,i,k) swp [A2'(j), tvb(i,k)], k = k0..kb: B' columns from tvb2
-      call wide_gemm(ts, la, 1, 1, sa, kb - k0 + 1, 0.0_dp, ts%tvb2(tvb2_pos(ts, k0, j)))
-      call wide_gemm(ts, la, 1, 1, sc, kb - k0 + 1, 1.0_dp, ts%tvb2(tvb2_pos(ts, k0, i)))
-      ! U2 nat T(i,k,j) [A'(i), tvb(k,j)], k = k0..k2
-      if (k2 >= k0) call wide_gemm(ts, la, 2, 1, sa, k2 - k0 + 1, 0.0_dp, ts%tvb(tvb2_pos(ts, k0, j)))
-      ! U3 nat T(j,k,i) [A'(j), tvb(k,i)], k = k0..kb, unless U3 = U2 (i = j)
-      if (i /= j) call wide_gemm(ts, la, 3, 1, sb, kb - k0 + 1, 0.0_dp, ts%tvb(tvb2_pos(ts, k0, i)))
+      ! U1 = T(i,j,k) nat [A'(i), tvb(j,k)] + T(j,i,k) swp [A2'(j), tvb(i,k)], k = k0..kb: B' columns from tvb2. The store-fed
+      ! route has them in the staged arrays: 5 = tvb2(k,j), 6 = tvb2(k,i), 1 = tvb(k,j), 2 = tvb(k,i), 3 = tvb(i,j), 4 = tvb(j,i)
+      if (ts%fed) then
+         call wide_gemm(ts, la, 1, 1, sa, kb - k0 + 1, 0.0_dp, ts%sb(sb_pos(ts, 5, k0, j)))
+         call wide_gemm(ts, la, 1, 1, sc, kb - k0 + 1, 1.0_dp, ts%sb(sb_pos(ts, 6, k0, i)))
+         ! U2 nat T(i,k,j) [A'(i), tvb(k,j)], k = k0..k2
+         if (k2 >= k0) call wide_gemm(ts, la, 2, 1, sa, k2 - k0 + 1, 0.0_dp, ts%sb(sb_pos(ts, 1, k0, j)))
+         ! U3 nat T(j,k,i) [A'(j), tvb(k,i)], k = k0..kb, unless U3 = U2 (i = j)
+         if (i /= j) call wide_gemm(ts, la, 3, 1, sb, kb - k0 + 1, 0.0_dp, ts%sb(sb_pos(ts, 2, k0, i)))
+      else
+         call wide_gemm(ts, la, 1, 1, sa, kb - k0 + 1, 0.0_dp, ts%tvb2(tvb2_pos(ts, k0, j)))
+         call wide_gemm(ts, la, 1, 1, sc, kb - k0 + 1, 1.0_dp, ts%tvb2(tvb2_pos(ts, k0, i)))
+         ! U2 nat T(i,k,j) [A'(i), tvb(k,j)], k = k0..k2
+         if (k2 >= k0) call wide_gemm(ts, la, 2, 1, sa, k2 - k0 + 1, 0.0_dp, ts%tvb(tvb2_pos(ts, k0, j)))
+         ! U3 nat T(j,k,i) [A'(j), tvb(k,i)], k = k0..kb, unless U3 = U2 (i = j)
+         if (i /= j) call wide_gemm(ts, la, 3, 1, sb, kb - k0 + 1, 0.0_dp, ts%tvb(tvb2_pos(ts, k0, i)))
+      end if
       call la%sync()
       ts%seconds_wide = ts%seconds_wide + clock%get_elapsed_time()
       ts%flops_wide = ts%flops_wide + 2.0_dp*v*v*v*kk*(2*(kb - k0 + 1) + max(k2 - k0 + 1, 0) + &
@@ -675,9 +816,21 @@ contains
          k = k0 + s - 1
          sk = ts%orb_slot(k + no)
          ! U2 += T(k,i,j) swp [A2'(k), tvb(i,j)]
-         if (k <= k2) call wide_gemm(ts, la, 2, s, sk, 1, 1.0_dp, ts%tvb(tvb2_pos(ts, i, j)))
+         if (k <= k2) then
+            if (ts%fed) then
+               call wide_gemm(ts, la, 2, s, sk, 1, 1.0_dp, ts%sb(sb_pos(ts, 3, i, j)))
+            else
+               call wide_gemm(ts, la, 2, s, sk, 1, 1.0_dp, ts%tvb(tvb2_pos(ts, i, j)))
+            end if
+         end if
          ! U3 += T(k,j,i) swp [A2'(k), tvb(j,i)]
-         if (i /= j) call wide_gemm(ts, la, 3, s, sk, 1, 1.0_dp, ts%tvb(tvb2_pos(ts, j, i)))
+         if (i /= j) then
+            if (ts%fed) then
+               call wide_gemm(ts, la, 3, s, sk, 1, 1.0_dp, ts%sb(sb_pos(ts, 4, j, i)))
+            else
+               call wide_gemm(ts, la, 3, s, sk, 1, 1.0_dp, ts%tvb(tvb2_pos(ts, j, i)))
+            end if
+         end if
          ts%flops_per = ts%flops_per + 2.0_dp*v*v*v*kk*(merge(1, 0, k <= k2) + merge(1, 0, i /= j))
       end do
       call la%sync()
@@ -692,6 +845,18 @@ contains
 
       pos = 1_int64 + int(ts%nv + ts%no, int64)*ts%nv*((a - 1) + int(ts%no, int64)*(b - 1))
    end function tvb2_pos
+
+   pure function sb_pos(ts, c, a, b) result(pos)
+      !! Position of the column block (:, :, a, b) in the staged array c (1..6) of the block triple: the orbitals a and b
+      !! start at `sfirst(:, c)`, a fastest, so a run of consecutive a is contiguous, as in tvb and tvb2
+      type(trc_rccsd_triples_ijk_scratch_t), intent(in) :: ts
+      integer, intent(in) :: c, a, b
+      integer(int64) :: pos
+
+      pos = 1_int64 + int(ts%nv + ts%no, int64)*ts%nv* &
+            (int(a - ts%sfirst(1, c), int64) + int(ts%nstage, int64)*(int(b - ts%sfirst(2, c), int64) + &
+                                                                       int(ts%nstage, int64)*(c - 1)))
+   end function sb_pos
 
    subroutine wide_gemm(ts, la, u, s0, slot1, nk, beta, bt)
       !! Frame u of the tile's triples s0..s0+nk-1 (consecutive in storage) += A B, A the slot, B the nk column blocks
@@ -714,7 +879,7 @@ contains
       call la%gemm("N", "N", nv2, nv*nk, kk, 1.0_dp, ts%gs(gbase), nv2, bt, kk, beta, ts%q(qbase), nv2)
    end subroutine wide_gemm
 
-   subroutine pin_block(ints, amps, ts, la, ib, jb, kb, cached)
+   subroutine pin_block(ints, amps, ts, la, blocks, cached, store)
       !! Caches every slice the block triple (ib,jb,kb) reads: A'(o) for o in blocks ib and jb, A2'(o) for o in blocks
       !! jb and kb, at most 4 nblock <= nslot. The cached ones are stamped first, so the builds that follow evict only
       !! slices this block triple does not read; layout 1 is built before layout 2 of the same orbital, so the second
@@ -723,12 +888,16 @@ contains
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
-      integer, intent(in) :: ib, jb, kb
+      integer, intent(in) :: blocks(3)  !! the block triple (ib, jb, kb)
       logical, intent(out) :: cached
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
 
       type(timer_type) :: clock
-      integer :: o, layout, ob, key
+      integer :: o, layout, ob, key, ib, jb, kb
 
+      ib = blocks(1)
+      jb = blocks(2)
+      kb = blocks(3)
       cached = .true.
       ts%tick = ts%tick + 1
       do o = 1, ts%no
@@ -744,7 +913,7 @@ contains
          ob = (o - 1)/ts%nblock + 1
          do layout = 1, 2
             if (.not. block_reads(ob, layout, ib, jb, kb)) cycle
-            if (ensure_slot(ints, amps, ts, o, layout, la) == 0) then
+            if (ensure_slot(ints, amps, ts, o, layout, la, store) == 0) then
                cached = .false.
                return
             end if
@@ -894,7 +1063,7 @@ contains
       end do
    end function block_owned
 
-   function ensure_slot(ints, amps, ts, o, layout, la) result(slot)
+   function ensure_slot(ints, amps, ts, o, layout, la, store) result(slot)
       !! The slot holding the slice (o, layout), built if missing and stamped with the current tick; 0 when every slot
       !! holds a slice stamped with it (the block triple's)
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -902,6 +1071,7 @@ contains
       type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
       integer, intent(in) :: o, layout
       type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
       integer :: slot, key
 
       key = o + ts%no*(layout - 1)
@@ -909,7 +1079,7 @@ contains
       if (slot == 0) return
       if (ts%slot_orb(slot) /= key) then
          if (ts%slot_orb(slot) /= 0) ts%orb_slot(ts%slot_orb(slot)) = 0
-         call build_slice(ints, amps, ts, o, layout, slot, la)
+         call build_slice(ints, amps, ts, o, layout, slot, la, store)
          ts%slot_orb(slot) = key
          ts%orb_slot(key) = slot
          ts%ngathers = ts%ngathers + 1
@@ -917,7 +1087,7 @@ contains
       ts%slot_used(slot) = ts%tick
    end function ensure_slot
 
-   subroutine build_slice(ints, amps, ts, o, layout, slot, la)
+   subroutine build_slice(ints, amps, ts, o, layout, slot, la, store)
       !! Slot `slot` = A'_o (layout 1) or A2'_o (layout 2) from the fitted factors (module header, SLICE CACHE):
       !! the (o x|f y) columns are 2 nv^3 naux flops of GEMM, the t2 columns a gather
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -925,6 +1095,7 @@ contains
       type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
       integer, intent(in) :: o, layout, slot
       type(trc_linalg_t), intent(in) :: la
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
 
       integer(int64) :: g0, other0
       integer :: nv, nv2, other
@@ -947,7 +1118,12 @@ contains
          ! A2'(x,y,f) = A'(y,x,f): exchanged in place
          if (layout == 2) call kernel_swap_in_place(nv, ts%gs(g0))
       end if
-      call kernel_gather_slice_t2(ts%no, nv, o, layout, amps%t2, ts%gs(g0))
+      if (ts%fed) then
+         call stage_orbital(ts, la, o, store)
+         call kernel_gather_slice_t2s(ts%no, nv, layout, ts%rawo, ts%gs(g0))
+      else
+         call kernel_gather_slice_t2(ts%no, nv, o, layout, amps%t2, ts%gs(g0))
+      end if
    end subroutine build_slice
 
    function cache_slot(ts, key) result(slot)
@@ -976,6 +1152,131 @@ contains
       end do
    end function cache_slot
 
+   subroutine stage_block(ints, ts, la, ib, jb, kb, store)
+      !! STORE-FED route, once per block triple (ib,jb,kb): the six sets of ordered pair blocks the block triple's B' need are read
+      !! from the store into the host staging array and sent to the device, and built there into the six B' arrays
+      !! (nv + no, nv, B, B): the t2 rows are the pair block transposed, the ooov rows come from the device `ints%ooov`.
+      !! With IB, JB, KB the orbital ranges: 1 tvb(K,J), 2 tvb(K,I), 3 tvb(I,J), 4 tvb(J,I), 5 tvb2(K,J), 6 tvb2(K,I), where
+      !! tvb(a,b) = [t2(b,a,w,f) ; -ooov(a,m,b,w)] and tvb2(a,b) = tvb(b,a) = [t2(a,b,w,f) ; -ooov(b,m,a,w)]
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: ib, jb, kb
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
+
+      type(timer_type) :: clock
+      integer :: bx(NSTAGED), by(NSTAGED)
+      integer :: c, al, bl, a, b, o3, o2, nv, no, nb
+      integer(int64) :: p0, nraw, nsb
+      logical :: ok
+
+      nv = ts%nv
+      no = ts%no
+      nb = ts%nstage
+      bx = [kb, kb, ib, jb, kb, kb]
+      by = [jb, ib, jb, ib, jb, ib]
+      nraw = int(nv, int64)*nv*nb*nb
+      nsb = int(nv + no, int64)*nv*nb*nb
+      do c = 1, NSTAGED
+         ts%sfirst(1, c) = block_first(ts, bx(c))
+         ts%sfirst(2, c) = block_first(ts, by(c))
+         ts%snum(1, c) = block_last(ts, bx(c)) - ts%sfirst(1, c) + 1
+         ts%snum(2, c) = block_last(ts, by(c)) - ts%sfirst(2, c) + 1
+      end do
+      call la%sync()
+      call clock%start()
+      do c = 1, NSTAGED
+         do bl = 1, ts%snum(2, c)
+            do al = 1, ts%snum(1, c)
+               a = ts%sfirst(1, c) + al - 1
+               b = ts%sfirst(2, c) + bl - 1
+               ! tvb(a,b) holds the block of t2(o3 = b, o2 = a), tvb2(a,b) that of t2(o3 = a, o2 = b)
+               if (c <= 4) then
+                  o3 = b
+                  o2 = a
+               else
+                  o3 = a
+                  o2 = b
+               end if
+               p0 = 1_int64 + nraw*(c - 1) + int(nv, int64)*nv*((al - 1) + int(nb, int64)*(bl - 1))
+               call stage_pair(ts, store, o3, o2, ts%rawh(p0:p0 + int(nv, int64)*nv - 1), ok)
+               if (.not. ok) ts%store_failed = .true.
+            end do
+         end do
+      end do
+      !$acc update device(ts%rawh)
+      call la%sync()
+      ts%seconds_stage = ts%seconds_stage + clock%get_elapsed_time()
+      call clock%start()
+      do c = 1, NSTAGED
+         call kernel_build_sb(no, nv, nb, merge(1, 2, c <= 4), ts%sfirst(1, c), ts%sfirst(2, c), ts%snum(1, c), ts%snum(2, c), &
+                              ts%rawh(1_int64 + nraw*(c - 1)), ints%ooov, ts%sb(1_int64 + nsb*(c - 1)))
+      end do
+      call la%sync()
+      ts%seconds_gather = ts%seconds_gather + clock%get_elapsed_time()
+   end subroutine stage_block
+
+   subroutine stage_pair(ts, store, o3, o2, block, ok)
+      !! The v x v block of the ordered pair (o3, o2) from the store into `block`, counted
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
+      integer, intent(in) :: o3, o2
+      real(dp), intent(out) :: block(ts%nv, ts%nv)
+      logical, intent(out) :: ok
+
+      ok = present(store)
+      if (.not. ok) return
+      call rccsd_t2store_get_pair(store, o3, o2, block, ok)
+      ts%store_bytes = ts%store_bytes + 8_int64*ts%nv*ts%nv
+   end subroutine stage_pair
+
+   subroutine stage_orbital(ts, la, o, store)
+      !! STORE-FED route, for a slice: t2(m, o, :, :) for every m, one contiguous run of the store, to the device `rawo`
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: o
+      type(trc_rccsd_t2store_t), intent(in), optional :: store
+
+      type(timer_type) :: clock
+      logical :: ok
+
+      call la%sync()
+      call clock%start()
+      ok = present(store)
+      if (ok) call rccsd_t2store_get_orbital(store, o, ts%rawo, ok)
+      if (.not. ok) ts%store_failed = .true.
+      ts%store_bytes = ts%store_bytes + 8_int64*ts%nv*ts%nv*ts%no
+      !$acc update device(ts%rawo)
+      call la%sync()
+      ts%seconds_stage = ts%seconds_stage + clock%get_elapsed_time()
+   end subroutine stage_orbital
+
+   subroutine fed_vm(ints, ts, la, nt)
+      !! STORE-FED route: vm(:,:,1,s) = ovov(i,:,j,:), vm(:,:,2,s) = ovov(i,:,k,:), vm(:,:,3,s) = ovov(j,:,k,:) for the
+      !! triples of the tile, formed as products of the factors, ovov(i,p,j,q) = sum_P b_ov(i,p;P) b_ov(j,q;P): the rows of the
+      !! three orbitals are gathered contiguous (bi, bj, bk, nv x naux) and each block is one GEMM (2 nv^2 naux flops, against
+      !! the 12 nv^3 (nv + no) of the products of the triple)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: nt
+
+      integer :: s, nv, naux
+      integer(int64) :: v0
+
+      nv = ts%nv
+      naux = ints%naux
+      call kernel_gather_bo(ts%no, nv, naux, ts%trip(1, 1), ints%b_ov, ts%bi)
+      call kernel_gather_bo(ts%no, nv, naux, ts%trip(2, 1), ints%b_ov, ts%bj)
+      do s = 1, nt
+         call kernel_gather_bo(ts%no, nv, naux, ts%trip(3, s), ints%b_ov, ts%bk)
+         v0 = 1_int64 + 3_int64*(s - 1)*nv*nv
+         call la%gemm("N", "T", nv, nv, naux, 1.0_dp, ts%bi, nv, ts%bj, nv, 0.0_dp, ts%vm(v0), nv)
+         call la%gemm("N", "T", nv, nv, naux, 1.0_dp, ts%bi, nv, ts%bk, nv, 0.0_dp, ts%vm(v0 + int(nv, int64)*nv), nv)
+         call la%gemm("N", "T", nv, nv, naux, 1.0_dp, ts%bj, nv, ts%bk, nv, 0.0_dp, ts%vm(v0 + 2_int64*nv*nv), nv)
+      end do
+   end subroutine fed_vm
+
    subroutine tile_energy(ints, amps, ts, la, nt)
       !! The energy kernels over the `nt` triples of the tile; the sums stay on the device
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -988,7 +1289,11 @@ contains
 
       call la%sync()
       call clock%start()
-      call kernel_gather_vm(ts%no, ts%nv, nt, ts%ncap, ints%ovov, ts%trip, ts%vm)
+      if (ts%fed) then
+         call fed_vm(ints, ts, la, nt)
+      else
+         call kernel_gather_vm(ts%no, ts%nv, nt, ts%ncap, ints%ovov, ts%trip, ts%vm)
+      end if
       call kernel_gather_vt(ts%no, ts%nv, nt, ts%ncap, amps%t1, ts%trip, ts%vt)
       call kernel_energy_rows(ts%no, ts%nv, nt, ts%ncap, ts%q, ts%vm, ts%vt, ints%eps_o, ints%eps_v, ts%trip, &
                               ts%amap, ts%part)
@@ -1018,6 +1323,12 @@ contains
          " occupied triples (", ts%ntotal, " in all), device scratch ", real(ts%bytes, dp)/1.0e6_dp, " MB with ", &
          ts%nslot, " integral slices cached, blocks of ", ts%nblock, " occupied orbitals"
       call global_logger%info(trim(line))
+      if (ts%fed) then
+         write (line, "(a,i0,a,f9.3,a,f9.3,a)") "    store-fed route: blocks of ", ts%nstage, " occupied orbitals staged, ", &
+            real(ts%store_bytes, dp)/2.0_dp**30, " GiB read from the amplitude store, host gather and update device ", &
+            ts%seconds_stage, " s (apart from the compute stages below)"
+         call global_logger%info(trim(line))
+      end if
       write (line, "(a,f9.3,a,f9.3,a,f9.3,a,f9.3,a,i0,a,i0,a,i0,a)") "    seconds: wide gemms ", ts%seconds_wide, &
          "  per-array gemms ", ts%seconds_per, "  energy kernels ", ts%seconds_energy, "  repacks and slice builds ", &
          ts%seconds_gather, " (", ts%ngathers, " slices built: ", ts%ngemm_builds, " by GEMM, ", ts%ncopy_builds, &
@@ -1116,6 +1427,37 @@ contains
          g(off + t) = slice_t2_item(TRC_DC_INDEX(t), no, nv, o, layout, t2)
       end do
    end subroutine kernel_gather_slice_t2
+
+   subroutine kernel_build_sb(no, nv, nb, kind, a0, b0, na, nbb, raw, ooov, sb)
+      !! One staged B' array, (nv + no, nv, nb, nb): sb(r,w,al,bl) = raw(w + nv (r-1), al, bl) for r <= nv, else the ooov row;
+      !! kind 1 is tvb(a,b) = [t2(b,a,w,r) ; -ooov(a,m,b,w)], kind 2 is tvb2(a,b) = [t2(a,b,w,r) ; -ooov(b,m,a,w)] with a =
+      !! a0 + al - 1, b = b0 + bl - 1; zero where al > na or bl > nbb (the block is shorter than nb)
+      integer, intent(in) :: no, nv, nb, kind, a0, b0, na, nbb
+      real(dp), intent(in) :: raw(int(nv, int64)*nv*nb*nb)
+      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
+      real(dp), intent(out) :: sb(int(nv + no, int64)*nv*nb*nb)
+      integer(int64) :: t, n
+
+      n = int(nv + no, int64)*nv*nb*nb
+      do concurrent(t=1:n)
+         sb(t) = sb_item(TRC_DC_INDEX(t), no, nv, nb, kind, a0, b0, na, nbb, raw, ooov)
+      end do
+   end subroutine kernel_build_sb
+
+   subroutine kernel_gather_slice_t2s(no, nv, layout, rawo, g)
+      !! The t2 columns of one slot from the staged t2(m,o,:,:) of its orbital (`rawo`, (nv^2, no)): the same columns as
+      !! `kernel_gather_slice_t2`
+      integer, intent(in) :: no, nv, layout
+      real(dp), intent(in) :: rawo(int(nv, int64)*nv*no)
+      real(dp), intent(inout) :: g(int(nv, int64)*nv*(nv + no))
+      integer(int64) :: t, n, off
+
+      n = int(nv, int64)*nv*no
+      off = int(nv, int64)*nv*nv
+      do concurrent(t=1:n)
+         g(off + t) = slice_t2s_item(TRC_DC_INDEX(t), no, nv, layout, rawo)
+      end do
+   end subroutine kernel_gather_slice_t2s
 
    subroutine kernel_gather_vm(no, nv, nt, ncap, ovov, trip, vm)
       !! vm(:,:,1,s) = ovov(i,:,j,:), vm(:,:,2,s) = ovov(i,:,k,:), vm(:,:,3,s) = ovov(j,:,k,:) for (i,j,k) = trip(:,s)
@@ -1310,6 +1652,51 @@ contains
       end if
       v = t2(m + int(no, int64)*(o - 1) + int(no, int64)*no*(w - 1) + int(no, int64)*no*nv*(u - 1))
    end function slice_t2_item
+
+   pure function sb_item(t, no, nv, nb, kind, a0, b0, na, nbb, raw, ooov) result(v)
+      !! Element t of a staged B' array (nv + no, nv, nb, nb), see `kernel_build_sb`
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv, nb, kind, a0, b0, na, nbb
+      real(dp), intent(in) :: raw(int(nv, int64)*nv*nb*nb)
+      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
+      real(dp) :: v
+      integer :: r, w, al, bl, a, b, m
+
+      call split4(t, nv + no, nv, nb, r, w, al, bl)
+      v = 0.0_dp
+      if (al > na .or. bl > nbb) return
+      a = a0 + al - 1
+      b = b0 + bl - 1
+      if (r <= nv) then
+         v = raw(w + int(nv, int64)*(r - 1) + int(nv, int64)*nv*((al - 1) + int(nb, int64)*(bl - 1)))
+      else
+         m = r - nv
+         if (kind == 1) then
+            v = -ooov(a + int(no, int64)*(m - 1) + int(no, int64)*no*(b - 1) + int(no, int64)*no*no*(w - 1))
+         else
+            v = -ooov(b + int(no, int64)*(m - 1) + int(no, int64)*no*(a - 1) + int(no, int64)*no*no*(w - 1))
+         end if
+      end if
+   end function sb_item
+
+   pure function slice_t2s_item(t, no, nv, layout, rawo) result(v)
+      !! A'((x,y),nv+m) = t2(m,o,y,x) (layout 1) or A'((y,x),nv+m) (layout 2) from rawo(w + nv (u-1), m) = t2(m,o,w,u);
+      !! position t of (nv, nv, no)
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: no, nv, layout
+      real(dp), intent(in) :: rawo(int(nv, int64)*nv*no)
+      real(dp) :: v
+      integer :: x, y, m, unused
+
+      call split4(t, nv, nv, no, x, y, m, unused)
+      if (layout == 1) then
+         v = rawo(y + int(nv, int64)*(x - 1) + int(nv, int64)*nv*(m - 1))
+      else
+         v = rawo(x + int(nv, int64)*(y - 1) + int(nv, int64)*nv*(m - 1))
+      end if
+   end function slice_t2s_item
 
    pure function run_sum_item(t, n, nx, x) result(e)
       !! x((t-1) n + 1) + ... + x(t n), added in index order

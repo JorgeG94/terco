@@ -297,6 +297,7 @@ module trc_rccsd_driver
       real(dp) :: e_t = 0.0_dp            !! the (T) correction; set by `rccsd_triples_finish` (trc_rccsd_triples), else 0
       real(dp) :: e_ccsd_t = 0.0_dp       !! e_ccsd + e_t, the CCSD(T) correlation energy; set with e_t
       real(dp) :: seconds_triples = 0.0_dp  !! host wall seconds of the (T), set with e_t
+      integer(int64) :: t2_store_bytes = 0_int64  !! host bytes per node of the amplitude store the last (T) built (0: none)
       character(len=MESSAGE_LEN) :: message = ""
    end type trc_rccsd_result_t
 

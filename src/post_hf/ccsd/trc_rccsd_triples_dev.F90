@@ -107,6 +107,10 @@ module trc_rccsd_triples_dev
       !! `rccsd_triples_finish` sets 1 from TERCO_RCCSD_VV_STREAM=on when this is 0
       integer :: vv_pblock = 0             !! virtual-tiled routine, streamed route only, TEST HOOK: auxiliary functions per
       !! block of the Y GEMM's send; 0 sizes it from 1 GiB (`rccsd_vvtile_pblock_cols`)
+      logical :: store_fed = .false.       !! occupied-driven routine only, INTERNAL: take t2 from the node's amplitude store
+      !! (trc_rccsd_t2store) block by block instead of from the whole `amps%t2` and the repacks `tvb`, `tvb2` on the device, and
+      !! the (ov|ov) blocks as products of the factors instead of from `ints%ovov`. The caller passes the open store
+      integer(int64) :: stage_bytes = 0    !! store-fed route only: bytes of the staged B' blocks; 0 takes 2 GiB
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s
    end type trc_rccsd_triples_dev_options_t
 
