@@ -117,9 +117,11 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_ONE_RANK_E = 1.0e-14_dp    !! E_CCSD over the ranks against one rank; measured 1.7e-16 (header)
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
-   real(dp), parameter :: TOL_TRIPLES_START = 3.0e-13_dp
-   !! E(T) of a solve that started from a caller's amplitudes, against the one-rank value of the MP2 start: both stop at
-   !! |dE| < 1e-12, so the amplitudes differ by about 1e-11 and E(T) by 1.5e-14 (water) and 4.6e-14 (h2o2), 3 ranks
+   real(dp), parameter :: TOL_TRIPLES_START_PER_CONV = 0.3_dp
+   !! E(T) of a solve that started from a caller's amplitudes, against the one-rank value of the MP2 start, as a multiple of
+   !! the solve's `conv_energy` (the bound is 0.3 conv_energy = 3e-13 at the 1e-12 of these runs): both stop at
+   !! |dE| < conv_energy, so the amplitudes differ by about 10 conv_energy and E(T) by 1.5e-14 (water) and 4.6e-14 (h2o2) at
+   !! 1e-12, 3 ranks. The difference scales with the threshold, so does the bound
    real(dp), parameter :: TOL_TRIPLES_SAME = 1.0e-16_dp  !! E(T) from bitwise the same amplitudes (one rank in the communicator)
 
 contains
@@ -522,8 +524,9 @@ contains
       !! from it, the ooov rows of a tile from b_oo and b_ov. Required, on every rank, over two solves (1 the MP2 start, 2 a
       !! caller's whole zero t2 as the start, which must not be what the store holds):
       !!   - the solve ends slabs_only with no whole t2 on any rank and the same E_CCSD as the gathered run;
-      !!   - E(T) within TOL_TRIPLES_ONE_RANK of the single-rank resident (T), with forced widths and with the planned ones,
-      !!     the same on every rank; `t2own` is on the device again afterwards and `t2_store_bytes` is the window's;
+      !!   - E(T) of the single-rank resident (T), with forced widths and with the planned ones, the same on every rank, within
+      !!     TOL_TRIPLES_ONE_RANK after the MP2 start (solve 1) and within TOL_TRIPLES_START_PER_CONV conv_energy after the
+      !!     caller's start (solve 2), whose amplitudes differ from the converged ones by the threshold; `t2own` is on the device again afterwards and `t2_store_bytes` is the window's;
       !!   - the other routines (ijk, vtile, the host reference) refuse, with the reason naming `--cc-triples vblock`, and a
       !!     state without a communicator for the store refuses saying so;
       !!   - one rank's host memory too small for the window (the hook, on rank 0 only): every rank refuses naming the bytes,
@@ -571,7 +574,7 @@ contains
             state%use_start = .true.
          end if
          call trc_rccsd_solve(bas, aux, pl, cmo, eps, sopts, la, state)
-         tol = merge(TOL_TRIPLES_ONE_RANK, TOL_TRIPLES_START, k == 1)
+         tol = merge(TOL_TRIPLES_ONE_RANK, TOL_TRIPLES_START_PER_CONV*opts%conv_energy, k == 1)
          ncol = size(state%amps%t2own, 4)
          ncols = [real(ncol, dp), -real(ncol, dp)]
          call allreduce(comm, ncols, op=MPI_MAX)
