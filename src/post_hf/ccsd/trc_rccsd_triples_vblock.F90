@@ -42,7 +42,7 @@
 ! needs the columns (z, r3, r1) at fixed r2, which the layout (z, r3, r2, r1) the first would need does not have as one matrix.
 !
 ! THE ENERGY. vtile's V/D/R/s_v algebra (`row_energy_item` there), one `do concurrent` over the flattened (c in C, b in B,
-! occupied triple), each item looping a in A with a >= b: its six W are 18 reads of Q (`w_at`), the energy of the rows is added
+! occupied triple), each item looping a in A with a >= b: its six W are 18 reads of Q (`u_base` places them once per row), the energy of the rows is added
 ! in index order per triple, the triples of a unit go to the host and are put at their canonical positions in the unit's column
 ! of partial energies E_ijk. The result of a unit is ONE number, e_unit(u) = sum over the unit's occupied triples, in canonical
 ! order i >= j >= k, of m_o E_ijk (m_o = 6, 3 or 1 as in `rccsd_triples_vtile_canonical`), and E(T) = (sum of e_unit(u) over the
@@ -2061,75 +2061,38 @@ contains
       end do
    end function run_sum_item
 
-   pure function sig_digit(s, n) result(d)
-      !! The n-th entry (1..3) of the s-th (1..6) arrangement of 1 2 3 in the order of the ijk header's W = Q1(p,q,r) +
-      !! Q2(p,r,q) + Q3(q,p,r) + Q4(q,r,p) + Q5(r,p,q) + Q6(r,q,p): 123 132 213 231 312 321
+   pure subroutine u_base(n1, n2, n3, u1, u2, u3, vl, rv, ol, br, qcap, ctl, base, stride)
+      !! Where U_(o_n1,o_n2,o_n3)(v_u1,v_u2,v_u3) sits in Q(beta, kind)(xy, z, r3, r1, r2) with the virtual a (u = 1) at its
+      !! first position of its tile: `base` is the 1-based element and `stride` the elements one more position of a adds
+      !! (1, m_x or m_x m_y by where a stands among u1..u3). n1..n3 pick among the occupied (i,j,k) = 1, 2, 3 and u1..u3 among
+      !! the virtuals (a,b,c) = 1, 2, 3; `vl` are their positions in their tiles (the entry for a is not read: it is the
+      !! first), `rv` the roles of their tiles, `ol` the positions of (i,j,k) in their blocks and `br` the roles of their blocks
       !$acc routine seq
-      integer, intent(in) :: s, n
-      integer :: d, code
-
-      if (s == 1) then
-         code = 123
-      else if (s == 2) then
-         code = 132
-      else if (s == 3) then
-         code = 213
-      else if (s == 4) then
-         code = 231
-      else if (s == 5) then
-         code = 312
-      else
-         code = 321
-      end if
-      if (n == 1) then
-         d = code/100
-      else if (n == 2) then
-         d = mod(code/10, 10)
-      else
-         d = mod(code, 10)
-      end if
-   end function sig_digit
-
-   pure function w_at(p1, p2, p3, vl, rv, ol, br, q, qcap, ctl) result(w)
-      !! W(p,q,r) of one (a,b,c) and occupied triple, the sum of three U reads: W(p,q,r) = U_ijk(p,q,r) + U_ikj(p,r,q) +
-      !! U_jki(q,r,p), the arrangements s = 1, 2, 4 of `sig_digit`: for each occupied arrangement (r1,r2,r3) = (o_s1, o_s2,
-      !! o_s3) the virtuals (u,v,w) = (p_s1, p_s2, p_s3), read from Q(beta, kind)(xy, z, r3, r1, r2) with beta the blocks of
-      !! (r1,r2,r3) and kind the tiles of (u,v,w). p1..p3 pick among (a,b,c) = 1, 2, 3; `vl` are their positions in their
-      !! tiles, `rv` the roles of their tiles, `ol` the positions of (i,j,k) in their blocks and `br` the roles of their blocks
-      !$acc routine seq
-      integer, intent(in) :: p1, p2, p3
+      integer, intent(in) :: n1, n2, n3, u1, u2, u3
       integer, intent(in) :: vl(3), rv(3), ol(3), br(3)
       integer(int64), intent(in) :: qcap
-      real(dp), intent(in) :: q(*)
       integer, intent(in) :: ctl(CONTROL_INTS)
-      real(dp) :: w
-      integer :: s, n1, n2, n3, u1, u2, u3, beta, kind, mx, my, mz, bx, bz
-      integer :: pick(3)
-      integer(int64) :: pos
+      integer(int64), intent(out) :: base
+      integer, intent(out) :: stride
 
-      pick = [p1, p2, p3]
-      w = 0.0_dp
-      do s = 1, 4
-         if (s == 3) cycle
-         n1 = sig_digit(s, 1)
-         n2 = sig_digit(s, 2)
-         n3 = sig_digit(s, 3)
-         u1 = pick(n1)
-         u2 = pick(n2)
-         u3 = pick(n3)
-         beta = ctl(CTL_BID + 1 + (br(n1) - 1) + 3*(br(n2) - 1) + 9*(br(n3) - 1))
-         kind = ctl(CTL_KID + 1 + (rv(u1) - 1) + 3*(rv(u2) - 1) + 9*(rv(u3) - 1))
-         mx = ctl(CTL_SZ + rv(u1))
-         my = ctl(CTL_SZ + rv(u2))
-         mz = ctl(CTL_SZ + rv(u3))
-         bx = ctl(CTL_BS + br(n1))
-         bz = ctl(CTL_BS + br(n3))
-         pos = (int(beta - 1, int64)*MAX_KINDS + (kind - 1))*qcap + 1 + (vl(u1) + mx*(vl(u2) - 1) - 1) + &
-               int(mx, int64)*my*((vl(u3) - 1) + int(mz, int64)*((ol(n3) - 1) + int(bz, int64)*((ol(n1) - 1) + &
-                                                                                                  int(bx, int64)*(ol(n2) - 1))))
-         w = w + q(pos)
-      end do
-   end function w_at
+      integer :: beta, kind, mx, my, mz, bx, bz, v1, v2, v3
+      integer(int64) :: mxy
+
+      beta = ctl(CTL_BID + 1 + (br(n1) - 1) + 3*(br(n2) - 1) + 9*(br(n3) - 1))
+      kind = ctl(CTL_KID + 1 + (rv(u1) - 1) + 3*(rv(u2) - 1) + 9*(rv(u3) - 1))
+      mx = ctl(CTL_SZ + rv(u1))
+      my = ctl(CTL_SZ + rv(u2))
+      mz = ctl(CTL_SZ + rv(u3))
+      bx = ctl(CTL_BS + br(n1))
+      bz = ctl(CTL_BS + br(n3))
+      v1 = merge(1, vl(u1), u1 == 1)
+      v2 = merge(1, vl(u2), u2 == 1)
+      v3 = merge(1, vl(u3), u3 == 1)
+      mxy = int(mx, int64)*my
+      base = (int(beta - 1, int64)*MAX_KINDS + (kind - 1))*qcap + 1 + (v1 - 1) + mx*(v2 - 1) + &
+             mxy*((v3 - 1) + int(mz, int64)*((ol(n3) - 1) + int(bz, int64)*((ol(n1) - 1) + int(bx, int64)*(ol(n2) - 1))))
+      stride = merge(1, merge(mx, mx*my, u2 == 1), u1 == 1)
+   end subroutine u_base
 
    pure function ov_at(vmu, ld, no, r, s, up, uq) result(v)
       !! ovov(r, p, s, q) from vmu for the virtuals at positions up and uq of the three tiles
@@ -2144,7 +2107,11 @@ contains
    pure function row_energy_item(t, no, nv, mtile, qcap, q, vmu, t1, eps_o, eps_v, trip, ctl) result(e)
       !! sum_{a >= b} 1/(s_v D) sum_P X(P) R(P) for the virtual pair (b,c), c in the tile of C and b in the tile of B (0 when
       !! c > b), of one occupied triple: position t of (m_C, m_B, ntri). The operations are the ijk routine's (vtile's
-      !! `row_energy_item`); only the six W differ: each is read from Q, see `w_at`
+      !! `row_energy_item`). W(p,q,r) = U_ijk(p,q,r) + U_ikj(p,r,q) + U_jki(q,r,p): three reads of Q for each of the six
+      !! orderings, 18 per a. Everything that does not depend on a is done once per row, before the loop over a: the
+      !! positions of the 18 reads in Q (`u_base`: the element at the first a and the stride of one more a, the lookups of
+      !! the control table, the roles and the block sizes), t1(.,b), t1(.,c), eps_v(b), eps_v(c) and the six (ov|ov) values
+      !! that hold b and c only
       !$acc routine seq
       integer(int64), intent(in) :: t, qcap
       integer, intent(in) :: no, nv, mtile
@@ -2154,10 +2121,15 @@ contains
       integer, intent(in) :: trip(3, *)
       integer, intent(in) :: ctl(CONTROL_INTS)
       real(dp) :: e
-      integer :: ra, rb, rc, cl, bl, al, s, unused, a, b, c, i, j, k, n, n2, ld
-      integer :: rv(3), vl(3), ol(3), br(3), up(3), orb(3)
-      real(dp) :: w1, w2, w3, w4, w5, w6, s_even, s_odd, x, d, sv, eo
-      real(dp) :: m1(3, 3), m2(3, 3), m3(3, 3), ti(3), tj(3), tk(3)
+      integer, parameter :: PICK(3, 6) = reshape([1, 2, 3, 2, 3, 1, 3, 1, 2, 1, 3, 2, 2, 1, 3, 3, 2, 1], [3, 6])
+      integer, parameter :: FRAME(3, 3) = reshape([1, 2, 3, 1, 3, 2, 2, 3, 1], [3, 3])
+      integer :: ra, rb, rc, cl, bl, al, s, unused, a, b, c, i, j, k, n, o, ld, upa, upb, upc
+      integer :: rv(3), vl(3), ol(3), br(3), stride(3, 6)
+      integer(int64) :: base(3, 6)
+      real(dp) :: w1, w2, w3, w4, w5, w6, s_even, s_odd, x, d, sv, eo, eb, ec
+      real(dp) :: ti1, tj1, tk1, tib, tic, tjb, tjc, tkb, tkc
+      real(dp) :: m1bc, m1cb, m2bc, m2cb, m3bc, m3cb, m1ab, m1ac, m1ba, m1ca, m2ab, m2ac, m2ba, m2ca, m3ab, m3ac, m3ba, m3ca
+      integer :: orb(3)
 
       e = 0.0_dp
       ra = ctl(CTL_ROLE + 1)
@@ -2176,48 +2148,86 @@ contains
       do n = 1, 3
          ol(n) = orb(n) - ctl(CTL_B0 + br(n)) + 1
       end do
+      vl = [1, bl, cl]
+      ! the orderings: even (a,b,c), (b,c,a), (c,a,b); odd (a,c,b), (b,a,c), (c,b,a), each with its three frames
+      do o = 1, 6
+         do n = 1, 3
+            call u_base(FRAME(1, n), FRAME(2, n), FRAME(3, n), PICK(FRAME(1, n), o), PICK(FRAME(2, n), o), PICK(FRAME(3, n), o), &
+                        vl, rv, ol, br, qcap, ctl, base(n, o), stride(n, o))
+         end do
+      end do
       eo = eps_o(i) + eps_o(j) + eps_o(k)
+      eb = eps_v(b)
+      ec = eps_v(c)
+      tib = t1(i, b)
+      tic = t1(i, c)
+      tjb = t1(j, b)
+      tjc = t1(j, c)
+      tkb = t1(k, b)
+      tkc = t1(k, c)
       ld = 3*no*mtile
+      upb = (rb - 1)*mtile + bl
+      upc = (rc - 1)*mtile + cl
+      m1bc = ov_at(vmu, ld, no, i, j, upb, upc)
+      m1cb = ov_at(vmu, ld, no, i, j, upc, upb)
+      m2bc = ov_at(vmu, ld, no, i, k, upb, upc)
+      m2cb = ov_at(vmu, ld, no, i, k, upc, upb)
+      m3bc = ov_at(vmu, ld, no, j, k, upb, upc)
+      m3cb = ov_at(vmu, ld, no, j, k, upc, upb)
       do al = 1, ctl(CTL_SZ + ra)
          a = ctl(CTL_X0 + ra) + al - 1
          if (a < b) cycle
-         vl = [al, bl, cl]
-         do n = 1, 3
-            up(n) = (rv(n) - 1)*mtile + vl(n)
-         end do
-         ! the orderings: even (a,b,c), (b,c,a), (c,a,b); odd (a,c,b), (b,a,c), (c,b,a)
-         w1 = w_at(1, 2, 3, vl, rv, ol, br, q, qcap, ctl)
-         w2 = w_at(2, 3, 1, vl, rv, ol, br, q, qcap, ctl)
-         w3 = w_at(3, 1, 2, vl, rv, ol, br, q, qcap, ctl)
-         w4 = w_at(1, 3, 2, vl, rv, ol, br, q, qcap, ctl)
-         w5 = w_at(2, 1, 3, vl, rv, ol, br, q, qcap, ctl)
-         w6 = w_at(3, 2, 1, vl, rv, ol, br, q, qcap, ctl)
-         do n = 1, 3
-            do n2 = 1, 3
-               m1(n, n2) = ov_at(vmu, ld, no, i, j, up(n), up(n2))
-               m2(n, n2) = ov_at(vmu, ld, no, i, k, up(n), up(n2))
-               m3(n, n2) = ov_at(vmu, ld, no, j, k, up(n), up(n2))
-            end do
-         end do
-         ti = [t1(i, a), t1(i, b), t1(i, c)]
-         tj = [t1(j, a), t1(j, b), t1(j, c)]
-         tk = [t1(k, a), t1(k, b), t1(k, c)]
+         upa = (ra - 1)*mtile + al
+         w1 = q(base(1, 1) + stride(1, 1)*(al - 1))
+         w1 = w1 + q(base(2, 1) + stride(2, 1)*(al - 1))
+         w1 = w1 + q(base(3, 1) + stride(3, 1)*(al - 1))
+         w2 = q(base(1, 2) + stride(1, 2)*(al - 1))
+         w2 = w2 + q(base(2, 2) + stride(2, 2)*(al - 1))
+         w2 = w2 + q(base(3, 2) + stride(3, 2)*(al - 1))
+         w3 = q(base(1, 3) + stride(1, 3)*(al - 1))
+         w3 = w3 + q(base(2, 3) + stride(2, 3)*(al - 1))
+         w3 = w3 + q(base(3, 3) + stride(3, 3)*(al - 1))
+         w4 = q(base(1, 4) + stride(1, 4)*(al - 1))
+         w4 = w4 + q(base(2, 4) + stride(2, 4)*(al - 1))
+         w4 = w4 + q(base(3, 4) + stride(3, 4)*(al - 1))
+         w5 = q(base(1, 5) + stride(1, 5)*(al - 1))
+         w5 = w5 + q(base(2, 5) + stride(2, 5)*(al - 1))
+         w5 = w5 + q(base(3, 5) + stride(3, 5)*(al - 1))
+         w6 = q(base(1, 6) + stride(1, 6)*(al - 1))
+         w6 = w6 + q(base(2, 6) + stride(2, 6)*(al - 1))
+         w6 = w6 + q(base(3, 6) + stride(3, 6)*(al - 1))
+         m1ab = ov_at(vmu, ld, no, i, j, upa, upb)
+         m1ac = ov_at(vmu, ld, no, i, j, upa, upc)
+         m1ba = ov_at(vmu, ld, no, i, j, upb, upa)
+         m1ca = ov_at(vmu, ld, no, i, j, upc, upa)
+         m2ab = ov_at(vmu, ld, no, i, k, upa, upb)
+         m2ac = ov_at(vmu, ld, no, i, k, upa, upc)
+         m2ba = ov_at(vmu, ld, no, i, k, upb, upa)
+         m2ca = ov_at(vmu, ld, no, i, k, upc, upa)
+         m3ab = ov_at(vmu, ld, no, j, k, upa, upb)
+         m3ac = ov_at(vmu, ld, no, j, k, upa, upc)
+         m3ba = ov_at(vmu, ld, no, j, k, upb, upa)
+         m3ca = ov_at(vmu, ld, no, j, k, upc, upa)
+         ti1 = t1(i, a)
+         tj1 = t1(j, a)
+         tk1 = t1(k, a)
          s_even = w1 + w2 + w3
          s_odd = w4 + w5 + w6
-         ! V(p,q,r) = M1(p,q) tk(r) + M2(p,r) tj(q) + M3(q,r) ti(p) at each ordering; M1(1,2) = ovov(i,a,j,b), ti(1) = t1(i,a)
-         x = (w1 + (m1(1, 2)*tk(3) + m2(1, 3)*tj(2) + m3(2, 3)*ti(1)))*(3.0_dp*w1 + s_even - 2.0_dp*s_odd) &
-             + (w2 + (m1(2, 3)*tk(1) + m2(2, 1)*tj(3) + m3(3, 1)*ti(2)))*(3.0_dp*w2 + s_even - 2.0_dp*s_odd) &
-             + (w3 + (m1(3, 1)*tk(2) + m2(3, 2)*tj(1) + m3(1, 2)*ti(3)))*(3.0_dp*w3 + s_even - 2.0_dp*s_odd) &
-             + (w4 + (m1(1, 3)*tk(2) + m2(1, 2)*tj(3) + m3(3, 2)*ti(1)))*(3.0_dp*w4 + s_odd - 2.0_dp*s_even) &
-             + (w5 + (m1(2, 1)*tk(3) + m2(2, 3)*tj(1) + m3(1, 3)*ti(2)))*(3.0_dp*w5 + s_odd - 2.0_dp*s_even) &
-             + (w6 + (m1(3, 2)*tk(1) + m2(3, 1)*tj(2) + m3(2, 1)*ti(3)))*(3.0_dp*w6 + s_odd - 2.0_dp*s_even)
+         ! V(p,q,r) = M1(p,q) tk(r) + M2(p,r) tj(q) + M3(q,r) ti(p) at each ordering; M1(1,2) = ovov(i,a,j,b), ti(1) = t1(i,a);
+         ! the factors with the index 1 are those of a, with 2 and 3 only those of b and c
+         x = (w1 + (m1ab*tkc + m2ac*tjb + m3bc*ti1))*(3.0_dp*w1 + s_even - 2.0_dp*s_odd) &
+             + (w2 + (m1bc*tk1 + m2ba*tjc + m3ca*tib))*(3.0_dp*w2 + s_even - 2.0_dp*s_odd) &
+             + (w3 + (m1ca*tkb + m2cb*tj1 + m3ab*tic))*(3.0_dp*w3 + s_even - 2.0_dp*s_odd) &
+             + (w4 + (m1ac*tkb + m2ab*tjc + m3cb*ti1))*(3.0_dp*w4 + s_odd - 2.0_dp*s_even) &
+             + (w5 + (m1ba*tkc + m2bc*tj1 + m3ac*tib))*(3.0_dp*w5 + s_odd - 2.0_dp*s_even) &
+             + (w6 + (m1cb*tk1 + m2ca*tjb + m3ba*tic))*(3.0_dp*w6 + s_odd - 2.0_dp*s_even)
          sv = 1.0_dp
          if (a == c) then
             sv = 6.0_dp
          else if (a == b .or. b == c) then
             sv = 2.0_dp
          end if
-         d = eo - eps_v(a) - eps_v(b) - eps_v(c)
+         d = eo - eps_v(a) - eb - ec
          e = e + x/(sv*d)
       end do
    end function row_energy_item
