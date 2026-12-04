@@ -77,7 +77,7 @@ module rccsd_mpi_cases
    use trc_rccsd_layout, only: trc_rccsd_layout_t
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
-   use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
+   use trc_device_memory, only: device_memory_set_cap, device_memory_set_fit_cap, device_memory_free_bytes
    use trc_rccsd_ints, only: rccsd_ints_peak_bytes
    use trc_rccsd_vvtile, only: rccsd_vvtile_rows
    use trc_step_table, only: step_table_t
@@ -332,7 +332,7 @@ contains
       type(trc_rccsd_triples_vblock_options_t) :: one
       type(error_t) :: status, status_one
       real(dp) :: e_ranks, e_one, e_store
-      integer :: rank, nranks, no, nv, m_last, bo_last, m_free, bo_free, m_agreed, bo_agreed, saved_stamp
+      integer :: rank, nranks, no, nv, m_last, bo_last, m_free, bo_free, m_agreed, bo_agreed
       integer(int64) :: free_last
       logical :: good, bitwise, off_good, back_good, any_error
 
@@ -447,19 +447,21 @@ contains
          " ["//trim(status%get_message())//"]"
       ok = ok .and. good
       st%device_free_cap = 0_int64
-      ! 5. one rank's scratch refuses (its integral blocks are empty): every rank refuses with that reason and none has run a unit
-      saved_stamp = state%ints%stamp
-      if (rank == nranks - 1) state%ints%stamp = 0
+      ! 5. one rank's scratch refuses after its plan accepted it (the allocation test of `scratch_init` alone sees a device that
+      ! holds nothing: no other check reaches it): every rank refuses with that reason and none has run a unit. The units start
+      ! at a sentinel, so a rank that ran some, or one that never reset them, fails
+      if (rank == nranks - 1) call device_memory_set_fit_cap(1000_int64)
       st%device%virtual_tile = 3
       st%device%occ_block = 2
       state%result%has_triples = .false.
+      state%result%triples_units = merge(-7, 0, nranks > 1)
       call rccsd_triples_finish(state, status, st)
-      good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "integral blocks are empty") > 0 .and. &
+      call device_memory_set_fit_cap(0_int64)
+      good = all_ranks(comm, status%has_error() .and. index(status%get_message(), "of device memory and") > 0 .and. &
                        state%result%triples_units == 0 .and. .not. state%result%has_triples)
-      if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"vblock (T), one rank's scratch refuses: every rank refuses before it "// &
-         "runs a unit: ", good
+      if (rank == 0) print "(a,l1,a)", "rccsd_mpi: "//label//"vblock (T), one rank's scratch refuses: every rank refuses before it "// &
+         "runs a unit: ", good, " ["//trim(status%get_message())//"]"
       ok = ok .and. good
-      state%ints%stamp = saved_stamp
       st%device%virtual_tile = 0
       st%device%occ_block = 0
       ! 6. more ranks than units: one tile of the whole virtual space is one unit, so every rank but the first has none
