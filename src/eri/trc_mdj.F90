@@ -102,7 +102,7 @@ module trc_mdj
    use pic_profiler, only: profiler_start, profiler_stop
    implicit none
    private
-   public :: trc_mdj_t, mdj_skeleton_bra_available, chunk_length, grad_chunk_length, MDJ_LAUNCH_MAX
+   public :: trc_mdj_t, mdj_skeleton_bra_available, mdj_chunk_length, mdj_grad_chunk_length, MDJ_LAUNCH_MAX
 
    integer, parameter :: MDJ_THREADS_TARGET = 262144
    !! Threads a Hermite launch aims for: past a V100's 80 SMs x 2048 resident
@@ -118,7 +118,7 @@ module trc_mdj
    !! Most kets per chunk in the gradient's Hermite stage. Its threads hold
    !! more registers than the energy's, so MDJ_THREADS_TARGET leaves a GH200
    !! a few long waves: olestra (453 atoms, def2-SVP, thresh 1e-11), the
-   !! two-electron gradient 3.64 s at chunk_length's own choice, 3.51 s at
+   !! two-electron gradient 3.64 s at mdj_chunk_length's own choice, 3.51 s at
    !! 4096 kets, 3.41 s at 1024, 3.38 s at 256, 3.39 s at 128, 3.46 s at 32;
    !! ubiquitin (1231 atoms, def2-SVP, where fit_launch lengthens the
    !! largest blocks' chunks) 75.9 s at this cap, 75.7 s at 1024, 76.4 s at
@@ -347,7 +347,7 @@ contains
                if (this%cr_nk(lp) == 0) cycle
                call mdj_hermite(lp, lq, this%cr_nk(lp), this%cr_k0(lp), this%cr_hb(lp), &
                                 this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
-                                chunk_length(this%cr_nk(lp), this%cl_nk(lq), .false., qfix, cstep), c0, cstep, &
+                                mdj_chunk_length(this%cr_nk(lp), this%cl_nk(lq), .false., qfix, cstep), c0, cstep, &
                                 this%nhp_all, &
                                 this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
                                 this%mp_ip, this%mp_nq, this%ndt, this%dt, this%jt, this%cut)
@@ -360,7 +360,7 @@ contains
                if (sym) then
                   call mdj_hermite_sym(lp, lq, this%cl_nk(lp), this%cl_k0(lp), this%cl_hb(lp), &
                                        this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
-                                       chunk_length(this%cl_nk(lp), this%cl_nk(lq), lp == lq, qfix, cstep), &
+                                       mdj_chunk_length(this%cl_nk(lp), this%cl_nk(lq), lp == lq, qfix, cstep), &
                                        c0, cstep, this%nhp_all, &
                                        this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
                                        this%mp_ip, this%mp_nq, this%ndt, this%dt, this%jt, this%cut)
@@ -376,7 +376,7 @@ contains
                else
                   call mdj_hermite(lp, lq, this%cl_nk(lp), this%cl_k0(lp), this%cl_hb(lp), &
                                    this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
-                                   chunk_length(this%cl_nk(lp), this%cl_nk(lq), .false., qfix, cstep), &
+                                   mdj_chunk_length(this%cl_nk(lp), this%cl_nk(lq), .false., qfix, cstep), &
                                    c0, cstep, this%nhp_all, &
                                    this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
                                    this%mp_ip, this%mp_nq, this%ndt, this%dt, this%jt, this%cut)
@@ -605,7 +605,7 @@ contains
             if (this%cl_nk(lq) == 0) cycle
             call mdjg_hermite(lp + 1, lq, this%cl_nk(lp), this%cl_k0(lp), this%gcl_hb(lp), &
                               this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
-                              grad_chunk_length(this%cl_nk(lp), this%cl_nk(lq), qfix, cstep), &
+                              mdj_grad_chunk_length(this%cl_nk(lp), this%cl_nk(lq), qfix, cstep), &
                               c0, cstep, this%nhp_all, &
                               this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
                               this%mp_gipd, this%mp_nq, this%ndt, this%dt, this%ngt, this%gjt, this%cut)
@@ -891,7 +891,7 @@ contains
       !$acc update device(this%mp_c(this%nhp+1:this%nhp_all))
    end subroutine weight_copies
 
-   pure integer function chunk_length(np, nq, half, qfix, nshare) result(qlen)
+   pure integer function mdj_chunk_length(np, nq, half, qfix, nshare) result(qlen)
       !! Kets per thread for an np x nq Hermite launch: enough chunks to reach
       !! MDJ_THREADS_TARGET threads on each of nshare ranks, never under
       !! MDJ_QLEN_MIN kets each. A symmetric launch of one block against
@@ -907,7 +907,7 @@ contains
       end if
       nchunk = max(1, (MDJ_THREADS_TARGET*nshare + np - 1)/np)
       qlen = fit_launch(np, nk, max(MDJ_QLEN_MIN, (nk + nchunk - 1)/nchunk))
-   end function chunk_length
+   end function mdj_chunk_length
 
    pure integer function fit_launch(np, nk, q) result(qlen)
       !! q, raised as far as needed for the launch's np x ceil(nk/qlen)
@@ -922,18 +922,18 @@ contains
       if ((int(nk, int64) + qlen - 1)/qlen > nmax) qlen = int((int(nk, int64) + nmax - 1)/nmax)
    end function fit_launch
 
-   pure integer function grad_chunk_length(np, nq, qfix, nshare) result(qlen)
+   pure integer function mdj_grad_chunk_length(np, nq, qfix, nshare) result(qlen)
       !! Kets per thread for the gradient's raised-bra Hermite launch:
-      !! chunk_length's, capped at MDJG_QLEN_MAX. TRC_MDJ_QLEN (qfix) still
+      !! mdj_chunk_length's, capped at MDJG_QLEN_MAX. TRC_MDJ_QLEN (qfix) still
       !! overrides it.
       integer, intent(in) :: np, nq, qfix, nshare
-      qlen = chunk_length(np, nq, .false., qfix, nshare)
+      qlen = mdj_chunk_length(np, nq, .false., qfix, nshare)
       if (qfix <= 0) qlen = fit_launch(np, nq, min(qlen, MDJG_QLEN_MAX))
-   end function grad_chunk_length
+   end function mdj_grad_chunk_length
 
    integer function qlen_override() result(res)
       !! TRC_MDJ_QLEN fixes the kets per chunk for every launch, for sweeping
-      !! it; unset or not positive leaves chunk_length to choose.
+      !! it; unset or not positive leaves mdj_chunk_length to choose.
       character(len=32) :: e
       integer :: ios
       e = " "

@@ -30,7 +30,7 @@ module check_mdj_grad_suite
    use trc_eri, only: trc_eri_t, trc_fock_options_t, TRC_J_ENGINE_MDJ, TRC_J_ENGINE_BINS, eri_mdj_grad_force_of, &
                       eri_mdj_grad_pays, MDJ_GRAD_MIN_NAO
    use trc_decontract, only: trc_decontract_options_t
-   use trc_mdj, only: chunk_length, grad_chunk_length, MDJ_LAUNCH_MAX
+   use trc_mdj, only: mdj_chunk_length, mdj_grad_chunk_length, MDJ_LAUNCH_MAX
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_error, only: error_t
    use trc_test_basis, only: read_xyz
@@ -643,13 +643,13 @@ contains
       do a = 1, size(NS) - 1
          do b = 1, size(NS)
             do c = 1, size(QF)
-               q = grad_chunk_length(NS(a), NS(b), QF(c), 1)
+               q = mdj_grad_chunk_length(NS(a), NS(b), QF(c), 1)
                call check(error, q >= 1 .and. launch(NS(a), NS(b), q) <= MDJ_LAUNCH_MAX, &
                           "gradient np "//to_string(NS(a))//" nq "//to_string(NS(b))//" qfix "//to_string(QF(c))// &
                           ": "//to_string(launch(NS(a), NS(b), q))//" threads")
                if (allocated(error)) return
                nk = NS(a)/2 + 1
-               q = chunk_length(NS(a), NS(a), .true., QF(c), 1)
+               q = mdj_chunk_length(NS(a), NS(a), .true., QF(c), 1)
                call check(error, q >= 1 .and. launch(NS(a), nk, q) <= MDJ_LAUNCH_MAX, &
                           "symmetric np "//to_string(NS(a))//" qfix "//to_string(QF(c))//": "// &
                           to_string(launch(NS(a), nk, q))//" threads")
@@ -657,7 +657,7 @@ contains
             end do
          end do
       end do
-      call check(error, grad_chunk_length(1000, 100000, 0, 1) <= 256, "a small block lost the gradient's chunk cap")
+      call check(error, mdj_grad_chunk_length(1000, 100000, 0, 1) <= 256, "a small block lost the gradient's chunk cap")
    end subroutine test_launch_size
 
    pure integer(int64) function launch(np, nk, q)
