@@ -289,7 +289,7 @@ contains
             call part%init(no, nv, ncols=sl%ncol)
             call spart%init(ints, slab=sl, lean=r > 0)
             call amps%own_init(sl%ncol, ok)
-            call amps%own_fill(sl)
+            call amps%own_from_host(sl)
             amps%t2 = 1.0e30_dp
             !$acc update device(amps%t2)
             call rccsd_inter_build_tau(ints, amps, part, spart)

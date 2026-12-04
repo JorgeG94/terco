@@ -16,9 +16,8 @@ module trc_rccsd_ledger
    !! TAU is the rank's own slab (o^2 v ncol): every reader of a rank reads its own virtuals in the last index, and the visiting
    !! panels of the owned ladder (o^2 v c_tile, `ls panel`) are formed on the fly from t2 and t1.
    !!
-   !! WHAT IS STILL WHOLE (the next steps remove them): `amps%t2` (o^2 v^2, outside this ledger), the
-   !! o^3 v arrays (`scr%lam`, `lamp`), the transfer staging `xf%stage` (o v (o v + 1)/2 doubles: it carries the amplitudes of
-   !! iteration 1 to the followers) and the integral blocks ovov and oovv.
+   !! WHAT IS STILL WHOLE (the next steps remove them): the o^3 v arrays (`scr%lam`, `lamp`) and the integral blocks ovov,
+   !! oovv and ooov. The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
    !!
    !! A rank without columns holds neither the raw rows nor their dressed copy (`vv rows`, `ls bown`).
    !! The first rank and a follower differ in two entries: the first rank holds Woooo (o^4) where a follower holds its partial
@@ -119,7 +118,6 @@ contains
       if (nc > 0) call add_item(led, "ls bown", v*nc*naux)
       call add_item(led, "inter tau", o2*v*nc)
       call add_item(led, "inter small", 2_int64*o2 + 2_int64*v*v + nov)
-      call add_item(led, "xf stage", nov*(nov + 1)/2)
       call rccsd_exch_buffer_lengths(lay, nsub, nblk)
       if (spec%nranks > 1) then
          call add_item(led, "ex sbuf", nsub)

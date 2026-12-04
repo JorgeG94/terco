@@ -243,7 +243,9 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_w: negative orbital count")
          return
       end if
-      if (elements(no, no, nv, nv) > int(huge(0_int32), int64) .or. elements(no, no, no, no) > int(huge(0_int32), int64)) then
+      ! Woooo alone (the slab route) never indexes an o^2 v^2 array
+      if ((.not. only4 .and. elements(no, no, nv, nv) > int(huge(0_int32), int64)) .or. &
+          elements(no, no, no, no) > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_w: a block has more than 2^31-1 elements")
          return
       end if
@@ -906,7 +908,7 @@ contains
          ! without the raw rows the rows routines read b_vv itself, on the device
          if (.not. ints%vv_check("trc_rccsd_w", wk%status)) return
       end if
-      if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2)) then
+      if (.not. allocated(amps%t1) .or. (.not. allocated(amps%t2) .and. .not. allocated(amps%t2own))) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: the amplitudes are not initialised")
          return
       end if
@@ -920,7 +922,7 @@ contains
           size(ints%oovv, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%ovov, kind=int64) /= elements(no, no, nv, nv) .or. &
           size(ints%b_ov, kind=int64) /= elements(no, nv, ints%naux, 1) .or. &
-          size(amps%t1, kind=int64) /= elements(no, nv, 1, 1) .or. size(amps%t2, kind=int64) /= elements(no, no, nv, nv)) then
+          size(amps%t1, kind=int64) /= elements(no, nv, 1, 1) .or. t2_wrong(amps, no, nv, sl%ncol)) then
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_w: rows: an integral or amplitude block does not have the size "// &
                             "(no, nv) says")
          return
@@ -1635,5 +1637,18 @@ contains
       v = -0.5_dp*t2(i, l, d, ac) - t1(i, d)*t1(l, a)
       if (ring) v = v + t2(l, i, d, ac)
    end function b_rows_item
+
+   function t2_wrong(amps, no, nv, ncol) result(wrong)
+      !! The amplitudes' t2 is not o o v v (the whole array) or, on the slab route where only `t2own` is held, o o v ncol
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      integer, intent(in) :: no, nv, ncol
+      logical :: wrong
+
+      if (allocated(amps%t2own)) then
+         wrong = size(amps%t2own, kind=int64) /= elements(no, no, nv, ncol)
+      else
+         wrong = size(amps%t2, kind=int64) /= elements(no, no, nv, nv)
+      end if
+   end function t2_wrong
 
 end module trc_rccsd_w

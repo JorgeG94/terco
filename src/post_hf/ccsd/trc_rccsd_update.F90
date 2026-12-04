@@ -185,10 +185,11 @@
 !     T1 partials from the raw rows, the Y of the t1 t1 correction, the tau term of S) reads its own virtuals in the last index,
 !     and the visiting panels of the owned ladder (c_tile columns of the last index) are formed from t2 and t1 on the fly into
 !     `ls%panel` (`rccsd_ladder_owned_visiting`, fed by the RING PASS, SLABS below).
-!   STILL WHOLE, per rank (what the next steps remove): `amps%t2` (o^2 v^2; nothing reads it but the copy of its own columns
-!   into `amps%t2own`, which the readers of own columns and the ring pass use), the
-!   o^3 v arrays (`scr%lam`, `lamp`), `xf%stage` (o v (o v + 1)/2, the transfer of the amplitudes of iteration 1), and the
-!   integral blocks ovov and oovv.
+!   - t2 of the old amplitudes is the rank's own columns `amps%t2own` (the whole `amps%t2` is not allocated during the iterations;
+!     the start is formed per slab, the DIIS writes `t2own`, and the converged slabs are gathered at the end,
+!     `slab_gather_t2`). No amplitudes are sent down (`xf%stage` is not allocated).
+!   STILL WHOLE, per rank (what the next steps remove): the o^3 v arrays (`scr%lam`, `lamp`) and the integral blocks ovov,
+!   oovv and ooov.
 !
 ! SLABS (trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
 ! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal ends the run) and
@@ -256,7 +257,7 @@ module trc_rccsd_update
                                rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free, &
                                rccsd_ladder_owned_visiting
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
-                            trc_rccsd_split_t, rccsd_layout_ring_holder
+                            trc_rccsd_split_t, rccsd_layout_ring_holder, rccsd_layout_min_slab_ranks
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
                              rccsd_slab_ring_rows_panel, trc_rccsd_panel_t, rccsd_slab_ring_rows_flops, rccsd_slab_finish
    use trc_rccsd_exch, only: trc_rccsd_exch_t, rccsd_exch_transpose, rccsd_exch_packed_reduce, rccsd_exch_packed_upper_add, &
@@ -367,6 +368,7 @@ module trc_rccsd_update
    contains
       procedure :: slab_enable => update_slab_enable
       procedure :: slab_commit => update_slab_commit
+      procedure :: gather_t2 => update_gather_t2
       procedure :: set_ranges => update_set_ranges
       procedure :: lend_front => update_lend_front
       procedure :: return_front => update_return_front
@@ -411,7 +413,7 @@ contains
       !! over ranks.
 
       logical :: only_ladder, cut, layout_ok, defer
-      integer(int64) :: nred, total
+      integer(int64) :: nred, total, slab_elems
       integer :: nr, myrank
       type(trc_rccsd_ladder_options_t) :: lopts_owned
 
@@ -460,6 +462,16 @@ contains
          this%slab = this%layout%dslab(myrank)
       end if
       if (this%slab_route) then
+         ! the slab's kernels index o^2 v ncol (and the two slabs of `lad%h`) with default integers: the one limit that more
+         ! ranks lift
+         slab_elems = 2_int64*no*no*nv*this%slab%ncol
+         if (slab_elems > int(huge(0_int32), int64)) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: a rank's two slabs of o^2 v ncol = "// &
+                                 to_string(slab_elems)//" elements (o "//to_string(no)//", v "//to_string(nv)//", "// &
+                                 to_string(this%slab%ncol)//" columns on "//to_string(nr)//" ranks) pass 2^31-1, the default-"// &
+                                 "integer kernel index: use at least "//to_string(rccsd_layout_min_slab_ranks(no, nv))//" ranks")
+            return
+         end if
          if (.not. slab_fits(this, ints, myrank, nr, total)) return
       end if
       ! an older follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads; one that is
@@ -589,15 +601,19 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: set_share needs one range per rank")
          return
       end if
-      call this%xf%init(this%no, this%nv, fits)
-      if (.not. fits .and. this%xf%status%has_error()) then
-         call this%status%set(ERROR_VALIDATION, this%xf%status%get_message())
-         return
-      end if
-      if (.not. fits) then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the transfer staging array does not fit "// &
-                              "(bytes above the free device memory or 64 bits) or could not be allocated")
-         return
+      ! the slab route sends no amplitudes down (the start is formed per slab and the DIIS gives every rank its own columns):
+      ! no staging array of o v (o v + 1)/2 doubles
+      if (.not. this%slab_route) then
+         call this%xf%init(this%no, this%nv, fits)
+         if (.not. fits .and. this%xf%status%has_error()) then
+            call this%status%set(ERROR_VALIDATION, this%xf%status%get_message())
+            return
+         end if
+         if (.not. fits) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the transfer staging array does not fit "// &
+                                 "(bytes above the free device memory or 64 bits) or could not be allocated")
+            return
+         end if
       end if
       this%comm = comm
       this%lead = lead
@@ -1150,13 +1166,15 @@ contains
          return
       end if
       ! the slab form never writes newamps%t2: its t1 is all it needs
-      if (.not. allocated(amps%t1) .or. .not. allocated(amps%t2) .or. .not. allocated(newamps%t1) .or. &
+      ! the amplitudes of the slab route are t1 and the rank's own columns `t2own`: there is no whole t2
+      if (.not. allocated(amps%t1) .or. .not. allocated(newamps%t1) .or. &
+          (.not. allocated(amps%t2) .and. .not. (this%slab_t2 .and. allocated(amps%t2own))) .or. &
           (.not. allocated(newamps%t2) .and. .not. this%slab_t2)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the amplitudes are not initialised")
          return
       end if
       if (amps%no /= ints%no .or. amps%nv /= ints%nv .or. newamps%no /= ints%no .or. newamps%nv /= ints%nv .or. &
-          size(amps%t2, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*ints%nv .or. &
+          t2_size_wrong(this, amps, ints) .or. &
           size(amps%t1, kind=int64) /= int(ints%no, int64)*ints%nv .or. &
           size(newamps%t1, kind=int64) /= int(ints%no, int64)*ints%nv) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: (no, nv) differ between integrals and amplitudes")
@@ -1170,6 +1188,22 @@ contains
       end if
       ok = .true.
    end function step_ready
+
+   function t2_size_wrong(this, amps, ints) result(wrong)
+      !! The amplitudes' t2 has not the size the integrals say: the whole array (o o v v) off the slab route, `t2own` (o o v ncol)
+      !! on it
+      type(trc_rccsd_update_t), intent(in) :: this
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical :: wrong
+
+      wrong = .false.
+      if (this%slab_t2 .and. allocated(amps%t2own)) then
+         wrong = size(amps%t2own, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*this%slab%ncol
+      else
+         wrong = size(amps%t2, kind=int64) /= int(ints%no, int64)*ints%no*ints%nv*ints%nv
+      end if
+   end function t2_size_wrong
 
    function sub_failed(this) result(failed)
       !! True, with `this%status` set, when a module `step` drives reported a refusal
@@ -1414,6 +1448,79 @@ contains
       end if
    end subroutine slab_ring_pass
 
+   subroutine update_gather_t2(this, amps, ok)
+      !! THE RESULT of the slab route, COLLECTIVE (every rank calls it, in the same place): the converged slabs `amps%t2own` of
+      !! all ranks into the whole HOST `amps%t2` on every rank, which (T), the properties and the C API read. The slabs go
+      !! round the ring of the iterations (`rccsd_exch_ring_shift`, N - 1 shifts, the visiting buffers `vis`), and each rank
+      !! puts every slab it meets, its own first, at that rank's columns. The whole array is allocated here, on the host only
+      !! and not mapped (`amps%map_t2` puts it on the device once the update's arrays are given back). `ok` false (the same on
+      !! every rank: it follows from the allocation of the whole array, which every rank agrees on through the shifts' status
+      !! only when a rank cannot allocate; such a rank still takes every shift) when the host array could not be made. The host
+      !! copy of `t2own` is refreshed from the device first: the device wrote it.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+      logical, intent(out) :: ok
+
+      type(trc_rccsd_dslab_t) :: sh
+      type(error_t) :: st
+      integer :: no, nv, step, cur, nranks, rank, holder, stat
+      logical :: place
+
+      ok = .true.
+      if (.not. this%slab_t2) return
+      no = this%no
+      nv = this%nv
+      nranks = this%comm%size()
+      rank = this%comm%rank()
+      if (allocated(amps%t2)) then
+         call amps%unmap_t2()
+         if (size(amps%t2, 1) /= no .or. size(amps%t2, 4) /= nv) deallocate (amps%t2)
+      end if
+      if (.not. allocated(amps%t2)) allocate (amps%t2(no, no, nv, nv), stat=stat)
+      place = allocated(amps%t2)
+      ok = place
+      if (place .and. this%slab%ncol > 0) then
+         !$acc update self(amps%t2own)
+         call place_slab(amps%t2, this%slab, amps%t2own, no, nv)
+      end if
+      cur = 1
+      do step = 0, nranks - 2
+         call rccsd_exch_ring_shift(this%comm, this%ex, amps%t2own, this%vis, cur, step, st)
+         if (st%has_error()) then
+            ok = .false.
+            place = .false.
+         end if
+         holder = rccsd_layout_ring_holder(rank, nranks, step + 1)
+         sh = this%ex%lay%dslab(holder)
+         if (place .and. sh%ncol > 0) then
+            !$acc update self(this%vis(1:this%ex%lay%slab_elems(holder), cur))
+            call place_slab(amps%t2, sh, this%vis(:, cur), no, nv)
+         end if
+      end do
+   end subroutine update_gather_t2
+
+   subroutine place_slab(t2, sl, slab, no, nv)
+      !! The columns of the slab `sl` (its t2(o, o, v, ncol), a flat array) into the whole host t2, run by run of consecutive
+      !! virtuals (`sl%merged`)
+      real(dp), intent(inout) :: t2(:, :, :, :)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(in) :: slab(*)
+      integer, intent(in) :: no, nv
+
+      integer :: nrun, k, c
+      integer :: vfirst(2), vcount(2), col0(2)
+      integer(int64) :: n3, off
+
+      n3 = int(no, int64)*no*nv
+      call sl%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         do c = 1, vcount(k)
+            off = n3*(col0(k) + c - 1)
+            t2(:, :, :, vfirst(k) + c - 1) = reshape(slab(off + 1:off + n3), [no, no, nv])
+         end do
+      end do
+   end subroutine place_slab
+
    subroutine ring_consume(this, ints, amps, la, stab, sh, t2v, ok)
       !! The two consumers of one slab of the ring pass (`slab_ring_pass`): the slab `sh` (the layout of the rank that holds it)
       !! with its t2(o,o,v,nb) `t2v`. The rows of the ring terms take it in batches of at most ncol columns of one run of
@@ -1614,7 +1721,7 @@ contains
       ok = this%stamp /= 0 .and. this%distributed .and. ints%stamp == this%stamp
       if (.not. ok) call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: follow before init and set_share, or after "// &
                                          "the integrals were rebuilt")
-      if (ok) ok = allocated(amps%t1) .and. allocated(amps%t2)
+      if (ok) ok = allocated(amps%t1) .and. (allocated(amps%t2) .or. (this%slab_t2 .and. allocated(amps%t2own)))
       if (ok) ok = amps%no == ints%no .and. amps%nv == ints%nv
       if (.not. ok .and. .not. this%status%has_error()) call this%status%set(ERROR_VALIDATION, &
                                                                              "trc_rccsd_update: the amplitudes are not sized")

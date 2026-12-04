@@ -24,7 +24,7 @@ module check_rccsd_layout_suite
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pic_types, only: dp, int32, int64
    use pic_strings, only: to_string
-   use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, rccsd_layout_ring_holder, rccsd_layout_min_slab_ranks
    use trc_rccsd_xfer, only: rccsd_xfer_pack, rccsd_xfer_packed_position
    use trc_rccsd_diis, only: rccsd_diis_pack, rccsd_diis_packed_len, rccsd_diis_pair_position
    implicit none
@@ -54,6 +54,7 @@ contains
                                test_ring_schedule), &
                   new_unittest("per-slab extents at o 42 v 1590 (16 ranks) and o 130 v 858 (64): 32-bit, the whole array is not", &
                                test_slab_extents), &
+                  new_unittest("the slab limit names a rank count at which two slabs are a 32-bit extent", test_min_slab_ranks), &
                   new_unittest("the worked example of the module header", test_worked_example), &
                   new_unittest("ring holder and refused sizes", test_misc) &
                   ]
@@ -492,6 +493,42 @@ contains
          end do
       end do
    end subroutine test_ring_schedule
+
+   subroutine test_min_slab_ranks(error)
+      !! `rccsd_layout_min_slab_ranks` (the "use at least R ranks" of the slab route's refusal): at R the widest rank's two slabs
+      !! 2 o^2 v nb are below 2^31-1, and one rank fewer than the plain quotient is not enough
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_layout_t) :: lay
+      integer, parameter :: OS(*) = [42, 130, 24], VS(*) = [1590, 858, 1002]
+      integer(int64), parameter :: LIM = int(huge(0_int32), int64)
+      integer :: ic, r, nr
+      integer(int64) :: widest
+
+      do ic = 1, size(OS)
+         nr = rccsd_layout_min_slab_ranks(OS(ic), VS(ic))
+         call make(lay, OS(ic), VS(ic), nr)
+         widest = 0
+         do r = 0, nr - 1
+            widest = max(widest, 2_int64*lay%slab_elems(r))
+         end do
+         call check(error, widest <= LIM, "two slabs at the named rank count are a 32-bit extent (o "//to_string(OS(ic))//")")
+         if (allocated(error)) return
+         call check(error, 2_int64*OS(ic)**2*VS(ic)**2 > LIM*(nr - 2) .or. nr == 2, "the named count is not far above the need")
+         if (allocated(error)) return
+         ! the refusal's other side: at the evenly divided count minus the uneven-split slack the widest rank's slabs pass the
+         ! limit, so `update_init` must refuse there (the count it names is then the first that fits)
+         if (nr > 2) then
+            call make(lay, OS(ic), VS(ic), nr - 2)
+            widest = 0
+            do r = 0, nr - 3
+               widest = max(widest, 2_int64*lay%slab_elems(r))
+            end do
+            call check(error, widest > LIM, "two slabs two ranks below the named count pass a 32-bit extent (o "// &
+                       to_string(OS(ic))//")")
+            if (allocated(error)) return
+         end if
+      end do
+   end subroutine test_min_slab_ranks
 
    subroutine test_slab_extents(error)
       !! o^2 v ncol (a slab, a visiting buffer) is a 32-bit extent at the production sizes where o^2 v^2 is not; the buffers of

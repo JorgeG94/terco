@@ -117,7 +117,7 @@ module trc_rccsd_inter
 
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
-   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_flops
+   public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_mp2_own, rccsd_inter_flops
    public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_pack_bovp
    public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
    public :: rccsd_inter_energy_part, rccsd_inter_n1_rows, rccsd_inter_lvv_part
@@ -131,16 +131,22 @@ module trc_rccsd_inter
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
       real(dp), allocatable :: t2own(:, :, :, :)
       !! t2(i,j,a,bl) for the columns b of the rank's slab, in the slab's local column order, o o v ncol (the slab route of the
-      !! update: the readers of a rank's own columns read this, not `t2`). Made by `own_init`, filled by `own_fill` from the
-      !! whole `t2` wherever that is written (a temporary copy: the whole array leaves the route in a later step)
+      !! update: the readers of a rank's own columns read this, and on the route the whole `t2` is not allocated during the
+      !! iterations). Made by `own_init`, written by the MP2 start, `own_from_host`, the DIIS and the iterations' own slab
+      logical :: t2_mapped = .false.
+      !! `t2` is allocated AND present on the device (`init` sets it; `unmap_t2` and `map_t2` change it). `push`, `pull` and
+      !! `release` touch the device copy only when it is
    contains
       procedure :: init => amps_init
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: pull => amps_pull
       procedure :: own_init => amps_own_init
-      procedure :: own_fill => amps_own_fill
+      procedure :: own_from_host => amps_own_from_host
       procedure :: own_free => amps_own_free
+      procedure :: unmap_t2 => amps_unmap_t2
+      procedure :: map_t2 => amps_map_t2
+      procedure :: t2_check => amps_t2_check
    end type trc_rccsd_amps_t
 
    type :: trc_rccsd_inter_t
@@ -226,6 +232,7 @@ contains
       allocate (this%t2(no, no, nv, nv))
       this%t2 = 0.0_dp
       !$acc enter data copyin(this%t2)
+      this%t2_mapped = .true.
    end subroutine amps_init
 
    subroutine amps_release(this)
@@ -238,9 +245,12 @@ contains
          deallocate (this%t1)
       end if
       if (allocated(this%t2)) then
-         !$acc exit data delete(this%t2)
+         if (this%t2_mapped) then
+            !$acc exit data delete(this%t2)
+         end if
          deallocate (this%t2)
       end if
+      this%t2_mapped = .false.
       this%no = 0
       this%nv = 0
    end subroutine amps_release
@@ -274,23 +284,81 @@ contains
       end if
    end subroutine amps_own_free
 
-   subroutine amps_own_fill(this, sl)
-      !! t2own = the columns of the whole device `t2` that the slab `sl` holds, run by run (`sl%merged`). Device only: the host
-      !! copy of `t2own` is not touched. Needs `own_init` for a slab of `sl%ncol` columns
+   subroutine amps_own_from_host(this, sl)
+      !! t2own = the columns of the whole HOST `t2` that the slab `sl` holds, run by run (`sl%merged`), then to the device. The
+      !! start a caller supplies (`use_start`): every rank holds the whole host array and takes its own columns from it. Needs
+      !! `own_init` for a slab of `sl%ncol` columns
       class(trc_rccsd_amps_t), intent(inout) :: this
       type(trc_rccsd_dslab_t), intent(in) :: sl
 
       integer :: nrun, k
       integer :: vfirst(2), vcount(2), col0(2)
-      integer(int64) :: n0
 
       if (sl%ncol <= 0 .or. .not. allocated(this%t2own) .or. .not. allocated(this%t2)) return
       call sl%merged(nrun, vfirst, vcount, col0)
       do k = 1, nrun
-         n0 = int(this%no, int64)*this%no*this%nv
-         call kernel_copy_columns(n0*vcount(k), this%t2(1, 1, 1, vfirst(k)), this%t2own(1, 1, 1, col0(k) + 1))
+         this%t2own(:, :, :, col0(k) + 1:col0(k) + vcount(k)) = this%t2(:, :, :, vfirst(k):vfirst(k) + vcount(k) - 1)
       end do
-   end subroutine amps_own_fill
+      !$acc update device(this%t2own)
+   end subroutine amps_own_from_host
+
+   subroutine amps_unmap_t2(this)
+      !! Takes the whole `t2` off the device and keeps the host array (the slab route holds the amplitudes as `t2own` during the
+      !! iterations). The host copy is NOT refreshed from the device first: `pull` before it when the device is newer. A no-op
+      !! when it is not mapped
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t2) .or. .not. this%t2_mapped) return
+      !$acc exit data delete(this%t2)
+      this%t2_mapped = .false.
+   end subroutine amps_unmap_t2
+
+   subroutine amps_map_t2(this, ok, why)
+      !! Puts the host `t2` on the device (copy in) when it fits in the free device memory; `ok` false, with `why`, when it does
+      !! not (the host copy stays current, nothing is mapped). A no-op with ok true when it is mapped already; ok false when
+      !! `t2` is not allocated
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      type(error_t) :: st
+
+      why = ""
+      ok = .false.
+      if (.not. allocated(this%t2)) then
+         why = "trc_rccsd_inter: map_t2: t2 is not allocated"
+         return
+      end if
+      if (this%t2_mapped) then
+         ok = .true.
+         return
+      end if
+      if (.not. device_memory_fits(st, "trc_rccsd_inter: the whole t2 (o "//to_string(this%no)//", v "//to_string(this%nv)//")", &
+                                   8_int64*size(this%t2, kind=int64))) then
+         why = st%get_message()
+         return
+      end if
+      !$acc enter data copyin(this%t2)
+      this%t2_mapped = .true.
+      ok = .true.
+   end subroutine amps_map_t2
+
+   subroutine amps_t2_check(this, ok, why)
+      !! `ok` when the whole `t2` is allocated and on the device (what the device readers of the whole array need); else
+      !! `why` says which
+      class(trc_rccsd_amps_t), intent(in) :: this
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: why
+
+      ok = allocated(this%t2)
+      why = ""
+      if (.not. ok) then
+         why = "trc_rccsd_inter: t2 is not allocated"
+      else if (.not. this%t2_mapped) then
+         ok = .false.
+         why = "trc_rccsd_inter: t2 is not on the device (host copy only)"
+      end if
+   end subroutine amps_t2_check
 
    subroutine amps_push(this)
       !! Host copy to device (t2 too when it is held)
@@ -298,7 +366,7 @@ contains
 
       if (.not. allocated(this%t1)) return
       !$acc update device(this%t1)
-      if (allocated(this%t2)) then
+      if (allocated(this%t2) .and. this%t2_mapped) then
          !$acc update device(this%t2)
       end if
    end subroutine amps_push
@@ -309,7 +377,7 @@ contains
 
       if (.not. allocated(this%t1)) return
       !$acc update self(this%t1)
-      if (allocated(this%t2)) then
+      if (allocated(this%t2) .and. this%t2_mapped) then
          !$acc update self(this%t2)
       end if
    end subroutine amps_pull
@@ -442,7 +510,7 @@ contains
       end if
       ! the kernels index o^2 v^2 (o^2 v ncol), o^3 v and o v naux arrays with default integers
       small = this%lean
-      if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small) > int(huge(0_int32), int64) .or. &
+      if (merge(int(no, int64)*no*nv*ncol, int(no, int64)*no*nv*nv, small .or. p1slab) > int(huge(0_int32), int64) .or. &
           int(no, int64)*no*no*nv > int(huge(0_int32), int64) .or. &
           int(no, int64)*nv*naux > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o^2 v^2, o^3 v or o v naux array has more than "// &
@@ -1307,6 +1375,39 @@ contains
       call rccsd_inter_energy_ovov(ints, amps, scr, e_singles, e_mp2)
    end subroutine rccsd_inter_mp2_guess
 
+   subroutine rccsd_inter_mp2_own(ints, amps, sl)
+      !! The MP2 start of the slab route: t1 = 0 and, in `amps%t2own`, t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b) for the
+      !! columns b of the slab `sl` only (the same expression per element as `rccsd_inter_mp2_guess`, so the columns are its
+      !! columns bit for bit). Local; the whole t2 is never formed. Device and host copies of t1 are zero, `t2own` is on the
+      !! device (its host copy is not refreshed)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+
+      if (.not. allocated(amps%t2own) .or. .not. allocated(amps%t1) .or. .not. allocated(ints%ovov)) then
+         call amps%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_mp2_own before the own columns, amplitudes "// &
+                              "and integrals exist")
+         return
+      end if
+      amps%t1 = 0.0_dp
+      !$acc update device(amps%t1)
+      if (sl%ncol <= 0) return
+      call kernel_mp2_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, ints%eps_o, ints%eps_v, ints%ovov, &
+                          amps%t2own)
+   end subroutine rccsd_inter_mp2_own
+
+   subroutine kernel_mp2_own(no, nv, ncol, f1, c1, f2, eps_o, eps_v, ovov, t2)
+      !! t2(i,j,a,bl) = ovov(i,a,j,b) / (e_i + e_j - e_a - e_b), b the virtual of the slab's column bl
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nv)
+      real(dp), intent(out) :: t2(no*no*nv*ncol)
+      integer :: t
+
+      do concurrent(t=1:no*no*nv*ncol)
+         t2(t) = mp2_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, eps_o, eps_v, ovov)
+      end do
+   end subroutine kernel_mp2_own
+
    subroutine kernel_zero(n, x)
       !! x = 0
       integer, intent(in) :: n
@@ -1336,18 +1437,6 @@ contains
          lov(t) = lov_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, ovov)
       end do
    end subroutine kernel_lov
-
-   subroutine kernel_copy_columns(n, src, dst)
-      !! dst(1:n) = src(1:n)
-      integer(int64), intent(in) :: n
-      real(dp), intent(in) :: src(n)
-      real(dp), intent(out) :: dst(n)
-      integer(int64) :: t
-
-      do concurrent(t=1:n)
-         dst(t) = src(t)
-      end do
-   end subroutine kernel_copy_columns
 
    subroutine kernel_tau(no, nv, t1, t2, tau)
       !! tau(i,j,a,b) = t2(i,j,a,b) + t1(i,a) t1(j,b)
@@ -1716,5 +1805,19 @@ contains
       call split4(t, no, no, nv, i, j, a, b)
       v = ovov(i, a, j, b)/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
    end function mp2_item
+
+   pure function mp2_own_item(t, no, nv, f1, c1, f2, eps_o, eps_v, ovov) result(v)
+      !! t2(i,j,a,bl) at position t of (no, no, nv, ncol)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, f1, c1, f2
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nv)
+      real(dp) :: v
+      integer :: i, j, a, bl, b
+
+      call split4(t, no, no, nv, i, j, a, bl)
+      b = slab_virtual(bl, f1, c1, f2)
+      v = ovov(i, a, j, b)/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
+   end function mp2_own_item
 
 end module trc_rccsd_inter

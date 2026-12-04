@@ -247,7 +247,8 @@ contains
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
-             (state%result%slab_amps .eqv. (comm%size() > 1)) .and. &
+             (state%result%slab_amps .eqv. (comm%size() > 1)) .and. .not. state%result%whole_held .and. &
+             allocated(state%amps%t2) .and. state%amps%t2_mapped .and. .not. allocated(state%amps%t2own) .and. &
              (state%result%vv_streamed .eqv. (opts%vv_stream == 1)) .and. &
              (state%result%vv_unmapped .eqv. (opts%vv_stream == 1 .and. comm%size() > 1)) .and. &
              abs(state%result%e_t - single(2)) <= merge(TOL_TRIPLES_SAME, TOL_TRIPLES_ONE_RANK, comm%size() == 1) .and. &
@@ -664,7 +665,7 @@ contains
    subroutine dd_memory_case(comm, no, nv, dsize, cap, fallback, ok)
       !! The memory fallback of the distributed DIIS when `dd%init` SUCCEEDS and the segmented history then fails to
       !! initialise on some rank, the order of the driver's `dd_setup`. The free memory every rank sees is `cap` = the
-      !! bytes of the whole packed vector: `dd%init` needs exactly that, and the history on the host ring needs about
+      !! bytes of the whole packed vector, and the history on the host ring needs about
       !! 32 bytes per element of the rank's segment (two columns, the two staged segments), more than `cap` where
       !! the segment is above a quarter of the vector. Per rank, then: `dd%init` succeeded, the segmented `init` failed
       !! (or not, by this rank's segment), and after the failure the history owns nothing (the same release the driver
@@ -692,7 +693,7 @@ contains
       if (failed) good = good .and. .not. allocated(diis%se) .and. .not. allocated(diis%sv) .and. .not. allocated(diis%err)
       call diis%release()
       call dd%release()
-      good = good .and. .not. allocated(dd%full) .and. .not. allocated(dd%unit) .and. .not. dd%active
+      good = good .and. .not. dd%active
       call device_memory_set_cap(0_int64)
       fallback = .not. all_ranks(comm, .not. failed)
       ! the layout: the ranks with a segment of more than a quarter of the vector must fail, so some rank fails over 2 to 4 ranks
@@ -909,7 +910,7 @@ contains
       logical, intent(inout) :: ok
 
       type(trc_rccsd_update_t) :: upd, ref
-      type(trc_rccsd_amps_t) :: newamps, whole
+      type(trc_rccsd_amps_t) :: newamps, whole, t1only
       type(trc_rccsd_ladder_options_t) :: lopts
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       integer, allocatable :: lo(:), hi(:)
@@ -957,6 +958,13 @@ contains
       ! nothing is lent)
       call state%amps%own_init(upd%slab%ncol, enabled)
       good = enabled
+      ! what the iterations of the slab route hold: no whole tau, no transfer staging, and t1-only amplitudes (the whole t2 is
+      ! made by the gather at the end), the DIIS no whole vector (the type has no member for one)
+      call t1only%init(no, nv, t1_only=.true.)
+      good = good .and. upd%inter%own .and. size(upd%inter%tau, kind=int64) == int(no, int64)*no*nv*upd%slab%ncol .and. &
+             .not. allocated(upd%xf%stage) .and. allocated(t1only%t1) .and. .not. allocated(t1only%t2) .and. &
+             .not. t1only%t2_mapped
+      call t1only%release()
       good = good .and. slab_ledger_holds(upd, state%ints, state%amps, n, rank, total)
       extra = real(total, dp)
       good = all_ranks(comm, good)
@@ -965,7 +973,8 @@ contains
          " bytes on the rank with the most, of which the slab ", 8*no*no*nv*upd%slab%ncol, ": ", good
       ok = ok .and. good
       call upd%slab_commit()
-      call state%amps%own_fill(upd%slab)
+      call state%amps%pull()
+      call state%amps%own_from_host(upd%slab)
       ! the ranks' iteration reads t2 only through the ring pass and the own columns: the WHOLE device t2 is poisoned for it
       call state%amps%pull()
       t2keep = state%amps%t2
@@ -1077,7 +1086,8 @@ contains
       end if
       call upd%slab_commit()
       call state%amps%own_init(upd%slab%ncol, enabled)
-      call state%amps%own_fill(upd%slab)
+      call state%amps%pull()
+      call state%amps%own_from_host(upd%slab)
       ! the ranges the driver runs the slab form with (trc_rccsd_share, `rows`)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi, rows=.true.)
       call upd%set_ranges(lo, hi)

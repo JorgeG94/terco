@@ -267,7 +267,7 @@ contains
             call rccsd_slab_integral_terms(ints, amps, ref%scr%n1, sl, wk, la, s)
             ! the slab route: t2 is read from `t2own`, the whole device t2 is poisoned in every column for the call
             call amps%own_init(nb, ok)
-            call amps%own_fill(sl)
+            call amps%own_from_host(sl)
             t20 = amps%t2
             amps%t2 = 1.0e30_dp
             !$acc update device(amps%t2)
@@ -610,7 +610,7 @@ contains
             total = total + part
             ! the slab route: t2 is read from `t2own` and the WHOLE device t2 is poisoned in every column
             call amps%own_init(sl%ncol, ok)
-            call amps%own_fill(sl)
+            call amps%own_from_host(sl)
             call poison_columns(sl, ints%ovov)
             call poison_columns(sl, ints%oovv)
             amps%t2 = 1.0e30_dp

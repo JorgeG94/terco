@@ -480,7 +480,7 @@ contains
             !$acc enter data copyin(da, xa, sl_s)
             ! the rows of D and Wvovo read t2 in the own columns only (`t2own`): the whole device t2 is poisoned for that call
             call amps%own_init(na, ok)
-            call amps%own_fill(sl)
+            call amps%own_from_host(sl)
             t20 = amps%t2
             amps%t2 = 1.0e30_dp
             !$acc update device(amps%t2)

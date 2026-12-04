@@ -596,8 +596,9 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: no active occupied or no virtual orbitals")
          return
       end if
-      ! the kernels index o^2 v^2 arrays (tau, the result, the packs) with default integers
-      if (no2*nv2 > int(huge(0_int32), int64)) then
+      ! the kernels of the whole forms index o^2 v^2 arrays (tau, the result, the packs) with default integers; the owned form
+      ! (the slab route) holds o^2 v ncol slabs and o^2 v c_tile panels, refused where they are made (`update_init`, the plan)
+      if (.not. opts%owned .and. no2*nv2 > int(huge(0_int32), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an o^2 v^2 array has more than 2^31-1 elements "// &
                               "(default-integer kernel index)")
          return
