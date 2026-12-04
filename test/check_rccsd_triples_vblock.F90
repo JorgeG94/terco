@@ -66,7 +66,7 @@ module check_rccsd_triples_vblock_suite
                                        rccsd_triples_vblock_matrix_refusal, rccsd_triples_vblock_host_touched, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_plan_widths, &
                                        rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget, rccsd_triples_vblock_plan_budget, &
-                                       rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes
+                                       rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes, rccsd_triples_vblock_rows_resident
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock, close_comm
@@ -112,6 +112,7 @@ contains
                   new_unittest("tile slots: staging counts at 34, 50, 100 tiles", staging_counts), &
                   new_unittest("driver: the store route refuses asymmetric t2, the device route is exact", driver_symmetry), &
                   new_unittest("driver: tile, block and units of the result, zero after a refusal", driver_result_fields), &
+                  new_unittest("driver: (vv|P) goes back on the device only when it and the smallest plan fit", driver_rows_route), &
                   new_unittest("water: resident, host-row and store routes, parts", water_routes), &
                   new_unittest("h2o2: resident, host-row and store routes, parts", peroxide_routes) &
                   ]
@@ -1487,6 +1488,75 @@ contains
       call check(error, ok_run .and. ok_plan .and. ok_scratch, "driver result fields, o = 3, nv = 14: a run gives 5, 2, 10 "// &
                  yn(ok_run)//", a refused plan leaves zeros "//yn(ok_plan)//", a refused scratch leaves zeros "//yn(ok_scratch))
    end subroutine driver_result_fields
+
+   subroutine driver_rows_route(error)
+      !! One rank through `rccsd_triples_finish` with b_vv off the device (a solve that freed it): the stream on auto maps it
+      !! when it and the smallest plan fit the free device memory (`rccsd_triples_vblock_rows_resident`) and leaves it for the
+      !! host rows one byte below that, and a stream forced on never maps it; the energy is the reference's in all three
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: status, st_ref
+      integer(int64) :: seed, lo, hi, mid, cap
+      real(dp) :: e_ref
+      logical :: ok_pure, ok_on, ok_below, ok_stream
+
+      seed = 16180339_int64
+      call random_problem(3, 14, seed, state%ints, state%amps)
+      state%result%converged = .true.
+      state%result%finite = .true.
+      state%result%refused = .false.
+      state%result%no = 3
+      state%result%nv = 14
+      call rccsd_triples_reference(state%ints, state%amps, e_ref, st_ref)
+      if (st_ref%has_error()) error stop "check_rccsd_triples_vblock: "//st_ref%get_message()
+      ! the smallest free memory at which b_vv and the smallest plan fit, by bisection of the planner's own rule
+      lo = 1_int64
+      hi = 1_int64
+      do while (.not. rccsd_triples_vblock_rows_resident(3, 14, state%ints%naux, .false., 0_int64, hi))
+         hi = 2_int64*hi
+      end do
+      do while (hi - lo > 1)
+         mid = (lo + hi)/2
+         if (rccsd_triples_vblock_rows_resident(3, 14, state%ints%naux, .false., 0_int64, mid)) then
+            hi = mid
+         else
+            lo = mid
+         end if
+      end do
+      cap = hi
+      ok_pure = .not. rccsd_triples_vblock_rows_resident(3, 14, state%ints%naux, .false., 0_int64, -1_int64) .and. &
+                .not. rccsd_triples_vblock_rows_resident(3, 14, state%ints%naux, .false., 0_int64, 8_int64*14*14*state%ints%naux) .and. &
+                cap > 8_int64*14*14*state%ints%naux
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      topts%comm = ensure_comm()
+      topts%has_comm = .true.
+      topts%device%virtual_tile = 0
+      topts%device%occ_block = 0
+      topts%device_free_cap = cap
+      state%ints%vv_mapped = .false.
+      call rccsd_triples_finish(state, status, topts)
+      ok_on = .not. status%has_error() .and. state%ints%vv_mapped .and. abs(state%result%e_t - e_ref) < TOL_DEV_REL*abs(e_ref)
+      topts%device_free_cap = cap - 1_int64
+      state%ints%vv_mapped = .false.
+      call rccsd_triples_finish(state, status, topts)
+      ok_below = .not. status%has_error() .and. .not. state%ints%vv_mapped .and. &
+                 abs(state%result%e_t - e_ref) < TOL_DEV_REL*abs(e_ref)
+      topts%device_free_cap = 4_int64*cap
+      topts%device%vv_stream = 1
+      state%ints%vv_mapped = .false.
+      call rccsd_triples_finish(state, status, topts)
+      ok_stream = .not. status%has_error() .and. .not. state%ints%vv_mapped .and. &
+                  abs(state%result%e_t - e_ref) < TOL_DEV_REL*abs(e_ref)
+      state%ints%vv_mapped = .true.
+      call state%amps%release()
+      call state%ints%release()
+      call check(error, ok_pure .and. ok_on .and. ok_below .and. ok_stream, "driver rows route, o = 3, nv = 14, free memory "// &
+                 to_string(cap)//" bytes: unknown or too little never resident "//yn(ok_pure)//", mapped at the boundary "// &
+                 yn(ok_on)//", host rows one byte below "//yn(ok_below)//", stream on keeps it off "//yn(ok_stream))
+   end subroutine driver_rows_route
 
    subroutine staging_counts(error)
       !! The tile-keyed slots against the roles' scheme at 34, 50 and 100 tiles (width 1): the counts the replay gives, which

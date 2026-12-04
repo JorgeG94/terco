@@ -148,7 +148,7 @@ module trc_rccsd_triples_vblock
    public :: rccsd_triples_vblock_host_touched, rccsd_triples_vblock_canonical, rccsd_triples_vblock_probe
    public :: rccsd_triples_vblock_plan_widths, rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
    public :: rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes
-   public :: rccsd_triples_vblock_units_of
+   public :: rccsd_triples_vblock_units_of, rccsd_triples_vblock_rows_resident
    public :: trc_rccsd_triples_vblock_probe_t
 
    integer, parameter :: MAX_KINDS = 6       !! arrangements of three distinct tiles
@@ -560,6 +560,26 @@ contains
 #endif
       end if
    end function rccsd_triples_vblock_plan_budget
+
+   pure function rccsd_triples_vblock_rows_resident(no, nv, naux, fed, requested, free_bytes) result(resident)
+      !! The rows of (vv|P) are read from b_vv on the device: it is not mapped yet and, mapped, would leave room for the
+      !! smallest plan the planner accepts (`rccsd_triples_vblock_min_plan_bytes` against the budget of the free memory that
+      !! remains, `rccsd_triples_vblock_plan_budget`, `requested` the user's budget). Otherwise the rows come from the host
+      !! (a gather and an `update device` per tile). Unknown free memory (zero or less) is false: nothing is known to fit
+      integer, intent(in) :: no, nv, naux
+      logical, intent(in) :: fed
+      integer(int64), intent(in) :: requested, free_bytes
+      logical :: resident
+
+      integer(int64) :: vv_bytes
+
+      resident = .false.
+      if (free_bytes <= 0) return
+      vv_bytes = 8_int64*nv*nv*naux
+      if (vv_bytes >= free_bytes) return
+      resident = rccsd_triples_vblock_min_plan_bytes(no, nv, naux, fed) <= &
+                 rccsd_triples_vblock_plan_budget(requested, free_bytes - vv_bytes)
+   end function rccsd_triples_vblock_rows_resident
 
    pure function rccsd_triples_vblock_plan_score(m, bo, nv) result(score)
       !! The modelled rate of a (tile, block) pair, a relative number. The block triple's products are batched GEMMs with

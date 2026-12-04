@@ -96,6 +96,7 @@ module trc_rccsd_triples
                                        trc_rccsd_triples_vblock_scratch_t, rccsd_triples_vblock_run_scratch, &
                                        rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_host_touched, &
                                        rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_units_of, &
+                                       rccsd_triples_vblock_rows_resident, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_deal, &
                                        rccsd_triples_vblock_plan_bytes
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
@@ -1058,9 +1059,11 @@ contains
       !! copy exists: the (T) streams from it) or when (vv|P) is already mapped. A rank-local decision, no MPI call: the ranks
       !! need not take the same route.
       !!
-      !! The vblock routine (`vblock`) reads three row tiles of (vv|P), 3 v m naux doubles, not the whole array: mapping it
-      !! for a quarter of the free memory takes that quarter from the plan (the tiles that fit, the units that follow). So it
-      !! is mapped for vblock only when asked for (`vv_stream` = -1), and otherwise the rows come from the host
+      !! The vblock routine (`vblock`) reads three row tiles of (vv|P), 3 v m naux doubles, not the whole array, so with the
+      !! stream on auto it maps the array only when it and the smallest plan fit in the free device memory
+      !! (`rccsd_triples_vblock_rows_resident`): the rows then come from the device. Otherwise, and for `vv_stream` > 0, they
+      !! come from the host; `vv_stream` = -1 maps whenever the array fits. An array the solve left mapped (one rank) is
+      !! used as it is
       type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: dev
       logical, intent(in) :: vblock
@@ -1069,10 +1072,14 @@ contains
       logical :: mapped
 
       if (.not. allocated(ints%b_vv) .or. ints%vv_mapped .or. dev%vv_stream > 0) return
-      if (vblock .and. dev%vv_stream == 0) return
       if (dev%vv_stream == 0) then
-         call rccsd_stream_decide(0, 0, ints%nv, ints%naux, device_memory_free_bytes(), .false., decided)
-         if (decided%on) return
+         if (vblock) then
+            if (.not. rccsd_triples_vblock_rows_resident(ints%no, ints%nv, ints%naux, dev%store_fed, dev%budget_bytes, &
+                                                         device_memory_free_bytes())) return
+         else
+            call rccsd_stream_decide(0, 0, ints%nv, ints%naux, device_memory_free_bytes(), .false., decided)
+            if (decided%on) return
+         end if
       end if
       call ints%map_vv(mapped)
    end subroutine vtile_prepare
