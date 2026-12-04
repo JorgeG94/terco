@@ -168,15 +168,18 @@ contains
       integer(int64), parameter :: FREE = 40_int64*1073741824_int64
       integer(int64) :: remainder
       real(dp) :: offer
-      integer :: k, ct, db
+      integer :: k, ct, db, bound, ran
 
       lopts%form = RCCSD_LADDER_HALF
+      bound = 0
+      ran = 0
       do k = 1, 4
          spec = trc_rccsd_ledger_spec_t(no=SIZES(1, k), nv=SIZES(2, k), naux=SIZES(3, k), nranks=RANKS(k), rank=0, &
                                         ints_own=.true., ladder=lopts)
          call rccsd_ledger_slab(spec, led0)
          remainder = FREE - (led0%total + led0%late - led0%tile_bytes)
          if (remainder <= 0) cycle
+         ran = ran + 1
          offer = rccsd_update_tile_report(SIZES(1, k), SIZES(2, k), SIZES(3, k), .true., lopts, 0, RANKS(k), FREE)
          call check(error, abs(offer - TILE_FREE_FRACTION*real(remainder, dp)) < 1.0_dp, "the offer is the fraction of the remainder")
          if (allocated(error)) return
@@ -185,12 +188,21 @@ contains
          spec%ladder = capped
          call rccsd_ledger_slab(spec, led)
          call rccsd_ladder_owned_plan(SIZES(1, k), SIZES(2, k), SIZES(3, k), 1, capped, ct, db)
+         ! the cap binds where the default tile is above the offer: the plan is then cut (not vacuous)
+         if (led0%tile_bytes > int(offer, int64)) then
+            bound = bound + 1
+            call check(error, led%tile_bytes < led0%tile_bytes .and. ct > 1, "a binding cap cuts the tile to the offer, not to a row")
+            if (allocated(error)) return
+         end if
          call check(error, led%tile_bytes <= int(offer, int64) .or. ct == 1, "the planned tile is within the offer")
          if (allocated(error)) return
          call check(error, FREE - (led%total + led%late) >= remainder - int(offer, int64) .or. ct == 1, &
                     "the reserve is left: "//to_string(FREE - (led%total + led%late))//" bytes free of "//to_string(remainder))
          if (allocated(error)) return
       end do
+      call check(error, ran >= 3 .and. bound >= 1, "cases run ("//to_string(ran)//") and a binding cap among them ("// &
+                 to_string(bound)//"): the loop is not vacuous")
+      if (allocated(error)) return
       ! unknown device memory, and the caller's own tile: nothing to offer
       call check(error, rccsd_update_tile_report(130, 858, 4431, .true., lopts, 0, 64, -1_int64) == huge(0.0_dp), "unknown: none")
       if (allocated(error)) return

@@ -278,14 +278,15 @@ contains
       !! At t1 = 0 the stage terms of the rows vanish, so D and Wvovo of t2 minus those of t2 = 0 are exactly
       !! D(al,i,k,c) = sum_{l d} [2 (ld|kc) - (lc|kd)] b1(l,d,i,a) and Wvovo(al,i,k,c) = sum_{l d} (lc|kd) b3(l,d,i,a), with
       !! b1 = t2(i,l,a,d) - 1/2 t2(i,l,d,a), b3 = -1/2 t2(i,l,d,a): a host loop over (ia|jb) = sum_P b_ov b_ov, independent of
-      !! the panels `amplitude_rows` forms
+      !! the panels `amplitude_rows` forms. Both branches of `pack_b_batch` are run: the whole t2, and the slab route's `t2own`
+      !! with the whole t2 poisoned (device and host) for the call
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ints_t) :: ints
       type(trc_rccsd_amps_t) :: amps
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
-      real(dp), allocatable :: g(:, :, :, :), bov(:, :), da(:), xa(:), d0(:), x0(:), t20(:, :, :, :), t10(:, :)
+      real(dp), allocatable :: g(:, :, :, :), bov(:, :), da(:), xa(:), d0(:), x0(:), da2(:), xa2(:), t20(:, :, :, :), t10(:, :)
       real(dp) :: gap, scale, sd, sx, b1, b3
       integer :: ik, k, r, no, nv, na, al, a, i, kk, c, l, d, pos
       integer(int64) :: nf1, nr, np1, np2
@@ -312,8 +313,8 @@ contains
             na = sl%ncol
             if (na == 0) cycle
             call rccsd_w_wring_rows_sizes(no, nv, ints%naux, na, nf1, nr, np1, np2)
-            allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr), d0(nr), x0(nr))
-            !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0)
+            allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr), d0(nr), x0(nr), da2(nr), xa2(nr))
+            !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
             amps%t1 = 0.0_dp
             amps%t2 = t20
             !$acc update device(amps%t1, amps%t2)
@@ -323,7 +324,18 @@ contains
             !$acc update device(amps%t2)
             call rccsd_w_wring_rows(ints, amps, sl, wk, la, d0, x0)
             refused = refused .or. wk%status%has_error()
-            !$acc update self(da, xa, d0, x0)
+            ! the slab route: the b packs read `t2own`, the whole t2 is poisoned
+            amps%t2 = t20
+            call amps%own_init(na, ok)
+            call amps%own_from_host(sl)
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, da2, xa2)
+            refused = refused .or. wk%status%has_error() .or. .not. ok
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
+            !$acc update self(da, xa, d0, x0, da2, xa2)
             do al = 1, na
                a = sl%global(al)
                do c = 1, nv
@@ -340,14 +352,15 @@ contains
                            end do
                         end do
                         pos = al + na*((i - 1) + no*((kk - 1) + no*(c - 1)))
-                        gap = max(gap, abs(da(pos) - d0(pos) - sd), abs(xa(pos) - x0(pos) - sx))
+                        gap = max(gap, abs(da(pos) - d0(pos) - sd), abs(xa(pos) - x0(pos) - sx), &
+                                 abs(da2(pos) - d0(pos) - sd), abs(xa2(pos) - x0(pos) - sx))
                         scale = max(scale, abs(sd), abs(sx))
                      end do
                   end do
                end do
             end do
-            !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0)
-            deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0)
+            !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
+            deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
          end do
       end do
       amps%t1 = t10
