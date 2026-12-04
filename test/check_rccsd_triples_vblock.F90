@@ -13,6 +13,12 @@ module check_rccsd_triples_vblock_suite
    !!   - B'_T, the row slots, the slices L_r(Tx,Ty) and vmu equal explicit host sums from the host copies of t2, ooov, b_ov, b_vv
    !!     and ovov, for tile widths 1 and 3 and tiles at the start, in the middle and the short last one; the scratch holds the
    !!     bytes of the plan
+   !! Refusals, without a molecule: a tile width that gives more than 2^24 units names the smallest accepted one (nv 1590,
+   !! m 1), the (triple, unit) matrix above its bound is refused, the store route is refused without `t2_symmetric`, and with
+   !! non-symmetric amplitudes the resident route agrees with the reference while the store route (asked to trust the
+   !! symmetry) does not
+   !! Tile staging: the slots are keyed by tile; the count of stagings at 34, 50 and 100 tiles is the model's, never above one
+   !! per contiguous run of units that need the tile, and below the roles' scheme
    !! E(T) (one part, device-resident inputs), against the host reference, the occupied-driven routine and pyscf, on the water and
    !! the C1 hydrogen peroxide of check_rccsd_triples (cc-pVDZ with cc-pVDZ-RIFIT, frozen core 1 and 2), the tolerances of
    !! check_rccsd_triples_vtile:
@@ -20,7 +26,8 @@ module check_rccsd_triples_vblock_suite
    !!     ijk, the energy of every occupied triple against ijk's, the GEMM flops against ijk's
    !!   3 the converged amplitudes against pyscf's (T), and t1 = 0 against pyscf's no-t1 (T)
    !!   4 the i = j = k triples on request (round-off zeros), E(T) unchanged, and the (triple, unit) energies: the units of
-   !!     width 1 added in tiles of width 2 are the tiles of width 2
+   !!     width 1 added in tiles of width 2 are the tiles of width 2; the unit vector is the matrix's weighted column sums
+   !!     (bitwise), E(T) of the vector is the matrix form's E(T) to round-off, the triple energies are the matrix's rows
    !!   and, once, without a molecule, random symmetric integrals o = 3, nv = 40: widths 1, 7 and 40, blocks 1, 2 and 3
    !!   against the reference
    !!
@@ -51,12 +58,16 @@ module check_rccsd_triples_vblock_suite
                                        rccsd_triples_vblock_stage_slice, rccsd_triples_vblock_stage_vmu, &
                                        rccsd_triples_vblock_update_host, rccsd_triples_vblock_run, &
                                        trc_rccsd_triples_vblock_stats_t, trc_rccsd_triples_vblock_out_t, &
-                                       rccsd_triples_vblock_compute, rccsd_triples_vblock_run_scratch
+                                       rccsd_triples_vblock_compute, rccsd_triples_vblock_run_scratch, &
+                                       rccsd_triples_vblock_min_tile, rccsd_triples_vblock_unit_refusal, &
+                                       rccsd_triples_vblock_matrix_refusal, rccsd_triples_vblock_host_touched, &
+                                       rccsd_triples_vblock_canonical
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock, close_comm
 
    integer, parameter :: NCASE = 5
+   integer(int64), parameter :: UNIT_LIMIT = 16777216_int64  !! the module's limit on units, written down independently
    real(dp), parameter :: TOL_STAGE = 1.0e-12_dp  !! absolute, the staged arrays against explicit host sums
    real(dp), parameter :: TOL_PYSCF_FIXED = 1.0e-13_dp  !! as check_rccsd_triples_vtile
    real(dp), parameter :: TOL_PYSCF_CONV = 3.0e-12_dp   !! as check_rccsd_triples_vtile
@@ -89,6 +100,9 @@ contains
                   new_unittest("h2o2: i = j = k triples and the unit energies", h4), &
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
                   new_unittest("random symmetric: resident, host-row, store and window routes, parts", routes_random), &
+                  new_unittest("refusals: too many units, the matrix above its bound", refusals), &
+                  new_unittest("non-symmetric t2: the store route is refused, the resident route is exact", nonsymmetric), &
+                  new_unittest("tile slots: staging counts at 34, 50, 100 tiles", staging_counts), &
                   new_unittest("water: resident, host-row and store routes, parts", water_routes), &
                   new_unittest("h2o2: resident, host-row and store routes, parts", peroxide_routes) &
                   ]
@@ -571,23 +585,53 @@ contains
    end subroutine converged_case
 
    subroutine unit_case(im, ints, fixed)
-      !! Case 4: the i = j = k triples on request, and the (triple, unit) energies of width 1 against width 2
+      !! Case 4: the i = j = k triples on request, the (triple, unit) energies of width 1 against width 2, and the unit
+      !! vector against the matrix
       integer, intent(in) :: im
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: fixed
 
       type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_out_t) :: out
       type(error_t) :: status
-      real(dp), allocatable :: t_ref(:), t_diag(:), units1(:, :), units2(:, :)
-      real(dp) :: e_ref, e_diag, diag, worst_sum
+      real(dp), allocatable :: t_ref(:), t_diag(:), units1(:, :), units2(:, :), vec2(:), t_mat(:)
+      real(dp) :: e_ref, e_diag, diag, worst_sum, e_mat, w, col_sum
       integer :: i, j, k, nu1, nu2, u2, n
       integer, allocatable :: list1(:, :), list2(:, :)
-      logical :: passed
+      logical :: passed, vec_bits, tri_bits
 
       o%virtual_tile = 2
       o%occ_block = 2
-      call rccsd_triples_vblock_run(ints, fixed, e_ref, status, o, triple_energies=t_ref, unit_energies=units2)
+      o%unit_matrix = .true.
+      call rccsd_triples_vblock_compute(ints, fixed, e_ref, status, o, out)
       if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      t_ref = out%triple_energies
+      vec2 = out%unit_energies
+      units2 = out%unit_matrix
+      ! the vector is the matrix's columns weighted and added in canonical triple order; the triple energies are the
+      ! matrix's rows added over the units (bitwise), and E(T) of the matrix form agrees to round-off
+      call rccsd_triples_vtile_canonical(ints%no, units2, e_mat, t_mat)
+      vec_bits = .true.
+      do u2 = 1, size(units2, 2)
+         col_sum = 0.0_dp
+         n = 0
+         do i = 1, ints%no
+            do j = 1, i
+               do k = 1, j
+                  n = n + 1
+                  w = 6.0_dp
+                  if (i == k) then
+                     w = 1.0_dp
+                  else if (i == j .or. j == k) then
+                     w = 3.0_dp
+                  end if
+                  col_sum = col_sum + w*units2(n, u2)
+               end do
+            end do
+         end do
+         vec_bits = vec_bits .and. col_sum == vec2(u2)
+      end do
+      tri_bits = all(t_mat == t_ref)
       o%diagonal_triples = .true.
       call rccsd_triples_vblock_run(ints, fixed, e_diag, status, o, triple_energies=t_diag)
       if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
@@ -603,8 +647,9 @@ contains
       end do
       o%diagonal_triples = .false.
       o%virtual_tile = 1
-      call rccsd_triples_vblock_run(ints, fixed, e_diag, status, o, unit_energies=units1)
+      call rccsd_triples_vblock_compute(ints, fixed, e_diag, status, o, out)
       if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      units1 = out%unit_matrix
       ! the cells of the units of width 2 are the cells of the units of width 1 that sit in them: the energy per triple summed
       ! over all units is the same, to the rounding of the grouping
       call rccsd_triples_vblock_units(ints%nv, 1, list1)
@@ -615,12 +660,16 @@ contains
       do n = 1, size(units1, 1)
          worst_sum = max(worst_sum, abs(sum(units1(n, :)) - sum(units2(n, :))))
       end do
-      u2 = 0
       passed = diag < 1.0e-17_dp .and. abs(e_diag - e_ref) < TOL_IJK_REF .and. worst_sum < TOL_IJK_TRIPLE .and. &
-               nu2 == rccsd_triples_vblock_count(ints%nv, 2) .and. nu1 == rccsd_triples_vblock_count(ints%nv, 1)
+               nu2 == rccsd_triples_vblock_count(ints%nv, 2) .and. nu1 == rccsd_triples_vblock_count(ints%nv, 1) .and. &
+               vec_bits .and. tri_bits .and. size(vec2) == nu2 .and. abs(e_ref - e_mat) < TOL_IJK_REF .and. &
+               abs(rccsd_triples_vblock_canonical(vec2) - e_ref) == 0.0_dp
       call record(im, 4, passed, trim(MOL_LABEL(im))//": width 2, block 2: i = j = k triples "//to_string(diag, "es9.2")// &
                   " (E(T) without them against width 1 "//to_string(abs(e_diag - e_ref), "es9.2")// &
-                  "); triple energies summed over the units, width 1 against width 2 "//to_string(worst_sum, "es9.2"))
+                  "); triple energies summed over the units, width 1 against width 2 "//to_string(worst_sum, "es9.2")// &
+                  "; unit vector is the matrix's weighted columns bitwise "//yn(vec_bits)//", triple energies are the matrix's "// &
+                  "rows bitwise "//yn(tri_bits)//", E(T) of the vector against the matrix form "// &
+                  to_string(abs(e_ref - e_mat), "es9.2")//" (bitwise "//yn(e_ref == e_mat)//")")
    end subroutine unit_case
 
    subroutine route_molecule(im, state)
@@ -654,10 +703,12 @@ contains
       type(trc_rccsd_ints_t) :: ints
       type(trc_rccsd_amps_t) :: amps
       type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_stats_t) :: stats
       type(error_t) :: status
-      integer(int64) :: seed
+      integer(int64) :: seed, panel, oov, rows, nstage, nruns, nold
       real(dp) :: e_ref, e_ijk, e_v, worst
       integer :: k, ib
+      logical :: stage_ok
 
       seed = 987654321_int64
       call random_problem(3, 40, seed, ints, amps)
@@ -665,20 +716,25 @@ contains
       if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
       call rccsd_triples_ijk_run(ints, amps, e_ijk, status)
       worst = abs(e_ijk - e_ref)
+      stage_ok = .true.
       do k = 1, 3
          do ib = 1, 3
             o%virtual_tile = WIDTHS(k)
             o%occ_block = ib
-            call rccsd_triples_vblock_run(ints, amps, e_v, status, o)
+            call rccsd_triples_vblock_run(ints, amps, e_v, status, o, stats=stats)
             if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
             worst = max(worst, abs(e_v - e_ref), abs(e_v - e_ijk))
+            ! the stagings of the run are the tile-keyed model's, whatever the block
+            call replay_bytes(3, 40, 43, WIDTHS(k), 1, huge(1), panel, oov, rows, nstage, nruns, nold)
+            stage_ok = stage_ok .and. stats%stagings == nstage .and. nstage <= nruns
          end do
       end do
       call amps%release()
       call ints%release()
-      call check(error, worst < TOL_DEV_REL*abs(e_ref) .and. abs(e_ref) > 1.0e-6_dp, &
+      call check(error, worst < TOL_DEV_REL*abs(e_ref) .and. abs(e_ref) > 1.0e-6_dp .and. stage_ok, &
                  "random symmetric o = 3, nv = 40: reference "//to_string(e_ref, "f20.14")//", widths 1, 7, 40 and blocks 1, "// &
-                 "2, 3: largest difference from the reference and ijk "//to_string(worst, "es9.2"))
+                 "2, 3: largest difference from the reference and ijk "//to_string(worst, "es9.2")//", stagings are the model's "// &
+                 yn(stage_ok))
    end subroutine random_symmetric
 
    subroutine staging_case(ints, amps, passed, text)
@@ -719,7 +775,12 @@ contains
             call rccsd_triples_vblock_stage_slice(ints, ts, la, 2, tx, tx, 1)
             call rccsd_triples_vblock_stage_vmu(ints, ts, la, [tx, ty, tx])
             call rccsd_triples_vblock_update_host(ts)
-            call compare_staged(ints, amps, ts, tx, ty, [tx, ty, tx], e_bp, e_rows, e_sl, e_vmu)
+            call compare_staged(ints, amps, ts, tx, ty, [tx, ty, tx], 3, e_bp, e_rows, e_sl, e_vmu)
+            worst = max(worst, [e_bp, e_rows, e_sl, e_vmu])
+            ! a unit with two distinct tiles computes the vmu of two roles only (its leading dimension stays that of three)
+            call rccsd_triples_vblock_stage_vmu(ints, ts, la, [tx, ty, tx], 2)
+            call rccsd_triples_vblock_update_host(ts)
+            call compare_staged(ints, amps, ts, tx, ty, [tx, ty, tx], 2, e_bp, e_rows, e_sl, e_vmu)
             worst = max(worst, [e_bp, e_rows, e_sl, e_vmu])
          end do
          call ts%release()
@@ -731,13 +792,13 @@ contains
              "host sums, widths 1 and 3, tiles first, middle, last), plan bytes are the arrays "//yn(bytes_ok)
    end subroutine staging_case
 
-   subroutine compare_staged(ints, amps, ts, tx, ty, utiles, e_bp, e_rows, e_sl, e_vmu)
+   subroutine compare_staged(ints, amps, ts, tx, ty, utiles, nroles, e_bp, e_rows, e_sl, e_vmu)
       !! The largest absolute differences: B' of slots 1 (tile tx) and 2 (ty), their row slots, the slices (tx,ty) in slot 1
-      !! and (tx,tx) in slot 2, and vmu of the tiles `utiles`, from the host copies
+      !! and (tx,tx) in slot 2, and vmu of the first `nroles` of the tiles `utiles`, from the host copies
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_vblock_scratch_t), intent(in) :: ts
-      integer, intent(in) :: tx, ty, utiles(3)
+      integer, intent(in) :: tx, ty, utiles(3), nroles
       real(dp), intent(out) :: e_bp, e_rows, e_sl, e_vmu
 
       integer :: no, nv, naux, m, kd, slot, tile, w0, mx, r, wl, o2, o3, pp, f, xl, yl, kc, x, y, mxx, myy, x0, y0
@@ -813,8 +874,8 @@ contains
             end do
          end do
       end do
-      do role = 1, 3
-         do rolq = 1, 3
+      do role = 1, nroles
+         do rolq = 1, nroles
             do s = 1, no
                do q = 1, m
                   do r = 1, no
@@ -994,21 +1055,188 @@ contains
       call check(error, passed, "random symmetric o = 3, nv = 14: "//trim(text))
    end subroutine routes_random
 
-   pure subroutine replay_bytes(no, nv, naux, m, u1, u2, panel, oov, rows)
-      !! The bytes of t2 panels, of ooov rows and of (vv|P) rows the units u1..u2 stage, written down from the roles of the
-      !! tiles alone: slot r of the three holds the tile of role r of the unit before it, restaged when the tile changes
+   subroutine refusals(error)
+      !! More than 2^24 units are refused naming the smallest accepted tile width (checked against a brute-force search, and
+      !! through `init` on a small problem of nv 500 at width 1), and the (triple, unit) matrix is refused above its bound
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_scratch_t) :: ts
+      type(trc_rccsd_triples_vblock_out_t) :: out
+      type(error_t) :: status
+      real(dp) :: e
+      integer(int64) :: seed, nt, nu
+      integer :: m, want, nv
+      logical :: ok_units, ok_matrix, ok_init, ok_run
+      character(len=:), allocatable :: why
+
+      ! the smallest tile width of nv = 1590 and of nv = 500 by brute force
+      ok_units = .true.
+      do nv = 1590, 500, -1090
+         want = 0
+         do m = 1, nv
+            nt = (nv + m - 1)/m
+            nu = nt*(nt + 1)*(nt + 2)/6
+            if (nu <= UNIT_LIMIT) then
+               want = m
+               exit
+            end if
+         end do
+         why = rccsd_triples_vblock_unit_refusal(nv, 1)
+         ok_units = ok_units .and. rccsd_triples_vblock_min_tile(nv) == want .and. len(why) > 0 .and. &
+                    index(why, "smallest tile width accepted at "//to_string(nv)//" virtuals is "//to_string(want)) > 0 .and. &
+                    len(rccsd_triples_vblock_unit_refusal(nv, want)) == 0 .and. len(rccsd_triples_vblock_unit_refusal(nv, 16)) == 0
+         if (want > 1) ok_units = ok_units .and. len(rccsd_triples_vblock_unit_refusal(nv, want - 1)) > 0
+      end do
+      ok_units = ok_units .and. len(rccsd_triples_vblock_unit_refusal(40, 1)) == 0
+      ! the matrix: o 42, v 1590, m 16 is 18 GB per rank; a small problem fits
+      ok_matrix = len(rccsd_triples_vblock_matrix_refusal(42, 1590, 16, 268435456_int64)) > 0 .and. &
+                  len(rccsd_triples_vblock_matrix_refusal(3, 14, 3, 268435456_int64)) == 0 .and. &
+                  index(rccsd_triples_vblock_matrix_refusal(42, 1590, 16, 268435456_int64), "unit) matrix") > 0
+      ! through init: a problem with 500 virtuals and one occupied orbital, tiles of width 1, is refused before any array
+      ints%no = 1
+      ints%nv = 500
+      ints%naux = 1
+      ints%stamp = 1
+      allocate (ints%b_ov(500, 1), ints%b_vv(250000, 1), ints%ooov(1, 1, 1, 500), ints%eps_o(1), ints%eps_v(500))
+      o%virtual_tile = 1
+      call ts%init(ints, o)
+      ok_init = ts%status%has_error() .and. index(ts%status%get_message(), "smallest tile width accepted at 500") > 0 .and. &
+                ts%bytes == 0 .and. .not. allocated(ts%q)
+      call ts%release()
+      deallocate (ints%b_ov, ints%b_vv, ints%ooov, ints%eps_o, ints%eps_v)
+      ! through the run: the matrix of a small problem is built by default bounds and refused with a bound of one byte
+      seed = 5551212_int64
+      call random_problem(3, 14, seed, ints, amps)
+      o = trc_rccsd_triples_vblock_options_t()
+      o%virtual_tile = 3
+      o%occ_block = 2
+      o%unit_matrix = .true.
+      call rccsd_triples_vblock_compute(ints, amps, e, status, o, out)
+      ok_run = .not. status%has_error() .and. allocated(out%unit_matrix) .and. size(out%unit_matrix, 1) == 10 .and. &
+               size(out%unit_matrix, 2) == size(out%unit_energies)
+      o%matrix_max_bytes = 1
+      call rccsd_triples_vblock_compute(ints, amps, e, status, o, out)
+      ok_run = ok_run .and. status%has_error() .and. index(status%get_message(), "(triple, unit) matrix") > 0 .and. e == 0.0_dp
+      o%unit_matrix = .false.
+      call rccsd_triples_vblock_compute(ints, amps, e, status, o, out)
+      ok_run = ok_run .and. .not. status%has_error() .and. .not. allocated(out%unit_matrix) .and. e /= 0.0_dp
+      call amps%release()
+      call ints%release()
+      call check(error, ok_units .and. ok_matrix .and. ok_init .and. ok_run, &
+                 "refusals: unit count and the smallest accepted width (brute force) "//yn(ok_units)//", the matrix bound "// &
+                 yn(ok_matrix)//", through init at nv 500 width 1 "//yn(ok_init)//", through a run "//yn(ok_run))
+   end subroutine refusals
+
+   subroutine nonsymmetric(error)
+      !! t2(i,j,a,b) /= t2(j,i,b,a): the resident route is exact (against the reference) for any t2; the store route, which
+      !! copies the stored panel of the swapped pair, is refused unless the caller says the amplitudes are pair-symmetric, and
+      !! asked to trust a symmetry they do not have it gives another E(T) (so the refusal is what keeps the number right)
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_t2store_t) :: store
+      type(error_t) :: status, status_store
+      type(comm_t) :: comm
+      character(len=300) :: reason
+      integer(int64) :: seed
+      real(dp) :: e_ref, e_res, e_store, e_wrong
+      integer :: i, j, a, b
+      logical :: filled, ok_refused, ok_res, ok_wrong
+
+      seed = 31415926_int64
+      call random_problem(3, 14, seed, ints, amps)
+      ! every element gets its own noise, so no pair of (i,j,a,b) and (j,i,b,a) is equal any more
+      do b = 1, 14
+         do a = 1, 14
+            do j = 1, 3
+               do i = 1, 3
+                  amps%t2(i, j, a, b) = amps%t2(i, j, a, b) + 0.05_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      call amps%push()
+      call rccsd_triples_reference(ints, amps, e_ref, status)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      o%virtual_tile = 5
+      o%occ_block = 2
+      call rccsd_triples_vblock_run(ints, amps, e_res, status, o)
+      if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
+      ok_res = abs(e_res - e_ref) < TOL_DEV_REL*abs(e_ref)
+      comm = ensure_comm()
+      call rccsd_t2store_open(store, comm, 3, 14, reason)
+      call rccsd_t2store_fill_from_whole(store, amps%t2, filled)
+      ! the store route without the statement: refused, E(T) zero
+      call rccsd_triples_vblock_compute(ints, amps, e_store, status_store, o, store=store)
+      ok_refused = status_store%has_error() .and. index(status_store%get_message(), "t2_symmetric") > 0 .and. e_store == 0.0_dp
+      ! the same route told to trust the symmetry: another number
+      o%t2_symmetric = .true.
+      call rccsd_triples_vblock_compute(ints, amps, e_wrong, status_store, o, store=store)
+      ok_wrong = .not. status_store%has_error() .and. abs(e_wrong - e_ref) > 1.0e-6_dp*abs(e_ref)
+      call rccsd_t2store_close(store)
+      call amps%release()
+      call ints%release()
+      call check(error, ok_res .and. ok_refused .and. ok_wrong .and. filled, &
+                 "non-symmetric t2, o = 3, nv = 14: resident route against the reference "//to_string(abs(e_res - e_ref), "es9.2")// &
+                 " "//yn(ok_res)//", store route refused without t2_symmetric "//yn(ok_refused)// &
+                 ", with it (a lie) the number moves by "//to_string(abs(e_wrong - e_ref), "es9.2")//" "//yn(ok_wrong))
+   end subroutine nonsymmetric
+
+   subroutine staging_counts(error)
+      !! The tile-keyed slots against the roles' scheme at 34, 50 and 100 tiles (width 1): the counts the replay gives, which
+      !! a Python simulation of the same rule agreed on (7039, 21951, 171401 against 8227, 24499, 181499), never above one per
+      !! contiguous run of units that need the tile
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NT(3) = [34, 50, 100]
+      integer(int64), parameter :: WANT_NEW(3) = [7039_int64, 21951_int64, 171401_int64]
+      integer(int64), parameter :: WANT_OLD(3) = [8227_int64, 24499_int64, 181499_int64]
+      integer(int64) :: panel, oov, rows, nstage, nruns, nold
+      integer :: ic
+      logical :: ok
+      character(len=300) :: text
+
+      ok = .true.
+      text = ""
+      do ic = 1, 3
+         call replay_bytes(1, NT(ic), 1, 1, 1, huge(1), panel, oov, rows, nstage, nruns, nold)
+         ok = ok .and. nstage == WANT_NEW(ic) .and. nold == WANT_OLD(ic) .and. nstage <= nruns .and. nstage < nold
+         text = trim(text)//" "//to_string(NT(ic))//" tiles: "//to_string(nstage)//" against "//to_string(nold)//" (runs "// &
+                to_string(nruns)//");"
+      end do
+      call check(error, ok, "staging counts, tile-keyed against roles:"//trim(text))
+   end subroutine staging_counts
+
+   pure subroutine replay_bytes(no, nv, naux, m, u1, u2, panel, oov, rows, nstage, nruns, nold)
+      !! The bytes of t2 panels, of ooov rows and of (vv|P) rows the units u1..u2 stage, and the number of stagings, written
+      !! down from the tiles of the units alone. Three slots are keyed by TILE: a unit uses the slot that holds each of its
+      !! tiles and puts each missing tile (in the order A, B, C of its distinct tiles) into the slot, among those holding a tile
+      !! the unit does not need, whose tile number is lowest (the lowest slot on a tie). `nruns` is the least a scheme that never
+      !! evicts a tile the unit needs can be held to: the number of (tile, contiguous run of units needing it) pairs; `nold`
+      !! the stagings of the scheme this replaced, slot r holding the r-th distinct tile of the unit before it
       integer, intent(in) :: no, nv, naux, m, u1, u2
-      integer(int64), intent(out) :: panel, oov, rows
+      integer(int64), intent(out) :: panel, oov, rows, nstage, nruns, nold
 
       integer, allocatable :: units(:, :)
-      integer :: held(3), role_tile(3), u, j, k, nr, mx
-      logical :: seen
+      integer :: held(3), old(3), role_tile(3), prev(3), u, j, k, s, nr, mx, best, nprev
+      logical :: seen, used(3), needed
 
       call rccsd_triples_vblock_units(nv, m, units)
       held = 0
+      old = 0
+      prev = 0
+      nprev = 0
       panel = 0
       oov = 0
       rows = 0
+      nstage = 0
+      nruns = 0
+      nold = 0
       do u = u1, min(u2, size(units, 2))
          nr = 0
          do j = 1, 3
@@ -1021,14 +1249,61 @@ contains
                role_tile(nr) = units(j, u)
             end if
          end do
+         ! the runs: a tile the unit before did not need begins one
          do j = 1, nr
-            if (held(j) /= role_tile(j)) then
-               held(j) = role_tile(j)
-               mx = rccsd_triples_vblock_tile_size(nv, m, role_tile(j))
-               panel = panel + 8_int64*nv*mx*no*no
-               oov = oov + 8_int64*no*no*no*mx
-               rows = rows + 8_int64*nv*mx*naux
+            seen = .false.
+            do k = 1, nprev
+               if (prev(k) == role_tile(j)) seen = .true.
+            end do
+            if (.not. seen) nruns = nruns + 1
+         end do
+         prev = role_tile
+         nprev = nr
+         ! the old scheme
+         do j = 1, nr
+            if (old(j) /= role_tile(j)) then
+               old(j) = role_tile(j)
+               nold = nold + 1
             end if
+         end do
+         ! the tile-keyed scheme
+         used = .false.
+         do j = 1, nr
+            seen = .false.
+            do s = 1, 3
+               if (held(s) == role_tile(j) .and. .not. used(s) .and. .not. seen) then
+                  used(s) = .true.
+                  seen = .true.
+               end if
+            end do
+            if (seen) role_tile(j) = -role_tile(j)
+         end do
+         do j = 1, nr
+            if (role_tile(j) < 0) then
+               role_tile(j) = -role_tile(j)
+               cycle
+            end if
+            best = 0
+            do s = 1, 3
+               if (used(s)) cycle
+               needed = .false.
+               do k = 1, nr
+                  if (held(s) == abs(role_tile(k))) needed = .true.
+               end do
+               if (needed) cycle
+               if (best == 0) then
+                  best = s
+               else if (held(s) < held(best)) then
+                  best = s
+               end if
+            end do
+            held(best) = role_tile(j)
+            used(best) = .true.
+            nstage = nstage + 1
+            mx = rccsd_triples_vblock_tile_size(nv, m, role_tile(j))
+            panel = panel + 8_int64*nv*mx*no*no
+            oov = oov + 8_int64*no*no*no*mx
+            rows = rows + 8_int64*nv*mx*naux
          end do
       end do
    end subroutine replay_bytes
@@ -1042,7 +1317,8 @@ contains
       !! else to the tolerances of the file, bitwise or not reported), the plan bytes against the arrays of each route, a budget
       !! one byte short refused naming the plan, the bytes read from the store and sent against the roles of the tiles, and for
       !! 2, 3 parts the unit vectors summing BITWISE to the one-part matrix and E(T) of the sum bitwise, also on one scratch
-      !! reused for the parts with its caches poisoned between them
+      !! reused for the parts with its caches poisoned between them; a part with no unit (parts > units) returns zeros, stages
+   !! nothing and touches no host memory beyond the control tables
       type(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       integer, intent(in) :: widths(:)
@@ -1105,9 +1381,10 @@ contains
             o = trc_rccsd_triples_vblock_options_t()
             o%virtual_tile = widths(iw)
             o%occ_block = 2
+            o%t2_symmetric = .true.  ! these amplitudes have the symmetry (the converged ones to round-off)
             call route_run(ints, amps, t1_only, store, ir, o, res(iw, ir))
             call route_plan(ints, ir >= 3, o, ok_plan)
-            call route_bytes(ir, widths(iw), no, nv, naux, 1, huge(1), res(iw, ir), ok_bytes)
+            call route_bytes(ir, widths(iw), no, nv, naux, 1, huge(1), res(iw, ir), ok_bytes, .true.)
             if (ir > 1) then
                call route_diff(res(iw, ir), res(iw, 1), worst_e, worst_u, bitwise)
             end if
@@ -1167,6 +1444,7 @@ contains
 
       oo = o
       oo%store_fed = fed
+      oo%t2_symmetric = .true.
       m = min(o%virtual_tile, ints%nv)
       plan = rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, m, o%occ_block, fed)
       call ts%init(ints, oo)
@@ -1181,21 +1459,35 @@ contains
       call ts%release()
    end subroutine route_plan
 
-   subroutine route_bytes(ir, m, no, nv, naux, u1, u2, out, ok)
-      !! Bytes read from the store, gathered on the host and sent, against the tiles each route stages
+   subroutine route_bytes(ir, m, no, nv, naux, u1, u2, out, ok, whole)
+      !! Bytes read from the store, gathered on the host and sent, the stagings and the host bytes touched, against the tiles
+      !! each route stages (`replay_bytes`). `whole`: the run is the whole unit list, so the host bytes touched are the
+      !! model's (`rccsd_triples_vblock_host_touched`) when every slot has held a full tile (four tiles or more), never above it
       integer, intent(in) :: ir, m, no, nv, naux, u1, u2
       type(trc_rccsd_triples_vblock_out_t), intent(in) :: out
       logical, intent(inout) :: ok
+      logical, intent(in), optional :: whole
 
-      integer(int64) :: panel, oov, rows, sent_want, store_want, rows_want
+      integer(int64) :: panel, oov, rows, sent_want, store_want, rows_want, nstage, nruns, nold, touched, small
+      integer :: mm
 
-      call replay_bytes(no, nv, naux, min(m, nv), u1, u2, panel, oov, rows)
+      mm = min(m, nv)
+      call replay_bytes(no, nv, naux, mm, u1, u2, panel, oov, rows, nstage, nruns, nold)
       store_want = merge(panel, 0_int64, ir >= 3)
       rows_want = merge(rows, 0_int64, ir /= 1)
       sent_want = merge(panel + oov, 0_int64, ir >= 3) + rows_want
       ok = ok .and. out%stats%bytes_store == store_want .and. out%stats%bytes_rows == rows_want .and. &
            out%stats%bytes_sent == sent_want
       ok = ok .and. (out%stats%store_fed .eqv. (ir >= 3)) .and. (out%stats%rows_host .eqv. (ir /= 1))
+      ! the stagings are the model's, at most one per contiguous run of units that need the tile
+      ok = ok .and. out%stats%stagings == nstage .and. nstage <= nruns
+      ! the host bytes touched: the small tables always, the rows with host rows, the panel and staged ooov with the store
+      touched = rccsd_triples_vblock_host_touched(no, nv, naux, mm, 2, ir >= 3, ir /= 1)
+      small = out%stats%bytes_host_touched
+      ok = ok .and. small <= touched .and. small > 0
+      if (present(whole)) then
+         if (whole .and. rccsd_triples_vblock_tile_count(nv, mm) >= 4) ok = ok .and. small == touched
+      end if
    end subroutine route_bytes
 
    subroutine route_diff(res, ref, worst_e, worst_u, bitwise)
@@ -1226,7 +1518,7 @@ contains
       type(trc_rccsd_triples_vblock_scratch_t) :: ts
       type(trc_linalg_t) :: la
       type(error_t) :: status
-      real(dp), allocatable :: total(:, :)
+      real(dp), allocatable :: total(:)
       real(dp) :: e, e_sum, nan
       integer, allocatable :: first(:), last(:)
       real(dp), allocatable :: load(:)
@@ -1236,7 +1528,7 @@ contains
       nan = ieee_nan()
       do ip = 1, size(parts)
          np = parts(ip)
-         allocate (total(size(whole%unit_energies, 1), size(whole%unit_energies, 2)))
+         allocate (total(size(whole%unit_energies)))
          total = 0.0_dp
          call rccsd_triples_vblock_deal(ints%nv, min(o%virtual_tile, ints%nv), np, first, last, load)
          bytes_ok = .true.
@@ -1247,14 +1539,19 @@ contains
             call route_run(ints, amps, t1_only, store, ir, op, part)
             total = total + part%unit_energies
             call route_bytes(ir, o%virtual_tile, ints%no, ints%nv, ints%naux, first(p), last(p), part, bytes_ok)
+            if (last(p) < first(p)) then
+               ! a part with no unit: zeros, nothing staged
+               bytes_ok = bytes_ok .and. part%e_t == 0.0_dp .and. all(part%unit_energies == 0.0_dp) .and. &
+                          part%stats%stagings == 0 .and. part%stats%bytes_sent == 0 .and. part%stats%flops == 0.0_dp
+            end if
          end do
-         call rccsd_triples_vtile_canonical(ints%no, total, e_sum)
+         e_sum = rccsd_triples_vblock_canonical(total)
          ok_parts = ok_parts .and. bytes_ok .and. all(total == whole%unit_energies) .and. e_sum == whole%e_t
          deallocate (total)
          ! one scratch for all parts: its cached tiles and slices are poisoned between them, so a range that trusted what
          ! the last one left would read NaN
          call la%init(1)
-         allocate (total(size(whole%unit_energies, 1), size(whole%unit_energies, 2)))
+         allocate (total(size(whole%unit_energies)))
          total = 0.0_dp
          op = o
          op%store_fed = ir >= 3
