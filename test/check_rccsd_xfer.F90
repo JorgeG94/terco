@@ -45,7 +45,7 @@ contains
       logical :: ok
 
       ! 10 GB of staging against a device that has 1 GB: refused for memory, by name, before anything is allocated. The
-      ! index is not what refuses: the same size was refused for o^2 v^2 > 2^31 - 1 before the 64-bit kernels
+      ! index is not what refuses: the staging is 64-bit indexed, so a size above 2^31 - 1 is not refused for it
       call device_memory_set_cap(1000000000_int64)
       call xf%init(50000, 1, ok)
       call device_memory_set_cap(0_int64)

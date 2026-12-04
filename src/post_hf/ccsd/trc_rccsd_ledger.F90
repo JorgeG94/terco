@@ -30,7 +30,8 @@ module trc_rccsd_ledger
    !! The first rank and a follower differ in two entries: the first rank holds Woooo (o^4) where a follower holds its partial
    !! Woooo (o^4) and the partial T1 terms (o v). The ladder's scratch is the owned form's (trc_rccsd_ladder,
    !! `rccsd_ladder_owned_sizes`), planned from the sizes and the options alone, not from the free memory.
-   use pic_types, only: int64
+   use pic_types, only: dp, int64
+   use pic_strings, only: to_string
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_exch, only: rccsd_exch_buffer_lengths
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, rccsd_ladder_owned_sizes, RCCSD_OWNED_NSIZE, RCCSD_OWNED_NAMES
@@ -44,6 +45,8 @@ module trc_rccsd_ledger
       character(len=16) :: name = ""   !! the array, as the update names it
       integer(int64) :: bytes = 0      !! its device bytes
       logical :: early = .false.       !! allocated by the integral build, before the update
+      logical :: fixed = .false.       !! the same size on every rank, whatever the rank count (o^3 v, o v naux, o^4 and the
+                                       !! owned ladder's tile arrays): adding ranks does not shrink it
    end type trc_rccsd_ledger_item_t
 
    type, public :: trc_rccsd_ledger_spec_t
@@ -64,12 +67,14 @@ module trc_rccsd_ledger
       integer :: n = 0                  !! how many items
       integer(int64) :: total = 0       !! the sum of the items the UPDATE allocates (not the `early` ones)
       integer(int64) :: early = 0       !! the sum of the items the integral build allocated before it (`ints ovov`, `ints oovv`)
+      integer(int64) :: tile_bytes = 0  !! of `total`, the dressed tile and the visiting panel (`ls ctile`, `ls panel`): the
+                                        !! only items a free-memory bound (`tile_cap_bytes` of the ladder options) shrinks
       integer :: c_tile = 0             !! the owned ladder's plan: rows c per tile
       integer :: d_batch = 0            !! and virtuals d per pass
       logical :: ok = .false.           !! false when the virtuals cannot be split over that many ranks (nothing else is set)
    end type trc_rccsd_ledger_t
 
-   public :: rccsd_ledger_slab
+   public :: rccsd_ledger_slab, rccsd_ledger_refusal_advice
 
 contains
 
@@ -112,27 +117,28 @@ contains
       call add_item(led, "scr part", 2_int64*nov)
       call add_item(led, "scr lq", o2*v*nc)
       call add_item(led, "scr pack1", o2*v*nc)
-      call add_item(led, "scr n1p", ovn)
-      call add_item(led, "scr lam", o3*v)
-      call add_item(led, "scr n1", ovn)
-      call add_item(led, "scr bovp", ovn)
-      call add_item(led, "scr u", int(naux, int64))
-      call add_item(led, "lamp", o3*v)
+      call add_item(led, "scr n1p", ovn, fixed=.true.)
+      call add_item(led, "scr lam", o3*v, fixed=.true.)
+      call add_item(led, "scr n1", ovn, fixed=.true.)
+      call add_item(led, "scr bovp", ovn, fixed=.true.)
+      call add_item(led, "scr u", int(naux, int64), fixed=.true.)
+      call add_item(led, "lamp", o3*v, fixed=.true.)
       call add_item(led, "sm1", o3*max(nc, merge(1_int64, 0_int64, lead)))
       if (lead) then
-         call add_item(led, "woooo", o2*o2)
+         call add_item(led, "woooo", o2*o2, fixed=.true.)
       else
-         call add_item(led, "wbuf", o2*o2)
-         call add_item(led, "t1buf", nov)
+         call add_item(led, "wbuf", o2*o2, fixed=.true.)
+         call add_item(led, "t1buf", nov, fixed=.true.)
       end if
       ! the result slab of the ladder type: S^T and the DIIS step, then da and xa of the rows
       call add_item(led, "lad h", o2*v*2_int64*nc)
       do k = 1, RCCSD_OWNED_NSIZE
-         call add_item(led, "ls "//trim(RCCSD_OWNED_NAMES(k)), ns(k))
+         call add_item(led, "ls "//trim(RCCSD_OWNED_NAMES(k)), ns(k), fixed=any(k == [1, 6, 8]))
       end do
+      led%tile_bytes = 8_int64*(ns(1) + ns(8))
       if (nc > 0) call add_item(led, "ls bown", v*nc*naux)
       call add_item(led, "inter tau", o2*v*nc)
-      call add_item(led, "inter small", 2_int64*o2 + 2_int64*v*v + nov)
+      call add_item(led, "inter small", 2_int64*o2 + 2_int64*v*v + nov, fixed=.true.)
       call rccsd_exch_buffer_lengths(lay, nsub, nblk)
       if (spec%nranks > 1) then
          call add_item(led, "ex sbuf", nsub)
@@ -157,22 +163,109 @@ contains
       end if
    end subroutine rccsd_ledger_slab
 
-   pure subroutine add_item(led, name, elements, early)
+   pure subroutine add_item(led, name, elements, early, fixed)
       !! One more item: `elements` doubles under `name`; `early` ones are in `led%early`, not in `led%total`
       type(trc_rccsd_ledger_t), intent(inout) :: led
       character(len=*), intent(in) :: name
       integer(int64), intent(in) :: elements
-      logical, intent(in), optional :: early
+      logical, intent(in), optional :: early, fixed
 
       led%n = led%n + 1
       led%items(led%n)%name = name
       led%items(led%n)%bytes = 8_int64*elements
       if (present(early)) led%items(led%n)%early = early
+      if (present(fixed)) led%items(led%n)%fixed = fixed
       if (led%items(led%n)%early) then
          led%early = led%early + led%items(led%n)%bytes
       else
          led%total = led%total + led%items(led%n)%bytes
       end if
    end subroutine add_item
+
+   function rccsd_ledger_refusal_advice(spec, free_bytes) result(text)
+      !! What to tell a rank whose ledger (`spec`) does not fit `free_bytes`: its three largest items, which of them do not
+      !! shrink with the rank count, and advice that is true for them. The least rank count that fits is searched with the
+      !! owned ladder's tile cut to one row (the plan cuts it to the memory that is left), over ranks 0 and N - 1 of N (the
+      !! widest slab and the last), up to the virtuals.
+      type(trc_rccsd_ledger_spec_t), intent(in) :: spec
+      integer(int64), intent(in) :: free_bytes
+      character(len=:), allocatable :: text
+
+      type(trc_rccsd_ledger_t) :: led, floor_led
+      type(trc_rccsd_ledger_spec_t) :: sp
+      integer(int64) :: fixed_sum, worst
+      integer(int64) :: best(3)
+      integer :: top(3)
+      integer :: k, j, n
+      logical :: found
+
+      call rccsd_ledger_slab(spec, led)
+      text = ""
+      if (.not. led%ok) return
+      top = 0
+      best = -1
+      do k = 1, led%n
+         if (led%items(k)%early) cycle
+         do j = 1, 3
+            if (led%items(k)%bytes > best(j)) then
+               best(j + 1:3) = best(j:2)
+               top(j + 1:3) = top(j:2)
+               best(j) = led%items(k)%bytes
+               top(j) = k
+               exit
+            end if
+         end do
+      end do
+      text = " The largest items are"
+      do j = 1, 3
+         if (top(j) == 0) cycle
+         text = text//" "//trim(led%items(top(j))%name)//" "//to_string(real(led%items(top(j))%bytes, dp)/1.0e9_dp, "f0.3")//" GB"
+         if (led%items(top(j))%fixed) text = text//" (does not shrink with the ranks)"
+         if (j < 3) then
+            if (top(j + 1) /= 0) text = text//","
+         end if
+      end do
+      text = text//"."
+      sp = spec
+      sp%ladder%c_tile = 1
+      call rccsd_ledger_slab(sp, floor_led)
+      fixed_sum = 0
+      do k = 1, floor_led%n
+         if (floor_led%items(k)%fixed .and. .not. floor_led%items(k)%early) fixed_sum = fixed_sum + floor_led%items(k)%bytes
+      end do
+      if (fixed_sum >= free_bytes) then
+         text = text//" The items that do not shrink with the ranks (o^3 v and o v naux arrays, o^4 arrays, one row of"// &
+                " the ladder tile) need "//to_string(real(fixed_sum, dp)/1.0e9_dp, "f0.3")//" GB on every rank, as much as"// &
+                " is free or more: no number of ranks fits, a device with more memory is needed."
+         return
+      end if
+      found = .false.
+      do n = spec%nranks + 1, spec%nv
+         worst = 0
+         do k = 0, 1
+            sp = spec
+            sp%ladder%c_tile = 1
+            sp%nranks = n
+            sp%rank = merge(0, n - 1, k == 0)
+            call rccsd_ledger_slab(sp, floor_led)
+            if (.not. floor_led%ok) then
+               worst = huge(0_int64)
+               exit
+            end if
+            worst = max(worst, floor_led%total)
+         end do
+         if (worst <= free_bytes) then
+            found = .true.
+            exit
+         end if
+      end do
+      if (found) then
+         text = text//" Use at least "//to_string(n)//" ranks (the items that shrink do so with the ranks; the fixed ones"// &
+                " need "//to_string(real(fixed_sum, dp)/1.0e9_dp, "f0.3")//" GB)."
+      else
+         text = text//" No rank count up to the number of virtuals fits (the fixed items need "// &
+                to_string(real(fixed_sum, dp)/1.0e9_dp, "f0.3")//" GB): a device with more memory is needed."
+      end if
+   end function rccsd_ledger_refusal_advice
 
 end module trc_rccsd_ledger

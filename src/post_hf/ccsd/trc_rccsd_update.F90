@@ -264,7 +264,7 @@ module trc_rccsd_update
                              rccsd_exch_ring_shift
    use trc_rccsd_steps, only: RCCSD_ST_INTER, RCCSD_ST_W, RCCSD_ST_T1, RCCSD_ST_T2, RCCSD_ST_RING, RCCSD_ST_WAIT, &
                               RCCSD_ST_REDUCE, RCCSD_NSTEP_MULTI, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
-   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
+   use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_sum, rccsd_mpi_min_value, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_xfer, only: trc_rccsd_xfer_t, rccsd_xfer_ladder_up, rccsd_xfer_ladder_in, rccsd_xfer_ladder_bytes, &
                              rccsd_xfer_pack
    use pic_mpi_lib, only: comm_t
@@ -273,7 +273,8 @@ module trc_rccsd_update
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
-   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab
+   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
+                                rccsd_ledger_refusal_advice
    use pic_logger, only: global_logger
    implicit none
    private
@@ -362,7 +363,7 @@ module trc_rccsd_update
       !! (o^2 ncol^2 > o v naux); else scr%n1
       real(dp), allocatable :: vv_rows(:, :)
       !! (slab form, a rank with columns) the raw rows of b_vv of this rank's own virtuals, v ncol by naux (8 v ncol naux bytes;
-      !! `slab_enable` makes it, `slab_disable` and `release` free it): the rows of W and of the rings, the T1 terms and the
+      !! `slab_enable` makes it, `release` frees it): the rows of W and of the rings, the T1 terms and the
       !! b_vv terms of Lvv read it, not the whole b_vv. Allocated exactly when the slab form is set up; the other paths
       !! never have it and read the whole b_vv
    contains
@@ -462,6 +463,8 @@ contains
          this%slab = this%layout%dslab(myrank)
       end if
       if (this%slab_route) then
+         ! one collective call, before any rank can refuse (a rank's slab limit below differs from the others')
+         call agree_tile_cap(this, ints, myrank, nr, comm)
          ! the slab's kernels index o^2 v ncol (and the two slabs of `lad%h`) with default integers: the one limit that more
          ! ranks lift
          slab_elems = 2_int64*no*no*nv*this%slab%ncol
@@ -836,6 +839,35 @@ contains
       this%slab_t2 = .true.
    end subroutine update_slab_commit
 
+   subroutine agree_tile_cap(this, ints, myrank, nranks, comm)
+      !! Bounds the owned ladder's dressed tile and visiting panel (`tile_cap_bytes` of `this%lopts`) by the free device
+      !! memory of the SLOWEST rank: every rank reports its free bytes after the other items of its ledger (the tile arrays
+      !! are the only ones the plan can shrink) and the least is taken (ONE collective call over
+      !! `comm`, made by every rank of the route; without `comm` the rank's own). The plan is then a function of the sizes,
+      !! the options and that one number. Nothing is set when the device memory is unknown (host build), or the caller chose
+      !! the tile (`c_tile`) or a budget (`budget_bytes`): a rank that has nothing to report still takes part in the call.
+      class(trc_rccsd_update_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer, intent(in) :: myrank, nranks
+      type(comm_t), intent(in), optional :: comm
+
+      type(trc_rccsd_ledger_spec_t) :: spec
+      type(trc_rccsd_ledger_t) :: led
+      real(dp) :: report
+      integer(int64) :: free
+
+      report = huge(0.0_dp)
+      free = device_memory_free_bytes()
+      if (free >= 0 .and. this%lopts%c_tile <= 0 .and. this%lopts%budget_bytes <= 0) then
+         spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
+                                        ints_own=ints%own_cols, ladder=this%lopts)
+         call rccsd_ledger_slab(spec, led)
+         if (led%ok) report = real(max(free - (led%total - led%tile_bytes), 0_int64), dp)
+      end if
+      if (present(comm)) call rccsd_mpi_min_value(comm, report)
+      if (report < huge(0.0_dp)) this%lopts%tile_cap_bytes = max(1_int64, int(report, int64))
+   end subroutine agree_tile_cap
+
    function slab_fits(this, ints, myrank, nranks, total) result(fits)
       !! The slab route's one memory decision, before anything is allocated: this rank's ledger (trc_rccsd_ledger, every array
       !! `init`, `set_share` and `slab_enable` allocate) against the free device memory. False, with the reason in `status` (the
@@ -872,7 +904,7 @@ contains
       call fail_text(this, "trc_rccsd_update: the slab form of the update on rank "//to_string(myrank)//" of "// &
                      to_string(nranks)//" needs "//to_string(total)//" bytes ("//to_string(real(total, dp)/1.0e9_dp, "f0.3")// &
                      " GB) of device memory and "//to_string(free)//" bytes ("//to_string(real(free, dp)/1.0e9_dp, "f0.3")// &
-                     " GB) are free: use more ranks, one rank, or --cc-diis 1")
+                     " GB) are free."//rccsd_ledger_refusal_advice(spec, free))
    end function slab_fits
 
    subroutine fail_text(this, text)
@@ -1799,11 +1831,7 @@ contains
       if (this%slab%ncol <= 0) return
       first = this%lead .and. .not. this%follower_init
       call move_alloc(this%scr%pack1, wk%w1)
-      if (first .and. this%whole) then
-         call move_alloc(this%ws%b1, wk%w2)
-      else
-         call move_alloc(this%scr%lq, wk%w2)
-      end if
+      call move_alloc(this%scr%lq, wk%w2)
       call move_alloc(this%sm1, wk%sm1)
       call rccsd_slab_integral_terms(ints, amps, this%scr%n1, this%slab, wk, la, this%t2s)
       if (first) then
@@ -1812,11 +1840,7 @@ contains
          call rccsd_slab_dressed_terms(amps, this%inter, this%wbuf, this%slab, wk, la, this%t2s)
       end if
       call move_alloc(wk%sm1, this%sm1)
-      if (first .and. this%whole) then
-         call move_alloc(wk%w2, this%ws%b1)
-      else
-         call move_alloc(wk%w2, this%scr%lq)
-      end if
+      call move_alloc(wk%w2, this%scr%lq)
       call move_alloc(wk%w1, this%scr%pack1)
    end subroutine slab_terms
 
@@ -1863,18 +1887,13 @@ contains
       type(trc_rccsd_wrows_work_t) :: ww
       type(timer_type) :: tc
       integer(int64) :: nslab
-      logical :: first, f1_own, p2_own
+      logical :: f1_own, p2_own
 
       nslab = int(this%no, int64)*this%no*this%nv*this%slab%ncol
-      first = this%lead .and. .not. this%follower_init
       f1_own = allocated(this%rows_f1)
       p2_own = allocated(this%rows_p2)
       call move_alloc(this%scr%pack1, ww%r)
-      if (first .and. this%whole) then
-         call move_alloc(this%ws%b2, ww%p1)
-      else
-         call move_alloc(this%scr%lq, ww%p1)
-      end if
+      call move_alloc(this%scr%lq, ww%p1)
       if (f1_own) then
          call move_alloc(this%rows_f1, ww%f1)
       else
@@ -1891,11 +1910,7 @@ contains
                                                                                       this%slab%ncol), 0_int64, ok))
       call rows_p2_move(this, ww%p2, p2_own, .false.)
       call move_alloc(ww%r, this%scr%pack1)
-      if (first .and. this%whole) then
-         call move_alloc(ww%p1, this%ws%b2)
-      else
-         call move_alloc(ww%p1, this%scr%lq)
-      end if
+      call move_alloc(ww%p1, this%scr%lq)
       if (f1_own) then
          call move_alloc(ww%f1, this%rows_f1)
       else
@@ -1926,25 +1941,8 @@ contains
 
    subroutine slab_exchange(this, ints, la, stab, timed)
       !! Collective, every rank in the same place of the iteration, after the agreement of `ladder_over_ranks` (the slab form's
-      !! half of it): what takes S to the new t2 of this rank's columns, in this order, each collective call in a statement of
-      !! its own and the same on every rank whatever its own `ok` was (the agreement said nobody refused):
-      !!   1. `rccsd_exch_transpose`: S^T of this rank's columns, into `lad%h`;
-      !!   2. (S + S^T) / D into `t2s`, the new t2 (`rccsd_slab_finish`).
-      !! The ladder is already in S (`slab_ladder`, the owned half ladder of the rank's columns: no partial ladder is packed,
-      !! reduced or sent, and `xf%stage` is not used); so are the ring terms (`slab_window`). A status of the exchanges is a
-      !! function of arguments every rank shares,
-      !! set before a message: every rank sets `agreed_stop` alike and the later calls are skipped alike.
-      class(trc_rccsd_update_t), intent(inout) :: this
-      type(trc_rccsd_ints_t), intent(in) :: ints
-      type(trc_linalg_t), intent(in) :: la
-      type(step_table_t), intent(inout), optional :: stab
-      logical, intent(in) :: timed
-
-      call slab_exchange_run(this, ints, la, stab, timed)
-   end subroutine slab_exchange
-
-   subroutine slab_exchange_run(this, ints, la, stab, timed)
-      !! The body of `slab_exchange`, with the exchange buffers in place
+      !! half of it): S^T of this rank's columns (`rccsd_exch_transpose`), then (S + S^T) / D into `t2s` (`rccsd_slab_finish`);
+      !! see the module header, SLABS
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_linalg_t), intent(in) :: la
@@ -1970,7 +1968,7 @@ contains
       call rccsd_steps_open(stab, la, RCCSD_ST_T2, tc)
       call rccsd_slab_finish(no, nv, ints%eps_o, ints%eps_v, this%slab, this%lad%h, this%t2s)
       call rccsd_steps_close(stab, la, RCCSD_ST_T2, tc)
-   end subroutine slab_exchange_run
+   end subroutine slab_exchange
 
    function exch_stop(this, st) result(stopped)
       !! True, with `agreed_stop` and the status set, when an exchange refused: the same on every rank (module header of

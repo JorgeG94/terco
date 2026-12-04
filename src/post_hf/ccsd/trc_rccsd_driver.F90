@@ -109,8 +109,9 @@ module trc_rccsd_driver
    !!          the whole form needs and nothing is lent (trc_rccsd_update, SLAB ROUTE). So there is NO FALLBACK to the whole
    !!          form: a rank that cannot hold its ledger (trc_rccsd_ledger; the update refuses in `init`, before it allocates),
    !!          its distributed history (`dd_setup`) or its slab arrays (`slab_setup`) ends the run, agreed, with a refusal that
-   !!          names the bytes needed and free on the lowest-numbered refusing rank. To run, give it more ranks, one rank, or
-   !!          options that do not intend the slab form (--cc-diis 1);
+   !!          names the bytes needed and free on the lowest-numbered refusing rank. The text names the largest
+   !!          ledger items and says which of them do not shrink with the ranks: more ranks help only while the others dominate
+   !!          (it gives the least count), else a device with more memory is needed; one rank or --cc-diis 1 hold more, not less;
    !!       6. DIIS (trc_rccsd_ddiis), when the amplitudes have the pair symmetry (every production run) and the history has
    !!          two entries or more: DISTRIBUTED, called by every rank. Rank 0 packs the error and the new amplitudes in DIIS
    !!          order and scatters each rank's segment (in the slab form every rank forms its segments from its slab, no
@@ -1520,8 +1521,7 @@ contains
       !! SLAB ROUTE. When it is intended every rank has made the update without the arrays only the whole form needs, and
       !! there is no whole form to go back to: a rank that cannot set up the distributed history (`dd_setup`) or its slab arrays
       !! (`slab_setup`) ends the run with a refusal, the same on every rank, that names the bytes needed and free on the
-      !! lowest-numbered refusing rank. The run is repeated with more ranks, one rank, or options that do not intend the slab
-      !! form (--cc-diis 1).
+      !! lowest-numbered refusing rank. The text of the ledger's refusal (`init`) says which items dominate and what helps.
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rccsd_state_t), intent(inout) :: state

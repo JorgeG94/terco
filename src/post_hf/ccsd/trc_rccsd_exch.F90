@@ -95,8 +95,6 @@ module trc_rccsd_exch
       integer :: rank = 0
       logical :: direct = .false.             !! MPI is handed device addresses (module header)
       integer(int64) :: max_slab = 0          !! the largest slab, o o v nb_r, over the ranks
-      integer(int64) :: sbuf_len = 0          !! elements `sbuf` needs (set by `init` with or without `lend`)
-      integer(int64) :: rbuf_len = 0          !! elements `rbuf` needs
       real(dp), allocatable :: sbuf(:)        !! the sub-slab a transpose step sends
       real(dp), allocatable :: rbuf(:)        !! what a transpose step or a reduce step receives
    contains
@@ -130,7 +128,7 @@ contains
       nsub = int(lay%no, int64)*lay%no*nbmax*nbmax
    end subroutine rccsd_exch_buffer_lengths
 
-   subroutine exch_init(this, comm, no, nv, ok, direct, light, lend)
+   subroutine exch_init(this, comm, no, nv, ok, direct, light)
       !! Sets up the exchanges of rank `comm%rank()` of `comm%size()` for (no, nv): the layout, the path, and the two
       !! buffers (one transpose step's sub-slab; one transpose step's receive or one packed block's, whichever is the
       !! larger). `ok` false, with `status` saying why, when the sizes are invalid, a message of a multi-rank run would
@@ -140,20 +138,16 @@ contains
       !! false) allocates no buffers: only the segment calls (`rccsd_exch_scatter_segments`,
       !! `rccsd_exch_allgather_segments`, the local conversions) work then, and only a segment's message size is checked;
       !! the transpose and the packed reduce `error stop` without their buffers, and the ring's `vis` size check is off.
-      !! `lend` (default false) checks every size as without it and records the buffers' lengths (`sbuf_len`, `rbuf_len`) but
-      !! allocates nothing: the caller gives `sbuf` and `rbuf` their storage (a `move_alloc` from an array that is idle, the same
-      !! allocation so its device mapping goes with it) around each call that reads them and takes it back after.
       class(trc_rccsd_exch_t), intent(inout) :: this
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv
       logical, intent(out) :: ok
       logical, intent(in), optional :: direct
       logical, intent(in), optional :: light
-      logical, intent(in), optional :: lend
 
       integer :: n, r, stat
       integer(int64) :: nsub, nblk, lim
-      logical :: lay_ok, bare, lent
+      logical :: lay_ok, bare
 
       call this%release()
       call this%status%clear()
@@ -170,8 +164,6 @@ contains
       if (present(direct)) this%direct = direct
       bare = .false.
       if (present(light)) bare = light
-      lent = .false.
-      if (present(lend)) lent = lend
       lim = int(huge(0_int32), int64)
       call rccsd_exch_buffer_lengths(this%lay, nsub, nblk)
       do r = 0, n - 1
@@ -193,12 +185,6 @@ contains
       end if
       if (bare) then
          ! the segment calls need no buffer; the arrays below stay empty
-         ok = .true.
-         return
-      end if
-      this%sbuf_len = nsub
-      this%rbuf_len = max(nsub, nblk)
-      if (lent) then
          ok = .true.
          return
       end if
@@ -231,8 +217,6 @@ contains
          deallocate (this%rbuf)
       end if
       this%max_slab = 0
-      this%sbuf_len = 0
-      this%rbuf_len = 0
       this%lay%nranks = 1
       this%lay%no = 0
       this%lay%nv = 0

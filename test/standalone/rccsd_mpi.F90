@@ -811,7 +811,7 @@ contains
       !! The slab ledger (trc_rccsd_ledger) of this rank is what the update HOLDS after `init(slab_route)`, `set_share` and
       !! `slab_enable`: every item of the ledger is the size of the array of that name that is allocated, item by item, and no
       !! allocated array of the update is outside the ledger (the sum of what is allocated is the ledger's total). Nothing is
-      !! lent, nothing of the whole form exists (no taut, taus2, btd, dressing arrays, W scratch, Wvoov, Wvovo, sm2, no rows_da).
+      !! lent, nothing of the whole form exists (no taut, taus2, btd, dressing arrays, W scratch, Wvoov, Wvovo, sm2).
       !! `total_bytes` is the ledger's total.
       type(trc_rccsd_update_t), intent(in) :: upd
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -1195,11 +1195,12 @@ contains
 
       type(trc_rccsd_update_t) :: upd
       type(trc_rccsd_ladder_options_t) :: lopts
-      type(trc_rccsd_ledger_t) :: led
+      type(trc_rccsd_ledger_t) :: led, led_floor
+      type(trc_rccsd_ladder_options_t) :: lfloor
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       integer, allocatable :: lo(:), hi(:)
       integer :: rank, n, no, nv
-      integer(int64) :: total, held
+      integer(int64) :: total, held, floor_total
       logical :: good, enabled, anyone
 
       rank = comm%rank()
@@ -1211,18 +1212,26 @@ contains
       allocate (lo(n), hi(n))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lopts), led)
       total = led%total
-      ! one byte below: refused on every rank, nothing held, the bytes named
-      call device_memory_set_cap(total - 1_int64)
+      ! the free memory bounds the ladder's tile arrays (the plan cuts the tile to what the other items leave), so the least that
+      ! fits is the ledger of a one-row tile
+      lfloor = lopts
+      lfloor%c_tile = 1
+      call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lfloor), &
+                             led_floor)
+      floor_total = led_floor%total
+      ! one byte below that: refused on every rank, nothing held, the bytes named
+      call device_memory_set_cap(floor_total - 1_int64)
       call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
       good = led%ok .and. upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ls%ctile) .and. &
              .not. allocated(upd%lad%h) .and. .not. allocated(upd%w%woooo) .and. upd%stamp == 0 .and. &
-             index(text, "needs "//to_string(total)//" bytes") > 0 .and. index(text, to_string(total - 1_int64)//" bytes") > 0
+             index(text, "needs "//to_string(floor_total)//" bytes") > 0 .and. &
+             index(text, to_string(floor_total - 1_int64)//" bytes") > 0 .and. index(text, "The largest items are") > 0
       anyone = rccsd_mpi_agree_text(comm, text, upd%status%has_error())
       good = all_ranks(comm, good .and. anyone)
-      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below its slab ledger every rank refuses, holding nothing, "// &
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below its slab ledger (a one-row tile) every rank refuses, holding nothing, "// &
          "and the reason names the bytes needed and free (no fallback): ", good
       ok = ok .and. good
       call upd%release()
@@ -1896,15 +1905,15 @@ contains
                state%amps%t2 = 0.0_dp
                state%amps%t2(1, 1, 1, 1) = 1.0e200_dp
                state%use_start = .true.
-            case (3)   ! the same, asymmetric: the whole history on rank 0 (the fallback)
+            case (3)   ! the same, asymmetric: the whole history on rank 0 (the whole form: the slab route needs a pair-symmetric start)
                call skew_amps(state, nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
                state%amps%t2(1, 1, 1, 2) = 1.0e200_dp
-            case (4)   ! a refusal in iteration 1 of the fallback (no history), on the last rank, after the amplitudes went down
+            case (4)   ! a refusal in iteration 1 of the whole form (no history), on the last rank, after the amplitudes went down
                opts%diis_size = 1
                if (rank == nranks - 1) opts%refuse_iteration = 1
             case (5)   ! a refusal in iteration 1 under the distributed DIIS, on rank 0
                if (rank == 0) opts%refuse_iteration = 1
-            case (6)   ! the iteration limit in the fallback
+            case (6)   ! the iteration limit in the whole form
                opts%diis_size = 0
                opts%max_iterations = 3
             end select

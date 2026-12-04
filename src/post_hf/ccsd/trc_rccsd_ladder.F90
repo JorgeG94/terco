@@ -387,6 +387,11 @@ module trc_rccsd_ladder
                                            !! rank's own columns `owned_slab`, and a plan made for those columns
                                            !! (`rccsd_ladder_owned_plan`), the same on every call and independent of the free memory
       type(trc_rccsd_dslab_t) :: owned_slab  !! the columns the owned scratch is made for
+      integer(int64) :: tile_cap_bytes = 0   !! the owned plan only: at most this many bytes for the dressed tile `ctile` and the
+                                             !! visiting panel `panel` together (0: none, the OWNED_TILE_SHARE half budgets). The
+                                             !! update sets it from the free device memory the ranks agree on (the least of
+                                             !! the ranks' free bytes after their other items). An explicit `c_tile` or
+                                             !! `budget_bytes` wins over it
    end type trc_rccsd_ladder_options_t
 
    type :: trc_rccsd_ladder_t
@@ -856,22 +861,27 @@ contains
       !! so the half budget (`budget_bytes`, else 2.5 GiB) holds v/ncol times as many columns (c,d) as the d-range form's
       !! (which holds v^2 each); the plan spends that on c_tile d_batch, never on the dressed tile `ctile` (v ct naux) and the
       !! visiting panel (o^2 v ct) beyond OWNED_TILE_SHARE half budgets. A caller's c_tile and d_batch win. A function of
-      !! the sizes and the options ONLY, not of the free device memory: every rank of a run, and a ledger computed before
-      !! the run, get the same numbers. Each array at most 2^31 - 1 elements.
+      !! the sizes and the options ONLY (`tile_cap_bytes` carries the free device memory the ranks agreed on): a ledger
+      !! computed before the run gets the same numbers. Each array at most 2^31 - 1 elements.
       integer, intent(in) :: no, nv, naux, ncol
       type(trc_rccsd_ladder_options_t), intent(in) :: opts
       integer, intent(out) :: ct, db
 
-      integer(int64) :: budget, item, pairs, n, ct64, db64
+      integer(int64) :: budget, item, pairs, n, ct64, db64, cap_ct
 
       n = max(int(ncol, int64), 1_int64)
       budget = half_budget_of(opts%budget_bytes)
       item = 2_int64*nv*n + int(no, int64)*no
       pairs = max(1_int64, budget/(8_int64*item))
+      ! a row c of the two tile arrays costs v naux + o^2 v doubles
+      cap_ct = huge(0_int64)
+      if (opts%budget_bytes <= 0 .and. opts%tile_cap_bytes > 0) then
+         cap_ct = max(1_int64, opts%tile_cap_bytes/(8_int64*nv*(max(naux, 1) + int(no, int64)*no)))
+      end if
       if (opts%c_tile > 0) then
          ct64 = min(int(opts%c_tile, int64), int(nv, int64))
       else
-         ct64 = min(int(nv, int64), pairs, &
+         ct64 = min(int(nv, int64), pairs, cap_ct, &
                     max(1_int64, OWNED_TILE_SHARE*budget/(8_int64*nv*(max(naux, 1) + int(no, int64)*no))))
       end if
       ! ctile and cbuf columns: v ct naux and v ncol ct, at most an index each

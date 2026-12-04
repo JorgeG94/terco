@@ -193,7 +193,6 @@ module trc_rccsd_inter
    contains
       procedure :: init => scratch_init
       procedure :: alloc_front => scratch_alloc_front
-      procedure :: shrink_pack1 => scratch_shrink_pack1
       procedure :: release => scratch_release
    end type trc_rccsd_scratch_t
 
@@ -470,7 +469,7 @@ contains
       !! sums, so the caller lends them buffers that are idle then (lq refilled by `rccsd_inter_pack_lq`), and only lov
       !! and the energy partials stay.
       !! With `pack1_slab` (not lean) pack1 holds o^2 v ncol doubles, as a follower's does, instead of o^2 v^2: the first
-      !! rank of the slab form of the update never needs more (trc_rccsd_update, `defer_whole`).
+      !! rank of the slab form of the update never needs more (trc_rccsd_update, SLAB ROUTE).
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
@@ -621,48 +620,6 @@ contains
          error stop "trc_rccsd_inter: alloc_front: out of host memory"
       end if
    end subroutine scratch_alloc_front
-
-   subroutine scratch_shrink_pack1(this, n, stat)
-      !! pack1 becomes n doubles (the slab's o^2 v ncol: the o^2 v^2 the first rank's scratch was made with is not needed
-      !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. When
-      !! it gets smaller the new array is allocated BEFORE the old one is freed, so a failed allocation leaves pack1 as it
-      !! was (the slab setup then refuses for real; the transient is the new, smaller size); when it grows the old one is freed
-      !! first (no moment holds both). Under its own name on both sides. With `stat`, a failed allocation is reported there
-      !! (a growing pack1 is then unallocated, for the caller to regrow; a shrinking one is untouched); without, it stops the run.
-      class(trc_rccsd_scratch_t), intent(inout) :: this
-      integer(int64), intent(in) :: n
-      integer, intent(out), optional :: stat
-
-      integer :: st
-      real(dp), allocatable :: grown(:)
-
-      st = 0
-      if (allocated(this%pack1)) then
-         if (n < size(this%pack1, kind=int64)) then
-            allocate (grown(n), stat=st)
-            if (st == 0) then
-               !$acc exit data delete(this%pack1)
-               deallocate (this%pack1)
-               call move_alloc(grown, this%pack1)
-               !$acc enter data create(this%pack1)
-            end if
-         else
-            !$acc exit data delete(this%pack1)
-            deallocate (this%pack1)
-         end if
-      end if
-      if (.not. allocated(this%pack1) .and. st == 0) then
-         allocate (this%pack1(n), stat=st)
-         if (st == 0) then
-            !$acc enter data create(this%pack1)
-         end if
-      end if
-      if (present(stat)) then
-         stat = st
-      else if (st /= 0) then
-         error stop "trc_rccsd_inter: shrink_pack1: out of host memory"
-      end if
-   end subroutine scratch_shrink_pack1
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type

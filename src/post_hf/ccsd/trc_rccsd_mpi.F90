@@ -11,7 +11,7 @@ module trc_rccsd_mpi
    implicit none
    private
 
-   public :: rccsd_mpi_agree_text, rccsd_mpi_min_ints, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
+   public :: rccsd_mpi_agree_text, rccsd_mpi_min_ints, rccsd_mpi_min_value, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
    public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
@@ -26,6 +26,14 @@ contains
 
       call allreduce(comm, values, op=MPI_MIN)
    end subroutine rccsd_mpi_min_ints
+
+   subroutine rccsd_mpi_min_value(comm, x)
+      !! The minimum over the ranks of `x`, on every rank (whole numbers below 2^53 stay exact). Collective.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: x
+
+      call allreduce(comm, x, op=MPI_MIN)
+   end subroutine rccsd_mpi_min_value
 
    function rccsd_mpi_agree_text(comm, text, failed) result(any_failed)
       !! True on every rank when `failed` is true on at least one. Then `text` on EVERY rank becomes the text of the
