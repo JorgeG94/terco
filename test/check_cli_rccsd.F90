@@ -75,6 +75,7 @@ contains
                   new_unittest("a TOML file gives the numbers of its flags", test_toml), &
                   new_unittest("the convergence flags reach the solver", test_convergence_flags), &
                   new_unittest("--cc-ladder and --cc-triples-budget do not change the energy", test_algorithm_flags), &
+                 new_unittest("TERCO_RCCSD_T_STORE=on: the store-fed ijk (T), same E(T), logged; bad words refused", test_t_store), &
                   new_unittest("a CCSD that does not converge is unmistakable and exits 2", test_noconv), &
                   new_unittest("a (T) that refuses after a converged RI-CCSD keeps the RI-CCSD and exits 1", &
                                test_triples_failed), &
@@ -106,6 +107,13 @@ contains
       rc = 0
       call execute_command_line(cmd, exitstat=rc, wait=.true.)
    end subroutine run
+
+   subroutine terco_env(args, name, env, rc)
+      !! As `terco`, with the environment assignment `env` (NAME=value) in front of the command
+      character(len=*), intent(in) :: args, name, env
+      integer, intent(out) :: rc
+      call run('cd '//work_dir//'/case && '//env//' '//cli_exe//args//' --json '//name//'.json > '//name//'.out 2>&1', rc)
+   end subroutine terco_env
 
    subroutine terco(args, name, rc)
       !! `terco args` in case/, stdout and stderr to case/<name>.out, the JSON to case/<name>.json
@@ -587,6 +595,50 @@ contains
       call check(error, found .and. abs(t - t_auto) < TOL_SAME, "a 1 MiB --cc-triples-budget moved E(T) by "// &
                  to_string(t - t_auto, "es9.2"))
    end subroutine test_algorithm_flags
+
+   subroutine test_t_store(error)
+      !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T): the same E(T) and the log says which route ran; off and
+      !! unset do not; a word that is none of on, off, auto, or one longer than the buffer that reads it, is a refusal
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: ALGO = ' --cc-triples ijk'
+      character(len=*), parameter :: ENV = 'TERCO_RCCSD_T_STORE='
+      character(len=80), parameter :: LONG = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+      real(dp) :: t_off, t_on
+      logical :: found, ok
+      integer :: rc, k
+      character(len=8), parameter :: BAD(2) = [character(len=8) :: "maybe", "x"]
+
+      if (.not. supported()) return
+      call setup()
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_unset', ok)
+      if (.not. ok) return
+      call json_real('tstore_unset', "ri-ccsd triples correction", t_off, found)
+      call check(error, found .and. .not. has_text('tstore_unset', "store-fed route"), "the default run took the store-fed route")
+      if (allocated(error)) return
+      call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_on', ENV//'on', rc)
+      call check(error, rc == 0, "TERCO_RCCSD_T_STORE=on exited "//to_string(rc)//" (see case/tstore_on.out)")
+      if (allocated(error)) return
+      call json_real('tstore_on', "ri-ccsd triples correction", t_on, found)
+      call check(error, found .and. abs(t_on - t_off) < TOL_SAME, "TERCO_RCCSD_T_STORE=on moved E(T) by "// &
+                 to_string(t_on - t_off, "es9.2"))
+      if (allocated(error)) return
+      call check(error, has_text('tstore_on', "store-fed route") .and. has_text('tstore_on', "read from the amplitude store"), &
+                 "TERCO_RCCSD_T_STORE=on did not log the store-fed route and the bytes it read")
+      if (allocated(error)) return
+      call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_off', ENV//'off', rc)
+      call check(error, rc == 0 .and. .not. has_text('tstore_off', "store-fed route"), "TERCO_RCCSD_T_STORE=off took the route")
+      if (allocated(error)) return
+      do k = 1, 3
+         if (k <= 2) then
+            call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_bad', ENV//trim(BAD(k)), rc)
+         else
+            call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_bad', ENV//trim(LONG), rc)
+         end if
+         call check(error, rc /= 0 .and. has_text('tstore_bad', "TERCO_RCCSD_T_STORE"), &
+                    "a bad TERCO_RCCSD_T_STORE (word "//to_string(k)//") exited "//to_string(rc)//" or did not name the variable")
+         if (allocated(error)) return
+      end do
+   end subroutine test_t_store
 
    subroutine test_noconv(error)
       type(error_type), allocatable, intent(out) :: error

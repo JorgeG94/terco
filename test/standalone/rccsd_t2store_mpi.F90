@@ -28,7 +28,7 @@ module rccsd_t2store_cases
                                 rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, &
                                 rccsd_t2store_get_panel, rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs, &
                                 rccsd_t2store_block, rccsd_t2store_get_panel_pairs, rccsd_t2store_node_bytes, &
-                                trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES
+                                trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES, rccsd_t2store_get_orbital
    implicit none
    private
    public :: run_all, run_bench
@@ -102,7 +102,7 @@ contains
       integer(int32), intent(inout) :: nbad
 
       real(dp) :: block(nv, nv), blocks(nv, nv, 3)
-      real(dp), allocatable :: panel(:, :, :, :), pairmajor(:, :)
+      real(dp), allocatable :: panel(:, :, :, :), pairmajor(:, :), orbital(:, :)
       integer :: o2, o3, f, f0, f1, pairs(2, 3), c
       logical :: good, got
 
@@ -146,6 +146,17 @@ contains
          deallocate (pairmajor)
       end do
       call report(comm, what//": every pair-major panel run is t2(o3, o2, :, f0:f1)", good, nbad)
+      good = .true.
+      allocate (orbital(nv*nv, no))
+      do o2 = 1, no
+         call rccsd_t2store_get_orbital(store, o2, orbital, got)
+         if (.not. got) good = .false.
+         do o3 = 1, no
+            if (.not. bits_equal(nv*nv, orbital(:, o3), t2(o3, o2, :, :))) good = .false.
+         end do
+      end do
+      deallocate (orbital)
+      call report(comm, what//": get_orbital(o) is t2(m, o, :, :) for every m, one run of the window", good, nbad)
    end subroutine check_store
 
    subroutine fill_sentinel(store, no, nv)
@@ -173,7 +184,7 @@ contains
       type(trc_rccsd_t2store_t) :: store
       type(trc_rccsd_t2store_hooks_t) :: hooks
       type(comm_t) :: other
-      real(dp), allocatable :: t2(:, :, :, :), junk(:, :, :, :), panel(:, :, :, :)
+      real(dp), allocatable :: t2(:, :, :, :), junk(:, :, :, :), panel(:, :, :, :), orbital(:, :)
       real(dp) :: block(nv, nv)
       character(len=200) :: reason
       character(len=64) :: tag
@@ -266,6 +277,13 @@ contains
       good = good .and. .not. got
       call rccsd_t2store_put_slab(store, nv, nv + 1, panel, got)
       good = good .and. .not. got
+      allocate (orbital(nv*nv, no))
+      orbital = 5.0_dp
+      call rccsd_t2store_get_orbital(store, 0, orbital, got)
+      good = good .and. .not. got .and. all(orbital == 5.0_dp)
+      call rccsd_t2store_get_orbital(store, no + 1, orbital, got)
+      good = good .and. .not. got .and. all(orbital == 5.0_dp)
+      deallocate (orbital)
       call report(comm, trim(tag)//": a column or pair out of range is refused", good, nbad)
       deallocate (panel)
       ! the communicator `open` was given is the only one fill_from_slabs takes
@@ -342,6 +360,8 @@ contains
       call rccsd_t2store_get_panel(never, 1, 1, panel, ok)
       good = good .and. .not. ok
       call rccsd_t2store_put_slab(never, 1, 1, slab, ok)
+      good = good .and. .not. ok
+      call rccsd_t2store_get_orbital(never, 1, block, ok)
       good = good .and. .not. ok
       call rccsd_t2store_fill_from_whole(never, t2, ok)
       good = good .and. .not. ok

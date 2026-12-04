@@ -566,6 +566,7 @@ contains
       integer(int64) :: ch, nslab, nbuf, per
       integer(int32) :: flag(1)
       integer :: n, me, r, s, nin, nreq, stat, nodes, nchunk, dest, expect, maxcols
+      logical :: wrote
 
       ch = MSG_CHUNK
       if (present(chunk)) ch = min(max(chunk, 1_int64), MSG_CHUNK)
@@ -622,7 +623,10 @@ contains
          return
       end if
       ! this rank's own slab into its node's window, and the sends to every other node, all posted before any receive
-      if (b1 >= b0) call rccsd_t2store_put_slab(store, b0, b1, slab, ok)
+      if (b1 >= b0) then
+         call rccsd_t2store_put_slab(store, b0, b1, slab, wrote)
+         ok = ok .and. wrote
+      end if
       nreq = 0
       do r = 1, n
          if (leaders(r) /= r - 1) cycle
@@ -636,7 +640,8 @@ contains
          nslab = per*int(hi(r + 1) - lo(r + 1) + 1, int64)
          if (nslab == 0) cycle
          call rccsd_t2store_take(comm, nslab, staging, r, ch)
-         call rccsd_t2store_put_slab(store, lo(r + 1), hi(r + 1), staging, ok)
+         call rccsd_t2store_put_slab(store, lo(r + 1), hi(r + 1), staging, wrote)
+         ok = ok .and. wrote
       end do
       if (nreq > 0) call waitall(reqs(1:nreq))
       call rccsd_t2store_sync(store)

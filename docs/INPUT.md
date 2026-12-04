@@ -182,6 +182,15 @@ these keys with another method is refused.
 | `triples` | string | `--cc-triples` | the (T) routine: `auto` (the ijk device routine in a GPU build, the host reference one otherwise), `reference` (host, from the host copies; cross-checks a GPU build) `tiled` (the device routine over virtual triples, also on the host, slower there), `ijk` (the device routine over occupied triples, the default in a GPU build) or `vtile` (the device routine over occupied triples in tiles of virtuals, memory set by the tile width; its tiles are dealt over the ranks, and it streams (vv\|P) from the host where it is not on the device); needs `ri-ccsd(t)`; does not change the energy |
 | `triples_budget` | float | `--cc-triples-budget` | memory for the working tile of the (T) routine of `ri-ccsd(t)` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see `docs/sphinx/cli.md`, Memory); needs `ri-ccsd(t)` |
 
+The environment variable `TERCO_RCCSD_T_STORE` (`on`, `off` or `auto`, unset and `auto` are `off`; a value that is none of
+them, or longer than the buffer that reads it, makes the (T) fail) turns on the store-fed occupied-driven (T) of `ri-ccsd(t)`
+with `triples = "ijk"`: the amplitudes t2 are kept once per node in a shared-memory window on the host and the (T) reads
+what each block needs from it, so the whole t2, the repacks `tvb` and `tvb2` and the (ov\|ov) block are not read from the
+device. The window lives in shared memory (`/dev/shm` under Open MPI and Cray MPICH), which must hold 8 o^2 v^2 bytes per node.
+It is for the runs where those arrays do not fit, does not change the energy beyond round-off, and with another (T) routine
+it is ignored with a log line; the run's log says which route ran and how many bytes it read from the store. There is no
+command-line flag.
+
 Both tolerances must be met. An RI-CCSD that does not converge is reported as
 `NOT CONVERGED` in the summary, `"ri-ccsd converged": false` in the JSON
 (without total energies), skips (T), and ends the run with exit status 2. A (T)

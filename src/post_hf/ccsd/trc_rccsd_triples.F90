@@ -72,14 +72,15 @@ module trc_rccsd_triples
    use pic_blas_interfaces, only: pic_gemm
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
-   use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
+   use pic_mpi_lib, only: comm_t, comm_world, allreduce, MPI_MAX
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, rccsd_t2store_open, rccsd_t2store_close, &
                                 rccsd_t2store_fill_from_whole, rccsd_t2store_get_panel, rccsd_t2store_sync, &
                                 rccsd_t2store_node_bytes
    use trc_rccsd_vvstore, only: rccsd_vvstore_elements
-   use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t
+   use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t, rccsd_stream_tstore_from_env, &
+                               RCCSD_TSTORE_ENV
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
@@ -90,7 +91,7 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_resident_width, &
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
-                                    rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index
+                                    rccsd_triples_ijk_pair_cost, rccsd_triples_ijk_pair_index, rccsd_triples_ijk_stage_host_bytes
    implicit none
    private
 
@@ -100,6 +101,7 @@ module trc_rccsd_triples
    public :: RCCSD_TRIPLES_WMAP, rccsd_triples_energy_block
 
    integer, parameter :: N_TRIPLE_PERMS = 6
+   integer, parameter :: NFLAGS = 6  !! option flags `t2_option_mixed` compares over the ranks (each with its complement)
    integer, parameter :: MSG_LEN = 300  !! the length of a refusal message exchanged between ranks (trc_rccsd_result_t%message's)
    integer, parameter :: RCCSD_TRIPLES_C_BATCH = 32
    !! The default number of c per batched gemm; sized so a thread's W (6 no^3 doubles per c) stays in cache
@@ -239,10 +241,56 @@ contains
       type(error_t), intent(out) :: status
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
-      if (present(opts)) call device_memory_set_cap(opts%device_free_cap)
-      call finish_run(state, status, opts)
-      if (present(opts)) call device_memory_set_cap(0_int64)
+      type(trc_rccsd_triples_options_t) :: eff
+      character(len=MSG_LEN) :: message
+
+      if (present(opts)) eff = opts
+      call device_memory_set_cap(eff%device_free_cap)
+      call apply_t_store_env(state, eff, message)
+      if (len_trim(message) > 0) then
+         ! a bad word is a refusal on every rank alike (every rank reads the same environment)
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(message))
+      else
+         call finish_run(state, status, eff)
+      end if
+      call device_memory_set_cap(0_int64)
    end subroutine rccsd_triples_finish
+
+   subroutine apply_t_store_env(state, opts, message)
+      !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T) (`opts%device%store_fed`, and so the store build) for
+      !! a run that uses the ijk device routine; for another routine it is ignored with a log line. A run without a
+      !! communicator gets the world of this one process (the store is collective), unless the world has several ranks: then
+      !! the run is refused, as a mixed setting would hang. `message` is blank, or the reason (a value that is none of on,
+      !! off, auto; no communicator that can be used)
+      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_triples_options_t), intent(inout) :: opts
+      character(len=*), intent(out) :: message
+
+      integer :: mode
+      type(comm_t) :: world
+
+      call rccsd_stream_tstore_from_env(mode, message)
+      if (len_trim(message) > 0 .or. mode /= 1) return
+      if (.not. (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_IJK)) then
+         call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on is ignored: the (T) routine is "// &
+                                 "not the occupied-driven device one")
+         return
+      end if
+      if (state%result%refused .or. .not. state%result%converged) return
+      opts%device%store_fed = .true.
+      if (.not. opts%has_comm) then
+         world = comm_world()
+         if (world%size() /= 1) then
+            message = RCCSD_TSTORE_ENV//"=on needs the run's communicator (trc_set_comm) over "//to_string(world%size())// &
+                      " ranks"
+            return
+         end if
+         opts%comm = world
+         opts%has_comm = .true.
+      end if
+      call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the occupied-driven (T) reads t2 from the node's "// &
+                              "amplitude store (store-fed route)")
+   end subroutine apply_t_store_env
 
    subroutine finish_run(state, status, opts)
       !! The body of `rccsd_triples_finish`, which sets and clears the test hook's cap around it
@@ -350,19 +398,23 @@ contains
    end subroutine finish_compute
 
    subroutine t2_option_mixed(opts, mixed)
-      !! True on every rank when `opts%t2_store` or `opts%device%store_fed` is not the same on all ranks of `opts%comm`;
+      !! True on every rank when `opts%t2_store`, `opts%device%store_fed` or `opts%t2_store_verify` is not the same on all
+      !! ranks of `opts%comm`;
       !! collective over it
       type(trc_rccsd_triples_options_t), intent(in) :: opts
       logical, intent(out) :: mixed
 
-      integer(int32) :: flags(4)
+      integer(int32) :: flags(NFLAGS)
 
       flags(1) = merge(1_int32, 0_int32, opts%t2_store)
       flags(2) = 1_int32 - flags(1)
       flags(3) = merge(1_int32, 0_int32, opts%device%store_fed)
       flags(4) = 1_int32 - flags(3)
+      flags(5) = merge(1_int32, 0_int32, opts%t2_store_verify)
+      flags(6) = 1_int32 - flags(5)
       call allreduce(opts%comm, flags, op=MPI_MAX)
-      mixed = (flags(1) == 1 .and. flags(2) == 1) .or. (flags(3) == 1 .and. flags(4) == 1)
+      mixed = (flags(1) == 1 .and. flags(2) == 1) .or. (flags(3) == 1 .and. flags(4) == 1) .or. &
+              (flags(5) == 1 .and. flags(6) == 1)
    end subroutine t2_option_mixed
 
    subroutine t2store_build(state, opts, store, reason)
@@ -389,14 +441,14 @@ contains
          bytes = rccsd_t2store_node_bytes(no, nv)
          if (state%ints%vv_store%is_open()) bytes = bytes + 8_int64*rccsd_vvstore_elements(nv, state%ints%naux)
          call global_logger%info("  rccsd (T): the shared-memory windows of this node will hold "// &
-                                 to_string(real(bytes, dp)/2.0_dp**30)//" GiB (amplitudes t2 "// &
-                                 to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30)//" GiB, plus (vv|P) when "// &
-                                 "it is shared); they live in shared memory (/dev/shm under Open MPI and Cray MPICH), which "// &
-                                 "must hold them")
+                                 to_string(real(bytes, dp)/2.0_dp**30, "f9.3")//" GiB (amplitudes t2 "// &
+                                 to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")// &
+                                 " GiB, plus (vv|P) when it is shared); they live in shared memory (/dev/shm under Open MPI "// &
+                                 "and Cray MPICH), which must hold them")
       end if
       call clock%start()
       extra = 0_int64
-      if (opts%device%store_fed) extra = merge(opts%device%stage_bytes, 2147483648_int64, opts%device%stage_bytes > 0)
+      if (opts%device%store_fed) extra = rccsd_triples_ijk_stage_host_bytes(no, nv, opts%device%stage_bytes)
       call rccsd_t2store_open(store, opts%comm, no, nv, reason, extra=extra, hooks=hooks)
       if (len_trim(reason) > 0) return
       call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
@@ -417,8 +469,8 @@ contains
       end if
       if (opts%comm%rank() == 0) then
          call global_logger%performance("  rccsd (T): amplitude store filled from the whole t2 in "// &
-                                        to_string(clock%get_elapsed_time())//" s, "// &
-                                        to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30)//" GiB per node")
+                                        to_string(clock%get_elapsed_time(), "f9.3")//" s, "// &
+                                        to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")//" GiB per node")
       end if
    end subroutine t2store_build
 
@@ -513,7 +565,7 @@ contains
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
       real(dp), allocatable :: energies(:), share(:)
-      real(dp) :: e_local, seconds, e_t, flops
+      real(dp) :: e_local, e_t
       integer :: rank, nranks, i
       logical :: failed, share_ok
 
@@ -528,9 +580,7 @@ contains
       dev%part = rank
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
       call rccsd_triples_ijk_run(state%ints, state%amps, e_local, mine, dev, report, energies, t2store)
-      seconds = report%seconds
-      flops = report%flops
-      call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, seconds, flops, share, share_ok)
+      call rank_shares(state%ints%no, nranks, rank, dev%diagonal_triples, report, share, share_ok)
       ! one agreed flag before any vector moves: every rank leaves together or none does
       reason = ""
       failed = mine%has_error() .or. .not. share_ok
@@ -657,25 +707,28 @@ contains
       end if
    end subroutine finish_ranks_vtile
 
-   subroutine rank_shares(no, nranks, rank, diagonal, seconds, flops, share, ok)
-      !! A vector of 3 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1 and the GEMM
-      !! flops its (T) counted at 2 nranks + rank + 1, zero elsewhere, so that a sum over the ranks gathers every
-      !! rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk, WORK SHARE),
-      !! recomputed here: the routine does not hand its scratch back.
+   subroutine rank_shares(no, nranks, rank, diagonal, report, share, ok)
+      !! A vector of 5 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
+      !! flops its (T) counted at 2 nranks + rank + 1, the bytes it read from the amplitude store at 3 nranks + rank + 1 and
+      !! the seconds of its host gather and update device at 4 nranks + rank + 1, zero elsewhere, so that a sum over the
+      !! ranks gathers every rank's. The count is that of the work-share table the run itself used (trc_rccsd_triples_ijk,
+      !! WORK SHARE), recomputed here: the routine does not hand its scratch back.
       !! `ok` is false when the table could not be allocated (the caller agrees on that with the other ranks).
       integer, intent(in) :: no, nranks, rank
       logical, intent(in) :: diagonal
-      real(dp), intent(in) :: seconds, flops
+      type(trc_rccsd_triples_ijk_report_t), intent(in) :: report
       real(dp), allocatable, intent(out) :: share(:)
       logical, intent(out) :: ok
 
       integer, allocatable :: owner(:)
       integer :: i, j
 
-      allocate (share(3*nranks))
+      allocate (share(5*nranks))
       share = 0.0_dp
-      share(nranks + rank + 1) = seconds
-      share(2*nranks + rank + 1) = flops
+      share(nranks + rank + 1) = report%seconds
+      share(2*nranks + rank + 1) = report%flops
+      share(3*nranks + rank + 1) = real(report%store_bytes, dp)
+      share(4*nranks + rank + 1) = report%seconds_stage
       call rccsd_triples_ijk_pair_owners(no, nranks, diagonal, owner)
       ok = allocated(owner)
       if (.not. ok) return
@@ -713,8 +766,15 @@ contains
             write (label, "(a,f6.1,a)") ", modelled ", 100.0_dp*model(q), " %"
             line = trim(line)//trim(label)
          end if
-         call global_logger%info(trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
-                                 si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s"))
+         line = trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
+                si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s")
+         if (size(share) >= 5*nranks) then
+            if (share(3*nranks + q) > 0.0_dp) then
+               line = trim(line)//", store-fed: "//si_string(share(3*nranks + q), "B")//" read from the amplitude store in "// &
+                      to_string(share(4*nranks + q), "f9.2")//" s"
+            end if
+         end if
+         call global_logger%info(trim(line))
       end do
       job = rccsd_report_job(share(2*nranks + 1:3*nranks), maxval(share(nranks + 1:2*nranks)))
       write (line, "(a,i0,a,f9.2,a)") "    all ", nranks, " ranks: ", job%seconds, " s wall, "
