@@ -165,6 +165,11 @@ target_link_libraries(check_si PRIVATE test-drive::test-drive)
 terco_add_check(check_rccsd_report check_rccsd_report.F90)
 target_link_libraries(check_rccsd_report PRIVATE test-drive::test-drive)
 
+# The index and schedule functions of the RI-CCSD amplitude store (src/post_hf/ccsd/trc_rccsd_t2store.F90): the dealing of the
+# columns over a node and the route of every slab to one rank of every other node, at one rank, one node and uneven nodes.
+terco_add_check(check_rccsd_t2store check_rccsd_t2store.F90)
+target_link_libraries(check_rccsd_t2store PRIVATE test-drive::test-drive)
+
 # The fitted integral blocks of RI-CCSD(T) (src/post_hf/ccsd/trc_rccsd_ints.F90)
 # against pyscf's DF-RCCSD integrals, as sign-invariant dipole probes of each
 # block (test/pyscf_refs/rccsd_ints_*.ref, generate.py's gen_rccsd_ints), plus

@@ -5,6 +5,7 @@ target_sources(
           trc_rccsd_stream.F90        # RI-CCSD(T): whether the ladder streams (vv|P) from the host (option, environment, auto)
           trc_rccsd_vvtile.F90        # RI-CCSD(T): tiles of rows of (vv|P) between the host array and a packed tile
           trc_rccsd_vvstore.F90       # RI-CCSD(T): one host copy of (vv|P) per node, in an MPI shared-memory window
+          trc_rccsd_t2store.F90       # RI-CCSD(T): one host copy of the converged t2 per node, pair-major, for the triples
           trc_rccsd_ints.F90          # RI-CCSD(T): the fitted MO integral blocks (oooo, ooov, oovv, ovov, ovvv, B)
           trc_rccsd_inter.F90         # RI-CCSD(T): tau, Foo/Fvv/Fov/Loo/Lvv, the energy functional, MP2 amplitudes
           trc_rccsd_w.F90             # RI-CCSD(T): the two-particle intermediates Woooo, Wvoov, Wvovo
