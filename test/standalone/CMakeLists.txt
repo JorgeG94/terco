@@ -253,7 +253,12 @@ target_link_libraries(time_grad_pairs PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_cpks_batched time_cpks_batched.F90)
 target_compile_definitions(time_cpks_batched PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_cpks_batched PRIVATE ${main_lib} terco_test_basis)
-foreach(b time_tddft_grad time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
+# The GEMM rates of the vblock (T) on synthetic data (time_vblock_gemm.F90's own header): a tool for a GPU build, read from
+# its environment (VBLOCK_O, VBLOCK_V, VBLOCK_NAUX, VBLOCK_M, VBLOCK_BO, VBLOCK_REPEATS). Built, NOT registered with ctest.
+add_executable(time_vblock_gemm time_vblock_gemm.F90)
+target_compile_definitions(time_vblock_gemm PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(time_vblock_gemm PRIVATE ${main_lib} terco_test_basis)
+foreach(b time_tddft_grad time_cpks_batched time_vblock_gemm time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
   target_include_directories(${b} PRIVATE ${CMAKE_BINARY_DIR}/modules)
 endforeach()
 
