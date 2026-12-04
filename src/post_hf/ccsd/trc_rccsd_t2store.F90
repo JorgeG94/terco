@@ -47,12 +47,13 @@ module trc_rccsd_t2store
    !! Both end with `sync` on every node. The window bytes are 8 o^2 v^2 per node, the receive buffer 8 o^2 v nb of the
    !! largest slab per receiving rank.
    !!
-   !! HOST MEMORY. `open` checks MemAvailable of the node against the window plus one slab buffer per rank
+   !! HOST MEMORY. `open` checks MemAvailable of the node against the window plus the receive buffers its ranks will allocate
+   !! (per rank the largest slab from another node routed to it, `cols_of_rank`; none on one node)
    !! (`rccsd_vvstore_meminfo_available`, the same reader as the (vv|P) store) and refuses, agreed over the run
    !! communicator, with a non-blank `reason`, before anything is allocated. /dev/shm itself is not checked.
    use pic_types, only: dp, int32, int64
    use pic_mpi_lib, only: comm_t, win_t, win_allocate_shared, allreduce, allgather, bcast, isend, recv, request_t, waitall, &
-                          MPI_MAX
+                          MPI_MAX, MPI_SUM
    use pic_strings, only: to_string
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_vvstore, only: rccsd_vvstore_meminfo_available
@@ -94,6 +95,7 @@ module trc_rccsd_t2store
       integer, private :: leader_ = 0     !! the rank in the run communicator of node rank 0
       integer, private :: run_rank_ = -1  !! this rank in the communicator `open` was given
       integer, private :: run_size_ = 0   !! the size of that communicator
+      integer(int64) :: buffer_bytes = 0_int64  !! this rank's receive buffer as `open` charged it (`cols_of_rank`)
       logical, private :: open_ = .false.  !! the window exists on this rank
    contains
       procedure :: is_open => store_is_open
@@ -219,27 +221,31 @@ contains
       end do
    end subroutine rccsd_t2store_inbound
 
-   subroutine rccsd_t2store_open(store, comm, no, nv, reason, slab_cols, extra, hooks)
+   subroutine rccsd_t2store_open(store, comm, no, nv, reason, extra, hooks, cols_of_rank)
       !! Opens the window for t2(no, no, nv, nv): the node communicator, the host-memory check, the shared allocation (not
       !! filled), then one `sync` so every rank has mapped it before any writes. Collective over `comm` and then over the
       !! node. A store that is open is closed first (collective too). `reason` is blank on success; it is not blank, on
       !! every rank of `comm` alike, when the sizes are not allowed (`rccsd_t2store_dims_ok`) or when a node's MemAvailable is
-      !! below the window, plus per rank one receive buffer of `slab_cols` columns and `extra` bytes (what the caller
-      !! allocates on the host afterwards, e.g. its staging), plus `T2STORE_RESERVE_BYTES`: MemAvailable equal to the window
-      !! does not pass. Nothing is allocated then. MemAvailable unreadable passes. `hooks` is for tests.
+      !! below the window, plus per rank one receive buffer and `extra` bytes (what the caller allocates on the host
+      !! afterwards, e.g. its staging), plus `T2STORE_RESERVE_BYTES`: MemAvailable equal to the window does not pass. Nothing
+      !! is allocated then. MemAvailable unreadable passes. `hooks` is for tests.
+      !! The receive buffer is charged from `cols_of_rank` (the columns of the slab of each rank of `comm`, the same array on
+      !! every rank; absent: no buffer), exactly what the fills allocate: per rank the largest slab routed to it by
+      !! `rccsd_t2store_route` from ANOTHER node, so none on a single node. `store%buffer_bytes` is this rank's charge.
       type(trc_rccsd_t2store_t), intent(inout) :: store
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv
       character(len=*), intent(out) :: reason
-      integer, intent(in), optional :: slab_cols
       integer(int64), intent(in), optional :: extra
       type(trc_rccsd_t2store_hooks_t), intent(in), optional :: hooks
+      integer, intent(in), optional :: cols_of_rank(:)
 
-      integer(int64) :: need, avail, buffer
+      integer(int64) :: need, avail, buffer, slab_bytes
       integer(int32) :: flag(1)
       integer(int32) :: lead
-      real(dp) :: x(1)
-      integer :: cols
+      real(dp) :: x(1), total(1)
+      integer :: cols, nin, s
+      integer, allocatable :: leaders(:), inbound(:)
 
       call rccsd_t2store_close(store)
       reason = ""
@@ -263,10 +269,27 @@ contains
       call bcast(store%node, lead, 1_int32, 0_int32)
       store%leader_ = int(lead)
       cols = 0
-      if (present(slab_cols)) cols = slab_cols
-      buffer = 8_int64*int(no, int64)*int(no, int64)*int(nv, int64)*int(cols, int64)
+      if (present(cols_of_rank)) then
+         ! the slabs this rank receives are those of the other nodes' ranks routed to it (`fill_from_slabs` and
+         ! `fill_from_blocks` allocate the largest one): the leaders of all ranks are one allgather, every rank calls it
+         allocate (leaders(comm%size()), inbound(comm%size()))
+         call gather_ints(comm, store%leader_, leaders)
+         cols = 0
+         if (size(cols_of_rank) == comm%size()) then
+            call rccsd_t2store_inbound(leaders, comm%rank(), nin, inbound)
+            do s = 1, nin
+               cols = max(cols, cols_of_rank(inbound(s) + 1))
+            end do
+         end if
+      end if
+      slab_bytes = 8_int64*int(no, int64)*int(no, int64)*int(nv, int64)*int(cols, int64)
+      store%buffer_bytes = slab_bytes
+      buffer = slab_bytes
       if (present(extra)) buffer = buffer + max(extra, 0_int64)
-      need = rccsd_t2store_node_bytes(no, nv) + int(store%size_, int64)*buffer + T2STORE_RESERVE_BYTES
+      ! the node's buffers: the sum over its ranks (they differ with `cols_of_rank`)
+      total(1) = real(buffer, dp)
+      call allreduce(store%node, total, op=MPI_SUM)
+      need = rccsd_t2store_node_bytes(no, nv) + nint(total(1), int64) + T2STORE_RESERVE_BYTES
       x(1) = -1.0_dp
       if (store%rank_ == 0) then
          x(1) = real(rccsd_vvstore_meminfo_available(), dp)
@@ -281,7 +304,7 @@ contains
          flag(1) = 1
          reason = "trc_rccsd_t2store: this node has "//to_string(avail)//" bytes of host memory available and the amplitude "// &
                   "store needs "//to_string(need)//" (window "//to_string(rccsd_t2store_node_bytes(no, nv))//" plus "// &
-                  to_string(store%size_)//" ranks x "//to_string(buffer)//" bytes of buffers plus a reserve of "// &
+                  to_string(nint(total(1), int64))//" bytes of buffers of "//to_string(store%size_)//" ranks plus a reserve of "// &
                   to_string(T2STORE_RESERVE_BYTES)//")"
       end if
       call allreduce(comm, flag, op=MPI_MAX)
@@ -293,6 +316,7 @@ contains
          store%leader_ = 0
          store%run_rank_ = -1
          store%run_size_ = 0
+         store%buffer_bytes = 0_int64
          return
       end if
       store%no = no
@@ -328,6 +352,7 @@ contains
       store%leader_ = 0
       store%run_rank_ = -1
       store%run_size_ = 0
+      store%buffer_bytes = 0_int64
       store%open_ = .false.
    end subroutine rccsd_t2store_close
 
@@ -653,7 +678,7 @@ contains
       call rccsd_t2store_sync(store)
    end subroutine rccsd_t2store_fill_from_slabs
 
-   subroutine rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, chunk)
+   subroutine rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, chunk, staged_bytes)
       !! `fill_from_slabs` for the slab route's own layout (trc_rccsd_layout): a rank owns TWO runs of columns f, the virtuals
       !! `sl%first1` for `sl%count1` and `sl%first2` for `sl%count2`, and its slab holds them in that order (`slab(i, j, a, l)`,
       !! l = 1..count1 then count1+1..ncol: the local order of `trc_rccsd_dslab_t`). Over ALL ranks the runs, the empty ones
@@ -662,7 +687,9 @@ contains
       !! holding both runs: each rank writes its runs into its node's window, sends the slab to one rank of every other node
       !! (`rccsd_t2store_route`) and writes what it receives. Collective over `comm`, the communicator the store was opened
       !! over. `ok` and `reason` are the same on every rank: false, with nothing written or sent, when the runs do not cover
-      !! 1..v or a receive buffer cannot be allocated. TEST HOOK: `chunk` the message piece in elements (default 2^30).
+      !! 1..v or a receive buffer cannot be allocated. `staged_bytes` returns the size of this rank's receive buffer as
+      !! allocated (0 when no slab of another node is routed to it). TEST HOOK: `chunk` the message piece in elements
+      !! (default 2^30).
       type(trc_rccsd_t2store_t), intent(inout) :: store
       type(comm_t), intent(in) :: comm
       type(trc_rccsd_dslab_t), intent(in) :: sl
@@ -670,6 +697,7 @@ contains
       logical, intent(out) :: ok
       character(len=*), intent(out) :: reason
       integer(int64), intent(in), optional :: chunk
+      integer(int64), intent(out), optional :: staged_bytes
 
       integer, allocatable :: leaders(:), g1(:), h1(:), g2(:), h2(:), inbound(:), cover(:)
       real(dp), allocatable :: staging(:)
@@ -688,6 +716,7 @@ contains
       n = comm%size()
       me = comm%rank()
       reason = ""
+      if (present(staged_bytes)) staged_bytes = 0_int64
       ! the communicator must be the one `open` was given: agreed before anything else is collective in a way that could hang
       flag(1) = 0
       if (.not. store%open_) flag(1) = 1
@@ -746,6 +775,7 @@ contains
       if (nslab > 0) nchunk = int((nslab + ch - 1)/ch)
       allocate (staging(nbuf), stat=stat)
       if (stat == 0) allocate (reqs(max((nodes - 1)*nchunk, 1)), stat=stat)
+      if (present(staged_bytes) .and. stat == 0) staged_bytes = 8_int64*size(staging, kind=int64)
       flag(1) = merge(1_int32, 0_int32, stat /= 0)
       call allreduce(comm, flag, op=MPI_MAX)
       if (flag(1) /= 0) then

@@ -586,7 +586,8 @@ contains
       real(dp), allocatable :: x(:)
       integer(int64) :: extra
       integer(int32) :: flag(1)
-      integer :: no, nv, rank, nranks, r, maxcols
+      integer :: no, nv, rank, nranks, r
+      integer, allocatable :: cols(:)
       logical :: failed, anyone, laid, filled, finite
 
       no = state%ints%no
@@ -625,12 +626,13 @@ contains
       ! the host twins the run touches: the rows of (vv|P) and the panel, not the ooov rows (a GEMM on the device makes them)
       extra = rccsd_triples_vblock_host_touched(no, nv, state%ints%naux, vopt%virtual_tile, vopt%occ_block, .true., .true., &
                                                 .false.)
-      ! each rank may receive the largest slab of another node's ranks (`fill_from_blocks`): the host check counts that buffer
-      maxcols = 0
+      ! each rank receives the largest slab of another node's ranks routed to it (`fill_from_blocks`), and none on one node:
+      ! the host check counts exactly that buffer, from the columns of every rank's slab
+      allocate (cols(nranks))
       do r = 0, nranks - 1
-         maxcols = max(maxcols, lay%nb(r))
+         cols(r + 1) = lay%nb(r)
       end do
-      call rccsd_t2store_open(store, opts%comm, no, nv, reason, slab_cols=maxcols, extra=extra, hooks=hooks)
+      call rccsd_t2store_open(store, opts%comm, no, nv, reason, extra=extra, hooks=hooks, cols_of_rank=cols)
       if (len_trim(reason) > 0) return
       call rccsd_t2store_fill_from_blocks(store, opts%comm, sl, state%amps%t2own, filled, reason)
       ! `filled` is the same on every rank by the fill's own agreements; one more reduction makes it certain before the next

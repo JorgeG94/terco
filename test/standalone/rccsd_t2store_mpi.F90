@@ -307,7 +307,7 @@ contains
       call fill_reference(no, nv, t2)
       color = merge(mod(comm%rank(), node_div), comm%rank()/node_div, cyclic)
       hooks%node_color = color
-      call rccsd_t2store_open(store, comm, no, nv, reason, slab_cols=(nv + comm%size() - 1)/comm%size(), hooks=hooks)
+      call rccsd_t2store_open(store, comm, no, nv, reason, hooks=hooks, cols_of_rank=[(nv/comm%size() + 1, k=0, comm%size() - 1)])
       ok = len_trim(reason) == 0
       call report(comm, trim(tag)//": open succeeds", ok .and. store%is_open() .and. store%no == no .and. store%nv == nv, nbad)
       call report(comm, trim(tag)//": the node is the ranks of one color", &
@@ -482,6 +482,63 @@ contains
       call report(comm, "a store that is not open refuses every read, write and fill", good, nbad)
    end subroutine refusals
 
+   subroutine buffer_case(comm, node_div, nbad)
+      !! The host-memory charge of `open` for the receive buffers (`cols_of_rank`) is what `fill_from_blocks` allocates: none on
+      !! one node, per rank the largest slab of another node routed to it otherwise. The allocation is read back from the fill
+      !! (`staged_bytes`), not recomputed here; and a node whose memory holds the window and the reserve only opens when no
+      !! buffer is charged
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: node_div
+      integer(int32), intent(inout) :: nbad
+
+      integer, parameter :: NO = 2, NV = 9
+      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_t2store_hooks_t) :: hooks
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      real(dp), allocatable :: t2(:, :, :, :), slab(:, :, :, :)
+      integer, allocatable :: cols(:)
+      character(len=200) :: reason
+      character(len=48) :: tag
+      integer(int64) :: charged, staged
+      integer(int32) :: flags(2)
+      logical :: laid, ok, one_node, charged_ok, opened
+      integer :: k
+
+      one_node = node_div >= comm%size()
+      tag = "buffers, nodes of "//to_string(node_div)
+      allocate (t2(NO, NO, NV, NV))
+      call fill_reference(NO, NV, t2)
+      call lay%init(NO, NV, comm%size(), laid)
+      sl = lay%dslab(comm%rank())
+      allocate (slab(NO, NO, NV, sl%ncol), cols(comm%size()))
+      cols = [(lay%nb(k), k=0, comm%size() - 1)]
+      do k = 1, sl%ncol
+         slab(:, :, :, k) = t2(:, :, :, sl%global(k))
+      end do
+      hooks%node_color = comm%rank()/node_div
+      call rccsd_t2store_open(store, comm, NO, NV, reason, hooks=hooks, cols_of_rank=cols)
+      charged = store%buffer_bytes
+      call report(comm, trim(tag)//": open succeeds", len_trim(reason) == 0 .and. store%is_open(), nbad)
+      call fill_sentinel(store, NO, NV)
+      call rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, staged_bytes=staged)
+      charged_ok = charged == staged
+      flags = [merge(0_int32, 1_int32, charged_ok), merge(1_int32, 0_int32, staged > 0)]
+      call allreduce(comm, flags, op=MPI_MAX)
+      call report(comm, trim(tag)//": the bytes charged are the bytes the fill allocated, on every rank", ok .and. flags(1) == 0, &
+                  nbad)
+      call report(comm, trim(tag)//": a receive buffer exists exactly when there is another node", &
+                  merge(flags(2) == 0, flags(2) == 1, one_node), nbad)
+      call rccsd_t2store_close(store)
+      ! MemAvailable of each node: the window and the reserve and nothing more
+      hooks%avail_cap = rccsd_t2store_node_bytes(NO, NV) + T2STORE_RESERVE_BYTES
+      call rccsd_t2store_open(store, comm, NO, NV, reason, hooks=hooks, cols_of_rank=cols)
+      opened = store%is_open()
+      call rccsd_t2store_close(store)
+      call report(comm, trim(tag)//": the window plus the reserve opens only when no buffer is charged", &
+                  merge(opened, .not. opened, one_node) .and. merge(len_trim(reason) == 0, len_trim(reason) > 0, one_node), nbad)
+   end subroutine buffer_case
+
    subroutine run_all(comm, nbad)
       !! Every case; `nbad` is the largest failure count over the ranks
       type(comm_t), intent(in) :: comm
@@ -508,6 +565,9 @@ contains
          if (n >= 4) call one_case(comm, sizes(1, k), sizes(2, k), 3, .true., nbad)
       end do
       if (n >= 2) call refusals(comm, nbad)
+      call buffer_case(comm, n, nbad)
+      if (n >= 3) call buffer_case(comm, 2, nbad)
+      if (n >= 3) call buffer_case(comm, 1, nbad)
       call allreduce(comm, nbad, op=MPI_MAX)
    end subroutine run_all
 
