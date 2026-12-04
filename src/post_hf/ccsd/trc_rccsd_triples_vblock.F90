@@ -153,7 +153,8 @@ module trc_rccsd_triples_vblock
    integer(int64), parameter :: DEFAULT_BUDGET = 17179869184_int64  !! plan bytes when the free memory is unknown (the host)
    integer, parameter :: SCORE_M_CAP = 64  !! tile widths above this add no modelled rate
    integer, parameter :: SCORE_B_CAP = 16  !! occupied blocks above this add no modelled rate
-   integer, parameter :: BLOCK_CHOICES(7) = [1, 2, 4, 6, 8, 12, 16]  !! the occupied block widths the planner tries
+   integer, parameter :: NBLOCK_CHOICES = 7
+   integer, parameter :: BLOCK_CHOICES(NBLOCK_CHOICES) = [1, 2, 4, 6, 8, 12, 16]  !! the occupied block widths the planner tries
    integer(int64), parameter :: MATRIX_MAX_BYTES = 268435456_int64  !! default bound of the (triple, unit) matrix, 2^28 bytes
 
    type :: trc_rccsd_triples_vblock_options_t
