@@ -143,6 +143,7 @@ module trc_rccsd_triples_vblock
    public :: rccsd_triples_vblock_min_tile, rccsd_triples_vblock_unit_refusal, rccsd_triples_vblock_matrix_refusal
    public :: rccsd_triples_vblock_host_touched, rccsd_triples_vblock_canonical, rccsd_triples_vblock_probe
    public :: rccsd_triples_vblock_plan_widths, rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
+   public :: rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes
    public :: trc_rccsd_triples_vblock_probe_t
 
    integer, parameter :: MAX_KINDS = 6       !! arrangements of three distinct tiles
@@ -165,8 +166,19 @@ module trc_rccsd_triples_vblock
    !! its summary, minutes to hours
    real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
    integer(int64), parameter :: DEFAULT_BUDGET = 17179869184_int64  !! plan bytes when the free memory is unknown (the host)
+   integer(int64), parameter :: UNKNOWN_DEVICE_BUDGET = 2147483648_int64
+   !! plan bytes when a DEVICE build cannot say how much memory is free: small, because the plan is mapped and a plan the
+   !! device cannot hold is a crash, not a refusal
+   integer, parameter :: PLAN_MIN_TILE = 8
+   !! the planner never picks a tile narrower than this (or nv when nv is smaller): at 2.5 GiB free it gave (8, 12) with 4,495
+   !! units and at 2.0 GiB (1, 1) with 2 million units, runs that never finish
+   integer, parameter :: UNITS_PER_RANK = 8
+   !! the planner wants at least this many units per rank where a tile of the floor width allows it: the deal is balanced to
+   !! the mean plus one unit, so 20 units over 8 ranks (2.5 each) is a bound of 40% off
    integer, parameter :: SCORE_M_CAP = 64  !! tile widths above this add no modelled rate
-   integer, parameter :: SCORE_B_CAP = 16  !! occupied blocks above this add no modelled rate
+   integer, parameter :: SCORE_B_CAP = 8
+   !! occupied blocks above this add no modelled rate: 8 is the widest block measured; halving Q (U) lets 12 and 16 fit, but a
+   !! rate for them is a guess, so the planner takes the smaller block of equal score until the probe says otherwise
    integer, parameter :: NBLOCK_CHOICES = 7
    integer, parameter :: BLOCK_CHOICES(NBLOCK_CHOICES) = [1, 2, 4, 6, 8, 12, 16]  !! the occupied block widths the planner tries
    integer(int64), parameter :: MATRIX_MAX_BYTES = 268435456_int64  !! default bound of the (triple, unit) matrix, 2^28 bytes
@@ -514,65 +526,154 @@ contains
       end if
    end function rccsd_triples_vblock_budget
 
-   pure function rccsd_triples_vblock_plan_score(m, bo) result(score)
-      !! The modelled rate of a (tile, block) pair, a relative number. The block triple's product sequence is a batched
-      !! GEMM with M = m^2, N = m bo and bo matrices, so its rate grows with the tile and the block alike. Measured on a V100
-      !! (o 42, v 1590, naux 3328; 7.1 TFLOP/s for a large square DGEMM): (m, bo) = (16, 4) 0.74 TFLOP/s, (24, 4) 2.47,
-      !! (32, 4) 3.08, (32, 8) 5.97. m^2 bo (1024, 2304, 4096, 8192) is monotone in all four and is what the planner
-      !! maximises, each factor capped where the rate saturates (the caps are a guess above the measured widths)
-      integer, intent(in) :: m, bo
+   pure function rccsd_triples_vblock_plan_budget(requested, free_bytes) result(budget)
+      !! The bytes the plan of one rank may take: `requested` (the user's budget, 0 for none) never above what
+      !! `rccsd_triples_vblock_budget` allows of the free memory, so a request beyond the device is planned for the device
+      !! rather than refused at the mapping. Unknown free memory (<= 0): a small conservative budget on a device build (the
+      !! plan is mapped; 16 GiB there is a crash on a 16 GiB card), the requested bytes or 16 GiB on the host build
+      integer(int64), intent(in) :: requested, free_bytes
+      integer(int64) :: budget
+
+      if (free_bytes > 0) then
+         budget = rccsd_triples_vblock_budget(free_bytes)
+         if (requested > 0) budget = min(requested, budget)
+      else
+#ifdef TRC_DEVICE
+         budget = UNKNOWN_DEVICE_BUDGET
+         if (requested > 0) budget = min(requested, budget)
+#else
+         budget = DEFAULT_BUDGET
+         if (requested > 0) budget = requested
+#endif
+      end if
+   end function rccsd_triples_vblock_plan_budget
+
+   pure function rccsd_triples_vblock_plan_score(m, bo, nv) result(score)
+      !! The modelled rate of a (tile, block) pair, a relative number. The block triple's products are batched GEMMs with
+      !! M = m^2, N = m bo (m bo^2 for the first term of U) and bo matrices, so the rate grows with the tile and the block
+      !! alike. Measured on a V100 (o 42, v 1590, naux 3328; 7.1 TFLOP/s for a large square DGEMM): (m, bo) = (16, 4) 0.74
+      !! TFLOP/s, (24, 4) 2.47, (32, 4) 3.08, (32, 8) 5.97. m^2 bo is monotone in all four and is what the planner maximises,
+      !! each factor capped where the rate saturates (the caps are a guess above the measured widths). The tile is the MEAN
+      !! width nv / tiles, not m: a short last tile does the work of a narrow one (56 x 4 + 4 at nv 228: 49% of the launches
+      !! did 5.2% of the flops), so the balanced tiling of the same number of tiles scores higher
+      integer, intent(in) :: m, bo, nv
       integer(int64) :: score
 
-      score = int(min(m, SCORE_M_CAP), int64)**2*min(bo, SCORE_B_CAP)
+      real(dp) :: width
+
+      width = real(nv, dp)/real(rccsd_triples_vblock_tile_count(nv, max(m, 1)), dp)
+      score = nint(1000.0_dp*min(width, real(SCORE_M_CAP, dp))**2, int64)*min(bo, SCORE_B_CAP)
    end function rccsd_triples_vblock_plan_score
 
-   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, budget, fed, m, bo)
-      !! The tile width m and occupied block bo of the largest modelled rate (`rccsd_triples_vblock_plan_score`, ties to
-      !! the larger m) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit `budget`
-      !! (`rccsd_triples_vblock_budget` of the free device memory). m runs over 1..7 and the multiples of 8 and nv, never
-      !! below `rccsd_triples_vblock_min_tile`; bo over 1, 2, 4, 6, 8, 12, 16 clipped to no. On entry an m or bo above 0 is
-      !! forced (clipped to nv, no) and only the other is searched. Nothing fitting gives m = bo = 1 for the unforced one:
-      !! the scratch then refuses with its own message
+   pure function rccsd_triples_vblock_plan_floor(nv) result(m)
+      !! The narrowest tile the planner picks by itself: the narrowest BALANCED width (the last tile at least half a tile, or
+      !! one tile) of PLAN_MIN_TILE or more, or nv when that is smaller, and never below `rccsd_triples_vblock_min_tile` (the
+      !! unit-count bound): 8 at nv 228 (28 tiles of 8 and one of 4), 10 at nv 19 (8 and 9 would leave a last tile of 3 and 1)
+      integer, intent(in) :: nv
+      integer :: m
+
+      integer :: nt, last
+
+      m = max(min(PLAN_MIN_TILE, nv), min(rccsd_triples_vblock_min_tile(nv), nv))
+      do while (m < nv)
+         nt = rccsd_triples_vblock_tile_count(nv, m)
+         last = nv - (nt - 1)*m
+         if (nt == 1 .or. 2*last >= m) exit
+         m = m + 1
+      end do
+   end function rccsd_triples_vblock_plan_floor
+
+   pure function rccsd_triples_vblock_min_plan_bytes(no, nv, naux, fed) result(bytes)
+      !! The device bytes of the smallest plan the planner accepts: the floor tile and blocks of one occupied orbital
+      integer, intent(in) :: no, nv, naux
+      logical, intent(in) :: fed
+      integer(int64) :: bytes
+
+      bytes = rccsd_triples_vblock_plan_bytes(no, nv, naux, rccsd_triples_vblock_plan_floor(nv), 1, fed)
+   end function rccsd_triples_vblock_min_plan_bytes
+
+   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, budget, fed, m, bo, nranks, fits)
+      !! The tile width m and occupied block bo of the largest modelled rate (`rccsd_triples_vblock_plan_score`, ties to the
+      !! narrower tile, then the smaller block: the same rate for less memory and more units) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit `budget`
+      !! (`rccsd_triples_vblock_plan_budget`). m runs over every width from the floor (`rccsd_triples_vblock_plan_floor`) to
+      !! nv whose last tile is at least half a tile (balanced: 4 tiles of 57 at nv 228, not 56 x 4 + 4); bo over 1, 2, 4, 6, 8,
+      !! 12, 16 clipped to no. With `nranks` > 1 the choice must give at least UNITS_PER_RANK units per rank when any fitting
+      !! candidate does (a narrower balanced tile over fewer units); when none does, the most units. On entry an m or bo
+      !! above 0 is forced (clipped to nv, no) and only the other is searched, with no floor or balance. Nothing fitting
+      !! gives m = the floor and bo = 1 and `fits` false: the caller refuses (`rccsd_triples_vblock_min_plan_bytes` is what it
+      !! needs)
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: budget
       logical, intent(in) :: fed
       integer, intent(inout) :: m, bo
+      integer, intent(in), optional :: nranks
+      logical, intent(out), optional :: fits
 
-      integer(int64) :: best, sc
-      integer :: cm, cb, mlo, ib, m_forced, bo_forced
+      integer(int64) :: best_sc, sc, units, want, best_units, k1, bk1
+      integer :: cm, cb, mlo, ib, m_forced, bo_forced, nt, last, bm, bb
+      logical :: found, better
 
       m_forced = min(max(m, 0), nv)
       bo_forced = min(max(bo, 0), no)
-      mlo = min(rccsd_triples_vblock_min_tile(nv), nv)
-      m = max(m_forced, 1)
-      bo = max(bo_forced, 1)
-      best = -1
-      cm = 0
-      do while (cm < nv)
-         if (cm < 7) then
-            cm = cm + 1
-         else
-            cm = (cm/8 + 1)*8
+      mlo = rccsd_triples_vblock_plan_floor(nv)
+      want = 0
+      if (present(nranks)) then
+         if (nranks > 1) want = int(UNITS_PER_RANK, int64)*nranks
+      end if
+      found = .false.
+      bm = 0
+      bb = 0
+      bk1 = -1
+      best_sc = -1
+      best_units = -1
+      do cm = merge(m_forced, mlo, m_forced > 0), merge(m_forced, nv, m_forced > 0)
+         if (m_forced == 0) then
+            nt = rccsd_triples_vblock_tile_count(nv, cm)
+            last = nv - (nt - 1)*cm
+            if (nt > 1 .and. 2*last < cm) cycle
          end if
-         cm = min(cm, nv)
-         if (m_forced > 0) cm = m_forced
-         if (cm >= mlo .or. m_forced > 0) then
-            do ib = 1, size(BLOCK_CHOICES)
-               cb = min(BLOCK_CHOICES(ib), no)
-               if (bo_forced > 0) cb = bo_forced
-               if (rccsd_triples_vblock_plan_bytes(no, nv, naux, cm, cb, fed) <= budget) then
-                  sc = rccsd_triples_vblock_plan_score(cm, cb)
-                  if (sc > best .or. (sc == best .and. cm > m)) then
-                     best = sc
-                     m = cm
-                     bo = cb
+         units = rccsd_triples_vblock_units_of(nv, cm)
+         do ib = 1, size(BLOCK_CHOICES)
+            cb = min(BLOCK_CHOICES(ib), no)
+            if (bo_forced > 0) cb = bo_forced
+            if (rccsd_triples_vblock_plan_bytes(no, nv, naux, cm, cb, fed) <= budget) then
+               sc = rccsd_triples_vblock_plan_score(cm, cb, nv)
+               k1 = merge(1_int64, 0_int64, units >= want)
+               ! lexicographic: enough units, then (when too few) the most units, then the rate, then the narrower tile and block
+               better = .not. found
+               if (found) then
+                  if (k1 /= bk1) then
+                     better = k1 > bk1
+                  else if (k1 == 0 .and. units /= best_units) then
+                     better = units > best_units
+                  else if (sc /= best_sc) then
+                     better = sc > best_sc
+                  else if (cm /= bm) then
+                     better = cm < bm
+                  else
+                     better = cb < bb
                   end if
                end if
-               if (bo_forced > 0) exit
-            end do
-         end if
-         if (cm == nv .or. m_forced > 0) exit
+               if (better) then
+                  found = .true.
+                  bk1 = k1
+                  best_units = units
+                  best_sc = sc
+                  bm = cm
+                  bb = cb
+               end if
+            end if
+            if (bo_forced > 0) exit
+         end do
       end do
+      if (present(fits)) fits = found
+      if (found) then
+         m = bm
+         bo = bb
+      else
+         m = merge(m_forced, mlo, m_forced > 0)
+         bo = max(bo_forced, 1)
+      end if
    end subroutine rccsd_triples_vblock_plan_widths
 
    pure function rccsd_triples_vblock_units_of(nv, m) result(n)

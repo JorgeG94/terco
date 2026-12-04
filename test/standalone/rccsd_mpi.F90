@@ -87,7 +87,7 @@ module rccsd_mpi_cases
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK, &
                                 RCCSD_TRIPLES_DEVICE_ABC, RCCSD_TRIPLES_DEVICE_VTILE, RCCSD_TRIPLES_DEVICE_VBLOCK
    use trc_rccsd_triples_vblock, only: rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_bytes, &
-                                       trc_rccsd_triples_vblock_options_t
+                                       rccsd_triples_vblock_plan_floor, trc_rccsd_triples_vblock_options_t
    use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_plan_bytes, rccsd_triples_vtile_run, trc_rccsd_triples_vtile_stats_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_XYZ, MOL_REF, MOL_NFROZEN, load_molecule, read_xyz_bohr
@@ -391,7 +391,7 @@ contains
       st%device%virtual_tile = 0
       st%device%occ_block = 0
       st%device%store_fed = .false.
-      st%device_free_cap = merge(2147483648_int64 + (rccsd_triples_vblock_plan_bytes(no, nv, aux%nao_sph, 2, 1)*5_int64)/4_int64 + &
+      st%device_free_cap = merge(2147483648_int64 + (rccsd_triples_vblock_plan_bytes(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_floor(nv), 1)*5_int64)/4_int64 + &
                                  1_int64, 0_int64, rank == nranks - 1)
       call rccsd_triples_finish(state, status, st)
       good = all_ranks(comm, .not. status%has_error() .and. abs(state%result%e_t - single(2)) <= TOL_TRIPLES_ONE_RANK)

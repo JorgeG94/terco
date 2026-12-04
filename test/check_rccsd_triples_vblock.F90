@@ -33,6 +33,7 @@ module check_rccsd_triples_vblock_suite
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
+   use pic_logger, only: global_logger
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole
    use trc_rccsd_vvstore, only: rccsd_vvstore_open, rccsd_vvstore_scatter, rccsd_vvstore_sync
@@ -62,7 +63,8 @@ module check_rccsd_triples_vblock_suite
                                        rccsd_triples_vblock_min_tile, rccsd_triples_vblock_unit_refusal, &
                                        rccsd_triples_vblock_matrix_refusal, rccsd_triples_vblock_host_touched, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_plan_widths, &
-                                       rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
+                                       rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget, rccsd_triples_vblock_plan_budget, &
+                                       rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock, close_comm
@@ -90,7 +92,8 @@ contains
                   new_unittest("units and kinds cover the cube and the cells a >= b >= c once", units_kinds), &
                   new_unittest("deal: every unit once, contiguous, balanced, empty parts", deal), &
                   new_unittest("plan bytes: the itemised formula, clipped", plan_bytes), &
-                  new_unittest("plan widths: fit, maximal, monotone in the free memory", plan_widths), &
+                  new_unittest("plan widths: fit, balanced, floor, units per rank, maximal, monotone", plan_widths), &
+                  new_unittest("plan refusal: the floor and the budget", plan_refusal), &
                   new_unittest("random symmetric: B', rows, slices and vmu against host sums", random_staging), &
                   new_unittest("water: B', rows, slices and vmu against host sums", water_staging), &
                   new_unittest("h2o2: B', rows, slices and vmu against host sums", peroxide_staging), &
@@ -265,47 +268,81 @@ contains
    end subroutine deal
 
    subroutine plan_widths(error)
+      !! The planner's choices, printed as a table, and what they must satisfy: they fit, the tiles are balanced (the last
+      !! tile at least half a tile unless one tile holds nv), the floor is respected, at least 8 units per rank when any
+      !! fitting candidate gives them, and no fitting candidate of the same kind has a higher modelled rate
       type(error_type), allocatable, intent(out) :: error
 
-      integer, parameter :: SYS(3, 2) = reshape([42, 1590, 3328, 130, 858, 4431], [3, 2])
-      integer(int64), parameter :: GIB = 1073741824_int64
-      integer(int64), parameter :: FREE(6) = [14_int64*GIB, 30_int64*GIB, 38_int64*GIB, 70_int64*GIB, 16_int64*GIB, 80_int64*GIB]
+      integer, parameter :: SYS(3, 3) = reshape([48, 228, 1008, 42, 1590, 3328, 130, 858, 4431], [3, 3])
+      integer, parameter :: NFREE(3) = [3, 4, 2]
+      integer, parameter :: FREE_GIB(4, 3) = reshape([14, 20, 30, 0, 14, 30, 38, 70, 38, 70, 0, 0], [4, 3])
+      integer, parameter :: RANKS(3) = [1, 8, 64]
       integer, parameter :: BLOCKS(7) = [1, 2, 4, 6, 8, 12, 16]
-      integer :: is, jf, m, bo, pm, pbo, cm, ib, cb, min_m, ist
-      integer(int64) :: budget, bytes
-      logical :: fits, maximal, monotone, fed, ok, store
+      integer(int64), parameter :: GIB = 1073741824_int64
+      integer :: is, jf, kr, ist, m, bo, pm, pbo, cm, ib, cb, nt, last, floor_m, nv, no
+      integer(int64) :: budget, bytes, units, want, nu
+      logical :: fits, fit_any, balanced, floor_ok, per_rank, maximal, monotone, ok, any_enough, found, store
       character(len=200) :: line
 
       ok = .true.
-      do is = 1, 2
-         do jf = 1, size(FREE)
-            do ist = 0, 1
-               store = ist == 1
-               fed = store
-               m = 0
-               bo = 0
-      call rccsd_triples_vblock_plan_widths(SYS(1, is), SYS(2, is), SYS(3, is), rccsd_triples_vblock_budget(FREE(jf)), fed, m, bo)
-               budget = rccsd_triples_vblock_budget(FREE(jf))
-               bytes = rccsd_triples_vblock_plan_bytes(SYS(1, is), SYS(2, is), SYS(3, is), m, bo, fed)
-               fits = bytes <= budget
-               ! maximal: no (m, bo) of the search space that fits has a larger modelled rate, or an equal rate and a larger m
-               maximal = .true.
-               min_m = rccsd_triples_vblock_min_tile(SYS(2, is))
-               do cm = max(min_m, 1), SYS(2, is)
-                  if (cm > 7 .and. mod(cm, 8) /= 0 .and. cm /= SYS(2, is)) cycle
-                  do ib = 1, size(BLOCKS)
-                     cb = min(BLOCKS(ib), SYS(1, is))
-                     if (rccsd_triples_vblock_plan_bytes(SYS(1, is), SYS(2, is), SYS(3, is), cm, cb, fed) > budget) cycle
-                     if (rccsd_triples_vblock_plan_score(cm, cb) > rccsd_triples_vblock_plan_score(m, bo)) maximal = .false.
+      call global_logger%info("plan widths: system, free GiB, ranks, store route -> tile m, block bo, tiles, units, GiB")
+      do is = 1, 3
+         no = SYS(1, is)
+         nv = SYS(2, is)
+         floor_m = rccsd_triples_vblock_plan_floor(nv)
+         do jf = 1, NFREE(is)
+            budget = rccsd_triples_vblock_plan_budget(0_int64, int(FREE_GIB(jf, is), int64)*GIB)
+            do kr = 1, 3
+               do ist = 0, 1
+                  store = ist == 1
+                  m = 0
+                  bo = 0
+                  call rccsd_triples_vblock_plan_widths(no, nv, SYS(3, is), budget, store, m, bo, RANKS(kr), fits)
+                  nt = rccsd_triples_vblock_tile_count(nv, m)
+                  last = nv - (nt - 1)*m
+                  units = int(nt, int64)*(nt + 1)*(nt + 2)/6
+                  bytes = rccsd_triples_vblock_plan_bytes(no, nv, SYS(3, is), m, bo, store)
+                  want = 8_int64*RANKS(kr)
+                  if (RANKS(kr) == 1) want = 0
+                  ! the best any fitting candidate of the search space does
+                  any_enough = .false.
+                  found = .false.
+                  maximal = .true.
+                  do cm = floor_m, nv
+                     nu = rccsd_triples_vblock_tile_count(nv, cm)
+                     if (nu > 1 .and. 2*(nv - (nu - 1)*cm) < cm) cycle
+                     do ib = 1, size(BLOCKS)
+                        cb = min(BLOCKS(ib), no)
+                        if (rccsd_triples_vblock_plan_bytes(no, nv, SYS(3, is), cm, cb, store) > budget) cycle
+                        found = .true.
+                        if (nu*(nu + 1)*(nu + 2)/6 >= want) any_enough = .true.
+                     end do
                   end do
+                  do cm = floor_m, nv
+                     nu = rccsd_triples_vblock_tile_count(nv, cm)
+                     if (nu > 1 .and. 2*(nv - (nu - 1)*cm) < cm) cycle
+                     if (nu*(nu + 1)*(nu + 2)/6 < want .and. units >= want) cycle
+                     do ib = 1, size(BLOCKS)
+                        cb = min(BLOCKS(ib), no)
+                        if (rccsd_triples_vblock_plan_bytes(no, nv, SYS(3, is), cm, cb, store) > budget) cycle
+                        if (units < want .and. nu*(nu + 1)*(nu + 2)/6 > units) maximal = .false.
+                        if (units >= want .or. nu*(nu + 1)*(nu + 2)/6 == units) then
+                           if (rccsd_triples_vblock_plan_score(cm, cb, nv) > rccsd_triples_vblock_plan_score(m, bo, nv)) &
+                              maximal = .false.
+                        end if
+                     end do
+                  end do
+                  fit_any = found
+                  balanced = nt == 1 .or. 2*last >= m
+                  floor_ok = m >= floor_m
+                  per_rank = units >= want .or. .not. any_enough
+                  ok = ok .and. fits .eqv. fit_any
+                  if (fits) ok = ok .and. bytes <= budget .and. balanced .and. floor_ok .and. per_rank .and. maximal
+                  write (line, "(a,i4,a,i5,a,i5,a,i3,a,i3,a,l1,a,i4,a,i3,a,i4,a,i7,a,f7.2)") " o ", no, " v ", nv, " free ", &
+                     FREE_GIB(jf, is), " ranks ", RANKS(kr), " store ", merge(1, 0, store), " fits ", fits, " m ", m, " bo ", bo, &
+                     " tiles ", nt, " units ", units, " GiB ", real(bytes, dp)/real(GIB, dp)
+                  call global_logger%info(trim(line))
                end do
-               if (jf <= 4 .and. is == 1 .and. .not. store) then
-                  line = "o "//to_string(SYS(1, is))//" v "//to_string(SYS(2, is))//" naux "//to_string(SYS(3, is))//" free "// &
-                         to_string(int(FREE(jf)/GIB))//" GiB: m "//to_string(m)//" bo "//to_string(bo)//" plan "// &
-                         to_string(real(bytes, dp)/real(GIB, dp))//" GiB"
-                  print "(a)", trim(line)
-               end if
-               ok = ok .and. fits .and. maximal
             end do
          end do
       end do
@@ -316,16 +353,18 @@ contains
       do jf = 1, 40
          m = 0
          bo = 0
-      call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(int(jf, int64)*2_int64*GIB), .false., m, bo)
-         if (rccsd_triples_vblock_plan_score(m, bo) < rccsd_triples_vblock_plan_score(pm, pbo)) monotone = .false.
+         call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(int(jf, int64)*2_int64*GIB), .false., &
+                                               m, bo)
+         if (rccsd_triples_vblock_plan_score(m, bo, 1590) < rccsd_triples_vblock_plan_score(pm, pbo, 1590) .and. pm > 0) &
+            monotone = .false.
          pm = m
          pbo = bo
       end do
-      ! the points the measurements justify: ~(16-24, 4-8) in 14 GiB, (32, 8) in 30 GiB, wider in 70 GiB
+      ! the points the measurements justify: ~(16-26, 4-8) in 14 GiB, ~(32-40, 8) in 30 GiB, wider in 70 GiB
       m = 0
       bo = 0
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(14_int64*GIB), .false., m, bo)
-      ok = ok .and. m >= 16 .and. m <= 24 .and. bo >= 4 .and. bo <= 8
+      ok = ok .and. m >= 16 .and. m <= 26 .and. bo >= 4 .and. bo <= 8
       m = 0
       bo = 0
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
@@ -343,15 +382,57 @@ contains
       m = 16
       bo = 0
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
-      ok = ok .and. m == 16 .and. bo == 16 .and. &
+      ok = ok .and. m == 16 .and. bo >= 8 .and. &
            rccsd_triples_vblock_plan_bytes(42, 1590, 3328, 16, bo) <= rccsd_triples_vblock_budget(30_int64*GIB)
       m = 0
       bo = 2
       call rccsd_triples_vblock_plan_widths(42, 1590, 3328, rccsd_triples_vblock_budget(30_int64*GIB), .false., m, bo)
-      ! the swapped slices (12 o m^2 K) cost more than the halved Q saves at bo 2: 40, not 48
       ok = ok .and. bo == 2 .and. m >= 40
-      call check(error, ok .and. monotone, "plan widths: fits and maximal "//yn(ok)//", monotone in the free memory "//yn(monotone))
+      ! the sliver of the old planner: nv 228 in 14 GiB is 5 balanced tiles, not 4 of 56 and one of 4
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(20_int64*GIB), .false., m, bo)
+      ok = ok .and. m == 57 .and. rccsd_triples_vblock_tile_size(228, m, rccsd_triples_vblock_tile_count(228, m)) == 57
+      call check(error, ok .and. monotone, "plan widths: fits, balanced, floor, units per rank and maximal "//yn(ok)// &
+                 ", monotone in the free memory "//yn(monotone))
    end subroutine plan_widths
+
+   subroutine plan_refusal(error)
+      !! Too little memory for the smallest accepted plan is a refusal, not a plan of 8-wide tiles and thousands of units or of
+      !! 1-wide tiles and millions; and the budget helper never goes above what the free memory allows
+      type(error_type), allocatable, intent(out) :: error
+
+      integer(int64), parameter :: GIB = 1073741824_int64
+      integer :: m, bo
+      logical :: fits, ok, tight, roomy, budgets
+      integer(int64) :: need
+
+      need = rccsd_triples_vblock_min_plan_bytes(48, 228, 1008, .false.)
+      ! 2.5 GiB free: budget 0.5 GiB, which holds the floor plan
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(5_int64*GIB/2), .false., m, bo, 1, fits)
+      roomy = fits .and. m >= rccsd_triples_vblock_plan_floor(228) .and. rccsd_triples_vblock_budget(5_int64*GIB/2) >= need
+      ! 2.0 GiB free: budget 0, nothing fits: floor tile, bo 1, fits false
+      m = 0
+      bo = 0
+      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(2_int64*GIB), .false., m, bo, 1, fits)
+      tight = .not. fits .and. m == 8 .and. bo == 1 .and. rccsd_triples_vblock_budget(2_int64*GIB) < need
+      ok = rccsd_triples_vblock_plan_floor(228) == 8 .and. rccsd_triples_vblock_plan_floor(5) == 5
+      ! the budget: a request is cut to the free memory's, never raised
+      budgets = rccsd_triples_vblock_plan_budget(100_int64*GIB, 30_int64*GIB) == rccsd_triples_vblock_budget(30_int64*GIB) .and. &
+                rccsd_triples_vblock_plan_budget(GIB, 30_int64*GIB) == GIB .and. &
+                rccsd_triples_vblock_plan_budget(0_int64, 30_int64*GIB) == rccsd_triples_vblock_budget(30_int64*GIB)
+#ifdef TRC_DEVICE
+      budgets = budgets .and. rccsd_triples_vblock_plan_budget(0_int64, -1_int64) == 2_int64*GIB .and. &
+                rccsd_triples_vblock_plan_budget(GIB, -1_int64) == GIB
+#else
+      budgets = budgets .and. rccsd_triples_vblock_plan_budget(0_int64, -1_int64) == 16_int64*GIB .and. &
+                rccsd_triples_vblock_plan_budget(GIB, -1_int64) == GIB
+#endif
+      call check(error, ok .and. roomy .and. tight .and. budgets, "plan refusal: floor "//yn(ok)//", 2.5 GiB plans "//yn(roomy)// &
+                 ", 2 GiB refuses "//yn(tight)//", budget "//yn(budgets))
+   end subroutine plan_refusal
 
    subroutine plan_bytes(error)
       type(error_type), allocatable, intent(out) :: error

@@ -92,7 +92,7 @@ module trc_rccsd_triples
                                       rccsd_triples_vtile_tile_deal, rccsd_triples_vtile_canonical
    use trc_rccsd_triples_vblock, only: trc_rccsd_triples_vblock_options_t, trc_rccsd_triples_vblock_out_t, &
                                        rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_widths, &
-                                       rccsd_triples_vblock_budget, rccsd_triples_vblock_host_touched, &
+                                       rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_host_touched, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_deal, &
                                        rccsd_triples_vblock_plan_bytes
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
@@ -815,12 +815,12 @@ contains
       type(trc_rccsd_triples_vblock_out_t) :: vout
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
-      real(dp), allocatable :: share(:), extra(:), load(:)
+      real(dp), allocatable :: share(:), extra(:), load(:), free_gb(:)
       integer, allocatable :: first(:), last(:)
       integer(int32) :: width(1)
       real(dp) :: e_local, e_t
       integer :: rank, nranks, q, m, bo
-      logical :: failed
+      logical :: failed, fits
 
       rank = opts%comm%rank()
       nranks = opts%comm%size()
@@ -828,15 +828,27 @@ contains
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
       ! every rank must tile and block the same way or units are lost or counted twice, and what a rank's device holds
       ! differs: the smallest m any rank allows, then the largest block that tile lets each rank hold, and its minimum
-      call vblock_plan(state%ints, dev, vopt)
+      ! a rank whose device cannot hold the smallest accepted plan stops every rank before any of them tiles or maps anything
+      call vblock_plan(state%ints, dev, vopt, nranks, fits)
+      allocate (free_gb(nranks))
+      free_gb = 0.0_dp
+      free_gb(rank + 1) = real(device_memory_free_bytes(), dp)/2.0_dp**30
+      call allreduce(opts%comm, free_gb)
+      reason = ""
+      failed = .not. fits
+      if (failed) reason = vblock_floor_refusal(state%ints, vopt, free_gb)
+      if (rccsd_mpi_agree_text(opts%comm, reason, failed)) then
+         call status%set(ERROR_VALIDATION, trim(reason))
+         return
+      end if
       width(1) = int(vopt%virtual_tile, int32)
       call rccsd_mpi_min_ints(opts%comm, width)
       dev%virtual_tile = int(width(1))
-      call vblock_plan(state%ints, dev, vopt)
+      call vblock_plan(state%ints, dev, vopt, nranks)
       width(1) = int(vopt%occ_block, int32)
       call rccsd_mpi_min_ints(opts%comm, width)
       dev%occ_block = int(width(1))
-      call vblock_plan(state%ints, dev, vopt)
+      call vblock_plan(state%ints, dev, vopt, nranks)
       vopt%parts = nranks
       vopt%part = rank + 1
       vopt%verbose = .false.
@@ -1035,22 +1047,26 @@ contains
       host = vtile_routine(opts) .or. vblock_routine(opts)
    end function host_rows_routine
 
-   subroutine vblock_plan(ints, dev, vopt)
+   subroutine vblock_plan(ints, dev, vopt, nranks, fits)
       !! The options of the vblock run of this rank: the forced tile width and block of `dev` (`virtual_tile`, `occ_block`), the
-      !! others the largest the budget (`budget_bytes`, else 80% of the free device memory) holds
-      !! (`rccsd_triples_vblock_plan_widths`); the store route and the rest from `dev`. No MPI call
+      !! others the largest the budget holds (`rccsd_triples_vblock_plan_widths` for `nranks` ranks: balanced tiles, a floor
+      !! and enough units per rank); the store route and the rest from `dev`. The budget is `budget_bytes` cut to what the
+      !! free device memory allows (a small conservative one when the device build cannot tell), see
+      !! `rccsd_triples_vblock_plan_budget`. `fits` is false when not even the smallest accepted plan fits: the widths are
+      !! then that plan's and the caller refuses. No MPI call
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: dev
       type(trc_rccsd_triples_vblock_options_t), intent(out) :: vopt
+      integer, intent(in), optional :: nranks
+      logical, intent(out), optional :: fits
 
       integer(int64) :: budget
       integer :: m, bo
 
-      budget = dev%budget_bytes
-      if (budget <= 0) budget = rccsd_triples_vblock_budget(device_memory_free_bytes())
+      budget = rccsd_triples_vblock_plan_budget(dev%budget_bytes, device_memory_free_bytes())
       m = dev%virtual_tile
       bo = dev%occ_block
-      call rccsd_triples_vblock_plan_widths(ints%no, ints%nv, ints%naux, budget, dev%store_fed, m, bo)
+      call rccsd_triples_vblock_plan_widths(ints%no, ints%nv, ints%naux, budget, dev%store_fed, m, bo, nranks, fits)
       vopt%virtual_tile = m
       vopt%occ_block = bo
       vopt%budget_bytes = dev%budget_bytes
@@ -1059,6 +1075,27 @@ contains
       vopt%t2_symmetric = dev%store_fed  ! `refusal_reason` has checked it, agreed over the ranks, before the store was built
       vopt%verbose = dev%verbose
    end subroutine vblock_plan
+
+   function vblock_floor_refusal(ints, vopt, free_gb) result(text)
+      !! The refusal of a rank whose budget does not hold the smallest accepted plan: the plan's bytes (tiles of the floor
+      !! width and blocks of one occupied orbital, or the forced widths) and every rank's free device memory in GiB
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_vblock_options_t), intent(in) :: vopt
+      real(dp), intent(in) :: free_gb(:)
+      character(len=:), allocatable :: text
+
+      integer :: q
+
+      text = "trc_rccsd_triples: the vblock (T) needs "// &
+             to_string(real(rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, vopt%virtual_tile, vopt%occ_block, &
+                                                            vopt%store_fed), dp)/2.0_dp**30, "f0.2")// &
+             " GiB of device memory at the least (tiles of "//to_string(vopt%virtual_tile)//" virtuals, blocks of "// &
+             to_string(vopt%occ_block)//" occupied orbitals) and a rank's budget holds less; free GiB by rank:"
+      do q = 1, size(free_gb)
+         text = text//" "//to_string(free_gb(q), "f0.1")
+      end do
+      text = text//"; give the ranks more device memory or use --cc-triples reference"
+   end function vblock_floor_refusal
 
    function t2_pair_symmetric(t2) result(sym)
       !! True when t2(i,j,a,b) = t2(j,i,b,a) to round-off (the driver's own test of the amplitudes it starts from) and t2 is
