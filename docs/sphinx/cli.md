@@ -265,8 +265,11 @@ response of its own (as `--rimp2`); terco warns.
 
 `mpiexec -n 4 terco water.xyz -b cc-pvdz --riccsd-t` runs on four ranks, one
 rank per GPU (terco binds each rank to its own device; do not put two ranks on
-one GPU). Every rank builds the density-fitted integrals (replicated, so each
-GPU holds the integral blocks of a one-GPU run).
+one GPU). Every rank builds the density-fitted integrals: the blocks with an
+auxiliary index (`b_ov`, `b_oo`, and `(vv|P)` unless it is streamed) are
+replicated, so each GPU holds them as a one-GPU run does; on the slab route below,
+the blocks with a virtual pair (`ovov`, `oovv`, `ooov`) are only the rank's own
+columns.
 
 With several ranks, a DIIS history of two entries or more (`--cc-diis`, 8 by default) and a
 pair-symmetric start (the MP2 start is), the iteration runs on the SLAB ROUTE.
@@ -304,9 +307,12 @@ A run is REFUSED, on every rank at once and before the first iteration, when any
 rank cannot hold its part: the message names the bytes the rank needs and has
 free, the largest items of its ledger and what to do. More ranks shrink every
 item that has a virtual pair (the slabs, tau, the history, the ladder's tile and
-pass arrays, the visiting buffers); they do not shrink the o^3 v arrays, the
-integral blocks (ovov, oovv, ooov), the o v naux arrays or the (vv|P) rows (set
-`--cc-vv-stream` for that). A slab above 2^31-1 elements (two of them, o^2 v v/N
+pass arrays, the visiting buffers, the o^3 v arrays and the integral blocks ovov,
+oovv and ooov, which are the rank's own columns, and the o v naux work arrays,
+which hold the own columns of N1 and the rows of W); they do not shrink the
+replicated `b_ov` and `b_oo` (o v naux, o^2 naux), the o^4 arrays, the one-row
+tile of the ladder, the floors of the two work arrays (o^2 naux) or the (vv|P)
+rows of the rank (set `--cc-vv-stream` for that, shared on a node). A slab above 2^31-1 elements (two of them, o^2 v v/N
 each) is refused with the number of ranks to use; one column of the visiting panel,
 o^2 v elements, above it is refused whatever the rank count. `--cc-diis 1` (no DIIS)
 selects the older scheme (the first rank holds the whole amplitudes, W, the T1 and
@@ -342,9 +348,16 @@ cc-pVDZ-RIFIT: CCSD(T) total energies within 5e-12 Eh when run with
 thresholds, 1e-8 and 1e-6, the agreement is about 1e-8 Eh).
 
 Today it covers: a restricted Hartree-Fock reference with canonical orbitals,
-one GPU per rank (the ladder of every iteration and the (T) are shared over ranks; W, the rings and DIIS are not yet), no effective core potential, **no gradients** (so no
+one GPU per rank (on the slab route the ladder, W, the rings and DIIS of every iteration are shared over ranks, and so is the (T)), no effective core potential, **no gradients** (so no
 optimisation or Hessian), no restart of the RI-CCSD itself. The largest
-integral array, the `(bc|P)` factors (`v^2 naux` doubles, replicated on every rank), is what limits the system size for now.
+integral array, the `(bc|P)` factors (`v^2 naux` doubles, replicated on every rank unless streamed), is what limits the system size for now.
+
+After a slab-route solve the converged t2 is gathered onto every rank's host (and
+the whole `(ia|jb)` and `(ij|ka)` formed) only where the whole arrays can be used and held: not
+where o^2 v^2 passes 2^31-1 elements, and not where a node's available host memory does not hold
+its ranks' copies. Where it is not gathered the solve still succeeds with its energies, the
+amplitudes stay as the ranks' slabs (`t2own`), rank 0 says so, and a (T) that reads the whole
+arrays (`--riccsd-t`) is unavailable on that run: it is refused, not run on partial data.
 
 The shipped kernels stop at d functions in the orbital basis, so cc-pVTZ needs
 `-DTERCO_LMAX=3` (the SCF itself needs it for f functions, and `TERCO_DF_LMAX`

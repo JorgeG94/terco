@@ -186,10 +186,11 @@
 !     and the visiting panels of the owned ladder (c_tile columns of the last index) are formed from t2 and t1 on the fly into
 !     `ls%panel` (`rccsd_ladder_owned_visiting`, fed by the RING PASS, SLABS below).
 !   - t2 of the old amplitudes is the rank's own columns `amps%t2own` (the whole `amps%t2` is not allocated during the iterations;
-!     the start is formed per slab, the DIIS writes `t2own`, and the converged slabs are gathered at the end,
-!     `slab_gather_t2`). No amplitudes are sent down (`xf%stage` is not allocated).
-!   STILL WHOLE, per rank (what the next steps remove): the o^3 v arrays (`scr%lam`, `lamp`) and the integral blocks ovov,
-!   oovv and ooov.
+!     the start is formed per slab, the DIIS writes `t2own`, and the converged slabs are gathered at the end where the whole
+!     arrays can be used and held, `gather_t2`). No amplitudes are sent down (`xf%stage` is not allocated).
+!   Nothing of o^3 v or o^2 v^2 elements is whole on a rank: `scr%lam` and `lamp` are o^3 ncol, and the integral blocks ovov,
+!   oovv and ooov are the rank's own columns (`ints%own_cols`). Whole after the solve only where the gathered t2 is used
+!   (the driver, `gather_decide`).
 !
 ! SLABS (trc_rccsd_slab has the algebra). With the distributed DIIS history (tau has the pair symmetry), the driver
 ! calls `slab_enable` on every rank, agrees on it (its own agreement, apart from the history's: a refusal ends the run) and
@@ -231,8 +232,10 @@
 ! MEMORY OF THE SLAB FORM: the ledger of trc_rccsd_ledger, per rank, device bytes (U = o^2 v^2). The one-slab arrays are
 ! o^2 v nb (the slab `t2s`, lov, lq, pack1, ovov over the own columns, two of lad%h), the own rows of (vv|P) are v nb naux
 ! (twice: the raw rows `vv_rows` and their dressed copy `ls%bown`, which the owned ladder reads), the exchange buffers are
-! o^2 nb^2 and the largest packed block, the ring rows' work arrays f1 and p2 live in n1p and n1 (o v naux) where they fit. Both
-! o^3 v arrays, n1, n1p and bovp (o v naux each) and the transfer staging U/2 are on every rank. THE LADDER's tile arrays are the
+! o^2 nb^2 and the largest packed block, the ring rows' work arrays f1 and p2 live in n1p and n1, which are sized to hold them
+! (`rccsd_w_slab_scratch_sizes`: n1p the larger of o nb naux and f1, n1 the larger of o nb naux and p2). The o^3 v arrays are o^3 nb
+! (`scr%lam`, `lamp`), there is no bovp and no transfer staging. What does not shrink with the ranks: o^4 (Woooo, its buffer),
+! the one-row tile, the floors of n1 and n1p (o^2 naux). THE LADDER's tile arrays are the
 ! owned plan's: cbuf and W2 hold v nb values per column (c,d) of a pass, not v^2, so c_tile d_batch is v/nb times the d-range
 ! form's within the same half budget (`rccsd_ladder_owned_plan`). `rccsd_mpi fail` (2j, 2k) asserts that what a rank holds is
 ! the ledger, item by item, and that a cap one byte below it refuses.
@@ -282,7 +285,7 @@ module trc_rccsd_update
    private
 
    character(len=*), parameter :: STALE_MSG = "trc_rccsd_update: the integrals were rebuilt after init; re-init"
-   integer, parameter :: NDONOR = 9
+   integer, parameter :: NDONOR = 8
    !! the arrays that can be lent while idle (`donor_sizes`)
 
    public :: rccsd_update_tile_cap, rccsd_update_tile_report, TILE_FREE_FRACTION
@@ -530,7 +533,7 @@ contains
       if (this%status%has_error()) return
       if (this%slab_route) then
          ! tau of the own columns alone: every reader of a rank reads its own virtuals in the last index, and the visiting
-         ! panels of the owned ladder are formed on the fly (`rccsd_ladder_owned_from_amps`)
+         ! panels of the owned ladder are formed on the fly (`rccsd_ladder_owned_visiting`)
          call this%inter%init(no, nv, ncols=this%slab%ncol)
       else
          call this%inter%init(no, nv)
@@ -972,7 +975,8 @@ contains
 
    subroutine donor_sizes(this, have)
       !! The sizes of the arrays that can be lent while they are idle: 1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat,
-      !! 8 cmat of the ladder scratch, 9 the transfer staging (0 where not allocated)
+      !! 8 cmat of the ladder scratch (0 where not allocated). The transfer
+      !! staging (`xf%stage`) is not one: `set_share` makes it, after `init` has sized the donors, so it never exists here
       class(trc_rccsd_update_t), intent(in) :: this
       integer(int64), intent(out) :: have(NDONOR)
 
@@ -985,7 +989,6 @@ contains
       if (allocated(this%ls%ovpack)) have(6) = size(this%ls%ovpack, kind=int64)
       if (allocated(this%ls%zmat)) have(7) = size(this%ls%zmat, kind=int64)
       if (allocated(this%ls%cmat)) have(8) = size(this%ls%cmat, kind=int64)
-      if (allocated(this%xf%stage)) have(9) = size(this%xf%stage, kind=int64)
    end subroutine donor_sizes
 
    function best_fit(have, used, need) result(j)
@@ -1069,10 +1072,10 @@ contains
       integer :: lf1, lc1, lf2, lnc
 
       if (this%lent .or. all(this%donor == 0)) return
-      if (this%donor(1) > 0) call move_donor(this%ls, this%xf, this%donor(1), this%scr%pack1, .true.)
-      if (this%donor(2) > 0) call move_donor(this%ls, this%xf, this%donor(2), this%scr%lq, .true.)
-      if (this%donor(3) > 0) call move_donor(this%ls, this%xf, this%donor(3), this%scr%n1p, .true.)
-      if (this%donor(4) > 0) call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .true.)
+      if (this%donor(1) > 0) call move_donor(this%ls, this%donor(1), this%scr%pack1, .true.)
+      if (this%donor(2) > 0) call move_donor(this%ls, this%donor(2), this%scr%lq, .true.)
+      if (this%donor(3) > 0) call move_donor(this%ls, this%donor(3), this%scr%n1p, .true.)
+      if (this%donor(4) > 0) call move_donor(this%ls, this%donor(4), this%lamp, .true.)
       this%lent = .true.
       fresh = .true.
       if (present(refill)) fresh = refill
@@ -1109,18 +1112,17 @@ contains
       class(trc_rccsd_update_t), intent(inout) :: this
 
       if (.not. this%lent) return
-      if (this%donor(1) > 0) call move_donor(this%ls, this%xf, this%donor(1), this%scr%pack1, .false.)
-      if (this%donor(2) > 0) call move_donor(this%ls, this%xf, this%donor(2), this%scr%lq, .false.)
-      if (this%donor(3) > 0) call move_donor(this%ls, this%xf, this%donor(3), this%scr%n1p, .false.)
-      if (this%donor(4) > 0) call move_donor(this%ls, this%xf, this%donor(4), this%lamp, .false.)
+      if (this%donor(1) > 0) call move_donor(this%ls, this%donor(1), this%scr%pack1, .false.)
+      if (this%donor(2) > 0) call move_donor(this%ls, this%donor(2), this%scr%lq, .false.)
+      if (this%donor(3) > 0) call move_donor(this%ls, this%donor(3), this%scr%n1p, .false.)
+      if (this%donor(4) > 0) call move_donor(this%ls, this%donor(4), this%lamp, .false.)
       this%lent = .false.
    end subroutine update_return_front
 
-   subroutine move_donor(ls, xf, which, tgt, forward)
-      !! forward: the idle array `which` (1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat, 8 cmat of the ladder scratch,
-      !! 9 the transfer staging) becomes `tgt`; else back
+   subroutine move_donor(ls, which, tgt, forward)
+      !! forward: the idle array `which` (1 taut, 2 ctile, 3 cbuf, 4 w2, 5 gmat, 6 ovpack, 7 zmat, 8 cmat of the ladder scratch)
+      !! becomes `tgt`; else back
       type(trc_rccsd_lscratch_t), intent(inout) :: ls
-      type(trc_rccsd_xfer_t), intent(inout) :: xf
       integer, intent(in) :: which
       real(dp), allocatable, intent(inout) :: tgt(:)
       logical, intent(in) :: forward
@@ -1173,12 +1175,6 @@ contains
             call move_alloc(ls%cmat, tgt)
          else
             call move_alloc(tgt, ls%cmat)
-         end if
-      case (9)
-         if (forward) then
-            call move_alloc(xf%stage, tgt)
-         else
-            call move_alloc(tgt, xf%stage)
          end if
       case default
          error stop "trc_rccsd_update: move_donor: no such donor"

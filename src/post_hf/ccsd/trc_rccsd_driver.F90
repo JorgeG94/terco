@@ -63,10 +63,14 @@ module trc_rccsd_driver
    !!     message) as a GUARD for a caller that hands ranks different ones: SCFs run separately on each rank agree to the
    !!     threshold but can differ in the sign of a column, and rank 0's amplitudes in another rank's integrals gave a (T)
    !!     share wrong by 5e-5 Eh on water.
-   !!   - INTEGRALS are built on EVERY rank (replicated); the (T) step of trc_rccsd_triples distributes the (T) work.
+   !!   - INTEGRALS. The whole route builds every block on EVERY rank (replicated). On the slab route a rank builds b_ov, b_oo,
+   !!     (vv|P) and only its own columns of ovov, oovv and ooov (`ints%own_cols`: o^2 v ncol each, o^3 ncol); the (T) step of
+   !!     trc_rccsd_triples distributes the (T) work.
    !!   - THE ITERATIONS. EVERY rank runs the same loop (`run_iterations`) and leaves it at the same iteration, with no
-   !!     stop word: rank 0 runs the whole iteration (the intermediates, W, the T1 and T2 equations with the rings, DIIS, the
-   !!     energy), and every other rank builds tau and runs its share of the ladder, the largest term, which is cut over ALL
+   !!     stop word: on the whole route rank 0 runs the whole iteration (the intermediates, W, the T1 and T2 equations with the
+   !!     rings, DIIS, the energy); on the slab route every rank does its own columns of those (the rows of W, the rings
+   !!     passed round the ranks, the partial sums of the intermediates, the distributed DIIS history). On the whole route
+   !!     every other rank builds tau and runs its share of the ladder, the largest term, which is cut over ALL
    !!     the ranks by the virtual index d (trc_rccsd_ladder, SHARES; the cut is trc_rccsd_share's, smaller for rank 0
    !!     because of the other work it has). Before the loop one broadcast of integers from rank 0 carries what no rank
    !!     may take from its own options: whether the DIIS history is distributed, its length and first iteration, tau's pair
