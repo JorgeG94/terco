@@ -279,7 +279,7 @@ module trc_rccsd_update
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
    use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
-                                rccsd_ledger_refusal_advice, TILE_FREE_FRACTION
+                                rccsd_ledger_refusal_advice, rccsd_ledger_rank_need, TILE_FREE_FRACTION
    use pic_logger, only: global_logger
    implicit none
    private
@@ -935,7 +935,8 @@ contains
       type(trc_rccsd_ledger_spec_t) :: spec
       type(trc_rccsd_ledger_t) :: led
       integer :: k
-      integer(int64) :: free
+      integer(int64) :: free, need, need_row
+      logical :: row_ok
 
       fits = .true.
       spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
@@ -953,11 +954,19 @@ contains
                                     to_string(real(led%late, dp)/1.0e9_dp, "f0.3")//" GB the DIIS history takes after it")
       end if
       free = device_memory_free_bytes()
-      if (free < 0 .or. total + led%late <= free) return
+      ! what the plan needs as it is, and, where the agreed cap offers the tile (the caller chose neither c_tile nor a budget),
+      ! the one rule of the refusal advice (`rccsd_ledger_rank_need`): the one-row tile within TILE_FREE_FRACTION of what the
+      ! other items leave. The stricter of the two, so the reserve the cap keeps is kept
+      need = total + led%late
+      if (this%lopts%c_tile <= 0 .and. this%lopts%budget_bytes <= 0) then
+         call rccsd_ledger_rank_need(spec, need_row, row_ok)
+         if (row_ok) need = max(need, need_row - led%early)
+      end if
+      if (free < 0 .or. need <= free) return
       fits = .false.
       call fail_text(this, "trc_rccsd_update: the slab form of the update on rank "//to_string(myrank)//" of "// &
-                     to_string(nranks)//" needs "//to_string(total + led%late)//" bytes ("// &
-                     to_string(real(total + led%late, dp)/1.0e9_dp, "f0.3")// &
+                     to_string(nranks)//" needs "//to_string(need)//" bytes ("// &
+                     to_string(real(need, dp)/1.0e9_dp, "f0.3")// &
                      " GB) of device memory and "//to_string(free)//" bytes ("//to_string(real(free, dp)/1.0e9_dp, "f0.3")// &
                      " GB) are free."//rccsd_ledger_refusal_advice(spec, free))
    end function slab_fits

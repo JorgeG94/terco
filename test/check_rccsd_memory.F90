@@ -41,7 +41,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_report, TILE_FREE_FRACTION
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF, rccsd_ladder_owned_plan
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
-                                rccsd_ledger_refusal_advice, rccsd_ledger_fits, RCCSD_LEDGER_MAX
+                                rccsd_ledger_refusal_advice, rccsd_ledger_fits, rccsd_ledger_rank_need, RCCSD_LEDGER_MAX
    use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_min_slab_ranks
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve, rccsd_driver_gather_verdict, rccsd_driver_apply_cap
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
@@ -71,6 +71,7 @@ contains
                   new_unittest("the converged t2 is gathered only where the whole arrays can be used and held", test_gather_verdict), &
                   new_unittest("an agreed cap of 0 leaves the caller's tile cap", test_apply_cap), &
                   new_unittest("slab refusal: the advice names the dominating items", test_refusal_advice), &
+                  new_unittest("slab refusal: init accepts the advised rank count and refuses one fewer", test_advice_by_init), &
                   new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
@@ -254,6 +255,67 @@ contains
       spec%nranks = n - 1
       call check(error, .not. rccsd_ledger_fits(spec, gross), "one rank fewer ("//to_string(n - 1)//") does not fit")
    end subroutine test_refusal_advice
+
+   subroutine test_advice_by_init(error)
+      !! The advice of a refusal against `init` itself, at the water sizes: a free memory that the 2-rank slab form does not fit
+      !! but the 3-rank one does (by `rccsd_ledger_rank_need` of its ranks), as the refusing rank measured it (after its own
+      !! integral slabs). The count the advice names is accepted by `init` on every rank of it, each under the free memory its own
+      !! integral slabs leave of the same device, and one rank fewer is refused by `init` on some rank
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_update_t) :: upd
+      type(trc_rccsd_ladder_options_t) :: lopts
+      type(trc_rccsd_ledger_spec_t) :: spec
+      type(trc_rccsd_ledger_t) :: led
+      character(len=:), allocatable :: text
+      integer(int64) :: need, worst, gross, free
+      integer :: n, r, k, refused
+      logical :: ok
+
+      call ensure_computed()
+      call build_ints(ints)
+      lopts%form = RCCSD_LADDER_HALF
+      ! the most any rank of 3 needs, counted before its integral slabs
+      worst = 0
+      do r = 0, 2
+         spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=3, rank=r, ints_own=ints%own_cols, &
+                                        ladder=lopts)
+         call rccsd_ledger_rank_need(spec, need, ok)
+         call check(error, ok, "the ledger of rank "//to_string(r)//" of 3 is made")
+         if (allocated(error)) return
+         worst = max(worst, need)
+      end do
+      ! the refusing rank 0 of 2 measured that much, after its own integral slabs
+      spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=2, rank=0, ints_own=ints%own_cols, ladder=lopts)
+      call rccsd_ledger_slab(spec, led)
+      free = worst - led%early
+      text = rccsd_ledger_refusal_advice(spec, free)
+      k = index(text, "Use at least ")
+      call check(error, k > 0, "a rank count is advised: "//text)
+      if (allocated(error)) return
+      read (text(k + len("Use at least "):), *) n
+      call check(error, n >= 3, "2 ranks do not fit and the advice is at least 3, not "//to_string(n))
+      if (allocated(error)) return
+      gross = free + led%early
+      do k = 1, 2
+         refused = 0
+         do r = 0, n - merge(0, 1, k == 1) - 1
+            ! k = 1: the advised count; k = 2: one fewer
+            spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=n - k + 1, rank=r, &
+                                           ints_own=ints%own_cols, ladder=lopts)
+            call rccsd_ledger_slab(spec, led)
+            call device_memory_set_cap(gross - led%early)
+            call upd%init(ints, lopts, follower=r > 0, split=trc_rccsd_split_t(n - k + 1, r), slab_route=.true.)
+            call device_memory_set_cap(0_int64)
+            if (upd%status%has_error()) refused = refused + 1
+            call upd%release()
+         end do
+         if (k == 1) call check(error, refused == 0, "init accepts the advised "//to_string(n)//" ranks on every rank")
+         if (k == 2) call check(error, refused > 0, "init refuses "//to_string(n - 1)//" ranks on some rank")
+         if (allocated(error)) return
+      end do
+      call ints%release()
+   end subroutine test_advice_by_init
 
    subroutine test_own_ints_ledger(error)
       !! The slab route's integral build (`own_cols`): `rccsd_ints_peak_bytes` with `ncol` is the bytes the build counts it
@@ -726,7 +788,8 @@ contains
       type(trc_rccsd_update_t) :: upd
       type(trc_rccsd_ladder_options_t) :: lopts
       type(trc_rccsd_ledger_t) :: led, led_floor
-      type(trc_rccsd_ladder_options_t) :: lfloor
+      type(trc_rccsd_ledger_spec_t) :: spec
+      logical :: need_ok
       integer(int64) :: held(RCCSD_LEDGER_MAX), total, o, v, nc, floor_total
       integer :: nranks, rank, k, n
       logical :: follower
@@ -787,14 +850,18 @@ contains
             if (allocated(error)) return
             call upd%release()
             ! the free memory bounds the ladder's tile arrays (the plan cuts the tile to what is left after the other items),
-            ! so the least that fits is the ledger with a tile of one row: one byte below it the update refuses before
+            ! so the least that fits is the ledger with a tile of one row and the reserve that tile keeps: one byte below it the update refuses before
             ! anything is allocated, naming the bytes and the dominating items; at it the tile is one row and it builds;
             ! at the default plan's ledger the plan is the default one
-            lfloor = lopts
-            lfloor%c_tile = 1
-            call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
-                                                           ladder=lfloor), led_floor)
-            floor_total = led_floor%total + led_floor%late
+            ! (`rccsd_ledger_rank_need`: the one-row ledger and the reserve the tile arrays keep, less the integral slabs the
+            ! free memory is counted after)
+            spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
+                                           ints_own=ints%own_cols, ladder=lopts)
+            call rccsd_ledger_rank_need(spec, floor_total, need_ok)
+            call rccsd_ledger_slab(spec, led_floor)
+            floor_total = floor_total - led_floor%early
+            call check(error, need_ok, "the one-row rule is made")
+            if (allocated(error)) return
             call check(error, floor_total <= total, "the floor ledger is not above the default")
             if (allocated(error)) return
             call device_memory_set_cap(floor_total)

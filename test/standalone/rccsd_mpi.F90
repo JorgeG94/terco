@@ -71,7 +71,7 @@ module rccsd_mpi_cases
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap, TILE_FREE_FRACTION
-   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, RCCSD_LEDGER_MAX
+   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, rccsd_ledger_rank_need, RCCSD_LEDGER_MAX
    use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_share, only: rccsd_share_ranges
@@ -1211,13 +1211,13 @@ contains
 
       type(trc_rccsd_update_t) :: upd
       type(trc_rccsd_ladder_options_t) :: lopts
-      type(trc_rccsd_ledger_t) :: led, led_floor
-      type(trc_rccsd_ladder_options_t) :: lfloor
+      type(trc_rccsd_ledger_t) :: led, led_rank
+      type(trc_rccsd_ledger_spec_t) :: spec
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       integer, allocatable :: lo(:), hi(:)
       integer :: rank, n, no, nv
       integer(int64) :: total, held, floor_total
-      logical :: good, enabled, anyone
+      logical :: good, enabled, anyone, need_ok
 
       rank = comm%rank()
       n = comm%size()
@@ -1228,27 +1228,34 @@ contains
       allocate (lo(n), hi(n))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lopts), led)
       total = led%total + led%late
-      ! the free memory bounds the ladder's tile arrays (the plan cuts the tile to what the other items leave), so the least that
-      ! fits is the ledger of a one-row tile
-      lfloor = lopts
-      lfloor%c_tile = 1
-      call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lfloor), &
-                             led_floor)
-      floor_total = led_floor%total + led_floor%late
-      ! one byte below that: refused on every rank, nothing held, the bytes named
+      ! the least free memory (after the integral slabs) the update is accepted at: `rccsd_ledger_rank_need`, the rule the refusal's
+      ! advice searches rank counts by, minus the rank's own integral slabs, which are already out of the free memory
+      spec = trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ints_own=state%ints%own_cols, &
+                                     ladder=lopts)
+      call rccsd_ledger_rank_need(spec, floor_total, need_ok)
+      call rccsd_ledger_slab(spec, led_rank)
+      floor_total = floor_total - led_rank%early
+      ! one byte below that: refused on every rank, nothing held, the bytes named (and exactly at it accepted by `init` alone)
       call device_memory_set_cap(floor_total - 1_int64)
       call init_agreed(upd, state%ints, lopts, comm)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
-      good = led%ok .and. upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ls%ctile) .and. &
+      good = led%ok .and. need_ok .and. upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ls%ctile) .and. &
              .not. allocated(upd%lad%h) .and. .not. allocated(upd%w%woooo) .and. upd%stamp == 0 .and. &
              index(text, "needs "//to_string(floor_total)//" bytes") > 0 .and. &
              index(text, to_string(floor_total - 1_int64)//" bytes") > 0 .and. index(text, "The largest items are") > 0
       anyone = rccsd_mpi_agree_text(comm, text, upd%status%has_error())
       good = all_ranks(comm, good .and. anyone)
-      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below its slab ledger (a one-row tile) every rank refuses, holding nothing, "// &
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below the least free memory of its slab ledger (a one-row tile within the reserve) every rank refuses, holding nothing, "// &
          "and the reason names the bytes needed and free (no fallback): ", good
+      ok = ok .and. good
+      call upd%release()
+      call device_memory_set_cap(floor_total)
+      call init_agreed(upd, state%ints, lopts, comm)
+      call device_memory_set_cap(0_int64)
+      good = all_ranks(comm, .not. upd%status%has_error() .and. upd%stamp /= 0)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, at exactly the least free memory the rule needs init accepts on every rank: ", good
       ok = ok .and. good
       call upd%release()
       ! at the ledger plus its reserve (the tile arrays take TILE_FREE_FRACTION of what the other items leave: the free memory

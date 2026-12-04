@@ -83,7 +83,7 @@ module trc_rccsd_ledger
       logical :: ok = .false.           !! false when the virtuals cannot be split over that many ranks (nothing else is set)
    end type trc_rccsd_ledger_t
 
-   public :: rccsd_ledger_slab, rccsd_ledger_refusal_advice, rccsd_ledger_fits, TILE_FREE_FRACTION
+   public :: rccsd_ledger_slab, rccsd_ledger_refusal_advice, rccsd_ledger_fits, rccsd_ledger_rank_need, TILE_FREE_FRACTION
 
    real(dp), parameter :: TILE_FREE_FRACTION = 0.8_dp
    !! the part of the free device memory the other items leave that the owned ladder's tile arrays may take (the cap the ranks
@@ -278,25 +278,58 @@ contains
       end if
    end function rccsd_ledger_refusal_advice
 
+   subroutine rccsd_ledger_rank_need(spec, need, ok)
+      !! The one memory rule of the slab route for the rank `spec%rank`, in bytes counted BEFORE its `early` items (the integral
+      !! slabs) were taken: the ledger with the ladder's tile cut to ONE row (the plan cuts the tile to what is left) plus the
+      !! `late` reserve, with the one row within TILE_FREE_FRACTION of what the other items leave, as the agreed cap offers it
+      !! (`rccsd_update_tile_report`). The rank fits in `gross` bytes when `need <= gross`; a caller that measured the free
+      !! memory after the integrals subtracts the rank's `early` items from `need`. Both the refusal of `init` and the rank
+      !! count its advice names use it, so the advised count is accepted and one fewer is refused by the same rule. `ok` is
+      !! false (nothing to say) where the ledger cannot be made
+      type(trc_rccsd_ledger_spec_t), intent(in) :: spec
+      integer(int64), intent(out) :: need
+      logical, intent(out) :: ok
+
+      type(trc_rccsd_ledger_spec_t) :: sp
+      type(trc_rccsd_ledger_t) :: fl
+      integer(int64) :: others, rem
+
+      need = 0_int64
+      sp = spec
+      sp%ladder%c_tile = 1
+      call rccsd_ledger_slab(sp, fl)
+      ok = fl%ok
+      if (.not. ok) return
+      others = fl%total - fl%tile_bytes + fl%late + fl%early
+      ! the least remainder whose TILE_FREE_FRACTION holds the row, exact against the same real comparison the offer makes
+      rem = int(real(fl%tile_bytes, dp)/TILE_FREE_FRACTION, int64)
+      do while (real(fl%tile_bytes, dp) > TILE_FREE_FRACTION*real(rem, dp))
+         rem = rem + 1
+      end do
+      do while (rem > 1 .and. real(fl%tile_bytes, dp) <= TILE_FREE_FRACTION*real(rem - 1, dp))
+         rem = rem - 1
+      end do
+      need = others + max(rem, 1_int64)
+   end subroutine rccsd_ledger_rank_need
+
    function rccsd_ledger_fits(spec, gross_bytes) result(fits)
       !! True when the slab route fits `spec%nranks` ranks in `gross_bytes` of device memory counted BEFORE the integral slabs
       !! (the `early` items, which shrink with the ranks, are part of what is tested: a caller that measured the free memory
-      !! after its own build adds its `early` back). The ladder's tile is one row (the plan cuts the tile to what is left), and
-      !! the one row must be within TILE_FREE_FRACTION of what the other items leave, as the agreed cap offers it. Tested on the
-      !! ranks the layout makes the largest: the first, the last, and the ones with the most columns, the largest slab and
-      !! the longest segment of the DIIS history (the widest slab decides, not the ends)
+      !! after its own build adds its `early` back). Each rank is tested by `rccsd_ledger_rank_need`, the rule
+      !! `init` refuses by, on the ranks the layout makes the largest: the first, the last, and the ones with the most columns,
+      !! the largest slab and the longest segment of the DIIS history (the widest slab decides, not the ends)
       type(trc_rccsd_ledger_spec_t), intent(in) :: spec
       integer(int64), intent(in) :: gross_bytes
       logical :: fits
 
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_ledger_spec_t) :: sp
-      type(trc_rccsd_ledger_t) :: fl
       type(trc_rccsd_dslab_t) :: sl, sl_best
       integer, parameter :: NCAND = 5
       integer :: cand(NCAND)
       integer :: k, r, best_c, best_s, best_d
-      integer(int64) :: rem
+      integer(int64) :: need
+      logical :: ok
 
       fits = .false.
       call lay%init(spec%no, spec%nv, spec%nranks, fits)
@@ -318,13 +351,10 @@ contains
       cand = [0, spec%nranks - 1, best_c, best_s, best_d]
       do k = 1, size(cand)
          sp = spec
-         sp%ladder%c_tile = 1
          sp%rank = cand(k)
-         call rccsd_ledger_slab(sp, fl)
-         if (.not. fl%ok) return
-         rem = gross_bytes - (fl%total - fl%tile_bytes + fl%late + fl%early)
-         if (rem <= 0) return
-         if (real(fl%tile_bytes, dp) > TILE_FREE_FRACTION*real(rem, dp)) return
+         call rccsd_ledger_rank_need(sp, need, ok)
+         if (.not. ok) return
+         if (need > gross_bytes) return
       end do
       fits = .true.
    end function rccsd_ledger_fits
