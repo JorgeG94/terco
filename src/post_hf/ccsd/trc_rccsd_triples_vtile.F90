@@ -140,6 +140,9 @@ module trc_rccsd_triples_vtile
    integer(int64), parameter :: PLAN_RESERVE = 2147483648_int64
    !! the least device memory left free when the plan is sized from free memory
    real(dp), parameter :: PLAN_FREE_FRACTION = 0.8_dp  !! share of the free device memory the plan may take
+   real(dp), parameter :: PROGRESS_SECONDS = 30.0_dp
+   !! the first part logs its progress through its tiles no more often than this: the routine is otherwise silent from
+   !! its start to its summary, minutes to hours
    integer(int64), parameter :: DEFAULT_GROUP = 24_int64  !! occupied triples per group (T) when the options give none
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
 
@@ -660,9 +663,10 @@ contains
       real(dp), intent(out), allocatable, optional :: tile_energies(:, :)
 
       character(len=:), allocatable :: why
-      type(timer_type) :: clock
+      type(timer_type) :: clock, wall
       real(dp), allocatable :: e_tile(:, :)
-      integer :: it, c0, c1, i, j, k, nt
+      real(dp) :: elapsed, logged
+      integer :: it, c0, c1, i, j, k, nt, ndone
 
       e_t = 0.0_dp
       why = inputs_refusal(ints, amps, ts)
@@ -693,6 +697,15 @@ contains
       call lap(la, clock, ts%seconds_setup)
       allocate (e_tile(ts%ntotal, ts%ntiles))
       e_tile = 0.0_dp
+      ndone = 0
+      logged = 0.0_dp
+      call wall%start()
+      if (ts%my_part == 0) then
+         call global_logger%info("  rccsd (T) vtile: part 0 of "//to_string(ts%nparts)//" starts its "// &
+                                 to_string(ts%ntiles_mine)//" of "//to_string(ts%ntiles)//" tiles of up to "// &
+                                 to_string(ts%mtile)//" virtuals, device scratch "// &
+                                 to_string(real(ts%bytes, dp)/1.0e6_dp, "f0.1")//" MB")
+      end if
       do it = 1, ts%ntiles
          if (ts%owner(it) /= ts%my_part) cycle
          c0 = (it - 1)*ts%mtile + 1
@@ -714,6 +727,18 @@ contains
             end do
          end do
          if (nt > 0) call run_group(ints, amps, ts, la, c0, c1, nt, e_tile(:, it))
+         ndone = ndone + 1
+         if (ts%my_part == 0) then
+            ! the early tiles are the long ones (L = [c0, nv] shrinks), so the time left is less than the count suggests
+            call la%sync()
+            elapsed = wall%get_elapsed_time()
+            if (elapsed - logged >= PROGRESS_SECONDS .or. ndone == ts%ntiles_mine) then
+               logged = elapsed
+               call global_logger%info("  rccsd (T) vtile: part 0 has done "//to_string(ndone)//" of its "// &
+                                       to_string(ts%ntiles_mine)//" tiles (virtuals up to "//to_string(c1)//" of "// &
+                                       to_string(ts%nv)//") in "//to_string(elapsed, "f0.1")//" s")
+            end if
+         end if
       end do
       ts%ncomputed = merge(count_triples(ts%no, ts%diagonal), 0_int64, ts%ntiles_mine > 0)
       call rccsd_triples_vtile_canonical(ts%no, e_tile, e_t, triple_energies)
