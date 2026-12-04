@@ -9,17 +9,41 @@ module check_rccsd_triples_vblock_suite
    !!     unit, for 1, 2, 3, 5 parts; a part is empty when there are more parts than units
    !!   - the plan bytes are the itemised formula of the module header
    !!
+   !! Staging (random symmetric integrals o = 3, nv = 14, and the water of check_rccsd_triples_vtile):
+   !!   - B'_T, the row slots, the slices L_r(Tx,Ty) and vmu equal explicit host sums from the host copies of t2, ooov, b_ov, b_vv
+   !!     and ovov, for tile widths 1 and 3 and tiles at the start, in the middle and the short last one; the scratch holds the
+   !!     bytes of the plan
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
+   use trc_api, only: trc_basis_t, trc_pairlist_t, trc_bind_device
+   use trc_scf_driver, only: trc_scf_result_t
+   use trc_error, only: error_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
+   use trc_linalg, only: trc_linalg_t
+   use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_REF, MOL_NFROZEN, load_molecule, run_scf, mo_dipoles
+   use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector
    use trc_rccsd_triples_vblock, only: rccsd_triples_vblock_tile_count, rccsd_triples_vblock_tile_first, &
                                        rccsd_triples_vblock_tile_size, rccsd_triples_vblock_units, rccsd_triples_vblock_kinds, &
                                        rccsd_triples_vblock_unit_cells, rccsd_triples_vblock_unit_cost, &
-                                       rccsd_triples_vblock_deal, rccsd_triples_vblock_plan_bytes
+                                       rccsd_triples_vblock_deal, rccsd_triples_vblock_plan_bytes, &
+                                       trc_rccsd_triples_vblock_options_t, trc_rccsd_triples_vblock_scratch_t, &
+                                       rccsd_triples_vblock_scratch_bytes, rccsd_triples_vblock_stage_tile, &
+                                       rccsd_triples_vblock_stage_slice, rccsd_triples_vblock_stage_vmu, &
+                                       rccsd_triples_vblock_update_host
    implicit none
    private
    public :: collect_check_rccsd_triples_vblock
+
+   integer, parameter :: NCASE = 1
+   real(dp), parameter :: TOL_STAGE = 1.0e-12_dp  !! absolute, the staged arrays against explicit host sums
+
+   logical :: computed = .false.
+   logical :: ok_case(NCASE, NMOL)
+   character(len=2400) :: msg_case(NCASE, NMOL)
 
 contains
 
@@ -28,7 +52,10 @@ contains
       testsuite = [ &
                   new_unittest("units and kinds cover the cube and the cells a >= b >= c once", units_kinds), &
                   new_unittest("deal: every unit once, contiguous, balanced, empty parts", deal), &
-                  new_unittest("plan bytes: the itemised formula, clipped", plan_bytes) &
+                  new_unittest("plan bytes: the itemised formula, clipped", plan_bytes), &
+                  new_unittest("random symmetric: B', rows, slices and vmu against host sums", random_staging), &
+                  new_unittest("water: B', rows, slices and vmu against host sums", water_staging), &
+                  new_unittest("h2o2: B', rows, slices and vmu against host sums", peroxide_staging) &
                   ]
    end subroutine collect_check_rccsd_triples_vblock
 
@@ -214,6 +241,456 @@ contains
       call check(error, exact .and. clipped .and. grows, "plan bytes: itemised formula "//yn(exact)//", clipped "// &
                  yn(clipped)//", grows with (m, bo) "//yn(grows))
    end subroutine plan_bytes
+
+   subroutine random_staging(error)
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      integer(int64) :: seed
+      logical :: passed
+      character(len=600) :: text
+
+      seed = 424242_int64
+      call random_problem(3, 14, seed, ints, amps)
+      call staging_case(ints, amps, passed, text)
+      call amps%release()
+      call ints%release()
+      call check(error, passed, "random symmetric o = 3, nv = 14: "//trim(text))
+   end subroutine random_staging
+
+   subroutine water_staging(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 1, 1)
+   end subroutine water_staging
+   subroutine peroxide_staging(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 1, 2)
+   end subroutine peroxide_staging
+
+   subroutine run_case(error, ic, im)
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: ic, im
+      call ensure_computed()
+      call check(error, ok_case(ic, im), trim(msg_case(ic, im)))
+   end subroutine run_case
+
+   subroutine ensure_computed()
+      integer :: im, dev
+      if (computed) return
+      dev = trc_bind_device(0)
+      ok_case = .false.
+      msg_case = "not computed"
+      do im = 1, NMOL
+         call compute_molecule(im)
+      end do
+      computed = .true.
+   end subroutine ensure_computed
+
+   subroutine record(im, ic, passed, text)
+      integer, intent(in) :: im, ic
+      logical, intent(in) :: passed
+      character(len=*), intent(in) :: text
+      ok_case(ic, im) = passed
+      msg_case(ic, im) = text
+      print "(a,l1,a,a)", "  check_rccsd_triples_vblock ", passed, " ", text
+   end subroutine record
+
+   subroutine compute_molecule(im)
+      integer, intent(in) :: im
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_options_t) :: opts
+      type(trc_rccsd_amps_t) :: fixed, no_t1
+      integer, allocatable :: zint(:)
+      real(dp), allocatable :: dip(:, :, :)
+      real(dp) :: e_py_conv, e_py_fixed, e_py_no_t1
+      integer :: nocc, nfz, nmo, no, nv, ref_unit
+      logical :: supported, passed
+      character(len=600) :: text
+
+      nfz = MOL_NFROZEN(im)
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) then
+         print "(a)", "SKIP check_rccsd_triples_vblock: this build's density-fitting kernels stop below the cc-pVDZ-RIFIT shells"
+         stop 0
+      end if
+      nmo = bas%nao_sph
+      call run_scf(bas, nocc, res)
+      call la%init(2)
+      opts%nocc = nocc
+      opts%nfrozen = nfz
+      opts%conv_energy = 1.0e-12_dp
+      opts%conv_amplitude = 1.0e-10_dp
+      opts%max_iterations = 200
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      if (state%result%refused) error stop "check_rccsd_triples_vblock: the converged run was refused: "// &
+         trim(state%result%message)
+      no = state%result%no
+      nv = state%result%nv
+      allocate (dip(no + nv, no + nv, 4))
+      call mo_dipoles(bas, pl, res%cmo(:, nfz + 1:nmo, 1), dip)
+      call ref_require(trim(MOL_REF(im)), ref_unit)
+      call read_refs(ref_unit, e_py_conv, e_py_fixed, e_py_no_t1)
+      call ref_close(ref_unit)
+      call fixed%init(no, nv)
+      call fixed_amplitudes(state%ints, dip, fixed)
+      call fixed%push()
+      call no_t1%init(no, nv)
+      no_t1%t2 = fixed%t2
+      call no_t1%push()
+
+      call staging_case(state%ints, state%amps, passed, text)
+      call record(im, 1, passed, trim(MOL_LABEL(im))//": "//trim(text))
+      call no_t1%release()
+      call fixed%release()
+      call state%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine compute_molecule
+
+   subroutine read_refs(ref_unit, e_t, e_fixed, e_fixed_no_t1)
+      !! E_T, E_T_FIXED and E_T_FIXED_NO_T1 of the reference file: the reader is sequential, so the probes in front are read
+      integer, intent(in) :: ref_unit
+      real(dp), intent(out) :: e_t, e_fixed, e_fixed_no_t1
+
+      character(len=10), parameter :: NAMES(22) = [character(len=10) :: "oooo", "ooov", "oovv", "ovov", "ovvv", "t1", "t2", &
+                                                   "Foo", "Fvv", "Fov", "Loo", "Lvv", "Woooo", "Wvoov", "Wvovo", "ladder", &
+                                                   "ladder_w", "dressing", "t1_new", "t2_new", "t1_conv", "t2_conv"]
+      integer, parameter :: LENGTHS(22) = [4, 4, 4, 4, 4, 3, 4, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 3, 4, 3, 4]
+      real(dp) :: probe(4), skipped
+      integer :: i, nskip
+
+      call ref_read_int(ref_unit, "NO", nskip)
+      call ref_read_int(ref_unit, "NV", nskip)
+      call ref_read_int(ref_unit, "NAUX", nskip)
+      call ref_read_int(ref_unit, "NFROZEN", nskip)
+      call ref_read_real(ref_unit, "E_SCF", skipped)
+      call ref_read_real(ref_unit, "E_MP2", skipped)
+      call ref_read_real(ref_unit, "E_FIXED", skipped)
+      do i = 1, size(LENGTHS)
+         call ref_read_vector(ref_unit, "P_"//trim(NAMES(i)), LENGTHS(i), probe)
+      end do
+      call ref_read_real(ref_unit, "E_CCSD_CORR", skipped)
+      call ref_read_real(ref_unit, "E_T", e_t)
+      call ref_read_real(ref_unit, "E_CCSD_T", skipped)
+      call ref_read_real(ref_unit, "E_UPDATE1", skipped)
+      call ref_read_real(ref_unit, "T1_DIAG", skipped)
+      call ref_read_real(ref_unit, "E_T_FIXED", e_fixed)
+      call ref_read_real(ref_unit, "E_T_FIXED_NO_T1", e_fixed_no_t1)
+   end subroutine read_refs
+
+   subroutine fixed_amplitudes(ints, dip, amps)
+      !! t2(i,j,a,b) = (ia|jb) / (e_i + e_j - e_a - e_b); t1 from the dipole blocks (the other checks' fixed amplitudes)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      real(dp), intent(in) :: dip(:, :, :)
+      type(trc_rccsd_amps_t), intent(inout) :: amps
+
+      integer :: i, j, a, b, no
+
+      no = ints%no
+      do b = 1, ints%nv
+         do a = 1, ints%nv
+            do j = 1, no
+               do i = 1, no
+                  amps%t2(i, j, a, b) = ints%ovov(i, a, j, b)/(ints%eps_o(i) + ints%eps_o(j) - ints%eps_v(a) - ints%eps_v(b))
+               end do
+            end do
+         end do
+      end do
+      do a = 1, ints%nv
+         do i = 1, no
+            amps%t1(i, a) = (0.03_dp*dip(i, no + a, 1) + 0.02_dp*dip(i, no + a, 2) + 0.01_dp*dip(i, no + a, 3))/ &
+                            (ints%eps_o(i) - ints%eps_v(a))
+         end do
+      end do
+   end subroutine fixed_amplitudes
+
+
+   subroutine staging_case(ints, amps, passed, text)
+      !! B'_T, the row slots, the slices and vmu against explicit sums on the host copies, tile widths 1 and 3, tiles at the
+      !! start, in the middle and the last (short when m does not divide nv), with the plan bytes against the arrays
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      logical, intent(out) :: passed
+      character(len=*), intent(out) :: text
+
+      integer, parameter :: WIDTHS(2) = [1, 3]
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_scratch_t) :: ts
+      type(trc_linalg_t) :: la
+      integer :: iw, it, m, nt, tiles(3), tx, ty
+      real(dp) :: e_bp, e_rows, e_sl, e_vmu, worst(4)
+      logical :: bytes_ok
+
+      worst = 0.0_dp
+      bytes_ok = .true.
+      call la%init(1)
+      do iw = 1, size(WIDTHS)
+         m = min(WIDTHS(iw), ints%nv)
+         o%virtual_tile = m
+         o%occ_block = 2
+         call ts%init(ints, o)
+         if (ts%status%has_error()) error stop "check_rccsd_triples_vblock: "//ts%status%get_message()
+         bytes_ok = bytes_ok .and. ts%bytes == rccsd_triples_vblock_plan_bytes(ints%no, ints%nv, ints%naux, m, 2) .and. &
+                    rccsd_triples_vblock_scratch_bytes(ts) == ts%bytes
+         nt = ts%ntiles
+         tiles = [1, (nt + 1)/2, nt]
+         do it = 1, 3
+            tx = tiles(it)
+            ty = tiles(mod(it, 3) + 1)
+            call rccsd_triples_vblock_stage_tile(ints, amps, ts, la, 1, tx)
+            call rccsd_triples_vblock_stage_tile(ints, amps, ts, la, 2, ty)
+            call rccsd_triples_vblock_stage_slice(ints, ts, la, 1, tx, ty, 2)
+            call rccsd_triples_vblock_stage_slice(ints, ts, la, 2, tx, tx, 1)
+            call rccsd_triples_vblock_stage_vmu(ints, ts, la, [tx, ty, tx])
+            call rccsd_triples_vblock_update_host(ts)
+            call compare_staged(ints, amps, ts, tx, ty, [tx, ty, tx], e_bp, e_rows, e_sl, e_vmu)
+            worst = max(worst, [e_bp, e_rows, e_sl, e_vmu])
+         end do
+         call ts%release()
+      end do
+      call la%release()
+      passed = all(worst < TOL_STAGE) .and. bytes_ok
+      text = "B' "//to_string(worst(1), "es9.2")//", rows "//to_string(worst(2), "es9.2")//", slices "// &
+             to_string(worst(3), "es9.2")//", vmu "//to_string(worst(4), "es9.2")//" (largest absolute difference from the "// &
+             "host sums, widths 1 and 3, tiles first, middle, last), plan bytes are the arrays "//yn(bytes_ok)
+   end subroutine staging_case
+
+   subroutine compare_staged(ints, amps, ts, tx, ty, utiles, e_bp, e_rows, e_sl, e_vmu)
+      !! The largest absolute differences: B' of slots 1 (tile tx) and 2 (ty), their row slots, the slices (tx,ty) in slot 1
+      !! and (tx,tx) in slot 2, and vmu of the tiles `utiles`, from the host copies
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_triples_vblock_scratch_t), intent(in) :: ts
+      integer, intent(in) :: tx, ty, utiles(3)
+      real(dp), intent(out) :: e_bp, e_rows, e_sl, e_vmu
+
+      integer :: no, nv, naux, m, kd, slot, tile, w0, mx, r, wl, o2, o3, pp, f, xl, yl, kc, x, y, mxx, myy, x0, y0
+      integer :: pair, role, rolq, up, uq, s, p, q
+      integer(int64) :: off
+      real(dp) :: want, got, acc
+
+      no = ts%no
+      nv = ts%nv
+      naux = ts%naux
+      m = ts%mtile
+      kd = nv + no
+      e_bp = 0.0_dp
+      e_rows = 0.0_dp
+      e_sl = 0.0_dp
+      e_vmu = 0.0_dp
+      do slot = 1, 2
+         tile = merge(tx, ty, slot == 1)
+         w0 = (tile - 1)*m + 1
+         mx = min(m, nv - w0 + 1)
+         off = int(slot - 1, int64)*kd*m*no*no
+         do o3 = 1, no
+            do o2 = 1, no
+               do wl = 1, mx
+                  do r = 1, kd
+                     if (r <= nv) then
+                        want = amps%t2(o3, o2, w0 + wl - 1, r)
+                     else
+                        want = -ints%ooov(o2, r - nv, o3, w0 + wl - 1)
+                     end if
+                     got = ts%bp(off + r + int(kd, int64)*((wl - 1) + int(mx, int64)*((o2 - 1) + int(no, int64)*(o3 - 1))))
+                     e_bp = max(e_bp, abs(got - want))
+                  end do
+               end do
+            end do
+         end do
+         off = int(slot - 1, int64)*nv*m*naux
+         do pp = 1, naux
+            do wl = 1, mx
+               do f = 1, nv
+                  got = ts%rows(off + f + int(nv, int64)*(wl - 1) + int(nv, int64)*mx*(pp - 1))
+                  want = ints%b_vv(f + nv*(w0 + wl - 2), pp)
+                  e_rows = max(e_rows, abs(got - want))
+               end do
+            end do
+         end do
+      end do
+      do pair = 1, 2
+         x0 = (tx - 1)*m + 1
+         y0 = merge((ty - 1)*m + 1, x0, pair == 1)
+         mxx = min(m, nv - x0 + 1)
+         myy = min(m, nv - y0 + 1)
+         off = int(pair - 1, int64)*no*m*m*kd
+         do r = 1, no
+            do yl = 1, myy
+               do xl = 1, mxx
+                  x = x0 + xl - 1
+                  y = y0 + yl - 1
+                  do kc = 1, kd
+                     if (kc <= nv) then
+                        acc = 0.0_dp
+                        do pp = 1, naux
+                           acc = acc + ints%b_ov(r + no*(x - 1), pp)*ints%b_vv(kc + nv*(y - 1), pp)
+                        end do
+                        want = acc
+                     else
+                        want = amps%t2(kc - nv, r, y, x)
+                     end if
+                     got = ts%sl(off + (xl + mxx*(yl - 1)) + int(mxx*myy, int64)*((kc - 1) + int(kd, int64)*(r - 1)))
+                     e_sl = max(e_sl, abs(got - want))
+                  end do
+               end do
+            end do
+         end do
+      end do
+      do role = 1, 3
+         do rolq = 1, 3
+            do s = 1, no
+               do q = 1, m
+                  do r = 1, no
+                     do p = 1, m
+                        up = p + m*(role - 1)
+                        uq = q + m*(rolq - 1)
+                        x0 = (utiles(role) - 1)*m + 1
+                        y0 = (utiles(rolq) - 1)*m + 1
+                        got = ts%vmu((r + no*(up - 1)) + int(3*no*m, int64)*((s + no*(uq - 1)) - 1))
+                        if (p > min(m, nv - x0 + 1) .or. q > min(m, nv - y0 + 1)) then
+                           want = 0.0_dp
+                        else
+                           want = ints%ovov(r, x0 + p - 1, s, y0 + q - 1)
+                        end if
+                        e_vmu = max(e_vmu, abs(got - want))
+                     end do
+                  end do
+               end do
+            end do
+         end do
+      end do
+   end subroutine compare_staged
+
+   subroutine random_problem(no, nv, seed, ints, amps)
+      !! (Copied from check_rccsd_triples_vtile's private routine of the same name, plus the ovov of the last loop.)
+      !! Random blocks with the permutation symmetry of real integrals ((ij|ka) = (ji|ka), (ia|jb) = (jb|ia), b_vv(bc,P) =
+      !! b_vv(cb,P), t2(i,j,a,b) = t2(j,i,b,a)), canonical-order orbital energies, naux = nv + 3 (as check_rccsd_triples)
+      integer, intent(in) :: no, nv
+      integer(int64), intent(inout) :: seed
+      type(trc_rccsd_ints_t), intent(out) :: ints
+      type(trc_rccsd_amps_t), intent(out) :: amps
+
+      integer :: i, j, k, a, b, c, p
+
+      ints%no = no
+      ints%nv = nv
+      ints%naux = nv + 3
+      ints%stamp = 1
+      allocate (ints%ooov(no, no, no, nv), ints%ovov(no, nv, no, nv))
+      allocate (ints%b_ov(no*nv, ints%naux), ints%b_vv(nv*nv, ints%naux))
+      allocate (ints%eps_o(no), ints%eps_v(nv))
+      do i = 1, no
+         ints%eps_o(i) = -2.0_dp + 1.4_dp*real(i - 1, dp)/real(max(no, 2) - 1, dp) + 0.05_dp*lcg(seed)
+      end do
+      do a = 1, nv
+         ints%eps_v(a) = 0.3_dp + 2.0_dp*real(a - 1, dp)/real(max(nv, 2) - 1, dp) + 0.05_dp*lcg(seed)
+      end do
+      do a = 1, nv
+         do k = 1, no
+            do j = 1, no
+               do i = 1, no
+                  ints%ooov(i, j, k, a) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do b = 1, nv
+         do j = 1, no
+            do a = 1, nv
+               do i = 1, no
+                  ints%ovov(i, a, j, b) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do p = 1, ints%naux
+         do i = 1, no*nv
+            ints%b_ov(i, p) = 0.1_dp*lcg(seed)
+         end do
+         do i = 1, nv*nv
+            ints%b_vv(i, p) = lcg(seed)/sqrt(real(ints%naux, dp))
+         end do
+      end do
+      do a = 1, nv
+         do k = 1, no
+            do j = 1, no
+               do i = 1, j
+                  ints%ooov(j, i, k, a) = ints%ooov(i, j, k, a)
+               end do
+            end do
+         end do
+      end do
+      do b = 1, nv
+         do j = 1, no
+            do a = 1, nv
+               do i = 1, no
+                  if (j < i .or. (j == i .and. b < a)) ints%ovov(i, a, j, b) = ints%ovov(j, b, i, a)
+               end do
+            end do
+         end do
+      end do
+      do p = 1, ints%naux
+         do c = 1, nv
+            do b = 1, c
+               ints%b_vv(c + nv*(b - 1), p) = ints%b_vv(b + nv*(c - 1), p)
+            end do
+         end do
+      end do
+      call amps%init(no, nv)
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  amps%t2(i, j, a, b) = 0.1_dp*lcg(seed)
+               end do
+            end do
+         end do
+      end do
+      do a = 1, nv
+         do i = 1, no
+            amps%t1(i, a) = 0.1_dp*lcg(seed)
+         end do
+      end do
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  if (j < i .or. (j == i .and. b < a)) amps%t2(i, j, a, b) = amps%t2(j, i, b, a)
+               end do
+            end do
+         end do
+      end do
+      ! the vblock routine builds (ov|ov) from the factors b_ov, as the real fitted integrals have it: the fixture's ovov
+      ! (which the reference reads) is the same product, where the vtile suite's is independent noise
+      do b = 1, nv
+         do j = 1, no
+            do a = 1, nv
+               do i = 1, no
+                  ints%ovov(i, a, j, b) = dot_product(ints%b_ov(i + no*(a - 1), :), ints%b_ov(j + no*(b - 1), :))
+               end do
+            end do
+         end do
+      end do
+      !$acc enter data copyin(ints%ooov, ints%ovov, ints%b_ov, ints%b_vv, ints%eps_o, ints%eps_v)
+      call amps%push()
+   end subroutine random_problem
+
+   function lcg(seed) result(x)
+      !! A deterministic number in (-1, 1)
+      integer(int64), intent(inout) :: seed
+      real(dp) :: x
+      seed = mod(seed*1103515245_int64 + 12345_int64, 2147483648_int64)
+      x = 2.0_dp*real(seed, dp)/2147483648.0_dp - 1.0_dp
+   end function lcg
 
 end module check_rccsd_triples_vblock_suite
 
