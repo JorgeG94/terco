@@ -36,7 +36,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_AO_NORM_UNIT = 1
    integer(c_int), parameter :: TRC_TIMING_NAME_MAX = 64
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 36
+   integer(c_int), parameter :: TRC_ABI_MINOR = 37
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1274,7 +1274,7 @@ module trc_c_interfaces
          !! the ijk routine, the device one over occupied triples, 4 for the vtile
          !! routine, the device one over occupied triples in tiles of virtuals, whose
          !! memory is set by the tile width and holds no array of v^3 (it shares the tiles over ranks; its
-         !! budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 for the vblock
+         !! budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 (ABI 1.37) for the vblock
          !! routine, the device one over blocks of three virtual tiles and blocks of occupied orbitals, whose device
          !! memory is set by the two widths alone (planned from the free device memory, or from the budget as the whole
          !! plan); it shares its units over ranks, and reads t2 from the node's amplitude store when
