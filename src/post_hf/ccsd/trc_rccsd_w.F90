@@ -872,7 +872,7 @@ contains
       !!                Z2 = t1 b_oo, naux of (na, o, o)     2 o^2 na naux        (the ooov t1 product, 2 o^3 v na)
       !!                b_ov N1a^T (o v, na o, naux)         2 o^2 v na naux
       !!   amplitudes   two (o v, o na, o v) GEMMs           4 o^3 v^2 na
-      !!   (ov|ov)      the exchange panel (lc|kd) b_ov b_ov^T of every batch of d, for L and again for a2: 4 o^2 v^2 naux,
+      !!   (ov|ov)      the exchange panel (lc|kd) b_ov b_ov^T of every batch of d, formed once for L and a2: 2 o^2 v^2 naux,
       !!                the direct 2 (kc|ld) of L as b_ov (b_ov^T b1): 2 o^2 v na naux + 2 o^2 v na naux
       integer, intent(in) :: no, nv, naux, ncol
       integer(int64) :: flops
@@ -882,7 +882,7 @@ contains
               rccsd_steps_gemm_flops(ncol, no, nv, naux) + rccsd_steps_gemm_flops(no*nv, ncol*no, naux) + &
               rccsd_steps_gemm_flops(ncol, no, no, naux) + &
               2_int64*rccsd_steps_gemm_flops(no*nv, no*ncol, no*nv) + &
-              2_int64*rccsd_steps_gemm_flops(no*nv, no*nv, naux) + &
+              rccsd_steps_gemm_flops(no*nv, no*nv, naux) + &
               rccsd_steps_gemm_flops(naux, no*ncol, no*nv) + rccsd_steps_gemm_flops(no*nv, no*ncol, naux)
    end function rccsd_w_wring_rows_flops
 
@@ -926,10 +926,7 @@ contains
       call stage_voov_rows(ints, amps, sl, wk, la, vv_rows)
       call kernel_rows_d_voov(no, nv, na, f1, c1, f2, nvc, ints%ovov, wk%r, da)
       ! D += L b1; Wvovo += a2 b3
-      call amplitude_rows(ints, amps, sl, .true., wk, la)
-      call kernel_rows_acc(no, nv, na, wk%r, da)
-      call amplitude_rows(ints, amps, sl, .false., wk, la)
-      call kernel_rows_acc(no, nv, na, wk%r, xa)
+      call amplitude_rows(ints, amps, sl, wk, la, da, xa)
    end subroutine rccsd_w_wring_rows
 
    function rows_ready(ints, amps, sl, wk, da, xa, have_rows) result(ok)
@@ -1109,25 +1106,27 @@ contains
       call la%gemm("N", "T", nov, na*no, naux, 1.0_dp, ints%b_ov, nov, wk%f1, na*no, 0.0_dp, wk%r, nov)
    end subroutine stage_voov_rows
 
-   subroutine amplitude_rows(ints, amps, sl, ring, wk, la)
-      !! wk%r(k,c,i,a) = sum_{l d} P(k,c;l,d) B(l,d;i,a) for the local columns a, the inner virtual d in batches of at most na
-      !! (packs of one batch, o v x o nd and o nd x o na, never a whole o^2 v^2 array; the GEMMs after the first add):
-      !!   ring: P = L(k,c,l,d) = 2 (ld|kc) - (lc|kd), B = b1(l,d,i,a) = t2(i,l,a,d) - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a)
-      !!   else: P = a2(k,c,l,d) = (lc|kd),           B = b3(l,d,i,a) = -1/2 t2(i,l,d,a) - t1(i,d) t1(l,a)
+   subroutine amplitude_rows(ints, amps, sl, wk, la, da, xa)
+      !! da(al,i,k,c) += sum_{l d} L(k,c,l,d) b1(l,d,i,al) and xa(al,i,k,c) += sum_{l d} a2(k,c,l,d) b3(l,d,i,al) for the local
+      !! columns al, the inner virtual d in batches of at most na (packs of one batch, o v x o nd and o nd x o na, never a whole
+      !! o^2 v^2 array; every GEMM adds into da and xa, which are their transposed matrix ((al,i), (k,c))):
+      !!   L = 2 (ld|kc) - (lc|kd),  b1 = t2(i,l,a,d) - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a)
+      !!   a2 = (lc|kd),             b3 = -1/2 t2(i,l,d,a) - t1(i,d) t1(l,a)
       !! No (ov|ov) array is read: the sum over d needs the columns of ALL ranks and each rank holds its own, so the
       !! exchange panel (lc|kd) of a batch is formed from b_ov, G(l,c;k,dd) = b_ov b_ov(rows of the batch)^T (o^2 v nb naux
-      !! flops, 2 o^2 v^2 naux over the batches, the same on every rank), and permuted to P's (k,c;l,dd) with the sign of its
-      !! term. The direct 2 (kc|ld) of L factorises: sum_ld (kc|ld) b1(ld;ia) = b_ov (b_ov^T b1), `wk%f1` (naux, o na) holding
-      !! the sum over the batches of b_ov(batch)^T b1, applied once at the end.
+      !! flops, 2 o^2 v^2 naux over the batches, the same on every rank), and permuted to (k,c;l,dd). L and a2 share it: it is
+      !! formed ONCE per batch and enters L with alpha -1 and a2 with alpha +1. The direct 2 (kc|ld) of L factorises:
+      !! sum_ld (kc|ld) b1(ld;(al,i)) = b_ov (b_ov^T b1), `wk%f1` (naux, na o) holding the sum over the batches of
+      !! b_ov(batch)^T b1, applied once at the end.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
-      logical, intent(in) :: ring
       type(trc_rccsd_wrows_work_t), intent(inout) :: wk
       type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(inout), contiguous :: da(:), xa(:)
 
       integer :: no, nv, nov, na, d0, nb, naux
-      integer(int64) :: n1, nz
+      integer(int64) :: nz
       real(dp) :: beta
 
       no = ints%no
@@ -1135,30 +1134,41 @@ contains
       nov = no*nv
       na = sl%ncol
       naux = ints%naux
+      nz = int(naux, int64)*no*na
       do d0 = 1, nv, na
          nb = min(na, nv - d0 + 1)
-         n1 = int(nov, int64)*no*nb
-         nz = int(naux, int64)*no*na
          ! G(l,c;k,dd) = (lc|kd), d = d0 + dd - 1: the rows (k,d) of b_ov of the batch are contiguous
          call la%gemm("N", "T", nov, no*nb, naux, 1.0_dp, ints%b_ov, nov, ints%b_ov(1 + no*(d0 - 1), 1), nov, 0.0_dp, wk%p1, nov)
-         call kernel_perm_panel(no, nv, nb, merge(-1.0_dp, 1.0_dp, ring), wk%p1, wk%f1(1 + nz))
-         if (allocated(amps%t2own)) then
-            ! the slab route: t2 is read in the rank's own columns only, which `t2own` holds
-            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, size(amps%t2own, 4), &
-                                    amps%t1, amps%t2own, wk%p2)
-         else
-            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, size(amps%t2, 4), &
-                                    amps%t1, amps%t2, wk%p2)
-         end if
+         call kernel_perm_panel(no, nv, nb, 1.0_dp, wk%p1, wk%f1(1 + nz))
+         call pack_b_batch(amps, sl, .true., d0, nb, no, nv, na, wk%p2)
+         call la%gemm("T", "T", na*no, nov, no*nb, -1.0_dp, wk%p2, no*nb, wk%f1(1 + nz), nov, 1.0_dp, da, na*no)
          beta = merge(0.0_dp, 1.0_dp, d0 == 1)
-         call la%gemm("N", "N", nov, no*na, no*nb, 1.0_dp, wk%f1(1 + nz), nov, wk%p2, no*nb, beta, wk%r, nov)
-         if (ring) then
-            call la%gemm("T", "N", naux, no*na, no*nb, 1.0_dp, ints%b_ov(1 + no*(d0 - 1), 1), nov, wk%p2, no*nb, beta, &
-                         wk%f1, naux)
-         end if
+         call la%gemm("T", "N", naux, na*no, no*nb, 1.0_dp, ints%b_ov(1 + no*(d0 - 1), 1), nov, wk%p2, no*nb, beta, &
+                      wk%f1, naux)
+         call pack_b_batch(amps, sl, .false., d0, nb, no, nv, na, wk%p2)
+         call la%gemm("T", "T", na*no, nov, no*nb, 1.0_dp, wk%p2, no*nb, wk%f1(1 + nz), nov, 1.0_dp, xa, na*no)
       end do
-      if (ring) call la%gemm("N", "N", nov, no*na, naux, 2.0_dp, ints%b_ov, nov, wk%f1, naux, 1.0_dp, wk%r, nov)
+      call la%gemm("T", "T", na*no, nov, naux, 2.0_dp, wk%f1, naux, ints%b_ov, nov, 1.0_dp, da, na*no)
+
    end subroutine amplitude_rows
+
+   subroutine pack_b_batch(amps, sl, ring, d0, nb, no, nv, na, b)
+      !! b(l,dd,al,i) of the batch d0 .. d0 + nb - 1 (`kernel_pack_b_rows`): b1 for `ring`, else b3, from the rank's own columns of
+      !! t2 on the slab route (`t2own`), else from the whole t2
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      logical, intent(in) :: ring
+      integer, intent(in) :: d0, nb, no, nv, na
+      real(dp), intent(inout) :: b(no*nb*no*na)
+
+      if (allocated(amps%t2own)) then
+         call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, size(amps%t2own, 4), &
+                                 amps%t1, amps%t2own, b)
+      else
+         call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, size(amps%t2, 4), &
+                                 amps%t1, amps%t2, b)
+      end if
+   end subroutine pack_b_batch
 
    subroutine kernel_perm_panel(no, nv, nb, sgn, g, p)
       !! p(k,c,l,dd) = sgn g(l,c,k,dd): the exchange panel (lc|kd) of a batch as the left factor of the amplitude GEMM
@@ -1198,20 +1208,8 @@ contains
       end do
    end subroutine kernel_rows_d_voov
 
-   subroutine kernel_rows_acc(no, nv, na, r, d)
-      !! d(al,i,k,c) += R(k,c,i,al)
-      integer, intent(in) :: no, nv, na
-      real(dp), intent(in) :: r(no*nv*no*na)
-      real(dp), intent(inout) :: d(na*no*no*nv)
-      integer :: t
-
-      do concurrent(t=1:na*no*no*nv)
-         d(t) = d(t) + rows_acc_item(TRC_DC_INDEX(t), no, nv, na, r)
-      end do
-   end subroutine kernel_rows_acc
-
    subroutine kernel_pack_b_rows(no, nv, na, f1, c1, f2, own, ring, d0, nb, nt, t1, t2, b)
-      !! b(l,dd,i,al) = [t2(i,l,a,d)] - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a), the first term for `ring` only (b1; else b3). With
+      !! b(l,dd,al,i) = [t2(i,l,a,d)] - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a), the first term for `ring` only (b1; else b3). With
       !! `own` t2 holds the slab's columns (its last index is al). `nt`: t2's last extent
       integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb, nt
       logical, intent(in) :: own, ring
@@ -1679,19 +1677,6 @@ contains
       v = ovov(k, c, i, rows_virtual(al, f1, c1, f2)) + stage(k + no*((c - 1) + nv*((al - 1) + na*(i - 1))))
    end function rows_voov_item
 
-   pure function rows_acc_item(t, no, nv, na, r) result(v)
-      !! R(k,c,i,al) at position t of (na, no, no, nv) = (al, i, k, c)
-      !$acc routine seq
-      integer, intent(in) :: t
-      integer, intent(in) :: no, nv, na
-      real(dp), intent(in) :: r(no*nv*no*na)
-      real(dp) :: v
-      integer :: al, i, k, c
-
-      call split4(t, na, no, no, al, i, k, c)
-      v = r(k + no*((c - 1) + nv*((i - 1) + no*(al - 1))))
-   end function rows_acc_item
-
    pure function perm_panel_item(t, no, nv, g) result(v)
       !! g(l,c,k,dd) at position t of (no[k], nv[c], no[l], nb[dd])
       !$acc routine seq
@@ -1706,7 +1691,7 @@ contains
    end function perm_panel_item
 
    pure function b_rows_item(t, no, nv, na, f1, c1, f2, own, ring, d0, nb, t1, t2) result(v)
-      !! b1 (`ring`) or b3 of (l,dd,i,al) at position t of (no, nb, no, na), d = d0 + dd - 1, a the virtual of column al. t2 is
+      !! b1 (`ring`) or b3 of (l,dd,al,i) at position t of (no, nb, na, no), d = d0 + dd - 1, a the virtual of column al. t2 is
       !! read in the last-index column a only (the slab's own): t2(i,l,a,d) = t2(l,i,d,a), the pair symmetry of t2. `own`: t2
       !! holds the slab's columns, so that column is al
       !$acc routine seq
@@ -1717,7 +1702,7 @@ contains
       real(dp) :: v
       integer :: l, dd, i, al, d, a, ac
 
-      call split4(t, no, nb, no, l, dd, i, al)
+      call split4(t, no, nb, na, l, dd, al, i)
       d = d0 + dd - 1
       a = rows_virtual(al, f1, c1, f2)
       ac = merge(al, a, own)
