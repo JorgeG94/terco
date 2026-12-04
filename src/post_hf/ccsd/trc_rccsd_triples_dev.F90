@@ -111,6 +111,11 @@ module trc_rccsd_triples_dev
       !! (trc_rccsd_t2store) block by block instead of from the whole `amps%t2` and the repacks `tvb`, `tvb2` on the device, and
       !! the (ov|ov) blocks as products of the factors instead of from `ints%ovov`. The caller passes the open store
       integer(int64) :: stage_bytes = 0    !! store-fed route only: bytes of the staged B' blocks; 0 takes 2 GiB
+      integer :: deal_block = 1            !! occupied-driven routine only: the pairs are dealt to the parts in units of
+      !! deal_block x deal_block occupied orbitals (1 deals single pairs). IDENTICAL on every part: a part that deals
+      !! differently loses or doubles triples (`rccsd_triples_finish` agrees it)
+      integer :: block_cap = 0             !! occupied-driven routine only: at most this many occupied orbitals per block of
+      !! the loop; 0 leaves the block to the slice cache. The ranks of a shared (T) all run the same block
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s
    end type trc_rccsd_triples_dev_options_t
 
@@ -169,6 +174,7 @@ contains
          return
       end if
       if (.not. ints%vv_check("trc_rccsd_triples_dev", this%status)) return
+      if (.not. ints%oo_check("trc_rccsd_triples_dev", this%status)) return
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: no occupied or no virtual orbitals: there are no triples")
          return
@@ -298,6 +304,7 @@ contains
       e_t = 0.0_dp
       if (present(seconds)) seconds = 0.0_dp
       if (present(opts)) o = opts
+      if (.not. amps%t2_check("trc_rccsd_triples_dev", status)) return
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -332,6 +339,7 @@ contains
       integer :: nt, nseg, s, a, b
 
       e_t = 0.0_dp
+      if (.not. amps%t2_check("trc_rccsd_triples_dev", status)) return
       why = inputs_refusal(ints, amps, ts)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//why)

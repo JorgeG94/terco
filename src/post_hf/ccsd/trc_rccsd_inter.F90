@@ -129,11 +129,19 @@ module trc_rccsd_inter
       integer :: nv = 0  !! virtual orbitals
       real(dp), allocatable :: t1(:, :)        !! t1(i,a)
       real(dp), allocatable :: t2(:, :, :, :)  !! t2(i,j,a,b)
+      logical :: t2_mapped = .true.
+      !! the device copy of t2 is present (`unmap_t2`, `map_t2`); the host copy is kept either way and is the truth while this is
+      !! false. `init` sets it; `push` and `pull` leave t2 alone while it is false, and a device (T) that reads t2 needs it true
+      !! (`t2_check`)
    contains
       procedure :: init => amps_init
       procedure :: release => amps_release
       procedure :: push => amps_push
+      procedure :: push_t1 => amps_push_t1
       procedure :: pull => amps_pull
+      procedure :: unmap_t2 => amps_unmap_t2
+      procedure :: map_t2 => amps_map_t2
+      procedure :: t2_check => amps_t2_check
    end type trc_rccsd_amps_t
 
    type :: trc_rccsd_inter_t
@@ -215,6 +223,7 @@ contains
       allocate (this%t2(no, no, nv, nv))
       this%t2 = 0.0_dp
       !$acc enter data copyin(this%t2)
+      this%t2_mapped = .true.
    end subroutine amps_init
 
    subroutine amps_release(this)
@@ -226,34 +235,95 @@ contains
          deallocate (this%t1)
       end if
       if (allocated(this%t2)) then
-         !$acc exit data delete(this%t2)
+         if (this%t2_mapped) then
+            !$acc exit data delete(this%t2)
+         end if
          deallocate (this%t2)
       end if
+      this%t2_mapped = .true.
       this%no = 0
       this%nv = 0
    end subroutine amps_release
 
    subroutine amps_push(this)
-      !! Host copy to device (t2 too when it is held)
+      !! Host copy to device (t2 too when it is held and on the device: an `update device` of an array that is not mapped is a
+      !! run-time error, and while `t2_mapped` is false the host copy is the truth, so there is nothing to send)
       class(trc_rccsd_amps_t), intent(inout) :: this
 
       if (.not. allocated(this%t1)) return
       !$acc update device(this%t1)
-      if (allocated(this%t2)) then
+      if (allocated(this%t2) .and. this%t2_mapped) then
          !$acc update device(this%t2)
       end if
    end subroutine amps_push
 
+   subroutine amps_push_t1(this)
+      !! t1 host copy to device, t2 left alone: for a t2 that `map_t2` has just copied in
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t1)) return
+      !$acc update device(this%t1)
+   end subroutine amps_push_t1
+
    subroutine amps_pull(this)
-      !! Device copy to host (t2 too when it is held)
+      !! Device copy to host (t2 too when it is held and on the device: while `t2_mapped` is false the host copy is the truth,
+      !! so there is nothing to fetch)
       class(trc_rccsd_amps_t), intent(inout) :: this
 
       if (.not. allocated(this%t1)) return
       !$acc update self(this%t1)
-      if (allocated(this%t2)) then
+      if (allocated(this%t2) .and. this%t2_mapped) then
          !$acc update self(this%t2)
       end if
    end subroutine amps_pull
+
+   subroutine amps_unmap_t2(this)
+      !! t2 off the device (`exit data delete` on the name `init` entered it with); the host array is kept and is current when
+      !! the solve ended with `pull`. A no-op when it is off or not held. What a store-fed (T) does: it reads t2 from the node's
+      !! host store, and the array is the biggest on the device after (vv|P)
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t2) .or. .not. this%t2_mapped) return
+      !$acc exit data delete(this%t2)
+      this%t2_mapped = .false.
+   end subroutine amps_unmap_t2
+
+   subroutine amps_map_t2(this, ok, why)
+      !! The inverse of `unmap_t2`: t2 onto the device from the host copy (`enter data copyin`). Not mapped, `ok` false and `why`
+      !! the reason (the bytes against the free device memory), when it does not fit; a no-op when it is mapped or not held
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      logical, intent(out) :: ok
+      character(len=*), intent(out), optional :: why
+
+      type(error_t) :: fit
+
+      ok = .true.
+      if (present(why)) why = ""
+      if (.not. allocated(this%t2) .or. this%t2_mapped) return
+      ok = device_memory_fits(fit, "trc_rccsd_inter: the amplitudes t2 on the device (o "//to_string(this%no)//", v "// &
+                              to_string(this%nv)//")", 8_int64*size(this%t2, kind=int64))
+      if (.not. ok) then
+         if (present(why)) why = fit%get_message()
+         return
+      end if
+      !$acc enter data copyin(this%t2)
+      this%t2_mapped = .true.
+   end subroutine amps_map_t2
+
+   function amps_t2_check(this, who, status) result(ok)
+      !! True when t2 is on the device; else false with `status` set to a refusal of `who` that names `unmap_t2` (a store-fed (T)
+      !! took it off) and `map_t2`
+      class(trc_rccsd_amps_t), intent(in) :: this
+      character(len=*), intent(in) :: who
+      type(error_t), intent(inout) :: status
+      logical :: ok
+
+      ok = this%t2_mapped
+      if (.not. ok) then
+         call status%set(ERROR_VALIDATION, trim(who)//": t2 is not on the device: a store-fed (T) took it off it (unmap_t2); "// &
+                         "map_t2 puts it back")
+      end if
+   end function amps_t2_check
 
    subroutine inter_init(this, no, nv)
       !! Intermediates on host and device, zeroed; `status` says so when they do not fit on the device (nothing is allocated)

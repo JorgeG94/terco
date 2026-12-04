@@ -31,7 +31,7 @@ program trc_main
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
                        TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO
    use trc_api, only: trc_bind_device, trc_bind_device_env
-   use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
+      use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
                                 xc_is_double_hybrid
    use trc_vib, only: trc_vibrational_analysis
    use trc_thermo, only: trc_thermochemistry
@@ -1321,7 +1321,8 @@ program trc_main
    st = trc_create(r%h)
    ! Every rank must make this call, with the same handle, before trc_run_scf
    ! -- trc_set_comm's own contract. One rank keeps today's path exactly:
-   ! the context's fcomm defaults to -1 and is never touched.
+   ! the context's fcomm defaults to -1 and is never touched (run_cc_execute hands one process a communicator for
+   ! the store-fed (T) alone).
    if (r%nranks > 1) call run_api(r, trc_set_comm(r%h, int(r%wcomm%fortran_handle(), c_int)))
    ! The SCF driver's own per-iteration table, basis/lindep/pcm lines and
    ! timing report (trc_scf_settings%verbose, "talk" in src/scf) are all

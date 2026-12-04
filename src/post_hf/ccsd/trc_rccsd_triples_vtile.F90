@@ -420,6 +420,7 @@ contains
          end if
          if (.not. ints%vv_check("trc_rccsd_triples_vtile", this%status)) return
       end if
+      if (.not. ints%oo_check("trc_rccsd_triples_vtile", this%status)) return
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, &
                               "trc_rccsd_triples_vtile: no occupied or no virtual orbitals: there are no triples")
@@ -630,6 +631,7 @@ contains
       e_t = 0.0_dp
       if (present(stats)) stats = trc_rccsd_triples_vtile_stats_t()
       if (present(opts)) o = opts
+      if (.not. amps%t2_check("trc_rccsd_triples_vtile", status)) return
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -669,6 +671,7 @@ contains
       integer :: it, c0, c1, i, j, k, nt, ndone
 
       e_t = 0.0_dp
+      if (.not. amps%t2_check("trc_rccsd_triples_vtile", status)) return
       why = inputs_refusal(ints, amps, ts)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_vtile: "//why)

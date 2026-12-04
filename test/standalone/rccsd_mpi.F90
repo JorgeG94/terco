@@ -205,9 +205,9 @@ contains
 
       type(trc_rccsd_state_t) :: state
       type(error_t) :: status
-      type(trc_rccsd_triples_options_t) :: store_opts
-      logical :: uniform, store_good
-      real(dp) :: gap, e_total, e_gap, e_first
+      type(trc_rccsd_triples_options_t) :: store_opts, deal_opts
+      logical :: uniform, deal_good, store_good, off_good, back_good, again_good, start_good
+      real(dp) :: gap, e_total, e_gap, e_first, e_second, e_cc
       integer(int64) :: store_before
       integer :: rank
 
@@ -259,6 +259,17 @@ contains
       ! the occupied-driven (T) fed from the store, over the ranks (each reads its own node's window): the same E(T) as the
       ! resident arrays give, with the smallest staged blocks (one orbital) so that the block triples are many
       if (topts%use_device .and. topts%device_routine == RCCSD_TRIPLES_DEVICE_IJK) then
+         ! the pairs are dealt in blocks of the smallest block any rank's slice cache allows: rank 0 holds 8 slices (blocks of
+         ! two orbitals), the others 12. A rank that dealt by its own block would lose or double triples
+         deal_opts = topts
+         deal_opts%device%slice_bytes = int(merge(8, 12, rank == 0), int64)*8_int64*state%ints%nv**2* &
+                                        (state%ints%nv + state%ints%no)
+         call rccsd_triples_finish(state, status, deal_opts)
+         deal_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                               abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"ijk (T), the ranks' slice caches differ (rank 0: 8 slices, the others 12): "// &
+            "E(T) equals the resident run's: ", deal_good
+         good = good .and. deal_good
          store_opts%device%store_fed = .true.
          store_opts%device%stage_bytes = 1_int64
          call rccsd_triples_finish(state, status, store_opts)
@@ -268,6 +279,30 @@ contains
          if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"store-fed ijk (T), t2 and (ov|ov) read from the store: E(T) "// &
             "equals the resident run's: ", store_good
          good = good .and. store_good
+         ! RESIDENCY over the ranks. The store-fed (T) took t2 and the four integral blocks off the device on every rank; a
+         ! resident (T) on that state maps them back (agreed over the ranks) and gives the same E(T); the store-fed one again takes
+         ! them off; a second solve on the state from its own amplitudes (`use_start`) maps t2 back before it iterates and
+         ! reaches the same energy; `release` then has nothing left to delete twice. On a host build the unmap and map are
+         ! inert: this proves the flags, the agreements and the order of the calls, and the device build proves the rest
+         off_good = all_ranks(comm, .not. status%has_error() .and. .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped)
+         e_second = state%result%e_t
+         store_opts%device%store_fed = .false.
+         call rccsd_triples_finish(state, status, store_opts)
+         back_good = all_ranks(comm, .not. status%has_error() .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
+                               abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+         store_opts%device%store_fed = .true.
+         call rccsd_triples_finish(state, status, store_opts)
+         again_good = all_ranks(comm, .not. status%has_error() .and. .not. state%amps%t2_mapped .and. &
+                                .not. state%ints%oo_mapped .and. abs(state%result%e_t - e_second) <= TOL_TRIPLES_ONE_RANK)
+         e_cc = state%result%e_ccsd
+         state%use_start = .true.
+         call trc_rccsd_solve(bas, aux, pl, cmo, eps, opts, la, state)
+         start_good = all_ranks(comm, .not. state%result%refused .and. state%result%converged .and. state%amps%t2_mapped .and. &
+                                state%ints%oo_mapped .and. abs(state%result%e_ccsd - e_cc) <= opts%conv_energy)
+         if (rank == 0) print "(a,4l2,a,es9.2)", "rccsd_mpi: "//label//"t2 and the integral blocks off the device after the "// &
+            "store-fed (T), back for a resident one, off again, back for a second solve from them: ", off_good, back_good, &
+            again_good, start_good, "  |E_CCSD - first| ", abs(state%result%e_ccsd - e_cc)
+         good = good .and. off_good .and. back_good .and. again_good .and. start_good
       end if
       call state%release()
    end subroutine run_over_ranks

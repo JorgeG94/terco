@@ -6,8 +6,9 @@ submodule (trc_run) trc_run_cc
    !! rank the same result); the report and the JSON come from rank 0 as for the
    !! rest of the CLI.
    use pic_strings, only: to_string
+   use trc_rccsd_stream, only: rccsd_stream_tstore_from_env
    use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_set_rccsd_vv_stream, &
-                       trc_set_rccsd_vv_shared, trc_run_rccsd, &
+                       trc_set_rccsd_vv_shared, trc_run_rccsd, trc_set_comm, &
                        trc_rccsd_energy, trc_rccsd_dimensions, trc_energy, TRC_ERR_NOCONV
    implicit none
 
@@ -276,8 +277,18 @@ contains
       !! converged CCSD is kept the same way (`r%cc_t_failed`): the CCSD energies are still a result.
       type(run_t), intent(inout) :: r
       integer(c_int) :: status, rc, flag_converged, flag_triples
+      integer :: tstore_mode
+      character(len=200) :: tstore_text
+      logical :: lend_comm
 
+      ! The store-fed (T) is collective and takes only the communicator the run was given (a world made inside
+      ! the library is a collective duplicate), so one process hands it its own for this call alone: a context
+      ! that keeps a communicator sends every later run (Hessian, response, gradients) down its collective path.
+      call rccsd_stream_tstore_from_env(tstore_mode, tstore_text)
+      lend_comm = r%nranks == 1 .and. r%cc_triples .and. tstore_mode == 1
+      if (lend_comm) call run_api(r, trc_set_comm(r%h, int(r%wcomm%fortran_handle(), c_int)))
       status = trc_run_rccsd(r%h)
+      if (lend_comm) call run_api(r, trc_set_comm(r%h, -1_c_int))
       call keep_message(r)
       flag_converged = 0
       flag_triples = 0

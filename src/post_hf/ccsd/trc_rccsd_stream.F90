@@ -19,13 +19,16 @@ module trc_rccsd_stream
    private
 
    public :: rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, rccsd_stream_describe
-   public :: rccsd_stream_shared_from_env, rccsd_stream_describe_store
-   public :: RCCSD_STREAM_ENV, RCCSD_SHARED_ENV
+   public :: rccsd_stream_shared_from_env, rccsd_stream_describe_store, rccsd_stream_tstore_from_env
+   public :: RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, RCCSD_TSTORE_ENV
    public :: trc_rccsd_stream_t
 
    character(len=*), parameter :: RCCSD_STREAM_ENV = "TERCO_RCCSD_VV_STREAM"
    character(len=*), parameter :: RCCSD_SHARED_ENV = "TERCO_RCCSD_VV_SHARED"
    !! the same words as the stream's, for the one host copy per node (`opts%vv_shared`, trc_rccsd_vvstore)
+   character(len=*), parameter :: RCCSD_TSTORE_ENV = "TERCO_RCCSD_T_STORE"
+   !! the same words again: on makes the occupied-driven (T) read t2 from the node's amplitude store (trc_rccsd_t2store); auto and
+   !! unset are off
    real(dp), parameter :: STREAM_FREE_FRACTION = 0.25_dp
 
    type :: trc_rccsd_stream_t
@@ -87,6 +90,15 @@ contains
 
       call read_mode_env(RCCSD_SHARED_ENV, mode, message)
    end subroutine rccsd_stream_shared_from_env
+
+   subroutine rccsd_stream_tstore_from_env(mode, message)
+      !! As `rccsd_stream_from_env` for TERCO_RCCSD_T_STORE: 1 asks for the store-fed occupied-driven (T), 0 and -1 (unset, auto,
+      !! off) do not
+      integer, intent(out) :: mode
+      character(len=*), intent(out) :: message
+
+      call read_mode_env(RCCSD_TSTORE_ENV, mode, message)
+   end subroutine rccsd_stream_tstore_from_env
 
    subroutine read_mode_env(name, mode, message)
       !! The mode the environment variable `name` asks for: on (1), off (-1) or auto (0, also when it is unset or empty);

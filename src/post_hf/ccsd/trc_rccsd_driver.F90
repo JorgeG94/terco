@@ -317,6 +317,8 @@ module trc_rccsd_driver
       !! over several ranks: the slab form ran, so the ladder ranges are those of trc_rccsd_share with `rows` (`log_ranks` prints
       !! the table that was run); false after a one-rank run and where the slab form was refused
       logical :: use_start = .false.   !! start from `amps`, sized and filled on the host by the caller; the run clears it
+      logical :: t2_fresh = .false.
+      !! the run copied the starting t2 to the device (`restore_start_t2`) after the caller filled it: `stages_setup` sends t1 only
    contains
       procedure :: release => state_release
    end type trc_rccsd_state_t
@@ -424,6 +426,10 @@ contains
       state%result = trc_rccsd_result_t()
       call state%ints%release()
       if (.not. use_start) call state%amps%release()
+      ! The caller's t2 back on the device (a store-fed (T) took it off) BEFORE any plan reads the free memory: the stream
+      ! decision, the integral build and the update's buffers all count it as taken. A refusal joins the agreed one below.
+      state%t2_fresh = .false.
+      if (use_start) call restore_start_t2(state)
       call total%start()
       if (multi) then
          call state%steps%init("rccsd", RCCSD_MULTI_STEP_NAME, bytes_steps=[RCCSD_ST_BCAST, RCCSD_ST_REDUCE])
@@ -457,7 +463,7 @@ contains
          call agree_refusal(opts%comm, state%result)
          agreed = state%result%refused
       else
-         call stream_decide(b, aux, local, state%result)
+         if (.not. state%result%refused) call stream_decide(b, aux, local, state%result)
          if (.not. state%result%refused) call shared_decide(local, multi, state%result)
          if (.not. state%result%refused) call build_integrals(b, aux, pl, cmo, eps, local, la, state)
       end if
@@ -756,6 +762,20 @@ contains
          if (state%amps%status%has_error()) call refuse(state%result, state%amps%status%get_message())
       end if
    end subroutine follower_amps
+
+   subroutine restore_start_t2(state)
+      !! The caller's own starting t2 goes back on the device when a store-fed (T) took it off (`amps%unmap_t2`): the iterations
+      !! read it there. A refusal (it does not fit) is in `state%result`; a no-op when it is mapped
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      character(len=MESSAGE_LEN) :: why
+      logical :: ok, was_mapped
+
+      was_mapped = state%amps%t2_mapped
+      call state%amps%map_t2(ok, why)
+      if (.not. ok) call refuse(state%result, trim(why))
+      state%t2_fresh = ok .and. .not. was_mapped .and. allocated(state%amps%t2)
+   end subroutine restore_start_t2
 
    subroutine share_outcome(comm, rank, state, use_start)
       !! Collective. Rank 0's `state%result` and amplitudes to every rank (module header, RANKS), and every rank's
@@ -1116,7 +1136,13 @@ contains
             call global_logger%info("  rccsd: the starting t2 is not symmetric under (i,a) <-> (j,b); the ladder "// &
                                     "takes its general path")
          end if
-         call state%amps%push()
+         ! t2 was copied in at the start of the run when it had been taken off the device (`restore_start_t2`)
+         if (state%t2_fresh) then
+            call state%amps%push_t1()
+         else
+            call state%amps%push()
+         end if
+         state%t2_fresh = .false.
       else
          call state%amps%init(no, nv)
          if (state%amps%status%has_error()) then
