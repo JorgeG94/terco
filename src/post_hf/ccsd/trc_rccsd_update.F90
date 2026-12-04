@@ -276,15 +276,12 @@ module trc_rccsd_update
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
    use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
-                                rccsd_ledger_refusal_advice
+                                rccsd_ledger_refusal_advice, TILE_FREE_FRACTION
    use pic_logger, only: global_logger
    implicit none
    private
 
    character(len=*), parameter :: STALE_MSG = "trc_rccsd_update: the integrals were rebuilt after init; re-init"
-   real(dp), parameter :: TILE_FREE_FRACTION = 0.8_dp
-   !! the part of the device memory the other ledger items leave that the owned ladder's tile arrays may take
-   !! (`rccsd_update_tile_cap`); the rest stays free for what the ledger does not itemise
    integer, parameter :: NDONOR = 9
    !! the arrays that can be lent while idle (`donor_sizes`)
 

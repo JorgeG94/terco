@@ -83,7 +83,12 @@ module trc_rccsd_ledger
       logical :: ok = .false.           !! false when the virtuals cannot be split over that many ranks (nothing else is set)
    end type trc_rccsd_ledger_t
 
-   public :: rccsd_ledger_slab, rccsd_ledger_refusal_advice
+   public :: rccsd_ledger_slab, rccsd_ledger_refusal_advice, rccsd_ledger_fits, TILE_FREE_FRACTION
+
+   real(dp), parameter :: TILE_FREE_FRACTION = 0.8_dp
+   !! the part of the free device memory the other items leave that the owned ladder's tile arrays may take (the cap the ranks
+   !! agree on, `rccsd_update_tile_cap`); the rest stays free for what no ledger item holds (cuBLAS workspaces, the staging of a
+   !! CUDA-aware transfer, the transient of the partial sums, batched-GEMM pointer arrays)
 
 contains
 
@@ -200,15 +205,15 @@ contains
    function rccsd_ledger_refusal_advice(spec, free_bytes) result(text)
       !! What to tell a rank whose ledger (`spec`) does not fit `free_bytes`: its three largest items, which of them do not
       !! shrink with the rank count, and advice that is true for them. The least rank count that fits is searched with the
-      !! owned ladder's tile cut to one row (the plan cuts it to the memory that is left), over ranks 0 and N - 1 of N (the
-      !! widest slab and the last), up to the virtuals.
+      !! owned ladder's tile cut to one row (the plan cuts it to the memory that is left), with the `early` items of each
+      !! candidate count (`rccsd_ledger_fits`), up to the virtuals.
       type(trc_rccsd_ledger_spec_t), intent(in) :: spec
       integer(int64), intent(in) :: free_bytes
       character(len=:), allocatable :: text
 
       type(trc_rccsd_ledger_t) :: led, floor_led
       type(trc_rccsd_ledger_spec_t) :: sp
-      integer(int64) :: fixed_sum, worst
+      integer(int64) :: fixed_sum, gross
       integer(int64) :: best(3)
       integer :: top(3)
       integer :: k, j, n
@@ -248,28 +253,18 @@ contains
       do k = 1, floor_led%n
          if (floor_led%items(k)%fixed .and. .not. floor_led%items(k)%early) fixed_sum = fixed_sum + floor_led%items(k)%bytes
       end do
-      if (fixed_sum >= free_bytes) then
+      if (fixed_sum >= free_bytes + led%early) then
          text = text//" The items that do not shrink with the ranks (o^3 v and o v naux arrays, o^4 arrays, one row of"// &
                 " the ladder tile) need "//to_string(real(fixed_sum, dp)/1.0e9_dp, "f0.3")//" GB on every rank, as much as"// &
                 " is free or more: no number of ranks fits, a device with more memory is needed."
          return
       end if
       found = .false.
+      gross = free_bytes + led%early
       do n = spec%nranks + 1, spec%nv
-         worst = 0
-         do k = 0, 1
-            sp = spec
-            sp%ladder%c_tile = 1
-            sp%nranks = n
-            sp%rank = merge(0, n - 1, k == 0)
-            call rccsd_ledger_slab(sp, floor_led)
-            if (.not. floor_led%ok) then
-               worst = huge(0_int64)
-               exit
-            end if
-            worst = max(worst, floor_led%total + floor_led%late)
-         end do
-         if (worst <= free_bytes) then
+         sp = spec
+         sp%nranks = n
+         if (rccsd_ledger_fits(sp, gross)) then
             found = .true.
             exit
          end if
@@ -282,5 +277,54 @@ contains
                 to_string(real(fixed_sum, dp)/1.0e9_dp, "f0.3")//" GB): a device with more memory is needed."
       end if
    end function rccsd_ledger_refusal_advice
+
+   function rccsd_ledger_fits(spec, gross_bytes) result(fits)
+      !! True when the slab route fits `spec%nranks` ranks in `gross_bytes` of device memory counted BEFORE the integral slabs
+      !! (the `early` items, which shrink with the ranks, are part of what is tested: a caller that measured the free memory
+      !! after its own build adds its `early` back). The ladder's tile is one row (the plan cuts the tile to what is left), and
+      !! the one row must be within TILE_FREE_FRACTION of what the other items leave, as the agreed cap offers it. Tested on the
+      !! ranks the layout makes the largest: the first, the last, and the ones with the most columns, the largest slab and
+      !! the longest segment of the DIIS history (the widest slab decides, not the ends)
+      type(trc_rccsd_ledger_spec_t), intent(in) :: spec
+      integer(int64), intent(in) :: gross_bytes
+      logical :: fits
+
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_ledger_spec_t) :: sp
+      type(trc_rccsd_ledger_t) :: fl
+      type(trc_rccsd_dslab_t) :: sl, sl_best
+      integer :: cand(5), k, r, best_c, best_s, best_d
+      integer(int64) :: rem
+
+      fits = .false.
+      call lay%init(spec%no, spec%nv, spec%nranks, fits)
+      if (.not. fits) return
+      fits = .false.
+      best_c = 0
+      best_s = 0
+      best_d = 0
+      sl_best = lay%dslab(0)
+      do r = 1, spec%nranks - 1
+         sl = lay%dslab(r)
+         if (sl%ncol > sl_best%ncol) then
+            best_c = r
+            sl_best = sl
+         end if
+         if (lay%slab_elems(r) > lay%slab_elems(best_s)) best_s = r
+         if (lay%diis_len(r) > lay%diis_len(best_d)) best_d = r
+      end do
+      cand = [0, spec%nranks - 1, best_c, best_s, best_d]
+      do k = 1, size(cand)
+         sp = spec
+         sp%ladder%c_tile = 1
+         sp%rank = cand(k)
+         call rccsd_ledger_slab(sp, fl)
+         if (.not. fl%ok) return
+         rem = gross_bytes - (fl%total - fl%tile_bytes + fl%late + fl%early)
+         if (rem <= 0) return
+         if (real(fl%tile_bytes, dp) > TILE_FREE_FRACTION*real(rem, dp)) return
+      end do
+      fits = .true.
+   end function rccsd_ledger_fits
 
 end module trc_rccsd_ledger

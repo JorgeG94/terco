@@ -41,7 +41,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_report, TILE_FREE_FRACTION
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF, rccsd_ladder_owned_plan
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
-                                rccsd_ledger_refusal_advice, RCCSD_LEDGER_MAX
+                                rccsd_ledger_refusal_advice, rccsd_ledger_fits, RCCSD_LEDGER_MAX
    use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
@@ -173,6 +173,7 @@ contains
       type(trc_rccsd_layout_t) :: lay
       character(len=:), allocatable :: text
       integer :: n
+      integer(int64) :: gross
       logical :: lay_ok
 
       spec = trc_rccsd_ledger_spec_t(no=130, nv=858, naux=4431, nranks=64, rank=0, ints_own=.true.)
@@ -189,10 +190,11 @@ contains
                  == led%total, "the reserve is not in the total the update holds")
       if (allocated(error)) return
       ! the items that do not shrink (n1 and n1p at their floor, the ladder's tile row and panel row, o^4) are 4.7 GB at these
-      ! sizes since the o^3 v and o v naux arrays are own columns: 4 GB free is below them
-      text = rccsd_ledger_refusal_advice(spec, 4_int64*1000000000_int64)
+      ! sizes since the o^3 v and o v naux arrays are own columns; with the integral slabs of the refusing rank added back (3.5 GB, they
+      ! shrink with the ranks) 1 GB free is below them
+      text = rccsd_ledger_refusal_advice(spec, 1_int64*1000000000_int64)
       call check(error, index(text, "does not shrink with the ranks") > 0 .and. index(text, "no number of ranks fits") > 0, &
-                 "4 GB free: the fixed items alone are too big: "//text)
+                 "1 GB free: the fixed items alone are too big: "//text)
       if (allocated(error)) return
       text = rccsd_ledger_refusal_advice(spec, 20_int64*1000000000_int64)
       call check(error, index(text, "Use at least ") > 0, "20 GB free: a rank count is named: "//text)
@@ -204,6 +206,18 @@ contains
       call rccsd_ledger_slab(spec, led)
       call check(error, led%ok .and. led%total + led%late <= 20_int64*1000000000_int64 .and. n > 64, &
                  "the named count "//to_string(n)//" fits with a one-row tile")
+      if (allocated(error)) return
+      ! the advised count fits by the ledger, counted as the search counts it (the early items of that count added to what the
+      ! refusing rank measured, the one-row tile within the agreed fraction), and one fewer does not
+      spec%nranks = 64
+      spec%ladder%c_tile = 0
+      call rccsd_ledger_slab(spec, led)
+      gross = 20_int64*1000000000_int64 + led%early
+      spec%nranks = n
+      call check(error, rccsd_ledger_fits(spec, gross), "the advised count "//to_string(n)//" fits")
+      if (allocated(error)) return
+      spec%nranks = n - 1
+      call check(error, .not. rccsd_ledger_fits(spec, gross), "one rank fewer ("//to_string(n - 1)//") does not fit")
    end subroutine test_refusal_advice
 
    subroutine test_own_ints_ledger(error)
