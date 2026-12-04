@@ -262,7 +262,8 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       real(dp), allocatable :: ps(:), pd(:), t20(:, :, :, :)
-      integer :: ik, k, r, bl, no, nv
+      integer :: ik, k, r, bl, no, nv, nzero
+      integer, allocatable :: ranks(:)
       logical :: ok, same_tau
 
       call ensure_computed()
@@ -278,14 +279,19 @@ contains
       call rccsd_inter_energy_part(amps, sref)
       t20 = amps%t2
       allocate (ps(no*nv), pd(no*nv))
+      ! more ranks than 2 v leave ranks with NO columns: their zero-size t2own, tau and lov go through every kernel (the only
+      ! configuration in which an assumed-size dummy's one-column implicit data range runs past the allocation on a device)
+      ranks = [KS, 2*nv + 3]
+      nzero = 0
       same_tau = .true.
-      do ik = 1, size(KS)
-         k = KS(ik)
+      do ik = 1, size(ranks)
+         k = ranks(ik)
          call lay%init(no, nv, k, ok)
          ps = 0.0_dp
          pd = 0.0_dp
          do r = 0, k - 1
             sl = lay%dslab(r)
+            if (sl%ncol == 0) nzero = nzero + 1
             call part%init(no, nv, ncols=sl%ncol)
             call spart%init(ints, slab=sl, lean=r > 0)
             call amps%own_init(sl%ncol, ok)
@@ -318,6 +324,8 @@ contains
       call ref%release()
       call amps%release()
       call ints%release()
+      call check(error, nzero > 0, "ranks without columns were run through the own-column kernels")
+      if (allocated(error)) return
    end subroutine test_own_t2
 
    subroutine test_woooo_partials(error)

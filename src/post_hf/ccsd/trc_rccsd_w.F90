@@ -1077,9 +1077,11 @@ contains
          end if
          if (allocated(amps%t2own)) then
             ! the slab route: t2 is read in the rank's own columns only, which `t2own` holds
-            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, amps%t1, amps%t2own, wk%p2)
+            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .true., ring, d0, nb, size(amps%t2own, 4), &
+                                    amps%t1, amps%t2own, wk%p2)
          else
-            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, amps%t1, amps%t2, wk%p2)
+            call kernel_pack_b_rows(no, nv, na, sl%first1, sl%count1, sl%first2, .false., ring, d0, nb, size(amps%t2, 4), &
+                                    amps%t1, amps%t2, wk%p2)
          end if
          beta = merge(0.0_dp, 1.0_dp, d0 == 1)
          call la%gemm("N", "N", nov, no*na, no*nb, 1.0_dp, wk%p1, nov, wk%p2, no*nb, beta, wk%r, nov)
@@ -1147,12 +1149,12 @@ contains
       end do
    end subroutine kernel_pack_a2_rows
 
-   subroutine kernel_pack_b_rows(no, nv, na, f1, c1, f2, own, ring, d0, nb, t1, t2, b)
+   subroutine kernel_pack_b_rows(no, nv, na, f1, c1, f2, own, ring, d0, nb, nt, t1, t2, b)
       !! b(l,dd,i,al) = [t2(i,l,a,d)] - 1/2 t2(i,l,d,a) - t1(i,d) t1(l,a), the first term for `ring` only (b1; else b3). With
-      !! `own` t2 holds the slab's columns (its last index is al)
-      integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb
+      !! `own` t2 holds the slab's columns (its last index is al). `nt`: t2's last extent
+      integer, intent(in) :: no, nv, na, f1, c1, f2, d0, nb, nt
       logical, intent(in) :: own, ring
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt)
       real(dp), intent(out) :: b(no*nb*no*na)
       integer :: t
 

@@ -589,7 +589,7 @@ contains
       !! (ncol o) x (o v) product of the rows (b,i), r((i-1) ncol + bl, (a-1)o+j)
       integer, intent(in) :: no, nv, ncol, which
       real(dp), intent(in) :: factor
-      real(dp), intent(in) :: r(*)
+      real(dp), intent(in) :: r(no*nv*no*ncol)
       real(dp), intent(inout) :: c(no*no*nv*ncol)
       integer :: t
 

@@ -870,11 +870,11 @@ contains
             if (s%ncol > 0) then
                ! the own columns when the slab route holds them (`t2own`); a whole t2 is read at the slab's global columns
                if (allocated(amps%t2own)) then
-                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .true., amps%t1, amps%t2own, &
-                                      inter%tau)
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .true., &
+                                      size(amps%t2own, 4), amps%t1, amps%t2own, inter%tau)
                else
-                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .false., amps%t1, amps%t2, &
-                                      inter%tau)
+                  call kernel_tau_own(ints%no, ints%nv, s%ncol, s%first1, s%count1, s%first2, .false., &
+                                      size(amps%t2, 4), amps%t1, amps%t2, inter%tau)
                end if
             end if
          end associate
@@ -912,7 +912,8 @@ contains
             call kernel_zero(no*no, inter%foo)
             return
          end if
-         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, inter%tau, scr%pack1)
+         call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
+                               scr%pack1)
          call la%gemm("N", "T", no, no, nv*no*s%ncol, 1.0_dp, scr%lov, no, scr%pack1, no, 0.0_dp, inter%foo, no)
       end associate
    end subroutine foo_run
@@ -945,7 +946,8 @@ contains
             call kernel_zero(nv*nv, inter%fvv)
             return
          end if
-         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, inter%tau, scr%pack1)
+         call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
+                               scr%pack1)
          call la%gemm("T", "N", nv, nv, no*no*s%ncol, -1.0_dp, scr%pack1, no*no*s%ncol, scr%lq, no*no*s%ncol, 0.0_dp, &
                       inter%fvv, nv)
       end associate
@@ -1300,11 +1302,11 @@ contains
       end if
       if (allocated(amps%t2own)) then
          ! the slab route: the energy reads the rank's own columns only
-         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .true., scr%lov, &
-                            amps%t1, amps%t2own, scr%part_s, scr%part_d)
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .true., &
+                            size(amps%t2own, 4), scr%lov, amps%t1, amps%t2own, scr%part_s, scr%part_d)
       else
-         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .false., scr%lov, &
-                            amps%t1, amps%t2, scr%part_s, scr%part_d)
+         call kernel_energy(scr%no, scr%nv, scr%slab%ncol, scr%slab%first1, scr%slab%count1, scr%slab%first2, .false., &
+                            size(amps%t2, 4), scr%lov, amps%t1, amps%t2, scr%part_s, scr%part_d)
       end if
       !$acc update self(scr%part_s, scr%part_d)
    end subroutine rccsd_inter_energy_part
@@ -1461,12 +1463,12 @@ contains
       end do
    end subroutine kernel_tau
 
-   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, own, t1, t2, tau)
+   subroutine kernel_tau_own(no, nv, ncol, f1, c1, f2, own, nt, t1, t2, tau)
       !! tau(i,j,a,bl) = t2(i,j,a,b) + t1(i,a) t1(j,b), b the virtual of the slab's column bl; with `own` t2 holds the slab's
-      !! columns (t2(i,j,a,bl)), else every column
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      !! columns (t2(i,j,a,bl)), else every column. `nt`: t2's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt)
       real(dp), intent(out) :: tau(no*no*nv*ncol)
       integer :: t
 
@@ -1475,11 +1477,11 @@ contains
       end do
    end subroutine kernel_tau_own
 
-   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, own, tau, taup)
+   subroutine kernel_pack_taup(no, nv, ncol, f1, c1, f2, own, nt, tau, taup)
       !! taup(i,c,l,dl) = tau(i,l,c,d), d the virtual of the slab's column dl (tau(i,l,c,dl) with `own`: the slab's columns alone)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: tau(no, no, nv, *)
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taup(no*nv*no*ncol)
       integer :: t
 
@@ -1488,11 +1490,11 @@ contains
       end do
    end subroutine kernel_pack_taup
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own, tau, taur)
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own, nt, tau, taur)
       !! taur(k,l,dl,a) = tau(k,l,a,d), d the virtual of the slab's column dl (tau(k,l,a,dl) with `own`: the slab's columns alone)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: tau(no, no, nv, *)
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taur(no*no*ncol*nv)
       integer :: t
 
@@ -1549,12 +1551,12 @@ contains
       end do
    end subroutine kernel_pack_kpa
 
-   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, own, lov, t1, t2, part_s, part_d)
+   subroutine kernel_energy(no, nv, ncol, f1, c1, f2, own, nt, lov, t1, t2, part_s, part_d)
       !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own. With `own` t2 holds the slab's
-      !! columns
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      !! columns. `nt`: t2's last extent (ncol with `own`, else nv)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, *)
+      real(dp), intent(in) :: lov(no, nv, no, ncol), t1(no, nv), t2(no, no, nv, nt)
       real(dp), intent(out) :: part_s(no*nv), part_d(no*nv)
       integer :: t
 

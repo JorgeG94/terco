@@ -2236,11 +2236,13 @@ contains
       call kernel_zero(ints%no*ints%nv, t1n)
       if (sl%ncol <= 0) return
       if (allocated(amps%t2own)) then
-         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., amps%t1, amps%t2own, &
-                                  inter%fvv, inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., &
+                                  size(amps%t2own, 4), amps%t1, amps%t2own, inter%fvv, inter%foo, inter%fov, ints%ovov, &
+                                  ints%oovv, t1n)
       else
-         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., amps%t1, amps%t2, &
-                                  inter%fvv, inter%foo, inter%fov, ints%ovov, ints%oovv, t1n)
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., &
+                                  size(amps%t2, 4), amps%t1, amps%t2, inter%fvv, inter%foo, inter%fov, ints%ovov, &
+                                  ints%oovv, t1n)
       end if
    end subroutine rccsd_update_t1_small_own
 
@@ -2302,7 +2304,7 @@ contains
          ! C(i,a) += sum_(c',P) Y(i,(c',P)) b_vv(a,(c',P)). The ranks' sums are the same two terms, and the second GEMM is
          ! v / ncol times smaller than with the whole b_vv
          call kernel_pack_ycomb_rows(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, this%inter%own, &
-                                     this%inter%tau, this%scr%pack1)
+                                     size(this%inter%tau, 4), this%inter%tau, this%scr%pack1)
          call la%gemm("N", "N", no*ncol, naux, nov, 1.0_dp, this%scr%pack1, no*ncol, ints%b_ov, nov, 0.0_dp, this%scr%n1p, &
                       no*ncol)
          call la%gemm("N", "T", no, nv, ncol*naux, 1.0_dp, this%scr%n1p, no, this%vv_rows, nv, 1.0_dp, t1new, no)
@@ -2316,7 +2318,7 @@ contains
          call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, t1new, no)
       end if
       call kernel_pack_taur(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, allocated(this%vv_rows), &
-                            this%inter%own, this%inter%tau, this%scr%pack1)
+                            this%inter%own, size(this%inter%tau, 4), this%inter%tau, this%scr%pack1)
       do k = 1, nrun
          call la%gemm("T", "N", no, vcount(k), no*no*nv, -1.0_dp, this%lamp, no*no*nv, &
                       this%scr%pack1(1 + no*no*nv*col0(k)), no*no*nv, 1.0_dp, t1new(1 + no*(vfirst(k) - 1)), no)
@@ -2430,7 +2432,7 @@ contains
       call la%gemm("N", "N", nov, naux, nov, 1.0_dp, this%ws%b1, nov, ints%b_ov, nov, 0.0_dp, this%scr%n1p, nov)
       call la%gemm("N", "T", no, nv, nv*naux, 1.0_dp, this%scr%n1p, no, ints%b_vv, nv, 1.0_dp, newamps%t1, no)
       ! - lam(k,i,l,c) tau(k,l,a,c)
-      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., .false., this%inter%tau, this%ws%b2)
+      call kernel_pack_taur(no, nv, nv, 1, nv, nv + 1, .false., .false., size(this%inter%tau, 4), this%inter%tau, this%ws%b2)
       call la%gemm("T", "N", no, nv, no*no*nv, -1.0_dp, this%lamp, no*no*nv, this%ws%b2, no*no*nv, 1.0_dp, &
                    newamps%t1, no)
       call kernel_denominator_t1(no, nv, ints%eps_o, ints%eps_v, newamps%t1)
@@ -2592,13 +2594,13 @@ contains
       end do
    end subroutine kernel_t1_small
 
-   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
+   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, nt, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
       !! t1n(i,a) of `kernel_t1_small` for the virtuals a of the slab's columns (f1, c1, f2: its first block's first virtual and
       !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column)).
-      !! With `own` t2 holds the slab's columns only
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      !! With `own` t2 holds the slab's columns only. `nt`: t2's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *), fvv(nv, nv), foo(no, no), fov(no, nv)
+      real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt), fvv(nv, nv), foo(no, no), fov(no, nv)
       real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
       real(dp), intent(inout) :: t1n(no*nv)
       integer :: t
@@ -2622,13 +2624,13 @@ contains
       end do
    end subroutine kernel_pack_ycomb
 
-   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, own, tau, y)
+   subroutine kernel_pack_ycomb_rows(no, nv, ncol, f1, c1, f2, own, nt, tau, y)
       !! y(i,cl,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c), c the virtual of the slab's column cl (f1, c1, f2: its first block's
       !! first virtual and width, its second block's first virtual), d every virtual. `own`: tau holds the slab's columns alone,
-      !! the column of c is cl (the slab form)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      !! the column of c is cl (the slab form). `nt`: tau's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own
-      real(dp), intent(in) :: tau(no, no, nv, *)
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: y(no*ncol*no*nv)
       integer :: t
 
@@ -2637,12 +2639,12 @@ contains
       end do
    end subroutine kernel_pack_ycomb_rows
 
-   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, own, tau, taur)
+   subroutine kernel_pack_taur(no, nv, ncol, f1, c1, f2, own_slab, own, nt, tau, taur)
       !! taur(k,l,c,al) = tau(k,l,a,c), a the virtual of the slab's column al. `own_slab` (tau has the pair symmetry: the slab
-      !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
+      !! form) reads it as tau(l,k,c,a), a column of the LAST index, the slab's own; else as written. `nt`: tau's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
       logical, intent(in) :: own_slab, own
-      real(dp), intent(in) :: tau(no, no, nv, *)
+      real(dp), intent(in) :: tau(no, no, nv, nt)
       real(dp), intent(out) :: taur(no*no*nv*ncol)
       integer :: t
 

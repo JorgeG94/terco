@@ -2676,7 +2676,7 @@ contains
       !! block's, then the second's): `kernel_pack_ovov` over those d only
       integer, intent(in) :: no, nv, ncol, first1, count1, first2
       real(dp), intent(in) :: ovov(no, nv, no, nv)
-      real(dp), intent(out) :: ovovp(*)
+      real(dp), intent(out) :: ovovp(int(no, int64)*no*nv*ncol)
       integer(int64) :: t
 
       do concurrent(t=1:int(no, int64)*no*nv*ncol)
