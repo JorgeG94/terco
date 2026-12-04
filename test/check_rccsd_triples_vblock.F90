@@ -979,7 +979,7 @@ contains
                         uq = q + m*(rolq - 1)
                         x0 = (utiles(role) - 1)*m + 1
                         y0 = (utiles(rolq) - 1)*m + 1
-                        got = ts%vmu((r + no*(up - 1)) + int(3*no*m, int64)*((s + no*(uq - 1)) - 1))
+                        got = ts%vmu((up + nroles*m*(r - 1)) + int(nroles*no*m, int64)*((uq + nroles*m*(s - 1)) - 1))
                         if (p > min(m, nv - x0 + 1) .or. q > min(m, nv - y0 + 1)) then
                            want = 0.0_dp
                         else

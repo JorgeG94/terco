@@ -156,6 +156,7 @@ module trc_rccsd_triples_vblock
    integer, parameter :: CTL_BID = 39        !! ctl(40:66): the slot of Q of an arrangement, by the roles of its three blocks
    integer, parameter :: CTL_ROLE = 66       !! ctl(67:69): the roles of the tiles A, B, C of the unit
    integer, parameter :: CTL_BROLE = 69      !! ctl(70:72): the roles of the blocks I, J, K of the block triple
+   integer, parameter :: CTL_NR = 72         !! ctl(73): the distinct tiles of the unit, the roles of vmu
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
    integer(int64), parameter :: MAX_UNITS = 16777216_int64  !! most units a run accepts: the unit list and vector cost 20 bytes each
    integer(int64), parameter :: PLAN_RESERVE = 2147483648_int64  !! the least device memory left free when the plan is sized from it
@@ -285,7 +286,7 @@ module trc_rccsd_triples_vblock
       !! slot 6 + s = L_r(Tx,Ty)(x,y,K) stored at (y + m_y (x-1)): the slice of the swapped term of U
       real(dp), allocatable :: stg(:)    !! the slice GEMM's output (no m_x, nv m_y)
       real(dp), allocatable :: bv(:)     !! b_ov(r, p in the three tiles; P), (no 3m, naux)
-      real(dp), allocatable :: vmu(:)    !! ovov(r, p, s, q), p, q in the three tiles: (no 3m, no 3m)
+      real(dp), allocatable :: vmu(:)    !! ovov(r, p, s, q), p, q in the roles' tiles: vmu(p' + vd (r-1), q' + vd (s-1)), vd = nroles m, up to (3 m no)^2
       real(dp), allocatable :: q(:)      !! U of the block triple: 3 arrangements x 6 kinds x (m^3 bo^3)
       real(dp), allocatable :: part(:)   !! the energy of each (c, b, occupied triple) row, (m, m, bo^3)
       real(dp), allocatable :: etri(:)   !! the energy of each occupied triple of the block triple
@@ -1081,11 +1082,12 @@ contains
    end subroutine rccsd_triples_vblock_stage_slice
 
    subroutine rccsd_triples_vblock_stage_vmu(ints, ts, la, tiles, nroles)
-      !! vmu(r + no (p'-1), s + no (q'-1)) = ovov(r, p, s, q) = sum_P b_ov(r,p;P) b_ov(s,q;P) for p, q in the tiles of the
+      !! vmu(p' + vd (r-1), q' + vd (s-1)) = ovov(r, p, s, q), vd = nroles m, = sum_P b_ov(r,p;P) b_ov(s,q;P) for p, q in the tiles of the
       !! first `nroles` roles (default 3) of a unit (p' = the position of p in the roles' tiles of m positions each: a short
       !! tile leaves zeros), as one GEMM of the gathered rows b_ov(r, p; P) with itself: ijk's `fed_vm`, without the whole
-      !! (ov|ov) block on the device. vmu keeps the leading dimension of three roles; the entries of the roles past `nroles` are
-      !! not computed and not read (a unit with two distinct tiles reads two, with one reads one)
+      !! (ov|ov) block on the device. The virtual is the fastest index of both the rows and the columns, so that the lanes of the
+      !! energy kernel (c fastest) read consecutive rows; the matrix is (nroles m no) square, `ctl(CTL_NR + 1)` tells the kernel
+      !! its vd (a unit with two distinct tiles has two roles, with one has one)
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_vblock_scratch_t), intent(inout) :: ts
       type(trc_linalg_t), intent(in) :: la
@@ -1106,7 +1108,7 @@ contains
       call clock%start()
       n3 = nr*ts%no*ts%mtile
       call kernel_gather_bv(ts%no, ts%nv, ts%naux, ts%mtile, nr, ints%b_ov, ts%ctl, ts%bv)
-      call la%gemm("N", "T", n3, n3, ts%naux, 1.0_dp, ts%bv, n3, ts%bv, n3, 0.0_dp, ts%vmu, 3*ts%no*ts%mtile)
+      call la%gemm("N", "T", n3, n3, ts%naux, 1.0_dp, ts%bv, n3, ts%bv, n3, 0.0_dp, ts%vmu, n3)
       call lap(la, clock, ts%seconds_vmu)
       ts%flops_vmu = ts%flops_vmu + 2.0_dp*n3*n3*ts%naux
    end subroutine rccsd_triples_vblock_stage_vmu
@@ -1193,8 +1195,8 @@ contains
    end subroutine kernel_swap_slice
 
    subroutine kernel_gather_bv(no, nv, naux, mtile, nroles, b_ov, ctl, bv)
-      !! bv(r + no (p'-1), P) = b_ov(r + no (x-1), P) for the virtual x at position p' of the first `nroles` tiles, 0 past a
-      !! short tile: packed (no nroles m, naux), the first no nroles m naux doubles of `bv`
+      !! bv(p' + nroles m (r-1), P) = b_ov(r + no (x-1), P) for the virtual x at position p' of the first `nroles` tiles, 0 past a
+      !! short tile: packed (nroles m no, naux), the first no nroles m naux doubles of `bv`
       integer, intent(in) :: no, nv, naux, mtile, nroles
       real(dp), intent(in) :: b_ov(int(no, int64)*nv*naux)
       integer, intent(in) :: ctl(CONTROL_INTS)
@@ -1317,7 +1319,8 @@ contains
    end function swap_item
 
    pure function bv_item(t, no, nv, mtile, nroles, b_ov, ctl) result(v)
-      !! bv(r + no (p'-1), P), position t of (no nroles m, naux): the b_ov row of the virtual at position p' of the tiles
+      !! bv(p' + nroles m (r-1), P), position t of (nroles m no, naux): the b_ov row of the virtual at position p' of the tiles,
+      !! the virtual fastest
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv, mtile, nroles
@@ -1326,7 +1329,7 @@ contains
       real(dp) :: v
       integer :: r, up, p, role, xl
 
-      call split4(t, no, nroles*mtile, 1, r, up, xl, p)
+      call split4(t, nroles*mtile, no, 1, up, r, xl, p)
       role = (up - 1)/mtile + 1
       xl = mod(up - 1, mtile) + 1
       if (xl > ctl(CTL_SZ + role)) then
@@ -1705,6 +1708,7 @@ contains
          end if
       end do
       ctl(CTL_ROLE + 1:CTL_ROLE + 3) = plan%tile_roles
+      ctl(CTL_NR + 1) = nr
    end subroutine plan_unit
 
    subroutine stage_unit(ints, amps, ts, la, unit, plan, store)
@@ -2094,14 +2098,15 @@ contains
       stride = merge(1, merge(mx, mx*my, u2 == 1), u1 == 1)
    end subroutine u_base
 
-   pure function ov_at(vmu, ld, no, r, s, up, uq) result(v)
-      !! ovov(r, p, s, q) from vmu for the virtuals at positions up and uq of the three tiles
+   pure function ov_at(vmu, vd, no, r, s, up, uq) result(v)
+      !! ovov(r, p, s, q) from vmu for the virtuals at positions up and uq of the three tiles: vmu(up + vd (r-1), uq + vd (s-1))
+      !! with vd = nroles m, the virtual fastest, so that the lanes of a warp (c fastest) read consecutive rows
       !$acc routine seq
-      integer, intent(in) :: ld, no, r, s, up, uq
+      integer, intent(in) :: vd, no, r, s, up, uq
       real(dp), intent(in) :: vmu(*)
       real(dp) :: v
 
-      v = vmu((r + no*(up - 1)) + int(ld, int64)*((s + no*(uq - 1)) - 1))
+      v = vmu((up + vd*(r - 1)) + int(vd, int64)*no*((uq + vd*(s - 1)) - 1))
    end function ov_at
 
    pure function row_energy_item(t, no, nv, mtile, qcap, q, vmu, t1, eps_o, eps_v, trip, ctl) result(e)
@@ -2165,7 +2170,7 @@ contains
       tjc = t1(j, c)
       tkb = t1(k, b)
       tkc = t1(k, c)
-      ld = 3*no*mtile
+      ld = ctl(CTL_NR + 1)*mtile
       upb = (rb - 1)*mtile + bl
       upc = (rc - 1)*mtile + cl
       m1bc = ov_at(vmu, ld, no, i, j, upb, upc)
