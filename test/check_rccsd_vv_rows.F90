@@ -6,6 +6,8 @@ module check_rccsd_vv_rows_suite
    !! cc-pVDZ-RIFIT (frozen core 1, o = 4, v = 19) and random amplitudes:
    !!   1 the rows equal the elements of b_vv bit for bit, filled on the device and filled from the host copy
    !!   2 `rccsd_w_wring_rows` with the rows equals it with the whole b_vv (D and Wvovo of every rank) to 1e-13
+   !!   2b the amplitude terms of D and Wvovo (what t2 adds at t1 = 0: L b1 and a2 b3) equal a host loop over the whole (ov|ov)
+   !!     made here from b_ov, to 1e-12: an exchange panel of one batch of d left out, or a sign of it, fails it
    !!   3 the T1 partials (`rccsd_update_t1_partial`, which reads the rows when the update owns them) summed over the ranks equal
    !!     the sum of the whole-b_vv partials to 1e-13
    !!      and, with every column of tau outside the rank's slab (its last index) overwritten by 1e30, the same sums: the
@@ -50,6 +52,7 @@ contains
       testsuite = [ &
                   new_unittest("the rows are the elements of b_vv, bit for bit, from the device and from the host", test_rows), &
                   new_unittest("the rows of D and Wvovo from the rows equal those from the whole b_vv", test_w_rows), &
+                  new_unittest("the amplitude terms of D and Wvovo equal the host formula from the whole (ov|ov)", test_w_exchange), &
                   new_unittest("the T1 partials from the rows sum to those from the whole b_vv", test_t1), &
                   new_unittest("the T1 partials from the rows read only tau's own columns", test_t1_own_slab), &
                   new_unittest("the T1 partials from the rows refuse a tau without the pair symmetry", test_t1_needs_symmetry), &
@@ -242,7 +245,9 @@ contains
             call amps%own_init(na, ok)
             call amps%own_from_host(sl)
             amps%t2 = 1.0e30_dp
-            !$acc update device(amps%t2)
+            ! the stages read b_oo and b_ov, not ooov: poisoned whole for the call
+            own%ooov = 1.0e30_dp
+            !$acc update device(amps%t2, own%ooov)
             call rccsd_ints_keep_rows(own, sl, rows, stat)
             call rccsd_w_wring_rows(own, amps, sl, wk, la, dd, xd, rows)
             refused = refused .or. wk%status%has_error() .or. stat /= 0
@@ -260,7 +265,7 @@ contains
          end do
       end do
       call check(error, .not. refused .and. whole_absent .and. gap_own < TOL, "rows of D and Wvovo with ovov and oovv held "// &
-                 "only as the rank's columns (no whole o^2 v^2 array; t2 poisoned outside the own columns) against the whole "// &
+                 "only as the rank's columns (no whole o^2 v^2 array; t2 and ooov poisoned) against the whole "// &
                  "form: "//to_string(gap_own, "es9.2"))
       if (allocated(error)) return
       call check(error, .not. refused .and. gap < TOL, "rows of D and Wvovo from vv_rows and from the own columns of t2 (the whole poisoned) against the whole b_vv: "// &
@@ -268,6 +273,105 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_w_rows
+
+   subroutine test_w_exchange(error)
+      !! At t1 = 0 the stage terms of the rows vanish, so D and Wvovo of t2 minus those of t2 = 0 are exactly
+      !! D(al,i,k,c) = sum_{l d} [2 (ld|kc) - (lc|kd)] b1(l,d,i,a) and Wvovo(al,i,k,c) = sum_{l d} (lc|kd) b3(l,d,i,a), with
+      !! b1 = t2(i,l,a,d) - 1/2 t2(i,l,d,a), b3 = -1/2 t2(i,l,d,a): a host loop over (ia|jb) = sum_P b_ov b_ov, independent of
+      !! the panels `amplitude_rows` forms. Both branches of `pack_b_batch` are run: the whole t2, and the slab route's `t2own`
+      !! with the whole t2 poisoned (device and host) for the call
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_wrows_work_t) :: wk
+      real(dp), allocatable :: g(:, :, :, :), bov(:, :), da(:), xa(:), d0(:), x0(:), da2(:), xa2(:), t20(:, :, :, :), t10(:, :)
+      real(dp) :: gap, scale, sd, sx, b1, b3
+      integer :: ik, k, r, no, nv, na, al, a, i, kk, c, l, d, pos
+      integer(int64) :: nf1, nr, np1, np2
+      logical :: ok, refused
+
+      call ensure_computed()
+      call build_ints(ints, amps)
+      no = ints%no
+      nv = ints%nv
+      allocate (bov(no*nv, ints%naux))
+      bov = reshape(ints%b_ov, [no*nv, ints%naux])
+      allocate (g(no, nv, no, nv))
+      g = reshape(matmul(bov, transpose(bov)), [no, nv, no, nv])
+      t20 = amps%t2
+      t10 = amps%t1
+      gap = 0.0_dp
+      scale = 0.0_dp
+      refused = .false.
+      do ik = 1, size(KS)
+         k = KS(ik)
+         call lay%init(no, nv, k, ok)
+         do r = 0, k - 1
+            sl = rank_slab(lay, nv, k, r)
+            na = sl%ncol
+            if (na == 0) cycle
+            call rccsd_w_wring_rows_sizes(no, nv, ints%naux, na, nf1, nr, np1, np2)
+            allocate (wk%f1(nf1), wk%r(nr), wk%p1(np1), wk%p2(np2), da(nr), xa(nr), d0(nr), x0(nr), da2(nr), xa2(nr))
+            !$acc enter data create(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
+            amps%t1 = 0.0_dp
+            amps%t2 = t20
+            !$acc update device(amps%t1, amps%t2)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, da, xa)
+            refused = refused .or. wk%status%has_error()
+            amps%t2 = 0.0_dp
+            !$acc update device(amps%t2)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, d0, x0)
+            refused = refused .or. wk%status%has_error()
+            ! the slab route: the b packs read `t2own`, the whole t2 is poisoned
+            amps%t2 = t20
+            call amps%own_init(na, ok)
+            call amps%own_from_host(sl)
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
+            call rccsd_w_wring_rows(ints, amps, sl, wk, la, da2, xa2)
+            refused = refused .or. wk%status%has_error() .or. .not. ok
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
+            !$acc update self(da, xa, d0, x0, da2, xa2)
+            do al = 1, na
+               a = sl%global(al)
+               do c = 1, nv
+                  do kk = 1, no
+                     do i = 1, no
+                        sd = 0.0_dp
+                        sx = 0.0_dp
+                        do d = 1, nv
+                           do l = 1, no
+                              b1 = t20(i, l, a, d) - 0.5_dp*t20(i, l, d, a)
+                              b3 = -0.5_dp*t20(i, l, d, a)
+                              sd = sd + (2.0_dp*g(l, d, kk, c) - g(l, c, kk, d))*b1
+                              sx = sx + g(l, c, kk, d)*b3
+                           end do
+                        end do
+                        pos = al + na*((i - 1) + no*((kk - 1) + no*(c - 1)))
+                        gap = max(gap, abs(da(pos) - d0(pos) - sd), abs(xa(pos) - x0(pos) - sx), &
+                                 abs(da2(pos) - d0(pos) - sd), abs(xa2(pos) - x0(pos) - sx))
+                        scale = max(scale, abs(sd), abs(sx))
+                     end do
+                  end do
+               end do
+            end do
+            !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
+            deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, d0, x0, da2, xa2)
+         end do
+      end do
+      amps%t1 = t10
+      amps%t2 = t20
+      !$acc update device(amps%t1, amps%t2)
+      call check(error, .not. refused .and. scale > 1.0e-3_dp .and. gap < 1.0e-12_dp, "the amplitude terms of D and Wvovo "// &
+                 "against the host formula over the whole (ov|ov): "//to_string(gap, "es9.2")//" (largest term "// &
+                 to_string(scale, "es9.2")//")")
+      call amps%release()
+      call ints%release()
+   end subroutine test_w_exchange
 
    subroutine test_t1(error)
       type(error_type), allocatable, intent(out) :: error
@@ -449,8 +553,8 @@ contains
       type(trc_rccsd_scratch_t) :: whole, scr
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
-      real(dp), allocatable :: rows(:, :), part(:), sum_part(:), n1w(:), n1r(:)
-      real(dp) :: gap, gap_n1
+      real(dp), allocatable :: rows(:, :), part(:), part2(:), sum_part(:), n1w(:), n1r(:)
+      real(dp) :: gap, gap_n1, gap_chunk
       integer :: ik, k, r, no, nv, naux, al, a, stat, nov, ip
       logical :: ok, refused
 
@@ -464,11 +568,12 @@ contains
       call whole%init(ints)
       call rccsd_inter_one_particle(ints, amps, inter, whole, la)
       call inter%pull()
-      allocate (part(nv*nv), sum_part(nv*nv), n1w(nov*naux), n1r(nov*naux))
+      allocate (part(nv*nv), part2(nv*nv), sum_part(nv*nv), n1w(nov*naux), n1r(nov*naux))
       !$acc update self(whole%n1)
       n1w = whole%n1
       gap = 0.0_dp
       gap_n1 = 0.0_dp
+      gap_chunk = 0.0_dp
       refused = .false.
       do ik = 1, size(KS)
          k = KS(ik)
@@ -483,15 +588,19 @@ contains
             call rccsd_inter_lvv_part(ints, amps, scr, la, rows, part)
             refused = refused .or. scr%status%has_error()
             sum_part = sum_part + part
+            ! b_ov packed in chunks of 3 columns c (here v = 19: one chunk of the default holds them all): the same partial
+            call rccsd_inter_lvv_part(ints, amps, scr, la, rows, part2, chunk=3)
+            refused = refused .or. scr%status%has_error()
+            gap_chunk = max(gap_chunk, maxval(abs(part2 - part)))
             call rccsd_inter_n1_rows(ints, amps, scr, la, rows)
             refused = refused .or. scr%status%has_error()
             !$acc update self(scr%n1)
             n1r = scr%n1
+            ! N1 of the own columns is (o, ncol, naux): column al of the slab is the whole N1's column a
             do al = 1, sl%ncol
                a = sl%global(al)
-               gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(a - 1):no*a) - n1w(1 + no*(a - 1):no*a))))
-               do ip = 1, naux - 1
-                  gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(a - 1) + nov*ip:no*a + nov*ip) - &
+               do ip = 0, naux - 1
+                  gap_n1 = max(gap_n1, maxval(abs(n1r(1 + no*(al - 1) + no*sl%ncol*ip:no*al + no*sl%ncol*ip) - &
                                                   n1w(1 + no*(a - 1) + nov*ip:no*a + nov*ip))))
                end do
             end do
@@ -500,8 +609,8 @@ contains
          end do
          gap = max(gap, maxval(abs(reshape(inter%fvv, [nv*nv]) + sum_part - reshape(inter%lvv, [nv*nv]))))
       end do
-      call check(error, .not. refused .and. gap < TOL .and. gap_n1 < TOL, "Lvv = Fvv + sum of the partials from the rows: "// &
-                 to_string(gap, "es9.2")//", N1 on the slab's columns: "//to_string(gap_n1, "es9.2"))
+      call check(error, .not. refused .and. gap < TOL .and. gap_n1 < TOL .and. gap_chunk < TOL, "Lvv = Fvv + sum of the partials from the rows: "// &
+                 to_string(gap, "es9.2")//", N1 on the slab's columns: "//to_string(gap_n1, "es9.2")//", chunked: "//to_string(gap_chunk, "es9.2"))
       call inter%release()
       call whole%release()
       call amps%release()

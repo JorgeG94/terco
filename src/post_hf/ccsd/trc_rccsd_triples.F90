@@ -232,7 +232,8 @@ contains
    subroutine rccsd_triples_finish(state, status, opts)
       !! (T) for a state `trc_rccsd_solve` left: fills `state%result%e_t`, `e_ccsd_t` and `seconds_triples`
       !!
-      !! Refused, with the result untouched, when the run was refused, did not converge or is not finite: (T) of
+      !! Refused, with the result untouched, when the run was refused, did not converge, is not finite or holds its
+      !! amplitudes as per-rank slabs only (`result%slabs_only`, the whole arrays the (T) reads do not exist): (T) of
       !! amplitudes that are not a CCSD solution is not the (T) correction. Also refused: a caller that sets
       !! `device%parts` or `device%part` (the share is set from the communicator), and, over several ranks, any (T)
       !! routine but the occupied-driven device one. Over several ranks every one of these is folded into one agreed
@@ -503,6 +504,9 @@ contains
          reason = "trc_rccsd_triples: the CCSD run hit a non-finite value; (T) needs its amplitudes"
       else if (.not. state%result%converged) then
          reason = "trc_rccsd_triples: the CCSD run did not converge; (T) needs its amplitudes"
+      else if (state%result%slabs_only) then
+         reason = "trc_rccsd_triples: the amplitudes are held as per-rank slabs (the converged t2 was not gathered) and the "// &
+                  "(T) needs the whole arrays"
       end if
       if (len_trim(reason) > 0 .or. .not. present(opts)) return
       if (opts%device%store_fed) then

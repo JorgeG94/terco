@@ -36,7 +36,7 @@ module trc_rccsd_slab
    !! takes back after the call.
    !!
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols, rccsd_ints_ooov_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_w, only: trc_rccsd_w_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, trc_rccsd_dims_t
@@ -95,8 +95,8 @@ contains
 
    subroutine rccsd_slab_integral_terms(ints, amps, n1, sl, wk, la, s)
       !! S(o,o,v,ncol) for the columns of `sl`, OVERWRITTEN with the terms of the T2 equation formed from the integrals and
-      !! the amplitudes' t1 (module header): `amps` (t1 here; t2 is not read), N1 `n1` (o v naux, what `rccsd_inter_lvv` leaves
-      !! in `scr%n1`):
+      !! the amplitudes' t1 (module header): `amps` (t1 here; t2 is not read), N1 `n1` (o ncol naux, N1(j,b;P) of the
+      !! slab's own columns b: `rccsd_inter_n1_rows`, in `scr%n1`):
       !!   1/2 ovov(i,a,j,b)                                                       the base
       !!   A:  R(i,a,j,b) - sum_k t1(k,a) U(k,i,j,b),  R = sum_P b_ov(ia,P) N1(jb,P),  U = sum_c oovv(k,i,c,b) t1(j,c)
       !!   B: -sum_k x(k,j,i,b) t1(k,a),  x(k,j,i,b) = sum_c ovov(k,c,j,b) t1(i,c) + ooov(i,k,j,b)
@@ -134,7 +134,7 @@ contains
       call kernel_slab_base(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, s)
       ! A. R(i,a,j,bl) = sum_P b_ov(ia,P) N1(jb,P): rows (j,b) of N1 are contiguous per block of b
       do k = 1, nrun
-         call la%gemm("N", "T", nov, no*vcount(k), ints%naux, 1.0_dp, ints%b_ov, nov, n1(1 + no*(vfirst(k) - 1)), nov, &
+         call la%gemm("N", "T", nov, no*vcount(k), ints%naux, 1.0_dp, ints%b_ov, nov, n1(1 + no*col0(k)), no*ncol, &
                       0.0_dp, wk%w2(1 + nov*no*col0(k)), nov)
       end do
       call kernel_perm_slab(no, nv, ncol, wk%w2, wk%w1)
@@ -159,7 +159,8 @@ contains
                                 sa=int(nov, int64), sb=0_int64, sc=int(no2, int64), transa="N", transb="T")
          call la%gemm_batched(shape, ints%ovov(1, 1, 1, c0), amps%t1, wk%sm1(1 + no2*no*col0(k)))
       end do
-      call kernel_add_ooov_b(no, nv, ncol, sl%first1, sl%count1, sl%first2, ints%ooov, wk%sm1)
+      call rccsd_ints_ooov_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_add_ooov_b(no, ncol, f1, c1, f2, nvc, ints%ooov, wk%sm1)
       ! term(ij,a,bl) = -sum_k X(k,ij,bl) t1(k,a)
       shape = trc_gemm_batch(no2, nv, no, ncol, lda=no, ldb=no, ldc=no2, &
                              sa=int(no2, int64)*no, sb=0_int64, sc=int(no2, int64)*nv, transa="T", transb="N")
@@ -538,16 +539,16 @@ contains
       end do
    end subroutine kernel_perm_slab
 
-   subroutine kernel_add_ooov_b(no, nv, ncol, f1, c1, f2, ooov, x)
-      !! x(k,i,j,bl) += ooov(i,k,j,b), b the virtual of the slab's column bl: the ooov half of term B at its own columns
-      !! (x(k,i,j,a) = y(k,j,i,a) + ooov(j,k,i,a) of mqc's tmp2b, with (i,a) <-> (j,b))
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: ooov(no, no, no, nv)
+   subroutine kernel_add_ooov_b(no, ncol, f1, c1, f2, nvc, ooov, x)
+      !! x(k,i,j,bl) += ooov(i,k,j,b), b the column of ooov that the slab's column bl is (`rccsd_ints_ooov_cols`): the ooov half
+      !! of term B at its own columns (x(k,i,j,a) = y(k,j,i,a) + ooov(j,k,i,a) of mqc's tmp2b, with (i,a) <-> (j,b))
+      integer, intent(in) :: no, ncol, f1, c1, f2, nvc
+      real(dp), intent(in) :: ooov(no, no, no, nvc)
       real(dp), intent(inout) :: x(no*no*no*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*no*ncol)
-         x(t) = x(t) + ooov_b_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, ooov)
+         x(t) = x(t) + ooov_b_item(TRC_DC_INDEX(t), no, f1, c1, f2, ooov)
       end do
    end subroutine kernel_add_ooov_b
 
@@ -713,12 +714,12 @@ contains
       v = r1(i, a, j, bl)
    end function perm_item
 
-   pure function ooov_b_item(t, no, nv, f1, c1, f2, ooov) result(v)
+   pure function ooov_b_item(t, no, f1, c1, f2, ooov) result(v)
       !! ooov(i,k,j,b) at x(k,i,j,bl), position t of (no, no, no, ncol)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: ooov(no, no, no, nv)
+      integer, intent(in) :: no, f1, c1, f2
+      real(dp), intent(in) :: ooov(no, no, no, *)
       real(dp) :: v
       integer :: k, i, j, bl
 

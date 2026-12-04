@@ -39,7 +39,7 @@ module trc_rccsd_vvstore
 
    public :: trc_rccsd_vvstore_t
    public :: rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, rccsd_vvstore_node_size
-   public :: rccsd_vvstore_host_available, rccsd_vvstore_meminfo_available
+   public :: rccsd_vvstore_host_available, rccsd_vvstore_meminfo_available, rccsd_vvstore_node_memory
    public :: rccsd_vvstore_elements, rccsd_vvstore_dims_ok
    public :: rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_columns, rccsd_vvstore_runs
    public :: rccsd_vvstore_pblock
@@ -190,6 +190,28 @@ contains
       call allreduce(store%node, x, op=MPI_MAX)
       bytes = nint(x, int64)
    end function rccsd_vvstore_host_available
+
+   subroutine rccsd_vvstore_node_memory(comm, avail, nsize)
+      !! The host memory available on THIS rank's node (MemAvailable of /proc/meminfo, read by the node's first rank and shared by
+      !! one allreduce over the node; -1 when it cannot be read) and the number of ranks of `comm` on that node, on every rank.
+      !! For a decision about arrays every rank of a node would hold at once. Collective over `comm`: a split into node
+      !! communicators, the allreduce over the node, the split freed. No window is needed (`rccsd_vvstore_host_available` reads the
+      !! open store's node)
+      type(comm_t), intent(in) :: comm
+      integer(int64), intent(out) :: avail
+      integer, intent(out) :: nsize
+
+      type(comm_t) :: node
+      real(dp) :: x
+
+      node = comm%split()
+      nsize = node%size()
+      x = -1.0_dp
+      if (node%rank() == 0) x = real(rccsd_vvstore_meminfo_available(), dp)
+      call allreduce(node, x, op=MPI_MAX)
+      avail = nint(x, int64)
+      call node%finalize()
+   end subroutine rccsd_vvstore_node_memory
 
    function rccsd_vvstore_meminfo_available() result(bytes)
       !! MemAvailable of /proc/meminfo in bytes, -1 when the file or the line is not there (the one reader: the (T) amplitude

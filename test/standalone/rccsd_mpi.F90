@@ -22,6 +22,8 @@ module rccsd_mpi_cases
    !!     iteration. Measured on water and h2o2, host and GPU builds, 2 to 4 ranks: 1.7e-16 at most. The bound is
    !!     TOL_ONE_RANK_E = 1e-14, two orders over that; a ladder lost, doubled or built from stale amplitudes moves the
    !!     energy by 1e-4 or more;
+   !!   - E_MP2 (`result%e_mp2`; over the ranks each holds only its columns of (ia|jb) and the energy is their summed shares)
+   !!     within TOL_MP2_ONE_RANK = 1e-12 of the single-rank value;
    !!   - EVERY element of t1 and t2, read back from the rank's device, within TOL_ONE_RANK_AMP = 1e-14 of rank 0's
    !!     single-rank amplitudes (the converged iterates; measured 4.2e-17 at most);
    !!   - E(T) within TOL_TRIPLES_ONE_RANK = 1e-14 of the single-rank value (measured 3.5e-18 at most; the amplitudes
@@ -70,12 +72,12 @@ module rccsd_mpi_cases
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
-   use trc_rccsd_update, only: trc_rccsd_update_t
-   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, RCCSD_LEDGER_MAX
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap, TILE_FREE_FRACTION
+   use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, rccsd_ledger_rank_need, RCCSD_LEDGER_MAX
    use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_share, only: rccsd_share_ranges
-   use trc_rccsd_layout, only: trc_rccsd_layout_t
+   use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap
@@ -101,6 +103,7 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_CORR = 1.0e-10_dp   !! E_CCSD against pyscf
    real(dp), parameter :: TOL_T = 3.0e-12_dp      !! E(T) against pyscf
    real(dp), parameter :: TOL_TOTAL = 3.0e-11_dp  !! the CCSD(T) total against pyscf
+   real(dp), parameter :: TOL_MP2_ONE_RANK = 1.0e-12_dp   !! E_MP2 over the ranks against one rank (header)
    real(dp), parameter :: TOL_ONE_RANK_E = 1.0e-14_dp    !! E_CCSD over the ranks against one rank; measured 1.7e-16 (header)
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
@@ -205,7 +208,7 @@ contains
 
    subroutine run_over_ranks(comm, label, bas, aux, pl, cmo, eps, opts, topts, la, single, one_t1, one_t2, refs, good)
       !! One solve and one (T) over the communicator from the orbitals `cmo`, `eps` of THIS rank, against the single-rank
-      !! numbers `single` = (E_CCSD, E(T), iterations, DIIS restarts) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
+      !! numbers `single` = (E_CCSD, E(T), iterations, DIIS restarts, E_MP2) and amplitudes of rank 0 and against pyscf; `good` is the same on every rank
       type(comm_t), intent(in) :: comm
       character(len=*), intent(in) :: label
       type(trc_basis_t), intent(in) :: bas, aux
@@ -214,7 +217,7 @@ contains
       type(trc_rccsd_options_t), intent(in) :: opts
       type(trc_rccsd_triples_options_t), intent(in) :: topts
       type(trc_linalg_t), intent(inout) :: la
-      real(dp), intent(in) :: single(4)
+      real(dp), intent(in) :: single(5)
       real(dp), intent(inout) :: one_t1(:, :), one_t2(:, :, :, :)
       type(rccsd_refs_t), intent(in) :: refs
       logical, intent(out) :: good
@@ -248,6 +251,7 @@ contains
       end if
       good = good .and. e_gap <= TOL_ONE_RANK_E .and. gap <= TOL_ONE_RANK_AMP .and. &
              nint(single(3)) == state%result%iterations .and. nint(single(4)) == state%result%diis_restarts .and. &
+             abs(state%result%e_mp2 - single(5)) <= TOL_MP2_ONE_RANK .and. &
              (state%result%diis_distributed .eqv. (comm%size() > 1)) .and. &
              (state%result%slab_amps .eqv. (comm%size() > 1)) .and. .not. state%result%whole_held .and. &
              allocated(state%amps%t2) .and. state%amps%t2_mapped .and. .not. allocated(state%amps%t2own) .and. &
@@ -347,7 +351,7 @@ contains
       real(dp), allocatable :: cmo(:, :), one_t1(:, :), one_t2(:, :, :, :)
       integer :: nocc, rank, no, nv
       logical :: supported, good
-      real(dp) :: single(4)
+      real(dp) :: single(5)
       character(len=:), allocatable :: label
 
       rank = comm%rank()
@@ -378,13 +382,14 @@ contains
          if (status%has_error() .or. .not. solo%result%converged) error stop "rccsd_mpi: the single-rank run failed: "// &
             status%get_message()
          call solo%amps%pull()
-         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp), real(solo%result%diis_restarts, dp)]
+         single = [solo%result%e_ccsd, solo%result%e_t, real(solo%result%iterations, dp), real(solo%result%diis_restarts, dp), &
+                   solo%result%e_mp2]
          one_t1 = solo%amps%t1
          one_t2 = solo%amps%t2
          opts%has_comm = .true.
          call solo%release()
       end if
-      call bcast(comm, single, 4, 0)
+      call bcast(comm, single, 5, 0)
 
       ! over the ranks, with the orbitals of the collective SCF
       topts%comm = comm
@@ -880,7 +885,7 @@ contains
       !! The slab ledger (trc_rccsd_ledger) of this rank is what the update HOLDS after `init(slab_route)`, `set_share` and
       !! `slab_enable`: every item of the ledger is the size of the array of that name that is allocated, item by item, and no
       !! allocated array of the update is outside the ledger (the sum of what is allocated is the ledger's total). Nothing is
-      !! lent, nothing of the whole form exists (no taut, taus2, btd, dressing arrays, W scratch, Wvoov, Wvovo, sm2, no rows_da).
+      !! lent, nothing of the whole form exists (no taut, taus2, btd, dressing arrays, W scratch, Wvoov, Wvovo, sm2).
       !! `total_bytes` is the ledger's total.
       type(trc_rccsd_update_t), intent(in) :: upd
       type(trc_rccsd_ints_t), intent(in) :: ints
@@ -934,14 +939,13 @@ contains
       if (allocated(amps%t2own)) call put_item(names, bytes, n, "amps t2own", size(amps%t2own, kind=int64))
       if (allocated(upd%vis)) call put_item(names, bytes, n, "ring vis", size(upd%vis, kind=int64))
       if (allocated(upd%vv_rows)) call put_item(names, bytes, n, "vv rows", size(upd%vv_rows, kind=int64))
-      if (allocated(upd%rows_f1)) call put_item(names, bytes, n, "rows f1", size(upd%rows_f1, kind=int64))
-      if (allocated(upd%rows_p2)) call put_item(names, bytes, n, "rows p2", size(upd%rows_p2, kind=int64))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
                                                      ladder=upd%lopts), led)
       total_bytes = led%total
       good = led%ok
       ! every item of the ledger is held at its size, and nothing is held that the ledger does not have
       do k = 1, led%n
+         if (led%items(k)%late) cycle   ! the DIIS history: allocated after the update, reserved by the fit check
          found = .false.
          do j = 1, n
             if (trim(names(j)) == trim(led%items(k)%name)) then
@@ -954,8 +958,8 @@ contains
          good = good .and. found
       end do
       held_total = sum(bytes(1:n))
-      if (n /= led%n) print "(a,i0,a,i0,a,i0)", "rccsd_mpi: ledger on rank ", rank, " has ", led%n, " items, the update holds ", n
-      good = good .and. held_total == total_bytes .and. n == led%n
+      if (n /= led%n - count(led%items(1:led%n)%late)) print "(a,i0,a,i0,a,i0)", "rccsd_mpi: ledger on rank ", rank, " has ", led%n, " items, the update holds ", n
+      good = good .and. held_total == total_bytes .and. n == led%n - count(led%items(1:led%n)%late)
       good = good .and. .not. allocated(upd%ls%taut) .and. .not. allocated(upd%ls%taus2) .and. .not. allocated(upd%ls%btd) .and. &
              .not. allocated(upd%ls%ovpack) .and. .not. allocated(upd%ls%zmat) .and. .not. allocated(upd%ls%cmat) .and. &
              .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov) .and. .not. allocated(upd%w%wvovo) .and. &
@@ -1021,7 +1025,7 @@ contains
       allocate (lo(n), hi(n))
       ! a rank without the device memory for its slab form refuses in `init`, before it allocates, naming the bytes
       if (rank == n - 1) call device_memory_set_cap(1000_int64)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
@@ -1035,7 +1039,7 @@ contains
          "holding nothing, and every rank hears it: ", good
       ok = ok .and. good
       call upd%release()
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
@@ -1180,7 +1184,7 @@ contains
          lopts%d_batch = 2
       end if
       allocate (lo(n), hi(n))
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       call upd%set_share(comm, rank == 0, lo, hi)
       call upd%slab_enable(state%ints, enabled)
@@ -1251,6 +1255,21 @@ contains
       call upd%release()
    end subroutine slab_twice_case
 
+   subroutine init_agreed(upd, ints, lopts, comm)
+      !! `init` of the slab route over `comm` as the driver makes it: the cap on the owned plan's tile arrays agreed over the
+      !! ranks first (one collective call, every rank), then the rank's own `init`, which makes no collective call
+      type(trc_rccsd_update_t), intent(inout) :: upd
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_ladder_options_t), intent(in) :: lopts
+      type(comm_t), intent(in) :: comm
+
+      type(trc_rccsd_ladder_options_t) :: agreed
+
+      agreed = lopts
+      agreed%tile_cap_bytes = rccsd_update_tile_cap(ints, lopts, comm%rank(), comm%size(), comm)
+      call upd%init(ints, agreed, follower=comm%rank() /= 0, comm=comm, slab_route=.true.)
+   end subroutine init_agreed
+
    subroutine slab_refusal_case(comm, state, ok)
       !! Case 2k, on the converged `state` of every rank: THERE IS NO FALLBACK from the slab form. Under a cap of ONE BYTE BELOW the
       !! rank's slab ledger (`rccsd_slab_ledger`, trc_rccsd_ledger) `init(slab_route)` refuses on EVERY rank, before it has
@@ -1264,12 +1283,13 @@ contains
 
       type(trc_rccsd_update_t) :: upd
       type(trc_rccsd_ladder_options_t) :: lopts
-      type(trc_rccsd_ledger_t) :: led
+      type(trc_rccsd_ledger_t) :: led, led_rank
+      type(trc_rccsd_ledger_spec_t) :: spec
       character(len=RCCSD_MPI_TEXT_LEN) :: text
       integer, allocatable :: lo(:), hi(:)
       integer :: rank, n, no, nv
-      integer(int64) :: total, held
-      logical :: good, enabled, anyone
+      integer(int64) :: total, held, floor_total
+      logical :: good, enabled, anyone, need_ok
 
       rank = comm%rank()
       n = comm%size()
@@ -1279,25 +1299,41 @@ contains
       lopts%form = RCCSD_LADDER_HALF
       allocate (lo(n), hi(n))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lopts), led)
-      total = led%total
-      ! one byte below: refused on every rank, nothing held, the bytes named
-      call device_memory_set_cap(total - 1_int64)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      total = led%total + led%late
+      ! the least free memory (after the integral slabs) the update is accepted at: `rccsd_ledger_rank_need`, the rule the refusal's
+      ! advice searches rank counts by, minus the rank's own integral slabs, which are already out of the free memory
+      spec = trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ints_own=state%ints%own_cols, &
+                                     ladder=lopts)
+      call rccsd_ledger_rank_need(spec, floor_total, need_ok)
+      call rccsd_ledger_slab(spec, led_rank)
+      floor_total = floor_total - led_rank%early
+      ! one byte below that: refused on every rank, nothing held, the bytes named (and exactly at it accepted by `init` alone)
+      call device_memory_set_cap(floor_total - 1_int64)
+      call init_agreed(upd, state%ints, lopts, comm)
       call device_memory_set_cap(0_int64)
       text = ""
       if (upd%status%has_error()) text = "rank "//to_string(rank)//": "//upd%status%get_message()
-      good = led%ok .and. upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ls%ctile) .and. &
+      good = led%ok .and. need_ok .and. upd%status%has_error() .and. .not. allocated(upd%scr%lov) .and. .not. allocated(upd%ls%ctile) .and. &
              .not. allocated(upd%lad%h) .and. .not. allocated(upd%w%woooo) .and. upd%stamp == 0 .and. &
-             index(text, "needs "//to_string(total)//" bytes") > 0 .and. index(text, to_string(total - 1_int64)//" bytes") > 0
+             index(text, "needs "//to_string(floor_total)//" bytes") > 0 .and. &
+             index(text, to_string(floor_total - 1_int64)//" bytes") > 0 .and. index(text, "The largest items are") > 0
       anyone = rccsd_mpi_agree_text(comm, text, upd%status%has_error())
       good = all_ranks(comm, good .and. anyone)
-      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below its slab ledger every rank refuses, holding nothing, "// &
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, one byte below the least free memory of its slab ledger (a one-row tile within the reserve) every rank refuses, holding nothing, "// &
          "and the reason names the bytes needed and free (no fallback): ", good
       ok = ok .and. good
       call upd%release()
-      ! at the ledger: the whole setup succeeds under the cap, on every rank, and holds exactly the ledger
-      call device_memory_set_cap(total)
-      call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
+      call device_memory_set_cap(floor_total)
+      call init_agreed(upd, state%ints, lopts, comm)
+      call device_memory_set_cap(0_int64)
+      good = all_ranks(comm, .not. upd%status%has_error() .and. upd%stamp /= 0)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, at exactly the least free memory the rule needs init accepts on every rank: ", good
+      ok = ok .and. good
+      call upd%release()
+      ! at the ledger plus its reserve (the tile arrays take TILE_FREE_FRACTION of what the other items leave: the free memory
+      ! at which the agreed plan is the default one): the whole setup succeeds, on every rank, and holds exactly the ledger
+      call device_memory_set_cap(total - led%tile_bytes + int(1.02_dp*real(led%tile_bytes, dp)/TILE_FREE_FRACTION, int64))
+      call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       if (.not. upd%status%has_error()) call upd%set_share(comm, rank == 0, lo, hi)
       enabled = .false.
@@ -1305,7 +1341,7 @@ contains
       if (enabled) call state%amps%own_init(upd%slab%ncol, enabled)
       call device_memory_set_cap(0_int64)
       good = enabled .and. .not. upd%status%has_error()
-      if (good) good = slab_ledger_holds(upd, state%ints, state%amps, n, rank, held) .and. held == total
+      if (good) good = slab_ledger_holds(upd, state%ints, state%amps, n, rank, held) .and. held == led%total
       if (good .and. rank == 0) good = .not. upd%whole .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov)
       good = all_ranks(comm, good)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, at exactly its slab ledger every rank sets the slab form up and holds the ledger: ", good
@@ -1849,8 +1885,11 @@ contains
       type(error_t) :: status
       type(rccsd_refs_t) :: refs
       integer, allocatable :: zint(:)
-      integer :: nocc, rank, nranks, failing, k
-      real(dp) :: e_mixed, e_local
+      integer :: nocc, rank, nranks, failing, k, l
+      real(dp) :: e_mixed, e_local, e_mp2_whole, gap
+      real(dp), allocatable :: t2ref(:, :, :, :)
+      type(trc_rccsd_layout_t) :: lay_n
+      type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_triples_dev_options_t) :: dev
       type(trc_rccsd_triples_vtile_stats_t) :: vstats
       logical :: supported, good
@@ -1965,15 +2004,15 @@ contains
                state%amps%t2 = 0.0_dp
                state%amps%t2(1, 1, 1, 1) = 1.0e200_dp
                state%use_start = .true.
-            case (3)   ! the same, asymmetric: the whole history on rank 0 (the fallback)
+            case (3)   ! the same, asymmetric: the whole history on rank 0 (the whole form: the slab route needs a pair-symmetric start)
                call skew_amps(state, nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
                state%amps%t2(1, 1, 1, 2) = 1.0e200_dp
-            case (4)   ! a refusal in iteration 1 of the fallback (no history), on the last rank, after the amplitudes went down
+            case (4)   ! a refusal in iteration 1 of the whole form (no history), on the last rank, after the amplitudes went down
                opts%diis_size = 1
                if (rank == nranks - 1) opts%refuse_iteration = 1
             case (5)   ! a refusal in iteration 1 under the distributed DIIS, on rank 0
                if (rank == 0) opts%refuse_iteration = 1
-            case (6)   ! the iteration limit in the fallback
+            case (6)   ! the iteration limit in the whole form
                opts%diis_size = 0
                opts%max_iterations = 3
             end select
@@ -2008,6 +2047,101 @@ contains
             ok = ok .and. good
             call state%release()
          end do
+      end if
+
+      ! 2m. the first rank refuses in its setup, BEFORE the update (a start of the wrong sizes on every rank; then only its
+      ! amplitudes, through the memory hook): every other rank is already in the setup of its own update, and the agreed
+      ! refusal must reach them all, none left in a collective the first rank never makes (a hang is ctest's timeout)
+      if (nranks > 1) then
+         do k = 1, 2
+            call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+            if (k == 1) then
+               call state%amps%init(1, 2)
+               state%use_start = .true.
+            else if (rank == 0) then
+               opts%amps_free_cap = 100_int64
+            end if
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            good = all_ranks(comm, state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0)
+            good = good .and. has_text(comm, state%result%message, trim(merge("use_start ", "amplitudes", k == 1)))
+            if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2m, the first rank refuses before its update (1 a start of the wrong "// &
+               "sizes on every rank, 2 its amplitudes do not fit), case ", k, ": every rank refuses with the reason, none waits: ", good
+            ok = ok .and. good
+            call state%release()
+         end do
+      end if
+
+      ! 2p. the converged t2 is not gathered (the test hook; the same branch as a node without the memory or an o^2 v^2 above
+      ! 2^31-1): the solve SUCCEEDS with the same E_CCSD, each rank's `t2own` holds its columns of the gathered solve's t2, no
+      ! whole t2 and no whole (ia|jb) exists, the result says so on every rank, and a (T) on that state is refused on all
+      if (nranks > 1) then
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         e_local = state%result%e_ccsd
+         ! E_MP2 from the WHOLE (ia|jb) the gathered solve left on every rank, not the route's summed shares
+         e_mp2_whole = merge(state%result%e_mp2, state%ints%mp2_energy(), state%ints%own_cols)
+         allocate (t2ref(size(state%amps%t2, 1), size(state%amps%t2, 2), size(state%amps%t2, 3), size(state%amps%t2, 4)))
+         t2ref = state%amps%t2
+         good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only .and. &
+                                abs(state%result%e_mp2 - e_mp2_whole) <= TOL_MP2_ONE_RANK)
+         call state%release()
+         opts%gather_off = .true.
+         ! variant 1 starts from MP2; variant 2 from a caller's whole zero t2 on every rank (a pair-symmetric start that is not
+         ! the solution): the converged slabs must be the result, not the start the caller's array still holds
+         do k = 1, 2
+            if (k == 2) then
+               call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+               state%amps%t2 = 0.0_dp
+               state%use_start = .true.
+            end if
+            call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+            call lay_n%init(size(t2ref, 1), size(t2ref, 4), nranks, supported)
+            sl = lay_n%dslab(rank)
+            gap = huge(0.0_dp)
+            if (allocated(state%amps%t2own)) then
+               gap = 0.0_dp
+               do l = 1, sl%ncol
+                  gap = max(gap, maxval(abs(state%amps%t2own(:, :, :, l) - t2ref(:, :, :, sl%global(l)))))
+               end do
+            end if
+            good = good .and. all_ranks(comm, state%result%converged .and. state%result%slabs_only .and. &
+                                        abs(state%result%e_ccsd - e_local) <= merge(TOL_ONE_RANK_E, 10.0_dp*opts%conv_energy, k == 1) .and. &
+                                        abs(state%result%e_mp2 - e_mp2_whole) <= TOL_MP2_ONE_RANK .and. &
+                                        gap < 1.0e-9_dp .and. .not. allocated(state%amps%t2) .and. &
+                                        (k == 2 .or. .not. state%result%whole_held) .and. &
+                                        size(state%amps%t2own, 4) == sl%ncol .and. state%ints%own_cols .and. &
+                                        size(state%ints%ovov, 4) == sl%ncol)
+            call rccsd_triples_finish(state, status, topts)
+            good = good .and. all_ranks(comm, status%has_error() .and. .not. state%result%has_triples)
+            ! the refusal is the (T) routine's own, for a state that holds its amplitudes as the ranks' slabs
+            good = good .and. has_text(comm, status%get_message(), "held as per-rank slabs")
+            if (rank == 0) print "(a,i0,a,es9.2,a,l1)", "rccsd_mpi: fail 2p, the converged t2 not gathered, case ", k, &
+               " (1 MP2 start, 2 caller's start): same E_CCSD, t2own is the gathered t2's columns (", gap, &
+               "), nothing whole is held, the (T) is refused on every rank: ", good
+            call state%release()
+         end do
+         ok = ok .and. good
+         deallocate (t2ref)
+      end if
+
+      ! 2q. the first rank starts from a pair-symmetric t2 and the followers hold one that is not: the slab route is intended
+      ! (the first rank's start decides), every follower refuses in its own setup, and every rank ends refused with that reason
+      if (nranks > 1) then
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         if (rank == 0) then
+            call state%amps%init(nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+            state%amps%t2 = 0.0_dp
+            state%use_start = .true.
+         else
+            call skew_amps(state, nocc - MOL_NFROZEN(im), bas%nao_sph - nocc)
+         end if
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, state%result%refused .and. .not. state%result%converged)
+         good = good .and. has_text(comm, state%result%message, "this rank's is not")
+         if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2q, followers hold an asymmetric start under a symmetric first rank's: every rank "// &
+            "refuses with the follower's reason: ", good
+         ok = ok .and. good
+         call state%release()
       end if
 
       ! 2f. one rank's device is too small for the (T) scratch: CCSD converged on every rank, every rank reports the

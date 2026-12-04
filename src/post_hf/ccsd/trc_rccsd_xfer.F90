@@ -276,6 +276,8 @@ contains
 
       nreq = int((n + MSG_CHUNK - 1)/MSG_CHUNK)
       allocate (reqs(max(nreq, 1)))
+      ! nothing to send (a rank without columns): no `host_data use_device` of a zero-length section, no message
+      if (n <= 0) return
       if (direct) then
          !$acc host_data use_device(x)
          call post_dev(comm, n, x, dest, tag, reqs)
@@ -301,6 +303,7 @@ contains
       integer, intent(in) :: source, tag
       real(dp), intent(inout), target :: x(n)
 
+      if (n <= 0) return
       if (direct) then
          !$acc host_data use_device(x)
          call take_dev(comm, n, x, source, tag)

@@ -45,7 +45,8 @@
 !                                                       in `n1` for the T2 equation
 !              direct    2 b_vv(ac;P) u(P), u = b_ov^T t1   two matrix-vector products
 !              exchange  - sum_(k,P) N1(k,a;P) b_ov(k,c;P)   ONE GEMM (v, v, o naux) of
-!                        N1 and b_ov permuted to (k,P,.) (`n1p`, and `bovp` packed once);
+!                        N1 and b_ov permuted to (k,P,.) (`n1p`; `bovp` is b_ov packed once on
+!                        the whole form, in chunks of columns on the slab route);
 !                        2 o v^2 naux flops, o times fewer than one GEMM into an
 !                        o^2 v^2 R((k,c),(k',a)) followed by its trace over k = k'
 !
@@ -71,9 +72,11 @@
 !     lq       o^2 v^2    lq(k,l,d,c), kept for the life of the integrals (Fvv); not general scratch
 !     lam      o^3 v      Loo's combination, kept for the life of the integrals
 !     part_s, part_d  o v   energy partials
-!     n1       o v naux   N1(k,a;P), written by Lvv and read by the T2 equation
-!     n1p      o v naux   N1 as (k,P,a) for Lvv; per call, the T1 equation borrows it
-!     bovp     o v naux   b_ov as (k,P,c), kept for the life of the integrals
+!     n1       o v naux   N1(k,a;P), written by Lvv and read by the T2 equation (the slab route: o ncol naux, N1 of the own
+!                         columns, at least the ring rows' p2)
+!     n1p      o v naux   N1 as (k,P,a) for Lvv; per call, the T1 equation borrows it (the slab route: the larger of o ncol naux
+!                         and the ring rows' f1, `rccsd_w_slab_scratch_sizes`)
+!     bovp     o v naux   b_ov as (k,P,c), kept for the life of the integrals (not on the slab route)
 !     u        naux
 !
 ! Every block is addressed with a default integer: a block above 2^31-1
@@ -102,7 +105,7 @@
 
 module trc_rccsd_inter
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols, rccsd_ints_ooov_cols
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
@@ -118,7 +121,7 @@ module trc_rccsd_inter
    public :: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t
    public :: rccsd_inter_build_tau, rccsd_inter_foo, rccsd_inter_fvv, rccsd_inter_fov, rccsd_inter_loo, rccsd_inter_lvv
    public :: rccsd_inter_one_particle, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_mp2_own, rccsd_inter_flops
-   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_pack_bovp
+   public :: rccsd_inter_drop_lq, rccsd_inter_pack_lq, rccsd_inter_pack_lam, rccsd_inter_loo_part
    public :: rccsd_inter_part, rccsd_inter_part_flops, rccsd_inter_energy_ovov, rccsd_inter_energy_sum
    public :: rccsd_inter_energy_part, rccsd_inter_n1_rows, rccsd_inter_lvv_part
 
@@ -186,7 +189,11 @@ module trc_rccsd_inter
       real(dp), allocatable :: lov(:, :, :, :)  !! L(k,c,l,d) = 2 (kc|ld) - (kd|lc), o o v ncol: d = the slab's columns
       real(dp), allocatable :: pack1(:)         !! o^2 v^2; o^2 v ncol when lean; not allocated when borrowed (lent by the caller)
       real(dp), allocatable :: lq(:)            !! o o ncol v, lq(k,l,d,c) = L(k,c,l,d), built by `init` (borrowed: lent, refilled)
-      real(dp), allocatable :: lam(:)           !! o^3 v, lam(k,i,l,c) = 2 (ki|lc) - (li|kc), built by `init`
+      real(dp), allocatable :: lam(:)
+      !! o^3 v, lam(k,i,l,c) = 2 (ki|lc) - (li|kc), built by `init`; with `lam_own` o^3 ncol, the columns c of `slab`
+      logical :: lam_own = .false.
+      !! `lam` holds the slab's own columns c only (the integrals are the slab route's, `ints%own_cols`): Loo is then formed
+      !! from the ranks' partial sums (`rccsd_inter_loo_part`) and `rccsd_inter_loo` refuses
       real(dp), allocatable :: part_s(:)        !! o v energy partials, singles part
       real(dp), allocatable :: part_d(:)        !! o v energy partials, doubles part
       real(dp), allocatable :: n1(:)            !! o v naux, N1(k,a;P) = sum_d t1(k,d) b_vv(d,a;P), from `rccsd_inter_lvv`
@@ -196,7 +203,6 @@ module trc_rccsd_inter
    contains
       procedure :: init => scratch_init
       procedure :: alloc_front => scratch_alloc_front
-      procedure :: shrink_pack1 => scratch_shrink_pack1
       procedure :: release => scratch_release
    end type trc_rccsd_scratch_t
 
@@ -474,7 +480,7 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed, pack1_slab)
+   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed, pack1_slab, own_lam)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
       !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
       !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
@@ -485,7 +491,7 @@ contains
       !! sums, so the caller lends them buffers that are idle then (lq refilled by `rccsd_inter_pack_lq`), and only lov
       !! and the energy partials stay.
       !! With `pack1_slab` (not lean) pack1 holds o^2 v ncol doubles, as a follower's does, instead of o^2 v^2: the first
-      !! rank of the slab form of the update never needs more (trc_rccsd_update, `defer_whole`).
+      !! rank of the slab form of the update never needs more (trc_rccsd_update, SLAB ROUTE).
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
@@ -493,8 +499,11 @@ contains
       logical, intent(in), optional :: lean
       logical, intent(in), optional :: borrowed
       logical, intent(in), optional :: pack1_slab
+      logical, intent(in), optional :: own_lam
+      !! `lam` holds the slab's own columns c only (o^3 ncol; the slab route), read through `rccsd_ints_ooov_cols`; Loo is then
+      !! the sum of the ranks' partials. Default: every virtual
 
-      integer :: no, nv, naux, ncol
+      integer :: no, nv, naux, ncol, ncl, lf1, lc1, lf2, lnc
       logical :: small, lent, p1slab
       integer :: f1, c1, f2, nvc
 
@@ -517,6 +526,9 @@ contains
       p1slab = .false.
       if (present(pack1_slab)) p1slab = pack1_slab
       ncol = this%slab%ncol
+      this%lam_own = .false.
+      if (present(own_lam)) this%lam_own = own_lam
+      ncl = merge(ncol, nv, this%lam_own)
       if (present(tau_only)) then
          if (tau_only) then
             this%no = no
@@ -551,8 +563,8 @@ contains
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//")", &
                                       8_int64*(int(no, int64)*no*nv*(2_int64*ncol + merge(int(ncol, int64), int(nv, int64), &
                                                                                           p1slab)) + &
-                                               int(no, int64)*no*no*nv + &
-                                               2_int64*no*nv + 3_int64*no*nv*naux + naux))) return
+                                               int(no, int64)*no*no*ncl + &
+                                               2_int64*no*nv + merge(0_int64, 3_int64*no*nv*naux, this%lam_own) + naux))) return
       end if
       this%no = no
       this%nv = nv
@@ -572,20 +584,28 @@ contains
          !$acc enter data create(this%n1p)
          return
       end if
-      allocate (this%lam(no*no*no*nv))
-      allocate (this%n1(no*nv*naux), this%n1p(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
+      allocate (this%lam(no*no*no*ncl))
       !$acc enter data create(this%lam)
+      call lam_columns(ints, this, lf1, lc1, lf2, lnc)
+      call kernel_pack_lam(no, ncl, lf1, lc1, lf2, lnc, ints%ooov, this%lam)
+      if (this%lam_own) then
+         ! the slab route: n1 and n1p are made by the update at the sizes its terms need (o ncol naux and the work arrays of the
+         ! ring rows, `alloc_front`), and bovp is not held at all (Lvv packs b_ov in chunks, `rccsd_inter_lvv_part`)
+         allocate (this%u(naux))
+         !$acc enter data create(this%u)
+         return
+      end if
+      allocate (this%n1(no*nv*naux), this%n1p(no*nv*naux), this%bovp(no*nv*naux), this%u(naux))
       !$acc enter data create(this%n1, this%n1p, this%bovp, this%u)
-      call kernel_pack_lam(no, nv, ints%ooov, this%lam)
       call kernel_pack_kpa(no, nv, naux, ints%b_ov, this%bovp)
    end subroutine scratch_init
 
    subroutine scratch_alloc_front(this, which, n, stat)
       !! Allocates and maps, under the names `scratch_release` unmaps them by, one of the arrays a `borrowed` scratch left out:
-      !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; and, for the slab form of a follower (trc_rccsd_update, SLABS), 4 lam,
-      !! 5 n1, 6 bovp, 7 u (not filled: the caller fills lam and bovp); n doubles. For a follower of trc_rccsd_update that has
-      !! no idle array to lend that size. With `stat` a failed allocation of 4 to 7 is reported there (0 when it worked, and the
-      !! array stays unallocated) instead of aborting: the slab setup turns it into a refusal. Cases 1 to 3 still abort on a failed
+      !! which = 1 pack1, 2 lq (filled from lov), 3 n1p; and, for the slab form (trc_rccsd_update, SLABS), 4 lam, 5 n1,
+      !! 7 u (not filled: the caller fills lam); n doubles. For a follower of trc_rccsd_update that has
+      !! no idle array to lend that size. With `stat` a failed allocation of 3 to 7 is reported there (0 when it worked, and the
+      !! array stays unallocated) instead of aborting: the slab setup turns it into a refusal. Cases 1 and 2 still abort on a failed
       !! allocation.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       integer, intent(in) :: which
@@ -605,8 +625,10 @@ contains
          !$acc enter data create(this%lq)
          call kernel_pack_lq(this%no, this%nv, this%slab%ncol, this%lov, this%lq)
       case (3)
-         allocate (this%n1p(n))
-         !$acc enter data create(this%n1p)
+         allocate (this%n1p(n), stat=st)
+         if (st == 0) then
+            !$acc enter data create(this%n1p)
+         end if
       case (4)
          allocate (this%lam(n), stat=st)
          if (st == 0) then
@@ -616,11 +638,6 @@ contains
          allocate (this%n1(n), stat=st)
          if (st == 0) then
             !$acc enter data create(this%n1)
-         end if
-      case (6)
-         allocate (this%bovp(n), stat=st)
-         if (st == 0) then
-            !$acc enter data create(this%bovp)
          end if
       case (7)
          allocate (this%u(n), stat=st)
@@ -636,48 +653,6 @@ contains
          error stop "trc_rccsd_inter: alloc_front: out of host memory"
       end if
    end subroutine scratch_alloc_front
-
-   subroutine scratch_shrink_pack1(this, n, stat)
-      !! pack1 becomes n doubles (the slab's o^2 v ncol: the o^2 v^2 the first rank's scratch was made with is not needed
-      !! once its T2 terms live on a slab; or back to o^2 v^2 when the slab form is given up). Its contents are not kept. When
-      !! it gets smaller the new array is allocated BEFORE the old one is freed, so a failed allocation leaves pack1 as it
-      !! was (the slab setup then refuses for real; the transient is the new, smaller size); when it grows the old one is freed
-      !! first (no moment holds both). Under its own name on both sides. With `stat`, a failed allocation is reported there
-      !! (a growing pack1 is then unallocated, for the caller to regrow; a shrinking one is untouched); without, it stops the run.
-      class(trc_rccsd_scratch_t), intent(inout) :: this
-      integer(int64), intent(in) :: n
-      integer, intent(out), optional :: stat
-
-      integer :: st
-      real(dp), allocatable :: grown(:)
-
-      st = 0
-      if (allocated(this%pack1)) then
-         if (n < size(this%pack1, kind=int64)) then
-            allocate (grown(n), stat=st)
-            if (st == 0) then
-               !$acc exit data delete(this%pack1)
-               deallocate (this%pack1)
-               call move_alloc(grown, this%pack1)
-               !$acc enter data create(this%pack1)
-            end if
-         else
-            !$acc exit data delete(this%pack1)
-            deallocate (this%pack1)
-         end if
-      end if
-      if (.not. allocated(this%pack1) .and. st == 0) then
-         allocate (this%pack1(n), stat=st)
-         if (st == 0) then
-            !$acc enter data create(this%pack1)
-         end if
-      end if
-      if (present(stat)) then
-         stat = st
-      else if (st /= 0) then
-         error stop "trc_rccsd_inter: shrink_pack1: out of host memory"
-      end if
-   end subroutine scratch_shrink_pack1
 
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type
@@ -727,6 +702,7 @@ contains
       this%nv = 0
       this%stamp = 0
       this%lean = .false.
+      this%lam_own = .false.
       this%slab = rccsd_layout_dslab_full(0)
    end subroutine scratch_release
 
@@ -748,18 +724,29 @@ contains
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_scratch_t), intent(inout) :: scr
 
+      integer :: lf1, lc1, lf2, lnc
+
       if (.not. allocated(scr%lam) .or. .not. allocated(ints%ooov)) return
-      call kernel_pack_lam(scr%no, scr%nv, ints%ooov, scr%lam)
+      call lam_columns(ints, scr, lf1, lc1, lf2, lnc)
+      call kernel_pack_lam(scr%no, merge(scr%slab%ncol, scr%nv, scr%lam_own), lf1, lc1, lf2, lnc, ints%ooov, scr%lam)
    end subroutine rccsd_inter_pack_lam
 
-   subroutine rccsd_inter_pack_bovp(ints, scr)
-      !! Refills `scr%bovp` (o v naux, b_ov permuted to (k,P,c)) from the integrals, as `init` built it (the same use)
+   subroutine lam_columns(ints, scr, f1, c1, f2, nvc)
+      !! How `kernel_pack_lam` indexes ooov's last index for the columns `scr%lam` holds: the slab's own (`lam_own`, read through
+      !! `rccsd_ints_ooov_cols`) or every virtual
       type(trc_rccsd_ints_t), intent(in) :: ints
-      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_rccsd_scratch_t), intent(in) :: scr
+      integer, intent(out) :: f1, c1, f2, nvc
 
-      if (.not. allocated(scr%bovp) .or. .not. allocated(ints%b_ov)) return
-      call kernel_pack_kpa(scr%no, scr%nv, ints%naux, ints%b_ov, scr%bovp)
-   end subroutine rccsd_inter_pack_bovp
+      if (scr%lam_own) then
+         call rccsd_ints_ooov_cols(ints, scr%slab, f1, c1, f2, nvc)
+      else
+         f1 = 1
+         c1 = ints%nv
+         f2 = ints%nv + 1
+         nvc = ints%nv
+      end if
+   end subroutine lam_columns
 
    subroutine rccsd_inter_pack_lq(scr)
       !! lq(k,l,d,c) = lov(k,c,l,d) again, on the device, into whatever `scr%lq` holds now (o^2 v^2, mapped)
@@ -1028,11 +1015,56 @@ contains
 
       call scr%status%clear()
       if (.not. ready(ints, amps, inter, scr)) return
+      if (scr%lam_own) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: lam holds the own columns only; Loo is the sum of the "// &
+                             "ranks' rccsd_inter_loo_part")
+         return
+      end if
       no = ints%no
       nv = ints%nv
       call kernel_copy(no*no, inter%foo, inter%loo)
       call la%gemm("N", "N", no*no, 1, no*nv, 1.0_dp, scr%lam, no*no, amps%t1, no*nv, 1.0_dp, inter%loo, no*no)
    end subroutine rccsd_inter_loo
+
+   subroutine rccsd_inter_loo_part(ints, amps, scr, la, part)
+      !! This rank's PARTIAL sum of Loo's lam term, over the columns c of the slab `lam` holds (`lam_own`): the host array
+      !! part(k,i) = sum_(l,c in slab) lam(k,i,l,c) t1(l,c), one matrix-vector product per run of consecutive virtuals
+      !! (2 o^3 ncol flops). Loo = Foo + the sum of the ranks' `part`; no rank reads ooov's other columns. `part` is zero for a
+      !! slab without columns. A refusal is in `scr%status`.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(out) :: part(ints%no*ints%no)
+
+      real(dp), allocatable :: lp(:)
+      integer :: no, nrun, k, o2
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      part = 0.0_dp
+      call scr%status%clear()
+      if (.not. rows_ready_inter(ints, amps, scr)) return
+      if (.not. scr%lam_own .or. .not. allocated(scr%lam)) then
+         call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: loo_part: lam is not the own-column form")
+         return
+      end if
+      if (scr%slab%ncol <= 0) return
+      no = ints%no
+      o2 = no*no
+      allocate (lp(o2))
+      !$acc enter data create(lp)
+      call kernel_zero(o2, lp)
+      call scr%slab%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         ! lam(:, :, :, col0 + 1 ..) is the matrix (k,i; l,c) at the columns l + no (c-1) of the run's virtuals
+         call la%gemm("N", "N", o2, 1, no*vcount(k), 1.0_dp, scr%lam(1 + no*o2*col0(k)), o2, amps%t1(1, vfirst(k)), &
+                      no*vcount(k), 1.0_dp, lp, o2)
+      end do
+      !$acc update self(lp)
+      part = lp
+      !$acc exit data delete(lp)
+      deallocate (lp)
+   end subroutine rccsd_inter_loo_part
 
    subroutine rccsd_inter_lvv(ints, amps, inter, scr, la)
       !! Lvv(a,c) = Fvv(a,c) + sum_kd [2 (kd|ac) - (kc|ad)] t1(k,d), and N1 in `scr%n1`
@@ -1071,10 +1103,10 @@ contains
    end subroutine rccsd_inter_lvv
 
    subroutine rccsd_inter_n1_rows(ints, amps, scr, la, rows)
-      !! The slab form's N1 (`scr%n1`, the layout `rccsd_inter_lvv` leaves) for the columns a of the scratch's slab ONLY, from
-      !! the slab's raw rows of b_vv (`rows`, v ncol by naux; `rccsd_ints_keep_rows`): N1(k,a;P) = sum_d t1(k,d) b_vv(d,a;P), one
-      !! batched GEMM per run of consecutive virtuals, written at the columns a of n1 and nowhere else. These are the only
-      !! columns the slab terms read (`rccsd_slab_integral_terms`). Lvv is not formed here (`rccsd_inter_lvv_part`).
+      !! The slab form's N1 (`scr%n1`, o ncol naux: N1(k,al;P), al the slab's own column) from the slab's raw rows of b_vv
+      !! (`rows`, v ncol by naux; `rccsd_ints_keep_rows`): N1(k,a;P) = sum_d t1(k,d) b_vv(d,a;P), one batched GEMM per run of
+      !! consecutive virtuals. These are the only columns the slab terms read (`rccsd_slab_integral_terms`); `rccsd_inter_lvv`
+      !! of the whole form leaves o v naux. Lvv is not formed here (`rccsd_inter_lvv_part`).
       !! The whole b_vv is not read.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
@@ -1092,11 +1124,11 @@ contains
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: n1 rows: n1 is not allocated")
          return
       end if
-      if (size(scr%n1, kind=int64) < int(ints%no, int64)*ints%nv*ints%naux) then
+      ncol = scr%slab%ncol
+      if (size(scr%n1, kind=int64) < int(ints%no, int64)*max(ncol, 1)*ints%naux) then
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: the scratch was sized for another auxiliary count")
          return
       end if
-      ncol = scr%slab%ncol
       if (ncol <= 0) return
       no = ints%no
       nv = ints%nv
@@ -1104,8 +1136,8 @@ contains
       call scr%slab%merged(nrun, vfirst, vcount, col0)
       do k = 1, nrun
          shape = trc_gemm_batch(no, vcount(k), nv, naux, lda=no, ldb=nv, ldc=no, &
-                                sa=0_int64, sb=int(nv, int64)*ncol, sc=int(no, int64)*nv, transa="N", transb="N")
-         call la%gemm_batched(shape, amps%t1, rows(1 + nv*col0(k), 1), scr%n1(1 + no*(vfirst(k) - 1)))
+                                sa=0_int64, sb=int(nv, int64)*ncol, sc=int(no, int64)*ncol, transa="N", transb="N")
+         call la%gemm_batched(shape, amps%t1, rows(1 + nv*col0(k), 1), scr%n1(1 + no*col0(k)))
       end do
    end subroutine rccsd_inter_n1_rows
 
@@ -1134,7 +1166,7 @@ contains
       ok = .true.
    end function rows_ready_inter
 
-   subroutine rccsd_inter_lvv_part(ints, amps, scr, la, rows, part)
+   subroutine rccsd_inter_lvv_part(ints, amps, scr, la, rows, part, chunk)
       !! This rank's PARTIAL sum of the b_vv terms of Lvv, from the slab's raw rows of b_vv (`rows`, v ncol by naux) alone, into
       !! the host array `part(v, v)` (the whole b_vv is not read). Lvv(a,c) = Fvv(a,c) + sum_ranks part(a,c): the ranks add the
       !! partials (trc_rccsd_update, `front_inter`), the first rank adds Fvv. With c a virtual of the slab's column c',
@@ -1142,7 +1174,8 @@ contains
       !!   part(a,c) += - sum_(k,P) N1(k,a;P) b_ov(k,c;P)                  (the exchange term, for the rows a of the slab)
       !! so each (a,c) is formed by exactly one rank in each term. N1 for the slab's a is made here directly in the
       !! (k,P,a) order the GEMM wants, and b_ov permuted to (k,P,c): both, u and the partial are transients of this call
-      !! (o ncol naux + o v naux + naux + v^2 doubles), mapped and unmapped inside it on every path. A refusal (the sizes, no
+      !! (o ncol naux + o naux cw + naux + v^2 doubles, cw the columns c of a chunk of b_ov, `lvv_chunk`),
+      !! mapped and unmapped inside it on every path. A refusal (the sizes, no
       !! room on the device) is in `scr%status` and `part` is zero. A slab without columns gives zeros.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
@@ -1150,10 +1183,12 @@ contains
       type(trc_linalg_t), intent(in) :: la
       real(dp), intent(in) :: rows(ints%nv*scr%slab%ncol, ints%naux)
       real(dp), intent(out) :: part(ints%nv*ints%nv)
+      integer, intent(in), optional :: chunk
+      !! the columns c of a chunk of b_ov (default `lvv_chunk`): a test of the loop over chunks at sizes where one holds all
 
       type(trc_gemm_batch_t) :: shape
       real(dp), allocatable :: n1c(:), bovp(:), u(:), lv(:)
-      integer :: no, nv, naux, nov, nv2, nrun, k, ncol, stat
+      integer :: no, nv, naux, nov, nv2, nrun, k, ncol, stat, cw, c0, nc
       integer :: vfirst(2), vcount(2), col0(2)
 
       part = 0.0_dp
@@ -1170,11 +1205,13 @@ contains
          call scr%status%set(ERROR_VALIDATION, "trc_rccsd_inter: an o v naux array has more than 2^31-1 elements")
          return
       end if
+      cw = lvv_chunk(no, nv, naux, ncol)
+      if (present(chunk)) cw = max(1, min(chunk, nv))
       if (.not. device_memory_fits(scr%status, "trc_rccsd_inter: the transients of the slab's Lvv terms (o "//to_string(no)// &
                                    ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
-                                   8_int64*(int(no, int64)*naux*ncol + int(no, int64)*nv*naux + naux + int(nv2, int64)))) return
+                                   8_int64*(int(no, int64)*naux*ncol + int(no, int64)*naux*cw + naux + int(nv2, int64)))) return
       allocate (n1c(no*naux*ncol), stat=stat)
-      if (stat == 0) allocate (bovp(nov*naux), stat=stat)
+      if (stat == 0) allocate (bovp(no*naux*cw), stat=stat)
       if (stat == 0) allocate (u(naux), stat=stat)
       if (stat == 0) allocate (lv(nv2), stat=stat)
       if (stat /= 0) then
@@ -1184,7 +1221,6 @@ contains
       !$acc enter data create(n1c, bovp, u, lv)
       call scr%slab%merged(nrun, vfirst, vcount, col0)
       call kernel_zero(nv2, lv)
-      call kernel_pack_kpa(no, nv, naux, ints%b_ov, bovp)
       ! N1(k,P,a') = sum_d t1(k,d) b_vv(d,a';P) over the slab's a', P batched: the output is already (k,P,a')
       do k = 1, nrun
          shape = trc_gemm_batch(no, vcount(k), nv, naux, lda=no, ldb=nv, ldc=no*naux, &
@@ -1197,16 +1233,31 @@ contains
          call la%gemm("N", "N", nv*vcount(k), 1, naux, 2.0_dp, rows(1 + nv*col0(k), 1), nv*ncol, u, naux, 1.0_dp, &
                       lv(1 + nv*(vfirst(k) - 1)), nv*vcount(k))
       end do
-      ! exchange: the rows a of the slab
-      do k = 1, nrun
-         call la%gemm("T", "N", vcount(k), nv, no*naux, -1.0_dp, n1c(1 + no*naux*col0(k)), no*naux, bovp, no*naux, 1.0_dp, &
-                      lv(vfirst(k)), nv)
+      ! exchange: the rows a of the slab, against b_ov permuted to (k,P,c) for a chunk of `cw` columns c at a time
+      do c0 = 1, nv, cw
+         nc = min(cw, nv - c0 + 1)
+         call kernel_pack_kpa_cols(no, nv, naux, c0, nc, ints%b_ov, bovp)
+         do k = 1, nrun
+            call la%gemm("T", "N", vcount(k), nc, no*naux, -1.0_dp, n1c(1 + no*naux*col0(k)), no*naux, bovp, no*naux, 1.0_dp, &
+                         lv(vfirst(k) + nv*(c0 - 1)), nv)
+         end do
       end do
       !$acc update self(lv)
       part = lv
       !$acc exit data delete(n1c, bovp, u, lv)
       deallocate (n1c, bovp, u, lv)
    end subroutine rccsd_inter_lvv_part
+
+   pure function lvv_chunk(no, nv, naux, ncol) result(cw)
+      !! The columns c of b_ov permuted to (k,P,c) the exchange term of `rccsd_inter_lvv_part` holds at a time: the slab's own
+      !! number, or 64 where it has fewer (a GEMM of fewer columns than that is bound by reading N1 again), at most v. The
+      !! chunk is o naux cw doubles, about the size of the o ncol naux N1 transient beside it, where the whole b_ov permuted
+      !! was o v naux
+      integer, intent(in) :: no, nv, naux, ncol
+      integer :: cw
+
+      cw = max(1, min(nv, max(ncol, 64)))
+   end function lvv_chunk
 
    pure function rccsd_inter_flops(no, nv, naux) result(flops)
       !! Flops of one `rccsd_inter_one_particle`, 2 m n k of each of its GEMMs (the packs and tau are kernels, not counted):
@@ -1537,15 +1588,17 @@ contains
       end do
    end subroutine kernel_pack_lq
 
-   subroutine kernel_pack_lam(no, nv, ooov, lam)
-      !! lam(k,i,l,c) = 2 ooov(k,i,l,c) - ooov(l,i,k,c)
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: ooov(no, no, no, nv)
-      real(dp), intent(out) :: lam(no*no*no*nv)
+   subroutine kernel_pack_lam(no, ncl, f1, c1, f2, nvc, ooov, lam)
+      !! lam(k,i,l,cl) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), c the column of ooov that the local column cl is (f1, c1, f2: the
+      !! slab's first block's first column and width and the second's first column; a whole lam is f1 = 1, c1 = v). ooov's
+      !! last extent is nvc
+      integer, intent(in) :: no, ncl, f1, c1, f2, nvc
+      real(dp), intent(in) :: ooov(no, no, no, nvc)
+      real(dp), intent(out) :: lam(no*no*no*ncl)
       integer :: t
 
-      do concurrent(t=1:no*no*no*nv)
-         lam(t) = lam_item(TRC_DC_INDEX(t), no, nv, ooov)
+      do concurrent(t=1:no*no*no*ncl)
+         lam(t) = lam_item(TRC_DC_INDEX(t), no, f1, c1, f2, ooov)
       end do
    end subroutine kernel_pack_lam
 
@@ -1572,6 +1625,18 @@ contains
          y(t) = kpa_item(TRC_DC_INDEX(t), no, nv, naux, x)
       end do
    end subroutine kernel_pack_kpa
+
+   subroutine kernel_pack_kpa_cols(no, nv, naux, c0, nc, x, y)
+      !! y(k,P,c') = x(k,c0 + c' - 1,P) for the nc columns c' of a chunk of an (o v, naux) factor
+      integer, intent(in) :: no, nv, naux, c0, nc
+      real(dp), intent(in) :: x(no, nv, naux)
+      real(dp), intent(out) :: y(no*naux*nc)
+      integer :: t
+
+      do concurrent(t=1:no*naux*nc)
+         y(t) = kpa_cols_item(TRC_DC_INDEX(t), no, nv, naux, c0, nc, x)
+      end do
+   end subroutine kernel_pack_kpa_cols
 
    subroutine kernel_energy(no, nv, ncol, f1, c1, f2, own, nt, lov, t1, t2, part_s, part_d)
       !! one (singles, doubles) partial per (j,b), j fastest; zero for a b the slab does not own. With `own` t2 holds the slab's
@@ -1752,16 +1817,17 @@ contains
       v = lov(k, c, l, d)
    end function lq_item
 
-   pure function lam_item(t, no, nv, ooov) result(v)
-      !! lam(k,i,l,c) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), position t of (no, no, no, nv)
+   pure function lam_item(t, no, f1, c1, f2, ooov) result(v)
+      !! lam(k,i,l,cl) = 2 ooov(k,i,l,c) - ooov(l,i,k,c), position t of (no, no, no, ncl)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv
-      real(dp), intent(in) :: ooov(no, no, no, nv)
+      integer, intent(in) :: no, f1, c1, f2
+      real(dp), intent(in) :: ooov(no, no, no, *)
       real(dp) :: v
-      integer :: k, i, l, c
+      integer :: k, i, l, cl, c
 
-      call split4(t, no, no, no, k, i, l, c)
+      call split4(t, no, no, no, k, i, l, cl)
+      c = slab_virtual(cl, f1, c1, f2)
       v = 2.0_dp*ooov(k, i, l, c) - ooov(l, i, k, c)
    end function lam_item
 
@@ -1777,6 +1843,19 @@ contains
       call split4(t, no, naux, nv, k, p, a, unused)
       v = x(k, a, p)
    end function kpa_item
+
+   pure function kpa_cols_item(t, no, nv, naux, c0, nc, x) result(v)
+      !! x(k,c0 + c' - 1,P) at position t of (no, naux, nc)
+      !$acc routine seq
+      integer, intent(in) :: t
+      integer, intent(in) :: no, nv, naux, c0, nc
+      real(dp), intent(in) :: x(no, nv, naux)
+      real(dp) :: v
+      integer :: k, p, c, unused
+
+      call split4(t, no, naux, nc, k, p, c, unused)
+      v = x(k, c0 + c - 1, p)
+   end function kpa_cols_item
 
    pure subroutine energy_item(t, no, nv, ncol, f1, c1, f2, own, lov, t1, t2, es, ed)
       !! The (singles, doubles) partial of the pair t = j + no (b-1); a outer, i inner. Zero for a b the slab does not
