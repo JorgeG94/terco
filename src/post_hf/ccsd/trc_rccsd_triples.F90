@@ -94,7 +94,8 @@ module trc_rccsd_triples
    use trc_rccsd_triples_vblock, only: trc_rccsd_triples_vblock_options_t, trc_rccsd_triples_vblock_out_t, &
                                        rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_widths, &
                                        trc_rccsd_triples_vblock_scratch_t, rccsd_triples_vblock_run_scratch, &
-                                       rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_host_touched, rccsd_triples_vblock_plan_floor, &
+                                       rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_host_touched, &
+                                       rccsd_triples_vblock_plan_floor, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_deal, &
                                        rccsd_triples_vblock_plan_bytes
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
