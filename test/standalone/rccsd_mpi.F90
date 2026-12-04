@@ -205,8 +205,9 @@ contains
 
       type(trc_rccsd_state_t) :: state
       type(error_t) :: status
-      logical :: uniform
-      real(dp) :: gap, e_total, e_gap
+      type(trc_rccsd_triples_options_t) :: store_opts
+      logical :: uniform, store_good
+      real(dp) :: gap, e_total, e_gap, e_first
       integer :: rank
 
       rank = comm%rank()
@@ -239,6 +240,19 @@ contains
              abs(e_total - refs%e_ccsd_t) < TOL_TOTAL .and. abs(state%result%e_ccsd_t - state%result%e_ccsd - &
                                                                  state%result%e_t) < 1.0e-15_dp
       good = all_ranks(comm, good .and. uniform)
+      ! the node-shared store of the converged amplitudes (trc_rccsd_t2store), built from the whole t2 before (T) and closed
+      ! after it: read back panel by panel against the host t2 bit for bit on every rank (`t2_store_verify`), and the (T)
+      ! it brackets gives the same E(T)
+      e_first = state%result%e_t
+      store_opts = topts
+      store_opts%t2_store = .true.
+      store_opts%t2_store_verify = .true.
+      call rccsd_triples_finish(state, status, store_opts)
+      store_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
+                             abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+      if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"t2 store built from the whole t2, verified on every rank, E(T) unchanged: ", &
+         store_good
+      good = good .and. store_good
       call state%release()
    end subroutine run_over_ranks
 

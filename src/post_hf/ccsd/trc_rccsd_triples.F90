@@ -75,6 +75,8 @@ module trc_rccsd_triples
    use pic_mpi_lib, only: comm_t, allreduce
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole, &
+                                rccsd_t2store_get_panel, rccsd_t2store_sync, rccsd_t2store_node_bytes
    use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
@@ -149,6 +151,14 @@ module trc_rccsd_triples
       integer(int64) :: host_avail_cap = 0_int64
       !! TEST HOOK: above 0, the host memory of a node, in bytes, that the copy out of the shared (vv|P) window checks against
       !! instead of MemAvailable (`ints%unshare`)
+      logical :: t2_store = .false.
+      !! INTERNAL, default off, not on any CLI or C API: `rccsd_triples_finish` builds the node-shared store of the converged
+      !! amplitudes (trc_rccsd_t2store, pair-major) from the whole t2 before (T) and closes it after; nothing reads it yet. It
+      !! needs `has_comm` (the store is collective) and the host copy `state%amps%t2`, which the solve leaves current. Its
+      !! seconds and bytes are logged at performance level; `host_avail_cap` stands in for the node's host memory in its check
+      logical :: t2_store_verify = .false.
+      !! TEST HOOK: with `t2_store`, read every panel of the store back and compare it bit for bit with `state%amps%t2`; a
+      !! difference on any rank refuses the (T), agreed over the ranks
       type(comm_t) :: comm
       !! The caller's communicator, a copy of its handle; read only by `rccsd_triples_finish` and only when `has_comm`
       logical :: has_comm = .false.               !! `rccsd_triples_finish` is collective over `comm` (module header, RANKS)
@@ -237,10 +247,9 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       character(len=MSG_LEN) :: reason
-      real(dp) :: e_t, seconds
-      type(trc_rccsd_triples_vtile_stats_t) :: stats
       logical :: ranks, failed, anyone, mapped
       integer(int64) :: hook
+      type(trc_rccsd_t2store_t) :: t2store
 
       ranks = .false.
       if (present(opts)) then
@@ -274,6 +283,33 @@ contains
          end if
          call state%ints%map_vv(mapped)
       end if
+      if (present(opts)) then
+         if (opts%t2_store) then
+            call t2store_build(state, opts, t2store, reason)
+            failed = len_trim(reason) > 0
+            anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)
+            if (anyone) then
+               call rccsd_t2store_close(t2store)
+               call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
+               return
+            end if
+         end if
+      end if
+      call finish_compute(state, status, opts, ranks)
+      call rccsd_t2store_close(t2store)
+   end subroutine finish_run
+
+   subroutine finish_compute(state, status, opts, ranks)
+      !! The (T) itself, once the run is accepted and, when asked, the amplitude store is built: the routine the options pick,
+      !! over the ranks of `opts%comm` when `ranks`
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(error_t), intent(out) :: status
+      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      logical, intent(in) :: ranks
+
+      real(dp) :: e_t, seconds
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
+
       if (vtile_routine(opts)) call vtile_prepare(state%ints, device_options(opts))
       call log_start(state, opts, ranks)
       if (ranks) then
@@ -295,7 +331,48 @@ contains
       state%result%e_ccsd_t = state%result%e_ccsd + e_t
       state%result%seconds_triples = seconds
       state%result%has_triples = .true.
-   end subroutine finish_run
+   end subroutine finish_compute
+
+   subroutine t2store_build(state, opts, store, reason)
+      !! `opts%t2_store`: open the node-shared store for the amplitudes of `state` and fill it from the whole host t2 each
+      !! rank holds (no message between nodes: every rank writes its share of the columns into its node's window), with the
+      !! seconds and bytes logged. `reason` is blank on success; the store is open exactly then. Collective over `opts%comm`.
+      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_triples_options_t), intent(in) :: opts
+      type(trc_rccsd_t2store_t), intent(inout) :: store
+      character(len=*), intent(out) :: reason
+
+      type(timer_type) :: clock
+      real(dp), allocatable :: panel(:, :, :, :)
+      integer :: no, nv, f0, f1
+
+      reason = ""
+      no = state%ints%no
+      nv = state%ints%nv
+      call clock%start()
+      call rccsd_t2store_open(store, opts%comm, no, nv, reason, avail_cap=opts%host_avail_cap)
+      if (len_trim(reason) > 0) return
+      call rccsd_t2store_fill_from_whole(store, state%amps%t2)
+      call clock%stop()
+      if (opts%t2_store_verify) then
+         ! panels of a few columns at a time: the bytes of one are bounded by o^2 v times the width
+         do f0 = 1, nv, 4
+            f1 = min(f0 + 3, nv)
+            allocate (panel(no, no, nv, f1 - f0 + 1))
+            call rccsd_t2store_get_panel(store, f0, f1, panel)
+            if (any(transfer(panel, [0_int64]) /= transfer(state%amps%t2(:, :, :, f0:f1), [0_int64]))) then
+               reason = "the amplitude store does not hold the converged t2 (columns "//to_string(f0)//" to "//to_string(f1)//")"
+            end if
+            deallocate (panel)
+         end do
+         call rccsd_t2store_sync(store)
+      end if
+      if (opts%comm%rank() == 0) then
+         call global_logger%performance("  rccsd (T): amplitude store filled from the whole t2 in "// &
+                                        to_string(clock%get_elapsed_time())//" s, "// &
+                                        to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30)//" GiB per node")
+      end if
+   end subroutine t2store_build
 
    subroutine refusal_reason(state, opts, ranks, reason)
       !! Why this rank cannot run (T): blank when it can. Local, no MPI call.
@@ -313,6 +390,14 @@ contains
          reason = "trc_rccsd_triples: the CCSD run did not converge; (T) needs its amplitudes"
       end if
       if (len_trim(reason) > 0 .or. .not. present(opts)) return
+      if (opts%t2_store .and. .not. opts%has_comm) then
+         reason = "trc_rccsd_triples: t2_store needs the communicator (has_comm): the store is collective"
+         return
+      end if
+      if (opts%t2_store .and. .not. allocated(state%amps%t2)) then
+         reason = "trc_rccsd_triples: t2_store needs the whole host t2, which this state does not hold"
+         return
+      end if
       if (opts%device%parts /= 1 .or. opts%device%part /= 0) then
          reason = "trc_rccsd_triples: device%parts is "//to_string(opts%device%parts)//" and device%part "// &
                   to_string(opts%device%part)//"; rccsd_triples_finish sets the work share from the communicator "// &
