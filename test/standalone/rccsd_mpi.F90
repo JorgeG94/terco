@@ -873,6 +873,7 @@ contains
       good = led%ok
       ! every item of the ledger is held at its size, and nothing is held that the ledger does not have
       do k = 1, led%n
+         if (led%items(k)%late) cycle   ! the DIIS history: allocated after the update, reserved by the fit check
          found = .false.
          do j = 1, n
             if (trim(names(j)) == trim(led%items(k)%name)) then
@@ -885,8 +886,8 @@ contains
          good = good .and. found
       end do
       held_total = sum(bytes(1:n))
-      if (n /= led%n) print "(a,i0,a,i0,a,i0)", "rccsd_mpi: ledger on rank ", rank, " has ", led%n, " items, the update holds ", n
-      good = good .and. held_total == total_bytes .and. n == led%n
+      if (n /= led%n - count(led%items(1:led%n)%late)) print "(a,i0,a,i0,a,i0)", "rccsd_mpi: ledger on rank ", rank, " has ", led%n, " items, the update holds ", n
+      good = good .and. held_total == total_bytes .and. n == led%n - count(led%items(1:led%n)%late)
       good = good .and. .not. allocated(upd%ls%taut) .and. .not. allocated(upd%ls%taus2) .and. .not. allocated(upd%ls%btd) .and. &
              .not. allocated(upd%ls%ovpack) .and. .not. allocated(upd%ls%zmat) .and. .not. allocated(upd%ls%cmat) .and. &
              .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov) .and. .not. allocated(upd%w%wvovo) .and. &
@@ -1211,14 +1212,14 @@ contains
       lopts%form = RCCSD_LADDER_HALF
       allocate (lo(n), hi(n))
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lopts), led)
-      total = led%total
+      total = led%total + led%late
       ! the free memory bounds the ladder's tile arrays (the plan cuts the tile to what the other items leave), so the least that
       ! fits is the ledger of a one-row tile
       lfloor = lopts
       lfloor%c_tile = 1
       call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=state%ints%naux, nranks=n, rank=rank, ladder=lfloor), &
                              led_floor)
-      floor_total = led_floor%total
+      floor_total = led_floor%total + led_floor%late
       ! one byte below that: refused on every rank, nothing held, the bytes named
       call device_memory_set_cap(floor_total - 1_int64)
       call upd%init(state%ints, lopts, follower=rank /= 0, comm=comm, slab_route=.true.)
@@ -1245,7 +1246,7 @@ contains
       if (enabled) call state%amps%own_init(upd%slab%ncol, enabled)
       call device_memory_set_cap(0_int64)
       good = enabled .and. .not. upd%status%has_error()
-      if (good) good = slab_ledger_holds(upd, state%ints, state%amps, n, rank, held) .and. held == total
+      if (good) good = slab_ledger_holds(upd, state%ints, state%amps, n, rank, held) .and. held == led%total
       if (good .and. rank == 0) good = .not. upd%whole .and. .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov)
       good = all_ranks(comm, good)
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2k, at exactly its slab ledger every rank sets the slab form up and holds the ledger: ", good

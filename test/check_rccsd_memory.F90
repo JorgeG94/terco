@@ -125,10 +125,24 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_rccsd_ledger_spec_t) :: spec
       type(trc_rccsd_ledger_t) :: led
+      type(trc_rccsd_layout_t) :: lay
       character(len=:), allocatable :: text
       integer :: n
+      logical :: lay_ok
 
       spec = trc_rccsd_ledger_spec_t(no=130, nv=858, naux=4431, nranks=64, rank=0, ints_own=.true.)
+      ! the DIIS history's least device size (4 segments) is reserved by the fit check, not part of what the update holds
+      call rccsd_ledger_slab(spec, led)
+      call lay%init(130, 858, 64, lay_ok)
+      n = ledger_index(led%items, led%n, "diis seg")
+      call check(error, lay_ok .and. n > 0, "the ledger has the DIIS reserve")
+      if (allocated(error)) return
+      call check(error, led%items(n)%late .and. led%items(n)%bytes == 32_int64*lay%diis_len(0) .and. &
+                 led%late == led%items(n)%bytes, "the reserve is 4 segments of the packed DIIS vector, and `late`")
+      if (allocated(error)) return
+      call check(error, sum(led%items(1:led%n)%bytes, mask=.not. led%items(1:led%n)%early .and. .not. led%items(1:led%n)%late) &
+                 == led%total, "the reserve is not in the total the update holds")
+      if (allocated(error)) return
       text = rccsd_ledger_refusal_advice(spec, 20_int64*1000000000_int64)
       call check(error, index(text, "does not shrink with the ranks") > 0 .and. index(text, "no number of ranks fits") > 0, &
                  "20 GB free: the fixed items alone are too big: "//text)
@@ -141,7 +155,7 @@ contains
       spec%nranks = n
       spec%ladder%c_tile = 1
       call rccsd_ledger_slab(spec, led)
-      call check(error, led%ok .and. led%total <= 75_int64*1000000000_int64 .and. n > 64, &
+      call check(error, led%ok .and. led%total + led%late <= 75_int64*1000000000_int64 .and. n > 64, &
                  "the named count "//to_string(n)//" fits with a one-row tile")
    end subroutine test_refusal_advice
 
@@ -678,7 +692,7 @@ contains
             lfloor%c_tile = 1
             call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=rank, &
                                                            ladder=lfloor), led_floor)
-            floor_total = led_floor%total
+            floor_total = led_floor%total + led_floor%late
             call check(error, floor_total <= total, "the floor ledger is not above the default")
             if (allocated(error)) return
             call device_memory_set_cap(floor_total)
@@ -700,7 +714,7 @@ contains
             call names(error, upd%status%get_message(), [character(len=60) :: "slab form of the update", "needs "// &
                        to_string(floor_total)//" bytes", "are free", "The largest items are"], "slab refusal")
             if (allocated(error)) return
-            call device_memory_set_cap(total)
+            call device_memory_set_cap(total + led%late)
             call upd%init(ints, lopts, follower=follower, split=trc_rccsd_split_t(nranks, rank), slab_route=.true.)
             call device_memory_set_cap(0_int64)
             call check(error, .not. upd%status%has_error(), "at the ledger the slab form builds: "// &

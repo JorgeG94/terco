@@ -862,7 +862,7 @@ contains
          spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
                                         ints_own=ints%own_cols, ladder=this%lopts)
          call rccsd_ledger_slab(spec, led)
-         if (led%ok) report = real(max(free - (led%total - led%tile_bytes), 0_int64), dp)
+         if (led%ok) report = real(max(free - (led%total + led%late - led%tile_bytes), 0_int64), dp)
       end if
       if (present(comm)) call rccsd_mpi_min_value(comm, report)
       if (report < huge(0.0_dp)) this%lopts%tile_cap_bytes = max(1_int64, int(report, int64))
@@ -896,13 +896,15 @@ contains
                                        to_string(real(led%items(k)%bytes, dp)/1.0e9_dp, "f0.3")//" GB")
          end do
          call global_logger%verbose("  rccsd: slab ledger, rank "//to_string(myrank)//": total "// &
-                                    to_string(real(total, dp)/1.0e9_dp, "f0.3")//" GB")
+                                    to_string(real(total, dp)/1.0e9_dp, "f0.3")//" GB, plus "// &
+                                    to_string(real(led%late, dp)/1.0e9_dp, "f0.3")//" GB the DIIS history takes after it")
       end if
       free = device_memory_free_bytes()
-      if (free < 0 .or. total <= free) return
+      if (free < 0 .or. total + led%late <= free) return
       fits = .false.
       call fail_text(this, "trc_rccsd_update: the slab form of the update on rank "//to_string(myrank)//" of "// &
-                     to_string(nranks)//" needs "//to_string(total)//" bytes ("//to_string(real(total, dp)/1.0e9_dp, "f0.3")// &
+                     to_string(nranks)//" needs "//to_string(total + led%late)//" bytes ("// &
+                     to_string(real(total + led%late, dp)/1.0e9_dp, "f0.3")// &
                      " GB) of device memory and "//to_string(free)//" bytes ("//to_string(real(free, dp)/1.0e9_dp, "f0.3")// &
                      " GB) are free."//rccsd_ledger_refusal_advice(spec, free))
    end function slab_fits

@@ -9,9 +9,8 @@ module trc_rccsd_ledger
    !!   - a check compares it with the sizes of the arrays the update really holds (test/standalone/rccsd_mpi.F90, the slab
    !!     ledger), which keeps it from drifting from the allocations.
    !! Host copies are the same size again and are not counted. Not counted: `amps` (but its own columns of t2,
-   !! `t2own`, are an item), `newamps` and the
-   !! DIIS history (trc_rccsd_diis, trc_rccsd_ddiis), which the run allocates before and after the update, and the host array
-   !! `red` of the partial sums.
+   !! `t2own`, are an item), `newamps`, the DIIS history beyond its least device size (trc_rccsd_diis, trc_rccsd_ddiis, below),
+   !! which the run allocates before and after the update, and the host array `red` of the partial sums.
    !!
    !! TAU is the rank's own slab (o^2 v ncol): every reader of a rank reads its own virtuals in the last index, and the visiting
    !! panels of the owned ladder (o^2 v c_tile, `ls panel`) are formed on the fly from t2 and t1.
@@ -25,6 +24,10 @@ module trc_rccsd_ledger
    !!
    !! WHAT IS STILL WHOLE (the next steps remove them): the o^3 v arrays (`scr%lam`, `lamp`) and the integral block ooov.
    !! The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
+   !!
+   !! THE DIIS HISTORY is allocated after the update. Its least device size (the host ring's two columns and the two staging
+   !! segments: 4 segments) is the item `diis seg`, `late`: not in `total`, which is what the update holds, but in `late`, which
+   !! the fit check adds to it.
    !!
    !! A rank without columns holds neither the raw rows nor their dressed copy (`vv rows`, `ls bown`).
    !! The first rank and a follower differ in two entries: the first rank holds Woooo (o^4) where a follower holds its partial
@@ -45,6 +48,8 @@ module trc_rccsd_ledger
       character(len=16) :: name = ""   !! the array, as the update names it
       integer(int64) :: bytes = 0      !! its device bytes
       logical :: early = .false.       !! allocated by the integral build, before the update
+      logical :: late = .false.        !! allocated by the run AFTER the update (the distributed DIIS history): it is not in `total`
+                                       !! (the update holds no such array) but the fit check reserves it (`led%late`)
       logical :: fixed = .false.       !! the same size on every rank, whatever the rank count (o^3 v, o v naux, o^4 and the
                                        !! owned ladder's tile arrays): adding ranks does not shrink it
    end type trc_rccsd_ledger_item_t
@@ -66,6 +71,7 @@ module trc_rccsd_ledger
       type(trc_rccsd_ledger_item_t) :: items(RCCSD_LEDGER_MAX)  !! `items(1:n)`
       integer :: n = 0                  !! how many items
       integer(int64) :: total = 0       !! the sum of the items the UPDATE allocates (not the `early` ones)
+      integer(int64) :: late = 0        !! the sum of the `late` items: the least the DIIS history takes on the device
       integer(int64) :: early = 0       !! the sum of the items the integral build allocated before it (`ints ovov`, `ints oovv`)
       integer(int64) :: tile_bytes = 0  !! of `total`, the dressed tile and the visiting panel (`ls ctile`, `ls panel`): the
                                         !! only items a free-memory bound (`tile_cap_bytes` of the ladder options) shrinks
@@ -155,6 +161,11 @@ contains
          end do
          call add_item(led, "ring vis", 2_int64*max(nvis, 1_int64))
       end if
+      ! the distributed DIIS history (trc_rccsd_ddiis, dd_setup) is allocated after the update: on the device it takes
+      ! (history length + 2) segments, which the driver keeps there only while they fit DIIS_FREE_FRACTION of the free memory;
+      ! otherwise the ring is on the host and the device holds the two columns a push reads and the two staging segments
+      ! (trc_rccsd_diis, HOST HISTORY): 4 segments, the least it ever takes
+      if (spec%nranks > 1) call add_item(led, "diis seg", 4_int64*lay%diis_len(spec%rank), late=.true.)
       if (nc > 0) call add_item(led, "vv rows", v*nc*naux)
       if (nc > 0) then
          call rccsd_w_wring_rows_sizes(no, nv, naux, int(nc), nf1, nr, np1, np2)
@@ -163,20 +174,23 @@ contains
       end if
    end subroutine rccsd_ledger_slab
 
-   pure subroutine add_item(led, name, elements, early, fixed)
+   pure subroutine add_item(led, name, elements, early, fixed, late)
       !! One more item: `elements` doubles under `name`; `early` ones are in `led%early`, not in `led%total`
       type(trc_rccsd_ledger_t), intent(inout) :: led
       character(len=*), intent(in) :: name
       integer(int64), intent(in) :: elements
-      logical, intent(in), optional :: early, fixed
+      logical, intent(in), optional :: early, fixed, late
 
       led%n = led%n + 1
       led%items(led%n)%name = name
       led%items(led%n)%bytes = 8_int64*elements
       if (present(early)) led%items(led%n)%early = early
       if (present(fixed)) led%items(led%n)%fixed = fixed
+      if (present(late)) led%items(led%n)%late = late
       if (led%items(led%n)%early) then
          led%early = led%early + led%items(led%n)%bytes
+      else if (led%items(led%n)%late) then
+         led%late = led%late + led%items(led%n)%bytes
       else
          led%total = led%total + led%items(led%n)%bytes
       end if
@@ -252,7 +266,7 @@ contains
                worst = huge(0_int64)
                exit
             end if
-            worst = max(worst, floor_led%total)
+            worst = max(worst, floor_led%total + floor_led%late)
          end do
          if (worst <= free_bytes) then
             found = .true.
