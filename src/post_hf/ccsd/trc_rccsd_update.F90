@@ -678,7 +678,8 @@ contains
       !! an allocation of its own (nothing is lent), counted in the ledger the update checked at `init` (trc_rccsd_ledger), so
       !! a refusal here is an allocation that failed in spite of it. NOT collective: a refusal (the reason in `status`; the
       !! arrays made so far are the update's, freed by `release`) is for the caller to agree across the ranks, which then END the
-      !! run (there is no whole form to go back to). Needs `init(slab_route)`, `set_share`, the half form and a tau with the pair symmetry.
+      !! run (there is no whole form to go back to). Needs `init(slab_route)`, `set_share`, the half form and a tau with the
+      !! pair symmetry.
       class(trc_rccsd_update_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(out) :: ok
