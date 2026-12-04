@@ -301,6 +301,7 @@ module trc_rccsd_driver
       integer :: triples_tile = 0   !! the vblock (T) over ranks: the tile width every rank ran, agreed as the minimum (0: none)
       integer :: triples_block = 0  !! the occupied block every rank ran, agreed as the minimum for that tile (0: none)
       integer :: triples_units = 0  !! the units this rank's part ran; 0 when the scratch of any rank refused before a unit ran
+      integer(int64) :: triples_free_bytes = -1_int64  !! the free device bytes this rank planned the vblock (T) with (-1: unknown)
       character(len=MESSAGE_LEN) :: message = ""
    end type trc_rccsd_result_t
 

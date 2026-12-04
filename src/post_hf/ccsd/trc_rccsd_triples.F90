@@ -848,11 +848,13 @@ contains
       state%result%triples_tile = 0
       state%result%triples_block = 0
       state%result%triples_units = 0
+      state%result%triples_free_bytes = -1_int64
       ! a rank whose device cannot hold the smallest accepted plan stops every rank before any of them tiles or maps anything
       call vblock_plan(state%ints, dev, vopt, nranks, fits)
       allocate (free_gb(nranks))
       free_gb = 0.0_dp
-      free_gb(rank + 1) = real(device_memory_free_bytes(), dp)/2.0_dp**30
+      state%result%triples_free_bytes = device_memory_free_bytes()
+      free_gb(rank + 1) = real(state%result%triples_free_bytes, dp)/2.0_dp**30
       call allreduce(opts%comm, free_gb)
       reason = ""
       failed = .not. fits

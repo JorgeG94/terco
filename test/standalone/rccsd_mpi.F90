@@ -332,8 +332,8 @@ contains
       type(trc_rccsd_triples_vblock_options_t) :: one
       type(error_t) :: status, status_one
       real(dp) :: e_ranks, e_one, e_store
-      integer :: rank, nranks, no, nv, m_last, bo_last, m_free, bo_free, m_agreed, bo_agreed
-      integer(int64) :: free_last
+      integer :: rank, nranks, no, nv, m_last, bo_last, m_q, bo_q, q, m_agreed, bo_agreed
+      real(dp), allocatable :: planned_free(:)
       logical :: good, bitwise, off_good, back_good, any_error
 
       rank = comm%rank()
@@ -400,27 +400,33 @@ contains
       if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"vblock (T), the last rank's device holds a narrow tile: the agreed "// &
          "minimum width loses no unit, E(T) equals the single-rank value: ", good
       ok = ok .and. good
-      ! the (m, bo) every rank ran are the minima of the ranks' own plans (m first, then bo for that m): the ranks' own plans are
-      ! recomputed here from the same budgets, and a one-part run at the agreed pair is bitwise the ranks' E(T) on the host. A
-      ! rank that kept its own block would report it (the unit lists depend on m alone, so the energy does not show it)
-      free_last = rccsd_triples_vblock_plan_bytes(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_floor(nv), 1)*5_int64/4_int64 + 1_int64
-      m_last = 0
-      bo_last = 0
-      call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_budget(2147483648_int64 + free_last), .false., &
-                                            m_last, bo_last, nranks)
-      m_free = 0
-      bo_free = 0
-      call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, device_memory_free_bytes()), &
-                                            .false., m_free, bo_free, nranks)
-      m_agreed = min(m_last, m_free)
-      bo_last = 0
-      call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_budget(2147483648_int64 + free_last), .false., &
-                                            m_agreed, bo_last, nranks)
-      bo_free = 0
-      m_free = m_agreed
-      call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, device_memory_free_bytes()), &
-                                            .false., m_free, bo_free, nranks)
-      bo_agreed = min(bo_last, bo_free)
+      ! the (m, bo) every rank ran are the minima of the ranks' own plans (m first, then bo for that m). Each rank's plan is
+      ! recomputed here from the free device bytes it planned with (`triples_free_bytes`, gathered over the ranks): the memory
+      ! after the run can differ from that at planning time on a real device. A one-part run at the agreed pair is bitwise the
+      ! ranks' E(T) on the host. A rank that kept its own block would report it (the unit lists depend on m alone, so the
+      ! energy does not show it)
+      allocate (planned_free(nranks))
+      planned_free = 0.0_dp
+      planned_free(rank + 1) = real(state%result%triples_free_bytes, dp)
+      call allreduce(comm, planned_free)
+      m_agreed = nv
+      bo_agreed = no
+      do q = 1, nranks
+         m_q = 0
+         bo_q = 0
+         call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, nint(planned_free(q), int64)), &
+                                               .false., m_q, bo_q, nranks)
+         m_agreed = min(m_agreed, m_q)
+         if (q == nranks) m_last = m_q
+      end do
+      do q = 1, nranks
+         m_q = m_agreed
+         bo_q = 0
+         call rccsd_triples_vblock_plan_widths(no, nv, aux%nao_sph, rccsd_triples_vblock_plan_budget(0_int64, nint(planned_free(q), int64)), &
+                                               .false., m_q, bo_q, nranks)
+         bo_agreed = min(bo_agreed, bo_q)
+         if (q == nranks) bo_last = bo_q
+      end do
       one%virtual_tile = m_agreed
       one%occ_block = bo_agreed
       call rccsd_triples_vblock_compute(state%ints, state%amps, e_one, status_one, one)
