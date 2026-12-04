@@ -293,7 +293,9 @@ contains
       type(trc_rccsd_ledger_spec_t) :: sp
       type(trc_rccsd_ledger_t) :: fl
       type(trc_rccsd_dslab_t) :: sl, sl_best
-      integer :: cand(5), k, r, best_c, best_s, best_d
+      integer, parameter :: NCAND = 5
+      integer :: cand(NCAND)
+      integer :: k, r, best_c, best_s, best_d
       integer(int64) :: rem
 
       fits = .false.
