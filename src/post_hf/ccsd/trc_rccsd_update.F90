@@ -242,7 +242,7 @@
 module trc_rccsd_update
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, rccsd_ints_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
                               rccsd_inter_pack_lam, rccsd_inter_pack_bovp, rccsd_inter_part, rccsd_inter_part_flops, &
@@ -853,7 +853,8 @@ contains
       integer(int64) :: free
 
       fits = .true.
-      spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, ladder=this%lopts)
+      spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
+                                       ints_own=ints%own_cols, ladder=this%lopts)
       call rccsd_ledger_slab(spec, led)
       total = led%total
       if (.not. led%ok) return
@@ -2236,13 +2237,13 @@ contains
       call kernel_zero(ints%no*ints%nv, t1n)
       if (sl%ncol <= 0) return
       if (allocated(amps%t2own)) then
-         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., &
-                                  size(amps%t2own, 4), amps%t1, amps%t2own, inter%fvv, inter%foo, inter%fov, ints%ovov, &
-                                  ints%oovv, t1n)
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .true., ints%own_cols, &
+                                  size(amps%t2own, 4), size(ints%ovov, 4), amps%t1, amps%t2own, inter%fvv, inter%foo, &
+                                  inter%fov, ints%ovov, ints%oovv, t1n)
       else
-         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., &
-                                  size(amps%t2, 4), amps%t1, amps%t2, inter%fvv, inter%foo, inter%fov, ints%ovov, &
-                                  ints%oovv, t1n)
+         call kernel_t1_small_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, .false., ints%own_cols, &
+                                  size(amps%t2, 4), size(ints%ovov, 4), amps%t1, amps%t2, inter%fvv, inter%foo, &
+                                  inter%fov, ints%ovov, ints%oovv, t1n)
       end if
    end subroutine rccsd_update_t1_small_own
 
@@ -2594,20 +2595,20 @@ contains
       end do
    end subroutine kernel_t1_small
 
-   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, nt, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
+   subroutine kernel_t1_small_own(no, nv, ncol, f1, c1, f2, own, iown, nt, nvc, t1, t2, fvv, foo, fov, ovov, oovv, t1n)
       !! t1n(i,a) of `kernel_t1_small` for the virtuals a of the slab's columns (f1, c1, f2: its first block's first virtual and
       !! width, its second block's first virtual) and nothing else: t1n must hold zeros elsewhere (one thread per (i, column)).
-      !! With `own` t2 holds the slab's columns only. `nt`: t2's last extent
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt
-      logical, intent(in) :: own
+      !! With `own` t2 holds the slab's columns only, with `iown` so do ovov and oovv. `nt`, `nvc`: t2's and ovov's last extent
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nt, nvc
+      logical, intent(in) :: own, iown
       real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, nt), fvv(nv, nv), foo(no, no), fov(no, nv)
-      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, nvc), oovv(no, no, nv, nvc)
       real(dp), intent(inout) :: t1n(no*nv)
       integer :: t
 
       do concurrent(t=1:no*ncol)
          t1n(t1_small_own_dst(TRC_DC_INDEX(t), no, f1, c1, f2)) = &
-            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv)
+            t1_small_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, own, iown, t1, t2, fvv, foo, fov, ovov, oovv)
       end do
    end subroutine kernel_t1_small_own
 
@@ -2898,7 +2899,7 @@ contains
       p = i + no*(slab_virtual(al, f1, c1, f2) - 1)
    end function t1_small_own_dst
 
-   pure function t1_small_own_item(t, no, nv, f1, c1, f2, own, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
+   pure function t1_small_own_item(t, no, nv, f1, c1, f2, own, iown, t1, t2, fvv, foo, fov, ovov, oovv) result(v)
       !! `t1_small_item` at (i,a), a the virtual of the column al, position t of (no, ncol), with every read of t2, ovov and
       !! oovv in a LAST-index column a (the slab's own): the pair symmetries t2(i,k,c,a) is read as is, and
       !!   oovv(k,i,a,c) = oovv(k,i,c,a)   ((ki|ac) = (ki|ca), the two virtuals of b_vv are symmetric)
@@ -2908,16 +2909,17 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      logical, intent(in) :: own
+      logical, intent(in) :: own, iown   !! t2 holds only the slab's columns; ovov and oovv do
       real(dp), intent(in) :: t1(no, nv), t2(no, no, nv, *), fvv(nv, nv), foo(no, no), fov(no, nv)
-      real(dp), intent(in) :: ovov(no, nv, no, nv), oovv(no, no, nv, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *), oovv(no, no, nv, *)
       real(dp) :: v
-      integer :: i, a, c, k, al, ac
+      integer :: i, a, c, k, al, ac, ai
 
       i = mod(t - 1, no) + 1
       al = (t - 1)/no + 1
       a = slab_virtual(al, f1, c1, f2)
       ac = merge(al, a, own)
+      ai = merge(al, a, iown)
       v = 0.0_dp
       ! 'ac,ic->ia' and '-ki,ka->ia'
       do c = 1, nv
@@ -2935,7 +2937,7 @@ contains
       ! '2 kcai,kc->ia' with (kc|ai) = ovov(k,c,i,a); '-kiac,kc->ia' with oovv(k,i,a,c) read at (k,i,c,a)
       do c = 1, nv
          do k = 1, no
-            v = v + (2.0_dp*ovov(k, c, i, a) - oovv(k, i, c, a))*t1(k, c)
+            v = v + (2.0_dp*ovov(k, c, i, ai) - oovv(k, i, c, ai))*t1(k, c)
          end do
       end do
    end function t1_small_own_item

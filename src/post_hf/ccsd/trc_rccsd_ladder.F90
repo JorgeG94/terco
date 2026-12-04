@@ -296,7 +296,7 @@
 
 module trc_rccsd_ladder
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_vvtile, only: rccsd_vvtile_columns
    use trc_rccsd_vvstore, only: rccsd_vvstore_columns
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
@@ -681,7 +681,7 @@ contains
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_ladder_options_t), intent(in) :: opts
 
-      integer :: ct, db, k
+      integer :: ct, db, k, f1, c1, f2, nvc
       integer(int64) :: n(RCCSD_OWNED_NSIZE)
       character(len=160) :: advice
       type(trc_rccsd_dslab_t) :: sl
@@ -729,7 +729,8 @@ contains
       allocate (this%ctile(n(1)), this%cbuf(n(2)), this%w2(n(3)), this%taus(n(4)), this%ovovp(n(5)), this%ymat(n(6)), &
                 this%gmat(n(7)), this%panel(n(8)))
       !$acc enter data create(this%ctile, this%cbuf, this%w2, this%taus, this%ovovp, this%ymat, this%gmat, this%panel)
-      call kernel_pack_ovov_own(this%no, this%nv, sl%ncol, sl%first1, sl%count1, sl%first2, ints%ovov, this%ovovp)
+      call rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_pack_ovov_own(this%no, this%nv, sl%ncol, f1, c1, f2, nvc, ints%ovov, this%ovovp)
    end subroutine owned_init
 
    pure function rccsd_ladder_auto_form(no, nv, naux, budget_bytes, free_bytes, requested) &
@@ -1396,7 +1397,7 @@ contains
       nv2 = int(nv, int64)*nv
       if (ints%vv_elements() /= nv2*ints%naux .or. &
           size(ints%b_ov, kind=int64) /= int(no, int64)*nv*ints%naux .or. &
-          size(ints%ovov, kind=int64) /= elements(no, nv, no, nv)) then
+          size(ints%ovov, kind=int64) /= elements(no, nv, no, merge(ints%own%ncol, nv, ints%own_cols))) then
          call ls%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an integral block does not have the size (no, nv) says")
          return
       end if
@@ -2671,11 +2672,11 @@ contains
       end do
    end subroutine kernel_pack_ovov
 
-   subroutine kernel_pack_ovov_own(no, nv, ncol, first1, count1, first2, ovov, ovovp)
+   subroutine kernel_pack_ovov_own(no, nv, ncol, first1, count1, first2, nvc, ovov, ovovp)
       !! ovovp(k,l,c,dl) = ovov(k,c,l,d) for the own columns dl = 1 .. ncol, d the virtual of the slab column dl (the first
       !! block's, then the second's): `kernel_pack_ovov` over those d only
-      integer, intent(in) :: no, nv, ncol, first1, count1, first2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      integer, intent(in) :: no, nv, ncol, first1, count1, first2, nvc
+      real(dp), intent(in) :: ovov(no, nv, no, nvc)
       real(dp), intent(out) :: ovovp(int(no, int64)*no*nv*ncol)
       integer(int64) :: t
 
@@ -2942,7 +2943,7 @@ contains
       !$acc routine seq
       integer(int64), intent(in) :: t
       integer, intent(in) :: no, nv, first1, count1, first2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *)
       real(dp) :: v
       integer(int64) :: r
       integer :: k, l, c, dl, d

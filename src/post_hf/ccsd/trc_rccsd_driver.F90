@@ -327,6 +327,9 @@ module trc_rccsd_driver
       !! over several ranks: the slab form ran, so the ladder ranges are those of trc_rccsd_share with `rows` (`log_ranks` prints
       !! the table that was run); false after a one-rank run and where the slab form was refused
       logical :: use_start = .false.   !! start from `amps`, sized and filled on the host by the caller; the run clears it
+      logical :: slab_route = .false.
+      !! over several ranks: the slab route was intended before the integrals were built (`route_decide`), so `ints%ovov` and
+      !! `ints%oovv` hold only this rank's columns; false for one rank and for a run that does not intend the slab route
    contains
       procedure :: release => state_release
    end type trc_rccsd_state_t
@@ -418,6 +421,7 @@ contains
       logical :: use_start, multi, agreed, remapped
       character(len=MESSAGE_LEN) :: remap_why
       integer :: rank, nranks
+      integer :: route(3)
 
       rank = 0
       nranks = 1
@@ -443,6 +447,8 @@ contains
       end if
       if (allocated(state%rank_seconds)) deallocate (state%rank_seconds)
       state%slab_share = .false.
+      state%slab_route = .false.
+      route = 0
       ! the DF integral build is the first silent stage of a large run (the header below waits for its sizes)
       if (local%verbose) call global_logger%info("  rccsd: building the integrals")
       call state%steps%step_on(la, RCCSD_ST_INTEGRALS, tc)
@@ -463,6 +469,8 @@ contains
             ! one host copy per node or one per rank: collective (the first rank's mode, and the node sizes when it is auto);
             ! its refusals are functions of what is agreed above, the same on every rank, and the agreement below ends them
             call shared_decide(local, multi, state%result)
+            ! the slab route is decided before the first integral is built: its ovov and oovv are the rank's own columns only
+            if (.not. state%result%refused) call route_decide(local, state, use_start, route)
             if (.not. state%result%refused) call build_integrals(b, aux, pl, shared_cmo, shared_eps, local, la, state)
          end if
          call agree_refusal(opts%comm, state%result)
@@ -482,7 +490,7 @@ contains
       end if
       if (.not. state%result%refused) then
          if (multi) then
-            call run_over_ranks(local, la, state, work, use_start)
+            call run_over_ranks(local, la, state, work, use_start, route)
             agreed = state%result%refused
          else
             call run_stages(local, la, state, work, use_start)
@@ -504,6 +512,14 @@ contains
          call state%amps%map_t2(remapped, remap_why)
          if (.not. remapped .and. local%verbose) then
             call global_logger%warning("trc_rccsd: the whole t2 is on the host only: "//trim(remap_why))
+         end if
+      end if
+      ! the slab route held only the rank's columns of (ia|jb): the (T) and the other readers after the solve read it whole, so it
+      ! is formed now from b_ov where it fits (else it is absent and they refuse)
+      if (state%slab_route .and. allocated(state%ints%ovov)) then
+         call state%ints%form_whole_ovov(la, remapped, remap_why)
+         if (.not. remapped .and. local%verbose) then
+            call global_logger%warning("trc_rccsd: the whole (ia|jb) is not formed after the solve: "//trim(remap_why))
          end if
       end if
       call la%sync()
@@ -1009,6 +1025,8 @@ contains
       bopts%vv_tile = opts%ladder%c_tile
       bopts%vv_shared = opts%stream%shared
       if (opts%has_comm) bopts%comm = opts%comm
+      if (state%slab_route) call own_columns(b, opts, bopts, state%result)
+      if (state%result%refused) return
       if (opts%verbose .and. opts%stream%shared) then
          write (line, "(a,f0.3,a)") "  rccsd: opening the shared (vv|P) window of ", &
             1.0e-9_dp*bytes_vv(b, aux, opts%nocc), &
@@ -1106,8 +1124,9 @@ contains
    end subroutine vv_settle
 
    function whole_held(state, work) result(held)
-      !! True when this rank holds a whole o^2 v^2 amplitude-sized array of the iterations on the slab route (the t2 of the
-      !! amplitudes, the update's tau or its transfer staging, or a DIIS segment as long as the whole vector): the slab route
+      !! True when this rank holds a whole o^2 v^2 array of the iterations on the slab route (the t2 of the amplitudes, the
+      !! update's tau or its transfer staging, a DIIS segment as long as the whole vector, or the integrals' ovov or oovv): the
+      !! slab route
       !! promises none, and a test reads this to hold it to that
       type(trc_rccsd_state_t), intent(in) :: state
       type(run_work_t), intent(in) :: work
@@ -1120,6 +1139,8 @@ contains
       whole = int(state%ints%no, int64)**2*int(state%ints%nv, int64)**2
       held = allocated(state%amps%t2) .or. allocated(work%upd%xf%stage)
       if (allocated(work%upd%inter%tau)) held = held .or. size(work%upd%inter%tau, kind=int64) >= whole
+      if (allocated(state%ints%ovov)) held = held .or. size(state%ints%ovov, kind=int64) >= whole
+      if (allocated(state%ints%oovv)) held = held .or. size(state%ints%oovv, kind=int64) >= whole
       if (work%dd%active) held = held .or. work%dd%seg_len >= whole
    end function whole_held
 
@@ -1449,7 +1470,48 @@ contains
       state%slab_share = .true.
    end subroutine share_set_rows
 
-   subroutine run_over_ranks(opts, la, state, work, use_start)
+   subroutine route_decide(opts, state, use_start, route)
+      !! COLLECTIVE, every rank, before the integrals are built: the first rank decides, from its options and its start,
+      !! whether the SLAB ROUTE is intended (`slab_intended`) and tells every rank (`route`: slab route, tau's pair symmetry,
+      !! the first rank's `use_start`; the same on every rank). `state%slab_route` follows. One collective call, in a statement
+      !! of its own
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_state_t), intent(inout) :: state
+      logical, intent(in) :: use_start
+      integer, intent(out) :: route(3)
+
+      logical :: sym
+
+      route = 0
+      if (opts%comm%rank() == 0) then
+         sym = lead_start_symmetric(state, use_start)
+         route = [merge(1, 0, slab_intended(opts, sym)), merge(1, 0, sym), merge(1, 0, use_start)]
+      end if
+      route = rccsd_mpi_control_words(opts%comm, route)
+      state%slab_route = route(1) == 1
+   end subroutine route_decide
+
+   subroutine own_columns(b, opts, bopts, res)
+      !! The rank's own virtuals as the columns the integral build keeps of ovov and oovv (the layout the update will use:
+      !! no, nv and the number of ranks fix it); a layout that cannot be made is a refusal
+      type(trc_basis_t), intent(in) :: b
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_rccsd_ints_options_t), intent(inout) :: bopts
+      type(trc_rccsd_result_t), intent(inout) :: res
+
+      type(trc_rccsd_layout_t) :: lay
+      logical :: ok
+
+      call lay%init(opts%nocc - opts%nfrozen, merge(b%nao_sph, b%nao, b%spherical) - opts%nocc, opts%comm%size(), ok)
+      if (.not. ok) then
+         call refuse(res, "the virtuals cannot be laid out over the ranks (o "//to_string(opts%nocc - opts%nfrozen)//")")
+         return
+      end if
+      bopts%own_cols = .true.
+      bopts%own = lay%dslab(opts%comm%rank())
+   end subroutine own_columns
+
+   subroutine run_over_ranks(opts, la, state, work, use_start, route)
       !! The stages and iterations over the ranks of `opts%comm` (module header, RANKS). Every rank calls it. FIRST the first
       !! rank decides, from its options and its start, whether the SLAB ROUTE is intended (`slab_intended`) and tells every rank,
       !! before any rank allocates anything that depends on it; then each rank sets up its part; ONE agreement makes a refusal
@@ -1465,9 +1527,10 @@ contains
       type(trc_rccsd_state_t), intent(inout) :: state
       type(run_work_t), intent(inout) :: work
       logical, intent(in) :: use_start
+      integer, intent(in) :: route(3)   !! what `route_decide` agreed
 
       logical :: go, lead, dd_failed, slab_failed, anyone, intended, start_here, start_ok
-      integer :: words(WORDS_LEN), route(3)
+      integer :: words(WORDS_LEN)
       real(dp) :: e_start
       character(len=RCCSD_MPI_TEXT_LEN) :: text, slab_text
       character(len=RCCSD_MPI_TEXT_LEN) :: slab_why
@@ -1475,15 +1538,8 @@ contains
       lead = opts%comm%rank() == 0
       go = .false.
       start_ok = .true.
-      ! the first rank's decision, one collective call in a statement of its own: whether the slab route is intended and
+      ! the first rank's decision (`route_decide`, before the integrals were built): whether the slab route is intended and
       ! tau's pair symmetry, which it is made of
-      route = 0
-      if (lead) then
-         work%upd%tau_symmetric = lead_start_symmetric(state, use_start)
-         route = [merge(1, 0, slab_intended(opts, work%upd%tau_symmetric)), merge(1, 0, work%upd%tau_symmetric), &
-                  merge(1, 0, use_start)]
-      end if
-      route = rccsd_mpi_control_words(opts%comm, route)
       intended = route(1) == 1
       work%upd%tau_symmetric = route(2) == 1
       ! on the slab route the first rank's choice of a given start is the run's: every rank takes its own columns from the
@@ -1626,8 +1682,8 @@ contains
       sym = .true.
       if (.not. use_start) return
       if (.not. allocated(state%amps%t1) .or. .not. allocated(state%amps%t2)) return
-      if (state%amps%no /= state%ints%no .or. state%amps%nv /= state%ints%nv) return
-      sym = start_is_pair_symmetric(state%amps%t1, state%amps%t2, state%ints%no, state%ints%nv)
+      if (state%amps%no < 1 .or. state%amps%nv < 1) return
+      sym = start_is_pair_symmetric(state%amps%t1, state%amps%t2, state%amps%no, state%amps%nv)
    end function lead_start_symmetric
 
    subroutine follower_setup(opts, state, work, use_start, intended)

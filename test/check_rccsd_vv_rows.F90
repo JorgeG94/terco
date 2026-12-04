@@ -181,8 +181,11 @@ contains
       type(trc_rccsd_layout_t) :: lay
       type(trc_rccsd_dslab_t) :: sl
       type(trc_rccsd_wrows_work_t) :: wk
-      real(dp), allocatable :: rows(:, :), da(:), xa(:), db(:), xb(:), dc(:), xc(:), t20(:, :, :, :)
-      real(dp) :: gap
+      real(dp), allocatable :: rows(:, :), da(:), xa(:), db(:), xb(:), dc(:), xc(:), t20(:, :, :, :), dd(:), xd(:)
+      type(trc_rccsd_ints_t) :: own
+      type(trc_rccsd_ints_options_t) :: bopts
+      real(dp) :: gap, gap_own
+      logical :: whole_absent
       integer :: ik, k, r, no, nv, na, stat
       integer(int64) :: nf1, nr, np1, np2
       logical :: ok, refused
@@ -192,7 +195,12 @@ contains
       no = ints%no
       nv = ints%nv
       gap = 0.0_dp
+      gap_own = 0.0_dp
+      whole_absent = .true.
       refused = .false.
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(WATER)
       do ik = 1, size(KS)
          k = KS(ik)
          call lay%init(no, nv, k, ok)
@@ -222,10 +230,39 @@ contains
             !$acc update self(da, xa, db, xb, dc, xc)
             gap = max(gap, maxval(abs(da - db)), maxval(abs(xa - xb)), maxval(abs(da - dc)), maxval(abs(xa - xc)))
             call rccsd_ints_drop_rows(rows)
+            ! the slab route's integrals: ovov and oovv only as this rank's columns, so the (ov|ov) the sum over d needs for
+            ! every d is formed from b_ov inside `amplitude_rows`; the rows are the whole form's
+            bopts%own_cols = .true.
+            bopts%own = sl
+            call own%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+            refused = refused .or. own%status%has_error()
+            whole_absent = whole_absent .and. own%own_cols .and. size(own%ovov, 4) == na .and. size(own%oovv, 4) == na
+            allocate (dd(nr), xd(nr))
+            !$acc enter data create(dd, xd)
+            call amps%own_init(na, ok)
+            call amps%own_from_host(sl)
+            amps%t2 = 1.0e30_dp
+            !$acc update device(amps%t2)
+            call rccsd_ints_keep_rows(own, sl, rows, stat)
+            call rccsd_w_wring_rows(own, amps, sl, wk, la, dd, xd, rows)
+            refused = refused .or. wk%status%has_error() .or. stat /= 0
+            amps%t2 = t20
+            !$acc update device(amps%t2)
+            call amps%own_free()
+            call rccsd_ints_drop_rows(rows)
+            !$acc update self(dd, xd)
+            gap_own = max(gap_own, maxval(abs(da - dd)), maxval(abs(xa - xd)))
+            !$acc exit data delete(dd, xd)
+            deallocate (dd, xd)
+            call own%release()
             !$acc exit data delete(wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb, dc, xc)
             deallocate (wk%f1, wk%r, wk%p1, wk%p2, da, xa, db, xb, dc, xc)
          end do
       end do
+      call check(error, .not. refused .and. whole_absent .and. gap_own < TOL, "rows of D and Wvovo with ovov and oovv held "// &
+                 "only as the rank's columns (no whole o^2 v^2 array; t2 poisoned outside the own columns) against the whole "// &
+                 "form: "//to_string(gap_own, "es9.2"))
+      if (allocated(error)) return
       call check(error, .not. refused .and. gap < TOL, "rows of D and Wvovo from vv_rows and from the own columns of t2 (the whole poisoned) against the whole b_vv: "// &
                  to_string(gap, "es9.2"))
       call amps%release()

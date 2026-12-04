@@ -102,7 +102,7 @@
 
 module trc_rccsd_inter
    use pic_types, only: dp, int32, int64
-   use trc_rccsd_ints, only: trc_rccsd_ints_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_steps, only: rccsd_steps_gemm_flops
    use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
@@ -481,6 +481,7 @@ contains
 
       integer :: no, nv, naux, ncol
       logical :: small, lent, p1slab
+      integer :: f1, c1, f2, nvc
 
       call this%release()
       call this%status%clear()
@@ -544,7 +545,8 @@ contains
       allocate (this%lov(no, nv, no, ncol))
       allocate (this%part_s(no*nv), this%part_d(no*nv))
       !$acc enter data create(this%lov, this%part_s, this%part_d)
-      call kernel_lov(no, nv, ncol, this%slab%first1, this%slab%count1, this%slab%first2, ints%ovov, this%lov)
+      call rccsd_ints_cols(ints, this%slab, f1, c1, f2, nvc)
+      call kernel_lov(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, this%lov)
       if (lent) return
       allocate (this%lq(no*no*ncol*nv))
       allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small .or. p1slab)))
@@ -1397,6 +1399,8 @@ contains
       type(trc_rccsd_amps_t), intent(inout) :: amps
       type(trc_rccsd_dslab_t), intent(in) :: sl
 
+      integer :: f1, c1, f2, nvc
+
       if (.not. allocated(amps%t2own) .or. .not. allocated(amps%t1) .or. .not. allocated(ints%ovov)) then
          call amps%status%set(ERROR_VALIDATION, "trc_rccsd_inter: rccsd_inter_mp2_own before the own columns, amplitudes "// &
                               "and integrals exist")
@@ -1405,19 +1409,22 @@ contains
       amps%t1 = 0.0_dp
       !$acc update device(amps%t1)
       if (sl%ncol <= 0) return
-      call kernel_mp2_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, ints%eps_o, ints%eps_v, ints%ovov, &
-                          amps%t2own)
+      call rccsd_ints_cols(ints, sl, f1, c1, f2, nvc)
+      call kernel_mp2_own(ints%no, ints%nv, sl%ncol, sl%first1, sl%count1, sl%first2, ints%own_cols, nvc, ints%eps_o, &
+                          ints%eps_v, ints%ovov, amps%t2own)
    end subroutine rccsd_inter_mp2_own
 
-   subroutine kernel_mp2_own(no, nv, ncol, f1, c1, f2, eps_o, eps_v, ovov, t2)
-      !! t2(i,j,a,bl) = ovov(i,a,j,b) / (e_i + e_j - e_a - e_b), b the virtual of the slab's column bl
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nv)
+   subroutine kernel_mp2_own(no, nv, ncol, f1, c1, f2, iown, nvc, eps_o, eps_v, ovov, t2)
+      !! t2(i,j,a,bl) = ovov(i,a,j,b) / (e_i + e_j - e_a - e_b), b the virtual of the slab's column bl (f1, c1, f2). `iown`:
+      !! ovov holds the slab's columns only (its last extent nvc = ncol), so it is read at bl and eps_v at b
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nvc
+      logical, intent(in) :: iown
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nvc)
       real(dp), intent(out) :: t2(no*no*nv*ncol)
       integer :: t
 
       do concurrent(t=1:no*no*nv*ncol)
-         t2(t) = mp2_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, eps_o, eps_v, ovov)
+         t2(t) = mp2_own_item(TRC_DC_INDEX(t), no, nv, f1, c1, f2, iown, eps_o, eps_v, ovov)
       end do
    end subroutine kernel_mp2_own
 
@@ -1432,7 +1439,7 @@ contains
       end do
    end subroutine kernel_zero
 
-   subroutine kernel_lov(no, nv, ncol, f1, c1, f2, ovov, lov)
+   subroutine kernel_lov(no, nv, ncol, f1, c1, f2, nvc, ovov, lov)
       !! ---------------------------------------------------------------------
       !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
       !! `do concurrent` over ONE flattened index, whose body calls an item routine
@@ -1441,8 +1448,8 @@ contains
       !! lov(k,c,l,dl) = 2 ovov(k,c,l,d) - ovov(k,d,l,c), d the virtual of the slab's column dl (f1, c1, f2: the slab's
       !! first block's first virtual and width and the second's first virtual; every virtual for c1 = nv). Only ovov's last-index
       !! columns d are read: ovov(k,d,l,c) as ovov(l,c,k,d)
-      integer, intent(in) :: no, nv, ncol, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      integer, intent(in) :: no, nv, ncol, f1, c1, f2, nvc
+      real(dp), intent(in) :: ovov(no, nv, no, nvc)
       real(dp), intent(out) :: lov(no*nv*no*ncol)
       integer :: t
 
@@ -1649,7 +1656,7 @@ contains
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: ovov(no, nv, no, nv)
+      real(dp), intent(in) :: ovov(no, nv, no, *)
       real(dp) :: v
       integer :: k, c, l, dl, d
 
@@ -1819,18 +1826,19 @@ contains
       v = ovov(i, a, j, b)/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
    end function mp2_item
 
-   pure function mp2_own_item(t, no, nv, f1, c1, f2, eps_o, eps_v, ovov) result(v)
+   pure function mp2_own_item(t, no, nv, f1, c1, f2, iown, eps_o, eps_v, ovov) result(v)
       !! t2(i,j,a,bl) at position t of (no, no, nv, ncol)
       !$acc routine seq
       integer, intent(in) :: t
       integer, intent(in) :: no, nv, f1, c1, f2
-      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, nv)
+      logical, intent(in) :: iown
+      real(dp), intent(in) :: eps_o(no), eps_v(nv), ovov(no, nv, no, *)
       real(dp) :: v
       integer :: i, j, a, bl, b
 
       call split4(t, no, no, nv, i, j, a, bl)
       b = slab_virtual(bl, f1, c1, f2)
-      v = ovov(i, a, j, b)/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
+      v = ovov(i, a, j, merge(bl, b, iown))/(eps_o(i) + eps_o(j) - eps_v(a) - eps_v(b))
    end function mp2_own_item
 
 end module trc_rccsd_inter

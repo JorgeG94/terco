@@ -28,7 +28,7 @@ module check_rccsd_vv_stream_suite
                              rccsd_ints_peak_bytes
    use trc_rccsd_vvtile, only: rccsd_vvtile_rows, rccsd_vvtile_pblock_cols
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
-   use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_layout_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
                               rccsd_inter_lvv
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_pp
@@ -92,6 +92,8 @@ contains
                    new_unittest("an explicit assembled or direct ladder with the stream on is refused", test_refusals), &
                    new_unittest("water: the streamed integral build equals the whole one", test_build_water), &
                    new_unittest("h2o2: the streamed integral build equals the whole one", test_build_h2o2), &
+                   new_unittest("water: the slab build's own columns equal the whole build's", test_own_water), &
+                   new_unittest("h2o2: the slab build's own columns equal the whole build's", test_own_h2o2), &
                    new_unittest("readers of (vv|P) on the device refuse while it is off it", test_unmapped_readers), &
                    new_unittest("(T) refuses while (vv|P) is off the device and runs once it is back", test_unmapped_triples), &
                    new_unittest("the decision rule", test_decision), &
@@ -274,6 +276,99 @@ contains
       end do
       call whole%release()
    end subroutine compare_builds
+
+   subroutine test_own_water(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_own_builds(error, 1)
+   end subroutine test_own_water
+
+   subroutine test_own_h2o2(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_own_builds(error, 2)
+   end subroutine test_own_h2o2
+
+   subroutine compare_own_builds(error, im)
+      !! The slab route's build (`own_cols`: ovov and oovv only as the columns of the last virtual index the rank owns, formed
+      !! from b_ov and from the rank's rows of (vv|P) per run of virtuals, never as a whole array) against the whole build's
+      !! columns, on each route to (vv|P): whole on the device, streamed in tiles of 1, 3 and nv rows with the auxiliary basis in
+      !! blocks. Every rank of 1, 2, 3 and 5 ranks (the layouts of `trc_rccsd_layout_t`) and a rank with no column at all.
+      !! The slab columns are GEMMs over fewer columns than the whole array's, so the bits are not the whole build's even on a
+      !! host (the BLAS blocks by the width: 3.3e-16 measured on water): all held to TOL_BUILD.
+      !! The type holds no whole o^2 v^2 array: the sizes are asserted, and its flops are the whole build's less the columns
+      !! the rank does not own.
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: im
+
+      type(trc_rccsd_ints_t) :: whole, part
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: own
+      integer, parameter :: RANKS(4) = [1, 2, 3, 5]
+      integer :: tiles(3), route, k, nr, r, c, d, nv, no, ncase
+      real(dp) :: worst, tol
+      logical :: ok
+      character(len=:), allocatable :: label
+
+      call ensure_molecule(im)
+      if (.not. mol(im)%supported) return
+      label = trim(MOL_LABEL(im))
+      bopts%nalpha = mol(im)%nocc
+      bopts%nbeta = mol(im)%nocc
+      bopts%nfrozen = MOL_NFROZEN(im)
+      call whole%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+      call check(error, .not. whole%status%has_error(), label//": whole build: "//whole%status%get_message())
+      if (allocated(error)) return
+      nv = whole%nv
+      no = whole%no
+      tiles = [1, 3, nv]
+      tol = TOL_BUILD
+      ncase = 0
+      do route = 0, 3
+         bopts%vv_stream = route > 0
+         bopts%aux_block = merge(30, 0, route == 3)
+         bopts%vv_tile = merge(tiles(min(route, 3)), 0, route > 0)
+         do nr = 0, size(RANKS)
+            ! nr = 0: a rank with no column at all
+            do r = 0, merge(0, RANKS(max(nr, 1)) - 1, nr == 0)
+               if (nr == 0) then
+                  own = trc_rccsd_dslab_t()
+               else
+                  call lay%init(no, nv, RANKS(nr), ok)
+                  call check(error, ok, label//": the layout of "//to_string(RANKS(nr))//" ranks")
+                  if (allocated(error)) return
+                  own = lay%dslab(r)
+               end if
+               bopts%own_cols = .true.
+               bopts%own = own
+               call part%build(mol(im)%bas, mol(im)%aux, mol(im)%pl, mol(im)%res%cmo(:, :, 1), mol(im)%res%eps(:, 1), la, bopts)
+               call check(error, .not. part%status%has_error(), label//": slab build: "//part%status%get_message())
+               if (allocated(error)) return
+               call check(error, part%own_cols .and. allocated(part%ovov) .and. allocated(part%oovv) .and. &
+                          size(part%ovov, 4) == own%ncol .and. size(part%oovv, 4) == own%ncol .and. &
+                          size(part%ovov, 1) == no .and. size(part%ovov, 2) == nv .and. size(part%oovv, 3) == nv, &
+                          label//": the slab build holds no more than the rank's "//to_string(own%ncol)//" columns")
+               if (allocated(error)) return
+               worst = 0.0_dp
+               do c = 1, own%ncol
+                  d = own%global(c)
+                  worst = max(worst, maxval(abs(part%ovov(:, :, :, c) - whole%ovov(:, :, :, d))), &
+                              maxval(abs(part%oovv(:, :, :, c) - whole%oovv(:, :, :, d))))
+               end do
+               worst = max(worst, maxval(abs(part%ooov - whole%ooov)), maxval(abs(part%oooo - whole%oooo)), &
+                           maxval(abs(part%b_ov - whole%b_ov)))
+               call check(error, worst <= tol, label//", route "//to_string(route)//", "//to_string(merge(0, RANKS(nr), nr == 0))// &
+                          " ranks, rank "//to_string(r)//": a column differs from the whole build by "//to_string(worst, "es9.2"))
+               if (allocated(error)) return
+               ncase = ncase + 1
+               call part%release()
+               call check(error, .not. part%own_cols .and. .not. allocated(part%ovov), label//": release gives the slabs back")
+               if (allocated(error)) return
+            end do
+         end do
+      end do
+      call check(error, ncase > 0, label//": no case ran")
+      call whole%release()
+   end subroutine compare_own_builds
 
    subroutine test_unmapped_readers(error)
       !! A streamed build leaves (vv|P) on the host. Every reader of it on the device then gives its refusal and does not

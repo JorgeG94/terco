@@ -655,6 +655,7 @@ contains
          "  |E_CCSD - one rank| ", gap, ": ", good
       ok = ok .and. good
       if (comm%size() > 1) then
+         call whole_oovv_for_updates(comm, multi, la, ok)
          call slab_update_case(comm, multi, la, ok)
       end if
       call multi%release()
@@ -891,6 +892,25 @@ contains
              .not. allocated(upd%ws%b1) .and. .not. allocated(upd%w%wvoov) .and. .not. allocated(upd%w%wvovo) .and. &
              .not. allocated(upd%sm2) .and. all(upd%donor == 0) .and. .not. upd%lent
    end function slab_ledger_holds
+
+   subroutine whole_oovv_for_updates(comm, state, la, ok)
+      !! The slab route leaves the solve with the whole (ia|jb) (formed from b_ov for the (T), `form_whole_ovov`) and no oovv:
+      !! the cases that run the update again from the solve's state read the whole oovv, so it is formed here, on every rank,
+      !! and refusing it fails the run
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_state_t), intent(inout) :: state
+      type(trc_linalg_t), intent(inout) :: la
+      logical, intent(inout) :: ok
+
+      logical :: formed
+      character(len=200) :: why
+
+      call state%ints%form_whole_oovv(la, formed, why)
+      formed = all_ranks(comm, formed .and. allocated(state%ints%oovv) .and. allocated(state%ints%ovov) .and. &
+                         .not. state%ints%own_cols)
+      if (comm%rank() == 0 .and. .not. formed) print "(a)", "rccsd_mpi: the whole oovv could not be formed after the solve: "//trim(why)
+      ok = ok .and. formed
+   end subroutine whole_oovv_for_updates
 
    subroutine slab_update_case(comm, state, la, ok)
       !! One iteration over the ranks in the SLAB form (trc_rccsd_slab; `init(slab_route)`, `set_share`, `slab_enable`,
@@ -2024,6 +2044,7 @@ contains
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
       if (.not. state%result%converged) error stop "rccsd_mpi: the converged run did not converge"
+      call whole_oovv_for_updates(comm, state, la, ok)
       call iteration_failure_case(comm, state, la, ok)
       call dist_amps_case(comm, state, la, ok)
       call slab_update_case(comm, state, la, ok)

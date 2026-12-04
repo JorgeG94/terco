@@ -42,7 +42,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
                                 RCCSD_LEDGER_MAX
-   use trc_rccsd_layout, only: trc_rccsd_split_t
+   use trc_rccsd_layout, only: trc_rccsd_split_t, trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -66,6 +66,7 @@ contains
       testsuite = [ &
                   new_unittest("solve refused: the integral blocks do not fit", test_solve_refused), &
                   new_unittest("integral build: the peak formula is the bytes it allocates, whole and streamed", test_build_peak), &
+                  new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
                   new_unittest("amplitudes and DIIS history: refused, the host history fits", test_amps_diis), &
                   new_unittest("segmented DIIS history: the staged segments are part of the request", test_diis_segment), &
@@ -75,6 +76,68 @@ contains
                   new_unittest("(T): refused, the CCSD result kept, runs once the cap is lifted", test_triples) &
                   ]
    end subroutine collect_check_rccsd_memory
+
+   subroutine test_own_ints_ledger(error)
+      !! The slab route's integral build (`own_cols`): `rccsd_ints_peak_bytes` with `ncol` is the bytes the build counts it
+      !! holds at once, whole and streamed, for the ranks of 2 and 3 and a rank with no column; the two slabs are the ledger's
+      !! `early` items (`ints_own`) at exactly the size of the arrays the type holds, and are in `early`, not in `total`
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_ledger_t) :: led, led0
+      integer(int64) :: formula, counted
+      integer :: no, nv, route, nranks, rank, n1, n2
+      logical :: ok
+
+      call ensure_computed()
+      bopts%nalpha = nocc
+      bopts%nbeta = nocc
+      bopts%nfrozen = MOL_NFROZEN(WATER)
+      no = nocc - MOL_NFROZEN(WATER)
+      nv = bas%nao_sph - nocc
+      bopts%own_cols = .true.
+      do route = 0, 1
+         bopts%vv_stream = route == 1
+         bopts%vv_tile = merge(3, 0, route == 1)
+         do nranks = 1, 4
+            if (nranks == 1) then
+               call lay%init(no, nv, 2, ok)
+            else
+               call lay%init(no, nv, nranks, ok)
+            end if
+            do rank = 0, merge(0, nranks - 1, nranks == 1)
+               ! nranks 1: a rank with no column
+               bopts%own = lay%dslab(rank)
+               if (nranks == 1) bopts%own = trc_rccsd_dslab_t()
+               call ints%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+               call check(error, .not. ints%status%has_error(), "slab build: "//ints%status%get_message())
+               if (allocated(error)) return
+               formula = rccsd_ints_peak_bytes(bas, aux, aux%nao, no, nv, merge(3, 0, route == 1), bopts%own%ncol)
+               counted = rccsd_ints_ledger_peak()
+               call check(error, counted == formula, "slab build, "//to_string(bopts%own%ncol)//" columns: counted "// &
+                          to_string(counted)//" bytes, formula "//to_string(formula))
+               if (allocated(error)) return
+               call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=ints%naux, nranks=max(nranks, 2), &
+                                                              rank=min(rank, max(nranks, 2) - 1), ints_own=.true.), led)
+               call rccsd_ledger_slab(trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=ints%naux, nranks=max(nranks, 2), &
+                                                              rank=min(rank, max(nranks, 2) - 1)), led0)
+               n1 = ledger_index(led%items, led%n, "ints ovov")
+               n2 = ledger_index(led%items, led%n, "ints oovv")
+               call check(error, n1 > 0 .and. n2 > 0 .and. led%total == led0%total .and. led%n == led0%n + 2 .and. &
+                          led%early == led%items(n1)%bytes + led%items(n2)%bytes, "the ledger's integral slabs are early items")
+               if (allocated(error)) return
+               if (nranks > 1) then
+                  call check(error, led%items(n1)%bytes == 8_int64*size(ints%ovov, kind=int64) .and. &
+                             led%items(n2)%bytes == 8_int64*size(ints%oovv, kind=int64), "the ledger's ints ovov and ints oovv "// &
+                             "are the bytes of the arrays the build holds")
+                  if (allocated(error)) return
+               end if
+               call ints%release()
+            end do
+         end do
+      end do
+   end subroutine test_own_ints_ledger
 
    subroutine test_build_peak(error)
       !! `rccsd_ints_peak_bytes` is the largest set of device arrays `build` holds at once. `build` counts its own creations and

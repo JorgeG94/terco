@@ -8,7 +8,7 @@ module trc_rccsd_ledger
    !!   - `--logger verbose` prints it per rank, and
    !!   - a check compares it with the sizes of the arrays the update really holds (test/standalone/rccsd_mpi.F90, the slab
    !!     ledger), which keeps it from drifting from the allocations.
-   !! Host copies are the same size again and are not counted. Not counted: the integral blocks, `amps` (but its own columns of t2,
+   !! Host copies are the same size again and are not counted. Not counted: `amps` (but its own columns of t2,
    !! `t2own`, are an item), `newamps` and the
    !! DIIS history (trc_rccsd_diis, trc_rccsd_ddiis), which the run allocates before and after the update, and the host array
    !! `red` of the partial sums.
@@ -16,8 +16,15 @@ module trc_rccsd_ledger
    !! TAU is the rank's own slab (o^2 v ncol): every reader of a rank reads its own virtuals in the last index, and the visiting
    !! panels of the owned ladder (o^2 v c_tile, `ls panel`) are formed on the fly from t2 and t1.
    !!
-   !! WHAT IS STILL WHOLE (the next steps remove them): the o^3 v arrays (`scr%lam`, `lamp`) and the integral blocks ovov,
-   !! oovv and ooov. The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
+   !! THE INTEGRAL SLABS. With `spec%ints_own` (the integral build made `ovov` and `oovv` as the rank's own columns,
+   !! `own_cols`) the two slabs, o^2 v ncol each, are items too (`ints ovov`, `ints oovv`, `early`): the build allocated them
+   !! BEFORE the update, so the free memory the update's fit check reads has them already taken, and `total` (what the check
+   !! compares with the free bytes) leaves them out; `early` is their sum. No o^2 v^2 array is held on the route: the
+   !! (ov|ov) the ring rows need for every d is formed from b_ov in panels of the batch (trc_rccsd_w, `amplitude_rows`) inside
+   !! `rows f1` (the intermediate it shares with n1p).
+   !!
+   !! WHAT IS STILL WHOLE (the next steps remove them): the o^3 v arrays (`scr%lam`, `lamp`) and the integral block ooov.
+   !! The whole t2, the transfer staging and the whole DIIS vector are not allocated on the route.
    !!
    !! A rank without columns holds neither the raw rows nor their dressed copy (`vv rows`, `ls bown`).
    !! The first rank and a follower differ in two entries: the first rank holds Woooo (o^4) where a follower holds its partial
@@ -36,6 +43,7 @@ module trc_rccsd_ledger
    type, public :: trc_rccsd_ledger_item_t
       character(len=16) :: name = ""   !! the array, as the update names it
       integer(int64) :: bytes = 0      !! its device bytes
+      logical :: early = .false.       !! allocated by the integral build, before the update
    end type trc_rccsd_ledger_item_t
 
    type, public :: trc_rccsd_ledger_spec_t
@@ -45,6 +53,8 @@ module trc_rccsd_ledger
       integer :: naux = 0     !! auxiliary functions
       integer :: nranks = 1   !! ranks of the run
       integer :: rank = 0     !! this rank, 0-based
+      logical :: ints_own = .false.
+      !! the integrals' `ovov` and `oovv` are this rank's own columns (`ints%own_cols`): they are items, `early`
       type(trc_rccsd_ladder_options_t) :: ladder  !! the ladder's options: only c_tile, d_batch and budget_bytes are read
    end type trc_rccsd_ledger_spec_t
 
@@ -52,7 +62,8 @@ module trc_rccsd_ledger
       !! The itemised bytes of one rank
       type(trc_rccsd_ledger_item_t) :: items(RCCSD_LEDGER_MAX)  !! `items(1:n)`
       integer :: n = 0                  !! how many items
-      integer(int64) :: total = 0       !! their sum
+      integer(int64) :: total = 0       !! the sum of the items the UPDATE allocates (not the `early` ones)
+      integer(int64) :: early = 0       !! the sum of the items the integral build allocated before it (`ints ovov`, `ints oovv`)
       integer :: c_tile = 0             !! the owned ladder's plan: rows c per tile
       integer :: d_batch = 0            !! and virtuals d per pass
       logical :: ok = .false.           !! false when the virtuals cannot be split over that many ranks (nothing else is set)
@@ -93,6 +104,10 @@ contains
       led%c_tile = c
       led%d_batch = d
       ! the partial sums' scratch (trc_rccsd_inter, `scratch_init`): lov and lq hold the own columns
+      if (spec%ints_own) then
+         call add_item(led, "ints ovov", o2*v*nc, early=.true.)
+         call add_item(led, "ints oovv", o2*v*nc, early=.true.)
+      end if
       call add_item(led, "scr lov", o2*v*nc)
       call add_item(led, "scr part", 2_int64*nov)
       call add_item(led, "scr lq", o2*v*nc)
@@ -142,16 +157,22 @@ contains
       end if
    end subroutine rccsd_ledger_slab
 
-   pure subroutine add_item(led, name, elements)
-      !! One more item: `elements` doubles under `name`
+   pure subroutine add_item(led, name, elements, early)
+      !! One more item: `elements` doubles under `name`; `early` ones are in `led%early`, not in `led%total`
       type(trc_rccsd_ledger_t), intent(inout) :: led
       character(len=*), intent(in) :: name
       integer(int64), intent(in) :: elements
+      logical, intent(in), optional :: early
 
       led%n = led%n + 1
       led%items(led%n)%name = name
       led%items(led%n)%bytes = 8_int64*elements
-      led%total = led%total + led%items(led%n)%bytes
+      if (present(early)) led%items(led%n)%early = early
+      if (led%items(led%n)%early) then
+         led%early = led%early + led%items(led%n)%bytes
+      else
+         led%total = led%total + led%items(led%n)%bytes
+      end if
    end subroutine add_item
 
 end module trc_rccsd_ledger
