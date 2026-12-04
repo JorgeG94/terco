@@ -7202,6 +7202,12 @@ contains
          return
       end if
       if (cx%cc_triples) then
+         ! a solve that left the amplitudes as the ranks' slabs (the whole t2 could not be gathered): only the vblock routine
+         ! reads them, from the node's amplitude store, so `auto` takes it; an explicit other routine is refused with the reason
+         if (collective .and. cx%cc_triples_routine == 0 .and. state%result%slabs_only) then
+            triples_opts%use_device = .true.
+            triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+         end if
          call rccsd_triples_finish(state, err, triples_opts)
          if (err%has_error()) then
             cx%message = "trc_run_rccsd: (T) failed: "//err%get_message()

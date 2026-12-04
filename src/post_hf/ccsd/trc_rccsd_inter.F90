@@ -136,6 +136,10 @@ module trc_rccsd_inter
       !! t2(i,j,a,bl) for the columns b of the rank's slab, in the slab's local column order, o o v ncol (the slab route of the
       !! update: the readers of a rank's own columns read this, and on the route the whole `t2` is not allocated during the
       !! iterations). Made by `own_init`, written by the MP2 start, `own_from_host`, the DIIS and the iterations' own slab
+      logical :: t2own_mapped = .false.
+      !! `t2own` is allocated AND present on the device (`own_init` sets it, `unmap_t2own` and `map_t2own` change it, `own_free`
+      !! clears it); the host copy is kept either way. A (T) that reads the amplitudes from the node's store takes it off the
+      !! device for the length of its run (the slab route's columns are o^2 v nb doubles per rank)
       logical :: t2_mapped = .false.
       !! `t2` is allocated AND present on the device (`init` sets it; `unmap_t2` and `map_t2` change it); the host copy is kept
       !! either way and is the truth while this is false: a store-fed (T) takes t2 off the device, and the slab route leaves it
@@ -150,6 +154,8 @@ module trc_rccsd_inter
       procedure :: own_init => amps_own_init
       procedure :: own_from_host => amps_own_from_host
       procedure :: own_free => amps_own_free
+      procedure :: unmap_t2own => amps_unmap_t2own
+      procedure :: map_t2own => amps_map_t2own
       procedure :: unmap_t2 => amps_unmap_t2
       procedure :: map_t2 => amps_map_t2
       procedure :: t2_check => amps_t2_check
@@ -286,6 +292,7 @@ contains
       end if
       this%t2own = 0.0_dp
       !$acc enter data copyin(this%t2own)
+      this%t2own_mapped = .true.
       ok = .true.
    end subroutine amps_own_init
 
@@ -294,10 +301,45 @@ contains
       class(trc_rccsd_amps_t), intent(inout) :: this
 
       if (allocated(this%t2own)) then
-         !$acc exit data delete(this%t2own)
+         if (this%t2own_mapped) then
+            !$acc exit data delete(this%t2own)
+         end if
          deallocate (this%t2own)
       end if
+      this%t2own_mapped = .false.
    end subroutine amps_own_free
+
+   subroutine amps_unmap_t2own(this)
+      !! Takes `t2own` off the device (`exit data delete` on the name `own_init` entered it with) and keeps the host array,
+      !! which is NOT refreshed from the device first: `keep_slabs` did, and a slabs-only state is not iterated again. A no-op
+      !! when it is not allocated or not mapped
+      class(trc_rccsd_amps_t), intent(inout) :: this
+
+      if (.not. allocated(this%t2own) .or. .not. this%t2own_mapped) return
+      !$acc exit data delete(this%t2own)
+      this%t2own_mapped = .false.
+   end subroutine amps_unmap_t2own
+
+   subroutine amps_map_t2own(this, ok)
+      !! The inverse of `unmap_t2own`: the host `t2own` onto the device (`enter data copyin`) when it fits; `ok` false, nothing
+      !! mapped and the host copy untouched, when it does not or `t2own` is not allocated. A no-op with ok true when mapped
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      logical, intent(out) :: ok
+
+      type(error_t) :: fit
+
+      ok = .false.
+      if (.not. allocated(this%t2own)) return
+      if (this%t2own_mapped) then
+         ok = .true.
+         return
+      end if
+      if (.not. device_memory_fits(fit, "trc_rccsd_inter: the own columns of t2 (o "//to_string(this%no)//", v "// &
+                                   to_string(this%nv)//")", 8_int64*size(this%t2own, kind=int64))) return
+      !$acc enter data copyin(this%t2own)
+      this%t2own_mapped = .true.
+      ok = .true.
+   end subroutine amps_map_t2own
 
    subroutine amps_own_from_host(this, sl)
       !! t2own = the columns of the whole HOST `t2` that the slab `sl` holds, run by run (`sl%merged`), then to the device. The
