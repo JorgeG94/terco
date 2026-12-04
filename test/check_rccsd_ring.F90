@@ -13,7 +13,9 @@ module check_rccsd_ring_suite
    !!     equal the rows of the whole arrays, the ring terms of every rank's rows summed and symmetrised (S + S^T) equal c + c^T
    !!     of the three-term sum, and a work array one element short is refused with nothing written. The rows read t2 and oovv
    !!     in the slab's own last-index columns only (the b packs of `rccsd_w_wring_rows`, its vovo base), checked with those
-   !!     columns outside the slab overwritten by 1e30
+   !!     columns outside the slab overwritten by 1e30. The ring rows read one last-index panel of t2 per batch of column
+   !!     virtuals: `rccsd_slab_ring_rows_panel`, handed each panel alone (no whole t2 anywhere), summed equals the whole-t2
+   !!     routine and a host loop of the unsymmetrised formula
    !! Rounding only (measured 1.1e-16 on the host, tolerance 1e-14 for 100x room): the two sides differ in the order of their sums. A wrong index or weight of any regrouped term moves the
    !! result at 1e-2 of its size.
    !!
@@ -27,7 +29,7 @@ module check_rccsd_ring_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t
-   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows
+   use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_ring_terms, rccsd_slab_ring_rows, rccsd_slab_ring_rows_panel, trc_rccsd_panel_t
    use trc_rccsd_w, only: trc_rccsd_w_t, trc_rccsd_wscratch_t, rccsd_w_wvoov, rccsd_w_wvovo, rccsd_w_wring, &
                           trc_rccsd_wrows_work_t, rccsd_w_wring_rows, rccsd_w_wring_rows_sizes
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
@@ -54,6 +56,7 @@ contains
                   new_unittest("the regrouped rings equal the three-term sum of the PySCF lines", test_rings), &
                   new_unittest("the rows D and Wvovo of a slab equal the rows of the whole arrays", test_rows), &
                   new_unittest("the rings of the rows, summed over ranks and symmetrised, equal the whole", test_rows_rings), &
+                  new_unittest("the ring rows read one last-index panel of t2 at a time", test_ring_panels), &
                   new_unittest("a work array one element short is refused and nothing is written", test_rows_refusal) &
                   ]
    end subroutine collect_check_rccsd_ring
@@ -510,6 +513,101 @@ contains
       call amps%release()
       call ints%release()
    end subroutine test_rows_rings
+
+   subroutine test_ring_panels(error)
+      !! `rccsd_slab_ring_rows` (whole t2 on the device) and `rccsd_slab_ring_rows_panel` summed over the batches of column
+      !! virtuals, each handed ITS PANEL t2(:,:,:,a0:a0+nb-1) ALONE (the whole t2 is not on the device then), against a host loop
+      !! of the formula of the routine's header with the unsymmetrised t2 reads t2(k,i,c,a), t2(k,i,a,c), t2(k,j,a,c) (the pair
+      !! symmetric t2 the routines assume). Random da, xa and t2 (o = 3, v = 8), one to three ranks
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: NO = 3, NV = 8
+      type(trc_rccsd_layout_t) :: lay
+      type(trc_rccsd_dslab_t) :: sl
+      type(trc_rccsd_slab_work_t) :: rk
+      real(dp), allocatable :: t2(:, :, :, :), h(:, :, :, :), da(:), xa(:), want(:, :, :, :), s1(:, :, :, :), s2(:, :, :, :)
+      real(dp), allocatable :: pan(:, :, :, :)
+      real(dp) :: g1, g2, scale
+      integer :: k, r, na, a0, nb, i, j, a, bl, kk, c, p, q, nrow
+      logical :: ok
+
+      call ensure_computed()
+      allocate (t2(NO, NO, NV, NV), h(NO, NO, NV, NV))
+      call random_number(h)
+      h = 0.5_dp*(h - 0.5_dp)
+      do a = 1, NV
+         do c = 1, NV
+            do j = 1, NO
+               do i = 1, NO
+                  t2(i, j, a, c) = 0.5_dp*(h(i, j, a, c) + h(j, i, c, a))
+               end do
+            end do
+         end do
+      end do
+      do k = 1, 3
+         call lay%init(NO, NV, k, ok)
+         do r = 0, k - 1
+            sl = lay%dslab(r)
+            if (k == 1) sl = rccsd_layout_dslab_full(NV)
+            na = sl%ncol
+            if (na == 0) cycle
+            nrow = NO*NO*NV*na
+            allocate (da(nrow), xa(nrow), want(NO, NO, NV, na), s1(NO, NO, NV, na), s2(NO, NO, NV, na))
+            call random_number(da)
+            call random_number(xa)
+            da = da - 0.5_dp
+            xa = xa - 0.5_dp
+            want = 0.0_dp
+            do bl = 1, na
+               do a = 1, NV
+                  do j = 1, NO
+                     do i = 1, NO
+                        do kk = 1, NO
+                           do c = 1, NV
+                              p = bl + na*((j - 1) + NO*((kk - 1) + NO*(c - 1)))
+                              q = bl + na*((i - 1) + NO*((kk - 1) + NO*(c - 1)))
+                              want(i, j, a, bl) = want(i, j, a, bl) &
+                                                  + da(p)*(t2(kk, i, c, a) - 0.5_dp*t2(kk, i, a, c)) &
+                                                  - 0.5_dp*xa(p)*t2(kk, i, a, c) - xa(q)*t2(kk, j, a, c)
+                           end do
+                        end do
+                     end do
+                  end do
+               end do
+            end do
+            scale = maxval(abs(want))
+            s1 = 0.0_dp
+            s2 = 0.0_dp
+            call ring_work_alloc(rk, NO, NV, na, 0)
+            !$acc enter data copyin(da, xa, s1, s2)
+            ! the whole-t2 routine
+            !$acc enter data copyin(t2)
+            call rccsd_slab_ring_rows(trc_rccsd_dims_t(NO, NV), da, xa, t2, sl, rk, la, s1)
+            !$acc exit data delete(t2)
+            ! the panel routine: a panel alone on the device per batch
+            do a0 = 1, NV, na
+               nb = min(na, NV - a0 + 1)
+               allocate (pan(NO, NO, NV, nb))
+               pan = t2(:, :, :, a0:a0 + nb - 1)
+               !$acc enter data copyin(pan)
+               call rccsd_slab_ring_rows_panel(trc_rccsd_panel_t(NO, NV, a0, nb), da, xa, pan, sl, rk, la, s2)
+               !$acc exit data delete(pan)
+               deallocate (pan)
+            end do
+            !$acc update self(s1, s2)
+            !$acc exit data delete(da, xa, s1, s2)
+            ok = .not. rk%status%has_error()
+            call ring_work_free(rk)
+            g1 = maxval(abs(s1 - want))
+            g2 = maxval(abs(s2 - want))
+            call check(error, ok .and. scale > 1.0e-2_dp .and. g1 < TOL_ROWS .and. g2 < TOL_ROWS .and. maxval(abs(s1 - s2)) < TOL, &
+                       "ring rows of slab "//to_string(r)//" of "//to_string(k)//" ranks, whole t2: "//to_string(g1, "es9.2")// &
+                       ", panel by panel: "//to_string(g2, "es9.2")//" against the host loop (largest term "// &
+                       to_string(scale, "es9.2")//")")
+            deallocate (da, xa, want, s1, s2)
+            if (allocated(error)) return
+         end do
+      end do
+   end subroutine test_ring_panels
 
    subroutine test_rows_refusal(error)
       type(error_type), allocatable, intent(out) :: error

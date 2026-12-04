@@ -21,6 +21,8 @@ module trc_rccsd_slab
    !!   rccsd_slab_dressed_terms   added to S: the tau term of Woooo (1/2), the Lvv and Loo terms
    !!   rccsd_slab_ring_terms      the slab of any owner's columns from the three ring terms of a whole W (`rccsd_w_wring`):
    !!                              the reference `rccsd_slab_ring_rows` is checked against; the update does not call it
+   !!   rccsd_slab_ring_rows_panel the same for ONE last-index panel t2(:,:,:,a0:a0+nb-1) of the old amplitudes, which is all that
+   !!                              the ring terms read of t2 (a later ring pass feeds it the panel it holds)
    !!   rccsd_slab_ring_rows       ADDS to this rank's own S the ring terms of its own rows (the rows D and Wvovo of
    !!                              `rccsd_w_wring_rows`), the term of a row a at the transposed place S^T would have it:
    !!                              no rank forms another's slab and no o^2 v^2 array exists; the update calls it on every
@@ -43,10 +45,18 @@ module trc_rccsd_slab
    implicit none
    private
 
-   public :: trc_rccsd_slab_work_t
+   public :: trc_rccsd_slab_work_t, trc_rccsd_panel_t
    public :: rccsd_slab_integral_terms, rccsd_slab_dressed_terms, rccsd_slab_ring_terms, rccsd_slab_finish, rccsd_slab_step
-   public :: rccsd_slab_axpy, rccsd_slab_ring_rows, rccsd_slab_ring_rows_flops
+   public :: rccsd_slab_axpy, rccsd_slab_ring_rows, rccsd_slab_ring_rows_panel, rccsd_slab_ring_rows_flops
    public :: rccsd_slab_denominator, rccsd_slab_virtual, rccsd_slab_step_max
+
+   type :: trc_rccsd_panel_t
+      !! Which panel of t2 `rccsd_slab_ring_rows_panel` is handed: the last-index columns a0 .. a0 + nb - 1 of an o o v v array
+      integer :: no = 0  !! o
+      integer :: nv = 0  !! v
+      integer :: a0 = 1  !! the first column virtual of the panel
+      integer :: nb = 0  !! its width
+   end type trc_rccsd_panel_t
 
    type :: trc_rccsd_slab_work_t
       !! The work arrays of the routines below, lent by the caller (module header); none is allocated here
@@ -268,8 +278,11 @@ contains
       !!   s(i,j,a,b) += -Z(b i; j a) + [RD - 1/2 Z](b j; i a),   RD = D Y3,  Z = Xr Y2
       !! The first is c's own -Z(bi;ja) at its place; the second is the term [RD - 1/2 Z](a i; j b) of the row a = b of this
       !! rank at the TRANSPOSED position (j,i,b,a): c^T(i,j,a,b) = c(j,i,b,a), and only S + S^T is ever used, so the owner of
-      !! the row b adds it where S^T would have it. Y3(kc;ja) = t2(k,j,c,a) - 1/2 t2(k,j,a,c), Y2(kc;ja) = t2(k,j,a,c). The two
-      !! GEMMs run over the column virtual a in batches of at most ncol, the pack of one batch of Y3 or Y2 (o v x o nb) in
+      !! the row b adds it where S^T would have it. Y3(kc;ja) = t2(k,j,c,a) - 1/2 t2(k,j,a,c), Y2(kc;ja) = t2(k,j,a,c), and
+      !! t2(k,j,a,c) = t2(j,k,c,a) (the pair symmetry of t2, which the slab form has), so both read ONE panel of t2 per batch of
+      !! the column virtual a, the last-index columns t2(:,:,:,a0:a0+nb-1) (`rccsd_slab_ring_rows_panel`). The batches a0 are the
+      !! OUTER loop and each panel is read once per call: the call is a loop over the panels of t2 and nothing else of t2 is read.
+      !! The two GEMMs run over the column virtual a in batches of at most ncol, the pack of one batch of Y3 or Y2 (o v x o nb) in
       !! `wk%w1` (o^2 v ncol) and the product (ncol o x o nb) in `wk%w3` (o^2 ncol^2), scattered into s before the next. No
       !! array of o^2 v^2 elements. `da`, `xa`, `wk`, `t2`, `s` are on the device. A refusal (a work array or `da`, `xa` below
       !! the sizes above, an invalid slab) sets `wk%status` and writes nothing.
@@ -281,14 +294,64 @@ contains
       type(trc_linalg_t), intent(in) :: la
       real(dp), intent(inout) :: s(*)
 
-      integer :: no, nv, nov, na, a0, nb
-      integer(int64) :: nslab
+      integer :: no, nv, na, a0, nb
 
       call wk%status%clear()
+      if (.not. ring_rows_ready(dims, da, xa, sl, wk)) return
       no = dims%no
       nv = dims%nv
       na = sl%ncol
       if (na <= 0) return
+      do a0 = 1, nv, na
+         nb = min(na, nv - a0 + 1)
+         call ring_rows_batch(trc_rccsd_panel_t(no, nv, a0, nb), da, xa, t2(1 + int(no, int64)*no*nv*(a0 - 1)), sl, wk, la, s)
+      end do
+   end subroutine rccsd_slab_ring_rows
+
+   subroutine rccsd_slab_ring_rows_panel(pn, da, xa, panel, sl, wk, la, s)
+      !! The body of `rccsd_slab_ring_rows` for ONE batch: ADDS to s the ring terms of the rows of `sl` for the column virtuals
+      !! a = pn%a0 .. pn%a0 + pn%nb - 1, from `panel` = the last-index columns t2(:,:,:,a0:a0+nb-1) of the old amplitudes
+      !! (o o v nb), the only part of t2 it reads. Summed over a0 = 1, 1 + nb, ... with nb <= ncol (the batches of
+      !! `rccsd_slab_ring_rows`) the calls are that routine; a ring pass that holds one panel at a time calls it for each. Same
+      !! arguments and refusals; nb must be between 1 and ncol and a0 + nb - 1 at most v (`wk%status` otherwise)
+      type(trc_rccsd_panel_t), intent(in) :: pn  !! o, v and the panel's columns
+      real(dp), intent(in), contiguous :: da(:), xa(:)
+      real(dp), intent(in) :: panel(*)  !! t2(:,:,:,a0:a0+nb-1), o o v nb
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(inout) :: s(*)
+
+      call wk%status%clear()
+      if (.not. ring_rows_ready(trc_rccsd_dims_t(pn%no, pn%nv), da, xa, sl, wk)) return
+      if (sl%ncol <= 0) return
+      if (pn%nb < 1 .or. pn%nb > sl%ncol .or. pn%a0 < 1 .or. pn%a0 + pn%nb - 1 > pn%nv) then
+         call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: the panel is not 1 .. ncol columns of 1 .. v")
+         return
+      end if
+      call ring_rows_batch(pn, da, xa, panel, sl, wk, la, s)
+   end subroutine rccsd_slab_ring_rows_panel
+
+   function ring_rows_ready(dims, da, xa, sl, wk) result(ok)
+      !! True when the slab, `da`, `xa` and the work arrays have the sizes `rccsd_slab_ring_rows` needs; else `wk%status` says
+      !! which not
+      type(trc_rccsd_dims_t), intent(in) :: dims
+      real(dp), intent(in), contiguous :: da(:), xa(:)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+      logical :: ok
+
+      integer :: no, nv, na
+      integer(int64) :: nslab
+
+      ok = .false.
+      no = dims%no
+      nv = dims%nv
+      na = sl%ncol
+      if (na <= 0) then
+         ok = .true.
+         return
+      end if
       nslab = int(no, int64)*no*nv*na
       if (sl%count1 < 0 .or. sl%count2 < 0 .or. na /= sl%count1 + sl%count2 .or. na > nv .or. &
           nslab > int(huge(0_int32), int64)) then
@@ -307,20 +370,37 @@ contains
          call wk%status%set(ERROR_VALIDATION, "trc_rccsd_slab: ring rows: wk%w1 (o^2 v ncol) or wk%w3 (o^2 ncol^2) is too small")
          return
       end if
+      ok = .true.
+   end function ring_rows_ready
+
+   subroutine ring_rows_batch(pn, da, xa, panel, sl, wk, la, s)
+      !! The two GEMMs and scatters of one panel (`rccsd_slab_ring_rows_panel`, checks done)
+      type(trc_rccsd_panel_t), intent(in) :: pn
+      real(dp), intent(in), contiguous :: da(:), xa(:)
+      real(dp), intent(in) :: panel(*)
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      type(trc_rccsd_slab_work_t), intent(inout) :: wk
+      type(trc_linalg_t), intent(in) :: la
+      real(dp), intent(inout) :: s(*)
+
+      integer :: no, nv, a0, nb, nov, na
+
+      no = pn%no
+      nv = pn%nv
+      a0 = pn%a0
+      nb = pn%nb
       nov = no*nv
-      do a0 = 1, nv, na
-         nb = min(na, nv - a0 + 1)
-         ! RD(bj; ia) = D Y3, added at (i,j,a,b)
-         call kernel_pack_ring_yb(no, nv, 3, a0, nb, t2, wk%w1)
-         call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, da, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
-         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, 1.0_dp, wk%w3, s)
-         ! Z(bi; ja) = Xr Y2: the direct -Z(bi;ja), and the -1/2 Z(bj;ia) of the transposed term
-         call kernel_pack_ring_yb(no, nv, 2, a0, nb, t2, wk%w1)
-         call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, xa, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
-         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 2, -1.0_dp, wk%w3, s)
-         call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, -0.5_dp, wk%w3, s)
-      end do
-   end subroutine rccsd_slab_ring_rows
+      na = sl%ncol
+      ! RD(bj; ia) = D Y3, added at (i,j,a,b)
+      call kernel_pack_ring_yb(no, nv, 3, nb, panel, wk%w1)
+      call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, da, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
+      call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, 1.0_dp, wk%w3, s)
+      ! Z(bi; ja) = Xr Y2: the direct -Z(bi;ja), and the -1/2 Z(bj;ia) of the transposed term
+      call kernel_pack_ring_yb(no, nv, 2, nb, panel, wk%w1)
+      call la%gemm("N", "N", na*no, no*nb, nov, 1.0_dp, xa, na*no, wk%w1, nov, 0.0_dp, wk%w3, na*no)
+      call kernel_ring_rows_scatter(no, nv, na, a0, nb, 2, -1.0_dp, wk%w3, s)
+      call kernel_ring_rows_scatter(no, nv, na, a0, nb, 1, -0.5_dp, wk%w3, s)
+   end subroutine ring_rows_batch
 
    subroutine rccsd_slab_finish(no, nv, eps_o, eps_v, sl, t, s)
       !! s(i,j,a,bl) = (s + t)/((e_i + e_j) - (e_a + e_b)) in place: `t` is S^T from the transpose exchange. The result is
@@ -483,15 +563,16 @@ contains
       end do
    end subroutine kernel_ring_scatter
 
-   subroutine kernel_pack_ring_yb(no, nv, which, a0, nb, t2, y)
-      !! y(k,c,j,ap) for the column virtual a = a0 + ap - 1: which = 2: t2(k,j,a,c); 3: t2(k,j,c,a) - 1/2 t2(k,j,a,c)
-      integer, intent(in) :: no, nv, which, a0, nb
-      real(dp), intent(in) :: t2(no, no, nv, nv)
+   subroutine kernel_pack_ring_yb(no, nv, which, nb, panel, y)
+      !! y(k,c,j,ap) of the panel p(.,.,.,ap) = t2(.,.,.,a), a = a0 + ap - 1, whose columns are the only ones read:
+      !! which = 2: t2(k,j,a,c) = p(j,k,c,ap); 3: t2(k,j,c,a) - 1/2 t2(k,j,a,c) = p(k,j,c,ap) - 1/2 p(j,k,c,ap)
+      integer, intent(in) :: no, nv, which, nb
+      real(dp), intent(in) :: panel(no, no, nv, nb)
       real(dp), intent(out) :: y(no*nv*no*nb)
       integer :: t
 
       do concurrent(t=1:no*nv*no*nb)
-         y(t) = ring_yb_item(TRC_DC_INDEX(t), no, nv, which, a0, t2)
+         y(t) = ring_yb_item(TRC_DC_INDEX(t), no, nv, which, nb, panel)
       end do
    end subroutine kernel_pack_ring_yb
 
@@ -711,21 +792,20 @@ contains
       end do
    end function chunk_max_item
 
-   pure function ring_yb_item(t, no, nv, which, a0, t2) result(v)
-      !! y(k,c,j,ap) at position t of (no, nv, no, nb)
+   pure function ring_yb_item(t, no, nv, which, nb, panel) result(v)
+      !! y(k,c,j,ap) at position t of (no, nv, no, nb), from the panel alone: t2(k,j,a,c) is read as panel(j,k,c,ap)
       !$acc routine seq
       integer, intent(in) :: t
-      integer, intent(in) :: no, nv, which, a0
-      real(dp), intent(in) :: t2(no, no, nv, nv)
+      integer, intent(in) :: no, nv, which, nb
+      real(dp), intent(in) :: panel(no, no, nv, nb)
       real(dp) :: v
-      integer :: k, c, j, ap, a
+      integer :: k, c, j, ap
 
       call split4(t, no, nv, no, k, c, j, ap)
-      a = a0 + ap - 1
       if (which == 3) then
-         v = t2(k, j, c, a) - 0.5_dp*t2(k, j, a, c)
+         v = panel(k, j, c, ap) - 0.5_dp*panel(j, k, c, ap)
       else
-         v = t2(k, j, a, c)
+         v = panel(j, k, c, ap)
       end if
    end function ring_yb_item
 
