@@ -148,6 +148,7 @@ module trc_rccsd_triples_vblock
    public :: rccsd_triples_vblock_host_touched, rccsd_triples_vblock_canonical, rccsd_triples_vblock_probe
    public :: rccsd_triples_vblock_plan_widths, rccsd_triples_vblock_plan_score, rccsd_triples_vblock_budget
    public :: rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_min_plan_bytes
+   public :: rccsd_triples_vblock_units_of
    public :: trc_rccsd_triples_vblock_probe_t
 
    integer, parameter :: MAX_KINDS = 6       !! arrangements of three distinct tiles

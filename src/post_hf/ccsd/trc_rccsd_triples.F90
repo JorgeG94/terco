@@ -95,7 +95,7 @@ module trc_rccsd_triples
                                        rccsd_triples_vblock_compute, rccsd_triples_vblock_plan_widths, &
                                        trc_rccsd_triples_vblock_scratch_t, rccsd_triples_vblock_run_scratch, &
                                        rccsd_triples_vblock_plan_budget, rccsd_triples_vblock_host_touched, &
-                                       rccsd_triples_vblock_plan_floor, &
+                                       rccsd_triples_vblock_plan_floor, rccsd_triples_vblock_units_of, &
                                        rccsd_triples_vblock_canonical, rccsd_triples_vblock_deal, &
                                        rccsd_triples_vblock_plan_bytes
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_report_t, rccsd_triples_ijk_run, rccsd_triples_ijk_pair_owners, &
@@ -311,6 +311,11 @@ contains
       integer(int64) :: hook
       type(trc_rccsd_t2store_t) :: t2store
 
+      ! what the vblock (T) reports of its plan is set on success only: a refusal, a failed run or another routine leaves zeros
+      state%result%triples_tile = 0
+      state%result%triples_block = 0
+      state%result%triples_units = 0
+      state%result%triples_free_bytes = -1_int64
       ranks = .false.
       if (opts%has_comm) ranks = opts%comm%size() > 1
       call apply_t_store_env(state, opts, ranks, env_reason)
@@ -405,6 +410,7 @@ contains
       type(trc_rccsd_triples_vblock_options_t) :: vopt
       type(trc_rccsd_triples_vblock_out_t) :: vout
       type(trc_rccsd_triples_ijk_report_t) :: report
+      integer(int64) :: free_bytes
       logical :: fits
 
       if (host_rows_routine(opts)) call vtile_prepare(state%ints, device_options(opts), vblock_routine(opts))
@@ -420,10 +426,10 @@ contains
          call rccsd_triples_vtile_run(state%ints, state%amps, e_t, status, device_options(opts), stats)
          seconds = stats%seconds
       else if (use_device(opts) .and. device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK) then
+         free_bytes = device_memory_free_bytes()
          call vblock_plan(state%ints, device_options(opts), vopt, 1, fits)
          if (.not. fits) then
-            call status%set(ERROR_VALIDATION, vblock_floor_refusal(state%ints, vopt, &
-                                                                   [real(device_memory_free_bytes(), dp)/2.0_dp**30]))
+            call status%set(ERROR_VALIDATION, vblock_floor_refusal(state%ints, vopt, [real(free_bytes, dp)/2.0_dp**30]))
             return
          end if
          vopt%verbose = opts%verbose
@@ -433,8 +439,13 @@ contains
             call rccsd_triples_vblock_compute(state%ints, state%amps, e_t, status, vopt, vout)
          end if
          seconds = vout%stats%seconds
-         state%result%triples_tile = min(vopt%virtual_tile, state%ints%nv)
-         state%result%triples_block = min(vopt%occ_block, state%ints%no)
+         if (.not. status%has_error()) then
+            ! one rank runs every unit of the tiles the plan chose
+            state%result%triples_tile = min(vopt%virtual_tile, state%ints%nv)
+            state%result%triples_block = min(vopt%occ_block, state%ints%no)
+            state%result%triples_units = int(rccsd_triples_vblock_units_of(state%ints%nv, state%result%triples_tile))
+            state%result%triples_free_bytes = free_bytes
+         end if
       else if (use_device(opts)) then
          call rccsd_triples_dev_run(state%ints, state%amps, e_t, status, device_options(opts), seconds)
       else
@@ -836,7 +847,8 @@ contains
       integer, allocatable :: first(:), last(:)
       integer(int32) :: width(1)
       real(dp) :: e_local, e_t
-      integer :: rank, nranks, q, m, bo
+      integer(int64) :: free_bytes
+      integer :: rank, nranks, q, m, bo, units
       logical :: failed, fits
 
       rank = opts%comm%rank()
@@ -845,16 +857,12 @@ contains
       dev%verbose = .false.   ! the per-part summary of the routine is each rank's; the report below is rank 0's
       ! every rank must tile and block the same way or units are lost or counted twice, and what a rank's device holds
       ! differs: the smallest m any rank allows, then the largest block that tile lets each rank hold, and its minimum
-      state%result%triples_tile = 0
-      state%result%triples_block = 0
-      state%result%triples_units = 0
-      state%result%triples_free_bytes = -1_int64
       ! a rank whose device cannot hold the smallest accepted plan stops every rank before any of them tiles or maps anything
       call vblock_plan(state%ints, dev, vopt, nranks, fits)
       allocate (free_gb(nranks))
       free_gb = 0.0_dp
-      state%result%triples_free_bytes = device_memory_free_bytes()
-      free_gb(rank + 1) = real(state%result%triples_free_bytes, dp)/2.0_dp**30
+      free_bytes = device_memory_free_bytes()
+      free_gb(rank + 1) = real(free_bytes, dp)/2.0_dp**30
       call allreduce(opts%comm, free_gb)
       reason = ""
       failed = .not. fits
@@ -894,7 +902,7 @@ contains
       else
          call rccsd_triples_vblock_run_scratch(state%ints, state%amps, ts, la, e_local, mine, vout)
       end if
-      state%result%triples_units = max(ts%u_last - ts%u_first + 1, 0)
+      units = max(ts%u_last - ts%u_first + 1, 0)
       call ts%release()
       call la%release()
       reason = ""
@@ -904,6 +912,8 @@ contains
          call status%set(ERROR_VALIDATION, trim(reason))
          return
       end if
+      state%result%triples_units = units
+      state%result%triples_free_bytes = free_bytes
       m = vopt%virtual_tile
       bo = vopt%occ_block
       state%result%triples_tile = min(m, state%ints%nv)

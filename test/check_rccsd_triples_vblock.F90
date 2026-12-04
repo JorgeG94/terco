@@ -46,6 +46,7 @@ module check_rccsd_triples_vblock_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_linalg, only: trc_linalg_t
+   use trc_device_memory, only: device_memory_set_fit_cap
    use trc_rccsd_triples, only: rccsd_triples_reference, trc_rccsd_triples_options_t, rccsd_triples_finish, &
                                 RCCSD_TRIPLES_DEVICE_VBLOCK
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, trc_rccsd_triples_ijk_report_t
@@ -110,6 +111,7 @@ contains
                   new_unittest("non-symmetric t2: the store route is refused, the resident route is exact", nonsymmetric), &
                   new_unittest("tile slots: staging counts at 34, 50, 100 tiles", staging_counts), &
                   new_unittest("driver: the store route refuses asymmetric t2, the device route is exact", driver_symmetry), &
+                  new_unittest("driver: tile, block and units of the result, zero after a refusal", driver_result_fields), &
                   new_unittest("water: resident, host-row and store routes, parts", water_routes), &
                   new_unittest("h2o2: resident, host-row and store routes, parts", peroxide_routes) &
                   ]
@@ -1432,6 +1434,59 @@ contains
                  "the reason and no energy "//yn(ok_refused)//", device route "//yn(ok_device)//" (|E - reference| "// &
                  to_string(abs(e_device - e_asym), "es9.2")//")")
    end subroutine driver_symmetry
+
+   subroutine driver_result_fields(error)
+      !! One rank through `rccsd_triples_finish`: the tile, the block and the units of the result are those of the plan and all of
+      !! its units after a success, and 0 after a refusal of the plan or of the scratch, on a state that holds the values of an
+      !! earlier run
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_state_t) :: state
+      type(trc_rccsd_triples_options_t) :: topts
+      type(error_t) :: status
+      integer(int64) :: seed
+      logical :: ok_run, ok_plan, ok_scratch
+
+      seed = 31415926_int64
+      call random_problem(3, 14, seed, state%ints, state%amps)
+      state%result%converged = .true.
+      state%result%finite = .true.
+      state%result%refused = .false.
+      state%result%no = 3
+      state%result%nv = 14
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+      topts%comm = ensure_comm()
+      topts%has_comm = .true.
+      topts%device%virtual_tile = 5
+      topts%device%occ_block = 2
+      call rccsd_triples_finish(state, status, topts)
+      ! 14 virtuals in tiles of 5 are 3 tiles: 3 4 5 / 6 = 10 units, all of them on the one rank
+      ok_run = .not. status%has_error() .and. state%result%triples_tile == 5 .and. state%result%triples_block == 2 .and. &
+               state%result%triples_units == 10
+      ! a device that cannot hold the smallest plan: the plan refuses
+      topts%device%virtual_tile = 0
+      topts%device%occ_block = 0
+      topts%device_free_cap = 1000_int64
+      call rccsd_triples_finish(state, status, topts)
+      ok_plan = status%has_error() .and. state%result%triples_tile == 0 .and. state%result%triples_block == 0 .and. &
+                state%result%triples_units == 0
+      ! the plan is accepted and the allocation test of the scratch refuses
+      topts%device_free_cap = 0_int64
+      topts%device%virtual_tile = 5
+      topts%device%occ_block = 2
+      call rccsd_triples_finish(state, status, topts)
+      ok_run = ok_run .and. state%result%triples_units == 10
+      call device_memory_set_fit_cap(1000_int64)
+      call rccsd_triples_finish(state, status, topts)
+      call device_memory_set_fit_cap(0_int64)
+      ok_scratch = status%has_error() .and. state%result%triples_tile == 0 .and. state%result%triples_block == 0 .and. &
+                   state%result%triples_units == 0
+      call state%amps%release()
+      call state%ints%release()
+      call check(error, ok_run .and. ok_plan .and. ok_scratch, "driver result fields, o = 3, nv = 14: a run gives 5, 2, 10 "// &
+                 yn(ok_run)//", a refused plan leaves zeros "//yn(ok_plan)//", a refused scratch leaves zeros "//yn(ok_scratch))
+   end subroutine driver_result_fields
 
    subroutine staging_counts(error)
       !! The tile-keyed slots against the roles' scheme at 34, 50 and 100 tiles (width 1): the counts the replay gives, which
