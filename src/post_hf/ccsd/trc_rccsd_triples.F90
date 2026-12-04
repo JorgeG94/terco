@@ -72,11 +72,13 @@ module trc_rccsd_triples
    use pic_blas_interfaces, only: pic_gemm
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
-   use pic_mpi_lib, only: comm_t, allreduce
+   use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints
    use trc_rccsd_ints, only: trc_rccsd_ints_t
-   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole, &
-                                rccsd_t2store_get_panel, rccsd_t2store_sync, rccsd_t2store_node_bytes
+   use trc_rccsd_t2store, only: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, rccsd_t2store_open, rccsd_t2store_close, &
+                                rccsd_t2store_fill_from_whole, rccsd_t2store_get_panel, rccsd_t2store_sync, &
+                                rccsd_t2store_node_bytes
+   use trc_rccsd_vvstore, only: rccsd_vvstore_elements
    use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
@@ -153,9 +155,11 @@ module trc_rccsd_triples
       !! instead of MemAvailable (`ints%unshare`)
       logical :: t2_store = .false.
       !! INTERNAL, default off, not on any CLI or C API: `rccsd_triples_finish` builds the node-shared store of the converged
-      !! amplitudes (trc_rccsd_t2store, pair-major) from the whole t2 before (T) and closes it after; nothing reads it yet. It
-      !! needs `has_comm` (the store is collective) and the host copy `state%amps%t2`, which the solve leaves current. Its
-      !! seconds and bytes are logged at performance level; `host_avail_cap` stands in for the node's host memory in its check
+      !! amplitudes (trc_rccsd_t2store, pair-major) from the whole host t2 before (T) and closes it after, whatever routine
+      !! runs. Today no routine reads it, so the option measures and tests the fill: its seconds and bytes are logged at
+      !! performance level and the bytes land in `result%t2_store_bytes`. It needs `has_comm` (the store is collective) and
+      !! the host copy `state%amps%t2`, which the solve leaves current. Every rank of the communicator must set it alike: a
+      !! mixed setting is an agreed refusal. `host_avail_cap` stands in for the node's host memory in its check
       logical :: t2_store_verify = .false.
       !! TEST HOOK: with `t2_store`, read every panel of the store back and compare it bit for bit with `state%amps%t2`; a
       !! difference on any rank refuses the (T), agreed over the ranks
@@ -247,7 +251,7 @@ contains
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
 
       character(len=MSG_LEN) :: reason
-      logical :: ranks, failed, anyone, mapped
+      logical :: ranks, failed, anyone, mapped, mixed
       integer(int64) :: hook
       type(trc_rccsd_t2store_t) :: t2store
 
@@ -256,6 +260,11 @@ contains
          if (opts%has_comm) ranks = opts%comm%size() > 1
       end if
       call refusal_reason(state, opts, ranks, reason)
+      if (ranks .and. present(opts)) then
+         ! the store option is collective: one rank with it and another without would leave the first in a collective call
+         call t2_option_mixed(opts, mixed)
+         if (mixed .and. len_trim(reason) == 0) reason = "trc_rccsd_triples: t2_store is set on some ranks and not on others"
+      end if
       failed = len_trim(reason) > 0
       anyone = failed
       if (ranks) then
@@ -283,6 +292,7 @@ contains
          end if
          call state%ints%map_vv(mapped)
       end if
+      state%result%t2_store_bytes = 0_int64
       if (present(opts)) then
          if (opts%t2_store) then
             call t2store_build(state, opts, t2store, reason)
@@ -293,6 +303,7 @@ contains
                call status%set(ERROR_VALIDATION, "trc_rccsd_triples: "//trim(reason))
                return
             end if
+            state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
          end if
       end if
       call finish_compute(state, status, opts, ranks)
@@ -333,6 +344,20 @@ contains
       state%result%has_triples = .true.
    end subroutine finish_compute
 
+   subroutine t2_option_mixed(opts, mixed)
+      !! True on every rank when `opts%t2_store` is not the same on all ranks of `opts%comm`; collective over it
+      type(trc_rccsd_triples_options_t), intent(in) :: opts
+      logical, intent(out) :: mixed
+
+      integer(int32) :: yes(1), no(1)
+
+      yes(1) = merge(1_int32, 0_int32, opts%t2_store)
+      no(1) = 1_int32 - yes(1)
+      call allreduce(opts%comm, yes, op=MPI_MAX)
+      call allreduce(opts%comm, no, op=MPI_MAX)
+      mixed = yes(1) == 1 .and. no(1) == 1
+   end subroutine t2_option_mixed
+
    subroutine t2store_build(state, opts, store, reason)
       !! `opts%t2_store`: open the node-shared store for the amplitudes of `state` and fill it from the whole host t2 each
       !! rank holds (no message between nodes: every rank writes its share of the columns into its node's window), with the
@@ -345,22 +370,36 @@ contains
       type(timer_type) :: clock
       real(dp), allocatable :: panel(:, :, :, :)
       integer :: no, nv, f0, f1
+      logical :: filled, got
+      integer(int64) :: bytes
+      type(trc_rccsd_t2store_hooks_t) :: hooks
 
       reason = ""
       no = state%ints%no
       nv = state%ints%nv
+      hooks%avail_cap = opts%host_avail_cap
+      if (opts%comm%rank() == 0) then
+         bytes = rccsd_t2store_node_bytes(no, nv)
+         if (state%ints%vv_store%is_open()) bytes = bytes + 8_int64*rccsd_vvstore_elements(nv, state%ints%naux)
+         call global_logger%info("  rccsd (T): the shared-memory windows of this node will hold "// &
+                                 to_string(real(bytes, dp)/2.0_dp**30)//" GiB (amplitudes t2 "// &
+                                 to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30)//" GiB, plus (vv|P) when "// &
+                                 "it is shared); they live in shared memory (/dev/shm under Open MPI and Cray MPICH), which "// &
+                                 "must hold them")
+      end if
       call clock%start()
-      call rccsd_t2store_open(store, opts%comm, no, nv, reason, avail_cap=opts%host_avail_cap)
+      call rccsd_t2store_open(store, opts%comm, no, nv, reason, hooks=hooks)
       if (len_trim(reason) > 0) return
-      call rccsd_t2store_fill_from_whole(store, state%amps%t2)
+      call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
       call clock%stop()
-      if (opts%t2_store_verify) then
+      if (.not. filled) reason = "the amplitude store could not be filled"
+      if (opts%t2_store_verify .and. filled) then
          ! panels of a few columns at a time: the bytes of one are bounded by o^2 v times the width
          do f0 = 1, nv, 4
             f1 = min(f0 + 3, nv)
             allocate (panel(no, no, nv, f1 - f0 + 1))
-            call rccsd_t2store_get_panel(store, f0, f1, panel)
-            if (any(transfer(panel, [0_int64]) /= transfer(state%amps%t2(:, :, :, f0:f1), [0_int64]))) then
+            call rccsd_t2store_get_panel(store, f0, f1, panel, got)
+            if (.not. got .or. any(transfer(panel, [0_int64]) /= transfer(state%amps%t2(:, :, :, f0:f1), [0_int64]))) then
                reason = "the amplitude store does not hold the converged t2 (columns "//to_string(f0)//" to "//to_string(f1)//")"
             end if
             deallocate (panel)

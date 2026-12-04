@@ -5,6 +5,7 @@ module check_rccsd_t2store_suite
    !! test/standalone/rccsd_t2store_mpi.F90.
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pic_types, only: int64
+   use pic_strings, only: to_string
    use trc_rccsd_t2store, only: rccsd_t2store_block, rccsd_t2store_route, rccsd_t2store_inbound, rccsd_t2store_dims_ok, &
                                 rccsd_t2store_elements
    implicit none
@@ -38,7 +39,7 @@ contains
             biggest = 0
             do p = 0, parts - 1
                call rccsd_t2store_block(n, parts, p, f0, f1)
-               call check(error, f0, expect, "blocks: contiguous start, n "//char(48 + mod(n, 10)))
+               call check(error, f0, expect, "blocks: contiguous start, n "//to_string(n))
                if (allocated(error)) return
                call check(error, f1 >= f0 - 1, "blocks: never a negative size")
                if (allocated(error)) return
@@ -75,7 +76,7 @@ contains
    end subroutine test_one_node
 
    subroutine cover(error, leaders, what)
-      !! For every slab s and every node L other than the slab's own: exactly one rank receives it, it is on L, and `inbound` of that
+      !! For every slab s and every node L other than its own: exactly one rank receives it, it is on L, and `inbound` of that
       !! rank lists s; nobody receives a slab of its own node
       type(error_type), allocatable, intent(out) :: error
       integer, intent(in) :: leaders(:)

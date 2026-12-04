@@ -15,7 +15,8 @@ module rccsd_t2store_cases
    !!   refusals   columns that are no partition, a node short of host memory (the hook, on one node only) and sizes that
    !!              overflow the window extents: `ok` false on EVERY rank, nothing opened
    !! With TERCO_T2STORE_BENCH=1 it also times, per rank, the read of the whole store in ~1 GiB panels into a plain array
-   !! (a), the `update device` of that array (b) and both (TERCO_T2STORE_BENCH_GB, default 4, sizes the store).
+   !! (a: native order and pair-major), the `update device` of that array (b) and both (TERCO_T2STORE_BENCH_GB, default 4,
+   !! sizes the store).
    !!
    !! A collective-MPI program: no internal procedures (NVHPC 26.5 + HPC-X). The cases are module procedures.
    use pic_types, only: dp, int32, int64
@@ -26,7 +27,8 @@ module rccsd_t2store_cases
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_sync, rccsd_t2store_close, &
                                 rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, &
                                 rccsd_t2store_get_panel, rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs, &
-                                rccsd_t2store_block
+                                rccsd_t2store_block, rccsd_t2store_get_panel_pairs, rccsd_t2store_node_bytes, &
+                                trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES
    implicit none
    private
    public :: run_all, run_bench
@@ -100,14 +102,15 @@ contains
       integer(int32), intent(inout) :: nbad
 
       real(dp) :: block(nv, nv), blocks(nv, nv, 3)
-      real(dp), allocatable :: panel(:, :, :, :)
-      integer :: o2, o3, f, f0, f1, pairs(2, 3)
-      logical :: good
+      real(dp), allocatable :: panel(:, :, :, :), pairmajor(:, :)
+      integer :: o2, o3, f, f0, f1, pairs(2, 3), c
+      logical :: good, got
 
       good = .true.
       do o2 = 1, no
          do o3 = 1, no
-            call rccsd_t2store_get_pair(store, o3, o2, block)
+            call rccsd_t2store_get_pair(store, o3, o2, block, got)
+            if (.not. got) good = .false.
             if (.not. bits_equal(nv*nv, block, t2(o3, o2, :, :))) good = .false.
          end do
       end do
@@ -115,8 +118,8 @@ contains
       pairs(:, 1) = [1, no]
       pairs(:, 2) = [no, 1]
       pairs(:, 3) = [no, no]
-      call rccsd_t2store_get_pairs(store, 3, pairs, blocks)
-      good = .true.
+      call rccsd_t2store_get_pairs(store, 3, pairs, blocks, got)
+      good = got
       do f = 1, 3
          if (.not. bits_equal(nv*nv, blocks(:, :, f), t2(pairs(1, f), pairs(2, f), :, :))) good = .false.
       end do
@@ -125,11 +128,24 @@ contains
       do f0 = 1, nv, 2
          f1 = min(f0 + 1, nv)
          allocate (panel(no, no, nv, f1 - f0 + 1))
-         call rccsd_t2store_get_panel(store, f0, f1, panel)
-         if (.not. bits_equal(no*no*nv*(f1 - f0 + 1), panel, t2(:, :, :, f0:f1))) good = .false.
+         call rccsd_t2store_get_panel(store, f0, f1, panel, got)
+         if (.not. got .or. .not. bits_equal(no*no*nv*(f1 - f0 + 1), panel, t2(:, :, :, f0:f1))) good = .false.
          deallocate (panel)
       end do
       call report(comm, what//": every panel is t2(:, :, :, f0:f1) in native order", good, nbad)
+      good = .true.
+      do f0 = 1, nv, 3
+         f1 = min(f0 + 2, nv)
+         allocate (pairmajor(nv*(f1 - f0 + 1), no*no))
+         call rccsd_t2store_get_panel_pairs(store, f0, f1, pairmajor, got)
+         if (.not. got) good = .false.
+         do c = 1, no*no
+            if (.not. bits_equal(nv*(f1 - f0 + 1), pairmajor(:, c), t2(1 + mod(c - 1, no), 1 + (c - 1)/no, :, f0:f1))) &
+               good = .false.
+         end do
+         deallocate (pairmajor)
+      end do
+      call report(comm, what//": every pair-major panel run is t2(o3, o2, :, f0:f1)", good, nbad)
    end subroutine check_store
 
    subroutine fill_sentinel(store, no, nv)
@@ -138,40 +154,49 @@ contains
       integer, intent(in) :: no, nv
       real(dp), allocatable :: junk(:, :, :, :)
       integer :: f0, f1
+      logical :: got
 
       call rccsd_t2store_block(nv, store%node_size(), store%node_rank(), f0, f1)
       allocate (junk(no, no, nv, max(f1 - f0 + 1, 0)))
       junk = -123.5_dp
-      if (f1 >= f0) call rccsd_t2store_put_slab(store, f0, f1, junk)
+      if (f1 >= f0) call rccsd_t2store_put_slab(store, f0, f1, junk, got)
       call rccsd_t2store_sync(store)
    end subroutine fill_sentinel
 
-   subroutine one_case(comm, no, nv, node_div, nbad)
+   subroutine one_case(comm, no, nv, node_div, cyclic, nbad)
+      !! `cyclic`: the node of rank r is mod(r, node_div) (node_div nodes), else r/node_div (nodes of node_div ranks)
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv, node_div
+      logical, intent(in) :: cyclic
       integer(int32), intent(inout) :: nbad
 
       type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_t2store_hooks_t) :: hooks
+      type(comm_t) :: other
       real(dp), allocatable :: t2(:, :, :, :), junk(:, :, :, :), panel(:, :, :, :)
       real(dp) :: block(nv, nv)
       character(len=200) :: reason
-      character(len=48) :: tag
-      logical :: ok, good
+      character(len=64) :: tag
+      logical :: ok, good, got
       integer :: b0, b1, color, o2, o3, f, f0, k
 
-      tag = "o "//to_string(no)//" v "//to_string(nv)//" div "//to_string(node_div)
+      tag = "o "//to_string(no)//" v "//to_string(nv)//merge(" cyclic ", " div    ", cyclic)//to_string(node_div)
       allocate (t2(no, no, nv, nv))
       call fill_reference(no, nv, t2)
-      color = comm%rank()/node_div
-      call rccsd_t2store_open(store, comm, no, nv, reason, slab_cols=(nv + comm%size() - 1)/comm%size(), node_color=color)
+      color = merge(mod(comm%rank(), node_div), comm%rank()/node_div, cyclic)
+      hooks%node_color = color
+      call rccsd_t2store_open(store, comm, no, nv, reason, slab_cols=(nv + comm%size() - 1)/comm%size(), hooks=hooks)
       ok = len_trim(reason) == 0
       call report(comm, trim(tag)//": open succeeds", ok .and. store%is_open() .and. store%no == no .and. store%nv == nv, nbad)
       call report(comm, trim(tag)//": the node is the ranks of one color", &
-                  store%node_size() == count([(k/node_div == color, k=0, comm%size() - 1)]) .and. &
-                  store%leader() == color*node_div, nbad)
+                  store%node_size() == count([(merge(mod(k, node_div), k/node_div, cyclic) == color, k=0, comm%size() - 1)]) .and. &
+                  store%leader() == minval([(k, k=0, comm%size() - 1)], &
+                                           mask=[(merge(mod(k, node_div), k/node_div, cyclic) == color, k=0, comm%size() - 1)]), &
+                  nbad)
       ! whole t2 on every rank
       call fill_sentinel(store, no, nv)
-      call rccsd_t2store_fill_from_whole(store, t2)
+      call rccsd_t2store_fill_from_whole(store, t2, got)
+      call report(comm, trim(tag)//": fill_from_whole is accepted", got, nbad)
       call check_store(comm, store, no, nv, t2, trim(tag)//" fill_from_whole", nbad)
       call rccsd_t2store_sync(store)  ! every rank is done reading before the next write
       ! slabs, default message size and a tiny one; the sentinel first so that a hole shows
@@ -202,12 +227,12 @@ contains
       ! guard: columns 2..3 only, over the sentinel
       if (nv >= 3) then
          call fill_sentinel(store, no, nv)
-         if (store%node_rank() == 0) call rccsd_t2store_put_slab(store, 2, 3, t2(:, :, :, 2:3))
+         if (store%node_rank() == 0) call rccsd_t2store_put_slab(store, 2, 3, t2(:, :, :, 2:3), got)
          call rccsd_t2store_sync(store)
          good = .true.
          do f0 = 1, nv
             allocate (panel(no, no, nv, 1))
-            call rccsd_t2store_get_panel(store, f0, f0, panel)
+            call rccsd_t2store_get_panel(store, f0, f0, panel, got)
             if (f0 == 2 .or. f0 == 3) then
                if (.not. bits_equal(no*no*nv, panel, t2(:, :, :, f0))) good = .false.
             else
@@ -220,13 +245,39 @@ contains
       end if
       ! pairs of one column in one panel: the contiguous run claim, o3 and o2 are not interchangeable
       if (no >= 2) then
-         call rccsd_t2store_fill_from_whole(store, t2)
-         call rccsd_t2store_get_pair(store, 1, 2, block)
+         call rccsd_t2store_fill_from_whole(store, t2, got)
+         call rccsd_t2store_get_pair(store, 1, 2, block, got)
          o3 = 1
          o2 = 2
          call report(comm, trim(tag)//": the pair (1, 2) is t2(1, 2, :, :), not t2(2, 1, :, :)", &
                      bits_equal(nv*nv, block, t2(o3, o2, :, :)) .and. .not. bits_equal(nv*nv, block, t2(o2, o3, :, :)), nbad)
          call rccsd_t2store_sync(store)
+      end if
+      ! out-of-range requests on the open store are refused and touch nothing
+      allocate (panel(no, no, nv, 2))
+      panel = 5.0_dp
+      call rccsd_t2store_get_panel(store, 0, 1, panel, got)
+      good = .not. got .and. all(panel == 5.0_dp)
+      call rccsd_t2store_get_panel(store, nv, nv + 1, panel, got)
+      good = good .and. .not. got .and. all(panel == 5.0_dp)
+      call rccsd_t2store_get_pair(store, 0, 1, block, got)
+      good = good .and. .not. got
+      call rccsd_t2store_get_pair(store, 1, no + 1, block, got)
+      good = good .and. .not. got
+      call rccsd_t2store_put_slab(store, nv, nv + 1, panel, got)
+      good = good .and. .not. got
+      call report(comm, trim(tag)//": a column or pair out of range is refused", good, nbad)
+      deallocate (panel)
+      ! the communicator `open` was given is the only one fill_from_slabs takes
+      if (comm%size() > 1) then
+         other = comm%split_by(mod(comm%rank(), 2))
+         call rccsd_t2store_block(nv, other%size(), other%rank(), b0, b1)
+         allocate (junk(no, no, nv, max(b1 - b0 + 1, 0)))
+         junk = 0.0_dp
+         call rccsd_t2store_fill_from_slabs(store, other, b0, b1, junk, ok, reason)
+         call report(comm, trim(tag)//": another communicator is refused on every rank", .not. ok .and. len_trim(reason) > 0, nbad)
+         deallocate (junk)
+         call other%finalize()
       end if
       call rccsd_t2store_close(store)
       call report(comm, trim(tag)//": close", .not. store%is_open(), nbad)
@@ -234,32 +285,69 @@ contains
    end subroutine one_case
 
    subroutine refusals(comm, nbad)
-      !! The agreed refusals of `open`: a node short of host memory (the hook, on ONE node: every rank must still say no) and
-      !! sizes that overflow the window's extents
+      !! The agreed refusals of `open`: a node short of host memory (the hook, on ONE node: every rank must still say no), the
+      !! reserve above the window and the caller's `extra` bytes, sizes that overflow the window's extents, and the calls on a
+      !! store that was never opened
       type(comm_t), intent(in) :: comm
       integer(int32), intent(inout) :: nbad
 
-      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_t2store_t) :: store, never
+      type(trc_rccsd_t2store_hooks_t) :: hooks
       character(len=200) :: reason
-      logical :: ok
+      real(dp) :: block(2, 2), slab(1, 1, 1, 1), t2(1, 1, 1, 1), panel(1, 1, 1, 1)
+      logical :: ok, good
+      integer(int64) :: window
 
-      if (comm%rank() < 2) then
-         call rccsd_t2store_open(store, comm, 4, 9, reason, node_color=comm%rank()/2, avail_cap=1000_int64)
-      else
-         call rccsd_t2store_open(store, comm, 4, 9, reason, node_color=comm%rank()/2)
+      hooks%node_color = comm%rank()/2
+      if (comm%size() >= 2) then
+         if (comm%rank() < 2) hooks%avail_cap = 1000_int64
+         call rccsd_t2store_open(store, comm, 4, 9, reason, hooks=hooks)
+         call report(comm, "a node short of host memory: open refuses on every rank", &
+                     .not. store%is_open() .and. len_trim(reason) > 0, nbad)
+         call rccsd_t2store_close(store)
       end if
-      call report(comm, "a node short of host memory: open refuses on every rank", &
-                  .not. store%is_open() .and. len_trim(reason) > 0, nbad)
+      ! headroom: MemAvailable equal to the window is not enough, the reserve on top of it is, and a byte of `extra` per
+      ! rank takes it away again
+      hooks%node_color = -1
+      window = rccsd_t2store_node_bytes(3, 4)
+      hooks%avail_cap = window
+      call rccsd_t2store_open(store, comm, 3, 4, reason, hooks=hooks)
+      good = .not. store%is_open() .and. len_trim(reason) > 0
+      hooks%avail_cap = window + T2STORE_RESERVE_BYTES - 1
+      call rccsd_t2store_open(store, comm, 3, 4, reason, hooks=hooks)
+      good = good .and. .not. store%is_open() .and. len_trim(reason) > 0
+      hooks%avail_cap = window + T2STORE_RESERVE_BYTES
+      call rccsd_t2store_open(store, comm, 3, 4, reason, extra=1_int64, hooks=hooks)
+      good = good .and. .not. store%is_open() .and. len_trim(reason) > 0
+      call rccsd_t2store_open(store, comm, 3, 4, reason, hooks=hooks)
+      good = good .and. store%is_open() .and. len_trim(reason) == 0
+      call report(comm, "headroom: the window alone is refused, window plus the reserve opens, `extra` counts", good, nbad)
       call rccsd_t2store_close(store)
       call rccsd_t2store_open(store, comm, 46341, 10, reason)
-      call report(comm, "o^2 above the default integer: refused, nothing opened", len_trim(reason) > 0 .and. .not. store%is_open(), nbad)
+      call report(comm, "o^2 above the default integer: refused, nothing opened", &
+                  len_trim(reason) > 0 .and. .not. store%is_open(), nbad)
       call rccsd_t2store_open(store, comm, 10, 46341, reason)
-      call report(comm, "v^2 above the default integer: refused, nothing opened", len_trim(reason) > 0 .and. .not. store%is_open(), nbad)
+      call report(comm, "v^2 above the default integer: refused, nothing opened", &
+                  len_trim(reason) > 0 .and. .not. store%is_open(), nbad)
       ! the real memory is enough for a small store: a refusal is not the default
       call rccsd_t2store_open(store, comm, 3, 4, reason)
       ok = len_trim(reason) == 0
       call report(comm, "a small store opens on the real node", ok .and. store%is_open(), nbad)
       call rccsd_t2store_close(store)
+      ! a store that is not open: every access refuses and dereferences nothing
+      block = 7.0_dp
+      good = .true.
+      call rccsd_t2store_get_pair(never, 1, 1, block, ok)
+      good = good .and. .not. ok .and. all(block == 7.0_dp)
+      call rccsd_t2store_get_panel(never, 1, 1, panel, ok)
+      good = good .and. .not. ok
+      call rccsd_t2store_put_slab(never, 1, 1, slab, ok)
+      good = good .and. .not. ok
+      call rccsd_t2store_fill_from_whole(never, t2, ok)
+      good = good .and. .not. ok
+      call rccsd_t2store_fill_from_slabs(never, comm, 1, 1, slab, ok, reason)
+      good = good .and. .not. ok .and. len_trim(reason) > 0
+      call report(comm, "a store that is not open refuses every read, write and fill", good, nbad)
    end subroutine refusals
 
    subroutine run_all(comm, nbad)
@@ -268,21 +356,24 @@ contains
       integer(int32), intent(out) :: nbad
 
       type(trc_rccsd_t2store_t) :: never
-      integer :: sizes(2, 3), k, div, divs(3), n
+      integer :: sizes(2, 5), k, div, divs(3), n
 
       nbad = 0
       call rccsd_t2store_close(never)
       call rccsd_t2store_sync(never)
       call report(comm, "close and sync on a store never opened", .not. never%is_open(), nbad)
-      sizes = reshape([3, 7, 2, 3, 1, 5], [2, 3])
+      sizes = reshape([3, 7, 2, 3, 1, 5, 6, 37, 2, 1], [2, 5])
       n = comm%size()
       divs = [1, 2, n]
-      do k = 1, 3
+      do k = 1, 5
          do div = 1, 3
             if (div == 3 .and. (divs(3) == 1 .or. divs(3) == 2)) cycle
             if (div == 2 .and. divs(2) == divs(1)) cycle
-            call one_case(comm, sizes(1, k), sizes(2, k), divs(div), nbad)
+            call one_case(comm, sizes(1, k), sizes(2, k), divs(div), .false., nbad)
          end do
+         ! the other layout of nodes: ranks dealt round the nodes, so a node is not a run of consecutive ranks
+         if (n >= 2) call one_case(comm, sizes(1, k), sizes(2, k), 2, .true., nbad)
+         if (n >= 4) call one_case(comm, sizes(1, k), sizes(2, k), 3, .true., nbad)
       end do
       if (n >= 2) call refusals(comm, nbad)
       call allreduce(comm, nbad, op=MPI_MAX)
@@ -296,8 +387,8 @@ contains
 
       type(trc_rccsd_t2store_t) :: store
       type(timer_type) :: clock
-      real(dp), allocatable :: stage(:, :, :, :), slab(:, :, :, :)
-      real(dp) :: t_get, t_dev, bytes
+      real(dp), allocatable :: stage(:, :, :, :), slab(:, :, :, :), pairmajor(:, :)
+      real(dp) :: t_get, t_dev, t_get2, t_dev2, bytes
       character(len=300) :: reason
       integer, parameter :: no = 16
       integer :: nv, f0, f1, nbp, step, b0, b1, f, c0, c1
@@ -316,35 +407,55 @@ contains
          c1 = min(f + step - 1, b1)
          allocate (slab(no, no, nv, c1 - c0 + 1))
          slab = real(c0, dp)
-         call rccsd_t2store_put_slab(store, c0, c1, slab)
+         call rccsd_t2store_put_slab(store, c0, c1, slab, ok)
          deallocate (slab)
       end do
       call rccsd_t2store_sync(store)
       nbp = max(1, min(nv, int(2_int64**27/(int(no, int64)*no*nv))))
-      allocate (stage(no, no, nv, nbp))
-      stage = 0.0_dp  ! first touch outside the timers: the staging array is reused by a real run
+      allocate (stage(no, no, nv, nbp), pairmajor(nv*nbp, no*no))
+      stage = 0.0_dp  ! first touch outside the timers: the staging arrays are reused by a real run
+      pairmajor = 0.0_dp
       !$acc enter data create(stage)
+      !$acc enter data create(pairmajor)
       t_get = 0.0_dp
       t_dev = 0.0_dp
+      t_get2 = 0.0_dp
+      t_dev2 = 0.0_dp
       bytes = 0.0_dp
       do f0 = 1, nv, nbp
          f1 = min(f0 + nbp - 1, nv)
+         ! native order: the transposing copy
          call clock%start()
-         call rccsd_t2store_get_panel(store, f0, f1, stage(:, :, :, 1:f1 - f0 + 1))
+         call rccsd_t2store_get_panel(store, f0, f1, stage(:, :, :, 1:f1 - f0 + 1), ok)
          call clock%stop()
          t_get = t_get + clock%get_elapsed_time()
          call clock%start()
          !$acc update device(stage)
          call clock%stop()
          t_dev = t_dev + clock%get_elapsed_time()
+         ! pair-major: one contiguous run of v nb doubles per pair
+         call clock%start()
+         call rccsd_t2store_get_panel_pairs(store, f0, f1, pairmajor(1:nv*(f1 - f0 + 1), :), ok)
+         call clock%stop()
+         t_get2 = t_get2 + clock%get_elapsed_time()
+         call clock%start()
+         !$acc update device(pairmajor)
+         call clock%stop()
+         t_dev2 = t_dev2 + clock%get_elapsed_time()
          bytes = bytes + 8.0_dp*real(no, dp)*no*nv*(f1 - f0 + 1)
       end do
+      !$acc exit data delete(pairmajor)
       !$acc exit data delete(stage)
-      deallocate (stage)
+      deallocate (stage, pairmajor)
       call global_logger%performance("rccsd_t2store bench rank "//to_string(comm%rank())//": "//to_string(bytes/2.0_dp**30)// &
-                                     " GiB, window->array "//to_string(bytes/1.0e9_dp/max(t_get, 1.0e-12_dp))// &
-                                     " GB/s, update device "//to_string(bytes/1.0e9_dp/max(t_dev, 1.0e-12_dp))// &
-                                     " GB/s, both "//to_string(bytes/1.0e9_dp/max(t_get + t_dev, 1.0e-12_dp))//" GB/s")
+                                     " GiB, native-order panel: window->array "// &
+                                     to_string(bytes/1.0e9_dp/max(t_get, 1.0e-12_dp))//" GB/s, update device "// &
+                                     to_string(bytes/1.0e9_dp/max(t_dev, 1.0e-12_dp))//" GB/s, both "// &
+                                     to_string(bytes/1.0e9_dp/max(t_get + t_dev, 1.0e-12_dp))//" GB/s")
+      call global_logger%performance("rccsd_t2store bench rank "//to_string(comm%rank())//": pair-major panel: window->array "// &
+                                     to_string(bytes/1.0e9_dp/max(t_get2, 1.0e-12_dp))//" GB/s, update device "// &
+                                     to_string(bytes/1.0e9_dp/max(t_dev2, 1.0e-12_dp))//" GB/s, both "// &
+                                     to_string(bytes/1.0e9_dp/max(t_get2 + t_dev2, 1.0e-12_dp))//" GB/s")
       call rccsd_t2store_close(store)
    end subroutine run_bench
 

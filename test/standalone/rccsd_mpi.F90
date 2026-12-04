@@ -208,6 +208,7 @@ contains
       type(trc_rccsd_triples_options_t) :: store_opts
       logical :: uniform, store_good
       real(dp) :: gap, e_total, e_gap, e_first
+      integer(int64) :: store_before
       integer :: rank
 
       rank = comm%rank()
@@ -244,12 +245,14 @@ contains
       ! after it: read back panel by panel against the host t2 bit for bit on every rank (`t2_store_verify`), and the (T)
       ! it brackets gives the same E(T)
       e_first = state%result%e_t
+      store_before = state%result%t2_store_bytes
       store_opts = topts
       store_opts%t2_store = .true.
       store_opts%t2_store_verify = .true.
       call rccsd_triples_finish(state, status, store_opts)
       store_good = all_ranks(comm, .not. status%has_error() .and. state%result%has_triples .and. &
-                             abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+                             abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK .and. store_before == 0_int64 .and. &
+                             state%result%t2_store_bytes == 8_int64*size(state%amps%t2, kind=int64))
       if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"t2 store built from the whole t2, verified on every rank, E(T) unchanged: ", &
          store_good
       good = good .and. store_good

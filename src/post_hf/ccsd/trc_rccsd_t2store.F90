@@ -1,9 +1,9 @@
 module trc_rccsd_t2store
    !!
    !! One host copy of the converged CCSD amplitudes t2 per NODE, in an MPI shared-memory window, in the layout the
-   !! perturbative triples want. The (T) track (plan: RCCSD_LARGE_SCALE_PLAN, sections 4 and 6) must run without the whole
-   !! t2 (o^2 v^2) and its repack on any device; this store is the first brick: the amplitudes wait here, on the host, and a
-   !! consumer pulls from it what its tile needs.
+   !! perturbative triples want. The (T) at large size cannot keep the whole t2 (o^2 v^2 doubles) and its repack on a
+   !! device: the amplitudes wait here, on the host, once per node (not once per rank), and a consumer pulls from it, block
+   !! by block, what its tile needs: a pair block t2(o3, o2, :, :), or a panel of columns of the last virtual index.
    !!
    !! LAYOUT. Pair-major, `t2p(w, f, o3, o2) = t2(o3, o2, w, f)`: for one ordered occupied pair (o3, o2) the v x v block
    !! t2(o3, o2, :, :) is ONE contiguous run, and the slab of the last virtual index f = b0..b1 of a rank is the contiguous
@@ -54,15 +54,26 @@ module trc_rccsd_t2store
    implicit none
    private
 
-   public :: trc_rccsd_t2store_t
+   public :: trc_rccsd_t2store_t, trc_rccsd_t2store_hooks_t, T2STORE_RESERVE_BYTES
    public :: rccsd_t2store_open, rccsd_t2store_sync, rccsd_t2store_close
    public :: rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, rccsd_t2store_get_panel
+   public :: rccsd_t2store_get_panel_pairs
    public :: rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs
    public :: rccsd_t2store_elements, rccsd_t2store_dims_ok, rccsd_t2store_block, rccsd_t2store_route, rccsd_t2store_inbound
    public :: rccsd_t2store_node_bytes
 
    integer(int64), parameter :: MSG_CHUNK = 2_int64**30  !! doubles per message (MPI counts are 32-bit), as RI-MP2's ring
    integer, parameter :: SLAB_TAG = 7301  !! the tag of every slab message
+
+   integer(int64), parameter :: T2STORE_RESERVE_BYTES = 268435456_int64
+   !! Host memory `open` leaves free beyond the window and the receive buffers (the same 256 MiB margin as the private
+   !! copy of (vv|P) in trc_rccsd_ints, which keeps its constant private): MemAvailable equal to the window is not enough
+
+   type :: trc_rccsd_t2store_hooks_t
+      !! Test hooks of `open`, bundled to keep its argument count down
+      integer :: node_color = -1          !! 0 or more: the node is the ranks of equal color (fake nodes in a one-node test)
+      integer(int64) :: avail_cap = 0_int64  !! above 0: stands in for the node's MemAvailable, in bytes
+   end type trc_rccsd_t2store_hooks_t
 
    type :: trc_rccsd_t2store_t
       !! The node communicator, the window and the array, with the sizes it was opened for
@@ -75,6 +86,8 @@ module trc_rccsd_t2store
       integer, private :: rank_ = 0       !! this rank in `node`
       integer, private :: size_ = 1       !! ranks sharing the window
       integer, private :: leader_ = 0     !! the rank in the run communicator of node rank 0
+      integer, private :: run_rank_ = -1  !! this rank in the communicator `open` was given
+      integer, private :: run_size_ = 0   !! the size of that communicator
       logical, private :: open_ = .false.  !! the window exists on this rank
    contains
       procedure :: is_open => store_is_open
@@ -200,21 +213,21 @@ contains
       end do
    end subroutine rccsd_t2store_inbound
 
-   subroutine rccsd_t2store_open(store, comm, no, nv, reason, slab_cols, node_color, avail_cap)
+   subroutine rccsd_t2store_open(store, comm, no, nv, reason, slab_cols, extra, hooks)
       !! Opens the window for t2(no, no, nv, nv): the node communicator, the host-memory check, the shared allocation (not
       !! filled), then one `sync` so every rank has mapped it before any writes. Collective over `comm` and then over the
-      !! node. A store that is open is closed first (collective too). `reason` is blank on success and, on every rank of
-      !! `comm` alike, not blank when
-      !! the sizes are not allowed (`rccsd_t2store_dims_ok`) or when a node's MemAvailable is below the window plus one
-      !! buffer of `slab_cols` columns per rank; nothing is then allocated and `reason` says which. MemAvailable unreadable
-      !! passes. TEST HOOKS: `node_color` makes the node the ranks of equal color; `avail_cap` above 0 stands in for
-      !! MemAvailable (bytes).
+      !! node. A store that is open is closed first (collective too). `reason` is blank on success; it is not blank, on
+      !! every rank of `comm` alike, when the sizes are not allowed (`rccsd_t2store_dims_ok`) or when a node's MemAvailable is
+      !! below the window, plus per rank one receive buffer of `slab_cols` columns and `extra` bytes (what the caller
+      !! allocates on the host afterwards, e.g. its staging), plus `T2STORE_RESERVE_BYTES`: MemAvailable equal to the window
+      !! does not pass. Nothing is allocated then. MemAvailable unreadable passes. `hooks` is for tests.
       type(trc_rccsd_t2store_t), intent(inout) :: store
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: no, nv
       character(len=*), intent(out) :: reason
-      integer, intent(in), optional :: slab_cols, node_color
-      integer(int64), intent(in), optional :: avail_cap
+      integer, intent(in), optional :: slab_cols
+      integer(int64), intent(in), optional :: extra
+      type(trc_rccsd_t2store_hooks_t), intent(in), optional :: hooks
 
       integer(int64) :: need, avail, buffer
       integer(int32) :: flag(1)
@@ -229,25 +242,30 @@ contains
       end if
       ! the sizes are the same on every rank (the caller agrees them), so this return is collective-consistent
       if (len_trim(reason) > 0) return
-      if (present(node_color)) then
-         store%node = comm%split_by(node_color)
-      else
-         store%node = comm%split()
+      store%node = comm%split()
+      if (present(hooks)) then
+         if (hooks%node_color >= 0) then
+            call store%node%finalize()
+            store%node = comm%split_by(hooks%node_color)
+         end if
       end if
       store%rank_ = store%node%rank()
       store%size_ = store%node%size()
+      store%run_rank_ = comm%rank()
+      store%run_size_ = comm%size()
       lead = int(comm%rank(), int32)
       call bcast(store%node, lead, 1_int32, 0_int32)
       store%leader_ = int(lead)
       cols = 0
       if (present(slab_cols)) cols = slab_cols
       buffer = 8_int64*int(no, int64)*int(no, int64)*int(nv, int64)*int(cols, int64)
-      need = rccsd_t2store_node_bytes(no, nv) + int(store%size_, int64)*buffer
+      if (present(extra)) buffer = buffer + max(extra, 0_int64)
+      need = rccsd_t2store_node_bytes(no, nv) + int(store%size_, int64)*buffer + T2STORE_RESERVE_BYTES
       x(1) = -1.0_dp
       if (store%rank_ == 0) then
          x(1) = real(rccsd_vvstore_meminfo_available(), dp)
-         if (present(avail_cap)) then
-            if (avail_cap > 0) x(1) = real(avail_cap, dp)
+         if (present(hooks)) then
+            if (hooks%avail_cap > 0) x(1) = real(hooks%avail_cap, dp)
          end if
       end if
       call allreduce(store%node, x, op=MPI_MAX)
@@ -257,7 +275,8 @@ contains
          flag(1) = 1
          reason = "trc_rccsd_t2store: this node has "//to_string(avail)//" bytes of host memory available and the amplitude "// &
                   "store needs "//to_string(need)//" (window "//to_string(rccsd_t2store_node_bytes(no, nv))//" plus "// &
-                  to_string(store%size_)//" receive buffers)"
+                  to_string(store%size_)//" ranks x "//to_string(buffer)//" bytes of buffers plus a reserve of "// &
+                  to_string(T2STORE_RESERVE_BYTES)//")"
       end if
       call allreduce(comm, flag, op=MPI_MAX)
       if (flag(1) /= 0) then
@@ -266,6 +285,8 @@ contains
          store%rank_ = 0
          store%size_ = 1
          store%leader_ = 0
+         store%run_rank_ = -1
+         store%run_size_ = 0
          return
       end if
       store%no = no
@@ -299,16 +320,32 @@ contains
       store%rank_ = 0
       store%size_ = 1
       store%leader_ = 0
+      store%run_rank_ = -1
+      store%run_size_ = 0
       store%open_ = .false.
    end subroutine rccsd_t2store_close
 
-   subroutine rccsd_t2store_put_slab(store, b0, b1, slab)
+   pure function range_ok(store, f0, f1) result(ok)
+      !! The store is open and f0..f1 lies inside 1..v (an empty range, f1 = f0 - 1, is fine)
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: f0, f1
+      logical :: ok
+
+      ok = store%open_
+      if (ok) ok = f0 >= 1 .and. f1 <= store%nv .and. f1 >= f0 - 1
+   end function range_ok
+
+   subroutine rccsd_t2store_put_slab(store, b0, b1, slab, ok)
       !! The columns f = b0..b1 of every pair from `slab(i, j, a, f-b0+1)`, terco's native order, into pair-major. Local:
       !! no communication; ranks of a node write disjoint column ranges between two `sync`s. b1 = b0 - 1 writes nothing.
+      !! `ok` is false, and nothing is touched, when the store is not open or b0..b1 is outside 1..v.
       type(trc_rccsd_t2store_t), intent(inout) :: store
       integer, intent(in) :: b0, b1
       real(dp), intent(in) :: slab(store%no, store%no, store%nv, b1 - b0 + 1)
+      logical, intent(out) :: ok
 
+      ok = range_ok(store, b0, b1)
+      if (.not. ok) return
       call slab_to_window(store%no*store%no, store%nv, b0, b1 - b0 + 1, slab, store%p)
    end subroutine rccsd_t2store_put_slab
 
@@ -357,53 +394,103 @@ contains
       end do
    end subroutine window_to_panel
 
-   subroutine rccsd_t2store_get_pair(store, o3, o2, block)
-      !! block(w, f) = t2(o3, o2, w, f): one contiguous run of the window
+   pure function pair_ok(store, o3, o2) result(ok)
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: o3, o2
+      logical :: ok
+
+      ok = store%open_
+      if (ok) ok = o3 >= 1 .and. o3 <= store%no .and. o2 >= 1 .and. o2 <= store%no
+   end function pair_ok
+
+   subroutine rccsd_t2store_get_pair(store, o3, o2, block, ok)
+      !! block(w, f) = t2(o3, o2, w, f): one contiguous run of the window. `ok` is false, `block` untouched, when the store
+      !! is not open or the pair is outside 1..o
       type(trc_rccsd_t2store_t), intent(in) :: store
       integer, intent(in) :: o3, o2
       real(dp), intent(out) :: block(store%nv, store%nv)
+      logical, intent(out) :: ok
 
-      integer :: f, col
+      integer :: col
 
+      ok = pair_ok(store, o3, o2)
+      if (.not. ok) return
       col = o3 + store%no*(o2 - 1)
-      do f = 1, store%nv
-         block(:, f) = store%p(1 + store%nv*(f - 1):store%nv*f, col)
-      end do
+      call copy_run(store%nv*store%nv, store%p(:, col), block)
    end subroutine rccsd_t2store_get_pair
 
-   subroutine rccsd_t2store_get_pairs(store, npair, pairs, blocks)
-      !! blocks(:, :, k) = the v x v block of the ordered pair (pairs(1, k), pairs(2, k))
+   subroutine copy_run(n, src, dst)
+      integer, intent(in) :: n
+      real(dp), intent(in) :: src(n)
+      real(dp), intent(out) :: dst(n)
+
+      dst = src
+   end subroutine copy_run
+
+   subroutine rccsd_t2store_get_pairs(store, npair, pairs, blocks, ok)
+      !! blocks(:, :, k) = the v x v block of the ordered pair (pairs(1, k), pairs(2, k)); `ok` false when any pair is bad
+      !! (or the store is not open), the blocks before it written
       type(trc_rccsd_t2store_t), intent(in) :: store
       integer, intent(in) :: npair
       integer, intent(in) :: pairs(2, npair)
       real(dp), intent(out) :: blocks(store%nv, store%nv, npair)
+      logical, intent(out) :: ok
 
       integer :: k
 
+      ok = store%open_
       do k = 1, npair
-         call rccsd_t2store_get_pair(store, pairs(1, k), pairs(2, k), blocks(:, :, k))
+         if (.not. ok) return
+         call rccsd_t2store_get_pair(store, pairs(1, k), pairs(2, k), blocks(:, :, k), ok)
       end do
    end subroutine rccsd_t2store_get_pairs
 
-   subroutine rccsd_t2store_get_panel(store, f0, f1, panel)
-      !! panel(i, j, a, f-f0+1) = t2(i, j, a, f) for f = f0..f1: the last-index panel of all pairs back in native order
+   subroutine rccsd_t2store_get_panel(store, f0, f1, panel, ok)
+      !! panel(i, j, a, f-f0+1) = t2(i, j, a, f) for f = f0..f1: the last-index panel of all pairs back in native order (a
+      !! transposing copy: for verification; the consumers read `get_panel_pairs`). `ok` false, nothing read, when the store
+      !! is not open or f0..f1 is outside 1..v
       type(trc_rccsd_t2store_t), intent(in) :: store
       integer, intent(in) :: f0, f1
       real(dp), intent(out) :: panel(store%no, store%no, store%nv, f1 - f0 + 1)
+      logical, intent(out) :: ok
 
+      ok = range_ok(store, f0, f1)
+      if (.not. ok) return
       call window_to_panel(store%no*store%no, store%nv, f0, f1 - f0 + 1, store%p, panel)
    end subroutine rccsd_t2store_get_panel
 
-   subroutine rccsd_t2store_fill_from_whole(store, t2)
+   subroutine rccsd_t2store_get_panel_pairs(store, f0, f1, block, ok)
+      !! block(w + nv (f-f0), pair) = t2(o3, o2, w, f), pair = o3 + no (o2-1), for f = f0..f1: the same panel in PAIR-MAJOR
+      !! order, one contiguous run of v nb doubles per pair (a plain copy, several times faster than the native-order panel).
+      !! `ok` false, nothing read, when the store is not open or f0..f1 is outside 1..v
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      integer, intent(in) :: f0, f1
+      real(dp), intent(out) :: block(store%nv*(f1 - f0 + 1), store%no*store%no)
+      logical, intent(out) :: ok
+
+      integer :: c
+
+      ok = range_ok(store, f0, f1)
+      if (.not. ok) return
+      do c = 1, store%no*store%no
+         call copy_run(store%nv*(f1 - f0 + 1), store%p(1 + store%nv*(f0 - 1):store%nv*f1, c), block(:, c))
+      end do
+   end subroutine rccsd_t2store_get_panel_pairs
+
+   subroutine rccsd_t2store_fill_from_whole(store, t2, ok)
       !! Every rank holds the whole t2: each rank of the node writes its block of the columns f (`rccsd_t2store_block` over
-      !! the node) and the node syncs. No message. Collective over the node.
+      !! the node) and the node syncs. No message. Collective over the node. `ok` false (nothing written, no sync) on a
+      !! store that is not open.
       type(trc_rccsd_t2store_t), intent(inout) :: store
       real(dp), intent(in) :: t2(store%no, store%no, store%nv, store%nv)
+      logical, intent(out) :: ok
 
       integer :: f0, f1
 
+      ok = store%open_
+      if (.not. ok) return
       call rccsd_t2store_block(store%nv, store%size_, store%rank_, f0, f1)
-      if (f1 >= f0) call rccsd_t2store_put_slab(store, f0, f1, t2(:, :, :, f0:f1))
+      if (f1 >= f0) call rccsd_t2store_put_slab(store, f0, f1, t2(:, :, :, f0:f1), ok)
       call rccsd_t2store_sync(store)
    end subroutine rccsd_t2store_fill_from_whole
 
@@ -467,10 +554,22 @@ contains
       integer :: n, me, r, s, nin, nreq, stat, nodes, nchunk, dest, expect, maxcols
 
       ch = MSG_CHUNK
-      if (present(chunk)) ch = max(chunk, 1_int64)
+      if (present(chunk)) ch = min(max(chunk, 1_int64), MSG_CHUNK)
       n = comm%size()
       me = comm%rank()
       reason = ""
+      ! the communicator must be the one `open` was given: agreed before anything else is collective in a way that could hang
+      flag(1) = 0
+      if (.not. store%open_) flag(1) = 1
+      if (store%open_) then
+         if (store%run_size_ /= n .or. store%run_rank_ /= me) flag(1) = 1
+      end if
+      call allreduce(comm, flag, op=MPI_MAX)
+      if (flag(1) /= 0) then
+         ok = .false.
+         reason = "trc_rccsd_t2store: fill_from_slabs needs the communicator the store was opened over, on every rank"
+         return
+      end if
       allocate (leaders(n), lo(n), hi(n), inbound(n))
       call gather_ints(comm, store%leader_, leaders)
       call gather_ints(comm, b0, lo)
@@ -509,7 +608,7 @@ contains
          return
       end if
       ! this rank's own slab into its node's window, and the sends to every other node, all posted before any receive
-      if (b1 >= b0) call rccsd_t2store_put_slab(store, b0, b1, slab)
+      if (b1 >= b0) call rccsd_t2store_put_slab(store, b0, b1, slab, ok)
       nreq = 0
       do r = 1, n
          if (leaders(r) /= r - 1) cycle
@@ -523,7 +622,7 @@ contains
          nslab = per*int(hi(r + 1) - lo(r + 1) + 1, int64)
          if (nslab == 0) cycle
          call rccsd_t2store_take(comm, nslab, staging, r, ch)
-         call rccsd_t2store_put_slab(store, lo(r + 1), hi(r + 1), staging)
+         call rccsd_t2store_put_slab(store, lo(r + 1), hi(r + 1), staging, ok)
       end do
       if (nreq > 0) call waitall(reqs(1:nreq))
       call rccsd_t2store_sync(store)
