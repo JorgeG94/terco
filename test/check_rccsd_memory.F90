@@ -38,7 +38,7 @@ module check_rccsd_memory_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_scratch_t, rccsd_inter_build_tau
    use trc_rccsd_w, only: trc_rccsd_wscratch_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_packed_len
-   use trc_rccsd_update, only: trc_rccsd_update_t
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_report, TILE_FREE_FRACTION
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t, RCCSD_LADDER_HALF, rccsd_ladder_owned_plan
    use trc_rccsd_ledger, only: trc_rccsd_ledger_item_t, trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, &
                                 rccsd_ledger_refusal_advice, RCCSD_LEDGER_MAX
@@ -67,6 +67,7 @@ contains
                   new_unittest("solve refused: the integral blocks do not fit", test_solve_refused), &
                   new_unittest("integral build: the peak formula is the bytes it allocates, whole and streamed", test_build_peak), &
                   new_unittest("owned ladder plan: the free-memory cap on the tile arrays", test_owned_tile_cap), &
+                  new_unittest("owned ladder plan: the agreed tile leaves the reserve of the free memory", test_tile_headroom), &
                   new_unittest("slab refusal: the advice names the dominating items", test_refusal_advice), &
                   new_unittest("slab route: the integral slabs are the peak formula's and the ledger's items", test_own_ints_ledger), &
                   new_unittest("W scratch: refused one byte short, accepted at its size", test_w_scratch), &
@@ -117,6 +118,50 @@ contains
       call rccsd_ladder_owned_plan(NO, NV, NAUX, NC, opts, ct1, db)
       call check(error, ct1 == ct2, "an explicit budget wins over the cap")
    end subroutine test_owned_tile_cap
+
+   subroutine test_tile_headroom(error)
+      !! The tile the ranks agree on (`rccsd_update_tile_report`) leaves the rest of the free memory to what no ledger item
+      !! holds: at both targets, on a 40 GiB device, the ledger of the capped plan plus the free reserve is within the free
+      !! bytes, whatever the rank count that fits, and the planned tile is no more than the offer
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_rccsd_ladder_options_t) :: lopts, capped
+      type(trc_rccsd_ledger_spec_t) :: spec
+      type(trc_rccsd_ledger_t) :: led, led0
+      integer, parameter :: SIZES(3, 4) = reshape([130, 858, 4431, 130, 858, 4431, 42, 1590, 3328, 42, 1590, 3328], [3, 4])
+      integer, parameter :: RANKS(4) = [64, 128, 16, 64]
+      integer(int64), parameter :: FREE = 40_int64*1073741824_int64
+      integer(int64) :: remainder
+      real(dp) :: offer
+      integer :: k, ct, db
+
+      lopts%form = RCCSD_LADDER_HALF
+      do k = 1, 4
+         spec = trc_rccsd_ledger_spec_t(no=SIZES(1, k), nv=SIZES(2, k), naux=SIZES(3, k), nranks=RANKS(k), rank=0, &
+                                        ints_own=.true., ladder=lopts)
+         call rccsd_ledger_slab(spec, led0)
+         remainder = FREE - (led0%total + led0%late - led0%tile_bytes)
+         if (remainder <= 0) cycle
+         offer = rccsd_update_tile_report(SIZES(1, k), SIZES(2, k), SIZES(3, k), .true., lopts, 0, RANKS(k), FREE)
+         call check(error, abs(offer - TILE_FREE_FRACTION*real(remainder, dp)) < 1.0_dp, "the offer is the fraction of the remainder")
+         if (allocated(error)) return
+         capped = lopts
+         capped%tile_cap_bytes = max(1_int64, int(offer, int64))
+         spec%ladder = capped
+         call rccsd_ledger_slab(spec, led)
+         call rccsd_ladder_owned_plan(SIZES(1, k), SIZES(2, k), SIZES(3, k), 1, capped, ct, db)
+         call check(error, led%tile_bytes <= int(offer, int64) .or. ct == 1, "the planned tile is within the offer")
+         if (allocated(error)) return
+         call check(error, FREE - (led%total + led%late) >= remainder - int(offer, int64) .or. ct == 1, &
+                    "the reserve is left: "//to_string(FREE - (led%total + led%late))//" bytes free of "//to_string(remainder))
+         if (allocated(error)) return
+      end do
+      ! unknown device memory, and the caller's own tile: nothing to offer
+      call check(error, rccsd_update_tile_report(130, 858, 4431, .true., lopts, 0, 64, -1_int64) == huge(0.0_dp), "unknown: none")
+      if (allocated(error)) return
+      capped = lopts
+      capped%c_tile = 4
+      call check(error, rccsd_update_tile_report(130, 858, 4431, .true., capped, 0, 64, FREE) == huge(0.0_dp), "c_tile: none")
+   end subroutine test_tile_headroom
 
    subroutine test_refusal_advice(error)
       !! The advice of a ledger refusal at heme-CO's sizes: where the items that do not shrink with the ranks alone exceed the

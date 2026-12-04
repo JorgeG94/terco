@@ -70,7 +70,7 @@ module rccsd_mpi_cases
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
-   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap
+   use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap, TILE_FREE_FRACTION
    use trc_rccsd_ledger, only: trc_rccsd_ledger_spec_t, trc_rccsd_ledger_t, rccsd_ledger_slab, RCCSD_LEDGER_MAX
    use trc_rccsd_w, only: rccsd_w_wring_rows_sizes
    use trc_rccsd_inter, only: trc_rccsd_amps_t
@@ -1251,8 +1251,9 @@ contains
          "and the reason names the bytes needed and free (no fallback): ", good
       ok = ok .and. good
       call upd%release()
-      ! at the ledger: the whole setup succeeds under the cap, on every rank, and holds exactly the ledger
-      call device_memory_set_cap(total)
+      ! at the ledger plus its reserve (the tile arrays take TILE_FREE_FRACTION of what the other items leave: the free memory
+      ! at which the agreed plan is the default one): the whole setup succeeds, on every rank, and holds exactly the ledger
+      call device_memory_set_cap(total - led%tile_bytes + int(1.02_dp*real(led%tile_bytes, dp)/TILE_FREE_FRACTION, int64))
       call init_agreed(upd, state%ints, lopts, comm)
       call rccsd_share_ranges(no, nv, state%ints%naux, n, lo, hi)
       if (.not. upd%status%has_error()) call upd%set_share(comm, rank == 0, lo, hi)

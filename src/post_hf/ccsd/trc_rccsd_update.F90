@@ -282,10 +282,13 @@ module trc_rccsd_update
    private
 
    character(len=*), parameter :: STALE_MSG = "trc_rccsd_update: the integrals were rebuilt after init; re-init"
+   real(dp), parameter :: TILE_FREE_FRACTION = 0.8_dp
+   !! the part of the device memory the other ledger items leave that the owned ladder's tile arrays may take
+   !! (`rccsd_update_tile_cap`); the rest stays free for what the ledger does not itemise
    integer, parameter :: NDONOR = 9
    !! the arrays that can be lent while idle (`donor_sizes`)
 
-   public :: rccsd_update_tile_cap
+   public :: rccsd_update_tile_cap, rccsd_update_tile_report, TILE_FREE_FRACTION
    public :: trc_rccsd_update_t, rccsd_update_t1_flops, rccsd_update_t2_flops, rccsd_update_ring_flops
    public :: rccsd_update_t1_part_flops, rccsd_update_t1_partial, rccsd_update_denominator_t2
    public :: rccsd_update_t1_small_own, rccsd_update_t1_small_whole
@@ -863,35 +866,50 @@ contains
    function rccsd_update_tile_cap(ints, lopts, myrank, nranks, comm) result(cap)
       !! COLLECTIVE over `comm`, EVERY rank of the slab route, called by the driver before any rank sets up (a rank that
       !! refuses early must not leave the others in this call). Bounds the owned ladder's dressed tile and visiting panel
-      !! (`tile_cap_bytes` of the ladder options) by the free device memory of the SLOWEST rank: every rank reports its free
-      !! bytes after the other items of its ledger (the tile arrays are the only ones the plan can shrink) and the least is
-      !! taken (one allreduce). The plan is then a function of the sizes, the options and that one number. The result is 0
-      !! (no cap) when the device memory is unknown (host build), or the caller chose the tile (`c_tile`) or a budget
-      !! (`budget_bytes`): a rank that has nothing to report still takes part in the call. The caller puts it into the
-      !! `tile_cap_bytes` of the options it gives `init`.
+      !! (`tile_cap_bytes` of the ladder options) by the free device memory of the SLOWEST rank (`rccsd_update_tile_report`
+      !! of each; the least is taken, one allreduce). The plan is then a function of the sizes, the options and that one
+      !! number. The result is 0 (no cap) when the device memory is unknown (host build), or the caller chose the tile
+      !! (`c_tile`) or a budget (`budget_bytes`): a rank that has nothing to report still takes part in the call. The caller
+      !! puts it into the `tile_cap_bytes` of the options it gives `init`.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_ladder_options_t), intent(in) :: lopts
       integer, intent(in) :: myrank, nranks
       type(comm_t), intent(in), optional :: comm
       integer(int64) :: cap
 
-      type(trc_rccsd_ledger_spec_t) :: spec
-      type(trc_rccsd_ledger_t) :: led
       real(dp) :: report
-      integer(int64) :: free
 
-      report = huge(0.0_dp)
-      free = device_memory_free_bytes()
-      if (free >= 0 .and. lopts%c_tile <= 0 .and. lopts%budget_bytes <= 0) then
-         spec = trc_rccsd_ledger_spec_t(no=ints%no, nv=ints%nv, naux=ints%naux, nranks=nranks, rank=myrank, &
-                                        ints_own=ints%own_cols, ladder=lopts)
-         call rccsd_ledger_slab(spec, led)
-         if (led%ok) report = real(max(free - (led%total + led%late - led%tile_bytes), 0_int64), dp)
-      end if
+      report = rccsd_update_tile_report(ints%no, ints%nv, ints%naux, ints%own_cols, lopts, myrank, nranks, &
+                                        device_memory_free_bytes())
       if (present(comm)) call rccsd_mpi_min_value(comm, report)
       cap = 0
       if (report < huge(0.0_dp)) cap = max(1_int64, int(report, int64))
    end function rccsd_update_tile_cap
+
+   function rccsd_update_tile_report(no, nv, naux, own_cols, lopts, myrank, nranks, free) result(report)
+      !! What this rank offers the tile arrays of the owned ladder, in bytes: TILE_FREE_FRACTION of the `free` device bytes
+      !! its other ledger items leave (the tile arrays are the only ones the plan can shrink; the ledger's own `late` items
+      !! are reserved too). `huge` when there is nothing to report: `free` unknown (negative), the tile or a budget chosen by
+      !! the caller, or a ledger that cannot be made. Not collective
+      integer, intent(in) :: no, nv, naux, myrank, nranks
+      logical, intent(in) :: own_cols
+      type(trc_rccsd_ladder_options_t), intent(in) :: lopts
+      integer(int64), intent(in) :: free
+      real(dp) :: report
+
+      type(trc_rccsd_ledger_spec_t) :: spec
+      type(trc_rccsd_ledger_t) :: led
+
+      report = huge(0.0_dp)
+      if (free >= 0 .and. lopts%c_tile <= 0 .and. lopts%budget_bytes <= 0) then
+         spec = trc_rccsd_ledger_spec_t(no=no, nv=nv, naux=naux, nranks=nranks, rank=myrank, ints_own=own_cols, ladder=lopts)
+         call rccsd_ledger_slab(spec, led)
+         ! what is left for what no ledger item holds (the cuBLAS workspaces, the staging of a CUDA-aware transfer, the
+         ! transient of the partial sums, the batched GEMMs' pointer arrays) is a failed device allocation otherwise, which
+         ! aborts
+         if (led%ok) report = TILE_FREE_FRACTION*real(max(free - (led%total + led%late - led%tile_bytes), 0_int64), dp)
+      end if
+   end function rccsd_update_tile_report
 
    function slab_fits(this, ints, myrank, nranks, total) result(fits)
       !! The slab route's one memory decision, before anything is allocated: this rank's ledger (trc_rccsd_ledger, every array
