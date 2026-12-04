@@ -107,6 +107,7 @@ contains
                   new_unittest("h2o2: i = j = k triples and the unit energies", h4), &
                   new_unittest("random symmetric integrals, nv = 40", random_symmetric), &
                   new_unittest("random symmetric: resident, host-row, store and window routes, parts", routes_random), &
+                  new_unittest("random symmetric: the store route without a whole ooov takes it from b_oo and b_ov", ooov_gemm_route), &
                   new_unittest("refusals: too many units, the matrix above its bound", refusals), &
                   new_unittest("non-symmetric t2: the store route is refused, the resident route is exact", nonsymmetric), &
                   new_unittest("tile slots: staging counts at 34, 50, 100 tiles", staging_counts), &
@@ -1245,6 +1246,87 @@ contains
       call ints%release()
       call check(error, passed, "random symmetric o = 3, nv = 14: "//trim(text))
    end subroutine routes_random
+
+   subroutine ooov_gemm_route(error)
+      !! The store route when the host has no whole (ij|ka), as after the slab route (`ooov_own`: the rank's own columns only):
+      !! the ooov rows of a tile are one GEMM of b_oo with the tile's rows of b_ov on the device. o = 3, nv = 14, tiles of 5
+      !! (a short last tile), blocks 2. The fixture's ooov is the product b_oo b_ov^T (the fitted integrals' own relation) so the
+      !! two sources are the same numbers: E(T) of the GEMM route, with the host ooov poisoned with NaN, equals the route that
+      !! copies the host ooov to a relative 1e-13, and the GEMM route sends fewer bytes to the device (no staged rows)
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps, t1_only
+      type(trc_rccsd_t2store_t) :: store
+      type(trc_rccsd_triples_vblock_options_t) :: o
+      type(trc_rccsd_triples_vblock_out_t) :: out_copy, out_gemm
+      type(error_t) :: status
+      type(comm_t) :: comm
+      character(len=300) :: reason
+      real(dp) :: e_copy, e_gemm
+      integer(int64) :: seed
+      integer :: no, nv, i, j, k, a, p
+      logical :: filled, opened, ok_run
+
+      no = 3
+      nv = 14
+      seed = 27182818_int64
+      comm = ensure_comm()
+      call random_problem(no, nv, seed, ints, amps)
+      allocate (ints%b_oo(no*no, ints%naux))
+      do p = 1, ints%naux
+         do j = 1, no
+            do i = 1, j
+               ints%b_oo(i + no*(j - 1), p) = 0.1_dp*lcg(seed)
+               ints%b_oo(j + no*(i - 1), p) = ints%b_oo(i + no*(j - 1), p)
+            end do
+         end do
+      end do
+      do a = 1, nv
+         do k = 1, no
+            do j = 1, no
+               do i = 1, no
+                  ints%ooov(i, j, k, a) = dot_product(ints%b_oo(i + no*(j - 1), :), ints%b_ov(k + no*(a - 1), :))
+               end do
+            end do
+         end do
+      end do
+      !$acc enter data copyin(ints%b_oo)
+      !$acc update device(ints%ooov)
+      call t1_only%init(no, nv, t1_only=.true.)
+      t1_only%t1 = amps%t1
+      call t1_only%push()
+      ! the store route reads none of t2, ooov, ovov on the device
+      call ints%unmap_oo()
+      call rccsd_t2store_open(store, comm, no, nv, reason)
+      opened = len_trim(reason) == 0
+      call rccsd_t2store_fill_from_whole(store, amps%t2, filled)
+      o%virtual_tile = 5
+      o%occ_block = 2
+      o%store_fed = .true.
+      o%t2_symmetric = .true.
+      call rccsd_triples_vblock_compute(ints, t1_only, e_copy, status, o, out_copy, store)
+      ok_run = .not. status%has_error()
+      ! no whole ooov on the host: the rank's own columns only, here a poisoned array of other columns
+      ints%ooov_own = .true.
+      ints%ooov = ieee_nan()
+      call rccsd_triples_vblock_compute(ints, t1_only, e_gemm, status, o, out_gemm, store)
+      ok_run = ok_run .and. .not. status%has_error()
+      ints%ooov_own = .false.
+      call rccsd_t2store_close(store)
+      call t1_only%release()
+      call amps%release()
+      call ints%release()
+      call check(error, opened .and. filled .and. ok_run, "the store opened and filled and both routes ran: "//status%get_message())
+      if (allocated(error)) return
+      call check(error, abs(e_copy) > 1.0e-9_dp .and. abs(e_gemm - e_copy) <= TOL_DEV_REL*abs(e_copy), &
+                 "E(T) from the GEMM of b_oo and b_ov "//to_string(e_gemm, "es22.14")//" against the host ooov's rows "// &
+                 to_string(e_copy, "es22.14"))
+      if (allocated(error)) return
+      call check(error, out_gemm%stats%bytes_sent < out_copy%stats%bytes_sent .and. out_gemm%stats%store_fed, &
+                 "the GEMM route sends no staged ooov rows: "//to_string(out_gemm%stats%bytes_sent)//" B against "// &
+                 to_string(out_copy%stats%bytes_sent))
+   end subroutine ooov_gemm_route
 
    subroutine refusals(error)
       !! More than 2^24 units are refused naming the smallest accepted tile width (checked against a brute-force search, and

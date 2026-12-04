@@ -106,8 +106,11 @@
 !                    t2(i,j,a,b) = t2(j,i,b,a) it is the stored block of the swapped pair, a plain copy, but only for pair-
 !                    symmetric amplitudes: for others the copy is E(T)[P t2], off by 1e-1 Eh in a random test with no error. So
 !                    the store route REFUSES unless `opts%t2_symmetric` says the amplitudes have the symmetry (the driver sets
-!                    it after its own test of the host t2, `t2_pair_symmetric`, which every rank agrees on before the store is
-!                    built; a converged closed-shell CCSD t2 has it to round-off)
+!                    it after its own test of the host t2, `t2_pair_symmetric`, or, when the amplitudes are the ranks' slabs, of
+!                    the filled store (`rccsd_t2store_pair_gap`), which every rank agrees on before the store is used; a
+!                    converged closed-shell CCSD t2 has it to round-off). The ooov rows of the tile come from the host ooov when
+!                    it is whole, else (the slab route holds only its own columns of it) from ONE GEMM of b_oo with the tile's
+!                    rows of b_ov on the device, o^3 m naux flops per staging and nothing sent (`ts%oov_gemm`)
 ! A store-fed run reads none of amps%t2, ints%ooov, ints%ovov on the device; vmu comes from b_ov. It checks only what its route
 ! reads on the device (`amps%t2_check`, `ints%oo_check`, `ints%vv_check`). amps%t1, ints%b_ov, ints%eps_o and ints%eps_v are read
 ! on the device in every route and are ASSUMED MAPPED: no public state records it, so only their allocation, shapes and (host)
@@ -279,6 +282,9 @@ module trc_rccsd_triples_vblock
       integer :: u_first = 1    !! the first and last canonical unit of this part (`select_part`); an empty part has last < first
       integer :: u_last = 0
       logical :: fed = .false.  !! the t2 panels and the ooov rows come from the host (store route): `oov` exists
+      logical :: oov_gemm = .false.
+      !! store route without a whole host ooov (the slab route's own columns, or none): the rows of a tile are one GEMM of
+      !! b_oo with the tile's rows of b_ov on the device, not a copy of the host array
       logical :: rows_host = .false.  !! the row slots are filled from the host (set by each run from the state of the integrals)
       integer(int64) :: bytes_store = 0, bytes_rows = 0, bytes_sent = 0  !! staged bytes of the last run
       integer(int64) :: stagings = 0  !! tiles staged in the last run
@@ -506,15 +512,17 @@ contains
       end if
    end function rccsd_triples_vblock_plan_bytes
 
-   pure function rccsd_triples_vblock_host_touched(no, nv, naux, m, bo, fed, rows_host) result(touched)
+   pure function rccsd_triples_vblock_host_touched(no, nv, naux, m, bo, fed, rows_host, oov_host) result(touched)
       !! The bytes of the host twins of the scratch (module header, HOST MEMORY) a run of the route writes or reads: the
       !! control tables, plus the three row slots with `rows_host`, plus the panel and the staged ooov rows with `fed` (store
       !! route). Every twin is allocated whether touched or not (`rccsd_triples_vblock_plan_bytes`). m and bo are clipped
       integer, intent(in) :: no, nv, naux, m, bo
       logical, intent(in) :: fed, rows_host
+      logical, intent(in), optional :: oov_host  !! the staged ooov rows are filled on the host (default true); false: by GEMM
       integer(int64) :: touched
 
       integer(int64) :: o, v, x, mm, b
+      logical :: staged
 
       o = no
       v = nv
@@ -523,7 +531,12 @@ contains
       b = min(bo, no)
       touched = 4_int64*(3_int64*b*b*b + CONTROL_INTS) + 8_int64*b*b*b
       if (rows_host) touched = touched + 8_int64*3_int64*v*mm*x
-      if (fed) touched = touched + 8_int64*(o*o*v*mm + o*o*o*mm)
+      if (fed) touched = touched + 8_int64*o*o*v*mm
+      if (fed) then
+         staged = .true.
+         if (present(oov_host)) staged = oov_host
+         if (staged) touched = touched + 8_int64*o*o*o*mm
+      end if
    end function rccsd_triples_vblock_host_touched
 
    pure function rccsd_triples_vblock_budget(free_bytes) result(budget)
@@ -827,10 +840,13 @@ contains
       integer(int64) :: o, v, x, k, mm, b
       integer :: m, bo, ierr
       character(len=:), allocatable :: why
+      logical :: gemm
 
       call this%release()
       call this%status%clear()
-      if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. .not. allocated(ints%ooov) .or. &
+      gemm = opts%store_fed .and. .not. ooov_whole(ints)
+      if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. &
+          .not. (gemm .or. ooov_whole(ints)) .or. (gemm .and. .not. allocated(ints%b_oo)) .or. &
           .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_vblock: the integral blocks are empty (no successful build)")
          return
@@ -914,6 +930,7 @@ contains
       this%ntiles = rccsd_triples_vblock_tile_count(ints%nv, m)
       this%diagonal = opts%diagonal_triples
       this%fed = opts%store_fed
+      this%oov_gemm = gemm
       this%t2_symmetric = opts%t2_symmetric
       this%matrix = opts%unit_matrix
       this%nparts = opts%parts
@@ -989,6 +1006,7 @@ contains
       this%units_max = 0
       this%progress = .false.
       this%fed = .false.
+      this%oov_gemm = .false.
       this%t2_symmetric = .false.
       this%matrix = .false.
       this%rows_host = .false.
@@ -1125,15 +1143,33 @@ contains
                             to_string(tile)//" (not open, or the columns are outside it)")
          return
       end if
-      call copy_ooov_tile(ts%no, ts%nv, mx, w0, ints%ooov, ts%oov)
       !$acc update device(ts%panel(1:n))
-      !$acc update device(ts%oov(1:n3))
-      call lap(la, clock, ts%seconds_feed)
       ts%panel_touched = max(ts%panel_touched, 8_int64*n)
-      ts%oov_touched = max(ts%oov_touched, 8_int64*n3)
       ts%bytes_store = ts%bytes_store + 8_int64*n
-      ts%bytes_sent = ts%bytes_sent + 8_int64*(n + n3)
+      if (ts%oov_gemm) then
+         ! no whole ooov on the host (the slab route keeps only its own columns): ooov(ij, k, w) = sum_P b_oo(ij, P) b_ov(k + no
+         ! (w-1), P), the rows of the tile contiguous in b_ov, one GEMM on the device into the staging array: o^3 m naux
+         ! flops and nothing to send
+         call la%gemm("N", "T", ts%no*ts%no, ts%no*mx, ts%naux, 1.0_dp, ints%b_oo, ts%no*ts%no, &
+                      ints%b_ov(1 + ts%no*(w0 - 1), 1), ts%no*ts%nv, 0.0_dp, ts%oov, ts%no*ts%no)
+         ts%flops_slice = ts%flops_slice + 2.0_dp*ts%no*ts%no*ts%no*mx*ts%naux
+         ts%bytes_sent = ts%bytes_sent + 8_int64*n
+      else
+         call copy_ooov_tile(ts%no, ts%nv, mx, w0, ints%ooov, ts%oov)
+         !$acc update device(ts%oov(1:n3))
+         ts%oov_touched = max(ts%oov_touched, 8_int64*n3)
+         ts%bytes_sent = ts%bytes_sent + 8_int64*(n + n3)
+      end if
+      call lap(la, clock, ts%seconds_feed)
    end subroutine feed_tile
+
+   pure function ooov_whole(ints) result(whole)
+      !! The whole (ij|ka) is held on the host (o o o v): not the slab route's own columns
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      logical :: whole
+
+      whole = allocated(ints%ooov) .and. .not. ints%ooov_own
+   end function ooov_whole
 
    subroutine copy_ooov_tile(no, nv, mx, w0, ooov, oov)
       !! oov(:, w) = ooov(:, :, :, w0 + w - 1) for w = 1..mx, on the host: the virtual index is the slowest, so it is one run
@@ -2449,7 +2485,8 @@ contains
       if (ts%stamp == 0 .or. .not. allocated(ts%q)) then
          why = "the scratch is not initialised"
       else if (ints%stamp == 0 .or. .not. allocated(ints%b_ov) .or. .not. ints%has_vv() .or. &
-               .not. allocated(ints%ooov) .or. .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v)) then
+               .not. (ts%oov_gemm .or. ooov_whole(ints)) .or. (ts%oov_gemm .and. .not. allocated(ints%b_oo)) .or. &
+               .not. allocated(ints%eps_o) .or. .not. allocated(ints%eps_v)) then
          why = "the integral blocks are empty (no successful build)"
       else if (.not. ts%rows_host .and. .not. (ints%vv_mapped .and. allocated(ints%b_vv))) then
          why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
@@ -2467,7 +2504,8 @@ contains
          why = "t2 does not have the shape (no, no, nv, nv)"
       else if (any(shape(ints%b_ov) /= [ints%no*ints%nv, ints%naux]) .or. &
                ints%vv_elements() /= int(ints%nv, int64)*ints%nv*ints%naux .or. &
-               any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv]) .or. &
+               (.not. ts%oov_gemm .and. any(shape(ints%ooov) /= [ints%no, ints%no, ints%no, ints%nv])) .or. &
+               (ts%oov_gemm .and. any(shape(ints%b_oo) /= [ints%no*ints%no, ints%naux])) .or. &
                size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then
          why = "the integral blocks do not have the shapes of (no, nv)"
       end if
