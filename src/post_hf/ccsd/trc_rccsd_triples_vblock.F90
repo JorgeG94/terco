@@ -2327,8 +2327,8 @@ contains
                               to_string(ts%u_last - ts%u_first + 1)//" in part 1 of "//to_string(ts%nparts)// &
                               "), device scratch "// &
                               to_string(real(ts%bytes, dp)/2.0_dp**30, "f0.2")//" GiB, t2 from "// &
-                              merge("the amplitude store", "the device t2      ", ts%fed)//", rows of (vv|P) from "// &
-                              merge("the host  ", "the device", ts%rows_host))
+                              trim(merge("the amplitude store", "the device t2      ", ts%fed))//", rows of (vv|P) from "// &
+                              trim(merge("the host  ", "the device", ts%rows_host)))
    end subroutine log_plan
 
    subroutine log_summary(ts, e_t, seconds)

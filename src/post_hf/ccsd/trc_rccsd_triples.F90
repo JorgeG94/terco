@@ -291,8 +291,8 @@ contains
       opts%device%store_fed = .true.
       if (speaks .and. opts%has_comm) then
          call global_logger%info("  rccsd (T): "//RCCSD_TSTORE_ENV//"=on: the "// &
-                                 merge("vblock", "occupied-driven", &
-                                       device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK)// &
+                                 trim(merge("vblock         ", "occupied-driven", &
+                                            device_routine(opts) == RCCSD_TRIPLES_DEVICE_VBLOCK))// &
                                  " (T) reads t2 from the node's amplitude store (store-fed route)")
       end if
    end subroutine apply_t_store_env
@@ -1008,12 +1008,14 @@ contains
    end subroutine vtile_prepare
 
    pure function store_fed_route(opts) result(fed)
-      !! The store-fed occupied-driven (T) is asked for
+      !! The store-fed (T) of the ijk or vblock routine is asked for
       type(trc_rccsd_triples_options_t), intent(in), optional :: opts
       logical :: fed
 
       fed = .false.
-      if (present(opts)) fed = opts%device%store_fed .and. opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK
+      if (present(opts)) fed = opts%device%store_fed .and. opts%use_device .and. &
+                               (opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK .or. &
+                                opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK)
    end function store_fed_route
 
    pure function vblock_routine(opts) result(vblock)
