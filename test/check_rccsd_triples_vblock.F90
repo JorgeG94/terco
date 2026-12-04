@@ -535,6 +535,7 @@ contains
 
       o%virtual_tile = 3
       o%occ_block = 2
+      o%verbose = .true.  ! exercises the summary line
       call rccsd_triples_vblock_run(state%ints, state%amps, e_conv, status, o)
       if (status%has_error()) error stop "check_rccsd_triples_vblock: "//status%get_message()
       call rccsd_triples_reference(state%ints, state%amps, e_ref_conv, status)
