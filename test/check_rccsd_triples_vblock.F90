@@ -1393,7 +1393,10 @@ contains
       end do
       call rccsd_t2store_close(store)
       ints%ovov = ovov_keep
-      !$acc update device(ints%ovov)
+      ! the store route took the oo blocks off the device: an `update device` of an absent array is a run-time error there
+      if (ints%oo_mapped) then
+         !$acc update device(ints%ovov)
+      end if
       call t1_only%release()
       if (strict) then
          passed = bitwise
