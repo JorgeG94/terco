@@ -32,7 +32,8 @@
 !                batch: stride 0, ldb = K);  C = Q(:, :, :, :, r1), (m_x m_y) x (m_z b_z b_y), stride m_x m_y m_z b_z b_y;  beta = 0
 !   second term  for each r1 in X, ONE batched GEMM over r2 in Y:  A = L2_r2(Tx,Ty)(x,y,K) = L_r2(Ty,Tx)(y,x,K), the swapped
 !                slice in the order (x,y) (slots 7..12 of `sl`, one more permuting copy when a slice is staged);  B = B'_Tz at
-!                o2 = r1, (w, r3 in Z) contiguous in place, (K) x (m_z b_z), shared;  C = Q(:, :, :, r2, r1), stride m_x m_y m_z b_z;
+!                o2 = r1, (w, r3 in Z) contiguous in place, (K) x (m_z b_z), shared;  C = Q(:, :, :, r2, r1), stride m_x m_y m_z
+!                b_z;
 !                beta = 1
 ! which `trc_gemm_batch_t` expresses exactly (sb = 0). Launches 1 + bo per (beta, kind) over 3 betas and 6 kinds, 18 (1 + bo) per
 ! block triple, N = m b^2 and m b, the flops of the six-array form (each T is computed once). The second term cannot take the
@@ -41,7 +42,8 @@
 ! triple (i >= j >= k) is energised once, and the i = j = k triples only on request (`diagonal_triples`).
 !
 ! THE ENERGY. vtile's V/D/R/s_v algebra (`row_energy_item` there), one `do concurrent` over the flattened (c in C, b in B,
-! occupied triple), each item looping a in A with a >= b: its six W are 18 reads of Q (`u_base` places them once per row), the energy of the rows is added
+! occupied triple), each item looping a in A with a >= b: its six W are 18 reads of Q (`u_base` places them once per row), the
+! energy of the rows is added
 ! in index order per triple, the triples of a unit go to the host and are put at their canonical positions in the unit's column
 ! of partial energies E_ijk. The result of a unit is ONE number, e_unit(u) = sum over the unit's occupied triples, in canonical
 ! order i >= j >= k, of m_o E_ijk (m_o = 6, 3 or 1 as in `rccsd_triples_vtile_canonical`), and E(T) = (sum of e_unit(u) over the
@@ -66,7 +68,8 @@
 !     B' pair slots    3 K m bo^2         independent of the system but K: B'_T(K, w, o3 in Z, o2 in Y) of one pair of blocks
 !     B' slots         3 K m o^2          linear in v, quadratic in o: B'_T(K, w in T, o3, o2) = [t2(o3,o2,w,f) ; -ooov(o2,m',o3,w)]
 !     row slots        3 v m naux         linear in v and naux: the rows (f, y in T) of (vv|P), packed (v m, naux)
-!     slices           12 o m^2 K         linear in o and v: L_r(Tx,Ty)(x,y,K) = [(r x|f y) | t2(m',r,y,x)], a slot per ordered pair, and the
+!     slices           12 o m^2 K         linear in o and v: L_r(Tx,Ty)(x,y,K) = [(r x|f y) | t2(m',r,y,x)], a slot per ordered
+!     pair, and the
 !                                         same slices with x and y exchanged (the second term of U)
 !     slice GEMM out   o v m^2            linear in o and v: (r x | f y) before it is permuted into a slice
 !     b_ov rows        3 o m naux         linear in o and naux: b_ov(r, x in A, B, C; P), for the (ov|ov) block of the unit
@@ -191,10 +194,14 @@ module trc_rccsd_triples_vblock
       logical :: diagonal_triples = .false.  !! also compute the i = j = k triples (round-off zeros), tests
       integer(int64) :: budget_bytes = 0     !! bytes the scratch may take; 0 takes whatever the device has free
       logical :: verbose = .false.  !! the summary: tiles, blocks, scratch, seconds and flops by stage
+      logical :: progress = .false.
+      !! the plan line and the progress lines, from the lowest-numbered part that has a unit (a long run is otherwise silent from
+      !! its plan to its end: minutes to hours); off for the many one-part calls of the tests
       logical :: store_fed = .false.  !! the t2 panels come from an open amplitude store (an argument of the run), not the device t2
       logical :: t2_symmetric = .false.
       !! t2(i,j,a,b) = t2(j,i,b,a) holds. The store route copies the stored panel of the swapped pair, which is B' only for
-      !! symmetric amplitudes, so it refuses unless this is true (the driver passes it after its own test of the amplitudes, `t2_pair_symmetric`); the resident
+      !! symmetric amplitudes, so it refuses unless this is true (the driver passes it after its own test of the amplitudes,
+      !! `t2_pair_symmetric`); the resident
       !! route is exact either way
       logical :: unit_matrix = .false.  !! also build `out%unit_matrix`, the (triple, unit) matrix (small problems, tests)
       integer(int64) :: matrix_max_bytes = MATRIX_MAX_BYTES  !! the matrix is refused above this many bytes
@@ -283,6 +290,9 @@ module trc_rccsd_triples_vblock
       integer(int64) :: nblock_triples = 0  !! block triples with work, summed over the units of the last run
       logical :: diagonal = .false.
       logical :: verbose = .false.  !! log the summary after a run (set by the caller of `run_scratch`)
+      logical :: progress = .false.  !! log the plan and the progress of this part when it is the `lead` (`opts%progress`)
+      integer :: lead = 1       !! the lowest-numbered part with a unit: the one that logs (part 1 may be empty)
+      integer(int64) :: units_all = 0, units_max = 0  !! units of the whole run and of its largest part (`select_part`)
       integer(int64) :: bytes = 0  !! device bytes of the arrays below
       integer :: bp_tile(3) = 0    !! the tile each B' slot (and row slot) holds, 0 none
       integer :: rows_tile(3) = 0
@@ -300,7 +310,8 @@ module trc_rccsd_triples_vblock
       !! slot 6 + s = L_r(Tx,Ty)(x,y,K) stored at (y + m_y (x-1)): the slice of the swapped term of U
       real(dp), allocatable :: stg(:)    !! the slice GEMM's output (no m_x, nv m_y)
       real(dp), allocatable :: bv(:)     !! b_ov(r, p in the three tiles; P), (no 3m, naux)
-      real(dp), allocatable :: vmu(:)    !! ovov(r, p, s, q), p, q in the roles' tiles: vmu(p' + vd (r-1), q' + vd (s-1)), vd = nroles m, up to (3 m no)^2
+      real(dp), allocatable :: vmu(:)
+      !! ovov(r, p, s, q), p, q in the roles' tiles: vmu(p' + vd (r-1), q' + vd (s-1)), vd = nroles m, up to (3 m no)^2
       real(dp), allocatable :: q(:)      !! U of the block triple: 3 arrangements x 6 kinds x (m^3 bo^3)
       real(dp), allocatable :: part(:)   !! the energy of each (c, b, occupied triple) row, (m, m, bo^3)
       real(dp), allocatable :: etri(:)   !! the energy of each occupied triple of the block triple
@@ -486,8 +497,8 @@ contains
       k = v + o
       mm = min(m, nv)
       b = min(bo, no)
-      bytes = 8_int64*(o*o*v*mm + 3_int64*k*mm*o*o + 3_int64*k*mm*b*b + 3_int64*v*mm*x + 12_int64*o*mm*mm*k + o*v*mm*mm + 3_int64*o*mm*x + &
-                       9_int64*o*o*mm*mm + 18_int64*b*b*b*mm*mm*mm + mm*mm*b*b*b + b*b*b) + &
+      bytes = 8_int64*(o*o*v*mm + 3_int64*k*mm*o*o + 3_int64*k*mm*b*b + 3_int64*v*mm*x + 12_int64*o*mm*mm*k + o*v*mm*mm + &
+                       3_int64*o*mm*x + 9_int64*o*o*mm*mm + 18_int64*b*b*b*mm*mm*mm + mm*mm*b*b*b + b*b*b) + &
               4_int64*(3_int64*b*b*b + CONTROL_INTS)
       if (present(fed)) then
          if (fed) bytes = bytes + 8_int64*o*o*o*mm
@@ -593,22 +604,21 @@ contains
       bytes = rccsd_triples_vblock_plan_bytes(no, nv, naux, rccsd_triples_vblock_plan_floor(nv), 1, fed)
    end function rccsd_triples_vblock_min_plan_bytes
 
-   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, budget, fed, m, bo, nranks, fits)
+   pure subroutine rccsd_triples_vblock_plan_widths(no, nv, naux, budget, fed, m, bo, nranks)
       !! The tile width m and occupied block bo of the largest modelled rate (`rccsd_triples_vblock_plan_score`, ties to the
-      !! narrower tile, then the smaller block: the same rate for less memory and more units) whose plan bytes (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit `budget`
+      !! narrower tile, then the smaller block: the same rate for less memory and more units) whose plan bytes
+      !! (`rccsd_triples_vblock_plan_bytes`, `fed` for the store route) fit `budget`
       !! (`rccsd_triples_vblock_plan_budget`). m runs over every width from the floor (`rccsd_triples_vblock_plan_floor`) to
       !! nv whose last tile is at least half a tile (balanced: 4 tiles of 57 at nv 228, not 56 x 4 + 4); bo over 1, 2, 4, 6, 8,
       !! 12, 16 clipped to no. With `nranks` > 1 the choice must give at least UNITS_PER_RANK units per rank when any fitting
       !! candidate does (a narrower balanced tile over fewer units); when none does, the most units. On entry an m or bo
       !! above 0 is forced (clipped to nv, no) and only the other is searched, with no floor or balance. Nothing fitting
-      !! gives m = the floor and bo = 1 and `fits` false: the caller refuses (`rccsd_triples_vblock_min_plan_bytes` is what it
-      !! needs)
+      !! gives m = bo = 0: the caller refuses (`rccsd_triples_vblock_min_plan_bytes` is what it needs)
       integer, intent(in) :: no, nv, naux
       integer(int64), intent(in) :: budget
       logical, intent(in) :: fed
       integer, intent(inout) :: m, bo
       integer, intent(in), optional :: nranks
-      logical, intent(out), optional :: fits
 
       integer(int64) :: best_sc, sc, units, want, best_units, k1, bk1
       integer :: cm, cb, mlo, ib, m_forced, bo_forced, nt, last, bm, bb
@@ -667,14 +677,8 @@ contains
             if (bo_forced > 0) exit
          end do
       end do
-      if (present(fits)) fits = found
-      if (found) then
-         m = bm
-         bo = bb
-      else
-         m = merge(m_forced, mlo, m_forced > 0)
-         bo = max(bo_forced, 1)
-      end if
+      m = bm
+      bo = bb
    end subroutine rccsd_triples_vblock_plan_widths
 
    pure function rccsd_triples_vblock_units_of(nv, m) result(n)
@@ -886,6 +890,7 @@ contains
       this%matrix = opts%unit_matrix
       this%nparts = opts%parts
       this%which = opts%part
+      this%progress = opts%progress
       call this%select_part(opts%parts, opts%part)
       ierr = 0
       if (this%fed) allocate (this%oov(o*o*o*mm), stat=ierr)
@@ -951,6 +956,10 @@ contains
       this%ntiles = 0
       this%u_first = 1
       this%u_last = 0
+      this%lead = 1
+      this%units_all = 0
+      this%units_max = 0
+      this%progress = .false.
       this%fed = .false.
       this%t2_symmetric = .false.
       this%matrix = .false.
@@ -975,10 +984,17 @@ contains
 
       integer, allocatable :: first(:), last(:)
       real(dp), allocatable :: load(:)
+      integer :: q
 
       call rccsd_triples_vblock_deal(this%nv, this%mtile, parts, first, last, load)
       this%u_first = first(part)
       this%u_last = last(part)
+      this%lead = 1
+      do q = parts, 1, -1
+         if (last(q) >= first(q)) this%lead = q
+      end do
+      this%units_all = rccsd_triples_vblock_units_of(this%nv, this%mtile)
+      this%units_max = maxval(last - first + 1)
    end subroutine scratch_select_part
 
    function rows_from_host(ints) result(host)
@@ -1188,7 +1204,8 @@ contains
    end subroutine rccsd_triples_vblock_stage_slice
 
    subroutine rccsd_triples_vblock_stage_vmu(ints, ts, la, tiles, nroles)
-      !! vmu(p' + vd (r-1), q' + vd (s-1)) = ovov(r, p, s, q), vd = nroles m, = sum_P b_ov(r,p;P) b_ov(s,q;P) for p, q in the tiles of the
+      !! vmu(p' + vd (r-1), q' + vd (s-1)) = ovov(r, p, s, q), vd = nroles m, = sum_P b_ov(r,p;P) b_ov(s,q;P) for p, q in the
+      !! tiles of the
       !! first `nroles` roles (default 3) of a unit (p' = the position of p in the roles' tiles of m positions each: a short
       !! tile leaves zeros), as one GEMM of the gathered rows b_ov(r, p; P) with itself: ijk's `fed_vm`, without the whole
       !! (ov|ov) block on the device. The virtual is the fastest index of both the rows and the columns, so that the lanes of the
@@ -1590,7 +1607,7 @@ contains
       call ts%status%clear()
       ts%rows_host = rows_from_host(ints)
       if (.not. device_inputs_ok(ints, amps, ts, status, store)) return
-      if (ts%which == 1) call log_plan(ts)
+      if ((ts%progress .or. ts%verbose) .and. ts%which == ts%lead) call log_plan(ts)
       call run_units(ints, amps, ts, la, sums, status, store)
       call la%sync()
       if (.not. status%has_error() .and. ts%status%has_error()) call status%set(ERROR_VALIDATION, ts%status%get_message())
@@ -1762,12 +1779,12 @@ contains
          sums%unit(u) = weighted_sum(ts%no, col)
          sums%triple = sums%triple + col
          if (ts%matrix) sums%matrix(:, u) = col
-         if (ts%which == 1 .and. u < min(ts%u_last, nu)) then
+         if ((ts%progress .or. ts%verbose) .and. ts%which == ts%lead .and. u < min(ts%u_last, nu)) then
             if (run_clock%get_elapsed_time() - last_log >= PROGRESS_SECONDS) then
                last_log = run_clock%get_elapsed_time()
                call global_logger%info("  rccsd (T) vblock: unit "//to_string(u - ts%u_first + 1)//" of "// &
-                                       to_string(min(ts%u_last, nu) - ts%u_first + 1)//" of part 1 done, "// &
-                                       to_string(last_log, "f0.0")//" s")
+                                       to_string(min(ts%u_last, nu) - ts%u_first + 1)//" of part "// &
+                                       to_string(ts%which)//" done, "//to_string(last_log, "f0.0")//" s")
             end if
          end if
       end do
@@ -2266,11 +2283,12 @@ contains
       integer, intent(in) :: trip(3, *)
       integer, intent(in) :: ctl(CONTROL_INTS)
       real(dp) :: e
-      integer, parameter :: PICK(3, 6) = reshape([1, 2, 3, 2, 3, 1, 3, 1, 2, 1, 3, 2, 2, 1, 3, 3, 2, 1], [3, 6])
+      integer, parameter :: N_ORDER = 6   ! the orderings of (a,b,c)
+      integer, parameter :: PICK(3, N_ORDER) = reshape([1, 2, 3, 2, 3, 1, 3, 1, 2, 1, 3, 2, 2, 1, 3, 3, 2, 1], [3, N_ORDER])
       integer, parameter :: FRAME(3, 3) = reshape([1, 2, 3, 1, 3, 2, 2, 3, 1], [3, 3])
       integer :: ra, rb, rc, cl, bl, al, s, unused, a, b, c, i, j, k, n, o, ld, upa, upb, upc
-      integer :: rv(3), vl(3), ol(3), br(3), stride(3, 6)
-      integer(int64) :: base(3, 6)
+      integer :: rv(3), vl(3), ol(3), br(3), stride(3, N_ORDER)
+      integer(int64) :: base(3, N_ORDER)
       real(dp) :: w1, w2, w3, w4, w5, w6, s_even, s_odd, x, d, sv, eo, eb, ec
       real(dp) :: ti1, tj1, tk1, tib, tic, tjb, tjc, tkb, tkc
       real(dp) :: m1bc, m1cb, m2bc, m2cb, m3bc, m3cb, m1ab, m1ac, m1ba, m1ca, m2ab, m2ac, m2ba, m2ca, m3ab, m3ac, m3ba, m3ca
@@ -2295,7 +2313,7 @@ contains
       end do
       vl = [1, bl, cl]
       ! the orderings: even (a,b,c), (b,c,a), (c,a,b); odd (a,c,b), (b,a,c), (c,b,a), each with its three frames
-      do o = 1, 6
+      do o = 1, N_ORDER
          do n = 1, 3
             call u_base(FRAME(1, n), FRAME(2, n), FRAME(3, n), PICK(FRAME(1, n), o), PICK(FRAME(2, n), o), PICK(FRAME(3, n), o), &
                         vl, rv, ol, br, qcap, ctl, base(n, o), stride(n, o))
@@ -2428,7 +2446,8 @@ contains
       !! block triple of three distinct full blocks (3, 2, 1), the largest case (three frames, six kinds, all rows live).
       !! `m_in` and `bo_in` are clipped to nv/3 and no/3 for that; a refusal (too small a problem, no memory) is in
       !! `res%refusal`. Each repeat syncs the device before and after the section; the products are the whole sequence of
-      !! 18 (1 + bo) batched GEMMs (the two terms of U) issued back to back (one sync), the energy the two kernels of `block_energy`. Host data are the
+      !! 18 (1 + bo) batched GEMMs (the two terms of U) issued back to back (one sync), the energy the two kernels of
+      !! `block_energy`. Host data are the
       !! values of a plain host loop sent with `update device`; the numbers are meaningless, the timings are not
       integer, intent(in) :: no, nv, m_in, bo_in, repeats
       type(trc_rccsd_triples_vblock_probe_t), intent(out) :: res
@@ -2506,7 +2525,8 @@ contains
       do j = 1, nv
          eps_v(j) = 1.0_dp + 0.001_dp*real(j, dp)
       end do
-      !$acc enter data create(ts%panel, ts%bp, ts%bpp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri, ts%trip, ts%ctl)
+      !$acc enter data create(ts%panel, ts%bp, ts%bpp, ts%rows, ts%sl, ts%stg, ts%bv, ts%vmu, ts%q, ts%part, ts%etri, &
+      !$acc                   ts%trip, ts%ctl)
       !$acc enter data copyin(t1, eps_o, eps_v)
       ts%stamp = -1
       !$acc update device(ts%bp, ts%sl, ts%vmu, ts%q, ts%part, ts%etri)
@@ -2567,9 +2587,9 @@ contains
 
       call global_logger%info("  rccsd (T) vblock plan: tiles of "//to_string(ts%mtile)//" virtuals ("//to_string(ts%ntiles)// &
                               " tiles), blocks of "//to_string(ts%obl)//" occupied orbitals, "// &
-                              to_string(int(ts%ntiles, int64)*(ts%ntiles + 1)*(ts%ntiles + 2)/6)//" units ("// &
-                              to_string(ts%u_last - ts%u_first + 1)//" in part 1 of "//to_string(ts%nparts)// &
-                              "), device scratch "// &
+                              to_string(ts%units_all)//" units in all ("//to_string(ts%u_last - ts%u_first + 1)//" in part "// &
+                              to_string(ts%which)//" of "//to_string(ts%nparts)//", "//to_string(ts%units_max)// &
+                              " in the largest), device scratch "// &
                               to_string(real(ts%bytes, dp)/2.0_dp**30, "f0.2")//" GiB, t2 from "// &
                               trim(merge("the amplitude store", "the device t2      ", ts%fed))//", rows of (vv|P) from "// &
                               trim(merge("the host  ", "the device", ts%rows_host)))

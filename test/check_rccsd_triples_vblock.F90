@@ -299,8 +299,9 @@ contains
                   store = ist == 1
                   m = 0
                   bo = 0
-                  call rccsd_triples_vblock_plan_widths(no, nv, SYS(3, is), budget, store, m, bo, RANKS(kr), fits)
-                  nt = rccsd_triples_vblock_tile_count(nv, m)
+                  call rccsd_triples_vblock_plan_widths(no, nv, SYS(3, is), budget, store, m, bo, RANKS(kr))
+                  fits = m > 0
+                  nt = rccsd_triples_vblock_tile_count(nv, max(m, 1))
                   last = nv - (nt - 1)*m
                   units = int(nt, int64)*(nt + 1)*(nt + 2)/6
                   bytes = rccsd_triples_vblock_plan_bytes(no, nv, SYS(3, is), m, bo, store)
@@ -413,13 +414,14 @@ contains
       ! 2.5 GiB free: budget 0.5 GiB, which holds the floor plan
       m = 0
       bo = 0
-      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(5_int64*GIB/2), .false., m, bo, 1, fits)
+      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(5_int64*GIB/2), .false., m, bo, 1)
+      fits = m > 0
       roomy = fits .and. m >= rccsd_triples_vblock_plan_floor(228) .and. rccsd_triples_vblock_budget(5_int64*GIB/2) >= need
       ! 2.0 GiB free: budget 0, nothing fits: floor tile, bo 1, fits false
       m = 0
       bo = 0
-      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(2_int64*GIB), .false., m, bo, 1, fits)
-      tight = .not. fits .and. m == 8 .and. bo == 1 .and. rccsd_triples_vblock_budget(2_int64*GIB) < need
+      call rccsd_triples_vblock_plan_widths(48, 228, 1008, rccsd_triples_vblock_budget(2_int64*GIB), .false., m, bo, 1)
+      tight = m == 0 .and. bo == 0 .and. rccsd_triples_vblock_budget(2_int64*GIB) < need
       ok = rccsd_triples_vblock_plan_floor(228) == 8 .and. rccsd_triples_vblock_plan_floor(5) == 5
       ! the budget: a request is cut to the free memory's, never raised
       budgets = rccsd_triples_vblock_plan_budget(100_int64*GIB, 30_int64*GIB) == rccsd_triples_vblock_budget(30_int64*GIB) .and. &

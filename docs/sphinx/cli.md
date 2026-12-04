@@ -397,8 +397,8 @@ active occupied, 130 virtual, 630 auxiliary functions; one V100, untuned): 0.43
 s per RI-CCSD iteration, 15 iterations, 13.3 s for (T).
 
 The (T) step has five routines. The ijk one (`--cc-triples ijk`) is the device routine over
-occupied triples, the default in a GPU build and the only one that shares the work over ranks; it also
-runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
+occupied triples, the default in a GPU build; it, the vtile one and the vblock one share the work over ranks;
+it also runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
 the host, more slowly there. `--cc-triples-budget` sizes the tile of either (their triples differ in
 size, see the option). The reference one runs on the host from the host copies and has no budget; a
 GPU build can be forced to it with `--cc-triples reference` to cross-check. The vtile one

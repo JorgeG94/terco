@@ -257,7 +257,8 @@ program trc_main
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
                          "orbitals), defaults to 2 GiB and raises that to one triple; for vtile and vblock it is the "// &
-                         "whole plan (Y, slices and slabs), by default 80% of the free device memory; no effect on the "// &
+                         "whole plan (for vblock the tiles, slices and products of its widths), by default min(80% of the "// &
+                         "free device memory, free - 2 GiB), and never more than that; no effect on the "// &
                          "reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
