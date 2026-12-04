@@ -169,6 +169,7 @@ contains
          return
       end if
       if (.not. ints%vv_check("trc_rccsd_triples_dev", this%status)) return
+      if (.not. ints%oo_check("trc_rccsd_triples_dev", this%status)) return
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: no occupied or no virtual orbitals: there are no triples")
          return

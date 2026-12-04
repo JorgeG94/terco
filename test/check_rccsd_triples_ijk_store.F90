@@ -11,7 +11,8 @@ module check_rccsd_triples_ijk_store_suite
    !!     the scratch's arrays; the store reads: every slice built by a GEMM reads its orbital's t2 run, every copy build reads
    !!     none (counted), and the bytes read are exactly those
    !!   2 `rccsd_triples_finish` with the route, over this one rank, against the resident finish; the resident route on
-   !!     amplitudes without t2 is refused
+   !!     amplitudes without t2 is refused; after the route oooo, ooov, oovv and ovov are off the device (`unmap_oo`), a resident
+   !!     routine run on that state is refused naming `map_oo`, a resident finish maps them again and gives the same E(T)
    !!
    use pic_types, only: dp, int64
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
@@ -145,6 +146,7 @@ contains
       if (allocated(ts%sb)) bytes = bytes + 8_int64*size(ts%sb, kind=int64)
       if (allocated(ts%rawh)) bytes = bytes + 8_int64*size(ts%rawh, kind=int64)
       if (allocated(ts%rawo)) bytes = bytes + 8_int64*size(ts%rawo, kind=int64)
+      if (allocated(ts%og)) bytes = bytes + 8_int64*size(ts%og, kind=int64)
       if (allocated(ts%bi)) bytes = bytes + 8_int64*size(ts%bi, kind=int64)
       if (allocated(ts%bj)) bytes = bytes + 8_int64*size(ts%bj, kind=int64)
       if (allocated(ts%bk)) bytes = bytes + 8_int64*size(ts%bk, kind=int64)
@@ -211,7 +213,7 @@ contains
       nv = state%ints%nv
       comm = ensure_comm()
       slice = 8_int64*nv*nv*(nv + no)
-      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv)
+      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv + int(no, int64)*nv)
       call rccsd_t2store_open(store, comm, no, nv, reason)
       ok = len_trim(reason) == 0
       call rccsd_t2store_fill_from_whole(store, state%amps%t2, filled)
@@ -310,9 +312,10 @@ contains
       type(trc_rccsd_triples_dev_options_t) :: dopts
       type(error_t) :: status, st_res
       type(comm_t) :: comm
-      real(dp) :: e_fin, e_fin_res, e_none
+      real(dp) :: e_fin, e_fin_res, e_none, e_stale
+      type(error_t) :: st_stale
       integer :: no, nv
-      logical :: ok
+      logical :: ok, unmapped, refused, remapped, again
 
       no = state%ints%no
       nv = state%ints%nv
@@ -325,23 +328,40 @@ contains
       call rccsd_triples_finish(state, status, topts)
       if (status%has_error()) error stop "check_rccsd_triples_ijk_store: "//status%get_message()
       e_fin_res = state%result%e_t
-      topts%device%store_fed = .true.
-      topts%device%stage_bytes = 1_int64
-      state%result%has_triples = .false.
-      call rccsd_triples_finish(state, status, topts)
-      if (status%has_error()) error stop "check_rccsd_triples_ijk_store: "//status%get_message()
-      e_fin = state%result%e_t
       ! the resident route needs t2: amplitudes with t1 only are a refusal, not a crash
       call t1_only%init(no, nv, t1_only=.true.)
       t1_only%t1 = state%amps%t1
       call t1_only%push()
       call rccsd_triples_ijk_run(state%ints, t1_only, e_none, st_res, dopts)
       call t1_only%release()
+      topts%device%store_fed = .true.
+      topts%device%stage_bytes = 1_int64
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      if (status%has_error()) error stop "check_rccsd_triples_ijk_store: "//status%get_message()
+      e_fin = state%result%e_t
+      ! the store-fed (T) took oooo, ooov, oovv and ovov off the device before it planned its scratch (`unmap_oo`): a resident
+      ! routine run directly on that state is refused cleanly, naming it; `rccsd_triples_finish` with a resident route maps
+      ! them again and gives the energy of the first resident run; the store-fed run again is unchanged
+      unmapped = .not. state%ints%oo_mapped
+      call rccsd_triples_ijk_run(state%ints, state%amps, e_stale, st_stale, dopts)
+      refused = st_stale%has_error() .and. e_stale == 0.0_dp .and. index(st_stale%get_message(), "map_oo") > 0
+      topts%device%store_fed = .false.
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      remapped = state%ints%oo_mapped .and. .not. status%has_error() .and. abs(state%result%e_t - e_fin_res) < TOL_IJK_TILE
+      topts%device%store_fed = .true.
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      again = .not. status%has_error() .and. abs(state%result%e_t - e_fin) < TOL_IJK_TILE .and. .not. state%ints%oo_mapped
       ok = abs(e_fin - e_fin_res) < TOL_IJK_TILE .and. state%result%t2_store_bytes == 8_int64*no*no*nv*nv .and. &
-           st_res%has_error() .and. e_none == 0.0_dp
+           st_res%has_error() .and. e_none == 0.0_dp .and. unmapped .and. refused .and. remapped .and. again
       call record(im, 2, ok, trim(MOL_LABEL(im))//": finish with the store-fed route |difference| "// &
                   to_string(abs(e_fin - e_fin_res), "es9.2")//", store bytes "//to_string(state%result%t2_store_bytes)// &
-                  "; the resident route without t2: ["//st_res%get_message()//"]")
+                  "; the resident route without t2: ["//st_res%get_message()//"]; the arrays off the device after the store-fed (T): "// &
+                  merge("yes", "no ", unmapped)//", a resident run on that state refused: "//merge("yes", "no ", refused)// &
+                  ", a resident finish maps them again: "//merge("yes", "no ", remapped)//", the store-fed again: "// &
+                  merge("yes", "no ", again))
    end subroutine finish_case
 
 end module check_rccsd_triples_ijk_store_suite

@@ -152,8 +152,11 @@
 !     their t2 rows, the TRANSPOSE (w,f) -> (f,w) of the pair block t2(o3,o2,:,:) that the store holds contiguous, with
 !     (o3,o2) = (b,a) for tvb and (a,b) for tvb2. For a block triple (IB,JB,KB), cut to `nstage` orbitals, the six arrays the
 !     products read are staged: tvb(K,J) tvb(K,I) tvb(I,J) tvb(J,I) tvb2(K,J) tvb2(K,I) (first index fastest, so a run of
-!     consecutive k is contiguous as before). `stage_block` reads their pair blocks from the store into one host array,
-!     sends it to the device (`update device`) and `kernel_build_sb` transposes and appends the ooov rows there.
+!     consecutive k is contiguous as before). `stage_block` reads their pair blocks from the store into one host array and
+!     the ooov rows they append from the HOST copy of ooov (`stage_ooov`: B^2 no nv doubles per array), sends both to the
+!     device (`update device`, the pair's own na x nb column blocks only) and `kernel_build_sb` transposes and appends there.
+!     So none of oooo, ooov, oovv, ovov is read on the device: `rccsd_triples_finish` takes them off it (`ints%unmap_oo`) before
+!     the scratch is planned and puts them back for a resident routine (`map_oo`).
 !     `nstage` (so the block size of the loop, min(that of the slice cache, nstage)) is the largest B with the six arrays
 !     and their raw blocks, 48 B^2 (nv^2 + (nv + no) nv) bytes, within `stage_bytes` (2 GiB by default).
 !   - the t2 columns of a slice, A'((x,y), nv+m) = t2(m,o,y,x): the pairs (m,o) of one o are consecutive columns of the
@@ -270,6 +273,7 @@ module trc_rccsd_triples_ijk
       real(dp), allocatable :: rawh(:)   !! store-fed: six staged sets of pair blocks t2(o3, o2, :, :), (nv^2, nstage, nstage, 6)
       real(dp), allocatable :: sb(:)     !! store-fed: the six B' arrays built from them and ooov, (nv + no, nv, nstage, nstage, 6)
       real(dp), allocatable :: rawo(:)   !! store-fed: t2(:, o, :, :) of one orbital for the slice being built, (nv^2, no)
+      real(dp), allocatable :: og(:)     !! store-fed: the ooov rows of the six staged arrays, og(al, m, bl, w), (nstage^2 no nv, 6)
       real(dp), allocatable :: bi(:)     !! store-fed: b_ov rows of the first, second and third orbital of a triple, (nv, naux) each
       real(dp), allocatable :: bj(:)
       real(dp), allocatable :: bk(:)
@@ -300,7 +304,7 @@ contains
 
       stage = stage_bytes
       if (stage <= 0) stage = DEFAULT_STAGE_BYTES
-      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv)
+      unit = 48_int64*(int(nv, int64)*nv + int(nv + no, int64)*nv + int(no, int64)*nv)
       nstage = int(max(1_int64, min(int(no, int64), int(sqrt(real(stage, dp)/real(unit, dp)), int64))))
    end function rccsd_triples_ijk_stage_block
 
@@ -315,7 +319,7 @@ contains
       integer(int64) :: b
 
       b = rccsd_triples_ijk_stage_block(no, nv, stage_bytes)
-      bytes = 8_int64*(int(NSTAGED, int64)*b*b*nv*nv + int(nv, int64)*nv*no)
+      bytes = 8_int64*(int(NSTAGED, int64)*b*b*nv*nv + int(nv, int64)*nv*no + int(NSTAGED, int64)*b*b*no*nv)
    end function rccsd_triples_ijk_stage_host_bytes
 
    pure function rccsd_triples_ijk_plan_bytes(no, nv, naux, ncap, nslot, nstage) result(bytes)
@@ -341,7 +345,7 @@ contains
       if (nstage == 0) then
          bytes = bytes + 8_int64*2_int64*kk*v*n*n
       else
-         bytes = bytes + 8_int64*(6_int64*b2*(v2 + kk*v) + v2*n + 3_int64*v*naux)
+         bytes = bytes + 8_int64*(6_int64*b2*(v2 + kk*v + n*v) + v2*n + 3_int64*v*naux)
       end if
    end function rccsd_triples_ijk_plan_bytes
 
@@ -366,6 +370,9 @@ contains
          return
       end if
       if (.not. ints%vv_check("trc_rccsd_triples_ijk", this%status)) return
+      if (.not. opts%store_fed) then
+         if (.not. ints%oo_check("trc_rccsd_triples_ijk", this%status)) return
+      end if
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: no occupied or no virtual orbitals: there are no triples")
          return
@@ -442,6 +449,7 @@ contains
          allocate (this%rawh(nv*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
          if (ierr == 0) allocate (this%sb((nv + no)*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
          if (ierr == 0) allocate (this%rawo(nv*nv*no), stat=ierr)
+         if (ierr == 0) allocate (this%og(no*nv*this%nstage*this%nstage*NSTAGED), stat=ierr)
          if (ierr == 0) allocate (this%bi(nv*ints%naux), stat=ierr)
          if (ierr == 0) allocate (this%bj(nv*ints%naux), stat=ierr)
          if (ierr == 0) allocate (this%bk(nv*ints%naux), stat=ierr)
@@ -476,7 +484,7 @@ contains
       end if
       !$acc enter data create(this%gs, this%q, this%part, this%vm, this%vt, this%col, this%etrip, this%trip, this%amap, this%bo)
       if (this%fed) then
-         !$acc enter data create(this%rawh, this%sb, this%rawo, this%bi, this%bj, this%bk)
+         !$acc enter data create(this%rawh, this%sb, this%rawo, this%og, this%bi, this%bj, this%bk)
       else
          !$acc enter data create(this%tvb, this%tvb2)
       end if
@@ -526,7 +534,7 @@ contains
       if (this%stamp /= 0) then
          !$acc exit data delete(this%gs, this%q, this%part, this%vm, this%vt, this%col, this%etrip, this%trip, this%amap, this%bo)
          if (this%fed) then
-            !$acc exit data delete(this%rawh, this%sb, this%rawo, this%bi, this%bj, this%bk)
+            !$acc exit data delete(this%rawh, this%sb, this%rawo, this%og, this%bi, this%bj, this%bk)
          else
             !$acc exit data delete(this%tvb, this%tvb2)
          end if
@@ -534,6 +542,7 @@ contains
       if (allocated(this%rawh)) deallocate (this%rawh)
       if (allocated(this%sb)) deallocate (this%sb)
       if (allocated(this%rawo)) deallocate (this%rawo)
+      if (allocated(this%og)) deallocate (this%og)
       if (allocated(this%bi)) deallocate (this%bi)
       if (allocated(this%bj)) deallocate (this%bj)
       if (allocated(this%bk)) deallocate (this%bk)
@@ -771,6 +780,8 @@ contains
          why = "the integral blocks are empty (no successful build)"
       else if (.not. ints%vv_mapped) then
          why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
+      else if (.not. ts%fed .and. .not. ints%oo_mapped) then
+         why = "(ij|kl), (ij|ka) and (ia|jb) are not on the device (a store-fed (T) took them off: ints%map_oo)"
       else if (ts%stamp /= ints%stamp) then
          why = "the scratch was planned for an earlier build of the integrals (stale stamp): init it again"
       else if (ts%no /= ints%no .or. ts%nv /= ints%nv) then
@@ -1230,7 +1241,7 @@ contains
       type(timer_type) :: clock
       integer :: bx(NSTAGED), by(NSTAGED)
       integer :: c, al, bl, a, b, o3, o2, nv, no, nb
-      integer(int64) :: p0, q0, nraw, nsb
+      integer(int64) :: p0, q0, nraw, nsb, nog
       logical :: ok
 
       nv = ts%nv
@@ -1240,6 +1251,7 @@ contains
       by = [jb, ib, jb, ib, jb, ib]
       nraw = int(nv, int64)*nv*nb*nb
       nsb = int(nv + no, int64)*nv*nb*nb
+      nog = int(no, int64)*nv*nb*nb
       do c = 1, NSTAGED
          ts%sfirst(1, c) = block_first(ts, bx(c))
          ts%sfirst(2, c) = block_first(ts, by(c))
@@ -1270,17 +1282,56 @@ contains
          p0 = 1_int64 + nraw*(c - 1)
          q0 = p0 + int(nv, int64)*nv*ts%snum(1, c)*ts%snum(2, c) - 1
          !$acc update device(ts%rawh(p0:q0))
+         ! the ooov rows of the same arrays, og(al, m, bl, w), from the HOST copy (the device one may be off the device)
+         call stage_ooov(ints, ts, c)
+         p0 = 1_int64 + nog*(c - 1)
+         q0 = p0 + int(no, int64)*nv*ts%snum(1, c)*ts%snum(2, c) - 1
+         !$acc update device(ts%og(p0:q0))
       end do
       call la%sync()
       ts%seconds_stage = ts%seconds_stage + clock%get_elapsed_time()
       call clock%start()
       do c = 1, NSTAGED
-         call kernel_build_sb(no, nv, ts%snum(1, c), ts%snum(2, c), merge(1, 2, c <= 4), ts%sfirst(1, c), ts%sfirst(2, c), &
-                              ts%rawh(1_int64 + nraw*(c - 1)), ints%ooov, ts%sb(1_int64 + nsb*(c - 1)))
+         call kernel_build_sb(no, nv, ts%snum(1, c), ts%snum(2, c), ts%rawh(1_int64 + nraw*(c - 1)), ts%og(1_int64 + nog*(c - 1)), &
+                              ts%sb(1_int64 + nsb*(c - 1)))
       end do
       call la%sync()
       ts%seconds_gather = ts%seconds_gather + clock%get_elapsed_time()
    end subroutine stage_block
+
+   subroutine stage_ooov(ints, ts, c)
+      !! The ooov rows of staged array c, from the host array: og(al, m, bl, w) = ooov(a, m, b, w) for tvb (c <= 4: its rows are
+      !! -ooov(a,m,b,w)) and ooov(b, m, a, w) for tvb2, with a = sfirst(1,c) + al - 1 and b = sfirst(2,c) + bl - 1, in the
+      !! first snum(1,c) snum(2,c) column blocks of the array of c. 6 B^2 no nv doubles per block triple at most
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      integer, intent(in) :: c
+
+      integer :: al, bl, m, w, a, b, na, nbl, no, nv
+      integer(int64) :: p0, n0
+
+      no = ts%no
+      nv = ts%nv
+      na = ts%snum(1, c)
+      nbl = ts%snum(2, c)
+      n0 = int(no, int64)*nv*ts%nstage*ts%nstage*(c - 1)
+      do w = 1, nv
+         do bl = 1, nbl
+            do m = 1, no
+               do al = 1, na
+                  a = ts%sfirst(1, c) + al - 1
+                  b = ts%sfirst(2, c) + bl - 1
+                  p0 = n0 + 1_int64 + (al - 1) + int(na, int64)*((m - 1) + int(no, int64)*((bl - 1) + int(nbl, int64)*(w - 1)))
+                  if (c <= 4) then
+                     ts%og(p0) = ints%ooov(a, m, b, w)
+                  else
+                     ts%og(p0) = ints%ooov(b, m, a, w)
+                  end if
+               end do
+            end do
+         end do
+      end do
+   end subroutine stage_ooov
 
    subroutine stage_pair(ts, store, o3, o2, block, ok)
       !! The v x v block of the ordered pair (o3, o2) from the store into `block`, counted
@@ -1497,19 +1548,18 @@ contains
       end do
    end subroutine kernel_gather_slice_t2
 
-   subroutine kernel_build_sb(no, nv, na, nb, kind, a0, b0, raw, ooov, sb)
+   subroutine kernel_build_sb(no, nv, na, nb, raw, og, sb)
       !! One staged B' array, (nv + no, nv, na, nb) (only the column blocks of this block pair): sb(r,w,al,bl) = raw(w + nv (r-1),
-      !! al, bl) for r <= nv, else the ooov row; kind 1 is tvb(a,b) = [t2(b,a,w,r) ; -ooov(a,m,b,w)], kind 2 is tvb2(a,b) =
-      !! [t2(a,b,w,r) ; -ooov(b,m,a,w)] with a = a0 + al - 1, b = b0 + bl - 1
-      integer, intent(in) :: no, nv, na, nb, kind, a0, b0
+      !! al, bl) for r <= nv, else -og(al, m, bl, w), m = r - nv (the staged ooov rows, `stage_ooov`)
+      integer, intent(in) :: no, nv, na, nb
       real(dp), intent(in) :: raw(int(nv, int64)*nv*na*nb)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
+      real(dp), intent(in) :: og(int(no, int64)*nv*na*nb)
       real(dp), intent(out) :: sb(int(nv + no, int64)*nv*na*nb)
       integer(int64) :: t, n
 
       n = int(nv + no, int64)*nv*na*nb
       do concurrent(t=1:n)
-         sb(t) = sb_item(TRC_DC_INDEX(t), no, nv, na, nb, kind, a0, b0, raw, ooov)
+         sb(t) = sb_item(TRC_DC_INDEX(t), no, nv, na, nb, raw, og)
       end do
    end subroutine kernel_build_sb
 
@@ -1722,28 +1772,22 @@ contains
       v = t2(m + int(no, int64)*(o - 1) + int(no, int64)*no*(w - 1) + int(no, int64)*no*nv*(u - 1))
    end function slice_t2_item
 
-   pure function sb_item(t, no, nv, na, nb, kind, a0, b0, raw, ooov) result(v)
+   pure function sb_item(t, no, nv, na, nb, raw, og) result(v)
       !! Element t of a staged B' array (nv + no, nv, na, nb), see `kernel_build_sb`
       !$acc routine seq
       integer(int64), intent(in) :: t
-      integer, intent(in) :: no, nv, na, nb, kind, a0, b0
+      integer, intent(in) :: no, nv, na, nb
       real(dp), intent(in) :: raw(int(nv, int64)*nv*na*nb)
-      real(dp), intent(in) :: ooov(int(no, int64)*no*no*nv)
+      real(dp), intent(in) :: og(int(no, int64)*nv*na*nb)
       real(dp) :: v
-      integer :: r, w, al, bl, a, b, m
+      integer :: r, w, al, bl, m
 
       call split4(t, nv + no, nv, na, r, w, al, bl)
-      a = a0 + al - 1
-      b = b0 + bl - 1
       if (r <= nv) then
          v = raw(w + int(nv, int64)*(r - 1) + int(nv, int64)*nv*((al - 1) + int(na, int64)*(bl - 1)))
       else
          m = r - nv
-         if (kind == 1) then
-            v = -ooov(a + int(no, int64)*(m - 1) + int(no, int64)*no*(b - 1) + int(no, int64)*no*no*(w - 1))
-         else
-            v = -ooov(b + int(no, int64)*(m - 1) + int(no, int64)*no*(a - 1) + int(no, int64)*no*no*(w - 1))
-         end if
+         v = -og(al + int(na, int64)*((m - 1) + int(no, int64)*((bl - 1) + int(nb, int64)*(w - 1))))
       end if
    end function sb_item
 

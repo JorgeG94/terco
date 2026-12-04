@@ -173,6 +173,11 @@ module trc_rccsd_ints
       !! b_vv a caller allocated and mapped itself is taken as mapped; the streamed build sets it false until `map_vv`
       character(len=200) :: vv_why = ""
       !! why b_vv is not on the device while `vv_mapped` is false (the text a refused reader gives); blank otherwise
+      logical :: oo_mapped = .true.
+      !! the device copies of oooo, ooov, oovv (when the build mapped it) and ovov are present (`unmap_oo`, `map_oo`); the host
+      !! arrays are kept either way. A (T) routine that reads them on the device needs it true (`oo_check`); the store-fed
+      !! occupied-driven (T) reads none of them there and takes them off the device before it plans its scratch
+      logical :: oovv_dev = .false.  !! the build mapped oovv (a streamed build does not): `map_oo` maps it again only then
       real(dp), allocatable :: oooo(:, :, :, :)   !! (ij|kl)
       real(dp), allocatable :: ooov(:, :, :, :)   !! (ij|ka)
       real(dp), allocatable :: oovv(:, :, :, :)   !! (ij|ab)
@@ -193,6 +198,9 @@ module trc_rccsd_ints
       procedure :: map_vv => rccsd_ints_map_vv
       procedure :: unmap_vv => rccsd_ints_unmap_vv
       procedure :: vv_check => rccsd_ints_vv_check
+      procedure :: unmap_oo => rccsd_ints_unmap_oo
+      procedure :: map_oo => rccsd_ints_map_oo
+      procedure :: oo_check => rccsd_ints_oo_check
       procedure :: has_vv => rccsd_ints_has_vv
       procedure :: vv_elements => rccsd_ints_vv_elements
       procedure :: unshare => rccsd_ints_unshare
@@ -314,19 +322,27 @@ contains
       class(trc_rccsd_ints_t), intent(inout) :: ints
 
       if (allocated(ints%oooo)) then
-         !$acc exit data delete(ints%oooo)
+         if (ints%oo_mapped) then
+            !$acc exit data delete(ints%oooo)
+         end if
          deallocate (ints%oooo)
       end if
       if (allocated(ints%ooov)) then
-         !$acc exit data delete(ints%ooov)
+         if (ints%oo_mapped) then
+            !$acc exit data delete(ints%ooov)
+         end if
          deallocate (ints%ooov)
       end if
       if (allocated(ints%oovv)) then
-         !$acc exit data delete(ints%oovv)
+         if (ints%oo_mapped) then
+            !$acc exit data delete(ints%oovv)
+         end if
          deallocate (ints%oovv)
       end if
       if (allocated(ints%ovov)) then
-         !$acc exit data delete(ints%ovov)
+         if (ints%oo_mapped) then
+            !$acc exit data delete(ints%ovov)
+         end if
          deallocate (ints%ovov)
       end if
       if (allocated(ints%b_oo)) then
@@ -346,6 +362,8 @@ contains
       ! COLLECTIVE over the node when the shared store is open (every rank of the node calls `release`); a no-op otherwise
       call rccsd_vvstore_close(ints%vv_store)
       ints%vv_mapped = .true.
+      ints%oo_mapped = .true.
+      ints%oovv_dev = .false.
       if (allocated(ints%eps_o)) then
          !$acc exit data delete(ints%eps_o)
          deallocate (ints%eps_o)
@@ -945,6 +963,8 @@ contains
       if (.not. stream) then
          !$acc update self(ints%b_vv)
       end if
+      ints%oo_mapped = .true.
+      ints%oovv_dev = .not. stream
       build_counter = build_counter + 1
       ints%stamp = build_counter
       ! A streamed build leaves b_vv on the host only: the driver maps it (`map_vv`) for the runs whose iterations read it
@@ -988,6 +1008,68 @@ contains
       ints%vv_mapped = .false.
       ints%vv_why = "the (vv|P) array was taken off the device (unmap_vv)"
    end subroutine rccsd_ints_unmap_vv
+
+   subroutine rccsd_ints_unmap_oo(ints)
+      !! oooo, ooov, oovv and ovov off the device (`exit data delete` on the names they were entered with, in `build`); the host
+      !! arrays are kept. What a store-fed (T) does before it plans its scratch: it reads none of them on the device (it stages
+      !! the ooov blocks it needs from the host copy), and they are the biggest arrays after (vv|P) (2 o^2 v^2 doubles). A
+      !! no-op when they are off. `oo_mapped` follows; the device (T) routines that read them refuse while it is false
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+
+      if (.not. ints%oo_mapped) return
+      if (allocated(ints%oooo)) then
+         !$acc exit data delete(ints%oooo)
+      end if
+      if (allocated(ints%ooov)) then
+         !$acc exit data delete(ints%ooov)
+      end if
+      if (allocated(ints%oovv)) then
+         !$acc exit data delete(ints%oovv)
+      end if
+      if (allocated(ints%ovov)) then
+         !$acc exit data delete(ints%ovov)
+      end if
+      ints%oo_mapped = .false.
+   end subroutine rccsd_ints_unmap_oo
+
+   subroutine rccsd_ints_map_oo(ints, ok)
+      !! The inverse of `unmap_oo`: oooo, ooov, ovov (and oovv when the build had it on the device) onto the device from the
+      !! host arrays (`enter data copyin`). Not mapped, `ok` false, when they do not fit in the free device memory; a no-op
+      !! when they are mapped
+      class(trc_rccsd_ints_t), intent(inout) :: ints
+      logical, intent(out) :: ok
+
+      type(error_t) :: why
+      integer(int64) :: bytes
+
+      ok = .true.
+      if (ints%oo_mapped .or. .not. allocated(ints%ovov)) return
+      bytes = 8_int64*(size(ints%oooo, kind=int64) + size(ints%ooov, kind=int64) + size(ints%ovov, kind=int64))
+      if (ints%oovv_dev) bytes = bytes + 8_int64*size(ints%oovv, kind=int64)
+      ok = device_memory_fits(why, "trc_rccsd_ints: (ij|kl), (ij|ka), (ij|ab) and (ia|jb) on the device (o "// &
+                              to_string(ints%no)//", v "//to_string(ints%nv)//")", bytes)
+      if (.not. ok) return
+      !$acc enter data copyin(ints%oooo, ints%ooov, ints%ovov)
+      if (ints%oovv_dev) then
+         !$acc enter data copyin(ints%oovv)
+      end if
+      ints%oo_mapped = .true.
+   end subroutine rccsd_ints_map_oo
+
+   function rccsd_ints_oo_check(ints, who, status) result(ok)
+      !! True when oooo, ooov, oovv and ovov are on the device; else false with `status` set to a refusal of `who` that names
+      !! `unmap_oo` (a store-fed (T) took them off) and says how to get them back
+      class(trc_rccsd_ints_t), intent(in) :: ints
+      character(len=*), intent(in) :: who
+      type(error_t), intent(inout) :: status
+      logical :: ok
+
+      ok = ints%oo_mapped
+      if (.not. ok) then
+         call status%set(ERROR_VALIDATION, trim(who)//": (ij|kl), (ij|ka) and (ia|jb) are not on the device: a store-fed (T) "// &
+                         "took them off it (unmap_oo); map_oo puts them back")
+      end if
+   end function rccsd_ints_oo_check
 
    function rccsd_ints_has_vv(ints) result(has)
       !! (vv|P) is held on the host: as this rank's private `b_vv` or in the node's shared window (`vv_store`)

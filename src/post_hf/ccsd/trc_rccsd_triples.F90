@@ -356,6 +356,13 @@ contains
             state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
          end if
       end if
+      if (store_fed_route(opts)) then
+         ! the route reads none of oooo, ooov, oovv, ovov on the device: they go off it before the scratch is planned, so that the
+         ! planner sees the memory (more integral slices). Local, no MPI call; a later resident (T) maps them again
+         call state%ints%unmap_oo()
+      else if (use_device(opts) .and. .not. state%ints%oo_mapped) then
+         call state%ints%map_oo(mapped)   ! a refusal (they do not fit) is the device routine's, which names unmap_oo
+      end if
       call finish_compute(state, status, opts, ranks, t2store)
       call rccsd_t2store_close(t2store)
    end subroutine finish_run
@@ -811,6 +818,15 @@ contains
       end if
       call ints%map_vv(mapped)
    end subroutine vtile_prepare
+
+   pure function store_fed_route(opts) result(fed)
+      !! The store-fed occupied-driven (T) is asked for
+      type(trc_rccsd_triples_options_t), intent(in), optional :: opts
+      logical :: fed
+
+      fed = .false.
+      if (present(opts)) fed = opts%device%store_fed .and. opts%use_device .and. opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK
+   end function store_fed_route
 
    pure function vtile_routine(opts) result(vtile)
       !! The device routine is the virtual-tiled one (and a device routine is wanted)
