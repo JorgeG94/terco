@@ -316,10 +316,13 @@ contains
          return
       end if
       if (store_fed_route(opts)) then
-         ! the route reads none of oooo, ooov, oovv, ovov on the device: they go off it before anything else is mapped or planned,
-         ! so that the check of (vv|P) below and the planner see the memory (more integral slices). Local, no MPI call; a later
-         ! resident (T) maps them again
+         ! The route reads none of oooo, ooov, oovv, ovov and not t2 on the device (the latter two from the node's host store and
+         ! the host ooov): they go off it before anything else is mapped or planned, so that the check of (vv|P) below and the
+         ! planner see the memory (more integral slices). Local, no MPI call; a later resident (T) maps them again. The host t2
+         ! is current without a copy: the solve ends with `amps%pull` (the other ranks hold the broadcast one), and it is what
+         ! the store is filled from below
          call state%ints%unmap_oo()
+         call state%amps%unmap_t2()
       end if
       ! A (vv|P) still in the node's shared window (the run left it there) is copied out for a device routine that reads the
       ! whole array on the device (ijk, and the virtual-triple one): after a check of the host memory, agreed over the ranks,
@@ -351,10 +354,11 @@ contains
          state%result%t2_store_bytes = rccsd_t2store_node_bytes(state%ints%no, state%ints%nv)
       end if
       if (use_device(opts) .and. .not. store_fed_route(opts)) then
-         ! a resident routine reads oooo, ooov, oovv and ovov on the device: back on it if a store-fed (T) took them off. A rank
-         ! that cannot map them says why, and the agreement is made on every rank, mapped or not, so that no rank is left in it
+         ! a resident routine reads t2, oooo, ooov, oovv and ovov on the device: back on it if a store-fed (T) took them off. A
+         ! rank that cannot map them says why, and the agreement is made on every rank, mapped or not, so that no rank is left in it
          reason = ""
          if (.not. state%ints%oo_mapped) call state%ints%map_oo(mapped, reason)
+         if (len_trim(reason) == 0) call state%amps%map_t2(mapped, reason)
          failed = len_trim(reason) > 0
          anyone = failed
          if (ranks) anyone = rccsd_mpi_agree_text(opts%comm, reason, failed)

@@ -105,6 +105,8 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
    real(dp), parameter :: TOL_TRIPLES_SAME = 1.0e-16_dp  !! E(T) from bitwise the same amplitudes (one rank in the communicator)
+   real(dp), parameter :: TOL_RESTART_E = 1.0e-12_dp
+   !! E_CCSD of a solve started from the converged amplitudes against the first; measured 1.2e-13 (water), 5.5e-13 (h2o2)
 
 contains
 
@@ -206,8 +208,8 @@ contains
       type(trc_rccsd_state_t) :: state
       type(error_t) :: status
       type(trc_rccsd_triples_options_t) :: store_opts
-      logical :: uniform, store_good
-      real(dp) :: gap, e_total, e_gap, e_first
+      logical :: uniform, store_good, off_good, back_good, again_good, start_good
+      real(dp) :: gap, e_total, e_gap, e_first, e_second, e_cc
       integer(int64) :: store_before
       integer :: rank
 
@@ -268,6 +270,30 @@ contains
          if (rank == 0) print "(a,l1)", "rccsd_mpi: "//label//"store-fed ijk (T), t2 and (ov|ov) read from the store: E(T) "// &
             "equals the resident run's: ", store_good
          good = good .and. store_good
+         ! RESIDENCY over the ranks. The store-fed (T) took t2 and the four integral blocks off the device on every rank; a
+         ! resident (T) on that state maps them back (agreed over the ranks) and gives the same E(T); the store-fed one again takes
+         ! them off; a second solve on the state from its own amplitudes (`use_start`) maps t2 back before it iterates and
+         ! reaches the same energy; `release` then has nothing left to delete twice. On a host build the unmap and map are
+         ! inert: this proves the flags, the agreements and the order of the calls, and the device build proves the rest
+         off_good = all_ranks(comm, .not. status%has_error() .and. .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped)
+         e_second = state%result%e_t
+         store_opts%device%store_fed = .false.
+         call rccsd_triples_finish(state, status, store_opts)
+         back_good = all_ranks(comm, .not. status%has_error() .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
+                               abs(state%result%e_t - e_first) <= TOL_TRIPLES_ONE_RANK)
+         store_opts%device%store_fed = .true.
+         call rccsd_triples_finish(state, status, store_opts)
+         again_good = all_ranks(comm, .not. status%has_error() .and. .not. state%amps%t2_mapped .and. &
+                                .not. state%ints%oo_mapped .and. abs(state%result%e_t - e_second) <= TOL_TRIPLES_ONE_RANK)
+         e_cc = state%result%e_ccsd
+         state%use_start = .true.
+         call trc_rccsd_solve(bas, aux, pl, cmo, eps, opts, la, state)
+         start_good = all_ranks(comm, .not. state%result%refused .and. state%result%converged .and. state%amps%t2_mapped .and. &
+                                state%ints%oo_mapped .and. abs(state%result%e_ccsd - e_cc) <= TOL_RESTART_E)
+         if (rank == 0) print "(a,4l2,a,es9.2)", "rccsd_mpi: "//label//"t2 and the integral blocks off the device after the "// &
+            "store-fed (T), back for a resident one, off again, back for a second solve from them: ", off_good, back_good, &
+            again_good, start_good, "  |E_CCSD - first| ", abs(state%result%e_ccsd - e_cc)
+         good = good .and. off_good .and. back_good .and. again_good .and. start_good
       end if
       call state%release()
    end subroutine run_over_ranks

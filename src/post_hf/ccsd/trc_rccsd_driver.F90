@@ -754,8 +754,22 @@ contains
       if (.not. keep) then
          call state%amps%init(state%ints%no, state%ints%nv)
          if (state%amps%status%has_error()) call refuse(state%result, state%amps%status%get_message())
+      else
+         call restore_start_t2(state)
       end if
    end subroutine follower_amps
+
+   subroutine restore_start_t2(state)
+      !! The caller's own starting t2 goes back on the device when a store-fed (T) took it off (`amps%unmap_t2`): the iterations
+      !! read it there. A refusal (it does not fit) is in `state%result`; a no-op when it is mapped
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      character(len=MESSAGE_LEN) :: why
+      logical :: ok
+
+      call state%amps%map_t2(ok, why)
+      if (.not. ok) call refuse(state%result, trim(why))
+   end subroutine restore_start_t2
 
    subroutine share_outcome(comm, rank, state, use_start)
       !! Collective. Rank 0's `state%result` and amplitudes to every rank (module header, RANKS), and every rank's
@@ -1116,6 +1130,8 @@ contains
             call global_logger%info("  rccsd: the starting t2 is not symmetric under (i,a) <-> (j,b); the ladder "// &
                                     "takes its general path")
          end if
+         call restore_start_t2(state)
+         if (state%result%refused) return
          call state%amps%push()
       else
          call state%amps%init(no, nv)

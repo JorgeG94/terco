@@ -9,10 +9,18 @@ module check_rccsd_triples_ijk_store_suite
    !!     V blocks are products of the factors, summed in another order than the dense block's); the staged arrays are
    !!     sized for the blocks the loop really has (nstage = nblock); the plan bytes against the SUM of the allocated sizes of
    !!     the scratch's arrays; the store reads: every slice built by a GEMM reads its orbital's t2 run, every copy build reads
-   !!     none (counted), and the bytes read are exactly those
+   !!     none (counted), and the bytes read are exactly those plus the four sets of pair blocks of every block triple, written
+   !!     down from the block sizes alone (`pair_bytes`)
    !!   2 `rccsd_triples_finish` with the route, over this one rank, against the resident finish; the resident route on
-   !!     amplitudes without t2 is refused; after the route oooo, ooov, oovv and ovov are off the device (`unmap_oo`), a resident
-   !!     routine run on that state is refused naming `map_oo`, a resident finish maps them again and gives the same E(T)
+   !!     amplitudes without t2 is refused; after the route t2, oooo, ooov, oovv and ovov are off the device (`unmap_t2`,
+   !!     `unmap_oo`), a resident routine run on that state is refused naming `map_t2`, a resident finish maps them again
+   !!     and gives the same E(T)
+   !!   3 the residency across the routines on the state case 2 leaves: the three resident routines refuse naming `map_t2`
+   !!     (then `map_oo` once t2 is back), push and pull leave an unmapped t2 alone, a resident finish maps both back and
+   !!     the store-fed one takes them off again, the host reference leaves them, a second solve from the state's own
+   !!     amplitudes maps t2 back first and reaches the same E_CCSD, one that starts from MP2 makes new amplitudes, and
+   !!     `release` leaves nothing allocated. The host build's unmap and map are inert: the flags, the refusals and the order
+   !!     of the calls are what this proves
    !!
    use pic_types, only: dp, int64
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
@@ -26,7 +34,8 @@ module check_rccsd_triples_ijk_store_suite
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_IJK
    use trc_rccsd_triples_ijk, only: trc_rccsd_triples_ijk_scratch_t, rccsd_triples_ijk_run_scratch, &
                                     rccsd_triples_ijk_plan_bytes, rccsd_triples_ijk_run
-   use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
+   use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
+   use trc_rccsd_triples_vtile, only: rccsd_triples_vtile_run, trc_rccsd_triples_vtile_stats_t
    use trc_rccsd_t2store, only: trc_rccsd_t2store_t, rccsd_t2store_open, rccsd_t2store_close, rccsd_t2store_fill_from_whole
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: NMOL, MOL_LABEL, MOL_NFROZEN, load_molecule, run_scf
@@ -34,9 +43,10 @@ module check_rccsd_triples_ijk_store_suite
    private
    public :: collect_check_rccsd_triples_ijk_store, close_comm
 
-   integer, parameter :: NCASE = 2
+   integer, parameter :: NCASE = 3
    real(dp), parameter :: TOL_IJK_TILE = 1.0e-16_dp   !! E(T) for another route or tile, as check_rccsd_triples
    real(dp), parameter :: TOL_IJK_TRIPLE = 1.0e-17_dp !! the energy of one triple, as check_rccsd_triples
+   real(dp), parameter :: TOL_RESTART = 1.0e-12_dp    !! E_CCSD of a solve started from the converged amplitudes, against the first (a few 1e-13)
 
    logical :: computed = .false.
    logical :: comm_ready = .false.
@@ -51,8 +61,10 @@ contains
       testsuite = [ &
                   new_unittest("water: store-fed route equals the resident one, t2 and (ov|ov) poisoned", w1), &
                   new_unittest("water: finish with the route, resident route refuses missing t2", w2), &
+                  new_unittest("water: t2 and the integral blocks leave and re-enter the device, solves and releases balance", w3), &
                   new_unittest("h2o2: store-fed route equals the resident one, t2 and (ov|ov) poisoned", h1), &
-                  new_unittest("h2o2: finish with the route, resident route refuses missing t2", h2) &
+                  new_unittest("h2o2: finish with the route, resident route refuses missing t2", h2), &
+                  new_unittest("h2o2: t2 and the integral blocks leave and re-enter the device, solves and releases balance", h3) &
                   ]
    end subroutine collect_check_rccsd_triples_ijk_store
 
@@ -64,6 +76,14 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, 2, 1)
    end subroutine w2
+   subroutine w3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 1)
+   end subroutine w3
+   subroutine h3(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, 3, 2)
+   end subroutine h3
    subroutine h1(error)
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, 1, 2)
@@ -216,6 +236,7 @@ contains
          trim(state%result%message)
       call route_case(im, state)
       call finish_case(im, state)
+      call residency_case(im, bas, aux, pl, res, opts, la, state)
       call state%release()
       call la%release()
       call pl%release()
@@ -379,17 +400,19 @@ contains
       ! the store-fed (T) took oooo, ooov, oovv and ovov off the device before it planned its scratch (`unmap_oo`): a resident
       ! routine run directly on that state is refused cleanly, naming it; `rccsd_triples_finish` with a resident route maps
       ! them again and gives the energy of the first resident run; the store-fed run again is unchanged
-      unmapped = .not. state%ints%oo_mapped
+      unmapped = .not. state%ints%oo_mapped .and. .not. state%amps%t2_mapped
       call rccsd_triples_ijk_run(state%ints, state%amps, e_stale, st_stale, dopts)
-      refused = st_stale%has_error() .and. e_stale == 0.0_dp .and. index(st_stale%get_message(), "map_oo") > 0
+      refused = st_stale%has_error() .and. e_stale == 0.0_dp .and. index(st_stale%get_message(), "map_t2") > 0
       topts%device%store_fed = .false.
       state%result%has_triples = .false.
       call rccsd_triples_finish(state, status, topts)
-      remapped = state%ints%oo_mapped .and. .not. status%has_error() .and. abs(state%result%e_t - e_fin_res) < TOL_IJK_TILE
+      remapped = state%ints%oo_mapped .and. state%amps%t2_mapped .and. .not. status%has_error() .and. &
+                 abs(state%result%e_t - e_fin_res) < TOL_IJK_TILE
       topts%device%store_fed = .true.
       state%result%has_triples = .false.
       call rccsd_triples_finish(state, status, topts)
-      again = .not. status%has_error() .and. abs(state%result%e_t - e_fin) < TOL_IJK_TILE .and. .not. state%ints%oo_mapped
+      again = .not. status%has_error() .and. abs(state%result%e_t - e_fin) < TOL_IJK_TILE .and. .not. state%ints%oo_mapped .and. &
+              .not. state%amps%t2_mapped
       ok = abs(e_fin - e_fin_res) < TOL_IJK_TILE .and. state%result%t2_store_bytes == 8_int64*no*no*nv*nv .and. &
            st_res%has_error() .and. e_none == 0.0_dp .and. unmapped .and. refused .and. remapped .and. again
       call record(im, 2, ok, trim(MOL_LABEL(im))//": finish with the store-fed route |difference| "// &
@@ -399,6 +422,107 @@ contains
                   ", a resident finish maps them again: "//merge("yes", "no ", remapped)//", the store-fed again: "// &
                   merge("yes", "no ", again))
    end subroutine finish_case
+
+
+   subroutine residency_case(im, bas, aux, pl, res, opts, la, state)
+      !! Case 3: the residency of t2 (`amps%unmap_t2`, `map_t2`) and of the integral blocks across the (T) routines, on the
+      !! state the store-fed finish of case 2 left (t2, oooo, ooov, oovv and ovov off the device). On a host build the unmap and
+      !! map are inert: this proves the flags, the refusals and the order of the calls; the device build proves the mapping
+      integer, intent(in) :: im
+      type(trc_basis_t), intent(in) :: bas, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_scf_result_t), intent(in) :: res
+      type(trc_rccsd_options_t), intent(in) :: opts
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_rccsd_state_t), intent(inout) :: state
+
+      type(trc_rccsd_triples_options_t) :: topts
+      type(trc_rccsd_triples_dev_options_t) :: dopts
+      type(trc_rccsd_triples_vtile_stats_t) :: stats
+      type(error_t) :: status, st_ijk, st_abc, st_vt, st_oo
+      type(comm_t) :: comm
+      real(dp) :: e_store, e_res, e_ijk, e_abc, e_vt, e_oo, e_cc, v0, t2_sum
+      character(len=:), allocatable :: text
+      logical :: off, refused_t2, refused_oo, pushpull, remapped, again, second, plain, balanced, mapped
+
+      comm = ensure_comm()
+      topts%use_device = .true.
+      topts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      topts%comm = comm
+      topts%has_comm = .true.
+      ! the state after the last store-fed finish of case 2: t2 and the four blocks are off the device
+      e_store = state%result%e_t
+      off = .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped
+      ! the three resident routines called directly on it are refused, naming t2 first (the amplitudes are checked first)
+      call rccsd_triples_ijk_run(state%ints, state%amps, e_ijk, st_ijk, dopts)
+      call rccsd_triples_dev_run(state%ints, state%amps, e_abc, st_abc, dopts)
+      call rccsd_triples_vtile_run(state%ints, state%amps, e_vt, st_vt, dopts, stats)
+      refused_t2 = st_ijk%has_error() .and. st_abc%has_error() .and. st_vt%has_error() .and. e_ijk == 0.0_dp .and. &
+                   e_abc == 0.0_dp .and. e_vt == 0.0_dp .and. index(st_ijk%get_message(), "map_t2") > 0 .and. &
+                   index(st_abc%get_message(), "map_t2") > 0 .and. index(st_vt%get_message(), "map_t2") > 0
+      ! with t2 back on the device the integral blocks are what is missing
+      call state%amps%map_t2(mapped)
+      call rccsd_triples_ijk_run(state%ints, state%amps, e_oo, st_oo, dopts)
+      refused_oo = mapped .and. state%amps%t2_mapped .and. st_oo%has_error() .and. e_oo == 0.0_dp .and. &
+                   index(st_oo%get_message(), "map_oo") > 0 .and. index(st_oo%get_message(), "map_t2") == 0
+      call state%amps%unmap_t2()
+      ! push and pull leave an unmapped t2 alone: the host copy is the truth (a device `update` of an absent array is a
+      ! run-time error there, which only the device build can show)
+      v0 = state%amps%t2(1, 1, 1, 1)
+      t2_sum = sum(state%amps%t2)
+      state%amps%t2(1, 1, 1, 1) = v0 + 1.0_dp
+      call state%amps%push()
+      call state%amps%pull()
+      pushpull = .not. state%amps%t2_mapped .and. state%amps%t2(1, 1, 1, 1) == v0 + 1.0_dp
+      state%amps%t2(1, 1, 1, 1) = v0
+      pushpull = pushpull .and. sum(state%amps%t2) == t2_sum
+      ! a resident finish maps both back (agreed over the ranks) and gives the energy of the resident route
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      e_res = state%result%e_t
+      remapped = .not. status%has_error() .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
+                 abs(e_res - e_store) < TOL_IJK_TILE
+      ! the store-fed one again takes both off
+      topts%device%store_fed = .true.
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      again = .not. status%has_error() .and. .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped .and. &
+              abs(state%result%e_t - e_store) < TOL_IJK_TILE
+      ! the host reference needs neither on the device and leaves them where they are
+      topts%device%store_fed = .false.
+      topts%use_device = .false.
+      state%result%has_triples = .false.
+      call rccsd_triples_finish(state, status, topts)
+      plain = .not. status%has_error() .and. .not. state%amps%t2_mapped .and. .not. state%ints%oo_mapped .and. &
+              abs(state%result%e_t - e_store) < 1.0e-9_dp
+      ! a second solve on the state from its own amplitudes maps t2 back first and reaches the same energy; so does one that
+      ! starts from MP2 (it makes new amplitudes)
+      e_cc = state%result%e_ccsd
+      state%use_start = .true.
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      second = .not. state%result%refused .and. state%result%converged .and. state%amps%t2_mapped .and. &
+               state%ints%oo_mapped .and. abs(state%result%e_ccsd - e_cc) < TOL_RESTART
+      topts%use_device = .true.
+      topts%device%store_fed = .true.
+      call rccsd_triples_finish(state, status, topts)
+      balanced = .not. status%has_error() .and. .not. state%amps%t2_mapped
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      balanced = balanced .and. .not. state%result%refused .and. state%amps%t2_mapped .and. state%ints%oo_mapped .and. &
+                 abs(state%result%e_ccsd - e_cc) < TOL_RESTART
+      ! `release` after each sequence: the flags are reset and nothing is allocated
+      topts%device%store_fed = .true.
+      call rccsd_triples_finish(state, status, topts)
+      call state%release()
+      balanced = balanced .and. .not. allocated(state%amps%t2) .and. state%amps%t2_mapped .and. state%ints%oo_mapped
+      call record(im, 3, off .and. refused_t2 .and. refused_oo .and. pushpull .and. remapped .and. again .and. plain .and. &
+                  second .and. balanced, trim(MOL_LABEL(im))//": after the store-fed (T) t2 and the blocks are off the "// &
+                  "device: "//merge("yes", "no ", off)//"; the three resident routines refuse naming map_t2: "// &
+                  merge("yes", "no ", refused_t2)//", then map_oo: "//merge("yes", "no ", refused_oo)//"; push and pull leave "// &
+                  "an unmapped t2 alone: "//merge("yes", "no ", pushpull)//"; a resident finish maps both back, same E(T): "// &
+                  merge("yes", "no ", remapped)//"; the store-fed one again: "//merge("yes", "no ", again)//"; the host "// &
+                  "reference leaves them: "//merge("yes", "no ", plain)//"; a second solve from the amplitudes maps t2 back, "// &
+                  "same E_CCSD: "//merge("yes", "no ", second)//"; release balances: "//merge("yes", "no ", balanced))
+   end subroutine residency_case
 
 end module check_rccsd_triples_ijk_store_suite
 

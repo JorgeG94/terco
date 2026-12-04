@@ -128,9 +128,18 @@
 ! equality at no = 1, diagonal on, 2 parts). Pairs, not triples, because a tile is a run of k at one (i,j) and so never
 ! spans two owners. The deal does NOT shrink the slice work: pairs of equal j go round-robin, so every part reads
 ! nearly every slice and builds about the slices of the one-part run (model, no 36, 18 slots, blocks of 4: 729 builds
-! for one part, 729 for each part of 2 and of 4). That is accepted: slice building is a small share of (T) (0.3 s of
-! 184 s at that size, 0.03 s of 3.4 s with every slice cached); smaller cases build fewer (h2o2 test, 4 slots: 94 builds
-! for one part, at most 50 for a part of 2); a block-aware deal is the lever if it ever matters. A
+! for one part, 729 for each part of 2 and of 4). At those sizes slice building is a small share of (T) (0.3 s of 184 s at no 36
+! with 18 slots and blocks of 4; 0.03 s of 3.4 s with every slice cached; h2o2 test, 4 slots: 94 builds for one part, at most
+! 50 for a part of 2). It is NOT small where the cache holds few slots. A block of 1 (4 slots) builds, for nearly every
+! triple, the slice A2'(k) by GEMM (a copy of the other layout needs both cached), 2 nv^3 naux flops against the 12 nv^3
+! (nv + no) of the triple's products. Cache simulation of the planner's slot counts over 64 ranks, worst rank, GEMM builds
+! (slice GEMM flops as a share of the products'; bytes read from the store per rank, orbital runs of t2 included):
+!   no 130, nv 858, naux 4431 (heme-CO), 80 GB device with b_vv, b_ov and b_oo mapped: 4 slots, B = 1: 5,923 (76%; 4.7 TB);
+!     141 GB device: 12 slots, B = 3: 6,014 (77%; 5.0 TB); 32 slots: 4,499 (58%); 64 slots: 2,092 (27%)
+!   no 120, nv 720, naux 3360, 40 GB: 4 slots, B = 1: 4,674 (68%; 2.4 TB); 80 GB: 12 slots, B = 3: 4,741 (69%; 2.6 TB)
+! The slot count is bound by the Q tile (24 nv^3 bytes per triple, 15 GB at nv 858) and by a slice (8 nv^2 (nv + no), 5.8 GB):
+! taking t2 off the device decides whether the plan fits at all, not the share; 64 slots would need 370 GB. A block-aware
+! deal of the pairs (every rank reads nearly every slice) or a smaller slice is the lever. A
 ! block triple with no owned triple is skipped before its slices are built. A part computes only its triples, leaves 0
 ! at the others' canonical positions of `triple_energies` and sums its own in canonical order, so the per-triple
 ! vectors of all parts add to the one-part run's (tested, to round-off of the gemm width) and their E(T) add to its
@@ -146,8 +155,8 @@
 ! naux = 705, S = 40, T = 4: 484 MB + 6401 MB + 1787 MB + 7 MB + 3 MB + 1.5 MB = 8685 MB (logged as the device scratch).
 !
 ! STORE-FED ROUTE (`opts%store_fed`, with the open amplitude store of trc_rccsd_t2store passed to the run; internal). None
-! of tvb, tvb2, oooo, ooov, oovv and ovov is read on the device (`amps%t2` is mapped but unread): what the triples need is
-! read per block from the node's host copy of t2, the host copy of ooov and the factors. Three things used them:
+! of tvb, tvb2, `amps%t2`, oooo, ooov, oovv and ovov is read on the device: what the triples need is read per block from
+! the node's host copy of t2, the host copy of ooov and the factors. Three things used them:
 !   - B'. tvb(f,w,a,b) = t2(b,a,w,f) (rows nv + m: -ooov(a,m,b,w)) and tvb2(f,w,a,b) = tvb(f,w,b,a) = t2(a,b,w,f) are, in
 !     their t2 rows, the TRANSPOSE (w,f) -> (f,w) of the pair block t2(o3,o2,:,:) that the store holds contiguous, with
 !     (o3,o2) = (b,a) for tvb and (a,b) for tvb2. For a block triple (IB,JB,KB), cut to `nstage` orbitals, the six arrays the
@@ -157,8 +166,8 @@
 !     store into one host array, and the ooov rows the six arrays append from the HOST copy of ooov (`stage_ooov`: B^2 no nv
 !     doubles per array), sends both to the device (`update device`, the pair's own na x nb column blocks only) and
 !     `kernel_build_sb` builds the six there. So none of oooo, ooov, oovv, ovov is read on the device:
-!     `rccsd_triples_finish` takes them off it (`ints%unmap_oo`) before the scratch is planned and puts them back for a
-!     resident routine (`map_oo`).
+!     `rccsd_triples_finish` takes them off it (`ints%unmap_oo`), and t2 with them (`amps%unmap_t2`), before the scratch is
+!     planned and puts them back for a resident routine (`map_oo`, `map_t2`).
 !     `nstage` (so the block size of the loop, min(that of the slice cache, nstage)) is the largest B with the staged pair
 !     blocks, B' arrays and ooov rows, 8 B^2 (4 nv^2 + 6 (nv + no) nv + 6 no nv) bytes, within `stage_bytes` (2 GiB by default).
 !   - the t2 columns of a slice, A'((x,y), nv+m) = t2(m,o,y,x): the pairs (m,o) of one o are consecutive columns of the
@@ -268,7 +277,7 @@ module trc_rccsd_triples_ijk
       !! per triple of the tile: for U1..U3 the array that holds it, then 1 (0 for a skipped i = j = k triple), 4 x ncap
       logical :: diagonal = .false.      !! compute the i = j = k triples (`diagonal_triples`)
       logical :: fed = .false.
-      !! STORE-FED route (module header): no tvb or tvb2, and none of `amps%t2`, `ints%oooo`, `ooov`, `oovv`, `ovov` is read
+      !! STORE-FED route (module header): no tvb or tvb2, and none of `amps%t2`, `ints%oooo`, `ooov`, `oovv`, `ovov` on the device
       integer :: nstage = 0              !! store-fed: orbitals per block of staged B' (the loop's blocks are cut to it)
       integer :: sfirst(2, NSTAGED) = 0  !! store-fed: first row and column orbital of each staged array, this block triple
       integer :: snum(2, NSTAGED) = 0    !! store-fed: their counts
@@ -618,6 +627,9 @@ contains
 
       e_t = 0.0_dp
       if (present(opts)) o = opts
+      if (.not. o%store_fed) then
+         if (.not. amps%t2_check("trc_rccsd_triples_ijk", status)) return
+      end if
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -659,6 +671,9 @@ contains
       logical :: cached
 
       e_t = 0.0_dp
+      if (.not. ts%fed) then
+         if (.not. amps%t2_check("trc_rccsd_triples_ijk", status)) return
+      end if
       why = inputs_refusal(ints, amps, ts, store)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_ijk: "//why)
