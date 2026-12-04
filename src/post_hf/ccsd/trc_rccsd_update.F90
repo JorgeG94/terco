@@ -1478,6 +1478,7 @@ contains
       type(trc_rccsd_dslab_t) :: sh
       type(error_t) :: st
       integer :: no, nv, step, cur, nranks, rank, holder, stat
+      integer(int64) :: nvis
       logical :: place
 
       ok = .true.
@@ -1507,7 +1508,9 @@ contains
          holder = rccsd_layout_ring_holder(rank, nranks, step + 1)
          sh = this%ex%lay%dslab(holder)
          if (place .and. sh%ncol > 0) then
-            !$acc update self(this%vis(1:this%ex%lay%slab_elems(holder), cur))
+            ! the bound is a local: nvfortran 26.9 drops the passed-object descriptor of a type-bound call inside a data clause
+            nvis = this%ex%lay%slab_elems(holder)
+            !$acc update self(this%vis(1:nvis, cur))
             call place_slab(amps%t2, sh, this%vis(:, cur), no, nv)
          end if
       end do
