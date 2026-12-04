@@ -40,6 +40,10 @@ module trc_rccsd_t2store
    !!                                only for a send that was posted before its sender began receiving, so no cycle of
    !!                                waits exists. A message above `chunk` elements (default 2^30, one 32-bit MPI count)
    !!                                goes in pieces of that size on one tag (MPI keeps the order of a pair and tag).
+   !! slabs of the slab route's zig-zag layout (two runs per rank, `trc_rccsd_dslab_t`)  `fill_from_blocks`: the same exchange, the
+   !!                                runs of all ranks covering 1..v in any rank order. `pair_gap` then tests the pair symmetry
+   !!                                t2(i,j,a,b) = t2(j,i,b,a) in the window, each rank of a node reading its share of the pairs
+   !!                                (a (T) that has no whole t2 to test needs this: the halves of a pair are on different ranks)
    !! Both end with `sync` on every node. The window bytes are 8 o^2 v^2 per node, the receive buffer 8 o^2 v nb of the
    !! largest slab per receiving rank.
    !!
@@ -50,6 +54,7 @@ module trc_rccsd_t2store
    use pic_mpi_lib, only: comm_t, win_t, win_allocate_shared, allreduce, allgather, bcast, isend, recv, request_t, waitall, &
                           MPI_MAX
    use pic_strings, only: to_string
+   use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_vvstore, only: rccsd_vvstore_meminfo_available
    implicit none
    private
@@ -58,7 +63,8 @@ module trc_rccsd_t2store
    public :: rccsd_t2store_open, rccsd_t2store_sync, rccsd_t2store_close
    public :: rccsd_t2store_put_slab, rccsd_t2store_get_pair, rccsd_t2store_get_pairs, rccsd_t2store_get_panel
    public :: rccsd_t2store_get_panel_pairs, rccsd_t2store_get_orbital
-   public :: rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs
+   public :: rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_slabs, rccsd_t2store_fill_from_blocks
+   public :: rccsd_t2store_pair_gap
    public :: rccsd_t2store_elements, rccsd_t2store_dims_ok, rccsd_t2store_block, rccsd_t2store_route, rccsd_t2store_inbound
    public :: rccsd_t2store_node_bytes
 
@@ -646,6 +652,188 @@ contains
       if (nreq > 0) call waitall(reqs(1:nreq))
       call rccsd_t2store_sync(store)
    end subroutine rccsd_t2store_fill_from_slabs
+
+   subroutine rccsd_t2store_fill_from_blocks(store, comm, sl, slab, ok, reason, chunk)
+      !! `fill_from_slabs` for the slab route's own layout (trc_rccsd_layout): a rank owns TWO runs of columns f, the virtuals
+      !! `sl%first1` for `sl%count1` and `sl%first2` for `sl%count2`, and its slab holds them in that order (`slab(i, j, a, l)`,
+      !! l = 1..count1 then count1+1..ncol: the local order of `trc_rccsd_dslab_t`). Over ALL ranks the runs, the empty ones
+      !! apart, cover 1..v exactly once, in any rank order (the zig-zag gives rank r the blocks r and 2N-1-r). A run may be
+      !! empty (count 0); a rank may own nothing. The exchange is that of `fill_from_slabs`, one message per (slab, node)
+      !! holding both runs: each rank writes its runs into its node's window, sends the slab to one rank of every other node
+      !! (`rccsd_t2store_route`) and writes what it receives. Collective over `comm`, the communicator the store was opened
+      !! over. `ok` and `reason` are the same on every rank: false, with nothing written or sent, when the runs do not cover
+      !! 1..v or a receive buffer cannot be allocated. TEST HOOK: `chunk` the message piece in elements (default 2^30).
+      type(trc_rccsd_t2store_t), intent(inout) :: store
+      type(comm_t), intent(in) :: comm
+      type(trc_rccsd_dslab_t), intent(in) :: sl
+      real(dp), intent(in) :: slab(store%no, store%no, store%nv, sl%count1 + sl%count2)
+      logical, intent(out) :: ok
+      character(len=*), intent(out) :: reason
+      integer(int64), intent(in), optional :: chunk
+
+      integer, allocatable :: leaders(:), g1(:), h1(:), g2(:), h2(:), inbound(:), cover(:)
+      real(dp), allocatable :: staging(:)
+      type(request_t), allocatable :: reqs(:)
+      integer(int64) :: ch, nslab, nbuf, per
+      integer(int32) :: flag(1)
+      integer :: n, me, r, s, nin, nreq, stat, nodes, nchunk, dest, run, f, lo, cnt, k, f1, c1, f2, c2
+      logical :: wrote
+
+      f1 = sl%first1
+      c1 = sl%count1
+      f2 = sl%first2
+      c2 = sl%count2
+      ch = MSG_CHUNK
+      if (present(chunk)) ch = min(max(chunk, 1_int64), MSG_CHUNK)
+      n = comm%size()
+      me = comm%rank()
+      reason = ""
+      ! the communicator must be the one `open` was given: agreed before anything else is collective in a way that could hang
+      flag(1) = 0
+      if (.not. store%open_) flag(1) = 1
+      if (store%open_) then
+         if (store%run_size_ /= n .or. store%run_rank_ /= me) flag(1) = 1
+      end if
+      call allreduce(comm, flag, op=MPI_MAX)
+      if (flag(1) /= 0) then
+         ok = .false.
+         reason = "trc_rccsd_t2store: fill_from_blocks needs the communicator the store was opened over, on every rank"
+         return
+      end if
+      allocate (leaders(n), g1(n), h1(n), g2(n), h2(n), inbound(n))
+      call gather_ints(comm, store%leader_, leaders)
+      call gather_ints(comm, f1, g1)
+      call gather_ints(comm, c1, h1)
+      call gather_ints(comm, f2, g2)
+      call gather_ints(comm, c2, h2)
+      ! the runs tile 1..v exactly once: a difference array, the same answer on every rank from the same gathered numbers
+      allocate (cover(store%nv + 1))
+      cover = 0
+      ok = .true.
+      do r = 1, n
+         do k = 1, 2
+            lo = merge(g1(r), g2(r), k == 1)
+            cnt = merge(h1(r), h2(r), k == 1)
+            if (cnt < 0) ok = .false.
+            if (cnt <= 0) cycle
+            if (lo < 1 .or. lo + cnt - 1 > store%nv) then
+               ok = .false.
+               cycle
+            end if
+            cover(lo) = cover(lo) + 1
+            cover(lo + cnt) = cover(lo + cnt) - 1
+         end do
+      end do
+      run = 0
+      do f = 1, store%nv
+         run = run + cover(f)
+         if (run /= 1) ok = .false.
+      end do
+      if (.not. ok) then
+         reason = "trc_rccsd_t2store: the column runs of the ranks do not cover 1..v exactly once"
+         return
+      end if
+      ! the receive buffer: the largest slab routed to this rank, allocated before anything moves and agreed
+      call rccsd_t2store_inbound(leaders, me, nin, inbound)
+      nbuf = 0
+      per = int(store%no, int64)*int(store%no, int64)*int(store%nv, int64)
+      do s = 1, nin
+         nbuf = max(nbuf, per*int(h1(inbound(s) + 1) + h2(inbound(s) + 1), int64))
+      end do
+      nodes = count([(leaders(r) == r - 1, r=1, n)])
+      nchunk = 0
+      nslab = per*int(c1 + c2, int64)
+      if (nslab > 0) nchunk = int((nslab + ch - 1)/ch)
+      allocate (staging(nbuf), stat=stat)
+      if (stat == 0) allocate (reqs(max((nodes - 1)*nchunk, 1)), stat=stat)
+      flag(1) = merge(1_int32, 0_int32, stat /= 0)
+      call allreduce(comm, flag, op=MPI_MAX)
+      if (flag(1) /= 0) then
+         ok = .false.
+         reason = "trc_rccsd_t2store: a receive buffer of the slab exchange could not be allocated"
+         return
+      end if
+      ! this rank's own runs into its node's window, and the sends to every other node, all posted before any receive
+      if (c1 > 0) then
+         call rccsd_t2store_put_slab(store, f1, f1 + c1 - 1, slab, wrote)
+         ok = ok .and. wrote
+      end if
+      if (c2 > 0) then
+         call rccsd_t2store_put_slab(store, f2, f2 + c2 - 1, slab(1, 1, 1, c1 + 1), wrote)
+         ok = ok .and. wrote
+      end if
+      nreq = 0
+      do r = 1, n
+         if (leaders(r) /= r - 1) cycle
+         if (r - 1 == store%leader_ .or. nslab == 0) cycle
+         dest = rccsd_t2store_route(leaders, me, r - 1)
+         call rccsd_t2store_post(comm, nslab, slab, dest, ch, reqs, nreq)
+      end do
+      ! the slabs routed here, one at a time, ascending
+      do s = 1, nin
+         r = inbound(s)
+         nslab = per*int(h1(r + 1) + h2(r + 1), int64)
+         if (nslab == 0) cycle
+         call rccsd_t2store_take(comm, nslab, staging, r, ch)
+         if (h1(r + 1) > 0) then
+            call rccsd_t2store_put_slab(store, g1(r + 1), g1(r + 1) + h1(r + 1) - 1, staging, wrote)
+            ok = ok .and. wrote
+         end if
+         if (h2(r + 1) > 0) then
+            call rccsd_t2store_put_slab(store, g2(r + 1), g2(r + 1) + h2(r + 1) - 1, staging(per*h1(r + 1) + 1), wrote)
+            ok = ok .and. wrote
+         end if
+      end do
+      if (nreq > 0) call waitall(reqs(1:nreq))
+      call rccsd_t2store_sync(store)
+   end subroutine rccsd_t2store_fill_from_blocks
+
+   subroutine rccsd_t2store_pair_gap(store, gap, big, finite)
+      !! This rank's share of the pair-symmetry test of the amplitudes in the window: the largest |t2(i,j,a,b) - t2(j,i,b,a)|
+      !! (`gap`) and the largest |t2| (`big`) over the occupied pairs i <= j that fall to this rank (pairs dealt round-robin
+      !! over the node), and whether every element read was finite. The window is the node's whole t2, so the ranks of every
+      !! node together read all of it and a pair whose two halves a fill took from different ranks is compared too. Local, no
+      !! message: the caller reduces the three over the run communicator after the fill's `sync`. A store that is not open gives
+      !! (0, 0, false). Tiles of 32 x 32 keep the transposed side in cache.
+      type(trc_rccsd_t2store_t), intent(in) :: store
+      real(dp), intent(out) :: gap, big
+      logical, intent(out) :: finite
+
+      integer, parameter :: TILE = 32
+      integer :: o3, o2, nv, w0, f0, w, f, wend, fend, npair
+      real(dp) :: x, y
+
+      gap = 0.0_dp
+      big = 0.0_dp
+      finite = store%open_
+      if (.not. store%open_) return
+      nv = store%nv
+      npair = 0
+      do o2 = 1, store%no
+         do o3 = 1, o2
+            npair = npair + 1
+            if (mod(npair - 1, store%size_) /= store%rank_) cycle
+            do f0 = 1, nv, TILE
+               fend = min(f0 + TILE - 1, nv)
+               do w0 = 1, nv, TILE
+                  wend = min(w0 + TILE - 1, nv)
+                  do f = f0, fend
+                     do w = w0, wend
+                        x = store%p(w + nv*(f - 1), o3 + store%no*(o2 - 1))
+                        y = store%p(f + nv*(w - 1), o2 + store%no*(o3 - 1))
+                        if (.not. (abs(x) <= huge(1.0_dp) .and. abs(y) <= huge(1.0_dp))) then
+                           finite = .false.
+                        else
+                           gap = max(gap, abs(x - y))
+                           big = max(big, abs(x), abs(y))
+                        end if
+                     end do
+                  end do
+               end do
+            end do
+         end do
+      end do
+   end subroutine rccsd_t2store_pair_gap
 
    subroutine gather_ints(comm, mine, gathered)
       !! gathered(r+1) = `mine` of rank r, on every rank of `comm`
