@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["uccsd_ints"] -> gen_uccsd_ints
 # pyscf: 2.14.0
 # hash-scheme: case-ast-v1
-# hash: 6f036b16946b47a930d3f8338f7883535ca013e8a02d05c3b89f00545eac6e46
+# hash: eb3e0b0064008d06e4477f86adb714c8ff649b6c2ae22ed878fa156c8045e332
 # files: test/basis_sets/cc-pvdz-rifit.json test/basis_sets/cc-pvdz.json test/check_uccsd_ints.F90 test/check_uccsd_run.F90 test/ho2.xyz test/nh2.xyz test/o2.xyz test/rccsd_test_support.F90 test/uccsd_oracle.F90 test/uccsd_test_support.F90
 # ho2.xyz UHF 2S=1 cc-pvdz/cc-pvdz-rifit frozen 2 per spin: pyscf DF-UCCSD(T), <S^2> 0.759166, fixed-amplitude probes
 NOA 7

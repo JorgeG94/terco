@@ -105,7 +105,7 @@ contains
       type(trc_uccsd_ints_t), intent(in) :: ints
       real(dp), allocatable, intent(out) :: g(:, :, :, :), eps(:)
 
-      real(dp), allocatable :: bso(:, :, :), jmat(:, :)
+      real(dp), allocatable :: bso(:, :, :), jmat(:, :), b2(:, :), b2t(:, :)
       integer :: oa, ob, va, vb, no, n, np, p, q, r, s, sp, xs(2), k
       integer, allocatable :: spin_of(:), spatial(:)
 
@@ -150,9 +150,17 @@ contains
             end do
          end do
       end do
-      allocate (jmat(n*n, n*n))
-      jmat = matmul(reshape(bso, [n*n, np]), transpose(reshape(bso, [n*n, np])))
+      ! jmat = B B^T over the flattened (p,q) index, a column at a time: ifx 2025.0 put the whole-array
+      ! matmul(reshape(bso), transpose(reshape(bso))) temporaries on the stack and segfaulted at nh2's size.
+      allocate (b2(n*n, np), b2t(np, n*n))
+      b2 = reshape(bso, [n*n, np])
+      b2t = transpose(b2)
       deallocate (bso)
+      allocate (jmat(n*n, n*n))
+      do q = 1, n*n
+         jmat(:, q) = matmul(b2, b2t(:, q))
+      end do
+      deallocate (b2, b2t)
       allocate (g(n, n, n, n))
       ! <pq||rs> = (pr|qs) - (ps|qr), jmat((p,r),(q,s)) = (pr|qs)
       do s = 1, n
