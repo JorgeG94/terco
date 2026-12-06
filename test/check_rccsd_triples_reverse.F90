@@ -179,12 +179,18 @@ module check_rccsd_triples_reverse_suite
    !!     flush of the slot adjoints; the number of flushes is the number of slice builds, and there are as many as
    !!     there are builds
    !!   3 E(T) of the response is the energy of the forward pass of the same plan
-   !!   4 pyscf: E(T), the Lambda sources, the density and the g3 increments of three molecules (methane has degenerate
-   !!     pairs: the elements of those pairs are not computed by this pass and are counted)
-   !!   5 memory: a cap one byte below the least plan is refused by name and leaves nothing allocated; at the least
-   !!     plan the run succeeds; a budget below one triple is refused
-   !!   6 the int32 guard on every GEMM dimension, with sizes that are only counted, never allocated
-   !!   7 refusals
+   !!   4 pyscf: E(T), the Lambda sources, the density and the g3 increments of three molecules and of a methane split
+   !!     by 1e-7 to 1e-5 Eh, in full. Methane has exactly degenerate occupied and virtual pairs: the pairs below the
+   !!     threshold take their elements from the numerator form, on the device, and are counted
+   !!   5 the near-degenerate pairs: every pair forced to the numerator form (`all_direct`) equals the host reference and
+   !!     the invariance form; random problems with exactly and nearly degenerate orbitals equal the host reference,
+   !!     counts included; the direct elements do not depend on the tile, the slice cache, the block or the group of orbitals
+   !!   6 memory: a cap one byte below the least plan, with the arrays of the direct pairs, is refused by name and leaves
+   !!     nothing allocated; at the least plan the run succeeds; a budget below one triple or below one orbital's cubes
+   !!     is refused
+   !!   7 the int32 guard on every GEMM dimension and on the dot-product length of the direct pass, with sizes that are
+   !!     only counted, never allocated
+   !!   8 refusals
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -195,8 +201,10 @@ module check_rccsd_triples_reverse_suite
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run
-   use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, rccsd_triples_response_run
+   use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, trc_rccsd_triples_response_options_t, &
+                                          rccsd_triples_response_run
    use trc_rccsd_triples_reverse, only: trc_rccsd_triples_reverse_options_t, trc_rccsd_triples_reverse_scratch_t, &
+                                        trc_rccsd_triples_reverse_direct_plan_t, rccsd_triples_reverse_direct_plan, &
                                         rccsd_triples_reverse_run, rccsd_triples_reverse_run_scratch, &
                                         rccsd_triples_reverse_bytes, rccsd_triples_reverse_min_bytes, &
                                         rccsd_triples_reverse_gemm_limit, rccsd_triples_reverse_triple_bytes
@@ -205,9 +213,10 @@ module check_rccsd_triples_reverse_suite
    private
    public :: collect_check_rccsd_triples_reverse
 
-   integer, parameter :: NREF = 3
+   integer, parameter :: NREF = 4
    character(len=32), parameter :: REF_NAME(NREF) = [character(len=32) :: "ccsd_t_response_water_sto3g.ref", &
-                                                      "ccsd_t_response_ch4_sto3g.ref", "ccsd_t_response_water_631g.ref"]
+                                                      "ccsd_t_response_ch4_sto3g.ref", "ccsd_t_response_water_631g.ref", &
+                                                      "ccsd_t_response_ch4d_sto3g.ref"]
    integer, parameter :: NFIELD = 12
    character(len=12), parameter :: FIELD(NFIELD) = [character(len=12) :: "E(T)", "t1bar", "t2bar", "b_oo_bar", "b_ov_bar", &
                                                     "b_vv_bar", "l1_source", "l2_source", "g3_ov", "gamma_oo", "gamma_vv", &
@@ -229,33 +238,40 @@ contains
                   new_unittest("tile size, slice cache and block size: same result, flushes counted", cache_independence), &
                   new_unittest("E(T) equals the forward pass's", energy_matches_forward), &
                   new_unittest("water STO-3G against pyscf", water_sto3g), &
-                  new_unittest("methane STO-3G against pyscf (degenerate pairs counted)", methane_sto3g), &
+                  new_unittest("methane STO-3G against pyscf, degenerate pairs in full", methane_sto3g), &
                   new_unittest("water 6-31G, frozen core, against pyscf", water_631g), &
+                  new_unittest("split methane STO-3G (gaps 1e-7 to 1e-5) against pyscf, in full", methane_split), &
+                  new_unittest("every pair forced to the numerator form: host reference, invariance form, pyscf", forced_direct), &
+                  new_unittest("degenerate and nearly degenerate random problems equal the host reference", degenerate_random), &
+                  new_unittest("direct elements: tile, slice cache, block and group independence", direct_independence), &
                   new_unittest("memory: named refusal, nothing allocated, runs at the least plan", memory_plan), &
+                  new_unittest("memory: the arrays of the direct pairs are planned and refused by name", memory_direct), &
                   new_unittest("int32 guard on every GEMM dimension", int32_guard), &
+                  new_unittest("int32 guard on the direct pass", int32_guard_direct), &
                   new_unittest("refusals", refusals) &
                   ]
    end subroutine collect_check_rccsd_triples_reverse
 
-   subroutine host_reference(ints, amps, resp)
+   subroutine host_reference(ints, amps, resp, opts)
       !! The host reference on the host copies of the problem
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_response_t), intent(out) :: resp
+      type(trc_rccsd_triples_response_options_t), intent(in), optional :: opts
 
       type(error_t) :: status
 
-      call rccsd_triples_response_run(ints, amps, resp, status)
+      call rccsd_triples_response_run(ints, amps, resp, status, opts)
       if (status%has_error()) error stop "check_rccsd_triples_reverse: host reference: "//status%get_message()
    end subroutine host_reference
 
-   subroutine device_run(ints, amps, resp, opts, rs_nslot, rs_nblock, rs_nflush, rs_ngathers)
+   subroutine device_run(ints, amps, resp, opts, rs_nslot, rs_nblock, rs_nflush, rs_ngathers, rs_group)
       !! The device pass with an explicit scratch, so the plan and the counters can be read
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_response_t), intent(out) :: resp
       type(trc_rccsd_triples_reverse_options_t), intent(in), optional :: opts
-      integer, intent(out), optional :: rs_nslot, rs_nblock
+      integer, intent(out), optional :: rs_nslot, rs_nblock, rs_group
       integer(int64), intent(out), optional :: rs_nflush, rs_ngathers
 
       type(trc_rccsd_triples_reverse_options_t) :: o
@@ -273,6 +289,7 @@ contains
       if (present(rs_nblock)) rs_nblock = rs%ts%nblock
       if (present(rs_nflush)) rs_nflush = rs%nflush
       if (present(rs_ngathers)) rs_ngathers = rs%ts%ngathers
+      if (present(rs_group)) rs_group = rs%dplan%group
       call rs%release()
       call la%release()
    end subroutine device_run
@@ -289,14 +306,10 @@ contains
       if (scale > 0.0_dp) d = d/scale
    end function rel_diff
 
-   function compare(dev, ref, skip_oo, skip_vv) result(d)
-      !! The fields of the two results; pairs of the occupied and virtual blocks of the density that are masked by
-      !! `skip_oo`, `skip_vv` (the pairs the device pass leaves out) are not compared
+   function compare(dev, ref) result(d)
+      !! The fields of the two results
       type(trc_rccsd_triples_response_t), intent(in) :: dev, ref
-      logical, intent(in), optional :: skip_oo(:, :), skip_vv(:, :)
       real(dp) :: d(NFIELD)
-
-      real(dp), allocatable :: go(:, :), gv(:, :), ro(:, :), rv(:, :)
 
       d(1) = abs(dev%e_t - ref%e_t)/max(abs(ref%e_t), tiny(1.0_dp))
       d(2) = rel_diff(reshape(dev%t1bar, [size(dev%t1bar)]), reshape(ref%t1bar, [size(ref%t1bar)]))
@@ -307,24 +320,8 @@ contains
       d(7) = rel_diff(reshape(dev%l1_source, [size(dev%l1_source)]), reshape(ref%l1_source, [size(ref%l1_source)]))
       d(8) = rel_diff(reshape(dev%l2_source, [size(dev%l2_source)]), reshape(ref%l2_source, [size(ref%l2_source)]))
       d(9) = rel_diff(reshape(dev%g3_ov, [size(dev%g3_ov)]), reshape(ref%g3_ov, [size(ref%g3_ov)]))
-      go = dev%gamma_oo
-      gv = dev%gamma_vv
-      ro = ref%gamma_oo
-      rv = ref%gamma_vv
-      if (present(skip_oo)) then
-         where (skip_oo)
-            go = 0.0_dp
-            ro = 0.0_dp
-         end where
-      end if
-      if (present(skip_vv)) then
-         where (skip_vv)
-            gv = 0.0_dp
-            rv = 0.0_dp
-         end where
-      end if
-      d(10) = rel_diff(reshape(go, [size(go)]), reshape(ro, [size(ro)]))
-      d(11) = rel_diff(reshape(gv, [size(gv)]), reshape(rv, [size(rv)]))
+      d(10) = rel_diff(reshape(dev%gamma_oo, [size(dev%gamma_oo)]), reshape(ref%gamma_oo, [size(ref%gamma_oo)]))
+      d(11) = rel_diff(reshape(dev%gamma_vv, [size(dev%gamma_vv)]), reshape(ref%gamma_vv, [size(ref%gamma_vv)]))
       d(12) = real(abs(dev%n_direct_oo - ref%n_direct_oo) + abs(dev%n_direct_vv - ref%n_direct_vv), dp)
    end function compare
 
@@ -437,57 +434,46 @@ contains
                  to_string(diff, "es9.2")//" relative (E(T) "//to_string(e_fwd, "es12.4")//")")
    end subroutine energy_matches_forward
 
-   function against_pyscf(name, expect_oo, expect_vv) result(msg)
-      !! The device response of a pyscf problem against pyscf's outputs; empty when every difference is within TOL_PYSCF.
-      !! The elements of the degenerate pairs are not computed by the device pass: they are left out of the comparison and
-      !! the count of such pairs must be the expected one
+   function against_pyscf(name, expect_oo, expect_vv, all_direct, tol) result(msg)
+      !! The device response of a pyscf problem against pyscf's outputs, in full (the pairs below the threshold, or every
+      !! pair with `all_direct`, take their elements from the numerator form); empty when every difference is within `tol`
+      !! (TOL_PYSCF by default) and the pairs below the threshold are the expected number
       character(len=*), intent(in) :: name
       integer, intent(in) :: expect_oo, expect_vv
+      logical, intent(in), optional :: all_direct
+      real(dp), intent(in), optional :: tol
       character(len=:), allocatable :: msg
 
       type(trc_rccsd_ints_t) :: ints
       type(trc_rccsd_amps_t) :: amps
       type(pyscf_expected_t) :: ex
       type(trc_rccsd_triples_response_t) :: dev
-      real(dp) :: d(8)
-      logical, allocatable :: skip_oo(:, :), skip_vv(:, :)
-      integer :: p, q, no, nv
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      real(dp) :: d(8), limit
 
+      limit = TOL_PYSCF
+      if (present(tol)) limit = tol
+      if (present(all_direct)) opts%all_direct = all_direct
       call read_problem(name, ints, amps, ex)
       call to_device(ints, amps)
-      call device_run(ints, amps, dev)
-      no = ints%no
-      nv = ints%nv
-      allocate (skip_oo(no, no), skip_vv(nv, nv))
-      skip_oo = .false.
-      skip_vv = .false.
-      do p = 1, no
-         do q = 1, no
-            if (p /= q .and. abs(ints%eps_o(p) - ints%eps_o(q)) < 1.0e-5_dp) skip_oo(p, q) = .true.
-         end do
-      end do
-      do p = 1, nv
-         do q = 1, nv
-            if (p /= q .and. abs(ints%eps_v(p) - ints%eps_v(q)) < 1.0e-5_dp) skip_vv(p, q) = .true.
-         end do
-      end do
+      call device_run(ints, amps, dev, opts)
       d(1) = abs(dev%e_t - ex%e_t)
       d(2) = maxval(abs(dev%l1_source - ex%l1))
       d(3) = maxval(abs(dev%l2_source - ex%l2))
-      d(4) = maxval(abs(merge(0.0_dp, dev%gamma_oo - ex%gamma_oo, skip_oo)))
-      d(5) = maxval(abs(merge(0.0_dp, dev%gamma_vv - ex%gamma_vv, skip_vv)))
+      d(4) = maxval(abs(dev%gamma_oo - ex%gamma_oo))
+      d(5) = maxval(abs(dev%gamma_vv - ex%gamma_vv))
       d(6) = maxval(abs(dev%g3_oo - ex%g3_oo))
       d(7) = maxval(abs(dev%g3_ov - ex%g3_ov))
       d(8) = maxval(abs(dev%g3_vv - ex%g3_vv))
       msg = ""
-      if (maxval(d) >= TOL_PYSCF) then
+      if (maxval(d) >= limit) then
          msg = name//": differences from pyscf: E(T) "//to_string(d(1), "es9.2")//" l1 "//to_string(d(2), "es9.2")//" l2 "// &
                to_string(d(3), "es9.2")//" gamma_oo "//to_string(d(4), "es9.2")//" gamma_vv "//to_string(d(5), "es9.2")// &
                " g3_oo "//to_string(d(6), "es9.2")//" g3_ov "//to_string(d(7), "es9.2")//" g3_vv "//to_string(d(8), "es9.2")
       end if
       if (dev%n_direct_oo /= expect_oo .or. dev%n_direct_vv /= expect_vv) then
-         msg = msg//" "//name//": pairs left out: oo "//to_string(dev%n_direct_oo)//" vv "//to_string(dev%n_direct_vv)// &
-               " (expected "//to_string(expect_oo)//" and "//to_string(expect_vv)//")"
+         msg = msg//" "//name//": pairs below the threshold: oo "//to_string(dev%n_direct_oo)//" vv "// &
+               to_string(dev%n_direct_vv)//" (expected "//to_string(expect_oo)//" and "//to_string(expect_vv)//")"
       end if
       if (maxval(abs(ex%gamma_oo)) < 1.0e-6_dp .or. maxval(abs(ex%l2)) < 1.0e-6_dp) msg = msg//" (reference is trivial)"
       call ints%release()
@@ -504,7 +490,8 @@ contains
    end subroutine water_sto3g
 
    subroutine methane_sto3g(error)
-      !! Three degenerate occupied and three degenerate virtual pairs: counted, their elements left out. Measured 5.3e-15
+      !! Three degenerate occupied and three degenerate virtual pairs (gaps of round-off size): their elements are the
+      !! numerator form's, compared with pyscf in full, within 1e-13 (the masked comparison it replaces gave 5.3e-15)
       type(error_type), allocatable, intent(out) :: error
       character(len=:), allocatable :: msg
 
@@ -520,6 +507,199 @@ contains
       msg = against_pyscf(trim(REF_NAME(3)), 0, 0)
       call check(error, len(msg) == 0, msg)
    end subroutine water_631g
+
+   subroutine methane_split(error)
+      !! Methane with the hydrogens moved by 1e-5 Angstrom: occupied gaps 7.9e-7, 3.4e-6 (and 4.2e-6 between the outer
+      !! two), virtual gaps 7.4e-6, 3.0e-6 and 1.04e-5 between the outer two. At the default threshold of 1e-5 that is
+      !! three occupied and two virtual pairs from the numerator form, the third virtual pair from the invariance form,
+      !! whose division by a gap of 1e-5 gives gamma_vv a difference of 1.4e-12 (the other fields 3e-15 or less), hence
+      !! the tolerance of 1e-11 here; with every pair forced (`forced_direct`) the difference is below 1e-13
+      type(error_type), allocatable, intent(out) :: error
+      character(len=:), allocatable :: msg
+
+      msg = against_pyscf(trim(REF_NAME(4)), 3, 2, tol=1.0e-11_dp)
+      call check(error, len(msg) == 0, msg)
+   end subroutine methane_split
+
+   subroutine forced_direct(error)
+      !! Every pair of the three pyscf problems and the split methane from the numerator form (`all_direct`) against
+      !! pyscf in full (the counts are of the pairs below the threshold), and on random problems against the host
+      !! reference with the same option and against the invariance form: the device's own default run, from which
+      !! `direct_vs_invariance` is also compared. Within TOL_HOST
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NO_OF(4) = [2, 3, 4, 5], NV_OF(4) = [4, 5, 6, 7]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_response_t) :: dev, inv, ref
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      type(trc_rccsd_triples_response_options_t) :: hopts
+      character(len=:), allocatable :: msg
+      integer(int64) :: seed
+      real(dp) :: worst(NFIELD), d(NFIELD), against_invariance, host_against_invariance
+      integer :: n
+
+      msg = ""
+      msg = msg//against_pyscf(trim(REF_NAME(1)), 0, 0, .true.)
+      msg = msg//against_pyscf(trim(REF_NAME(2)), 3, 3, .true.)
+      msg = msg//against_pyscf(trim(REF_NAME(3)), 0, 0, .true.)
+      msg = msg//against_pyscf(trim(REF_NAME(4)), 3, 2, .true.)
+      opts%all_direct = .true.
+      hopts%all_direct = .true.
+      worst = 0.0_dp
+      against_invariance = 0.0_dp
+      host_against_invariance = 0.0_dp
+      do n = 1, 4
+         seed = 777_int64 + n
+         call random_problem(NO_OF(n), NV_OF(n), 9, seed, ints, amps)
+         call host_reference(ints, amps, ref, hopts)
+         call to_device(ints, amps)
+         call device_run(ints, amps, dev, opts)
+         call device_run(ints, amps, inv)
+         d = compare(dev, ref)
+         worst = max(worst, d)
+         ! the numerator form against the invariance form, the elements themselves
+         against_invariance = max(against_invariance, maxval(abs(dev%gamma_oo - inv%gamma_oo)), &
+                                  maxval(abs(dev%gamma_vv - inv%gamma_vv)))
+         host_against_invariance = max(host_against_invariance, ref%direct_vs_invariance, dev%direct_vs_invariance)
+         call ints%release()
+         call amps%release()
+      end do
+      call check(error, len(msg) == 0 .and. maxval(worst) < TOL_HOST .and. against_invariance < 1.0e-11_dp .and. &
+                 host_against_invariance < 1.0e-11_dp, msg//" random, forced numerator form against the host reference: "// &
+                 worst_message(worst, "worst over no 2..5")//"; against the invariance form "// &
+                 to_string(against_invariance, "es9.2")//", reported "//to_string(host_against_invariance, "es9.2"))
+   end subroutine forced_direct
+
+   subroutine split_energies(ints)
+      !! Orbital energies with exactly and nearly degenerate pairs (no = 6, nv = 6): occupied (2,1) 2e-7 apart, (5,4)
+      !! equal, (6,5) 8e-6 and so (6,4) 8e-6: four pairs among the orbitals 1, 2, 4, 5, 6 (not 3); virtual (3,2) 5e-6
+      !! apart and (5,4) equal
+      type(trc_rccsd_ints_t), intent(inout) :: ints
+
+      ints%eps_o(2) = ints%eps_o(1) + 2.0e-7_dp
+      ints%eps_o(5) = ints%eps_o(4)
+      ints%eps_o(6) = ints%eps_o(5) + 8.0e-6_dp
+      ints%eps_v(3) = ints%eps_v(2) + 5.0e-6_dp
+      ints%eps_v(5) = ints%eps_v(4)
+   end subroutine split_energies
+
+   subroutine degenerate_random(error)
+      !! no = 6, nv = 6 with the orbital energies of `split_energies`: the default threshold (four occupied and two
+      !! virtual pairs counted), a threshold of 0.3 (many pairs, the nearest orbitals), and a threshold of 0 (none) equal the
+      !! host reference with the same option, counts included. Within TOL_HOST
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_response_t) :: dev, ref
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      type(trc_rccsd_triples_response_options_t) :: hopts
+      integer(int64) :: seed
+      integer, parameter :: NCASE = 3
+      real(dp), parameter :: THRESHOLD(NCASE) = [1.0e-5_dp, 0.3_dp, 0.0_dp]
+      real(dp) :: worst(NFIELD)
+      integer :: n, counted_oo, counted_vv
+      logical :: counts_ok
+
+      seed = 31415_int64
+      call random_problem(6, 6, 9, seed, ints, amps)
+      call split_energies(ints)
+      worst = 0.0_dp
+      counts_ok = .true.
+      counted_oo = 0
+      counted_vv = 0
+      call to_device(ints, amps)
+      do n = 1, NCASE
+         hopts%direct_threshold = THRESHOLD(n)
+         opts%direct_threshold = THRESHOLD(n)
+         call host_reference(ints, amps, ref, hopts)
+         call device_run(ints, amps, dev, opts)
+         worst = max(worst, compare(dev, ref))
+         if (n == 1) then
+            counted_oo = dev%n_direct_oo
+            counted_vv = dev%n_direct_vv
+            counts_ok = counts_ok .and. dev%n_direct_oo == 4 .and. dev%n_direct_vv == 2
+         end if
+         if (n == 3) counts_ok = counts_ok .and. dev%n_direct_oo == 0 .and. dev%n_direct_vv == 0
+      end do
+      call ints%release()
+      call amps%release()
+      call check(error, maxval(worst) < TOL_HOST .and. counts_ok, worst_message(worst, "thresholds 1e-5, 0.3, 0")// &
+                 "; at the default: occupied "//to_string(counted_oo)//" (expected 4), virtual "//to_string(counted_vv)// &
+                 " (expected 2)")
+   end subroutine degenerate_random
+
+   subroutine direct_independence(error)
+      !! The problem of `split_energies` with every pair taken from the numerator form (`all_direct`) and with the default
+      !! threshold: tiles of 1, 2, 3, 4 and 100 triples, slice caches of 4 to 12 (= 2 no) slots, orbitals in groups of
+      !! 1, 2, 3, 5 and by budgets that give 2 and all of them, against the host reference. Fewer than 2 no slots rebuild
+      !! slices in the occupied pass; a group below the orbitals involved runs pairs of groups. Within TOL_HOST
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: NCASE = 8
+      integer(int64), parameter :: TILE(NCASE) = [1_int64, 2_int64, 3_int64, 4_int64, 100_int64, 1_int64, 2_int64, 3_int64]
+      integer, parameter :: SLOTS(NCASE) = [4, 5, 8, 6, 12, 12, 7, 9]
+      integer, parameter :: GROUP_OF(NCASE) = [1, 2, 3, 5, 0, 1, 0, 0]
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_response_t) :: dev, ref_default, ref_all
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      type(trc_rccsd_triples_response_options_t) :: hopts
+      integer(int64) :: seed, slice, per_orbital
+      integer :: n, v, no, nv, nslot, group
+      real(dp) :: worst(NFIELD)
+      logical :: groups_ok, slots_ok
+
+      no = 6
+      nv = 6
+      seed = 27182_int64
+      call random_problem(no, nv, 9, seed, ints, amps)
+      call split_energies(ints)
+      call host_reference(ints, amps, ref_default)
+      hopts%all_direct = .true.
+      call host_reference(ints, amps, ref_all, hopts)
+      call to_device(ints, amps)
+      slice = 16_int64*nv*nv*(nv + no)
+      per_orbital = 16_int64*nv*nv*nv
+      worst = 0.0_dp
+      groups_ok = .true.
+      slots_ok = .true.
+      do v = 1, 2
+         opts%all_direct = v == 2
+         do n = 1, NCASE
+            opts%tile_triples = TILE(n)
+            opts%slice_bytes = SLOTS(n)*slice
+            opts%direct_group = GROUP_OF(n)
+            call device_run(ints, amps, dev, opts, rs_nslot=nslot, rs_group=group)
+            if (v == 1) then
+               worst = max(worst, compare(dev, ref_default))
+            else
+               worst = max(worst, compare(dev, ref_all))
+            end if
+            slots_ok = slots_ok .and. nslot == SLOTS(n)
+            if (GROUP_OF(n) > 0) groups_ok = groups_ok .and. group == min(GROUP_OF(n), merge(no, 5, v == 2))
+         end do
+      end do
+      ! budgets: two orbitals' cubes in each of two sets, then every orbital in one set
+      opts%tile_triples = 2
+      opts%slice_bytes = 12*slice
+      opts%direct_group = 0
+      opts%all_direct = .false.
+      opts%direct_budget_bytes = 4_int64*per_orbital
+      call device_run(ints, amps, dev, opts, rs_group=group)
+      worst = max(worst, compare(dev, ref_default))
+      groups_ok = groups_ok .and. group == 2
+      opts%direct_budget_bytes = 5_int64*per_orbital
+      call device_run(ints, amps, dev, opts, rs_group=group)
+      worst = max(worst, compare(dev, ref_default))
+      groups_ok = groups_ok .and. group == 5
+      call ints%release()
+      call amps%release()
+      call check(error, maxval(worst) < TOL_HOST .and. groups_ok .and. slots_ok, worst_message(worst, &
+                 "tile, slots, groups (default threshold and all pairs)")//"; planned groups as asked: "// &
+                 merge("yes", "no ", groups_ok)//", planned slots as asked: "//merge("yes", "no ", slots_ok))
+   end subroutine direct_independence
 
    subroutine memory_plan(error)
       !! A cap one byte below the least plan: refused by name, the result empty, no array of the scratch allocated, and
@@ -584,6 +764,86 @@ contains
                  "refused by name "//merge("yes", "no ", small_budget))
    end subroutine memory_plan
 
+   subroutine memory_direct(error)
+      !! The arrays of the direct pairs (pair lists, partial sums, the cube sets, the Gram matrix) are part of the plan:
+      !! with every pair forced and the orbitals in groups of one (two sets), a cap one byte below the least plan with them
+      !! is refused by name, the result is empty and nothing is mapped; at that plan the run equals the host reference.
+      !! Budgets that do not hold the cubes of one orbital (one set; two sets when the orbitals are cut) are refused by name
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints
+      type(trc_rccsd_amps_t) :: amps
+      type(trc_rccsd_triples_response_t) :: dev, ref
+      type(trc_rccsd_triples_response_options_t) :: hopts
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      type(trc_rccsd_triples_reverse_scratch_t) :: rs
+      type(trc_rccsd_triples_reverse_direct_plan_t) :: plan
+      type(error_t) :: status
+      integer(int64) :: seed, need, base, free0, free1, per_orbital
+      integer :: no, nv, naux
+      logical :: refused, named, clean, nothing_mapped, ran, counted, budget_one, budget_two, budget_ok
+      real(dp) :: d(NFIELD)
+
+      no = 5
+      nv = 6
+      naux = 8
+      seed = 1414_int64
+      call random_problem(no, nv, naux, seed, ints, amps)
+      hopts%all_direct = .true.
+      call host_reference(ints, amps, ref, hopts)
+      call to_device(ints, amps)
+      opts%all_direct = .true.
+      opts%tile_triples = 1
+      opts%slice_bytes = 1
+      opts%direct_group = 1
+      plan = rccsd_triples_reverse_direct_plan(no, nv, 1_int64, ints%eps_o, ints%eps_v, opts)
+      base = rccsd_triples_reverse_min_bytes(no, nv, naux)
+      need = rccsd_triples_reverse_min_bytes(no, nv, naux, plan%bytes)
+      counted = plan%npair_vv == nv*(nv - 1)/2 .and. plan%npair_oo == no*(no - 1)/2 .and. plan%norb == no .and. &
+                plan%nsets == 2 .and. plan%group == 1 .and. plan%bytes > 0 .and. need == base + plan%bytes
+      free0 = device_memory_free_bytes()
+      call device_memory_set_cap(need - 1)
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      refused = status%has_error()
+      named = index(status%get_message(), "device memory") > 0 .and. index(status%get_message(), "direct pairs") > 0
+      clean = .not. allocated(dev%t1bar) .and. .not. allocated(dev%b_vv_bar)
+      call rs%init(ints, opts)
+      nothing_mapped = rs%status%has_error() .and. .not. allocated(rs%abar) .and. .not. allocated(rs%xo) .and. &
+                       .not. allocated(rs%vpair) .and. .not. allocated(rs%gram) .and. rs%stamp == 0
+      call device_memory_set_cap(0_int64)
+      free1 = device_memory_free_bytes()
+      if (free0 > 0) nothing_mapped = nothing_mapped .and. abs(free0 - free1) < 64_int64*1024*1024
+      call device_memory_set_cap(need)
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      call device_memory_set_cap(0_int64)
+      ran = .not. status%has_error()
+      d = 1.0_dp
+      if (ran) d = compare(dev, ref)
+      ! budgets of the cubes: below one orbital's two sets, below the orbitals in one set when no group is asked for
+      per_orbital = 16_int64*nv*nv*nv
+      opts%direct_group = 0
+      opts%direct_budget_bytes = per_orbital
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      budget_one = status%has_error() .and. index(status%get_message(), "cubes of one orbital") > 0 .and. &
+                   .not. allocated(dev%t2bar)
+      opts%direct_budget_bytes = 2_int64*per_orbital - 1
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      budget_two = status%has_error() .and. index(status%get_message(), "cubes of one orbital") > 0
+      opts%direct_budget_bytes = 2_int64*per_orbital
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      budget_ok = .not. status%has_error()
+      call ints%release()
+      call amps%release()
+      call check(error, counted .and. refused .and. named .and. clean .and. nothing_mapped .and. ran .and. &
+                 maxval(d) < TOL_HOST .and. budget_one .and. budget_two .and. budget_ok, "plan counted "// &
+                 merge("yes", "no ", counted)//"; cap one byte below "//to_string(need)//" bytes: refused "// &
+                 merge("yes", "no ", refused)//", by name "//merge("yes", "no ", named)//", result empty "// &
+                 merge("yes", "no ", clean)//", nothing mapped "//merge("yes", "no ", nothing_mapped)//"; at the least "// &
+                 "plan: ran "//merge("yes", "no ", ran)//", difference "//to_string(maxval(d), "es9.2")// &
+                 "; budgets: below one orbital refused "//merge("yes", "no ", budget_one)//", below two "// &
+                 merge("yes", "no ", budget_two)//", two orbitals' cubes accepted "//merge("yes", "no ", budget_ok))
+   end subroutine memory_direct
+
    subroutine int32_guard(error)
       !! Sizes beyond 2^31 - 1 that are only counted: the plan and the guard are pure functions of the sizes, and `init`
       !! refuses a problem whose sizes say so before it looks at an array (a fake size on a small problem). The
@@ -633,6 +893,33 @@ contains
       call check(error, all(ok), "guard messages and plan arithmetic: "//m(2)//" | "//m(3)//" | "//m(4)//" | "//m(5))
    end subroutine int32_guard
 
+   subroutine int32_guard_direct(error)
+      !! The dot-product length of the occupied direct pass, nv^3, is the contraction of its Gram GEMM: counted from the
+      !! sizes only (no array of that size is made), nv = 1291 (2.15e9) is refused by name and nv = 1290 (2.1467e9) is
+      !! not; with no occupied pair near, the length does not matter. The bytes of the plan are 64-bit
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      type(trc_rccsd_triples_reverse_direct_plan_t) :: refused, accepted, unused
+      real(dp), allocatable :: eps_o(:), eps_v(:), eps_v2(:)
+      integer :: a
+
+      opts%direct_budget_bytes = 2_int64**60
+      allocate (eps_o(3), eps_v(1291), eps_v2(1290))
+      eps_o = [-2.0_dp, -2.0_dp + 1.0e-7_dp, -1.0_dp]
+      do a = 1, 1291
+         eps_v(a) = 0.5_dp + 1.0e-3_dp*real(a, dp)
+      end do
+      eps_v2 = eps_v(1:1290)
+      refused = rccsd_triples_reverse_direct_plan(3, 1291, 1_int64, eps_o, eps_v, opts)
+      accepted = rccsd_triples_reverse_direct_plan(3, 1290, 1_int64, eps_o, eps_v2, opts)
+      ! the same sizes with no occupied pair below the threshold: nothing to refuse
+      unused = rccsd_triples_reverse_direct_plan(3, 1291, 1_int64, [-3.0_dp, -2.0_dp, -1.0_dp], eps_v, opts)
+      call check(error, index(refused%why, "nv^3") > 0 .and. index(refused%why, "2^31") > 0 .and. len(accepted%why) == 0 .and. &
+                 accepted%bytes > 2_int64**33 .and. len(unused%why) == 0 .and. unused%norb == 0, &
+                 "nv 1291: '"//refused%why//"'; nv 1290 accepted with "//to_string(accepted%bytes)//" bytes")
+   end subroutine int32_guard_direct
+
    subroutine refusals(error)
       type(error_type), allocatable, intent(out) :: error
 
@@ -644,7 +931,7 @@ contains
       type(trc_linalg_t) :: la
       type(error_t) :: status
       integer(int64) :: seed
-      logical :: ok(6)
+      logical :: ok(8)
 
       seed = 99_int64
       call random_problem(3, 4, 6, seed, ints, amps)
@@ -662,6 +949,14 @@ contains
       call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
       ok(4) = status%has_error()
       opts%tile_triples = 0
+      opts%direct_group = -1
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      ok(7) = status%has_error()
+      opts%direct_group = 0
+      opts%direct_budget_bytes = -1
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      ok(8) = status%has_error()
+      opts%direct_budget_bytes = 0
       ! a scratch planned for these integrals, run against the integrals of another size
       call la%init(1)
       call rs%init(ints, opts)
@@ -677,7 +972,7 @@ contains
       call amps%release()
       call wrong%release()
       call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative threshold, a negative "// &
-                 "tile, a scratch against other sizes, a non-finite factor")
+                 "tile, a negative group or direct budget, a scratch against other sizes, a non-finite factor")
    end subroutine refusals
 
 end module check_rccsd_triples_reverse_suite

@@ -3,12 +3,16 @@ program time_rccsd_triples_reverse
    !! (rccsd_triples_ijk_run) on a random problem of the given size, and the GEMM rates of the reverse products.
    !! Not a ctest: it asserts nothing and is built as `time_rccsd_triples_reverse`.
    !!
-   !!   time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1]
+   !!   time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1] [ndeg_o=0] [ndeg_v=0]
    !!
    !! The factors are random with the symmetries of real integrals and the amplitudes small, so the sizes of every array
    !! and the work are those of a real (T) with that no, nv and naux; the numbers are not chemistry. The default tile and
    !! the slice cache (0: sized from the free device memory) are the energy's own sizing. Both passes log their own summary
    !! (verbose), the response with its Abar and Bbar GEMM rates next to the forward ones; the last line is the ratio.
+   !! With ndeg_o or ndeg_v above 1 the response is run once more with that many occupied and virtual orbitals pushed
+   !! to within 1e-7 Eh of each other (ndeg (ndeg - 1)/2 pairs of each, all below the default threshold of 1e-5), so the
+   !! direct pairs of the density are computed; its time is reported next to the one without them, and the log of that
+   !! run gives the seconds of the virtual pairs (in the main pass) and of the occupied pass.
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use pic_logger, only: global_logger
@@ -30,8 +34,8 @@ program time_rccsd_triples_reverse
    type(error_t) :: status
    character(len=64) :: arg
    integer(int64) :: seed
-   integer :: no, nv, naux, reps, r
-   real(dp) :: e_fwd, t_fwd, t_rev, t_fwd_best, t_rev_best
+   integer :: no, nv, naux, reps, r, ndeg_o, ndeg_v
+   real(dp) :: e_fwd, t_fwd, t_rev, t_fwd_best, t_rev_best, t_deg_best
 
    if (command_argument_count() < 3) then
       call global_logger%error("usage: time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1]")
@@ -59,6 +63,16 @@ program time_rccsd_triples_reverse
       call get_command_argument(6, arg)
       read (arg, *) reps
    end if
+   ndeg_o = 0
+   ndeg_v = 0
+   if (command_argument_count() >= 7) then
+      call get_command_argument(7, arg)
+      read (arg, *) ndeg_o
+   end if
+   if (command_argument_count() >= 8) then
+      call get_command_argument(8, arg)
+      read (arg, *) ndeg_v
+   end if
    fopts%verbose = .true.
    ropts%verbose = .true.
    seed = 12345_int64
@@ -79,6 +93,25 @@ program time_rccsd_triples_reverse
                            to_string(e_fwd, "f16.10")//", response pass "//to_string(resp%e_t, "f16.10")//"; best of "// &
                            to_string(reps)//": energy "//to_string(t_fwd_best, "f9.3")//" s, response "// &
                            to_string(t_rev_best, "f9.3")//" s, ratio "//to_string(t_rev_best/t_fwd_best, "f6.2"))
+   if (ndeg_o > 1 .or. ndeg_v > 1) then
+      do r = 1, min(ndeg_o, no)
+         ints%eps_o(r) = ints%eps_o(1) + 1.0e-7_dp*real(r - 1, dp)
+      end do
+      do r = 1, min(ndeg_v, nv)
+         ints%eps_v(r) = ints%eps_v(1) + 1.0e-7_dp*real(r - 1, dp)
+      end do
+      !$acc update device(ints%eps_o, ints%eps_v)
+      t_deg_best = huge(1.0_dp)
+      do r = 1, reps
+         call rccsd_triples_reverse_run(ints, amps, resp, status, ropts, seconds=t_rev)
+         if (status%has_error()) error stop "response with direct pairs: "//status%get_message()
+         t_deg_best = min(t_deg_best, t_rev)
+      end do
+      call global_logger%info("with "//to_string(resp%n_direct_oo)//" occupied and "//to_string(resp%n_direct_vv)// &
+                              " virtual pairs from the numerator form: response "//to_string(t_deg_best, "f9.3")// &
+                              " s against "//to_string(t_rev_best, "f9.3")//" s without, ratio "// &
+                              to_string(t_deg_best/t_rev_best, "f6.2")//", energy pass "//to_string(t_fwd_best, "f9.3")//" s")
+   end if
    call ints%release()
    call amps%release()
 
