@@ -24,4 +24,5 @@ target_sources(
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
           trc_rccsd_triples.F90       # RI-CCSD(T): the (T) correction, host reference (Rendell-Lee-Komornicki)
           trc_rccsd_triples_response.F90  # RI-CCSD(T): the (T) response (adjoints, Lambda sources, g3, density), host reference
+          trc_rccsd_triples_reverse.F90   # RI-CCSD(T): the (T) response on the device, one reverse pass over the occupied-driven (T)
 )

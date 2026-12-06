@@ -752,3 +752,8 @@ unset(_wd)
 # factors are in the references.
 terco_add_check(check_rccsd_triples_response check_rccsd_triples_response.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_rccsd_triples_response PRIVATE test-drive::test-drive)
+# The device reverse pass of the (T) response (src/post_hf/ccsd/trc_rccsd_triples_reverse.F90) against the host reference
+# above, on random problems (tile, slice cache and block size, eviction and flush of the slot adjoints), against pyscf's
+# (T) terms, and its memory plan, refusals and int32 guard. The host build runs the same kernels on the host.
+terco_add_check(check_rccsd_triples_reverse check_rccsd_triples_reverse.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive)
