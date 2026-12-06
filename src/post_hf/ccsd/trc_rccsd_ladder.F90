@@ -296,6 +296,8 @@ module trc_rccsd_ladder
       integer :: virtual_batch = 0         !! virtuals per pass of the dressing
       integer(int64) :: budget_bytes = 0   !! bytes per working set (the form's, the dressing's); 0 means 512 MiB, 2.5 GiB
                                            !! for the half form's C + W2
+      integer(int64) :: reserve_bytes = 0  !! bytes the caller allocates on the device after `init`: AUTO chooses the form
+                                           !! from the free device memory less this (the Lambda's dressed factor bt)
    end type trc_rccsd_ladder_options_t
 
    type :: trc_rccsd_ladder_t
@@ -461,7 +463,7 @@ contains
 
       type(trc_rccsd_ladder_options_t) :: opts
       integer :: no, nv, naux
-      integer(int64) :: budget, half_budget, half_item, no2, nv2, direct_bytes
+      integer(int64) :: budget, half_budget, half_item, no2, nv2, direct_bytes, free_bytes
 
       call this%release()
       call this%status%clear()
@@ -472,7 +474,8 @@ contains
       opts = trc_rccsd_ladder_options_t()
       if (present(options)) opts = options
       if (opts%form < RCCSD_LADDER_AUTO .or. opts%form > RCCSD_LADDER_HALF .or. opts%cd_batch < 0 .or. &
-          opts%p_batch < 0 .or. opts%d_batch < 0 .or. opts%virtual_batch < 0 .or. opts%budget_bytes < 0) then
+          opts%p_batch < 0 .or. opts%d_batch < 0 .or. opts%virtual_batch < 0 .or. opts%budget_bytes < 0 .or. &
+          opts%reserve_bytes < 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an unknown form or a negative batch size or budget")
          return
       end if
@@ -500,8 +503,11 @@ contains
       this%naux = naux
       this%form = opts%form
       if (present(taut_lent)) this%taut_lent = taut_lent
+      ! what AUTO may take: the free device memory less what the caller allocates after this (0 or less stays unknown)
+      free_bytes = device_memory_free_bytes()
+      if (free_bytes > 0) free_bytes = max(1_int64, free_bytes - opts%reserve_bytes)
       if (this%form == RCCSD_LADDER_AUTO) then
-         this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
+         this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, free_bytes, &
                                            opts%d_batch, opts%virtual_batch)
       end if
       this%virtual_batch = plan_batch(opts%virtual_batch, budget, int(no, int64)*nv2 + no2*no + no2*nv, nv)
@@ -518,15 +524,14 @@ contains
       ! the assembled form with its v^2 cd_batch batch), rather than refusing a run that fits. The fraction leaves
       ! room for what is mapped after the ladder (the DIIS history's device slots); a forced form is left as asked.
       if (opts%form == RCCSD_LADDER_AUTO .and. this%form == RCCSD_LADDER_DIRECT .and. this%p_batch >= 1) then
-         if (device_memory_free_bytes() > 0 .and. &
-             real(work_bytes(this), dp) > DIRECT_FREE_FRACTION*real(device_memory_free_bytes(), dp)) then
+         if (free_bytes > 0 .and. real(work_bytes(this), dp) > DIRECT_FREE_FRACTION*real(free_bytes, dp)) then
             direct_bytes = work_bytes(this)
-            this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, device_memory_free_bytes(), &
+            this%form = rccsd_ladder_auto_form(no, nv, naux, opts%budget_bytes, free_bytes, &
                                                opts%d_batch, opts%virtual_batch, no_direct=.true.)
             call global_logger%info("  rccsd: the direct ladder's work arrays ("// &
                                     to_string(real(direct_bytes, dp)/1.0e9_dp, "f0.1")//" GB) are more than "// &
                                     to_string(nint(100*DIRECT_FREE_FRACTION))//"% of the free device memory ("// &
-                                    to_string(real(device_memory_free_bytes(), dp)/1.0e9_dp, "f0.1")//" GB): the "// &
+                                    to_string(real(free_bytes, dp)/1.0e9_dp, "f0.1")//" GB): the "// &
                                     trim(merge("half     ", "assembled", this%form == RCCSD_LADDER_HALF))// &
                                     " form instead")
             this%p_batch = 0
