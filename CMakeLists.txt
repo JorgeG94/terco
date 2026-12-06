@@ -631,8 +631,14 @@ target_include_directories(
                      $<INSTALL_INTERFACE:include/terco>)
 
 if(TERCO_ENABLE_TESTING)
-  enable_testing()
+  # No enable_testing() here: test/unit and test/validation each enable their
+  # own, so `ctest --test-dir build` would find neither. This file is what it
+  # reads instead, and it names the unit tests alone; the checks run through
+  # test/validation.sh (ctest --test-dir build/test/validation underneath).
   add_subdirectory(test)
+  file(WRITE ${CMAKE_BINARY_DIR}/CTestTestfile.cmake
+       "# Written by terco's CMakeLists.txt: the unit tests only (test/CMakeLists.txt).\n"
+       "subdirs(\"test/unit\")\n")
 endif()
 
 # The `terco` command line program, installed alongside the library.

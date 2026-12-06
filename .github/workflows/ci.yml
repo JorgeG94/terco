@@ -6,7 +6,8 @@ name: ci
 # CI cannot measure it and does not try.
 #
 # What it CAN do is the thing that actually catches regressions: build for the
-# host and run the whole validation suite. On the host `do concurrent` is an
+# host and run the unit tests (ctest) and the whole validation suite
+# (test/validation.sh). On the host `do concurrent` is an
 # ordinary loop and every OpenACC directive is an inert comment, so the
 # integrals must come out identical. A number that depends on the offload
 # model is a bug in the offload model, and this is where that shows up.
@@ -23,7 +24,7 @@ on:
   workflow_dispatch:
   # Nightly, at midnight AEDT (13:00 UTC; cron is always UTC, so it is 1am
   # under AEST). This is the only run that includes the tests labelled LONG
-  # (`set_tests_properties(... LABELS LONG)` in test/CMakeLists.txt), which
+  # (`set_tests_properties(... LABELS LONG)` in test/validation/), which
   # pull requests and pushes skip, and it also catches toolchain drift with
   # no code change. Scheduled runs fire only on the default branch.
   schedule:
@@ -33,7 +34,8 @@ permissions:
   contents: read
 
 env:
-  # Every ctest below appends this: LONG tests run only on the nightly
+  # Every test/validation.sh run below appends this (the LONG checks are all in
+  # the validation suite; the unit tests have none): LONG tests run only on the nightly
   # schedule and when the workflow is started by hand. Every configure
   # passes -DTERCO_LONG_TESTS=ON (the default OFF registers them DISABLED),
   # so this label filter alone decides.
@@ -117,10 +119,12 @@ jobs:
         if: failure()
         run: cmake --build build --verbose --parallel 1
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --parallel 2
-          --no-tests=error ${{ env.CTEST_LONG }}
+        if: success() || failure()
+        run: test/validation.sh -B build --parallel 2 ${{ env.CTEST_LONG }}
 
       # How far this compiler's numbers sit from the committed goldens,
       # quantity by quantity (test/goldens/compare_goldens.py --report).
@@ -185,10 +189,12 @@ jobs:
         if: failure()
         run: cmake --build build --verbose --parallel 1
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --parallel 2
-          --no-tests=error ${{ env.CTEST_LONG }}
+        if: success() || failure()
+        run: test/validation.sh -B build --parallel 2 ${{ env.CTEST_LONG }}
 
       # How far this compiler's numbers sit from the committed goldens,
       # quantity by quantity (test/goldens/compare_goldens.py --report).
@@ -282,10 +288,12 @@ jobs:
         if: failure()
         run: cmake --build build --verbose --parallel 1
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --parallel 2
-          --no-tests=error ${{ env.CTEST_LONG }}
+        if: success() || failure()
+        run: test/validation.sh -B build --parallel 2 ${{ env.CTEST_LONG }}
 
       # How far this compiler's numbers sit from the committed goldens,
       # quantity by quantity (test/goldens/compare_goldens.py --report).
@@ -339,9 +347,7 @@ jobs:
         run: cmake --build build --verbose --parallel 1 --target terco_cli
 
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --no-tests=error
-          -R terco/cli_library_def2qzvp_g
+        run: test/validation.sh -B build -R terco/cli_library_def2qzvp_g
 
   host-dlfind:
     name: host gcc-15 (TERCO_ENABLE_DLFIND=ON)
@@ -393,10 +399,12 @@ jobs:
         if: failure()
         run: cmake --build build --verbose --parallel 1
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --parallel 2
-          --no-tests=error ${{ env.CTEST_LONG }}
+        if: success() || failure()
+        run: test/validation.sh -B build --parallel 2 ${{ env.CTEST_LONG }}
 
       # How far this compiler's numbers sit from the committed goldens,
       # quantity by quantity (test/goldens/compare_goldens.py --report).
@@ -465,10 +473,12 @@ jobs:
         if: failure()
         run: cmake --build build --verbose --parallel 1
 
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure --parallel 2 --no-tests=error
+
       - name: Validate
-        run: >-
-          ctest --test-dir build --output-on-failure --parallel 2
-          --no-tests=error ${{ env.CTEST_LONG }}
+        if: success() || failure()
+        run: test/validation.sh -B build --parallel 2 ${{ env.CTEST_LONG }}
 
   fpm-build:
     name: fpm (gcc 15, MPI)
@@ -739,8 +749,8 @@ jobs:
           # is shared, so the failure mode is a race -- and a race is invisible
           # on one thread. Running this suite single-threaded would have passed
           # while the enumerated Fock digestion was silently wrong.
-          OMP_NUM_THREADS=4 ctest --test-dir build-omp --output-on-failure \
-            --no-tests=error ${{ env.CTEST_LONG }}
+          OMP_NUM_THREADS=4 ctest --test-dir build-omp --output-on-failure --no-tests=error
+          OMP_NUM_THREADS=4 test/validation.sh -B build-omp ${{ env.CTEST_LONG }}
 
       - name: Golden spread
         if: always()

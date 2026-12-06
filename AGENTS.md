@@ -32,7 +32,7 @@ Fortran API, a `bind(c)` ABI and a `terco` CLI. See `README.md`.
 | `scripts/` | the kernel generators (`gen_*.py`), see `docs/GENERATORS.md` |
 | `tools/` | OpenMP converters, `pic_api.py`, XC registry and translators, lint helpers |
 | `src/cli/`, `app/` | CLI support modules and build rules; `app/main.F90` is the entry point |
-| `test/` | every check (test-drive suites), `pyscf_refs/` (frozen anchors), `goldens/` (terco's own numbers); `standalone/` holds the plain programs (benchmarks, generators, demos, MPI) |
+| `test/` | every test program (test-drive suites): `unit/` registers the ctest suite, `validation/` the checks `validation.sh` runs; `pyscf_refs/` (frozen anchors), `goldens/` (terco's own numbers); `standalone/` holds the plain programs (benchmarks, generators, demos, MPI) |
 
 ## Build and test
 
@@ -41,8 +41,8 @@ Host build (what CI runs, no GPU needed; gfortran 15 is the floor):
 ```sh
 cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -S . -B build
 cmake --build build --parallel
-# if on GPUs, ctest -j N will just hammer GPU 0 with N processes, don't do this!
-ctest --test-dir build --output-on-failure
+# if on GPUs, -j N will just hammer GPU 0 with N processes, don't do this!
+ctest --test-dir build --output-on-failure && test/validation.sh -B build
 ```
 
 GPU build: `-DCMAKE_Fortran_COMPILER=nvfortran -DTERCO_GPU_ARCH=cc70` (or your
@@ -60,7 +60,7 @@ Before pushing, run what CI runs on the files you touched:
 - `python3 test/pyscf_refs/check_staleness.py` from `test/` if you touched
   anything a `.ref` lists (see below).
 - The OpenMP port, if you touched `do concurrent` code or `!$omp`/`!$acc`
-  directives. CI compiles it with `-fopenmp` and runs ctest at 4 threads.
+  directives. CI compiles it with `-fopenmp` and runs both suites at 4 threads.
   Reproduce it with `.claude/context/ci.md`.
 - A performance-sensitive change: `python3 bench/regression/run.py --gpu N`
   on a GPU (never 0), table in the PR body (`bench/regression/README.md`).
@@ -140,8 +140,8 @@ before any non-trivial change. The rules that most often break builds:
   against an external reference where one exists. A test that only checks
   that a run completes is not a test.
 - **Unit tests are units: small and fast, on the host and on a GPU.** One
-  thing per check, on the smallest system that reaches it, in seconds; build
-  the fixture once and reuse it. Minutes-long cases are `LONG` (`TERCO_LONG_TESTS`).
+  thing per test, smallest system, seconds, fixture built once (`test/unit/`).
+  An SCF, the CLI, a C-ABI run, MPI, a golden or `LONG` makes it a check.
 - **New checks use [test-drive](https://github.com/fortran-lang/test-drive)**
   (`cmake/modules/Findtest-drive.cmake`): a module whose `collect_*` routine
   returns `new_unittest` entries, each a `check` with a message, run by
