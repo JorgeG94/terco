@@ -44,16 +44,40 @@
 ! the slice cache and its adjoint, which the plan sizes as the energy sizes its own.
 !
 ! OFF-DIAGONAL DENSITY. The invariance identity of the host reference: the rotation numerators from the adjoints by
-! GEMMs on the device, the elements from them on the host. The pairs closer than `direct_threshold` are NOT computed here
-! (the direct form of the near-degenerate pairs is a later step): their elements are left at zero, and `n_direct_oo`,
-! `n_direct_vv` of the result count them, with a warning in the log. `direct_vs_invariance` is 0.
+! GEMMs on the device, the elements from them on the host. The pairs closer than `direct_threshold` (every pair with
+! `all_direct`, the check mode) take their elements from the numerator form instead, as the host reference does:
+!
+!     gamma_ab = sum over triples c sum_(pqr) X(a..) RW(b..) ,  X = (W + V)/D,  RW = R(W)/D  (positions symmetrised)
+!
+!   virtual pairs, in the main pass. After the sums of a tile, X is written into the (finished) energy-term cube from the
+!                  frames, and one kernel forms, for every pair and triple, the three position sums of X(a..) Vbar(b..) +
+!                  Vbar(a..) X(b..) (Vbar = c RW, so c is in it) as partial sums over the third index, which a second
+!                  kernel adds in order into the pair's element: 12 nv^2 flops a pair and triple, no GEMM, no new cube.
+!   occupied pairs, a second pass after the reverse products, with the same frames, slices and B'. For every (l >= m) and
+!                  every distinct orbital p involved in a pair, the triple {p,l,m} (sorted, the i = j = k one too) is built
+!                  once, its X and RW are written in the arrangement (p,l,m) as columns of two sets of cubes, and the Gram
+!                  matrix of the group is accumulated by one GEMM, G += w X^T RW (w = 2 for l /= m, else 1), contraction
+!                  nv^3. The element of the pair is -(G(p,q) + G(q,p))/2. The builds are |P| no (no + 1)/2 triples
+!                  against the forward no^3/6, so at most 3 times the forward W work however many pairs there are
+!                  (|P| <= no); the Gram GEMMs cost 2 nv^3 |P|^2 per (l,m), small beside the builds while |P| < nv/4.
+!                  The cubes of `group` orbitals (two sets of nv^3 doubles per orbital; X and RW) are held; when the
+!                  orbitals involved are more than a group, the orbitals are cut in groups and each pair of groups is
+!                  run over (l,m) with both resident (twice the cubes), rebuilding: the cost then grows with the number
+!                  of groups, which the log states. Slices are pinned a triple at a time in the cache of the main pass;
+!                  with fewer than 2 no slots they are rebuilt as needed.
+!
+! The pairs and their counts are decided from the orbital energies before anything runs, so the plan counts their arrays.
+! `n_direct_oo`, `n_direct_vv` count the pairs below the threshold and `direct_vs_invariance` is as in the host reference.
 !
 ! DEVICE MEMORY, doubles: what the energy plan holds (tvb and tvb2, the slots, the Q tile of 3 nv^3 T, vm, vt, bo, ...) plus
 ! the adjoints of the slots (one slice each), tvbbar and tvbbar2, four cubes nv^3 T (Wbar, Vbar, the energy term and its D
 ! derivative), the V-adjoint and sum buffers, t2bar, ovovbar, ooovbar (o^3 v), t1bar and the b adjoints of the three
 ! blocks (v^2 naux the largest). `rccsd_triples_reverse_bytes` counts them; `init` refuses a plan that does not fit under the
 ! least slot count (4, or 2 no) by name, before anything is allocated. Every GEMM dimension is checked below 2^31 - 1
-! (`rccsd_triples_reverse_gemm_limit`), also by name.
+! (`rccsd_triples_reverse_gemm_limit`), also by name. The direct pairs add the pair lists and elements, the partial
+! sums (nv chp ncap, at most 2^21 doubles) and, for the occupied pairs, the cube sets and the Gram matrix
+! (`rccsd_triples_reverse_direct_plan`, which also refuses by name a budget below one orbital's cubes and a dot-product
+! length nv^3 beyond 2^31 - 1).
 !
 ! RESIDENCY AND RANKS. As the energy: `ints` and `amps` current on the device, one part (the response is not split over
 ! ranks here). The kernels take every array as an explicit-shape dummy and name no `x%component`.
@@ -76,7 +100,7 @@ module trc_rccsd_triples_reverse
                                     rccsd_triples_ijk_run_products, rccsd_triples_ijk_gather_v, &
                                     rccsd_triples_ijk_gather_bo, rccsd_triples_ijk_tvb2_pos, &
                                     rccsd_triples_ijk_block_first, rccsd_triples_ijk_block_last, &
-                                    rccsd_triples_ijk_canonical_index
+                                    rccsd_triples_ijk_canonical_index, rccsd_triples_ijk_ensure_slot
    use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
    implicit none
    private
@@ -85,9 +109,11 @@ module trc_rccsd_triples_reverse
    public :: rccsd_triples_reverse_run, rccsd_triples_reverse_run_scratch
    public :: rccsd_triples_reverse_bytes, rccsd_triples_reverse_triple_bytes, rccsd_triples_reverse_min_bytes
    public :: rccsd_triples_reverse_gemm_limit
+   public :: trc_rccsd_triples_reverse_direct_plan_t, rccsd_triples_reverse_direct_plan
 
    integer(int64), parameter :: DEFAULT_BUDGET = 2147483648_int64  !! bytes of the cubes of a tile when `budget_bytes` is 0
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
+   integer(int64), parameter :: VTMP_DOUBLES = 2097152_int64  !! doubles of the partial sums of the virtual pairs of a launch
 
    type :: trc_rccsd_triples_reverse_options_t
       !! Plain values only
@@ -95,9 +121,26 @@ module trc_rccsd_triples_reverse
       integer(int64) :: tile_triples = 0   !! triples per tile; above 0 it replaces the budget (tests)
       integer(int64) :: slice_bytes = 0    !! bytes of cached slices (each with its adjoint); 0 sizes them from the free memory
       real(dp) :: direct_threshold = RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
-      !! a pair with |e_p - e_q| below this is not computed by this pass (module header)
+      !! a pair with |e_p - e_q| below this takes its density element from the numerator form (module header)
+      logical :: all_direct = .false.      !! every pair from the numerator form (the check mode)
+      integer(int64) :: direct_budget_bytes = 0
+      !! bytes the cubes of the occupied direct pass may take; 0 means 2 GiB (at least the cubes of two orbitals)
+      integer :: direct_group = 0
+      !! orbitals per group of the occupied direct pass; above 0 it replaces the budget (tests)
       logical :: verbose = .false.         !! the summary: tiles, times, flops, rates
    end type trc_rccsd_triples_reverse_options_t
+
+   type :: trc_rccsd_triples_reverse_direct_plan_t
+      !! What the direct pairs need, a pure function of the orbital energies and the options (`rccsd_triples_reverse_direct_plan`)
+      integer :: npair_vv = 0   !! virtual pairs taken from the numerator form
+      integer :: npair_oo = 0   !! occupied pairs taken from the numerator form
+      integer :: norb = 0       !! distinct occupied orbitals in those pairs
+      integer :: group = 0      !! orbitals whose cubes are held at once
+      integer :: nsets = 0      !! 1 when one group holds them all, else 2 (a pair of groups is resident)
+      integer :: chp = 0        !! virtual pairs per launch of the partial sums
+      integer(int64) :: bytes = 0   !! device bytes of the arrays of the direct pairs
+      character(len=:), allocatable :: why   !! empty, or the refusal by name
+   end type trc_rccsd_triples_reverse_direct_plan_t
 
    type :: trc_rccsd_triples_reverse_scratch_t
       !! The device arrays of one reverse pass and the plan they were sized for, see the module header
@@ -111,6 +154,11 @@ module trc_rccsd_triples_reverse
       integer(int64) :: ntiles = 0
       integer(int64) :: nflush = 0          !! slot adjoints flushed in the last run
       real(dp) :: direct_threshold = RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
+      logical :: all_direct = .false.
+      type(trc_rccsd_triples_reverse_direct_plan_t) :: dplan   !! the direct pairs' plan
+      integer(int64) :: ndirect_builds = 0   !! triples built by the occupied direct pass in the last run
+      integer(int64) :: ndirect_gemms = 0    !! Gram GEMMs of that pass
+      real(dp) :: seconds_dvv = 0.0_dp, seconds_doo = 0.0_dp, flops_dvv = 0.0_dp, flops_doo = 0.0_dp
       real(dp) :: seconds_point = 0.0_dp, seconds_sums = 0.0_dp, seconds_abar = 0.0_dp, seconds_bbar = 0.0_dp
       real(dp) :: seconds_flush = 0.0_dp, seconds_final = 0.0_dp
       real(dp) :: flops_abar = 0.0_dp, flops_bbar = 0.0_dp
@@ -142,6 +190,15 @@ module trc_rccsd_triples_reverse
       real(dp), allocatable :: b_vv_bar(:)  !! (nv^2, naux)
       real(dp), allocatable :: ao(:)        !! (no, no): A_occ of the invariance identity
       real(dp), allocatable :: av(:)        !! (nv, nv): A_vir
+      integer, allocatable :: vpair(:, :)   !! (2, npair_vv): the virtual pairs (a > b) of the numerator form
+      real(dp), allocatable :: vdir(:)      !! (npair_vv): their elements, accumulated over the triples
+      real(dp), allocatable :: vtmp(:)      !! (nv, chp, ncap): partial sums of the virtual pairs of one launch
+      integer, allocatable :: oorb(:)       !! (norb) host: the occupied orbitals of the direct pairs, ascending
+      real(dp), allocatable :: xo(:)        !! (nv^3, group): X of the orbitals of the group in hand
+      real(dp), allocatable :: ro(:)        !! the RW of the same
+      real(dp), allocatable :: xo2(:)       !! (nv^3, group): X of the second group of a pair of groups (nsets = 2)
+      real(dp), allocatable :: ro2(:)       !! its RW
+      real(dp), allocatable :: gram(:)      !! (norb, norb): sum over (l,m) of w X(p)^T RW(q)
    contains
       procedure :: init => scratch_init
       procedure :: release => scratch_release
@@ -192,24 +249,104 @@ contains
                        4_int64*v*ncap + ncap) + 28_int64*ncap
    end function forward_bytes
 
-   pure function rccsd_triples_reverse_bytes(no, nv, naux, ncap, nslot) result(bytes)
+   pure function rccsd_triples_reverse_bytes(no, nv, naux, ncap, nslot, direct_bytes) result(bytes)
       !! The device bytes of a reverse pass with tiles of `ncap` occupied triples and `nslot` slices cached, each with its
-      !! adjoint: what `init` checks against the free memory, and what it logs as the device scratch
+      !! adjoint: what `init` checks against the free memory, and what it logs as the device scratch. `direct_bytes` are
+      !! those of the direct pairs (`rccsd_triples_reverse_direct_plan`), none by default
       integer, intent(in) :: no, nv, naux, nslot
       integer(int64), intent(in) :: ncap
+      integer(int64), intent(in), optional :: direct_bytes
       integer(int64) :: bytes
 
       bytes = forward_bytes(no, nv, naux, ncap) + reverse_extra_bytes(no, nv, naux, ncap) + &
               2_int64*nslot*8_int64*nv*nv*(nv + no)
+      if (present(direct_bytes)) bytes = bytes + direct_bytes
    end function rccsd_triples_reverse_bytes
 
-   pure function rccsd_triples_reverse_min_bytes(no, nv, naux) result(bytes)
-      !! The least device memory a reverse pass can run in: one triple a tile and the least slot count, min(4, 2 no)
+   pure function rccsd_triples_reverse_min_bytes(no, nv, naux, direct_bytes) result(bytes)
+      !! The least device memory a reverse pass can run in: one triple a tile and the least slot count, min(4, 2 no), with
+      !! the `direct_bytes` of the direct pairs planned for that tile (none by default)
       integer, intent(in) :: no, nv, naux
+      integer(int64), intent(in), optional :: direct_bytes
       integer(int64) :: bytes
 
-      bytes = rccsd_triples_reverse_bytes(no, nv, naux, 1_int64, min(4, 2*no))
+      bytes = rccsd_triples_reverse_bytes(no, nv, naux, 1_int64, min(4, 2*no), direct_bytes)
    end function rccsd_triples_reverse_min_bytes
+
+   function rccsd_triples_reverse_direct_plan(no, nv, ncap, eps_o, eps_v, opts) result(plan)
+      !! The direct pairs of the orbital energies and the options, the groups of the occupied pass and the device bytes of
+      !! the arrays they need (the pair lists and elements, the partial sums, the cube sets, the Gram matrix); `plan%why`
+      !! is the refusal, by name: a dot-product length nv^3 beyond 2^31 - 1 (the contraction of the Gram GEMM), or a budget
+      !! below the cubes of one orbital (16 nv^3 bytes, two sets of them when the orbitals are cut in groups)
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: eps_o(:), eps_v(:)
+      type(trc_rccsd_triples_reverse_options_t), intent(in) :: opts
+      type(trc_rccsd_triples_reverse_direct_plan_t) :: plan
+
+      integer(int64) :: per_orbital, budget, nv3, o, v
+      logical, allocatable :: involved(:)
+      integer :: p, q, a, b
+
+      plan%why = ""
+      allocate (involved(no))
+      involved = .false.
+      do a = 1, nv
+         do b = 1, a - 1
+            if (is_direct(eps_v(a) - eps_v(b), opts)) plan%npair_vv = plan%npair_vv + 1
+         end do
+      end do
+      do p = 1, no
+         do q = 1, p - 1
+            if (is_direct(eps_o(p) - eps_o(q), opts)) then
+               plan%npair_oo = plan%npair_oo + 1
+               involved(p) = .true.
+               involved(q) = .true.
+            end if
+         end do
+      end do
+      plan%norb = count(involved)
+      o = no
+      v = nv
+      nv3 = v*v*v
+      if (plan%npair_vv > 0) then
+         plan%chp = int(max(1_int64, min(int(plan%npair_vv, int64), VTMP_DOUBLES/(v*max(ncap, 1_int64)))))
+         plan%bytes = 8_int64*plan%npair_vv + 8_int64*plan%npair_vv + 8_int64*v*plan%chp*ncap
+      end if
+      if (plan%norb > 0) then
+         if (nv3 > INT32_MAX) then
+            plan%why = "nv^3 = "//to_string(nv3)//" (the length of the dot products of the occupied direct pass) would pass 2^31-1"
+            return
+         end if
+         per_orbital = 16_int64*nv3
+         budget = merge(opts%direct_budget_bytes, max(DEFAULT_BUDGET, 2_int64*per_orbital), opts%direct_budget_bytes > 0)
+         if (opts%direct_group > 0) then
+            plan%group = min(opts%direct_group, plan%norb)
+         else if (plan%norb*per_orbital <= budget) then
+            plan%group = plan%norb
+         else
+            plan%group = int(min(budget/(2_int64*per_orbital), int(plan%norb, int64)))
+         end if
+         if (plan%group < 1) then
+            plan%why = "the budget of "//to_string(budget)//" bytes does not hold the cubes of one orbital in each of "// &
+                       "two sets ("//to_string(2_int64*per_orbital)//" bytes) for the occupied direct pass ("// &
+                       to_string(plan%norb)// &
+                       " orbitals, "//to_string(plan%npair_oo)//" pairs)"
+            return
+         end if
+         plan%nsets = merge(1, 2, plan%group >= plan%norb)
+         plan%bytes = plan%bytes + 8_int64*(2_int64*plan%nsets*nv3*plan%group + int(plan%norb, int64)**2)
+      end if
+   end function rccsd_triples_reverse_direct_plan
+
+   pure function is_direct(gap, opts) result(yes)
+      !! Whether a pair with this orbital energy gap takes its element from the numerator form
+      real(dp), intent(in) :: gap
+      type(trc_rccsd_triples_reverse_options_t), intent(in) :: opts
+      logical :: yes
+
+      yes = opts%all_direct .or. abs(gap) < opts%direct_threshold
+   end function is_direct
 
    function rccsd_triples_reverse_gemm_limit(no, nv, naux, ncap) result(why)
       !! Empty when every dimension a GEMM of the pass takes (m, n, k and the leading dimensions, all default integers)
@@ -250,8 +387,9 @@ contains
       type(trc_rccsd_triples_reverse_options_t), intent(in) :: opts
 
       type(trc_rccsd_triples_dev_options_t) :: dopts
+      type(trc_rccsd_triples_reverse_direct_plan_t) :: least
       character(len=:), allocatable :: why
-      integer(int64) :: no, nv, naux, budget, per_triple, ncap, ntotal
+      integer(int64) :: no, nv, naux, budget, per_triple, ncap, ntotal, least_direct_bytes
       integer :: ierr, nslot
 
       call this%release()
@@ -266,9 +404,9 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: no occupied or no virtual orbitals: no triples")
          return
       end if
-      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%slice_bytes < 0 .or. .not. opts%direct_threshold >= 0.0_dp) &
-         then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: a negative budget, tile size or threshold")
+      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%slice_bytes < 0 .or. .not. opts%direct_threshold >= 0.0_dp &
+          .or. opts%direct_budget_bytes < 0 .or. opts%direct_group < 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: a negative budget, tile size, threshold or group")
          return
       end if
       no = ints%no
@@ -294,15 +432,26 @@ contains
                               " auxiliary)")
          return
       end if
+      ! the direct pairs, from the orbital energies, with the arrays they need
+      this%dplan = rccsd_triples_reverse_direct_plan(ints%no, ints%nv, ncap, ints%eps_o, ints%eps_v, opts)
+      if (len(this%dplan%why) > 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: "//this%dplan%why//" ("//to_string(ints%no)// &
+                              " occupied, "//to_string(ints%nv)//" virtual)")
+         return
+      end if
+      least = rccsd_triples_reverse_direct_plan(ints%no, ints%nv, 1_int64, ints%eps_o, ints%eps_v, opts)
+      least_direct_bytes = least%bytes
       ! the energy's plan, with the adjoints of the slots and the other arrays of this pass counted into it: the slice
       ! cache takes what the free memory leaves, and the whole is checked against it before anything is allocated
       dopts%tile_triples = ncap
       dopts%slice_bytes = opts%slice_bytes
-      call this%ts%init(ints, dopts, extra_bytes=reverse_extra_bytes(ints%no, ints%nv, ints%naux, ncap), slot_copies=2)
+      call this%ts%init(ints, dopts, extra_bytes=reverse_extra_bytes(ints%no, ints%nv, ints%naux, ncap) + this%dplan%bytes, &
+                        slot_copies=2)
       if (this%ts%status%has_error()) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: "//this%ts%status%get_message()// &
                               " (the reverse pass needs at least "//to_string(rccsd_triples_reverse_min_bytes(ints%no, ints%nv, &
-                              ints%naux))//" bytes: one triple a tile and "//to_string(min(4, 2*ints%no))//" slices cached)")
+                              ints%naux, least_direct_bytes))//" bytes: one triple a tile and "// &
+                              to_string(min(4, 2*ints%no))//" slices cached, with the arrays of the direct pairs)")
          call this%ts%release()
          return
       end if
@@ -311,15 +460,19 @@ contains
       this%nv = ints%nv
       this%naux = ints%naux
       this%direct_threshold = opts%direct_threshold
+      this%all_direct = opts%all_direct
       call allocate_arrays(this, ints%no, ints%nv, ints%naux, ncap, nslot, ierr)
       if (ierr /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: the host arrays of the plan could not be allocated")
          call scratch_free(this)
          return
       end if
+      call direct_lists(this, ints, opts)
       !$acc enter data create(this%abar, this%tvbbar, this%tvbbar2, this%wb, this%vb, this%ec, this%dd, this%ones, this%red, &
       !$acc                   this%hs, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, this%t2bar, &
-      !$acc                   this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av)
+      !$acc                   this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av, &
+      !$acc                   this%vpair, this%vdir, this%vtmp, this%xo, this%ro, this%xo2, this%ro2, this%gram)
+      !$acc update device(this%vpair)
       this%stamp = ints%stamp
       this%bytes = this%ts%bytes
    end subroutine scratch_init
@@ -363,7 +516,54 @@ contains
       if (ierr == 0) allocate (this%b_vv_bar(v*v*naux), stat=ierr)
       if (ierr == 0) allocate (this%ao(o*o), stat=ierr)
       if (ierr == 0) allocate (this%av(v*v), stat=ierr)
+      if (ierr == 0) allocate (this%vpair(2, max(this%dplan%npair_vv, 1)), stat=ierr)
+      if (ierr == 0) allocate (this%vdir(max(this%dplan%npair_vv, 1)), stat=ierr)
+      if (ierr == 0) allocate (this%vtmp(max(v*this%dplan%chp*ncap, 1_int64)), stat=ierr)
+      if (ierr == 0) allocate (this%oorb(max(this%dplan%norb, 1)), stat=ierr)
+      if (ierr == 0) allocate (this%xo(max(v*v*v*this%dplan%group, 1_int64)), stat=ierr)
+      if (ierr == 0) allocate (this%ro(max(v*v*v*this%dplan%group, 1_int64)), stat=ierr)
+      if (ierr == 0) allocate (this%xo2(max(v*v*v*this%dplan%group*(this%dplan%nsets - 1), 1_int64)), stat=ierr)
+      if (ierr == 0) allocate (this%ro2(max(v*v*v*this%dplan%group*(this%dplan%nsets - 1), 1_int64)), stat=ierr)
+      if (ierr == 0) allocate (this%gram(max(int(this%dplan%norb, int64)**2, 1_int64)), stat=ierr)
    end subroutine allocate_arrays
+
+   subroutine direct_lists(this, ints, opts)
+      !! The lists of the direct pairs the plan counted: virtual pairs (a > b) on the host, to be copied to the device by
+      !! the caller, and the occupied orbitals that are in a direct pair
+      type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_reverse_options_t), intent(in) :: opts
+
+      integer :: a, b, p, q, n
+      logical, allocatable :: involved(:)
+
+      n = 0
+      do a = 1, ints%nv
+         do b = 1, a - 1
+            if (is_direct(ints%eps_v(a) - ints%eps_v(b), opts)) then
+               n = n + 1
+               this%vpair(:, n) = [a, b]
+            end if
+         end do
+      end do
+      allocate (involved(ints%no))
+      involved = .false.
+      do p = 1, ints%no
+         do q = 1, p - 1
+            if (is_direct(ints%eps_o(p) - ints%eps_o(q), opts)) then
+               involved(p) = .true.
+               involved(q) = .true.
+            end if
+         end do
+      end do
+      n = 0
+      do p = 1, ints%no
+         if (involved(p)) then
+            n = n + 1
+            this%oorb(n) = p
+         end if
+      end do
+   end subroutine direct_lists
 
    subroutine scratch_free(this)
       !! Frees what is allocated; the device copies only for the arrays `init` mapped (all or none)
@@ -372,7 +572,8 @@ contains
       if (this%stamp /= 0) then
          !$acc exit data delete(this%abar, this%tvbbar, this%tvbbar2, this%wb, this%vb, this%ec, this%dd, this%ones, this%red, &
          !$acc                  this%hs, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, this%t2bar, &
-         !$acc                  this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av)
+         !$acc                  this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av, &
+         !$acc                  this%vpair, this%vdir, this%vtmp, this%xo, this%ro, this%xo2, this%ro2, this%gram)
       end if
       if (allocated(this%abar_key)) deallocate (this%abar_key)
       if (allocated(this%abar)) deallocate (this%abar)
@@ -400,6 +601,22 @@ contains
       if (allocated(this%b_vv_bar)) deallocate (this%b_vv_bar)
       if (allocated(this%ao)) deallocate (this%ao)
       if (allocated(this%av)) deallocate (this%av)
+      if (allocated(this%vpair)) deallocate (this%vpair)
+      if (allocated(this%vdir)) deallocate (this%vdir)
+      if (allocated(this%vtmp)) deallocate (this%vtmp)
+      if (allocated(this%oorb)) deallocate (this%oorb)
+      if (allocated(this%xo)) deallocate (this%xo)
+      if (allocated(this%ro)) deallocate (this%ro)
+      if (allocated(this%xo2)) deallocate (this%xo2)
+      if (allocated(this%ro2)) deallocate (this%ro2)
+      if (allocated(this%gram)) deallocate (this%gram)
+      this%dplan%npair_vv = 0
+      this%dplan%npair_oo = 0
+      this%dplan%norb = 0
+      this%dplan%group = 0
+      this%dplan%nsets = 0
+      this%dplan%chp = 0
+      this%dplan%bytes = 0
       call this%ts%release()
       this%no = 0
       this%nv = 0
@@ -575,6 +792,12 @@ contains
       rs%seconds_final = 0.0_dp
       rs%flops_abar = 0.0_dp
       rs%flops_bbar = 0.0_dp
+      rs%seconds_dvv = 0.0_dp
+      rs%seconds_doo = 0.0_dp
+      rs%flops_dvv = 0.0_dp
+      rs%flops_doo = 0.0_dp
+      rs%ndirect_builds = 0
+      rs%ndirect_gemms = 0
       rs%ts%seconds_wide = 0.0_dp
       rs%ts%seconds_per = 0.0_dp
       rs%ts%seconds_energy = 0.0_dp
@@ -598,6 +821,8 @@ contains
       call kernel_zero(o*o*naux, rs%b_oo_bar)
       call kernel_zero(o*v*naux, rs%b_ov_bar)
       call kernel_zero(v*v*naux, rs%b_vv_bar)
+      call kernel_zero(int(size(rs%vdir), int64), rs%vdir)
+      call kernel_zero(int(size(rs%gram), int64), rs%gram)
       call kernel_fill(v*v, 1.0_dp, rs%ones)
       rs%abar_key = 0
       call rccsd_triples_ijk_pack_tvb(ints, amps, rs%ts)
@@ -638,6 +863,12 @@ contains
       call sums_and_v_adjoints(rs, la, nvalid)
       call la%sync()
       rs%seconds_sums = rs%seconds_sums + clock%get_elapsed_time()
+      if (rs%dplan%npair_vv > 0) then
+         call clock%start()
+         call direct_virtual_tile(ints, rs, nvalid)
+         call la%sync()
+         rs%seconds_dvv = rs%seconds_dvv + clock%get_elapsed_time()
+      end if
       call clock%start()
       call kernel_ubar(rs%nv, nvalid, rs%ts%ncap, rs%wb, rs%ts%amap, rs%ts%q)
       call la%sync()
@@ -645,6 +876,222 @@ contains
       call reverse_products(rs, la, nvalid)
       !$acc update self(rs%etrip(1:nvalid), rs%dsum(1:nvalid))
    end subroutine tile_reverse
+
+   subroutine direct_virtual_tile(ints, rs, nt)
+      !! The virtual pairs of the numerator form, one tile's share (module header): X = (W + V)/D is written over the energy
+      !! term (summed already), then the pairs are cut into launches of `chp`: partial sums over the third index, added in
+      !! order into the pair's element
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
+      integer, intent(in) :: nt
+
+      integer :: n0, cnt, npair
+
+      npair = rs%dplan%npair_vv
+      call kernel_xfield(rs%no, rs%nv, nt, rs%ts%ncap, rs%ts%q, rs%ts%vm, rs%ts%vt, ints%eps_o, ints%eps_v, rs%ts%trip, &
+                         rs%ts%amap, rs%ec)
+      n0 = 1
+      do while (n0 <= npair)
+         cnt = min(rs%dplan%chp, npair - n0 + 1)
+         call kernel_vv_part(rs%nv, nt, rs%ts%ncap, cnt, n0, npair, rs%ec, rs%vb, rs%vpair, rs%vtmp)
+         call kernel_vv_acc(rs%nv, nt, rs%ts%ncap, cnt, n0, npair, rs%vtmp, rs%vdir)
+         n0 = n0 + cnt
+      end do
+      rs%flops_dvv = rs%flops_dvv + 12.0_dp*real(rs%nv, dp)**2*real(npair, dp)*real(nt, dp)
+   end subroutine direct_virtual_tile
+
+   subroutine direct_occupied_pass(ints, amps, rs, la, status)
+      !! The occupied pairs of the numerator form (module header): over the groups of orbitals (a pair of groups when the
+      !! orbitals do not fit in one) and every (l >= m), the cubes X and RW of the triples {p,l,m}, and the Gram matrix
+      !! of them accumulated by GEMMs. The scratch of the forward products is reused and its counters are not touched
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
+      type(trc_linalg_t), intent(in) :: la
+      type(error_t), intent(inout) :: status
+
+      type(timer_type) :: clock
+      real(dp) :: w
+      real(dp) :: saved(4)
+      integer(int64) :: nv3, saved_gathers, saved_gemm, saved_copy
+      integer :: ng, g1, g2, n1, n2, l, m, norb, group, nv
+      logical :: ok
+
+      norb = rs%dplan%norb
+      if (norb == 0) return
+      group = rs%dplan%group
+      nv = rs%nv
+      nv3 = int(nv, int64)**3
+      ng = (norb + group - 1)/group
+      saved = [rs%ts%seconds_wide, rs%ts%seconds_per, rs%ts%flops_wide, rs%ts%flops_per]
+      saved_gathers = rs%ts%ngathers
+      saved_gemm = rs%ts%ngemm_builds
+      saved_copy = rs%ts%ncopy_builds
+      rs%ts%diagonal = .true.
+      call la%sync()
+      call clock%start()
+      do g1 = 1, ng
+         n1 = min(group, norb - (g1 - 1)*group)
+         do g2 = g1, ng
+            n2 = min(group, norb - (g2 - 1)*group)
+            do l = 1, rs%no
+               do m = 1, l
+                  w = merge(1.0_dp, 2.0_dp, l == m)
+                  call build_group(ints, amps, rs, la, g1, [l, m], .false., ok)
+                  if (ok .and. g2 /= g1) call build_group(ints, amps, rs, la, g2, [l, m], .true., ok)
+                  if (.not. ok) then
+                     rs%ts%diagonal = .false.
+                     call status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: the slice cache cannot hold the slices of "// &
+                                     "a triple of the occupied direct pass ("//to_string(rs%ts%nslot)//" slots)")
+                     return
+                  end if
+                  if (g2 == g1) then
+                     call la%gemm("T", "N", n1, n1, int(nv3), w, rs%xo, int(nv3), rs%ro, int(nv3), 1.0_dp, &
+                                  rs%gram(gram_block(norb, group, g1, g1)), norb)
+                     rs%flops_doo = rs%flops_doo + 2.0_dp*real(nv3, dp)*n1*n1
+                     rs%ndirect_gemms = rs%ndirect_gemms + 1
+                  else
+                     call la%gemm("T", "N", n1, n2, int(nv3), w, rs%xo, int(nv3), rs%ro2, int(nv3), 1.0_dp, &
+                                  rs%gram(gram_block(norb, group, g1, g2)), norb)
+                     call la%gemm("T", "N", n2, n1, int(nv3), w, rs%xo2, int(nv3), rs%ro, int(nv3), 1.0_dp, &
+                                  rs%gram(gram_block(norb, group, g2, g1)), norb)
+                     rs%flops_doo = rs%flops_doo + 4.0_dp*real(nv3, dp)*n1*n2
+                     rs%ndirect_gemms = rs%ndirect_gemms + 2
+                  end if
+               end do
+            end do
+         end do
+      end do
+      call la%sync()
+      rs%seconds_doo = clock%get_elapsed_time()
+      rs%flops_doo = rs%flops_doo + (rs%ts%flops_wide + rs%ts%flops_per - saved(3) - saved(4))
+      rs%ndirect_builds = rs%ts%ngathers - saved_gathers
+      rs%ts%diagonal = .false.
+      rs%ts%seconds_wide = saved(1)
+      rs%ts%seconds_per = saved(2)
+      rs%ts%flops_wide = saved(3)
+      rs%ts%flops_per = saved(4)
+      rs%ts%ngathers = saved_gathers
+      rs%ts%ngemm_builds = saved_gemm
+      rs%ts%ncopy_builds = saved_copy
+   end subroutine direct_occupied_pass
+
+   pure function gram_block(norb, group, ga, gb) result(pos)
+      !! Position of the first element of the block (group ga, group gb) of the Gram matrix (norb, norb)
+      integer, intent(in) :: norb, group, ga, gb
+      integer(int64) :: pos
+
+      pos = 1_int64 + int(ga - 1, int64)*group + int(norb, int64)*(int(gb - 1, int64)*group)
+   end function gram_block
+
+   pure function orbital_index(list, n, p) result(found)
+      !! Position of the orbital p in the ascending list of n orbitals, 0 if it is not there
+      integer, intent(in) :: n, p
+      integer, intent(in) :: list(n)
+      integer :: found
+      integer :: c
+
+      found = 0
+      do c = 1, n
+         if (list(c) == p) then
+            found = c
+            return
+         end if
+      end do
+   end function orbital_index
+
+   subroutine build_group(ints, amps, rs, la, g, lm, second, ok)
+      !! The columns of X and RW (the first set, or the second when `second`) of the orbitals of group g, for the pair
+      !! (l,m) = lm
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: g
+      integer, intent(in) :: lm(2)
+      logical, intent(in) :: second
+      logical, intent(out) :: ok
+
+      integer :: c, p, cnt
+      integer :: orbs(3), sorted(3), order(3)
+      integer(int64) :: base, nv3
+
+      nv3 = int(rs%nv, int64)**3
+      ok = .true.
+      cnt = min(rs%dplan%group, rs%dplan%norb - (g - 1)*rs%dplan%group)
+      do c = 1, cnt
+         p = rs%oorb((g - 1)*rs%dplan%group + c)
+         orbs = [p, lm(1), lm(2)]
+         call sort_descending(orbs, sorted, order)
+         rs%ts%trip(:, 1) = sorted
+         call pin_triple(ints, amps, rs, la, sorted, ok)
+         if (.not. ok) return
+         call rccsd_triples_ijk_run_products(rs%ts, la, 1)
+         !$acc update device(rs%ts%trip(1:3, 1:1), rs%ts%amap(1:4, 1:1))
+         call rccsd_triples_ijk_gather_v(ints, amps, rs%ts, 1)
+         base = 1_int64 + (c - 1)*nv3
+         if (second) then
+            call kernel_xr_cube(rs%no, rs%nv, rs%ts%ncap, rs%ts%q, rs%ts%vm, rs%ts%vt, ints%eps_o, ints%eps_v, rs%ts%trip, &
+                                rs%ts%amap, order(1), order(2), order(3), rs%xo2(base), rs%ro2(base))
+         else
+            call kernel_xr_cube(rs%no, rs%nv, rs%ts%ncap, rs%ts%q, rs%ts%vm, rs%ts%vt, ints%eps_o, ints%eps_v, rs%ts%trip, &
+                                rs%ts%amap, order(1), order(2), order(3), rs%xo(base), rs%ro(base))
+         end if
+      end do
+   end subroutine build_group
+
+   subroutine pin_triple(ints, amps, rs, la, sorted, ok)
+      !! Caches the four slices the sorted triple (i,j,k) reads, A'(i), A'(j), A2'(j), A2'(k), none evicting another
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: sorted(3)
+      logical, intent(out) :: ok
+
+      integer :: c, key
+      integer :: orb(4)
+      integer :: layout(4)
+
+      orb = [sorted(1), sorted(2), sorted(2), sorted(3)]
+      layout = [1, 1, 2, 2]
+      rs%ts%tick = rs%ts%tick + 1
+      do c = 1, 4
+         key = orb(c) + rs%no*(layout(c) - 1)
+         if (rs%ts%orb_slot(key) /= 0) rs%ts%slot_used(rs%ts%orb_slot(key)) = rs%ts%tick
+      end do
+      call la%sync()
+      ok = .true.
+      do c = 1, 4
+         if (rccsd_triples_ijk_ensure_slot(ints, amps, rs%ts, orb(c), layout(c), la) == 0) then
+            ok = .false.
+            return
+         end if
+      end do
+      call la%sync()
+   end subroutine pin_triple
+
+   pure subroutine sort_descending(orbs, sorted, order)
+      !! The three orbitals in descending order (ties keep their places) and `order(n)`, the position in `orbs` of the
+      !! n-th of them
+      integer, intent(in) :: orbs(3)
+      integer, intent(out) :: sorted(3), order(3)
+
+      integer :: n, m, t
+
+      order = [1, 2, 3]
+      do n = 2, 3
+         m = n
+         do while (m > 1)
+            if (orbs(order(m)) <= orbs(order(m - 1))) exit
+            t = order(m)
+            order(m) = order(m - 1)
+            order(m - 1) = t
+            m = m - 1
+         end do
+      end do
+      sorted = orbs(order)
+   end subroutine sort_descending
 
    subroutine sums_and_v_adjoints(rs, la, nt)
       !! The per-triple sums of the energy and of dE/dD, then Vbar contracted with t1 and ovov and accumulated
@@ -864,8 +1311,9 @@ contains
 
       type(timer_type) :: clock
       real(dp), allocatable :: mo(:, :), mv(:, :)
-      integer :: no, nv, naux, slot, i, j, k, n, p, q, a, b
-      real(dp) :: gap
+      type(trc_rccsd_triples_reverse_options_t) :: opts
+      integer :: no, nv, naux, slot, i, j, k, n, p, q, a, b, norb, ip, iq
+      real(dp) :: gap, element
 
       no = rs%no
       nv = rs%nv
@@ -889,7 +1337,11 @@ contains
       call kernel_sym_pair(nv, naux, rs%b_vv_bar)
       call rotation_numerators(ints, amps, rs, la)
       call la%sync()
-      !$acc update self(rs%t1bar, rs%t2bar, rs%b_oo_bar, rs%b_ov_bar, rs%b_vv_bar, rs%gvd, rs%ao, rs%av)
+      rs%seconds_final = rs%seconds_final + clock%get_elapsed_time()
+      call direct_occupied_pass(ints, amps, rs, la, status)
+      if (status%has_error()) return
+      call clock%start()
+      !$acc update self(rs%t1bar, rs%t2bar, rs%b_oo_bar, rs%b_ov_bar, rs%b_vv_bar, rs%gvd, rs%ao, rs%av, rs%vdir, rs%gram)
       rs%seconds_final = rs%seconds_final + clock%get_elapsed_time()
       ! the result, on the host, in the type of the host reference
       resp%no = no
@@ -927,34 +1379,49 @@ contains
       resp%n_direct_oo = 0
       resp%n_direct_vv = 0
       resp%direct_vs_invariance = 0.0_dp
-      do p = 1, no
-         do q = 1, p - 1
-            gap = ints%eps_o(p) - ints%eps_o(q)
-            if (abs(gap) < rs%direct_threshold) then
-               resp%n_direct_oo = resp%n_direct_oo + 1
-            else
-               resp%gamma_oo(p, q) = mo(p, q)/(2.0_dp*gap)
-               resp%gamma_oo(q, p) = resp%gamma_oo(p, q)
-            end if
-         end do
+      opts%direct_threshold = rs%direct_threshold
+      opts%all_direct = rs%all_direct
+      do n = 1, rs%dplan%npair_vv
+         a = rs%vpair(1, n)
+         b = rs%vpair(2, n)
+         gap = ints%eps_v(a) - ints%eps_v(b)
+         if (abs(gap) >= rs%direct_threshold) then
+            resp%direct_vs_invariance = max(resp%direct_vs_invariance, abs(rs%vdir(n) - mv(a, b)/(2.0_dp*gap)))
+         else
+            resp%n_direct_vv = resp%n_direct_vv + 1
+         end if
+         resp%gamma_vv(a, b) = rs%vdir(n)
+         resp%gamma_vv(b, a) = rs%vdir(n)
       end do
       do a = 1, nv
          do b = 1, a - 1
             gap = ints%eps_v(a) - ints%eps_v(b)
-            if (abs(gap) < rs%direct_threshold) then
-               resp%n_direct_vv = resp%n_direct_vv + 1
-            else
+            if (.not. is_direct(gap, opts)) then
                resp%gamma_vv(a, b) = mv(a, b)/(2.0_dp*gap)
                resp%gamma_vv(b, a) = resp%gamma_vv(a, b)
             end if
          end do
       end do
-      if (resp%n_direct_oo + resp%n_direct_vv > 0) then
-         call global_logger%warning("trc_rccsd_triples_reverse: "//to_string(resp%n_direct_oo)//" occupied and "// &
-                                    to_string(resp%n_direct_vv)//" virtual orbital pairs closer than "// &
-                                    to_string(rs%direct_threshold, "es9.2")//" Eh: their density elements are left at zero "// &
-                                    "(the direct form of near-degenerate pairs is not computed by this pass)")
-      end if
+      norb = rs%dplan%norb
+      do p = 1, no
+         do q = 1, p - 1
+            gap = ints%eps_o(p) - ints%eps_o(q)
+            if (is_direct(gap, opts)) then
+               ip = orbital_index(rs%oorb, norb, p)
+               iq = orbital_index(rs%oorb, norb, q)
+               element = -0.5_dp*(rs%gram(ip + norb*(iq - 1)) + rs%gram(iq + norb*(ip - 1)))
+               if (abs(gap) >= rs%direct_threshold) then
+                  resp%direct_vs_invariance = max(resp%direct_vs_invariance, abs(element - mo(p, q)/(2.0_dp*gap)))
+               else
+                  resp%n_direct_oo = resp%n_direct_oo + 1
+               end if
+            else
+               element = mo(p, q)/(2.0_dp*gap)
+            end if
+            resp%gamma_oo(p, q) = element
+            resp%gamma_oo(q, p) = element
+         end do
+      end do
       call fill_outputs(ints, resp)
       if (.not. abs(resp%e_t) <= huge(1.0_dp)) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: E(T) is NaN or infinite (a zero denominator or "// &
@@ -1049,6 +1516,20 @@ contains
              ")  Bbar "//si_string(rs%flops_bbar, "FLOP")//" ("// &
              si_string(rs%flops_bbar/max(rs%seconds_bbar, tiny(1.0_dp)), "FLOP/s")//")"
       call global_logger%info(trim(line))
+      if (rs%dplan%npair_vv > 0) then
+         write (line, "(a,i0,a,f9.3,a,a)") "    direct virtual pairs: ", rs%dplan%npair_vv, " pairs in the main pass, ", &
+            rs%seconds_dvv, " s, ", si_string(rs%flops_dvv, "FLOP")
+         call global_logger%info(trim(line))
+      end if
+      if (rs%dplan%norb > 0) then
+         write (line, "(a,i0,a,i0,a,i0,a,i0,a,i0,a,f9.3,a)") "    direct occupied pairs: ", rs%dplan%npair_oo, " pairs, ", &
+            rs%dplan%norb, " orbitals in groups of ", rs%dplan%group, " (", (rs%dplan%norb + rs%dplan%group - 1)/rs%dplan%group, &
+            " groups), second pass ", rs%seconds_doo, " s"
+         call global_logger%info(trim(line))
+         line = "      slices built "//to_string(rs%ndirect_builds)//", Gram GEMMs "//to_string(rs%ndirect_gemms)//", "// &
+                si_string(rs%flops_doo, "FLOP")//" counted (builds and Gram)"
+         call global_logger%info(trim(line))
+      end if
    end subroutine log_summary
 
    subroutine kernel_zero(n, x)
@@ -1095,6 +1576,68 @@ contains
          call point_item(TRC_DC_INDEX(t), no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, wb(t), vb(t), ec(t), dd(t))
       end do
    end subroutine kernel_point
+
+   subroutine kernel_xfield(no, nv, nt, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, xf)
+      !! xf = X = (W + V)/D at every point of the first `nt` triples of the tile
+      integer, intent(in) :: no, nv, nt
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: qq(3_int64*nv*nv*nv*ncap)
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
+      integer, intent(in) :: trip(3, ncap), amap(4, ncap)
+      real(dp), intent(out) :: xf(int(nv, int64)*nv*nv*ncap)
+      integer(int64) :: t, n
+
+      n = int(nv, int64)*nv*nv*nt
+      do concurrent(t=1:n)
+         xf(t) = xfield_item(TRC_DC_INDEX(t), no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap)
+      end do
+   end subroutine kernel_xfield
+
+   subroutine kernel_vv_part(nv, nt, ncap, cnt, n0, npair, xf, vb, vpair, vtmp)
+      !! vtmp(r, pair, triple): the three position sums of X(a..) Vbar(b..) + Vbar(a..) X(b..) with the third index r
+      !! fixed, for `cnt` pairs from n0
+      integer, intent(in) :: nv, nt, cnt, n0, npair
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: xf(int(nv, int64)*nv*nv*ncap), vb(int(nv, int64)*nv*nv*ncap)
+      integer, intent(in) :: vpair(2, npair)
+      real(dp), intent(out) :: vtmp(int(nv, int64)*cnt*ncap)
+      integer(int64) :: t, n
+
+      n = int(nv, int64)*cnt*nt
+      do concurrent(t=1:n)
+         vtmp(t) = vv_part_item(TRC_DC_INDEX(t), nv, cnt, nt, n0, npair, xf, vb, vpair)
+      end do
+   end subroutine kernel_vv_part
+
+   subroutine kernel_vv_acc(nv, nt, ncap, cnt, n0, npair, vtmp, vdir)
+      !! vdir(n) += 1/2 the sum of the partial sums of the pair over the triples and r, in order
+      integer, intent(in) :: nv, nt, cnt, n0, npair
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: vtmp(int(nv, int64)*cnt*ncap)
+      real(dp), intent(inout) :: vdir(npair)
+      integer :: nl
+
+      do concurrent(nl=1:cnt)
+         vdir(n0 + nl - 1) = vdir(n0 + nl - 1) + vv_acc_item(TRC_DC_INDEX(nl), nv, cnt, nt, vtmp)
+      end do
+   end subroutine kernel_vv_acc
+
+   subroutine kernel_xr_cube(no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, o1, o2, o3, xc, rc)
+      !! X and RW of the triple in place 1 of the tile in the arrangement of the orbitals (p,l,m): position n of the sorted
+      !! triple is position o_n of the arrangement
+      integer, intent(in) :: no, nv, o1, o2, o3
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: qq(3_int64*nv*nv*nv*ncap)
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
+      integer, intent(in) :: trip(3, ncap), amap(4, ncap)
+      real(dp), intent(out) :: xc(int(nv, int64)*nv*nv), rc(int(nv, int64)*nv*nv)
+      integer(int64) :: t, n
+
+      n = int(nv, int64)*nv*nv
+      do concurrent(t=1:n)
+         call xr_cube_item(TRC_DC_INDEX(t), no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, o1, o2, o3, xc(t), rc(t))
+      end do
+   end subroutine kernel_xr_cube
 
    subroutine kernel_ubar(nv, nt, ncap, wb, amap, qq)
       !! The three Ubar arrays over the Q tile, qq(nv^3, ncap, 3), from Wbar and the array map (module header)
@@ -1380,6 +1923,132 @@ contains
       ev = c*x1*rw
       ddv = -ev/d
    end subroutine point_item
+
+   pure subroutine xr_point(p, q, r, s, no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, x, rw)
+      !! X = (W + V)/D and RW = R(W)/D at the point (p,q,r) of triple s of the tile
+      !$acc routine seq
+      integer, intent(in) :: p, q, r, s, no, nv
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: qq(3_int64*nv*nv*nv*ncap)
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
+      integer, intent(in) :: trip(3, ncap), amap(4, ncap)
+      real(dp), intent(out) :: x, rw
+      integer(int64) :: qn, n3, base, b1, b2, b3
+      real(dp) :: w1, w2, w3, w4, w5, w6, d
+
+      qn = 3_int64*nv*nv*nv*ncap
+      n3 = int(nv, int64)*nv*nv
+      base = int(s - 1, int64)*n3
+      b1 = base + (amap(1, s) - 1)*ncap*n3
+      b2 = base + (amap(2, s) - 1)*ncap*n3
+      b3 = base + (amap(3, s) - 1)*ncap*n3
+      w1 = w_at(p, q, r, nv, b1, b2, b3, qq, qn)
+      w2 = w_at(q, r, p, nv, b1, b2, b3, qq, qn)
+      w3 = w_at(r, p, q, nv, b1, b2, b3, qq, qn)
+      w4 = w_at(r, q, p, nv, b1, b2, b3, qq, qn)
+      w5 = w_at(p, r, q, nv, b1, b2, b3, qq, qn)
+      w6 = w_at(q, p, r, nv, b1, b2, b3, qq, qn)
+      d = eps_o(trip(1, s)) + eps_o(trip(2, s)) + eps_o(trip(3, s)) - eps_v(p) - eps_v(q) - eps_v(r)
+      x = (w1 + v_at(p, q, r, nv, ncap, s, vm, vt))/d
+      rw = (4.0_dp*w1 + w2 + w3 - 2.0_dp*(w4 + w5 + w6))/d
+   end subroutine xr_point
+
+   pure function xfield_item(t, no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap) result(x)
+      !! X at position t of (nv, nv, nv, nt)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, ncap
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: qq(3_int64*nv*nv*nv*ncap)
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
+      integer, intent(in) :: trip(3, ncap), amap(4, ncap)
+      real(dp) :: x
+      integer :: p, q, r, s
+      real(dp) :: rw
+
+      call split4(t, nv, nv, nv, p, q, r, s)
+      call xr_point(p, q, r, s, no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, x, rw)
+   end function xfield_item
+
+   pure function vv_part_item(t, nv, cnt, nt, n0, npair, xf, vb, vpair) result(acc)
+      !! Position t of (nv[r], cnt[pair], nt[triple]): for the pair (a,b) the sums over the other index p of the three
+      !! positions with the remaining index r: X(.,.,a) Vbar(.,.,b) + Vbar(.,.,a) X(.,.,b) at (p,r,.), (p,.,r) and (.,p,r)
+      !$acc routine seq
+      integer(int64), intent(in) :: t
+      integer, intent(in) :: nv, cnt, nt, n0, npair
+      real(dp), intent(in) :: xf(*), vb(*)
+      integer, intent(in) :: vpair(2, npair)
+      real(dp) :: acc
+      integer :: r, nl, s, a, b, p
+      integer(int64) :: base, n1, n2, ia, ib
+
+      call split4(t, nv, cnt, nt, r, nl, s, p)
+      a = vpair(1, n0 + nl - 1)
+      b = vpair(2, n0 + nl - 1)
+      n1 = nv
+      n2 = n1*nv
+      base = int(s - 1, int64)*n2*nv
+      acc = 0.0_dp
+      do p = 1, nv
+         ia = base + p + n1*(r - 1) + n2*(a - 1)
+         ib = base + p + n1*(r - 1) + n2*(b - 1)
+         acc = acc + xf(ia)*vb(ib) + vb(ia)*xf(ib)
+         ia = base + p + n1*(a - 1) + n2*(r - 1)
+         ib = base + p + n1*(b - 1) + n2*(r - 1)
+         acc = acc + xf(ia)*vb(ib) + vb(ia)*xf(ib)
+         ia = base + a + n1*(p - 1) + n2*(r - 1)
+         ib = base + b + n1*(p - 1) + n2*(r - 1)
+         acc = acc + xf(ia)*vb(ib) + vb(ia)*xf(ib)
+      end do
+   end function vv_part_item
+
+   pure function vv_acc_item(nl, nv, cnt, nt, vtmp) result(v)
+      !! Half the sum of the partial sums of pair nl over the triples and the index r, in order
+      !$acc routine seq
+      integer, intent(in) :: nl, nv, cnt, nt
+      real(dp), intent(in) :: vtmp(*)
+      real(dp) :: v
+      integer :: s, r
+
+      v = 0.0_dp
+      do s = 1, nt
+         do r = 1, nv
+            v = v + vtmp(r + int(nv, int64)*((nl - 1) + int(cnt, int64)*(s - 1)))
+         end do
+      end do
+      v = 0.5_dp*v
+   end function vv_acc_item
+
+   pure function arrangement_pick(n, i1, i2, i3) result(v)
+      !! The n-th of three indices
+      !$acc routine seq
+      integer, intent(in) :: n, i1, i2, i3
+      integer :: v
+
+      if (n == 1) then
+         v = i1
+      else if (n == 2) then
+         v = i2
+      else
+         v = i3
+      end if
+   end function arrangement_pick
+
+   pure subroutine xr_cube_item(t, no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, o1, o2, o3, xv, rv)
+      !! X and RW of the sorted triple in place 1, at position t = (i1,i2,i3) of the arrangement (p,l,m): the virtual
+      !! index of the n-th sorted orbital is that of arrangement position o_n
+      !$acc routine seq
+      integer(int64), intent(in) :: t, ncap
+      integer, intent(in) :: no, nv, o1, o2, o3
+      real(dp), intent(in) :: qq(3_int64*nv*nv*nv*ncap)
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap), vt(nv, 3, ncap), eps_o(no), eps_v(nv)
+      integer, intent(in) :: trip(3, ncap), amap(4, ncap)
+      real(dp), intent(out) :: xv, rv
+      integer :: i1, i2, i3, unused
+
+      call split4(t, nv, nv, nv, i1, i2, i3, unused)
+      call xr_point(arrangement_pick(o1, i1, i2, i3), arrangement_pick(o2, i1, i2, i3), arrangement_pick(o3, i1, i2, i3), 1, &
+                    no, nv, ncap, qq, vm, vt, eps_o, eps_v, trip, amap, xv, rv)
+   end subroutine xr_cube_item
 
    pure function ubar_item(t, nv, ncap, nt, wb, amap) result(v)
       !! Position t of the Q tile (nv^3, ncap, 3) as Ubar: array m at (x,y,z) of triple s is the sum of Wbar(x,y,z) (frame 1),
