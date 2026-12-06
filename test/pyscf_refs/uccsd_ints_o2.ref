@@ -1,0 +1,25 @@
+# terco pyscf reference v1
+# case: uccsd_ints
+# generator: test/pyscf_refs/generate.py CASES["uccsd_ints"] -> gen_uccsd_ints
+# pyscf: 2.14.0
+# hash-scheme: case-ast-v1
+# hash: eb3e0b0064008d06e4477f86adb714c8ff649b6c2ae22ed878fa156c8045e332
+# files: test/basis_sets/cc-pvdz-rifit.json test/basis_sets/cc-pvdz.json test/check_uccsd_ints.F90 test/check_uccsd_run.F90 test/ho2.xyz test/nh2.xyz test/o2.xyz test/rccsd_test_support.F90 test/uccsd_oracle.F90 test/uccsd_test_support.F90
+# o2.xyz UHF 2S=2 cc-pvdz/cc-pvdz-rifit frozen 2 per spin: pyscf DF-UCCSD(T), <S^2> 2.033052, energies only
+NOA 7
+NOB 5
+NVA 19
+NVB 21
+NAUX 112
+NFROZEN 2
+E_SCF -1.49627757503688542e+02
+E_MP2_AA -4.49012024249881569e-02
+E_MP2_BB -6.09770441540647828e-02
+E_MP2_AB -2.38962211883809283e-01
+E_FIXED -3.44603779079555306e-01
+E_UPDATE1 -3.35245219910145997e-01
+E_T_FIXED -1.12531578341135939e-02
+E_CCSD_CORR -3.48572960786076635e-01
+E_T -9.71628153519112601e-03
+E_CCSD_T -1.49986046746009805e+02
+END
