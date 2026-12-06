@@ -23,4 +23,5 @@ target_sources(
           trc_rccsd_triples_dev.F90   # RI-CCSD(T): the (T) correction on the device, tiled gemms and one energy kernel
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
           trc_rccsd_triples.F90       # RI-CCSD(T): the (T) correction, host reference (Rendell-Lee-Komornicki)
+          trc_rccsd_triples_response.F90  # RI-CCSD(T): the (T) response (adjoints, Lambda sources, g3, density), host reference
 )
