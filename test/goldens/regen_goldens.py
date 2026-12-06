@@ -3,8 +3,8 @@
 
     python3 test/goldens/regen_goldens.py --build build [--build build-lmax3]
 
-Runs every golden producer in each build directory through ctest (which
-points TERCO_GOLDEN_OUT at <build>/test/golden_out), then writes each
+Runs every golden producer in each build directory through ctest on the
+validation suite, <build>/test/validation (which points TERCO_GOLDEN_OUT at <build>/test/golden_out), then writes each
 completed output as test/goldens/<case>.gold. A case the first build skips
 (it needs a higher TERCO_LMAX) is taken from the next build that runs it;
 a case two builds both run is taken from the first, and the largest
@@ -26,9 +26,14 @@ sys.path.insert(0, str(HERE))
 from compare_goldens import read_values  # noqa: E402
 
 
+def suite(build: Path) -> str:
+    """The validation suite's test tree: the golden tests are not in the top-level ctest run."""
+    return str(build / "test" / "validation")
+
+
 def producers(build: Path) -> list[str]:
     """ctest names of every golden producer in `build`, from its golden tests."""
-    out = subprocess.run(["ctest", "--test-dir", str(build), "-N", "-R", "^terco/golden/"],
+    out = subprocess.run(["ctest", "--test-dir", suite(build), "-N", "-R", "^terco/golden/"],
                          check=True, capture_output=True, text=True).stdout
     return [line.split("terco/golden/", 1)[1].strip() for line in out.splitlines()
             if "terco/golden/" in line]
@@ -41,7 +46,7 @@ def run(build: Path, jobs: int) -> dict[str, tuple[dict[str, float], str]]:
     # The golden tests require their producers' fixtures, so running the
     # golden tests runs the producers first; the comparisons themselves may
     # fail here (the goldens are what is being replaced), which is fine.
-    subprocess.run(["ctest", "--test-dir", str(build), "-R", "^terco/golden/", "--parallel", str(jobs)],
+    subprocess.run(["ctest", "--test-dir", suite(build), "-R", "^terco/golden/", "--parallel", str(jobs)],
                    capture_output=True, text=True)
     out_dir = build / "test" / "golden_out"
     found = {}
