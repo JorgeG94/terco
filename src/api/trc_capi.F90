@@ -388,6 +388,8 @@ module trc_capi
    integer, parameter :: MAX_TIMINGS = 128
    !! trc_timing's list capacity. A run that would list more is an error
    !! (TRC_ERR_UNSUPPORTED), never a silently shortened list.
+   character(len=*), parameter :: RIMP2_LOADED_REFUSAL = "the RI-MP2 gradient does not take an SCF loaded from a file "// &
+                                                        "(a save file does not record whether J and K were fitted): run the SCF"
    character(len=*), parameter :: TDDFT_ECP_REFUSAL = "the excited-state gradient has no effective-core-potential "// &
                                                       "term yet (the ground-state gradient has one)"
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
@@ -5055,7 +5057,10 @@ contains
          ! give the same message; what only a finished SCF knows follows.
          refusal = rimp2_grad_reference_refusal(have_func, func, cx%res%nspin, len_trim(cx%opts%pcm_model) > 0)
          if (len(refusal) > 0) return
-         if (cx%opts%df .and. .not. cx%df_fit_ok) then
+         if (cx%scf_loaded) then
+            refusal = RIMP2_LOADED_REFUSAL
+            refusal_status = TRC_ERR_UNSUPPORTED
+         else if (cx%opts%df .and. .not. cx%df_fit_ok) then
             refusal = "the RI-MP2 gradient over a --df reference needs the density fit the SCF ran with"
             refusal_status = TRC_ERR_STATE
          else if (cx%res%n_lindep > 0) then
@@ -5851,6 +5856,7 @@ contains
             refusal = "meta-GGA double hybrid ('"//trim(cx%opts%functional)//"') gradient not implemented"
          end if
       end if
+      if (len(refusal) == 0 .and. cx%scf_loaded) refusal = RIMP2_LOADED_REFUSAL
       if (len(refusal) > 0) then
          cx%message = "trc_run_gradient: "//refusal
          return
