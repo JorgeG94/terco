@@ -145,6 +145,7 @@ How the SCF gets there; the defaults suit most systems.
 |---|---|---|---|
 | `grid` | integer | `--grid` | integration grid level (3) |
 | `nlc_grid` | integer | `--nlc-grid` | VV10 grid level (1) |
+| `gradient_grid_response` | bool | `--grad-grid-response` / `--no-grad-grid-response` | the Kohn-Sham ground-state gradient (`gradient = true`) differentiates the grid's points and partition weights (true, the default): the exact derivative of terco's own energy. `false` gives the Pulay terms only, pyscf's default, about 1e-5 Eh/Bohr away on water PBE. No effect for Hartree-Fock, and a warning for the RI-MP2/double-hybrid gradient (always differentiates the grid) and the TDDFT gradient (`tddft_grid_response`). With `opt` or `hessian` the Pulay-only gradient is not the derivative of the energy it is paired with, so the optimiser and the finite-difference Hessian work from a slightly inconsistent gradient (warned); leave it on there |
 
 ### `[solvation]`
 
@@ -212,9 +213,13 @@ that fails after a converged RI-CCSD keeps the RI-CCSD energies in the summary
 and the JSON and ends the run with exit status 1.
 
 RI-CCSD is closed-shell Hartree-Fock only (over several ranks the ladder of every iteration and the (T) are shared), with no effective core
-potential and no gradient. It is refused with `[scf] functional`, `[molecule]
-unpaired`, `[driver]` `gradient`, `hessian` or `optimize`, and with `method =
-"rimp2"` (it reports the RI-MP2 correlation energy itself). A basis in which
+potential. It is refused with `[scf] functional`, `[molecule]
+unpaired`, `[driver]` `hessian` or `optimize`, and with `method =
+"rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
+= true` with `method = "ri-ccsd"` is the analytic gradient of E_RHF +
+E_RI-CCSD (`--grad`; one rank, no `solvation.model`, `scf.density_fitted` or
+`scf.restart`, and not with `"ri-ccsd(t)"`); `amplitude_tol`, `max_iterations`
+and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
 the method needs every orbital: lower the threshold (0 drops none). See
 `docs/sphinx/cli.md` for the memory it needs and what has been measured.
@@ -331,6 +336,7 @@ optimize = true        # the first singlet excited state
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
+| `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 
@@ -428,7 +434,7 @@ Meanings and defaults as in `terco --help`.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `json` | string | `--json` | JSON summary file |
+| `json` | string | `--json` | JSON summary file. On the command line the value must follow (`--json file` or `--json=file`): a next argument that starts with `--`, an empty one or an empty `--json=` is refused (`invalid_option`) rather than taken as the file name. A TOML `[output] json` also gets the failure file for any error after the file is parsed; a TOML file that cannot be parsed cannot carry its own `json` path, so give `--json` on the command line to get a file for that |
 | `save_scf` | string | `--save-scf` | write the SCF result for a later restart |
 | `silent` | bool | `--silent` | summary only |
 | `log_level` | string | `--logger` | `knowledge`, `error`, `warning`, `performance`, `info`, `large_info`, `verbose`, `debug` |

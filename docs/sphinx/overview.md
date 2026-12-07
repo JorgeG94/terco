@@ -7,12 +7,42 @@ a single line of CUDA and relying on OpenACC/OpenMP for data transfers. The seco
 is to motivate compiler developers across the vendors to solidify `do concurrent` support
 across hardware, since in theory, it should be portable.
 
+## Why
+
+Terco is a project born out of my stubborness and refusal to accept that something
+cannot be done in plain old Fortran. The idea is simple: `do concurrent` is
+standard Fortran and exposes parallelism nicely via a defined contract. 
+
+Question: can we evaluate ERIs on the GPU just using do concurrent and 
+have good performance? 
+
+The question was partially answered by Melisa Alkan and collaborators
+who used OpenMP target and do concurrent to parallelize the ERIs inside
+GAMESS. See the [first paper](https://pubs.aip.org/aip/jcp/article/161/8/082501/3309322), 
+the [second paper](https://pubs.aip.org/aip/jcp/article/164/21/214118/3393751) 
+by Daniel del Angel who tested it for F functions, but limited himself to OpenMP target.
+
+However, the algorithm used to evaluate the integrals relied on the more 
+traditional per-shell-quartet approach which can quickly hit a bottleneck 
+by starving the GPU a bit of work. Thus, I adopted here the batching idea
+of preparing batches of shell pairs and distributing them to the device. 
+
+
+Thus I think this is a novel-ish implementation which ended up being 
+quite nice to work with and extend. 
+
+The idea is simple, we use OpenACC to map the data between the host and 
+the device (this wouldn't be needed in a unified memory environment), and 
+rely exclusively on do concurrent to do the parallelization of the quartets.
+
 ## What v0.1.0 covers
 
 - **Four-centre ERIs and Fock builds**: Head-Gordon-Pople through **d**,
   chunked Rys quadrature through **f** (`TERCO_LMAX=3`) and the low-angular-
   momentum **g** classes, and McMurchie-Davidson for the rest of **g**
-  (`TERCO_LMAX=4`) and for the density-fitting J engine. Single density,
+  (`TERCO_LMAX=4`) and for the density-fitting J engine; **h**
+  (`TERCO_LMAX=5`, energies only, checked against pyscf on the host and on a
+  V100 but not built in CI) is McMurchie-Davidson throughout. Single density,
   batched over N densities in one integral pass, non-symmetric density, and
   a device-resident entry point; `j_scale`/`k_scale` so a hybrid functional
   or a response solve needs no second routine.
@@ -26,9 +56,15 @@ across hardware, since in theory, it should be portable.
   VV10; restricted and unrestricted. Every kernel is checked against libxc
   -- see {doc}`functionals` for the full, generated list.
 - **Correlation**: RI-MP2, and double-hybrid DFT energies; closed-shell
-  RI-CCSD and RI-CCSD(T) energies (RHF reference, no gradients), on one GPU or
+  RI-CCSD and RI-CCSD(T) energies (RHF reference; an analytic gradient for
+  RI-CCSD without the triples, one rank), on one GPU or
   over several with one MPI rank per GPU. See {doc}`theory` for the method and
   its limits, and {doc}`cli` for the options.
+- **Excited states**: closed-shell singlet TDA/CIS and full-RPA (TDHF,
+  Casida) excitation energies and oscillator strengths, and the analytic
+  gradient of a chosen root, so excited-state geometry optimisation works;
+  RHF or RKS with an LDA, GGA or global-hybrid functional, validated against
+  pyscf's tdscf ({doc}`cli`).
 - **Solvation**: C-PCM and IEF-PCM SCF energies, RKS and UKS, any
   functional, CPU and GPU.
 - **Analytic gradients**: HF/UHF and KS-DFT (LDA/GGA/meta-GGA/hybrid/
@@ -60,15 +96,26 @@ it does not scale. Open issue: implement diag free approaches, I welcome pull re
 
 ## Caveats
 
-- The code has not been validated on AMD or Intel GPUs.
+- The code has not been tested on Intel GPUs. AMD GPUs run a generated
+  OpenMP-offload copy of the source, tested on an MI250X ({doc}`install`).
 - **g functions** need `TERCO_LMAX=4` and are for energies only (range-
   separated hybrids included): the non-symmetric Fock build and gradients
   refuse a g basis, and the multipole integrals stop at d.
-- **RI-CCSD(T)** is closed-shell and RHF only, energies only, with no point-group
+- **RI-CCSD(T)** is closed-shell and RHF only, energies only (RI-CCSD without (T)
+  also has a gradient), with no point-group
   symmetry (a named group is refused), no effective core potential and an aufbau
   reference; its size is bounded by the memory of one GPU ({doc}`theory`).
 - `trc_basis_maxl` lets a host code check the highest angular momentum in a
   basis before it commits to building anything expensive with it.
 
-See the top-level [README](https://github.com/JorgeG94/terco#readme) for the
-full capability table, the references this work builds on, and the licence.
+## How it is put together
+
+Most of the compiled lines come out of `scripts/`. That is the design: a
+generated kernel has every index as a literal, no table loads and no branches,
+and NVHPC budgets registers for one angular-momentum class rather than for the
+worst class across all of them. `docs/GENERATORS.md` in the repository says
+what each generator emits and how to extend them, and `docs/ARCHITECTURE.md`
+covers the object model, the screening and binning design, and the
+density-fitting plan.
+
+The references this work builds on are in {doc}`citations`.

@@ -40,7 +40,8 @@ contains
                    new_unittest("c tile lets the half form fit at v 1002", test_tiled), &
                    new_unittest("direct where the counts say so", test_direct), &
                    new_unittest("tiled plan never needs more than the old in-place plan", test_planned_bytes), &
-                   new_unittest("a caller's d_block is part of the plan AUTO tests", test_caller_block)]
+                   new_unittest("a caller's d_block is part of the plan AUTO tests", test_caller_block), &
+                   new_unittest("direct left out: half when its working set fits, else assembled", test_no_direct)]
    end subroutine collect_check_rccsd_ladder_select
 
    subroutine test_big_device(error)
@@ -300,6 +301,37 @@ contains
       call check(error, rccsd_ladder_auto_form(2, 400, 600, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
                  "v far above 2 o^2: direct")
    end subroutine test_direct
+
+   subroutine test_no_direct(error)
+      !! The choice `init` makes when the direct form's work arrays do not fit. o 5, v 265, naux 705 prefers direct
+      !! (v above 2 naux o^2 / (naux + o^2), about 48); one d of the half form (0.3 GB) is within the sizing value,
+      !! and its working set at the planned d_batch is over 1.5 GB
+      type(error_type), allocatable, intent(out) :: error
+
+      call check(error, rccsd_ladder_auto_form(5, 265, 705, 0_int64, 80_int64*GB) == RCCSD_LADDER_DIRECT, &
+                 "o 5, v 265 takes the direct form by the counts")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(5, 265, 705, 0_int64, 80_int64*GB, no_direct=.true.) == RCCSD_LADDER_HALF, &
+                 "direct left out on 80 GB: the half form, not the assembled one")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(5, 265, 705, 0_int64, -1_int64, no_direct=.true.) == RCCSD_LADDER_HALF, &
+                 "direct left out, free memory unknown: the sizing value decides, half")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(5, 265, 705, 0_int64, 1_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_ASSEMBLED, "direct left out with 1 GB free: the half form's working set does not fit, assembled")
+      if (allocated(error)) return
+      ! the (H2O)6 aug-cc-pVQZ shape that made the fallback. The c-tiled half plan holds 12.4 GB there (the untiled one
+      ! that this was first written against, over 20 GB), so 40 GB free takes the half form and the boundary is at 25 GB:
+      ! assembled on 20 GB, half on 40 GB and on a larger device
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 20_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_ASSEMBLED, "o 24, v 1002 with 20 GB free: assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 40_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_HALF, "o 24, v 1002 with 40 GB free: the tiled half form fits")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 400_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_HALF, "o 24, v 1002 with 400 GB free: half")
+   end subroutine test_no_direct
 
 end module check_rccsd_ladder_select_suite
 

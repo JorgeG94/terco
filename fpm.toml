@@ -30,7 +30,7 @@ homepage = "https://github.com/JorgeG94/terco"
 suffixes = ["F90", "f90"]
 # The definitions CMake always sets (CMakeLists.txt, target_compile_definitions).
 # Add "TERCO_ENABLE_DLFIND" here, with the libdlfind dependency below, to build
-# --opt (README, "fpm"); without it --opt is refused, as in a default CMake build.
+# --opt (docs/sphinx/install.md, fpm); without it --opt is refused, as in a default CMake build.
 macros = ["TRC_LMAX=2", "TRC_FOCK6"]
 
 [library]

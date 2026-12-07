@@ -104,9 +104,9 @@
 !   lad%h    o^2 v^2 owner trc_rccsd_ladder_t. The ladder, read once by `kernel_add_ladder`.
 ! so this module adds 3 o^3 v doubles. The ladder's own work arrays (`ls`) are not used after rccsd_ladder_build.
 !
-! LENT BUFFERS. Two o^2 v^2 arrays of the modules below are not kept; `init` frees them and `step` lends them a dead
-! buffer of W's with `move_alloc` (same allocation, same host address, so the device mapping goes with it), handing it
-! back right after the call on every path:
+! LENT BUFFERS. Two o^2 v^2 arrays of the modules below are never allocated (`init` asks for neither, so they are
+! not in its peak either); `step` lends them a dead buffer of W's with `move_alloc` (same allocation, same host
+! address, so the device mapping goes with it), handing it back right after the call on every path:
 !   scr%lq   <- ws%b2 around rccsd_inter_one_particle, refilled from lov by rccsd_inter_pack_lq (W has not run yet,
 !               and b2's last reader was the previous step's rings)
 !   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
@@ -250,7 +250,7 @@ module trc_rccsd_update
    use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows, rccsd_ints_cols, &
                              rccsd_ints_ooov_cols
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t, trc_rccsd_scratch_t, rccsd_inter_one_particle, &
-                              rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_drop_lq, rccsd_inter_pack_lq, &
+                              rccsd_inter_flops, rccsd_inter_build_tau, rccsd_inter_pack_lq, &
                               rccsd_inter_pack_lam, rccsd_inter_part, rccsd_inter_part_flops, &
                               rccsd_inter_loo_part, &
                               rccsd_inter_loo, rccsd_inter_lvv, rccsd_inter_n1_rows, rccsd_inter_lvv_part
@@ -259,7 +259,7 @@ module trc_rccsd_update
                           rccsd_w_woooo_base, rccsd_w_woooo_ooov_part, &
                           rccsd_w_wring_rows_sizes, rccsd_w_wring_rows_flops, rccsd_w_slab_scratch_sizes
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_build, &
-                               rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, rccsd_ladder_drop_taut, &
+                               rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
                                rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free, &
                                rccsd_ladder_owned_visiting
@@ -418,7 +418,7 @@ contains
       !! (not a follower) is made without W's scratch, with pack1 a slab and `whole` false. Ignored for a rank that is not cut
       !! over ranks.
 
-      logical :: only_ladder, cut, layout_ok, defer
+      logical :: only_ladder, cut, layout_ok, defer, lend_big
       integer(int64) :: nred, total, slab_elems
       integer :: nr, myrank
       type(trc_rccsd_ladder_options_t) :: lopts_owned
@@ -487,15 +487,18 @@ contains
          end if
          if (.not. slab_fits(this, ints, myrank, nr, total)) return
       end if
+      ! LENT BUFFERS (module header): `scr%lq` and `ls%taut` are not allocated by the first rank of the whole form, so they
+      ! are not in the peak of `init` either. Deferred (the slab route), there is no W scratch to lend from: it keeps both
+      lend_big = .not. only_ladder .and. .not. defer
       ! an older follower only builds tau: no lov, pack1, lq (3 o^2 v^2) or o v naux packs it never reads; one that is
       ! cut over ranks holds its slab of them (it runs its partial sums)
       if (only_ladder .and. .not. cut) then
          call this%scr%init(ints, tau_only=.true.)
       else if (cut) then
-         call this%scr%init(ints, slab=this%slab, lean=only_ladder, borrowed=only_ladder, pack1_slab=defer, &
-                            own_lam=this%slab_route)
+         call this%scr%init(ints, slab=this%slab, lean=only_ladder, pack1_slab=defer, &
+                            own_lam=this%slab_route, lq_lent=only_ladder .or. lend_big)
       else
-         call this%scr%init(ints)
+         call this%scr%init(ints, lq_lent=lend_big)
       end if
       if (this%scr%status%has_error()) call fail(this, this%scr%status)
       if (this%status%has_error()) return
@@ -524,7 +527,7 @@ contains
          lopts_owned%owned_slab = this%slab
          call this%ls%init(ints, lopts_owned)
       else
-         call this%ls%init(ints, ladder_options)
+         call this%ls%init(ints, ladder_options, taut_lent=lend_big)
       end if
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
@@ -558,12 +561,6 @@ contains
          call follower_front_arrays(this, ints, refusal, this%may_lend)
          if (refusal%has_error()) call fail(this, refusal)
          return
-      end if
-      ! LENT BUFFERS: `scr%lq` and `ls%taut` (o^2 v^2 each) are not kept; `step` lends them W's b2 and b1 (module header).
-      ! Deferred, there is no W scratch to lend from: the first rank keeps both, as a follower keeps its own arrays
-      if (.not. defer) then
-         call rccsd_inter_drop_lq(this%scr)
-         call rccsd_ladder_drop_taut(this%ls)
       end if
       if (.not. device_memory_fits(refusal, "trc_rccsd_update: the o^3 v packs (o "//to_string(no)//", v "//to_string(nv)//")", &
                             8_int64*no*no*no*merge(2_int64*max(this%slab%ncol, 1), 3_int64*nv, this%lamp_own))) then

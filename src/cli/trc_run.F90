@@ -29,11 +29,16 @@ module trc_run
    use pic_logger, only: global_logger
    use pic_timer, only: timer_type
    use pic_mpi_lib, only: comm_t, abort_comm, pic_mpi_finalize
-   use trc_capi, only: trc_message, TRC_OK, trc_nmo, trc_nao, trc_mo_energies, trc_mo_occupations, &
+   use trc_capi, only: trc_dipole_moment, trc_spin_square, trc_message, TRC_OK, trc_nmo, trc_nao, trc_mo_energies, &
+                       trc_mo_occupations, &
                        trc_symmetry_group, trc_symmetry_detected, trc_symmetry_residual, trc_symmetry_frame, &
                        trc_symmetry_nirrep, trc_symmetry_irrep_name, trc_symmetry_irrep_dim, trc_mo_irreps, &
-                       trc_geometry, trc_symmetry_report_frame
+                       trc_geometry, trc_symmetry_report_frame, trc_nelec_grid, trc_scf_history_size, trc_scf_history, &
+                       trc_scf_events, TRC_SCF_NEVENTS, trc_diagnostics, TRC_NDIAGNOSTICS, TRC_ERR_BADARG, &
+                       TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
    use trc_app, only: app_f_string
+   use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
+                            RUN_CODE_INVALID_STATE, RUN_CODE_SCF_NOT_CONVERGED, RUN_CODE_LIBRARY_ERROR
    use trc_thermo, only: trc_thermo_result_t
    use trc_error, only: mass_error_t => error_t
    implicit none
@@ -50,6 +55,7 @@ module trc_run
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
+   public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
 
@@ -167,6 +173,29 @@ module trc_run
       integer :: nspin = 1
       real(dp) :: homo(2) = 0.0_dp, lumo(2) = 0.0_dp
       logical :: has_homo(2) = .false., has_lumo(2) = .false.
+      ! The final SCF's whole orbital set and its table (run_scf_record), for --json.
+      real(dp), allocatable :: mo_eps(:, :), mo_occ(:, :)   !! (nmo, nspin) orbital energies (Eh) and occupations
+      real(dp) :: nelec_grid = 0.0_dp                      !! what the Kohn-Sham grid integrated the density to
+      integer :: nhist = 0                                  !! rows of the iteration table
+      real(dp), allocatable :: hist_energy(:), hist_delta_e(:), hist_rms_d(:), hist_commutator(:)   !! (nhist)
+      integer, allocatable :: hist_mode(:), hist_flags(:)   !! (nhist), trc_scf_history's codes
+      integer :: scf_events(TRC_SCF_NEVENTS) = 0                         !! trc_scf_events
+      integer :: diag(TRC_NDIAGNOSTICS) = 0               !! trc_diagnostics
+      logical :: has_scf_record = .false.                   !! run_scf_record found a result to record
+      ! The final SCF determinant's dipole (run_properties), atomic units, and for an unrestricted run <S^2>.
+      logical :: has_dipole = .false.
+      real(dp) :: dipole(3) = 0.0_dp
+      logical :: has_spin_square = .false.
+      real(dp) :: spin_square = 0.0_dp, spin_multiplicity = 0.0_dp
+      ! --polarizability: the static dipole polarizability tensor, a.u. (CPHF, or CPKS with a functional)
+      logical :: polar = .false.
+      logical :: polar_ran = .false.
+      real(dp) :: alpha(3, 3) = 0.0_dp
+      logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
+      character(len=24) :: stage = "input"
+         !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
+         !! polarizability, hessian, optimization, analysis or output.
+      logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
       ! (run_symmetry_collect): in the input frame for an on/auto request and
@@ -503,6 +532,14 @@ module trc_run
          character(len=*), intent(in) :: path
       end subroutine run_write_json
 
+      module subroutine run_write_error_json(r, message, code)
+         !! `--json`'s file for a run that failed or refused its input: status "error" with the message and
+         !! `r%stage`. Never stops (it runs inside `run_die`) and says nothing if the file cannot be written.
+         implicit none
+         type(run_t), intent(in) :: r
+         character(len=*), intent(in) :: message, code
+      end subroutine run_write_error_json
+
       module subroutine run_cc_parse(r, nfrozen)
          !! --riccsd/--riccsd-t and the --cc-* options into r%cc*, refusing what the method does not cover (trc_run_cc.F90)
          implicit none
@@ -556,7 +593,7 @@ module trc_run
 
 contains
 
-   subroutine run_die(r, msg)
+   subroutine run_die(r, msg, code)
       !! Every caller of `die` in this file reaches it the same way on
       !! every rank -- the same argv, the same files, the same collective
       !! library status -- so printing on rank 0 alone says it once, not
@@ -564,7 +601,22 @@ contains
       !! the same `code` regardless.
       type(run_t), intent(in) :: r
       character(len=*), intent(in) :: msg
+      character(len=*), intent(in), optional :: code
+         !! A short snake_case identifier of the failure class, for `--json`'s error object. Without one a failure
+         !! before the SCF is "invalid_input" and any other is "run_failed".
       if (r%rank0) call global_logger%error("terco: "//msg)
+      ! A run that was asked for a JSON summary still writes one, so a script reads the failure from it.
+      if (r%rank0 .and. allocated(r%json)) then
+         if (len(r%json) > 0) then
+            if (present(code)) then
+               call run_write_error_json(r, msg, code)
+            else if (r%stage == "input") then
+               call run_write_error_json(r, msg, RUN_CODE_INVALID_INPUT)
+            else
+               call run_write_error_json(r, msg, RUN_CODE_RUN_FAILED)
+            end if
+         end if
+      end if
       call run_quit(r, 1)
    end subroutine run_die
 
@@ -617,6 +669,128 @@ contains
       call pic_mpi_finalize()
       call c_exit(int(code, c_int))
    end subroutine run_quit
+
+   subroutine run_scf_record(r)
+      !! The final SCF's orbital energies and occupations, the grid's electron count, its iteration table and
+      !! the events the run decided, for --json: everything is what the library already holds, nothing is
+      !! recomputed. Leaves `has_scf_record` false when there is no SCF result to read. A run whose occupations
+      !! the library does not report (fractional ones) keeps the energies and leaves `mo_occ` unallocated.
+      type(run_t), intent(inout) :: r
+      integer(c_int) :: nmo, nao, nrows, st
+      real(c_double), allocatable :: eps(:, :), occ(:, :), e(:), de(:), rms(:), comm(:)
+      integer(c_int), allocatable :: mode(:), flags(:)
+      real(c_double) :: nel
+      integer(c_int) :: events(TRC_SCF_NEVENTS), diag(TRC_NDIAGNOSTICS)
+      r%has_scf_record = .false.
+      if (trc_nmo(r%h, nmo) /= TRC_OK) return
+      if (trc_nao(r%h, nao) /= TRC_OK) return
+      allocate (eps(nao, r%nspin), occ(nmo, r%nspin))
+      if (trc_mo_energies(r%h, eps) /= TRC_OK) return
+      r%has_scf_record = .true.
+      r%mo_eps = real(eps(1:nmo, :), dp)
+      st = trc_mo_occupations(r%h, occ)
+      if (st == TRC_OK) r%mo_occ = real(occ, dp)
+      if (trc_nelec_grid(r%h, nel) == TRC_OK) r%nelec_grid = real(nel, dp)
+      if (trc_scf_events(r%h, events) == TRC_OK) r%scf_events = int(events)
+      if (trc_diagnostics(r%h, diag) == TRC_OK) r%diag = int(diag)
+      if (trc_scf_history_size(r%h, nrows) /= TRC_OK) return
+      r%nhist = int(nrows)
+      if (nrows < 1) return
+      allocate (e(nrows), de(nrows), rms(nrows), comm(nrows), mode(nrows), flags(nrows))
+      if (trc_scf_history(r%h, nrows, e, de, rms, comm, mode, flags) /= TRC_OK) then
+         r%nhist = 0
+         return
+      end if
+      r%hist_energy = real(e, dp)
+      r%hist_delta_e = real(de, dp)
+      r%hist_rms_d = real(rms, dp)
+      r%hist_commutator = real(comm, dp)
+      r%hist_mode = int(mode)
+      r%hist_flags = int(flags)
+   end subroutine run_scf_record
+
+   function run_scan_json_arg(missing) result(path)
+      !! The value of `--json` on the raw command line (`--json file` or `--json=file`), or "". Used before the
+      !! arguments are parsed, so that a refused input still gets its JSON file.
+      logical, intent(out), optional :: missing
+         !! `--json` was the last argument, the next one starts with `--` (another option, not a file name:
+         !! pic_cli would take it as the value and write the file `--guess`) or is empty, or `--json=` has no
+         !! value. The path is "" then.
+      character(len=:), allocatable :: path
+      character(len=:), allocatable :: arg
+      integer :: i, n, arglen
+      path = ""
+      if (present(missing)) missing = .false.
+      n = command_argument_count()
+      do i = 1, n
+         call get_command_argument(i, length=arglen)
+         allocate (character(len=arglen) :: arg)
+         call get_command_argument(i, arg)
+         if (arg == "--json" .and. i < n) then
+            deallocate (arg)
+            call get_command_argument(i + 1, length=arglen)
+            allocate (character(len=arglen) :: arg)
+            call get_command_argument(i + 1, arg)
+            if (len(arg) == 0) then
+               if (present(missing)) missing = .true.
+               deallocate (arg)
+               cycle
+            end if
+            if (len(arg) >= 2) then
+               if (arg(1:2) == "--") then
+                  if (present(missing)) missing = .true.
+                  deallocate (arg)
+                  cycle
+               end if
+            end if
+            path = arg
+         else if (arg == "--json" .or. arg == "--json=") then
+            if (present(missing)) missing = .true.
+         else if (len(arg) > 7) then
+            if (arg(1:7) == "--json=") path = arg(8:)
+         end if
+         deallocate (arg)
+      end do
+   end function run_scan_json_arg
+
+   subroutine run_properties(r)
+      !! The dipole moment of the final SCF and, for an unrestricted run, <S^2> and the multiplicity it implies, from
+      !! the library's getters. A refusal (a shell above d has no dipole integrals, fractional occupations have no
+      !! <S^2>) leaves the property unset and is noted in the log: it must not stop a run that asked for neither.
+      type(run_t), intent(inout) :: r
+      real(c_double) :: mu(3)
+      real(c_double) :: s2, mult
+      integer(c_int) :: st
+      r%has_dipole = .false.
+      r%has_spin_square = .false.
+      st = trc_dipole_moment(r%h, mu)
+      if (st == TRC_OK) then
+         r%dipole = real(mu, dp)
+         r%has_dipole = .true.
+      else if (r%rank0) then
+         call global_logger%info("dipole moment not reported: "//run_library_message(r))
+      end if
+      if (r%nspin /= 2) return
+      st = trc_spin_square(r%h, s2, mult)
+      if (st == TRC_OK) then
+         r%spin_square = real(s2, dp)
+         r%spin_multiplicity = real(mult, dp)
+         r%has_spin_square = .true.
+      else if (r%rank0) then
+         call global_logger%info("<S^2> not reported: "//run_library_message(r))
+      end if
+   end subroutine run_properties
+
+   function run_library_message(r) result(text)
+      !! The library's last message for this run's handle, for a log line.
+      type(run_t), intent(in) :: r
+      character(len=:), allocatable :: text
+      integer, parameter :: MSG_LEN = 512
+      character(kind=c_char) :: buffer(MSG_LEN)
+      integer(c_int) :: st
+      st = trc_message(r%h, buffer, int(size(buffer), c_int))
+      text = app_f_string(buffer)
+   end function run_library_message
 
    subroutine run_frontier(r, nspin)
       !! The HOMO and LUMO energies of the SCF this context just ran, per
@@ -778,7 +952,18 @@ contains
       integer(c_int) :: s
       if (status == TRC_OK) return
       s = trc_message(r%h, buffer, int(size(buffer), c_int))
-      call run_die(r, app_f_string(buffer))
+      select case (status)
+      case (TRC_ERR_BADARG)
+         call run_die(r, app_f_string(buffer), RUN_CODE_BAD_ARGUMENT)
+      case (TRC_ERR_UNSUPPORTED)
+         call run_die(r, app_f_string(buffer), RUN_CODE_UNSUPPORTED)
+      case (TRC_ERR_STATE)
+         call run_die(r, app_f_string(buffer), RUN_CODE_INVALID_STATE)
+      case (TRC_ERR_NOCONV)
+         call run_die(r, app_f_string(buffer), RUN_CODE_SCF_NOT_CONVERGED)
+      case default
+         call run_die(r, app_f_string(buffer), RUN_CODE_LIBRARY_ERROR)
+      end select
    end subroutine run_api
 
    subroutine run_note_noconv(r)

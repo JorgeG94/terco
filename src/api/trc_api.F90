@@ -44,6 +44,7 @@ module trc_api
    !! (eri: the 1e, multipole, PCM and DF drivers and their LMAX ceilings).
    !! Library code below the API layer uses those modules directly.
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
+   use trc_scf_properties, only: scf_properties_dipole_moment, scf_properties_spin_square, scf_properties_multiplicity
    use trc_device_binding, only: trc_bind_device, trc_bind_device_env, trc_local_rank_env
    use trc_integrals, only: trc_1e, trc_1e_gradient, trc_multipoles, trc_df_2c, trc_df_3c, &
                             trc_pcm_potential, trc_pcm_fock, PCM_LMAX, TRC_NMULT, TRC_MAXL
@@ -54,4 +55,5 @@ module trc_api
    public :: trc_pcm_potential, trc_pcm_fock, PCM_LMAX
    public :: trc_bind_device, trc_bind_device_env, trc_local_rank_env
    public :: TRC_NMULT, TRC_MAXL
+   public :: scf_properties_dipole_moment, scf_properties_spin_square, scf_properties_multiplicity
 end module trc_api

@@ -572,7 +572,10 @@ contains
       type(trc_rccsd_scratch_t), intent(in) :: scr
       integer(int64) :: bytes
 
-      bytes = 8_int64*(size(scr%lov, kind=int64) + size(scr%pack1, kind=int64) + size(scr%lq, kind=int64) + &
+      bytes = 0
+      ! `lq` is lent by the update and not allocated in its scratch: `size` of it there is not defined
+      if (allocated(scr%lq)) bytes = 8_int64*size(scr%lq, kind=int64)
+      bytes = bytes + 8_int64*(size(scr%lov, kind=int64) + size(scr%pack1, kind=int64) + &
                        size(scr%lam, kind=int64) + size(scr%part_s, kind=int64) + size(scr%part_d, kind=int64) + &
                        size(scr%n1, kind=int64) + size(scr%n1p, kind=int64) + size(scr%bovp, kind=int64) + &
                        size(scr%u, kind=int64))

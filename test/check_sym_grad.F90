@@ -58,6 +58,10 @@ module check_sym_grad_suite
    !!     against that production gradient -- the only check here that would
    !!     catch an error consistent between the skeleton and the full path.
    !!
+   !! Mode "long" (check_sym_grad_long, LONG) holds the molecules too slow for
+   !! every pull request: nonplanar Cs CHFCl2, SF6 and benzene; the rest of the
+   !! group table is "main"'s, with CH2FCl for the nonplanar Cs.
+   !!
    !! Registered as check_sym_grad (mode "main"), check_sym_grad_cap (mode
    !! "quick" with TRC_BIN_CAP lowered, the orbit-closed bin split that
    !! `bins_plan_emit`'s canonicalisation exists for) and check_sym_grad_f (mode
@@ -92,8 +96,9 @@ module check_sym_grad_suite
    private
    public :: collect_sym_grad, g_mode
 
-   character(len=8) :: g_mode = "main"
-      !! "main", "quick" or "f", set from argv before run_testsuite.
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "quick", "long" or "f", set from argv before
+      !! run_testsuite; any other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: THRESH_MD = 1.0e-12_dp
@@ -170,9 +175,15 @@ contains
          testsuite = [ &
                      new_unittest("water C2v, B2H6 D2h: skeleton vs full gradient", test_quick) &
                      ]
-      else
+      else if (g_mode == "long") then
          testsuite = [ &
                      new_unittest("Cs CHFCl2", test_cs), &
+                     new_unittest("D2h SF6", test_sf6), &
+                     new_unittest("D6h benzene as D2h", test_benzene) &
+                     ]
+      else if (g_mode == "main") then
+         testsuite = [ &
+                     new_unittest("Cs CH2FCl: the mirror swaps the two H", test_cs_ch2fcl), &
                      new_unittest("Cs HOCl: every pair orbit a singleton", test_cs_planar), &
                      new_unittest("C2 H2O2", test_c2), &
                      new_unittest("C2v water", test_c2v), &
@@ -180,14 +191,16 @@ contains
                      new_unittest("D2 twisted ethylene", test_d2), &
                      new_unittest("Ci N2H2F2", test_ci), &
                      new_unittest("D2h B2H6 (nonplanar)", test_b2h6), &
-                     new_unittest("D2h SF6", test_sf6), &
-                     new_unittest("D6h benzene as D2h", test_benzene), &
                      new_unittest("the raw skeleton gradient is NOT a gradient", test_raw), &
                      new_unittest("full MD Coulomb gradient vs skeleton fused gradient", test_md_full), &
                      new_unittest("production path: skeleton + projection vs C1", test_production), &
                      new_unittest("a DECLINED skeleton reuses the SCF's engine and still projects", test_declined), &
                      new_unittest("finite difference of the reconverged SCF energy", test_fd) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_grad: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "quick, long and f"
       end if
    end subroutine collect_sym_grad
 
@@ -632,6 +645,15 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_molecule("chfcl2", "Cs", "basis_sets/6-31gs.json", .false., .true., error)
    end subroutine test_cs
+
+   subroutine test_cs_ch2fcl(error)
+      !! The per-pull-request nonplanar Cs molecule (CHFCl2 is the long one): the
+      !! mirror exchanges the two hydrogens, so pair orbits of size two exist and
+      !! the skeleton plan must be smaller. Cartesian and spherical, J, K, long-range
+      !! K, RHF and UHF, the plan assertion and canon_case, as test_cs.
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("ch2fcl", "Cs", "basis_sets/6-31gs.json", .false., .true., error)
+   end subroutine test_cs_ch2fcl
 
    subroutine test_cs_planar(error)
       !! A PLANAR Cs molecule, where the only operation besides the identity
@@ -1156,9 +1178,15 @@ program check_sym_grad
    use trc_tables, only: LMAX
    use check_sym_grad_suite, only: collect_sym_grad, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
    if (trim(g_mode) == "f" .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0

@@ -35,8 +35,10 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_AO_NORM_SHELL = 0
    integer(c_int), parameter :: TRC_AO_NORM_UNIT = 1
    integer(c_int), parameter :: TRC_TIMING_NAME_MAX = 64
+   integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
+   integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 37
+   integer(c_int), parameter :: TRC_ABI_MINOR = 40
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1274,7 +1276,7 @@ module trc_c_interfaces
          !! the ijk routine, the device one over occupied triples, 4 for the vtile
          !! routine, the device one over occupied triples in tiles of virtuals, whose
          !! memory is set by the tile width and holds no array of v^3 (it shares the tiles over ranks; its
-         !! budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 (ABI 1.37) for the vblock
+         !! budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 (ABI 1.40) for the vblock
          !! routine, the device one over blocks of three virtual tiles and blocks of occupied orbitals, whose device
          !! memory is set by the two widths alone (planned from the free device memory, or from the budget as the whole
          !! plan); it shares its units over ranks, and reads t2 from the node's amplitude store when
@@ -1386,6 +1388,27 @@ module trc_c_interfaces
          !!     multi-rank context, or dropped functions
          !!     (gradient_capability_check's own messages).
          !!
+         !! RI-CCSD (ABI 1.37). After a converged trc_run_rccsd without (T) this
+         !! is d(E_RHF + E_RI-CCSD)/dR, frozen core included, as the run's
+         !! trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: Lambda,
+         !! densities, Z-vector, derivative integrals). The integrals are rebuilt
+         !! and the solver restarted from the amplitudes the run left on the host
+         !! (one iteration on water/cc-pVDZ), so no device memory is held between
+         !! the two calls. trc_set_rccsd_convergence's thresholds, iteration limit and
+         !! DIIS size also drive the Lambda equations: the gradient is as
+         !! converged as they are (water/cc-pVDZ with the SCF and amplitudes at
+         !! their defaults: 1e-8 Eh/Bohr from pyscf). trc_set_rccsd's aux_block does not bound
+         !! the gradient's own three-index blocks, which are sized from the free
+         !! device memory. Refused, TRC_ERR_UNSUPPORTED (what the settings decide,
+         !! trc_check_rccsd_gradient says before the SCF): RI-CCSD(T), an open-shell or Kohn-Sham
+         !! reference, an effective core potential, PCM, a --df reference, an SCF
+         !! taken from a file (trc_load_scf), a basis above the derivative
+         !! kernels' ceilings, ghost atoms, a frozen orbital degenerate with a
+         !! correlated one, more than one rank, device memory that does not fit.
+         !! TRC_ERR_NOCONV when the Lambda or Z-vector equations do not converge.
+         !! After a RI-CCSD that did not converge the gradient is the SCF's, as
+         !! trc_energy is. trc_run_hessian still refuses after RI-CCSD.
+         !!
          !! RI-MP2 AND DOUBLE HYBRIDS. After a successful trc_run_rimp2 the
          !! energy this context reports (trc_energy) is E_ref + c E_RI-MP2 --
          !! E_ref the RHF or KS energy, c a double hybrid's PT2 fraction or one
@@ -1473,6 +1496,25 @@ module trc_c_interfaces
          type(c_ptr), value :: handle
          real(c_double), intent(out) :: grad(*)
       end function trc_gradient
+
+      integer(c_int) function trc_check_rccsd_gradient(handle) bind(c) result(res)
+         !! Whether an RI-CCSD gradient (trc_run_scf, trc_run_rccsd,
+         !! trc_run_gradient) will be refused for this context's CURRENT
+         !! settings, answered before any SCF runs: TRC_OK when nothing known up
+         !! front refuses it, otherwise the status and message (trc_message) --
+         !! TRC_ERR_STATE without a molecule, a basis or an auxiliary basis;
+         !! TRC_ERR_UNSUPPORTED for RI-CCSD(T) (trc_set_rccsd), an open shell or
+         !! trc_set_unrestricted, a functional, an effective core potential,
+         !! PCM, density fitting (trc_set_df), an SCF loaded from a file,
+         !! symmetry with a named group, l above the derivative kernels'
+         !! ceilings, more than one rank. Collective over trc_set_comm's
+         !! communicator. What only a finished run knows (convergence, dropped
+         !! functions, the occupation, degeneracies, memory) is not checked.
+         !! (ABI 1.37.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+      end function trc_check_rccsd_gradient
 
       integer(c_int) function trc_check_rimp2_gradient(handle) bind(c) result(res)
          !! Whether an RI-MP2/double-hybrid gradient (trc_run_scf, trc_run_rimp2,
@@ -1915,8 +1957,21 @@ module trc_c_interfaces
          !! others, and the (T) is shared (only the occupied-driven device routine
          !! does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
          !! TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
-         !! energies. After a converged run trc_run_gradient, trc_run_hessian and
-         !! trc_run_polarizability refuse.
+         !! energies. After a converged run trc_run_gradient is the RI-CCSD
+         !! gradient (its own header: not with (T), and only for the references it
+         !! takes), and trc_run_hessian and trc_run_polarizability refuse. When
+         !! the gradient can follow, the converged amplitudes (o v + o^2 v^2
+         !! doubles) stay in host memory until the result is dropped.
+         !!
+         !! On a handle with trc_set_df the call releases the SCF's density fit
+         !! before the solve, converged or not (the solver fits its own integrals
+         !! and the amplitudes need that device memory: 16 GB at (H2O)6
+         !! aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
+         !! trc_run_tddft returns TRC_ERR_STATE, and trc_run_rimp2 fits its own
+         !! integrals where it would have reused the SCF's (the same energy). The
+         !! RI-CCSD gradient does not use the fit; where no RI-CCSD result is held
+         !! (the run did not converge), a trc_run_gradient that needs the fit
+         !! returns TRC_ERR_STATE until then.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
@@ -2231,6 +2286,90 @@ module trc_c_interfaces
          integer(c_int), intent(out) :: niter
       end function trc_iterations
 
+      integer(c_int) function trc_nelec_grid(handle, nelec) bind(c) result(res)
+         !! The electron count the Kohn-Sham grid integrated the converged density to, the sanity check of a
+         !! DFT run (it should sit within the quadrature error of the molecule's electron count). 0 for a
+         !! Hartree-Fock run, which has no grid. A result loaded with trc_load_scf reports the count the saved
+         !! run stored in the file (the history, events and diagnostics, which the file does not hold, are empty).
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: nelec
+      end function trc_nelec_grid
+
+      integer(c_int) function trc_scf_history_size(handle, nrows) bind(c) result(res)
+         !! The rows of the last SCF's iteration table that trc_scf_history copies out: one per iteration the
+         !! SCF printed, the second-order phase's included. 0 for a result loaded with trc_load_scf.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: nrows
+      end function trc_scf_history_size
+
+      integer(c_int) function trc_scf_history(handle, nrows, energy, delta_e, rms_density, commutator, mode, flags &
+                                              ) bind(c) result(res)
+         !! The SCF's iteration table, `nrows` (trc_scf_history_size) entries of each array: the total energy, its
+         !! change from the previous iteration (the first row's is the first energy itself: the table starts from 0),
+         !! the density change sqrt(sum dD^2)/nao, summed over both spins of an unrestricted run (the table's RMS(D);
+         !! -1 on a second-order step, which has none), the commutator norm sqrt(sum errv^2) of the orthogonalised
+         !! errv = X^T (FDS - SDF) X, summed over both spins of an unrestricted run (the DIIS error that
+         !! trc_set_convergence's conv_diis gates, not the AO-basis norm of FDS - SDF), the accelerator that stepped the orbitals
+         !! (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step,
+         !! 5 a second-order step) and the sum of the bits 1 (the Fock build was an increment), 2 (the level
+         !! shift was applied) and 4 (MOM followed the density). What the run already decided; nothing is
+         !! recomputed.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: nrows
+         real(c_double), intent(out) :: energy(*)
+         real(c_double), intent(out) :: delta_e(*)
+         real(c_double), intent(out) :: rms_density(*)
+         real(c_double), intent(out) :: commutator(*)
+         integer(c_int), intent(out) :: mode(*)
+         integer(c_int), intent(out) :: flags(*)
+      end function trc_scf_history
+
+      integer(c_int) function trc_scf_events(handle, events) bind(c) result(res)
+         !! What the last SCF decided, TRC_SCF_NEVENTS (10) integers: (1) Fock builds taken as increments, (2) GDM steps (rejected
+         !! trials included), (3) GDM trials rejected, (4) GDM's off-aufbau virtuals at the end, (5) GDM declined
+         !! at the handover because MOM held a non-aufbau occupation, (6) the level-shift stall guard dropped
+         !! the shift, (7) the DIIS iteration the second-order phase took over after (0 never), (8) the most
+         !! orbitals MOM held above the aufbau set, (9) functions dropped as linearly dependent, (10) the
+         !! symmetric run was declined and ran in C1. Flags are 0 or 1.
+         !! After trc_load_scf all are 0 except (9), which the file restores.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: events(*)
+      end function trc_scf_events
+
+      integer(c_int) function trc_diagnostics(handle, values) bind(c) result(res)
+         !! Counters the last SCF already holds, TRC_NDIAGNOSTICS (8) integers, 0 where the run had no such thing:
+         !! (1) points of the Kohn-Sham grid, (2) points of VV10's grid, (3) the symmetric run used the skeleton Fock
+         !! build, (4) atoms inequivalent under the symmetry group (the size rule's count), (5) functions of the
+         !! RI-MP2/RI-CCSD auxiliary basis, (6) functions of the density-fitting J/K auxiliary basis, (7) Fock
+         !! builds of the main loop, (8) an effective core potential is attached.
+         !! After trc_load_scf, (1)-(4) and (7) are 0; (5), (6) and (8) describe the handle's setup (the auxiliary basis
+         !! sets and the ECP set before the load), not the file's run.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: values(*)
+      end function trc_diagnostics
+
+      integer(c_int) function trc_set_gradient_grid_response(handle, flag) bind(c) result(res)
+         !! Whether the Kohn-Sham ground-state gradient (trc_run_gradient, and the Hessian built from it)
+         !! differentiates the grid's points and partition weights too. Non-zero, the default of a context that
+         !! never calls this, is the exact derivative of this library's energy; zero gives the Pulay terms only,
+         !! pyscf's default, which differs by about 1e-5 Eh/Bohr on water PBE. No effect for Hartree-Fock. The
+         !! RI-MP2 and TDDFT gradients keep their own settings (trc_set_tddft). Drops the stored gradient.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: flag
+      end function trc_set_gradient_grid_response
+
       integer(c_int) function trc_density(handle, dmat) bind(c) result(res)
          !! (nao, nao, nspin), column-major; restricted holds the total. After a
          !! symmetric run reported in the input frame, rotated back exactly
@@ -2263,6 +2402,44 @@ module trc_c_interfaces
          type(c_ptr), value :: handle
          real(c_double), intent(out) :: charges(*)
       end function trc_hirshfeld_charges
+
+      integer(c_int) function trc_dipole_moment(handle, mu) bind(c) result(res)
+         !! The electric dipole moment of the converged SCF determinant (a MOM
+         !! excited state when MOM held one), atomic units, x y z: mu = sum_A Z_A R_A - Tr(D r) with the TOTAL density D,
+         !! origin at (0, 0, 0) of the frame the getters report (the input frame
+         !! when the molecule was moved to a standard one; a named point group
+         !! reports the standard frame). The vector of a charged molecule depends
+         !! on that origin. Z_A is the charge the
+         !! SCF used: 0 on a ghost, Z minus the core electrons on an ECP atom.
+         !! A PCM run reports the polarised solute's own dipole, without the
+         !! apparent surface charges. Works for RHF/UHF/RKS/UKS and any
+         !! occupation. TRC_ERR_UNSUPPORTED when the basis has a shell above d
+         !! (the dipole integrals stop there), or when host memory for the scratch
+         !! cannot be had; a device out-of-memory cannot be caught. A pure
+         !! function of the converged density: a Cartesian or spherical basis
+         !! and either AO normalisation give the same vector. (ABI 1.38.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: mu(3)
+      end function trc_dipole_moment
+
+      integer(c_int) function trc_spin_square(handle, s2, multiplicity) bind(c) result(res)
+         !! <S^2> of the converged unrestricted determinant (a MOM excited state's
+         !! own, when MOM held one) and the multiplicity
+         !! 2S + 1 = sqrt(4 <S^2> + 1) it implies, as pyscf's `spin_square`:
+         !! Sz (Sz + 1) + N_beta - Tr(D_a S D_b S). Hartree-Fock and Kohn-Sham
+         !! alike (the Kohn-Sham orbitals' determinant). TRC_ERR_UNSUPPORTED for a
+         !! restricted run (nspin 1: the value would be zero by construction, ask
+         !! only an unrestricted one) and for fractional occupations. A
+         !! property of the density matrices and the overlap, so it does not
+         !! depend on the report frame. (ABI 1.38.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: s2
+         real(c_double), intent(out) :: multiplicity
+      end function trc_spin_square
 
       integer(c_int) function trc_chelpg_charges(handle, charges) bind(c) result(res)
          !! CHELPG atomic charges from the converged density, one per atom in

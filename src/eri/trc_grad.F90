@@ -128,7 +128,7 @@ module trc_grad
    implicit none
    private
    public :: grad_bins, trc_grad_pair_t, trc_grad_pairtab_t, RYSG_PAIRS_NCB
-   public :: GRAD_K_PRODUCT_MARGIN, grad_k_margin_of
+   public :: GRAD_K_PRODUCT_MARGIN, grad_k_margin_of, GRAD_COMPACT_CAP
 
    type :: trc_grad_pair_t
       !! One separable contribution to a column's gradient: the derivative, at

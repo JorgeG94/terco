@@ -28,9 +28,10 @@ module check_sym_fock_suite
    !!   - the engine routing of the environment (TRC_RYS_CLASSES none / all runs
    !!     are separate ctest entries), TRC_BIN_CAP (the orbit-closed split) and
    !!     TRC_BIN_SORT (the orbit-aware sort).
-   !! Molecules: one or more for every enabled group (Cs CHFCl2, Ci, C2 H2O2,
-   !! C2v water, C2h N2H2, D2 twisted ethylene, D2h B2H6, naphthalene and
-   !! benzene, which is D6h detected as D2h). Pentacene and hexacene (D2h, banded
+   !! Molecules: one or more for every enabled group (Cs CHFCl2, Ci N2H2F2 and,
+   !! LONG, meso-CHFCl-CHFCl, C2 H2O2, C2v water, C2h N2H2, D2 twisted
+   !! ethylene, D2h B2H6, naphthalene and benzene, which is D6h detected as
+   !! D2h). Pentacene and hexacene (D2h, banded
    !! density) so that the exchange tiles cut: the K launch with tiles has fewer
    !! work items than without, in the full and in the skeleton plan alike.
    !!
@@ -41,18 +42,33 @@ module check_sym_fock_suite
    !! skeleton's (1.47, 3.34, 3.53, 3.79 times fewer). A silent fall back to the
    !! full build would show as a ratio of one.
    !!
-   !! Registered as check_sym_fock (mode "main"), check_sym_fock_quick/_hgp/_rys/
-   !! _cap/_sort (mode "quick" under the environment that names them) and
+   !! Mode "main" is the per-pull-request set: the small molecules (the group of
+   !! each, Cs to D2h, a converged density where it is cheap), the exchange tiles on
+   !! naphthalene at a short reach and the counts of water and B2H6. Mode "long"
+   !! (check_sym_fock_long, LONG) holds what is too slow for that: CHFCl2 with a
+   !! converged density, the chlorinated Ci molecule, naphthalene and benzene
+   !! with 6-31G*, pentacene and hexacene, and the benzene and naphthalene counts.
+   !!
+   !! Registered as check_sym_fock (mode "main"), check_sym_fock_hgp/_rys/_cap/
+   !! _sort and _nouniq (mode "quick" under the environment that names them),
    !! check_sym_fock_f (mode "f": the uncontracted l = 0..3 set, which prints SKIP
-   !! when this build's LMAX is below 3).
+   !! when this build's LMAX is below 3), check_sym_fock_md, _mdq, _mdg and,
+   !! LONG, _mdrule (below), _mdq_bra (mode "mdq", TERCO_MDJ_GATHER_ALL builds
+   !! only) and, LONG, check_sym_fock_long, _flong and _mdlong (modes "long",
+   !! "flong", "mdlong"). Any other mode is an error.
    !!
    !! The McMurchie-Davidson engines (S14.4): their bra is restricted to the orbit
    !! representatives too, on the engines' own counters (`eri%md%npq`, the
    !! (P, Q) primitive pairs of the Hermite stage; `eri%mg%nquart`, the
    !! shell-pair quartets of the exchange windows), which a silent fall back to
-   !! the unrestricted engine would leave unchanged. check_sym_fock_md (mode
-   !! "md", TRC_MDJ=1: the resident entry's J from MD J on the uncontracted
-   !! l = 0..3 set; SKIP below LMAX 3), check_sym_fock_mdrule (mode "mdrule",
+   !! the unrestricted engine would leave unchanged. MD J has a skeleton bra
+   !! only where mdj_skeleton_bra_available() (a TERCO_MDJ_GATHER_ALL or
+   !! TERCO_MDJ_SYM_LMAX=-1 build); in any other build the skeleton build takes
+   !! the full MD J, and compare_md asserts that fallback (equal counts).
+   !! check_sym_fock_md (mode "md", TRC_MDJ=1: the resident entry's J from MD J
+   !! on the uncontracted l = 0..3 set; SKIP below LMAX 3), check_sym_fock_mdq
+   !! (mode "mdq", TRC_MDJ=1: the same on contracted water cc-pVDZ and B2H6
+   !! 6-31G*, every LMAX), check_sym_fock_mdrule (mode "mdrule",
    !! TRC_MDJ unset: a system for which eri_mdj_size_rule picks MD J by itself) and
    !! check_sym_fock_mdg (mode "mdg": water cc-pVQZ, whose g shell sends the
    !! classes above TERCO_RYS_G_LTOT to MD exchange and J to MD J; SKIP below
@@ -81,8 +97,10 @@ module check_sym_fock_suite
    private
    public :: collect_sym_fock, g_mode
 
-   character(len=8) :: g_mode = "main"
-      !! "main", "quick" or "f", set from argv before run_testsuite.
+   character(len=:), allocatable :: g_mode
+      !! "main" (the default), "quick", "long", "f", "flong", "md", "mdq",
+      !! "mdlong", "mdrule" or "mdg", set from argv before run_testsuite; any
+      !! other value is an error.
 
    real(dp), parameter :: THRESH = 1.0e-10_dp
    real(dp), parameter :: TOL_REL = 5.0e-11_dp
@@ -136,7 +154,15 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       if (g_mode == "md") then
          testsuite = [ &
-                     new_unittest("MD J forced, uncontracted l = 0..3: water C2v, B2H6 D2h", test_md_f) &
+                     new_unittest("MD J forced, uncontracted l = 0..3: water C2v", test_md_f) &
+                     ]
+      else if (g_mode == "mdq") then
+         testsuite = [ &
+                     new_unittest("MD J forced, contracted: water C2v cc-pVDZ, B2H6 D2h 6-31G*", test_md_q) &
+                     ]
+      else if (g_mode == "mdlong") then
+         testsuite = [ &
+                     new_unittest("MD J forced, uncontracted l = 0..3: B2H6 D2h, both AO spaces", test_md_f_long) &
                      ]
       else if (g_mode == "mdrule") then
          testsuite = [ &
@@ -150,27 +176,42 @@ contains
                      ]
       else if (g_mode == "f") then
          testsuite = [ &
-                     new_unittest("uncontracted l = 0..3, water C2v and B2H6 D2h: J, K, J+K, resident", test_lmax3) &
+                     new_unittest("uncontracted l = 0..3, water C2v: J, K, J+K, resident", test_lmax3) &
+                     ]
+      else if (g_mode == "flong") then
+         testsuite = [ &
+                     new_unittest("uncontracted l = 0..3, B2H6 D2h, both AO spaces: J, K, J+K, resident", test_lmax3_long) &
                      ]
       else if (g_mode == "quick") then
          testsuite = [ &
                      new_unittest("water C2v cc-pVDZ, B2H6 D2h 6-31G*: skeleton vs full", test_quick), &
                      new_unittest("quartet counts against the S13 prototype (water, B2H6)", test_counts_small) &
                      ]
-      else
+      else if (g_mode == "long") then
+         testsuite = [ &
+                     new_unittest("Cs CHFCl2 with a converged density", test_cs_scf), &
+                     new_unittest("Ci meso-CHFCl-CHFCl", test_ci_cl), &
+                     new_unittest("D2h naphthalene, 6-31G*", test_naphthalene), &
+                     new_unittest("D6h benzene as D2h, 6-31G*", test_benzene), &
+                     new_unittest("D2h pentacene and hexacene: the exchange tiles cut", test_acenes), &
+                     new_unittest("quartet counts against the S13 prototype (benzene, naphthalene)", test_counts_large) &
+                     ]
+      else if (g_mode == "main") then
          testsuite = [ &
                      new_unittest("Cs CHFCl2", test_cs), &
                      new_unittest("C2 H2O2", test_c2), &
                      new_unittest("C2v water", test_c2v), &
                      new_unittest("C2h trans-N2H2", test_c2h), &
                      new_unittest("D2 twisted ethylene", test_d2), &
-                     new_unittest("Ci meso-CHFCl-CHFCl", test_ci), &
+                     new_unittest("Ci N2H2F2", test_ci), &
                      new_unittest("D2h B2H6 (nonplanar)", test_b2h6), &
-                     new_unittest("D2h naphthalene, 6-31G*", test_naphthalene), &
-                     new_unittest("D6h benzene as D2h, 6-31G*", test_benzene), &
-                     new_unittest("D2h pentacene and hexacene: the exchange tiles cut", test_acenes), &
-                     new_unittest("quartet counts against the S13 prototype", test_counts) &
+                     new_unittest("D2h naphthalene, banded density: the exchange tiles cut", test_tiles_small), &
+                     new_unittest("quartet counts against the S13 prototype (water, B2H6)", test_counts_small) &
                      ]
+      else
+         ! A misspelled ARGS entry would otherwise run the main set and pass.
+         error stop "check_sym_fock: unknown mode '"//trim(g_mode)//"'; valid modes are main (the default), "// &
+            "quick, long, f, flong, md, mdq, mdlong, mdrule and mdg"
       end if
    end subroutine collect_sym_fock
 
@@ -600,8 +641,14 @@ contains
    subroutine test_cs(error)
       !! ------------------------------------------------------------------ tests
       type(error_type), allocatable, intent(out) :: error
-      call run_molecule("chfcl2", "Cs", "basis_sets/6-31gs.json", .true., error)
+      call run_molecule("chfcl2", "Cs", "basis_sets/6-31gs.json", .false., error)
    end subroutine test_cs
+
+   subroutine test_cs_scf(error)
+      !! The converged density on the Cs molecule (it takes about 25 s).
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("chfcl2", "Cs", "basis_sets/6-31gs.json", .true., error)
+   end subroutine test_cs_scf
 
    subroutine test_c2(error)
       type(error_type), allocatable, intent(out) :: error
@@ -625,8 +672,15 @@ contains
 
    subroutine test_ci(error)
       type(error_type), allocatable, intent(out) :: error
-      call run_molecule("chfcl2_ci", "Ci", "basis_sets/6-31gs.json", .false., error)
+      call run_molecule("n2h2f2_ci", "Ci", "basis_sets/6-31gs.json", .false., error)
    end subroutine test_ci
+
+   subroutine test_ci_cl(error)
+      !! The Ci molecule with its chlorines: the worst case of TOL_REL (7e-12,
+      !! the random density's G has cancelling sums of 1e5..1e6 terms).
+      type(error_type), allocatable, intent(out) :: error
+      call run_molecule("chfcl2_ci", "Ci", "basis_sets/6-31gs.json", .false., error)
+   end subroutine test_ci_cl
 
    subroutine test_b2h6(error)
       type(error_type), allocatable, intent(out) :: error
@@ -651,59 +705,74 @@ contains
       call run_molecule("b2h6_d2h", "D2h", "basis_sets/6-31gs.json", .false., error)
    end subroutine test_quick
 
-   subroutine test_acenes(error)
-      !! Banded densities on the two long D2h molecules: the K launch with
-      !! tiles has fewer work items than without, in the full plan and in the
-      !! skeleton plan, and every result agrees with the full G.
+   subroutine tiles_case(xyz, basis_json, reach, with_j, error)
+      !! The engine here has parity skipping at its default (PARITY_AUTO), so on
+      !! a planar molecule the exchange tiles are exercised together with the
+      !! dead-axis masks and the engine frame (compare check_sym_parity).
+      !! A banded density on a D2h molecule: the K launch with tiles has fewer
+      !! work items than without, in the full plan and in the skeleton plan, and
+      !! every result agrees with the full G.
+      character(len=*), intent(in) :: xyz, basis_json
+      real(dp), intent(in) :: reach
+      !! bohr: atoms farther apart do not see each other
+      logical, intent(in) :: with_j
+      !! also the J+K and J-only builds (the exchange-only ones are the point)
       type(error_type), allocatable, intent(out) :: error
-      character(len=14), parameter :: MOL(2) = [character(len=14) :: "pentacene_d2h", "hexacene_d2h"]
       type(ctx_t) :: ctx
       real(dp), allocatable :: dc(:, :), gfc(:, :), gsc(:, :), gf(:, :), gs(:, :), w(:, :)
       integer(int64) :: nw(4)
-      integer :: im, dev
+      integer :: dev
       real(dp) :: e, gmax
 
       dev = trc_bind_device(0)
-      do im = 1, 2
-         call setup_ctx(ctx, trim(MOL(im)), "D2h", "basis_sets/6-31g.json", -1, .false., .false., error)
-         if (allocated(error)) return
-         allocate (dc(ctx%nc, ctx%nc), gfc(ctx%nc, ctx%nc), gsc(ctx%nc, ctx%nc), gf(ctx%ns, ctx%ns), &
-                   gs(ctx%ns, ctx%ns), w(ctx%ns, ctx%ns))
-         ! 7 bohr: ends of the molecule do not see each other
-         call banded_density(ctx, 5, 14.0_dp, dc)
+      call setup_ctx(ctx, xyz, "D2h", basis_json, -1, .false., .false., error)
+      if (allocated(error)) return
+      allocate (dc(ctx%nc, ctx%nc), gfc(ctx%nc, ctx%nc), gsc(ctx%nc, ctx%nc), gf(ctx%ns, ctx%ns), &
+                gs(ctx%ns, ctx%ns), w(ctx%ns, ctx%ns))
+      call banded_density(ctx, 5, reach, dc)
+      if (with_j) then
          call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
          if (allocated(error)) return
          call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
          if (allocated(error)) return
-         call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  tiles", .true., error, nw(1), nw(2))
-         if (allocated(error)) return
-         call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  no tiles", .false., error, nw(3), nw(4))
-         if (allocated(error)) return
-         print "(a,a,a,i0,a,i0,a,i0,a,i0)", "  ", trim(ctx%label), " K-only work items, full plan: tiles ", nw(1), &
-            " vs ", nw(3), "; skeleton: tiles ", nw(2), " vs ", nw(4)
-         call check(error, nw(1) < nw(3), trim(ctx%label)//": the exchange tiles dropped nothing from the full plan")
-         if (allocated(error)) return
-         call check(error, nw(2) < nw(4), trim(ctx%label)//": the exchange tiles dropped nothing from the skeleton plan")
-         if (allocated(error)) return
-         call check(error, nw(2) < nw(1), trim(ctx%label)//": the tiled skeleton plan is not smaller than the tiled full plan")
-         if (allocated(error)) return
-         ! the tiled skeleton against the untiled full build
-         call bin_tiles_set_enabled(.false.)
-         call ctx%eri%fock(ctx%bas, dc, gfc, opts=trc_fock_options_t(j_scale=0.0_dp))
-         call bin_tiles_set_enabled(.true.)
-         call ctx%eri%fock(ctx%bas, dc, gsc, opts=trc_fock_options_t(j_scale=0.0_dp, skeleton=.true.))
-         call to_caller(ctx, gfc, gf)
-         call to_caller(ctx, gsc, gs)
-         call ctx%sc%symmetrize(ctx%ns, gs, w)
-         gmax = maxval(abs(gf))
-         e = maxval(abs(gs - gf))
-         print "(a,a,a,es10.3,a,es10.3)", "  ", trim(ctx%label), " tiled skeleton vs untiled full K: max|G| ", gmax, "  err ", e
-         call check(error, e <= TOL_REL*max(1.0_dp, gmax), trim(ctx%label)// &
-                    ": tiled skeleton K differs from the untiled full K by "//to_string(e, "es10.3"))
-         if (allocated(error)) return
-         deallocate (dc, gfc, gsc, gf, gs, w)
-         call release_ctx(ctx)
-      end do
+      end if
+      call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  tiles", .true., error, nw(1), nw(2))
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  no tiles", .false., error, nw(3), nw(4))
+      if (allocated(error)) return
+      print "(a,a,a,i0,a,i0,a,i0,a,i0)", "  ", trim(ctx%label), " K-only work items, full plan: tiles ", nw(1), &
+         " vs ", nw(3), "; skeleton: tiles ", nw(2), " vs ", nw(4)
+      call check(error, nw(1) < nw(3), trim(ctx%label)//": the exchange tiles dropped nothing from the full plan")
+      if (allocated(error)) return
+      call check(error, nw(2) < nw(4), trim(ctx%label)//": the exchange tiles dropped nothing from the skeleton plan")
+      if (allocated(error)) return
+      call check(error, nw(2) < nw(1), trim(ctx%label)//": the tiled skeleton plan is not smaller than the tiled full plan")
+      if (allocated(error)) return
+      ! the tiled skeleton against the untiled full build
+      call bin_tiles_set_enabled(.false.)
+      call ctx%eri%fock(ctx%bas, dc, gfc, opts=trc_fock_options_t(j_scale=0.0_dp))
+      call bin_tiles_set_enabled(.true.)
+      call ctx%eri%fock(ctx%bas, dc, gsc, opts=trc_fock_options_t(j_scale=0.0_dp, skeleton=.true.))
+      call to_caller(ctx, gfc, gf)
+      call to_caller(ctx, gsc, gs)
+      call ctx%sc%symmetrize(ctx%ns, gs, w)
+      gmax = maxval(abs(gf))
+      e = maxval(abs(gs - gf))
+      print "(a,a,a,es10.3,a,es10.3)", "  ", trim(ctx%label), " tiled skeleton vs untiled full K: max|G| ", gmax, "  err ", e
+      call check(error, e <= TOL_REL*max(1.0_dp, gmax), trim(ctx%label)// &
+                 ": tiled skeleton K differs from the untiled full K by "//to_string(e, "es10.3"))
+      if (allocated(error)) return
+      deallocate (dc, gfc, gsc, gf, gs, w)
+      call release_ctx(ctx)
+   end subroutine tiles_case
+
+   subroutine test_acenes(error)
+      !! Pentacene and hexacene, 14 bohr reach: the ends of the molecule do not
+      !! see each other.
+      type(error_type), allocatable, intent(out) :: error
+      call tiles_case("pentacene_d2h", "basis_sets/6-31g.json", 14.0_dp, .true., error)
+      if (allocated(error)) return
+      call tiles_case("hexacene_d2h", "basis_sets/6-31g.json", 14.0_dp, .true., error)
    end subroutine test_acenes
 
    subroutine count_case(xyz, group, basis_json, nfull, nskel, mixed, error)
@@ -781,48 +850,108 @@ contains
       call count_case("b2h6_d2h", "D2h", "basis_sets/cc-pvdz.json", 360415_int64, 107763_int64, .true., error)
    end subroutine test_counts_small
 
-   subroutine test_counts(error)
+   subroutine test_tiles_small(error)
+      !! Naphthalene at a 4 bohr reach: the same mechanism as the acenes at a
+      !! fraction of the cost. Measured (K-only work items, tiles vs no tiles):
+      !! the full plan 1862039 vs 1874635 (0.67% cut), the skeleton 486140 vs
+      !! 489372 (0.66%). The cut is that small on any molecule that fits the
+      !! budget and does not move with the reach (6 bohr: 0.67%/0.65%; pentacene
+      !! at 4, 8 and 14 bohr: 0.42%/0.40%, the same counts for all three), so the
+      !! strict inequalities are what the check can assert, as in the acenes.
       type(error_type), allocatable, intent(out) :: error
-      call test_counts_small(error)
-      if (allocated(error)) return
+      call tiles_case("naphthalene_d2h", "basis_sets/6-31g.json", 4.0_dp, .true., error)
+   end subroutine test_tiles_small
+
+   subroutine test_counts_large(error)
+      type(error_type), allocatable, intent(out) :: error
       call count_case("tops_benzene", "D2h", "basis_sets/cc-pvdz.json", 4741001_int64, 1342393_int64, .false., error)
       if (allocated(error)) return
       call count_case("naphthalene_d2h", "D2h", "basis_sets/cc-pvdz.json", 20671728_int64, 5451483_int64, .false., error)
-   end subroutine test_counts
+   end subroutine test_counts_large
 
-   subroutine test_md_f(error)
-      !! TRC_MDJ=1 (the ctest entry's environment): the resident entry forms J
-      !! with MD J on the uncontracted l = 0..3 set. J+K (the bins' exchange
-      !! skeleton next to the MD J skeleton), J alone and K alone.
+   subroutine md_f_case(mol, grp, sph, error)
+      !! One molecule in one AO space, uncontracted l = 0..3 shells, MD J forced.
+      character(len=*), intent(in) :: mol, grp
+      logical, intent(in) :: sph
       type(error_type), allocatable, intent(out) :: error
-      character(len=12), parameter :: MOL(2) = [character(len=12) :: "water", "b2h6_d2h"]
-      character(len=4), parameter :: GRP(2) = [character(len=4) :: "C2v", "D2h"]
       type(ctx_t) :: ctx
       real(dp), allocatable :: ds(:, :), dc(:, :)
       character(len=8) :: e
-      integer :: im, ik, dev
+      integer :: dev
       dev = trc_bind_device(0)
       call get_environment_variable("TRC_MDJ", e)
       call check(error, trim(e) == "1", "check_sym_fock md mode needs TRC_MDJ=1 in the environment")
       if (allocated(error)) return
-      do im = 1, 2
-         do ik = 1, 2
-            call setup_ctx(ctx, trim(MOL(im)), trim(GRP(im)), " ", 3, ik == 2, .false., error)
-            if (allocated(error)) return
-            allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
-            call random_density(ctx, 3, 0.1_dp, ds)
-            call to_cart(ctx, ds, dc)
-            call compare_md(ctx, dc, 1.0_dp, 1.0_dp, 0.0_dp, "J+K", .true., .true., .false., error)
-            if (allocated(error)) return
-            call compare_md(ctx, dc, 1.0_dp, 0.0_dp, 0.0_dp, "J  ", .true., .true., .false., error)
-            if (allocated(error)) return
-            call compare_md(ctx, dc, 0.0_dp, 1.0_dp, 0.0_dp, "K  ", .true., .false., .false., error)
-            if (allocated(error)) return
-            deallocate (ds, dc)
-            call release_ctx(ctx)
-         end do
-      end do
+      call setup_ctx(ctx, mol, grp, " ", 3, sph, .false., error)
+      if (allocated(error)) return
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
+      call random_density(ctx, 3, 0.1_dp, ds)
+      call to_cart(ctx, ds, dc)
+      call compare_md(ctx, dc, 1.0_dp, 1.0_dp, 0.0_dp, "J+K", .true., .true., .false., error)
+      if (allocated(error)) return
+      call compare_md(ctx, dc, 1.0_dp, 0.0_dp, 0.0_dp, "J  ", .true., .true., .false., error)
+      if (allocated(error)) return
+      call compare_md(ctx, dc, 0.0_dp, 1.0_dp, 0.0_dp, "K  ", .true., .false., .false., error)
+      if (allocated(error)) return
+      deallocate (ds, dc)
+      call release_ctx(ctx)
+   end subroutine md_f_case
+
+   subroutine test_md_f(error)
+      !! TRC_MDJ=1 (the ctest entry's environment): the resident entry forms J
+      !! with MD J on the uncontracted l = 0..3 set. J+K (the bins' exchange
+      !! skeleton next to the MD J skeleton), J alone and K alone. Water in both
+      !! AO spaces; B2H6 is test_md_f_long.
+      type(error_type), allocatable, intent(out) :: error
+      call md_f_case("water", "C2v", .false., error)
+      if (allocated(error)) return
+      call md_f_case("water", "C2v", .true., error)
    end subroutine test_md_f
+
+   subroutine md_q_case(xyz, grp, basis_json, sph, error)
+      !! One contracted-basis molecule in one AO space with MD J forced: runs
+      !! at every LMAX, where md_f_case (an l = 0..3 set) needs LMAX = 3.
+      character(len=*), intent(in) :: xyz, grp, basis_json
+      logical, intent(in) :: sph
+      type(error_type), allocatable, intent(out) :: error
+      type(ctx_t) :: ctx
+      real(dp), allocatable :: ds(:, :), dc(:, :)
+      character(len=8) :: e
+      integer :: dev
+      dev = trc_bind_device(0)
+      call get_environment_variable("TRC_MDJ", e)
+      call check(error, trim(e) == "1", "check_sym_fock mdq mode needs TRC_MDJ=1 in the environment")
+      if (allocated(error)) return
+      call setup_ctx(ctx, xyz, grp, basis_json, -1, sph, .false., error)
+      if (allocated(error)) return
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
+      call random_density(ctx, 3, 0.1_dp, ds)
+      call to_cart(ctx, ds, dc)
+      call compare_md(ctx, dc, 1.0_dp, 1.0_dp, 0.0_dp, "J+K", .true., .true., .false., error)
+      if (allocated(error)) return
+      call compare_md(ctx, dc, 1.0_dp, 0.0_dp, 0.0_dp, "J  ", .true., .true., .false., error)
+      if (allocated(error)) return
+      call compare_md(ctx, dc, 0.0_dp, 1.0_dp, 0.0_dp, "K  ", .true., .false., .false., error)
+      if (allocated(error)) return
+      deallocate (ds, dc)
+      call release_ctx(ctx)
+   end subroutine md_q_case
+
+   subroutine test_md_q(error)
+      type(error_type), allocatable, intent(out) :: error
+      call md_q_case("water", "C2v", "basis_sets/cc-pvdz.json", .false., error)
+      if (allocated(error)) return
+      call md_q_case("water", "C2v", "basis_sets/cc-pvdz.json", .true., error)
+      if (allocated(error)) return
+      call md_q_case("b2h6_d2h", "D2h", "basis_sets/6-31gs.json", .false., error)
+   end subroutine test_md_q
+
+   subroutine test_md_f_long(error)
+      type(error_type), allocatable, intent(out) :: error
+      call md_f_case("b2h6_d2h", "D2h", .false., error)
+      if (allocated(error)) return
+      call md_f_case("b2h6_d2h", "D2h", .true., error)
+   end subroutine test_md_f_long
 
    subroutine test_md_rule(error)
       !! TRC_MDJ unset: eri_mdj_size_rule picks MD J for this extended system,
@@ -938,36 +1067,49 @@ contains
       call release_ctx(ctx)
    end subroutine test_mdg_aux
 
-   subroutine test_lmax3(error)
-      !! Uncontracted l = 0..3 shells on every atom: the f classes (Rys only),
-      !! and MD J in the resident entry.
+   subroutine lmax3_case(mol, grp, sph, error)
+      !! One molecule in one AO space, uncontracted l = 0..3 shells: J, K, J+K
+      !! and the resident entry.
+      character(len=*), intent(in) :: mol, grp
+      logical, intent(in) :: sph
       type(error_type), allocatable, intent(out) :: error
-      character(len=12), parameter :: MOL(2) = [character(len=12) :: "water", "b2h6_d2h"]
-      character(len=4), parameter :: GRP(2) = [character(len=4) :: "C2v", "D2h"]
       type(ctx_t) :: ctx
       real(dp), allocatable :: ds(:, :), dc(:, :)
-      integer :: im, ik, dev
+      integer :: dev
       dev = trc_bind_device(0)
-      do im = 1, 2
-         do ik = 1, 2
-            call setup_ctx(ctx, trim(MOL(im)), trim(GRP(im)), " ", 3, ik == 2, .false., error)
-            if (allocated(error)) return
-            allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
-            call random_density(ctx, 3, 0.1_dp, ds)
-            call to_cart(ctx, ds, dc)
-            call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
-            if (allocated(error)) return
-            call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
-            if (allocated(error)) return
-            call compare_resident(ctx, dc, error)
-            if (allocated(error)) return
-            deallocate (ds, dc)
-            call release_ctx(ctx)
-         end do
-      end do
+      call setup_ctx(ctx, mol, grp, " ", 3, sph, .false., error)
+      if (allocated(error)) return
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
+      call random_density(ctx, 3, 0.1_dp, ds)
+      call to_cart(ctx, ds, dc)
+      call compare_build(ctx, dc, 1.0_dp, 1.0_dp, "J+K", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 1.0_dp, 0.0_dp, "J  ", .true., error)
+      if (allocated(error)) return
+      call compare_build(ctx, dc, 0.0_dp, 1.0_dp, "K  ", .true., error)
+      if (allocated(error)) return
+      call compare_resident(ctx, dc, error)
+      if (allocated(error)) return
+      deallocate (ds, dc)
+      call release_ctx(ctx)
+   end subroutine lmax3_case
+
+   subroutine test_lmax3(error)
+      !! Uncontracted l = 0..3 shells on every atom: the f classes (Rys only),
+      !! and MD J in the resident entry. Water in both AO spaces; B2H6 (the
+      !! cost: 4 of every 5 minutes on the host) is test_lmax3_long.
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("water", "C2v", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("water", "C2v", .true., error)
    end subroutine test_lmax3
+
+   subroutine test_lmax3_long(error)
+      type(error_type), allocatable, intent(out) :: error
+      call lmax3_case("b2h6_d2h", "D2h", .false., error)
+      if (allocated(error)) return
+      call lmax3_case("b2h6_d2h", "D2h", .true., error)
+   end subroutine test_lmax3_long
 
 end module check_sym_fock_suite
 
@@ -977,10 +1119,17 @@ program check_sym_fock
    use trc_tables, only: LMAX
    use check_sym_fock_suite, only: collect_sym_fock, g_mode
    implicit none
-   integer :: stat
+   integer :: stat, arg_len
 
-   if (command_argument_count() >= 1) call get_command_argument(1, g_mode)
-   if ((trim(g_mode) == "f" .or. trim(g_mode) == "md") .and. LMAX < 3) then
+   g_mode = "main"
+   if (command_argument_count() >= 1) then
+      ! Sized to the argument, so that no truncation can turn it into a mode.
+      call get_command_argument(1, length=arg_len)
+      g_mode = repeat(" ", arg_len)
+      call get_command_argument(1, g_mode)
+   end if
+   if ((trim(g_mode) == "f" .or. trim(g_mode) == "flong" .or. trim(g_mode) == "md" .or. trim(g_mode) == "mdlong") &
+       .and. LMAX < 3) then
       print "(a,i0,a)", "  SKIP: the l = 0..3 set needs LMAX = 3 and this build has LMAX = ", LMAX, "."
       stop 0
    end if

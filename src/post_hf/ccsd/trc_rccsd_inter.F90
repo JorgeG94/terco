@@ -69,7 +69,7 @@
 !
 !     lov      o^2 v^2    L(k,c,l,d), kept for the life of the integrals
 !     pack1    o^2 v^2    taup (Foo), then taur (Fvv): the only per-call scratch
-!     lq       o^2 v^2    lq(k,l,d,c), kept for the life of the integrals (Fvv); not general scratch
+!     lq       o^2 v^2    lq(k,l,d,c), read by Fvv alone; not allocated when `init` is told it is lent
 !     lam      o^3 v      Loo's combination, kept for the life of the integrals
 !     part_s, part_d  o v   energy partials
 !     n1       o v naux   N1(k,a;P), written by Lvv and read by the T2 equation (the slab route: o ncol naux, N1 of the own
@@ -147,6 +147,7 @@ module trc_rccsd_inter
       !! device reader of the whole t2 (the resident (T) routines) needs it (`t2_check`)
    contains
       procedure :: init => amps_init
+      procedure :: init_device => amps_init_device
       procedure :: release => amps_release
       procedure :: push => amps_push
       procedure :: push_t1 => amps_push_t1
@@ -178,6 +179,7 @@ module trc_rccsd_inter
       real(dp), allocatable :: lvv(:, :)        !! Lvv(a,c), without the diagonal eps_v
    contains
       procedure :: init => inter_init
+      procedure :: init_device => inter_init_device
       procedure :: release => inter_release
       procedure :: pull => inter_pull
    end type trc_rccsd_inter_t
@@ -214,10 +216,10 @@ module trc_rccsd_inter
 
 contains
 
+   ! ---------------------------------------------------------------------
+   ! the types
+   ! ---------------------------------------------------------------------
    subroutine amps_init(this, no, nv, t1_only)
-      !! ---------------------------------------------------------------------
-      !! the types
-      !! ---------------------------------------------------------------------
       !! Zeroed amplitudes on host and device; `status` says so when they do not fit on the device (nothing is allocated).
       !! With `t1_only` t2 is left unallocated: the new amplitudes of the first rank in the slab form of the update, which
       !! never writes the whole t2 (trc_rccsd_update, SLABS). Calling `init` again without it gives the whole type.
@@ -229,6 +231,24 @@ contains
 
       only1 = .false.
       if (present(t1_only)) only1 = t1_only
+      call amps_make(this, no, nv, .true., only1)
+   end subroutine amps_init
+
+   subroutine amps_init_device(this, no, nv)
+      !! As `init`, but only the device copy is zeroed: the host copy holds nothing until `pull`. For work arrays,
+      !! whose host copy is not read: writing it is a page fault per 4 KiB page (54 ms for 85 MB, measured)
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call amps_make(this, no, nv, .false., .false.)
+   end subroutine amps_init_device
+
+   subroutine amps_make(this, no, nv, host_zero, only1)
+      !! `init` and `init_device`; `only1` leaves t2 unallocated
+      class(trc_rccsd_amps_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero, only1
+
       call this%release()
       call this%status%clear()
       if (only1) then
@@ -241,14 +261,24 @@ contains
       this%no = no
       this%nv = nv
       allocate (this%t1(no, nv))
-      this%t1 = 0.0_dp
-      !$acc enter data copyin(this%t1)
+      if (host_zero) then
+         this%t1 = 0.0_dp
+         !$acc enter data copyin(this%t1)
+      else
+         !$acc enter data create(this%t1)
+         call kernel_zero(int(no, int64)*nv, this%t1)
+      end if
       if (only1) return
       allocate (this%t2(no, no, nv, nv))
-      this%t2 = 0.0_dp
-      !$acc enter data copyin(this%t2)
+      if (host_zero) then
+         this%t2 = 0.0_dp
+         !$acc enter data copyin(this%t2)
+      else
+         !$acc enter data create(this%t2)
+         call kernel_zero(int(no, int64)*no*nv*nv, this%t2)
+      end if
       this%t2_mapped = .true.
-   end subroutine amps_init
+   end subroutine amps_make
 
    subroutine amps_release(this)
       !! Frees both copies; safe on an empty type
@@ -458,6 +488,25 @@ contains
       integer, intent(in) :: no, nv
       integer, intent(in), optional :: ncols
 
+      call inter_make(this, no, nv, .true., ncols)
+   end subroutine inter_init
+
+   subroutine inter_init_device(this, no, nv)
+      !! As `init`, but only the device copies are zeroed: the host copies hold nothing until `pull`
+      !! (`trc_rccsd_amps_t%init_device` says why)
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+
+      call inter_make(this, no, nv, .false.)
+   end subroutine inter_init_device
+
+   subroutine inter_make(this, no, nv, host_zero, ncols)
+      !! `init` and `init_device`; `ncols` makes tau the slab of that many columns
+      class(trc_rccsd_inter_t), intent(inout) :: this
+      integer, intent(in) :: no, nv
+      logical, intent(in) :: host_zero
+      integer, intent(in), optional :: ncols
+
       integer :: nc
 
       call this%release()
@@ -472,14 +521,24 @@ contains
       this%own = present(ncols)
       allocate (this%tau(no, no, nv, nc), this%foo(no, no), this%fvv(nv, nv), this%fov(no, nv))
       allocate (this%loo(no, no), this%lvv(nv, nv))
-      this%tau = 0.0_dp
-      this%foo = 0.0_dp
-      this%fvv = 0.0_dp
-      this%fov = 0.0_dp
-      this%loo = 0.0_dp
-      this%lvv = 0.0_dp
-      !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
-   end subroutine inter_init
+      if (host_zero) then
+         this%tau = 0.0_dp
+         this%foo = 0.0_dp
+         this%fvv = 0.0_dp
+         this%fov = 0.0_dp
+         this%loo = 0.0_dp
+         this%lvv = 0.0_dp
+         !$acc enter data copyin(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+      else
+         !$acc enter data create(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
+         call kernel_zero(int(no, int64)*no*nv*nc, this%tau)
+         call kernel_zero(int(no, int64)*no, this%foo)
+         call kernel_zero(int(nv, int64)*nv, this%fvv)
+         call kernel_zero(int(no, int64)*nv, this%fov)
+         call kernel_zero(int(no, int64)*no, this%loo)
+         call kernel_zero(int(nv, int64)*nv, this%lvv)
+      end if
+   end subroutine inter_make
 
    subroutine inter_release(this)
       !! Frees both copies; safe on an empty type
@@ -522,33 +581,39 @@ contains
       !$acc update self(this%tau, this%foo, this%fvv, this%fov, this%loo, this%lvv)
    end subroutine inter_pull
 
-   subroutine scratch_init(this, ints, tau_only, slab, lean, borrowed, pack1_slab, own_lam)
+   subroutine scratch_init(this, ints, tau_only, slab, lean, pack1_slab, own_lam, lq_lent)
       !! Allocates the work arrays for these integrals and builds L(k,c,l,d). Refusals go to `status`. With `tau_only`
       !! nothing is allocated, only the sizes and the stamp: for a rank that builds tau (`rccsd_inter_build_tau`) and
       !! nothing else, which would otherwise hold lov, pack1 and lq (3 o^2 v^2) and the o v naux packs it never reads.
       !! With `slab` lov and lq hold only those virtuals d (o^2 v ncol each), and Foo, Fvv, Fov and the energy are the
       !! partial sums over them. With `lean` too, the scratch is a follower's: lov, lq, pack1 (o^2 v ncol), n1p (the T1
-      !! term's Y) and the energy partials, nothing the first rank's Loo, Lvv and T2 terms read. With `borrowed` too (a
+      !! term's Y) and the energy partials, nothing the first rank's Loo, Lvv and T2 terms read. With `lq_lent` too (a
       !! follower of trc_rccsd_update) pack1, lq and n1p are NOT allocated: they are dead between the iterations' partial
       !! sums, so the caller lends them buffers that are idle then (lq refilled by `rccsd_inter_pack_lq`), and only lov
       !! and the energy partials stay.
       !! With `pack1_slab` (not lean) pack1 holds o^2 v ncol doubles, as a follower's does, instead of o^2 v^2: the first
       !! rank of the slab form of the update never needs more (trc_rccsd_update, SLAB ROUTE).
+      !! With `lq_lent` and not `lean` `lq` (o^2 v ncol) is neither allocated nor counted in the memory check: the caller lends a
+      !! mapped buffer of its own as `lq` around `rccsd_inter_one_particle` and refills it with
+      !! `rccsd_inter_pack_lq` first (`lq` is read by Fvv alone and is a pack of `lov`), so the peak of `init` does not
+      !! hold it.
       class(trc_rccsd_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       logical, intent(in), optional :: tau_only
       type(trc_rccsd_dslab_t), intent(in), optional :: slab
       logical, intent(in), optional :: lean
-      logical, intent(in), optional :: borrowed
       logical, intent(in), optional :: pack1_slab
       logical, intent(in), optional :: own_lam
+      logical, intent(in), optional :: lq_lent
       !! `lam` holds the slab's own columns c only (o^3 ncol; the slab route), read through `rccsd_ints_ooov_cols`; Loo is then
       !! the sum of the ranks' partials. Default: every virtual
 
       integer :: no, nv, naux, ncol, ncl, lf1, lc1, lf2, lnc
-      logical :: small, lent, p1slab
+      logical :: small, lent, p1slab, own_lq
       integer :: f1, c1, f2, nvc
 
+      own_lq = .true.
+      if (present(lq_lent)) own_lq = .not. lq_lent
       call this%release()
       call this%status%clear()
       if (.not. allocated(ints%ovov) .or. .not. allocated(ints%ooov) .or. .not. allocated(ints%b_ov) .or. &
@@ -564,7 +629,7 @@ contains
       this%lean = .false.
       if (present(lean)) this%lean = lean
       lent = .false.
-      if (present(borrowed)) lent = borrowed .and. this%lean
+      if (present(lq_lent)) lent = lq_lent .and. this%lean
       p1slab = .false.
       if (present(pack1_slab)) p1slab = pack1_slab
       ncol = this%slab%ncol
@@ -593,18 +658,19 @@ contains
                               "2^31-1 elements (default-integer kernel index)")
          return
       end if
-      ! the arrays `enter data create` maps below: lov, lq (o^2 v ncol), pack1 (o^2 v^2, or o^2 v ncol when lean), lam
-      ! (o^3 v), two o v partials, three o v naux and u (naux); lean has no lam, n1, bovp, u
+      ! the arrays `enter data create` maps below: lov, lq (o^2 v ncol, unless lent), pack1 (o^2 v^2, or o^2 v ncol when
+      ! lean), lam (o^3 v), two o v partials, three o v naux and u (naux); lean has no lam, n1, bovp, u
       if (small) then
          if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the follower's work arrays (o "//to_string(no)// &
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//", "//to_string(ncol)//" columns)", &
-                                      8_int64*(merge(1_int64, 3_int64, lent)*no*no*nv*ncol + 2_int64*no*nv + &
+                                      8_int64*(merge(1_int64, 3_int64, lent)*no*no*nv*ncol + &
+                                               2_int64*no*nv + &
                                                merge(0_int64, int(no, int64)*nv*naux, lent)))) return
       else
          if (.not. device_memory_fits(this%status, "trc_rccsd_inter: the intermediates' work arrays (o "//to_string(no)// &
                                       ", v "//to_string(nv)//", naux "//to_string(naux)//")", &
-                                      8_int64*(int(no, int64)*no*nv*(2_int64*ncol + merge(int(ncol, int64), int(nv, int64), &
-                                                                                          p1slab)) + &
+                                      8_int64*(int(no, int64)*no*nv*(merge(2_int64, 1_int64, own_lq)*ncol + &
+                                                                     merge(int(ncol, int64), int(nv, int64), p1slab)) + &
                                                int(no, int64)*no*no*ncl + &
                                                2_int64*no*nv + merge(0_int64, 3_int64*no*nv*naux, this%lam_own) + naux))) return
       end if
@@ -617,10 +683,13 @@ contains
       call rccsd_ints_cols(ints, this%slab, f1, c1, f2, nvc)
       call kernel_lov(no, nv, ncol, f1, c1, f2, nvc, ints%ovov, this%lov)
       if (lent) return
-      allocate (this%lq(no*no*ncol*nv))
       allocate (this%pack1(merge(no*no*nv*ncol, no*no*nv*nv, small .or. p1slab)))
-      !$acc enter data create(this%pack1, this%lq)
-      call kernel_pack_lq(no, nv, ncol, this%lov, this%lq)
+      !$acc enter data create(this%pack1)
+      if (own_lq) then
+         allocate (this%lq(no*no*ncol*nv))
+         !$acc enter data create(this%lq)
+         call kernel_pack_lq(no, nv, ncol, this%lov, this%lq)
+      end if
       if (small) then
          allocate (this%n1p(no*nv*naux))
          !$acc enter data create(this%n1p)
@@ -696,6 +765,18 @@ contains
       end if
    end subroutine scratch_alloc_front
 
+   subroutine rccsd_inter_drop_lq(scr)
+      !! Frees `scr%lq` (host and device), o^2 v^2, which only `rccsd_inter_one_particle` reads. A caller that has
+      !! built its one-particle intermediates for good and keeps `scr` for the rest (the Lambda solver) gives the
+      !! memory back; a later `rccsd_inter_one_particle` with this `scr` is refused until it is initialised again.
+      type(trc_rccsd_scratch_t), intent(inout) :: scr
+
+      if (allocated(scr%lq)) then
+         !$acc exit data delete(scr%lq)
+         deallocate (scr%lq)
+      end if
+   end subroutine rccsd_inter_drop_lq
+
    subroutine scratch_release(this)
       !! Frees both copies; safe on an empty type
       class(trc_rccsd_scratch_t), intent(inout) :: this
@@ -747,18 +828,6 @@ contains
       this%lam_own = .false.
       this%slab = rccsd_layout_dslab_full(0)
    end subroutine scratch_release
-
-   subroutine rccsd_inter_drop_lq(scr)
-      !! Frees `lq` on both sides. For a caller that lends an o^2 v^2 buffer of its own (mapped) as `lq` around
-      !! rccsd_inter_one_particle, refilled by rccsd_inter_pack_lq first: `lq` is read by Fvv alone and is a pack of
-      !! `lov`, so it need not be kept between calls
-      type(trc_rccsd_scratch_t), intent(inout) :: scr
-
-      if (allocated(scr%lq)) then
-         !$acc exit data delete(scr%lq)
-         deallocate (scr%lq)
-      end if
-   end subroutine rccsd_inter_drop_lq
 
    subroutine rccsd_inter_pack_lam(ints, scr)
       !! Refills `scr%lam` (o^3 v) from the integrals, as `init` built it: for a follower of the slab form, whose lam is lent
@@ -955,7 +1024,7 @@ contains
 
       associate (s => scr%slab)
          if (s%ncol == 0) then
-            call kernel_zero(no*no, inter%foo)
+            call kernel_zero(int(no, int64)*no, inter%foo)
             return
          end if
          call kernel_pack_taup(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
@@ -989,7 +1058,7 @@ contains
 
       associate (s => scr%slab)
          if (s%ncol == 0) then
-            call kernel_zero(nv*nv, inter%fvv)
+            call kernel_zero(int(nv, int64)*nv, inter%fvv)
             return
          end if
          call kernel_pack_taur(no, nv, s%ncol, s%first1, s%count1, s%first2, inter%own, size(inter%tau, 4), inter%tau, &
@@ -1030,7 +1099,7 @@ contains
       ov = no*nv
       call scr%slab%merged(nrun, vfirst, vcount, col0)
       if (nrun == 0) then
-         call kernel_zero(ov, inter%fov)
+         call kernel_zero(int(ov, int64), inter%fov)
          return
       end if
       do k = 1, nrun
@@ -1095,7 +1164,7 @@ contains
       o2 = no*no
       allocate (lp(o2))
       !$acc enter data create(lp)
-      call kernel_zero(o2, lp)
+      call kernel_zero(int(o2, int64), lp)
       call scr%slab%merged(nrun, vfirst, vcount, col0)
       do k = 1, nrun
          ! lam(:, :, :, col0 + 1 ..) is the matrix (k,i; l,c) at the columns l + no (c-1) of the run's virtuals
@@ -1262,7 +1331,7 @@ contains
       end if
       !$acc enter data create(n1c, bovp, u, lv)
       call scr%slab%merged(nrun, vfirst, vcount, col0)
-      call kernel_zero(nv2, lv)
+      call kernel_zero(int(nv2, int64), lv)
       ! N1(k,P,a') = sum_d t1(k,d) b_vv(d,a';P) over the slab's a', P batched: the output is already (k,P,a')
       do k = 1, nrun
          shape = trc_gemm_batch(no, vcount(k), nv, naux, lda=no, ldb=nv, ldc=no*naux, &
@@ -1537,10 +1606,10 @@ contains
    end subroutine kernel_mp2_own
 
    subroutine kernel_zero(n, x)
-      !! x = 0
-      integer, intent(in) :: n
+      !! x = 0; the count is 64-bit, o^2 v^2 can pass 2^31-1 where only the byte check has looked
+      integer(int64), intent(in) :: n
       real(dp), intent(out) :: x(n)
-      integer :: t
+      integer(int64) :: t
 
       do concurrent(t=1:n)
          x(t) = 0.0_dp

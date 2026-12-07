@@ -161,6 +161,13 @@ wins (a successful `trc_run_rccsd` drops a stored RI-MP2 result and the reverse)
 refused run leaves the other method's result alone and drops its own method's
 earlier one.
 
+On a handle with `trc_set_df`, `trc_run_rccsd` releases the SCF's density fit before
+the solve, converged or not: the solver fits its own integrals, and the amplitudes
+need the device memory (16 GB at (H2O)6 aug-cc-pVQZ). Until `trc_run_scf` runs
+again, which fits anew, `trc_run_tddft` and a `trc_run_gradient` that needs the fit
+return `TRC_ERR_STATE`, and `trc_run_rimp2` fits its own integrals where it would
+have reused the SCF's, for the same energy.
+
 What a call returns:
 
 - `TRC_ERR_STATE`: no SCF has run, it did not converge, or no auxiliary basis was set.
@@ -178,7 +185,39 @@ What a call returns:
   `trc_rccsd_energy` still gives the converged CCSD with `has_triples` 0 and
   `trc_energy` is the CCSD total.
 
-After a converged run `trc_run_gradient`, `trc_run_hessian` and
+### The RI-CCSD gradient
+
+Since ABI 1.37, `trc_run_gradient` after a converged `trc_run_rccsd` without (T)
+is the analytic gradient of E_RHF + E_RI-CCSD, frozen core included:
+
+```c
+trc_set_rccsd(h, /*triples=*/0, -1, 0);
+trc_set_rccsd_convergence(h, 1.0e-10, 1.0e-9, 0, 0);
+rc = trc_check_rccsd_gradient(h);   /* before the SCF: will it be refused? */
+trc_run_scf(h);
+trc_run_rccsd(h);
+trc_run_gradient(h);
+trc_gradient(h, grad);
+```
+
+It takes an exact-ERI RHF reference on one rank. `TRC_ERR_UNSUPPORTED`, with the
+reason in `trc_message`: RI-CCSD(T), an open shell, a Kohn-Sham reference, an
+effective core potential, PCM, a `trc_set_df` reference, an SCF taken from a file
+(`trc_load_scf`), a basis above the derivative kernels' ceilings, ghost atoms, a
+frozen orbital degenerate with a correlated one, more than one rank, or device
+memory that does not fit. `TRC_ERR_NOCONV` when the Lambda or Z-vector equations
+do not converge. `trc_check_rccsd_gradient` answers what the settings alone
+decide.
+
+The convergence settings of `trc_set_rccsd_convergence` (amplitude threshold,
+iteration limit, DIIS size) also drive the Lambda equations, so the gradient is
+as converged as they are. The integrals are rebuilt for the gradient and the
+solver restarts from the converged amplitudes, which the handle keeps in host
+memory (o v + o^2 v^2 doubles) when the gradient can follow; no device memory is
+held between the two calls. `aux_block` of `trc_set_rccsd` does not bound the
+gradient's own three-index blocks. `libterco_opt` has no RI-CCSD optimisation.
+
+After a converged run `trc_run_hessian` and
 `trc_run_polarizability` refuse. Over MPI ranks (`trc_set_comm`, one rank per device,
 every rank calling `trc_run_rccsd` together) the ladder of every iteration and the (T)
 are shared and every rank returns the same status and energies; see {doc}`theory`.
@@ -236,3 +275,30 @@ one line naming the reason; a named group (or any request with
 density fitting, PCM, fractional occupations, SOSCF, MOM, GDM, a given or
 projected guess, more than one rank, RI-MP2, RI-CCSD, CPHF/CPKS, the Hessian, Fukui
 indices, restarts and the geometry optimiser.
+
+## The SCF's record and diagnostics (C ABI)
+
+After `trc_run_scf` the context keeps what the run already tracked: the iteration
+table it printed, the events it decided and a few counters (ABI 1.37). Nothing is
+recomputed. Each returns `TRC_ERR_STATE` on a handle with no SCF.
+
+```c
+int nrows;
+trc_scf_history_size(h, &nrows);
+double *e = malloc(nrows * sizeof(double)), *de = ..., *rms = ..., *comm = ...;
+int *mode = malloc(nrows * sizeof(int)), *flags = ...;
+trc_scf_history(h, nrows, e, de, rms, comm, mode, flags);
+
+int events[TRC_SCF_NEVENTS], diag[TRC_NDIAGNOSTICS];
+trc_scf_events(h, events);
+trc_diagnostics(h, diag);
+```
+
+| Function | Version | Meaning |
+|---|---|---|
+| `trc_scf_history_size(h, &nrows)` | 1.37 | the rows `trc_scf_history` copies out: one per iteration the SCF printed, the second-order phase's included; 0 for a result loaded with `trc_load_scf` |
+| `trc_scf_history(h, nrows, energy, delta_e, rms_density, commutator, mode, flags)` | 1.37 | the table, `nrows` entries of each array (fewer than `trc_scf_history_size` is `TRC_ERR_BADARG`): the total energy; its change from the previous iteration (the first row's is the first energy itself); the density change sqrt(sum ΔD²)/nao, summed over both spins for UHF (-1 on a second-order step); the norm sqrt(sum e²) of the orthogonalised commutator e = Xᵀ(FDS - SDF)X, summed over both spins for UHF (the DIIS error `trc_set_convergence`'s `conv_diis` gates, not the AO-basis norm); the accelerator (0 plain or damped, 1 CDIIS, 2 ADIIS, 3 the diagonalisation GDM hands over from, 4 a GDM step, 5 a second-order step); and the bits 1 (incremental Fock build), 2 (level shift applied), 4 (MOM followed the density) |
+| `trc_scf_events(h, events)` | 1.37 | `TRC_SCF_NEVENTS` (10) integers: incremental Fock builds, GDM steps, rejected GDM trials, GDM's off-aufbau virtuals at the end, GDM declined at the handover for MOM, the level-shift stall guard dropped the shift, the iteration the second-order phase took over after (0 never), the most orbitals MOM held above aufbau, functions dropped as linearly dependent, the symmetric run declined to C1. After `trc_load_scf` all are 0 but the linear-dependence count |
+| `trc_diagnostics(h, values)` | 1.37 | `TRC_NDIAGNOSTICS` (8) integers, 0 where the run had no such thing: Kohn-Sham grid points, VV10 grid points, the skeleton symmetric build was used, atoms inequivalent under the group, RI-MP2/RI-CCSD auxiliary functions, density-fitting J/K auxiliary functions, Fock builds of the main loop, an effective core potential is attached |
+| `trc_nelec_grid(h, &nelec)` | 1.37 | the electron count the Kohn-Sham grid integrated the converged density to (within the quadrature error of the molecule's count; 0 for Hartree-Fock); a loaded result reports the count stored in the file |
+| `trc_set_gradient_grid_response(h, flag)` | 1.37 | whether the Kohn-Sham ground-state gradient (`trc_run_gradient`, and the Hessian from it) differentiates the grid: non-zero, the default, is the exact derivative of terco's energy; zero gives the Pulay terms only, pyscf's default (about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; the RI-MP2 and TDDFT gradients keep their own settings. Drops the stored gradient |

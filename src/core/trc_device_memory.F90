@@ -1,3 +1,7 @@
+! TRC_CUDA_PIN: a CUDA device build, where the host pinning below calls the CUDA runtime (not the HIP build)
+#if defined(TRC_DEVICE) && !defined(TERCO_HIP)
+#define TRC_CUDA_PIN
+#endif
 module trc_device_memory
    !!
    !! Does an allocation fit on the device now? One place for the free-memory query and the refusal text, so a
@@ -19,14 +23,43 @@ module trc_device_memory
    !! `device_memory_set_fit_cap(n)` is the same for `device_memory_fits` alone: the planners, which ask the free memory
    !! through `device_memory_free_bytes`, see the real value, and the request that follows is refused. It reaches the
    !! refusal of one rank's scratch after the plan accepted the rank.
+   !!
+   !! PINNING. `device_memory_pin` page-locks a host array for the device runtime (cudaHostRegister) and
+   !! `device_memory_unpin` undoes it. This is the one place the CUDA runtime is called for it: a host build and the
+   !! HIP build have nothing to register and both routines do nothing there (`locked` false, `code` 0), so a caller
+   !! warns only on a non-zero `code`. libterco links libcudart already in a CUDA device build.
    use pic_types, only: dp, int64
    use pic_format, only: to_string_fixed
    use pic_logger, only: global_logger
    use trc_error, only: error_t, ERROR_VALIDATION
+#ifdef TRC_CUDA_PIN
+   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_size_t, c_int
+#endif
    implicit none
    private
 
-   public :: device_memory_free_bytes, device_memory_fits, device_memory_set_cap, device_memory_set_fit_cap
+   public :: device_memory_free_bytes, device_memory_fits, device_memory_set_cap, device_memory_cap
+   public :: device_memory_set_fit_cap
+   public :: device_memory_pin, device_memory_unpin
+
+#ifdef TRC_CUDA_PIN
+   interface
+      function cuda_host_register(p, bytes, flags) bind(c, name="cudaHostRegister") result(ierr)
+         import :: c_ptr, c_size_t, c_int
+         implicit none
+         type(c_ptr), value :: p
+         integer(c_size_t), value :: bytes
+         integer(c_int), value :: flags
+         integer(c_int) :: ierr
+      end function cuda_host_register
+      function cuda_host_unregister(p) bind(c, name="cudaHostUnregister") result(ierr)
+         import :: c_ptr, c_int
+         implicit none
+         type(c_ptr), value :: p
+         integer(c_int) :: ierr
+      end function cuda_host_unregister
+   end interface
+#endif
 
    integer(int64), save :: free_cap = 0_int64  !! the test hook's answer, 0 for none
    integer(int64), save :: fit_cap = 0_int64   !! the test hook's free memory for `device_memory_fits` alone, 0 for none
@@ -46,6 +79,13 @@ contains
 
       fit_cap = max(bytes, 0_int64)
    end subroutine device_memory_set_fit_cap
+
+   function device_memory_cap() result(bytes)
+      !! The cap now in force, 0 for none, so a caller that sets its own can put the previous one back
+      integer(int64) :: bytes
+
+      bytes = free_cap
+   end function device_memory_cap
 
    function device_memory_free_bytes() result(bytes)
       !! The free device memory now; -1 on the host build or when the query gives nothing (no device to fit).
@@ -68,6 +108,33 @@ contains
 #endif
       if (free_cap > 0) bytes = free_cap
    end function device_memory_free_bytes
+
+   subroutine device_memory_pin(a, n, locked, code)
+      !! Page-locks the `n` doubles of `a` for the device runtime. `locked` says whether they are now; `code`
+      !! is the runtime's status, 0 on success and where there is nothing to do (a host build, the HIP build, n < 1)
+      real(dp), intent(in), target :: a(*)
+      integer(int64), intent(in) :: n
+      logical, intent(out) :: locked
+      integer, intent(out) :: code
+
+      locked = .false.
+      code = 0
+#ifdef TRC_CUDA_PIN
+      if (n < 1) return
+      code = int(cuda_host_register(c_loc(a), int(8_int64*n, c_size_t), 0_c_int))
+      locked = code == 0
+#endif
+   end subroutine device_memory_pin
+
+   subroutine device_memory_unpin(a)
+      !! Undoes `device_memory_pin` of `a`; call it only for an array that routine reported locked
+      real(dp), intent(in), target :: a(*)
+#ifdef TRC_CUDA_PIN
+      integer(c_int) :: ierr
+
+      ierr = cuda_host_unregister(c_loc(a))
+#endif
+   end subroutine device_memory_unpin
 
    function device_memory_fits(status, what, need, hint) result(fits)
       !! True when `need` bytes fit in the free device memory (always when it is unknown). Otherwise false, and

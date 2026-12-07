@@ -14,7 +14,13 @@ module check_mdj_grad_suite
    !!
    !! The basis comes from the command line: argument 1 is a basis JSON, argument 2
    !! (optional) is "split", which forces the general contraction to be split
-   !! into primitives (md_coulomb), the working basis the MD engines prefer.
+   !! into primitives (md_coulomb), the working basis the MD engines prefer. An
+   !! argument "long" (the nightly registrations) runs only test_full on CH2Cl2
+   !! for every density count and functional, and the rank-share check on it;
+   !! the pull-request run takes CH2Cl2 for one RHF Hartree-Fock gradient there
+   !! (the heavy-element contractions) and the rank shares on H2O2, and every
+   !! (density count, functional) pair on water and H2O2, which is where the
+   !! pairs differ.
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -24,6 +30,7 @@ module check_mdj_grad_suite
    use trc_eri, only: trc_eri_t, trc_fock_options_t, TRC_J_ENGINE_MDJ, TRC_J_ENGINE_BINS, eri_mdj_grad_force_of, &
                       eri_mdj_grad_pays, MDJ_GRAD_MIN_NAO
    use trc_decontract, only: trc_decontract_options_t
+   use trc_mdj, only: mdj_chunk_length, mdj_grad_chunk_length, MDJ_LAUNCH_MAX
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_error, only: error_t
    use trc_test_basis, only: read_xyz
@@ -72,9 +79,31 @@ contains
                   new_unittest("MD J gradient matches a finite difference of the J energy", test_fd), &
                   new_unittest("TRC_MDJ_GRAD parser accepts only 0 and 1", test_env_parse), &
                   new_unittest("default route: MD without exchange, by size with it", test_size_rule), &
-                 new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares) &
+                 new_unittest("rank shares of the MD route sum to the whole gradient", test_rank_shares), &
+                 new_unittest("Hermite launches stay within MDJ_LAUNCH_MAX threads", test_launch_size) &
                   ]
+      ! The nightly run takes only what the pull-request run shrinks, picked
+      ! by name so that a test added above cannot change the set.
+      if (long_run()) call keep_named(testsuite, [character(len=64) :: &
+                                      "switch on: full gradient equals the fused one", &
+                                      "rank shares of the MD route sum to the whole gradient"])
    end subroutine collect_mdj_grad_tests
+
+   subroutine keep_named(testsuite, names)
+      !! Keep only the tests called names, in the suite's order. A name that
+      !! matches no test stops the run, so renaming a test cannot drop it
+      !! from the nightly set unnoticed.
+      type(unittest_type), allocatable, intent(inout) :: testsuite(:)
+      character(len=*), intent(in) :: names(:)
+      logical, allocatable :: keep(:)
+      integer :: i
+      allocate (keep(size(testsuite)))
+      do i = 1, size(testsuite)
+         keep(i) = any(names == testsuite(i)%name)
+      end do
+      if (count(keep) /= size(names)) error stop "check_mdj_grad: a long-run test name matches no test"
+      testsuite = pack(testsuite, keep)
+   end subroutine keep_named
 
    subroutine test_size_rule(error)
       !! The default's size rule (eri_mdj_grad_pays): a pure functional takes the
@@ -107,6 +136,23 @@ contains
       n = NMOL
       if (index(basis_json, 'cc-pvtz') > 0) n = 2
    end function nmol_for
+
+   logical function long_run()
+      !! An argument "long": only test_full and the rank shares, on CH2Cl2.
+      !! An argument after the basis other than "split" or "long" stops the
+      !! run: a misspelt "long" would otherwise run the pull-request set.
+      integer :: i
+      character(len=32) :: a
+      long_run = .false.
+      do i = 2, command_argument_count()
+         call get_command_argument(i, a)
+         if (trim(a) == "long") then
+            long_run = .true.
+         else if (trim(a) /= "split") then
+            error stop "usage: check_mdj_grad <basis.json> [split] [long]"
+         end if
+      end do
+   end function long_run
 
    subroutine basis_args(basis_json, split)
       character(len=*), intent(out) :: basis_json
@@ -310,6 +356,8 @@ contains
       call check(error, len_trim(basis_json) > 0, "usage: check_mdj_grad <basis.json> [split]")
       if (allocated(error)) return
       do im = 1, nmol_for(basis_json)
+         ! `long` runs CH2Cl2 alone: the others are the pull-request run's.
+         if (long_run() .and. im /= NMOL) cycle
          call setup(trim(MOLS(im)), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
          if (allocated(error)) return
          allocate (gmd(3, nat), grys(3, nat), gm2(3, nat), gr2(3, nat))
@@ -319,6 +367,11 @@ contains
                call synth_density(bas%nao, id, .true., dmat(:, :, id))
             end do
             do ic = 1, 4
+               ! CH2Cl2 is the heaviest case (most of this test's time); the
+               ! pairs of (density count, functional) differ in the engines'
+               ! calls, not in the molecule, so the pull-request run takes it
+               ! for one Hartree-Fock gradient.
+               if (im == NMOL .and. .not. long_run() .and. (ndens /= 1 .or. ic /= 1)) cycle
                select case (ic)
                case (1)
                   call gradient_pair(eri, bas, dmat, 1.0_dp, 1.0_dp, 0.0_dp, gmd, grys, nmd, nrys)
@@ -364,7 +417,7 @@ contains
       logical :: split
       type(trc_basis_t) :: bas
       type(trc_eri_t) :: eri
-      integer :: nat, nr, ir, ic
+      integer :: nat, nr, ir, ic, im
       integer, allocatable :: at_z(:)
       real(dp), allocatable :: r(:, :), dmat(:, :, :), gall(:, :), gsum(:, :), gshare(:, :)
       real(dp) :: kfac, dmax
@@ -372,7 +425,9 @@ contains
       call basis_args(basis_json, split)
       call check(error, len_trim(basis_json) > 0, "usage: check_mdj_grad <basis.json> [split]")
       if (allocated(error)) return
-      call setup(trim(MOLS(nmol_for(basis_json))), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
+      im = nmol_for(basis_json)
+      if (.not. long_run()) im = min(im, 2)
+      call setup(trim(MOLS(im)), basis_json, split, bas, eri, nat, at_z, r, error, THRESH)
       if (allocated(error)) return
       allocate (dmat(bas%nao, bas%nao, 1), gall(3, nat), gsum(3, nat), gshare(3, nat))
       call synth_density(bas%nao, 1, .false., dmat(:, :, 1))
@@ -573,6 +628,43 @@ contains
       call eri%release()
       call bas%release()
    end subroutine test_fd
+
+   subroutine test_launch_size(error)
+      !! A launch is np x ceil(nk/qlen) threads, counted in a default integer
+      !! by the kernels: an overflow skips work silently. Blocks of
+      !! ubiquitin's size (1231 atoms, def2-SVP: a few million primitive
+      !! pairs) with the gradient's short chunks, a short TRC_MDJ_QLEN and a
+      !! symmetric half block must all stay within MDJ_LAUNCH_MAX; small
+      !! blocks keep the gradient's cap.
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: NS(4) = [10, 100000, 3000000, 200000000]
+      integer, parameter :: QF(3) = [0, 1, 32]
+      integer :: a, b, c, q, nk
+      do a = 1, size(NS) - 1
+         do b = 1, size(NS)
+            do c = 1, size(QF)
+               q = mdj_grad_chunk_length(NS(a), NS(b), QF(c), 1)
+               call check(error, q >= 1 .and. launch(NS(a), NS(b), q) <= MDJ_LAUNCH_MAX, &
+                          "gradient np "//to_string(NS(a))//" nq "//to_string(NS(b))//" qfix "//to_string(QF(c))// &
+                          ": "//to_string(launch(NS(a), NS(b), q))//" threads")
+               if (allocated(error)) return
+               nk = NS(a)/2 + 1
+               q = mdj_chunk_length(NS(a), NS(a), .true., QF(c), 1)
+               call check(error, q >= 1 .and. launch(NS(a), nk, q) <= MDJ_LAUNCH_MAX, &
+                          "symmetric np "//to_string(NS(a))//" qfix "//to_string(QF(c))//": "// &
+                          to_string(launch(NS(a), nk, q))//" threads")
+               if (allocated(error)) return
+            end do
+         end do
+      end do
+      call check(error, mdj_grad_chunk_length(1000, 100000, 0, 1) <= 256, "a small block lost the gradient's chunk cap")
+   end subroutine test_launch_size
+
+   pure integer(int64) function launch(np, nk, q)
+      !! Threads of an np x nk Hermite launch at q kets per chunk.
+      integer, intent(in) :: np, nk, q
+      launch = int(np, int64)*((int(nk, int64) + q - 1)/q)
+   end function launch
 
 end module check_mdj_grad_suite
 

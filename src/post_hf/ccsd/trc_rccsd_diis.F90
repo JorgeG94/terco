@@ -86,7 +86,7 @@
 ! the device copy of the amplitudes the caller hands in; the coefficients go up through a
 ! small mapped array.
 !
-! PINNED. After zeroing, `init` page-locks `err`, `vec` and `comb` (cudaHostRegister; `release` unregisters). Zeroing
+! PINNED. After zeroing, `init` page-locks `err`, `vec` and `comb` (`device_memory_pin`; `release` unpins). Zeroing
 ! alone did not keep the copies fast in a real run: at (H2O)6 aug-cc-pVQZ (o 24, v 1002, 39 GB of ring) on GH200,
 ! NVHPC 26.11, the first push's copy down of one 2.3 GB column spun inside libcuda for over an hour (no page faults,
 ! no system time), rewriting the slot just before the copy did not help, and a standalone push of this module at the
@@ -124,32 +124,11 @@ module trc_rccsd_diis
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use pic_strings, only: to_string
-   use trc_device_memory, only: device_memory_fits
+   use trc_device_memory, only: device_memory_fits, device_memory_pin, device_memory_unpin
    use pic_blas_interfaces, only: pic_gemv
    use pic_logger, only: global_logger
-   use, intrinsic :: iso_c_binding, only: c_ptr, c_loc, c_size_t, c_int
    implicit none
    private
-
-#ifdef TRC_DEVICE
-   ! The host ring is page-locked (HOST HISTORY, PINNED in the header); libterco links libcudart already
-   interface
-      function cuda_host_register(p, bytes, flags) bind(c, name="cudaHostRegister") result(ierr)
-         import :: c_ptr, c_size_t, c_int
-         implicit none
-         type(c_ptr), value :: p
-         integer(c_size_t), value :: bytes
-         integer(c_int), value :: flags
-         integer(c_int) :: ierr
-      end function cuda_host_register
-      function cuda_host_unregister(p) bind(c, name="cudaHostUnregister") result(ierr)
-         import :: c_ptr, c_int
-         implicit none
-         type(c_ptr), value :: p
-         integer(c_int) :: ierr
-      end function cuda_host_unregister
-   end interface
-#endif
 
    integer, parameter :: CHUNK = 512  !! elements per partial maximum of the step (every npart-th element)
    real(dp), parameter :: PIVOT_FLOOR = 1.0e-14_dp  !! mqc's: below this a pivot is singular
@@ -169,7 +148,7 @@ module trc_rccsd_diis
       integer(int64) :: nfull = 0  !! length of the full vector, o v + o^2 v^2
       logical :: packed = .false.  !! t2 kept as the unique half (pair-symmetric amplitudes only, see the header)
       logical :: host = .false.   !! the history lives on the host, a slot on the device only while used (header)
-      logical :: pinned = .false.  !! err, vec and comb of the host ring are page-locked (cudaHostRegister)
+      logical :: pinned = .false.  !! err, vec and comb of the host ring are page-locked (`device_memory_pin`)
       logical :: segmented = .false.  !! the history is this rank's compact segment (header, SEGMENTS)
       integer :: slot_next = 1    !! segmented: the slot the pending push would fill (set by `seg_partial`)
       integer :: size = 0         !! history length asked for; below 2 there is no extrapolation
@@ -543,45 +522,43 @@ contains
    end subroutine push_host
 
    subroutine pin_ring(this)
-      !! Page-locks err, vec and comb of a host ring (no-op on the host build). A failure is logged and the ring
-      !! stays pageable, which works, slowly on GH200 (header, PINNED)
+      !! Page-locks err, vec and comb of a host ring (`device_memory_pin`: nothing on a host or HIP build). A failure
+      !! is logged and the ring stays pageable, which works, slowly on GH200 (header, PINNED)
       type(trc_rccsd_diis_t), intent(inout), target :: this
-#ifdef TRC_DEVICE
-      integer(c_int) :: st(3)
 
-      st = 0
-      if (allocated(this%err)) st(1) = cuda_host_register(c_loc(this%err), &
-                                                          int(8_int64*size(this%err, kind=int64), c_size_t), 0_c_int)
-      if (allocated(this%vec)) st(2) = cuda_host_register(c_loc(this%vec), &
-                                                          int(8_int64*size(this%vec, kind=int64), c_size_t), 0_c_int)
-      if (allocated(this%comb)) st(3) = cuda_host_register(c_loc(this%comb), &
-                                                           int(8_int64*size(this%comb, kind=int64), c_size_t), 0_c_int)
-      this%pinned = all(st == 0)
+      logical :: done(3)
+      integer :: code(3)
+
+      done = .false.
+      code = 0
+      if (allocated(this%err)) call device_memory_pin(this%err, size(this%err, kind=int64), done(1), code(1))
+      if (allocated(this%vec)) call device_memory_pin(this%vec, size(this%vec, kind=int64), done(2), code(2))
+      if (allocated(this%comb)) call device_memory_pin(this%comb, size(this%comb, kind=int64), done(3), code(3))
+      this%pinned = all(done)
       if (.not. this%pinned) then
-         call global_logger%warning("trc_rccsd_diis: page-locking the host DIIS history failed (cudaHostRegister "// &
-                                    to_string(maxval(st))//"); it stays pageable, and its copies can be slow")
-         call unpin_ring(this, st)
+         if (any(code /= 0)) then
+            call global_logger%warning("trc_rccsd_diis: page-locking the host DIIS history failed (status "// &
+                                       to_string(maxval(abs(code)))//"); it stays pageable, and its copies can be slow")
+         end if
+         call unpin_ring(this, done)
       end if
-#endif
    end subroutine pin_ring
 
    subroutine unpin_ring(this, registered)
-      !! Undoes pin_ring; with `registered` (the status of each cudaHostRegister) only what succeeded
-      type(trc_rccsd_diis_t), intent(inout), target :: this
-      integer(c_int), intent(in), optional :: registered(3)
-#ifdef TRC_DEVICE
-      integer(c_int) :: st
+      !! Undoes pin_ring; with `registered` (what each `device_memory_pin` reported) only what succeeded
+      type(trc_rccsd_diis_t), intent(inout) :: this
+      logical, intent(in), optional :: registered(3)
+
       logical :: done(3)
 
       if (present(registered)) then
-         done = registered == 0
+         done = registered
       else
          done = this%pinned
       end if
-      if (done(1) .and. allocated(this%err)) st = cuda_host_unregister(c_loc(this%err))
-      if (done(2) .and. allocated(this%vec)) st = cuda_host_unregister(c_loc(this%vec))
-      if (done(3) .and. allocated(this%comb)) st = cuda_host_unregister(c_loc(this%comb))
-#endif
+      if (done(1) .and. allocated(this%err)) call device_memory_unpin(this%err)
+      if (done(2) .and. allocated(this%vec)) call device_memory_unpin(this%vec)
+      if (done(3) .and. allocated(this%comb)) call device_memory_unpin(this%comb)
       this%pinned = .false.
    end subroutine unpin_ring
 
@@ -895,12 +872,12 @@ contains
       end do
    end subroutine eliminate
 
+   ! ---------------------------------------------------------------------
+   ! the kernels. Each takes its arrays as explicit-shape dummies and runs one
+   ! `do concurrent` over ONE flattened index, whose body calls an item routine
+   ! of this module. No `x%name` appears in any of them.
+   ! ---------------------------------------------------------------------
    subroutine kernel_step(n1, n2, old1, old2, new1, new2, e)
-      !! ---------------------------------------------------------------------
-      !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
-      !! `do concurrent` over ONE flattened index, whose body calls an item routine
-      !! of this module. No `x%name` appears in any of them.
-      !! ---------------------------------------------------------------------
       !! e = (new1 - old1, new2 - old2) as one vector
       integer, intent(in) :: n1, n2
       real(dp), intent(in) :: old1(n1), old2(n2), new1(n1), new2(n2)
