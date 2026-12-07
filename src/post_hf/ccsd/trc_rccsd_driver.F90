@@ -182,7 +182,7 @@ module trc_rccsd_driver
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t, rccsd_ddiis_push_slab, rccsd_ddiis_next, rccsd_ddiis_account
    use trc_rccsd_share, only: rccsd_share_ranges, rccsd_share_ladder_flops
    use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops, &
-                               rccsd_report_compute_seconds
+                               rccsd_report_spread, rccsd_report_compute_seconds
    use trc_si, only: si_string
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
@@ -2335,7 +2335,7 @@ contains
 
       integer, parameter :: RANK_LINES = 4  !! most ranks whose own lines are printed at the info level
       integer, allocatable :: lo(:), hi(:)
-      integer :: r, n, k
+      integer :: r, n
       real(dp) :: all_flops, its
       real(dp), allocatable :: col(:, :)
       type(trc_rccsd_job_rate_t) :: job
@@ -2385,13 +2385,7 @@ contains
          do r = 1, n
             col(5, r) = rccsd_report_rate(state%rank_seconds(5, r), state%rank_seconds(6, r))/1.0e12_dp
          end do
-         call global_logger%info("  rccsd: over the "//to_string(n)//" ranks                 least       mean   greatest"// &
-                                 "   (a line per rank with --logger verbose)")
-         do k = 1, 5
-            write (line, "(a,a28,3f11.3)") "  rccsd:   ", COLUMN(k), minval(col(k, :)), sum(col(k, :))/real(n, dp), &
-               maxval(col(k, :))
-            call global_logger%info(trim(line))
-         end do
+         call rccsd_report_spread("  rccsd:", COLUMN, col)
       end if
       job = rccsd_report_job(state%rank_seconds(5, :), state%result%seconds(RCCSD_TIME_TOTAL))
       write (line, "(a,i0,a,f10.3,a)") "  rccsd: all ", n, " ranks: ", job%seconds, " s wall, "

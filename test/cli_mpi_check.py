@@ -238,6 +238,24 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             if np > 1 and "amplitudes to ranks" not in p.stdout:
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the step table has no transfer rows")
                 ok = False
+    # Above four ranks the (T)'s per-rank lines go to the verbose log and a least / mean / greatest table is printed instead
+    # (a line per rank is 128 lines on a large job). Five ranks, the first count above that: the default log has the table and
+    # no "rank N:" line of the (T); --logger verbose has the five lines (rank 0 prints them) and still the table.
+    for level, lines in (("default", 0), ("verbose", 5)):
+        extra = ["--logger", "verbose"] if level == "verbose" else []
+        p = run_cc(mpiexec, npflag, 5, terco_cli, xyz, basis_dir, "--riccsd-t", *extra)
+        got = len(re.findall(r"^\s+rank \d+: \d+ \w+, .* s, [0-9.]+ [kMGTPE]?FLOP at", p.stdout, re.M))
+        table = re.search(r"rccsd \(T\): over the 5 ranks\s+least\s+mean\s+greatest", p.stdout) is not None
+        rows = all(re.search(r"rccsd \(T\):\s+" + re.escape(name) + r"\s+[0-9.]+\s+[0-9.]+\s+[0-9.]+", p.stdout)
+                   for name in ("seconds", "rate (TFLOP/s)"))
+        job = re.search(r"all 5 ranks: .* s wall, ", p.stdout) is not None
+        good = p.returncode == 0 and got == lines and table and rows and job
+        print(f"cli_mpi_check: RI-CCSD(T) np5 {level} log: {got} per-rank (T) lines (expected {lines}), "
+              f"table {'yes' if table else 'NO'}, rows {'yes' if rows else 'NO'}, job line {'yes' if job else 'NO'}")
+        if not good:
+            print(p.stdout, p.stderr)
+            ok = False
+
     if 1 in res:
         for np in (2, 3):
             if np not in res:

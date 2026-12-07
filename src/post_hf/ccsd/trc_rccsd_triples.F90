@@ -85,7 +85,7 @@ module trc_rccsd_triples
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_linalg, only: trc_linalg_t
-   use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate
+   use trc_rccsd_report, only: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_spread
    use trc_si, only: si_string
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t, rccsd_triples_dev_run
    use trc_rccsd_triples_vtile, only: trc_rccsd_triples_vtile_stats_t, rccsd_triples_vtile_run, &
@@ -1120,14 +1120,40 @@ contains
          call global_logger%info("    tiles of "//to_string(m)//" virtuals and blocks of "//to_string(bo)// &
                                  " occupied orbitals, each agreed as the minimum over the ranks; t2 from "// &
                                  merge("the amplitude store", "the device t2      ", vopt%store_fed))
-         do q = 1, nranks
-            call global_logger%info("    rank "//to_string(q - 1)//": "//to_string(extra(q)/2.0_dp**30, "f0.3")// &
-                                    " GB sent to the device, gather and update device "// &
-                                    to_string(extra(nranks + q), "f0.2")//" s, "//to_string(nint(extra(2*nranks + q)))// &
-                                    " tile stagings")
-         end do
+         call log_vblock_extra(extra, nranks)
       end if
    end subroutine finish_ranks_vblock
+
+   subroutine log_vblock_extra(extra, nranks)
+      !! The vblock run's three per-rank quantities beyond `log_ranks`: the bytes sent to the device, the seconds of the
+      !! gather and update device, the tile stagings. A line per rank up to `RANK_LINES` ranks, else those lines go to
+      !! the verbose log and a least, mean and greatest table is printed.
+      real(dp), intent(in) :: extra(:)  !! 3 nranks: bytes sent, gather and update seconds, stagings
+      integer, intent(in) :: nranks
+
+      integer, parameter :: RANK_LINES = 4  !! most ranks whose own lines are printed at the info level
+      character(len=28), parameter :: NAMES(3) = [character(len=28) :: "sent to the device (GiB)", &
+                                                  "gather and update (s)", "tile stagings"]
+      real(dp) :: col(3, nranks)
+      character(len=240) :: line
+      integer :: q
+
+      do q = 1, nranks
+         line = "    rank "//to_string(q - 1)//": "//to_string(extra(q)/2.0_dp**30, "f0.3")// &
+                " GiB sent to the device, gather and update device "// &
+                to_string(extra(nranks + q), "f0.2")//" s, "//to_string(nint(extra(2*nranks + q)))//" tile stagings"
+         if (nranks <= RANK_LINES) then
+            call global_logger%info(trim(line))
+         else
+            call global_logger%verbose(trim(line))
+         end if
+      end do
+      if (nranks <= RANK_LINES) return
+      col(1, :) = extra(1:nranks)/2.0_dp**30
+      col(2, :) = extra(nranks + 1:2*nranks)
+      col(3, :) = extra(2*nranks + 1:3*nranks)
+      call rccsd_report_spread("  rccsd (T):", NAMES, col)
+   end subroutine log_vblock_extra
 
    subroutine rccsd_triples_rank_shares(no, nranks, rank, diagonal, deal_block, report, share, ok)
       !! A vector of 8 nranks: this rank's triple count at index rank + 1, its seconds at nranks + rank + 1, the GEMM
@@ -1172,30 +1198,40 @@ contains
       !! Rank 0's report of a shared (T): E(T), one line per rank with its triples, its seconds and the GEMM flops it
       !! counted at the rate over its seconds, then one line for the job: the flops of all ranks over the slowest rank's
       !! seconds (the (T)'s wall time), and the mean per GPU. `share` is the gathered vector of `rccsd_triples_rank_shares`.
+      !! Above `RANK_LINES` ranks the per-rank lines go to the verbose log and the least, mean and greatest of each
+      !! column over the ranks are printed instead (as the CCSD's report does): 128 lines hide the spread they show.
       real(dp), intent(in) :: e_t
       real(dp), intent(in) :: share(:)
       integer, intent(in) :: nranks
       character(len=*), intent(in), optional :: unit  !! what `share(1:nranks)` counts, default " triples"
       real(dp), intent(in), optional :: model(:)      !! modelled share of each rank, shown as a percentage
 
-      character(len=240) :: line, label
+      integer, parameter :: RANK_LINES = 4  !! most ranks whose own lines are printed at the info level
+      integer, parameter :: MAXCOL = 9
+      character(len=240) :: line, label, extra
+      character(len=28) :: names(MAXCOL)
+      real(dp) :: col(MAXCOL, nranks)
       type(trc_rccsd_job_rate_t) :: job
-      integer :: q
+      integer :: q, k
+      logical :: slices, fed
 
+      label = " triples"
+      if (present(unit)) label = unit
+      slices = size(share) >= 7*nranks
+      fed = .false.
+      if (size(share) >= 5*nranks) fed = any(share(3*nranks + 1:4*nranks) > 0.0_dp)
       write (line, "(a,i0,a,f20.12)") "  rccsd (T): shared over ", nranks, " ranks   E(T) ", e_t
       call global_logger%info(trim(line))
       do q = 1, nranks
-         label = " triples"
-         if (present(unit)) label = unit
          write (line, "(a,i0,a,i0,a,f9.2,a)") "    rank ", q - 1, ": ", nint(share(q)), trim(label)//", ", &
             share(nranks + q), " s"
          if (present(model)) then
-            write (label, "(a,f6.1,a)") ", modelled ", 100.0_dp*model(q), " %"
-            line = trim(line)//trim(label)
+            write (extra, "(a,f6.1,a)") ", modelled ", 100.0_dp*model(q), " %"
+            line = trim(line)//trim(extra)
          end if
          line = trim(line)//", "//si_string(share(2*nranks + q), "FLOP")//" at "// &
                 si_string(rccsd_report_rate(share(2*nranks + q), share(nranks + q)), "FLOP/s")
-         if (size(share) >= 7*nranks) then
+         if (slices) then
             line = trim(line)//", slices: "//to_string(nint(share(5*nranks + q)))//" by GEMM, "// &
                    to_string(nint(share(6*nranks + q)))//" by copy"
          end if
@@ -1205,8 +1241,46 @@ contains
                       to_string(share(4*nranks + q), "f9.2")//" s of feed (reads, host gathers, sends to the device)"
             end if
          end if
-         call global_logger%info(trim(line))
+         if (nranks <= RANK_LINES) then
+            call global_logger%info(trim(line))
+         else
+            call global_logger%verbose(trim(line))
+         end if
       end do
+      if (nranks > RANK_LINES) then
+         k = 0
+         k = k + 1
+         names(k) = trim(adjustl(label))//" computed"
+         col(k, :nranks) = share(1:nranks)
+         k = k + 1
+         names(k) = "seconds"
+         col(k, :nranks) = share(nranks + 1:2*nranks)
+         k = k + 1
+         names(k) = "rate (TFLOP/s)"
+         col(k, :nranks) = rccsd_report_rate(share(2*nranks + 1:3*nranks), share(nranks + 1:2*nranks))/1.0e12_dp
+         if (present(model)) then
+            k = k + 1
+            names(k) = "modelled share (%)"
+            col(k, :nranks) = 100.0_dp*model(1:nranks)
+         end if
+         if (slices) then
+            k = k + 1
+            names(k) = "slices by GEMM"
+            col(k, :nranks) = share(5*nranks + 1:6*nranks)
+            k = k + 1
+            names(k) = "slices by copy"
+            col(k, :nranks) = share(6*nranks + 1:7*nranks)
+         end if
+         if (fed) then
+            k = k + 1
+            names(k) = "store read (GiB)"
+            col(k, :nranks) = share(3*nranks + 1:4*nranks)/2.0_dp**30
+            k = k + 1
+            names(k) = "feed (s)"
+            col(k, :nranks) = share(4*nranks + 1:5*nranks)
+         end if
+         call rccsd_report_spread("  rccsd (T):", names(:k), col(:k, :))
+      end if
       job = rccsd_report_job(share(2*nranks + 1:3*nranks), maxval(share(nranks + 1:2*nranks)))
       write (line, "(a,i0,a,f9.2,a)") "    all ", nranks, " ranks: ", job%seconds, " s wall, "
       call global_logger%performance(trim(line)//" "//si_string(job%flops, "FLOP")//" at "//si_string(job%rate, "FLOP/s")// &
