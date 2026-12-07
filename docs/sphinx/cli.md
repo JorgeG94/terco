@@ -441,7 +441,7 @@ v 130, naux 630)**. The (T) step adds, by routine:
   The planner takes the largest pair that fits 80 % of the free device memory (at least 2 GiB short of all of
   it) and maximises `min(m, 64)^2 min(bo, 16)`, because its product GEMMs run at a rate that grows with both
   (V100, o 42, v 1590, naux 3328: 0.74 TFLOP/s at `m, bo` = 16, 4; 2.47 at 24, 4; 3.08 at 32, 4; 5.97 at 32, 8; 7.1 for a
-  large square DGEMM). That system takes 4.6 GB at 16, 4, 16.0 GB at 32, 8 and 36.1 GB at 48, 8.
+  large square DGEMM). That system takes 5.5 GB at 16, 4 and 35.6 GB at 48, 8.
   `--cc-triples-budget` is the whole plan and replaces the share of the free memory.
 - reference (host only): no tile; it holds the host copy of the `(ia|bc)` block.
 
