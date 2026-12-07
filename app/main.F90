@@ -526,7 +526,7 @@ program trc_main
    end if
    call r%cli%get("logger", sval, r%err)
    call run_check(r, "--logger")
-   call app_set_log_level(sval, log_ok)
+   call app_set_log_level(sval, log_ok, follower=.not. r%rank0)
    if (.not. log_ok) call run_die(r, "--logger must be knowledge, error, warning, performance, info, large_info, "// &
                               "verbose or debug, got '"//trim(sval)//"'")
    call r%cli%get("geometry", r%geom, r%err)
