@@ -2053,7 +2053,7 @@ contains
                              abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E)
          end if
          if (comm%rank() == 0) print "(3a,l1)", "rccsd_mpi: host fit, ", trim(tag), &
-            merge(" (a node of several ranks): ", " (one rank per node):      ", several), good
+            merge(" (a node of several ranks): ", " (one rank per node):       ", several), good
          ok = ok .and. good
          call state%release()
       end do

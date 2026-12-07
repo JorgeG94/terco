@@ -688,6 +688,9 @@ contains
       !!                                  and without the slab form the run is refused (vv_settle)
       !! The device fit is measured twice: here before the build (what decides the window) and in `stream_place` after it, where
       !! the build's own integral blocks are on the device (a window is kept, not copied out, when it no longer fits).
+      !! The host test counts (vv|P) only, with a 256 MiB margin: the amplitude store's window of the (T) (33 GiB a node for the
+      !! uracil dimer at aug-cc-pVQZ), the slabs kept on the host and a gather are not in it. One process (no communicator) and
+      !! the stream-off path are not checked against the host at all.
       !! An open window ends with the run's `release`; the (T) copies it out when it needs the whole array on the device
       !! (rccsd_triples_finish). Collective over `opts%comm` when `multi`.
       type(trc_rccsd_options_t), intent(inout) :: opts
