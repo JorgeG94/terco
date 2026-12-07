@@ -1101,7 +1101,7 @@ contains
       if (opts%verbose .and. opts%stream%shared) then
          write (line, "(a,f0.3,a)") "  rccsd: opening the shared (vv|P) window of ", &
             1.0e-9_dp*bytes_vv(b, aux, opts%nocc), &
-            " GB per node: Open MPI backs it with a file in /dev/shm, which must hold it"
+            " GB per node"
          call global_logger%info(trim(line))
       end if
       call state%ints%build(b, aux, pl, cmo, eps, la, bopts)
