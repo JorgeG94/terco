@@ -76,7 +76,9 @@ contains
                    new_unittest("ladder forms and block sizes", test_forms), &
                    new_unittest("refusals", test_refusals), &
                    new_unittest("init holds no lq or taut and reserves bt", test_init_memory), &
-                   new_unittest("bt is reserved against the free memory", test_reserve_bt)]
+                   new_unittest("bt is reserved against the free memory", test_reserve_bt), &
+                   new_unittest("init refuses a cap too small for bt", test_init_bt_refused), &
+                   new_unittest("AUTO ladder leaves bt out of the free memory", test_auto_leaves_bt)]
    end subroutine collect_check_rccsd_lambda_update
 
    subroutine test_dense_frozen1(error)
@@ -447,6 +449,83 @@ contains
          call ls%release()
       end associate
    end subroutine test_reserve_bt
+
+   subroutine test_init_bt_refused(error)
+      !! Water with one active occupied orbital: bt (v^2 naux) is then the largest array of the update, above the
+      !! intermediates and the work arrays. A cap one double short of it with the assembled ladder, whose plan does not
+      !! hold bt, makes `init` refuse by name and leave nothing allocated; the same call without the cap works.
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_lambda_update_options_t) :: opts
+      type(trc_rccsd_lambda_update_t) :: upd
+      type(trc_rccsd_ints_t) :: x
+      type(trc_rccsd_amps_t) :: amps
+
+      call ensure_fixture(1, error)
+      if (allocated(error) .or. .not. fix(1)%supported) return
+      associate (f => fix(1))
+         call build_ints(f, x, f%nocc - 1)
+         call amps%init(x%no, x%nv)
+         call amps%push()
+         opts%ladder%form = RCCSD_LADDER_ASSEMBLED
+         opts%ladder%cd_batch = 1  ! the plan's work arrays then stay below bt
+         call device_memory_set_cap(8_int64*x%nv*x%nv*x%naux - 8_int64)
+         call upd%init(x, amps, la, opts)
+         call device_memory_set_cap(0_int64)
+         call expect(error, upd, "the dressed factor")
+         if (.not. allocated(error)) then
+            call check(error, .not. allocated(upd%theta) .and. .not. allocated(upd%ls%bt) .and. &
+                       .not. allocated(upd%scr%n1), "a refused init must leave nothing allocated")
+         end if
+         if (.not. allocated(error)) then
+            call upd%init(x, amps, la, opts)
+            call check(error, .not. upd%status%has_error() .and. allocated(upd%ls%bt), &
+                       "init without the cap: "//upd%status%get_message())
+         end if
+         call upd%release()
+         call x%release()
+         call amps%release()
+      end associate
+   end subroutine test_init_bt_refused
+
+   subroutine test_auto_leaves_bt(error)
+      !! The ladder AUTO takes up to half of the free device memory, and the update allocates bt after it. Water with one
+      !! active occupied orbital is a system where AUTO takes the direct form. A cap that admits that form's work arrays
+      !! within half of it, but not once bt is taken out, must make the update choose another form.
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_lambda_update_options_t) :: opts
+      type(trc_rccsd_lambda_update_t) :: upd
+      type(trc_rccsd_lscratch_t) :: ls
+      type(trc_rccsd_ints_t) :: x
+      type(trc_rccsd_amps_t) :: amps
+      integer(int64) :: direct_bytes, bt_bytes, cap
+
+      call ensure_fixture(1, error)
+      if (allocated(error) .or. .not. fix(1)%supported) return
+      associate (f => fix(1))
+         call build_ints(f, x, f%nocc - 1)
+         call amps%init(x%no, x%nv)
+         call amps%push()
+         bt_bytes = 8_int64*x%nv*x%nv*x%naux
+         call ls%init(x, opts%ladder)
+         call check(error, ls%form == RCCSD_LADDER_DIRECT, "AUTO takes the direct form at o 1")
+         direct_bytes = ls%bytes
+         call ls%release()
+         if (.not. allocated(error)) then
+            ! half of this is direct_bytes + bt_bytes/4 with no reserve and direct_bytes - bt_bytes/4 with it
+            cap = 2_int64*direct_bytes + bt_bytes/2
+            call device_memory_set_cap(cap)
+            call upd%init(x, amps, la, opts)
+            call device_memory_set_cap(0_int64)
+            call check(error, .not. upd%status%has_error() .and. upd%ls%form /= RCCSD_LADDER_DIRECT, &
+                       "bt is out of the free memory AUTO reads: "//upd%status%get_message())
+            call upd%release()
+         end if
+         call x%release()
+         call amps%release()
+      end associate
+   end subroutine test_auto_leaves_bt
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error

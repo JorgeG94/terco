@@ -415,6 +415,8 @@ module trc_rccsd_ladder
                                              !! update sets it from the free device memory the ranks agree on (the least of
                                              !! the ranks' free bytes after their other items). An explicit `c_tile` or
                                              !! `budget_bytes` wins over it
+      integer(int64) :: reserve_bytes = 0  !! bytes the caller allocates on the device after `init`: AUTO and the plan see the
+                                           !! free device memory less this (`plan_free`; the Lambda's bt is `bt_held` instead)
    end type trc_rccsd_ladder_options_t
 
    type :: trc_rccsd_ladder_t
@@ -505,10 +507,10 @@ module trc_rccsd_ladder
 
 contains
 
+   ! ---------------------------------------------------------------------
+   ! the types
+   ! ---------------------------------------------------------------------
    subroutine ladder_init(this, no, nv, ncols)
-      !! ---------------------------------------------------------------------
-      !! the types
-      !! ---------------------------------------------------------------------
       !! A zeroed result on host and device. A block above 2^31-1 elements is refused in `status`. With `ncols` the result
       !! is the o o v ncols slab of the slab form (the transpose target, the DIIS step and the rows of the rings), not o^2 v^2.
       class(trc_rccsd_ladder_t), intent(inout) :: this
@@ -633,7 +635,7 @@ contains
       if (present(options)) opts = options
       if (opts%form < RCCSD_LADDER_AUTO .or. opts%form > RCCSD_LADDER_HALF .or. opts%cd_batch < 0 .or. &
           opts%p_batch < 0 .or. opts%d_batch < 0 .or. opts%c_tile < 0 .or. opts%d_block < 0 .or. opts%virtual_batch < 0 .or. &
-          opts%budget_bytes < 0) then
+          opts%budget_bytes < 0 .or. opts%reserve_bytes < 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_ladder: an unknown form or a negative batch size or budget")
          return
       end if
@@ -944,15 +946,19 @@ contains
    end function rccsd_ladder_half_plan_bytes
 
    pure function plan_free(opts, free_bytes, nv, naux) result(free)
-      !! The free device memory a plan sees: less the v^2 naux doubles of `ls%bt` when `opts%bt_held`; unknown (zero or
-      !! less) stays unknown, and a device that holds less than `bt` is a tiny positive amount, not unknown
+      !! The free device memory a plan sees: less the caller's `opts%reserve_bytes` and, when `opts%bt_held`, the v^2 naux
+      !! doubles of `ls%bt`; unknown (zero or less) stays unknown, and a device that holds less than that is a tiny positive
+      !! amount, not unknown
       type(trc_rccsd_ladder_options_t), intent(in) :: opts
       integer(int64), intent(in) :: free_bytes
       integer, intent(in) :: nv, naux
       integer(int64) :: free
 
       free = free_bytes
-      if (opts%bt_held .and. free_bytes > 0) free = max(1_int64, free_bytes - 8_int64*nv*nv*naux)
+      if (free_bytes <= 0) return
+      free = free - opts%reserve_bytes
+      if (opts%bt_held) free = free - 8_int64*nv*nv*naux
+      free = max(1_int64, free)
    end function plan_free
 
    pure function half_budget_default(opts) result(b)
@@ -1350,10 +1356,10 @@ contains
       this%flops_dressing = 0_int64
    end subroutine lscratch_release
 
+   ! ---------------------------------------------------------------------
+   ! cost model and size checks
+   ! ---------------------------------------------------------------------
    pure function rccsd_ladder_macs(form, no, nv, naux) result(macs)
-      !! ---------------------------------------------------------------------
-      !! cost model and size checks
-      !! ---------------------------------------------------------------------
       !! Multiply-adds of one undressed ladder: assembled (naux + o^2) v^4, direct 2 naux o^2 v^3, half
       !! (naux + o^2) v^4 / 2 (symmetric tau; the rows a pass computes and drops and the second contraction of a
       !! general tau are not counted, module header); 0 for another form
@@ -1659,10 +1665,10 @@ contains
       ok = .true.
    end function ready_amps
 
+   ! ---------------------------------------------------------------------
+   ! the ladder
+   ! ---------------------------------------------------------------------
    subroutine rccsd_ladder_pp(ints, inter, lad, ls, la, tau_symmetric)
-      !! ---------------------------------------------------------------------
-      !! the ladder
-      !! ---------------------------------------------------------------------
       !! L(i,j,a,b) = sum_cd (ac|bd) tau(i,j,c,d), overwriting `lad%h` (pyscf _add_vvvv, einsum 'ijcd,acbd->ijab')
       !!
       !! The form is `ls%form`. Needs tau at the current amplitudes (`rccsd_inter_build_tau`). `tau_symmetric`
@@ -2775,12 +2781,12 @@ contains
       call rccsd_steps_close(stab, la, RCCSD_ST_DRESSING, tc, ls%flops_dressing - flops_bt)
    end subroutine dressed_correction
 
+   ! ---------------------------------------------------------------------
+   ! the kernels. Each takes its arrays as explicit-shape dummies and runs one
+   ! `do concurrent` over ONE flattened index, whose body calls an item routine
+   ! of this module. No `x%name` appears in any of them.
+   ! ---------------------------------------------------------------------
    subroutine kernel_zero(n, h)
-      !! ---------------------------------------------------------------------
-      !! the kernels. Each takes its arrays as explicit-shape dummies and runs one
-      !! `do concurrent` over ONE flattened index, whose body calls an item routine
-      !! of this module. No `x%name` appears in any of them.
-      !! ---------------------------------------------------------------------
       !! h = 0
       integer, intent(in) :: n
       real(dp), intent(out) :: h(n)
@@ -3017,14 +3023,14 @@ contains
       end do
    end subroutine kernel_sub_z2
 
+   ! ---------------------------------------------------------------------
+   ! the item routines: pure, `routine seq`, explicit-shape dummies, no
+   ! arrays of their own. A flat 1-based index t is the position in the
+   ! array that is written (or, for the scatters, read), first index fastest.
+   ! A call in a `do concurrent` body passes the loop index through the TRC_DC_INDEX macro:
+   ! see inc/trc_dc_index.inc (an ifx miscompilation of the plain variable).
+   ! ---------------------------------------------------------------------
    pure subroutine split4(t, n1, n2, n3, i1, i2, i3, i4)
-      !! ---------------------------------------------------------------------
-      !! the item routines: pure, `routine seq`, explicit-shape dummies, no
-      !! arrays of their own. A flat 1-based index t is the position in the
-      !! array that is written (or, for the scatters, read), first index fastest.
-      !! A call in a `do concurrent` body passes the loop index through the TRC_DC_INDEX macro:
-      !! see inc/trc_dc_index.inc (an ifx miscompilation of the plain variable).
-      !! ---------------------------------------------------------------------
       !! t - 1 = (i1-1) + n1 ((i2-1) + n2 ((i3-1) + n3 (i4-1)))
       !$acc routine seq
       integer, intent(in) :: t, n1, n2, n3

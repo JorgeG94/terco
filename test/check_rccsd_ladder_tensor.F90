@@ -32,11 +32,11 @@ module check_rccsd_ladder_tensor_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_t, trc_rccsd_lscratch_t, trc_rccsd_ladder_options_t, rccsd_ladder_tensor, &
                                rccsd_ladder_partial, rccsd_ladder_correct, rccsd_ladder_correction_flops, rccsd_ladder_transposed, &
-                               rccsd_ladder_column_flops, &
-                               RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF
+                               rccsd_ladder_column_flops, rccsd_ladder_prefers_direct, &
+                               RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
+   use trc_device_memory, only: device_memory_set_cap
    use trc_rccsd_steps, only: RCCSD_STEP_NAME, RCCSD_ST_DRESSING, rccsd_steps_gemm_flops
    use trc_step_table, only: step_table_t
-   use trc_device_memory, only: device_memory_set_cap
    use trc_linalg, only: trc_linalg_t
    use rccsd_test_support, only: MOL_NFROZEN, load_molecule, run_scf
    implicit none
@@ -49,6 +49,7 @@ module check_rccsd_ladder_tensor_suite
 
    logical :: built = .false.
    logical :: supported = .true.
+   integer :: nocc_mol = 0   !! occupied orbitals of the molecule
    type(trc_basis_t) :: bas, aux
    type(trc_pairlist_t) :: pl
    type(trc_rccsd_ints_t) :: ints
@@ -76,7 +77,8 @@ contains
                    new_unittest("transposed: half", test_transposed_half), &
                    new_unittest("transposed: the Lambda identity", test_identity), &
                    new_unittest("transposed: refusals", test_transposed_refusals), &
-                   new_unittest("dressed flops tally", test_dressed_flops)]
+                   new_unittest("dressed flops tally", test_dressed_flops), &
+                   new_unittest("AUTO leaves the caller's reserve out of the free memory", test_auto_reserve)]
    end subroutine collect_check_rccsd_ladder_tensor
 
    subroutine test_assembled(error)
@@ -356,6 +358,57 @@ contains
       call lad%release()
       call ls%release()
    end subroutine test_refusals
+
+   subroutine test_auto_reserve(error)
+      !! AUTO takes the direct form when the counts say so and its work arrays are within half of the free device
+      !! memory. `reserve_bytes` is what the caller allocates after the ladder (the Lambda's bt): AUTO then counts the
+      !! free memory without it, so the same cap that admits the direct form refuses it once the reserve is asked for.
+      !! Water with four of its five occupied orbitals frozen (o 1) is a system where the counts prefer direct.
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_ints_t) :: ints1
+      type(trc_rccsd_ints_options_t) :: bopts
+      type(trc_scf_result_t) :: res
+      type(trc_rccsd_ladder_options_t) :: opts
+      type(trc_rccsd_lscratch_t) :: ls
+      integer(int64) :: direct_bytes, cap
+
+      call ensure_fixture()
+      if (.not. supported) return
+      call run_scf(bas, nocc_mol, res)
+      bopts%nalpha = nocc_mol
+      bopts%nbeta = nocc_mol
+      bopts%nfrozen = nocc_mol - 1
+      call ints1%build(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), la, bopts)
+      call check(error, .not. ints1%status%has_error(), "build: "//ints1%status%get_message())
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_prefers_direct(ints1%no, ints1%nv, ints1%naux), "the counts prefer direct at o 1")
+      if (allocated(error)) then
+         call ints1%release()
+         return
+      end if
+      opts%form = RCCSD_LADDER_AUTO
+      call ls%init(ints1, opts)
+      call check(error, ls%form == RCCSD_LADDER_DIRECT, "AUTO takes direct with no cap")
+      direct_bytes = ls%bytes
+      call ls%release()
+      if (.not. allocated(error)) then
+         cap = 4_int64*direct_bytes
+         call device_memory_set_cap(cap)
+         call ls%init(ints1, opts)
+         call check(error, ls%form == RCCSD_LADDER_DIRECT, "the direct form within half of the free memory (cap 4 x its work arrays)")
+         call ls%release()
+      end if
+      if (.not. allocated(error)) then
+         opts%reserve_bytes = 3_int64*direct_bytes  ! AUTO sees direct_bytes free: half of it is too little
+         call ls%init(ints1, opts)
+         call check(error, .not. ls%status%has_error() .and. ls%form /= RCCSD_LADDER_DIRECT, &
+                    "the same cap with three quarters of it reserved: not direct ("//ls%status%get_message()//")")
+         call ls%release()
+      end if
+      call device_memory_set_cap(0_int64)
+      call ints1%release()
+   end subroutine test_auto_reserve
 
    subroutine test_dressed_flops(error)
       !! The dressing row of the step table. A follower rank runs `rccsd_ladder_partial` and never the correction, so
@@ -819,6 +872,7 @@ contains
          print "(a)", "SKIP check_rccsd_ladder_tensor: this build's density-fitting kernels stop below the RIFIT shells"
          return
       end if
+      nocc_mol = nocc
       call run_scf(bas, nocc, res)
       bopts%nalpha = nocc
       bopts%nbeta = nocc
