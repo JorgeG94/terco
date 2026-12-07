@@ -199,6 +199,8 @@ contains
       type(trc_rccsd_lambda_result_t), intent(inout) :: res
       logical :: ok
 
+      type(error_t) :: vv_status
+
       ok = .false.
       if (cc%result%refused) then
          call refuse(res, "the CCSD was refused: "//trim(cc%result%message))
@@ -218,6 +220,15 @@ contains
       end if
       if (cc%amps%no /= cc%ints%no .or. cc%amps%nv /= cc%ints%nv) then
          call refuse(res, "(no, nv) differ between the CCSD's integrals and amplitudes")
+         return
+      end if
+      if (.not. allocated(cc%ints%b_vv)) then
+         call refuse(res, "(vv|P) is in a node's shared window, not a private array: the Lambda solver reads it whole on "// &
+                     "the device")
+         return
+      end if
+      if (.not. cc%ints%vv_check("trc_rccsd_lambda", vv_status)) then
+         call refuse(res, trim(vv_status%get_message()))
          return
       end if
       if (.not. pair_symmetric(cc%amps%t2, cc%amps%no, cc%amps%nv)) then

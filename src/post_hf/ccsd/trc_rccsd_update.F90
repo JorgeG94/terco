@@ -104,16 +104,25 @@
 !   lad%h    o^2 v^2 owner trc_rccsd_ladder_t. The ladder, read once by `kernel_add_ladder`.
 ! so this module adds 3 o^3 v doubles. The ladder's own work arrays (`ls`) are not used after rccsd_ladder_build.
 !
-! LENT BUFFERS. Two o^2 v^2 arrays of the modules below are never allocated (`init` asks for neither, so they are
-! not in its peak either); `step` lends them a dead buffer of W's with `move_alloc` (same allocation, same host
-! address, so the device mapping goes with it), handing it back right after the call on every path:
-!   scr%lq   <- ws%b2 around rccsd_inter_one_particle, refilled from lov by rccsd_inter_pack_lq (W has not run yet,
-!               and b2's last reader was the previous step's rings)
-!   ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
-! 9.3 GB at o = 24, v = 1002. A follower (`init(..., follower)`) has no W scratch; its `scr` is made `tau_only` (nothing
-! allocated: it builds tau and never reads lov, pack1 or lq), so it keeps neither. The first rank of a run that goes to the
-! slab form is `init(..., slab_route=.true.)`: no W scratch either, so nothing to lend from, and nothing is lent in the slab
-! route at all (`whole` false; SLAB ROUTE).
+! LENT BUFFERS. What each rank keeps of the two o^2 v^2 arrays scr%lq (read by Fvv alone) and ls%taut (the ladder's per-call
+! scratch):
+!   The first rank of the whole form (one rank, or the first rank of a run over ranks that is not on the slab route)
+!   never allocates either: `init` passes `lq_lent` and `taut_lent`, so neither is in its peak. `step` lends them a dead
+!   buffer of W's with `move_alloc` (same allocation, same host address, so the device mapping goes with it), handing it
+!   back right after the call on every path:
+!     scr%lq   <- ws%b2 around rccsd_inter_one_particle, refilled from lov by rccsd_inter_pack_lq (W has not run yet,
+!                 and b2's last reader was the previous step's rings)
+!     ls%taut  <- ws%b1 around the ladder build (and the lead rank's share): W is done and the T1/T2 terms not begun
+!   9.3 GB at o = 24, v = 1002.
+!   A follower without a communicator (`init(..., follower)`) has no W scratch; its `scr` is made `tau_only` (nothing
+!   allocated: it builds tau and never reads lov, pack1 or lq) and it keeps its own taut.
+!   A follower cut over ranks keeps taut, which is a donor, and its scratch is lean and borrowed: lq, pack1, n1p and lamp are
+!   lent to it from the idle arrays of its ladder scratch around its partial sums (`follower_front_arrays`,
+!   `update_lend_front`), or allocated when no idle array is big enough.
+!   On the slab route (`init(..., slab_route=.true.)`) the first rank has no W scratch, so nothing to lend from: it allocates
+!   and keeps its own lq (o^2 v ncol) and pack1, and its owned ladder scratch has no taut. A follower of the slab route
+!   lends nothing either: its pack1, lq, n1p and lamp are its own, and its ladder scratch is the owned one (`whole` false;
+!   SLAB ROUTE).
 !
 ! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
 ! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`

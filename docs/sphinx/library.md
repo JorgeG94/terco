@@ -187,7 +187,7 @@ What a call returns:
 
 ### The RI-CCSD gradient
 
-Since ABI 1.37, `trc_run_gradient` after a converged `trc_run_rccsd` without (T)
+Since ABI 1.39, `trc_run_gradient` after a converged `trc_run_rccsd` without (T)
 is the analytic gradient of E_RHF + E_RI-CCSD, frozen core included:
 
 ```c

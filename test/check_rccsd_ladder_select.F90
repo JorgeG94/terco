@@ -329,6 +329,20 @@ contains
       call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 40_int64*GB, no_direct=.true.) == &
                  RCCSD_LADDER_HALF, "o 24, v 1002 with 40 GB free: the tiled half form fits")
       if (allocated(error)) return
+      ! the GH200 that PR #320 was made for: the direct form needs 14.3 GB, over half of the 10 GB it had left (5.0 GB),
+      ! and the half form's 12.4 GB is over the same half: assembled
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 10_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_ASSEMBLED, "o 24, v 1002 with 10 GB free (the GH200 case): assembled")
+      if (allocated(error)) return
+      ! a caller's budget sets the dressing's batch of virtuals as `init` plans it: with 20 GB it is 101 virtuals, 58.3 GB
+      ! of plan in all (41.7 GB if the default budget's batch of 2 were counted), so half of 100 GB does not hold it and
+      ! half of 130 GB does
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 20_int64*GB, 100_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_ASSEMBLED, "o 24, v 1002, budget 20 GB, 100 GB free: the batch of the budget counts: assembled")
+      if (allocated(error)) return
+      call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 20_int64*GB, 130_int64*GB, no_direct=.true.) == &
+                 RCCSD_LADDER_HALF, "o 24, v 1002, budget 20 GB, 130 GB free: half")
+      if (allocated(error)) return
       call check(error, rccsd_ladder_auto_form(24, 1002, 1968, 0_int64, 400_int64*GB, no_direct=.true.) == &
                  RCCSD_LADDER_HALF, "o 24, v 1002 with 400 GB free: half")
    end subroutine test_no_direct

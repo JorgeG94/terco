@@ -1388,7 +1388,7 @@ module trc_c_interfaces
          !!     multi-rank context, or dropped functions
          !!     (gradient_capability_check's own messages).
          !!
-         !! RI-CCSD (ABI 1.37). After a converged trc_run_rccsd without (T) this
+         !! RI-CCSD (ABI 1.39). After a converged trc_run_rccsd without (T) this
          !! is d(E_RHF + E_RI-CCSD)/dR, frozen core included, as the run's
          !! trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: Lambda,
          !! densities, Z-vector, derivative integrals). The integrals are rebuilt
@@ -1510,7 +1510,7 @@ module trc_c_interfaces
          !! ceilings, more than one rank. Collective over trc_set_comm's
          !! communicator. What only a finished run knows (convergence, dropped
          !! functions, the occupation, degeneracies, memory) is not checked.
-         !! (ABI 1.37.)
+         !! (ABI 1.39.)
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle

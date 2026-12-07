@@ -532,6 +532,19 @@ contains
          call run_transposed(error, opts, t0, .true., ref_t, one)
          if (allocated(error)) return
       end do
+      ! the Lambda solver's plan (`bt_held`): untiled, the half form plans no tile of its own and reads the factor in
+      ! place; tiled, it gathers tiles from the factor. The same ladder either way
+      opts = trc_rccsd_ladder_options_t(form=RCCSD_LADDER_HALF, bt_held=.true.)
+      call run_transposed_general(error, opts)
+      if (allocated(error)) return
+      call run_transposed(error, opts, t, .true., ref_t, one)
+      if (allocated(error)) return
+      opts%c_tile = 5
+      call run_transposed_general(error, opts)
+      if (allocated(error)) return
+      opts%c_tile = 5
+      opts%d_block = 3
+      call run_transposed(error, opts, t, .true., ref_t, one)
    end subroutine test_transposed_half
 
    subroutine run_transposed(error, opts, x, sym, want, flops)

@@ -372,7 +372,7 @@ cc-pVDZ-RIFIT: CCSD(T) total energies within 5e-12 Eh when run with
 thresholds, 1e-8 and 1e-6, the agreement is about 1e-8 Eh).
 
 Today it covers: a restricted Hartree-Fock reference with canonical orbitals,
-one GPU per rank (on the slab route the ladder, W, the rings and DIIS of every iteration are shared over ranks, and so is the (T)), no effective core potential, **no gradients** (so no
+one GPU per rank (on the slab route the ladder, W, the rings and DIIS of every iteration are shared over ranks, and so is the (T)), no effective core potential, a gradient only without (T) and on one rank (`--riccsd --grad`, above; so no
 optimisation or Hessian), no restart of the RI-CCSD itself. The largest
 integral array, the `(bc|P)` factors (`v^2 naux` doubles, replicated on every rank unless streamed), is what limits the system size for now.
 

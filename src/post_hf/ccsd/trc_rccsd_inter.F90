@@ -604,9 +604,10 @@ contains
       logical, intent(in), optional :: lean
       logical, intent(in), optional :: pack1_slab
       logical, intent(in), optional :: own_lam
-      logical, intent(in), optional :: lq_lent
       !! `lam` holds the slab's own columns c only (o^3 ncol; the slab route), read through `rccsd_ints_ooov_cols`; Loo is then
       !! the sum of the ranks' partials. Default: every virtual
+      logical, intent(in), optional :: lq_lent
+      !! the buffers the caller lends are not allocated (see above: `lq`, and with `lean` also `pack1` and `n1p`)
 
       integer :: no, nv, naux, ncol, ncl, lf1, lc1, lf2, lnc
       logical :: small, lent, p1slab, own_lq

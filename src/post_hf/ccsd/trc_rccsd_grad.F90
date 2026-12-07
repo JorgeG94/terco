@@ -270,6 +270,8 @@ contains
       logical, intent(out) :: unconverged
       character(len=:), allocatable :: why
 
+      type(error_t) :: vv_status
+
       why = ""
       unconverged = .false.
       if (cc%result%refused) then
@@ -281,6 +283,10 @@ contains
          unconverged = .true.
       else if (.not. allocated(cc%ints%b_ov) .or. .not. allocated(cc%amps%t2)) then
          why = "the CCSD state holds no integrals or amplitudes (released?)"
+      else if (.not. allocated(cc%ints%b_vv)) then
+         why = "(vv|P) is in a node's shared window, not a private array: the gradient reads it whole on the device"
+      else if (.not. cc%ints%vv_check("trc_rccsd_grad", vv_status)) then
+         why = trim(vv_status%get_message())
       else if (opts%nbeta >= 0 .and. opts%nbeta /= cc%ints%nfrozen + cc%ints%no) then
          why = "an open shell is not supported by the RI-CCSD gradient (nalpha /= nbeta)"
       end if

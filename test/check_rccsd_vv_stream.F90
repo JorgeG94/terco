@@ -438,6 +438,10 @@ contains
       call rccsd_ladder_pp(ints, inter, lad, ls, la, .true.)
       call check(error, .not. ls%status%has_error(), "the half form with its tiles from the host runs: "// &
                  ls%status%get_message())
+      ! the source actually used: the tiles were copied from the host (the device array is not there to gather from), a
+      ! whole pass reads the rows 1..nv of (vv|P) once per tile and block at least
+      call check(error, ls%host_tile_bytes >= 8_int64*ints%nv*ints%nv*ints%naux, &
+                 "the half form with vv_host took its tiles from the host: "//to_string(ls%host_tile_bytes)//" bytes copied")
       call ls%release()
       if (allocated(error)) return
       ! the raw rows of the slab form (driver path): with b_vv off the device they come from the host copy, with no
@@ -1044,6 +1048,7 @@ contains
       type(trc_rccsd_ints_options_t) :: bopts
       real(dp), allocatable :: hp(:), hs(:)
       real(dp) :: tol
+      integer(int64) :: bytes_p, bytes_s
 
       call ensure_molecule(1)
       if (.not. mol(1)%supported) return
@@ -1059,8 +1064,8 @@ contains
       call check(error, .not. priv%status%has_error() .and. .not. sh%status%has_error() .and. sh%vv_store%is_open(), &
                  "builds: "//priv%status%get_message()//sh%status%get_message())
       if (allocated(error)) return
-      call ladder_h(priv, hp)
-      call ladder_h(sh, hs)
+      call ladder_h(priv, hp, bytes_p)
+      call ladder_h(sh, hs, bytes_s)
       tol = 0.0_dp
 #ifdef TRC_DEVICE
       tol = TOL_BUILD
@@ -1068,14 +1073,19 @@ contains
       call check(error, size(hp) > 0 .and. maxval(abs(hp)) > 0.0_dp .and. maxval(abs(hp - hs)) <= tol, &
                  "the ladder with tiles read from the window is the private one: "//to_string(maxval(abs(hp - hs)), "es9.2"))
       call check(error, sh%vv_store%is_open(), "the ladder left the window open")
+      ! both took their tiles from the host (the private rows, the window), none gathered them on the device
+      call check(error, bytes_p >= 8_int64*priv%nv*priv%nv*priv%naux .and. bytes_s == bytes_p, &
+                 "the ladder's tiles came from the host copy and from the window: "//to_string(bytes_p)//" and "// &
+                 to_string(bytes_s)//" bytes")
       call sh%release()
       call priv%release()
    end subroutine test_shared_ladder
 
-   subroutine ladder_h(ints, h)
+   subroutine ladder_h(ints, h, host_bytes)
       !! The half-form ladder of random amplitudes with its (vv|P) tiles (3 rows) read from the host, as the host array `h`
       type(trc_rccsd_ints_t), intent(in) :: ints
       real(dp), allocatable, intent(out) :: h(:)
+      integer(int64), intent(out) :: host_bytes   !! the bytes of tiles `fill_rows` copied from the host
 
       type(trc_rccsd_amps_t) :: amps
       type(trc_rccsd_inter_t) :: inter
@@ -1106,6 +1116,7 @@ contains
       lopts%c_tile = 3
       call ls%init(ints, lopts)
       call rccsd_ladder_pp(ints, inter, lad, ls, la, .false.)
+      host_bytes = ls%host_tile_bytes
       !$acc update self(lad%h)
       allocate (h(size(lad%h)))
       h = reshape(lad%h, [size(lad%h)])
