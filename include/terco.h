@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 40
+#define TRC_ABI_MINOR 41
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -943,6 +943,15 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
+
+/**
+ * Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+ * verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+ * node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+ * refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+ * worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+ */
+int trc_set_rccsd_gather(trc_handle_t handle, int mode);
 
 /**
  * Needs the molecule and the basis. Builds the guess it was asked for,

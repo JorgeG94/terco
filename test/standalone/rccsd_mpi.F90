@@ -35,7 +35,7 @@ module rccsd_mpi_cases
    !!   - the energies against pyscf;
    !!   - E_CCSD, E(T), their sum and the iteration count equal over the ranks (MIN equals MAX), and the amplitudes bitwise
    !!     equal among the ranks (their sums are: the final broadcast copies the first rank's).
-   !! `slabs_triples_case` (no argument mode, np >= 2): the solve forced to end slabs-only (`gather_off`) and the vblock (T) on
+   !! `slabs_triples_case` (no argument mode, np >= 2): the solve forced to end slabs-only (`gather = -1`) and the vblock (T) on
    !! it, read from the node's amplitude store that the ranks fill from their slabs: E(T) is the one-rank value, from the MP2
    !! start and from a caller's start; the other (T) routines are refused naming `--cc-triples vblock`; a node too small for
    !! the window, an asymmetric element in one rank's slab and a slab of the wrong width are each refused on every rank with
@@ -523,7 +523,7 @@ contains
    end subroutine vblock_case
 
    subroutine slabs_triples_case(comm, label, bas, aux, pl, cmo, eps, opts, la, single, ok)
-      !! The vblock (T) on a state that holds the converged amplitudes as the ranks' slabs only (`gather_off`, the test hook of
+      !! The vblock (T) on a state that holds the converged amplitudes as the ranks' slabs only (`gather = -1`, see
       !! the branch a node without the host memory takes): the (T) fills the node's amplitude store from `t2own` and reads t2
       !! from it, the ooov rows of a tile from b_oo and b_ov. Required, on every rank, over two solves (1 the MP2 start, 2 a
       !! caller's whole zero t2 as the start, which must not be what the store holds):
@@ -562,7 +562,7 @@ contains
       nranks = comm%size()
       if (nranks < 2) return
       sopts = opts
-      sopts%gather_off = .true.
+      sopts%gather = -1
       no = opts%nocc - opts%nfrozen
       nv = bas%nao_sph - opts%nocc
       vt%use_device = .true.
@@ -2444,6 +2444,22 @@ contains
          call state%release()
       end do
 
+      ! 2r. the gather mode is 0 (auto) or -1 (off): any other value (there is no "on") on ONE rank (the last, then rank 0) is
+      ! refused before any work, on every rank, with the reason of the rank that held it
+      do k = 1, 2
+         failing = merge(nranks - 1, 0, k == 1)
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         if (rank == failing) opts%gather = k
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0 .and. &
+                .not. allocated(state%amps%t1)
+         good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "opts%gather must be 0 (auto) or -1 (off)")
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2r, gather mode ", k, &
+            " on one rank refused on all ranks with its message: ", good
+         ok = ok .and. good
+         call state%release()
+      end do
+
       ! 2e. one rank's device is too small for the integral blocks (a test-hook cap on that rank only): every rank
       ! refuses with its reason, nothing left allocated
       do k = 1, 2
@@ -2580,7 +2596,7 @@ contains
          good = all_ranks(comm, state%result%converged .and. .not. state%result%slabs_only .and. &
                                 abs(state%result%e_mp2 - e_mp2_whole) <= TOL_MP2_ONE_RANK)
          call state%release()
-         opts%gather_off = .true.
+         opts%gather = -1
          ! variant 1 starts from MP2; variant 2 from a caller's whole zero t2 on every rank (a pair-symmetric start that is not
          ! the solution): the converged slabs must be the result, not the start the caller's array still holds
          do k = 1, 2

@@ -46,7 +46,7 @@ module check_capi_rccsd_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_convergence, trc_set_incremental, trc_set_rimp2, trc_set_rccsd, trc_set_lindep, &
                                trc_rccsd_dimensions, trc_rccsd_energy_parts, trc_set_rccsd_convergence, &
-                               trc_set_rccsd_algorithm, trc_set_method, trc_set_pcm, trc_set_unrestricted, &
+                               trc_set_rccsd_algorithm, trc_set_rccsd_gather, trc_set_method, trc_set_pcm, trc_set_unrestricted, &
                                trc_set_symmetry, trc_set_force_cartesian, trc_set_scf_stabilise, trc_set_guess, trc_nao, trc_mo_coefficients, &
                                trc_run_scf, trc_run_rimp2, trc_run_rccsd, trc_rccsd_energy, trc_run_gradient, &
                                trc_energy, trc_message, TRC_OK, TRC_ERR_NULL, TRC_ERR_BADARG, TRC_ERR_UNSUPPORTED, &
@@ -374,6 +374,14 @@ contains
       call refused(error, "triples -1", trc_set_rccsd(h, -1_c_int, 1_c_int, 0_c_int), h, "triples")
       call refused(error, "nfrozen -2", trc_set_rccsd(h, 1_c_int, -2_c_int, 0_c_int), h, "nfrozen")
       call refused(error, "aux_block -1", trc_set_rccsd(h, 1_c_int, 1_c_int, -1_c_int), h, "aux_block")
+      call expect(error, "gather 0", trc_set_rccsd_gather(h, 0_c_int), TRC_OK, h, "")
+      call expect(error, "gather -1", trc_set_rccsd_gather(h, -1_c_int), TRC_OK, h, "")
+      call refused(error, "gather 1", trc_set_rccsd_gather(h, 1_c_int), h, "trc_set_rccsd_gather: mode must be -1 (off) or 0")
+      call refused(error, "gather -2", trc_set_rccsd_gather(h, -2_c_int), h, "trc_set_rccsd_gather")
+      rc = trc_set_rccsd_gather(c_null_handle(), 0_c_int)
+      call check(error, rc == TRC_ERR_NULL, "trc_set_rccsd_gather on a null handle is not TRC_ERR_NULL")
+      if (allocated(error)) return
+      rc = trc_set_rccsd_gather(h, 0_c_int)
       call refused(error, "conv_energy -1", trc_set_rccsd_convergence(h, -1.0_c_double, 0.0_c_double, 0_c_int, 0_c_int), h, &
                    "conv_energy")
       call refused(error, "conv_energy NaN", trc_set_rccsd_convergence(h, nan(), 0.0_c_double, 0_c_int, 0_c_int), h, &

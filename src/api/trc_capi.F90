@@ -283,7 +283,8 @@ module trc_capi
              trc_set_jkfit_libcint, &
              trc_set_batching, trc_set_guess, trc_set_comm, trc_set_verbose, &
              trc_set_rimp2, trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, &
-             trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared, trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, &
+             trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared, trc_set_rccsd_gather, trc_run_rccsd, trc_rccsd_energy, &
+             trc_rccsd_energy_parts, &
              trc_rccsd_dimensions, trc_run_scf, trc_run_rimp2, trc_nao, trc_nspin, trc_energy, &
              trc_energy_parts, &
              trc_converged, trc_iterations, trc_density, trc_mo_coefficients, trc_mo_energies, &
@@ -392,7 +393,9 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 40
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 41
+   !! 1.41: trc_set_rccsd_gather, whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the
+   !! ranks (0, auto) or ends slabs-only (-1, off). Additive.
    !! 1.40: trc_set_rccsd_algorithm accepts triples_routine 5, the vblock (T) routine, a new value of an enum-like argument
    !! (the vtile routine, 4, was added without a bump). No signature change.
    !! 1.39: the analytic closed-shell RI-CCSD gradient: after a converged
@@ -634,6 +637,7 @@ module trc_capi
       integer :: cc_ladder = 0, cc_triples_routine = 0
       integer :: cc_vv_stream = 0   !! trc_set_rccsd_vv_stream: 0 auto, 1 on, -1 off
       integer :: cc_vv_shared = 0   !! trc_set_rccsd_vv_shared: 0 auto, 1 on, -1 off
+      integer :: cc_gather = 0      !! trc_set_rccsd_gather: 0 auto, -1 off
       real(dp) :: cc_triples_mib = 0.0_dp
       logical :: ccsd_ok = .false.
       type(trc_rccsd_result_t) :: ccsd
@@ -4071,6 +4075,29 @@ contains
       status = TRC_OK
    end function trc_set_rccsd_vv_shared
 
+   function trc_set_rccsd_gather(handle, mode) result(status) bind(c, name="trc_set_rccsd_gather")
+      !! Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+      !! verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+      !! node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+      !! refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+      !! worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: mode
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (mode /= 0 .and. mode /= -1) then
+         call refuse(cx, "trc_set_rccsd_gather: mode must be -1 (off) or 0 (auto)")
+         return
+      end if
+      cx%cc_gather = int(mode)
+      cx%ccsd_ok = .false.
+      status = TRC_OK
+   end function trc_set_rccsd_gather
+
    subroutine trc_build_comm(fcomm, comm, ok, status)
       !! THE ONE PLACE `fcomm` (a caller's Fortran communicator handle, as
       !! every C entry point below receives it) becomes terco's own comm_t.
@@ -7367,6 +7394,7 @@ contains
       opts%ladder%form = cx%cc_ladder
       opts%vv_stream = cx%cc_vv_stream
       opts%vv_shared = cx%cc_vv_shared
+      opts%gather = cx%cc_gather
       triples_opts%verbose = cx%opts%verbose
       ! the virtual-tiled (T) decides itself where (vv|P) is read from (`rccsd_triples_finish`: a quarter of the free device
       ! memory maps it, else it streams), so the solve does not put it back; the stream forced on or off for the run is forced

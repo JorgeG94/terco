@@ -8,7 +8,7 @@ submodule (trc_run) trc_run_cc
    use pic_strings, only: to_string
    use trc_rccsd_stream, only: rccsd_stream_tstore_from_env
    use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_set_rccsd_vv_stream, &
-                       trc_set_rccsd_vv_shared, trc_run_rccsd, trc_set_comm, &
+                       trc_set_rccsd_vv_shared, trc_set_rccsd_gather, trc_run_rccsd, trc_set_comm, &
                        trc_rccsd_energy, trc_rccsd_dimensions, trc_energy, TRC_ERR_NOCONV
    implicit none
 
@@ -21,6 +21,7 @@ submodule (trc_run) trc_run_cc
    character(len=*), parameter :: N_LADDER = "--cc-ladder ([riccsd] ladder)"
    character(len=*), parameter :: N_STREAM = "--cc-vv-stream ([riccsd] vv_stream)"
    character(len=*), parameter :: N_SHARED = "--cc-vv-shared ([riccsd] vv_shared)"
+   character(len=*), parameter :: N_GATHER = "--cc-gather ([riccsd] gather)"
    character(len=*), parameter :: N_TRIPLES = "--cc-triples ([riccsd] triples)"
    character(len=*), parameter :: N_BUDGET = "--cc-triples-budget ([riccsd] triples_budget)"
    integer, parameter :: MAX_DIIS = 50
@@ -124,6 +125,7 @@ contains
       any_option = r%cli%is_set("cc-econv") .or. r%cli%is_set("cc-tconv") .or. r%cli%is_set("cc-iterations") .or. &
                    r%cli%is_set("cc-diis") .or. r%cli%is_set("cc-ladder") .or. r%cli%is_set("cc-triples") .or. &
                    r%cli%is_set("cc-vv-stream") .or. r%cli%is_set("cc-vv-shared") .or. &
+                   r%cli%is_set("cc-gather") .or. &
                    r%cli%is_set("cc-triples-budget")
       if (.not. r%cc) then
          if (any_option) then
@@ -204,6 +206,14 @@ contains
          r%cc_vv_shared = vv_stream_code(sval)
          if (r%cc_vv_shared < -1) call run_die(r, N_SHARED//" must be on, off or auto, got '"//trim(sval)//"'")
       end if
+      if (r%cli%is_set("cc-gather")) then
+         call r%cli%get("cc-gather", sval, r%err)
+         call run_check(r, N_GATHER)
+         r%cc_gather = vv_stream_code(sval)
+         if (r%cc_gather == 1 .or. r%cc_gather < -1) then
+            call run_die(r, N_GATHER//" must be auto or off, got '"//trim(sval)//"'")
+         end if
+      end if
       if (r%cli%is_set("cc-triples")) then
          if (.not. r%cc_triples) call run_die(r, N_TRIPLES//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")
          call r%cli%get("cc-triples", sval, r%err)
@@ -242,6 +252,7 @@ contains
       end if
       if (r%cc_vv_stream /= 0) call run_api(r, trc_set_rccsd_vv_stream(r%h, int(r%cc_vv_stream, c_int)))
       if (r%cc_vv_shared /= 0) call run_api(r, trc_set_rccsd_vv_shared(r%h, int(r%cc_vv_shared, c_int)))
+      if (r%cc_gather /= 0) call run_api(r, trc_set_rccsd_gather(r%h, int(r%cc_gather, c_int)))
       if (r%cc_ladder /= 0 .or. r%cc_triples_routine /= 0 .or. r%cc_budget_mib > 0.0_dp) then
          call run_api(r, trc_set_rccsd_algorithm(r%h, int(r%cc_ladder, c_int), int(r%cc_triples_routine, c_int), &
                                                  real(r%cc_budget_mib, c_double)))

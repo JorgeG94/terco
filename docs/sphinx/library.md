@@ -125,7 +125,7 @@ A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28
 (`TRC_ABI_MINOR`); the Fortran facade `trc_api` does not carry them. They run on
 the converged restricted Hartree-Fock reference in the handle, with the auxiliary
-basis of `trc_set_aux_json` (the one RI-MP2 reads). Six entry points, documented in
+basis of `trc_set_aux_json` (the one RI-MP2 reads). Eight entry points, documented in
 `include/terco.h` (and in {doc}`api`):
 
 | Call | What it does |
@@ -133,6 +133,7 @@ basis of `trc_set_aux_json` (the one RI-MP2 reads). Six entry points, documented
 | `trc_set_rccsd(h, triples, nfrozen, aux_block)` | `triples` 1 asks for (T); `nfrozen` frozen core orbitals, -1 counts the core by element; `aux_block` auxiliary functions per three-index block (0: all at once; the energy does not depend on it) |
 | `trc_set_rccsd_convergence(h, conv_energy, conv_amplitude, max_iterations, diis_size)` | the stopping rule; each 0 keeps the default (1e-8, 1e-6, 100, 8); both thresholds must hold |
 | `trc_set_rccsd_algorithm(h, ladder, triples_routine, triples_budget_mib)` | the ladder form, the (T) routine and the memory of its working tile; none changes the energy |
+| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.41) |
 | `trc_run_rccsd(h)` | the CCSD and, if asked, the (T) |
 | `trc_rccsd_energy(h, ...)` | `e_mp2`, `e_ccsd`, `e_t`, the T1 diagnostic, the iteration count, `converged` and `has_triples`, all energies being correlation energies |
 | `trc_rccsd_energy_parts(h, e_singles, e_doubles)` | `e_ccsd` as its two parts: what `t2` alone gives, and the `t1 t1` part (ABI 1.29) |

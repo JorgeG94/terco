@@ -249,6 +249,9 @@ program trc_main
                          "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
                          "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
                          "energy does not depend on it (auto)")
+   call r%cli%add_option("cc-gather", "whether a --riccsd solve over several ranks that took the slab route gathers its "// &
+                         "converged t2 onto the ranks: auto (when the memory of every node holds it) or off (the solve ends "// &
+                         "slabs-only: only the vblock (T) reads the amplitudes); the energy does not depend on it (auto)")
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &

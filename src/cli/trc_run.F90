@@ -132,6 +132,7 @@ module trc_run
       integer :: cc_iterations = 0, cc_diis = 0, cc_ladder = 0, cc_triples_routine = 0
       integer :: cc_vv_stream = 0       !! --cc-vv-stream: 0 auto, 1 on, -1 off
       integer :: cc_vv_shared = 0       !! --cc-vv-shared: 0 auto, 1 on, -1 off
+      integer :: cc_gather = 0          !! --cc-gather: 0 auto, -1 off
       real(dp) :: cc_budget_mib = 0.0_dp   !! --cc-triples-budget in MiB
       logical :: cc_ran = .false.       !! trc_run_rccsd left energies (converged or not)
       logical :: cc_converged = .false., cc_has_triples = .false.

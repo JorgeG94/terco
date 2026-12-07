@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 40
+   integer(c_int), parameter :: TRC_ABI_MINOR = 41
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1312,6 +1312,18 @@ module trc_c_interfaces
          integer(c_int), value :: triples_routine
          real(c_double), value :: triples_budget_mib
       end function trc_set_rccsd_algorithm
+
+      integer(c_int) function trc_set_rccsd_gather(handle, mode) bind(c) result(res)
+         !! Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+         !! verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+         !! node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+         !! refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+         !! worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: mode
+      end function trc_set_rccsd_gather
 
       integer(c_int) function trc_run_scf(handle) bind(c) result(res)
          !! Needs the molecule and the basis. Builds the guess it was asked for,

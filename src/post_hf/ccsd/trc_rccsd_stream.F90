@@ -20,8 +20,7 @@ module trc_rccsd_stream
 
    public :: rccsd_stream_parse, rccsd_stream_from_env, rccsd_stream_decide, rccsd_stream_describe
    public :: rccsd_stream_shared_from_env, rccsd_stream_describe_store, rccsd_stream_tstore_from_env
-   public :: rccsd_stream_gather_from_env
-   public :: RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, RCCSD_TSTORE_ENV, RCCSD_GATHER_ENV
+   public :: RCCSD_STREAM_ENV, RCCSD_SHARED_ENV, RCCSD_TSTORE_ENV
    public :: trc_rccsd_stream_t
 
    character(len=*), parameter :: RCCSD_STREAM_ENV = "TERCO_RCCSD_VV_STREAM"
@@ -30,10 +29,6 @@ module trc_rccsd_stream
    character(len=*), parameter :: RCCSD_TSTORE_ENV = "TERCO_RCCSD_T_STORE"
    !! the same words again: on makes the occupied-driven (T) read t2 from the node's amplitude store (trc_rccsd_t2store); auto and
    !! unset are off
-   character(len=*), parameter :: RCCSD_GATHER_ENV = "TERCO_RCCSD_GATHER"
-   !! the same words again, for the end of a slab-route solve: off ends it slabs-only (the amplitudes stay the ranks' slabs, as when
-   !! the whole arrays cannot be indexed or held); auto, unset and on keep the memory verdict (`rccsd_driver_gather_verdict`):
-   !! on never forces a gather the verdict refused
    real(dp), parameter :: STREAM_FREE_FRACTION = 0.25_dp
 
    type :: trc_rccsd_stream_t
@@ -107,15 +102,6 @@ contains
 
       call read_mode_env(RCCSD_TSTORE_ENV, mode, message)
    end subroutine rccsd_stream_tstore_from_env
-
-   subroutine rccsd_stream_gather_from_env(mode, message)
-      !! As `rccsd_stream_from_env` for TERCO_RCCSD_GATHER: -1 (off) ends a slab-route solve slabs-only; 0 and 1 (unset, auto, on)
-      !! leave the memory verdict as it is
-      integer, intent(out) :: mode
-      character(len=*), intent(out) :: message
-
-      call read_mode_env(RCCSD_GATHER_ENV, mode, message)
-   end subroutine rccsd_stream_gather_from_env
 
    subroutine read_mode_env(name, mode, message)
       !! The mode the environment variable `name` asks for: on (1), off (-1) or auto (0, also when it is unset or empty);

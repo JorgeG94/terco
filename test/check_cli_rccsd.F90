@@ -438,7 +438,7 @@ contains
                '[scf]', 'energy_tol = 1e-13', 'commutator_tol = 1e-11', &
                '[correlation]', 'method = "ri-ccsd(t)"', 'frozen_core = -1', 'aux_block = 40', &
                '[riccsd]', 'energy_tol = 1e-12', 'amplitude_tol = 1e-10', 'max_iterations = 50', 'diis_size = 8', &
-               'ladder = "direct"', 'triples_budget = 0.5']
+               'ladder = "direct"', 'triples_budget = 0.5', 'gather = "off"']
       call write_toml(work_dir//'/case/run.toml', lines)
       call terco_file('run.toml', 'toml', ok)
       if (.not. ok) then
@@ -464,6 +464,9 @@ contains
       if (allocated(error)) return
       call json_int('toml', "input.riccsd.max_iterations", iterations, found)
       call check(error, found .and. iterations == 50, "the echo lacks the [riccsd] keys")
+      if (allocated(error)) return
+      call json_string('toml', "input.riccsd.gather", method, found)
+      call check(error, found .and. method == "off", "the echo lacks the [riccsd] gather key (the input file's gather = off)")
       if (allocated(error)) return
       ! method = "ri-ccsd": no (T)
       lines(10) = 'method = "ri-ccsd"'
@@ -976,6 +979,11 @@ contains
                    "--cc-vv-shared ([riccsd] vv_shared) must be on, off or auto")
       call refused(error, COMMON//' --cc-vv-shared on', 'b_shared2', "need --riccsd")
       call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream off', 'b_shared3', "needs the (vv|P) stream on")
+
+      call refused(error, COMMON//' --riccsd --cc-gather on', 'b_gather', &
+                   "--cc-gather ([riccsd] gather) must be auto or off, got 'on'")
+      call refused(error, COMMON//' --riccsd --cc-gather bogus', 'b_gather2', "must be auto or off, got 'bogus'")
+      call refused(error, COMMON//' --cc-gather off', 'b_gather3', "need --riccsd")
 
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
                    "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk, vtile or vblock")
