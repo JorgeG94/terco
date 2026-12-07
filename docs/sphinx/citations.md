@@ -8,7 +8,7 @@ terco's source where it is used, and all of them are in
 
 ## terco's background
 
-The papers listed in the README: the GPU Hartree–Fock work in **[1]** (shell-pair binning
+The papers below: the GPU Hartree–Fock work in **[1]** (shell-pair binning
 by angular momentum and contraction depth, the pre-screen before binning, the folded
 six-update digestion, the per-order Boys interpolation), and the surrounding work on GPU
 integrals and on offloading GAMESS.

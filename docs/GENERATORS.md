@@ -502,7 +502,7 @@ python3 scripts/gen_df_grad.py --lmax 2 --lmax-aux 4 --unroll-max-comp 135 --unr
     --split src/generated
 ```
 
-`[1]` in the sources refers to the reference in the README.
+`[1]` in the sources refers to the first reference in `docs/sphinx/citations.md`.
 
 **After regenerating, run `ctest` and `test/validation.sh`.** The generators have no tests of their own;
 the emitted code is what is tested, and it is tested against libfint and pyscf
