@@ -25,7 +25,7 @@ module rccsd_t2store_cases
    !!
    !! A collective-MPI program: no internal procedures (NVHPC 26.5 + HPC-X). The cases are module procedures.
    use pic_types, only: dp, int32, int64
-   use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX
+   use pic_mpi_lib, only: comm_t, allreduce, allgather, bcast, MPI_MAX
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
@@ -41,6 +41,24 @@ module rccsd_t2store_cases
    public :: run_all, run_bench
 
 contains
+
+   function real_node_base(comm) result(base)
+      !! An offset that makes the fake-node colours of the cases a refinement of the REAL nodes: colour + base. A shared-memory
+      !! window (the store's) needs every rank of its communicator on one real node, so on a run over several nodes a fake
+      !! node must not span two of them. The real node is named by the run rank of its first rank; on one node base is 0 for
+      !! every rank and the cases are as before. Collective over `comm`.
+      type(comm_t), intent(in) :: comm
+      integer :: base
+
+      type(comm_t) :: node
+      integer(int32) :: lead
+
+      node = comm%split()
+      lead = int(comm%rank(), int32)
+      call bcast(node, lead, 1_int32, 0_int32)
+      call node%finalize()
+      base = int(lead)*comm%size()
+   end function real_node_base
 
    pure function reference(i, j, a, b) result(x)
       !! t2(i,j,a,b), a function of the position with every bit in use and t2(i,j,a,b) = t2(j,i,b,a) exactly. It is NOT
@@ -301,20 +319,21 @@ contains
       character(len=64) :: tag
       logical :: ok, good, got
       integer :: b0, b1, color, o2, o3, f, f0, k
+      integer(int32), allocatable :: colors(:)
 
       tag = "o "//to_string(no)//" v "//to_string(nv)//merge(" cyclic ", " div    ", cyclic)//to_string(node_div)
       allocate (t2(no, no, nv, nv))
       call fill_reference(no, nv, t2)
-      color = merge(mod(comm%rank(), node_div), comm%rank()/node_div, cyclic)
+      color = real_node_base(comm) + merge(mod(comm%rank(), node_div), comm%rank()/node_div, cyclic)
+      allocate (colors(comm%size()))
+      call allgather(comm, int(color, int32), colors)
       hooks%node_color = color
       call rccsd_t2store_open(store, comm, no, nv, reason, hooks=hooks, cols_of_rank=[(nv/comm%size() + 1, k=0, comm%size() - 1)])
       ok = len_trim(reason) == 0
       call report(comm, trim(tag)//": open succeeds", ok .and. store%is_open() .and. store%no == no .and. store%nv == nv, nbad)
       call report(comm, trim(tag)//": the node is the ranks of one color", &
-                  store%node_size() == count([(merge(mod(k, node_div), k/node_div, cyclic) == color, k=0, comm%size() - 1)]) .and. &
-                  store%leader() == minval([(k, k=0, comm%size() - 1)], &
-                                           mask=[(merge(mod(k, node_div), k/node_div, cyclic) == color, k=0, comm%size() - 1)]), &
-                  nbad)
+                  store%node_size() == count(colors == color) .and. &
+                  store%leader() == minval([(k, k=0, comm%size() - 1)], mask=colors == color), nbad)
       ! whole t2 on every rank
       call fill_sentinel(store, no, nv)
       call rccsd_t2store_fill_from_whole(store, t2, got)
@@ -428,7 +447,7 @@ contains
       logical :: ok, good
       integer(int64) :: window
 
-      hooks%node_color = comm%rank()/2
+      hooks%node_color = real_node_base(comm) + comm%rank()/2
       if (comm%size() >= 2) then
          if (comm%rank() < 2) hooks%avail_cap = 1000_int64
          call rccsd_t2store_open(store, comm, 4, 9, reason, hooks=hooks)
@@ -503,9 +522,13 @@ contains
       integer(int64) :: charged, staged
       integer(int32) :: flags(2)
       logical :: laid, ok, one_node, charged_ok, opened
+      integer(int32), allocatable :: colors(:)
       integer :: k
 
-      one_node = node_div >= comm%size()
+      hooks%node_color = real_node_base(comm) + comm%rank()/node_div
+      allocate (colors(comm%size()))
+      call allgather(comm, int(hooks%node_color, int32), colors)
+      one_node = all(colors == colors(1))
       tag = "buffers, nodes of "//to_string(node_div)
       allocate (t2(NO, NO, NV, NV))
       call fill_reference(NO, NV, t2)
@@ -516,7 +539,6 @@ contains
       do k = 1, sl%ncol
          slab(:, :, :, k) = t2(:, :, :, sl%global(k))
       end do
-      hooks%node_color = comm%rank()/node_div
       call rccsd_t2store_open(store, comm, NO, NV, reason, hooks=hooks, cols_of_rank=cols)
       charged = store%buffer_bytes
       call report(comm, trim(tag)//": open succeeds", len_trim(reason) == 0 .and. store%is_open(), nbad)

@@ -1770,6 +1770,9 @@ contains
       call got%pull()
       call state%amps%pull()
       gap = max(maxval(abs(got%t2 - state%amps%t2)), maxval(abs(got%t1 - state%amps%t1)))
+      ! a rank with an empty ladder range that owns no virtual is sent nothing (trc_rccsd_dist), which happens once the ranks
+      ! outnumber the virtuals' pairs (16 ranks, v 19): it is left out of the comparison
+      if (hi(rank + 1) < lo(rank + 1) .and. upd%layout%nb(rank) == 0) gap = 0.0_dp
       good = all_ranks(comm, gap < 1.0e-12_dp .and. .not. upd%status%has_error())
       call allreduce(comm, gap, op=MPI_MAX)
       if (rank == 0) print "(a,es9.2,a,l1)", "rccsd_mpi: fail 2i, the last rank (empty ladder range, owns virtuals) is sent the "// &
@@ -1874,6 +1877,8 @@ contains
       type(trc_rccsd_options_t) :: opts
       integer, allocatable :: zint(:)
       integer :: nocc, nranks, m, mode
+      integer :: most(1)
+      type(comm_t) :: node
       logical :: supported, good
       character(len=20) :: tag
 
@@ -1944,14 +1949,21 @@ contains
          ok = ok .and. good
          call state%release()
       end do
-      ! auto, not fitting: shared exactly over several ranks (they share this node), and the same energy
+      ! auto, not fitting: shared exactly when some node holds several ranks (shared_decide), and the same energy. One rank
+      ! per node (a run over several nodes) has nothing to share, so the copy stays private there.
       call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
       opts%vv_stream = 1
       opts%vv_free_cap = 1000_int64
       call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
-      good = all_ranks(comm, (state%result%refused .eqv. (nranks == 1)) .and. (state%result%vv_shared .eqv. (nranks > 1)))
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, auto and not fitting: shared exactly over several ranks: ", good
+      node = comm%split()
+      most(1) = node%size()
+      call node%finalize()
+      call allreduce(comm, most, op=MPI_MAX)
+      good = all_ranks(comm, (state%result%refused .eqv. (nranks == 1)) .and. &
+                       (state%result%vv_shared .eqv. (nranks > 1 .and. most(1) > 1)))
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: stream place, auto and not fitting: shared exactly where a node holds "// &
+         "several ranks: ", good
       ok = ok .and. good
       call plain%release()
       call state%release()
@@ -2611,8 +2623,10 @@ contains
       dev%virtual_tile = 3
       dev%tile_triples = 6
       call rccsd_triples_vtile_run(state%ints, state%amps, e_local, status, dev, vstats)
+      ! the streaming rank sends bytes only when the deal gave it tiles: at v 19, tiles of 3, 8 or more parts leave the last
+      ! one none (its flops are then 0)
       good = all_ranks(comm, .not. status%has_error() .and. (vstats%streamed .eqv. (rank == nranks - 1)) .and. &
-                       ((vstats%bytes_sent > 0.0_dp) .eqv. (rank == nranks - 1)))
+                       ((vstats%bytes_sent > 0.0_dp) .eqv. (rank == nranks - 1 .and. vstats%flops > 0.0_dp)))
       if (rank == 0) print "(a,l1)", "rccsd_mpi: fail 2n, per-rank routes: the rank off the device streams (bytes sent), the "// &
          "others read in place (none): ", good
       ok = ok .and. good
