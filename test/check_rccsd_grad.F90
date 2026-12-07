@@ -623,8 +623,8 @@ contains
    end subroutine t_reference_case
 
    subroutine test_t_off(error)
-      !! Without `triples` the (T) options are never read: the gradient does not depend on them (bitwise) and is
-      !! the CCSD reference's
+      !! Without `triples` the (T) options are never read: the gradient does not depend on them (to the run-to-run
+      !! noise of the device sums) and is the CCSD reference's
       type(error_type), allocatable, intent(out) :: error
 
       integer, parameter :: IC = 2
@@ -644,8 +644,9 @@ contains
       call differentiate(fix(IC), other)
       call check(error, other%res%ok, trim(other%res%message))
       if (allocated(error)) return
-      call check(error, all(job%grad == other%grad) .and. job%res%e_triples == 0.0_dp .and. &
-                 job%res%e_from_densities == other%res%e_from_densities, "the (T) options changed a CCSD gradient")
+      call check(error, maxval(abs(job%grad - other%grad)) < 1.0e-12_dp .and. job%res%e_triples == 0.0_dp .and. &
+                 abs(job%res%e_from_densities - other%res%e_from_densities) < 1.0e-12_dp, &
+                 "the (T) options changed a CCSD gradient")
       if (allocated(error)) return
       call check(error, maxval(abs(job%grad - transpose(ref%grad(:, :, 1)))) < TOL_REF, &
                  "the CCSD gradient is not the reference's")
