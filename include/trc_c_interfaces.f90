@@ -1305,8 +1305,9 @@ module trc_c_interfaces
          !! unknown, 16 GiB under the same clamp. A
          !! negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
          !! An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
-         !! `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
-         !! device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
+         !! `triples_routine` 2 to 5 (tiled, ijk, vtile, vblock) for it; `triples_routine` 0 is its GEMM
+         !! routine in every build (on the device in a device build, on the CPU in a host build), 1 its host
+         !! reference (small systems only), and the budget is the
          !! GEMM routine's tile (2048 MiB by default, raised to one triple; a triple takes about 16 v^3 bytes, v the larger
          !! virtual count of the two spins: the two frames of a mixed-spin tile). An explicit budget below one triple makes
          !! the (T) refuse as above, and
@@ -1951,7 +1952,8 @@ module trc_c_interfaces
          !! the solvated SCF without a solvent response of its own. For an
          !! unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
          !! the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
-         !! the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
+         !! the closed-shell (T) routines (triples_routine 2 to 5, with (T)), the streamed or node-shared
+         !! (vv|P) set on (the Fortran-only trc_set_rccsd_vv_stream / trc_set_rccsd_vv_shared), a
          !! spin with no occupied orbital at all while the other has two or more
          !! (triplet H2; the integrals' message, passed on), and the open-shell
          !! solver's own refusals (device memory, with the sizes); and
@@ -1989,8 +1991,8 @@ module trc_c_interfaces
          !! worked out. Over ranks (trc_set_comm, one rank per device, every rank
          !! calls this together): the integrals are built on every rank, the CCSD
          !! iterations run on the first and its result and amplitudes reach the
-         !! others, and the (T) is shared (only the occupied-driven device routine
-         !! does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
+         !! others, and the (T) is shared (the ijk, vtile and vblock routines
+         !! share it, and triples_routine 0 picks ijk over several ranks; 1 (reference) or 2 (tiled) is
          !! TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
          !! energies. After a converged closed-shell run trc_run_gradient is the
          !! RI-CCSD gradient (its own header: not with (T), and only for the

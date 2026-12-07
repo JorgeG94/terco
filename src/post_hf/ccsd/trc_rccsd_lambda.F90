@@ -46,7 +46,7 @@ module trc_rccsd_lambda
    use trc_device_memory, only: device_memory_set_cap, device_memory_cap, device_memory_free_bytes
    use trc_contract, only: contract_permute
    use trc_rccsd_inter, only: trc_rccsd_amps_t
-   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes, DIIS_FREE_FRACTION => RCCSD_DIIS_FREE_FRACTION
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
    use trc_rccsd_lambda_inter, only: trc_rccsd_lambda_options_t, RCCSD_LAMBDA_STEP_NAME
@@ -59,7 +59,6 @@ module trc_rccsd_lambda
    public :: trc_rccsd_lambda_solve
 
    integer, parameter :: MESSAGE_LEN = 300  !! length of `trc_rccsd_lambda_result_t%message`
-   real(dp), parameter :: DIIS_FREE_FRACTION = 0.7_dp  !! as trc_rccsd_driver's
    real(dp), parameter :: SYMMETRY_REL = 1.0e-10_dp
    !! t2(ijab) - t2(jiba) allowed, relative to max |t2|: a converged run's asymmetry is round-off
    integer, parameter, public :: RCCSD_LUPD_ST_DIIS = RCCSD_LUPD_NSTEP + 1  !! `state%steps`: the DIIS row

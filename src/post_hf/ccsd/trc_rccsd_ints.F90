@@ -98,10 +98,14 @@ module trc_rccsd_ints
    !! RANKS. `build` makes no MPI call: every rank of a multi-rank run builds the whole of it from its own orbitals
    !! (replicated), see trc_rccsd_driver.
    !!
-   !! SHARED PIPELINE. The fitted factors come from `rccsd_ints_fit`, which takes the active orbitals of one or of two
-   !! spins side by side: the unrestricted integrals (trc_uccsd_ints) call the same routine with both spins, so the
-   !! metric, its factor and every (mu nu|P) block are made once and transformed once per spin. `rccsd_ints_active_cart`,
-   !! `rccsd_ints_fit_peak_bytes` and the piece timers are shared the same way.
+   !! SHARED PIPELINE. The closed-shell `build` keeps its own auxiliary-block loop: the streamed and the node-shared
+   !! (vv|P) and the device-memory ledger live inside it. Only the unrestricted integrals (trc_uccsd_ints) call
+   !! `rccsd_ints_fit`, which takes the active orbitals of both spins side by side (the metric, its factor and every
+   !! (mu nu|P) block are made once and transformed once per spin), and `rccsd_ints_fit_peak_bytes`;
+   !! `rccsd_ints_active_cart` and the piece timers are shared the same way. The two loops must make the same blocks in
+   !! the same order (both take them from `rccsd_ints_next_block`); the cross-check is the water case of
+   !! test/check_uccsd_ints.F90 and test/check_uccsd_run.F90, which runs a closed shell through the unrestricted type
+   !! against the restricted one.
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
@@ -470,7 +474,7 @@ contains
       integer, intent(in), optional :: ncol
       integer(int64) :: peak
 
-      integer :: s0, s1, ish, np, npc, npmax, npcmax, nao, nact, naux, naux_c
+      integer :: s0, s1, p0, p0c, np, npc, npmax, npcmax, nao, nact, naux, naux_c
       integer(int64) :: fixed, blocks, cact, nao8, nact8, naux8, no8, nv8, stage_start, stage_metric, stage_3c, stage_blocks
       integer(int64) :: stage_solve, stage_vv, ocols
 
@@ -490,14 +494,7 @@ contains
       npcmax = 0
       s0 = 1
       do while (s0 <= aux%nshell)
-         s1 = s0
-         do ish = s0 + 1, aux%nshell
-            if (aux%sh_ao(ish) + ncart(aux%sh_l(ish)) - aux%sh_ao(s0) > nblk) exit
-            s1 = ish
-         end do
-         npc = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - aux%sh_ao(s0)
-         np = npc
-         if (aux%spherical) np = sum(2*aux%sh_l(s0:s1) + 1)
+         call rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
          npmax = max(npmax, np)
          npcmax = max(npcmax, npc)
          s0 = s1 + 1
@@ -1593,20 +1590,13 @@ contains
       integer, intent(in) :: nblk
       integer, intent(out) :: npmax, npcmax
 
-      integer :: s0, s1, ish, np, npc
+      integer :: s0, s1, p0, p0c, np, npc
 
       npmax = 0
       npcmax = 0
       s0 = 1
       do while (s0 <= aux%nshell)
-         s1 = s0
-         do ish = s0 + 1, aux%nshell
-            if (aux%sh_ao(ish) + ncart(aux%sh_l(ish)) - aux%sh_ao(s0) > nblk) exit
-            s1 = ish
-         end do
-         npc = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - aux%sh_ao(s0)
-         np = npc
-         if (aux%spherical) np = sum(2*aux%sh_l(s0:s1) + 1)
+         call rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
          npmax = max(npmax, np)
          npcmax = max(npcmax, npc)
          s0 = s1 + 1

@@ -369,10 +369,10 @@ contains
       call expect(error, "ladder 2 (direct)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "set ladder 0 (auto)")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 2_c_int, 0.0_c_double)
       call expect(error, "triples_routine 2 (tiled)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
-                  "are closed-shell ones")
+                  "2 (tiled), 3 (ijk), 4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 3_c_int, 0.0_c_double)
       call expect(error, "triples_routine 3 (ijk)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
-                  "are closed-shell ones")
+                  "2 (tiled), 3 (ijk), 4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 4_c_int, 0.0_c_double)
       call expect(error, "triples_routine 4 (vtile)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
                   "4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")

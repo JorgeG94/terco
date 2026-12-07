@@ -196,7 +196,7 @@ needs them, or a second solve from the same amplitudes, maps them again. What st
 hold 8 o^2 v^2 bytes per node. It is for the runs where those arrays do not fit, does not change the energy beyond
 round-off; the run's log says which route ran and how many bytes it read from the store. It needs the run's communicator:
 the `terco` command line gives its single process one for the --riccsd-t call only, when the variable is `on`, and a caller of the C API must call
-`trc_set_comm` (a run without one is refused). The heme-CO-size case (o 130, v 858) on an 80 GB device is a (T)-only figure: the RI-CCSD iterations still map the whole t2 on every rank, so such a solve does not fit until the amplitudes are distributed there. There is no command-line flag.
+`trc_set_comm` (a run without one is refused). The heme-CO-size case (o 130, v 858) on an 80 GB device is a (T)-only figure: the RI-CCSD iterations still map the whole t2 on every rank, so such a solve does not fit until the amplitudes are distributed there. An open shell (`--uhf N`) ignores it, as it ignores `TERCO_RCCSD_VV_STREAM` and `TERCO_RCCSD_VV_SHARED`. There is no command-line flag.
 
 The key `gather` (`--cc-gather`; `auto` or `off`, anything else refuses the run on every rank before any work) applies to the
 slab route of a run over several ranks only. `off` ends the solve slabs-only, as when the whole t2 cannot be indexed or held

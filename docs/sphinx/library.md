@@ -169,8 +169,9 @@ An unrestricted reference runs on one rank, with the ladder form 0 (auto) and
 the (T) routine 0 (auto) or 1 (reference); it is refused with
 `TRC_ERR_UNSUPPORTED`, before any work, for more than one rank, an assembled or
 direct ladder (1, 2), a (T) routine of 2 to 5 (tiled, ijk, vtile, vblock) and
-`trc_set_rccsd_vv_stream` or `trc_set_rccsd_vv_shared` on (1). Those routines and
-options belong to the closed-shell solver.
+the streamed or node-shared (vv|P) set on (`--cc-vv-stream on` / `--cc-vv-shared on`;
+their setters are Fortran-only, not in the C ABI). Those routines and options belong
+to the closed-shell solver.
 
 On a handle with `trc_set_df`, `trc_run_rccsd` releases the SCF's density fit before
 the solve, converged or not: the solver fits its own integrals, and the amplitudes

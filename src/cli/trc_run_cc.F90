@@ -354,7 +354,7 @@ contains
       ! the library is a collective duplicate), so one process hands it its own for this call alone: a context
       ! that keeps a communicator sends every later run (Hessian, response, gradients) down its collective path.
       call rccsd_stream_tstore_from_env(tstore_mode, tstore_text)
-      lend_comm = r%nranks == 1 .and. r%cc_triples .and. tstore_mode == 1
+      lend_comm = r%nranks == 1 .and. r%cc_triples .and. r%uhf == 0 .and. tstore_mode == 1
       if (lend_comm) call run_api(r, trc_set_comm(r%h, int(r%wcomm%fortran_handle(), c_int)))
       status = trc_run_rccsd(r%h)
       if (lend_comm) call run_api(r, trc_set_comm(r%h, -1_c_int))

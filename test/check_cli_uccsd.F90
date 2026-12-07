@@ -479,7 +479,8 @@ contains
       call refused(error, NH2//' --riccsd-t --cc-triples tiled', 'r_tiled', &
                    "--cc-triples ([riccsd] triples) tiled, ijk, vtile and vblock are closed-shell routines; an open shell (--uhf 1) "// &
                    "has auto (its GEMM routine) and reference")
-      call refused(error, NH2//' --riccsd-t --cc-triples ijk', 'r_ijk', "are closed-shell routines")
+      call refused(error, NH2//' --riccsd-t --cc-triples ijk', 'r_ijk', &
+                   "tiled, ijk, vtile and vblock are closed-shell routines")
       call refused(error, NH2//' --riccsd-t --cc-triples vtile', 'r_vtile', "vtile and vblock are closed-shell routines")
       call refused(error, NH2//' --riccsd-t --cc-triples vblock', 'r_vblock', "vtile and vblock are closed-shell routines")
       call refused(error, NH2//' --riccsd --cc-vv-stream on', 'r_stream', &
@@ -504,7 +505,10 @@ contains
                    "the frozen core by element (1 orbitals) is more than the 0 occupied orbitals of the beta spin")
       if (allocated(error)) return
       call check(error, .not. has_text('r_h2_triplet', "E(total)") .and. .not. has_text('r_li_quartet', "E(total)") &
-                 .and. .not. has_text('r_frozen_beta', "E(total)"), "a refusal came after an SCF iteration")
+                 .and. .not. has_text('r_frozen_beta', "E(total)") &
+                 .and. .not. has_text('r_vtile', "E(total)") .and. .not. has_text('r_vblock', "E(total)") &
+                 .and. .not. has_text('r_stream', "E(total)") .and. .not. has_text('r_shared', "E(total)"), &
+                 "a refusal came after an SCF iteration")
    end subroutine test_refusals
 
    subroutine test_uncorrelated(error)
