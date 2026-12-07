@@ -131,6 +131,7 @@ module trc_rccsd_ints
 
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
    public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak, rccsd_ints_cols, rccsd_ints_ooov_cols
+   public :: HOST_MARGIN_BYTES
 
    type :: vv_block_t
       !! One block of auxiliary functions of the streamed build: plain sizes

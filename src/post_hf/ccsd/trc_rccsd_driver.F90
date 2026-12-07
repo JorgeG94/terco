@@ -175,7 +175,7 @@ module trc_rccsd_driver
                                rccsd_stream_shared_from_env, rccsd_stream_gather_from_env, RCCSD_GATHER_ENV, &
                                rccsd_stream_decide, rccsd_stream_describe, &
                                rccsd_stream_describe_store
-   use trc_rccsd_vvstore, only: rccsd_vvstore_node_size, rccsd_vvstore_node_memory
+   use trc_rccsd_vvstore, only: rccsd_vvstore_node_memory
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals, rccsd_mpi_bcast_values, &
                             rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_min_ints, rccsd_mpi_sum, RCCSD_MPI_TEXT_LEN
    use trc_rccsd_dist, only: rccsd_dist_amps
@@ -186,7 +186,7 @@ module trc_rccsd_driver
    use trc_si, only: si_string
    use trc_linalg, only: trc_linalg_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_free_bytes
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, trc_rccsd_ints_options_t, HOST_MARGIN_BYTES
    use trc_rccsd_inter, only: trc_rccsd_amps_t, rccsd_inter_energy, rccsd_inter_mp2_guess, rccsd_inter_mp2_own, &
                               rccsd_inter_energy_ovov, rccsd_inter_energy_part, rccsd_inter_energy_sum
    use trc_rccsd_ladder, only: trc_rccsd_ladder_options_t
@@ -675,14 +675,19 @@ contains
       !!                                  or environment off) is refused; with the stream off by auto, or the mode from the
       !!                                  ENVIRONMENT, it is logged and the copy is private
       !!   mode off                       private: fits -> mapped before the setups; not fits -> the slab form runs on host rows
-      !!                                  (stream_place), without it the run is refused (vv_settle)
-      !!   mode auto, stream on           shared only over several ranks, with some node of more than one AND (vv|P) not fitting
-      !!                                  on some rank. Fits everywhere -> private (a host copy per rank is then no bigger than a
-      !!                                  device's memory) and the private rows above apply
-      !!   mode on, stream on             the window is used (the test path; no communicator: logged, private). Fits ->
-      !!                                  `stream_place` copies it out and maps it BEFORE the setups and closes the window (the
-      !!                                  run is then the private one); not fits -> the window stays for the iterations, the slab
-      !!                                  form reads it, and without the slab form the run is refused (vv_settle)
+      !!                                  (stream_place), without it the run is refused (vv_settle). Over several ranks, a node
+      !!                                  that cannot hold a private host copy per rank refuses the run before the build
+      !!   mode auto, stream on           shared only over several ranks, with some node of more than one AND either (vv|P) not
+      !!                                  fitting on some device or the private host copies (node size x 8 v^2 naux + margin)
+      !!                                  not fitting some node's MemAvailable. Fits everywhere -> private and the private rows
+      !!                                  above apply. Copies that fit no node and no node to share on: refused before the build
+      !!   mode on, stream on             the window is used (the test path; no communicator: logged, private). Fits on every
+      !!                                  device after the build AND the hosts hold the copies beside the window -> `stream_place`
+      !!                                  copies it out and maps it BEFORE the setups and closes the window (the run is then the
+      !!                                  private one); otherwise the window stays for the iterations, the slab form reads it,
+      !!                                  and without the slab form the run is refused (vv_settle)
+      !! The device fit is measured twice: here before the build (what decides the window) and in `stream_place` after it, where
+      !! the build's own integral blocks are on the device (a window is kept, not copied out, when it no longer fits).
       !! An open window ends with the run's `release`; the (T) copies it out when it needs the whole array on the device
       !! (rccsd_triples_finish). Collective over `opts%comm` when `multi`.
       type(trc_rccsd_options_t), intent(inout) :: opts
@@ -692,11 +697,15 @@ contains
       character(len=MESSAGE_LEN) :: text
       integer :: mode, env_mode
       integer :: words(2)
-      integer(int32) :: fit(1)
-      integer(int64) :: free
-      logical :: explicit
+      integer(int32) :: fit(4)
+      integer(int64) :: free, avail, need_private, need_window
+      integer :: nsize, most
+      logical :: explicit, host_private
 
       opts%stream%shared = .false.
+      opts%stream%host_fits = .true.
+      host_private = .true.
+      most = 1
       mode = opts%vv_shared
       explicit = mode /= 0
       if (mode == 0) then
@@ -711,11 +720,39 @@ contains
       if (opts%stream%on) then
          free = device_memory_free_bytes()
          if (opts%vv_free_cap > 0) free = opts%vv_free_cap
+         fit = 1_int32
          fit(1) = merge(1_int32, 0_int32, free <= 0 .or. opts%stream%vvp_bytes <= free)
-         if (multi) call rccsd_mpi_min_ints(opts%comm, fit)
+         if (multi) then
+            ! A whole device copy of (vv|P) costs every rank of a node a private host copy as well (the private build keeps
+            ! it; a window is copied out, `unshare`), and a node of four 80 GB GPUs can have less host memory than four
+            ! copies: the uracil dimer at aug-cc-pVQZ (67.3 GB of (vv|P)) was killed by the OOM killer on 251 GB nodes. So the
+            ! hosts are asked as well, here before the build, agreed as the worst node (an unreadable MemAvailable counts as
+            ! room, as in `unshare`).
+            call rccsd_vvstore_node_memory(opts%comm, avail, nsize)
+            if (opts%host_avail_cap > 0) avail = opts%host_avail_cap
+            need_private = int(nsize, int64)*opts%stream%vvp_bytes + HOST_MARGIN_BYTES
+            need_window = need_private + opts%stream%vvp_bytes
+            fit(2) = merge(1_int32, 0_int32, avail < 0 .or. need_private <= avail)
+            fit(3) = merge(1_int32, 0_int32, avail < 0 .or. need_window <= avail)
+            fit(4) = -int(nsize, int32)
+            call rccsd_mpi_min_ints(opts%comm, fit)
+            most = -int(fit(4))
+         end if
          opts%stream%fits = fit(1) == 1
+         host_private = fit(2) == 1
+         ! where a window is open the copies are made beside it
+         opts%stream%host_fits = merge(fit(3) == 1, host_private, mode > 0 .or. (mode == 0 .and. most > 1))
       end if
-      if (mode < 0) return
+      if (mode < 0) then
+         ! private copies only: refused before the build when some node cannot hold one per rank
+         if (opts%stream%on .and. .not. host_private) then
+            call refuse(res, "the private host copies of (vv|P) do not fit: "//to_string(most)//" ranks on a node x "// &
+                        to_string(opts%stream%vvp_bytes)//" bytes plus a margin of "//to_string(HOST_MARGIN_BYTES)// &
+                        " bytes is more than some node has available (MemAvailable); --cc-vv-shared auto or on keeps one "// &
+                        "copy per node")
+         end if
+         return
+      end if
       if (.not. opts%stream%on) then
          if (mode > 0 .and. explicit .and. opts%stream%why <= 1) then
             call refuse(res, "the shared (vv|P) store (opts%vv_shared, --cc-vv-shared) is the stream's host copy: it needs the "// &
@@ -737,8 +774,16 @@ contains
          opts%stream%shared = .true.
          return
       end if
-      if (.not. multi .or. opts%stream%fits) return
-      opts%stream%shared = rccsd_vvstore_node_size(opts%comm) > 1
+      if (.not. multi) return
+      ! auto: one window per node where a node holds several ranks and either (vv|P) does not fit on some device (the slab form
+      ! reads its rows from the host) or the private host copies do not fit some node
+      if (opts%stream%fits .and. host_private) return
+      opts%stream%shared = most > 1
+      if (.not. opts%stream%shared .and. .not. host_private) then
+         call refuse(res, "the private host copies of (vv|P) do not fit and no node holds several ranks to share one: "// &
+                     to_string(opts%stream%vvp_bytes)//" bytes per rank plus a margin of "//to_string(HOST_MARGIN_BYTES)// &
+                     " bytes is more than some node has available (MemAvailable)")
+      end if
    end subroutine shared_decide
 
    subroutine stream_place(opts, state, multi)
@@ -765,10 +810,24 @@ contains
          ! the node's window: the fit was agreed before the build (`shared_decide`). Not fitting: it stays, the slab form reads
          ! its rows. Fitting (a forced window): the copy is made and mapped now, as a private run's is, and the window
          ! is closed: the setups, the ladder's host tiles and the rows then read the private array
-         if (.not. opts%stream%fits) then
+         ! the device fit agreed before the build did not count what the build left on the device (its integral blocks,
+         ! 13 GB per rank for the uracil dimer at aug-cc-pVQZ, where 67.3 GB of (vv|P) then failed to map after 75.6 GB had
+         ! been free): measured again now, as the private branch below does
+         free = device_memory_free_bytes()
+         if (opts%vv_free_cap > 0) free = opts%vv_free_cap
+         fit(1) = merge(1_int32, 0_int32, free <= 0 .or. 8_int64*state%ints%vv_elements() <= free)
+         if (multi) call rccsd_mpi_min_ints(opts%comm, fit)
+         if (fit(1) == 0) opts%stream%fits = .false.
+         if (.not. opts%stream%fits .or. .not. opts%stream%host_fits) then
+            opts%stream%fits = .false.
             if (opts%verbose) then
-               call global_logger%info("  rccsd: (vv|P) does not fit on the device of every rank: it stays in the shared "// &
-                                       "window, the setups are sized without it and the run needs the slab form")
+               if (fit(1) == 0 .or. opts%stream%host_fits) then
+                  call global_logger%info("  rccsd: (vv|P) stays in the shared window (it does not fit on the device of "// &
+                                          "every rank): the setups are sized without it and the run needs the slab form")
+               else
+                  call global_logger%info("  rccsd: (vv|P) stays in the shared window (the hosts cannot hold a copy per "// &
+                                          "rank): the setups are sized without it and the run needs the slab form")
+               end if
             end if
             return
          end if

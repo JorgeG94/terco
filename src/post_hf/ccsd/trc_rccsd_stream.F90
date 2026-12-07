@@ -44,6 +44,9 @@ module trc_rccsd_stream
       integer(int64) :: vvp_bytes = 0  !! 8 v^2 naux
       logical :: form_auto = .false.   !! the stream turned an AUTO ladder form into the half one (`stream_apply` of the driver)
       logical :: fits = .true.         !! (vv|P) fits on the device of every rank (agreed before the setups)
+      logical :: host_fits = .true.
+      !! the hosts hold what a whole device copy of (vv|P) costs them: a private host copy per rank of the node, and the node's
+      !! window as well where one is open while they are made (agreed over the run, `shared_decide` of the driver)
       logical :: shared = .false.      !! the host copy of (vv|P) is the node's one window (`shared_decide` of the driver)
    end type trc_rccsd_stream_t
 

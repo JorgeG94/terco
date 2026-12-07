@@ -86,7 +86,7 @@ module rccsd_mpi_cases
    use trc_rccsd_ddiis, only: trc_rccsd_ddiis_t
    use trc_rccsd_diis, only: trc_rccsd_diis_t
    use trc_device_memory, only: device_memory_set_cap, device_memory_set_fit_cap, device_memory_free_bytes
-   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_peak_bytes
+   use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_peak_bytes, HOST_MARGIN_BYTES
    use trc_rccsd_t2store, only: rccsd_t2store_node_bytes
    use trc_rccsd_vvtile, only: rccsd_vvtile_rows
    use trc_step_table, only: step_table_t
@@ -1973,6 +1973,97 @@ contains
       call bas%release()
    end subroutine stream_place_case
 
+   subroutine host_fit_case(comm, im, ok)
+      !! The host memory in the decision of where (vv|P) goes (`shared_decide`, `stream_place`): a (vv|P) that FITS on the
+      !! device, with the node's MemAvailable told (`host_avail_cap`) that it holds one private copy and the margin, or half a
+      !! copy. A whole device copy costs every rank of a node a private host copy too, so:
+      !!   auto, one copy fits      shared where a node holds several ranks (the window stays: the slab form on its rows, no
+      !!                            private b_vv, the energy of the plain run); one rank per node keeps its private copy
+      !!   auto, half a copy        the same where a node holds several ranks; with one rank per node nothing can be shared:
+      !!                            refused on every rank before the build, naming the bytes
+      !!   on, one copy fits        the window stays (the copies would not fit beside it): no private b_vv, the same energy
+      !!   off, one copy fits       refused where a node holds several ranks; one rank per node runs on its private copy
+      !! On one rank nothing changes (no communicator to ask the hosts over). On the unfixed rule a fitting (vv|P) went private
+      !! whatever the host held: the uracil dimer at aug-cc-pVQZ was killed by the OOM killer on 251 GB nodes.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: plain, state
+      type(trc_rccsd_options_t) :: opts
+      type(comm_t) :: node
+      integer, allocatable :: zint(:)
+      integer :: nocc, nranks, k, most(1)
+      integer(int64) :: vvp, cap
+      logical :: supported, good, several
+      character(len=24) :: tag
+
+      nranks = comm%size()
+      if (nranks < 2) return
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      node = comm%split()
+      most(1) = node%size()
+      call node%finalize()
+      call allreduce(comm, most, op=MPI_MAX)
+      several = most(1) > 1
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, plain)
+      vvp = 8_int64*int(plain%ints%nv, int64)**2*int(plain%ints%naux, int64)
+      do k = 1, 4
+         call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+         opts%vv_stream = 1
+         cap = HOST_MARGIN_BYTES + vvp
+         select case (k)
+         case (1)
+            tag = "auto, one copy"
+            opts%vv_shared = 0
+         case (2)
+            tag = "auto, half a copy"
+            opts%vv_shared = 0
+            cap = HOST_MARGIN_BYTES + vvp/2
+         case (3)
+            tag = "on, one copy"
+            opts%vv_shared = 1
+         case default
+            tag = "off, one copy"
+            opts%vv_shared = -1
+         end select
+         opts%host_avail_cap = cap
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         if ((k == 2 .and. .not. several) .or. (k == 4 .and. several)) then
+            good = all_ranks(comm, state%result%refused .and. .not. state%ints%vv_store%is_open() .and. &
+                             state%ints%stamp == 0) .and. &
+                   has_text(comm, state%result%message, "private host copies of (vv|P) do not fit")
+         else if (k == 3 .or. several) then
+            ! the window stays through the run, no rank holds a private copy, the slab form gives the plain energy
+            good = all_ranks(comm, state%result%converged .and. state%result%vv_shared .and. &
+                             state%ints%vv_store%is_open() .and. .not. allocated(state%ints%b_vv) .and. &
+                             abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E)
+         else
+            ! one rank per node: nothing to share, each rank's one private copy fits
+            good = all_ranks(comm, state%result%converged .and. .not. state%result%vv_shared .and. &
+                             allocated(state%ints%b_vv) .and. &
+                             abs(state%result%e_ccsd - plain%result%e_ccsd) <= TOL_ONE_RANK_E)
+         end if
+         if (comm%rank() == 0) print "(3a,l1)", "rccsd_mpi: host fit, ", trim(tag), &
+            merge(" (a node of several ranks): ", " (one rank per node):      ", several), good
+         ok = ok .and. good
+         call state%release()
+      end do
+      call plain%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine host_fit_case
+
    subroutine shared_triples_case(comm, state, plain, ok)
       !! A (vv|P) that is still in the node's window (a shared run that did not fit on the device): the device (T) copies it out
       !! after a check of the host memory, agreed over the ranks. A node that is told it has 1000 bytes refuses on every rank,
@@ -2643,6 +2734,7 @@ contains
       call state%release()
 
       call stream_place_case(comm, im, ok)
+      call host_fit_case(comm, im, ok)
       call shared_fail_case(comm, im, ok)
 
       ! 3. converged state, then the (T) refusals
