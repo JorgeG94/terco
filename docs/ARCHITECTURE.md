@@ -528,6 +528,13 @@ with the (T) code):
 | `trc_rccsd_triples_vtile` | (T) on the device in tiles of virtuals: no `v^3` array, memory set by the tile width |
 | `trc_rccsd_triples` | (T) host reference, and the entry that picks a routine and shares the work over ranks |
 
+The open-shell (UHF reference) solver is its own set of modules beside these, on one rank:
+`trc_uccsd_ints` (both spins' factors and dense blocks, through `trc_rccsd_ints`' fit),
+`trc_uccsd_inter` (amplitudes, MP2 start, energy), `trc_uccsd_dress`, `trc_uccsd_ladder`,
+`trc_uccsd_update`, `trc_uccsd_diis`, `trc_uccsd_driver` (the iteration) and
+`trc_uccsd_triples` / `trc_uccsd_triples_dev` ((T): host reference and device routine).
+`trc_run_rccsd` takes it for a reference with two spins.
+
 Every `do concurrent` call in these modules (as everywhere in `src/`) hands its loop
 index to an item routine through the `TRC_DC_INDEX` macro of `src/inc/trc_dc_index.inc`, which is `(i)`
 under ifx and the plain variable elsewhere. This is a temporary workaround for an

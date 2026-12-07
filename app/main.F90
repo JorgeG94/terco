@@ -227,11 +227,11 @@ program trc_main
    call r%cli%add_option("eps", "solvent dielectric constant for --pcm, e.g. 78.3553 for water")
    call r%cli%add_flag("rimp2", "RI-MP2 correlation energy after the SCF (restricted or "// &
                        "unrestricted; unrestricted refuses more than one rank)")
-   call r%cli%add_flag("riccsd", "closed-shell RI-CCSD correlation energy after the SCF (RHF, no ECP; "// &
-                       "the ladder of the iterations and the (T) are shared over MPI ranks; "// &
-                       "also reports the RI-MP2 correlation; cannot be combined "// &
-                       "with --rimp2, a functional, --uhf or --hessian/--opt; --grad adds the "// &
-                       "analytic RHF + RI-CCSD gradient, on one rank, not with --riccsd-t, --pcm, "// &
+   call r%cli%add_flag("riccsd", "RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed "// &
+                       "shell on RHF, whose ladder and (T) are shared over MPI ranks, or an open shell (--uhf N or "// &
+                       "an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be "// &
+                       "combined with --rimp2, a functional or --hessian/--opt; --grad adds the analytic "// &
+                       "RHF + RI-CCSD gradient of a closed shell, on one rank, not with --riccsd-t, --pcm, "// &
                        "--df or --restart)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
@@ -240,18 +240,21 @@ program trc_main
                          "is reported as such and exits with status 2")
    call r%cli%add_option("cc-diis", "--riccsd DIIS history length (8, at most 50); 1 switches DIIS off")
    call r%cli%add_option("cc-ladder", "how --riccsd forms the particle ladder: auto (by operation count), "// &
-                         "assembled or direct; the energy does not depend on it (auto)")
+                         "assembled or direct; the energy does not depend on it (auto); an open shell has its own "// &
+                         "chunked ladder and takes auto only")
    call r%cli%add_option("cc-vv-stream", "whether --riccsd keeps the fitted (vv|P) on the host and streams it to the "// &
                          "device in tiles for the particle ladder: auto (when (vv|P) is more than a quarter of the free "// &
                          "device memory), on or off; on needs the half ladder form and also makes the vtile (T) stream (vv|P) "// &
-                         "from the host, off makes it read it on the device; the energy does not depend on it (auto)")
+                         "from the host, off makes it read it on the device; the energy does not depend on it (auto); "// &
+                         "a closed-shell option: an open shell refuses on")
    call r%cli%add_option("cc-vv-shared", "whether --riccsd keeps ONE host copy of the streamed (vv|P) per node, in an MPI "// &
                          "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
                          "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
-                         "energy does not depend on it (auto)")
+                         "energy does not depend on it (auto); a closed-shell option: an open shell refuses on")
    call r%cli%add_option("cc-gather", "whether a --riccsd solve over several ranks that took the slab route gathers its "// &
                          "converged t2 onto the ranks: auto (when the memory of every node holds it) or off (the solve ends "// &
-                         "slabs-only: only the vblock (T) reads the amplitudes); the energy does not depend on it (auto)")
+                         "slabs-only: only the vblock (T) reads the amplitudes); the energy does not depend on it (auto); "// &
+                         "closed-shell only (an open shell runs on one rank)")
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
@@ -262,15 +265,21 @@ program trc_main
                          "occupied orbitals: its device memory is set by those two widths, planned from the free device "// &
                          "memory, whatever the number of ranks; its units are dealt over ranks; with "// &
                          "TERCO_RCCSD_T_STORE=on it reads t2 from the node's amplitude store; for systems ijk does not "// &
-                         "hold; auto still picks ijk); the energy does not depend on it (auto)")
+                         "hold; auto still picks ijk); the energy does not depend on it (auto); an open shell takes auto (its "// &
+                         "GEMM routine, on the device in a GPU build and on the CPU otherwise) or reference (small "// &
+                         "systems) only")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
-                         "orbitals), defaults to 2 GiB and raises that to one triple; for vtile and vblock it is the "// &
+                         "orbitals), defaults to 2 GiB and raises that to one triple; an open shell's GEMM routine "// &
+                         "likewise, at about 16 v^3 bytes a triple (v the larger virtual count of the two spins"// &
+                         ": the two frames of a mixed-spin tile); "// &
+                         "for vtile and vblock it is the "// &
                          "whole plan (for vblock the tiles, slices and products of its widths), by default min(80% of the "// &
-                         "free device memory, free - 2 GiB), and never more than that; no effect on the "// &
-                         "reference routine")
+                         "free device memory, free - 2 GiB), and never more than that; "// &
+                         "a budget below one triple of the routine that runs is warned of before the iterations; "// &
+                         "no effect on the reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &

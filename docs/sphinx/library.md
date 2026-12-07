@@ -123,9 +123,10 @@ A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` 
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28
-(`TRC_ABI_MINOR`); the Fortran facade `trc_api` does not carry them. They run on
-the converged restricted Hartree-Fock reference in the handle, with the auxiliary
-basis of `trc_set_aux_json` (the one RI-MP2 reads). Eight entry points, documented in
+(`TRC_ABI_MINOR`), open-shell since 1.40; the Fortran facade `trc_api` does not carry them. They run on
+the converged Hartree-Fock reference in the handle, with the auxiliary
+basis of `trc_set_aux_json` (the one RI-MP2 reads): a restricted one through the closed-shell solver, an
+unrestricted one (UHF, open-shell or not) through the open-shell solver, on one rank. The entry points, documented in
 `include/terco.h` (and in {doc}`api`):
 
 | Call | What it does |
@@ -133,11 +134,13 @@ basis of `trc_set_aux_json` (the one RI-MP2 reads). Eight entry points, document
 | `trc_set_rccsd(h, triples, nfrozen, aux_block)` | `triples` 1 asks for (T); `nfrozen` frozen core orbitals, -1 counts the core by element; `aux_block` auxiliary functions per three-index block (0: all at once; the energy does not depend on it) |
 | `trc_set_rccsd_convergence(h, conv_energy, conv_amplitude, max_iterations, diis_size)` | the stopping rule; each 0 keeps the default (1e-8, 1e-6, 100, 8); both thresholds must hold |
 | `trc_set_rccsd_algorithm(h, ladder, triples_routine, triples_budget_mib)` | the ladder form, the (T) routine and the memory of its working tile; none changes the energy |
-| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.41) |
+| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.42; a closed-shell option, an unrestricted reference runs on one rank) |
 | `trc_run_rccsd(h)` | the CCSD and, if asked, the (T) |
 | `trc_rccsd_energy(h, ...)` | `e_mp2`, `e_ccsd`, `e_t`, the T1 diagnostic, the iteration count, `converged` and `has_triples`, all energies being correlation energies |
 | `trc_rccsd_energy_parts(h, e_singles, e_doubles)` | `e_ccsd` as its two parts: what `t2` alone gives, and the `t1 t1` part (ABI 1.29) |
-| `trc_rccsd_dimensions(h, ...)` | the frozen, active occupied, virtual and auxiliary counts of the last run |
+| `trc_rccsd_dimensions(h, ...)` | the frozen, active occupied, virtual and auxiliary counts of the last run (the alpha ones for an open shell) |
+| `trc_rccsd_spin_energies(h, open_shell, ...)` | whether the run was open-shell, the RI-MP2 parts aa, bb, ab and the (T) spin cases aaa, bbb, aab, abb (zeros for a closed shell; ABI 1.40) |
+| `trc_rccsd_spin_dimensions(h, ...)` | the active occupied and virtual counts of each spin (ABI 1.40) |
 
 ```c
 double e_mp2, e_ccsd, e_t, t1_diag, e_total;
@@ -161,6 +164,13 @@ total energy, not the SCF energy; RI-MP2 and RI-CCSD share it, and the later run
 wins (a successful `trc_run_rccsd` drops a stored RI-MP2 result and the reverse). A
 refused run leaves the other method's result alone and drops its own method's
 earlier one.
+
+An unrestricted reference runs on one rank, with the ladder form 0 (auto) and
+the (T) routine 0 (auto) or 1 (reference); it is refused with
+`TRC_ERR_UNSUPPORTED`, before any work, for more than one rank, an assembled or
+direct ladder (1, 2), a (T) routine of 2 to 5 (tiled, ijk, vtile, vblock) and
+`trc_set_rccsd_vv_stream` or `trc_set_rccsd_vv_shared` on (1). Those routines and
+options belong to the closed-shell solver.
 
 On a handle with `trc_set_df`, `trc_run_rccsd` releases the SCF's density fit before
 the solve, converged or not: the solver fits its own integrals, and the amplitudes

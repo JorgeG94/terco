@@ -35,10 +35,10 @@ module check_cli_rccsd_suite
    !!   - --riccsd --grad: the summary's and the JSON's gradient against pyscf's DF-RCCSD one (water distorted to C1,
    !!     cc-pVDZ, frozen core 1: test/pyscf_refs/ccsd_grad_water_ccpvdz_fc1.ref), by flags and by a TOML file's
    !!     [driver] gradient; a CCSD that does not converge writes no gradient and says so;
-   !!   - each refusal: --rimp2, a functional, --uhf, --hessian, --opt, --grad with --riccsd-t, --pcm, --df or
+   !!   - each refusal: --rimp2, a functional, --hessian, --opt, --grad with --riccsd-t, --pcm, --df or
    !!     --restart, an ECP (with --grad too), the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
-   !!     reason on the error stream.
+   !!     reason on the error stream. (--uhf and an odd electron count run the open-shell RI-CCSD: check_cli_uccsd.)
    !!
    !! Arguments: the terco executable and a scratch directory. A build whose density-fitting ceilings are below
    !! the cc-pVDZ / cc-pVDZ-RIFIT shells prints SKIP. A test-drive suite.
@@ -870,8 +870,6 @@ contains
       call setup()
       call refused(error, COMMON//' --riccsd --rimp2', 'r_rimp2', "cannot be combined")
       call refused(error, COMMON//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
-      call refused(error, COMMON//' --riccsd-t --uhf 2', 'r_uhf', "--uhf 2 asks for unpaired electrons")
-      call refused(error, COMMON//' --riccsd-t -c 1', 'r_charge', "check --charge")
       call refused(error, COMMON//' --riccsd --hessian', 'r_hessian', "cannot be combined with --hessian or --opt")
       call refused(error, COMMON//' --riccsd --opt', 'r_opt', "cannot be combined with --hessian or --opt")
       call refused(error, COMMON//' --riccsd-t --grad', 'r_grad_t', "RI-CCSD(T) has no analytic gradient")

@@ -97,6 +97,11 @@ module trc_rccsd_ints
    !!
    !! RANKS. `build` makes no MPI call: every rank of a multi-rank run builds the whole of it from its own orbitals
    !! (replicated), see trc_rccsd_driver.
+   !!
+   !! SHARED PIPELINE. The fitted factors come from `rccsd_ints_fit`, which takes the active orbitals of one or of two
+   !! spins side by side: the unrestricted integrals (trc_uccsd_ints) call the same routine with both spins, so the
+   !! metric, its factor and every (mu nu|P) block are made once and transformed once per spin. `rccsd_ints_active_cart`,
+   !! `rccsd_ints_fit_peak_bytes` and the piece timers are shared the same way.
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
@@ -132,6 +137,8 @@ module trc_rccsd_ints
    public :: trc_rccsd_ints_t, trc_rccsd_ints_options_t, rccsd_ints_keep_rows, rccsd_ints_drop_rows
    public :: rccsd_ints_peak_bytes, rccsd_ints_ledger_peak, rccsd_ints_cols, rccsd_ints_ooov_cols
    public :: HOST_MARGIN_BYTES
+   public :: rccsd_ints_fit, rccsd_ints_active_cart, rccsd_ints_fit_peak_bytes, rccsd_ints_piece_on, rccsd_ints_piece_off
+   public :: rccsd_ints_next_stamp
 
    type :: vv_block_t
       !! One block of auxiliary functions of the streamed build: plain sizes
@@ -521,30 +528,132 @@ contains
       end if
    end function rccsd_ints_peak_bytes
 
-   subroutine piece_on(la, k, tc)
-      !! Opens piece `k` of the build: once the device is idle the clock starts and the NVTX range opens, as a step
-      !! table's `step_on` does (the build cannot take the driver's table: it already has eight arguments)
+   function rccsd_ints_fit_peak_bytes(b, aux, nblk, nact, fixed, factors, blocks) result(peak)
+      !! Device bytes the largest stage of a build holds at once: `fixed` (bytes held throughout: the orbital
+      !! energies) and the active orbitals (cact, and csph while a spherical set is folded), then with the fitted
+      !! factors (`factors` bytes) the metric (jm, and jmc and the fold's intermediate while the Cartesian one is
+      !! transformed), then jm with the batch of 3c integrals and their half transform (and the Cartesian batch when
+      !! the auxiliary basis is spherical) for the largest block of auxiliary shells `rccsd_ints_fit` takes, then the
+      !! factors with the dense rank-four blocks (`blocks` bytes). `nact` counts the active orbitals of every spin
+      !! the build transforms (they sit side by side in cact and in the half transform).
+      type(trc_basis_t), intent(in) :: b, aux
+      integer, intent(in) :: nblk, nact
+      integer(int64), intent(in) :: fixed, factors, blocks
+      integer(int64) :: peak
+
+      integer :: s0, s1, p0, np, p0c, npc, npmax, npcmax
+      integer(int64) :: cact, nao8, nact8, naux8, naux_c8, stage_start, stage_metric, stage_3c, stage_blocks
+
+      nao8 = b%nao
+      nact8 = nact
+      naux_c8 = aux%nao
+      naux8 = merge(aux%nao_sph, aux%nao, aux%spherical)
+      ! the block sizes the loop of `rccsd_ints_fit` will take
+      npmax = 0
+      npcmax = 0
+      s0 = 1
+      do while (s0 <= aux%nshell)
+         call rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
+         npmax = max(npmax, np)
+         npcmax = max(npcmax, npc)
+         s0 = s1 + 1
+      end do
+      ! the orbital energies and the fitted factors stay; cact (the active orbitals in the Cartesian space) lives
+      ! until the solves
+      cact = 8_int64*nao8*nact8
+      stage_start = fixed + cact
+      if (b%spherical) stage_start = stage_start + 8_int64*b%nao_sph*nact8  ! csph, while cact is made
+      stage_metric = fixed + cact + factors + 8_int64*naux8*naux8
+      ! jmc, and the column-folded intermediate `sph_metric_cart_to_sph` maps while jm and jmc are both mapped
+      if (aux%spherical) stage_metric = stage_metric + 8_int64*naux_c8*naux_c8 + 8_int64*naux_c8*naux8
+      stage_3c = fixed + cact + factors + 8_int64*naux8*naux8 + 8_int64*(nao8*nao8*npmax + nact8*nao8*npmax)
+      if (aux%spherical) stage_3c = stage_3c + 8_int64*nao8*nao8*npcmax
+      stage_blocks = fixed + factors + blocks
+      peak = max(stage_start, stage_metric, stage_3c, stage_blocks)
+   end function rccsd_ints_fit_peak_bytes
+
+   subroutine rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
+      !! The block of auxiliary shells that starts at shell `s0`: shells s0..s1 hold at most `nblk` Cartesian
+      !! functions (and at least one shell); it starts at function `p0` of the (spherical, when the basis is) fitted
+      !! index and holds `np` of them, `p0c` and `npc` in the Cartesian count
+      type(trc_basis_t), intent(in) :: aux
+      integer, intent(in) :: nblk, s0
+      integer, intent(out) :: s1, p0, np, p0c, npc
+
+      integer :: ish
+
+      s1 = s0
+      do ish = s0 + 1, aux%nshell
+         if (aux%sh_ao(ish) + ncart(aux%sh_l(ish)) - aux%sh_ao(s0) > nblk) exit
+         s1 = ish
+      end do
+      p0c = aux%sh_ao(s0)
+      npc = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - p0c
+      if (aux%spherical) then
+         p0 = aux%sh_ao_sph(s0)
+         np = sum(2*aux%sh_l(s0:s1) + 1)
+      else
+         p0 = p0c
+         np = npc
+      end if
+   end subroutine rccsd_ints_next_block
+
+   function rccsd_ints_next_stamp() result(stamp)
+      !! A new build stamp, shared by the restricted and the unrestricted integrals so that no two builds of either
+      !! carry the same one
+      integer :: stamp
+      build_counter = build_counter + 1
+      stamp = build_counter
+   end function rccsd_ints_next_stamp
+
+   subroutine rccsd_ints_piece_on(la, tag, k, tc)
+      !! Opens piece `k` of a build: once the device is idle the clock starts and the NVTX range "<tag>: <row name>"
+      !! opens, as a step table's `step_on` does (a build cannot take the driver's table)
       type(trc_linalg_t), intent(in) :: la
+      character(len=*), intent(in) :: tag
       integer, intent(in) :: k
       type(timer_type), intent(out) :: tc
 
       call la%sync()
       call tc%start()
-      call profiler_start("rccsd: "//trim(adjustl(RCCSD_STEP_NAME(k))), nvtx_only=.true.)
+      call profiler_start(tag//": "//trim(adjustl(RCCSD_STEP_NAME(k))), nvtx_only=.true.)
+   end subroutine rccsd_ints_piece_on
+
+   subroutine rccsd_ints_piece_off(seconds, flops, la, tag, k, tc, f)
+      !! Closes piece `k` after the same sync and adds its time and the flops `f` it executed to `seconds(k)` and
+      !! `flops(k)` (a build's own per-piece arrays)
+      real(dp), intent(inout) :: seconds(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS)
+      integer(int64), intent(inout) :: flops(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS)
+      type(trc_linalg_t), intent(in) :: la
+      character(len=*), intent(in) :: tag
+      integer, intent(in) :: k
+      type(timer_type), intent(in) :: tc
+      integer(int64), intent(in) :: f
+
+      call la%sync()
+      seconds(k) = seconds(k) + tc%get_elapsed_time()
+      flops(k) = flops(k) + f
+      call profiler_stop(tag//": "//trim(adjustl(RCCSD_STEP_NAME(k))))
+   end subroutine rccsd_ints_piece_off
+
+   subroutine piece_on(la, k, tc)
+      !! `rccsd_ints_piece_on` with the closed-shell tag, for the pieces of `build`
+      type(trc_linalg_t), intent(in) :: la
+      integer, intent(in) :: k
+      type(timer_type), intent(out) :: tc
+
+      call rccsd_ints_piece_on(la, "rccsd", k, tc)
    end subroutine piece_on
 
    subroutine piece_off(ints, la, k, tc, flops)
-      !! Closes piece `k` after the same sync and adds its time and the flops it executed to `ints`
+      !! `rccsd_ints_piece_off` into the type's own per-piece arrays, with the closed-shell tag
       class(trc_rccsd_ints_t), intent(inout) :: ints
       type(trc_linalg_t), intent(in) :: la
       integer, intent(in) :: k
       type(timer_type), intent(in) :: tc
       integer(int64), intent(in) :: flops
 
-      call la%sync()
-      ints%seconds(k) = ints%seconds(k) + tc%get_elapsed_time()
-      ints%flops(k) = ints%flops(k) + flops
-      call profiler_stop("rccsd: "//trim(adjustl(RCCSD_STEP_NAME(k))))
+      call rccsd_ints_piece_off(ints%seconds, ints%flops, la, "rccsd", k, tc, flops)
    end subroutine piece_off
 
    subroutine rccsd_ints_check(b, aux, cmo, eps, opts, error)
@@ -779,9 +888,9 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rccsd_ints_options_t), intent(in) :: opts
 
-      integer :: nalpha, nfrozen, nao, nmo, no, nv, nact, naux, naux_c, nblk, s0, s1, ish, p0, np, p0c, npc
+      integer :: nalpha, nfrozen, nao, nmo, no, nv, nact, naux, naux_c, nblk, s0, s1, p0, np, p0c, npc
       real(dp), allocatable :: jm(:, :), jmc(:, :), tens(:, :, :), tcart3(:, :, :), half(:, :, :)
-      real(dp), allocatable :: csph(:, :), cact(:, :)
+      real(dp), allocatable :: cact(:, :)
       type(trc_basis_t) :: aux_subset
       type(trc_gemm_batch_t) :: shape
       type(timer_type) :: tc
@@ -863,20 +972,9 @@ contains
       ! Active orbitals in the Cartesian AO space the 3c kernels work in,
       ! occupied then virtual: columns 1:no and no+1:nact.
       allocate (cact(nao, nact))
-      if (b%spherical) then
-         allocate (csph(nmo, nact))
-         csph = cmo(:, nfrozen + 1:nmo)
-         !$acc enter data copyin(csph) create(cact)
-         call ledger_add(8_int64*nao*nact + 8_int64*nmo*nact)
-         call sph_mo_to_cart(b, nact, csph, cact)
-         !$acc exit data delete(csph)
-         deallocate (csph)
-         call ledger_add(-8_int64*nmo*nact)
-      else
-         cact = cmo(:, nfrozen + 1:nmo)
-         !$acc enter data copyin(cact)
-         call ledger_add(8_int64*nao*nact)
-      end if
+      call rccsd_ints_active_cart(b, nact, cmo(:, nfrozen + 1:nmo), cact)
+      call ledger_add(8_int64*nao*nact)
+      if (b%spherical) call ledger_transient(8_int64*nmo*nact)  ! csph, alive only inside the fold
 
       allocate (ints%b_oo(no*no, naux), ints%b_ov(no*nv, naux))
       ! Touch the host mirror before the closing `update self` writes it (why: at the rank-four blocks).
@@ -936,22 +1034,9 @@ contains
       s0 = 1
       ipair = 0
       do while (s0 <= aux%nshell)
-         s1 = s0
-         do ish = s0 + 1, aux%nshell
-            if (aux%sh_ao(ish) + ncart(aux%sh_l(ish)) - aux%sh_ao(s0) > nblk) exit
-            s1 = ish
-         end do
-         p0c = aux%sh_ao(s0)
-         npc = aux%sh_ao(s1) + ncart(aux%sh_l(s1)) - p0c
+         call rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
          call aux%subset(s0, s1, aux_subset)
          call aux_subset%to_device()
-         if (aux%spherical) then
-            p0 = aux%sh_ao_sph(s0)
-            np = aux_subset%nao_sph
-         else
-            p0 = p0c
-            np = npc
-         end if
          allocate (tens(nao, nao, np), half(nact, nao, np))
          !$acc enter data create(tens, half)
          call ledger_add(8_int64*nao*nao*np + 8_int64*nact*nao*np)
@@ -1118,8 +1203,7 @@ contains
          !$acc update self(ints%b_vv)
       end if
       ints%oo_mapped = .true.
-      build_counter = build_counter + 1
-      ints%stamp = build_counter
+      ints%stamp = rccsd_ints_next_stamp()
       ! A streamed build leaves b_vv on the host only: the driver maps it (`map_vv`) for the runs whose iterations read it
       ! whole and leaves it off the device where they do not; `vv_why` is what a device reader that finds it so says.
       if (shared) then
@@ -1564,6 +1648,164 @@ contains
          end if
       end do
    end subroutine stage_vv_block
+
+   subroutine rccsd_ints_active_cart(b, nact, cin, cact)
+      !! The active orbitals `cin` (nmo, nact; the spherical count for a spherical basis) in the Cartesian AO space
+      !! the 3c kernels work in. `cact` (allocated by the caller) comes back MAPPED on the device and written there
+      !! (and on the host for a Cartesian basis); the caller deletes it (`exit data delete(cact)`) when done.
+      type(trc_basis_t), intent(in) :: b
+      integer, intent(in) :: nact
+      real(dp), intent(in) :: cin(merge(b%nao_sph, b%nao, b%spherical), nact)
+      real(dp), intent(inout) :: cact(b%nao, nact)
+
+      real(dp), allocatable :: csph(:, :)
+
+      if (b%spherical) then
+         allocate (csph(b%nao_sph, nact))
+         csph = cin
+         !$acc enter data copyin(csph) create(cact)
+         call sph_mo_to_cart(b, nact, csph, cact)
+         !$acc exit data delete(csph)
+         deallocate (csph)
+      else
+         cact = cin
+         !$acc enter data copyin(cact)
+      end if
+   end subroutine rccsd_ints_active_cart
+
+   ! TODO(JORGE): fix: 20 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
+   subroutine rccsd_ints_fit(b, aux, pl, la, nblk, nact, cact, tag, seconds, flops, no1, nv1, b_oo1, b_ov1, b_vv1, &
+                          no2, nv2, b_oo2, b_ov2, b_vv2)
+      !! The fitted factors B = X L^-T of one spin (`no1`, `nv1` into `b_oo1`, `b_ov1`, `b_vv1`) or of two (the second
+      !! into `b_oo2`, ...), every one (pq, P) with the first orbital fastest and P over the whole (spherical, when
+      !! the basis is) auxiliary set.
+      !!
+      !! `cact` (nao Cartesian, nact) holds each spin's active orbitals, occupied then virtual, the first spin in
+      !! columns 1:no1+nv1 and the second after them; it and the factor arrays are mapped by the caller and the
+      !! factors come back on the DEVICE only. The metric and its Cholesky factor are made once (`la%init` sized to
+      !! them here), every block of (mu nu|P) once, and one half transform per block covers every spin's columns:
+      !! half(p, nu, P) = sum_mu C(mu, p) (mu nu|P); the three blocks of each spin then come out of it by a strided
+      !! batch of GEMMs each. Every array this routine maps it also deletes.
+      type(trc_basis_t), intent(in) :: b, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: nblk, nact
+      real(dp), intent(in) :: cact(b%nao, nact)
+      character(len=*), intent(in) :: tag  !! the NVTX range prefix of the pieces
+      real(dp), intent(inout) :: seconds(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS)
+      integer(int64), intent(inout) :: flops(RCCSD_ST_METRIC:RCCSD_ST_BLOCKS)
+      integer, intent(in) :: no1, nv1
+      real(dp), intent(inout) :: b_oo1(*), b_ov1(*), b_vv1(*)
+      integer, intent(in), optional :: no2, nv2
+      real(dp), intent(inout), optional :: b_oo2(*), b_ov2(*), b_vv2(*)
+
+      integer :: nao, naux, naux_c, s0, s1, p0, np, p0c, npc, nspin
+      integer(int64) :: f
+      real(dp), allocatable :: jm(:, :), jmc(:, :), tens(:, :, :), tcart3(:, :, :), half(:, :, :)
+      type(trc_basis_t) :: aux_subset
+      type(timer_type) :: tc
+
+      nao = b%nao
+      naux_c = aux%nao
+      naux = merge(aux%nao_sph, aux%nao, aux%spherical)
+      nspin = 1
+      if (present(no2)) nspin = 2
+
+      ! The metric and its Cholesky factor, L in the lower triangle.
+      call la%init(naux)
+      call rccsd_ints_piece_on(la, tag, RCCSD_ST_METRIC, tc)
+      allocate (jm(naux, naux))
+      !$acc enter data create(jm)
+      if (aux%spherical) then
+         allocate (jmc(naux_c, naux_c))
+         !$acc enter data create(jmc)
+         call trc_df_2c(aux, jmc)
+         call sph_metric_cart_to_sph(aux, la, jmc, jm)
+         !$acc exit data delete(jmc)
+         deallocate (jmc)
+      else
+         call trc_df_2c(aux, jm)
+      end if
+      call rccsd_ints_piece_off(seconds, flops, la, tag, RCCSD_ST_METRIC, tc, 0_int64)
+      call rccsd_ints_piece_on(la, tag, RCCSD_ST_CHOLESKY, tc)
+      call la%potrf(naux, jm, naux)
+      call rccsd_ints_piece_off(seconds, flops, la, tag, RCCSD_ST_CHOLESKY, tc, rccsd_steps_potrf_flops(naux))
+
+      ! X(pq, P) = sum_mu,nu C(mu,p) (mu nu|P) C(nu,q) for the three blocks of each spin,
+      ! a block of auxiliary shells at a time.
+      s0 = 1
+      do while (s0 <= aux%nshell)
+         call rccsd_ints_next_block(aux, nblk, s0, s1, p0, np, p0c, npc)
+         call aux%subset(s0, s1, aux_subset)
+         call aux_subset%to_device()
+         allocate (tens(nao, nao, np), half(nact, nao, np))
+         !$acc enter data create(tens, half)
+         call rccsd_ints_piece_on(la, tag, RCCSD_ST_3C, tc)
+         if (aux%spherical) then
+            allocate (tcart3(nao, nao, npc))
+            !$acc enter data create(tcart3)
+            call trc_df_3c(b, pl, aux_subset, tcart3)
+            call sph_aux3c_to_sph(aux_subset, nao, tcart3, tens, la)
+            !$acc exit data delete(tcart3)
+            deallocate (tcart3)
+         else
+            call trc_df_3c(b, pl, aux_subset, tens)
+         end if
+         call rccsd_ints_piece_off(seconds, flops, la, tag, RCCSD_ST_3C, tc, 0_int64)
+         call rccsd_ints_piece_on(la, tag, RCCSD_ST_HALF, tc)
+         ! half(p, nu, P) = sum_mu C(mu, p) (mu nu|P), all active p of every spin at once
+         call la%gemm("T", "N", nact, nao*np, nao, 1.0_dp, cact, nao, tens, nao, 0.0_dp, half, nact)
+         f = rccsd_steps_gemm_flops(nact, nao*np, nao)
+         call spin_factors(0, no1, nv1, b_oo1, b_ov1, b_vv1)
+         if (nspin == 2) call spin_factors(no1 + nv1, no2, nv2, b_oo2, b_ov2, b_vv2)
+         call rccsd_ints_piece_off(seconds, flops, la, tag, RCCSD_ST_HALF, tc, f)
+         !$acc exit data delete(tens, half)
+         deallocate (tens, half)
+         call aux_subset%release()
+         s0 = s1 + 1
+      end do
+
+      ! B = X L^-T: solve B L^T = X from the right.
+      call rccsd_ints_piece_on(la, tag, RCCSD_ST_TRSM, tc)
+      call la%trsm("R", "L", "T", no1*no1, naux, 1.0_dp, jm, naux, b_oo1, no1*no1)
+      call la%trsm("R", "L", "T", no1*nv1, naux, 1.0_dp, jm, naux, b_ov1, no1*nv1)
+      call la%trsm("R", "L", "T", nv1*nv1, naux, 1.0_dp, jm, naux, b_vv1, nv1*nv1)
+      f = rccsd_steps_trsm_flops(no1*no1, naux) + rccsd_steps_trsm_flops(no1*nv1, naux) + &
+          rccsd_steps_trsm_flops(nv1*nv1, naux)
+      if (nspin == 2) then
+         call la%trsm("R", "L", "T", no2*no2, naux, 1.0_dp, jm, naux, b_oo2, no2*no2)
+         call la%trsm("R", "L", "T", no2*nv2, naux, 1.0_dp, jm, naux, b_ov2, no2*nv2)
+         call la%trsm("R", "L", "T", nv2*nv2, naux, 1.0_dp, jm, naux, b_vv2, nv2*nv2)
+         f = f + rccsd_steps_trsm_flops(no2*no2, naux) + rccsd_steps_trsm_flops(no2*nv2, naux) + &
+             rccsd_steps_trsm_flops(nv2*nv2, naux)
+      end if
+      call rccsd_ints_piece_off(seconds, flops, la, tag, RCCSD_ST_TRSM, tc, f)
+      !$acc exit data delete(jm)
+      deallocate (jm)
+
+   contains
+
+      subroutine spin_factors(c0, no, nv, b_oo, b_ov, b_vv)
+         !! One strided batch over P per block for the spin whose columns of cact (and rows of half) start after
+         !! `c0`: out(p, q, P) = sum_nu half(c0 + p, nu, P) C(nu, c0 + q), into the columns p0:p0+np-1 of the factors
+         integer, intent(in) :: c0, no, nv
+         real(dp), intent(inout) :: b_oo(no*no, naux), b_ov(no*nv, naux), b_vv(nv*nv, naux)
+         type(trc_gemm_batch_t) :: shape
+
+         shape = trc_gemm_batch(no, no, nao, np, lda=nact, ldb=nao, ldc=no, &
+                                sa=int(nact, int64)*nao, sb=0_int64, sc=int(no, int64)*no)
+         call la%gemm_batched(shape, half(c0 + 1, 1, 1), cact(1, c0 + 1), b_oo(1, p0))
+         shape = trc_gemm_batch(no, nv, nao, np, lda=nact, ldb=nao, ldc=no, &
+                                sa=int(nact, int64)*nao, sb=0_int64, sc=int(no, int64)*nv)
+         call la%gemm_batched(shape, half(c0 + 1, 1, 1), cact(1, c0 + no + 1), b_ov(1, p0))
+         shape = trc_gemm_batch(nv, nv, nao, np, lda=nact, ldb=nao, ldc=nv, &
+                                sa=int(nact, int64)*nao, sb=0_int64, sc=int(nv, int64)*nv)
+         call la%gemm_batched(shape, half(c0 + no + 1, 1, 1), cact(1, c0 + no + 1), b_vv(1, p0))
+         f = f + rccsd_steps_gemm_flops(no, no, nao, np) + rccsd_steps_gemm_flops(no, nv, nao, np) + &
+             rccsd_steps_gemm_flops(nv, nv, nao, np)
+      end subroutine spin_factors
+
+   end subroutine rccsd_ints_fit
 
    subroutine rccsd_ints_fill_ovvv(ints, ovvv, la)
       !! Fills the caller's array with ovvv(i,a,b,c) = (ia|bc) = sum_P b_ov(ia,P) b_vv(bc,P), one GEMM
