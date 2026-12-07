@@ -139,6 +139,10 @@ module trc_run
       real(c_double) :: cc_t1_diagnostic = 0.0_c_double
       integer(c_int) :: cc_niter = 0
       integer(c_int) :: cc_nfrozen = 0, cc_nactive = 0, cc_nvirtual = 0, cc_naux = 0   !! the spaces the CCSD used
+      logical :: cc_open = .false.      !! the run took the open-shell (unrestricted) solver
+      integer(c_int) :: cc_nactive_spin(2) = 0, cc_nvirtual_spin(2) = 0   !! alpha, beta (open shell)
+      real(c_double) :: cc_e_mp2_spin(3) = 0.0_c_double   !! the RI-MP2 parts aa, bb, ab (open shell)
+      real(c_double) :: cc_e_t_spin(4) = 0.0_c_double     !! the (T) spin cases aaa, bbb, aab, abb (open shell)
       ! --tddft (trc_run_excited.F90): excitation energies, and with --grad/--opt the gradient of root `tddft_root`.
       ! A 0 convergence setting is the library's default.
       logical :: tddft = .false.

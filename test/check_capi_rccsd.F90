@@ -17,7 +17,7 @@ module check_capi_rccsd_suite
    !!   - every setter refuses its bad arguments with TRC_ERR_BADARG and a message, and a refusal leaves the earlier
    !!     settings alone (the run after it still reproduces pyscf);
    !!   - each request the method does not cover is refused with its status and message: no SCF, an SCF that did not
-   !!     converge, no auxiliary basis, an unrestricted reference, a Kohn-Sham one, an effective core potential,
+   !!     converge, no auxiliary basis, a Kohn-Sham reference, an effective core potential,
    !!     RI-MP2 already run, a non-aufbau (mom-held excited) reference, every occupied orbital frozen, an auxiliary basis above this build's ceiling. (Over several ranks
    !!     trc_run_rccsd is collective and needs an MPI build and a communicator: test/standalone/rccsd_mpi.F90 runs it.)
    !!   - a continuum solvent is NOT refused (as for RI-MP2), the energy is finite;
@@ -46,7 +46,7 @@ module check_capi_rccsd_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_convergence, trc_set_incremental, trc_set_rimp2, trc_set_rccsd, trc_set_lindep, &
                                trc_rccsd_dimensions, trc_rccsd_energy_parts, trc_set_rccsd_convergence, &
-                               trc_set_rccsd_algorithm, trc_set_method, trc_set_pcm, trc_set_unrestricted, &
+                               trc_set_rccsd_algorithm, trc_set_method, trc_set_pcm, &
                                trc_set_symmetry, trc_set_force_cartesian, trc_set_scf_stabilise, trc_set_guess, trc_nao, trc_mo_coefficients, &
                                trc_run_scf, trc_run_rimp2, trc_run_rccsd, trc_rccsd_energy, trc_run_gradient, &
                                trc_energy, trc_message, TRC_OK, TRC_ERR_NULL, TRC_ERR_BADARG, TRC_ERR_UNSUPPORTED, &
@@ -86,7 +86,7 @@ contains
                   new_unittest("triples off: no (T), trc_energy is the CCSD total", test_no_triples), &
                   new_unittest("the setters refuse bad arguments and keep the old settings", test_setters), &
                   new_unittest("no SCF, an unconverged SCF and no auxiliary basis are refused", test_state_refusals), &
-                  new_unittest("unrestricted, open-shell, Kohn-Sham and ECP references are refused", test_reference_refusals), &
+                  new_unittest("Kohn-Sham and ECP references are refused", test_reference_refusals), &
                   new_unittest("a mom-held non-aufbau reference is refused, the ground state of it runs", &
                                test_aufbau_refusal), &
                   new_unittest("every occupied orbital frozen, and an auxiliary basis above the ceiling, are refused", &
@@ -499,22 +499,8 @@ contains
       if (.not. ok) then
          return
       end if
-      ! an unrestricted reference (closed-shell water forced to UHF), and a genuine open shell
-      call make_handle(h, WATER, "6-31g", "cc-pvdz-rifit", 0, 1, rc)
-      rc = trc_set_unrestricted(h, 1_c_int)
-      rc = trc_run_scf(h)
-      call check(error, rc == TRC_OK, "the UHF water SCF failed")
-      if (allocated(error)) return
-      call expect(error, "UHF reference", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "closed-shell only")
-      rc = trc_destroy(h)
-      if (allocated(error)) return
-      call make_handle(h, "oh.xyz", "6-31g", "cc-pvdz-rifit", 0, 2, rc)
-      rc = trc_run_scf(h)
-      call check(error, rc == TRC_OK, "the OH SCF failed")
-      if (allocated(error)) return
-      call expect(error, "open shell", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "closed-shell only")
-      rc = trc_destroy(h)
-      if (allocated(error)) return
+      ! An unrestricted reference, open-shell or not, is no longer refused: it runs the open-shell solver
+      ! (ABI 1.40), which check_capi_uccsd checks.
       ! a Kohn-Sham reference
       call make_handle(h, WATER, "6-31g", "cc-pvdz-rifit", 0, 1, rc)
       rc = trc_set_method(h, "pbe"//c_null_char, 1_c_int)

@@ -80,6 +80,12 @@ target_compile_definitions(terco_rccsd_ref_energies PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(terco_rccsd_ref_energies PUBLIC ${main_lib} terco_pyscf_ref_io)
 set_target_properties(terco_rccsd_ref_energies PROPERTIES Fortran_MODULE_DIRECTORY
                                                          ${CMAKE_BINARY_DIR}/modules)
+# ... and of the open-shell ones (uccsd_ints_*.ref), with the radicals' CODATA geometry reader.
+add_library(terco_uccsd_ref_energies STATIC uccsd_ref_energies.F90)
+target_compile_definitions(terco_uccsd_ref_energies PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(terco_uccsd_ref_energies PUBLIC ${main_lib} terco_pyscf_ref_io)
+set_target_properties(terco_uccsd_ref_energies PROPERTIES Fortran_MODULE_DIRECTORY
+                                                         ${CMAKE_BINARY_DIR}/modules)
 
 #
 # The library's definitions are PRIVATE -- TRC_FOCK6 is an

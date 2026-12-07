@@ -23,4 +23,13 @@ target_sources(
           trc_rccsd_triples_dev.F90   # RI-CCSD(T): the (T) correction on the device, tiled gemms and one energy kernel
           trc_rccsd_triples_ijk.F90   # RI-CCSD(T): the (T) correction on the device, driven by occupied triples
           trc_rccsd_triples.F90       # RI-CCSD(T): the (T) correction, host reference (Rendell-Lee-Komornicki)
+          trc_uccsd_ints.F90          # open-shell RI-CCSD(T): the fitted MO integral blocks of a UHF reference, per spin and mixed
+          trc_uccsd_inter.F90         # open-shell RI-CCSD(T): the amplitudes, the MP2 guess and the energy functional
+          trc_uccsd_dress.F90         # open-shell RI-CCSD(T): the T1-dressed factors and Fock matrix, the T1 equation
+          trc_uccsd_ladder.F90        # open-shell RI-CCSD(T): the three particle-particle ladders, chunked, b_vv dressed per chunk
+          trc_uccsd_update.F90        # open-shell RI-CCSD(T): the amplitude update (rings, Wo, Fbar terms, denominators)
+          trc_uccsd_diis.F90          # open-shell RI-CCSD(T): amplitude DIIS (same-spin doubles packed) and the step measure
+          trc_uccsd_driver.F90        # open-shell RI-CCSD(T): the iteration driver, convergence, result and handle
+          trc_uccsd_triples_dev.F90   # open-shell RI-CCSD(T): the (T) correction on the device, four spin cases
+          trc_uccsd_triples.F90       # open-shell RI-CCSD(T): the (T) entry point and its host reference (uccsd_t_slow)
 )

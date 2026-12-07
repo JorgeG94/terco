@@ -314,8 +314,14 @@ correction"` and `"ri-ccsd triples total energy"`; `"total energy"` stays the
 SCF energy); a (T) that failed after a converged RI-CCSD adds `"ri-ccsd triples error"`
 with the library's message, in place of the two (T) keys, and the run exits 1, so the file has `"status": "error"` and
 an `"error"` object (code `triples_failed`, stage `ccsd`) next to the RI-CCSD energies; an RI-CCSD that did not converge has `"ri-ccsd converged": false`
-and no totals; the SUMMARY rows show the same quantities under shorter labels that fit the
-block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...);
+and no totals; an open shell (UHF reference) also has `"ri-ccsd unrestricted": true`, the spaces of each spin
+(`"ri-ccsd active occupied alpha"`/`"beta"`, `"ri-ccsd virtual orbitals alpha"`/`"beta"`; the keys without a
+spin are the alpha ones), the RI-MP2 parts `"ri-mp2 alpha-alpha energy"`, `"ri-mp2 beta-beta energy"`,
+`"ri-mp2 alpha-beta energy"` and, with (T), its spin cases `"ri-ccsd triples aaa"`, `"bbb"`, `"aab"`, `"abb"`;
+the SUMMARY rows show the same quantities under shorter labels that fit the
+block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...; for an open shell
+`ri-ccsd active occ. a`/`b`, `ri-ccsd virtuals a`/`b`, `ri-mp2 opposite spin`, `ri-mp2 same spin` and
+`ri-ccsd (t) aaa` ... `abb`);
 `--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none), and with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
 whose default is decided from the system (the charge, the guess, ...)
 appear in `"input"` only when the run was given one explicitly.
