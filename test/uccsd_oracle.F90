@@ -203,7 +203,7 @@ contains
 
       real(dp), allocatable :: tau(:, :, :, :), taut(:, :, :, :), fae(:, :), fmi(:, :), fme(:, :)
       real(dp), allocatable :: wmnij(:, :, :, :), wabef(:, :, :, :), wmbej(:, :, :, :), oovv(:, :, :, :)
-      real(dp), allocatable :: x2(:, :, :, :), vvvv(:, :, :, :)
+      real(dp), allocatable :: x2(:, :, :, :), vvvv(:, :, :, :), tau2(:, :), oovv2(:, :)
       real(dp) :: s, d
       integer :: i, j, a, b, m, n, e, f, o
 
@@ -292,11 +292,20 @@ contains
             end do
          end do
       end do
-      ! W_abef = <ab||ef> - P(ab) t(m,b) <am||ef> + 1/4 tau(mn,ab) <mn||ef>, the last as one matmul
-      allocate (vvvv(nv, nv, nv, nv), wabef(nv, nv, nv, nv))
+      ! W_abef = <ab||ef> - P(ab) t(m,b) <am||ef> + 1/4 tau(mn,ab) <mn||ef>, the last a column (e,f) at
+      ! a time over the flattened (m,n) index: ifx 2025.0 put the whole-array
+      ! matmul(transpose(reshape(tau)), reshape(oovv)) temporaries (nv**4) on the stack and segfaulted at
+      ! nh2's size, as build_g's did. tau2 is kept for the tau W_abef term of T2.
+      allocate (vvvv(nv, nv, nv, nv), wabef(nv, nv, nv, nv), tau2(no*no, nv*nv), oovv2(no*no, nv*nv))
       vvvv = g(o + 1:o + nv, o + 1:o + nv, o + 1:o + nv, o + 1:o + nv)
-      wabef = reshape(0.25_dp*matmul(transpose(reshape(tau, [no*no, nv*nv])), reshape(oovv, [no*no, nv*nv])), &
-                      [nv, nv, nv, nv])
+      tau2 = reshape(tau, [no*no, nv*nv])
+      oovv2 = reshape(oovv, [no*no, nv*nv])
+      do f = 1, nv
+         do e = 1, nv
+            wabef(:, :, e, f) = reshape(0.25_dp*matmul(oovv2(:, e + (f - 1)*nv), tau2), [nv, nv])
+         end do
+      end do
+      deallocate (oovv2)
       do f = 1, nv
          do e = 1, nv
             do b = 1, nv
@@ -374,9 +383,13 @@ contains
       end do
 
       ! T2: x2 holds the terms that P(ij) and/or P(ab) act on, assembled below
-      ! 1/2 tau(ij,ef) W_abef as one matmul
-      t2n = reshape(0.5_dp*matmul(reshape(tau, [no*no, nv*nv]), transpose(reshape(wabef, [nv*nv, nv*nv]))), &
-                    [no, no, nv, nv])
+      ! 1/2 tau(ij,ef) W_abef, a column (a,b) at a time (see W_abef above for why not one matmul)
+      do b = 1, nv
+         do a = 1, nv
+            t2n(:, :, a, b) = reshape(0.5_dp*matmul(tau2, reshape(wabef(a, b, :, :), [nv*nv])), [no, no])
+         end do
+      end do
+      deallocate (tau2)
       allocate (x2(no, no, nv, nv))
       do b = 1, nv
          do a = 1, nv
