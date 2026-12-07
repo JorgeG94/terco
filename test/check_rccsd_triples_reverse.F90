@@ -586,8 +586,8 @@ contains
 
    subroutine degenerate_random(error)
       !! no = 6, nv = 6 with the orbital energies of `split_energies`: the default threshold (four occupied and two
-      !! virtual pairs counted), a threshold of 0.3 (many pairs, the nearest orbitals), and a threshold of 0 (none) equal the
-      !! host reference with the same option, counts included. Within TOL_HOST
+      !! virtual pairs counted), a threshold of 0.3 (many pairs, the nearest orbitals) equal the host
+      !! reference with the same option, counts included, within TOL_HOST; a threshold of 0 (none) counts no pair
       type(error_type), allocatable, intent(out) :: error
 
       type(trc_rccsd_ints_t) :: ints
@@ -615,7 +615,9 @@ contains
          opts%direct_threshold = THRESHOLD(n)
          call host_reference(ints, amps, ref, hopts)
          call device_run(ints, amps, dev, opts)
-         worst = max(worst, compare(dev, ref))
+         ! a threshold of 0 divides by the exactly degenerate gaps and by 2e-7 ones: the densities are NaN or amplified
+         ! roundoff there, so only the counts are checked for it
+         if (n < 3) worst = max(worst, compare(dev, ref))
          if (n == 1) then
             counted_oo = dev%n_direct_oo
             counted_vv = dev%n_direct_vv
