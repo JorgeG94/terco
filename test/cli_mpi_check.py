@@ -314,6 +314,18 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             if not good:
                 print(p.stdout, p.stderr)
                 ok = False
+        # off with a (T) routine that reads the gathered amplitudes: refused at the command line, not after the RI-CCSD
+        for routine in ("ijk", "vtile"):
+            p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-gather", "off",
+                       "--cc-triples", routine, timeout=120)
+            text = p.stdout + p.stderr
+            good = (p.returncode not in (0, -999) and "which only the vblock (T) reads" in text
+                    and "E_corr(CCSD)" not in p.stdout and "TOTAL RI-CCSD" not in p.stdout)
+            print(f"cli_mpi_check: refusal (--cc-gather off --cc-triples {routine} at np 2)  rc = {p.returncode}  "
+                  f"{'ok' if good else 'NOT REFUSED AS EXPECTED'}")
+            if not good:
+                print(p.stdout, p.stderr)
+                ok = False
 
     # Refusals over ranks: non-zero exit, a reason, no hang.
     # each matched against a distinctive fragment of the refusal itself (src/cli/trc_run_cc.F90 for the first two,

@@ -473,7 +473,7 @@ By default (`--cc-triples auto`) a host (CPU) build uses the reference routine, 
 `--cc-gather off` makes a solve over several ranks that took the slab route end slabs-only (the converged t2 stays as the
 ranks' slabs, not gathered onto every rank; `--cc-triples auto` then picks vblock, the only routine that reads them) even
 where the whole arrays would fit, to exercise that ending at an affordable size, for example
-`mpiexec -np 2 terco water.xyz --riccsd-t --cc-gather off`. Rank 0 logs a line when it forces the ending. `auto` (the default)
+`mpiexec -np 2 terco water.xyz --riccsd-t --cc-gather off`. With `--cc-gather off` over several ranks an explicit `--cc-triples ijk` or `vtile` is refused at the command line (unless `--cc-diis 1`, where there is no slab route). Rank 0 logs a line when it forces the ending. `auto` (the default)
 keeps the memory verdict; there is no `on`, since a gather the verdict refused cannot be forced, and any other word refuses the
 run. With one rank it changes nothing; the energies do not depend on it.
 

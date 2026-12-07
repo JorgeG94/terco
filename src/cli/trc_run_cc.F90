@@ -56,9 +56,9 @@ contains
    end function ladder_code
 
    pure integer function vv_stream_code(word) result(code)
-      !! The `--cc-vv-stream` (and `--cc-vv-shared`) word as `trc_set_rccsd_vv_stream`'s mode (1 on, -1 off, 0 auto), -2 for
-      !! anything else, in
-      !! any case. Fixed-size local and an integer result, for the reason given at `ladder_code`.
+      !! The `--cc-vv-stream` (and `--cc-vv-shared`, `--cc-gather`) word as `trc_set_rccsd_vv_stream`'s mode (1 on, -1 off,
+      !! 0 auto), -2 for anything else, in any case; `--cc-gather` has no on, its caller refuses 1. Fixed-size local and
+      !! an integer result, for the reason given at `ladder_code`.
       character(len=*), intent(in) :: word
       character(len=16) :: low
       integer :: i, c
@@ -225,6 +225,14 @@ contains
             call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &
                          " ranks the (T) is shared by ijk, vtile and vblock (auto picks ijk)")
          end if
+      end if
+      ! --cc-gather off leaves the converged amplitudes as the ranks' slabs, which only the vblock (T) reads: an explicit
+      ! ijk or vtile would be refused after the whole RI-CCSD, so it is refused here. With --cc-diis 1 there is no slab
+      ! route and off changes nothing
+      if (r%nranks > 1 .and. r%cc_gather == -1 .and. r%cc_triples .and. r%cc_diis /= 1 .and. &
+          (r%cc_triples_routine == 3 .or. r%cc_triples_routine == 4)) then
+         call run_die(r, N_GATHER//" off leaves the amplitudes as the ranks' slabs, which only the vblock (T) reads: use "// &
+                      N_TRIPLES//" vblock or auto")
       end if
       if (r%cli%is_set("cc-triples-budget")) then
          if (.not. r%cc_triples) call run_die(r, N_BUDGET//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")

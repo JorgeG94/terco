@@ -2446,15 +2446,16 @@ contains
 
       ! 2r. the gather mode is 0 (auto) or -1 (off): any other value (there is no "on") on ONE rank (the last, then rank 0) is
       ! refused before any work, on every rank, with the reason of the rank that held it
-      do k = 1, 2
+      do k = 1, 3
          failing = merge(nranks - 1, 0, k == 1)
          call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
-         if (rank == failing) opts%gather = k
+         ! 1 and 2, then -2: a negative value that is not -1 must not be taken for off
+         if (rank == failing) opts%gather = merge(k, -2, k < 3)
          call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
          good = state%result%refused .and. .not. state%result%converged .and. state%ints%stamp == 0 .and. &
                 .not. allocated(state%amps%t1)
          good = all_ranks(comm, good) .and. has_text(comm, state%result%message, "opts%gather must be 0 (auto) or -1 (off)")
-         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2r, gather mode ", k, &
+         if (rank == 0) print "(a,i0,a,l1)", "rccsd_mpi: fail 2r, gather mode ", merge(k, -2, k < 3), &
             " on one rank refused on all ranks with its message: ", good
          ok = ok .and. good
          call state%release()
