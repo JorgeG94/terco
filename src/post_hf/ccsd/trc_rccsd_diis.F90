@@ -18,7 +18,8 @@
 ! `diis_coefficients` (an unscaled B of 1e-16 against the -1 border makes the weights
 ! noise), by Gaussian elimination with partial pivoting and the same pivot floor.
 ! trc_scf_diis has a `solve_diis` that does the same, but it is private to the
-! SCF's own module and not worth publishing for ten lines.
+! SCF's own module. This module's solver is public (`rccsd_diis_solve`): the open-shell
+! amplitudes (trc_uccsd_diis) use the same system on their own history.
 !
 ! BREAKDOWN. A B matrix that is not finite, or whose elimination meets a pivot below
 ! the floor (two error vectors that are numerically parallel, which is what a
@@ -115,7 +116,14 @@ module trc_rccsd_diis
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
    public :: trc_rccsd_diis_t
-   public :: rccsd_diis_history_bytes
+   public :: rccsd_diis_history_bytes, rccsd_diis_solve
+
+   real(dp), parameter, public :: RCCSD_DIIS_FREE_FRACTION = 0.7_dp
+   !! a driver keeps the DIIS history on the device when it takes at most this share of the free device memory at its
+   !! start; the rest is for what the iterations allocate after it. GH200, (H2O)9 cc-pVTZ: a history of 18.9 GB with
+   !! 41.0 GB free, and the run peaked 3.3 GB above the two (17% of the history, 8% of the free memory); (H2O)10, a
+   !! history of 28.8 GB with 14.0 GB free, goes to the host at 9.02 s an iteration and fits. The open-shell driver
+   !! (trc_uccsd_driver) uses the same share
 
 
    type :: trc_rccsd_diis_t
@@ -594,18 +602,36 @@ contains
       real(dp), intent(out) :: weights(:)
       logical, intent(out) :: ok
 
-      real(dp), allocatable :: aug(:, :), coeffs(:)
-      real(dp) :: scale
+      real(dp), allocatable :: b(:, :)
       integer :: m, i, j
 
       m = this%nstored
-      allocate (aug(m + 1, m + 2), coeffs(m + 1))
-      aug = 0.0_dp
+      allocate (b(m, m))
       do j = 1, m
          do i = 1, m
-            aug(i, j) = this%overlap(slot_of_age(this, i), slot_of_age(this, j))
+            b(i, j) = this%overlap(slot_of_age(this, i), slot_of_age(this, j))
          end do
       end do
+      call rccsd_diis_solve(b, weights, ok)
+   end subroutine solve_weights
+
+   subroutine rccsd_diis_solve(b, weights, ok)
+      !! The DIIS weights of the overlap table b(i,j) = <e_i, e_j> (any order; the weights come in the same), from the
+      !! bordered system of the module header, scaled and eliminated as described there. `ok` is false on a b that is
+      !! not finite, a pivot below the floor or weights that are not finite; `weights` is then 0. Shared by the
+      !! open-shell solver (trc_uccsd_diis), whose history is laid out differently but whose system is this one.
+      real(dp), intent(in) :: b(:, :)
+      real(dp), intent(out) :: weights(:)
+      logical, intent(out) :: ok
+
+      real(dp), allocatable :: aug(:, :), coeffs(:)
+      real(dp) :: scale
+      integer :: m
+
+      m = size(b, 1)
+      allocate (aug(m + 1, m + 2), coeffs(m + 1))
+      aug = 0.0_dp
+      aug(1:m, 1:m) = b
       weights = 0.0_dp
       ok = all(abs(aug(1:m, 1:m)) <= huge(1.0_dp))
       if (.not. ok) return
@@ -618,7 +644,7 @@ contains
       call eliminate(m + 1, aug, coeffs, ok)
       if (ok) ok = all(abs(coeffs) <= huge(1.0_dp))
       if (ok) weights = coeffs(1:m)
-   end subroutine solve_weights
+   end subroutine rccsd_diis_solve
 
    subroutine eliminate(m, aug, x, ok)
       !! Gaussian elimination with partial pivoting of the m x m system in aug(:, 1:m) with right-hand side aug(:, m+1)

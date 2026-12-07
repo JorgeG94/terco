@@ -24,6 +24,13 @@ target_compile_definitions(bench_mdj PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(bench_mdj PRIVATE ${main_lib} terco_test_basis)
 target_include_directories(bench_mdj PRIVATE ${CMAKE_BINARY_DIR}/modules)
 
+# Scale and memory of the open-shell RI-CCSD(T) against the restricted one (uccsd_scale.F90's header): a measuring
+# tool, not registered (uccsd_scale <xyz> <basis> <aux> <charge> <unpaired> [both|u|r] [nfrozen]).
+add_executable(uccsd_scale uccsd_scale.F90)
+target_compile_definitions(uccsd_scale PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(uccsd_scale PRIVATE ${main_lib} terco_test_basis)
+target_include_directories(uccsd_scale PRIVATE ${CMAKE_BINARY_DIR}/modules)
+
 #
 # The SCF over ranks. Built in every configuration -- pic-mpi's serial
 # backend makes it rank 0 of 1 -- and registered on one, two and four ranks
