@@ -562,8 +562,7 @@ contains
          call global_logger%info("  rccsd (T): the shared-memory windows of this node will hold "// &
                                  to_string(real(bytes, dp)/2.0_dp**30, "f9.3")//" GiB (amplitudes t2 "// &
                                  to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")// &
-                                 " GiB, plus (vv|P) when it is shared); they live in shared memory (/dev/shm under Open MPI "// &
-                                 "and Cray MPICH), which must hold them")
+                                 " GiB, plus (vv|P) when it is shared)")
       end if
       call clock%start()
       extra = 0_int64
@@ -655,8 +654,7 @@ contains
       if (rank == 0) then
          call global_logger%info("  rccsd (T): the amplitudes are the ranks' slabs: the shared-memory window of this node "// &
                                  "will hold "//to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")// &
-                                 " GiB (amplitudes t2); it lives in shared memory (/dev/shm under Open MPI and Cray MPICH), "// &
-                                 "which must hold it")
+                                 " GiB (amplitudes t2)")
       end if
       call clock%start()
       hooks%avail_cap = opts%host_avail_cap
