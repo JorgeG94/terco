@@ -1522,7 +1522,7 @@ contains
          call global_logger%info(trim(line))
       end if
       if (rs%dplan%norb > 0) then
-         write (line, "(a,i0,a,i0,a,i0,a,i0,a,i0,a,f9.3,a)") "    direct occupied pairs: ", rs%dplan%npair_oo, " pairs, ", &
+         write (line, "(a,i0,a,i0,a,i0,a,i0,a,f9.3,a)") "    direct occupied pairs: ", rs%dplan%npair_oo, " pairs, ", &
             rs%dplan%norb, " orbitals in groups of ", rs%dplan%group, " (", (rs%dplan%norb + rs%dplan%group - 1)/rs%dplan%group, &
             " groups), second pass ", rs%seconds_doo, " s"
          call global_logger%info(trim(line))
