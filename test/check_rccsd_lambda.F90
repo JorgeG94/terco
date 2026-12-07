@@ -22,6 +22,7 @@ module check_rccsd_lambda_suite
    use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
+   use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_lambda, only: trc_rccsd_lambda_solve_options_t, trc_rccsd_lambda_state_t, trc_rccsd_lambda_solve
    use rccsd_test_support, only: run_scf
    use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
@@ -57,6 +58,7 @@ contains
                    new_unittest("cc-pVDZ, frozen core 0 and 1: the references", test_ccpvdz), &
                    new_unittest("DIIS on the device, on the host, and off", test_diis), &
                    new_unittest("non-convergence is reported", test_nonconvergence), &
+                   new_unittest("a source: zero is no source, the response is linear, shapes are checked", test_source), &
                    new_unittest("refusals", test_refusals)]
    end subroutine collect_check_rccsd_lambda
 
@@ -212,6 +214,87 @@ contains
                  index(lam%result%message, "NaN or infinite") > 0, "a NaN: "//trim(lam%result%message))
       call lam%release()
    end subroutine test_nonconvergence
+
+   subroutine make_source(no, nv, scale, src)
+      !! A deterministic source of the shapes of l, l2 pair-symmetric
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: scale
+      type(trc_rccsd_amps_t), intent(inout) :: src
+
+      integer :: i, j, a, b
+
+      call src%init(no, nv)
+      do a = 1, nv
+         do i = 1, no
+            src%t1(i, a) = scale*sin(real(i + 3*a, dp))
+         end do
+      end do
+      do b = 1, nv
+         do a = 1, nv
+            do j = 1, no
+               do i = 1, no
+                  src%t2(i, j, a, b) = 0.5_dp*scale*(cos(real(i*j + a + 2*b, dp)) + cos(real(i*j + b + 2*a, dp)))
+               end do
+            end do
+         end do
+      end do
+      call src%push()
+   end subroutine make_source
+
+   subroutine test_source(error)
+      !! The Lambda equations are linear in l, so with the source s added to every update the multipliers are
+      !! l(s) = l(0) + (1 - A)^-1 s: a zero source is no source (bitwise), l(2s) - l(0) = 2 (l(s) - l(0)), the
+      !! source moves l, and a source of other sizes is refused
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_amps_t) :: src, src2, bad
+      type(trc_rccsd_lambda_state_t) :: base, zero, one, two
+      integer :: no, nv
+      real(dp) :: d1, d2, move
+
+      if (.not. supported()) return
+      call ensure_fixture(DIIS_CASE, error)
+      if (allocated(error)) return
+      associate (cc => fix(DIIS_CASE)%cc)
+         no = cc%ints%no
+         nv = cc%ints%nv
+         call trc_rccsd_lambda_solve(cc, tight(), la, base)
+         call check(error, base%result%converged, "no source: "//trim(base%result%message))
+         if (allocated(error)) return
+         call src%init(no, nv)
+         call trc_rccsd_lambda_solve(cc, tight(), la, zero, src)
+         call check(error, zero%result%converged .and. all(zero%l%t1 == base%l%t1) .and. all(zero%l%t2 == base%l%t2) .and. &
+                    zero%result%iterations == base%result%iterations, "a zero source is not no source")
+         if (allocated(error)) return
+         call make_source(no, nv, 1.0e-2_dp, src)
+         call make_source(no, nv, 2.0e-2_dp, src2)
+         call trc_rccsd_lambda_solve(cc, tight(), la, one, src)
+         call trc_rccsd_lambda_solve(cc, tight(), la, two, src2)
+         call check(error, one%result%converged .and. two%result%converged, "a solve with a source did not converge: "// &
+                    trim(one%result%message)//" "//trim(two%result%message))
+         if (allocated(error)) return
+         move = max(maxval(abs(one%l%t1 - base%l%t1)), maxval(abs(one%l%t2 - base%l%t2)))
+         d1 = maxval(abs((two%l%t1 - base%l%t1) - 2.0_dp*(one%l%t1 - base%l%t1)))
+         d2 = maxval(abs((two%l%t2 - base%l%t2) - 2.0_dp*(one%l%t2 - base%l%t2)))
+         print "(a,es10.2,a,2es10.2)", "  source: the multipliers move by ", move, ", linearity defect l1, l2 ", d1, d2
+         call check(error, move > 1.0e-3_dp, "the source does not move the multipliers: "//to_string(move, "es9.2"))
+         if (allocated(error)) return
+         call check(error, d1 < 20.0_dp*TOL_SAME .and. d2 < 20.0_dp*TOL_SAME, "the response to the source is not linear: "// &
+                    to_string(d1, "es9.2")//" "//to_string(d2, "es9.2"))
+         if (allocated(error)) return
+         call bad%init(no + 1, nv)
+         call trc_rccsd_lambda_solve(cc, tight(), la, two, bad)
+         call check(error, two%result%refused .and. index(two%result%message, "other (no, nv)") > 0, &
+                    "a source of other sizes was not refused: "//trim(two%result%message))
+      end associate
+      call base%release()
+      call zero%release()
+      call one%release()
+      call two%release()
+      call src%release()
+      call src2%release()
+      call bad%release()
+   end subroutine test_source
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
