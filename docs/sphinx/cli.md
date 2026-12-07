@@ -210,15 +210,15 @@ command line, in the input file and in the output, says RI-CCSD.
 
 | Flag | Meaning |
 |---|---|
-| `--riccsd` | closed-shell RI-CCSD correlation energy after the SCF (RHF, no ECP; over several ranks the (T) is shared; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional, `--uhf` or `--hessian`/`--opt`; `--grad` adds the gradient, below) |
+| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`/`--opt`; `--grad` adds the gradient of a closed shell, below |
 | `--riccsd-t` | `--riccsd` followed by the perturbative triples (T): RI-CCSD(T) |
 | `--cc-econv` | `--riccsd` energy convergence: \|dE\| between iterations, Eh (1e-8) |
 | `--cc-tconv` | `--riccsd` amplitude convergence: the largest amplitude change (1e-6) |
 | `--cc-iterations` | maximum `--riccsd` iterations (100); a run that does not converge is reported as such and exits with status 2 |
 | `--cc-diis` | `--riccsd` DIIS history length (8, at most 50); 1 switches DIIS off |
-| `--cc-ladder` | how `--riccsd` forms the particle ladder: auto (by operation count), assembled or direct; the energy does not depend on it (auto); over several ranks only auto (the half form) is accepted |
-| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there) or ijk (the device routine over occupied triples, the default in a GPU build); the energy does not depend on it (auto) |
-| `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below) |
+| `--cc-ladder` | how `--riccsd` forms the particle ladder: auto (by operation count), assembled or direct; the energy does not depend on it (auto); over several ranks only auto (the half form) is accepted; an open shell has its own chunked ladder and takes auto only |
+| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there) or ijk (the device routine over occupied triples, the default in a GPU build); the energy does not depend on it (auto); an open shell takes auto (its own GEMM routine, on the device in a GPU build and on the CPU otherwise) or reference (small systems) only, and its GEMM routine's tile is what `--cc-triples-budget` sets (2 GiB unset, raised to one triple) |
+| `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below) An open shell's GEMM routine (the one auto runs, in every build) defaults to 2 GiB raised to one triple, about 16 v^3 bytes (v the larger virtual count of the two spins: the two frames of a mixed-spin tile); the same warning and failure apply to an explicit budget below one triple |
 
 `--aux`, `--frozen` and `--aux-block` (above) apply to `--riccsd` and
 `--riccsd-t` as to `--rimp2`. The auxiliary basis defaults to `cc-pvdz-rifit`
@@ -229,6 +229,7 @@ whatever the orbital basis, so give the RI fitting set that matches it
 terco hirshfeld_water.xyz -b cc-pvdz --riccsd-t                 # RHF + RI-CCSD(T), cc-pvdz-rifit, core counted by element
 terco hirshfeld_water.xyz -b cc-pvdz --riccsd --frozen 0        # all electrons correlated, RI-CCSD only
 terco hirshfeld_water.xyz -b cc-pvdz --riccsd-t --cc-econv 1e-10 --cc-tconv 1e-8
+terco nh2.xyz -b cc-pvdz --uhf 1 --riccsd-t                     # UHF + open-shell RI-CCSD(T), one rank
 ```
 
 The same from an input file (see `docs/INPUT.md`): `[correlation]
@@ -269,10 +270,14 @@ terco ccgrad_water.xyz -b cc-pvdz --riccsd --grad --cc-tconv 1e-9
 ```
 
 `--riccsd` is refused, before the SCF, together with `--rimp2` (the MP2
-correlation energy is part of its own report), a functional (`-f`), unpaired
-electrons (`--uhf`, or an odd electron count from `--chrg`),
+correlation energy is part of its own report), a functional (`-f`), `--grad` with an open shell (or with `--riccsd-t`, `--pcm`, `--df`, `--restart`, several ranks),
 `--hessian`, `--opt`, a molecule with an effective core potential and a
-`--frozen` that leaves no correlated orbital; the `--cc-*` options need
+frozen core (`--frozen`, or the default count by element) that leaves no correlated orbital. An
+open shell (`--uhf N`, or an odd electron count) is also refused before the SCF over several ranks, with a
+frozen core larger than the beta spin's occupied count, and when one spin would keep no active occupied
+orbital while the other keeps two or more (triplet H2, not supported yet). Fewer than two correlated
+electrons in all (the H atom; Li or Na with the core frozen) is not refused: every correlation energy is
+exactly zero, the run says so in one log line and exits 0. The `--cc-*` options need
 `--riccsd` or `--riccsd-t`, and `--cc-triples` and `--cc-triples-budget` need `--riccsd-t`. Over
 several ranks `--cc-triples reference` and `tiled` are refused (see below). A named point group
 (`--symmetry c2v`) is refused as well, as for `--rimp2`; `--symmetry on` runs in C1 with one line

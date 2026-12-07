@@ -1,7 +1,7 @@
 module trc_scf_grad
    !!
    !! The analytic gradients are validated (pyscf, finite differences, CPU =
-   !! GPU); single rank only. See README.
+   !! GPU); single rank only. See docs/sphinx/overview.md.
    !!
    !! The full analytic HF/UHF nuclear gradient: one-electron (trc_1e_gradient),
    !! two-electron (eri%gradient) and nuclear repulsion, assembled at a

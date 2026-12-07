@@ -308,11 +308,33 @@ contains
       call json%add(root, "ri-ccsd correlation energy", real(r%cc_e_ccsd, dp))
       call json%add(root, "ri-ccsd t1 diagnostic", real(r%cc_t1_diagnostic, dp))
       if (r%cc_has_triples) call json%add(root, "ri-ccsd triples correction", real(r%cc_e_t, dp))
+      if (r%cc_open) call add_ccsd_open(json, root, r)
       if (r%cc_t_failed) call json%add(root, "ri-ccsd triples error", trim(r%cc_message))
       if (.not. r%cc_converged) return
       call json%add(root, "ri-ccsd total energy", real(r%etot + r%cc_e_ccsd, dp))
       if (r%cc_has_triples) call json%add(root, "ri-ccsd triples total energy", real(r%etot + r%cc_e_ccsd + r%cc_e_t, dp))
    end subroutine add_ccsd
+
+   subroutine add_ccsd_open(json, root, r)
+      !! The open-shell (unrestricted) RI-CCSD(T)'s own keys: the spaces of each spin (the keys above without a spin
+      !! are the alpha ones) and the spin parts of the RI-MP2 and of the (T). Absent for a closed shell.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      call json%add(root, "ri-ccsd unrestricted", .true.)
+      call json%add(root, "ri-ccsd active occupied alpha", int(r%cc_nactive_spin(1)))
+      call json%add(root, "ri-ccsd active occupied beta", int(r%cc_nactive_spin(2)))
+      call json%add(root, "ri-ccsd virtual orbitals alpha", int(r%cc_nvirtual_spin(1)))
+      call json%add(root, "ri-ccsd virtual orbitals beta", int(r%cc_nvirtual_spin(2)))
+      call json%add(root, "ri-mp2 alpha-alpha energy", real(r%cc_e_mp2_spin(1), dp))
+      call json%add(root, "ri-mp2 beta-beta energy", real(r%cc_e_mp2_spin(2), dp))
+      call json%add(root, "ri-mp2 alpha-beta energy", real(r%cc_e_mp2_spin(3), dp))
+      if (.not. r%cc_has_triples) return
+      call json%add(root, "ri-ccsd triples aaa", real(r%cc_e_t_spin(1), dp))
+      call json%add(root, "ri-ccsd triples bbb", real(r%cc_e_t_spin(2), dp))
+      call json%add(root, "ri-ccsd triples aab", real(r%cc_e_t_spin(3), dp))
+      call json%add(root, "ri-ccsd triples abb", real(r%cc_e_t_spin(4), dp))
+   end subroutine add_ccsd_open
    subroutine add_tddft(json, root, r)
       !! TDDFT/TDHF: the roots' excitation energies (Eh and eV), oscillator strengths, ||Y||^2 (zero for the TDA),
       !! transition dipoles and dominant orbital pairs, and the target root's total energy, the one --grad and --opt

@@ -158,7 +158,7 @@ How the SCF gets there; the defaults suit most systems.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `method` | string | `--rimp2`, `--riccsd`, `--riccsd-t` | `rimp2`, `ri-ccsd` (closed-shell RI-CCSD), `ri-ccsd(t)` (RI-CCSD with the perturbative triples) or `none`; absent means none. The plain `ccsd` and `ccsd(t)` are refused: the method is density-fitted |
+| `method` | string | `--rimp2`, `--riccsd`, `--riccsd-t` | `rimp2`, `ri-ccsd` (RI-CCSD: closed-shell on RHF, open-shell on UHF), `ri-ccsd(t)` (RI-CCSD with the perturbative triples) or `none`; absent means none. The plain `ccsd` and `ccsd(t)` are refused: the method is density-fitted |
 | `frozen_core` | integer | `--frozen` | frozen core orbitals; −1 (the default) counts by element (1 per Li-Ne atom, 5 per Na-Ar, ...; H and He none); 0 correlates all electrons |
 | `aux_block` | integer | `--aux-block` | auxiliary functions per three-index block |
 
@@ -177,9 +177,9 @@ these keys with another method is refused.
 | `amplitude_tol` | float | `--cc-tconv` | and the largest change of any amplitude is below this (1e-6) |
 | `max_iterations` | integer | `--cc-iterations` | maximum iterations (100) |
 | `diis_size` | integer | `--cc-diis` | DIIS history length (8, at most 50); 1 switches DIIS off |
-| `ladder` | string | `--cc-ladder` | `auto` (by operation count), `assembled` or `direct`; does not change the energy |
-| `triples` | string | `--cc-triples` | the (T) routine: `auto` (the ijk device routine in a GPU build, the host reference one otherwise), `reference` (host, from the host copies; cross-checks a GPU build) `tiled` (the device routine over virtual triples, also on the host, slower there) or `ijk` (the device routine over occupied triples, the default in a GPU build); needs `ri-ccsd(t)`; does not change the energy |
-| `triples_budget` | float | `--cc-triples-budget` | memory for the working tile of the (T) routine of `ri-ccsd(t)` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see `docs/sphinx/cli.md`, Memory); needs `ri-ccsd(t)` |
+| `ladder` | string | `--cc-ladder` | `auto` (by operation count), `assembled` or `direct`; does not change the energy; an open shell takes `auto` only (its own chunked ladder) |
+| `triples` | string | `--cc-triples` | the (T) routine: `auto` (the ijk device routine in a GPU build, the host reference one otherwise), `reference` (host, from the host copies; cross-checks a GPU build) `tiled` (the device routine over virtual triples, also on the host, slower there) or `ijk` (the device routine over occupied triples, the default in a GPU build); needs `ri-ccsd(t)`; does not change the energy; an open shell takes `auto` (its own GEMM routine, on the device in a GPU build and on the CPU otherwise) or `reference` (small systems) only |
+| `triples_budget` | float | `--cc-triples-budget` | memory for the working tile of the (T) routine of `ri-ccsd(t)` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see `docs/sphinx/cli.md`, Memory); needs `ri-ccsd(t)` An open shell's GEMM routine (the one auto runs, in every build) defaults to 2 GiB raised to one triple, about 16 v^3 bytes (v the larger virtual count of the two spins: the two frames of a mixed-spin tile); the same warning and failure apply to an explicit budget below one triple |
 
 Both tolerances must be met. An RI-CCSD that does not converge is reported as
 `NOT CONVERGED` in the summary, `"ri-ccsd converged": false` in the JSON
@@ -187,12 +187,14 @@ Both tolerances must be met. An RI-CCSD that does not converge is reported as
 that fails after a converged RI-CCSD keeps the RI-CCSD energies in the summary
 and the JSON and ends the run with exit status 1.
 
-RI-CCSD is closed-shell Hartree-Fock only (over several ranks the ladder of every iteration and the (T) are shared), with no effective core
-potential. It is refused with `[scf] functional`, `[molecule]
-unpaired`, `[driver]` `hessian` or `optimize`, and with `method =
+RI-CCSD is Hartree-Fock only: a closed shell on RHF (over several ranks the ladder of every iteration and the (T) are shared),
+an open shell (`[molecule] unpaired`, or an odd electron count) on UHF, on one rank, where a frozen core that
+leaves the beta spin no correlated orbital while the alpha spin keeps two or more is refused (fewer than two
+correlated electrons in all, the H atom or Li with its core frozen, give exactly zero); with no effective core
+potential. It is refused with `[scf] functional`, `[driver]` `hessian` or `optimize`, and with `method =
 "rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
 = true` with `method = "ri-ccsd"` is the analytic gradient of E_RHF +
-E_RI-CCSD (`--grad`; one rank, no `solvation.model`, `scf.density_fitted` or
+E_RI-CCSD (`--grad`; a closed shell only, one rank, no `solvation.model`, `scf.density_fitted` or
 `scf.restart`, and not with `"ri-ccsd(t)"`); `amplitude_tol`, `max_iterations`
 and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
