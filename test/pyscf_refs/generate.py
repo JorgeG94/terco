@@ -5783,8 +5783,8 @@ def gen_ccsd_t_response():
 
 
 def gen_ccsd_t_response_deg():
-    """The (T) response of RI-CCSD(T) on a methane whose degenerate t2 levels are split by 1e-7 to 1e-5 Eh, the anchor of
-    the near-degenerate pairs of test/check_rccsd_triples_degenerate.F90: the same quantities as gen_ccsd_t_response
+    """The (T) response of RI-CCSD(T) on a methane whose degenerate t2 levels are split by 8e-7 to 1e-5 Eh, the anchor of
+    the near-degenerate pairs of test/check_rccsd_triples_reverse.F90: the same quantities as gen_ccsd_t_response
     (same tags, same pure-pyscf outputs), one case, ch4d_sto3g.
 
     Methane STO-3G with the four hydrogens displaced by 1e-5 Angstrom (by 1, 1 and 2 units on three of the atoms, along
@@ -5845,10 +5845,9 @@ def gen_ccsd_t_response_deg():
         d_t = ccsd_t_rdm_slow._gamma1_intermediates(mycc, t1, t2, zero1, zero2, eris, for_grad=True)
         d_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
         doo, dvv = d_t[0] - d_0[0], d_t[3] - d_0[3]
-        g1_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
         g2_t = ccsd_t_rdm_slow._gamma2_intermediates(mycc, t1, t2, zero1, zero2, eris)
         g2_0 = ccsd_rdm._gamma2_intermediates(mycc, t1, t2, zero1, zero2)
-        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, g1_0, g2, with_dm1=False, with_frozen=False))
+        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, d_0, g2, with_dm1=False, with_frozen=False))
         g3 = np.einsum("pqrs,rsP->pqP", big(g2_t) - big(g2_0), b, optimize=True)
         flat = lambda a, n1, n2: np.asarray(a).reshape(n1, n2, order="F")
         w = RefWriter(f"ccsd_t_response_{name}.ref")

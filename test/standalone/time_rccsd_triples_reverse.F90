@@ -38,7 +38,8 @@ program time_rccsd_triples_reverse
    real(dp) :: e_fwd, t_fwd, t_rev, t_fwd_best, t_rev_best, t_deg_best
 
    if (command_argument_count() < 3) then
-      call global_logger%error("usage: time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1]")
+      call global_logger%error("usage: time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1] "// &
+                               "[ndeg_o=0] [ndeg_v=0]")
       error stop 1
    end if
    call get_command_argument(1, arg)

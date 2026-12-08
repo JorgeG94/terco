@@ -77,9 +77,9 @@
 ! blocks (v^2 naux the largest). `rccsd_triples_reverse_bytes` counts them; `init` refuses a plan that does not fit under the
 ! least slot count (4, or 2 no) by name, before anything is allocated. Every GEMM dimension is checked below 2^31 - 1
 ! (`rccsd_triples_reverse_gemm_limit`), also by name. The direct pairs add the pair lists and elements, the partial
-! sums (nv chp ncap, at most 2^21 doubles) and, for the occupied pairs, the cube sets and the Gram matrix
-! (`rccsd_triples_reverse_direct_plan`, which also refuses by name a budget below one orbital's cubes and a dot-product
-! length nv^3 beyond 2^31 - 1).
+! sums (nv chp ncap, at most max(2^21, nv ncap) doubles: a launch takes at least one pair) and, for the occupied pairs,
+! the cube sets and the Gram matrix (`rccsd_triples_reverse_direct_plan`, which also refuses by name a budget below one
+! orbital's cubes and a dot-product length nv^3 beyond 2^31 - 1).
 !
 ! RESIDENCY AND RANKS. As the energy: `ints` and `amps` current on the device, one part (the response is not split over
 ! ranks here). The kernels and their item routines take every array as an explicit-shape or assumed-size dummy and name
@@ -118,7 +118,8 @@ module trc_rccsd_triples_reverse
 
    integer(int64), parameter :: DEFAULT_BUDGET = 2147483648_int64  !! bytes of the cubes of a tile when `budget_bytes` is 0
    integer(int64), parameter :: INT32_MAX = 2147483647_int64
-   integer(int64), parameter :: VTMP_DOUBLES = 2097152_int64  !! doubles of the partial sums of the virtual pairs of a launch
+   integer(int64), parameter :: VTMP_DOUBLES = 2097152_int64
+   !! doubles the partial sums of the virtual pairs of a launch aim at (one pair takes nv ncap whatever that is)
 
    type :: trc_rccsd_triples_reverse_options_t
       !! Plain values only
@@ -482,8 +483,8 @@ contains
       call direct_lists(this, ints, opts)
       !$acc enter data create(this%abar, this%tvbbar, this%tvbbar2, this%wb, this%vb, this%ec, this%dd, this%ones, this%red, &
       !$acc                   this%hs, this%m2c, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, &
-      !$acc                   this%t2bar, this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av, &
-      !$acc                   this%vpair, this%vdir, this%vtmp, this%xo, this%ro, this%xo2, this%ro2, this%gram)
+      !$acc                   this%t2bar, this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, &
+      !$acc                   this%av, this%vpair, this%vdir, this%vtmp, this%xo, this%ro, this%xo2, this%ro2, this%gram)
       !$acc update device(this%vpair)
       this%stamp = ints%stamp
       this%bytes = this%ts%bytes
