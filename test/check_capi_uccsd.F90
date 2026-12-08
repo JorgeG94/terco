@@ -49,6 +49,7 @@ module check_capi_uccsd_suite
                                trc_set_convergence, trc_set_incremental, trc_set_rccsd, trc_set_rccsd_convergence, &
                                trc_set_rccsd_algorithm, trc_set_method, trc_set_unrestricted, trc_run_scf, &
                                trc_run_rccsd, trc_run_gradient, trc_rccsd_energy, trc_rccsd_spin_energies, trc_rccsd_dimensions, &
+                               trc_gradient, trc_check_rccsd_gradient, TRC_ERR_STATE, &
                                trc_rccsd_spin_dimensions, trc_energy, trc_message, TRC_OK, TRC_ERR_BADARG, &
                                TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV
    implicit none
@@ -202,6 +203,7 @@ contains
       type(c_ptr) :: h
       type(uccsd_refs_t) :: refs
       integer(c_int) :: rc, nf, na, nv, nx, noa, nob, nva, nvb
+      real(c_double) :: g(9)
 
       if (.not. supported()) return
       call radical_handle(error, h, "nh2.xyz", 2, 1, -1)
@@ -228,7 +230,14 @@ contains
       ! state, and trc_check_rccsd_gradient says so up front.
       rc = trc_run_gradient(h)
       call check(error, rc == TRC_ERR_UNSUPPORTED .and. index(message(h), "open-shell RI-CCSD has no analytic gradient") > 0, &
-                 "nh2: trc_run_gradient after an open-shell RI-CCSD returned "//to_string(int(rc))//": "//message(h))
+                 "nh2: trc_run_gradient after an open-shell RI-CCSD(T) returned "//to_string(int(rc))//": "//message(h))
+      if (allocated(error)) return
+      rc = trc_gradient(h, g)
+      call check(error, rc == TRC_ERR_STATE, "nh2: a gradient is left after the refusal")
+      if (allocated(error)) return
+      rc = trc_check_rccsd_gradient(h)
+      call check(error, rc == TRC_ERR_UNSUPPORTED .and. index(message(h), "open") > 0, &
+                 "nh2: trc_check_rccsd_gradient returned "//to_string(int(rc))//": "//message(h))
       rc = trc_destroy(h)
    end subroutine test_nh2
 

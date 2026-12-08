@@ -229,6 +229,8 @@ module trc_rccsd_triples_ijk
    public :: rccsd_triples_ijk_ensure_slot, rccsd_triples_ijk_wide_gemm, rccsd_triples_ijk_tvb2_pos
    public :: rccsd_triples_ijk_block_first, rccsd_triples_ijk_block_last, rccsd_triples_ijk_block_owned
    public :: rccsd_triples_ijk_block_reads, rccsd_triples_ijk_canonical_index
+   ! the forward products of a tile and the gathers its energy kernels read, for a pass that differentiates them
+   public :: rccsd_triples_ijk_run_products, rccsd_triples_ijk_gather_v, rccsd_triples_ijk_gather_bo
 
    integer, parameter :: NSTAGED = 6  !! staged B' arrays of the store-fed route (module header)
    integer, parameter :: NRAW = 4
@@ -393,16 +395,19 @@ contains
       end if
    end function rccsd_triples_ijk_plan_bytes
 
-   subroutine plan_blocks(this, ints, opts, slice, other)
+   subroutine plan_blocks(this, ints, opts, slice, other, extra_bytes, slot_copies)
       !! The plan of a scratch without allocating anything: validates the options and the integrals, then sizes the tile
       !! (`ncap`), the slice cache (`nslot`) and the loop's blocks (`nblock`, `nstage`, cut to `opts%block_cap`). `slice` is
-      !! the bytes of one slot and `other` those of everything else on the device. A refusal is in `this%status`
+      !! the bytes of one slot and `other` those of everything else on the device. `extra_bytes` and `slot_copies` are
+      !! `scratch_init`'s. A refusal is in `this%status`
       type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
       integer(int64), intent(out) :: slice, other
+      integer(int64), intent(in), optional :: extra_bytes
+      integer, intent(in), optional :: slot_copies
 
-      integer(int64) :: no, nv, nv3, budget, per_triple
+      integer(int64) :: no, nv, nv3, budget, per_triple, extra
       integer :: nst
 
       slice = 0
@@ -461,6 +466,9 @@ contains
       end if
       ! every device byte of the plan but the slices (module header, DEVICE MEMORY); the slice cache takes what is left
       slice = 8_int64*nv*nv*(nv + no)
+      if (present(slot_copies)) slice = slice*max(slot_copies, 1)
+      extra = 0
+      if (present(extra_bytes)) extra = max(extra_bytes, 0_int64)
       this%fed = opts%store_fed
       this%nstage = 0
       nst = 0
@@ -472,35 +480,41 @@ contains
       ! The slice cache takes what the rest of the plan leaves, and its size cuts the loop's blocks (nslot / 4), which cut the
       ! staged blocks: plan with the stage budget's block, cut it to the blocks that gives, and plan again with the smaller
       ! stage (the slots can only grow), so that nothing is allocated for blocks the loop never has
-      other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, nst)
+      other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, nst) + extra
       call plan_slots(this, slice_cache_bytes(opts%slice_bytes, other)/slice)
       if (opts%block_cap > 0) this%nblock = min(this%nblock, opts%block_cap)
       if (this%fed) then
          nst = min(nst, this%nblock)
-         other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, nst)
+         other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, nst) + extra
          call plan_slots(this, slice_cache_bytes(opts%slice_bytes, other)/slice)
          if (opts%block_cap > 0) this%nblock = min(this%nblock, opts%block_cap)
          this%nblock = min(this%nblock, nst)
          this%nstage = this%nblock
-         other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, this%nstage)
+         other = rccsd_triples_ijk_plan_bytes(ints%no, ints%nv, ints%naux, this%ncap, 0, this%nstage) + extra
       end if
    end subroutine plan_blocks
 
    ! ---------------------------------------------------------------------
    ! the scratch
    ! ---------------------------------------------------------------------
-   subroutine scratch_init(this, ints, opts)
-      !! Plans the tile and maps the arrays; a refusal is in `this%status` and leaves the type empty
+   subroutine scratch_init(this, ints, opts, extra_bytes, slot_copies)
+      !! Plans the tile and maps the arrays; a refusal is in `this%status` and leaves the type empty. A pass that keeps
+      !! more device arrays of its own states them: `extra_bytes` are counted with the rest of the plan (they come out of
+      !! what the slice cache may take, and into the fit check), and `slot_copies` is the number of arrays of the size of
+      !! a slice each slot is accompanied by (2 when every slot has an adjoint): the cache holds nslot slices of which the
+      !! copies are charged to the slot, not allocated here
       class(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: this
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_triples_dev_options_t), intent(in) :: opts
+      integer(int64), intent(in), optional :: extra_bytes
+      integer, intent(in), optional :: slot_copies
 
       integer(int64) :: no, nv, nv3, slice, other
       integer :: ierr
 
       call this%release()
       call this%status%clear()
-      call plan_blocks(this, ints, opts, slice, other)
+      call plan_blocks(this, ints, opts, slice, other, extra_bytes, slot_copies)
       if (this%status%has_error()) return
       no = ints%no
       nv = ints%nv
@@ -804,7 +818,7 @@ contains
                         do s = 1, nt
                            ts%trip(:, s) = [i, j, k + s - 1]
                         end do
-                        call run_products(ts, la, nt)
+                        call rccsd_triples_ijk_run_products(ts, la, nt)
                         !$acc update device(ts%trip(1:3, 1:nt), ts%amap(1:4, 1:nt))
                         call tile_energy(ints, amps, ts, la, nt)
                         !$acc update self(ts%etrip(1:nt))
@@ -927,7 +941,7 @@ contains
    ! ---------------------------------------------------------------------
    ! one triple's steps
    ! ---------------------------------------------------------------------
-   subroutine run_products(ts, la, nt)
+   subroutine rccsd_triples_ijk_run_products(ts, la, nt)
       !! The arrays of the `nt` triples (i,j,k0..k1) of the tile: the products whose operands do not depend on k are one
       !! wide gemm over the run, the two whose slot does (A2'(k)) one gemm per triple (module header). Every slice the
       !! tile reads is cached (`rccsd_triples_ijk_pin_block`)
@@ -1015,7 +1029,7 @@ contains
       end do
       call la%sync()
       ts%seconds_per = ts%seconds_per + clock%get_elapsed_time()
-   end subroutine run_products
+   end subroutine rccsd_triples_ijk_run_products
 
    pure function rccsd_triples_ijk_tvb2_pos(ts, a, b) result(pos)
       !! Position of column block (:, :, a, b) in tvb or tvb2, both (nv + no, nv, no, no)
@@ -1656,6 +1670,27 @@ contains
          call la%gemm("N", "T", nv, nv, naux, 1.0_dp, ts%bj, nv, ts%bk, nv, 0.0_dp, ts%vm(v0 + 2_int64*nv*nv), nv)
       end do
    end subroutine fed_vm
+
+   subroutine rccsd_triples_ijk_gather_v(ints, amps, ts, nt)
+      !! The compact V operands of the first `nt` triples of `ts%trip`: vm = ovov(i,:,j,:), ovov(i,:,k,:), ovov(j,:,k,:) and
+      !! vt = t1(i,:), t1(j,:), t1(k,:), as the energy kernels read them (the resident route's: `ints%ovov` is on the device)
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_amps_t), intent(in) :: amps
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      integer, intent(in) :: nt
+
+      call kernel_gather_vm(ts%no, ts%nv, nt, ts%ncap, ints%ovov, ts%trip, ts%vm)
+      call kernel_gather_vt(ts%no, ts%nv, nt, ts%ncap, amps%t1, ts%trip, ts%vt)
+   end subroutine rccsd_triples_ijk_gather_v
+
+   subroutine rccsd_triples_ijk_gather_bo(ints, ts, o)
+      !! ts%bo(x,P) = b_ov(o,x;P): the contiguous rows of one occupied orbital, as the slice build gathers them
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_triples_ijk_scratch_t), intent(inout) :: ts
+      integer, intent(in) :: o
+
+      call kernel_gather_bo(ts%no, ts%nv, ints%naux, o, ints%b_ov, ts%bo)
+   end subroutine rccsd_triples_ijk_gather_bo
 
    subroutine tile_energy(ints, amps, ts, la, nt)
       !! The energy kernels over the `nt` triples of the tile; the sums stay on the device

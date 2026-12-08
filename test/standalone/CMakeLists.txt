@@ -266,6 +266,12 @@ target_link_libraries(time_cpks_batched PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_vblock_gemm time_vblock_gemm.F90)
 target_compile_definitions(time_vblock_gemm PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_vblock_gemm PRIVATE ${main_lib})
+
+# The (T) response against the (T) energy, same plan (time_rccsd_triples_reverse.F90's own header): a tool, not a test.
+add_executable(time_rccsd_triples_reverse time_rccsd_triples_reverse.F90)
+target_compile_definitions(time_rccsd_triples_reverse PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(time_rccsd_triples_reverse PRIVATE ${main_lib})
+target_include_directories(time_rccsd_triples_reverse PRIVATE ${CMAKE_BINARY_DIR}/modules)
 foreach(b time_tddft_grad time_cpks_batched time_vblock_gemm time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
   target_include_directories(${b} PRIVATE ${CMAKE_BINARY_DIR}/modules)
 endforeach()

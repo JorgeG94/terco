@@ -575,6 +575,8 @@ contains
          call json%add(root, "gradient of", "double hybrid total: scf energy + pt2 fraction x mp2 correlation")
       else if (r%rimp2) then
          call json%add(root, "gradient of", "scf energy + mp2 correlation")
+      else if (r%cc .and. r%cc_has_triples) then
+         call json%add(root, "gradient of", "scf energy + ri-ccsd(t) correlation")
       else if (r%cc) then
          call json%add(root, "gradient of", "scf energy + ri-ccsd correlation")
       else if (r%tddft) then

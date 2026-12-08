@@ -326,7 +326,9 @@ block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...;
 whose default is decided from the system (the charge, the guess, ...)
 appear in `"input"` only when the run was given one explicitly.
 `--riccsd --grad` adds the gradient keys, with `"gradient of": "scf energy +
-ri-ccsd correlation"`; an RI-CCSD that did not converge has none.
+ri-ccsd correlation"`, and `--riccsd-t --grad` with `"gradient of": "scf energy +
+ri-ccsd(t) correlation"`; an RI-CCSD that did not converge, or a (T) that
+failed, has none.
 
 ### `"symmetry"`
 

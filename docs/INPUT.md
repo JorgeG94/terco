@@ -218,9 +218,9 @@ leaves the beta spin no correlated orbital while the alpha spin keeps two or mor
 correlated electrons in all, the H atom or Li with its core frozen, give exactly zero); with no effective core
 potential. It is refused with `[scf] functional`, `[driver]` `hessian` or `optimize`, and with `method =
 "rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
-= true` with `method = "ri-ccsd"` is the analytic gradient of E_RHF +
-E_RI-CCSD (`--grad`; a closed shell only, one rank, no `solvation.model`, `scf.density_fitted` or
-`scf.restart`, and not with `"ri-ccsd(t)"`); `amplitude_tol`, `max_iterations`
+= true` with `method = "ri-ccsd"` or `"ri-ccsd(t)"` is the analytic gradient of
+E_RHF + E_RI-CCSD or E_RHF + E_RI-CCSD(T) (`--grad`; a closed shell only, one
+rank, no `solvation.model`, `scf.density_fitted` or `scf.restart`); `amplitude_tol`, `max_iterations`
 and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
 the method needs every orbital: lower the threshold (0 drops none). See

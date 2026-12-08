@@ -134,7 +134,7 @@ unrestricted one (UHF, open-shell or not) through the open-shell solver, on one 
 | `trc_set_rccsd(h, triples, nfrozen, aux_block)` | `triples` 1 asks for (T); `nfrozen` frozen core orbitals, -1 counts the core by element; `aux_block` auxiliary functions per three-index block (0: all at once; the energy does not depend on it) |
 | `trc_set_rccsd_convergence(h, conv_energy, conv_amplitude, max_iterations, diis_size)` | the stopping rule; each 0 keeps the default (1e-8, 1e-6, 100, 8); both thresholds must hold |
 | `trc_set_rccsd_algorithm(h, ladder, triples_routine, triples_budget_mib)` | the ladder form, the (T) routine and the memory of its working tile; none changes the energy |
-| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.42; a closed-shell option, an unrestricted reference runs on one rank) |
+| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.43; a closed-shell option, an unrestricted reference runs on one rank) |
 | `trc_run_rccsd(h)` | the CCSD and, if asked, the (T) |
 | `trc_rccsd_energy(h, ...)` | `e_mp2`, `e_ccsd`, `e_t`, the T1 diagnostic, the iteration count, `converged` and `has_triples`, all energies being correlation energies |
 | `trc_rccsd_energy_parts(h, e_singles, e_doubles)` | `e_ccsd` as its two parts: what `t2` alone gives, and the `t1 t1` part (ABI 1.29) |
@@ -197,13 +197,14 @@ What a call returns:
   `trc_rccsd_energy` still gives the converged CCSD with `has_triples` 0 and
   `trc_energy` is the CCSD total.
 
-### The RI-CCSD gradient
+### The RI-CCSD and RI-CCSD(T) gradients
 
-Since ABI 1.39, `trc_run_gradient` after a converged `trc_run_rccsd` without (T)
-is the analytic gradient of E_RHF + E_RI-CCSD, frozen core included:
+`trc_run_gradient` after a converged `trc_run_rccsd` is the analytic gradient of
+the energy that run gave, frozen core included: E_RHF + E_RI-CCSD without (T)
+(since ABI 1.39), E_RHF + E_RI-CCSD(T) with it (since ABI 1.41):
 
 ```c
-trc_set_rccsd(h, /*triples=*/0, -1, 0);
+trc_set_rccsd(h, /*triples=*/1, -1, 0);
 trc_set_rccsd_convergence(h, 1.0e-10, 1.0e-9, 0, 0);
 rc = trc_check_rccsd_gradient(h);   /* before the SCF: will it be refused? */
 trc_run_scf(h);
@@ -213,11 +214,13 @@ trc_gradient(h, grad);
 ```
 
 It takes an exact-ERI RHF reference on one rank. `TRC_ERR_UNSUPPORTED`, with the
-reason in `trc_message`: RI-CCSD(T), an open shell, a Kohn-Sham reference, an
+reason in `trc_message`: an open shell (the open-shell RI-CCSD(T) has no
+gradient), a Kohn-Sham reference, an
 effective core potential, PCM, a `trc_set_df` reference, an SCF taken from a file
 (`trc_load_scf`), a basis above the derivative kernels' ceilings, ghost atoms, a
-frozen orbital degenerate with a correlated one, more than one rank, or device
-memory that does not fit. `TRC_ERR_NOCONV` when the Lambda or Z-vector equations
+frozen orbital degenerate with a correlated one, more than one rank, device
+memory that does not fit, or a run whose (T) failed after the RI-CCSD converged
+(`trc_energy` is then the RI-CCSD total). `TRC_ERR_NOCONV` when the Lambda or Z-vector equations
 do not converge. `trc_check_rccsd_gradient` answers what the settings alone
 decide.
 
@@ -227,7 +230,10 @@ as converged as they are. The integrals are rebuilt for the gradient and the
 solver restarts from the converged amplitudes, which the handle keeps in host
 memory (o v + o^2 v^2 doubles) when the gradient can follow; no device memory is
 held between the two calls. `aux_block` of `trc_set_rccsd` does not bound the
-gradient's own three-index blocks. `libterco_opt` has no RI-CCSD optimisation.
+gradient's own three-index blocks, and `triples_routine` and the budget of
+`trc_set_rccsd_algorithm` choose how the energy's (T) is computed only: the
+gradient's (T) is one reverse pass over the occupied triples with its own sizes.
+`libterco_opt` has no RI-CCSD or RI-CCSD(T) optimisation.
 
 After a converged run `trc_run_hessian` and
 `trc_run_polarizability` refuse. Over MPI ranks (`trc_set_comm`, one rank per device,

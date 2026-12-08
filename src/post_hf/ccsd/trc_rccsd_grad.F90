@@ -1,7 +1,7 @@
 module trc_rccsd_grad
    !!
    !! The analytic nuclear gradient of closed-shell RI-CCSD over an exact-ERI RHF reference, frozen core included:
-   !! d(E_RHF + E_RI-CCSD)/dR. (T) is not here.
+   !! d(E_RHF + E_RI-CCSD)/dR, and with `opts%triples` d(E_RHF + E_RI-CCSD(T))/dR.
    !!
    !! THE CHAIN, from a converged trc_rccsd_solve:
    !!   trc_rccsd_lambda        (l1, l2)
@@ -37,7 +37,22 @@ module trc_rccsd_grad
    !! is zero, so gamma(a,i) is a shift of the multiplier and the solve absorbs it. The energy-weighted density is
    !! then W_HF + sym(C X_relaxed C^T), as relaxed_densities forms it.
    !!
-   !! THE ENERGY CHECK. sum_p gamma(pp) e_p + 1/2 sum_p Y(p,p) is the CCSD correlation energy at converged t and l.
+   !! THE (T) TERMS (`opts%triples`, off by default: nothing below changes then, bit for bit). One reverse pass over the
+   !! occupied-driven (T) (trc_rccsd_triples_reverse, the device routine) before the Lambda equations returns E(T), the
+   !! Lambda sources, the (T) increment of g3 and the full oo and vv blocks of the (T) one-particle density:
+   !!
+   !!   the Lambda equations   solved with the sources added to every update (trc_rccsd_lambda_solve's `source`)
+   !!   the densities          gamma_oo, gamma_vv and g3 of the CCSD plus those of (T), before anything uses them, so
+   !!                          the fitted terms, the Lagrangian and the Z-vector see the CCSD(T) densities and nothing
+   !!                          else changes. The oo and vv blocks are the full ones, off-diagonals included, so no
+   !!                          active occupied or virtual rotation is solved for (T): `canonical_rotations` stays off
+   !!                          and `res%asym_active` is a check of it, as it is for CCSD.
+   !!   no gamma_ov            f(a,i) = 0 for the reference, so a (T) gamma(a,i) only shifts the Z-vector's unknown
+   !!
+   !! The reverse pass's E(T) is compared with the CCSD state's own (T) when it was run (`res%e_t_difference`).
+   !!
+   !! THE ENERGY CHECK. sum_p gamma(pp) e_p + 1/2 sum_p Y(p,p) is the CCSD correlation energy at converged t and l
+   !! (with `opts%triples`, the CCSD(T) one).
    !! It uses the caller's orbitals, the metric factor rebuilt for the fitted terms and the densities together, so a
    !! mismatch (other orbitals than the CCSD's, a different auxiliary basis, another metric convention) is refused
    !! rather than turned into a gradient.
@@ -68,6 +83,9 @@ module trc_rccsd_grad
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_scf_grad, only: scf_grad_nuclear_repulsion
    use trc_rccsd_driver, only: trc_rccsd_state_t
+   use trc_rccsd_inter, only: trc_rccsd_amps_t
+   use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t
+   use trc_rccsd_triples_reverse, only: trc_rccsd_triples_reverse_options_t, rccsd_triples_reverse_run
    use trc_rccsd_lambda, only: trc_rccsd_lambda_solve_options_t, trc_rccsd_lambda_state_t, trc_rccsd_lambda_solve
    use trc_rccsd_density, only: trc_rccsd_density_t, trc_rccsd_density_options_t, trc_rccsd_density_solve
    use trc_rccsd_grad_fitted, only: trc_rccsd_grad_fitted_t, rccsd_grad_fitted_terms
@@ -86,15 +104,17 @@ module trc_rccsd_grad
    !! the energy of the densities against the CCSD's, relative to max(1, |E|). At the CCSD and Lambda default
    !! thresholds they differ by the residuals' contraction with the multipliers (below 1e-6); other orbitals or
    !! another metric factor change the first digits
+   real(dp), parameter :: TRIPLES_TOL = 1.0e-9_dp
+   !! the reverse pass's E(T) against the CCSD state's own, Eh: the two sum the same terms in another order
    real(dp), parameter :: ORBITAL_MATCH = 1.0e-10_dp  !! eps against the CCSD's own copy
 
    integer, parameter :: MESSAGE_LEN = 400
    integer, parameter :: ST_LAMBDA = 1, ST_DENSITY = 2, ST_FIT2 = 3, ST_FIT3 = 4, ST_ZVEC = 5, ST_RELAXED = 6, &
-                         ST_GRAD4C = 7, ST_GRAD1E = 8, NSTEP = 8
+                         ST_GRAD4C = 7, ST_GRAD1E = 8, ST_TRIPLES = 9, NSTEP = 9
    character(len=24), parameter :: STEP_NAME(NSTEP) = [character(len=24) :: &
                                    "Lambda equations", "unrelaxed densities", "metric, 2c derivative", &
                                    "Lagrangian, 3c deriv.", "Z-vector (CPHF)", "relaxed densities", &
-                                   "2e gradient (4c)", "1e gradient"]
+                                   "2e gradient (4c)", "1e gradient", "(T) response"]
 
    type :: trc_rccsd_grad_options_t
       !! Plain values only
@@ -113,6 +133,10 @@ module trc_rccsd_grad
       !! the reference SCF's split policy, as trc_rimp2_grad_options_t's
       real(dp) :: cphf_residual = 1.0e-9_dp  !! the Z-vector's residual norm
       integer :: cphf_max_iteration = 200
+      logical :: triples = .false.
+      !! differentiate E(T) too (module header, THE (T) TERMS); the CCSD gradient when false
+      type(trc_rccsd_triples_reverse_options_t) :: triples_reverse = trc_rccsd_triples_reverse_options_t()
+      !! the reverse pass's own options (tile, cache and direct-pair test hooks)
       logical :: canonical_rotations = .false.
       !! also solve the active occupied and virtual rotations (module header); zero to convergence noise for CCSD
       integer(int64) :: device_free_cap = 0_int64
@@ -130,6 +154,9 @@ module trc_rccsd_grad
       !! the failure was an iteration that did not converge (the CCSD's amplitudes, the Lambda equations or the
       !! Z-vector), not a refusal
       real(dp) :: e_from_densities = 0.0_dp  !! the correlation energy the densities and the Lagrangian give
+      real(dp) :: e_triples = 0.0_dp         !! E(T) of the reverse pass; 0 unless `opts%triples`
+      real(dp) :: e_t_difference = 0.0_dp
+      !! |E(T) of the reverse pass - the CCSD state's|, 0 when the state holds none
       real(dp) :: asym_active = 0.0_dp       !! max |X_pq - X_qp| over the active occupied and virtual pairs
       integer :: lambda_iterations = 0
       integer :: cphf_iterations = 0
@@ -336,8 +363,9 @@ contains
    end function input_refusal
 
    subroutine correlation_densities(cc, job, la, corr)
-      !! Lambda, then the unrelaxed densities, into `corr`: gamma also on the host. The multipliers are released
-      !! before the fitted terms need the memory. A failure is in `job%res%message`.
+      !! (T) response when asked, Lambda, then the unrelaxed densities, into `corr`: gamma also on the host, the
+      !! (T) terms added to gamma and g3. The multipliers are released before the fitted terms need the memory. A
+      !! failure is in `job%res%message`.
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_grad_t), intent(inout) :: job
       type(trc_linalg_t), intent(inout) :: la
@@ -346,6 +374,10 @@ contains
       type(trc_rccsd_lambda_solve_options_t) :: lopts
       type(trc_rccsd_lambda_state_t) :: lam
       type(trc_rccsd_density_options_t) :: dopts
+      type(trc_rccsd_amps_t) :: source
+      type(trc_rccsd_triples_response_t) :: tr
+      !! the (T) response, host arrays; empty without `opts%triples`. Local, with what is not read again freed early:
+      !! two of its arrays are o^2 v^2, and the stages after this routine are where the gradient peaks
       type(timer_type) :: tc
 
       lopts = job%opts%lambda
@@ -355,9 +387,29 @@ contains
       if (dopts%device_free_cap <= 0) dopts%device_free_cap = job%opts%device_free_cap
       lopts%verbose = lopts%verbose .or. job%opts%verbose
       dopts%verbose = dopts%verbose .or. job%opts%verbose
+      if (job%opts%triples) then
+         call job%steps%step_on(la, ST_TRIPLES, tc)
+         call triples_response(cc, job, tr)
+         call job%steps%step_off(la, ST_TRIPLES, tc)
+         if (len_trim(job%res%message) > 0) return
+         ! the adjoints themselves: the gradient reads their sources, g3 and gamma only
+         deallocate (tr%t1bar, tr%t2bar, tr%b_oo_bar, tr%b_ov_bar, tr%b_vv_bar)
+         call lambda_source(tr, source)
+         if (source%status%has_error()) then
+            call fail(job, "the (T) Lambda source was refused: "//source%status%get_message())
+            call source%release()
+            return
+         end if
+         deallocate (tr%l1_source, tr%l2_source)
+      end if
       call job%steps%step_on(la, ST_LAMBDA, tc)
-      call trc_rccsd_lambda_solve(cc, lopts, la, lam)
+      if (job%opts%triples) then
+         call trc_rccsd_lambda_solve(cc, lopts, la, lam, source)
+      else
+         call trc_rccsd_lambda_solve(cc, lopts, la, lam)
+      end if
       call job%steps%step_off(la, ST_LAMBDA, tc)
+      call source%release()
       job%res%lambda_iterations = lam%result%iterations
       if (lam%result%refused) then
          call fail(job, "the Lambda equations were refused: "//trim(lam%result%message))
@@ -376,13 +428,75 @@ contains
          call corr%den%release()
          return
       end if
+      if (job%opts%triples) call add_triples_g3(corr, tr)
       !$acc update self(corr%den%gamma_oo, corr%den%gamma_vv)
       associate (den => corr%den)
          allocate (corr%goo(den%no, den%no), corr%gvv(den%nv, den%nv))
          corr%goo = den%gamma_oo
          corr%gvv = den%gamma_vv
       end associate
+      if (job%opts%triples) then
+         corr%goo = corr%goo + tr%gamma_oo
+         corr%gvv = corr%gvv + tr%gamma_vv
+      end if
    end subroutine correlation_densities
+
+   subroutine triples_response(cc, job, tr)
+      !! The reverse pass over (T) from the CCSD's device integrals and amplitudes into `tr` (host), and its
+      !! E(T) against the CCSD state's. A failure is in `job%res%message`.
+      type(trc_rccsd_state_t), intent(in) :: cc
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_rccsd_triples_response_t), intent(inout) :: tr
+
+      type(trc_rccsd_triples_reverse_options_t) :: ropts
+      type(error_t) :: status
+      integer(int64) :: caller_cap
+
+      ropts = job%opts%triples_reverse
+      ropts%verbose = ropts%verbose .or. job%opts%verbose
+      caller_cap = device_memory_cap()
+      if (job%opts%device_free_cap > 0) call device_memory_set_cap(job%opts%device_free_cap)
+      call rccsd_triples_reverse_run(cc%ints, cc%amps, tr, status, ropts)
+      call device_memory_set_cap(caller_cap)
+      if (status%has_error()) then
+         call fail(job, "the (T) response was refused: "//status%get_message())
+         return
+      end if
+      job%res%e_triples = tr%e_t
+      if (cc%result%has_triples) then
+         job%res%e_t_difference = abs(tr%e_t - cc%result%e_t)
+         ! written so that a NaN fails
+         if (.not. job%res%e_t_difference <= TRIPLES_TOL) then
+            call fail(job, "the (T) response gives E(T) = "//to_string(tr%e_t, "f20.12")//" Eh against the CCSD "// &
+                      "state's "//to_string(cc%result%e_t, "f20.12")//": the amplitudes or integrals it holds are not "// &
+                      "those (T) was run on")
+         end if
+      end if
+   end subroutine triples_response
+
+   subroutine lambda_source(tr, source)
+      !! The Lambda sources of `tr` on host and device, in the amplitude type (t1 holds l1's, t2 l2's)
+      type(trc_rccsd_triples_response_t), intent(in) :: tr
+      type(trc_rccsd_amps_t), intent(inout) :: source
+
+      call source%init(tr%no, tr%nv)
+      if (source%status%has_error()) return
+      source%t1 = tr%l1_source
+      source%t2 = tr%l2_source
+      call source%push()
+   end subroutine lambda_source
+
+   subroutine add_triples_g3(corr, tr)
+      !! g3 += the (T) increment, host and device (the fitted terms read the device copies)
+      type(correlation_t), intent(inout) :: corr
+      type(trc_rccsd_triples_response_t), intent(in) :: tr
+
+      !$acc update self(corr%den%g3_oo, corr%den%g3_ov, corr%den%g3_vv)
+      corr%den%g3_oo = corr%den%g3_oo + tr%g3_oo
+      corr%den%g3_ov = corr%den%g3_ov + tr%g3_ov
+      corr%den%g3_vv = corr%den%g3_vv + tr%g3_vv
+      !$acc update device(corr%den%g3_oo, corr%den%g3_ov, corr%den%g3_vv)
+   end subroutine add_triples_g3
 
    subroutine fitted_terms(b, aux, pl, cc, job, la, w, corr)
       !! The Lagrangian and the fitted derivative terms (trc_rccsd_grad_fitted), which consume the densities
@@ -415,7 +529,7 @@ contains
       type(trc_rccsd_grad_t), intent(inout) :: job
 
       integer :: i, a, no, nv, nfz
-      real(dp) :: e
+      real(dp) :: e, e_ref
 
       no = cc%ints%no
       nv = cc%ints%nv
@@ -428,10 +542,12 @@ contains
          e = e + corr%gvv(a, a)*w%eps(w%nocc + a) + 0.5_dp*corr%fit%lagrangian(w%nocc + a, no + a)
       end do
       job%res%e_from_densities = e
+      e_ref = cc%result%e_ccsd
+      if (job%opts%triples) e_ref = e_ref + job%res%e_triples
       ! written so that a NaN fails
-      if (.not. abs(e - cc%result%e_ccsd) <= ENERGY_TOL*max(1.0_dp, abs(cc%result%e_ccsd))) then
-         call fail(job, "the densities give "//to_string(e, "f20.10")//" Eh for the CCSD correlation energy "// &
-                   to_string(cc%result%e_ccsd, "f20.10")//": the orbitals or the auxiliary basis are not the "// &
+      if (.not. abs(e - e_ref) <= ENERGY_TOL*max(1.0_dp, abs(e_ref))) then
+         call fail(job, "the densities give "//to_string(e, "f20.10")//" Eh for the correlation energy "// &
+                   to_string(e_ref, "f20.10")//": the orbitals or the auxiliary basis are not the "// &
                    "CCSD's, or t and Lambda are not converged tightly enough")
       end if
    end subroutine energy_check
