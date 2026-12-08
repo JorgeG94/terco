@@ -45,11 +45,14 @@ module trc_rccsd_triples_response
    !! `direct_threshold` (or every pair, with `all_direct`: the check mode) takes its element from the numerator form
    !! gamma_ab = sum (W+V)/D(a..) R(W)/D(b..) instead: for virtual pairs three dot products of length v^2 per triple, for
    !! occupied pairs a second pass over the triples (p,l,m) and (q,l,m), l >= m. The two forms agree wherever both apply.
+   !! `direct_threshold` is at least `RCCSD_TRIPLES_RESPONSE_MIN_GAP`, so that no pair is divided by a gap of round-off
+   !! size: a degenerate pair of a converged SCF is split by 1e-16 to 1e-15.
    !!
    !! Not here: the device pass, the slice cache, tiles, ranks, the Lambda equations and the gradient driver.
    !! HOST ONLY: nothing is a `do concurrent`, the BLAS is the host BLAS through pic_gemm.
-   use pic_types, only: dp
+   use pic_types, only: dp, int_index
    use pic_blas_interfaces, only: pic_gemm
+   use pic_sorting, only: sort_index
    use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_rccsd_ints, only: trc_rccsd_ints_t
@@ -58,10 +61,14 @@ module trc_rccsd_triples_response
    private
 
    public :: trc_rccsd_triples_response_options_t, trc_rccsd_triples_response_t
-   public :: rccsd_triples_response_run, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
+   public :: rccsd_triples_response_run, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP, RCCSD_TRIPLES_RESPONSE_MIN_GAP
+   public :: rccsd_triples_response_finite, rccsd_triples_response_clear
 
    real(dp), parameter :: RCCSD_TRIPLES_RESPONSE_DIRECT_GAP = 1.0e-5_dp
    !! the default gap below which an off-diagonal density element is computed from the numerator form
+   real(dp), parameter :: RCCSD_TRIPLES_RESPONSE_MIN_GAP = 1.0e-8_dp
+   !! the smallest `direct_threshold` accepted: the invariance form divides the round-off of its numerator (about 1e-18
+   !! on elements of 1e-2) by twice the gap, so this keeps its error below about 1e-10
 
    integer, parameter :: N_PRODUCTS = 6
    !! the products A' B' that make the three frames U1, U2, U3 of a triple (i, j, k), two per frame
@@ -79,7 +86,8 @@ module trc_rccsd_triples_response
    type :: trc_rccsd_triples_response_options_t
       !! Plain values only
       real(dp) :: direct_threshold = RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
-      !! an off-diagonal element with |e_p - e_q| below this comes from the numerator form
+      !! an off-diagonal element with |e_p - e_q| below this comes from the numerator form; at least
+      !! `RCCSD_TRIPLES_RESPONSE_MIN_GAP`
       logical :: all_direct = .false.
       !! every off-diagonal element from the numerator form (the check mode); the invariance form is then only compared
    end type trc_rccsd_triples_response_options_t
@@ -137,7 +145,7 @@ contains
 
    subroutine rccsd_triples_response_run(ints, amps, resp, status, opts)
       !! E(T), its adjoints and the (T) density of the host copies of `ints` (b_oo, b_ov, b_vv, eps_o, eps_v) and `amps`;
-      !! `status` says why not when the inputs are refused, with `resp` then empty
+      !! `status` says why not when the inputs are refused or a result is NaN or infinite, with `resp` then empty
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_response_t), intent(out) :: resp
@@ -175,11 +183,32 @@ contains
       call finish_adjoints(ints, resp, wk)
       call offdiagonal(ints, amps, resp, wk, o)
       call outputs(ints, resp)
-      if (.not. abs(resp%e_t) <= huge(1.0_dp)) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_response: E(T) is NaN or infinite (a zero denominator or "// &
-                         "a non-finite amplitude or factor)")
+      if (.not. rccsd_triples_response_finite(resp)) then
+         call rccsd_triples_response_clear(resp)
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_response: E(T), an adjoint or the density is NaN or "// &
+                         "infinite (a zero denominator)")
       end if
    end subroutine rccsd_triples_response_run
+
+   function rccsd_triples_response_finite(resp) result(yes)
+      !! Whether E(T) and every array a caller reads are finite (a NaN fails the comparison too)
+      type(trc_rccsd_triples_response_t), intent(in) :: resp
+      logical :: yes
+
+      yes = abs(resp%e_t) <= huge(1.0_dp)
+      yes = yes .and. all(abs(resp%t1bar) <= huge(1.0_dp)) .and. all(abs(resp%t2bar) <= huge(1.0_dp))
+      yes = yes .and. all(abs(resp%b_oo_bar) <= huge(1.0_dp)) .and. all(abs(resp%b_ov_bar) <= huge(1.0_dp)) &
+            .and. all(abs(resp%b_vv_bar) <= huge(1.0_dp))
+      yes = yes .and. all(abs(resp%l1_source) <= huge(1.0_dp)) .and. all(abs(resp%l2_source) <= huge(1.0_dp))
+      yes = yes .and. all(abs(resp%gamma_oo) <= huge(1.0_dp)) .and. all(abs(resp%gamma_vv) <= huge(1.0_dp))
+   end function rccsd_triples_response_finite
+
+   subroutine rccsd_triples_response_clear(resp)
+      !! `resp` as before a run: every array deallocated (intent(out) does it)
+      type(trc_rccsd_triples_response_t), intent(out) :: resp
+
+      resp%e_t = 0.0_dp
+   end subroutine rccsd_triples_response_clear
 
    function refusal(ints, amps, o) result(why)
       !! Empty when the inputs can be used, else the reason
@@ -205,8 +234,14 @@ contains
                any(shape(ints%b_vv) /= [ints%nv*ints%nv, ints%naux]) .or. &
                size(ints%eps_o) /= ints%no .or. size(ints%eps_v) /= ints%nv) then
          why = "the factors or the orbital energies do not have the shapes of (no, nv, naux)"
-      else if (.not. o%direct_threshold >= 0.0_dp) then
-         why = "direct_threshold must be >= 0"
+      else if (.not. o%direct_threshold >= RCCSD_TRIPLES_RESPONSE_MIN_GAP) then
+         why = "direct_threshold must be at least "//to_string(RCCSD_TRIPLES_RESPONSE_MIN_GAP, "es8.1")
+      else if (.not. (all(abs(amps%t1) <= huge(1.0_dp)) .and. all(abs(amps%t2) <= huge(1.0_dp)) .and. &
+                      all(abs(ints%b_oo) <= huge(1.0_dp)) .and. all(abs(ints%b_ov) <= huge(1.0_dp)) .and. &
+                      all(abs(ints%b_vv) <= huge(1.0_dp)) .and. all(abs(ints%eps_o) <= huge(1.0_dp)) .and. &
+                      all(abs(ints%eps_v) <= huge(1.0_dp)))) then
+         ! checked here because with one occupied orbital there are no triples and E(T) = 0 hides a NaN
+         why = "an amplitude, factor or orbital energy is NaN or infinite"
       end if
       if (len(why) > 0) why = trim(why)//" ("//to_string(ints%no)//" occupied, "//to_string(ints%nv)//" virtual)"
    end function refusal
@@ -693,28 +728,6 @@ contains
       mv = av - transpose(av)
    end subroutine rotation_numerators
 
-   subroutine sort_descending(orbs, sorted, order)
-      !! The three orbitals in descending order (ties keep their places) and `order(n)`, the position in `orbs` of the
-      !! n-th of them
-      integer, intent(in) :: orbs(3)
-      integer, intent(out) :: sorted(3), order(3)
-
-      integer :: n, m, t
-
-      order = [1, 2, 3]
-      do n = 2, 3
-         m = n
-         do while (m > 1)
-            if (orbs(order(m)) <= orbs(order(m - 1))) exit
-            t = order(m)
-            order(m) = order(m - 1)
-            order(m - 1) = t
-            m = m - 1
-         end do
-      end do
-      sorted = orbs(order)
-   end subroutine sort_descending
-
    subroutine triple_x_rw(ints, amps, wk, orbs, x, rw)
       !! x = (W + V)/D and rw = R(W)/D of the triple of orbitals `orbs` in any order and with equal orbitals allowed,
       !! the virtual index of each array position belonging to the orbital of that position
@@ -725,11 +738,15 @@ contains
       real(dp), intent(out) :: x(:, :, :), rw(:, :, :)
 
       real(dp), allocatable :: w(:, :, :), v(:, :, :), d(:, :, :), xs(:, :, :), rs(:, :, :)
-      integer :: sorted(3), order(3), pos(3), y(3)
+      integer :: sorted(3), pos(3), y(3)
+      integer(int_index) :: order(3)
       integer :: nv, n, i1, i2, i3
 
       nv = wk%nv
-      call sort_descending(orbs, sorted, order)
+      ! descending, equal orbitals keeping their places (sort_index is stable); order(n) is the position in `orbs` of
+      ! the n-th of them. It sorts its argument in place, so a copy
+      sorted = orbs
+      call sort_index(sorted, order, reverse=.true.)
       allocate (w(nv, nv, nv), v(nv, nv, nv), d(nv, nv, nv), xs(nv, nv, nv), rs(nv, nv, nv))
       call load_slots(ints, amps, wk, sorted)
       call forward_frames(wk, sorted)

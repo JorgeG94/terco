@@ -227,11 +227,11 @@ program trc_main
    call r%cli%add_option("eps", "solvent dielectric constant for --pcm, e.g. 78.3553 for water")
    call r%cli%add_flag("rimp2", "RI-MP2 correlation energy after the SCF (restricted or "// &
                        "unrestricted; unrestricted refuses more than one rank)")
-   call r%cli%add_flag("riccsd", "closed-shell RI-CCSD correlation energy after the SCF (RHF, no ECP; "// &
-                       "the ladder of the iterations and the (T) are shared over MPI ranks; "// &
-                       "also reports the RI-MP2 correlation; cannot be combined "// &
-                       "with --rimp2, a functional, --uhf or --hessian/--opt; --grad adds the "// &
-                       "analytic RHF + RI-CCSD gradient, on one rank, not with --riccsd-t, --pcm, "// &
+   call r%cli%add_flag("riccsd", "RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed "// &
+                       "shell on RHF, whose ladder and (T) are shared over MPI ranks, or an open shell (--uhf N or "// &
+                       "an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be "// &
+                       "combined with --rimp2, a functional or --hessian/--opt; --grad adds the analytic "// &
+                       "RHF + RI-CCSD gradient of a closed shell, on one rank, not with --riccsd-t, --pcm, "// &
                        "--df or --restart)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
@@ -240,17 +240,23 @@ program trc_main
                          "is reported as such and exits with status 2")
    call r%cli%add_option("cc-diis", "--riccsd DIIS history length (8, at most 50); 1 switches DIIS off")
    call r%cli%add_option("cc-ladder", "how --riccsd forms the particle ladder: auto (by operation count), "// &
-                         "assembled or direct; the energy does not depend on it (auto)")
+                         "assembled or direct; the energy does not depend on it (auto); an open shell has its own "// &
+                         "chunked ladder and takes auto only")
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
                          "slower there) or ijk (the device routine over occupied triples, the GPU default); "// &
-                         "the energy does not depend on it (auto)")
+                         "the energy does not depend on it (auto); an open shell takes auto (its GEMM routine, on "// &
+                         "the device in a GPU build and on the CPU otherwise) or reference (small systems) only")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
                          "converged, with exit status 1; the ijk routine needs 24 v^3 bytes a triple (v virtual "// &
-                         "orbitals), defaults to 2 GiB and raises that to one triple; no effect on the reference routine")
+                         "orbitals), defaults to 2 GiB and raises that to one triple; an open shell's GEMM routine "// &
+                         "likewise, at about 16 v^3 bytes a triple (v the larger virtual count of the two spins"// &
+                         ": the two frames of a mixed-spin tile); "// &
+                         "a budget below one triple of the routine that runs is warned of before the iterations; "// &
+                         "no effect on the reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &
@@ -922,7 +928,7 @@ program trc_main
       if (.not. trc_dlfind_available()) call run_die(r, "--opt needs libdlfind: this terco was built with "// &
                                                   "-DTERCO_ENABLE_DLFIND=OFF (the default). Reconfigure "// &
                                                   "with -DTERCO_ENABLE_DLFIND=ON, or under fpm opt in as "// &
-                                                  "the README's fpm section shows.")
+                                                  "docs/sphinx/install.md (fpm) shows.")
       if (r%nranks > 1) call run_die(r, "--opt is single-rank only for now (DL-FIND itself is serial; it is "// &
                                    "driven from the CLI, never run collectively)")
       if (len(r%restart) > 0) call run_die(r, "--opt cannot start from --restart: restart loads one SCF "// &

@@ -30,7 +30,7 @@ homepage = "https://github.com/JorgeG94/terco"
 suffixes = ["F90", "f90"]
 # The definitions CMake always sets (CMakeLists.txt, target_compile_definitions).
 # Add "TERCO_ENABLE_DLFIND" here, with the libdlfind dependency below, to build
-# --opt (README, "fpm"); without it --opt is refused, as in a default CMake build.
+# --opt (docs/sphinx/install.md, fpm); without it --opt is refused, as in a default CMake build.
 macros = ["TRC_LMAX=2", "TRC_FOCK6"]
 
 [library]
@@ -59,7 +59,7 @@ main = "main.F90"
 
 
 [dependencies]
-pic = { git = "https://github.com/JorgeG94/pic", tag = "v0.9.2" }
+pic = { git = "https://github.com/JorgeG94/pic", tag = "v0.9.5" }
 pic-blas = { git = "https://github.com/JorgeG94/pic-blas", tag = "v0.3.1" }
 # pic-mpi's own manifest compiles every backend, and two of them need
 # mpi_f08, so under fpm this dependency needs an MPI for the compiler in

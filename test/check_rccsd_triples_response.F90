@@ -559,7 +559,8 @@ contains
       type(trc_rccsd_triples_response_options_t) :: opts
       type(error_t) :: status
       integer(int64) :: seed
-      logical :: ok(4)
+      logical :: ok(9)
+      real(dp), allocatable :: eps_v(:)
 
       seed = 99_int64
       call random_problem(3, 4, 6, seed, ints, amps)
@@ -571,13 +572,33 @@ contains
       opts%direct_threshold = -1.0_dp
       call rccsd_triples_response_run(ints, amps, resp, status, opts)
       ok(3) = status%has_error()
+      opts%direct_threshold = 0.0_dp
+      call rccsd_triples_response_run(ints, amps, resp, status, opts)
+      ok(4) = status%has_error() .and. index(status%get_message(), "direct_threshold") > 0
+      eps_v = ints%eps_v
+      ints%eps_v = eps_v(1:3)
+      call rccsd_triples_response_run(ints, amps, resp, status)
+      ok(5) = status%has_error() .and. index(status%get_message(), "shapes") > 0
+      ! a virtual orbital at the energy of an occupied one: l1_source divides by zero, and nothing is handed back
+      ints%eps_v = eps_v
+      ints%eps_v(1) = ints%eps_o(1)
+      call rccsd_triples_response_run(ints, amps, resp, status)
+      ok(6) = status%has_error() .and. index(status%get_message(), "zero denominator") > 0
+      ok(7) = .not. allocated(resp%gamma_oo) .and. .not. allocated(resp%l2_source)
+      ints%eps_v = eps_v
       amps%t1(1, 1) = ieee_value(1.0_dp, ieee_quiet_nan)
       call rccsd_triples_response_run(ints, amps, resp, status)
-      ok(4) = status%has_error()
+      ok(8) = status%has_error() .and. .not. allocated(resp%t1bar)
+      call amps%release()
+      ! one occupied orbital: no triples, E(T) = 0, and the NaN is still refused
+      call random_problem(1, 3, 4, seed, ints, amps)
+      amps%t1(1, 1) = ieee_value(1.0_dp, ieee_quiet_nan)
+      call rccsd_triples_response_run(ints, amps, resp, status)
+      ok(9) = status%has_error()
       call amps%release()
       call wrong%release()
-      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative threshold, a non-finite "// &
-                 "amplitude")
+      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative and a zero threshold, "// &
+                 "orbital energies of another size, a zero denominator and non-finite amplitudes, each with an empty result")
    end subroutine refusals
 
 end module check_rccsd_triples_response_suite
