@@ -34,9 +34,10 @@ module check_cli_rccsd_suite
    !!   - --silent prints the summary but not the iteration table;
    !!   - --riccsd --grad: the summary's and the JSON's gradient against pyscf's DF-RCCSD one (water distorted to C1,
    !!     cc-pVDZ, frozen core 1: test/pyscf_refs/ccsd_grad_water_ccpvdz_fc1.ref), by flags and by a TOML file's
-   !!     [driver] gradient; a CCSD that does not converge writes no gradient and says so;
-   !!   - each refusal: --rimp2, a functional, --hessian, --opt, --grad with --riccsd-t, --pcm, --df or
-   !!     --restart, an ECP (with --grad too), the --cc-* options without
+   !!     [driver] gradient; --riccsd-t --grad likewise against its DF-RCCSD(T) one (GRAD_T); a CCSD that does not
+   !!     converge, or a (T) that fails, writes no gradient and says so;
+   !!   - each refusal: --rimp2, a functional, --hessian, --opt, --grad with --pcm, --df or
+   !!     --restart (with --riccsd and --riccsd-t), an ECP (with --grad too), the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
    !!     reason on the error stream. (--uhf and an odd electron count run the open-shell RI-CCSD: check_cli_uccsd.)
    !!
@@ -91,6 +92,7 @@ contains
                                test_triples_failed), &
                   new_unittest("--silent prints the summary and no iteration table", test_silent), &
                   new_unittest("--riccsd --grad matches pyscf, by flags and by TOML", test_gradient), &
+                  new_unittest("--riccsd-t --grad matches pyscf, by flags and by TOML", test_gradient_triples), &
                   new_unittest("combinations the method does not cover are refused", test_refusals), &
                   new_unittest("bad --cc-* values are refused", test_bad_values) &
                   ]
@@ -750,7 +752,6 @@ contains
       call refused(error, COMMON//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
       call refused(error, COMMON//' --riccsd --hessian', 'r_hessian', "cannot be combined with --hessian or --opt")
       call refused(error, COMMON//' --riccsd --opt', 'r_opt', "cannot be combined with --hessian or --opt")
-      call refused(error, COMMON//' --riccsd-t --grad', 'r_grad_t', "RI-CCSD(T) has no analytic gradient")
       call refused(error, COMMON//' --riccsd --grad --pcm cpcm --eps 78.3553', 'r_grad_pcm', &
                    "does not take a --pcm reference")
       call refused(error, COMMON//' --riccsd --grad --df', 'r_grad_df', "does not take a --df reference")
@@ -764,21 +765,46 @@ contains
       call refused(error, COMMON//' --cc-triples tiled', 'r_triples2', "need --riccsd")
       ! a named point group is strict: refused before the SCF, as for --rimp2 (--symmetry on runs in C1 instead)
       call refused(error, COMMON//' --riccsd-t --symmetry c2v', 'r_sym', "--symmetry is not supported with --riccsd")
+      call gradient_refusals_triples(error)
    end subroutine test_refusals
 
-   subroutine gradient_matches(error, name, ref)
-      !! The JSON "gradient" of run `name` against `ref`'s CCSD gradient
+   subroutine gradient_refusals_triples(error)
+      !! What --riccsd --grad refuses, --riccsd-t --grad refuses too
+      type(error_type), allocatable, intent(inout) :: error
+
+      if (allocated(error)) return
+      call refused(error, COMMON//' --riccsd-t --grad --pcm cpcm --eps 78.3553', 't_grad_pcm', &
+                   "does not take a --pcm reference")
+      call refused(error, COMMON//' --riccsd-t --grad --df', 't_grad_df', "does not take a --df reference")
+      call refused(error, COMMON//' --riccsd-t --grad --restart none.scf', 't_grad_restart', &
+                   "does not take a --restart SCF")
+      call refused(error, ' hi.xyz -b def2-svp --riccsd-t --grad', 't_ecp_grad', "effective core potential")
+      call refused(error, COMMON//' --riccsd-t --grad -f pbe', 't_grad_func', "Hartree-Fock reference")
+      call refused(error, COMMON//' --riccsd-t --grad --opt', 't_grad_opt', "only the gradient (--grad) is wired")
+      call refused(error, COMMON//' --riccsd-t --grad --hessian', 't_grad_hess', "only the gradient (--grad) is wired")
+      call refused(error, COMMON//' --riccsd-t --grad --uhf 2', 't_grad_open', "has no analytic gradient")
+   end subroutine gradient_refusals_triples
+
+   subroutine gradient_matches(error, name, ref, triples)
+      !! The JSON "gradient" of run `name` against `ref`'s CCSD gradient, or with `triples` its CCSD(T) one
       type(error_type), allocatable, intent(inout) :: error
       character(len=*), intent(in) :: name
       type(ccsd_grad_ref_t), intent(in) :: ref
+      logical, intent(in) :: triples
 
       type(json_file) :: json
       real(dp), allocatable :: row(:)
       real(dp) :: worst
-      character(len=:), allocatable :: of
+      character(len=:), allocatable :: of, expected
       logical :: found
-      integer :: ia
+      integer :: ia, v
 
+      v = 1
+      expected = "scf energy + ri-ccsd correlation"
+      if (triples) then
+         v = 2
+         expected = "scf energy + ri-ccsd(t) correlation"
+      end if
       call json%initialize()
       call json%load(filename=work_dir//'/case/'//name//'.json')
       worst = 0.0_dp
@@ -786,15 +812,14 @@ contains
          call json%get("gradient("//to_string(ia)//")", row, found)
          call check(error, found, name//": no gradient row "//to_string(ia)//" in the JSON")
          if (allocated(error)) return
-         worst = max(worst, maxval(abs(row - ref%grad(ia, :, 1))))
+         worst = max(worst, maxval(abs(row - ref%grad(ia, :, v))))
       end do
       call json%destroy()
       print "(3a,es9.2)", "  ", name, ": worst component against pyscf ", worst
       call check(error, worst < TOL_GRAD, name//": the gradient differs from pyscf's")
       if (allocated(error)) return
       call json_string(name, "gradient of", of, found)
-      call check(error, found .and. of == "scf energy + ri-ccsd correlation", name//": the JSON does not say what it "// &
-                 "differentiates")
+      call check(error, found .and. of == expected, name//": the JSON does not say what it differentiates")
    end subroutine gradient_matches
 
    subroutine test_gradient(error)
@@ -810,7 +835,7 @@ contains
       if (.not. ok .or. allocated(error)) return
       call check(error, has_text('grad', "gradient (Eh/Bohr)"), "no gradient in the summary")
       if (allocated(error)) return
-      call gradient_matches(error, 'grad', ref)
+      call gradient_matches(error, 'grad', ref, .false.)
       if (allocated(error)) return
       call write_toml(work_dir//'/case/grad_toml.toml', [character(len=80) :: &
                       '[molecule]', 'geometry = "ccgrad_water.xyz"', &
@@ -822,7 +847,7 @@ contains
       call terco_file('grad_toml.toml', 'grad_toml', ok)
       call check(error, ok, "the TOML gradient run failed")
       if (allocated(error)) return
-      call gradient_matches(error, 'grad_toml', ref)
+      call gradient_matches(error, 'grad_toml', ref, .false.)
       if (allocated(error)) return
       ! no gradient after a CCSD that did not converge: it would be the SCF's
       call terco(GRAD_COMMON//' --riccsd --grad --cc-iterations 2', 'grad_noconv', rc)
@@ -832,6 +857,43 @@ contains
       if (allocated(error)) return
       call check(error, has_text('grad_noconv', "no gradient was computed"), "the skipped gradient is not announced")
    end subroutine test_gradient
+
+   subroutine test_gradient_triples(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(ccsd_grad_ref_t) :: ref
+      integer :: rc
+      logical :: ok
+
+      if (.not. supported()) return
+      call setup()
+      call read_ccsd_grad_ref(GRAD_REF, ref)
+      call require_run(error, GRAD_COMMON//' --riccsd-t --grad --cc-econv 1e-13 --cc-tconv 1e-11', 'grad_t', ok)
+      if (.not. ok .or. allocated(error)) return
+      call check(error, has_text('grad_t', "gradient (Eh/Bohr)"), "no (T) gradient in the summary")
+      if (allocated(error)) return
+      call gradient_matches(error, 'grad_t', ref, .true.)
+      if (allocated(error)) return
+      call write_toml(work_dir//'/case/grad_t_toml.toml', [character(len=80) :: &
+                      '[molecule]', 'geometry = "ccgrad_water.xyz"', &
+                      '[basis]', 'main = "basis_sets/cc-pvdz.json"', 'auxiliary = "basis_sets/cc-pvdz-rifit.json"', &
+                      '[scf]', 'energy_tol = 1e-13', 'commutator_tol = 1e-11', 'incremental = false', &
+                      '[correlation]', 'method = "ri-ccsd(t)"', 'frozen_core = 1', &
+                      '[riccsd]', 'energy_tol = 1e-13', 'amplitude_tol = 1e-11', &
+                      '[driver]', 'gradient = true'])
+      call terco_file('grad_t_toml.toml', 'grad_t_toml', ok)
+      call check(error, ok, "the TOML (T) gradient run failed")
+      if (allocated(error)) return
+      call gradient_matches(error, 'grad_t_toml', ref, .true.)
+      if (allocated(error)) return
+      ! no gradient after a (T) that failed: the RI-CCSD one would not be what was asked for
+      call terco(GRAD_COMMON//' --riccsd-t --grad --cc-triples tiled --cc-triples-budget 1e-6', 'grad_t_failed', rc)
+      call check(error, rc == 1, "the gradient run with a failed (T) exits "//to_string(rc))
+      if (allocated(error)) return
+      call check(error, .not. has_text('grad_t_failed', "gradient (Eh/Bohr)"), "a gradient after a failed (T)")
+      if (allocated(error)) return
+      call check(error, has_text('grad_t_failed', "no gradient was computed, because the (T) failed"), &
+                 "the skipped gradient is not announced")
+   end subroutine test_gradient_triples
 
    subroutine test_bad_values(error)
       type(error_type), allocatable, intent(out) :: error

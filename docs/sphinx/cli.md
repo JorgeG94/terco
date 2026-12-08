@@ -210,7 +210,7 @@ command line, in the input file and in the output, says RI-CCSD.
 
 | Flag | Meaning |
 |---|---|
-| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`/`--opt`; `--grad` adds the gradient of a closed shell, below |
+| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`/`--opt`; `--grad` adds the gradient of a closed shell (with `--riccsd-t`, the RI-CCSD(T) gradient), below |
 | `--riccsd-t` | `--riccsd` followed by the perturbative triples (T): RI-CCSD(T) |
 | `--cc-econv` | `--riccsd` energy convergence: \|dE\| between iterations, Eh (1e-8) |
 | `--cc-tconv` | `--riccsd` amplitude convergence: the largest amplitude change (1e-6) |
@@ -248,9 +248,11 @@ device memory), the summary and the JSON keep the RI-CCSD energies, say that (T)
 failed and why, and the exit status is 1.
 
 `--riccsd --grad` prints the analytic nuclear gradient of E_RHF + E_RI-CCSD,
-frozen core included (the JSON's `"gradient of"` says `scf energy + ri-ccsd
-correlation`). It needs an exact-ERI RHF reference and one rank, and is refused
-before the SCF with `--riccsd-t` (there is no (T) gradient), `--pcm`, `--df`,
+and `--riccsd-t --grad` that of E_RHF + E_RI-CCSD(T), frozen core included (the
+JSON's `"gradient of"` says `scf energy + ri-ccsd correlation` or `scf energy +
+ri-ccsd(t) correlation`). Both need a closed shell, an exact-ERI RHF reference
+and one rank (the open-shell RI-CCSD(T) has no gradient), and are refused before
+the SCF with `--uhf`, `--pcm`, `--df`,
 `--restart` (a save file does not record whether J and K were fitted), more than
 one rank and a basis above the derivative kernels' ceilings. Ghost atoms, a
 frozen orbital degenerate with a correlated one and device memory that does not
@@ -258,15 +260,23 @@ fit are refused after the RI-CCSD. The gradient is as converged as the
 amplitudes and the Lambda equations, which share `--cc-tconv`,
 `--cc-iterations` and `--cc-diis`, so tighten `--cc-tconv` (and `--gconv`) when
 it matters: on water/cc-pVDZ the gradient at the default thresholds is within
-1e-8 Eh/Bohr of PySCF's.
+1e-8 Eh/Bohr of PySCF's (the (T) one within 1.2e-8).
 The RI-CCSD integrals are built again for it and the solver restarts from the
 converged amplitudes, which are kept in host memory (o v + o^2 v^2 doubles)
 in between. `--aux-block` does not bound the gradient's own three-index blocks;
 they are sized from the free device memory. A RI-CCSD that does not converge
-gives no gradient.
+gives no gradient, and neither does a `--riccsd-t` run whose (T) failed.
+
+The (T) of the gradient is one reverse pass over the occupied triples, run
+before the Lambda equations. `--cc-triples` and `--cc-triples-budget` choose how
+the energy's (T) is computed and do not apply to it. It holds more device memory
+than the (T) energy (a second copy of several of its arrays and the adjoints of
+the integral factors; `trc_rccsd_triples_reverse`'s header lists them) and
+refuses, by name, a plan that does not fit.
 
 ```sh
 terco ccgrad_water.xyz -b cc-pvdz --riccsd --grad --cc-tconv 1e-9
+terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --grad --cc-tconv 1e-9
 ```
 
 `--riccsd` is refused, before the SCF, together with `--rimp2` (the MP2

@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 40
+   integer(c_int), parameter :: TRC_ABI_MINOR = 41
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1387,23 +1387,31 @@ module trc_c_interfaces
          !!     multi-rank context, or dropped functions
          !!     (gradient_capability_check's own messages).
          !!
-         !! RI-CCSD (ABI 1.39). After a converged trc_run_rccsd without (T) this
-         !! is d(E_RHF + E_RI-CCSD)/dR, frozen core included, as the run's
-         !! trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: Lambda,
-         !! densities, Z-vector, derivative integrals). The integrals are rebuilt
-         !! and the solver restarted from the amplitudes the run left on the host
-         !! (one iteration on water/cc-pVDZ), so no device memory is held between
-         !! the two calls. trc_set_rccsd_convergence's thresholds, iteration limit and
-         !! DIIS size also drive the Lambda equations: the gradient is as
-         !! converged as they are (water/cc-pVDZ with the SCF and amplitudes at
-         !! their defaults: 1e-8 Eh/Bohr from pyscf). trc_set_rccsd's aux_block does not bound
-         !! the gradient's own three-index blocks, which are sized from the free
-         !! device memory. Refused, TRC_ERR_UNSUPPORTED (what the settings decide,
-         !! trc_check_rccsd_gradient says before the SCF): RI-CCSD(T), an open-shell or Kohn-Sham
-         !! reference, an effective core potential, PCM, a --df reference, an SCF
-         !! taken from a file (trc_load_scf), a basis above the derivative
-         !! kernels' ceilings, ghost atoms, a frozen orbital degenerate with a
-         !! correlated one, more than one rank, device memory that does not fit.
+         !! RI-CCSD (ABI 1.39) AND RI-CCSD(T) (ABI 1.41). After a converged
+         !! trc_run_rccsd this is d(E_RHF + E_RI-CCSD)/dR, or with (T)
+         !! d(E_RHF + E_RI-CCSD(T))/dR, frozen core included, as the run's
+         !! trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: with (T) a
+         !! reverse pass over the triples, then Lambda, densities, Z-vector,
+         !! derivative integrals). The (T) of the gradient is always the
+         !! occupied-driven reverse pass with its own sizes: trc_set_rccsd_algorithm's
+         !! `triples_routine` and budget choose how the energy's (T) is computed only.
+         !! The integrals are rebuilt and the solver restarted from the amplitudes
+         !! the run left on the host (one iteration on water/cc-pVDZ), so no device
+         !! memory is held between the two calls. trc_set_rccsd_convergence's
+         !! thresholds, iteration limit and DIIS size also drive the Lambda
+         !! equations: the gradient is as converged as they are (water/cc-pVDZ with
+         !! the SCF and amplitudes at their defaults: 1e-8 Eh/Bohr from pyscf, 1.2e-8
+         !! with (T)).
+         !! trc_set_rccsd's aux_block does not bound the gradient's own three-index
+         !! blocks, which are sized from the free device memory. Refused,
+         !! TRC_ERR_UNSUPPORTED (what the settings decide, trc_check_rccsd_gradient
+         !! says before the SCF): an open shell (the open-shell RI-CCSD(T) has no
+         !! gradient) or Kohn-Sham reference, an effective core potential, PCM, a
+         !! --df reference, an SCF taken from a file (trc_load_scf), a basis above
+         !! the derivative kernels' ceilings, ghost atoms, a frozen orbital
+         !! degenerate with a correlated one, more than one rank, device memory
+         !! that does not fit, and a run whose (T) failed after the RI-CCSD
+         !! converged.
          !! TRC_ERR_NOCONV when the Lambda or Z-vector equations do not converge.
          !! After a RI-CCSD that did not converge the gradient is the SCF's, as
          !! trc_energy is. trc_run_hessian still refuses after RI-CCSD.
@@ -1497,19 +1505,19 @@ module trc_c_interfaces
       end function trc_gradient
 
       integer(c_int) function trc_check_rccsd_gradient(handle) bind(c) result(res)
-         !! Whether an RI-CCSD gradient (trc_run_scf, trc_run_rccsd,
+         !! Whether an RI-CCSD or RI-CCSD(T) gradient (trc_run_scf, trc_run_rccsd,
          !! trc_run_gradient) will be refused for this context's CURRENT
          !! settings, answered before any SCF runs: TRC_OK when nothing known up
          !! front refuses it, otherwise the status and message (trc_message) --
          !! TRC_ERR_STATE without a molecule, a basis or an auxiliary basis;
-         !! TRC_ERR_UNSUPPORTED for RI-CCSD(T) (trc_set_rccsd), an open shell or
-         !! trc_set_unrestricted, a functional, an effective core potential,
+         !! TRC_ERR_UNSUPPORTED for an open shell or
+         !! trc_set_unrestricted (with or without (T)), a functional, an effective core potential,
          !! PCM, density fitting (trc_set_df), an SCF loaded from a file,
          !! symmetry with a named group, l above the derivative kernels'
          !! ceilings, more than one rank. Collective over trc_set_comm's
          !! communicator. What only a finished run knows (convergence, dropped
          !! functions, the occupation, degeneracies, memory) is not checked.
-         !! (ABI 1.39.)
+         !! (ABI 1.39; (T) accepted since 1.41.)
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
@@ -1973,7 +1981,7 @@ module trc_c_interfaces
          !! does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
          !! TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
          !! energies. After a converged closed-shell run trc_run_gradient is the
-         !! RI-CCSD gradient (its own header: not with (T), and only for the
+         !! RI-CCSD gradient, or the RI-CCSD(T) one with (T) (its own header: only for the
          !! references it takes), and trc_run_hessian and trc_run_polarizability
          !! refuse; after an open-shell run all three refuse. When the gradient
          !! can follow, the converged amplitudes (o v + o^2 v^2 doubles) stay in
