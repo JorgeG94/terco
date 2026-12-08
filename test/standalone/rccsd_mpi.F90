@@ -704,11 +704,12 @@ contains
       call bas%release()
    end subroutine failure_cases
 
-   subroutine capi_gradient_case(comm, ok)
-      !! The RI-CCSD gradient through the C ABI over the communicator (H2, STO-3G): on one rank it runs; over more it
-      !! is refused on every rank, up front by trc_check_rccsd_gradient and by trc_run_gradient after the split
-      !! RI-CCSD, with no gradient left and no rank waiting.
+   subroutine capi_gradient_case(comm, triples, ok)
+      !! The RI-CCSD (`triples` 0) or RI-CCSD(T) (1) gradient through the C ABI over the communicator (H2, STO-3G): on
+      !! one rank it runs; over more it is refused on every rank, up front by trc_check_rccsd_gradient and by
+      !! trc_run_gradient after the split run, with no gradient left and no rank waiting.
       type(comm_t), intent(in) :: comm
+      integer, intent(in) :: triples
       logical, intent(inout) :: ok
 
       type(c_ptr) :: h
@@ -725,7 +726,7 @@ contains
                                                1.4_c_double], 0_c_int, 1_c_int)
       if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/sto-3g.json'//c_null_char)
       if (rc == TRC_OK) rc = trc_set_aux_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
-      if (rc == TRC_OK) rc = trc_set_rccsd(h, 0_c_int, 0_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_set_rccsd(h, int(triples, c_int), 0_c_int, 0_c_int)
       if (rc == TRC_OK) rc = trc_set_comm(h, int(comm%fortran_handle(), c_int))
       check_rc = trc_check_rccsd_gradient(h)
       if (rc == TRC_OK) rc = trc_run_scf(h)
@@ -746,7 +747,8 @@ contains
          good = rc == TRC_OK .and. check_rc == TRC_OK .and. grad_rc == TRC_OK .and. get_rc == TRC_OK
       end if
       good = all_ranks(comm, good)
-      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: the C ABI's RI-CCSD gradient (runs on one rank, refused over more): ", good
+      if (comm%rank() == 0) print "(a,i0,a,l1)", "rccsd_mpi: the C ABI's RI-CCSD gradient, triples ", triples, &
+         " (runs on one rank, refused over more): ", good
       ok = ok .and. good
       rc = trc_destroy(h)
    end subroutine capi_gradient_case
@@ -776,7 +778,8 @@ program rccsd_mpi
    ok = .true.
    if (fail_mode) then
       call failure_cases(comm, 1, ok)
-      call capi_gradient_case(comm, ok)
+      call capi_gradient_case(comm, 0, ok)
+      call capi_gradient_case(comm, 1, ok)
    else
       do im = 1, NMOL
          call success_case(comm, im, ok)

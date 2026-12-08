@@ -1,7 +1,7 @@
 module check_rccsd_grad_suite
    !!
-   !! The analytic RI-CCSD nuclear gradient (src/post_hf/ccsd/trc_rccsd_grad.F90, trc_rccsd_grad_fitted.F90),
-   !! through the library: SCF, trc_rccsd_solve, trc_rccsd_gradient.
+   !! The analytic RI-CCSD and RI-CCSD(T) nuclear gradients (src/post_hf/ccsd/trc_rccsd_grad.F90,
+   !! trc_rccsd_grad_fitted.F90), through the library: SCF, trc_rccsd_solve, trc_rccsd_gradient.
    !!
    !!   references    water distorted to C1, STO-3G (Cartesian) and cc-pVDZ (spherical), frozen core 0 and 1: every
    !!                 component against pyscf's DF-RCCSD gradient (test/pyscf_refs/ccsd_grad_water_*.ref, GRAD), no
@@ -11,6 +11,13 @@ module check_rccsd_grad_suite
    !!                 against central differences of terco's own energy, and with the active-active rotations on
    !!   two frozen    H2O2 (C1), STO-3G, two frozen core orbitals (nearly degenerate O 1s): central differences
    !!   refusals      by message, no gradient, and the same state differentiates correctly afterwards
+   !!   (T)           `opts%triples`: the four references' GRAD_T (the same water cases) with the energy of the
+   !!                 densities against CCSD + E(T), no net force or torque and a symmetric X; the CCSD gradient
+   !!                 unchanged with it off; methane STO-3G (frozen core 0) and 6-31G (frozen core 1), whose
+   !!                 degenerate occupied and virtual orbitals need the (T) off-diagonal density: Td symmetry, finite
+   !!                 differences of terco's own CCSD(T) energy, and the same gradient with every off-diagonal
+   !!                 element from the numerator form; H2O2 with two frozen orbitals by finite differences; the
+   !!                 refusals of the (T) response and of an E(T) that is not the state's
    !!
    !! Finite differences are the five-point stencil of check_ccsd_grad_fd (h = 0.01 Bohr) over energies from the C ABI
    !! (ccsd_grad_support, terco_energies). Without an argument each finite-difference case does one coordinate; with
@@ -27,6 +34,7 @@ module check_rccsd_grad_suite
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_gradient
+   use trc_rccsd_triples, only: rccsd_triples_finish
    use rccsd_test_support, only: run_scf, read_xyz_bohr
    use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
                                 geometry, terco_energies
@@ -40,6 +48,7 @@ module check_rccsd_grad_suite
    real(dp), parameter :: TOL_ENERGY = 1.0e-12_dp  !! energy of the densities against the CCSD's
    real(dp), parameter :: TOL_SAME = 1.0e-11_dp    !! another auxiliary block or the active rotations
    real(dp), parameter :: TOL_ASYM = 1.0e-11_dp    !! |X_pq - X_qp| of the active pairs at tight t and Lambda
+   real(dp), parameter :: TOL_REF_T = 2.0e-11_dp   !! the (T) gradient against the references' GRAD_T
    real(dp), parameter :: TOL_FD = 2.0e-8_dp       !! analytic against finite differences
    real(dp), parameter :: FD_STEP = 1.0e-2_dp
    real(dp), parameter :: CH4_H = 1.19_dp          !! Bohr, the |x| = |y| = |z| of methane's hydrogens
@@ -68,6 +77,12 @@ contains
                    new_unittest("methane, degenerate orbitals: finite differences", test_methane), &
                    new_unittest("H2O2, two frozen orbitals: finite differences", test_peroxide), &
                    new_unittest("refusals", test_refusals), &
+                   new_unittest("(T), water: the pyscf gradients, frozen core 0 and 1", test_t_water), &
+                   new_unittest("(T) off: the CCSD gradient is unchanged", test_t_off), &
+                   new_unittest("(T), methane STO-3G and 6-31G, degenerate orbitals: symmetry and finite differences", &
+                                test_t_methane), &
+                   new_unittest("(T), H2O2, two frozen orbitals: finite differences", test_t_peroxide), &
+                   new_unittest("(T) refusals", test_t_refusals), &
                    new_unittest("a device memory cap set by the caller survives", test_caller_cap)]
    end subroutine collect_check_rccsd_grad
 
@@ -112,6 +127,8 @@ contains
       opts%conv_amplitude = 1.0e-11_dp
       if (present(max_iterations)) opts%max_iterations = max_iterations
       call trc_rccsd_solve(f%bas, f%aux, f%pl, f%scf%cmo(:, :, 1), f%scf%eps(:, 1), opts, la, f%cc)
+      ! the (T) energy the response is compared with; an unconverged state refuses it, which is not an error here
+      call rccsd_triples_finish(f%cc, err)
    end subroutine build_fixture
 
    subroutine release_one(f)
@@ -143,6 +160,14 @@ contains
       job%opts%lambda%conv_norm = 1.0e-10_dp
       job%opts%cphf_residual = 1.0e-11_dp
    end subroutine tight
+
+   subroutine tight_t(job)
+      !! `tight` with the (T) terms
+      type(trc_rccsd_grad_t), intent(inout) :: job
+
+      call tight(job)
+      job%opts%triples = .true.
+   end subroutine tight_t
 
    subroutine differentiate(f, job)
       type(fixture_t), intent(in) :: f
@@ -275,13 +300,14 @@ contains
       end do
    end subroutine test_variants
 
-   subroutine fd_gradient(error, label, basis, nfrozen, zint, at_r, grad, coords)
-      !! grad(axis, atom) against five-point differences of terco's RI-CCSD total energy at the flattened
-      !! coordinates (atom - 1)*3 + axis of `coords`
+   subroutine fd_gradient(error, label, basis, nfrozen, zint, at_r, grad, coords, triples)
+      !! grad(axis, atom) against five-point differences of terco's RI-CCSD total energy (RI-CCSD(T) with `triples`)
+      !! at the flattened coordinates (atom - 1)*3 + axis of `coords`
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: label, basis
       integer, intent(in) :: nfrozen, zint(:), coords(:)
       real(dp), intent(in) :: at_r(:, :), grad(:, :)
+      logical, intent(in), optional :: triples
 
       real(dp), allocatable :: moved(:, :)
       real(dp) :: e_scf, e_corr, e_t, f(-2:2), fd, diff, worst
@@ -299,6 +325,9 @@ contains
             call check(error, rc == 0, label//": the energy failed at a displaced geometry")
             if (allocated(error)) return
             f(j) = e_scf + e_corr
+            if (present(triples)) then
+               if (triples) f(j) = f(j) + e_t
+            end if
          end do
          fd = (f(-2) - 8.0_dp*f(-1) + 8.0_dp*f(1) - f(2))/(12.0_dp*FD_STEP)
          diff = abs(fd - grad(axis, atom))
@@ -533,6 +562,229 @@ contains
       call refused(error, unconverged, job, "holds no integrals or amplitudes")
       call release_one(unconverged)
    end subroutine test_refusals
+
+   subroutine test_t_water(error)
+      type(error_type), allocatable, intent(out) :: error
+
+      integer :: ic
+
+      do ic = 1, NCASE
+         call t_reference_case(error, ic)
+         if (allocated(error)) return
+      end do
+   end subroutine test_t_water
+
+   subroutine t_reference_case(error, ic)
+      !! One reference case with the (T) terms: GRAD_T, the energy of the densities, the net force and torque, the
+      !! symmetry of X, E(T) of the response against the state's, and that (T) is not a small effect on this molecule
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: ic
+
+      type(ccsd_grad_ref_t) :: ref
+      type(trc_rccsd_grad_t) :: job
+      integer, allocatable :: zint(:)
+      real(dp), allocatable :: at_r(:, :)
+      real(dp) :: diff, d_e, net(2), shift
+      integer :: natm
+
+      call ensure_case(ic, error)
+      if (allocated(error)) return
+      call read_ccsd_grad_ref(trim(CASE_REF(ic)), ref)
+      call geometry(natm, zint, at_r)
+      call tight_t(job)
+      call differentiate(fix(ic), job)
+      call check(error, job%res%ok, trim(CASE_REF(ic))//" (T): "//trim(job%res%message))
+      if (allocated(error)) return
+      diff = maxval(abs(job%grad - transpose(ref%grad(:, :, 2))))
+      shift = maxval(abs(ref%grad(:, :, 2) - ref%grad(:, :, 1)))
+      d_e = abs(job%res%e_from_densities - fix(ic)%cc%result%e_ccsd - fix(ic)%cc%result%e_t)
+      net = net_force_and_torque(at_r, job%grad)
+      print "(a,a,es9.2,a,es9.2,a,2es9.2,a,es9.2,a,es9.2,a,es9.2)", trim(CASE_REF(ic)), &
+         ": (T) max |grad - pyscf| ", diff, "  |E densities - E CCSD(T)| ", d_e, "  net force, torque ", net, &
+         "  asym_active ", job%res%asym_active, "  |E(T) - state's| ", job%res%e_t_difference, "  (T) effect ", shift
+      ! written so that a NaN fails
+      call check(error, diff < TOL_REF_T, trim(CASE_REF(ic))//": the (T) gradient differs from pyscf's by "// &
+                 to_string(diff, "es9.2"))
+      if (allocated(error)) return
+      call check(error, d_e < TOL_ENERGY, trim(CASE_REF(ic))//": the densities do not give the CCSD(T) energy: "// &
+                 to_string(d_e, "es9.2"))
+      if (allocated(error)) return
+      call check(error, all(net < TOL_NET), trim(CASE_REF(ic))//": (T) net force or torque "// &
+                 to_string(maxval(net), "es9.2"))
+      if (allocated(error)) return
+      call check(error, job%res%asym_active < TOL_ASYM, trim(CASE_REF(ic))// &
+                 ": (T) X is not symmetric over the active pairs: "//to_string(job%res%asym_active, "es9.2"))
+      if (allocated(error)) return
+      call check(error, abs(job%res%e_triples - fix(ic)%cc%result%e_t) < 1.0e-12_dp, trim(CASE_REF(ic))// &
+                 ": E(T) of the response is "//to_string(job%res%e_triples, "f18.12"))
+      if (allocated(error)) return
+      call check(error, shift > 1.0e-5_dp, trim(CASE_REF(ic))//": (T) hardly changes the gradient: "// &
+                 to_string(shift, "es9.2"))
+   end subroutine t_reference_case
+
+   subroutine test_t_off(error)
+      !! Without `triples` the (T) options are never read: the gradient does not depend on them (to the run-to-run
+      !! noise of the device sums) and is the CCSD reference's
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: IC = 2
+      type(ccsd_grad_ref_t) :: ref
+      type(trc_rccsd_grad_t) :: job, other
+
+      call ensure_case(IC, error)
+      if (allocated(error)) return
+      call read_ccsd_grad_ref(trim(CASE_REF(IC)), ref)
+      call tight(job)
+      call differentiate(fix(IC), job)
+      call check(error, job%res%ok, trim(job%res%message))
+      if (allocated(error)) return
+      call tight(other)
+      other%opts%triples_reverse%all_direct = .true.
+      other%opts%triples_reverse%tile_triples = 1
+      call differentiate(fix(IC), other)
+      call check(error, other%res%ok, trim(other%res%message))
+      if (allocated(error)) return
+      call check(error, maxval(abs(job%grad - other%grad)) < 1.0e-12_dp .and. job%res%e_triples == 0.0_dp .and. &
+                 abs(job%res%e_from_densities - other%res%e_from_densities) < 1.0e-12_dp, &
+                 "the (T) options changed a CCSD gradient")
+      if (allocated(error)) return
+      call check(error, maxval(abs(job%grad - transpose(ref%grad(:, :, 1)))) < TOL_REF, &
+                 "the CCSD gradient is not the reference's")
+      if (allocated(error)) return
+      ! and the (T) one is another gradient
+      call tight_t(other)
+      call differentiate(fix(IC), other)
+      call check(error, other%res%ok, trim(other%res%message))
+      if (allocated(error)) return
+      call check(error, maxval(abs(other%grad - job%grad)) > 1.0e-5_dp, "the (T) gradient equals the CCSD one")
+   end subroutine test_t_off
+
+   subroutine test_t_methane(error)
+      !! Methane (Td), triply degenerate occupied and virtual orbitals: STO-3G with frozen core 0 and 6-31G with 1
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: Z(5) = [6, 1, 1, 1, 1]
+      real(dp), parameter :: R(3, 5) = CH4_H*reshape([0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, 1.0_dp, 1.0_dp, &
+                                                      1.0_dp, -1.0_dp, -1.0_dp, -1.0_dp, 1.0_dp, -1.0_dp, &
+                                                      -1.0_dp, -1.0_dp, 1.0_dp], [3, 5])
+      character(len=8), parameter :: BASIS(2) = [character(len=8) :: "sto-3g", "6-31g"]
+      integer, parameter :: NFROZEN(2) = [0, 1]
+      type(fixture_t) :: f
+      type(trc_rccsd_grad_t) :: job, other
+      integer, allocatable :: coords(:)
+      real(dp) :: radial(4), net(2), d, d_e
+      integer :: i, ib
+      character(len=32) :: label
+
+      do ib = 1, 2
+         label = "methane "//trim(BASIS(ib))//" fc"//to_string(NFROZEN(ib))
+         call build_fixture(f, trim(BASIS(ib)), NFROZEN(ib), Z, R)
+         call check(error, f%cc%result%converged .and. f%cc%result%has_triples, trim(label)//": no converged CCSD(T)")
+         if (allocated(error)) return
+         call check(error, abs(f%scf%eps(3, 1) - f%scf%eps(5, 1)) < 1.0e-8_dp, trim(label)//": no degenerate orbitals")
+         if (allocated(error)) return
+         call tight_t(job)
+         call differentiate(f, job)
+         call check(error, job%res%ok, trim(label)//": "//trim(job%res%message))
+         if (allocated(error)) return
+         do i = 1, 4
+            radial(i) = dot_product(job%grad(:, i + 1), R(:, i + 1))/(CH4_H*sqrt(3.0_dp))
+            d = maxval(abs(job%grad(:, i + 1) - radial(i)*R(:, i + 1)/(CH4_H*sqrt(3.0_dp))))
+            call check(error, d < TOL_NET, trim(label)//": a hydrogen force is not radial: "//to_string(d, "es9.2"))
+            if (allocated(error)) return
+         end do
+         net = net_force_and_torque(R, job%grad)
+         d_e = abs(job%res%e_from_densities - f%cc%result%e_ccsd - f%cc%result%e_t)
+         print "(a,a,es9.2,a,2es9.2,a,es9.2,a,es9.2)", trim(label), ": radial spread ", maxval(radial) - minval(radial), &
+            "  net force, torque ", net, "  |E densities - E CCSD(T)| ", d_e, "  asym_active ", job%res%asym_active
+         call check(error, maxval(abs(job%grad(:, 1))) < TOL_NET .and. maxval(radial) - minval(radial) < TOL_NET .and. &
+                    all(net < TOL_NET) .and. abs(radial(1)) > 1.0e-4_dp, trim(label)// &
+                    ": the (T) gradient does not have Td symmetry")
+         if (allocated(error)) return
+         call check(error, d_e < TOL_ENERGY .and. job%res%asym_active < TOL_ASYM, trim(label)// &
+                    ": the (T) densities are not consistent: energy "//to_string(d_e, "es9.2")//", asymmetry "// &
+                    to_string(job%res%asym_active, "es9.2"))
+         if (allocated(error)) return
+
+         ! every off-diagonal density element from the numerator form: the same gradient
+         call tight_t(other)
+         other%opts%triples_reverse%all_direct = .true.
+         call differentiate(f, other)
+         call check(error, other%res%ok, trim(label)//", all direct: "//trim(other%res%message))
+         if (allocated(error)) return
+         d = maxval(abs(other%grad - job%grad))
+         print "(a,a,es9.2)", trim(label), ": every off-diagonal element direct: max |difference| ", d
+         call check(error, d < TOL_SAME, trim(label)//": the direct elements change the gradient by "//to_string(d, "es9.2"))
+         if (allocated(error)) return
+
+         coords = [4]  ! the first hydrogen's x
+         if (long_run .or. ib == 1) coords = [(i, i=1, 15)]
+         call fd_gradient(error, trim(label)//" CCSD(T)", trim(BASIS(ib)), NFROZEN(ib), Z, R, job%grad, coords, &
+                          triples=.true.)
+         if (allocated(error)) return
+         call release_one(f)
+      end do
+   end subroutine test_t_methane
+
+   subroutine test_t_peroxide(error)
+      type(error_type), allocatable, intent(out) :: error
+
+      type(fixture_t) :: f
+      type(trc_rccsd_grad_t) :: job
+      integer, allocatable :: zint(:), coords(:)
+      real(dp), allocatable :: at_r(:, :)
+      real(dp) :: net(2)
+      integer :: natm, i
+
+      call read_xyz_bohr("h2o2_c1.xyz", natm, zint, at_r)
+      call build_fixture(f, "sto-3g", 2, zint, at_r)
+      call check(error, f%cc%result%converged .and. f%cc%result%has_triples, "H2O2: no converged CCSD(T)")
+      if (allocated(error)) return
+      call tight_t(job)
+      call differentiate(f, job)
+      call check(error, job%res%ok, "H2O2 (T): "//trim(job%res%message))
+      if (allocated(error)) return
+      net = net_force_and_torque(at_r, job%grad)
+      call check(error, all(net < TOL_NET), "H2O2 (T): net force or torque "//to_string(maxval(net), "es9.2"))
+      if (allocated(error)) return
+      coords = [11, 4]  ! the second hydrogen's y, an oxygen's x
+      if (long_run) coords = [(i, i=1, 12)]
+      call fd_gradient(error, "H2O2 STO-3G fc2 CCSD(T)", "sto-3g", 2, zint, at_r, job%grad, coords, triples=.true.)
+      call release_one(f)
+   end subroutine test_t_peroxide
+
+   subroutine test_t_refusals(error)
+      !! The (T) response's refusal by name (a device memory cap below its plan) and an E(T) that is not the state's;
+      !! the same state differentiates correctly afterwards
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: IC = 2
+      type(trc_rccsd_grad_t) :: job
+      type(ccsd_grad_ref_t) :: ref
+      real(dp) :: e_t
+
+      call ensure_case(IC, error)
+      if (allocated(error)) return
+      associate (f => fix(IC))
+         call tight_t(job)
+         job%opts%device_free_cap = 1000_int64
+         call refused(error, f, job, "the (T) response was refused")
+         if (allocated(error)) return
+         call tight_t(job)
+         e_t = f%cc%result%e_t
+         f%cc%result%e_t = e_t + 1.0e-6_dp
+         call refused(error, f, job, "the (T) response gives E(T)")
+         f%cc%result%e_t = e_t
+         if (allocated(error)) return
+         call read_ccsd_grad_ref(trim(CASE_REF(IC)), ref)
+         call tight_t(job)
+         call differentiate(f, job)
+         call check(error, job%res%ok, "after the (T) refusals: "//trim(job%res%message))
+         if (allocated(error)) return
+         call check(error, maxval(abs(job%grad - transpose(ref%grad(:, :, 2)))) < TOL_REF_T, &
+                    "after the (T) refusals the gradient is not the reference's")
+      end associate
+   end subroutine test_t_refusals
 
 end module check_rccsd_grad_suite
 

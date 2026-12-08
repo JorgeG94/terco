@@ -15,6 +15,11 @@
 ! tolerance 1e-5; the norm here counts every off-diagonal pair twice, so it is the stricter of the two. A step
 ! that is not finite stops the run as not converged.
 !
+! With a SOURCE (the optional `source` argument: what the (T) correction adds to the equations, l1_source and l2_source of
+! trc_rccsd_triples_response) every update l' is followed by l' <- l' + source, before the DIIS: the fixed point is then
+! the solution of the equations with the source, which the (T) gradient needs. The source has the shapes of l, its l2
+! pair-symmetric. Without it nothing changes, bit for bit.
+!
 ! MEMORY. Everything is on the device except, when it does not fit, the DIIS history: after the update's arrays
 ! exist, a history above DIIS_FREE_FRACTION of the free device memory goes to the host (trc_rccsd_diis, HOST
 ! HISTORY). Whatever then does not fit is refused with the sizes, before the iterations. The CCSD's integrals and
@@ -121,13 +126,16 @@ contains
       call this%l%release()
    end subroutine state_release
 
-   subroutine trc_rccsd_lambda_solve(cc, opts, la, state)
+   subroutine trc_rccsd_lambda_solve(cc, opts, la, state, source)
       !! Solves the Lambda equations of the converged RI-CCSD `cc` (module header). `cc%ints` and `cc%amps` are
-      !! read, host and device copies of the amplitudes equal, as `trc_rccsd_solve` leaves them.
+      !! read, host and device copies of the amplitudes equal, as `trc_rccsd_solve` leaves them. `source`, when
+      !! given, is read on the device (its t1 holds the l1 source and its t2 the l2 source, both current there); its host
+      !! t2 must be current too, for the symmetry check.
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_lambda_solve_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(in) :: la
       type(trc_rccsd_lambda_state_t), intent(inout) :: state
+      type(trc_rccsd_amps_t), intent(in), optional :: source
 
       type(work_t) :: work
       type(timer_type) :: clock
@@ -139,6 +147,9 @@ contains
       call state%steps%init("rccsd lambda", [character(len=len(RCCSD_LUPD_STEP_NAME)) :: RCCSD_LUPD_STEP_NAME, "DIIS"])
       if (.not. options_ok(opts, state%result)) return
       if (.not. ccsd_ok(cc, state%result)) return
+      if (present(source)) then
+         if (.not. source_ok(cc, source, state%result)) return
+      end if
       caller_cap = device_memory_cap()
       if (opts%device_free_cap > 0) call device_memory_set_cap(opts%device_free_cap)
       call clock%start()
@@ -147,7 +158,11 @@ contains
       state%result%seconds_setup = clock%get_elapsed_time()
       if (.not. state%result%refused) then
          call clock%start()
-         call iterate(cc, opts, la, state, work)
+         if (present(source)) then
+            call iterate(cc, opts, la, state, work, source)
+         else
+            call iterate(cc, opts, la, state, work)
+         end if
          call la%sync()
          state%result%seconds_iterations = clock%get_elapsed_time()
          state%result%diis_restarts = work%diis%restarts
@@ -226,6 +241,27 @@ contains
       end if
       ok = .true.
    end function ccsd_ok
+
+   function source_ok(cc, source, res) result(ok)
+      !! True when `source` has the shapes of the amplitudes of `cc` and its l2 the pair symmetry the updates assume,
+      !! read from the host copy (which the caller keeps equal to the device one the iterations add)
+      type(trc_rccsd_state_t), intent(in) :: cc
+      type(trc_rccsd_amps_t), intent(in) :: source
+      type(trc_rccsd_lambda_result_t), intent(inout) :: res
+      logical :: ok
+
+      ok = .false.
+      if (.not. allocated(source%t1) .or. .not. allocated(source%t2)) then
+         call refuse(res, "the Lambda source is not allocated")
+      else if (source%no /= cc%ints%no .or. source%nv /= cc%ints%nv) then
+         call refuse(res, "the Lambda source has other (no, nv) than the CCSD")
+      else if (.not. pair_symmetric(source%t2, source%no, source%nv)) then
+         ! the iterations would converge to an l2 without the symmetry, silently
+         call refuse(res, "the Lambda source's l2 is not symmetric under (i,a) <-> (j,b)")
+      else
+         ok = .true.
+      end if
+   end function source_ok
 
    function pair_symmetric(t2, no, nv) result(sym)
       !! t2(i,j,a,b) = t2(j,i,b,a) to round-off, on the host copy
@@ -321,13 +357,14 @@ contains
       res%diis_host = work%diis%host
    end subroutine setup_diis
 
-   subroutine iterate(cc, opts, la, state, work)
+   subroutine iterate(cc, opts, la, state, work, source)
       !! The loop of the module header; `state%l` is the iterate on entry and on exit
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_lambda_solve_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(in) :: la
       type(trc_rccsd_lambda_state_t), intent(inout) :: state
       type(work_t), intent(inout) :: work
+      type(trc_rccsd_amps_t), intent(in), optional :: source
 
       type(timer_type) :: tc, one
       integer :: it, restarts_seen
@@ -346,6 +383,10 @@ contains
             exit
          end if
          call state%steps%step_on(la, RCCSD_LUPD_ST_DIIS, tc)
+         if (present(source)) then
+            call kernel_add(int(cc%ints%no, int64)*cc%ints%nv, source%t1, work%lnew%t1)
+            call kernel_add(int(cc%ints%no, int64)**2*int(cc%ints%nv, int64)**2, source%t2, work%lnew%t2)
+         end if
          call work%diis%push(la, state%l, work%lnew, it >= opts%diis_start)
          state%result%step_max = work%diis%step_max
          state%result%step_norm2 = work%diis%step_norm2
@@ -383,6 +424,18 @@ contains
          call global_logger%warning(trim(state%result%message))
       end if
    end subroutine iterate
+
+   subroutine kernel_add(n, x, y)
+      !! y = y + x over n flattened elements (device)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer(int64) :: t
+
+      do concurrent(t=1:n)
+         y(t) = y(t) + x(t)
+      end do
+   end subroutine kernel_add
 
    subroutine log_summary(state)
       !! The step tables and the mean time of an iteration

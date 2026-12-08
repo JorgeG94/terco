@@ -231,8 +231,8 @@ program trc_main
                        "shell on RHF, whose ladder and (T) are shared over MPI ranks, or an open shell (--uhf N or "// &
                        "an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be "// &
                        "combined with --rimp2, a functional or --hessian/--opt; --grad adds the analytic "// &
-                       "RHF + RI-CCSD gradient of a closed shell, on one rank, not with --riccsd-t, --pcm, "// &
-                       "--df or --restart)")
+                       "RHF + RI-CCSD gradient of a closed shell (RI-CCSD(T) with --riccsd-t), on one rank, "// &
+                       "not with --pcm, --df or --restart)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
    call r%cli%add_option("cc-tconv", "--riccsd amplitude convergence: the largest amplitude change (1e-6)")
@@ -315,7 +315,7 @@ program trc_main
                        "gradient, and with a double-hybrid --func (b2plyp, b2gp-plyp, mpw2plyp) its "// &
                        "KS + c RI-MP2 gradient (four-centre or --df reference, restricted, one rank); "// &
                        "refused for --rimp2/a double hybrid over an unrestricted or --pcm reference; "// &
-                       "with --riccsd, the RHF + RI-CCSD gradient (see --riccsd); "// &
+                       "with --riccsd or --riccsd-t, the RHF + RI-CCSD or RI-CCSD(T) gradient (see --riccsd); "// &
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
                        "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
@@ -1725,9 +1725,9 @@ program trc_main
    r%stage = "tddft"
    if (r%tddft .and. r%conv /= 0) call run_tddft_execute(r)
    ! After an RI-CCSD that did not converge trc_run_gradient would give the SCF's gradient, which is not what
-   ! --riccsd --grad asked for: none is computed.
+   ! --riccsd --grad asked for: none is computed. After a (T) that failed there is no RI-CCSD(T) gradient either.
    r%stage = "gradient"
-   if (r%grad .and. r%conv /= 0 .and. (.not. r%cc .or. r%cc_converged)) then
+   if (r%grad .and. r%conv /= 0 .and. (.not. r%cc .or. (r%cc_converged .and. .not. r%cc_t_failed))) then
       ! trc_run_gradient's own refusals (an unrestricted RI-MP2 or
       ! double-hybrid reference, PCM) come
       ! back through `api`, which prints the library's own message and
@@ -1744,7 +1744,11 @@ program trc_main
       r%gradient = reshape(real(gradbuf, dp), [3, r%natm])
       deallocate (gradbuf)
    else if (r%grad .and. r%conv /= 0 .and. r%rank0) then
-      call global_logger%warning("--grad: no gradient was computed, because the RI-CCSD did not converge")
+      if (r%cc_converged) then
+         call global_logger%warning("--grad: no gradient was computed, because the (T) failed")
+      else
+         call global_logger%warning("--grad: no gradient was computed, because the RI-CCSD did not converge")
+      end if
    end if
    if (r%rimp2 .and. r%conv /= 0) then
       r%stage = "rimp2"

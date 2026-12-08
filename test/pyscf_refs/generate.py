@@ -5672,6 +5672,212 @@ def gen_rccsd_ints():
               f"E_MP2 {e_mp2:.14e} E_T_fixed {e_t_fixed:.14e}")
 
 
+def gen_ccsd_t_response():
+    """The (T) response of RI-CCSD(T) at the converged amplitudes, test/check_rccsd_triples_response.F90's anchor, pure
+    pyscf: the inputs of the response (orbital energies, t1, t2, the three-index factors b_oo, b_ov, b_vv of the
+    fitted integrals, in terco's layout) and the (T) increments pyscf adds to Lambda and to the densities.
+
+    Three cases, each with terco's cc-pVDZ-RIFIT auxiliary set (Cartesian, as terco follows the orbital basis), frozen core 1:
+    water STO-3G (no 4, nv 2), methane STO-3G (tetrahedral: triply degenerate occupied and virtual pairs, so the
+    off-diagonal density must come from the numerator form there) and water 6-31G (no 4, nv 8).
+    b = (mu nu|Q) J^-1/2 over the active MOs; the fitted ovov, ooov and ovvv blocks it makes are asserted equal to the
+    DF-CCSD ones pyscf used, so the amplitudes belong to these factors.
+
+    The outputs are pyscf's own (T)-only quantities, not terco's algorithm: L1_SOURCE and L2_SOURCE are
+    ccsd_t_lambda_slow's l1_t and l2_t; GAMMA_OO and GAMMA_VV are the (T) parts (with_grad=True, the full off-diagonal
+    blocks) of ccsd_t_rdm_slow's one-particle intermediates, symmetrised as doo + doo^T; G3_OO, G3_OV, G3_VV are the
+    (T) part of the symmetrised two-particle density contracted with b, g3(pq,P) = sum_rs Gamma(pqrs) b(rs,P).
+    The (T) parts are the differences between the ccsd_t_rdm_slow and ccsd_rdm intermediates at l1 = l2 = 0, which
+    removes every CCSD term.
+
+    Tags: NO NV NAUX NFROZEN, E_T, vectors EPS_O EPS_V T1 T2 (Fortran order of t2(i,j,a,b)), matrices B_OO (no^2, naux),
+    B_OV (no nv, naux), B_VV (nv^2, naux), then the outputs L1_SOURCE L2_SOURCE GAMMA_OO GAMMA_VV G3_OO G3_OV G3_VV in
+    the same layouts."""
+    from pyscf import lib
+    from pyscf.cc import ccsd_rdm, ccsd_t_lambda_slow, ccsd_t_rdm_slow, dfccsd
+    lib.num_threads(1)
+    aux_basis = "cc-pvdz-rifit"
+    water = "O 0.000000 0.000000 0.117000; H 0.000000 0.757000 -0.469000; H 0.100000 -0.757000 -0.469000"
+    methane = "C 0 0 0; H 0.629 0.629 0.629; H -0.629 -0.629 0.629; H -0.629 0.629 -0.629; H 0.629 -0.629 -0.629"
+    cases = [("water_sto3g", water, "sto-3g"), ("ch4_sto3g", methane, "sto-3g"), ("water_631g", water, "6-31g")]
+    frozen = 1
+    files = [TEST / "basis_sets" / "sto-3g.json", TEST / "basis_sets" / "6-31g.json",
+             TEST / "basis_sets" / (aux_basis + ".json"), TEST / "check_rccsd_triples_response.F90"]
+
+    def symmetrise(big):
+        big = 0.25 * (big + big.transpose(1, 0, 2, 3) + big.transpose(0, 1, 3, 2) + big.transpose(1, 0, 3, 2))
+        return 0.5 * (big + big.transpose(2, 3, 0, 1))
+
+    for name, atom, basis in cases:
+        atoms = [(w.split()[0], tuple(float(v) for v in w.split()[1:4])) for w in atom.split(";")]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        # terco's auxiliary set follows the orbital basis's convention: Cartesian for these s,p JSON bases
+        mol = gto.M(atom=atoms, unit="Angstrom", cart=True, verbose=0,
+                    basis=bse_json_basis(TEST / "basis_sets" / (basis + ".json"), elements))
+        aux = bse_json_basis(TEST / "basis_sets" / (aux_basis + ".json"), elements)
+        mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, f"ccsd_t_response {name}", conv_tol=1.0e-13,
+                               conv_tol_grad=1.0e-11)
+        mycc = dfccsd.RCCSD(mf, frozen=frozen)
+        mycc.with_df = df.DF(mol, auxbasis=aux)
+        mycc.conv_tol = 1.0e-13
+        mycc.conv_tol_normt = 1.0e-11
+        mycc.max_cycle = 200
+        mycc.kernel()
+        if not mycc.converged:
+            raise ConvergenceError(f"ccsd_t_response {name}: pyscf DF-CCSD did not converge")
+        eris = mycc.ao2mo()
+        t1, t2 = mycc.t1, mycc.t2
+        nocc = mol.nelectron // 2
+        no, nv = nocc - frozen, mol.nao - nocc
+        # the fitted factor b(pq,P) = sum_Q (pq|Q) J^-1/2(Q,P) over the active MOs
+        auxmol = df.addons.make_auxmol(mol, aux)
+        three = df.incore.aux_e2(mol, auxmol, "int3c2e")
+        w_j, u_j = np.linalg.eigh(auxmol.intor("int2c2e"))
+        three = np.einsum("mnQ,QP->mnP", three, (u_j / np.sqrt(w_j)) @ u_j.T, optimize=True)
+        c_act = mf.mo_coeff[:, frozen:]
+        b = np.einsum("mnP,mp,nq->pqP", three, c_act, c_act, optimize=True)
+        naux = b.shape[2]
+        boo, bov, bvv = b[:no, :no], b[:no, no:], b[no:, no:]
+        for label, mine, theirs in (("ovov", np.einsum("iaP,jbP->iajb", bov, bov), np.asarray(eris.ovov)),
+                                    ("ooov", np.einsum("jmP,iaP->jmia", boo, bov), np.asarray(eris.ovoo).transpose(2, 3, 0, 1)),
+                                    ("ovvv", np.einsum("iaP,bcP->iabc", bov, bvv), np.asarray(eris.get_ovvv()))):
+            if np.abs(mine - theirs).max() > 1.0e-9:
+                raise RuntimeError(f"ccsd_t_response {name}: b does not reproduce pyscf's {label} block")
+        e_t = mycc.ccsd_t(eris=eris)
+        zero1, zero2 = np.zeros_like(t1), np.zeros_like(t2)
+        imds = ccsd_t_lambda_slow.make_intermediates(mycc, t1, t2, eris)
+        d_t = ccsd_t_rdm_slow._gamma1_intermediates(mycc, t1, t2, zero1, zero2, eris, for_grad=True)
+        d_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
+        doo, dvv = d_t[0] - d_0[0], d_t[3] - d_0[3]
+        g2_t = ccsd_t_rdm_slow._gamma2_intermediates(mycc, t1, t2, zero1, zero2, eris)
+        g2_0 = ccsd_rdm._gamma2_intermediates(mycc, t1, t2, zero1, zero2)
+        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, d_0, g2, with_dm1=False, with_frozen=False))
+        g3 = np.einsum("pqrs,rsP->pqP", big(g2_t) - big(g2_0), b, optimize=True)
+        flat = lambda a, n1, n2: np.asarray(a).reshape(n1, n2, order="F")
+        w = RefWriter(f"ccsd_t_response_{name}.ref")
+        w.header("ccsd_t_response", files)
+        w.comment(f"{name} {basis}/{aux_basis} frozen {frozen}: pyscf DF-RCCSD(T) amplitudes, the fitted factors and the "
+                  f"(T) Lambda sources, one-particle density and g3 increments")
+        w.int_("NO", no)
+        w.int_("NV", nv)
+        w.int_("NAUX", naux)
+        w.int_("NFROZEN", frozen)
+        w.real("E_T", e_t)
+        w.vector("EPS_O", mf.mo_energy[frozen:nocc])
+        w.vector("EPS_V", mf.mo_energy[nocc:])
+        w.vector("T1", t1)
+        w.vector("T2", t2)
+        w.matrix("B_OO", flat(boo, no * no, naux))
+        w.matrix("B_OV", flat(bov, no * nv, naux))
+        w.matrix("B_VV", flat(bvv, nv * nv, naux))
+        w.vector("L1_SOURCE", imds.l1_t)
+        w.vector("L2_SOURCE", imds.l2_t)
+        w.matrix("GAMMA_OO", doo + doo.T)
+        w.matrix("GAMMA_VV", dvv + dvv.T)
+        w.matrix("G3_OO", flat(g3[:no, :no], no * no, naux))
+        w.matrix("G3_OV", flat(g3[:no, no:], no * nv, naux))
+        w.matrix("G3_VV", flat(g3[no:, no:], nv * nv, naux))
+        w.end()
+        w.write()
+        print(f"  ccsd_t_response {name:12s} no {no} nv {nv} naux {naux} E_T {e_t:.12e}")
+
+
+def gen_ccsd_t_response_deg():
+    """The (T) response of RI-CCSD(T) on a methane whose degenerate t2 levels are split by 8e-7 to 1e-5 Eh, the anchor of
+    the near-degenerate pairs of test/check_rccsd_triples_reverse.F90: the same quantities as gen_ccsd_t_response
+    (same tags, same pure-pyscf outputs), one case, ch4d_sto3g.
+
+    Methane STO-3G with the four hydrogens displaced by 1e-5 Angstrom (by 1, 1 and 2 units on three of the atoms, along
+    different axes), frozen core 1 (no 4, nv 4), terco's cc-pVDZ-RIFIT auxiliary set in Cartesians. The three occupied
+    t2 orbitals are then 7.9e-7 and 3.4e-6 apart, the virtual ones 7.4e-6 and 3.0e-6 (their outer pair 1.04e-5, just
+    above the default threshold of 1e-5), so the off-diagonal density must come from the numerator form for most of the
+    pairs and from the orbital-rotation form for one."""
+    from pyscf import lib
+    from pyscf.cc import ccsd_rdm, ccsd_t_lambda_slow, ccsd_t_rdm_slow, dfccsd
+    lib.num_threads(1)
+    aux_basis = "cc-pvdz-rifit"
+    methane = ("C 0 0 0; H 0.629010 0.629 0.629; H -0.629 -0.629010 0.629; H -0.629 0.629 -0.629; "
+               "H 0.629 -0.629 -0.629020")
+    cases = [("ch4d_sto3g", methane, "sto-3g")]
+    frozen = 1
+    files = [TEST / "basis_sets" / "sto-3g.json", TEST / "basis_sets" / (aux_basis + ".json")]
+
+    def symmetrise(big):
+        big = 0.25 * (big + big.transpose(1, 0, 2, 3) + big.transpose(0, 1, 3, 2) + big.transpose(1, 0, 3, 2))
+        return 0.5 * (big + big.transpose(2, 3, 0, 1))
+
+    for name, atom, basis in cases:
+        atoms = [(w.split()[0], tuple(float(v) for v in w.split()[1:4])) for w in atom.split(";")]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        mol = gto.M(atom=atoms, unit="Angstrom", cart=True, verbose=0,
+                    basis=bse_json_basis(TEST / "basis_sets" / (basis + ".json"), elements))
+        aux = bse_json_basis(TEST / "basis_sets" / (aux_basis + ".json"), elements)
+        mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, f"ccsd_t_response_deg {name}", conv_tol=1.0e-13,
+                               conv_tol_grad=1.0e-11)
+        mycc = dfccsd.RCCSD(mf, frozen=frozen)
+        mycc.with_df = df.DF(mol, auxbasis=aux)
+        mycc.conv_tol = 1.0e-13
+        mycc.conv_tol_normt = 1.0e-11
+        mycc.max_cycle = 200
+        mycc.kernel()
+        if not mycc.converged:
+            raise ConvergenceError(f"ccsd_t_response_deg {name}: pyscf DF-CCSD did not converge")
+        eris = mycc.ao2mo()
+        t1, t2 = mycc.t1, mycc.t2
+        nocc = mol.nelectron // 2
+        no, nv = nocc - frozen, mol.nao - nocc
+        auxmol = df.addons.make_auxmol(mol, aux)
+        three = df.incore.aux_e2(mol, auxmol, "int3c2e")
+        w_j, u_j = np.linalg.eigh(auxmol.intor("int2c2e"))
+        three = np.einsum("mnQ,QP->mnP", three, (u_j / np.sqrt(w_j)) @ u_j.T, optimize=True)
+        c_act = mf.mo_coeff[:, frozen:]
+        b = np.einsum("mnP,mp,nq->pqP", three, c_act, c_act, optimize=True)
+        naux = b.shape[2]
+        boo, bov, bvv = b[:no, :no], b[:no, no:], b[no:, no:]
+        for label, mine, theirs in (("ovov", np.einsum("iaP,jbP->iajb", bov, bov), np.asarray(eris.ovov)),
+                                    ("ooov", np.einsum("jmP,iaP->jmia", boo, bov), np.asarray(eris.ovoo).transpose(2, 3, 0, 1)),
+                                    ("ovvv", np.einsum("iaP,bcP->iabc", bov, bvv), np.asarray(eris.get_ovvv()))):
+            if np.abs(mine - theirs).max() > 1.0e-9:
+                raise RuntimeError(f"ccsd_t_response_deg {name}: b does not reproduce pyscf's {label} block")
+        e_t = mycc.ccsd_t(eris=eris)
+        zero1, zero2 = np.zeros_like(t1), np.zeros_like(t2)
+        imds = ccsd_t_lambda_slow.make_intermediates(mycc, t1, t2, eris)
+        d_t = ccsd_t_rdm_slow._gamma1_intermediates(mycc, t1, t2, zero1, zero2, eris, for_grad=True)
+        d_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
+        doo, dvv = d_t[0] - d_0[0], d_t[3] - d_0[3]
+        g2_t = ccsd_t_rdm_slow._gamma2_intermediates(mycc, t1, t2, zero1, zero2, eris)
+        g2_0 = ccsd_rdm._gamma2_intermediates(mycc, t1, t2, zero1, zero2)
+        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, d_0, g2, with_dm1=False, with_frozen=False))
+        g3 = np.einsum("pqrs,rsP->pqP", big(g2_t) - big(g2_0), b, optimize=True)
+        flat = lambda a, n1, n2: np.asarray(a).reshape(n1, n2, order="F")
+        w = RefWriter(f"ccsd_t_response_{name}.ref")
+        w.header("ccsd_t_response_deg", files)
+        w.comment(f"{name} {basis}/{aux_basis} frozen {frozen}: pyscf DF-RCCSD(T) amplitudes, the fitted factors and the "
+                  f"(T) Lambda sources, one-particle density and g3 increments of a methane with split degenerate levels")
+        w.int_("NO", no)
+        w.int_("NV", nv)
+        w.int_("NAUX", naux)
+        w.int_("NFROZEN", frozen)
+        w.real("E_T", e_t)
+        w.vector("EPS_O", mf.mo_energy[frozen:nocc])
+        w.vector("EPS_V", mf.mo_energy[nocc:])
+        w.vector("T1", t1)
+        w.vector("T2", t2)
+        w.matrix("B_OO", flat(boo, no * no, naux))
+        w.matrix("B_OV", flat(bov, no * nv, naux))
+        w.matrix("B_VV", flat(bvv, nv * nv, naux))
+        w.vector("L1_SOURCE", imds.l1_t)
+        w.vector("L2_SOURCE", imds.l2_t)
+        w.matrix("GAMMA_OO", doo + doo.T)
+        w.matrix("GAMMA_VV", dvv + dvv.T)
+        w.matrix("G3_OO", flat(g3[:no, :no], no * no, naux))
+        w.matrix("G3_OV", flat(g3[:no, no:], no * nv, naux))
+        w.matrix("G3_VV", flat(g3[no:, no:], nv * nv, naux))
+        w.end()
+        w.write()
+        print(f"  ccsd_t_response_deg {name:12s} no {no} nv {nv} naux {naux} E_T {e_t:.12e}")
+
+
 def gen_uccsd_ints():
     """test/check_uccsd_ints.F90's and check_uccsd_run.F90's pyscf side, pure pyscf: DF-UCCSD(T) on a UHF reference with the RIFIT
     auxiliary set, spherical, cc-pVDZ, frozen core. gen_rccsd_ints's recipe for an open shell.
@@ -8630,6 +8836,8 @@ CASES = {
     "rccsd_ints": gen_rccsd_ints,
     "uccsd_ints": gen_uccsd_ints,
     "ccsd_grad": gen_ccsd_grad,
+    "ccsd_t_response": gen_ccsd_t_response,
+    "ccsd_t_response_deg": gen_ccsd_t_response_deg,
     "fukui_chelpg": gen_fukui_chelpg,
     "mult": gen_mult,
     "ecp_ints_hi_svp": lambda: gen_ecp_ints("hi_svp"),

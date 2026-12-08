@@ -59,7 +59,7 @@ rely exclusively on do concurrent to do the parallelization of the quartets.
   RI-CCSD(T) energies, for a closed shell on an RHF reference (on one GPU or
   over several with one MPI rank per GPU) or an open shell on a UHF
   reference (one GPU); an analytic gradient for the closed-shell RI-CCSD
-  without the triples, one rank. Validated against PySCF's DF-CCSD(T) and
+  and RI-CCSD(T), one rank. Validated against PySCF's DF-CCSD(T) and
   DF-UCCSD(T). See {doc}`theory` for the method and its limits, and
   {doc}`cli` for the options.
 - **Excited states**: closed-shell singlet TDA/CIS and full-RPA (TDHF,
@@ -104,8 +104,8 @@ it does not scale. Open issue: implement diag free approaches, I welcome pull re
   separated hybrids included): the non-symmetric Fock build and gradients
   refuse a g basis, and the multipole integrals stop at d.
 - **RI-CCSD(T)** is Hartree-Fock only (RHF for a closed shell, UHF for an open
-  shell, which runs on one rank), energies only (the closed-shell RI-CCSD
-  without (T) also has a gradient), with no point-group
+  shell, which runs on one rank), energies and the closed-shell gradient
+  (one rank; no open-shell gradient, optimisation or Hessian), with no point-group
   symmetry (a named group is refused), no effective core potential and an aufbau
   reference; its size is bounded by the memory of one GPU ({doc}`theory`).
 - `trc_basis_maxl` lets a host code check the highest angular momentum in a
