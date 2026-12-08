@@ -246,7 +246,7 @@ contains
    subroutine test_source(error)
       !! The Lambda equations are linear in l, so with the source s added to every update the multipliers are
       !! l(s) = l(0) + (1 - A)^-1 s: a zero source is no source (bitwise), l(2s) - l(0) = 2 (l(s) - l(0)), the
-      !! source moves l, and a source of other sizes is refused
+      !! source moves l, and a source of other sizes or with an l2 that is not pair-symmetric is refused
       type(error_type), allocatable, intent(out) :: error
 
       type(trc_rccsd_amps_t) :: src, src2, bad
@@ -288,6 +288,12 @@ contains
          call trc_rccsd_lambda_solve(cc, tight(), la, two, bad)
          call check(error, two%result%refused .and. index(two%result%message, "other (no, nv)") > 0, &
                     "a source of other sizes was not refused: "//trim(two%result%message))
+         if (allocated(error)) return
+         src%t2(1, 1, 1, 2) = src%t2(1, 1, 1, 2) + 1.0e-3_dp
+         call src%push()
+         call trc_rccsd_lambda_solve(cc, tight(), la, two, src)
+         call check(error, two%result%refused .and. index(two%result%message, "not symmetric") > 0, &
+                    "a source without the pair symmetry was not refused: "//trim(two%result%message))
       end associate
       call base%release()
       call zero%release()

@@ -177,7 +177,6 @@ module trc_rccsd_grad
       type(trc_rccsd_density_t) :: den                          !! consumed by the fitted terms (g3)
       real(dp), allocatable :: goo(:, :), gvv(:, :)  !! gamma, active occupied and virtual blocks
       type(trc_rccsd_grad_fitted_t) :: fit
-      type(trc_rccsd_triples_response_t) :: tr  !! the (T) response, host arrays; empty without `opts%triples`
    end type correlation_t
 
 contains
@@ -370,6 +369,9 @@ contains
       type(trc_rccsd_lambda_state_t) :: lam
       type(trc_rccsd_density_options_t) :: dopts
       type(trc_rccsd_amps_t) :: source
+      type(trc_rccsd_triples_response_t) :: tr
+      !! the (T) response, host arrays; empty without `opts%triples`. Local, with what is not read again freed early:
+      !! two of its arrays are o^2 v^2, and the stages after this routine are where the gradient peaks
       type(timer_type) :: tc
 
       lopts = job%opts%lambda
@@ -381,14 +383,18 @@ contains
       dopts%verbose = dopts%verbose .or. job%opts%verbose
       if (job%opts%triples) then
          call job%steps%step_on(la, ST_TRIPLES, tc)
-         call triples_response(cc, job, corr)
+         call triples_response(cc, job, tr)
          call job%steps%step_off(la, ST_TRIPLES, tc)
          if (len_trim(job%res%message) > 0) return
-         call lambda_source(corr%tr, source)
+         ! the adjoints themselves: the gradient reads their sources, g3 and gamma only
+         deallocate (tr%t1bar, tr%t2bar, tr%b_oo_bar, tr%b_ov_bar, tr%b_vv_bar)
+         call lambda_source(tr, source)
          if (source%status%has_error()) then
             call fail(job, "the (T) Lambda source was refused: "//source%status%get_message())
+            call source%release()
             return
          end if
+         deallocate (tr%l1_source, tr%l2_source)
       end if
       call job%steps%step_on(la, ST_LAMBDA, tc)
       if (job%opts%triples) then
@@ -416,7 +422,7 @@ contains
          call corr%den%release()
          return
       end if
-      if (job%opts%triples) call add_triples_g3(corr)
+      if (job%opts%triples) call add_triples_g3(corr, tr)
       !$acc update self(corr%den%gamma_oo, corr%den%gamma_vv)
       associate (den => corr%den)
          allocate (corr%goo(den%no, den%no), corr%gvv(den%nv, den%nv))
@@ -424,35 +430,38 @@ contains
          corr%gvv = den%gamma_vv
       end associate
       if (job%opts%triples) then
-         corr%goo = corr%goo + corr%tr%gamma_oo
-         corr%gvv = corr%gvv + corr%tr%gamma_vv
+         corr%goo = corr%goo + tr%gamma_oo
+         corr%gvv = corr%gvv + tr%gamma_vv
       end if
    end subroutine correlation_densities
 
-   subroutine triples_response(cc, job, corr)
-      !! The reverse pass over (T) from the CCSD's device integrals and amplitudes into `corr%tr` (host), and its
+   subroutine triples_response(cc, job, tr)
+      !! The reverse pass over (T) from the CCSD's device integrals and amplitudes into `tr` (host), and its
       !! E(T) against the CCSD state's. A failure is in `job%res%message`.
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_grad_t), intent(inout) :: job
-      type(correlation_t), intent(inout) :: corr
+      type(trc_rccsd_triples_response_t), intent(inout) :: tr
 
+      type(trc_rccsd_triples_reverse_options_t) :: ropts
       type(error_t) :: status
       integer(int64) :: caller_cap
 
+      ropts = job%opts%triples_reverse
+      ropts%verbose = ropts%verbose .or. job%opts%verbose
       caller_cap = device_memory_cap()
       if (job%opts%device_free_cap > 0) call device_memory_set_cap(job%opts%device_free_cap)
-      call rccsd_triples_reverse_run(cc%ints, cc%amps, corr%tr, status, job%opts%triples_reverse)
+      call rccsd_triples_reverse_run(cc%ints, cc%amps, tr, status, ropts)
       call device_memory_set_cap(caller_cap)
       if (status%has_error()) then
          call fail(job, "the (T) response was refused: "//status%get_message())
          return
       end if
-      job%res%e_triples = corr%tr%e_t
+      job%res%e_triples = tr%e_t
       if (cc%result%has_triples) then
-         job%res%e_t_difference = abs(corr%tr%e_t - cc%result%e_t)
+         job%res%e_t_difference = abs(tr%e_t - cc%result%e_t)
          ! written so that a NaN fails
          if (.not. job%res%e_t_difference <= TRIPLES_TOL) then
-            call fail(job, "the (T) response gives E(T) = "//to_string(corr%tr%e_t, "f20.12")//" Eh against the CCSD "// &
+            call fail(job, "the (T) response gives E(T) = "//to_string(tr%e_t, "f20.12")//" Eh against the CCSD "// &
                       "state's "//to_string(cc%result%e_t, "f20.12")//": the amplitudes or integrals it holds are not "// &
                       "those (T) was run on")
          end if
@@ -471,14 +480,15 @@ contains
       call source%push()
    end subroutine lambda_source
 
-   subroutine add_triples_g3(corr)
+   subroutine add_triples_g3(corr, tr)
       !! g3 += the (T) increment, host and device (the fitted terms read the device copies)
       type(correlation_t), intent(inout) :: corr
+      type(trc_rccsd_triples_response_t), intent(in) :: tr
 
       !$acc update self(corr%den%g3_oo, corr%den%g3_ov, corr%den%g3_vv)
-      corr%den%g3_oo = corr%den%g3_oo + corr%tr%g3_oo
-      corr%den%g3_ov = corr%den%g3_ov + corr%tr%g3_ov
-      corr%den%g3_vv = corr%den%g3_vv + corr%tr%g3_vv
+      corr%den%g3_oo = corr%den%g3_oo + tr%g3_oo
+      corr%den%g3_ov = corr%den%g3_ov + tr%g3_ov
+      corr%den%g3_vv = corr%den%g3_vv + tr%g3_vv
       !$acc update device(corr%den%g3_oo, corr%den%g3_ov, corr%den%g3_vv)
    end subroutine add_triples_g3
 

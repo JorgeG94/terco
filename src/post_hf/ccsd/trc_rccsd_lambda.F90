@@ -129,7 +129,8 @@ contains
    subroutine trc_rccsd_lambda_solve(cc, opts, la, state, source)
       !! Solves the Lambda equations of the converged RI-CCSD `cc` (module header). `cc%ints` and `cc%amps` are
       !! read, host and device copies of the amplitudes equal, as `trc_rccsd_solve` leaves them. `source`, when
-      !! given, is read on the device (its t1 holds the l1 source and its t2 the l2 source, both current there).
+      !! given, is read on the device (its t1 holds the l1 source and its t2 the l2 source, both current there); its host
+      !! t2 must be current too, for the symmetry check.
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_lambda_solve_options_t), intent(in) :: opts
       type(trc_linalg_t), intent(in) :: la
@@ -242,7 +243,8 @@ contains
    end function ccsd_ok
 
    function source_ok(cc, source, res) result(ok)
-      !! True when `source` has the shapes of the amplitudes of `cc`
+      !! True when `source` has the shapes of the amplitudes of `cc` and its l2 the pair symmetry the updates assume,
+      !! read from the host copy (which the caller keeps equal to the device one the iterations add)
       type(trc_rccsd_state_t), intent(in) :: cc
       type(trc_rccsd_amps_t), intent(in) :: source
       type(trc_rccsd_lambda_result_t), intent(inout) :: res
@@ -253,6 +255,9 @@ contains
          call refuse(res, "the Lambda source is not allocated")
       else if (source%no /= cc%ints%no .or. source%nv /= cc%ints%nv) then
          call refuse(res, "the Lambda source has other (no, nv) than the CCSD")
+      else if (.not. pair_symmetric(source%t2, source%no, source%nv)) then
+         ! the iterations would converge to an l2 without the symmetry, silently
+         call refuse(res, "the Lambda source's l2 is not symmetric under (i,a) <-> (j,b)")
       else
          ok = .true.
       end if
