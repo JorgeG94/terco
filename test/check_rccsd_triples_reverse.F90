@@ -644,7 +644,7 @@ contains
       type(trc_linalg_t) :: la
       type(error_t) :: status
       integer(int64) :: seed
-      logical :: ok(6)
+      logical :: ok(7)
 
       seed = 99_int64
       call random_problem(3, 4, 6, seed, ints, amps)
@@ -672,12 +672,15 @@ contains
       ints%b_vv(1, 1) = ieee_value(1.0_dp, ieee_quiet_nan)
       !$acc update device(ints%b_vv)
       call rccsd_triples_reverse_run(ints, amps, dev, status)
-      ok(6) = status%has_error()
+      ok(6) = status%has_error() .and. .not. allocated(dev%t1bar) .and. .not. allocated(dev%gamma_oo)
+      opts%direct_threshold = 0.0_dp
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      ok(7) = status%has_error() .and. index(status%get_message(), "direct_threshold") > 0
       call ints%release()
       call amps%release()
       call wrong%release()
-      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative threshold, a negative "// &
-                 "tile, a scratch against other sizes, a non-finite factor")
+      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative and a zero threshold, "// &
+                 "a negative tile, a scratch against other sizes, a non-finite factor (with an empty result)")
    end subroutine refusals
 
 end module check_rccsd_triples_reverse_suite

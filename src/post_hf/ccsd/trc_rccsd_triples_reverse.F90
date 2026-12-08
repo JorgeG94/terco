@@ -16,7 +16,9 @@
 !                  (the diagonal of the vv density) by matrix-vector products with a vector of ones, then one small kernel
 !   V adjoints     Vbar contracted with t1 and with ovov: matrix-vector products into per-triple buffers, then one kernel per
 !                  role of V with ONE writer per element of ovovbar and t1bar (the three roles of V are separate launches:
-!                  their blocks coincide when two occupied indices are equal)
+!                  their blocks coincide when two occupied indices are equal). The sums and these products are launched per
+!                  TILE, not per triple (strided-batched GEMMs, the stride the size of one triple's block, and two kernels):
+!                  a few launches a tile where one call each per triple is some 14 times the number of triples
 !   Ubar           Wbar in the three frames, written over the U frames (they are not needed any more) by a kernel with one
 !                  writer per element, the two merges of the i = j and j = k cases included: array m at (x,y,z) is the sum of
 !                  Wbar(x,y,z) (frame 1), Wbar(x,z,y) (frame 2) and Wbar(z,x,y) (frame 3) over the frames the array map
@@ -56,7 +58,8 @@
 ! (`rccsd_triples_reverse_gemm_limit`), also by name.
 !
 ! RESIDENCY AND RANKS. As the energy: `ints` and `amps` current on the device, one part (the response is not split over
-! ranks here). The kernels take every array as an explicit-shape dummy and name no `x%component`.
+! ranks here). The kernels and their item routines take every array as an explicit-shape or assumed-size dummy and name
+! no `x%component`.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_triples_reverse
@@ -77,7 +80,9 @@ module trc_rccsd_triples_reverse
                                     rccsd_triples_ijk_gather_bo, rccsd_triples_ijk_tvb2_pos, &
                                     rccsd_triples_ijk_block_first, rccsd_triples_ijk_block_last, &
                                     rccsd_triples_ijk_canonical_index
-   use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
+   use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP, &
+                                         RCCSD_TRIPLES_RESPONSE_MIN_GAP, rccsd_triples_response_finite, &
+                                         rccsd_triples_response_clear
    implicit none
    private
 
@@ -95,7 +100,8 @@ module trc_rccsd_triples_reverse
       integer(int64) :: tile_triples = 0   !! triples per tile; above 0 it replaces the budget (tests)
       integer(int64) :: slice_bytes = 0    !! bytes of cached slices (each with its adjoint); 0 sizes them from the free memory
       real(dp) :: direct_threshold = RCCSD_TRIPLES_RESPONSE_DIRECT_GAP
-      !! a pair with |e_p - e_q| below this is not computed by this pass (module header)
+      !! a pair with |e_p - e_q| below this is not computed by this pass (module header); at least
+      !! `RCCSD_TRIPLES_RESPONSE_MIN_GAP`
       logical :: verbose = .false.         !! the summary: tiles, times, flops, rates
    end type trc_rccsd_triples_reverse_options_t
 
@@ -114,8 +120,6 @@ module trc_rccsd_triples_reverse
       real(dp) :: seconds_point = 0.0_dp, seconds_sums = 0.0_dp, seconds_abar = 0.0_dp, seconds_bbar = 0.0_dp
       real(dp) :: seconds_flush = 0.0_dp, seconds_final = 0.0_dp
       real(dp) :: flops_abar = 0.0_dp, flops_bbar = 0.0_dp
-      logical :: in_abar_pass = .true.
-      !! which of the two reverse products `one_product` forms: Abar (true) or Bbar
       integer, allocatable :: abar_key(:)   !! the slice key (orbital, layout) each slot's adjoint belongs to, 0 for none
       real(dp), allocatable :: abar(:)      !! adjoints of the slots, (nv, nv, nv + no, nslot)
       real(dp), allocatable :: tvbbar(:)    !! (nv + no, nv, no, no), adjoint at the positions of tvb
@@ -126,7 +130,8 @@ module trc_rccsd_triples_reverse
       real(dp), allocatable :: dd(:)        !! its derivative with respect to D
       real(dp), allocatable :: ones(:)      !! nv^2 ones
       real(dp), allocatable :: red(:)       !! (nv, 4, ncap): sums of ec and of dd over the point and over each position
-      real(dp), allocatable :: hs(:)        !! (nv, nv) scratch of the sums
+      real(dp), allocatable :: hs(:)        !! (nv, nv, ncap) scratch of the sums over two indices
+      real(dp), allocatable :: m2c(:)       !! (nv, nv, ncap): the V operand of role 2, ovov(i,:,k,:), of each triple, packed
       real(dp), allocatable :: ovb(:)       !! (nv, nv, 3, ncap): Vbar contracted with t1, the three roles
       real(dp), allocatable :: tb(:)        !! (nv, 3, ncap): Vbar contracted with ovov, the three roles
       real(dp), allocatable :: rows(:)      !! (nv, naux): the b_ov rows of a flushed slot
@@ -173,8 +178,9 @@ contains
       v2 = v*v
       v3 = v2*v
       kk = v + o
-      bytes = 8_int64*(2_int64*kk*v*o2 + 4_int64*v3*ncap + v2 + v*v + 4_int64*v*ncap + 3_int64*v2*ncap + 3_int64*v*ncap + &
-                       v*naux + 2_int64*ncap + v + o*v + o2*v2 + o2*v2 + o2*o*v + o2*naux + o*v*naux + v2*naux + o2 + v2)
+      bytes = 8_int64*(2_int64*kk*v*o2 + 4_int64*v3*ncap + v2 + 2_int64*v2*ncap + 4_int64*v*ncap + 3_int64*v2*ncap + &
+                       3_int64*v*ncap + v*naux + 2_int64*ncap + v + o*v + o2*v2 + o2*v2 + o2*o*v + o2*naux + o*v*naux + &
+                       v2*naux + o2 + v2)
    end function reverse_extra_bytes
 
    pure function forward_bytes(no, nv, naux, ncap) result(bytes)
@@ -266,9 +272,14 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: no occupied or no virtual orbitals: no triples")
          return
       end if
-      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%slice_bytes < 0 .or. .not. opts%direct_threshold >= 0.0_dp) &
-         then
-         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: a negative budget, tile size or threshold")
+      if (opts%budget_bytes < 0 .or. opts%tile_triples < 0 .or. opts%slice_bytes < 0) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: a negative budget or tile size")
+         return
+      end if
+      if (.not. opts%direct_threshold >= RCCSD_TRIPLES_RESPONSE_MIN_GAP) then
+         ! below this a degenerate pair is divided by a gap of zero or of round-off size
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: direct_threshold must be at least "// &
+                              to_string(RCCSD_TRIPLES_RESPONSE_MIN_GAP, "es8.1"))
          return
       end if
       no = ints%no
@@ -318,8 +329,8 @@ contains
          return
       end if
       !$acc enter data create(this%abar, this%tvbbar, this%tvbbar2, this%wb, this%vb, this%ec, this%dd, this%ones, this%red, &
-      !$acc                   this%hs, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, this%t2bar, &
-      !$acc                   this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av)
+      !$acc                   this%hs, this%m2c, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, &
+      !$acc                   this%t2bar, this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av)
       this%stamp = ints%stamp
       this%bytes = this%ts%bytes
    end subroutine scratch_init
@@ -347,7 +358,8 @@ contains
       if (ierr == 0) allocate (this%dd(v*v*v*ncap), stat=ierr)
       if (ierr == 0) allocate (this%ones(v*v), stat=ierr)
       if (ierr == 0) allocate (this%red(v*4*ncap), stat=ierr)
-      if (ierr == 0) allocate (this%hs(v*v), stat=ierr)
+      if (ierr == 0) allocate (this%hs(v*v*ncap), stat=ierr)
+      if (ierr == 0) allocate (this%m2c(v*v*ncap), stat=ierr)
       if (ierr == 0) allocate (this%ovb(v*v*3*ncap), stat=ierr)
       if (ierr == 0) allocate (this%tb(v*3*ncap), stat=ierr)
       if (ierr == 0) allocate (this%rows(v*naux), stat=ierr)
@@ -371,8 +383,9 @@ contains
 
       if (this%stamp /= 0) then
          !$acc exit data delete(this%abar, this%tvbbar, this%tvbbar2, this%wb, this%vb, this%ec, this%dd, this%ones, this%red, &
-         !$acc                  this%hs, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, this%t2bar, &
-         !$acc                  this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, this%av)
+         !$acc                  this%hs, this%m2c, this%ovb, this%tb, this%rows, this%etrip, this%dsum, this%gvd, this%t1bar, &
+         !$acc                  this%t2bar, this%ovovbar, this%ooovbar, this%b_oo_bar, this%b_ov_bar, this%b_vv_bar, this%ao, &
+         !$acc                  this%av)
       end if
       if (allocated(this%abar_key)) deallocate (this%abar_key)
       if (allocated(this%abar)) deallocate (this%abar)
@@ -385,6 +398,7 @@ contains
       if (allocated(this%ones)) deallocate (this%ones)
       if (allocated(this%red)) deallocate (this%red)
       if (allocated(this%hs)) deallocate (this%hs)
+      if (allocated(this%m2c)) deallocate (this%m2c)
       if (allocated(this%ovb)) deallocate (this%ovb)
       if (allocated(this%tb)) deallocate (this%tb)
       if (allocated(this%rows)) deallocate (this%rows)
@@ -421,8 +435,8 @@ contains
       ! ---------------------------------------------------------------------
       !! The (T) response on the device from the DEVICE copies of `ints` and `amps`, in the type of the host reference
       !! (`rccsd_triples_response_run` of trc_rccsd_triples_response, whose header says what each field is). Refused, with
-      !! `resp` empty and the reason in `status`: the refusals of `init`, empty or mismatched inputs, and a result that
-      !! is NaN or infinite
+      !! `resp` empty and the reason in `status`: the refusals of `init`, empty or mismatched inputs, and a result (E(T),
+      !! an adjoint or the density) that is NaN or infinite
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_triples_response_t), intent(out) :: resp
@@ -647,54 +661,53 @@ contains
    end subroutine tile_reverse
 
    subroutine sums_and_v_adjoints(rs, la, nt)
-      !! The per-triple sums of the energy and of dE/dD, then Vbar contracted with t1 and ovov and accumulated
+      !! The per-triple sums of the energy and of dE/dD, then Vbar contracted with t1 and ovov and accumulated. Every
+      !! product is one launch over the `nt` triples of the tile: its operands advance by the same stride from one triple
+      !! to the next (nv^3 for the cubes, 4 nv, 3 nv or 3 nv^2 for the per-triple buffers). The two contractions of role 2,
+      !! over an index in the middle of the cube, are a kernel and a GEMM over the cube's last index and the triples
       type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
       type(trc_linalg_t), intent(in) :: la
       integer, intent(in) :: nt
 
-      type(trc_gemm_batch_t) :: by_n, by_ones, by_cols
-      integer :: nv, nv2, s
-      integer(int64) :: nv3, vb0, r1, r2, r3, r4, m1, m2, m3, t1, t2, t3, o1, o2, o3, ncap
+      type(trc_gemm_batch_t) :: g
+      integer :: nv, nv2
+      integer(int64) :: n1, n2, n3, ncap
 
       nv = rs%nv
       nv2 = nv*nv
-      nv3 = int(nv, int64)**3
+      n1 = int(nv, int64)
+      n2 = n1*nv
+      n3 = n2*nv
       ncap = rs%ts%ncap
-      by_n = trc_gemm_batch(m=nv, n=1, k=nv, count=nv, lda=nv, ldb=nv, ldc=nv, sa=int(nv2, int64), sb=0_int64, sc=int(nv, int64))
-      by_ones = trc_gemm_batch(m=nv, n=1, k=nv, count=nv, lda=nv, ldb=nv, ldc=nv, sa=int(nv2, int64), sb=0_int64, &
-                               sc=int(nv, int64), transa="T")
-      by_cols = trc_gemm_batch(m=nv, n=1, k=nv, count=nv, lda=nv, ldb=nv, ldc=nv, sa=int(nv2, int64), sb=int(nv, int64), &
-                               sc=int(nv, int64), transa="T")
-      do s = 1, nt
-         vb0 = 1_int64 + (s - 1)*nv3
-         r1 = 1_int64 + int(nv, int64)*(4*(s - 1))
-         r2 = r1 + nv
-         r3 = r2 + nv
-         r4 = r3 + nv
-         ! the energy term and dE/dD summed over the point (r1, r2: over (q,r) for each p) and over each position
-         call la%gemm("N", "N", nv, 1, nv2, 1.0_dp, rs%ec(vb0), nv, rs%ones, nv2, 0.0_dp, rs%red(r1), nv)
-         call la%gemm("N", "N", nv, 1, nv2, 1.0_dp, rs%dd(vb0), nv, rs%ones, nv2, 0.0_dp, rs%red(r2), nv)
-         call la%gemm("T", "N", nv, 1, nv2, 1.0_dp, rs%dd(vb0), nv2, rs%ones, nv2, 0.0_dp, rs%red(r4), nv)
-         call la%gemm_batched(by_ones, rs%dd(vb0), rs%ones, rs%hs)
-         call la%gemm("N", "N", nv, 1, nv, 1.0_dp, rs%hs, nv, rs%ones, nv, 0.0_dp, rs%red(r3), nv)
-         ! Vbar against t1 (ovbar) and against ovov (the t1 adjoint), the three roles of V
-         m1 = 1_int64 + int(nv2, int64)*(3*(s - 1))
-         m2 = m1 + nv2
-         m3 = m2 + nv2
-         t1 = 1_int64 + int(nv, int64)*(3*(s - 1))
-         t2 = t1 + nv
-         t3 = t2 + nv
-         o1 = m1
-         o2 = m2
-         o3 = m3
-         call la%gemm("N", "N", nv2, 1, nv, 1.0_dp, rs%vb(vb0), nv2, rs%ts%vt(t3), nv, 0.0_dp, rs%ovb(o1), nv2)
-         call la%gemm("T", "N", nv, 1, nv2, 1.0_dp, rs%vb(vb0), nv2, rs%ts%vm(m1), nv2, 0.0_dp, rs%tb(t1), nv)
-         call la%gemm_batched(by_n, rs%vb(vb0), rs%ts%vt(t2), rs%ovb(o2))
-         call la%gemm_batched(by_cols, rs%vb(vb0), rs%ts%vm(m2), rs%hs)
-         call la%gemm("N", "N", nv, 1, nv, 1.0_dp, rs%hs, nv, rs%ones, nv, 0.0_dp, rs%tb(t2), nv)
-         call la%gemm("T", "N", nv2, 1, nv, 1.0_dp, rs%vb(vb0), nv, rs%ts%vt(t1), nv, 0.0_dp, rs%ovb(o3), nv2)
-         call la%gemm("N", "N", nv, 1, nv2, 1.0_dp, rs%vb(vb0), nv, rs%ts%vm(m3), nv2, 0.0_dp, rs%tb(t3), nv)
-      end do
+      ! red(nv, 4, triple). Columns 1 and 2: the energy term and dE/dD summed over (q,r) for each p; column 4: dE/dD
+      ! summed over (p,q) for each r
+      g = trc_gemm_batch(m=nv, n=1, k=nv2, count=nt, lda=nv, ldb=nv2, ldc=nv, sa=n3, sb=0_int64, sc=4*n1)
+      call la%gemm_batched(g, rs%ec, rs%ones, rs%red)
+      call la%gemm_batched(g, rs%dd, rs%ones, rs%red(1 + n1))
+      g = trc_gemm_batch(m=nv, n=1, k=nv2, count=nt, lda=nv2, ldb=nv2, ldc=nv, sa=n3, sb=0_int64, sc=4*n1, transa="T")
+      call la%gemm_batched(g, rs%dd, rs%ones, rs%red(1 + 3*n1))
+      ! column 3, summed over (p,r) for each q: first over p into hs(q,r,triple), then over r
+      g = trc_gemm_batch(m=nv, n=1, k=nv, count=nv*nt, lda=nv, ldb=nv, ldc=nv, sa=n2, sb=0_int64, sc=n1, transa="T")
+      call la%gemm_batched(g, rs%dd, rs%ones, rs%hs)
+      g = trc_gemm_batch(m=nv, n=1, k=nv, count=nt, lda=nv, ldb=nv, ldc=nv, sa=n2, sb=0_int64, sc=4*n1)
+      call la%gemm_batched(g, rs%hs, rs%ones, rs%red(1 + 2*n1))
+      ! Vbar against t1 (ovb) and against ovov (the t1 adjoint tb), the three roles of V. Role 1
+      g = trc_gemm_batch(m=nv2, n=1, k=nv, count=nt, lda=nv2, ldb=nv, ldc=nv2, sa=n3, sb=3*n1, sc=3*n2)
+      call la%gemm_batched(g, rs%vb, rs%ts%vt(1 + 2*n1), rs%ovb)
+      g = trc_gemm_batch(m=nv, n=1, k=nv2, count=nt, lda=nv2, ldb=nv2, ldc=nv, sa=n3, sb=3*n2, sc=3*n1, transa="T")
+      call la%gemm_batched(g, rs%vb, rs%ts%vm, rs%tb)
+      ! role 2: ovb(p,r,2) = sum_q Vbar(p,q,r) t(q); tb(q,2) = sum_pr Vbar(p,q,r) M2(p,r), by way of hs(q,r)
+      call kernel_ovb2(nv, nt, ncap, rs%vb, rs%ts%vt, rs%ovb)
+      call kernel_pack_m2(nv, nt, ncap, rs%ts%vm, rs%m2c)
+      g = trc_gemm_batch(m=nv, n=1, k=nv, count=nv*nt, lda=nv, ldb=nv, ldc=nv, sa=n2, sb=n1, sc=n1, transa="T")
+      call la%gemm_batched(g, rs%vb, rs%m2c, rs%hs)
+      g = trc_gemm_batch(m=nv, n=1, k=nv, count=nt, lda=nv, ldb=nv, ldc=nv, sa=n2, sb=0_int64, sc=3*n1)
+      call la%gemm_batched(g, rs%hs, rs%ones, rs%tb(1 + n1))
+      ! role 3
+      g = trc_gemm_batch(m=nv2, n=1, k=nv, count=nt, lda=nv, ldb=nv, ldc=nv2, sa=n3, sb=3*n1, sc=3*n2, transa="T")
+      call la%gemm_batched(g, rs%vb, rs%ts%vt, rs%ovb(1 + 2*n2))
+      g = trc_gemm_batch(m=nv, n=1, k=nv2, count=nt, lda=nv, ldb=nv2, ldc=nv, sa=n3, sb=3*n2, sc=3*n1)
+      call la%gemm_batched(g, rs%vb, rs%ts%vm(1 + 2*n2), rs%tb(1 + 2*n1))
       call kernel_red_final(nv, nt, ncap, rs%red, rs%etrip, rs%dsum)
       call kernel_gv_acc(nv, nt, ncap, rs%red, rs%gvd)
       call kernel_acc_t1bar(rs%no, nv, nt, ncap, rs%tb, rs%ts%trip, rs%t1bar)
@@ -742,50 +755,51 @@ contains
       sa = rs%ts%orb_slot(i)
       sb = rs%ts%orb_slot(j)
       sc = rs%ts%orb_slot(j + no)
-      rs%in_abar_pass = for_abar
       ! U1: A'(i) with B'(j,k) = tvb2(k,j), A2'(j) with B'(i,k) = tvb2(k,i)
-      call one_product(rs, la, 1, 1, kb - k0 + 1, sa, .true., rccsd_triples_ijk_tvb2_pos(rs%ts, k0, j))
-      call one_product(rs, la, 1, 1, kb - k0 + 1, sc, .true., rccsd_triples_ijk_tvb2_pos(rs%ts, k0, i))
+      call one_product(rs, la, for_abar, 1, 1, kb - k0 + 1, sa, rccsd_triples_ijk_tvb2_pos(rs%ts, k0, j))
+      call one_product(rs, la, for_abar, 1, 1, kb - k0 + 1, sc, rccsd_triples_ijk_tvb2_pos(rs%ts, k0, i))
       ! U2: A'(i) with B'(k,j) = tvb(k,j), k <= k2
-      if (k2 >= k0) call one_product(rs, la, 2, 1, k2 - k0 + 1, sa, .false., &
+      if (k2 >= k0) call one_product(rs, la, for_abar, 2, 1, k2 - k0 + 1, sa, &
                                      rccsd_triples_ijk_tvb2_pos(rs%ts, k0, j))
       ! U3: A'(j) with B'(k,i) = tvb(k,i), unless U3 = U2
-      if (i /= j) call one_product(rs, la, 3, 1, kb - k0 + 1, sb, .false., &
+      if (i /= j) call one_product(rs, la, for_abar, 3, 1, kb - k0 + 1, sb, &
                                    rccsd_triples_ijk_tvb2_pos(rs%ts, k0, i))
       ! the swapped terms of U2 and U3 have the slot A2'(k): one product per triple
       do s = 1, kb - k0 + 1
          k = k0 + s - 1
          sk = rs%ts%orb_slot(k + no)
-         if (k <= k2) call one_product(rs, la, 2, s, 1, sk, .false., rccsd_triples_ijk_tvb2_pos(rs%ts, i, j))
-         if (i /= j) call one_product(rs, la, 3, s, 1, sk, .false., rccsd_triples_ijk_tvb2_pos(rs%ts, j, i))
+         if (k <= k2) call one_product(rs, la, for_abar, 2, s, 1, sk, rccsd_triples_ijk_tvb2_pos(rs%ts, i, j))
+         if (i /= j) call one_product(rs, la, for_abar, 3, s, 1, sk, rccsd_triples_ijk_tvb2_pos(rs%ts, j, i))
       end do
    end subroutine product_group
 
-   subroutine one_product(rs, la, u, s0, nk, slot, in_tvb2, pos)
-      !! Frame u of the triples s0..s0+nk-1 against the slot's slice and the nk column blocks of B' from `pos` (in tvb2 or
-      !! in tvb): Abar(slot) += Ubar B'^T, contraction nv nk, or the B' adjoint (the same positions of tvbbar2 or tvbbar)
-      !! += A'^T Ubar, n = nv nk
+   subroutine one_product(rs, la, for_abar, u, s0, nk, slot, pos)
+      !! Frame u of the triples s0..s0+nk-1 against the slot's slice and the nk column blocks of B' from `pos`, which is a
+      !! position of tvb2 for frame 1 and of tvb for frames 2 and 3. With `for_abar`, Abar(slot) += Ubar B'^T, contraction
+      !! nv nk; else the B' adjoint (the same positions of tvbbar2 or tvbbar) += A'^T Ubar, n = nv nk
       type(trc_rccsd_triples_reverse_scratch_t), intent(inout) :: rs
       type(trc_linalg_t), intent(in) :: la
+      logical, intent(in) :: for_abar
       integer, intent(in) :: u, s0, nk, slot
-      logical, intent(in) :: in_tvb2
       integer(int64), intent(in) :: pos
 
+      logical :: in_tvb2
       integer :: nv, nv2, kk
       integer(int64) :: nv3, gbase, qbase
 
+      in_tvb2 = u == 1
       nv = rs%nv
       nv2 = nv*nv
       kk = nv + rs%no
       nv3 = int(nv, int64)**3
       gbase = 1_int64 + int(slot - 1, int64)*nv2*kk
       qbase = 1_int64 + (int(u - 1, int64)*rs%ts%ncap + (s0 - 1))*nv3
-      if (rs%in_abar_pass) then
+      if (for_abar) then
          rs%flops_abar = rs%flops_abar + 2.0_dp*real(nv2, dp)*kk*nv*nk
       else
          rs%flops_bbar = rs%flops_bbar + 2.0_dp*real(nv2, dp)*kk*nv*nk
       end if
-      if (rs%in_abar_pass) then
+      if (for_abar) then
          if (in_tvb2) then
             call la%gemm("N", "T", nv2, kk, nv*nk, 1.0_dp, rs%ts%q(qbase), nv2, rs%ts%tvb2(pos), kk, 1.0_dp, &
                          rs%abar(gbase), nv2)
@@ -956,9 +970,10 @@ contains
                                     "(the direct form of near-degenerate pairs is not computed by this pass)")
       end if
       call fill_outputs(ints, resp)
-      if (.not. abs(resp%e_t) <= huge(1.0_dp)) then
-         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: E(T) is NaN or infinite (a zero denominator or "// &
-                         "a non-finite amplitude or factor)")
+      if (.not. rccsd_triples_response_finite(resp)) then
+         call rccsd_triples_response_clear(resp)
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: E(T), an adjoint or the density is NaN or "// &
+                         "infinite (a zero denominator or a non-finite amplitude or factor)")
       end if
    end subroutine finish_run
 
@@ -1110,6 +1125,34 @@ contains
          qq(t) = ubar_item(TRC_DC_INDEX(t), nv, ncap, nt, wb, amap)
       end do
    end subroutine kernel_ubar
+
+   subroutine kernel_ovb2(nv, nt, ncap, vb, vt, ovb)
+      !! ovb(p,r,2,s) = sum_q Vbar(p,q,r,s) t1(j,q), the t1 of the second orbital of triple s
+      integer, intent(in) :: nv, nt
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: vb(int(nv, int64)*nv*nv*ncap), vt(nv, 3, ncap)
+      real(dp), intent(inout) :: ovb(nv, nv, 3, ncap)
+      integer(int64) :: t, n
+
+      n = int(nv, int64)*nv*nt
+      do concurrent(t=1:n)
+         call ovb2_item(TRC_DC_INDEX(t), nv, ncap, vb, vt, ovb)
+      end do
+   end subroutine kernel_ovb2
+
+   subroutine kernel_pack_m2(nv, nt, ncap, vm, m2c)
+      !! m2c(p,r,s) = vm(p,r,2,s): the role 2 operand of the triples one after the other, the stride a batched GEMM needs
+      integer, intent(in) :: nv, nt
+      integer(int64), intent(in) :: ncap
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap)
+      real(dp), intent(inout) :: m2c(int(nv, int64)*nv*ncap)
+      integer(int64) :: t, n
+
+      n = int(nv, int64)*nv*nt
+      do concurrent(t=1:n)
+         m2c(t) = m2_item(TRC_DC_INDEX(t), nv, ncap, vm)
+      end do
+   end subroutine kernel_pack_m2
 
    subroutine kernel_red_final(nv, nt, ncap, red, etrip, dsum)
       !! etrip(s) = sum of the energy term of triple s, dsum(s) = sum of dE/dD, from the sums over (q,r) for each p
@@ -1288,7 +1331,7 @@ contains
 
    pure subroutine split4(t, n1, n2, n3, i1, i2, i3, i4)
       ! ---------------------------------------------------------------------
-      ! the item routines: pure, `routine seq`, explicit-shape dummies, scalars only. A flat 1-based index t is the
+      ! the item routines: pure, `routine seq`, explicit-shape or assumed-size dummies, scalars only. A flat 1-based index t is the
       ! position in the array that is written, first index fastest. A call in a `do concurrent` body passes the loop
       ! index through the TRC_DC_INDEX macro (inc/trc_dc_index.inc).
       ! ---------------------------------------------------------------------
@@ -1406,6 +1449,41 @@ contains
       if (amap(2, s) == m) v = v + wb(base + x + n1*(z - 1) + n2*(y - 1))
       if (amap(3, s) == m) v = v + wb(base + z + n1*(x - 1) + n2*(y - 1))
    end function ubar_item
+
+   pure subroutine ovb2_item(t, nv, ncap, vb, vt, ovb)
+      !! ovb(p,r,2,s) = sum_q vb(p,q,r,s) vt(q,2,s), position t of (nv[p], nv[r], nt)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, ncap
+      integer, intent(in) :: nv
+      real(dp), intent(in) :: vb(int(nv, int64)*nv*nv*ncap), vt(nv, 3, ncap)
+      real(dp), intent(inout) :: ovb(nv, nv, 3, ncap)
+      integer :: p, r, q, unused, s
+      integer(int64) :: n1, n2, base
+      real(dp) :: acc
+
+      call split4(t, nv, nv, 1, p, r, unused, s)
+      n1 = int(nv, int64)
+      n2 = n1*nv
+      base = p + n2*(r - 1) + n2*n1*(s - 1)
+      acc = 0.0_dp
+      do q = 1, nv
+         acc = acc + vb(base + n1*(q - 1))*vt(q, 2, s)
+      end do
+      ovb(p, r, 2, s) = acc
+   end subroutine ovb2_item
+
+   pure function m2_item(t, nv, ncap, vm) result(v)
+      !! vm(p,r,2,s), position t of (nv[p], nv[r], nt)
+      !$acc routine seq
+      integer(int64), intent(in) :: t, ncap
+      integer, intent(in) :: nv
+      real(dp), intent(in) :: vm(nv, nv, 3, ncap)
+      real(dp) :: v
+      integer :: p, r, unused, s
+
+      call split4(t, nv, nv, 1, p, r, unused, s)
+      v = vm(p, r, 2, s)
+   end function m2_item
 
    pure function red_sum_item(s, nv, m, red) result(e)
       !! The sum over a of red(a,m,s)
