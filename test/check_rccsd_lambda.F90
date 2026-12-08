@@ -22,6 +22,7 @@ module check_rccsd_lambda_suite
    use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
+   use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED
    use trc_rccsd_lambda, only: trc_rccsd_lambda_solve_options_t, trc_rccsd_lambda_state_t, trc_rccsd_lambda_solve
    use rccsd_test_support, only: run_scf
    use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
@@ -57,7 +58,8 @@ contains
                    new_unittest("cc-pVDZ, frozen core 0 and 1: the references", test_ccpvdz), &
                    new_unittest("DIIS on the device, on the host, and off", test_diis), &
                    new_unittest("non-convergence is reported", test_nonconvergence), &
-                   new_unittest("refusals", test_refusals)]
+                   new_unittest("refusals", test_refusals), &
+                   new_unittest("a cap too small for bt is a refusal of the setup", test_bt_refused)]
    end subroutine collect_check_rccsd_lambda
 
    subroutine test_sto3g(error)
@@ -266,6 +268,45 @@ contains
          call solves(error, cc, opts)
       end associate
    end subroutine test_refusals
+
+   subroutine test_bt_refused(error)
+      !! Water with one active occupied orbital: bt (v^2 naux) is the largest array of the solve, above everything the
+      !! intermediates and the update hold before it. With the assembled ladder, whose plan does not hold bt, a cap one
+      !! double short of it must refuse the solve in its setup, not end an iteration (`refused`, not non-convergence).
+      type(error_type), allocatable, intent(out) :: error
+
+      type(trc_rccsd_lambda_solve_options_t) :: opts
+      type(trc_rccsd_state_t) :: cc
+      type(trc_scf_result_t) :: res
+      type(trc_rccsd_options_t) :: copts
+      integer :: nocc
+
+      if (.not. supported()) return
+      call ensure_fixture(DIIS_CASE, error)
+      if (allocated(error)) return
+      associate (f => fix(DIIS_CASE))
+         nocc = f%cc%result%no + CASE_NFROZEN(DIIS_CASE)
+         call run_scf(f%bas, nocc, res)
+         copts%nocc = nocc
+         copts%nfrozen = nocc - 1
+         copts%conv_energy = 1.0e-13_dp
+         copts%conv_amplitude = 1.0e-11_dp
+         call trc_rccsd_solve(f%bas, f%aux, f%pl, res%cmo(:, :, 1), res%eps(:, 1), copts, la, cc)
+         call check(error, cc%result%converged .and. cc%result%no == 1, "CCSD at o 1: "//trim(cc%result%message))
+         if (.not. allocated(error)) then
+            opts%ladder%form = RCCSD_LADDER_ASSEMBLED
+            opts%ladder%cd_batch = 1  ! the plan's work arrays then stay below bt
+            opts%device_free_cap = 8_int64*cc%ints%nv*cc%ints%nv*cc%ints%naux - 8_int64
+            call refused(error, cc, opts, "the dressed factor")
+         end if
+         if (.not. allocated(error)) then
+            ! the same state with room for bt solves
+            opts%device_free_cap = 0_int64
+            call solves(error, cc, opts)
+         end if
+         call cc%release()
+      end associate
+   end subroutine test_bt_refused
 
    subroutine solves(error, cc, opts)
       type(error_type), allocatable, intent(out) :: error

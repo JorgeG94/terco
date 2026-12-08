@@ -224,6 +224,10 @@ module trc_capi
                                 RCCSD_TRIPLES_DEVICE_IJK
    use trc_rccsd_triples_dev, only: rccsd_triples_dev_triple_bytes
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_triple_bytes
+   use trc_uccsd_ints, only: trc_uccsd_ints_t, trc_uccsd_ints_options_t
+   use trc_uccsd_driver, only: trc_uccsd_options_t, trc_uccsd_result_t, trc_uccsd_state_t, trc_uccsd_solve
+   use trc_uccsd_triples, only: trc_uccsd_triples_options_t, uccsd_triples_run, uccsd_triples_triple_bytes
+   use trc_uccsd_triples_dev, only: UCCSD_T_NCASE
    use trc_scf_file, only: trc_scf_save, trc_scf_load
    use trc_cart_perm, only: trc_cart_order_id
    use trc_ao_norm, only: ao_norm_shell_ => TRC_AO_NORM_SHELL, ao_norm_unit_ => TRC_AO_NORM_UNIT, &
@@ -283,7 +287,8 @@ module trc_capi
              trc_set_jkfit_libcint, &
              trc_set_batching, trc_set_guess, trc_set_comm, trc_set_verbose, &
              trc_set_rimp2, trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, &
-             trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, &
+             trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, trc_rccsd_spin_energies, &
+             trc_rccsd_spin_dimensions, trc_core_orbitals, &
              trc_rccsd_dimensions, trc_run_scf, trc_run_rimp2, trc_nao, trc_nspin, trc_energy, &
              trc_energy_parts, &
              trc_converged, trc_iterations, trc_density, trc_mo_coefficients, trc_mo_energies, &
@@ -383,6 +388,8 @@ module trc_capi
    integer, parameter :: MAX_TIMINGS = 128
    !! trc_timing's list capacity. A run that would list more is an error
    !! (TRC_ERR_UNSUPPORTED), never a silently shortened list.
+   character(len=*), parameter :: RIMP2_LOADED_REFUSAL = "the RI-MP2 gradient does not take an SCF loaded from a file "// &
+                                                        "(a save file does not record whether J and K were fitted): run the SCF"
    character(len=*), parameter :: TDDFT_ECP_REFUSAL = "the excited-state gradient has no effective-core-potential "// &
                                                       "term yet (the ground-state gradient has one)"
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
@@ -392,7 +399,12 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 39
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 40
+   !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference, open-shell or not, and runs the open-shell
+   !! RI-CCSD(T) on it (refused before); trc_rccsd_spin_energies and trc_rccsd_spin_dimensions, new entry points
+   !! (the UMP2 and (T) spin parts, the spaces of each spin). Additive: no signature or enum changes meaning, and a
+   !! restricted reference runs exactly as before. The open-shell result has no gradient: trc_run_gradient and
+   !! trc_check_rccsd_gradient refuse it.
    !! 1.39: the analytic closed-shell RI-CCSD gradient: after a converged
    !! trc_run_rccsd without (T), trc_run_gradient differentiates the RI-CCSD
    !! total energy instead of refusing (an exact-ERI RHF reference, one rank);
@@ -633,6 +645,13 @@ module trc_capi
       real(dp) :: cc_triples_mib = 0.0_dp
       logical :: ccsd_ok = .false.
       type(trc_rccsd_result_t) :: ccsd
+      ! An open-shell (unrestricted) run stores its common numbers in `ccsd` as well, the alpha spaces as `no` and
+      ! `nv`, and what has no closed-shell counterpart here: the UMP2 parts aa, bb, ab, the (T) spin cases aaa, bbb,
+      ! aab, abb (zero without (T)) and the spaces noa, nob, nva, nvb. Read only while `ccsd_ok`.
+      logical :: ccsd_open = .false.
+      real(dp) :: ccsd_mp2_spin(3) = 0.0_dp
+      real(dp) :: ccsd_t_spin(UCCSD_T_NCASE) = 0.0_dp
+      integer :: ccsd_spaces(4) = 0
       real(dp), allocatable :: cc_t1(:, :), cc_t2(:, :, :, :)
       !! Host copies of a converged RI-CCSD's amplitudes, kept only when its
       !! gradient can follow: trc_run_gradient starts the solver from them, so
@@ -3861,10 +3880,10 @@ contains
    end function trc_set_rimp2
 
    function trc_set_rccsd(handle, triples, nfrozen, aux_block) result(status) bind(c, name="trc_set_rccsd")
-      !! Closed-shell RI-CCSD, and with `triples` 1 the perturbative (T), for
-      !! trc_run_rccsd; the auxiliary basis is trc_set_aux_json's, the one
-      !! RI-MP2 reads. `nfrozen` is the number of frozen core orbitals; -1
-      !! counts the core from the elements, as trc_set_rimp2 does. `aux_block`
+      !! RI-CCSD, and with `triples` 1 the perturbative (T), for
+      !! trc_run_rccsd (closed-shell or, on a UHF reference, open-shell); the auxiliary basis is trc_set_aux_json's,
+      !! the one RI-MP2 reads. `nfrozen` is the number of frozen core orbitals (of each spin for an unrestricted
+      !! reference); -1 counts the core from the elements, as trc_set_rimp2 does. `aux_block`
       !! is the auxiliary functions per three-index block while the integrals
       !! are built; 0 is the whole auxiliary basis at once, and the energy
       !! does not depend on it. These are this method's own settings: RI-MP2's
@@ -3976,6 +3995,13 @@ contains
       !! nor more than 2 o; in a host build, or when the free memory is
       !! unknown, 16 GiB under the same clamp. A
       !! negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
+      !! An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
+      !! `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
+      !! device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
+      !! GEMM routine's tile (2048 MiB by default, raised to one triple; a triple takes about 16 v^3 bytes, v the larger
+      !! virtual count of the two spins: the two frames of a mixed-spin tile). An explicit budget below one triple makes
+      !! the (T) refuse as above, and
+      !! trc_run_rccsd warns of it before the iterations.
       !! Clears a stored RI-CCSD result.
       type(c_ptr), value :: handle
       integer(c_int), value :: ladder, triples_routine
@@ -5031,7 +5057,10 @@ contains
          ! give the same message; what only a finished SCF knows follows.
          refusal = rimp2_grad_reference_refusal(have_func, func, cx%res%nspin, len_trim(cx%opts%pcm_model) > 0)
          if (len(refusal) > 0) return
-         if (cx%opts%df .and. .not. cx%df_fit_ok) then
+         if (cx%scf_loaded) then
+            refusal = RIMP2_LOADED_REFUSAL
+            refusal_status = TRC_ERR_UNSUPPORTED
+         else if (cx%opts%df .and. .not. cx%df_fit_ok) then
             refusal = "the RI-MP2 gradient over a --df reference needs the density fit the SCF ran with"
             refusal_status = TRC_ERR_STATE
          else if (cx%res%n_lindep > 0) then
@@ -5249,7 +5278,7 @@ contains
       !!     multi-rank context, or dropped functions
       !!     (gradient_capability_check's own messages).
       !!
-      !! RI-CCSD (ABI 1.37). After a converged trc_run_rccsd without (T) this
+      !! RI-CCSD (ABI 1.39). After a converged trc_run_rccsd without (T) this
       !! is d(E_RHF + E_RI-CCSD)/dR, frozen core included, as the run's
       !! trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: Lambda,
       !! densities, Z-vector, derivative integrals). The integrals are rebuilt
@@ -5559,7 +5588,11 @@ contains
       character(len=:), allocatable :: why
 
       why = ""
-      if (cx%cc_triples) then
+      if (cx%ccsd_ok .and. cx%ccsd_open) then
+         ! uccsd_store keeps no amplitudes and ccsd_energy_held does not tell the two solvers apart, so a stored
+         ! open-shell result must not reach rccsd_gradient_run
+         why = "the open-shell RI-CCSD has no analytic gradient (only the closed-shell RI-CCSD has)"
+      else if (cx%cc_triples) then
          why = "RI-CCSD(T) has no analytic gradient here; RI-CCSD without the triples has (trc_set_rccsd)"
       else
          ! the library's own wording, so this check and the gradient cannot drift apart
@@ -5585,7 +5618,7 @@ contains
       !! ceilings, more than one rank. Collective over trc_set_comm's
       !! communicator. What only a finished run knows (convergence, dropped
       !! functions, the occupation, degeneracies, memory) is not checked.
-      !! (ABI 1.37.)
+      !! (ABI 1.39.)
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx
@@ -5823,6 +5856,7 @@ contains
             refusal = "meta-GGA double hybrid ('"//trim(cx%opts%functional)//"') gradient not implemented"
          end if
       end if
+      if (len(refusal) == 0 .and. cx%scf_loaded) refusal = RIMP2_LOADED_REFUSAL
       if (len(refusal) > 0) then
          cx%message = "trc_run_gradient: "//refusal
          return
@@ -6912,8 +6946,9 @@ contains
       status = TRC_OK
    end function trc_tddft_energy
 
-   pure integer function core_orbitals(z) result(res)
-      !! Frozen-core orbitals for one element, by period.
+   elemental integer function trc_core_orbitals(z) result(res)
+      !! Frozen-core orbitals for one element, by period: the count a frozen core of -1 (by element) takes for an
+      !! atom of nuclear charge `z`. Public for the CLI, which resolves -1 before the SCF to refuse early.
       real(dp), intent(in) :: z
       integer :: iz
       iz = nint(z)
@@ -6930,7 +6965,7 @@ contains
       else
          res = 27
       end if
-   end function core_orbitals
+   end function trc_core_orbitals
 
    integer function frozen_core_count(setting, cx) result(nfrozen)
       !! The frozen core a method asked for (`setting`: trc_set_rimp2's or trc_set_rccsd's), or, for -1, the elements'
@@ -6942,7 +6977,7 @@ contains
       if (nfrozen < 0) then
          nfrozen = 0
          do i = 1, cx%natm
-            nfrozen = nfrozen + core_orbitals(cx%at_z(i))
+            nfrozen = nfrozen + trc_core_orbitals(cx%at_z(i))
          end do
       end if
    end function frozen_core_count
@@ -7139,7 +7174,7 @@ contains
       end if
       status = TRC_ERR_UNSUPPORTED
       if (cx%nfrozen < 0 .and. cx%ecp%has_ecp) then
-         ! The by-element count (core_orbitals) is wrong on an ECP atom:
+         ! The by-element count (trc_core_orbitals) is wrong on an ECP atom:
          ! it would count core orbitals by the BARE element, but the basis
          ! already has no shells for the ECP's own replaced core, and
          ! cx%at_z is the REDUCED charge -- ECP_DESIGN.md's DECIDED rule 3
@@ -7221,8 +7256,10 @@ contains
          return
       end if
       status = TRC_ERR_UNSUPPORTED
-      if (cx%res%nspin == 2 .or. cx%nalpha /= cx%nbeta) then
-         cx%message = "trc_run_rccsd: RI-CCSD is closed-shell only; this is an unrestricted or open-shell reference"
+      ! An open shell is always unrestricted here (trc_scf_driver's spin rule; there is no ROHF), so this cannot
+      ! happen today; it keeps the open-shell solver from ever reading a second spin that is not there.
+      if (cx%res%nspin /= 2 .and. cx%nalpha /= cx%nbeta) then
+         cx%message = "trc_run_rccsd: an open-shell RI-CCSD needs an unrestricted (UHF) reference"
          return
       end if
       if (len_trim(cx%opts%functional) > 0) then
@@ -7274,6 +7311,10 @@ contains
          call comm%finalize()
       end if
       status = TRC_OK
+      if (cx%res%nspin == 2) then
+         call uccsd_refusal(cx, nranks, status)
+         return
+      end if
       if (nranks > 1 .and. cx%cc_triples .and. (cx%cc_triples_routine == 1 .or. cx%cc_triples_routine == 2)) then
          ! The settings are the same on every rank, so every rank refuses together, before any work. Over ranks only
          ! the occupied-driven routine shares the (T) (trc_rccsd_triples, RANKS); triples_routine 0 (auto) picks it
@@ -7284,6 +7325,55 @@ contains
                       "virtual-triple routine (2) run on one rank"
       end if
    end subroutine rccsd_refusal
+
+   subroutine uccsd_refusal(cx, nranks, status)
+      !! The refusals of an unrestricted reference that the closed-shell run does not have, after the common ones of
+      !! rccsd_refusal; TRC_OK when none applies. A frozen core larger than a spin's occupied count, or one that empties
+      !! a spin while the other keeps two or more correlated electrons, is TRC_ERR_BADARG, as every occupied orbital
+      !! frozen is (rccsd_refusal). Fewer than two correlated electrons in all is not refused: the run gives exactly
+      !! zero (trc_uccsd_ints). A spin with no occupied orbital at all (triplet H2) is refused by the integrals' own
+      !! check, whose message trc_run_rccsd passes on as TRC_ERR_UNSUPPORTED.
+      type(context_box), intent(inout) :: cx
+      integer, intent(in) :: nranks
+      integer(c_int), intent(out) :: status
+      integer :: nfrozen, act_a, act_b
+
+      status = TRC_ERR_BADARG
+      nfrozen = frozen_core_count(cx%cc_nfrozen, cx)
+      if (nfrozen > min(cx%nalpha, cx%nbeta)) then
+         cx%message = "trc_run_rccsd: the frozen core of "//trim(itoa(nfrozen))//" orbitals per spin is more than "// &
+                      "the "//trim(itoa(min(cx%nalpha, cx%nbeta)))//" occupied orbitals of the "// &
+                      trim(merge("beta ", "alpha", cx%nbeta <= cx%nalpha))//" spin"
+         return
+      end if
+      act_a = cx%nalpha - nfrozen
+      act_b = cx%nbeta - nfrozen
+      if (nfrozen > 0 .and. min(act_a, act_b) == 0 .and. act_a + act_b >= 2) then
+         cx%message = "trc_run_rccsd: the frozen core of "//trim(itoa(nfrozen))//" orbitals per spin leaves the "// &
+                      trim(merge("beta ", "alpha", act_b == 0))//" spin without an active occupied orbital while "// &
+                      "the other keeps "//trim(itoa(max(act_a, act_b)))//"; a spin without one is not supported yet "// &
+                      "(freeze fewer orbitals)"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      if (nranks > 1) then
+         cx%message = "trc_run_rccsd: the open-shell (unrestricted) RI-CCSD runs on one rank only; this context has "// &
+                      trim(itoa(nranks))//" ranks (trc_set_comm)"
+         return
+      end if
+      if (cx%cc_ladder /= 0) then
+         cx%message = "trc_run_rccsd: the ladder forms of trc_set_rccsd_algorithm (1 assembled, 2 direct) are the "// &
+                      "closed-shell ones; an unrestricted reference runs its own chunked ladder: set ladder 0 (auto)"
+         return
+      end if
+      if (cx%cc_triples .and. (cx%cc_triples_routine == 2 .or. cx%cc_triples_routine == 3)) then
+         cx%message = "trc_run_rccsd: the (T) routines tiled (2) and ijk (3) of trc_set_rccsd_algorithm are "// &
+                      "closed-shell ones; an unrestricted reference has the GEMM routine (0, auto) and the host "// &
+                      "reference (1)"
+         return
+      end if
+      status = TRC_OK
+   end subroutine uccsd_refusal
 
    subroutine rccsd_options(cx, opts, triples_opts)
       !! The driver's and the (T) step's options from the context's settings;
@@ -7442,16 +7532,177 @@ contains
       if (collective) call comm%finalize()
    end subroutine rccsd_execute
 
+   subroutine uccsd_options(cx, bopts, opts, triples_opts)
+      !! The unrestricted integrals', solver's and (T)'s options from the context's settings (rccsd_options' rules: a 0
+      !! setting keeps the solver's default). The (T) routine: 0 (auto) the GEMM routine, 1 the host reference
+      !! (uccsd_refusal has refused 2 and 3); a budget is the GEMM routine's tile.
+      type(context_box), intent(in) :: cx
+      type(trc_uccsd_ints_options_t), intent(out) :: bopts
+      type(trc_uccsd_options_t), intent(out) :: opts
+      type(trc_uccsd_triples_options_t), intent(out) :: triples_opts
+
+      bopts%nalpha = cx%nalpha
+      bopts%nbeta = cx%nbeta
+      bopts%nfrozen = frozen_core_count(cx%cc_nfrozen, cx)
+      bopts%aux_block = cx%cc_aux_block
+      bopts%has_ecp = cx%ecp%has_ecp
+      opts%verbose = cx%opts%verbose
+      if (cx%cc_conv_energy > 0.0_dp) opts%conv_energy = cx%cc_conv_energy
+      if (cx%cc_conv_amplitude > 0.0_dp) opts%conv_amplitude = cx%cc_conv_amplitude
+      if (cx%cc_max_iterations > 0) opts%max_iterations = cx%cc_max_iterations
+      if (cx%cc_diis_size > 0) opts%diis_size = cx%cc_diis_size
+      triples_opts%verbose = cx%opts%verbose
+      ! 0 keeps trc_uccsd_triples' default, the GEMM routine of trc_uccsd_triples_dev in every build
+      if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
+      ! A positive budget never rounds to 0 bytes, which would mean the routine's default budget.
+      if (cx%cc_triples_mib > 0.0_dp) then
+         triples_opts%device%budget_bytes = max(1_int64, int(cx%cc_triples_mib*1048576.0_dp, int64))
+      end if
+   end subroutine uccsd_options
+
+   subroutine uccsd_store(cx, res, e_mp2_spin)
+      !! An unrestricted run's result into the context: the numbers both kinds of run have into `cx%ccsd` (the alpha
+      !! spaces as its `no` and `nv`), the rest into the open-shell fields
+      type(context_box), intent(inout) :: cx
+      type(trc_uccsd_result_t), intent(in) :: res
+      real(dp), intent(in) :: e_mp2_spin(3)
+
+      cx%ccsd = trc_rccsd_result_t()
+      cx%ccsd%converged = res%converged
+      cx%ccsd%refused = res%refused
+      cx%ccsd%finite = res%finite
+      cx%ccsd%iterations = res%iterations
+      cx%ccsd%no = res%noa
+      cx%ccsd%nv = res%nva
+      cx%ccsd%naux = res%naux
+      cx%ccsd%nfrozen = res%nfrozen
+      cx%ccsd%diis_restarts = res%diis_restarts
+      cx%ccsd%e_mp2 = res%e_mp2
+      cx%ccsd%e_ccsd = res%e_ccsd
+      cx%ccsd%e_singles = res%e_singles
+      cx%ccsd%e_doubles = res%e_doubles
+      cx%ccsd%de = res%de
+      cx%ccsd%step_max = res%step_max
+      cx%ccsd%step_norm2 = res%step_norm2
+      cx%ccsd%t1_diagnostic = res%t1_diagnostic
+      cx%ccsd%message = res%message
+      cx%ccsd_open = .true.
+      cx%ccsd_mp2_spin = e_mp2_spin
+      cx%ccsd_t_spin = 0.0_dp
+      cx%ccsd_spaces = [res%noa, res%nob, res%nva, res%nvb]
+   end subroutine uccsd_store
+
+   subroutine uccsd_budget_warning(cx, triples_opts)
+      !! rccsd_budget_warning for an unrestricted reference: an explicit (T) budget below one triple of the GEMM routine
+      !! (trc_uccsd_triples' uccsd_triples_triple_bytes) is said before the iterations; the contract is the same (the
+      !! CCSD runs, the (T) refuses after it). The reference routine has no budget.
+      type(context_box), intent(in) :: cx
+      type(trc_uccsd_triples_options_t), intent(in) :: triples_opts
+      integer(int64) :: per_triple, budget
+      integer :: nfrozen, nmo
+
+      budget = triples_opts%device%budget_bytes
+      if (budget <= 0 .or. .not. triples_opts%use_device) return
+      nfrozen = frozen_core_count(cx%cc_nfrozen, cx)
+      nmo = size(cx%res%eps, 1)
+      per_triple = uccsd_triples_triple_bytes(cx%nalpha - nfrozen, nmo - cx%nalpha, cx%nbeta - nfrozen, nmo - cx%nbeta)
+      if (per_triple > 0 .and. budget < per_triple) then
+         call global_logger%warning("trc_run_rccsd: the (T) budget of "//to_string(budget)//" bytes does not hold "// &
+                                    "one triple of the open-shell GEMM routine ("//to_string(per_triple)// &
+                                    " bytes); the RI-CCSD will run and (T) will be refused after it converges. Raise "// &
+                                    "the budget to at least "//to_string(per_triple)//" bytes")
+      end if
+   end subroutine uccsd_budget_warning
+
+   subroutine uccsd_execute(cx, status)
+      !! rccsd_execute for an unrestricted reference (cx%res%nspin == 2), on one rank: the fitted integrals of both
+      !! spins (trc_uccsd_ints), the iterations (trc_uccsd_solve) and, for a converged CCSD that asked for it, (T)
+      !! (trc_uccsd_triples). The same contract: a refusal of the integrals or the solver is TRC_ERR_UNSUPPORTED with
+      !! its message, a CCSD that did not converge TRC_ERR_NOCONV without (T), a (T) that fails after a converged
+      !! CCSD the (T) status with the CCSD kept. Integrals and amplitudes are released on every path out.
+      type(context_box), intent(inout) :: cx
+      integer(c_int), intent(out) :: status
+      type(trc_pairlist_t) :: pl
+      type(trc_uccsd_ints_t) :: ints
+      type(trc_uccsd_ints_options_t) :: bopts
+      type(trc_uccsd_options_t) :: opts
+      type(trc_uccsd_triples_options_t) :: triples_opts
+      type(trc_uccsd_state_t) :: state
+      type(error_t) :: err
+      real(dp) :: e_t, e_aa, e_bb, e_ab, seconds
+      real(dp) :: e_case(UCCSD_T_NCASE)
+
+      call uccsd_options(cx, bopts, opts, triples_opts)
+      ! No trc_build_comm here, unlike rccsd_execute: for a context with a communicator that call duplicates it and
+      ! binds this rank's device by its node-local rank, and rccsd_refusal has just made it (and freed the duplicate)
+      ! on this same handle; without one it does nothing. uccsd_refusal accepts one rank only, so the binding stands
+      ! and nothing below needs the communicator (no collective call).
+      if (cx%cc_triples) call uccsd_budget_warning(cx, triples_opts)
+      ! As rccsd_execute, for the same reasons: the four-centre kernels' local-memory reservation and the SCF's
+      ! density fitting are given back before the integrals and the amplitudes are allocated.
+      call trc_release_local_mem_reservation()
+      if (cx%df_fit_ok) call cx%dfjk%release()
+      cx%df_fit_ok = .false.
+      call pl%build(cx%bb%b, cx%opts%eri_thresh)
+      call pl%to_device()
+      ! cx%res%cmo/eps are (nmo, nmo, 2) and (nmo, 2) at the SCF's own space, alpha then beta: the layout the
+      ! integrals take.
+      call ints%build(cx%bb%b, cx%ab%b, pl, cx%res%cmo, cx%res%eps, cx%la, bopts)
+      call pl%release()
+      if (ints%status%has_error()) then
+         cx%message = "trc_run_rccsd: "//ints%status%get_message()
+         status = TRC_ERR_UNSUPPORTED
+         call ints%release()
+         return
+      end if
+      call ints%mp2_energy(e_aa, e_bb, e_ab)
+      call trc_uccsd_solve(ints, opts, cx%la, state)
+      if (state%result%refused) then
+         cx%message = trim(state%result%message)
+         status = TRC_ERR_UNSUPPORTED
+         call state%release()
+         call ints%release()
+         return
+      end if
+      call uccsd_store(cx, state%result, [e_aa, e_bb, e_ab])
+      cx%ccsd_ok = .true.
+      ! One correlated method owns trc_energy at a time: the later run wins, here as in trc_run_rimp2.
+      cx%rimp2_ok = .false.
+      cx%message = trim(state%result%message)
+      status = TRC_OK
+      if (.not. state%result%converged) then
+         status = TRC_ERR_NOCONV
+      else if (cx%cc_triples) then
+         call uccsd_triples_run(ints, state%amps, e_t, err, triples_opts, e_case=e_case, seconds=seconds)
+         if (err%has_error()) then
+            cx%message = "trc_run_rccsd: (T) failed: "//err%get_message()
+            status = TRC_ERR_UNSUPPORTED
+         else
+            cx%ccsd%has_triples = .true.
+            cx%ccsd%e_t = e_t
+            cx%ccsd%e_ccsd_t = cx%ccsd%e_ccsd + e_t
+            cx%ccsd%seconds_triples = seconds
+            cx%ccsd_t_spin = e_case
+         end if
+      end if
+      call state%release()
+      call ints%release()
+   end subroutine uccsd_execute
+
    function trc_run_rccsd(handle) result(status) bind(c, name="trc_run_rccsd")
-      !! Closed-shell RI-CCSD, and (T) when trc_set_rccsd asked for it, on the
-      !! converged restricted Hartree-Fock reference in the context, with the
-      !! auxiliary basis trc_set_aux_json set. The equations are those of the
-      !! DF-CCSD and (T) of PySCF's rccsd/ccsd_t.
+      !! RI-CCSD, and (T) when trc_set_rccsd asked for it, on the converged
+      !! Hartree-Fock reference in the context, with the auxiliary basis
+      !! trc_set_aux_json set. A restricted (RHF) reference runs the
+      !! closed-shell solver, whose equations are those of the DF-CCSD and (T)
+      !! of PySCF's rccsd/ccsd_t. An unrestricted (UHF) one, open-shell or a
+      !! closed shell forced unrestricted (trc_set_unrestricted), runs the
+      !! open-shell solver (PySCF's uccsd/uccsd_t, canonical UHF orbitals), on
+      !! one rank; trc_rccsd_spin_energies and trc_rccsd_spin_dimensions give its
+      !! spin parts and spaces (ABI 1.40: refused before).
       !!
       !! Refused, with TRC_ERR_STATE: no SCF has run, it did not converge, or
       !! no auxiliary basis was set. Refused, with TRC_ERR_UNSUPPORTED, each
-      !! with its reason in trc_message: an unrestricted or open-shell
-      !! reference, a Kohn-Sham one, an effective core potential, linearly
+      !! with its reason in trc_message: a Kohn-Sham reference, an effective core potential, linearly
       !! dependent functions dropped (the message names trc_set_lindep), a
       !! non-aufbau reference (an occupation kept by mom or reached by gdm, as
       !! for trc_run_rimp2), the (T) routine over several ranks (above), a basis
@@ -7459,7 +7710,19 @@ contains
       !! TERCO_DF_LMAX_AUX). A frozen core that leaves no
       !! occupied orbital is TRC_ERR_BADARG. A continuum solvent is not
       !! refused, as for RI-MP2: the correlation is computed on the orbitals of
-      !! the solvated SCF without a solvent response of its own.
+      !! the solvated SCF without a solvent response of its own. For an
+      !! unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
+      !! the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
+      !! the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
+      !! spin with no occupied orbital at all while the other has two or more
+      !! (triplet H2; the integrals' message, passed on), and the open-shell
+      !! solver's own refusals (device memory, with the sizes); and
+      !! TRC_ERR_BADARG for a frozen core larger than either spin's occupied
+      !! count or one that leaves a spin without an active occupied orbital
+      !! while the other keeps two or more. Fewer than two correlated electrons
+      !! in all (the H atom; Li or Na with its core frozen) is not refused: the
+      !! run succeeds at once with every correlation energy exactly 0 (MP2,
+      !! CCSD and (T)), converged with 0 iterations, and says so in the log.
       !!
       !! RI-MP2 and RI-CCSD share trc_energy, and the later run wins: a
       !! successful trc_run_rccsd drops a stored RI-MP2 result, and
@@ -7491,11 +7754,14 @@ contains
       !! others, and the (T) is shared (only the occupied-driven device routine
       !! does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
       !! TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
-      !! energies. After a converged run trc_run_gradient is the RI-CCSD
-      !! gradient (its own header: not with (T), and only for the references it
-      !! takes), and trc_run_hessian and trc_run_polarizability refuse. When
-      !! the gradient can follow, the converged amplitudes (o v + o^2 v^2
-      !! doubles) stay in host memory until the result is dropped.
+      !! energies. After a converged closed-shell run trc_run_gradient is the
+      !! RI-CCSD gradient (its own header: not with (T), and only for the
+      !! references it takes), and trc_run_hessian and trc_run_polarizability
+      !! refuse; after an open-shell run all three refuse. When the gradient
+      !! can follow, the converged amplitudes (o v + o^2 v^2 doubles) stay in
+      !! host memory until the result is dropped. The device memory of the
+      !! open-shell solver and of its (T) is set out in trc_uccsd_driver's and
+      !! trc_uccsd_triples_dev's headers.
       !!
       !! On a handle with trc_set_df the call releases the SCF's density fit
       !! before the solve, converged or not (the solver fits its own integrals
@@ -7526,9 +7792,14 @@ contains
       call drop_ccsd_amplitudes(cx)
       cx%tddft_ok = .false.
       cx%grad_ok = .false.
+      cx%ccsd_open = .false.
       call rccsd_refusal(cx, status)
       if (status /= TRC_OK) return
-      call rccsd_execute(cx, status)
+      if (cx%res%nspin == 2) then
+         call uccsd_execute(cx, status)
+      else
+         call rccsd_execute(cx, status)
+      end if
    end function trc_run_rccsd
 
    function trc_rccsd_energy(handle, e_mp2, e_ccsd, e_t, t1_diagnostic, iterations, converged, has_triples) &
@@ -7539,7 +7810,9 @@ contains
       !! iterate when `converged` is 0), `e_t` the (T) correction (0 unless
       !! `has_triples` is 1). Add trc_energy's SCF part for totals: after a
       !! converged run trc_energy is already the CCSD (or CCSD(T)) total.
-      !! `t1_diagnostic` is sqrt(|t1|^2 / (2 o)); `iterations` the CCSD
+      !! `t1_diagnostic` is sqrt(|t1|^2 / (2 o)) (for an unrestricted reference
+      !! sqrt((|t1a|^2 + |t1b|^2) / (2 (oa + ob))), the closed-shell one when the
+      !! spins are equal); `iterations` the CCSD
       !! iterations run. TRC_ERR_STATE when no run has left a result.
       type(c_ptr), value :: handle
       real(c_double), intent(out) :: e_mp2, e_ccsd, e_t, t1_diagnostic
@@ -7579,7 +7852,9 @@ contains
       !! gives, and `e_singles` is sum L t1(i,a) t1(j,b), the t1 t1 part. Their
       !! sum is trc_rccsd_energy's `e_ccsd`. There is no f_ov t1 term: the
       !! reference is canonical Hartree-Fock. (T) is not in either;
-      !! trc_rccsd_energy reports it. TRC_ERR_STATE when no run has left a
+      !! trc_rccsd_energy reports it. For an unrestricted reference the two are
+      !! the t2 and the t1 t1 parts of the spin-orbital functional, summed over
+      !! the spin blocks (trc_uccsd_inter). TRC_ERR_STATE when no run has left a
       !! result. (ABI 1.29.)
       type(c_ptr), value :: handle
       real(c_double), intent(out) :: e_singles, e_doubles
@@ -7603,7 +7878,9 @@ contains
       !! `nfrozen` the frozen core orbitals actually used (the elements' own
       !! count when trc_set_rccsd asked for -1), `nactive_occ` the correlated
       !! occupied orbitals, `nvirtual` the virtual orbitals and `naux` the
-      !! auxiliary functions. TRC_ERR_STATE when no run has left a result.
+      !! auxiliary functions. After an unrestricted run `nfrozen` is per spin and
+      !! `nactive_occ` and `nvirtual` are the ALPHA spaces
+      !! (trc_rccsd_spin_dimensions has both). TRC_ERR_STATE when no run has left a result.
       type(c_ptr), value :: handle
       integer(c_int), intent(out) :: nfrozen, nactive_occ, nvirtual, naux
       integer(c_int) :: status
@@ -7623,6 +7900,79 @@ contains
       naux = int(cx%ccsd%naux, c_int)
       status = TRC_OK
    end function trc_rccsd_dimensions
+
+   ! TODO(JORGE): fix: 9 dummy arguments, over archcheck's limit of 8 (in the baseline); bundle them
+   function trc_rccsd_spin_energies(handle, open_shell, e_mp2_aa, e_mp2_bb, e_mp2_ab, e_t_aaa, e_t_bbb, e_t_aab, &
+                                    e_t_abb) result(status) bind(c, name="trc_rccsd_spin_energies")
+      !! The spin parts of the last trc_run_rccsd, converged or not, in Hartree. `open_shell` is 1 when the run took
+      !! the unrestricted solver (a UHF reference), 0 for the closed-shell one, whose parts are all reported as 0.
+      !! `e_mp2_aa`, `e_mp2_bb` and `e_mp2_ab` are the alpha-alpha, beta-beta and alpha-beta parts of the RI-MP2
+      !! correlation energy (their sum is trc_rccsd_energy's `e_mp2`); `e_t_aaa`, `e_t_bbb`, `e_t_aab` and `e_t_abb`
+      !! the four spin cases of (T), each with the 1/4 of its sum already in it (their sum is `e_t`; all 0 unless
+      !! trc_rccsd_energy reports `has_triples` 1). TRC_ERR_STATE when no run has left a result. (ABI 1.40.)
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: open_shell
+      real(c_double), intent(out) :: e_mp2_aa, e_mp2_bb, e_mp2_ab, e_t_aaa, e_t_bbb, e_t_aab, e_t_abb
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      open_shell = 0
+      e_mp2_aa = 0.0_c_double
+      e_mp2_bb = 0.0_c_double
+      e_mp2_ab = 0.0_c_double
+      e_t_aaa = 0.0_c_double
+      e_t_bbb = 0.0_c_double
+      e_t_aab = 0.0_c_double
+      e_t_abb = 0.0_c_double
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%ccsd_ok) return
+      status = TRC_OK
+      if (.not. cx%ccsd_open) return
+      open_shell = 1
+      e_mp2_aa = real(cx%ccsd_mp2_spin(1), c_double)
+      e_mp2_bb = real(cx%ccsd_mp2_spin(2), c_double)
+      e_mp2_ab = real(cx%ccsd_mp2_spin(3), c_double)
+      if (.not. cx%ccsd%has_triples) return
+      e_t_aaa = real(cx%ccsd_t_spin(1), c_double)
+      e_t_bbb = real(cx%ccsd_t_spin(2), c_double)
+      e_t_aab = real(cx%ccsd_t_spin(3), c_double)
+      e_t_abb = real(cx%ccsd_t_spin(4), c_double)
+   end function trc_rccsd_spin_energies
+
+   function trc_rccsd_spin_dimensions(handle, nactive_occ_alpha, nactive_occ_beta, nvirtual_alpha, nvirtual_beta) &
+      result(status) bind(c, name="trc_rccsd_spin_dimensions")
+      !! The orbital spaces of each spin of the last trc_run_rccsd, converged or not: the correlated occupied and the
+      !! virtual orbitals of the alpha and of the beta spin (the frozen core, the same count in each spin, and the
+      !! auxiliary functions are trc_rccsd_dimensions'). A closed-shell run reports its spaces for both spins.
+      !! TRC_ERR_STATE when no run has left a result. (ABI 1.40.)
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: nactive_occ_alpha, nactive_occ_beta, nvirtual_alpha, nvirtual_beta
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      nactive_occ_alpha = 0
+      nactive_occ_beta = 0
+      nvirtual_alpha = 0
+      nvirtual_beta = 0
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%ccsd_ok) return
+      if (cx%ccsd_open) then
+         nactive_occ_alpha = int(cx%ccsd_spaces(1), c_int)
+         nactive_occ_beta = int(cx%ccsd_spaces(2), c_int)
+         nvirtual_alpha = int(cx%ccsd_spaces(3), c_int)
+         nvirtual_beta = int(cx%ccsd_spaces(4), c_int)
+      else
+         nactive_occ_alpha = int(cx%ccsd%no, c_int)
+         nactive_occ_beta = int(cx%ccsd%no, c_int)
+         nvirtual_alpha = int(cx%ccsd%nv, c_int)
+         nvirtual_beta = int(cx%ccsd%nv, c_int)
+      end if
+      status = TRC_OK
+   end function trc_rccsd_spin_dimensions
 
    logical function ccsd_energy_held(cx) result(held)
       !! True when trc_energy includes an RI-CCSD result: a stored one that converged. After one that did not,

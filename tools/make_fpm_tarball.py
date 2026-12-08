@@ -258,8 +258,8 @@ CMake sets two compiler options on single files that fpm cannot express:
   keeps their literals out of the device constant bank. Not needed for the
   functionals in this release.
 
-`--opt` (DL-FIND) is off, as in a default CMake build; README.md, "fpm",
-explains how to turn it on.
+`--opt` (DL-FIND) is off, as in a default CMake build; docs/sphinx/install.md
+("fpm from a git checkout") explains how to turn it on.
 """
 
 if __name__ == "__main__":
