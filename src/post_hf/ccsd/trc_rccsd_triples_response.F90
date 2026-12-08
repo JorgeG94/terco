@@ -62,6 +62,7 @@ module trc_rccsd_triples_response
 
    public :: trc_rccsd_triples_response_options_t, trc_rccsd_triples_response_t
    public :: rccsd_triples_response_run, RCCSD_TRIPLES_RESPONSE_DIRECT_GAP, RCCSD_TRIPLES_RESPONSE_MIN_GAP
+   public :: rccsd_triples_response_finite, rccsd_triples_response_clear
 
    real(dp), parameter :: RCCSD_TRIPLES_RESPONSE_DIRECT_GAP = 1.0e-5_dp
    !! the default gap below which an off-diagonal density element is computed from the numerator form
@@ -182,14 +183,14 @@ contains
       call finish_adjoints(ints, resp, wk)
       call offdiagonal(ints, amps, resp, wk, o)
       call outputs(ints, resp)
-      if (.not. results_finite(resp)) then
-         call clear_response(resp)
+      if (.not. rccsd_triples_response_finite(resp)) then
+         call rccsd_triples_response_clear(resp)
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_response: E(T), an adjoint or the density is NaN or "// &
                          "infinite (a zero denominator)")
       end if
    end subroutine rccsd_triples_response_run
 
-   function results_finite(resp) result(yes)
+   function rccsd_triples_response_finite(resp) result(yes)
       !! Whether E(T) and every array a caller reads are finite (a NaN fails the comparison too)
       type(trc_rccsd_triples_response_t), intent(in) :: resp
       logical :: yes
@@ -200,14 +201,14 @@ contains
             .and. all(abs(resp%b_vv_bar) <= huge(1.0_dp))
       yes = yes .and. all(abs(resp%l1_source) <= huge(1.0_dp)) .and. all(abs(resp%l2_source) <= huge(1.0_dp))
       yes = yes .and. all(abs(resp%gamma_oo) <= huge(1.0_dp)) .and. all(abs(resp%gamma_vv) <= huge(1.0_dp))
-   end function results_finite
+   end function rccsd_triples_response_finite
 
-   subroutine clear_response(resp)
+   subroutine rccsd_triples_response_clear(resp)
       !! `resp` as before a run: every array deallocated (intent(out) does it)
       type(trc_rccsd_triples_response_t), intent(out) :: resp
 
       resp%e_t = 0.0_dp
-   end subroutine clear_response
+   end subroutine rccsd_triples_response_clear
 
    function refusal(ints, amps, o) result(why)
       !! Empty when the inputs can be used, else the reason
