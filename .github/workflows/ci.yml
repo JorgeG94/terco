@@ -531,7 +531,7 @@ jobs:
       # pyscf+scipy RHF/STO-3G minimum check_opt_vs_pyscf anchors to) must
       # give that reference's E_FINAL; at a minimum the energy is quadratic in
       # any geometry error, so 1e-8 Eh is loose for an SCF converged to 1e-10.
-      # This default build has no DL-FIND (LGPL, opt-in: README "fpm"), so
+      # This default build has no DL-FIND (LGPL, opt-in: docs/sphinx/install.md), so
       # --opt must be refused by the stub, not crash or run.
       - name: SCF against the pyscf anchor, --opt refused
         working-directory: test

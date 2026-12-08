@@ -27,7 +27,7 @@ module check_capi_rimp2_grad_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_jkfit_json, trc_set_df, trc_set_convergence, trc_set_rimp2, &
                                trc_set_verbose, trc_run_scf, trc_run_rimp2, trc_run_gradient, trc_rimp2_energy, &
-                               trc_energy, TRC_OK
+                               trc_energy, trc_save_scf, trc_load_scf, trc_check_rimp2_gradient, TRC_OK, TRC_ERR_UNSUPPORTED
    implicit none
    private
    public :: collect_capi_rimp2_grad, set_capi_rimp2_grad_logdir
@@ -36,6 +36,7 @@ module check_capi_rimp2_grad_suite
    !! The gradient's amplitudes against trc_rimp2_run's pair energies: the
    !! same B and pairs, so round-off apart.
 
+   character(len=*), parameter :: LOADED_FILE = "check_capi_rimp2_grad.scf"  !! test_loaded's SCF file, deleted after it
    character(len=:), allocatable :: g_logdir
 
 contains
@@ -50,7 +51,8 @@ contains
       testsuite = [ &
                   new_unittest("exact reference: the gradient's energy, no energy step", test_exact), &
                   new_unittest("--df (universal-jkfit): the gradient's energy, no energy step", test_df), &
-                  new_unittest("--df chained (jkfit = aux): the gradient's energy, no energy step", test_df_chained) &
+                  new_unittest("--df chained (jkfit = aux): the gradient's energy, no energy step", test_df_chained), &
+                  new_unittest("an SCF loaded from a file is refused", test_loaded) &
                   ]
    end subroutine collect_capi_rimp2_grad
 
@@ -68,6 +70,59 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call compare(error, "df_chained", "basis_sets/cc-pvdz-rifit.json")
    end subroutine test_df_chained
+
+   subroutine test_loaded(error)
+      !! The SCF file is deleted whether the case passes or not
+      type(error_type), allocatable, intent(out) :: error
+      integer :: u, ios
+
+      call loaded_case(error)
+      open (newunit=u, file=LOADED_FILE, status="old", action="readwrite", iostat=ios)
+      if (ios == 0) close (u, status="delete")
+   end subroutine test_loaded
+
+   subroutine loaded_case(error)
+      !! A restarted SCF has no record of the fit, so the gradient is refused with or without --df; the energy is not
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: h
+      integer :: natm
+      integer, allocatable :: zint(:)
+      real(dp), allocatable :: at_r(:, :)
+      real(c_double) :: e_os, e_ss
+      integer(c_int) :: rc
+
+      call read_xyz("water_mqc.xyz", natm, zint, at_r)
+      rc = trc_create(h)
+      if (rc == TRC_OK) rc = trc_set_molecule(h, int(natm, c_int), real(zint, c_double), reshape(at_r, [3*natm]), &
+                                              0_c_int, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_basis_json(h, "basis_sets/cc-pvdz.json"//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_aux_json(h, "basis_sets/cc-pvdz-rifit.json"//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-12_c_double, 1.0e-9_c_double, 100_c_int, 10_c_int)
+      if (rc == TRC_OK) rc = trc_set_rimp2(h, -1_c_int, 0_c_int)
+      if (rc == TRC_OK) rc = trc_run_scf(h)
+      if (rc == TRC_OK) rc = trc_save_scf(h, LOADED_FILE//c_null_char)
+      if (rc == TRC_OK) rc = trc_load_scf(h, LOADED_FILE//c_null_char)
+      call check(error, rc == TRC_OK, "loaded: setup failed")
+      if (allocated(error)) return
+      rc = trc_check_rimp2_gradient(h)
+      call check(error, rc == TRC_ERR_UNSUPPORTED, "loaded: the up-front check does not refuse")
+      if (allocated(error)) return
+      rc = trc_run_rimp2(h)
+      call check(error, rc == TRC_OK, "loaded: the RI-MP2 energy over a loaded SCF failed")
+      if (allocated(error)) return
+      rc = trc_rimp2_energy(h, e_os, e_ss)
+      call check(error, rc == TRC_OK, "loaded: no energy")
+      if (allocated(error)) return
+      rc = trc_run_gradient(h)
+      call check(error, rc == TRC_ERR_UNSUPPORTED, "loaded: the gradient over a loaded SCF is not refused")
+      if (allocated(error)) return
+      ! an SCF run on the same handle is the context's own again
+      rc = trc_run_scf(h)
+      if (rc == TRC_OK) rc = trc_run_rimp2(h)
+      if (rc == TRC_OK) rc = trc_run_gradient(h)
+      call check(error, rc == TRC_OK, "after running the SCF the gradient runs")
+      rc = trc_destroy(h)
+   end subroutine loaded_case
 
    subroutine compare(error, tag, jkfit)
       !! Two handles on the same input: one reads the RI-MP2 energy alone,
