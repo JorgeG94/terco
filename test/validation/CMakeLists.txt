@@ -30,6 +30,36 @@ terco_add_check(check_rccsd_ints check_rccsd_ints.F90 NEEDS_BASIS NEEDS_PYSCF_RE
 target_link_libraries(check_rccsd_ints PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_ints PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The fitted integral blocks of open-shell RI-CCSD(T) (src/post_hf/ccsd/trc_uccsd_ints.F90), per spin and mixed,
+# the MP2 amplitudes and the energy functional (trc_uccsd_inter.F90) against pyscf's DF-UCCSD on a UHF reference
+# (test/pyscf_refs/uccsd_ints_*.ref, generate.py's gen_uccsd_ints); UMP2 against trc_urimp2_run; water through the
+# unrestricted type against the restricted one; the frozen core; the refusals. Same SKIP guard.
+add_library(terco_uccsd_test_support STATIC ${TERCO_TEST_SOURCE_DIR}/uccsd_test_support.F90
+                                            ${TERCO_TEST_SOURCE_DIR}/uccsd_oracle.F90)
+target_compile_definitions(terco_uccsd_test_support PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(terco_uccsd_test_support PUBLIC ${main_lib})
+set_target_properties(terco_uccsd_test_support PROPERTIES Fortran_MODULE_DIRECTORY
+                                                          ${CMAKE_BINARY_DIR}/modules)
+terco_add_check(check_uccsd_ints check_uccsd_ints.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_uccsd_ints PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
+set_tests_properties(terco/check_uccsd_ints PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The open-shell RI-CCSD amplitude iteration (src/post_hf/ccsd/trc_uccsd_dress, _ladder, _update, _diis, _driver):
+# one update against pyscf's probes and against a dense spin-orbital oracle (uccsd_oracle.F90), the dressed factors
+# and the ladders against host loops, the converged energies with and without DIIS, the failure and memory
+# refusals, and water's closed shell against the restricted solver. Same SKIP guard.
+terco_add_check(check_uccsd_run check_uccsd_run.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_uccsd_run PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
+set_tests_properties(terco/check_uccsd_run PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The (T) correction of open-shell RI-CCSD(T) (src/post_hf/ccsd/trc_uccsd_triples*.F90): the device routine and the
+# host reference against pyscf's E_T_FIXED (uccsd_ints_*.ref, gen_uccsd_ints) for NH2, HO2 and triplet O2, against
+# each other per spin case at fixed and perturbed amplitudes, water through both spins against the restricted (T),
+# the tile and slice-cache plans, the device memory check, the empty spin cases and the refusals. Same SKIP guard.
+terco_add_check(check_uccsd_triples check_uccsd_triples.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_uccsd_triples PRIVATE test-drive::test-drive terco_rccsd_test_support terco_uccsd_test_support)
+set_tests_properties(terco/check_uccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # tau, Foo, Fvv, Fov, Loo, Lvv, the energy functional and the MP2 amplitudes
 # (src/post_hf/ccsd/trc_rccsd_inter.F90) at FIXED amplitudes against the same
 # references (gen_rccsd_ints), plus independent host loops. Same SKIP guard.
@@ -118,6 +148,14 @@ set_tests_properties(terco/check_rccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSIO
 terco_add_check(check_capi_rccsd check_capi_rccsd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_capi_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_c_interfaces)
 set_tests_properties(terco/check_capi_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The open-shell RI-CCSD(T) through the same C ABI on a UHF reference: NH2 and triplet O2 against pyscf's
+# DF-UCCSD(T) (uccsd_ints_*.ref), the spin parts, the refusals an unrestricted reference adds, a run that does not
+# converge, and closed-shell water still on the restricted solver. Same SKIP guard.
+terco_add_check(check_capi_uccsd check_capi_uccsd.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_capi_uccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_uccsd_ref_energies
+                      terco_c_interfaces)
+set_tests_properties(terco/check_capi_uccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 # The RI-CCSD and RI-CCSD(T) gradient references (pyscf_refs/ccsd_grad_water_*.ref, generate.py's gen_ccsd_grad): water
 # distorted to C1, STO-3G and cc-pVDZ, frozen core 0 and 1. check_ccsd_grad_ref anchors their energies to terco's own
@@ -967,6 +1005,16 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_rccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies terco_ccsd_grad_support)
   set_tests_properties(terco/check_cli_rccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
   unset(_cli_rccsd_workdir)
+  # The open-shell RI-CCSD(T) through the CLI (an odd electron count, --uhf N): the JSON, box and summary against
+  # pyscf's DF-UCCSD(T), the exit statuses, the open-shell refusals and closed-shell water unchanged -- see
+  # check_cli_uccsd.F90's own header.
+  set(_cli_uccsd_workdir ${TERCO_TEST_BINARY_DIR}/cli_uccsd_work)
+  terco_add_check(check_cli_uccsd check_cli_uccsd.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_uccsd_workdir})
+  target_link_libraries(check_cli_uccsd PRIVATE test-drive::test-drive terco_rccsd_ref_energies
+                        terco_uccsd_ref_energies)
+  set_tests_properties(terco/check_cli_uccsd PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+  unset(_cli_uccsd_workdir)
   # The symmetry keywords through the CLI (--symmetry, --symmetry-tol,
   # --irrep-nelec, the TOML keys): HOCl symmetry=auto against pyscf's electrons
   # per irrep and energy and against a symmetry-off run on the symmetrised

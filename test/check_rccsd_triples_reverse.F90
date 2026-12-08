@@ -202,7 +202,7 @@ module check_rccsd_triples_reverse_suite
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run
    use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t, trc_rccsd_triples_response_options_t, &
-                                          rccsd_triples_response_run
+                                          rccsd_triples_response_run, RCCSD_TRIPLES_RESPONSE_MIN_GAP
    use trc_rccsd_triples_reverse, only: trc_rccsd_triples_reverse_options_t, trc_rccsd_triples_reverse_scratch_t, &
                                         trc_rccsd_triples_reverse_direct_plan_t, rccsd_triples_reverse_direct_plan, &
                                         rccsd_triples_reverse_run, rccsd_triples_reverse_run_scratch, &
@@ -587,7 +587,8 @@ contains
    subroutine degenerate_random(error)
       !! no = 6, nv = 6 with the orbital energies of `split_energies`: the default threshold (four occupied and two
       !! virtual pairs counted), a threshold of 0.3 (many pairs, the nearest orbitals) equal the host
-      !! reference with the same option, counts included, within TOL_HOST; a threshold of 0 (none) counts no pair
+      !! reference with the same option, counts included, within TOL_HOST; the smallest accepted threshold counts only
+      !! the exactly equal pair of each kind
       type(error_type), allocatable, intent(out) :: error
 
       type(trc_rccsd_ints_t) :: ints
@@ -597,7 +598,7 @@ contains
       type(trc_rccsd_triples_response_options_t) :: hopts
       integer(int64) :: seed
       integer, parameter :: NCASE = 3
-      real(dp), parameter :: THRESHOLD(NCASE) = [1.0e-5_dp, 0.3_dp, 0.0_dp]
+      real(dp), parameter :: THRESHOLD(NCASE) = [1.0e-5_dp, 0.3_dp, RCCSD_TRIPLES_RESPONSE_MIN_GAP]
       real(dp) :: worst(NFIELD)
       integer :: n, counted_oo, counted_vv
       logical :: counts_ok
@@ -615,19 +616,19 @@ contains
          opts%direct_threshold = THRESHOLD(n)
          call host_reference(ints, amps, ref, hopts)
          call device_run(ints, amps, dev, opts)
-         ! a threshold of 0 divides by the exactly degenerate gaps and by 2e-7 ones: the densities are NaN or amplified
-         ! roundoff there, so only the counts are checked for it
+         ! at the smallest threshold the pair 2e-7 apart is divided by its gap, which amplifies round-off differently on
+         ! the host and the device, so only the counts are checked for it
          if (n < 3) worst = max(worst, compare(dev, ref))
          if (n == 1) then
             counted_oo = dev%n_direct_oo
             counted_vv = dev%n_direct_vv
             counts_ok = counts_ok .and. dev%n_direct_oo == 4 .and. dev%n_direct_vv == 2
          end if
-         if (n == 3) counts_ok = counts_ok .and. dev%n_direct_oo == 0 .and. dev%n_direct_vv == 0
+         if (n == 3) counts_ok = counts_ok .and. dev%n_direct_oo == 1 .and. dev%n_direct_vv == 1
       end do
       call ints%release()
       call amps%release()
-      call check(error, maxval(worst) < TOL_HOST .and. counts_ok, worst_message(worst, "thresholds 1e-5, 0.3, 0")// &
+      call check(error, maxval(worst) < TOL_HOST .and. counts_ok, worst_message(worst, "thresholds 1e-5, 0.3, 1e-8")// &
                  "; at the default: occupied "//to_string(counted_oo)//" (expected 4), virtual "//to_string(counted_vv)// &
                  " (expected 2)")
    end subroutine degenerate_random
@@ -933,7 +934,7 @@ contains
       type(trc_linalg_t) :: la
       type(error_t) :: status
       integer(int64) :: seed
-      logical :: ok(8)
+      logical :: ok(9)
 
       seed = 99_int64
       call random_problem(3, 4, 6, seed, ints, amps)
@@ -969,12 +970,16 @@ contains
       ints%b_vv(1, 1) = ieee_value(1.0_dp, ieee_quiet_nan)
       !$acc update device(ints%b_vv)
       call rccsd_triples_reverse_run(ints, amps, dev, status)
-      ok(6) = status%has_error()
+      ok(6) = status%has_error() .and. .not. allocated(dev%t1bar) .and. .not. allocated(dev%gamma_oo)
+      opts%direct_threshold = 0.0_dp
+      call rccsd_triples_reverse_run(ints, amps, dev, status, opts)
+      ok(9) = status%has_error() .and. index(status%get_message(), "direct_threshold") > 0
       call ints%release()
       call amps%release()
       call wrong%release()
-      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative threshold, a negative "// &
-                 "tile, a negative group or direct budget, a scratch against other sizes, a non-finite factor")
+      call check(error, all(ok), "refused: empty integrals, amplitudes of another size, a negative and a zero threshold, "// &
+                 "a negative tile, a negative group or direct budget, a scratch against other sizes, a non-finite "// &
+                 "factor (with an empty result)")
    end subroutine refusals
 
 end module check_rccsd_triples_reverse_suite

@@ -60,7 +60,7 @@ class RestaleTests(unittest.TestCase):
         # vib_thermo_* cases, which share that one generator), gen_opt_ts
         # (opt_ts_hcn), gen_rsh_g (the three rsh_g_* cases), gen_h_scf (the twelve h_* SCF cases), gen_soscf, gen_mom_excited, gen_chelpg, gen_scf_props, gen_ecp_scf,
         # gen_fukui_chelpg, gen_ecp_grad, gen_ccsd_grad, gen_ccsd_t_response, gen_ccsd_t_response_deg, gen_sym_scf_cs, gen_sym_c2, gen_sym_c2v, gen_sym_ci, gen_sym_subgroup, gen_sym_d2,
-        # gen_sym_c2h, gen_sym_c2h_subgroup, gen_sym_d2h, gen_sym_d2h_subgroup, gen_sym_tops, gen_rccsd_ints, and through
+        # gen_sym_c2h, gen_sym_c2h_subgroup, gen_sym_d2h, gen_sym_d2h_subgroup, gen_sym_tops, gen_rccsd_ints, gen_uccsd_ints, and through
         # _gen_rimp2_one / _gen_scf_df_one / _gen_cphf_one / _gen_cpks_one /
         # _gen_tddft_one / _gen_tddft_grad_one / _gen_tddft_rpa_grad_one by gen_rimp2 / gen_scf_df / gen_cphf / gen_cphf_uhf / gen_cpks / gen_tddft /
         # gen_rpa / gen_tddft_grad / gen_tddft_rpa_grad, and by gen_tddft_s1_min and gen_tddft_sph (the
@@ -75,7 +75,7 @@ class RestaleTests(unittest.TestCase):
                           "opt_ts_hcn", "rsh_g_water_wb97x", "rsh_g_nh2_wb97x", "rsh_g_water_wb97xv",
                           "soscf", "mom_excited", "chelpg", "scf_props", "ecp_scf", "fukui_chelpg", "ecp_grad", "ccsd_grad", "ccsd_t_response", "ccsd_t_response_deg", "sym_scf_cs", "sym_c2",
                           "sym_c2v", "sym_ci", "sym_subgroup", "sym_d2", "sym_c2h", "sym_c2h_subgroup", "sym_d2h",
-                          "sym_d2h_subgroup", "sym_tops", "rccsd_ints",
+                          "sym_d2h_subgroup", "sym_tops", "rccsd_ints", "uccsd_ints",
                           "h_rhf_water_min", "h_rhf_water_min_cart", "h_uhf_hco_min", "h_lda_water_min",
                           "h_pbe_n2_min", "h_b3lyp_hco_min", "h_r2scan_water_min", "h_rhf_water_prims",
                           "h_rhf_n2_prims", "h_pbe_water_prims", "h_rhf_water_cc5z", "h_wb97x_water_min",
