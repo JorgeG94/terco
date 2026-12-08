@@ -259,7 +259,7 @@ contains
 
    subroutine lagrangian(f, upd, scr, t, tnew, lag)
       !! E(t) + 2 l1 . r1 + (2 l2 - l2 swapped) . r2, with r = D (update(t) - t) from terco's CCSD update
-      type(fixture_t), intent(in) :: f
+      type(fixture_t), intent(inout) :: f
       type(trc_rccsd_update_t), intent(inout) :: upd
       type(trc_rccsd_scratch_t), intent(inout) :: scr
       type(trc_rccsd_amps_t), intent(in) :: t

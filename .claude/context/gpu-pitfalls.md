@@ -26,6 +26,18 @@ the same history. This file adds the debugging side.
   module and take explicit-shape dummies.** Cross-module device calls and
   assumed-shape dummies are measured slowdowns, and cross-module calls do
   not inline.
+- **No assumed-size dummy in a routine that contains a `do concurrent`.**
+  With `arr(n1,n2,*)` or `arr(*)` nvfortran (26.9, `mem:separate`) sizes
+  the loop's implicit data clause with extent 1 in the `*` dimension
+  (`NVCOMPILER_ACC_DEBUG=1`: `size=..x1 ... inexact+implicit`). A
+  non-empty actual hides it. A zero-size actual (an empty slab) makes the
+  range run into the next host allocation: the runtime copies
+  out-of-bounds host memory and, at region exit, decrements a
+  neighbour's entry: `Negative static present counter for '<another
+  array>'`. Pass the true extent (`size(actual, 4)`) and declare an
+  explicit shape. Item routines called inside the loop may keep
+  assumed-size dummies: they create no data clause. Test each kernel
+  with an empty block on the device; the CPU build cannot show this.
 - **No CUDA Fortran and no streams.** Fill the GPU from inside one kernel.
 
 ## Data lifetime
@@ -39,6 +51,14 @@ the same history. This file adds the debugging side.
   illegal address at run time, or worse, a silent implicit copy that works
   until the compiler changes. Map arrays explicitly, as the neighbouring
   pass does.
+- **No procedure references inside an OpenACC clause.** nvfortran 26.9
+  compiles a type-bound function used as a section bound in a clause,
+  `!$acc update self(a(1:obj%lay%count(r), k))`, without the passed
+  object's hidden class-descriptor argument: the callee dispatches through
+  garbage and faults at a small address inside a trivial accessor. The same
+  call in an assignment is compiled correctly, and the CPU build never
+  evaluates the clause. Put every bound or extent in a plain local integer
+  before the directive.
 - **Derived types mapped whole.** Adding allocatable components to a type
   that is mapped with `enter data copyin(obj)` has triggered an nvfortran
   internal compiler error. Prefer flat arrays.

@@ -134,6 +134,7 @@ unrestricted one (UHF, open-shell or not) through the open-shell solver, on one 
 | `trc_set_rccsd(h, triples, nfrozen, aux_block)` | `triples` 1 asks for (T); `nfrozen` frozen core orbitals, -1 counts the core by element; `aux_block` auxiliary functions per three-index block (0: all at once; the energy does not depend on it) |
 | `trc_set_rccsd_convergence(h, conv_energy, conv_amplitude, max_iterations, diis_size)` | the stopping rule; each 0 keeps the default (1e-8, 1e-6, 100, 8); both thresholds must hold |
 | `trc_set_rccsd_algorithm(h, ladder, triples_routine, triples_budget_mib)` | the ladder form, the (T) routine and the memory of its working tile; none changes the energy |
+| `trc_set_rccsd_gather(h, mode)` | 0 gathers the converged t2 of a multi-rank slab-route solve onto the ranks when the memory verdict allows (auto), -1 ends it slabs-only (off); no other value (ABI 1.43; a closed-shell option, an unrestricted reference runs on one rank) |
 | `trc_run_rccsd(h)` | the CCSD and, if asked, the (T) |
 | `trc_rccsd_energy(h, ...)` | `e_mp2`, `e_ccsd`, `e_t`, the T1 diagnostic, the iteration count, `converged` and `has_triples`, all energies being correlation energies |
 | `trc_rccsd_energy_parts(h, e_singles, e_doubles)` | `e_ccsd` as its two parts: what `t2` alone gives, and the `t1 t1` part (ABI 1.29) |
@@ -163,6 +164,14 @@ total energy, not the SCF energy; RI-MP2 and RI-CCSD share it, and the later run
 wins (a successful `trc_run_rccsd` drops a stored RI-MP2 result and the reverse). A
 refused run leaves the other method's result alone and drops its own method's
 earlier one.
+
+An unrestricted reference runs on one rank, with the ladder form 0 (auto) and
+the (T) routine 0 (auto) or 1 (reference); it is refused with
+`TRC_ERR_UNSUPPORTED`, before any work, for more than one rank, an assembled or
+direct ladder (1, 2), a (T) routine of 2 to 5 (tiled, ijk, vtile, vblock) and
+the streamed or node-shared (vv|P) set on (`--cc-vv-stream on` / `--cc-vv-shared on`;
+their setters are Fortran-only, not in the C ABI). Those routines and options belong
+to the closed-shell solver.
 
 On a handle with `trc_set_df`, `trc_run_rccsd` releases the SCF's density fit before
 the solve, converged or not: the solver fits its own integrals, and the amplitudes

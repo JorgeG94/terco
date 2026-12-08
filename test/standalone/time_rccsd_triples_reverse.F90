@@ -21,7 +21,7 @@ program time_rccsd_triples_reverse
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
-   use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run
+   use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_run, trc_rccsd_triples_ijk_report_t
    use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t
    use trc_rccsd_triples_reverse, only: trc_rccsd_triples_reverse_options_t, rccsd_triples_reverse_run
    implicit none
@@ -35,7 +35,8 @@ program time_rccsd_triples_reverse
    character(len=64) :: arg
    integer(int64) :: seed
    integer :: no, nv, naux, reps, r, ndeg_o, ndeg_v
-   real(dp) :: e_fwd, t_fwd, t_rev, t_fwd_best, t_rev_best, t_deg_best
+   real(dp) :: e_fwd, t_rev, t_fwd_best, t_rev_best, t_deg_best
+   type(trc_rccsd_triples_ijk_report_t) :: fwd
 
    if (command_argument_count() < 3) then
       call global_logger%error("usage: time_rccsd_triples_reverse <no> <nv> <naux> [tile_triples=0] [slice_gib=0] [reps=1] "// &
@@ -83,11 +84,11 @@ program time_rccsd_triples_reverse
    t_fwd_best = huge(1.0_dp)
    t_rev_best = huge(1.0_dp)
    do r = 1, reps
-      call rccsd_triples_ijk_run(ints, amps, e_fwd, status, fopts, seconds=t_fwd)
+      call rccsd_triples_ijk_run(ints, amps, e_fwd, status, fopts, report=fwd)
       if (status%has_error()) error stop "energy: "//status%get_message()
       call rccsd_triples_reverse_run(ints, amps, resp, status, ropts, seconds=t_rev)
       if (status%has_error()) error stop "response: "//status%get_message()
-      t_fwd_best = min(t_fwd_best, t_fwd)
+      t_fwd_best = min(t_fwd_best, fwd%seconds)
       t_rev_best = min(t_rev_best, t_rev)
    end do
    call global_logger%info("no "//to_string(no)//" nv "//to_string(nv)//" naux "//to_string(naux)//": E(T) energy pass "// &

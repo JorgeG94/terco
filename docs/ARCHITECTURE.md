@@ -507,12 +507,16 @@ with the (T) code):
 | Module | What it holds |
 |---|---|
 | `trc_rccsd_steps` | the step table's rows and names, the GEMM flop counts every stage shares |
-| `trc_rccsd_mpi` | the small collectives of a multi-rank run (control word, agreement on failure, the closing host broadcast) |
+| `trc_rccsd_mpi` | the small collectives of a multi-rank run (the per-iteration packet, agreement on failure, the closing host broadcast) |
 | `trc_rccsd_ints` | the fitted integral blocks and the three-index factors `b_oo`, `b_ov`, `b_vv` (no dense `(ia|bc)`) |
 | `trc_rccsd_inter` | tau, the one-particle intermediates, the energy functional, the MP2 start; the amplitudes type |
 | `trc_rccsd_w` | the two-particle intermediates Woooo, Wvoov, Wvovo |
 | `trc_rccsd_ladder` | the particle-particle ladder (assembled, direct, half form) and its t1 dressing, on tau or any o^2 v^2 tensor |
 | `trc_rccsd_xfer` | the point-to-point transfers of a multi-rank iteration (amplitudes down, partial ladders up) |
+| `trc_rccsd_layout` | the split of the amplitudes by their last virtual index over the ranks (zig-zag blocks, packed segments); pure |
+| `trc_rccsd_exch` | the ring pass, slab transpose, packed reduce-scatter and upper-triangle add, allgathers and segment scatter over that split (the iteration calls the allgather, the reduce, the add and the transpose; the ring pass is not yet used) |
+| `trc_rccsd_slab` | the new t2 as slabs by the last virtual index: S of the local terms and of the three rings, the pair-exact `(S + S^T)/D`, the step of a slab |
+| `trc_rccsd_ddiis` | the DIIS history distributed over the ranks: scatter of the packed error and vector segments, summed inner products, allgather of the extrapolated segments |
 | `trc_rccsd_update` | the amplitude update (T1 and T2 equations), driving the modules above |
 | `trc_rccsd_diis` | DIIS on the amplitudes (full, packed, host history) and the measure of a step |
 | `trc_rccsd_share` | the cut of the ladder's virtual index over the ranks |
@@ -521,6 +525,7 @@ with the (T) code):
 | `trc_rccsd_driver` | the iteration, the convergence test and the handle the (T) step reuses |
 | `trc_rccsd_triples_dev` | (T) on the device over virtual triples (the tiled routine) |
 | `trc_rccsd_triples_ijk` | (T) on the device over occupied triples (the default device routine) |
+| `trc_rccsd_triples_vtile` | (T) on the device in tiles of virtuals: no `v^3` array, memory set by the tile width |
 | `trc_rccsd_triples` | (T) host reference, and the entry that picks a routine and shares the work over ranks |
 
 The open-shell (UHF reference) solver is its own set of modules beside these, on one rank:

@@ -391,7 +391,7 @@ Z_p        = [4 X(i,j,k) + X(k,i,j) + X(j,k,i) - 2 X(k,j,i) - 2 X(i,k,j) - 2 X(j
 E(T)       = 2 sum_abc sum_p sum_ijk Z_p(i,j,k) [ sum_q W_WMAP(p,q)(perm_q(i,j,k)) ]
 ```
 
-with the fitted integrals. Three routines compute it, and the energy does not depend
+with the fitted integrals. Four routines compute it, and the energy does not depend
 on the choice:
 
 - **reference** (`--cc-triples reference`): the host implementation, the oracle the
@@ -405,6 +405,21 @@ on the choice:
   on one GH200 (`H10O5`, cc-pVTZ / cc-pVTZ-RIFIT, `o` 20, `v` 265,
   705 auxiliary functions, default budget): the virtual-triple routine 11.90 s, the
   ijk routine 3.42 s, E(T) the same to all 12 printed digits (module header).
+- **vtile** (`vtile`): the same quantity in tiles of the smallest virtual index `c`, so that
+  no array of size `v^3` exists: Z1/Z2 slabs from integral-and-amplitude slices of width
+  `m`, Z3 slabs through the amplitude-contracted factors `Y`. About 2 times the ijk flops where naux is several times nv;
+  device memory set by `m` (module header); the tiles are dealt over the ranks.
+- **vblock** (`vblock`): the same quantity again, in units of three virtual tiles `C <= B <= A` of width `m` and blocks of `bo`
+  occupied orbitals, so that every device array depends on `m` and `bo` alone (no `Y`, no whole `B'` or `t2`, no array of `v^3`,
+  `o^2 v^2` or `v^2 naux`). The products of a block triple are batched GEMMs with `M = m^2`, `N = m bo` (`m bo^2` for the first term), `K = v + o`; the six
+  products of an arrangement are folded in the GEMMs into three arrays `U = T + T` with the first two virtual indices exchanged
+  (one batched product each for the two terms, the second accumulating), so the energy kernel reads 18 values per entry, not 36.
+  The planner takes the largest `(m, bo)` the device holds. The units are dealt over the ranks in contiguous ranges and
+  the energies of the units are summed in canonical order, so at a fixed `(m, bo)` E(T) does not depend on the rank count (the
+  ranks agree on `m` as the minimum of what each device holds, and on `bo` for that `m`; a different `m` changes the sum at
+  round-off). `auto` does not pick it yet. The planner takes balanced tiles (the last at least half a tile), never narrower
+  than 8 (or `v`), and, over several ranks, at least 8 units per rank where the system allows; below the plan of the narrowest
+  tile and a block of one it refuses, naming the bytes and each rank's free memory.
 
 `auto` is the ijk routine in a GPU build and, in any build, whenever there is more than
 one rank; it is the reference routine in a host build on one rank. The per-triple energies

@@ -21,7 +21,8 @@ module check_cli_uccsd_suite
    !!   - a (T) that refuses after a converged RI-CCSD (--cc-triples-budget 1e-9 GiB, one byte, below one triple of
    !!     the GEMM routine that auto runs in every build): the warning before the iterations, exit 1, the RI-CCSD kept,
    !!     "(T) FAILED", the reason in the JSON and on the error stream;
-   !!   - refusals, each by its message: --cc-ladder assembled / direct, --cc-triples tiled / ijk, --frozen leaving the
+   !!   - refusals, each by its message: --cc-ladder assembled / direct, --cc-triples tiled / ijk / vtile / vblock,
+   !!     --cc-vv-stream on and --cc-vv-shared on (closed-shell options), --frozen leaving the
    !!     beta spin of a quartet empty while the alpha spin keeps three, --frozen leaving nothing, a functional (UKS),
    !!     --grad, triplet H2 (no beta electron, two alpha ones), and the frozen core counted by element (-1) larger
    !!     than a spin's occupied count (Li, --uhf 3); every one of them before the SCF (no SCF iteration printed).
@@ -476,9 +477,17 @@ contains
                    "(--uhf 1) runs its own chunked ladder: use auto")
       call refused(error, NH2//' --riccsd --cc-ladder direct', 'r_ladder2', "are closed-shell ladders")
       call refused(error, NH2//' --riccsd-t --cc-triples tiled', 'r_tiled', &
-                   "--cc-triples ([riccsd] triples) tiled and ijk are closed-shell routines; an open shell (--uhf 1) "// &
+                   "--cc-triples ([riccsd] triples) tiled, ijk, vtile and vblock are closed-shell routines; an open shell (--uhf 1) "// &
                    "has auto (its GEMM routine) and reference")
-      call refused(error, NH2//' --riccsd-t --cc-triples ijk', 'r_ijk', "tiled and ijk are closed-shell routines")
+      call refused(error, NH2//' --riccsd-t --cc-triples ijk', 'r_ijk', &
+                   "tiled, ijk, vtile and vblock are closed-shell routines")
+      call refused(error, NH2//' --riccsd-t --cc-triples vtile', 'r_vtile', "vtile and vblock are closed-shell routines")
+      call refused(error, NH2//' --riccsd-t --cc-triples vblock', 'r_vblock', "vtile and vblock are closed-shell routines")
+      call refused(error, NH2//' --riccsd --cc-vv-stream on', 'r_stream', &
+                   "--cc-vv-stream ([riccsd] vv_stream) on is a closed-shell option; an open shell (--uhf 1) builds "// &
+                   "its own integrals: use auto or off")
+      call refused(error, NH2//' --riccsd --cc-vv-shared on', 'r_shared', "--cc-vv-shared ([riccsd] vv_shared) on is a "// &
+                   "closed-shell option")
       ! NH2 quartet: 6 alpha, 3 beta electrons; 3 frozen leave the beta spin empty and three alpha ones
       call refused(error, NH2//' --uhf 3 --riccsd --frozen 3', 'r_frozen_beta', &
                    "--frozen 3 leaves the beta spin of this open shell no correlated orbital (it has 3 occupied) "// &
@@ -496,7 +505,10 @@ contains
                    "the frozen core by element (1 orbitals) is more than the 0 occupied orbitals of the beta spin")
       if (allocated(error)) return
       call check(error, .not. has_text('r_h2_triplet', "E(total)") .and. .not. has_text('r_li_quartet', "E(total)") &
-                 .and. .not. has_text('r_frozen_beta', "E(total)"), "a refusal came after an SCF iteration")
+                 .and. .not. has_text('r_frozen_beta', "E(total)") &
+                 .and. .not. has_text('r_vtile', "E(total)") .and. .not. has_text('r_vblock', "E(total)") &
+                 .and. .not. has_text('r_stream', "E(total)") .and. .not. has_text('r_shared', "E(total)"), &
+                 "a refusal came after an SCF iteration")
    end subroutine test_refusals
 
    subroutine test_uncorrelated(error)

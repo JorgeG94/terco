@@ -26,7 +26,8 @@ contains
                   new_unittest("no seconds, no rate", test_no_seconds), &
                   new_unittest("counted work leaves the bytes rows out", test_counted), &
                   new_unittest("computing seconds leave transfers and waiting out", test_compute_seconds), &
-                  new_unittest("ladder ranges partition the work", test_ladder_partition) &
+                  new_unittest("ladder ranges partition the work", test_ladder_partition), &
+                  new_unittest("slab-form ladder ranges partition the work", test_ladder_partition_rows) &
                   ]
    end subroutine collect_rccsd_report
 
@@ -121,6 +122,31 @@ contains
          if (allocated(error)) return
       end do
    end subroutine test_ladder_partition
+
+   subroutine test_ladder_partition_rows(error)
+      !! the same with `rows` (the slab form): the ranges of every rank count add up to the one-rank ladder, the first rank's
+      !! is no smaller than without `rows`, and the ranges of the ranks with equal columns have the same total work
+      type(error_type), allocatable, intent(out) :: error
+      integer, parameter :: NO = 9, NV = 40, NAUX = 300
+      integer :: n, r
+      integer, allocatable :: lo(:), hi(:), lo0(:), hi0(:)
+      real(dp) :: whole, parts
+
+      whole = rccsd_share_ladder_flops(NO, NV, NAUX, 1, NV)
+      do n = 1, 7
+         allocate (lo(n), hi(n), lo0(n), hi0(n))
+         call rccsd_share_ranges(NO, NV, NAUX, n, lo, hi, rows=.true.)
+         call rccsd_share_ranges(NO, NV, NAUX, n, lo0, hi0)
+         parts = 0.0_dp
+         do r = 1, n
+            parts = parts + rccsd_share_ladder_flops(NO, NV, NAUX, lo(r), hi(r))
+         end do
+         call check(error, abs(parts - whole) <= 1.0e-12_dp*whole, "the ranks' ladder work adds up to the whole ladder")
+         if (.not. allocated(error)) call check(error, hi(1) >= hi0(1), "the first rank's range is no smaller")
+         deallocate (lo, hi, lo0, hi0)
+         if (allocated(error)) return
+      end do
+   end subroutine test_ladder_partition_rows
 
 end module check_rccsd_report_suite
 

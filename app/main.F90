@@ -33,7 +33,7 @@ program trc_main
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
                        TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO
    use trc_api, only: trc_bind_device, trc_bind_device_env
-   use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
+      use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
                                 xc_is_double_hybrid
    use trc_vib, only: trc_vibrational_analysis
    use trc_thermo, only: trc_thermochemistry
@@ -242,12 +242,32 @@ program trc_main
    call r%cli%add_option("cc-ladder", "how --riccsd forms the particle ladder: auto (by operation count), "// &
                          "assembled or direct; the energy does not depend on it (auto); an open shell has its own "// &
                          "chunked ladder and takes auto only")
+   call r%cli%add_option("cc-vv-stream", "whether --riccsd keeps the fitted (vv|P) on the host and streams it to the "// &
+                         "device in tiles for the particle ladder: auto (when (vv|P) is more than a quarter of the free "// &
+                         "device memory), on or off; on needs the half ladder form and also makes the vtile (T) stream (vv|P) "// &
+                         "from the host, off makes it read it on the device; the energy does not depend on it (auto); "// &
+                         "a closed-shell option: an open shell refuses on")
+   call r%cli%add_option("cc-vv-shared", "whether --riccsd keeps ONE host copy of the streamed (vv|P) per node, in an MPI "// &
+                         "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
+                         "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
+                         "energy does not depend on it (auto); a closed-shell option: an open shell refuses on")
+   call r%cli%add_option("cc-gather", "whether a --riccsd solve over several ranks that took the slab route gathers its "// &
+                         "converged t2 onto the ranks: auto (when the memory of every node holds it) or off (the solve ends "// &
+                         "slabs-only: only the vblock (T) reads the amplitudes); the energy does not depend on it (auto); "// &
+                         "closed-shell only (an open shell runs on one rank)")
    call r%cli%add_option("cc-triples", "which routine computes the (T) of --riccsd-t: auto (the device routine in a GPU "// &
                          "build, the host reference one otherwise), reference (host, from the host copies; "// &
                          "cross-checks a GPU build), tiled (the device routine over virtual triples, also on the host, "// &
-                         "slower there) or ijk (the device routine over occupied triples, the GPU default); "// &
-                         "the energy does not depend on it (auto); an open shell takes auto (its GEMM routine, on "// &
-                         "the device in a GPU build and on the CPU otherwise) or reference (small systems) only")
+                         "slower there), ijk (the device routine over occupied triples, the GPU default) or vtile "// &
+                         "(the device routine in tiles of virtuals: no array of v^3, its memory set by the tile "// &
+                         "width; its tiles are dealt over ranks, and it streams (vv|P) from the host where it is not on "// &
+                         "the device) or vblock (the device routine over blocks of three virtual tiles and blocks of "// &
+                         "occupied orbitals: its device memory is set by those two widths, planned from the free device "// &
+                         "memory, whatever the number of ranks; its units are dealt over ranks; with "// &
+                         "TERCO_RCCSD_T_STORE=on it reads t2 from the node's amplitude store; for systems ijk does not "// &
+                         "hold; auto still picks ijk); the energy does not depend on it (auto); an open shell takes auto (its "// &
+                         "GEMM routine, on the device in a GPU build and on the CPU otherwise) or reference (small "// &
+                         "systems) only")
    call r%cli%add_option("cc-triples-budget", "memory for the working tile of the tiled (T) routine of --riccsd-t, GiB "// &
                          "(1; any positive value, the repacked amplitudes come on top); a budget below one triple "// &
                          "(48 o^3 bytes, o active occupied orbitals) makes the (T) step fail after the RI-CCSD has "// &
@@ -255,6 +275,9 @@ program trc_main
                          "orbitals), defaults to 2 GiB and raises that to one triple; an open shell's GEMM routine "// &
                          "likewise, at about 16 v^3 bytes a triple (v the larger virtual count of the two spins"// &
                          ": the two frames of a mixed-spin tile); "// &
+                         "for vtile and vblock it is the "// &
+                         "whole plan (for vblock the tiles, slices and products of its widths), by default min(80% of the "// &
+                         "free device memory, free - 2 GiB), and never more than that; "// &
                          "a budget below one triple of the routine that runs is warned of before the iterations; "// &
                          "no effect on the reference routine")
    call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
@@ -535,7 +558,7 @@ program trc_main
    end if
    call r%cli%get("logger", sval, r%err)
    call run_check(r, "--logger")
-   call app_set_log_level(sval, log_ok)
+   call app_set_log_level(sval, log_ok, follower=.not. r%rank0)
    if (.not. log_ok) call run_die(r, "--logger must be knowledge, error, warning, performance, info, large_info, "// &
                               "verbose or debug, got '"//trim(sval)//"'")
    call r%cli%get("geometry", r%geom, r%err)
@@ -1383,7 +1406,8 @@ program trc_main
    st = trc_create(r%h)
    ! Every rank must make this call, with the same handle, before trc_run_scf
    ! -- trc_set_comm's own contract. One rank keeps today's path exactly:
-   ! the context's fcomm defaults to -1 and is never touched.
+   ! the context's fcomm defaults to -1 and is never touched (run_cc_execute hands one process a communicator for
+   ! the store-fed (T) alone).
    if (r%nranks > 1) call run_api(r, trc_set_comm(r%h, int(r%wcomm%fortran_handle(), c_int)))
    ! The SCF driver's own per-iteration table, basis/lindep/pcm lines and
    ! timing report (trc_scf_settings%verbose, "talk" in src/scf) are all

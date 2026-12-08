@@ -8,7 +8,9 @@ submodule (trc_run) trc_run_cc
    !! of a closed shell and gives every rank the same result); the report and the
    !! JSON come from rank 0 as for the rest of the CLI.
    use pic_strings, only: to_string
-   use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd, &
+   use trc_rccsd_stream, only: rccsd_stream_tstore_from_env
+   use trc_capi, only: trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_set_rccsd_vv_stream, &
+                       trc_set_rccsd_vv_shared, trc_set_rccsd_gather, trc_run_rccsd, trc_set_comm, &
                        trc_rccsd_energy, trc_rccsd_dimensions, trc_rccsd_spin_energies, trc_rccsd_spin_dimensions, &
                        trc_energy, trc_core_orbitals, TRC_ERR_NOCONV
    implicit none
@@ -20,6 +22,9 @@ submodule (trc_run) trc_run_cc
    character(len=*), parameter :: N_ITER = "--cc-iterations ([riccsd] max_iterations)"
    character(len=*), parameter :: N_DIIS = "--cc-diis ([riccsd] diis_size)"
    character(len=*), parameter :: N_LADDER = "--cc-ladder ([riccsd] ladder)"
+   character(len=*), parameter :: N_STREAM = "--cc-vv-stream ([riccsd] vv_stream)"
+   character(len=*), parameter :: N_SHARED = "--cc-vv-shared ([riccsd] vv_shared)"
+   character(len=*), parameter :: N_GATHER = "--cc-gather ([riccsd] gather)"
    character(len=*), parameter :: N_TRIPLES = "--cc-triples ([riccsd] triples)"
    character(len=*), parameter :: N_BUDGET = "--cc-triples-budget ([riccsd] triples_budget)"
    integer, parameter :: MAX_DIIS = 50
@@ -53,9 +58,34 @@ contains
       end if
    end function ladder_code
 
+   pure integer function vv_stream_code(word) result(code)
+      !! The `--cc-vv-stream` (and `--cc-vv-shared`, `--cc-gather`) word as `trc_set_rccsd_vv_stream`'s mode (1 on, -1 off,
+      !! 0 auto), -2 for anything else, in any case; `--cc-gather` has no on, its caller refuses 1. Fixed-size local and
+      !! an integer result, for the reason given at `ladder_code`.
+      character(len=*), intent(in) :: word
+      character(len=16) :: low
+      integer :: i, c
+
+      code = -2
+      if (len_trim(word) > len(low)) return
+      low = word
+      do i = 1, len(low)
+         c = iachar(low(i:i))
+         if (c >= iachar("A") .and. c <= iachar("Z")) low(i:i) = achar(c + 32)
+      end do
+      if (low == "auto") then
+         code = 0
+      else if (low == "on") then
+         code = 1
+      else if (low == "off") then
+         code = -1
+      end if
+   end function vv_stream_code
+
    pure integer function triples_code(word) result(code)
-      !! The `--cc-triples` word as trc_set_rccsd_algorithm's `triples_routine` (0 auto, 1 reference, 2 tiled, 3 ijk), -1 for
-      !! anything else, in any case. Fixed-size local and an integer result, for the reason given at `ladder_code`.
+      !! The `--cc-triples` word as trc_set_rccsd_algorithm's `triples_routine` (0 auto, 1 reference, 2 tiled, 3 ijk,
+      !! 4 vtile, 5 vblock), -1 for anything else, in any case. Fixed-size local and an integer result, for the reason given at
+      !! `ladder_code`.
       character(len=*), intent(in) :: word
       character(len=16) :: low
       integer :: i, c
@@ -75,6 +105,10 @@ contains
          code = 2
       else if (low == "ijk") then
          code = 3
+      else if (low == "vtile") then
+         code = 4
+      else if (low == "vblock") then
+         code = 5
       end if
    end function triples_code
 
@@ -94,6 +128,8 @@ contains
       r%cc = r%cli%is_set("riccsd") .or. r%cc_triples
       any_option = r%cli%is_set("cc-econv") .or. r%cli%is_set("cc-tconv") .or. r%cli%is_set("cc-iterations") .or. &
                    r%cli%is_set("cc-diis") .or. r%cli%is_set("cc-ladder") .or. r%cli%is_set("cc-triples") .or. &
+                   r%cli%is_set("cc-vv-stream") .or. r%cli%is_set("cc-vv-shared") .or. &
+                   r%cli%is_set("cc-gather") .or. &
                    r%cli%is_set("cc-triples-budget")
       if (.not. r%cc) then
          if (any_option) then
@@ -184,21 +220,59 @@ contains
                                                           "ladders; an open shell (--uhf "//to_string(r%uhf)// &
                                                           ") runs its own chunked ladder: use auto")
       end if
+      if (r%cli%is_set("cc-vv-stream")) then
+         call r%cli%get("cc-vv-stream", sval, r%err)
+         call run_check(r, N_STREAM)
+         r%cc_vv_stream = vv_stream_code(sval)
+         if (r%cc_vv_stream < -1) call run_die(r, N_STREAM//" must be on, off or auto, got '"//trim(sval)//"'")
+         if (r%uhf /= 0 .and. r%cc_vv_stream == 1) call run_die(r, N_STREAM//" on is a closed-shell option; an "// &
+                                                              "open shell (--uhf "//to_string(r%uhf)//") builds its own "// &
+                                                              "integrals: use auto or off")
+         if (r%cc_vv_stream == 1 .and. r%cc_ladder > 0) then
+            call run_die(r, N_STREAM//" on needs the half ladder form: the assembled and direct forms read (vv|P) whole "// &
+                         "on the device (--cc-ladder auto)")
+         end if
+      end if
+      if (r%cli%is_set("cc-vv-shared")) then
+         call r%cli%get("cc-vv-shared", sval, r%err)
+         call run_check(r, N_SHARED)
+         r%cc_vv_shared = vv_stream_code(sval)
+         if (r%cc_vv_shared < -1) call run_die(r, N_SHARED//" must be on, off or auto, got '"//trim(sval)//"'")
+         if (r%uhf /= 0 .and. r%cc_vv_shared == 1) call run_die(r, N_SHARED//" on is a closed-shell option; an "// &
+                                                              "open shell (--uhf "//to_string(r%uhf)//") builds its own "// &
+                                                              "integrals: use auto or off")
+      end if
+      if (r%cli%is_set("cc-gather")) then
+         call r%cli%get("cc-gather", sval, r%err)
+         call run_check(r, N_GATHER)
+         r%cc_gather = vv_stream_code(sval)
+         if (r%cc_gather == 1 .or. r%cc_gather < -1) then
+            call run_die(r, N_GATHER//" must be auto or off, got '"//trim(sval)//"'")
+         end if
+      end if
       if (r%cli%is_set("cc-triples")) then
          if (.not. r%cc_triples) call run_die(r, N_TRIPLES//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")
          call r%cli%get("cc-triples", sval, r%err)
          call run_check(r, N_TRIPLES)
          r%cc_triples_routine = triples_code(sval)
-         if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled or ijk, got '"// &
+         if (r%cc_triples_routine < 0) call run_die(r, N_TRIPLES//" must be auto, reference, tiled, ijk, vtile or vblock, got '"// &
                                                     trim(sval)//"'")
-         if (r%uhf /= 0 .and. r%cc_triples_routine >= 2) call run_die(r, N_TRIPLES//" tiled and ijk are closed-shell "// &
-                                                                    "routines; an open shell (--uhf "// &
+         if (r%uhf /= 0 .and. r%cc_triples_routine >= 2) call run_die(r, N_TRIPLES//" tiled, ijk, vtile and vblock are "// &
+                                                                    "closed-shell routines; an open shell (--uhf "// &
                                                                     to_string(r%uhf)//") has auto (its GEMM "// &
                                                                     "routine) and reference")
          if (r%nranks > 1 .and. (r%cc_triples_routine == 1 .or. r%cc_triples_routine == 2)) then
             call run_die(r, N_TRIPLES//" reference and tiled run on one rank; over "//to_string(r%nranks)// &
-                         " ranks the (T) is shared by ijk only (auto picks it)")
+                         " ranks the (T) is shared by ijk, vtile and vblock (auto picks ijk)")
          end if
+      end if
+      ! --cc-gather off leaves the converged amplitudes as the ranks' slabs, which only the vblock (T) reads: an explicit
+      ! ijk or vtile would be refused after the whole RI-CCSD, so it is refused here. With --cc-diis 1 there is no slab
+      ! route and off changes nothing
+      if (r%nranks > 1 .and. r%cc_gather == -1 .and. r%cc_triples .and. r%cc_diis /= 1 .and. &
+          (r%cc_triples_routine == 3 .or. r%cc_triples_routine == 4)) then
+         call run_die(r, N_GATHER//" off leaves the amplitudes as the ranks' slabs, which only the vblock (T) reads: use "// &
+                      N_TRIPLES//" vblock or auto")
       end if
       if (r%cli%is_set("cc-triples-budget")) then
          if (.not. r%cc_triples) call run_die(r, N_BUDGET//" needs --riccsd-t ([correlation] method = 'ri-ccsd(t)')")
@@ -224,6 +298,9 @@ contains
          call run_api(r, trc_set_rccsd_convergence(r%h, real(r%cc_econv, c_double), real(r%cc_tconv, c_double), &
                                                    int(r%cc_iterations, c_int), int(r%cc_diis, c_int)))
       end if
+      if (r%cc_vv_stream /= 0) call run_api(r, trc_set_rccsd_vv_stream(r%h, int(r%cc_vv_stream, c_int)))
+      if (r%cc_vv_shared /= 0) call run_api(r, trc_set_rccsd_vv_shared(r%h, int(r%cc_vv_shared, c_int)))
+      if (r%cc_gather /= 0) call run_api(r, trc_set_rccsd_gather(r%h, int(r%cc_gather, c_int)))
       if (r%cc_ladder /= 0 .or. r%cc_triples_routine /= 0 .or. r%cc_budget_mib > 0.0_dp) then
          call run_api(r, trc_set_rccsd_algorithm(r%h, int(r%cc_ladder, c_int), int(r%cc_triples_routine, c_int), &
                                                  real(r%cc_budget_mib, c_double)))
@@ -269,8 +346,18 @@ contains
       !! converged CCSD is kept the same way (`r%cc_t_failed`): the CCSD energies are still a result.
       type(run_t), intent(inout) :: r
       integer(c_int) :: status, rc, flag_converged, flag_triples, flag_open
+      integer :: tstore_mode
+      character(len=200) :: tstore_text
+      logical :: lend_comm
 
+      ! The store-fed (T) is collective and takes only the communicator the run was given (a world made inside
+      ! the library is a collective duplicate), so one process hands it its own for this call alone: a context
+      ! that keeps a communicator sends every later run (Hessian, response, gradients) down its collective path.
+      call rccsd_stream_tstore_from_env(tstore_mode, tstore_text)
+      lend_comm = r%nranks == 1 .and. r%cc_triples .and. r%uhf == 0 .and. tstore_mode == 1
+      if (lend_comm) call run_api(r, trc_set_comm(r%h, int(r%wcomm%fortran_handle(), c_int)))
       status = trc_run_rccsd(r%h)
+      if (lend_comm) call run_api(r, trc_set_comm(r%h, -1_c_int))
       call keep_message(r)
       flag_converged = 0
       flag_triples = 0

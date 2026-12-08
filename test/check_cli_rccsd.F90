@@ -87,6 +87,7 @@ contains
                   new_unittest("a TOML file gives the numbers of its flags", test_toml), &
                   new_unittest("the convergence flags reach the solver", test_convergence_flags), &
                   new_unittest("--cc-ladder and --cc-triples-budget do not change the energy", test_algorithm_flags), &
+                 new_unittest("TERCO_RCCSD_T_STORE=on: the store-fed ijk (T), same E(T), logged; bad words refused", test_t_store), &
                   new_unittest("a CCSD that does not converge is unmistakable and exits 2", test_noconv), &
                   new_unittest("a (T) that refuses after a converged RI-CCSD keeps the RI-CCSD and exits 1", &
                                test_triples_failed), &
@@ -121,6 +122,13 @@ contains
       rc = 0
       call execute_command_line(cmd, exitstat=rc, wait=.true.)
    end subroutine run
+
+   subroutine terco_env(args, name, env, rc)
+      !! As `terco`, with the environment assignment `env` (NAME=value) in front of the command
+      character(len=*), intent(in) :: args, name, env
+      integer, intent(out) :: rc
+      call run('cd '//work_dir//'/case && '//env//' '//cli_exe//args//' --json '//name//'.json > '//name//'.out 2>&1', rc)
+   end subroutine terco_env
 
    subroutine terco(args, name, rc)
       !! `terco args` in case/, stdout and stderr to case/<name>.out, the JSON to case/<name>.json
@@ -432,7 +440,7 @@ contains
                '[scf]', 'energy_tol = 1e-13', 'commutator_tol = 1e-11', &
                '[correlation]', 'method = "ri-ccsd(t)"', 'frozen_core = -1', 'aux_block = 40', &
                '[riccsd]', 'energy_tol = 1e-12', 'amplitude_tol = 1e-10', 'max_iterations = 50', 'diis_size = 8', &
-               'ladder = "direct"', 'triples_budget = 0.5']
+               'ladder = "direct"', 'triples_budget = 0.5', 'gather = "off"']
       call write_toml(work_dir//'/case/run.toml', lines)
       call terco_file('run.toml', 'toml', ok)
       if (.not. ok) then
@@ -458,6 +466,9 @@ contains
       if (allocated(error)) return
       call json_int('toml', "input.riccsd.max_iterations", iterations, found)
       call check(error, found .and. iterations == 50, "the echo lacks the [riccsd] keys")
+      if (allocated(error)) return
+      call json_string('toml', "input.riccsd.gather", method, found)
+      call check(error, found .and. method == "off", "the echo lacks the [riccsd] gather key (the input file's gather = off)")
       if (allocated(error)) return
       ! method = "ri-ccsd": no (T)
       lines(10) = 'method = "ri-ccsd"'
@@ -562,12 +573,113 @@ contains
                     to_string(e - e_auto, "es9.2"))
          if (allocated(error)) return
       end do
+      ! the (vv|P) stream: the ladder takes its tiles from the host copy, the energy is the same
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-vv-stream on', 'alg_stream', ok)
+      if (.not. ok) return
+      call json_real('alg_stream', "ri-ccsd correlation energy", e, found)
+      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp, "--cc-vv-stream on moved E_CCSD by "// &
+                 to_string(e - e_auto, "es9.2"))
+      if (allocated(error)) return
+      ! the energy is the same if the option never arrives: the run says what it decided
+      call check(error, has_text('alg_stream', "(vv|P) stream on (forced by the option)") .and. &
+                 has_text('alg_auto', "(vv|P) stream off (auto)"), "--cc-vv-stream on did not reach the run (its log line "// &
+                 "says stream on, forced by the option; the default run's says off, auto)")
+      if (allocated(error)) return
+      ! the shared host copy of (vv|P) needs a communicator, which a one-process run does not have: it falls back to a private
+      ! copy with a log line (an MPI build has a communicator even for one process, and uses its one-rank window; the multi-rank
+      ! runs are in cli_mpi_check.py)
+      call check(error, has_text('alg_stream', "(vv|P) private:"), "the stream-only run's log line says the copy is private")
+      if (allocated(error)) return
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-vv-stream on --cc-vv-shared on', 'alg_shared', ok)
+      if (.not. ok) return
+      call json_real('alg_shared', "ri-ccsd correlation energy", e, found)
+      call check(error, found .and. abs(e - e_auto) < 1.0e-12_dp .and. &
+                 (has_text('alg_shared', "(vv|P) shared:") .or. &
+                  (has_text('alg_shared', "(vv|P) private:") .and. has_text('alg_shared', "nothing to share"))), &
+                 "--cc-vv-shared on in one process runs: in its one-rank window where the build has a communicator (an MPI "// &
+                 "build), on a private copy that says why where it has none: "//to_string(e - e_auto, "es9.2"))
+      if (allocated(error)) return
+      ! the virtual-tiled (T) with the stream forced reads (vv|P) from the host: the same E(T), and the log says so
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples vtile --cc-vv-stream on', 'alg_vtile', ok)
+      if (.not. ok) return
+      call json_real('alg_vtile', "ri-ccsd triples correction", t, found)
+      call check(error, found .and. abs(t - t_auto) < TOL_SAME .and. has_text('alg_vtile', "(vv|P) streamed from"), &
+                 "--cc-triples vtile --cc-vv-stream on moved E(T) by "//to_string(t - t_auto, "es9.2")// &
+                 " or did not log the streamed route")
+      if (allocated(error)) return
       call require_run(error, COMMON//' --frozen 1 --riccsd-t'//TIGHT//' --cc-triples-budget 0.001', 'alg_budget', ok)
       if (.not. ok) return
       call json_real('alg_budget', "ri-ccsd triples correction", t, found)
       call check(error, found .and. abs(t - t_auto) < TOL_SAME, "a 1 MiB --cc-triples-budget moved E(T) by "// &
                  to_string(t - t_auto, "es9.2"))
    end subroutine test_algorithm_flags
+
+   subroutine test_t_store(error)
+      !! TERCO_RCCSD_T_STORE=on turns on the store-fed occupied-driven (T): the same E(T) and the log says which route ran; off and
+      !! unset do not; a word that is none of on, off, auto, or one longer than the buffer that reads it, is a refusal
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: ALGO = ' --cc-triples ijk'
+      character(len=*), parameter :: ENV = 'TERCO_RCCSD_T_STORE='
+      character(len=80), parameter :: LONG = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+      real(dp) :: t_off, t_on
+      logical :: found, ok
+      integer :: rc, k
+      character(len=8), parameter :: BAD(2) = [character(len=8) :: "maybe", "x"]
+
+      if (.not. supported()) return
+      call setup()
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_unset', ok)
+      if (.not. ok) return
+      call json_real('tstore_unset', "ri-ccsd triples correction", t_off, found)
+      call check(error, found .and. .not. has_text('tstore_unset', "store-fed route"), "the default run took the store-fed route")
+      if (allocated(error)) return
+      call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_on', ENV//'on', rc)
+      call check(error, rc == 0, "TERCO_RCCSD_T_STORE=on exited "//to_string(rc)//" (see case/tstore_on.out)")
+      if (allocated(error)) return
+      call json_real('tstore_on', "ri-ccsd triples correction", t_on, found)
+      call check(error, found .and. abs(t_on - t_off) < TOL_SAME, "TERCO_RCCSD_T_STORE=on moved E(T) by "// &
+                 to_string(t_on - t_off, "es9.2"))
+      if (allocated(error)) return
+      call check(error, has_text('tstore_on', "store-fed route") .and. has_text('tstore_on', "read from the amplitude store"), &
+                 "TERCO_RCCSD_T_STORE=on did not log the store-fed route and the bytes it read")
+      if (allocated(error)) return
+      call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_off', ENV//'off', rc)
+      call check(error, rc == 0 .and. .not. has_text('tstore_off', "store-fed route"), "TERCO_RCCSD_T_STORE=off took the route")
+      if (allocated(error)) return
+      ! the vblock routine takes the store too: the same E(T) and the log says t2 came from the store; unset it reads the device t2
+      call terco_env(COMMON//' --frozen 1 --riccsd-t --cc-triples vblock'//TIGHT, 'tstore_vb', ENV//'on', rc)
+      call check(error, rc == 0, "vblock with TERCO_RCCSD_T_STORE=on exited "//to_string(rc)//" (see case/tstore_vb.out)")
+      if (allocated(error)) return
+      call json_real('tstore_vb', "ri-ccsd triples correction", t_on, found)
+      call check(error, found .and. abs(t_on - t_off) < TOL_SAME, "vblock with TERCO_RCCSD_T_STORE=on moved E(T) by "// &
+                 to_string(t_on - t_off, "es9.2"))
+      if (allocated(error)) return
+      call check(error, has_text('tstore_vb', "store-fed route") .and. has_text('tstore_vb', "t2 from the amplitude store"), &
+                 "vblock with TERCO_RCCSD_T_STORE=on did not log the store route")
+      if (allocated(error)) return
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples vblock'//TIGHT, 'tstore_vb_off', ok)
+      if (.not. ok) return
+      call check(error, has_text('tstore_vb_off', "t2 from the device t2") .and. .not. has_text('tstore_vb_off', "store-fed route"), &
+                 "vblock without the store did not log the device t2")
+      if (allocated(error)) return
+      ! another (T) routine ignores the variable, with a log line, and runs
+      call terco_env(COMMON//' --frozen 1 --riccsd-t --cc-triples reference'//TIGHT, 'tstore_ign', ENV//'on', rc)
+      call check(error, rc == 0 .and. has_text('tstore_ign', "TERCO_RCCSD_T_STORE=on is ignored") .and. &
+                 .not. has_text('tstore_ign', "store-fed route"), &
+                 "TERCO_RCCSD_T_STORE=on with --cc-triples reference exited "//to_string(rc)// &
+                 " or did not log that it is ignored (case/tstore_ign.out)")
+      if (allocated(error)) return
+      do k = 1, 3
+         if (k <= 2) then
+            call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_bad', ENV//trim(BAD(k)), rc)
+         else
+            call terco_env(COMMON//' --frozen 1 --riccsd-t'//ALGO//TIGHT, 'tstore_bad', ENV//trim(LONG), rc)
+         end if
+         call check(error, rc /= 0 .and. has_text('tstore_bad', "TERCO_RCCSD_T_STORE"), &
+                    "a bad TERCO_RCCSD_T_STORE (word "//to_string(k)//") exited "//to_string(rc)//" or did not name the variable")
+         if (allocated(error)) return
+      end do
+   end subroutine test_t_store
 
    subroutine test_noconv(error)
       type(error_type), allocatable, intent(out) :: error
@@ -704,6 +816,16 @@ contains
       call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples ijk'//TIGHT, 't_ijk', ok)
       if (.not. ok) return
       call compare_to_reference(error, 't_ijk', .true., "--cc-triples ijk")
+      if (allocated(error)) return
+      ! the virtual-tiled routine, by name (any case): also pyscf's (T)
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples VTile'//TIGHT, 't_vtile', ok)
+      if (.not. ok) return
+      call compare_to_reference(error, 't_vtile', .true., "--cc-triples vtile")
+      if (allocated(error)) return
+      ! the vblock routine, by name: also pyscf's (T)
+      call require_run(error, COMMON//' --frozen 1 --riccsd-t --cc-triples VBlock'//TIGHT, 't_vblock', ok)
+      if (.not. ok) return
+      call compare_to_reference(error, 't_vblock', .true., "--cc-triples vblock")
    end subroutine test_triples_failed
 
    subroutine test_silent(error)
@@ -909,8 +1031,22 @@ contains
       call refused(error, COMMON//' --riccsd --cc-diis 51', 'b_diis2', "and 50")
       call refused(error, COMMON//' --riccsd --cc-ladder fast', 'b_ladder', &
                    "--cc-ladder ([riccsd] ladder) must be auto, assembled or direct")
+      call refused(error, COMMON//' --riccsd --cc-vv-stream maybe', 'b_stream', &
+                   "--cc-vv-stream ([riccsd] vv_stream) must be on, off or auto")
+      call refused(error, COMMON//' --riccsd --cc-vv-stream on --cc-ladder direct', 'b_stream2', "needs the half ladder form")
+      call refused(error, COMMON//' --cc-vv-stream on', 'b_stream3', "need --riccsd")
+      call refused(error, COMMON//' --riccsd --cc-vv-shared maybe', 'b_shared', &
+                   "--cc-vv-shared ([riccsd] vv_shared) must be on, off or auto")
+      call refused(error, COMMON//' --cc-vv-shared on', 'b_shared2', "need --riccsd")
+      call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream off', 'b_shared3', "needs the (vv|P) stream on")
+
+      call refused(error, COMMON//' --riccsd --cc-gather on', 'b_gather', &
+                   "--cc-gather ([riccsd] gather) must be auto or off, got 'on'")
+      call refused(error, COMMON//' --riccsd --cc-gather bogus', 'b_gather2', "must be auto or off, got 'bogus'")
+      call refused(error, COMMON//' --cc-gather off', 'b_gather3', "need --riccsd")
+
       call refused(error, COMMON//' --riccsd-t --cc-triples fast', 'b_triples', &
-                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled or ijk")
+                   "--cc-triples ([riccsd] triples) must be auto, reference, tiled, ijk, vtile or vblock")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 0', 'b_budget', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget -1', 'b_budget2', "must be positive and at most 1e6 GiB")
       call refused(error, COMMON//' --riccsd-t --cc-triples-budget 2e6', 'b_budget3', "must be positive and at most 1e6 GiB")

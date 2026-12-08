@@ -21,7 +21,7 @@ module check_capi_uccsd_suite
    !!     default in every build): TRC_ERR_UNSUPPORTED with "(T) failed", has_triples = 0, the CCSD kept and
    !!     trc_energy its total;
    !!   - the refusals of an unrestricted reference, each by its status and message: the closed-shell ladder forms,
-   !!     the closed-shell (T) routines, every occupied orbital frozen, a Kohn-Sham (UKS) reference; on triplet O2 a
+   !!     the closed-shell (T) routines (2 to 5), the streamed and shared (vv|P) on, every occupied orbital frozen, a Kohn-Sham (UKS) reference; on triplet O2 a
    !!     frozen core that empties the beta spin while two alpha electrons stay correlated, and one larger than the
    !!     beta spin's occupied count (both TRC_ERR_BADARG, as every occupied orbital frozen is);
    !!   - fewer than two correlated electrons succeed with exactly zero: NH2 with 4 frozen orbitals per spin (one
@@ -44,6 +44,7 @@ module check_capi_uccsd_suite
    use uccsd_ref_energies, only: uccsd_refs_t, read_uccsd_refs, read_radical_xyz
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    use trc_uccsd_triples, only: trc_uccsd_triples_options_t
+   use trc_capi, only: trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_convergence, trc_set_incremental, trc_set_rccsd, trc_set_rccsd_convergence, &
                                trc_set_rccsd_algorithm, trc_set_method, trc_set_unrestricted, trc_run_scf, &
@@ -377,10 +378,24 @@ contains
       call expect(error, "ladder 2 (direct)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "set ladder 0 (auto)")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 2_c_int, 0.0_c_double)
       call expect(error, "triples_routine 2 (tiled)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
-                  "tiled (2) and ijk (3) of trc_set_rccsd_algorithm are closed-shell ones")
+                  "2 (tiled), 3 (ijk), 4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
       rc = trc_set_rccsd_algorithm(h, 0_c_int, 3_c_int, 0.0_c_double)
       call expect(error, "triples_routine 3 (ijk)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
-                  "tiled (2) and ijk (3) of trc_set_rccsd_algorithm are closed-shell ones")
+                  "2 (tiled), 3 (ijk), 4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
+      rc = trc_set_rccsd_algorithm(h, 0_c_int, 4_c_int, 0.0_c_double)
+      call expect(error, "triples_routine 4 (vtile)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
+                  "4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
+      rc = trc_set_rccsd_algorithm(h, 0_c_int, 5_c_int, 0.0_c_double)
+      call expect(error, "triples_routine 5 (vblock)", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, &
+                  "4 (vtile) and 5 (vblock) of trc_set_rccsd_algorithm are closed-shell ones")
+      rc = trc_set_rccsd_algorithm(h, 0_c_int, 0_c_int, 0.0_c_double)
+      ! the streamed and the node-shared (vv|P) are the closed-shell solver's: on is refused, auto and off are not
+      rc = trc_set_rccsd_vv_stream(h, 1_c_int)
+      call expect(error, "vv_stream on", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "are closed-shell options")
+      rc = trc_set_rccsd_vv_stream(h, 0_c_int)
+      rc = trc_set_rccsd_vv_shared(h, 1_c_int)
+      call expect(error, "vv_shared on", trc_run_rccsd(h), TRC_ERR_UNSUPPORTED, h, "are closed-shell options")
+      rc = trc_set_rccsd_vv_shared(h, 0_c_int)
       if (allocated(error)) return
       ! the routine does not matter without (T): the CCSD runs (at two iterations, which is all this needs)
       rc = trc_set_rccsd(h, 0_c_int, -1_c_int, 0_c_int)

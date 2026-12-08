@@ -217,8 +217,11 @@ command line, in the input file and in the output, says RI-CCSD.
 | `--cc-iterations` | maximum `--riccsd` iterations (100); a run that does not converge is reported as such and exits with status 2 |
 | `--cc-diis` | `--riccsd` DIIS history length (8, at most 50); 1 switches DIIS off |
 | `--cc-ladder` | how `--riccsd` forms the particle ladder: auto (by operation count), assembled or direct; the energy does not depend on it (auto); over several ranks only auto (the half form) is accepted; an open shell has its own chunked ladder and takes auto only |
-| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there) or ijk (the device routine over occupied triples, the default in a GPU build); the energy does not depend on it (auto); an open shell takes auto (its own GEMM routine, on the device in a GPU build and on the CPU otherwise) or reference (small systems) only, and its GEMM routine's tile is what `--cc-triples-budget` sets (2 GiB unset, raised to one triple) |
-| `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below) An open shell's GEMM routine (the one auto runs, in every build) defaults to 2 GiB raised to one triple, about 16 v^3 bytes (v the larger virtual count of the two spins: the two frames of a mixed-spin tile); the same warning and failure apply to an explicit budget below one triple |
+| `--cc-vv-stream` | whether `--riccsd` streams the fitted (vv\|P) from the host to the device in tiles for the particle ladder: auto (when (vv\|P) is more than a quarter of the free device memory), on or off; on needs the half ladder form (an explicit assembled or direct one is refused) and also makes the vtile (T) stream (vv|P) from the host instead of reading it on the device, off makes it read it on the device; the environment variable `TERCO_RCCSD_VV_STREAM` stands in for auto (`on` only: it forces the streaming of the vtile (T) too); the energy does not depend on it; a closed-shell option: an open shell refuses on |
+| `--cc-vv-shared` | whether `--riccsd` keeps ONE host copy of the streamed (vv\|P) per node, in an MPI shared-memory window mapped by the ranks of the node, instead of a private copy on every rank (8 v^2 naux bytes each): auto (when the stream is on and some node has more than one rank), on (needs the stream on and a communicator) or off; auto shares it, over several ranks of a node, where (vv\|P) does not fit on the device or where the node's host memory (MemAvailable) cannot hold a private copy per rank (a (vv\|P) that fits both is private and mapped before the setups, as without the option); private copies that no node can hold, with no node of several ranks to share one, are refused before the build, naming the bytes; with on, a window is copied out only when (vv\|P) still fits on every device after the build and the hosts hold the copies beside it, else it stays and the slab form reads it; the ranks of a node build it together and deal the work over themselves, and the device (T) copies it out into a private array per rank after a check of the host memory (refused, naming the bytes, where the node cannot hold the copies); Open MPI backs the window with a file in the node's /dev/shm, which must hold 8 v^2 naux bytes (not checked: an allocation the node cannot satisfy ends the run); on without the stream, or without a communicator, keeps a private copy and says so (only an explicit on with the stream explicitly off is refused); the environment variable `TERCO_RCCSD_VV_SHARED` stands in for auto; the energy does not depend on it; a closed-shell option: an open shell refuses on |
+| `--cc-gather` | whether a `--riccsd` solve over several ranks that took the slab route gathers its converged t2 onto the ranks: auto (when the memory of every node holds it) or off (the solve ends slabs-only: only the vblock (T) reads the amplitudes); the energy does not depend on it (auto); closed-shell only (an open shell runs on one rank) |
+| `--cc-triples` | which routine computes the (T) of `--riccsd-t`: auto (the ijk device routine in a GPU build, the host reference one otherwise; the ijk routine whenever there is more than one rank), reference (host, from the host copies; cross-checks a GPU build) tiled (the device routine over virtual triples, also on the host, slower there), ijk (the device routine over occupied triples, the default in a GPU build) or vtile (the device routine over occupied triples in tiles of virtuals: no array of `v^3`, its device memory is set by the tile width; over several ranks the tiles are dealt to the ranks; where (vv|P) is not on the device, or is in the shared host window, it streams it from the host) or vblock (the device routine over blocks of three virtual tiles and blocks of occupied orbitals: its device memory is set by the tile width `m` and the block width `bo` alone, nothing by the number of ranks, planned as the largest pair the free device memory holds; its units are dealt over the ranks; with `TERCO_RCCSD_T_STORE=on` it reads t2 from the node's amplitude store; for systems where ijk does not fit, and the routine `auto` will pick for them once it is the default there; `auto` still picks ijk, except for the slabs-only state of a slab-route solve, where vblock is the only routine that runs); the energy does not depend on it (auto); an open shell takes auto (its own GEMM routine, on the device in a GPU build and on the CPU otherwise) or reference (small systems) only, tiled, ijk, vtile and vblock being closed-shell routines, and its GEMM routine's tile is what `--cc-triples-budget` sets (2 GiB unset, raised to one triple) |
+| `--cc-triples-budget` | memory for the working tile of the (T) routine of `--riccsd-t` that runs, GiB; any positive value. Unset it is 1 for the tiled routine and 2 for the ijk routine. One triple takes 48 o^3 bytes in the tiled routine (o active occupied orbitals) and 24 v^3 bytes in the ijk routine (v virtual orbitals). Only the ijk routine raises its default to one triple when that is more, so its default never refuses; the tiled routine does not, and its 1 GiB default does not hold one triple from o = 282. An explicit budget below one triple of the routine that runs (the ijk one by default in a GPU build and over several ranks; 1 GiB holds one only up to v = 355) makes the (T) step fail after the RI-CCSD has converged, with exit status 1, and the run warns before the iterations; no effect on the reference routine. The tiled routine's repacked amplitudes come on top of its tile. The ijk routine's slice cache is separate, sized by the code and not by the budget (see Memory below). An open shell's GEMM routine (the one auto runs, in every build) defaults to 2 GiB raised to one triple, about 16 v^3 bytes (v the larger virtual count of the two spins: the two frames of a mixed-spin tile); the same warning and failure apply to an explicit budget below one triple |
 
 `--aux`, `--frozen` and `--aux-block` (above) apply to `--riccsd` and
 `--riccsd-t` as to `--rimp2`. The auxiliary basis defaults to `cc-pvdz-rifit`
@@ -302,57 +305,74 @@ response of its own (as `--rimp2`); terco warns.
 
 `mpiexec -n 4 terco water.xyz -b cc-pvdz --riccsd-t` runs on four ranks, one
 rank per GPU (terco binds each rank to its own device; do not put two ranks on
-one GPU). Every rank builds the density-fitted integrals (replicated, so each
-GPU needs the memory of a one-GPU run). What is distributed is the particle-particle
-ladder of every CCSD iteration, which is 66 % of the counted flops of an
-iteration at (H2O)9 cc-pVTZ, and the (T) correction. W, the ring terms, the T1
-and T2 equations, DIIS and the energy run on the first rank.
+one GPU). Every rank builds the density-fitted integrals: the blocks with an
+auxiliary index (`b_ov`, `b_oo`, and `(vv|P)` unless it is streamed) are
+replicated, so each GPU holds them as a one-GPU run does; on the slab route below,
+the blocks with a virtual pair (`ovov`, `oovv`, `ooov`) are only the rank's own
+columns.
 
-Each iteration the first rank sends the current amplitudes to each other rank
-(o^2 v^2 doubles, half of them when the amplitudes are pair symmetric, which they
-are in every production run), every rank runs the ladder for its own range of
-the virtual index d, and each other rank sends its partial ladder (again half) to
-the first rank, which adds them on its device. The first rank does all its other
-work (W, the T1 and T2 equations, the rings) while the others run their passes,
-and adds the ladder last. The transfers are point to point and go straight
-between the devices when the MPI library takes device buffers (the build's
-default on GPU builds with MPI, `TERCO_MPI_DEVICE=0` forces the host path);
-otherwise they go through the host. The ranges are cut from the counted flops: the first rank also
-does everything that is not the ladder, so it gets the smaller share, and no
-ladder at all when its other work alone is more than an equal share (adenine
-cc-pVDZ, whose ladder is a third of an iteration, on any rank count). The cut is
-a function of the problem size and the rank count only. `--logger verbose`
-prints each rank's range, ladder seconds and, per iteration, the seconds it
-computed, transferred and waited, and the step table gains three rows,
-`amplitudes to ranks`, `ladder wait (idle)` and `ladder to first rank` (the two
-transfers with their bytes and rate), so the transfers and the idle time of the
-iteration are measured.
+With several ranks, a DIIS history of two entries or more (`--cc-diis`, 8 by default) and a
+pair-symmetric start (the MP2 start is), the iteration runs on the SLAB ROUTE.
+Each rank owns the columns of the last virtual index b, a share of the virtuals
+cut evenly, and holds its own columns of everything that has a virtual pair:
+t2(i,j,a,b) (`t2own`), the new t2, tau, the DIIS history (each rank keeps its own
+segment of the packed vector, so the history is spread over the ranks) and the
+ladder's work arrays. No rank holds the whole t2 during the iterations: the
+start is formed per rank from its own columns of (ia|jb) and the energy of the
+start is summed over the ranks; the DIIS gives each rank its columns directly
+(the segment's lower triangle plus its pair transpose, one exchange of o^2 nb nb'
+blocks between each pair of ranks); t1 (o v numbers) is broadcast. A start
+given by the caller is read from the whole array every rank holds, and the run is
+refused, on every rank, if one rank has none or its start is not pair symmetric.
 
-The ladder is summed in another order than one rank sums it (and is added to
-t2 after the rings in every run), so the RI-CCSD energy over several ranks
-agrees with the one-rank value to rounding (about 1e-16 Eh in the checks), not
-bitwise, and the iteration count is the same. The
+The ladder and the ring terms read the columns of the other ranks through a RING
+PASS: each rank sends its own slab to the next rank and takes the previous
+rank's, N - 1 times, and each slab it holds is consumed at once, by the rows of
+the ring terms and by the half ladder of its own columns (dressed with the
+integrals of the visiting slab's columns), before the next shift. Each rank
+therefore sends and receives (N - 1) slabs of o^2 v v/N doubles per iteration,
+about o^2 v^2 doubles whatever N is, point to point and straight between the
+devices when the MPI library takes device buffers (the default on GPU builds
+with MPI, `TERCO_MPI_DEVICE=0` forces the host path). `--logger verbose` prints
+each rank's ring seconds, bytes and rate per iteration, its ledger of device
+arrays at setup, and the step table gains the rows of the transfers (the ring
+pass, the DIIS exchange, the sums over ranks) and `ladder wait (idle)`.
+
+When the iterations are over every rank gathers the converged slabs into the
+whole t2 on its host (the (T), the properties and the C API read it; the seconds
+and bytes are logged), and puts it on its device where it fits. Where it does not
+fit the run still succeeds, with the host copy current.
+
+A run is REFUSED, on every rank at once and before the first iteration, when any
+rank cannot hold its part: the message names the bytes the rank needs and has
+free, the largest items of its ledger and what to do. More ranks shrink every
+item that has a virtual pair (the slabs, tau, the history, the ladder's tile and
+pass arrays, the visiting buffers, the o^3 v arrays and the integral blocks ovov,
+oovv and ooov, which are the rank's own columns, and the o v naux work arrays,
+which hold the own columns of N1 and the rows of W); they do not shrink the
+replicated `b_ov` and `b_oo` (o v naux, o^2 naux), the o^4 arrays, the one-row
+tile of the ladder, the floors of the two work arrays (o^2 naux) or the (vv|P)
+rows of the rank (set `--cc-vv-stream` for that, shared on a node). A slab above 2^31-1 elements (two of them, o^2 v v/N
+each) is refused with the number of ranks to use; one column of the visiting panel,
+o^2 v elements, above it is refused whatever the rank count. `--cc-diis 1` (no DIIS)
+selects the older scheme (the first rank holds the whole amplitudes, W, the T1 and
+T2 equations and DIIS, and sends them to the others, which share the ladder), which
+needs the whole o^2 v^2 arrays on the first rank.
+
+The ladder is summed in another order than one rank sums it, so the RI-CCSD
+energy over several ranks agrees with the one-rank value to rounding (about
+1e-16 Eh in the checks), not bitwise, and the iteration count is the same. The
 multi-rank SCF that precedes it in the CLI differs from a one-rank SCF at about
 1e-14 Eh, and so does everything after it. The ladder is cut by its form: only
 the half form can be shared, so over several ranks `--cc-ladder auto` ALWAYS takes
-the half form (even where the operation count favours the direct form), and an
-explicit `--cc-ladder assembled` or `direct` is refused, with the reason, on every
-rank before any integral is built. The (T) energy is the same on every rank. Output (tables, summary, JSON)
-comes from the first rank, and with `--logger verbose` the (T) step lists each
-rank's triples and seconds.
+the half form, and an explicit `--cc-ladder assembled` or `direct` is refused,
+with the reason, on every rank before any integral is built. The (T) energy is
+the same on every rank. Output (tables, summary, JSON) comes from the first rank,
+and with `--logger verbose` the (T) step lists each rank's triples and seconds.
 
-How much an iteration gains levels off with the rank count: W, the ring terms, the
-T1 and T2 equations and DIIS stay on the first rank and are not shared. The first
-rank gets no ladder passes at all once its other work exceeds an equal share of
-the iteration (adenine cc-pVDZ at any rank count; (H2O)9 cc-pVTZ from four ranks),
-and the iteration then cannot get shorter than that work plus the transfers.
-Measured on V100s: the CCSD iteration of adenine cc-pVDZ takes 0.183 s on one GPU
-and 0.119 s on two; that of the water hexamer with aug-cc-pVDZ 0.748 s and 0.414 s;
-the water hexamer with cc-pVTZ is 2.87 times faster on four GPUs than on one.
-
-Only the ijk (T) routine shares the work. `--cc-triples auto` picks it whenever
+Only the ijk, vtile and vblock (T) routines share the work. `--cc-triples auto` picks it whenever
 there is more than one rank, in a host build too; an explicit `reference` or
-`tiled` is refused over several ranks, before any work. A failure on one rank (an
+`tiled` is refused over several ranks, before any work (`vtile` and `vblock` share the work too: their tiles of virtuals, or units of tile triples, are dealt to the ranks). A failure on one rank (an
 allocation, a refused setting) stops all ranks with the reason of the
 lowest-numbered rank that met it; it does not leave the others waiting.
 
@@ -368,9 +388,23 @@ cc-pVDZ-RIFIT: CCSD(T) total energies within 5e-12 Eh when run with
 thresholds, 1e-8 and 1e-6, the agreement is about 1e-8 Eh).
 
 Today it covers: a restricted Hartree-Fock reference with canonical orbitals,
-one GPU per rank (the ladder of every iteration and the (T) are shared over ranks; W, the rings and DIIS are not yet), no effective core potential, **no gradients** (so no
+one GPU per rank (on the slab route the ladder, W, the rings and DIIS of every iteration are shared over ranks, and so is the (T)), no effective core potential, a gradient only without (T) and on one rank (`--riccsd --grad`, above; so no
 optimisation or Hessian), no restart of the RI-CCSD itself. The largest
-integral array, the `(bc|P)` factors (`v^2 naux` doubles, replicated on every rank), is what limits the system size for now.
+integral array, the `(bc|P)` factors (`v^2 naux` doubles, replicated on every rank unless streamed), is what limits the system size for now.
+
+After a slab-route solve the converged t2 is gathered onto every rank's host (and
+the whole `(ia|jb)` and `(ij|ka)` formed) only where the whole arrays can be used and held: not
+where o^2 v^2 passes 2^31-1 elements, and not where a node's available host memory does not hold
+its ranks' copies. Where it is not gathered the solve still succeeds with its energies, the
+amplitudes stay as the ranks' slabs (`t2own`) and rank 0 says so. The (T) of such a run is the vblock
+routine only (`--cc-triples vblock`, which `auto` picks there): every rank writes its slab into its
+node's one amplitude window (each node ends with `8 o^2 v^2` bytes of host shared memory, `/dev/shm`
+under Open MPI, and the slabs travel between nodes in messages of at most 2^30 doubles), the window's
+pair symmetry `t2(i,j,a,b) = t2(j,i,b,a)` is tested before it is used, and the (T) reads t2 from it
+tile by tile; the `(ij|ka)` rows of a tile come from one GEMM of `b_oo` and `b_ov` on the device, so
+no rank holds a whole `o^2 v^2` or `o^3 v` array. A node whose host memory does not hold the window
+refuses the (T) on every rank, naming the bytes. The ijk, vtile, tiled and reference routines read the
+whole arrays and are refused on that state, with a message that names `--cc-triples vblock`.
 
 The shipped kernels stop at d functions in the orbital basis, so cc-pVTZ needs
 `-DTERCO_LMAX=3` (the SCF itself needs it for f functions, and `TERCO_DF_LMAX`
@@ -410,6 +444,20 @@ v 130, naux 630)**. The (T) step adds, by routine:
   `W` of `--cc-triples-budget` (1 GiB by default, `48 o^3` bytes per triple of
   virtuals) and a dense `(ia|bc)` copy of `o v^3` doubles that it builds from the
   factors on entry and frees on exit (439 MB at o 25, v 130).
+- vtile: `(v + o) v o^2` doubles for `tvb`, `v naux o` for the occupied factor rows, `o^2 v naux m` for
+  `Y` (the largest array, `m` the tile width in virtuals), `2 o v m (v + o)` for the integral slices,
+  `9 v^2 m T` for the slabs of a group of `T` (24 by default) occupied triples and a few small ones: no array
+  of `v^3`. `--cc-triples-budget` is the whole of it; unset, the largest `m` that fits 80 % of the free
+  device memory (at least 2 GiB short of all of it; 16 GiB on the host) is taken. For o 24, v 1002, naux 1968
+  that is 17.1 GB at `m = 1` and 28.5 GB at `m = 2`, against 66.6 GB for ijk.
+- vblock: the device memory depends on the tile width `m` and the occupied block `bo` only, and on no
+  number of ranks: `o^2 v m + 3 (v + o) m o^2 + 3 v m naux + 6 o m^2 (v + o) + o v m^2 + 3 o m naux + 9 o^2 m^2 +
+  36 bo^3 m^3 + m^2 bo^3` doubles (`o^3 m` more on the store route), no array of `v^3`, `o^2 v^2` or `v^2 naux`.
+  The planner takes the largest pair that fits 80 % of the free device memory (at least 2 GiB short of all of
+  it) and maximises `min(m, 64)^2 min(bo, 16)`, because its product GEMMs run at a rate that grows with both
+  (V100, o 42, v 1590, naux 3328: 0.74 TFLOP/s at `m, bo` = 16, 4; 2.47 at 24, 4; 3.08 at 32, 4; 5.97 at 32, 8; 7.1 for a
+  large square DGEMM). That system takes 5.5 GB at 16, 4 and 35.6 GB at 48, 8.
+  `--cc-triples-budget` is the whole plan and replaces the share of the free memory.
 - reference (host only): no tile; it holds the host copy of the `(ia|bc)` block.
 
 In a GPU build the host keeps a copy of the same arrays; in a host (CPU) build this
@@ -419,13 +467,30 @@ One measured data point (adenine, cc-pVDZ with cc-pVDZ-RIFIT, frozen core: 25
 active occupied, 130 virtual, 630 auxiliary functions; one V100, untuned): 0.43
 s per RI-CCSD iteration, 15 iterations, 13.3 s for (T).
 
-The (T) step has three routines. The ijk one (`--cc-triples ijk`) is the device routine over
-occupied triples, the default in a GPU build and the only one that shares the work over ranks; it also
-runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
+The (T) step has five routines. The ijk one (`--cc-triples ijk`) is the device routine over
+occupied triples, the default in a GPU build; it, the vtile one and the vblock one share the work over ranks;
+it also runs on the host. The tiled one (`tiled`) is the device routine over virtual triples; it also runs on
 the host, more slowly there. `--cc-triples-budget` sizes the tile of either (their triples differ in
 size, see the option). The reference one runs on the host from the host copies and has no budget; a
-GPU build can be forced to it with `--cc-triples reference` to cross-check.
+GPU build can be forced to it with `--cc-triples reference` to cross-check. The vtile one
+(`--cc-triples vtile`) is the ijk routine's quantity computed in tiles of the smallest virtual index, so
+that its memory is set by the tile width and not by `v^3`; it costs 2.1 times the flops of ijk at (H2O)12 cc-pVDZ (see its module header), shares
+its tiles over ranks, reads (vv|P) on the device when it is there and otherwise (or with `--cc-vv-stream on`) streams it from the host copy or the node's shared window, and is never chosen by `auto`. The vblock one (`--cc-triples vblock`) computes the same quantity in
+units of three virtual tiles and blocks of occupied orbitals: its device memory is a function of the two widths
+(planned from the free device memory, see above) and of nothing else, it shares its units over ranks, takes (vv|P) from the
+device when it is mapped and otherwise from the host array or the node's shared window, and with
+`TERCO_RCCSD_T_STORE=on` reads t2 from the node's amplitude store (refused when the amplitudes are not
+pair-symmetric). It is the routine for systems where ijk does not fit and will become the default for them; `auto` still
+picks ijk, except after a slab-route solve that did not gather t2, where it picks vblock (the only routine
+that reads the slabs).
 By default (`--cc-triples auto`) a host (CPU) build uses the reference routine, except over several ranks.
+
+`--cc-gather off` makes a solve over several ranks that took the slab route end slabs-only (the converged t2 stays as the
+ranks' slabs, not gathered onto every rank; `--cc-triples auto` then picks vblock, the only routine that reads them) even
+where the whole arrays would fit, to exercise that ending at an affordable size, for example
+`mpiexec -np 2 terco water.xyz --riccsd-t --cc-gather off`. With `--cc-gather off` over several ranks an explicit `--cc-triples ijk` or `vtile` is refused at the command line (unless `--cc-diis 1`, where there is no slab route). Rank 0 logs a line when it forces the ending. `auto` (the default)
+keeps the memory verdict; there is no `on`, since a gather the verdict refused cannot be forced, and any other word refuses the
+run. With one rank it changes nothing; the energies do not depend on it.
 
 The coupled-cluster work is mostly matrix products, so link a
 threaded BLAS and set `OMP_NUM_THREADS`. With NVHPC, `-DTERCO_ENABLE_GPU=OFF

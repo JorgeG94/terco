@@ -59,6 +59,16 @@ target_link_libraries(check_rccsd_diis PRIVATE test-drive::test-drive)
 # The staging array of the RI-CCSD transfers (src/post_hf/ccsd/trc_rccsd_xfer.F90): its size and its refusal.
 terco_add_check(check_rccsd_xfer check_rccsd_xfer.F90)
 target_link_libraries(check_rccsd_xfer PRIVATE test-drive::test-drive)
+# The index and schedule functions of the RI-CCSD amplitude store (src/post_hf/ccsd/trc_rccsd_t2store.F90): the dealing of the
+# columns over a node and the route of every slab to one rank of every other node, at one rank, one node and uneven nodes.
+terco_add_check(check_rccsd_t2store check_rccsd_t2store.F90)
+target_link_libraries(check_rccsd_t2store PRIVATE test-drive::test-drive)
+
+# The split of the RI-CCSD amplitudes by virtual index over the ranks (src/post_hf/ccsd/trc_rccsd_layout.F90): blocks,
+# owners, balance and the packed segments against the positions the real pack writes. One process, no MPI.
+terco_add_check(check_rccsd_layout check_rccsd_layout.F90)
+target_link_libraries(check_rccsd_layout PRIVATE test-drive::test-drive)
+
 # AUTO's choice of ladder form (rccsd_ladder_auto_form) at the measured A100 case o 24, v 660, naux 1452: the half
 # form when its working set fits the free device memory, the sizing budget when the memory is unknown. No basis.
 terco_add_check(check_rccsd_ladder_select check_rccsd_ladder_select.F90)

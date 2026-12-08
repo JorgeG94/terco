@@ -94,9 +94,29 @@
 ! same size took 0.04 s right after `init` but 293 s after a 150 s pause. A page-locked buffer is copied by DMA,
 ! without the pageable path. If registration fails the ring stays pageable, with a warning.
 !
-! A stored vector is addressed with default integers: a stored length (np packed, n full) above 2^31-1 is
-! refused by `init` (status); the full amplitudes are indexed with 64-bit integers.
-! No MPI call: over several ranks the first rank alone holds the history (trc_rccsd_driver, RANKS).
+! A STORED vector is addressed with default integers: its length (np packed, n full, or a SEGMENT's) above 2^31-1 is
+! refused by `init` (status). The whole packed vector, which only the pack, unpack and scatter of the distributed history
+! see, and the full amplitudes are indexed with 64-bit integers: no limit but the segment's.
+! No MPI call. Over several ranks either the first rank alone holds the history (trc_rccsd_driver, RANKS), or the
+! history is DISTRIBUTED (SEGMENTS below).
+!
+! SEGMENTS (`init(..., seg_len=)`, packed only). A rank holds only its own positions of the packed vector, its
+! compact segment of `seg_len` elements (trc_rccsd_layout, THE DIIS SEGMENTS; rank 0's carries the t1 block), and
+! the caller moves them (trc_rccsd_dist_diis). A push is `seg_partial`, a sum over the ranks of `red` (the caller's
+! allreduce), `seg_commit`; the extrapolation is `seg_next`, which leaves the combined segment in `sv`:
+!
+!     se, sv     the staged error and vector segments, written by the caller (the scatter)
+!     seg_partial   red(1) = <se, se> of this rank, red(1 + s) = <se, err_s> over the entries held in slot s
+!     (allreduce)   red summed over the ranks: red(1) = ee, red(1 + s) the whole inner products
+!     seg_commit    ee finite? then the segments enter the ring and B gets its new row from `red`
+!     seg_next      the weights from B (the same on every rank, B being the allreduced table), sv = sum_m c_m vec_m
+!
+! Every decision (finite, restart, weights) is made from `red` and B, which are the same on every rank, so no rank
+! needs telling what the others decided. `step_max` is measured where the whole step is (`step_of`, on the first rank
+! over its full amplitudes) and handed to `seg_commit` already maximised over the ranks. The partial sums add
+! the segments' dots in another order than one dot over the whole vector does: B and the weights agree with the
+! whole-vector history's to round-off, not bitwise. The public `rccsd_diis_pack`, `_pack_err` and `_unpack` are the
+! kernels of `push` and `next` on whole vectors.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_diis
@@ -115,8 +135,9 @@ module trc_rccsd_diis
    real(dp), parameter :: PIVOT_FLOOR = 1.0e-14_dp  !! mqc's: below this a pivot is singular
    real(dp), parameter :: SQRT2 = 1.4142135623730951_dp  !! off-diagonal weight of a packed error element
 
-   public :: trc_rccsd_diis_t
-   public :: rccsd_diis_history_bytes, rccsd_diis_solve
+   public :: trc_rccsd_diis_t, SQRT2
+   public :: rccsd_diis_history_bytes, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
+   public :: rccsd_diis_pair_position, rccsd_diis_solve
 
    real(dp), parameter, public :: RCCSD_DIIS_FREE_FRACTION = 0.7_dp
    !! a driver keeps the DIIS history on the device when it takes at most this share of the free device memory at its
@@ -136,6 +157,8 @@ module trc_rccsd_diis
       logical :: packed = .false.  !! t2 kept as the unique half (pair-symmetric amplitudes only, see the header)
       logical :: host = .false.   !! the history lives on the host, a slot on the device only while used (header)
       logical :: pinned = .false.  !! err, vec and comb of the host ring are page-locked (`device_memory_pin`)
+      logical :: segmented = .false.  !! the history is this rank's compact segment (header, SEGMENTS)
+      integer :: slot_next = 1    !! segmented: the slot the pending push would fill (set by `seg_partial`)
       integer :: size = 0         !! history length asked for; below 2 there is no extrapolation
       integer :: nstored = 0      !! entries in the history
       integer :: newest = 0       !! slot of the newest entry
@@ -151,21 +174,29 @@ module trc_rccsd_diis
       real(dp), allocatable :: overlap(:, :)  !! (size, size) host only: <e_i, e_j> by slot
       real(dp), allocatable :: comb(:)        !! (n) host history only: the extrapolation, host GEMV then up
       real(dp), allocatable :: unit(:)        !! (1) host history only: the weight 1 that writes `comb` out
+      real(dp), allocatable :: se(:)          !! (n) segmented: the staged error segment of the push, device
+      real(dp), allocatable :: sv(:)          !! (n) segmented: the staged vector segment, then the extrapolated one, device
+      real(dp), allocatable :: red(:)         !! (size + 1) segmented, host only: the inner products to sum over the ranks
    contains
       procedure :: init => diis_init
       procedure :: release => diis_release
       procedure :: reset => diis_reset
       procedure :: push => diis_push
       procedure :: next => diis_next
+      procedure :: step_of => diis_step_of
+      procedure :: seg_partial => diis_seg_partial
+      procedure :: seg_commit => diis_seg_commit
+      procedure :: seg_next => diis_seg_next
    end type trc_rccsd_diis_t
 
 contains
 
-   pure function rccsd_diis_history_bytes(no, nv, size, packed) result(bytes)
+   pure function rccsd_diis_history_bytes(no, nv, size, packed, seg_len) result(bytes)
       !! Device bytes of the history kept on the device (`init` without `host`): 2 n size doubles, n the stored
-      !! length (header, MEMORY); 0 below size 2, which keeps no vectors
+      !! length (header, MEMORY); 0 below size 2, which keeps no vectors. With `seg_len` n is the segment's.
       integer, intent(in) :: no, nv, size
       logical, intent(in) :: packed
+      integer(int64), intent(in), optional :: seg_len
       integer(int64) :: bytes
       integer(int64) :: nov, nstore
 
@@ -174,19 +205,23 @@ contains
       nov = int(no, int64)*nv
       nstore = nov + nov*nov
       if (packed) nstore = nov + nov*(nov + 1)/2
+      if (present(seg_len)) nstore = seg_len
       bytes = 16_int64*nstore*size
    end function rccsd_diis_history_bytes
 
-   subroutine diis_init(this, no, nv, size, packed, host)
+   subroutine diis_init(this, no, nv, size, packed, host, seg_len)
       !! An empty history for amplitudes of these dimensions. size < 2 keeps no vectors: only the step is measured.
       !! `packed` (default false) stores t2 as its unique half: only for amplitudes with t2(i,j,a,b) = t2(j,i,b,a).
-      !! `host` (default false) keeps the history on the host (header, HOST HISTORY)
+      !! `host` (default false) keeps the history on the host (header, HOST HISTORY). `seg_len` (needs `packed` and
+      !! size >= 2) makes it a SEGMENT of that many elements (header, SEGMENTS): the staging `se` and `sv` and the
+      !! inner products `red` are allocated, and the stored length is the segment's.
       class(trc_rccsd_diis_t), intent(inout) :: this
       integer, intent(in) :: no, nv, size
       logical, intent(in), optional :: packed
       logical, intent(in), optional :: host
+      integer(int64), intent(in), optional :: seg_len
 
-      integer(int64) :: nstore, nov, need
+      integer(int64) :: nstore, nov, need, stage
       integer :: nslot
       logical :: ok
 
@@ -202,10 +237,20 @@ contains
       this%nfull = nov + nov*nov
       nstore = this%nfull
       if (this%packed) nstore = nov + nov*(nov + 1)/2
+      this%segmented = .false.
+      if (present(seg_len)) then
+         if (.not. this%packed .or. size < 2 .or. seg_len < 0) then
+            call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: a segment needs a packed history of length >= 2")
+            return
+         end if
+         this%segmented = .true.
+         nstore = seg_len
+      end if
       if (nstore > int(huge(0), int64)) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: a stored amplitude vector would have "// &
                               to_string(nstore)//" elements, above the limit of 2^31-1 (o v + o v (o v + 1)/2 packed, "// &
                               "o v + o^2 v^2 full)")
+         this%segmented = .false.
          return
       end if
       this%no = no
@@ -216,12 +261,15 @@ contains
       nslot = max(size, 1)
       this%host = .false.
       if (present(host)) this%host = host .and. size >= 2
+      stage = 0
+      if (this%segmented) stage = 2_int64*this%n
       ! what is mapped at once: the device history, or on the host ring the two columns a push holds (the error and
       ! the vector of the slot, or the new error and an older one) and the partials and weights
       if (this%host) then
-         need = 8_int64*(2_int64*this%n + this%npart + nslot + 1)
+         need = 8_int64*(2_int64*this%n + this%npart + nslot + 1 + stage)
       else
-         need = 8_int64*(int(this%n, int64)*nslot + merge(int(this%n, int64)*size, 0_int64, size >= 2) + this%npart + nslot)
+         need = 8_int64*(int(this%n, int64)*nslot + merge(int(this%n, int64)*size, 0_int64, size >= 2) + this%npart + nslot + &
+                         stage)
       end if
       if (this%host) then
          ok = device_memory_fits(this%status, "trc_rccsd_diis: the DIIS history (o "//to_string(no)//", v "//to_string(nv)// &
@@ -247,6 +295,7 @@ contains
          call pin_ring(this)
          !$acc enter data create(this%part, this%coef)
          !$acc enter data copyin(this%unit)
+         call alloc_segment_staging(this)
          call this%reset()
          return
       end if
@@ -257,6 +306,7 @@ contains
          !$acc enter data create(this%vec)
          this%overlap = 0.0_dp
       end if
+      call alloc_segment_staging(this)
       call this%reset()
    end subroutine diis_init
 
@@ -292,6 +342,17 @@ contains
          deallocate (this%vec)
       end if
       if (allocated(this%overlap)) deallocate (this%overlap)
+      if (allocated(this%se)) then
+         !$acc exit data delete(this%se)
+         deallocate (this%se)
+      end if
+      if (allocated(this%sv)) then
+         !$acc exit data delete(this%sv)
+         deallocate (this%sv)
+      end if
+      if (allocated(this%red)) deallocate (this%red)
+      this%segmented = .false.
+      this%slot_next = 1
       this%no = 0
       this%nv = 0
       this%n = 0
@@ -364,7 +425,7 @@ contains
       n1 = this%no*this%nv
       n2 = this%nfull - n1
       if (this%packed) then
-         call kernel_step_packed(this%no, this%nv, n2, this%n, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
+         call kernel_step_packed(this%no, this%nv, n2, int(this%n, int64), old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
          ! the maximum of the full step, not of the averaged and sqrt(2)-scaled half
          call kernel_chunk_max_diff(n1, n2, this%npart, old%t1, old%t2, new%t1, new%t2, this%part)
       else
@@ -384,7 +445,7 @@ contains
       if (.not. keep .or. this%size < 2) return
 
       if (this%packed) then
-         call kernel_pack_amps(this%no, this%nv, n2, this%n, new%t1, new%t2, this%vec(1, slot))
+         call kernel_pack_amps(this%no, this%nv, n2, int(this%n, int64), new%t1, new%t2, this%vec(1, slot))
       else
          call kernel_copy_amps(n1, this%n - n1, new%t1, new%t2, this%vec(1, slot))
       end if
@@ -422,7 +483,7 @@ contains
       slot = modulo(this%newest, this%size) + 1
       !$acc enter data create(this%err(:, slot), this%vec(:, slot))
       if (this%packed) then
-         call kernel_step_packed(this%no, this%nv, n2, this%n, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
+         call kernel_step_packed(this%no, this%nv, n2, int(this%n, int64), old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
          call kernel_chunk_max_diff(n1, n2, this%npart, old%t1, old%t2, new%t1, new%t2, this%part)
       else
          call kernel_step(n1, this%n - n1, old%t1, old%t2, new%t1, new%t2, this%err(1, slot))
@@ -444,7 +505,7 @@ contains
       this%step_norm2 = sqrt(ee)
       this%step_max = maxval(this%part)
       if (this%packed) then
-         call kernel_pack_amps(this%no, this%nv, n2, this%n, new%t1, new%t2, this%vec(1, slot))
+         call kernel_pack_amps(this%no, this%nv, n2, int(this%n, int64), new%t1, new%t2, this%vec(1, slot))
       else
          call kernel_copy_amps(n1, this%n - n1, new%t1, new%t2, this%vec(1, slot))
       end if
@@ -554,7 +615,7 @@ contains
                          0.0_dp, amps%t1, n1)
             if (this%packed) then
                ! the half, combined and written to (i,j,a,b) and (j,i,b,a) in one pass: no packed scratch
-               call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, this%n, this%nstored, this%vec, &
+               call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, int(this%n, int64), this%nstored, this%vec, &
                                               this%coef, amps%t2)
             else
                call la%gemm("N", "N", n2, 1, this%nstored, 1.0_dp, this%vec(n1 + 1, 1), this%n, this%coef, &
@@ -570,6 +631,164 @@ contains
       end if
       if (.not. extrapolated) call kernel_copy_amps_out(n1, this%nfull - n1, new%t1, new%t2, amps%t1, amps%t2)
    end subroutine diis_next
+
+   subroutine alloc_segment_staging(this)
+      !! The staging segments of a segmented history, mapped, and the host table of inner products (header, SEGMENTS)
+      type(trc_rccsd_diis_t), intent(inout) :: this
+
+      if (.not. this%segmented) return
+      allocate (this%se(this%n), this%sv(this%n), this%red(this%size + 1))
+      this%red = 0.0_dp
+      ! the staging is written by the scatter before anything reads it: not zeroed, the host copy is never touched
+      !$acc enter data create(this%se, this%sv)
+   end subroutine alloc_segment_staging
+
+   function diis_step_of(this, old, new) result(smax)
+      !! max |new - old| over the FULL concatenated (t1, t2), the maximum of the partials `push` measures, bitwise the
+      !! same number. For a segmented history, whose first rank holds the whole amplitudes: the others do not call it.
+      !! Needs `init` (the partials' array) and device-present amplitudes.
+      class(trc_rccsd_diis_t), intent(inout) :: this
+      type(trc_rccsd_amps_t), intent(in) :: old, new
+      real(dp) :: smax
+
+      integer :: n1
+      integer(int64) :: n2
+
+      smax = huge(1.0_dp)
+      call this%status%clear()
+      if (.not. diis_ready(this, old, new)) return
+      n1 = this%no*this%nv
+      n2 = this%nfull - n1
+      call kernel_chunk_max_diff(n1, n2, this%npart, old%t1, old%t2, new%t1, new%t2, this%part)
+      !$acc update self(this%part)
+      smax = maxval(this%part)
+   end function diis_step_of
+
+   subroutine diis_seg_partial(this, la, keep)
+      !! The rank's part of a push of the staged segments `se` (error) and `sv` (vector) into `red`: red(1) = <se, se>
+      !! and, when `keep` and the history exists, red(1 + s) = <se, err_s> for every entry held in slot s other than the
+      !! slot the push will fill. The caller sums `red` over the ranks. Nothing else changes (header, SEGMENTS).
+      class(trc_rccsd_diis_t), intent(inout) :: this
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(in) :: keep
+
+      integer :: s
+
+      call this%status%clear()
+      this%slot_next = 1
+      if (keep .and. this%size >= 2) this%slot_next = modulo(this%newest, this%size) + 1
+      this%red = 0.0_dp
+      if (.not. this%segmented) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: seg_partial on a history that is not segmented")
+         return
+      end if
+      if (this%n > 0) this%red(1) = la%dot(this%n, this%se, this%se)
+      if (.not. keep .or. this%size < 2 .or. this%n == 0) return
+      do s = 1, this%nstored
+         if (s == this%slot_next) cycle
+         if (this%host) then
+            !$acc enter data copyin(this%err(:, s))
+            this%red(1 + s) = la%dot(this%n, this%se, this%err(1, s))
+            !$acc exit data delete(this%err(:, s))
+         else
+            this%red(1 + s) = la%dot(this%n, this%se, this%err(1, s))
+         end if
+      end do
+   end subroutine diis_seg_partial
+
+   subroutine diis_seg_commit(this, keep, step_max)
+      !! The push of the staged segments, after `red` was summed over the ranks: sets `finite`, `step_norm2` (from
+      !! red(1), the whole <e, e>) and `step_max` (the caller's, already the maximum over the ranks), and, when `keep`
+      !! and the history exists, appends the segments (`se` to the error ring, `sv` to the vector ring) with the new row
+      !! of B from `red`. A step that is not finite is measured and not appended, as `push`.
+      class(trc_rccsd_diis_t), intent(inout) :: this
+      logical, intent(in) :: keep
+      real(dp), intent(in) :: step_max
+
+      integer :: slot, i, other
+      real(dp) :: ee, dot
+
+      call this%status%clear()
+      this%finite = .false.
+      this%step_max = huge(1.0_dp)
+      this%step_norm2 = huge(1.0_dp)
+      if (.not. this%segmented) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: seg_commit on a history that is not segmented")
+         return
+      end if
+      ee = this%red(1)
+      this%finite = ee <= huge(1.0_dp) .and. ee >= 0.0_dp
+      if (.not. this%finite) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: the amplitude step is not finite")
+         return
+      end if
+      this%step_norm2 = sqrt(ee)
+      this%step_max = step_max
+      if (.not. keep .or. this%size < 2) return
+      slot = this%slot_next
+      if (this%n > 0) then
+         if (this%host) then
+            ! the host ring: the staged segments come down into the slot's columns
+            !$acc update self(this%se, this%sv)
+            this%err(:, slot) = this%se
+            this%vec(:, slot) = this%sv
+         else
+            call kernel_seg_copy(this%n, this%se, this%err(1, slot))
+            call kernel_seg_copy(this%n, this%sv, this%vec(1, slot))
+         end if
+      end if
+      this%newest = slot
+      if (this%nstored < this%size) this%nstored = this%nstored + 1
+      do i = 1, this%nstored
+         other = slot_of_age(this, i)
+         dot = merge(ee, this%red(1 + other), other == slot)
+         this%overlap(slot, other) = dot
+         this%overlap(other, slot) = dot
+      end do
+   end subroutine diis_seg_commit
+
+   subroutine diis_seg_next(this, la, extrapolated)
+      !! The extrapolated segment, into `sv`: the DIIS combination of the history when it holds two entries or more
+      !! and its system is solvable, else `sv` stays the staged new segment. A breakdown restarts the history, as
+      !! `next`; every rank solves the same B and reaches the same weights and the same restart.
+      class(trc_rccsd_diis_t), intent(inout) :: this
+      type(trc_linalg_t), intent(in) :: la
+      logical, intent(out) :: extrapolated
+
+      real(dp), allocatable :: weights(:)
+      integer :: i
+      logical :: ok
+
+      extrapolated = .false.
+      if (.not. this%segmented) then
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: seg_next on a history that is not segmented")
+         return
+      end if
+      if (this%nstored < 2) return
+      allocate (weights(this%nstored))
+      call solve_weights(this, weights, ok)
+      if (.not. ok) then
+         this%restarts = this%restarts + 1
+         call this%reset()
+         call this%status%set(ERROR_VALIDATION, "trc_rccsd_diis: the DIIS system is singular or not finite; "// &
+                              "history restarted")
+         return
+      end if
+      this%coef = 0.0_dp
+      do i = 1, this%nstored
+         this%coef(slot_of_age(this, i)) = weights(i)
+      end do
+      extrapolated = .true.
+      if (this%n == 0) return
+      if (this%host) then
+         call pic_gemv(this%vec(:, 1:this%nstored), this%coef(1:this%nstored), this%comb, alpha=1.0_dp, beta=0.0_dp)
+         this%sv = this%comb
+         !$acc update device(this%sv)
+      else
+         !$acc update device(this%coef)
+         call kernel_combine_seg(this%n, this%nstored, this%vec, this%coef, this%sv)
+      end if
+   end subroutine diis_seg_next
 
    subroutine next_host(this, la, amps)
       !! The extrapolation with the history on the host: comb = vec(:, 1:nstored) coef, one host GEMV over the
@@ -589,7 +808,7 @@ contains
       !$acc enter data copyin(this%comb)
       call la%gemm("N", "N", n1, 1, 1, 1.0_dp, this%comb, this%n, this%unit, 1, 0.0_dp, amps%t1, n1)
       if (this%packed) then
-         call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, this%n, 1, this%comb, this%unit, amps%t2)
+         call kernel_extrapolate_unpack(this%no, this%nv, this%nfull - n1, int(this%n, int64), 1, this%comb, this%unit, amps%t2)
       else
          call la%gemm("N", "N", n2, 1, 1, 1.0_dp, this%comb(n1 + 1), this%n, this%unit, 1, 0.0_dp, amps%t2, n2)
       end if
@@ -727,8 +946,8 @@ contains
 
    subroutine kernel_step_packed(no, nv, n2, nstore, old1, old2, new1, new2, e)
       !! e = (new1 - old1, the packed half of the symmetrised t2 step scaled by sqrt(2) off the diagonal)
-      integer, intent(in) :: no, nv, nstore
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: old1(no*nv), old2(n2), new1(no*nv), new2(n2)
       real(dp), intent(out) :: e(nstore)
       integer :: t
@@ -745,10 +964,119 @@ contains
       end do
    end subroutine kernel_step_packed
 
+   pure function rccsd_diis_packed_len(no, nv) result(n)
+      !! The length of the packed vector, o v + o v (o v + 1)/2, in 64 bits: o v (o v + 1) overflows 32 bits at
+      !! o v > 46340, and the production class (o 24, v 2300) has o v = 55200
+      integer, intent(in) :: no, nv
+      integer(int64) :: n
+      integer(int64) :: nov
+
+      nov = int(no, int64)*nv
+      n = nov + nov*(nov + 1)/2
+   end function rccsd_diis_packed_len
+
+   subroutine kernel_seg_copy(n, a, b)
+      !! b = a over a segment
+      integer, intent(in) :: n
+      real(dp), intent(in) :: a(n)
+      real(dp), intent(out) :: b(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         b(t) = a(t)
+      end do
+   end subroutine kernel_seg_copy
+
+   subroutine kernel_combine_seg(n, nuse, vec, coef, out)
+      !! out(t) = sum_m coef(m) vec(t, m), m = 1 .. nuse in ascending order (the t2 order of the extrapolation)
+      integer, intent(in) :: n, nuse
+      real(dp), intent(in) :: vec(n, nuse), coef(nuse)
+      real(dp), intent(out) :: out(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         out(t) = combine_item(int(TRC_DC_INDEX(t), int64), int(n, int64), nuse, vec, coef)
+      end do
+   end subroutine kernel_combine_seg
+
+   subroutine kernel_copy_t1(n, v, t1)
+      !! t1 = the first n elements of v
+      integer, intent(in) :: n
+      real(dp), intent(in) :: v(n)
+      real(dp), intent(out) :: t1(n)
+      integer :: t
+
+      do concurrent(t=1:n)
+         t1(t) = v(t)
+      end do
+   end subroutine kernel_copy_t1
+
+   subroutine rccsd_diis_pack(no, nv, a1, a2, v)
+      !! The packed history vector of the amplitudes (a1, a2) as `push` stores it: a1, then the lower triangle of the
+      !! pair-averaged t2. For the layout's DIIS segments to be tested against the real packing, and for the first rank
+      !! of a distributed history to pack the vector it scatters. A kernel: on a device build the arrays must be
+      !! device-present. The sizes and the indices are 64-bit (o v o v overflows 32 bits at o v > 46340, and the packed
+      !! vector passes 2^31-1 elements at o v = 65536): no limit on the length.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: a1(no*nv), a2(int(no, int64)*no*nv*nv)
+      real(dp), intent(out) :: v(rccsd_diis_packed_len(no, nv))
+
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      call kernel_pack_amps(no, nv, nov*nov, np, a1, a2, v)
+   end subroutine rccsd_diis_pack
+
+   subroutine rccsd_diis_pack_err(no, nv, old1, old2, new1, new2, e)
+      !! The packed ERROR vector of the step new - old as `push` stores it: new1 - old1, then the lower triangle of the
+      !! pair-averaged t2 step, times sqrt(2) off the diagonal. 64-bit sizes as `rccsd_diis_pack`; a kernel.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: old1(no*nv), new1(no*nv)
+      real(dp), intent(in) :: old2(int(no, int64)*no*nv*nv), new2(int(no, int64)*no*nv*nv)
+      real(dp), intent(out) :: e(rccsd_diis_packed_len(no, nv))
+
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      call kernel_step_packed(no, nv, nov*nov, np, old1, old2, new1, new2, e)
+   end subroutine rccsd_diis_pack_err
+
+   subroutine rccsd_diis_unpack(no, nv, v, unit, t1, t2)
+      !! The amplitudes of a packed history vector `v`, as `next` writes them: t1 = the first o v elements and
+      !! t2(i,j,a,b) = t2(j,i,b,a) = the packed element of the pair, exactly (one vector of weight 1, which is how the
+      !! host history's extrapolation is written out). `unit` is one element holding 1.0, device-present on a device
+      !! build (the history's `unit` of a host ring, or any mapped scalar of that value). A kernel; 64-bit sizes as
+      !! `rccsd_diis_pack`.
+      integer, intent(in) :: no, nv
+      real(dp), intent(in) :: v(rccsd_diis_packed_len(no, nv))
+      real(dp), intent(in) :: unit(1)
+      real(dp), intent(out) :: t1(no*nv)
+      real(dp), intent(inout) :: t2(int(no, int64)*no*nv*nv)
+
+      integer(int64) :: nov, np
+
+      nov = int(no, int64)*nv
+      np = rccsd_diis_packed_len(no, nv)
+      call kernel_copy_t1(no*nv, v, t1)
+      call kernel_extrapolate_unpack(no, nv, nov*nov, np, 1, v, unit, t2)
+   end subroutine rccsd_diis_unpack
+
+   pure subroutine rccsd_diis_pair_position(s, no, nv, k, r)
+      !! The pack's own decoding of position s of t2(i,j,a,b), in 64 bits (o^2 v^2 passes 2^31-1): k, the position of the pair
+      !! in the packed lower half (0 for p < q), r, the position of the partner t2(j,i,b,a). For the index checks
+      integer(int64), intent(in) :: s
+      integer, intent(in) :: no, nv
+      integer(int64), intent(out) :: k, r
+
+      call pair_indices(s, no, nv, k, r)
+   end subroutine rccsd_diis_pair_position
+
    subroutine kernel_pack_amps(no, nv, n2, nstore, a1, a2, v)
       !! v = (a1, the packed half of (a2(i,j,a,b) + a2(j,i,b,a))/2)
-      integer, intent(in) :: no, nv, nstore
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: a1(no*nv), a2(n2)
       real(dp), intent(out) :: v(nstore)
       integer :: t
@@ -765,8 +1093,8 @@ contains
 
    subroutine kernel_extrapolate_unpack(no, nv, n2, nstore, nuse, vec, coef, t2)
       !! t2(i,j,a,b) = t2(j,i,b,a) = sum_m coef(m) vec(o v + k, m), m = 1 .. nuse, k the packed position of the pair
-      integer, intent(in) :: no, nv, nstore, nuse
-      integer(int64), intent(in) :: n2
+      integer, intent(in) :: no, nv, nuse
+      integer(int64), intent(in) :: nstore, n2
       real(dp), intent(in) :: vec(nstore, nuse), coef(nuse)
       real(dp), intent(inout) :: t2(n2)
       integer(int64) :: s, k, r
@@ -894,8 +1222,8 @@ contains
    pure function combine_item(row, nstore, nuse, vec, coef) result(v)
       !! sum_m coef(m) vec(row, m), m = 1 .. nuse in ascending order
       !$acc routine seq
-      integer(int64), intent(in) :: row
-      integer, intent(in) :: nstore, nuse
+      integer(int64), intent(in) :: row, nstore
+      integer, intent(in) :: nuse
       real(dp), intent(in) :: vec(nstore, nuse), coef(nuse)
       real(dp) :: v
       integer :: m

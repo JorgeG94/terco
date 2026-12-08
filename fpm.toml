@@ -64,7 +64,8 @@ pic-blas = { git = "https://github.com/JorgeG94/pic-blas", tag = "v0.3.1" }
 # pic-mpi's own manifest compiles every backend, and two of them need
 # mpi_f08, so under fpm this dependency needs an MPI for the compiler in
 # use: `fpm build --compiler mpifort`. The CMake build has a serial backend.
-pic-mpi = { git = "https://github.com/JorgeG94/pic-mpi", tag = "v0.6.8" }
+# v0.7.0 has win_allocate_shared (the node-shared windows of the RI-CCSD (vv|P) and amplitude stores).
+pic-mpi = { git = "https://github.com/JorgeG94/pic-mpi", tag = "v0.7.0" }
 json-fortran = { git = "https://github.com/jacobwilliams/json-fortran", tag = "9.3.1" }
 # The CLI's TOML input files, at the commit cmake/modules/Findtoml-f.cmake pins.
 toml-f = { git = "https://github.com/JorgeG94/toml-f", rev = "e0bc8c69985adcae9b61af45b8dd18ceea54ef2c" }

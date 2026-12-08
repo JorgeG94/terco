@@ -714,7 +714,7 @@ contains
             do kb = 1, jb
                call la%sync()
                call clock%start()
-               call rccsd_triples_ijk_pin_block(ints, amps, rs%ts, la, ib, jb, kb, cached)
+               call rccsd_triples_ijk_pin_block(ints, amps, rs%ts, la, [ib, jb, kb], cached)
                if (.not. cached) then
                   call status%set(ERROR_VALIDATION, "trc_rccsd_triples_reverse: the slice cache cannot hold the slices of a "// &
                                   "block triple ("//to_string(rs%ts%nslot)//" slots, blocks of "//to_string(rs%ts%nblock)//")")

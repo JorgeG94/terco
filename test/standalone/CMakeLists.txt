@@ -95,7 +95,8 @@ if(TERCO_ENABLE_MPI)
     add_test(NAME terco/rccsd_mpi_np${np}
              COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_mpi>)
     set_tests_properties(terco/rccsd_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                                                           TIMEOUT 900)
+                                                           TIMEOUT 900
+                                                           ENVIRONMENT "TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=auto")
   endforeach()
   if(TERCO_ENABLE_GPU)
     # the transfers through the host (trc_mpi_device: TERCO_MPI_DEVICE=0); the default run uses MPI device buffers
@@ -105,10 +106,93 @@ if(TERCO_ENABLE_MPI)
     set_tests_properties(terco/rccsd_mpi_np2_hostbuf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
                                                                TIMEOUT 900 ENVIRONMENT "TERCO_MPI_DEVICE=0")
   endif()
-  add_test(NAME terco/rccsd_mpi_fail_np2
-           COMMAND ${_mpiexec} ${_npflag} 2 $<TARGET_FILE:rccsd_mpi> fail)
-  set_tests_properties(terco/rccsd_mpi_fail_np2 PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                                                           TIMEOUT 600)
+  # the failure paths: a rank left in a collective call hangs, so the timeout is short (a run takes about 5 s)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_fail_nps 2)
+  else()
+    set(_rccsd_fail_nps 2 3 4)
+  endif()
+  foreach(np ${_rccsd_fail_nps})
+    add_test(NAME terco/rccsd_mpi_fail_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_mpi> fail)
+    set_tests_properties(terco/rccsd_mpi_fail_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                TIMEOUT 120
+                                                                ENVIRONMENT "TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=auto")
+  endforeach()
+endif()
+
+# The exchanges of the distributed RI-CCSD layout (src/post_hf/ccsd/trc_rccsd_exch.F90): ring pass, slab transpose, packed
+# reduce-scatter and allgather, each bitwise against a reference every rank rebuilds from per-rank data (the program's own
+# header). Built everywhere, registered with MPI on the rank counts rccsd_mpi uses: the exchanges are rank-count generic and
+# make no use of a GPU beyond the buffers they are given.
+add_executable(rccsd_exch_mpi rccsd_exch_mpi.F90)
+target_compile_definitions(rccsd_exch_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_exch_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_exch_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_exch_nps 1 2)
+  else()
+    set(_rccsd_exch_nps 1 2 3 4)
+  endif()
+  foreach(np ${_rccsd_exch_nps})
+    add_test(NAME terco/rccsd_exch_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_exch_mpi>)
+    set_tests_properties(terco/rccsd_exch_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                TIMEOUT 120)
+  endforeach()
+  if(TERCO_ENABLE_GPU)
+    # the exchange through the host (TERCO_MPI_DEVICE=0), as rccsd_mpi's hostbuf variant; the default run follows the
+    # build's choice of MPI device buffers, and a GPU build never forces the direct path
+    add_test(NAME terco/rccsd_exch_mpi_np2_hostbuf
+             COMMAND ${_mpiexec} ${_npflag} 2 $<TARGET_FILE:rccsd_exch_mpi>)
+    set_tests_properties(terco/rccsd_exch_mpi_np2_hostbuf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                    TIMEOUT 120 ENVIRONMENT "TERCO_MPI_DEVICE=0")
+  endif()
+endif()
+
+# The node-shared store of the RI-CCSD (vv|P) (src/post_hf/ccsd/trc_rccsd_vvstore.F90): ranks write disjoint columns and rows of
+# one MPI shared-memory window and every rank reads every element back bit for bit (the program's own header). It touches no
+# device, so a GPU build runs it on 1 to 4 ranks too; without MPI it is one rank through pic-mpi's serial backend.
+add_executable(rccsd_vvstore_mpi rccsd_vvstore_mpi.F90)
+target_compile_definitions(rccsd_vvstore_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_vvstore_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_vvstore_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  foreach(np 1 2 3 4)
+    add_test(NAME terco/rccsd_vvstore_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_vvstore_mpi>)
+    set_tests_properties(terco/rccsd_vvstore_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                   TIMEOUT 120)
+  endforeach()
+else()
+  add_test(NAME terco/rccsd_vvstore_mpi COMMAND rccsd_vvstore_mpi)
+  set_tests_properties(terco/rccsd_vvstore_mpi PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR} TIMEOUT 120)
+endif()
+
+# The node-shared store of the converged RI-CCSD amplitudes (src/post_hf/ccsd/trc_rccsd_t2store.F90): fake nodes made of
+# ranks of one real node, both fills (from the whole t2 and from slabs, exchanged between nodes) against a reference t2
+# bit for bit on every rank, the guard, the agreed refusals (the program's own header). TERCO_T2STORE_BENCH=1 adds the
+# window-to-device timing. A GPU build registers np 1 and 2 (one rank per device), a host build np 1 to 4.
+add_executable(rccsd_t2store_mpi rccsd_t2store_mpi.F90)
+target_compile_definitions(rccsd_t2store_mpi PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(rccsd_t2store_mpi PRIVATE ${main_lib})
+target_include_directories(rccsd_t2store_mpi PRIVATE ${CMAKE_BINARY_DIR}/modules)
+if(TERCO_ENABLE_MPI)
+  if(TERCO_ENABLE_GPU)
+    set(_rccsd_t2store_nps 1 2)
+  else()
+    set(_rccsd_t2store_nps 1 2 3 4)
+  endif()
+  foreach(np ${_rccsd_t2store_nps})
+    add_test(NAME terco/rccsd_t2store_mpi_np${np}
+             COMMAND ${_mpiexec} ${_npflag} ${np} $<TARGET_FILE:rccsd_t2store_mpi>)
+    set_tests_properties(terco/rccsd_t2store_mpi_np${np} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
+                                                                   TIMEOUT 120)
+  endforeach()
+else()
+  add_test(NAME terco/rccsd_t2store_mpi COMMAND rccsd_t2store_mpi)
+  set_tests_properties(terco/rccsd_t2store_mpi PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR} TIMEOUT 120)
 endif()
 
 # The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
@@ -176,12 +260,19 @@ target_link_libraries(time_grad_pairs PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_cpks_batched time_cpks_batched.F90)
 target_compile_definitions(time_cpks_batched PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_cpks_batched PRIVATE ${main_lib} terco_test_basis)
+# The GEMM rates and the energy kernel of the vblock (T) on synthetic data (time_vblock_gemm.F90's own header): a tool for a
+# GPU build, read from its environment (VBLOCK_O, VBLOCK_V, VBLOCK_NAUX, VBLOCK_M, VBLOCK_BO, VBLOCK_REPEATS, VBLOCK_SQUARE).
+# Built, NOT registered with ctest. It needs no basis set: all its data are synthetic.
+add_executable(time_vblock_gemm time_vblock_gemm.F90)
+target_compile_definitions(time_vblock_gemm PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(time_vblock_gemm PRIVATE ${main_lib})
+
 # The (T) response against the (T) energy, same plan (time_rccsd_triples_reverse.F90's own header): a tool, not a test.
 add_executable(time_rccsd_triples_reverse time_rccsd_triples_reverse.F90)
 target_compile_definitions(time_rccsd_triples_reverse PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_rccsd_triples_reverse PRIVATE ${main_lib})
 target_include_directories(time_rccsd_triples_reverse PRIVATE ${CMAKE_BINARY_DIR}/modules)
-foreach(b time_tddft_grad time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
+foreach(b time_tddft_grad time_cpks_batched time_vblock_gemm time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
   target_include_directories(${b} PRIVATE ${CMAKE_BINARY_DIR}/modules)
 endforeach()
 
