@@ -5749,10 +5749,9 @@ def gen_ccsd_t_response():
         d_t = ccsd_t_rdm_slow._gamma1_intermediates(mycc, t1, t2, zero1, zero2, eris, for_grad=True)
         d_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
         doo, dvv = d_t[0] - d_0[0], d_t[3] - d_0[3]
-        g1_0 = ccsd_rdm._gamma1_intermediates(mycc, t1, t2, zero1, zero2)
         g2_t = ccsd_t_rdm_slow._gamma2_intermediates(mycc, t1, t2, zero1, zero2, eris)
         g2_0 = ccsd_rdm._gamma2_intermediates(mycc, t1, t2, zero1, zero2)
-        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, g1_0, g2, with_dm1=False, with_frozen=False))
+        big = lambda g2: symmetrise(ccsd_rdm._make_rdm2(mycc, d_0, g2, with_dm1=False, with_frozen=False))
         g3 = np.einsum("pqrs,rsP->pqP", big(g2_t) - big(g2_0), b, optimize=True)
         flat = lambda a, n1, n2: np.asarray(a).reshape(n1, n2, order="F")
         w = RefWriter(f"ccsd_t_response_{name}.ref")
