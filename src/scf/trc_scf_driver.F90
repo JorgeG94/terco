@@ -511,6 +511,10 @@ contains
       call scf_driver_result_fill(scf_context, scf_config, scf_options, scf_state, scf_result, loop)
       call scf_driver_report(scf_context, scf_config, loop%timers, loop%energies, scf_result, pair_eri_cache%eri, &
                              scf_dfjk, comm)
+      ! K's block buffer and factor workspace (up to 4 GiB) only serve the next build; RI-MP2, the gradients and
+      ! the response that follow size their blocks against the memory without them. The early returns above come
+      ! before the first build, which is what allocates them, so this is the one place they are given back.
+      if (scf_config%df) call scf_dfjk%release_k_work()
       call scf_context%release()
 
    end subroutine trc_scf_run

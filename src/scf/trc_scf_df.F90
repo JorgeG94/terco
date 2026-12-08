@@ -169,6 +169,7 @@ module trc_scf_df
       procedure :: dims => df_jk_dims
       procedure :: is_ready => df_jk_is_ready
       procedure :: k_block => df_jk_k_block
+      procedure :: release_k_work => df_jk_release_k_work
    end type df_jk_t
 
 contains
@@ -178,9 +179,8 @@ contains
       !! `b` the orbital basis, `aux` the fitting basis (def2-universal-jkfit by
       !! default, see the CLI/C API), `pl` the orbital pair list, `lp` the
       !! linear-algebra handles (cuBLAS/cuSOLVER under OpenACC). `nocc_hint`
-      !! sizes the density-factor workspace up front (the expected occupied
-      !! count; `build` grows it if a density ever needs more factors than
-      !! that, so a wrong guess costs a reallocation, not a wrong answer).
+      !! (the expected occupied count) is accepted so callers need not change but sizes nothing: the K workspace
+      !! is allocated by the first `build`, from that density's rank (see `grow_yz`).
       !! `aux_block` is the (mu nu|P) build's own block size, in auxiliary
       !! functions; independent of `qb`, the per-ITERATION K block size, which
       !! is chosen from the byte budget and the device's free memory (see `choose_qb`).
@@ -201,7 +201,7 @@ contains
 
       type(trc_basis_t) :: aux_subset
       real(dp), allocatable :: jmc(:, :), tens(:, :, :), tsph(:, :, :)
-      integer :: n, naux, naux_c, npack, ablk, omax0
+      integer :: n, naux, naux_c, npack, ablk
       integer :: s0, s1, ish, p0, p0s, np, nps, mu, nu, q
       type(timer_type) :: tc
 
@@ -377,12 +377,10 @@ contains
       allocate (this%dpk(npack), this%jpk(npack), this%gq(naux))
       allocate (this%dsc(n, n), this%evals(n))
       allocate (this%kpos(n, n), this%kneg(n, n))
-      omax0 = max(n/4, 1)
-      if (present(nocc_hint)) omax0 = max(nocc_hint, 1)
       !$acc enter data create(this%dpk, this%jpk, this%gq, this%dsc, this%evals, this%kpos, this%kneg)
-      call dbg_mem("after fixed scratch")
-      call grow_yz(this, omax0)
-      call dbg_mem("after bblk + ypos/yneg/zpos/zneg (qb="//itoa_dbg(this%qb)//", omax0="//itoa_dbg(omax0)//")")
+      ! The K workspace (bblk, Y, Z) is allocated by the first `build` that needs it, from that density's rank, and
+      ! given back by `release_k_work`; setup holds none of it.
+      call dbg_mem("after fixed scratch (setup done)")
 
       this%ready = .true.
    end subroutine df_jk_setup
@@ -461,7 +459,8 @@ contains
          if (this%evals(k) < -eval_cut) nneg = nneg + 1
       end do
       call dbg_rank(npos, nneg)
-      if (max(npos, nneg) > this%omax) call grow_yz(this, max(npos, nneg))
+      ! The first build, or the first after `release_k_work`, allocates the workspace from this density's rank.
+      if (max(npos, nneg) > this%omax .or. .not. allocated(this%ypos)) call grow_yz(this, max(npos, nneg, 1))
       do concurrent(i=1:n, k=1:npos)
          this%ypos(i, k) = this%dsc(i, n - npos + k)*sqrt(this%evals(n - npos + k))
       end do
@@ -621,6 +620,25 @@ contains
       this%ready = .false.
       this%omax = 0
    end subroutine df_jk_release
+
+   subroutine df_jk_release_k_work(this)
+      !! Give back K's work arrays: the unpacked block `bblk`, the density factors and the half-transform buffers
+      !! (up to 4 GiB, the `choose_qb` budget; 3.8 GiB at 960 basis functions with omax 640, qb 235).
+      !! Only `bpk`, `chol` and the small J and factor arrays stay.
+      !! The next `build` allocates them again from its density's rank, so the numbers are unchanged. Called when
+      !! the SCF is done, so what follows (RI-MP2, the gradients, TDDFT) sizes its blocks against the memory
+      !! without them. A no-op when nothing is allocated.
+      class(df_jk_t), intent(inout) :: this
+      if (allocated(this%bblk)) then
+         !$acc exit data delete(this%bblk)
+         deallocate (this%bblk)
+      end if
+      if (allocated(this%ypos)) then
+         !$acc exit data delete(this%ypos, this%yneg, this%zpos, this%zneg)
+         deallocate (this%ypos, this%yneg, this%zpos, this%zneg)
+      end if
+      this%omax = 0
+   end subroutine df_jk_release_k_work
 
    subroutine df_jk_step_times(this, names, t)
       !! The setup/per-iteration table: time, GFLOP(/s) or GB/s per step, and
