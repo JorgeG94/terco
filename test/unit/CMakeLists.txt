@@ -256,6 +256,9 @@ target_link_libraries(sad_sphavg PRIVATE test-drive::test-drive)
 # three-centre Coulomb integrals, and the multipoles, all against libfint.
 terco_add_check(check_api check_api.F90)
 target_link_libraries(check_api PRIVATE test-drive::test-drive)
+# The density-fitted K in blocks of auxiliary functions against one block (src/scf/trc_scf_df.F90).
+terco_add_check(check_df_k_blocks check_df_k_blocks.F90 NEEDS_BASIS)
+target_link_libraries(check_df_k_blocks PRIVATE test-drive::test-drive)
 # The one-electron kernels on their own, block by block, against libfint.
 #
 # There is deliberately no separate density-fitting check here: `check_df.F90`
