@@ -63,6 +63,15 @@ set_target_properties(terco_pyscf_ref_io PROPERTIES Fortran_MODULE_DIRECTORY
                                                      ${CMAKE_BINARY_DIR}/modules)
 
 #
+# Helpers that keep the checks standard Fortran, linked into every check: the
+# symmetry checks' random densities (test_lcg.F90 says what it replaces and why).
+#
+add_library(terco_test_util STATIC test_lcg.F90)
+target_link_libraries(terco_test_util PUBLIC ${main_lib})
+set_target_properties(terco_test_util PROPERTIES Fortran_MODULE_DIRECTORY
+                                                 ${CMAKE_BINARY_DIR}/modules)
+
+#
 # What the RI-CCSD(T) checks share: molecules, tight SCF, MO dipole probes.
 #
 add_library(terco_rccsd_test_support STATIC rccsd_test_support.F90)
@@ -107,7 +116,7 @@ function(terco_add_check name source)
     add_executable(${name} ${TERCO_TEST_SOURCE_DIR}/${source})
   endif()
   target_compile_definitions(${name} PRIVATE ${TERCO_TEST_DEFS})
-  target_link_libraries(${name} PRIVATE ${main_lib})
+  target_link_libraries(${name} PRIVATE ${main_lib} terco_test_util)
   if(ARG_NEEDS_BASIS)
     target_link_libraries(${name} PRIVATE terco_test_basis)
   endif()

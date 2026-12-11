@@ -24,6 +24,7 @@ module check_sym_parity_suite
    !! NO INTERNAL PROCEDURES: the helpers are module procedures.
    !!
    use pic_types, only: dp, int64
+   use test_lcg, only: lcg_seed, lcg_next
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_bind_device
@@ -179,10 +180,10 @@ contains
       integer(int64) :: st
       integer :: i, j, n
       n = ctx%ns
-      st = int(seed, int64)*2654435761_int64 + 12345_int64
+      st = lcg_seed(seed)
       do j = 1, n
          do i = 1, j
-            st = mod(st*6364136223846793005_int64 + 1442695040888963407_int64, 2_int64**62)
+            st = lcg_next(st)
             ds(i, j) = scale*(real(mod(st/1024_int64, 20001_int64), dp)/10000.0_dp - 1.0_dp)
             ds(j, i) = ds(i, j)
          end do
