@@ -75,7 +75,6 @@ module check_sym_grad_suite
    !! NO INTERNAL PROCEDURES: the helpers are module procedures.
    !!
    use pic_types, only: dp, int64
-   use test_lcg, only: lcg_seed, lcg_next
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_bind_device
@@ -294,10 +293,12 @@ contains
       integer(int64) :: st
       integer :: i, j, n
       n = ctx%ns
-      st = lcg_seed(seed)
+      ! MINSTD (Park and Miller): 48271*(2**31 - 1) < 2**47, so no int64 operation
+      ! overflows; the state stays in [1, 2**31 - 2].
+      st = 1_int64 + mod(int(seed, int64)*2654435761_int64 + 12345_int64, 2147483646_int64)
       do j = 1, n
          do i = 1, j
-            st = lcg_next(st)
+            st = mod(48271_int64*st, 2147483647_int64)
             ds(i, j) = scale*(real(mod(st/1024_int64, 20001_int64), dp)/10000.0_dp - 1.0_dp)
             ds(j, i) = ds(i, j)
          end do
