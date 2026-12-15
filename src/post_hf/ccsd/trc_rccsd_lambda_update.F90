@@ -51,9 +51,10 @@
 ! l1 term of l2), scr%u (naux). Two o^2 v^2 arrays are not held: scr%lq (read only by the build of the
 ! one-particle intermediates) is freed once they are built, and the ladder's taut (a per-call scratch) is
 ! freed at `init` and lent w3 for each call of `step`. `init` allocates the work arrays before the ladder's
-! scratch (a ladder sized from the free memory takes what is left, less the bt it is told to reserve) and the
-! ladder's v^2 naux factor bt, which the assembled and direct plans would otherwise allocate at the first step,
-! so that a refusal for either is `init`'s. `step` allocates nothing. Every contraction above o^2 v^2 is a GEMM; o^3 v^3
+! scratch (a ladder sized from the free memory takes what is left) and then the ladder's v^2 naux factor bt, which
+! no ladder plan holds: the plan is made for the free memory less bt (`options%bt_held`, so that a half plan that is
+! untiled has no tile of its own and reads bt in place), and a refusal for either is `init`'s. `step` allocates
+! nothing. Every contraction above o^2 v^2 is a GEMM; o^3 v^3
 ! flops come from the ladder's correction-free path, the woooo term, the two rings and N, A.
 !
 ! RESIDENCY. As in trc_rccsd_update: the arrays exist on host and device, the kernels read and write the device
@@ -182,13 +183,11 @@ contains
       if (this%status%has_error()) return
       ! rccsd_ladder_transposed never runs the dressing, whose packs the plan allocates all the same
       if (opts%ladder%virtual_batch == 0) opts%ladder%virtual_batch = 1
-      ! AUTO takes up to half of the free memory for its work arrays: bt (v^2 naux), allocated below, is left out of it
-      opts%ladder%reserve_bytes = opts%ladder%reserve_bytes + 8_int64*ints%nv*ints%nv*ints%naux
+      opts%ladder%bt_held = .true.
       call this%ls%init(ints, opts%ladder)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
-      ! bt exists before the caller sizes anything else from the free memory (the assembled and direct plans
-      ! would allocate it at the first step)
+      ! bt exists before the caller sizes anything else from the free memory (no plan holds it)
       call rccsd_ladder_reserve_bt(ints, this%ls)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return

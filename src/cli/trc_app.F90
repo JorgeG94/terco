@@ -388,15 +388,25 @@ contains
       end if
    end function app_help_for_topic
 
-   subroutine app_set_log_level(name, ok)
+   subroutine app_set_log_level(name, ok, follower)
       !! Apply `--logger <name>` to the global logger. Names are pic_logger's
       !! own levels, quietest first: knowledge, error, warning, performance,
       !! info, large_info, verbose, debug.
+      !! `follower` (a rank other than the first of a multi-rank run): large_info and verbose become info there, so a
+      !! line every rank logs (each rank's device-memory requests) is not printed once per rank; debug keeps every rank's.
+      !! At verbose on 16 ranks those requests were 483 of the 681 lines of an RI-CCSD log (uracil dimer, aug-cc-pVQZ).
       character(len=*), intent(in) :: name
       logical, intent(out) :: ok
+      logical, intent(in), optional :: follower
+
+      character(len=:), allocatable :: level
 
       ok = .true.
-      select case (to_lower_alloc_app(trim(adjustl(name))))
+      level = to_lower_alloc_app(trim(adjustl(name)))
+      if (present(follower)) then
+         if (follower .and. (level == "verbose" .or. level == "large_info")) level = "info"
+      end if
+      select case (level)
       case ("knowledge")
       call global_logger%configure(knowledge_level)
       case ("error")

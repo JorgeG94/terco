@@ -310,6 +310,8 @@ contains
       type(trc_rccsd_lambda_solve_options_t) :: opts
       type(trc_rccsd_state_t) :: empty
       real(dp) :: kept
+      real(dp), allocatable :: vv_hold(:, :)
+      logical :: mapped
 
       if (.not. supported()) return
       call ensure_fixture(DIIS_CASE, error)
@@ -351,6 +353,19 @@ contains
          ! room for the amplitude sets, not for what the update builds
          opts%device_free_cap = 60000_int64
          call refused(error, cc, opts, "GB are free")
+         if (allocated(error)) return
+         ! (vv|P) off the device after the CCSD (a streamed solve whose post-solve map failed), or in a node's window and no
+         ! private array at all: each refused by its own message before any device read of it
+         opts = trc_rccsd_lambda_solve_options_t()
+         call cc%ints%unmap_vv()
+         call refused(error, cc, opts, "(vv|P) is not on the device")
+         call cc%ints%map_vv(mapped)
+         if (allocated(error)) return
+         call check(error, mapped .and. cc%ints%vv_mapped, "(vv|P) is on the device again")
+         if (allocated(error)) return
+         call move_alloc(cc%ints%b_vv, vv_hold)
+         call refused(error, cc, opts, "(vv|P) is in a node's shared window")
+         call move_alloc(vv_hold, cc%ints%b_vv)
          if (allocated(error)) return
          ! and the same state still solves
          opts = trc_rccsd_lambda_solve_options_t()

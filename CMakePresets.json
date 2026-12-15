@@ -26,13 +26,13 @@
       "name": "perlmutter-mpi",
       "inherits": "perlmutter",
       "displayName": "Perlmutter MPI (Cray MPICH, static libterco)",
-      "description": "Multi-rank runs. Cray MPICH needs pic-mpi's legacy `mpi` backend, and libterco must be STATIC: in libterco.so nvfortran binds MPI_IN_PLACE's common block (mpifcmb5_) locally, libmpifort sees the executable's copy, and every in-place allreduce segfaults (and nvfortran's handler spins on it). Run with MPICH_GPU_SUPPORT_ENABLED=0 and srun -u.",
+      "description": "Multi-rank runs. Cray MPICH needs pic-mpi's legacy `mpi` backend, and libterco must be STATIC: in libterco.so nvfortran binds MPI_IN_PLACE's common block (mpifcmb5_) locally, libmpifort sees the executable's copy, and every in-place allreduce segfaults (and nvfortran's handler spins on it). PIC_MPICH_PERLMUTTER stays OFF: ON compiles pic-mpi's shared-window wrappers out, which the RI-CCSD stores need, and Cray MPICH 9.1 runs them. Run with MPICH_GPU_SUPPORT_ENABLED=0 and srun -u.",
       "binaryDir": "${sourceDir}/build-mpi",
       "cacheVariables": {
         "TERCO_ENABLE_MPI": "ON",
         "TERCO_BUILD_SHARED": "OFF",
         "PIC_USE_LEGACY_MPI": "ON",
-        "PIC_MPICH_PERLMUTTER": "ON"
+        "PIC_MPICH_PERLMUTTER": "OFF"
       }
     },
     {

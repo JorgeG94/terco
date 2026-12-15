@@ -102,10 +102,10 @@ def run_group(cmd, env, timeout):
     return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
-def run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, *args, timeout=300):
+def run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, *args, timeout=300, extra_env=None):
     cmd = [mpiexec, npflag, str(np), terco_cli, xyz, "-b", os.path.join(basis_dir, "cc-pvdz.json"),
            "--aux", os.path.join(basis_dir, "cc-pvdz-rifit.json"), *CC_ARGS, *args]
-    env = {**os.environ, "TERCO_BASIS_PATH": basis_dir}
+    env = {**os.environ, "TERCO_BASIS_PATH": basis_dir, **(extra_env or {})}
     return run_group(cmd, env, timeout)
 
 
@@ -238,6 +238,24 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             if np > 1 and "amplitudes to ranks" not in p.stdout:
                 print(f"cli_mpi_check: RI-CCSD(T) np{np}: the step table has no transfer rows")
                 ok = False
+    # Above four ranks the (T)'s per-rank lines go to the verbose log and a least / mean / greatest table is printed instead
+    # (a line per rank is 128 lines on a large job). Five ranks, the first count above that: the default log has the table and
+    # no "rank N:" line of the (T); --logger verbose has the five lines (rank 0 prints them) and still the table.
+    for level, lines in (("default", 0), ("verbose", 5)):
+        extra = ["--logger", "verbose"] if level == "verbose" else []
+        p = run_cc(mpiexec, npflag, 5, terco_cli, xyz, basis_dir, "--riccsd-t", *extra)
+        got = len(re.findall(r"^\s+rank \d+: \d+ \w+, .* s, [0-9.]+ [kMGTPE]?FLOP at", p.stdout, re.M))
+        table = re.search(r"rccsd \(T\): over the 5 ranks\s+least\s+mean\s+greatest", p.stdout) is not None
+        rows = all(re.search(r"rccsd \(T\):\s+" + re.escape(name) + r"\s+[0-9.]+\s+[0-9.]+\s+[0-9.]+", p.stdout)
+                   for name in ("seconds", "rate (TFLOP/s)"))
+        job = re.search(r"all 5 ranks: .* s wall, ", p.stdout) is not None
+        good = p.returncode == 0 and got == lines and table and rows and job
+        print(f"cli_mpi_check: RI-CCSD(T) np5 {level} log: {got} per-rank (T) lines (expected {lines}), "
+              f"table {'yes' if table else 'NO'}, rows {'yes' if rows else 'NO'}, job line {'yes' if job else 'NO'}")
+        if not good:
+            print(p.stdout, p.stderr)
+            ok = False
+
     if 1 in res:
         for np in (2, 3):
             if np not in res:
@@ -246,6 +264,85 @@ def check_riccsd(mpiexec, npflag, terco_cli, xyz, basis_dir):
             print(f"cli_mpi_check: RI-CCSD(T)  np1 E_CCSD = {res[1][0]:.12f}  E(T) = {res[1][1]:.12f}  "
                   f"np{np} diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}")
             if dc > CC_TOL or dt > CC_TOL:
+                ok = False
+
+    # The host (vv|P) of the streamed run as one shared window per node (--cc-vv-shared): forced over 2 ranks, automatic over 3
+    # (where (vv|P) fits on the device, as it does on a host build, the copy stays PRIVATE: the window is for a (vv|P) that does
+    # not), and switched off; the same energy as one rank and the run's log line. The ranks of a node are read from the log
+    # line itself (all the ranks of a one-node test, but the test says what it saw and not what it assumed).
+    with tempfile.TemporaryDirectory() as tmp:
+        for tag, np, shared_args, pattern in (("on", 2, ["--cc-vv-shared", "on"], r"\(vv\|P\) shared: .*mapped by the (\d+) ranks of this node"),
+                                              ("auto", 3, [], r"\(vv\|P\) private: "),
+                                              ("off", 2, ["--cc-vv-shared", "off"], r"\(vv\|P\) private: ")):
+            js = os.path.join(tmp, f"shared_{tag}_np{np}.json")
+            if os.path.exists(js):
+                os.remove(js)
+            p = run_cc(mpiexec, npflag, np, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-vv-stream", "on", *shared_args,
+                       "--json", js)
+            if p.returncode != 0 or not os.path.exists(js):
+                print(f"cli_mpi_check: RI-CCSD(T) shared store {tag} np{np} did not run cleanly (rc={p.returncode})")
+                print(p.stdout, p.stderr)
+                ok = False
+                continue
+            with open(js) as fh:
+                d = json.load(fh)
+            dc = abs(d["ri-ccsd correlation energy"] - res[1][0]) if 1 in res else 0.0
+            dt = abs(d["ri-ccsd triples correction"] - res[1][1]) if 1 in res else 0.0
+            m = re.search(pattern, p.stdout)
+            good = m is not None
+            if good and m.groups():
+                good = 2 <= int(m.group(1)) <= np
+            print(f"cli_mpi_check: RI-CCSD(T) shared store {tag} np{np}  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
+                  f"log line {'found' if good else 'MISSING or wrong'}" + (f" ({m.group(1)} ranks on the node)" if m and m.groups() else ""))
+            if dc > CC_TOL or dt > CC_TOL or not good:
+                ok = False
+
+    # --cc-gather over 2 ranks: off ends the slab-route solve slabs-only (rank 0's log line, the vblock (T) the only one that
+    # reads the slabs) with the same E_CCSD and E(T) as one rank; auto keeps the verdict, so no such line and no
+    # vblock; on and a bad word are refused naming the two words. The np-2 energies of the runs above are the reference.
+    forced = "the converged t2 is not gathered onto the ranks (--cc-gather off)"
+    with tempfile.TemporaryDirectory() as tmp:
+        for word, want in (("off", True), ("auto", False)):
+            js = os.path.join(tmp, f"gather_{word}.json")
+            p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", "--json", js,
+                       "--cc-gather", word)
+            if p.returncode != 0 or not os.path.exists(js):
+                print(f"cli_mpi_check: RI-CCSD(T) --cc-gather {word} np2 did not run cleanly (rc={p.returncode})")
+                print(p.stdout, p.stderr)
+                ok = False
+                continue
+            with open(js) as fh:
+                d = json.load(fh)
+            dc = abs(d["ri-ccsd correlation energy"] - res[1][0]) if 1 in res else 0.0
+            dt = abs(d["ri-ccsd triples correction"] - res[1][1]) if 1 in res else 0.0
+            has_line = p.stdout.count(forced) == 1
+            vblock = "vblock routine" in p.stdout
+            good = has_line == want and vblock == want
+            print(f"cli_mpi_check: RI-CCSD(T) --cc-gather {word} np2  diff E_CCSD = {dc:.2e}  diff E(T) = {dt:.2e}  "
+                  f"slabs-only {'yes' if has_line else 'no'} (expected {'yes' if want else 'no'}), vblock (T) {'yes' if vblock else 'no'}")
+            if dc > CC_TOL or dt > CC_TOL or not good:
+                ok = False
+        for word in ("on", "maybe"):
+            p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-gather", word, timeout=120)
+            text = p.stdout + p.stderr
+            good = (p.returncode not in (0, -999) and f"--cc-gather ([riccsd] gather) must be auto or off, got '{word}'" in text
+                    and "TOTAL RI-CCSD" not in p.stdout)
+            print(f"cli_mpi_check: refusal (--cc-gather {word} at np 2)  rc = {p.returncode}  "
+                  f"{'ok' if good else 'NOT REFUSED AS EXPECTED'}")
+            if not good:
+                print(p.stdout, p.stderr)
+                ok = False
+        # off with a (T) routine that reads the gathered amplitudes: refused at the command line, not after the RI-CCSD
+        for routine in ("ijk", "vtile"):
+            p = run_cc(mpiexec, npflag, 2, terco_cli, xyz, basis_dir, "--riccsd-t", "--cc-gather", "off",
+                       "--cc-triples", routine, timeout=120)
+            text = p.stdout + p.stderr
+            good = (p.returncode not in (0, -999) and "which only the vblock (T) reads" in text
+                    and "E_corr(CCSD)" not in p.stdout and "TOTAL RI-CCSD" not in p.stdout)
+            print(f"cli_mpi_check: refusal (--cc-gather off --cc-triples {routine} at np 2)  rc = {p.returncode}  "
+                  f"{'ok' if good else 'NOT REFUSED AS EXPECTED'}")
+            if not good:
+                print(p.stdout, p.stderr)
                 ok = False
 
     # Refusals over ranks: non-zero exit, a reason, no hang.

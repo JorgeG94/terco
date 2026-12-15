@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 41
+#define TRC_ABI_MINOR 43
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -909,7 +909,15 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * one in a host build), 1 for the reference routine, which runs on the
  * host from the host copies, 2 for the tiled routine, the device one
  * over virtual triples, which also runs on the host, more slowly, 3 for
- * the ijk routine, the device one over occupied triples. `triples_budget_mib`
+ * the ijk routine, the device one over occupied triples, 4 for the vtile
+ * routine, the device one over occupied triples in tiles of virtuals, whose
+ * memory is set by the tile width and holds no array of v^3 (it shares the tiles over ranks; its
+ * budget is the whole plan, 0 sizes it from 80 % of the free device memory), 5 (ABI 1.42) for the vblock
+ * routine, the device one over blocks of three virtual tiles and blocks of occupied orbitals, whose device
+ * memory is set by the two widths alone (planned from the free device memory, or from the budget as the whole
+ * plan); it shares its units over ranks, and reads t2 from the node's amplitude store when
+ * `TERCO_RCCSD_T_STORE=on`. `auto` still picks ijk.
+ * `triples_budget_mib`
  * is the memory, in MiB and not necessarily whole, of the working tile of
  * the routine that runs: the tiled routine's W (6 o^3 doubles, 48 o^3
  * bytes per triple of virtuals, o active occupied orbitals) or the ijk
@@ -933,8 +941,9 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * unknown, 16 GiB under the same clamp. A
  * negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
  * An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
- * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
- * device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
+ * `triples_routine` 2 to 5 (tiled, ijk, vtile, vblock) for it; `triples_routine` 0 is its GEMM
+ * routine in every build (on the device in a device build, on the CPU in a host build), 1 its host
+ * reference (small systems only), and the budget is the
  * GEMM routine's tile (2048 MiB by default, raised to one triple; a triple takes about 16 v^3 bytes, v the larger
  * virtual count of the two spins: the two frames of a mixed-spin tile). An explicit budget below one triple makes
  * the (T) refuse as above, and
@@ -942,6 +951,15 @@ int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double co
  * Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
+
+/**
+ * Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+ * verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+ * node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+ * refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+ * worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+ */
+int trc_set_rccsd_gather(trc_handle_t handle, int mode);
 
 /**
  * Needs the molecule and the basis. Builds the guess it was asked for,
@@ -1486,7 +1504,8 @@ int trc_run_rimp2(trc_handle_t handle);
  * the solvated SCF without a solvent response of its own. For an
  * unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
  * the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
- * the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
+ * the closed-shell (T) routines (triples_routine 2 to 5, with (T)), the streamed or node-shared
+ * (vv|P) set on (the Fortran-only trc_set_rccsd_vv_stream / trc_set_rccsd_vv_shared), a
  * spin with no occupied orbital at all while the other has two or more
  * (triplet H2; the integrals' message, passed on), and the open-shell
  * solver's own refusals (device memory, with the sizes); and
@@ -1524,8 +1543,8 @@ int trc_run_rimp2(trc_handle_t handle);
  * worked out. Over ranks (trc_set_comm, one rank per device, every rank
  * calls this together): the integrals are built on every rank, the CCSD
  * iterations run on the first and its result and amplitudes reach the
- * others, and the (T) is shared (only the occupied-driven device routine
- * does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
+ * others, and the (T) is shared (the ijk, vtile and vblock routines
+ * share it, and triples_routine 0 picks ijk over several ranks; 1 (reference) or 2 (tiled) is
  * TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
  * energies. After a converged closed-shell run trc_run_gradient is the
  * RI-CCSD gradient, or the RI-CCSD(T) one with (T) (its own header: only for the

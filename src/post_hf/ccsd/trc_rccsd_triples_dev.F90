@@ -99,6 +99,26 @@ module trc_rccsd_triples_dev
       !! the virtual-triple routine and `rccsd_triples_finish` refuse more than one
       integer :: part = 0                  !! occupied-driven routine only: this run's part, 0 <= part < parts (the
       !! virtual-triple routine refuses a non-zero one)
+      integer :: virtual_tile = 0          !! virtual-tiled routine only (trc_rccsd_triples_vtile): virtuals per tile; 0 takes the
+      !! largest width `budget_bytes` (the whole plan, not a tile of Q) or 80% of the free device memory holds
+      integer :: occ_block = 0
+      !! vblock routine only (trc_rccsd_triples_vblock): occupied orbitals per block, bo; 0 plans it with the tile width
+      !! (`virtual_tile`, which it shares) from `budget_bytes` or 80% of the free device memory
+      integer :: vv_stream = 0             !! virtual-tiled routine only: where it reads (vv|P) from. 0 takes the resident array
+      !! when it is on the device and streams from the host otherwise; 1 streams from the host whatever is mapped (the mapped
+      !! array stays unread); -1 reads the mapped array and is refused when there is none (trc_rccsd_triples_vtile, RESIDENCY).
+      !! `rccsd_triples_finish` sets 1 from TERCO_RCCSD_VV_STREAM=on when this is 0
+      integer :: vv_pblock = 0             !! virtual-tiled routine, streamed route only, TEST HOOK: auxiliary functions per
+      !! block of the Y GEMM's send; 0 sizes it from 1 GiB (`rccsd_vvtile_pblock_cols`)
+      logical :: store_fed = .false.       !! occupied-driven routine only, INTERNAL: take t2 from the node's amplitude store
+      !! (trc_rccsd_t2store) block by block instead of from the whole `amps%t2` and the repacks `tvb`, `tvb2` on the device, and
+      !! the (ov|ov) blocks as products of the factors instead of from `ints%ovov`. The caller passes the open store
+      integer(int64) :: stage_bytes = 0    !! store-fed route only: bytes of the staged B' blocks; 0 takes 2 GiB
+      integer :: deal_block = 1            !! occupied-driven routine only: the pairs are dealt to the parts in units of
+      !! deal_block x deal_block occupied orbitals (1 deals single pairs). IDENTICAL on every part: a part that deals
+      !! differently loses or doubles triples (`rccsd_triples_finish` agrees it)
+      integer :: block_cap = 0             !! occupied-driven routine only: at most this many occupied orbitals per block of
+      !! the loop; 0 leaves the block to the slice cache. The ranks of a shared (T) all run the same block
       logical :: verbose = .false.         !! the summary: tiles, triples, times, flops, GFLOP/s
    end type trc_rccsd_triples_dev_options_t
 
@@ -156,6 +176,8 @@ contains
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: the integral blocks are empty (no successful build)")
          return
       end if
+      if (.not. ints%vv_check("trc_rccsd_triples_dev", this%status)) return
+      if (.not. ints%oo_check("trc_rccsd_triples_dev", this%status)) return
       if (ints%no < 1 .or. ints%nv < 1) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: no occupied or no virtual orbitals: there are no triples")
          return
@@ -281,10 +303,17 @@ contains
       type(trc_rccsd_triples_scratch_t) :: ts
       type(timer_type) :: clock
       type(trc_linalg_t) :: la
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
       if (present(seconds)) seconds = 0.0_dp
       if (present(opts)) o = opts
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//trim(t2why))
+         return
+      end if
       call la%init(1)
       call clock%start()
       call ts%init(ints, o)
@@ -317,8 +346,15 @@ contains
       integer(int64) :: done, ipair, npair
       integer :: cursor(3)
       integer :: nt, nseg, s, a, b
+      logical :: t2ok
+      character(len=256) :: t2why
 
       e_t = 0.0_dp
+      call amps%t2_check(t2ok, t2why)
+      if (.not. t2ok) then
+         call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//trim(t2why))
+         return
+      end if
       why = inputs_refusal(ints, amps, ts)
       if (len(why) > 0) then
          call status%set(ERROR_VALIDATION, "trc_rccsd_triples_dev: "//why)
@@ -393,6 +429,8 @@ contains
                .not. allocated(ints%ooov) .or. .not. allocated(ints%ovov) .or. .not. allocated(ints%eps_o) .or. &
                .not. allocated(ints%eps_v)) then
          why = "the integral blocks are empty (no successful build)"
+      else if (.not. ints%vv_mapped) then
+         why = "(vv|P) is not on the device ("//trim(ints%vv_why)//")"
       else if (ts%stamp /= ints%stamp) then
          why = "the scratch was planned for an earlier build of the integrals (stale stamp): init it again"
       else if (ts%no /= ints%no .or. ts%nv /= ints%nv) then

@@ -11,13 +11,29 @@ module trc_rccsd_mpi
    implicit none
    private
 
-   public :: rccsd_mpi_agree_text, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
-   public :: rccsd_mpi_control, rccsd_mpi_gather_values
+   public :: rccsd_mpi_agree_text, rccsd_mpi_min_ints, rccsd_mpi_min_value, rccsd_mpi_bcast_amps, rccsd_mpi_bcast_orbitals
+   public :: rccsd_mpi_bcast_values, rccsd_mpi_control_words, rccsd_mpi_gather_values, rccsd_mpi_sum
 
    integer, parameter, public :: RCCSD_MPI_TEXT_LEN = 300  !! length of the texts the ranks agree on (the result's message)
    integer, parameter :: BCAST_CHUNK = 33554432  !! doubles per broadcast call: 256 MiB, far below the 2^31-1 count limit
 
 contains
+
+   subroutine rccsd_mpi_min_ints(comm, values)
+      !! The minimum over the ranks of each entry of `values`, on every rank. Collective: every rank calls it.
+      type(comm_t), intent(in) :: comm
+      integer(int32), intent(inout) :: values(:)
+
+      call allreduce(comm, values, op=MPI_MIN)
+   end subroutine rccsd_mpi_min_ints
+
+   subroutine rccsd_mpi_min_value(comm, x)
+      !! The minimum over the ranks of `x`, on every rank (whole numbers below 2^53 stay exact). Collective.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: x
+
+      call allreduce(comm, x, op=MPI_MIN)
+   end subroutine rccsd_mpi_min_value
 
    function rccsd_mpi_agree_text(comm, text, failed) result(any_failed)
       !! True on every rank when `failed` is true on at least one. Then `text` on EVERY rank becomes the text of the
@@ -101,19 +117,47 @@ contains
       deallocate (buffer)
    end subroutine rccsd_mpi_bcast_orbitals
 
-   function rccsd_mpi_control(comm, word) result(received)
-      !! The first rank's control word to every rank (one integer): the iteration number to run, or 0 to stop.
-      !! Collective; `word` is read on rank 0 only.
+   subroutine rccsd_mpi_bcast_values(comm, x)
+      !! The first rank's `x` (a few doubles: the energy, the step and the stop code of an iteration) to every rank.
+      !! Collective; `x` is read on rank 0 and written on the others.
       type(comm_t), intent(in) :: comm
-      integer, intent(in) :: word
-      integer :: received
+      real(dp), intent(inout) :: x(:)
 
-      integer(int32) :: w
+      call bcast(comm, x, int(size(x), int32), 0_int32)
+   end subroutine rccsd_mpi_bcast_values
 
-      w = int(word, int32)
-      call bcast(comm, w, 1_int32, 0_int32)
-      received = int(w)
-   end function rccsd_mpi_control
+   function rccsd_mpi_control_words(comm, words) result(received)
+      !! The first rank's few integers to every rank (carried as doubles, exact for any count here): what the other
+      !! ranks must take from rank 0 and not from their own options. Collective; `words` is read on rank 0 only.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: words(:)
+      integer :: received(size(words))
+
+      real(dp) :: x(size(words))
+
+      x = real(words, dp)
+      call bcast(comm, x, int(size(words), int32), 0_int32)
+      received = nint(x)
+   end function rccsd_mpi_control_words
+
+   subroutine rccsd_mpi_sum(comm, x)
+      !! x on every rank becomes the sum over the ranks, in place, in chunks of BCAST_CHUNK doubles (an MPI count is a
+      !! 32-bit integer). Collective. The sum of one element is the ranks' values added by the MPI library in the order
+      !! it chooses, which depends on the rank count and, for a non-associative sum, may not give every rank the same
+      !! bits (the library does not promise it). Partials that are zero off a rank's own entries are exact in any
+      !! order, so a sum of DISJOINT partials (the energy's) is the same bits on every rank and for every rank count.
+      type(comm_t), intent(in) :: comm
+      real(dp), intent(inout) :: x(:)
+
+      integer :: k, m
+
+      k = 1
+      do while (k <= size(x))
+         m = min(BCAST_CHUNK, size(x) - k + 1)
+         call allreduce(comm, x(k:k + m - 1))
+         k = k + m
+      end do
+   end subroutine rccsd_mpi_sum
 
    function rccsd_mpi_gather_values(comm, value) result(values)
       !! A few numbers per rank, values(:, r + 1) of rank r, on every rank: each rank writes its own column of a zero

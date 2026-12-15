@@ -15,13 +15,15 @@ module trc_rccsd_report
    !! a formula there would be exact only while the ranges, the pair symmetry and the iteration count are rederived the
    !! way the ranks used them. In the (T) each rank's counted GEMM flops come back from the routine itself.
    use pic_types, only: dp
+   use pic_logger, only: global_logger
+   use pic_strings, only: to_string
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_ST_INTEGRALS, RCCSD_ST_INTER, RCCSD_ST_ENERGY
    implicit none
    private
 
    public :: trc_rccsd_job_rate_t, rccsd_report_job, rccsd_report_rate, rccsd_report_counted_flops
-   public :: rccsd_report_compute_seconds
+   public :: rccsd_report_compute_seconds, rccsd_report_spread
 
    type :: trc_rccsd_job_rate_t
       !! The whole job's throughput
@@ -72,5 +74,33 @@ contains
 
       seconds = t(RCCSD_ST_INTEGRALS) + sum(t(RCCSD_ST_INTER:RCCSD_ST_ENERGY))
    end function rccsd_report_compute_seconds
+
+   subroutine rccsd_report_spread(tag, names, col)
+      !! The least, mean and greatest of each column over the ranks, as the table printed in place of a line per rank:
+      !! a header naming the number of ranks and where the per-rank lines are, then one row per column. `col(k, r)` is
+      !! column k of rank r; `names` has one name per column (at most 28 characters). Every row starts with `tag`.
+      character(len=*), intent(in) :: tag
+      character(len=*), intent(in) :: names(:)
+      real(dp), intent(in) :: col(:, :)
+
+      character(len=300) :: line
+      integer :: k, n
+
+      n = size(col, 2)
+      line = tag//" over the "//to_string(n)//" ranks"
+      line(len(tag) + 32:) = "      least       mean   greatest   (a line per rank with --logger verbose)"
+      call global_logger%info(trim(line))
+      do k = 1, size(names)
+         ! f11.3 holds up to 9999999.999; a larger column (a work count) goes to es11.3 rather than a row of stars
+         if (maxval(abs(col(k, :))) < 1.0e7_dp) then
+            write (line, "(a,a28,3f11.3)") tag//"   ", names(k), minval(col(k, :)), sum(col(k, :))/real(n, dp), &
+               maxval(col(k, :))
+         else
+            write (line, "(a,a28,3es11.3)") tag//"   ", names(k), minval(col(k, :)), sum(col(k, :))/real(n, dp), &
+               maxval(col(k, :))
+         end if
+         call global_logger%info(trim(line))
+      end do
+   end subroutine rccsd_report_spread
 
 end module trc_rccsd_report
