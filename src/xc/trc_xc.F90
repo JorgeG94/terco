@@ -151,6 +151,7 @@ module trc_xc
    public :: trc_xc_rks, trc_xc_uks, trc_xc_fxc_rks, trc_xc_rho, XC_RHO_TOL
    public :: trc_xc_options_t, trc_xc_options, trc_xc_result_t
    public :: trc_xc_resident_release, trc_xc_resident_chunks, trc_xc_resident_filled
+   public :: trc_xc_resident_builds, trc_xc_resident_hits
    public :: XC_NP_PAD, XC_NL_PAD, XC_CHUNK_RESERVE, xc_sort_by_shape
    public :: trc_xc_kernel_points_rks, trc_xc_kernel_points_t
    public :: trc_xc_fxc_cache_t, trc_xc_fxc_rks_apply, trc_xc_fxc_rks_apply_many, trc_xc_fxc_vec_chunk, trc_xc_fxc_vec_bytes
@@ -179,6 +180,11 @@ module trc_xc
    !! not see coming (density, Fock, DF factors are already counted as used).
    integer(int64), parameter :: XC_CHUNK_HOST_BYTES = 1024_int64*1024*1024
    !! The cap where free device memory is unknown (the host build): 1 GiB.
+   integer(int64), parameter :: XC_RESIDENT_CAP = 16384_int64*1024*1024
+   !! The most device bytes the resident basis values may take: 16 GiB, half of the 32 GB V100 (caffeine def2-TZVP
+   !! needs 3.5 GB). Past it a molecule runs the plain path. It also bounds what NVHPC's pool (26.11, GH200,
+   !! see SETUP_TENSOR_CAP in trc_scf_df.F90) keeps after the SCF frees the tiles, and leaves the memory for the
+   !! persistent arrays a later SCF step maps (GDM, DF-K's workspace). On the host build the same cap is host RAM.
    real(dp), parameter :: XC_KXC_STEP = 1.0e-5_dp
    !! trc_xc_kxc_rks_apply's central-difference step: the largest relative
    !! change of rho or of |grad rho| along B. The deviation from pyscf's
@@ -344,7 +350,8 @@ module trc_xc
       !! (trc_xc_resident_release) when its last XC build is done. `xc_drive` releases and rebuilds it on any
       !! mismatch, so a stale tile is never read: the key is the spin count, functional family, grid and basis
       !! sizes and sums, and the `active` mask. A cache that does not fit `limit` (or the free device memory
-      !! less 3 XC_CHUNK_RESERVE) is never made and xc_drive runs as it always did.
+      !! less 3 XC_CHUNK_RESERVE), or over XC_RESIDENT_CAP, is never made and xc_drive runs as it always did.
+      !! The host build holds up to XC_RESIDENT_CAP of host RAM from the first XC build to the end of the SCF.
       logical :: mapped = .false.
       !! chi/gchi are allocated, and on the device where there is one.
       logical :: filled = .false.
@@ -356,6 +363,8 @@ module trc_xc
       integer(int64) :: limit = -1
       !! Largest bytes this cache may take; negative (the default): what the free device memory allows.
       integer(int64) :: total = 0
+      integer(int64) :: maxw = 0
+      !! The plan's largest chunk, in per-chunk doubles (xc_chunk_doubles): what a cached call needs the free memory to hold.
       integer, allocatable :: active(:), cend(:)
       !! (nbatch): the screen's outcome the tiles were built for; (nchunk): the last batch of each chunk.
       integer(int64), allocatable :: cbase(:)
@@ -363,6 +372,7 @@ module trc_xc
       real(dp), allocatable :: chi(:), gchi(:)
    contains
       procedure :: release => chi_cache_release
+      procedure :: alloc_tiles => chi_cache_alloc_tiles
    end type trc_xc_chi_cache_t
 
    type :: xc_fxc_apply_t
@@ -402,6 +412,11 @@ module trc_xc
    end type trc_xc_result_t
 
    type(trc_xc_chi_cache_t), save :: resident_cache
+   integer, save :: resident_builds = 0, resident_hits = 0, resident_refused = 0
+   integer(int64), save :: resident_bytes = 0, resident_need = 0
+   logical, save :: resident_warned = .false.
+   !! This SCF's tally of the resident cache (builds, reuses, refusals, the largest set made or refused), logged and
+   !! cleared by trc_xc_resident_release.
    !! The one resident collocation (see the type), for calls whose options say `resident`.
 
 contains
@@ -711,9 +726,37 @@ contains
    end function xc_cache_matches
 
    subroutine trc_xc_resident_release()
-      !! End of an SCF's XC builds: unmap and free the resident basis values. Safe when there are none.
+      !! End of an SCF's XC builds: unmap and free the resident basis values, and say once what the cache did
+      !! (nothing is logged when no resident call ran). Safe when there are none.
+      character(len=:), allocatable :: msg
+      if (resident_builds + resident_hits + resident_refused > 0) then
+         if (resident_builds > 0) then
+            msg = "XC: basis values resident on the device, "//to_string(resident_bytes/1048576_int64)//" MiB; "// &
+                  "reused in "//to_string(resident_hits)//" XC builds, collocated "//to_string(resident_builds)//" time(s)"
+         else
+            msg = "XC: basis values not kept on the device ("//to_string(resident_need/1048576_int64)// &
+                  " MiB needed, over the cap or the free memory)"
+         end if
+         call global_logger%info(msg)
+      end if
       call resident_cache%release()
+      resident_builds = 0
+      resident_hits = 0
+      resident_refused = 0
+      resident_bytes = 0
+      resident_need = 0
+      resident_warned = .false.
    end subroutine trc_xc_resident_release
+
+   integer function trc_xc_resident_builds() result(n)
+      !! Resident collocations made since the last trc_xc_resident_release.
+      n = resident_builds
+   end function trc_xc_resident_builds
+
+   integer function trc_xc_resident_hits() result(n)
+      !! XC builds that reused the resident collocation since the last trc_xc_resident_release.
+      n = resident_hits
+   end function trc_xc_resident_hits
 
    integer function trc_xc_resident_chunks() result(n)
       !! Chunks of the resident cache's plan; 0 when it holds nothing.
@@ -734,6 +777,7 @@ contains
       end if
       if (allocated(this%chi)) deallocate (this%chi)
       if (allocated(this%gchi)) deallocate (this%gchi)
+      this%maxw = 0
       if (allocated(this%active)) deallocate (this%active)
       if (allocated(this%cend)) deallocate (this%cend)
       if (allocated(this%cbase)) deallocate (this%cbase)
@@ -742,6 +786,21 @@ contains
       this%nchunk = 0
       this%total = 0
    end subroutine chi_cache_release
+
+   subroutine chi_cache_alloc_tiles(this, n)
+      !! (Re)allocate chi and the three gradient tiles for `n` slots and map them; enter and exit data are on the
+      !! same `this%name` expressions, here and in `release`.
+      class(trc_xc_chi_cache_t), intent(inout) :: this
+      integer(int64), intent(in) :: n
+      if (this%mapped) then
+         !$acc exit data delete(this%chi, this%gchi)
+      end if
+      if (allocated(this%chi)) deallocate (this%chi)
+      if (allocated(this%gchi)) deallocate (this%gchi)
+      allocate (this%chi(n), this%gchi(3_int64*n))
+      !$acc enter data create(this%chi, this%gchi)
+      this%mapped = .true.
+   end subroutine chi_cache_alloc_tiles
 
    subroutine xc_cache_plan(b, xg, run, mgga, active, slots, wb, cmode)
       !! Decide whether the whole collocation fits (4 doubles a padded slot), and if so allocate the resident
@@ -762,20 +821,21 @@ contains
       call resident_cache%release()
       nslot = sum(slots)
       bytes = 32_int64*max(nslot, 1_int64)
+      resident_need = max(resident_need, bytes)
       if (run%resident_limit >= 0) then
-         if (bytes > run%resident_limit) return
+         if (bytes > run%resident_limit) then
+            resident_refused = resident_refused + 1
+            return
+         end if
       else
          free = device_memory_free_bytes()
-         if (free >= 0) then
-            if (free - bytes < 3_int64*XC_CHUNK_RESERVE) return
-         else
-            if (bytes > 4_int64*XC_CHUNK_RESERVE) return
+         if (bytes > XC_RESIDENT_CAP .or. (free >= 0 .and. free - bytes < 3_int64*XC_CHUNK_RESERVE)) then
+            resident_refused = resident_refused + 1
+            return
          end if
       end if
       ! The chunks, against the memory the tiles leave: counted after they are allocated.
-      allocate (resident_cache%chi(max(nslot, 1_int64)), resident_cache%gchi(3_int64*max(nslot, 1_int64)))
-      !$acc enter data create(resident_cache%chi, resident_cache%gchi)
-      resident_cache%mapped = .true.
+      call resident_cache%alloc_tiles(max(nslot, 1_int64))
       lim_s = huge(1_int64)
       lim_w = huge(1_int64)
       if (run%budget > 0) then
@@ -799,16 +859,12 @@ contains
       b0 = 1
       do ib = 1, nc
          resident_cache%cbase(ib) = tot
+         resident_cache%maxw = max(resident_cache%maxw, sum(wb(b0:cend(ib))))
          tot = tot + max(sum(slots(b0:cend(ib))), 1_int64)
          b0 = cend(ib) + 1
       end do
       ! A chunk with no active batch still takes a slot, so the plan can need a few more than the sum.
-      if (tot > size(resident_cache%chi, kind=int64)) then
-         !$acc exit data delete(resident_cache%chi, resident_cache%gchi)
-         deallocate (resident_cache%chi, resident_cache%gchi)
-         allocate (resident_cache%chi(tot), resident_cache%gchi(3_int64*tot))
-         !$acc enter data create(resident_cache%chi, resident_cache%gchi)
-      end if
+      if (tot > size(resident_cache%chi, kind=int64)) call resident_cache%alloc_tiles(tot)
       resident_cache%total = tot
       resident_cache%active = active
       resident_cache%nspin = run%nspin
@@ -817,10 +873,13 @@ contains
       resident_cache%npts = xg%npts
       resident_cache%nao = b%nao
       resident_cache%fp = xc_cache_fingerprint(b, xg)
+      resident_builds = resident_builds + 1
+      resident_bytes = max(resident_bytes, 32_int64*tot)
+      resident_need = max(resident_need, 32_int64*tot)
       cmode = 1
    end subroutine xc_cache_plan
 
-   function xc_auto_chunk_doubles() result(w)
+   function xc_auto_chunk_doubles(quiet) result(w)
       !! The chunk cap in doubles when the caller gave no budget:
       !! XC_CHUNK_BYTES, lowered to the free device memory less
       !! XC_CHUNK_RESERVE where that is known (as the DF-K block does,
@@ -828,13 +887,18 @@ contains
       !! The query assumes dmat and vxc are already on the device, as the SCF
       !! keeps them; a caller passing host arrays needs the reserve to cover
       !! 2*nao**2*nspin more doubles.
+      logical, intent(in), optional :: quiet
+      !! Skip the shrink warning (a query, not a sizing).
       integer(int64) :: w
       integer(int64) :: free, bytes
       character(len=:), allocatable :: msg
+      logical :: warn
+      warn = .true.
+      if (present(quiet)) warn = .not. quiet
       free = device_memory_free_bytes()
       if (free >= 0) then
          bytes = min(XC_CHUNK_BYTES, free - XC_CHUNK_RESERVE)
-         if (bytes < XC_CHUNK_RESERVE) then
+         if (bytes < XC_CHUNK_RESERVE .and. warn) then
             ! Joined into a local first: nvfortran 26.9 can pass a concatenated
             ! actual argument with the wrong length.
             msg = "XC: " // to_string(free/1048576_int64) // " MiB of device memory free; XC chunks shrink and run slower"
@@ -889,7 +953,7 @@ contains
       coef = func%coef
       cap = max(run%budget, 1_int64)
       ! No explicit budget: the cap is on every per-chunk array's bytes.
-      wcap = xc_auto_chunk_doubles()
+      wcap = huge(1_int64)
       rho_tol = run%rho_tol
       result%n_chunks = 0
       result%chunk_doubles = 0
@@ -956,20 +1020,35 @@ contains
          slots(ib) = int(npp(ib), int64)*int(nlp(ib), int64)
          wbat(ib) = xc_chunk_doubles(npp(ib), nlp(ib), xg%b_off(ib + 1) - xg%b_off(ib), nspin, mgga)
       end do
-      lim_s = huge(1_int64)
-      lim_w = huge(1_int64)
-      if (run%budget > 0) then
-         lim_s = cap
-      else
-         lim_w = wcap
-      end if
       cmode = 0
       if (run%resident) then
          if (xc_cache_matches(b, xg, nspin, mgga, active)) then
             cmode = 2
+            ! The plan was sized for the memory then; if the device holds less now the old code would take smaller
+            ! chunks, so do the same: give the cache back and run this call plain.
+            if (run%budget <= 0) then
+               if (xc_auto_chunk_doubles(quiet=.true.) < resident_cache%maxw) then
+                  call resident_cache%release()
+                  cmode = 0
+                  if (.not. resident_warned) then
+                     call global_logger%warning("XC: device memory fell below the resident cache's chunk plan; "// &
+                                                "its basis values are given back and XC collocates every build")
+                     resident_warned = .true.
+                  end if
+               end if
+            end if
+            if (cmode == 2) resident_hits = resident_hits + 1
          else
             call xc_cache_plan(b, xg, run, mgga, active, slots, wbat, cmode)
          end if
+      end if
+      lim_s = huge(1_int64)
+      lim_w = huge(1_int64)
+      if (run%budget > 0) then
+         lim_s = cap
+      else if (cmode == 0) then
+         wcap = xc_auto_chunk_doubles()
+         lim_w = wcap
       end if
       if (cmode > 0) then
          call move_alloc(resident_cache%chi, store%chi)

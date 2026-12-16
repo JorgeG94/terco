@@ -22,7 +22,7 @@ module check_xc_cache_suite
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_xc_functional, only: trc_xc_functional_t, xc_functional_by_name
    use trc_xc, only: trc_xc_rks, trc_xc_uks, trc_xc_options, trc_xc_options_t, trc_xc_result_t, trc_xc_resident_release, &
-                     trc_xc_resident_chunks, trc_xc_resident_filled, XC_CHUNK_RESERVE
+                     trc_xc_resident_chunks, trc_xc_resident_filled, trc_xc_resident_builds, trc_xc_resident_hits, XC_CHUNK_RESERVE
    use trc_basis_json, only: trc_basis_from_json
    use trc_test_basis, only: read_xyz
    implicit none
@@ -40,7 +40,8 @@ contains
                    new_unittest("two densities through one cache, meta-GGA", test_mgga_rks), &
                    new_unittest("cache follows its chunk plan under another memory cap", test_chunk_plan), &
                    new_unittest("cache is rebuilt when the screened set or the grid changes", test_invalidate), &
-                   new_unittest("cache over its limit is not made", test_limit)]
+                   new_unittest("cache over its limit is not made", test_limit), &
+                   new_unittest("cache is given back when the memory falls below its plan", test_shrink)]
    end subroutine collect_check_xc_cache
 
    subroutine test_gga_rks(error)
@@ -169,10 +170,14 @@ contains
       call xc_run(bas, xg, func, nspin, dmat1, optc, res, v)
       call check(error, trc_xc_resident_filled(), "the first call did not fill the cache")
       call compare(error, ref1, vr1, res, v, "cache build")
+      call check(error, trc_xc_resident_builds() == 1 .and. trc_xc_resident_hits() == 0, "first call: not one build and no hit")
       call xc_run(bas, xg, func, nspin, dmat2, optc, res, v)
       call compare(error, ref2, vr2, res, v, "second density from the cache")
+      call check(error, trc_xc_resident_builds() == 1 .and. trc_xc_resident_hits() == 1, "second call did not reuse the cache: "// &
+                 to_string(trc_xc_resident_builds())//" builds, "//to_string(trc_xc_resident_hits())//" hits")
       call xc_run(bas, xg, func, nspin, dmat1, optc, res, v)
       call compare(error, ref1, vr1, res, v, "first density again from the cache")
+      call check(error, trc_xc_resident_builds() == 1 .and. trc_xc_resident_hits() == 2, "third call did not reuse the cache")
       call trc_xc_resident_release()
       call check(error, .not. trc_xc_resident_filled() .and. trc_xc_resident_chunks() == 0, "release left the tiles")
       call teardown(bas, grid, xg)
@@ -309,6 +314,42 @@ contains
       call compare(error, ref, vr, res, v, "cache over its limit")
       call teardown(bas, grid, xg)
    end subroutine test_limit
+
+   subroutine test_shrink(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: bas
+      type(dft_grid_t) :: grid
+      type(trc_xc_grid_t) :: xg
+      type(trc_xc_functional_t) :: func
+      type(trc_xc_result_t) :: ref, res
+      real(dp), allocatable :: dmat1(:, :, :), dmat2(:, :, :), vr(:, :, :), v(:, :, :)
+      type(trc_xc_options_t) :: opt, optc
+      integer(int64) :: prev_cap
+      integer :: n
+
+      call setup(error, 1, 64, "pbe", bas, grid, xg, func, dmat1, dmat2)
+      if (allocated(error)) return
+      n = bas%nao
+      allocate (vr(n, n, 1), v(n, n, 1))
+      opt = trc_xc_options(rho_tol=0.0_dp)
+      optc = trc_xc_options(rho_tol=0.0_dp, resident=.true.)
+      prev_cap = device_memory_cap()
+      call device_memory_set_cap(XC_CHUNK_RESERVE + 64_int64*1024*1024*1024)
+      call xc_run(bas, xg, func, 1, dmat1, opt, ref, vr)
+      call xc_run(bas, xg, func, 1, dmat1, optc, res, v)
+      call check(error, trc_xc_resident_filled() .and. res%n_chunks == 1, "the ample build is not one filled chunk")
+      ! The memory the plan was sized for is gone: the next call must not replay it.
+      call device_memory_set_cap(XC_CHUNK_RESERVE + 400_int64*1024)
+      call xc_run(bas, xg, func, 1, dmat1, opt, ref, vr)
+      call xc_run(bas, xg, func, 1, dmat1, optc, res, v)
+      call check(error, .not. trc_xc_resident_filled(), "the cache was kept though the memory fell below its plan")
+      call check(error, trc_xc_resident_hits() == 0, "the shrunk call counted as a reuse")
+      call check(error, res%n_chunks > 1, "the shrunk call still ran one chunk: "//to_string(res%n_chunks))
+      call compare(error, ref, vr, res, v, "after the memory shrank")
+      call device_memory_set_cap(prev_cap)
+      call trc_xc_resident_release()
+      call teardown(bas, grid, xg)
+   end subroutine test_shrink
 
 end module check_xc_cache_suite
 
