@@ -1,70 +1,32 @@
 !
-! Analytic nuclear gradient of the PCM (C-PCM / IEF-PCM) solvation energy.
+! Analytic nuclear gradient of the PCM (C-PCM and IEF-PCM) solvation energy.
 !
-! E = 0.5 q.v with K q = R v; q is VARIATIONAL in the sense that substitutes
-! away, not in the sense of an envelope-theorem shortcut -- q = K^-1 R v is
-! plugged straight in, E = 0.5 v^T (K^-1 R) v, and differentiating that
-! product rule gives
+! E = 0.5 q.v with K q = R v. Substituting q = K^-1 R v gives E = 0.5 v^T (K^-1 R) v, and the
+! product rule on that gives
+!     dE/dR = sum_k q_k d(v_nuc_k - v_elec_k)/dR          (grad_qv + grad_nuc)
+!           + 0.5 vK_1^T dR/dR v - 0.5 vK_1^T dK/dR q    (grad_solver)
+! with vK_1 solving K^T x = v through the already-factored K. There is no dq/dR term, because q
+! was substituted out exactly, not approximated. The algebra is re-derived from this identity
+! rather than copied from pyscf.solvent.grad.pcm, and test/check_pcm_grad_fd.F90 checks it by
+! finite differences.
 !
-!     dE/dR = sum_k q_k d(v_nuc_k - v_elec_k)/dR            (grad_qv + grad_nuc)
-!           + 0.5 vK_1^T dR_mat/dR v - 0.5 vK_1^T dK/dR q    (grad_solver)
+! K = S - fac*D*A*S and R = -f_eps*I + fac*D*A, with fac = f_eps/(2 pi) for IEF and 0 for C-PCM.
+! The derivative of K and R is collected by which derivative each term carries (dS, dD, or dA/dF).
+! Terms are then grouped by point: bra_s, bra_d and ket_d are per-point vectors, and the diagonal
+! of dS rides on the switching derivative as a per-point scalar. S and D are rebuilt here with
+! unit weights, which costs one O(n^2) pass, the same as build_operators per geometry.
 !
-! with vK_1 solving K^T x = v -- a SECOND solve through the already-factored
-! K (trc_pcm's own charge solve is the untransposed K q = R v). No dq/dR
-! term anywhere: that is the substitution, not an approximation. Ported
-! term-for-term from pyscf.solvent.grad.pcm's grad_qv/grad_nuc/grad_solver
-! but re-derived from this one identity rather than transcribed, since the
-! -1/2 contraction's sign and the IEF cross terms are easy to get wrong by
-! eye and this way they are checked (test/check_pcm_grad_fd.F90) against
-! this module's own derivation, not against a copy of someone else's.
+! For off-diagonal S_ij and D_ij, the dependence on r_i and r_j is only through their difference,
+! so d/dr_j = -d/dr_i exactly. Each kernel supplies one derivative, bucketed by the parent atoms.
 !
-! K = S - fac*D*A*S, R = -f_eps*I + fac*D*A, fac = f_eps/(2 pi) for IEF-PCM
-! and 0 for C-PCM (whose K is exactly S and R exactly -f_eps*I with fac=0
-! substituted -- no special-casing needed in the algebra, only in which
-! matrices get built at all). Differentiating,
-!
-!     dK = dS - fac*(dD*A*S + D*dA*S + D*A*dS)
-!     dR = fac*(dD*A + D*dA)
-!
-! substituted into the grad_solver identity and collected by WHICH
-! derivative each term carries:
-!
-!     dS-bilinear:  bra_s(i) q(j) dS_ij/dr_i,    bra_s = 0.5*(fac*A.*Dtv - vK_1)
-!     dD-bilinear:  bra_d(i) ket_d(j) dD_ij/dr_i, bra_d = 0.5*fac*vK_1,
-!                   ket_d = A.*(v + S q)
-!     dA/dF fanout: combined_scalar(i) = weight_a(i)*area(i)
-!                   + bra_s(i)*q(i)*dSii_dF(i)*switch_f(i), contracted with
-!                   d(ln switch)/dR -- the diagonal dS term (which rides on
-!                   dF, the SAME switching derivative, scaled by F instead
-!                   of A) folds into the same per-point scalar as the dA/dF
-!                   piece, weight_a(i) = 0.5*fac*Dtv(i)*(v(i)+Sq(i))
-!
-! where Dtv = D^T vK_1, Sq = S q are plain matrix-vector products. S, D
-! (NOT D*A -- that is build_operators' own and not what this needs) are
-! rebuilt locally with pcm_s_fill/pcm_da_fill(...,ones,...): they are not kept past
-! build_operators, and rebuilding them here is the SAME O(n^2) cost
-! build_operators itself already pays once per geometry.
-!
-! OFF-DIAGONAL S_ij, D_ij depend on r_i, r_j only through their difference
-! (D_ij's normal is point j's own FIXED direction cosine from its sphere
-! centre, not a function of either position), so d/dr_j = -d/dr_i exactly:
-! one derivative formula per kernel, its negative for the other point,
-! bucketed by the TWO points' own parent atoms (trc_pcm_grad_pair_item).
-!
-! THE SWITCHING FUNCTION is different: every point's cavity depends on
-! EVERY other atom's sphere, so dF/dA is an O(n*natm) fanout
+! The switching function couples every point to every atomic sphere, so dF/dA is an O(n natm) fanout
 ! (trc_pcm_grad_fanout_item), not a second O(n^2) pass.
 !
-! GRAD_NUC (nucleus-vs-surface-charge) turns out to be the SAME radial
-! function as the dS kernel, with the point's own zeta in place of a
-! combined zeta_ij (a nucleus is a true point charge, not a second smeared
-! Gaussian, so there is nothing to combine) -- see pcm_grad_g's own
-! derivation note.
+! The nucleus-surface term (grad_nuc) is the same radial function as the dS kernel, with the
+! point's zeta in place of a combined zeta_ij, since a nucleus is a point charge.
 !
-! GRAD_QV (the basis-derivative, electron-density piece) is the one actual
-! integral-derivative kernel, generated: trc_integrals%trc_pcm_gradient,
-! from scripts/gen_1e.py --pcm-grad. Everything else here is dense,
-! analytic host/device arithmetic, no Boys function, no VRR.
+! The electron-density basis derivative (grad_qv) is generated: trc_integrals%trc_pcm_gradient,
+! from scripts/gen_1e.py --pcm-grad. Everything else is dense arithmetic, with no Boys function or VRR.
 #include "inc/trc_dc_index.inc"
 
 module trc_pcm_grad
@@ -150,22 +112,14 @@ contains
    end subroutine pcm_grad_add
 
    subroutine pcm_grad_scf_add(b, lp, nocc, cmo, eps, thresh, pcm, grad)
-      !! A convenience wrapper around `pcm_grad_add` for a caller that only
-      !! has the converged orbitals (cmo/eps/nocc), not the SCF gradient's
-      !! own already-built `dtot`/pair list -- trc_capi.F90's
-      !! `trc_run_gradient` is the one caller. Deliberately NOT wired into
-      !! trc_scf_grad%trc_scf_gradient's own argument list or body: doing
-      !! that pushed its argument count (24 -> 25) and line count (316 ->
-      !! 352) past tools/arch_baseline.json's recorded measures, which
-      !! AGENTS.md's "restructure instead" asks to avoid rather than
-      !! accept as new debt. The cost is one extra O(n^2) pair-list build
-      !! the vacuum gradient's own `pl_own`/`pair_eri_cache%pl` already
-      !! paid for; a later change can thread that reuse through without
-      !! touching either routine's contract.
-      !!
-      !! Builds its own density from cmo/eps/nocc, with the SAME
-      !! spherical-to-Cartesian fold trc_scf_gradient's own header
-      !! documents (T D T^T, exact, not an approximation) when `b%spherical`.
+       !! Wrapper around `pcm_grad_add` for a caller that has only the converged orbitals
+       !! (cmo/eps/nocc), not the SCF gradient's `dtot` and pair list. trc_capi.F90's
+       !! `trc_run_gradient` is the one caller. It is deliberately not wired into
+       !! trc_scf_gradient, since that would exceed the arch_baseline argument and line counts.
+       !! The cost is one extra O(n^2) pair-list build.
+       !!
+       !! Builds its own density from cmo/eps/nocc, with the spherical-to-Cartesian fold (T D T^T,
+       !! exact) when `b%spherical`.
       type(trc_basis_t), intent(inout) :: b
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: nocc(2)
@@ -386,19 +340,14 @@ contains
 
    pure subroutine pcm_grad_pair_item(i, j, n, natm, coords, normals, zeta, parent, &
                                       bra_s, q, has_d, bra_d, ket_d, grad)
-      !! Called once per unordered pair i < j (pcm_grad_offdiag's `if`),
-      !! folding in BOTH ordered contributions (i,j) and (j,i).
-      !!
-      !! dS: dS_ji/dr_j = -dS_ij/dr_i exactly (translation invariance, this
-      !! module's header), so bra_s(i)*q(j)*dS_ij/dr_i (pair (i,j)) and
-      !! bra_s(j)*q(i)*dS_ji/dr_j (pair (j,i)) share the SAME direction
-      !! vector dsx/dsy/dsz up to its own sign and collapse into one
-      !! combined coefficient `coefs`, scattered once -- 6 atomics for
-      !! this unordered pair where the old ordered-pair loop used 12.
-      !!
-      !! dD: D_ij's ket normal is point j's own (this module's header), so
-      !! (i,j) and (j,i) read DIFFERENT normals and do not collapse the
-      !! same way; they still share gval/gpval/r, computed once.
+       !! Called once per unordered pair i < j (pcm_grad_offdiag's `if`), folding in both ordered
+       !! contributions (i,j) and (j,i).
+       !!
+       !! dS: dS_ji/dr_j = -dS_ij/dr_i, so the two ordered terms share one direction vector and
+       !! collapse into one coefficient, scattered once (6 atomics per unordered pair, not 12).
+       !!
+       !! dD: D_ij's normal belongs to point j, so (i,j) and (j,i) do not collapse the same way.
+       !! They still share gval, gpval and r.
       !$acc routine seq
       ! TODO(nvfortran-bug): value on the device (the do concurrent items
       ! need it there: with intent(in) the GPU gradient is wrong by ~1e-1);

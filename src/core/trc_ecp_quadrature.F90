@@ -1,18 +1,13 @@
 module trc_ecp_quadrature
-   !!
-   !! Numerical primitives for the effective-core-potential integrals: the
-   !! adaptive radial grid and the scaled modified spherical Bessel function.
-   !!
-   !! Ported from libfint's src/cint_ecp_num.f90 (Apache-2.0, itself translated
-   !! from PySCF's pyscf/lib/gto/nr_ecp.c -- libcint proper has no ECP code).
-   !! Nothing here depends on a basis or a shell, which is what lets it sit in
-   !! `core`: it is checked bit for bit against libfint's own values before any
-   !! integral is assembled on top of it.
-   !!
-   !! THE 2047-POINT TABLE IS NOT CARRIED. PySCF's C hard-codes a 2047-point
-   !! Gauss-Chebyshev grid and two Bessel-value tables (about 4500 lines); every
-   !! one of them is a cache of `ecp_quadrature_gauss_chebyshev`/`ecp_quadrature_sph_ine` below, so the
-   !! computation is kept and the cache is not.
+    !!
+    !! Numerical primitives for the ECP integrals: the adaptive radial grid and the scaled modified
+    !! spherical Bessel function. Ported from libfint's src/cint_ecp_num.f90 (Apache-2.0), itself
+    !! translated from PySCF's nr_ecp.c. Nothing here depends on a basis or shell, which is why it
+    !! lives in `core`. It is checked against libfint's values before any integral is built on it.
+    !!
+    !! The 2047-point Gauss-Chebyshev table and the Bessel tables in PySCF's C are caches of
+    !! `ecp_quadrature_gauss_chebyshev` and `ecp_quadrature_sph_ine`, so the computation is kept and
+    !! the cache is not.
    !!
    use pic_types, only: dp
    implicit none
@@ -34,24 +29,12 @@ module trc_ecp_quadrature
    real(dp), parameter :: ECP_CUTOFF = 460.0_dp
    !! exp(x) above this overflows (x=460 gives ~1e200).
 
-   ! Radial grid refinement levels: 2**(level+1)-1 points at `level`.
-   !
-   ! Matches PySCF's own nr_ecp.c ceiling (2047 points). An earlier cut-down
-   ! version of this port stopped at 9 (511 points) to bound the per-level
-   ! buffers this feeds (`trc_ecp_radial.F90`'s radial factors), which are
-   ! PER-THREAD scratch in a `do concurrent` item, fixed-size at the worst
-   ! case. Validation against pyscf (HI/def2-SVP, I...H at 25 bohr, Xe,
-   ! CsH, SnH4) found shell pairs whose value was already stable well
-   ! before level 9 but that need one or two further levels to show TWO
-   ! consecutive matches at the 1e-12 relative tolerance the convergence
-   ! test asks for -- `trc_ecp.F90`'s own ecp_type1_item/ecp_type2_item
-   ! separately screen out the pairs that are instead stuck because their
-   ! actual contribution has decayed to numerically negligible, which no
-   ! amount of refinement would fix. With both effects accounted for, 11
-   ! (2047 points) is where every case validated so far converges; each
-   ! NRS-sized buffer this feeds is correspondingly about 4x the size the
-   ! 511-point cut-down needed (several past 100 KB per thread) -- a real
-   ! cost to revisit once this runs on the GPU and gets measured there.
+    ! Radial grid refinement levels: 2**(level+1)-1 points at `level`. The ceiling is 11
+    ! (2047 points), matching PySCF's nr_ecp.c. A cut-down version stopped at level 9, but some
+    ! shell pairs need one or two more levels to show two consecutive matches at the 1e-12
+    ! tolerance. The pairs that stay unconverged for other reasons are screened out in trc_ecp.F90.
+    ! The cost is that each per-thread buffer sized by NRS is about 4x larger. That is worth
+    ! measuring on the GPU.
    integer, parameter :: ECP_LEVEL0 = 5
    integer, parameter :: ECP_LEVEL_MAX = 11
    integer, parameter :: ECP_NRS = 2**ECP_LEVEL_MAX - 1
