@@ -259,6 +259,9 @@ target_link_libraries(check_api PRIVATE test-drive::test-drive)
 # The density-fitted K in blocks of auxiliary functions against one block (src/scf/trc_scf_df.F90).
 terco_add_check(check_df_k_blocks check_df_k_blocks.F90 NEEDS_BASIS)
 target_link_libraries(check_df_k_blocks PRIVATE test-drive::test-drive)
+# xc_drive's chunk sizing under a device-memory cap, against a count of its per-chunk arrays (src/xc/trc_xc.F90).
+terco_add_check(check_xc_chunks check_xc_chunks.F90 NEEDS_BASIS)
+target_link_libraries(check_xc_chunks PRIVATE test-drive::test-drive)
 # The one-electron kernels on their own, block by block, against libfint.
 #
 # There is deliberately no separate density-fitting check here: `check_df.F90`

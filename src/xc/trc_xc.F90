@@ -89,8 +89,11 @@
 ! ------
 ! The stored tiles are n_points x n_local per batch, which for a large
 ! system exceeds any device. Batches are therefore processed in chunks
-! whose value tile fits `budget` doubles (the whole set of tiles is about
-! ten times that), and the pipeline runs once per chunk. Blocking is designed in rather than retrofitted: retrofitting
+! whose per-chunk arrays fit the device (xc_auto_chunk_doubles), or whose
+! value tile fits an explicit `budget` in doubles (the whole set of tiles is
+! about ten times that), and the pipeline runs once per chunk. A chunk is the
+! unit of GEMM shape grouping, so fewer chunks mean fewer, larger batched
+! GEMM launches. Blocking is designed in rather than retrofitted: retrofitting
 ! it is the coupled-cluster lesson metalquicha already paid for.
 !
 ! DENSITY SCREENING
@@ -138,13 +141,14 @@ module trc_xc
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use pic_timer, only: timer_type
    use trc_error, only: error_t, ERROR_VALIDATION
+   use trc_device_memory, only: device_memory_free_bytes
    use pic_mpi_lib, only: comm_t, allreduce, bcast, MPI_SUM
    implicit none
    private
 
    public :: trc_xc_rks, trc_xc_uks, trc_xc_fxc_rks, trc_xc_rho, XC_RHO_TOL
    public :: trc_xc_options_t, trc_xc_options, trc_xc_result_t
-   public :: XC_NP_PAD, XC_NL_PAD, xc_sort_by_shape
+   public :: XC_NP_PAD, XC_NL_PAD, XC_CHUNK_RESERVE, xc_sort_by_shape
    public :: trc_xc_kernel_points_rks, trc_xc_kernel_points_t
    public :: trc_xc_fxc_cache_t, trc_xc_fxc_rks_apply, trc_xc_fxc_rks_apply_many, trc_xc_fxc_vec_chunk, trc_xc_fxc_vec_bytes
    public :: trc_xc_fxc_rks_apply_many_lent
@@ -160,6 +164,18 @@ module trc_xc
    integer(int64), parameter :: XC_BUDGET = 8388608_int64
    !! Default cap on the stored basis values per chunk, in doubles: 8M,
    !! 256 MB with the gradients.
+   integer(int64), parameter :: XC_CHUNK_BYTES = 8192_int64*1024*1024
+   !! Default cap on the device bytes of one xc_drive chunk (every per-chunk
+   !! array, xc_chunk_doubles), before the free-memory cap. 8 GiB puts
+   !! caffeine def2-TZVP in one chunk where the old 64 MB chi tile made 12
+   !! (736 GEMM launches per iteration at ~1.6 TFLOP/s against 102 and
+   !! ~3.9 TFLOP/s on a V100); a larger molecule gets what fits.
+   integer(int64), parameter :: XC_CHUNK_RESERVE = 1024_int64*1024*1024
+   !! Device memory kept back from the free-memory cap for the GEMM
+   !! libraries' workspace and for what the SCF holds that the query does
+   !! not see coming (density, Fock, DF factors are already counted as used).
+   integer(int64), parameter :: XC_CHUNK_HOST_BYTES = 1024_int64*1024*1024
+   !! The cap where free device memory is unknown (the host build): 1 GiB.
    real(dp), parameter :: XC_KXC_STEP = 1.0e-5_dp
    !! trc_xc_kxc_rks_apply's central-difference step: the largest relative
    !! change of rho or of |grad rho| along B. The deviation from pyscf's
@@ -186,10 +202,13 @@ module trc_xc
    type :: trc_xc_options_t
       !! How trc_xc_rks/trc_xc_uks run; build it with `trc_xc_options`,
       !! whose absent arguments leave these defaults.
-      integer(int64) :: budget = XC_BUDGET
-      !! Caps the stored basis values per chunk, in doubles; the gradients
-      !! take three times as much again, and a meta-GGA three more tiles
-      !! per spin. At least 1.
+      integer(int64) :: budget = 0
+      !! Zero (the default): size each chunk from the device memory, as many
+      !! batches as fit XC_CHUNK_BYTES and the free memory less
+      !! XC_CHUNK_RESERVE (xc_auto_chunk_doubles). Positive (trc_xc_options
+      !! makes it at least 1): caps the chi tile of a chunk, in doubles, as
+      !! before; the gradients take three times as much again, and a
+      !! meta-GGA three more tiles per spin.
       real(dp) :: rho_tol = XC_RHO_TOL
       !! Density screening threshold on the per-batch bound of rho; zero
       !! screens nothing.
@@ -336,6 +355,10 @@ module trc_xc
       real(dp) :: t_pairs = 0.0_dp
       !! Wall time in the pair kernel, measured the same way.
       integer :: n_skipped = 0      !! batches the density screening removed
+      integer :: n_chunks = 0       !! chunks the batches were processed in
+      integer(int64) :: chunk_doubles = 0
+      !! The largest chunk's per-chunk device arrays, in doubles
+      !! (xc_chunk_doubles, what the cap is compared with)
    end type trc_xc_result_t
 
 contains
@@ -574,6 +597,36 @@ contains
       end do
    end function xc_rho_point_body
 
+   pure function xc_chunk_doubles(npp, nlp, npb, nspin, mgga) result(w)
+      !! Doubles one batch adds to xc_drive's per-chunk device arrays: chi,
+      !! gchi (3), xt and zt per spin, and for a meta-GGA yt (3 per spin),
+      !! each npp x nlp; the pair tiles dloc and vloc per spin, nlp x nlp;
+      !! and eg, ng per point. Padding is in npp and nlp already.
+      integer, intent(in) :: npp, nlp, npb, nspin
+      logical, intent(in) :: mgga
+      integer(int64) :: w
+      integer(int64) :: per_tile
+      per_tile = 4_int64 + 2_int64*nspin
+      if (mgga) per_tile = per_tile + 3_int64*nspin
+      w = per_tile*int(npp, int64)*int(nlp, int64) + 2_int64*nspin*int(nlp, int64)*int(nlp, int64) + 2_int64*npb
+   end function xc_chunk_doubles
+
+   function xc_auto_chunk_doubles() result(w)
+      !! The chunk cap in doubles when the caller gave no budget:
+      !! XC_CHUNK_BYTES, lowered to the free device memory less
+      !! XC_CHUNK_RESERVE where that is known (as the DF-K block does,
+      !! choose_qb in trc_scf_df.F90); the host build takes XC_CHUNK_HOST_BYTES.
+      integer(int64) :: w
+      integer(int64) :: free, bytes
+      free = device_memory_free_bytes()
+      if (free >= 0) then
+         bytes = min(XC_CHUNK_BYTES, free - XC_CHUNK_RESERVE)
+      else
+         bytes = XC_CHUNK_HOST_BYTES
+      end if
+      w = max(bytes/8_int64, 1_int64)
+   end function xc_auto_chunk_doubles
+
    subroutine xc_drive(b, xg, func, run, dmat, vxc, result, la)
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
@@ -584,7 +637,7 @@ contains
       type(trc_xc_result_t), intent(out) :: result
       type(trc_linalg_t), intent(inout) :: la
 
-      integer(int64) :: cap
+      integer(int64) :: cap, wneed, wb, wcap
       real(dp) :: exc, nelec, t_points, t_pairs, rho_tol
       integer(int64) :: need, nchi
       type(trc_gemm_batch_t) :: gemm_shape
@@ -609,7 +662,11 @@ contains
       kid = func%kid
       coef = func%coef
       cap = max(run%budget, 1_int64)
+      ! No explicit budget: the cap is on every per-chunk array's bytes.
+      wcap = xc_auto_chunk_doubles()
       rho_tol = run%rho_tol
+      result%n_chunks = 0
+      result%chunk_doubles = 0
       vxc = 0.0_dp
       exc = 0.0_dp
       nelec = 0.0_dp
@@ -670,12 +727,21 @@ contains
       do while (b0 <= xg%nbatch)
          ! The chunk: as many batches as the budget holds, and at least one.
          need = 0
+         wneed = 0
          b1 = b0 - 1
          do ib = b0, xg%nbatch
-            if (need + int(npp(ib), int64)*int(nlp(ib), int64) > cap .and. ib > b0) exit
+            wb = xc_chunk_doubles(npp(ib), nlp(ib), xg%b_off(ib + 1) - xg%b_off(ib), nspin, mgga)
+            if (run%budget > 0) then
+               if (need + int(npp(ib), int64)*int(nlp(ib), int64) > cap .and. ib > b0) exit
+            else
+               if (wneed + wb > wcap .and. ib > b0) exit
+            end if
             need = need + int(npp(ib), int64)*int(nlp(ib), int64)
+            wneed = wneed + wb
             b1 = ib
          end do
+         result%n_chunks = result%n_chunks + 1
+         result%chunk_doubles = max(result%chunk_doubles, wneed)
          nchi = max(need, 1_int64)
          p0 = xg%b_off(b0)
          np = xg%b_off(b1 + 1) - p0
