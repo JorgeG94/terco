@@ -1,102 +1,28 @@
 module trc_scf_driver
    !!
+   !! The SCF: a basis and an electron count in, a converged energy and density out, every matrix resident on the device.
+   !! Hartree-Fock or Kohn-Sham, restricted or unrestricted.
    !!
-   !! The SCF: a basis and an electron count in, a converged energy and
-   !! density out, with every matrix resident on the device. Hartree-Fock or
-   !! Kohn-Sham (any functional in trc_xc_functional), restricted or unrestricted.
+   !! Per iteration, three packed triangles cross the bus (commutator down, extrapolated Fock up once DIIS runs); the DIIS
+   !! history stays on the host. Density, Fock, orbitals and orthogonaliser stay on the device, with trc_linalg for products
+   !! and eigenproblems. metalquicha measured host LAPACK plus copies at three times the GPU Fock build's cost. The host
+   !! build runs the same source with LAPACK, which is why the host suite tests this module.
    !!
-   !! WHAT CROSSES THE BUS
-   !! --------------------
-   !! Per iteration: two energies, a norm, and, once DIIS runs, three packed
-   !! triangles (the new Fock matrix and commutator down, the extrapolated Fock
-   !! matrix up): the DIIS history lives on the host, where it costs no device
-   !! memory (trc_scf_diis's own header). The density, Fock matrices, orbitals
-   !! and orthogonaliser stay on the device; the Fock build is the resident
-   !! driver, the XC integrator finds its density already present, and the
-   !! products, commutator and eigenproblem are trc_linalg (cuBLAS/cuSOLVER
-   !! under OpenACC). This follows
-   !! metalquicha's device SCF, which measured host LAPACK plus copies at three
-   !! times the cost of the GPU Fock build. A host build runs the same source with
-   !! LAPACK, and the numbers agree to rounding, so the host suite tests this module.
+   !! ITERATION. Damped steps from the guess, then Pulay DIIS on FDS - SDF in the orthogonal basis, one set of coefficients
+   !! per spin. The DIIS system (at most 11 x 11) is solved with the error block scaled to order one first: near
+   !! convergence the overlaps are 1e-16, and unscaled elimination makes the weights noise.
    !!
-   !! THE ITERATION
-   !! -------------
-   !! A few damped steps from the guess, then Pulay's DIIS on the commutator
-   !! FDS - SDF in the orthogonal basis, per spin with one set of coefficients.
-   !! Converged when the energy change and the RMS density change are both below
-   !! threshold. The DIIS system (at most 11 by 11) is solved by pivoted
-   !! elimination as in metalquicha's mqc_diis, with the error block scaled to
-   !! order one against the constraint border first: near convergence the overlaps
-   !! are 1e-16 and an unscaled elimination makes the weights noise, showing as a
-   !! density that drifts from the fixed point while the energy sits flat.
+   !! UNRESTRICTED. F_s = H + J[D_a + D_b] - a_x K[D_s] + V_xc,s: three Fock builds per iteration, against one for RKS.
    !!
-   !! UNRESTRICTED
-   !! ------------
-   !! F_s = H + J[D_a + D_b] - a_x K[D_s] + V_xc,s. The Fock driver returns
-   !! j J[D] - k K[D]/2 for a density it takes to be a total, so J is one call on
-   !! D_a + D_b with k = 0 and -a_x K[D_s] one call on 2 D_s with j = 0, k = a_x:
-   !! three builds per iteration against one restricted. A batched build over the
-   !! three densities is the obvious improvement and is not done.
+   !! SPHERICAL BASES. b%spherical changes every matrix this module owns to nao_sph. Kernels (trc_1e, the ERI engine, the
+   !! XC integrator) stay Cartesian; Cartesian scratch (suffix _c) is folded by sph_cart_to_sph, guarded by `sph`.
    !!
-   !! SPHERICAL BASES
-   !! ---------------
-   !! `b%spherical` (trc_api.F90, from a JSON basis's function_type) changes the
-   !! size of every matrix this module owns (S, H, D, F, C, eps, X, the DIIS
-   !! history) from `b%nao` to `b%nao_sph`; everything operating on them is
-   !! unchanged, just at a smaller `nao`. Everything touching a kernel stays
-   !! Cartesian: `trc_1e`, `trc_eri_t%fock_resident`, and the XC integrator.
-   !! Cartesian-sized scratch matrices (suffix `_c`: `s_c`, `h_c`, `d_c`,
-   !! `gmat_c`, `vxc_c`, ...) sit between the kernels and the SCF's own matrices,
-   !! built once per geometry (`s_c`/`h_c`, now `trc_scf_context`'s `smat`/`hcore`)
-   !! or once per iteration (`d_c` from the current density; `gmat_c`/`vxc_c` from
-   !! the Fock/XC calls, now `trc_scf_state`'s), and folded by `sph_cart_to_sph`.
-   !! `sph` guards every call into trc_sph.F90, so the Cartesian path is the same
-   !! code path as before spherical support existed.
+   !! POLARISABLE CONTINUUM. With pcm_model, the charges from the surface potential enter the energy (q.v/2) and each spin's
+   !! Fock matrix before DIIS, rebuilt in full every iteration (as pyscf's SCFWithSolvent).
    !!
-   !! The XC integrator gets `d_c`, the Cartesian density rebuilt from `res%dmat`
-   !! each iteration, not spherical AO values on the grid: the transform is shared
-   !! with the Coulomb/exchange build, and `collocation_shell` evaluates Cartesian
-   !! components straight off a flat table, so a second AO space there would
-   !! duplicate trc_sph.F90's block structure.
-   !!
-   !! SAD and GWH reach this module already in the right space (SAD's atomic
-   !! sub-SCFs run on a `subset` basis carrying `spherical`; GWH is built here from
-   !! `hcore`). SAP stays Cartesian and is transformed once at the trc_capi.F90
-   !! call site, as it has no basis handle to carry `spherical`.
-   !!
-   !! POLARISABLE CONTINUUM
-   !! ---------------------
-   !! With `pcm_model` set, trc_pcm builds the cavity, K and the nuclear potential
-   !! once. Every iteration, at the density the energy is evaluated at, the surface
-   !! potential of the total Cartesian density gives the charges, q.v/2 into the
-   !! energy and the charges' full operator into each spin's Fock matrix (as
-   !! pyscf.solvent.pcm's SCFWithSolvent, which also adds it before DIIS). It is
-   !! rebuilt in full each iteration, independent of the incremental-ERI path.
-   !!
-   !! MODULES
-   !! -------
-   !! `trc_scf_settings` resolves `trc_scf_options_t` into what the loop reads
-   !! (`scf_settings_t`, "scf_config" below); `trc_scf_context` builds everything once
-   !! per geometry (`scf_ctx_t`, "scf_context": the pair list, S/H, the ERI engine, the
-   !! linear-algebra handles, the orthogonaliser, and -- when asked for -- the
-   !! PCM cavity and the DFT grid); `trc_scf_state` owns the per-iteration arrays
-   !! (`scf_state_t`, "scf_state") and the one enter/exit pair that puts them, `scf_context`'s
-   !! own matrices and `scf_result` on the device together. `trc_scf_fock` holds the Fock
-   !! build, assembly, energy and commutator, and `trc_scf_diis` the DIIS and ADIIS
-   !! histories and the level shift; every one of them takes its arrays as
-   !! explicit-shape dummies rather than touching `scf_context`/`scf_state` inside a
-   !! `do concurrent` body.
-   !!
-   !! THE DRIVER
-   !! ----------
-   !! `trc_scf_run` only sequences: setup and guess, the loop, then the finish and
-   !! the report. Each step of an iteration (`scf_iteration_*`: Cartesian
-   !! density, Fock build, XC, PCM, energy/Fock/commutator, accelerator mode, the
-   !! step, flag broadcast, new density, log row, convergence decision) is a
-   !! procedure of this module. What the steps hand each other is `loop`
-   !! (`scf_loop_t`: iteration number, old energy, commutator norm, which
-   !! accelerator is on, energies, timers and the DIIS/GDM objects).
-   !!
+   !! MODULES. trc_scf_settings, trc_scf_context (geometry-only pieces, built once), trc_scf_state (per-iteration arrays and
+   !! their one enter/exit pair), trc_scf_fock, trc_scf_diis. trc_scf_run only sequences the steps; what they hand each
+   !! other is the `loop` object. Nothing touches scf_context or scf_state inside a do concurrent body.
    use pic_types, only: dp, int64, int_index
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_ecp_types, only: trc_ecp_t
@@ -192,20 +118,12 @@ module trc_scf_driver
    end type scf_skeleton_t
 
    type :: scf_loop_t
-      !! What the iteration carries from one step to the next, and from one
-      !! pass to the next: the scalars the steps of `trc_scf_run` hand each
-      !! other (this iteration's number, the old energy, the commutator norm,
-      !! which accelerator is on), the energies and timers, and the objects
-      !! whose memory spans iterations (the DIIS histories, the incremental
-      !! build's bookkeeping, the stall guard, GDM). Host values and host
-      !! objects, EXCEPT `gdm`: its work arrays are device-mapped when GDM
-      !! first steps and released by `gdm%release`, so a `loop` must not be
-      !! copied, assigned or reinitialised during a run. Every step takes the
-      !! one `loop` instead of its parts. The matrices stay in
-      !! `scf_state`/`scf_result`, where their enter/exit pair is. The values
-      !! the first iteration reads are set by `scf_driver_loop_start`, not here.
-      !! Nothing in it duplicates what `scf_context`, `scf_config` or
-      !! `scf_options` already say.
+      !! What the iteration carries from one step to the next: the scalars the steps hand each other (iteration number,
+      !! old energy, commutator norm, which accelerator is on), the energies and timers, and the objects whose memory
+      !! spans iterations (DIIS histories, incremental-build bookkeeping, stall guard, GDM). Host values and host objects,
+      !! EXCEPT `gdm`: its work arrays are device-mapped when GDM first steps and released by `gdm%release`, so a `loop`
+      !! must not be copied, assigned or reinitialised during a run. The matrices stay in `scf_state`/`scf_result`.
+      !! The values the first iteration reads are set by `scf_driver_loop_start`.
       integer :: it = 0                 !! this iteration
       logical :: leave = .false.        !! the step just taken ends the loop
       logical :: incr_now = .false.     !! this iteration's Fock build is an increment
@@ -1269,18 +1187,11 @@ contains
    end subroutine scf_driver_guess_spin
 
    subroutine scf_driver_diagonalize(la, scf_context, f, t, fp, eps_s, cmo_s, info)
-      !! One spin's eigenproblem from a Fock-like matrix: F' = X^T F X, its
-      !! eigenvectors, C = X C'. Everything is on the device already (the
-      !! loop's resident arrays, or the data region of `scf_driver_guess_spin`);
-      !! `t` and `fp` are the caller's n x n workspaces, which hold nothing on
-      !! return that matters.
-      !!
-      !! `info` comes back non-zero when F' failed to diagonalise (a
-      !! malformed Fock matrix -- a density read past the end of an
-      !! undersized buffer was one real cause, found and fixed on this
-      !! branch): the caller then stops using `cmo_s` for this spin and the
-      !! main iteration reports non-convergence instead of continuing on a
-      !! matrix la%syev never actually filled in.
+      !! One spin's eigenproblem from a Fock-like matrix: F' = X^T F X, its eigenvectors, C = X C'. Everything is already on
+      !! the device; `t` and `fp` are the caller's n x n workspaces and hold nothing that matters on return. `info` comes
+      !! back non-zero when F' fails to diagonalise (a malformed Fock matrix, e.g. a density read past an undersized
+      !! buffer). The caller then stops using `cmo_s` for this spin, and the iteration reports non-convergence rather than
+      !! continuing on a matrix la%syev never filled.
       type(trc_linalg_t), intent(inout) :: la
       type(scf_ctx_t), intent(in) :: scf_context
       real(dp), intent(in) :: f(scf_context%nao, scf_context%nao)
@@ -1640,17 +1551,12 @@ contains
    end subroutine scf_driver_gap_check
 
    subroutine scf_driver_shift_now(opts, diis_on, adiis_active, errmax, guard, cdiis, root, shift)
-      !! Whether this iteration's Fock matrix carries the level shift
-      !! F += mu (S - S D S / occ). While DIIS and A/EDIIS are off it always
-      !! does. With `level_shift_until` it stays on through them as well, onto
-      !! the extrapolated F so the DIIS history stays unshifted, while the
-      !! commutator is at least `level_shift_until` and the stall guard
-      !! (`scf_shift_guard_t`) has not dropped it. In every case an iteration
-      !! that can converge (commutator below `conv_diis`) diagonalises an
-      !! unshifted F, or the reported virtual eps would carry the shift (a
-      !! restart from a converged density inside the damped start did this).
-      !! Only the iterations shifted by `level_shift_until` alone feed the
-      !! guard; the shift of the damped start is never watched.
+      !! Whether this iteration's Fock matrix carries the level shift F += mu (S - S D S / occ). While DIIS and A/EDIIS are
+      !! off it always does. With `level_shift_until` it stays on through them too, applied to the extrapolated F so the
+      !! DIIS history stays unshifted, while the commutator is at least `level_shift_until` and the stall guard
+      !! (`scf_shift_guard_t`) has not dropped it. An iteration that can converge (commutator below `conv_diis`) always
+      !! diagonalises an unshifted F, or the reported virtual eps would carry the shift. Only iterations shifted by
+      !! `level_shift_until` alone feed the guard; the damped start's shift is never watched.
       type(trc_scf_options_t), intent(in) :: opts
       logical, intent(in) :: diis_on, adiis_active, root
       real(dp), intent(in) :: errmax
@@ -1737,17 +1643,12 @@ contains
    end function scf_driver_occupation_mode
 
    subroutine scf_driver_eps_notes(scf_config, scf_options, shifted, nmo, scf_result)
-      !! What the returned orbital energies are not, then the HOMO-LUMO gap
-      !! warning where they can be read as one. With `mom` they need not ascend
-      !! across the occupied/virtual boundary: a spin whose LUMO lies below its
-      !! HOMO (a negative gap, read off the final `eps` itself, so it holds
-      !! after the second-order phase too, which keeps the occupied space but
-      !! rewrites `eps`) holds a non-aufbau occupation. After a non-converged
-      !! run that ended on a shifted iteration whose `eps` the main loop
-      !! produced (`shifted`), the virtuals carry +level_shift. Either way the
-      !! gap check would say something false, so it is skipped and the run says
-      !! why. Also skipped for fractional occupations and a run with no
-      !! iteration.
+      !! What the returned orbital energies are not, and when the HOMO-LUMO gap warning is skipped. With `mom` they need
+      !! not ascend across the occupied/virtual boundary: a spin whose LUMO lies below its HOMO (a negative gap, read off
+      !! the final `eps`, which holds after the second-order phase too) holds a non-aufbau occupation. After a non-converged
+      !! run that ended on a shifted iteration, the virtuals carry +level_shift. In either case the gap check would say
+      !! something false, so it is skipped and the run says why. Also skipped for fractional occupations and for a run
+      !! with no iteration.
       type(scf_settings_t), intent(in) :: scf_config
       type(trc_scf_options_t), intent(in) :: scf_options
       logical, intent(in) :: shifted
@@ -1777,23 +1678,12 @@ contains
    end subroutine scf_driver_eps_notes
 
    subroutine scf_driver_mom_weights(la, nao, smat, d_old, cmo, t, sc, p)
-      !! The maximum overlap method's occupation weights (Gilbert, Besley & Gill,
-      !! JPCA 112, 13164), here as a projection onto the previous occupied
-      !! space,
-      !!
-      !!   p_j = c_j^T S D_old S c_j,
-      !!
-      !! the sum of SQUARED overlaps of orbital j with the previous occupied
-      !! orbitals times occ, i.e. occ times the squared length of the
-      !! projection of c_j onto the previous occupied space. The weight of the paper
-      !! is the linear sum of the overlaps themselves, which depends on the
-      !! arbitrary sign of each previous orbital (and on how the occupied space
-      !! is rotated into orbitals); this one does not. The two agree where it
-      !! matters, an orbital inside the previous occupied space (full weight)
-      !! or orthogonal to it (zero), and can order partly overlapping orbitals
-      !! differently. A damped D_old (not idempotent) only blurs the weights.
-      !! Device arrays in; `t` and `sc` (n x n) are workspace and `p` (n)
-      !! comes back on the host as well.
+      !! The maximum overlap method's occupation weights (Gilbert, Besley and Gill, JPCA 112, 13164), here as a projection
+      !! onto the previous occupied space: p_j = c_j^T S D_old S c_j, i.e. occ times the squared length of the projection
+      !! of c_j onto that space. The paper's weight is the linear sum of overlaps, which depends on the arbitrary sign of
+      !! each previous orbital; this one does not. The two agree for an orbital inside the previous space (full weight) or
+      !! orthogonal to it (zero), and can order partly overlapping orbitals differently. A damped D_old only blurs the weights.
+      !! Device arrays in; `t` and `sc` (n x n) are workspace; `p` (n) comes back on the host as well.
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: nao
       real(dp), intent(in) :: smat(nao, nao), d_old(nao, nao), cmo(nao, nao)

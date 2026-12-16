@@ -1,131 +1,30 @@
 !
-! The exchange-correlation integrator: a density in, an energy and a
-! potential matrix out, everything on the grid done inside `do concurrent`.
+! The exchange-correlation integrator: density in, energy and potential matrix out, every grid loop inside `do concurrent`.
 !
 ! For a closed-shell density D and a functional f(rho, sigma):
+!     E_xc = sum_g w_g rho_g eps(rho_g, sigma_g),
+!     V_uv = sum_g w_g [ v_rho chi_u chi_v + 2 v_sigma grad rho . (grad chi_u chi_v + chi_u grad chi_v) ].
+! The factor of two on the sigma term and the symmetrisation are where a GGA goes wrong by a few mEh while converging;
+! check_xc_energy compares V_uv element by element against libxc. UKS uses sigma_aa, sigma_ab, sigma_bb with the same
+! kernels. A meta-GGA adds tau = 1/2 sum_uv D_uv grad chi_u . grad chi_v (libxc's and pyscf's convention) and its potential.
 !
-!     E_xc  = sum_g w_g rho_g eps(rho_g, sigma_g)
-!     V_uv  = sum_g w_g [ v_rho chi_u chi_v
-!                       + 2 v_sigma grad rho . (grad chi_u chi_v + chi_u grad chi_v) ]
+! Per chunk of batches, the "Batch Dense D" pipeline (Stocks and Barca, JCTC 2025, 21, 10263): collocate chi and its
+! gradient once per point; X = chi D (GEMM); the functional and Z = w (v_rho/2 chi + 2 v_sigma grad rho . grad chi);
+! V_b = chi^T Z (GEMM); scatter V_uv += V_b(u,v) + V_b(v,u), atomic because batches share functions.
+! Per-point contraction instead of GEMMs took 0.6 s per iteration on cholesterol, against under 0.1 s expected.
 !
-! with rho_g = sum_uv D_uv chi_u chi_v and sigma = |grad rho|^2. The factor
-! of two on the sigma term and the symmetrisation are the usual place a GGA
-! goes wrong by a few millihartree while converging perfectly; check_xc_energy
-! compares V_uv element by element against libxc for that reason.
+! Padding and storage: one cuBLAS call per batch cost 37 us, three quarters of the time. So points and functions are
+! padded (XC_NP_PAD, XC_NL_PAD) and batches are stored in padded-shape order, so each run of equal shape is one
+! strided-batched GEMM. c_off(ib) gives a batch's tile; the pair kernels walk storage order through `ord`.
 !
-! For a spin-polarised pair (D_a, D_b) the functional takes rho_a, rho_b
-! and the three invariants sigma_aa, sigma_ab, sigma_bb, and the potential
-! for spin a carries
+! Loop bodies live in `routine seq` procedures that the loops call. Inline, nvfortran parallelises the local-basis loops
+! across a block and gives each point a whole block: two orders of magnitude slower.
 !
-!     2 v_aa grad rho_a + v_ab grad rho_b
-!
-! in place of 2 v_sigma grad rho, with a and b exchanged for spin b. The
-! same two kernels serve both; `nspin` is the only difference.
-!
-! A meta-GGA also depends on the kinetic-energy density of each spin,
-!
-!     tau = 1/2 sum_i |grad psi_i|^2 = 1/2 sum_uv D_uv grad chi_u . grad chi_v
-!
-! with D the total density for RKS and the spin's own for UKS -- libxc's
-! and pyscf's convention, so tau of a closed shell is the total and not
-! half of it. Its potential adds
-!
-!     V_uv += sum_g w_g v_tau/2 grad chi_u . grad chi_v
-!
-! from d tau / d D_uv. Both come out of the gradient tiles a GGA already
-! collocates: see THE PIPELINE PER CHUNK.
-!
-! THE PIPELINE PER CHUNK
-! ----------------------
-! Batched dense linear algebra, the "Batch Dense D" algorithm of Stocks
-! and Barca (JCTC 2025, 21, 10263), which is also GauXC's. Per batch b of
-! points with local basis of nloc functions, four kernels and two GEMMs:
-!
-!   1. collocate:  chi_b (npts x nloc) and its three gradient tiles,
-!                  one thread per point, evaluated ONCE and reused below
-!   2. gather:     D_b (nloc x nloc) sliced out of D through b_ao
-!      GEMM:       X_b = chi_b D_b
-!   3. points:     rho = sum_u X_gu chi_gu, grad rho = 2 sum_u X_gu grad chi_gu,
-!                  the functional, and the scaled tile
-!                  Z_gu = w (v_rho/2 chi_gu + 2 v_sigma grad rho . grad chi_gu)
-!      GEMM:       V_b = chi_b^T Z_b
-!   4. scatter:    V_uv += V_b(u,v) + V_b(v,u), one thread per (b, u, v),
-!                  atomic because batches share global functions
-!
-! A meta-GGA adds three GEMMs per spin on each side, nothing else: before
-! the point kernel Y_x = (d chi/dx)_b D_b, one per Cartesian direction, so
-! that tau = 1/2 sum_x sum_u Y_x,gu (d chi/dx)_gu; and after it, in Y_x's own
-! storage (each point thread reads its row of Y before overwriting it with
-! W_x,gu = w v_tau/4 (d chi/dx)_gu),
-!
-!     V_b += sum_x (d chi/dx)_b^T W_x
-!
-! accumulated onto the chi^T Z product. W_x is symmetric under the
-! scatter's V_b + V_b^T, hence the quarter. LDA and GGA functionals take
-! none of this and run exactly the kernels they always did.
-!
-! The earlier form contracted D per point and summed the potential per
-! pair in loop nests, their "Direct" algorithm, and on cholesterol that was
-! 0.6 s per iteration where the GEMM form is expected under 0.1. The
-! GEMMs are cuBLAS from OpenACC through trc_linalg, pic-blas on the host;
-! nothing else on the path is a library.
-!
-! One cuBLAS call per batch cost 37 us each, three quarters of the time.
-! So the tiles are padded -- points up to a multiple of XC_NP_PAD,
-! functions up to a multiple of XC_NL_PAD, padding zero -- and the batches
-! of a chunk are STORED in order of their padded shape, so that every run
-! of equal shape is one strided-batched GEMM. The padding costs flops at
-! the rate the shapes vary; the grouping removes the launches. Storage
-! order is not batch order: c_off(ib) says where batch ib's tile is, and
-! the pair kernels walk storage order through `ord`.
-!
-! The loop bodies live in `routine seq` procedures and the loops only call
-! them. That is terco's pattern throughout, and it is not cosmetic: given
-! the body inline, nvfortran parallelises the inner loops over the local
-! basis across the threads of a block and hands each POINT a whole block,
-! which is the wrong mapping by two orders of magnitude.
-!
-! CHUNKS
-! ------
-! The stored tiles are n_points x n_local per batch, which for a large
-! system exceeds any device. Batches are therefore processed in chunks
-! whose value tile fits `budget` doubles (the whole set of tiles is about
-! ten times that), and the pipeline runs once per chunk. Blocking is designed in rather than retrofitted: retrofitting
-! it is the coupled-cluster lesson metalquicha already paid for.
-!
-! DENSITY SCREENING
-! -----------------
-! Before the chunk loop, every batch is bounded: with m_u the largest
-! value of local function u on the batch (recorded at batching time),
-!
-!     rho on the batch  <=  sum_uv |D_uv| m_u m_v
-!
-! and a batch whose bound is below `rho_tol` is skipped by both kernels
-! and takes no storage. This is what turns the cost from every batch
-! against every nearby function into every batch against the density
-! that reaches it, and on a large molecule it is the difference in
-! scaling rather than in constant. It costs one small matrix-vector per
-! batch on the host per call.
-!
-! RANKS
-! -----
-! With a communicator the batches are split across ranks: sorted by their
-! cost -- points times local functions times (4 + local functions), the
-! point kernel plus the pair kernel -- and dealt round-robin, so each rank
-! carries the same work to within one batch. A batch another rank owns is
-! simply inactive here, the same flag the density screening uses, so the
-! kernels never see it and it takes no storage. Afterwards V, E_xc and the
-! electron count are summed across ranks, and V is broadcast from rank 0
-! so every rank holds the identical matrix: an allreduce does not promise
-! the same bits everywhere and the pair kernel's atomics do not either.
-!
-! WHAT RUNS ON THE HOST
-! ---------------------
-! The sums for E_xc and the electron count. `do concurrent` has no portable
-! reduction -- gfortran took `reduce` after locality specifiers, and terco
-! builds on the host with what a CI runner has -- so the per-point terms
-! come back as arrays and are summed here. They are one double per point;
-! the traffic is nothing next to the values.
+! Chunks are cut so the value tile fits `budget` doubles. Density screening skips a batch whose bound
+! sum_uv |D_uv| m_u m_v (m_u the largest value of function u on the batch) is below `rho_tol`.
+! Ranks: batches are dealt round-robin by cost; V, E_xc and the electron count are summed, and V is broadcast from rank 0
+! (an allreduce does not give identical bits everywhere). E_xc and the electron count are summed on the host, since
+! `do concurrent` has no portable reduction.
 #include "inc/trc_dc_index.inc"
 
 module trc_xc
@@ -161,18 +60,13 @@ module trc_xc
    !! Default cap on the stored basis values per chunk, in doubles: 8M,
    !! 256 MB with the gradients.
    real(dp), parameter :: XC_KXC_STEP = 1.0e-5_dp
-   !! trc_xc_kxc_rks_apply's central-difference step: the largest relative
-   !! change of rho or of |grad rho| along B. The deviation from pyscf's
-   !! analytic kxc (water/6-31G*, test/check_xc_kxc.F90) is, by source:
+   !! trc_xc_kxc_rks_apply's central-difference step: the largest relative change of rho or |grad rho| along B.
+   !! Its deviation from pyscf's analytic kxc (water/6-31G*, test/check_xc_kxc.F90) comes from three sources:
    !!   FD truncation   about 0.6 step**2 (6e-11 at 1e-5, 6e-9 at 1e-4);
-   !!   round-off       about 1.5e-16/step (1.5e-11 at 1e-5, visible by 1e-7);
-   !!   input mismatch  a floor of about 1.4e-9: the AO overlap/mapping
-   !!                   into pyscf's basis ~3e-10, and the SCF density's own
-   !!                   noise (a 1e-9 relative change of D moves the trace
-   !!                   1.2e-9 to 2e-9).
-   !! 1e-5 sits where truncation and round-off are both well under that
-   !! floor. A per-point cut at XC_RHO_TOL (dropped: trc_xc_fxc_rks has
-   !! none) moved the B3LYP trace by 1.5e-9, most of its earlier floor.
+   !!   round-off       about 1.5e-16/step (1.5e-11 at 1e-5);
+   !!   input mismatch  a floor of about 1.4e-9 (the AO mapping into pyscf's basis, and the SCF density's own noise).
+   !! 1e-5 sits where truncation and round-off are both well under that floor. A per-point cut at XC_RHO_TOL (not used
+   !! by trc_xc_fxc_rks) moved the B3LYP trace by 1.5e-9.
    real(dp), parameter :: XC_KXC_TMAX = 1.0e30_dp
    !! Cap on the step t itself, so a denormal relative size of B (t of
    !! 1e300 or Inf) cannot make rho + t rho_B overflow into 0*Inf.
@@ -250,26 +144,14 @@ module trc_xc
    end type trc_xc_grad_coef_t
 
    type :: trc_xc_fxc_cache_t
-      !! Across one CPKS/Z-vector CG solve, f_xc[D_U] (trc_xc_fxc_rks's own
-      !! header) is linear in a FIXED reference density `dmat`, so two
-      !! things never change from one CG iteration to the next: the
-      !! collocated chi/grad-chi tiles (geometry -- basis and grid only)
-      !! and the ground state's rho/grad-rho and the kernel's second
-      !! derivatives at `dmat` (what trc_xc_fxc_rks's own xc_resp_point_body
-      !! computes from its "ground" half). `fxc_cache_setup` computes both
-      !! ONCE; `trc_xc_fxc_rks_apply` reuses them every call and only redoes
-      !! the trial density's gather, GEMM and point contraction.
+      !! Across one CPKS/Z-vector CG solve, f_xc[D_U] is linear in a FIXED reference density `dmat`, so the collocated
+      !! chi/grad-chi tiles and the ground state's rho, grad rho and kernel second derivatives never change between
+      !! iterations. `fxc_cache_setup` computes them once; `trc_xc_fxc_rks_apply` reuses them and redoes only the
+      !! trial density's gather, GEMM and point contraction.
       !!
-      !! RESIDENCY: keeping chi/grad-chi for every batch would often not
-      !! fit at once (the same reason trc_xc_fxc_rks itself chunks them,
-      !! XC_BUDGET's own comment); this cache keeps batches 1..nres
-      !! (the first nres in natural order; their tiles are stored in the
-      !! global shape order, see `rpt`) resident -- as many as free device memory allows
-      !! (fxc_cache_budget_bytes, trc_scf_df_response's cache_budget
-      !! pattern) -- and recollocates the rest from scratch on every call,
-      !! same cost as before for those, but still with no second rho/sigma
-      !! pass: `coefp` already has the reference density's share for every
-      !! batch, resident or not.
+      !! RESIDENCY: batches 1..nres (natural order; their tiles are stored in the global shape order, see `rpt`) stay
+      !! on the device as far as fxc_cache_budget_bytes (free device memory, as in trc_scf_df_response) allows. The rest
+      !! are recollocated on every call, with no second rho/sigma pass: `coefp` holds the reference share for every batch.
       logical :: ready = .false.
       logical :: mapped = .false.
       !! npp/nlp/c_off/coefp/rpt (and chi/gchi when nres_chi > 0) are on the
@@ -289,18 +171,13 @@ module trc_xc
       !! (npts, 7): grad rho(1:3), vsigma, v2rho2, v2rhosigma, v2sigma2 at
       !! `dmat`, every point, resident or not.
       integer, allocatable :: rpt(:), rpt_off(:)
-      !! The resident batches' points as ONE list, in the global shape order
-      !! (`fxc_resident_order`), so that a run of resident batches is a
-      !! contiguous slice of it: rpt(rpt_off(k) + 1 : rpt_off(k + 1)) are the
-      !! global point indices of the k-th batch of that order. `rpt` (rpt_off(nres + 1)
-      !! ints, 4 bytes a point against coefp's 56) is on the device for the
-      !! cache's life, `rpt_off` (nres + 1) stays on the host: it only places
-      !! a chunk's slice. Lets the point kernel launch once per chunk instead
-      !! of once per batch. 40 waters, PBE, def2-SVP Cartesian, 5 roots TDA,
-      !! V100, NVHPC 26.9: per batch the point kernel was 154,070 launches of
-      !! 96 us (14.8 s of a 53.9 s excited-state phase, with 161,650
-      !! host-to-device copies); per chunk it is 1,155 launches and 1.6 s (the
-      !! phase 35.3 s, 4,400 copies), the same excitation energies.
+      !! The resident batches' points as ONE list in the global shape order (`fxc_resident_order`), so a run of resident
+      !! batches is a contiguous slice: rpt(rpt_off(k) + 1 : rpt_off(k + 1)) are the global point indices of the k-th batch
+      !! of that order. `rpt` (4 bytes a point, against coefp's 56) stays on the device for the cache's life; `rpt_off`
+      !! stays on the host. The point kernel then launches once per chunk, not once per batch. 40 waters, PBE,
+      !! def2-SVP Cartesian, 5 roots TDA, V100, NVHPC 26.9: per batch the point kernel was 154,070 launches of 96 us
+      !! (14.8 s of a 53.9 s excited-state phase, with 161,650 host-to-device copies); per chunk it is 1,155 launches and
+      !! 1.6 s (phase 35.3 s, 4,400 copies), the same excitation energies.
    contains
       procedure :: setup => fxc_cache_setup
       procedure :: release => fxc_cache_release
@@ -827,34 +704,18 @@ contains
    end subroutine xc_drive
 
    recursive subroutine trc_xc_fxc_rks(b, xg, func, dmat, dmat_u, v_resp, budget, la)
+      !! The CPKS XC kernel response, restricted: f_xc[D_U]_uv = integral phi_u phi_v (v2rho2 rho_U + v2rhosigma dsigma_U)
+      !! for LDA, plus the GGA sigma-response through grad rho (ground state) and grad rho_U (trial). xc_resp_point_body
+      !! has the per-point formula. Same batches and collocate-then-GEMM pipeline as `trc_xc_rks`, except that two densities
+      !! are gathered per batch: `dmat` (fixed for a whole CPKS solve) and `dmat_u` (rebuilt every CG iteration). The point
+      !! kernel evaluates second derivatives.
       !!
-      !! The CPKS XC kernel response, restricted: f_xc[D_U]_uv = integral
-      !! phi_u phi_v (v2rho2 rho_U + v2rhosigma dsigma_U) for LDA, plus the GGA
-      !! sigma-response terms through grad rho (ground state) and grad rho_U
-      !! (trial) -- xc_resp_point_body below has the full per-point formula
-      !! (trc_cpks's own header only names f_xc[D_U] as a term, it does not
-      !! derive it). Same grid
-      !! batches, same collocate-then-GEMM pipeline as `trc_xc_rks` (xc_drive's
-      !! own header): the one difference is gathering TWO densities per batch
-      !! (`dmat`, fixed for a whole CPKS solve, and `dmat_u`, rebuilt every CG
-      !! iteration) instead of one, and a point kernel that evaluates the
-      !! second derivatives instead of the first. No density screening and no
-      !! rank splitting here -- unlike the energy path, every CPKS iteration
-      !! needs the SAME linear operator, and the trial density is a CG
-      !! iterate the solve drives towards zero as it converges, so screening
-      !! on ITS magnitude would tighten from one matvec to the next and break
-      !! that assumption -- see `eri_fock`'s own `density_screen` doc
-      !! (trc_eri.F90) for the identical reason on the ERI side, where the
-      !! coupled-perturbed equations have the same requirement. A later
-      !! optimisation can screen on the GROUND density alone (fixed across
-      !! the CG loop, unlike `dmat_u`).
+      !! No density screening and no rank splitting. Every CG iteration must apply the SAME linear operator, and screening
+      !! on the trial density (which the solve drives to zero) would change it from one matvec to the next. ERI screening
+      !! (`density_screen` in trc_eri.F90) has the same requirement.
       !!
-      !! `dmat` and `dmat_u` are both already device-resident (same contract as
-      !! trc_cphf's `cmo`/`D_U`): the caller copies `dmat` in once, before the
-      !! CG loop starts, and keeps `dmat_u` resident from one matvec to the
-      !! next. `v_resp` is written in full (not accumulated into); the caller
-      !! adds it into its own Fock-response matrix.
-      !!
+      !! `dmat` and `dmat_u` are device-resident (as trc_cphf's `cmo`/`D_U`): the caller copies `dmat` in before the CG loop
+      !! and keeps `dmat_u` resident. `v_resp` is written in full, not accumulated into.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_functional_t), intent(in) :: func
@@ -1057,32 +918,16 @@ contains
    end subroutine fxc_resident_order
 
    recursive subroutine fxc_cache_setup(this, b, xg, func, dmat, la, res_budget, chunk_cap)
-      !! Collocate every batch once against `dmat` and fill `coefp`; keep
-      !! chi/grad-chi resident for as many batches as fxc_cache_budget_bytes
-      !! allows, this%nres of them. Their STORAGE order is the GLOBAL shape
-      !! order (fxc_resident_order, over every candidate batch, not a
-      !! chunk): a strided batched GEMM over several batches of the same
-      !! padded shape needs them laid out back to back, and only a global
-      !! sort guarantees that for any such run, wherever the per-call cap
-      !! below happens to split it into sub-chunks. A chunk here is a run of
-      !! the GLOBAL shape order, so its batches' points need not be contiguous
-      !! in xg's own point order: the point kernel walks the chunk's slice of
-      !! `rpt` (one launch per chunk), where an overflow chunk, still
-      !! natural-order, is one contiguous range.
-      !! `dmat` need not stay resident after this call; `la` absent, made
-      !! and released here.
+      !! Collocate every batch once against `dmat` and fill `coefp`, and keep chi/grad-chi resident for as many batches as
+      !! fxc_cache_budget_bytes allows (this%nres). Their storage follows the GLOBAL shape order (fxc_resident_order, over
+      !! every candidate batch): a strided batched GEMM needs runs of equal padded shape laid out back to back, and only a
+      !! global sort guarantees that under any per-call split. So the point kernel walks the chunk's slice of `rpt` (one
+      !! launch per chunk). `dmat` need not stay resident after this call; `la` absent: made and released here.
       !!
-      !! `res_budget` (bytes, optional) replaces fxc_cache_budget_bytes as the
-      !! residency limit: the first batches whose 48-byte-per-slot tiles fit
-      !! stay resident, and a value too small for any leaves none (nres = 0,
-      !! every batch recollocated per apply). It exists so a test can force
-      !! the overflow path on a system small enough to fit entirely; absent,
-      !! the device budget applies and batch 1 is always kept resident.
-      !!
-      !! `chunk_cap` (doubles, optional) replaces XC_BUDGET as the cap on one
-      !! chunk's basis-value tile while the cache is built, so a test can split
-      !! the resident region into several chunks on a system small enough to
-      !! fit in one. The built cache does not depend on it.
+      !! `res_budget` (bytes) replaces fxc_cache_budget_bytes as the residency limit, so a test can force the overflow path
+      !! on a small system (too small for any batch leaves nres = 0). `chunk_cap` (doubles) replaces XC_BUDGET as the cap on
+      !! one chunk's basis tile, so a test can split the resident region. Absent both, the device budget applies and batch 1
+      !! is always kept resident. The built cache does not depend on `chunk_cap`.
       class(trc_xc_fxc_cache_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
@@ -1434,23 +1279,14 @@ contains
    end function trc_xc_fxc_vec_bytes
 
    function trc_xc_fxc_vec_chunk(b, xg, cache, nvec, budget) result(nvc)
-      !! How many of `nvec` trial densities `trc_xc_fxc_rks_apply_many` takes
-      !! per pass (>= 1; the last pass takes the remainder).
+      !! How many of `nvec` trial densities `trc_xc_fxc_rks_apply_many` takes per pass (>= 1; the last pass takes the rest).
       !!
-      !! One density in flight costs, in doubles: nao^2 (its symmetrised copy)
-      !! + 2 T (X = chi D and the response tile Z, T the largest tile held at
-      !! once: the whole resident region, or the biggest overflow chunk under
-      !! `budget`) + 2 P (the gathered density slices and the pair tiles, P the
-      !! largest chunk's sum of nlp^2). The cache's own residency reservation
-      !! (fxc_cache_budget_bytes) already counts ONE X and ONE Z tile, so a
-      !! second density is the first real extra cost. The cap on that scratch
-      !! is `budget` doubles when given (> 0; <= 0 or absent means not given;
-      !! the same knob that caps a chunk's basis tiles), else half the free device memory less 256 MB (a 2 GB
-      !! allowance on the host build). v_resp itself (nao^2 per density) is
-      !! the caller's. Water/6-31G* (19 AOs, 34k points, all batches resident)
-      !! takes about 0.9 MB per density, so every realistic nvec is one pass;
-      !! a 500-function molecule with a 1 GB resident region takes ~2 GB per
-      !! density, which is what this exists to bound.
+      !! One density in flight costs, in doubles: nao^2 (its symmetrised copy), 2 T (X = chi D and the response tile Z,
+      !! T the largest tile held at once) and 2 P (gathered slices and pair tiles, P the largest chunk's sum of nlp^2).
+      !! The cache's residency already counts one X and one Z, so a second density is the first real extra cost. The cap
+      !! is `budget` doubles when given (> 0), else half the free device memory less 256 MB (2 GB on the host build).
+      !! Water/6-31G* (19 AOs, 34k points, all batches resident) takes about 0.9 MB per density; a 500-function molecule
+      !! with a 1 GB resident region takes ~2 GB per density, which is what this bounds.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_fxc_cache_t), intent(in) :: cache
@@ -1524,40 +1360,21 @@ contains
    end subroutine trc_xc_fxc_rks_apply_many_lent
 
    recursive subroutine fxc_apply_core(b, xg, cache, nvec, dmats_u, v_resp, opts, la)
-      !! v_resp(:, :, k) := f_xc[dmats_u(:, :, k)] for k = 1..nvec, at the
-      !! reference density `cache` was built from, restricted, LDA and GGA
-      !! (trc_xc_fxc_rks's own formula, `trc_xc_fxc_rks_apply`'s pipeline):
-      !! the many-trial-density form of the TDDFT matvec. Per grid batch the
-      !! cached chi/grad-chi are read (or, for a batch the cache does not hold
-      !! resident, collocated) ONCE, and each density's gather, X = chi D
-      !! GEMM, rho_k/grad rho_k contraction and V = chi^T Z GEMM run against
-      !! them; the ground state's rho/grad rho/kernel coefficients come from
-      !! `cache` for every k.
+      !! v_resp(:, :, k) := f_xc[dmats_u(:, :, k)] for k = 1..nvec at the reference density `cache` was built from
+      !! (restricted, LDA and GGA): the many-density form of the TDDFT matvec. Per batch the cached chi/grad-chi are read
+      !! once (or collocated, for a batch the cache does not hold resident), and each density's gather, X = chi D,
+      !! contraction and V = chi^T Z run against them. `cache` supplies the ground state's rho, grad rho and kernel for every k.
       !!
-      !! With opts%symmetrize, `dmats_u` may be NON-symmetric (a TDDFT transition density
-      !! X + Y or X C_v C_o^T has no reason to be): the response of the
-      !! density rho_D = sum_uv D_uv chi_u chi_v depends on D only through
-      !! (D + D^T)/2, and the point kernel's grad rho_k = 2 sum_uv D_uv
-      !! chi_u grad chi_v is only correct for a symmetric D (it silently
-      !! computes the gradient of D^T-mixed products otherwise). So each
-      !! density is symmetrised explicitly (xc_symmetrize) before the gather;
-      !! for an exactly symmetric input that is the identity bit for bit,
-      !! and for one symmetric only to roundoff (trc_cpks's add_general) it
-      !! changes the density by roundoff.
-      !! The output is symmetric (xc_resp_scatter_vb adds V + V^T).
+      !! With opts%symmetrize, `dmats_u` may be non-symmetric (a TDDFT transition density X + Y is not symmetric). The
+      !! response depends only on (D + D^T)/2, but the point kernel's grad rho = 2 sum_uv D_uv chi_u grad chi_v is correct
+      !! only for symmetric D, so each density is symmetrised (xc_symmetrize) before the gather. For a symmetric input that
+      !! is the identity. The output is symmetric (xc_resp_scatter_vb adds V + V^T).
       !!
-      !! `dmats_u` is device-resident like `trc_xc_fxc_rks_apply`'s; `v_resp`
-      !! is written in full, not accumulated into. nvec <= 0 only zeroes it.
-      !!
-      !! Scratch beyond the cache: per density in flight nao^2 (symmetrised
-      !! copy) + 2 T (X, Z; T the resident region or the largest overflow
-      !! chunk) + 2 P (pair tiles), as `trc_xc_fxc_vec_chunk` derives; nvec
-      !! larger than it admits runs in passes of that many densities, each
-      !! pass re-collocating the batches the cache does not hold (resident
-      !! batches cost nothing extra). opts%budget bounds both the basis-value
-      !! chunk (as before) and that vector scratch; with opts%symmetrize
-      !! false the density is read as is (no copy), the caller guaranteeing
-      !! symmetry. `la` absent, made and released here.
+      !! `dmats_u` is device-resident as in trc_xc_fxc_rks_apply; `v_resp` is written in full. nvec <= 0 only zeroes it.
+      !! Scratch beyond the cache is per density in flight nao^2 + 2 T + 2 P (trc_xc_fxc_vec_chunk); a larger nvec runs in
+      !! passes, each re-collocating the batches the cache does not hold. opts%budget bounds both the basis chunk and this
+      !! scratch. With opts%symmetrize false the density is read as is (no copy): the caller guarantees symmetry.
+      !! `la` absent: made and released here.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_fxc_cache_t), intent(in) :: cache
@@ -1625,19 +1442,12 @@ contains
             !$acc enter data create(xt_res, zt_res)
          end if
 
-         ! Resident: cache%c_off's offsets were assigned over the GLOBAL
-         ! shape order of the resident batches (fxc_cache_setup's own
-         ! comment), so every chunk here walks THAT order (sord, from
-         ! fxc_resident_order) rather than a fresh per-chunk sort of a
-         ! natural-order run -- the two need not agree, and a strided
-         ! batched GEMM over a mismatched run reads and writes the wrong
-         ! batches' slices. The GLOBAL order's batches need not be contiguous
-         ! in xg's point order, so the point kernel walks the chunk's slice of
+         ! Resident batches walk the GLOBAL shape order (sord, from fxc_resident_order), the order cache%c_off was
+         ! assigned over. A per-chunk sort of a natural-order run can disagree, and a strided batched GEMM over a
+         ! mismatched run reads and writes the wrong batches' slices. The point kernel walks the chunk's slice of
          ! cache%rpt, one launch per chunk.
-         ! Zeroed once per pass for the whole resident region: the point
-         ! kernel assigns every row it owns and never writes a batch's
-         ! padding, so clearing it per chunk (a pass over all nres_chi
-         ! entries each time) was quadratic in the resident size.
+         ! The resident region is zeroed once per pass, not per chunk: the point kernel writes every row it owns and
+         ! never a batch's padding, and clearing per chunk was quadratic in the resident size.
          if (cache%nres > 0) call xc_zero_zt(cache%nres_chi*int(nv, int64), zt_res)
          b0 = 1
          do while (b0 <= cache%nres)
@@ -2330,52 +2140,22 @@ contains
    end function trc_xc_kxc_refuse_reason
 
    recursive subroutine trc_xc_kxc_rks_apply(b, xg, func, dmats, v_kxc, err, budget, la)
-      !!
-      !! The third functional derivative of E_xc contracted with two
-      !! densities, restricted LDA/GGA, for `nvec` pairs at once:
-      !! v_kxc(:,:,k)_uv = d/dt f_xc[D + t B_k](A_k)_uv at t = 0, so that
-      !! Tr(C v_kxc(:,:,k)) = E_xc'''[A_k, B_k, C] for every symmetric C.
-      !! This is the g_xc term of the TDDFT gradient's right-hand side
-      !! (Furche and Ahlrichs 2002), with A_k, B_k the (X+Y) AO densities
+      !! The third functional derivative of E_xc contracted with two densities, restricted LDA/GGA, for `nvec` pairs:
+      !! v_kxc(:,:,k)_uv = d/dt f_xc[D + t B_k](A_k)_uv at t = 0, so Tr(C v_kxc(:,:,k)) = E_xc'''[A_k, B_k, C]. This is the
+      !! g_xc term of the TDDFT gradient's right-hand side (Furche and Ahlrichs 2002), with A_k, B_k the (X+Y) AO densities
       !! of root k.
       !!
-      !! HOW: ExchCXX has no third derivatives, so the derivative along B
-      !! is a central difference, point by point, of the ANALYTIC response
-      !! trc_xc_fxc_rks forms (xc_kxc_zterms repeats its per-point formula,
-      !! xc_resp_point_body's, rather than sharing it, so the fxc results
-      !! stay bit for bit what they were): v = chi^T Z + transpose with Z
-      !! built from
-      !! f_xc[rho + t rho_B, grad rho + t grad rho_B] applied to
-      !! (rho_A, grad rho_A). The step t is chosen per point so the
-      !! largest relative change of rho or of |grad rho| is XC_KXC_STEP
-      !! (its comment has the measured error). A point with rho at or
-      !! under XC_KXC_RHO_MIN contributes zero: no per-point screen at
-      !! XC_RHO_TOL, as in trc_xc_fxc_rks (xc_resp_point_body), whose
-      !! kernels clamp at the same ~1e-32; a 1e-12 cut moved the B3LYP
-      !! deviation from pyscf by 1.5e-9 relative.
-      !! No density screen on the batch level, for the reason
-      !! trc_xc_fxc_rks gives.
+      !! ExchCXX has no third derivatives, so the derivative along B is a central difference, point by point, of the
+      !! analytic response of trc_xc_fxc_rks. Its per-point formula is repeated in xc_kxc_zterms, not shared, so the fxc
+      !! results stay bit for bit. The step t per point makes the largest relative change of rho or |grad rho| equal
+      !! XC_KXC_STEP (its comment has the measured error). A point with rho at or under XC_KXC_RHO_MIN contributes zero.
+      !! There is no per-point screen at XC_RHO_TOL, as in trc_xc_fxc_rks: a 1e-12 cut moved the B3LYP deviation from
+      !! pyscf by 1.5e-9 relative. No batch-level screen either.
       !!
-      !! `dmats(:, :, 1:2*nvec+1)` packs the densities: slice 1 is the
-      !! ground-state density D, slices 2..nvec+1 the A_k and slices
-      !! nvec+2..2*nvec+1 the B_k, with nvec = size(v_kxc, 3). Each is
-      !! symmetrised on entry (xc_symmetrize, as
-      !! trc_xc_fxc_rks_apply_many does), so a caller may pass an
-      !! unsymmetrised matrix. A `dmats` of any other depth is refused in
-      !! `err`. `budget` (doubles) caps the chunk; <= 0 or absent is the
-      !! default cap, as in trc_xc_fxc_rks_apply_many. Same device contract
-      !! as trc_xc_fxc_rks: `dmats` already resident or copied in; `v_kxc`
-      !! is written in full. The ground-state gather and collocation are
-      !! redone per call (the gradient calls this once per set of roots)
-      !! and trc_xc_fxc_cache_t is not used: its coefp holds f_xc's
-      !! derivatives AT the ground density, but the difference needs them
-      !! at rho +- t rho_B, and it keeps no rho, so only the resident
-      !! chi/grad-chi would be shared, at the price of a second
-      !! resident/overflow pipeline. A CG solve is what the cache pays off
-      !! across; this is called once.
-      !! `err` carries trc_xc_kxc_refuse_reason when it is non-empty and
-      !! `v_kxc` is then left zero.
-      !!
+      !! `dmats(:, :, 1:2*nvec+1)` packs ground-state D (slice 1), A_k (slices 2..nvec+1) and B_k (slices nvec+2..2*nvec+1),
+      !! with nvec = size(v_kxc, 3). Each is symmetrised on entry. Any other depth is refused in `err`. `budget` caps the chunk.
+      !! The ground-state gather and collocation are redone per call: trc_xc_fxc_cache_t holds f_xc at the ground density,
+      !! but the difference needs it at rho +- t rho_B, and the cache keeps no rho. `err` non-empty means `v_kxc` is left zero.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_functional_t), intent(in) :: func
@@ -2670,18 +2450,12 @@ contains
    end subroutine xc_kxc_point_body
 
    recursive subroutine trc_xc_kernel_points_rks(b, xg, func, dmat, pmat, active, pts, la)
-      !!
-      !! trc_xc_kernel_points_t at every point of `xg` for the reference density
-      !! `dmat` and a second, symmetric density `pmat` (a relaxed correlation
-      !! density: indefinite, traceless), restricted. trc_xc_fxc_rks's front half
-      !! -- collocate, gather both densities, X = chi D and chi P by batched GEMM
-      !! -- then one thread per point evaluating the functional's first
-      !! (xc_eval_point) and second (xc_eval_point_fxc) derivatives at D. Batches
-      !! with active(ib) == 0 are left zero: the caller passes the screen the
-      !! reference potential was built with, so the points that never carried
-      !! V_xc[D] carry nothing here either. Both densities HOST arrays; `b` and
-      !! `xg` on the device. `pts` is (re)allocated and mapped here.
-      !!
+      !! trc_xc_kernel_points_t at every point of `xg` for the reference density `dmat` and a second, symmetric density
+      !! `pmat` (a relaxed correlation density: indefinite, traceless), restricted. The front half is trc_xc_fxc_rks's
+      !! (collocate, gather both densities, X = chi D and chi P by batched GEMM), then one thread per point evaluates the
+      !! first (xc_eval_point) and second (xc_eval_point_fxc) derivatives at D. Batches with active(ib) == 0 are left zero,
+      !! so the points that never carried V_xc[D] carry nothing here either. Both densities are host arrays; `b` and `xg`
+      !! are on the device; `pts` is allocated and mapped here.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_functional_t), intent(in) :: func
@@ -2899,35 +2673,21 @@ contains
    end subroutine xc_grad_coef_release
 
    recursive subroutine trc_xc_grad_coef_rks(b, xg, func, dpack, pts, la)
+      !! trc_xc_grad_coef_t at every point of `xg`, restricted LDA/GGA, for the reference density and columns, each a
+      !! relaxed density P_I and a transition density T_I. `dpack` (nao, nao, 1 + 2 ncol) holds the symmetric slices D,
+      !! P_1..P_ncol, T_1..T_ncol, already on the device (the caller symmetrises). One grid sweep serves all columns:
+      !! collocate once, X = chi D_s per slot, then one thread per point writes every column's channels.
       !!
-      !! trc_xc_grad_coef_t at every point of `xg`, restricted LDA/GGA, for
-      !! the reference density and the columns, each a relaxed density P_I
-      !! and a transition density T_I. `dpack` (nao, nao, 1 + 2 ncol) holds the
-      !! SYMMETRIC slices D, P_1..P_ncol, T_1..T_ncol, already on the device
-      !! (the caller symmetrises: trc_xc_grad_response_many). One sweep of the
-      !! grid for all columns: collocate once, X = chi D_s per slot, then one
-      !! thread per point writes every column's channels.
-      !!
-      !! The channels of column I, with f the functional at D, rho_T and
-      !! sigma' = 2 grad rho . grad rho_T:
+      !! With f the functional at D, rho_T and sigma' = 2 grad rho . grad rho_T, the channels of column I are:
       !!   P : a = v_rho,  b = 2 v_sigma grad rho
-      !!   T : (a, b) = trc_xc_kxc_rks_apply's xc_kxc_zterms at (rho_T, grad rho_T),
-      !!       the derivative of 1/2 E''[T, T] with respect to the density T
-      !!   D : f_rr rho_P + 2 f_rs grad rho . grad rho_P and
-      !!       2 f_rs rho_P grad rho + 4 f_ss (grad rho . grad rho_P) grad rho
-      !!       + 2 v_sigma grad rho_P  (xc_kernel_point_body, the P term)
-      !!       PLUS the derivative of Psi = 1/2 (rho_T zg + grad rho_T . zv) with
-      !!       respect to rho and to each component of grad rho: a central
-      !!       difference of Psi, whose evaluation is the analytic f_xc
-      !!       (XC_KXC_STEP's comment: the same step rule as
-      !!       trc_xc_kxc_rks_apply, relative to rho and to |grad rho| +
-      !!       rho^(4/3)). Psi is skipped at a point where rho_T and grad rho_T
-      !!       vanish and where rho <= XC_KXC_RHO_MIN.
+      !!   T : (a, b) = trc_xc_kxc_rks_apply's xc_kxc_zterms at (rho_T, grad rho_T), i.e. the
+      !!       derivative of 1/2 E''[T,T] with respect to the density T
+      !!   D : f_rr rho_P + 2 f_rs grad rho . grad rho_P, and 2 f_rs rho_P grad rho + 4 f_ss (grad rho . grad rho_P) grad rho
+      !!       + 2 v_sigma grad rho_P, PLUS the derivative of Psi = 1/2 (rho_T zg + grad rho_T . zv) with respect to rho
+      !!       and to each component of grad rho. That is a central difference of Psi, with the step rule of
+      !!       trc_xc_kxc_rks_apply. Psi is skipped where rho_T and grad rho_T vanish, and where rho <= XC_KXC_RHO_MIN.
       !! The column's energy is v_rho rho_P + 2 v_sigma grad rho . grad rho_P + Psi.
-      !!
-      !! Scratch per chunk of batches: chi, grad chi (4 tiles), 1 + 2 ncol
-      !! X tiles and as many pair tiles, each tile at most `tcap` doubles.
-      !!
+      !! Scratch per chunk of batches: chi, grad chi (4 tiles), 1 + 2 ncol X tiles and as many pair tiles, each <= `tcap` doubles.
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
       type(trc_xc_functional_t), intent(in) :: func
