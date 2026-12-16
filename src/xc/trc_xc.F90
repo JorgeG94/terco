@@ -140,6 +140,8 @@ module trc_xc
    use trc_collocation, only: collocation_shell, NCART_MAX
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use pic_timer, only: timer_type
+   use pic_logger, only: global_logger
+   use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_device_memory, only: device_memory_free_bytes
    use pic_mpi_lib, only: comm_t, allreduce, bcast, MPI_SUM
@@ -455,7 +457,9 @@ contains
       type(trc_xc_grid_t), intent(in) :: xg
       real(dp), intent(in) :: dmat(b%nao, b%nao)
       real(dp), intent(out) :: rho(xg%npts)
-      integer(int64), intent(in), optional :: budget   !! as trc_xc_options_t's
+      integer(int64), intent(in), optional :: budget
+      !! chi-tile cap in doubles (default XC_BUDGET); unlike trc_xc_options_t's,
+      !! 0 does not mean auto sizing
       type(trc_linalg_t), intent(inout), optional :: la
       !! GEMM handles; absent, made and released for this call.
 
@@ -616,11 +620,21 @@ contains
       !! XC_CHUNK_BYTES, lowered to the free device memory less
       !! XC_CHUNK_RESERVE where that is known (as the DF-K block does,
       !! choose_qb in trc_scf_df.F90); the host build takes XC_CHUNK_HOST_BYTES.
+      !! The query assumes dmat and vxc are already on the device, as the SCF
+      !! keeps them; a caller passing host arrays needs the reserve to cover
+      !! 2*nao**2*nspin more doubles.
       integer(int64) :: w
       integer(int64) :: free, bytes
+      character(len=:), allocatable :: msg
       free = device_memory_free_bytes()
       if (free >= 0) then
          bytes = min(XC_CHUNK_BYTES, free - XC_CHUNK_RESERVE)
+         if (bytes < XC_CHUNK_RESERVE) then
+            ! Joined into a local first: nvfortran 26.9 can pass a concatenated
+            ! actual argument with the wrong length.
+            msg = "XC: " // to_string(free/1048576_int64) // " MiB of device memory free; XC chunks shrink and run slower"
+            call global_logger%warning(msg)
+         end if
       else
          bytes = XC_CHUNK_HOST_BYTES
       end if
@@ -3477,8 +3491,9 @@ contains
             ! tolerance the batch stays active: stop. One thread per batch
             ! walking nloc**2 gathered reads cost 17.6 ms per SCF iteration
             ! (caffeine def2-TZVP, V100) and dropped 4 of 983 batches; with
-            ! this exit it is 0.17 ms.
-            if (bound > rho_tol) return
+            ! this exit it is 0.17 ms. Written as .not.(<=) so a NaN bound keeps
+            ! the batch and the NaN reaches E_xc instead of being screened out.
+            if (.not. (bound <= rho_tol)) return
          end do
       end do
       flag = 0
