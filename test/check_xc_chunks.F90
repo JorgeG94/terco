@@ -11,6 +11,9 @@ module check_xc_chunks_suite
    !!    cap gives more chunks, an ample one a single chunk;
    !!  - E_xc, N and V_xc are the same in every chunking, and the same as a one-batch-per-chunk run on an explicit
    !!    budget (a caller's `budget` still overrides the memory).
+   !! A fourth case: the grid's per-function maxima (`b_amax`, built on the device one thread per batch and shell)
+   !! against the serial walk over points and shells with the gradient-carrying `collocation_shell`, to 1e-13
+   !! (the host's exp and the device's differ in the last bit; the host build agrees exactly).
    !! Run from test/.
    !!
    use pic_types, only: dp, int64
@@ -25,6 +28,7 @@ module check_xc_chunks_suite
    use trc_xc, only: trc_xc_rks, trc_xc_uks, trc_xc_options, trc_xc_options_t, trc_xc_result_t, &
                      XC_NP_PAD, XC_NL_PAD, XC_CHUNK_RESERVE
    use trc_basis_json, only: trc_basis_from_json
+   use trc_collocation, only: collocation_shell, NCART_MAX
    use trc_test_basis, only: read_xyz
    implicit none
    private
@@ -39,7 +43,8 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [new_unittest("chunks follow the memory cap, GGA closed shell", test_gga_rks), &
                    new_unittest("chunks follow the memory cap, GGA open shell", test_gga_uks), &
-                   new_unittest("chunks follow the memory cap, meta-GGA closed shell", test_mgga_rks)]
+                   new_unittest("chunks follow the memory cap, meta-GGA closed shell", test_mgga_rks), &
+                   new_unittest("grid per-function maxima equal the serial walk", test_amax)]
    end subroutine collect_check_xc_chunks
 
    subroutine test_gga_rks(error)
@@ -56,6 +61,56 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call run_case(error, "tpss", 1)
    end subroutine test_mgga_rks
+
+   subroutine test_amax(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: bas
+      type(dft_grid_t) :: grid
+      type(trc_xc_grid_t) :: xg
+      type(error_t) :: err
+      integer, allocatable :: at_z(:)
+      real(dp), allocatable :: r(:, :), amax(:)
+      real(dp) :: cs(NCART_MAX), gs(3, NCART_MAX), d(3)
+      integer :: nat, dev, nbad, ib, g, k, ish, kk, m, nc
+
+      dev = trc_bind_device(0)
+      call read_xyz("water.xyz", nat, at_z, r)
+      call trc_basis_from_json("basis_sets/6-31gs.json", nat, at_z, r, bas, err, force_cart=.true.)
+      call check(error, .not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call dft_grid_build(r, at_z, grid, err, level=1)
+      call check(error, .not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call xg%build(grid%n_points, grid%coords, grid%weights, bas, max_pts=64, tol=1.0e-10_dp)
+
+      ! The walk batch_maxima used to do, on the host: per batch, every point, every shell, the gradient discarded.
+      ! The device's exp can differ from the host's in the last bit, so the comparison is to 1e-13 relative; the
+      ! old and new device kernels were compared bit for bit by a probe when this was written (see the commit).
+      allocate (amax(size(xg%b_amax)))
+      amax = 0.0_dp
+      do ib = 1, xg%nbatch
+         do g = xg%b_off(ib), xg%b_off(ib + 1) - 1
+            kk = xg%b_aooff(ib)
+            do k = xg%b_shoff(ib), xg%b_shoff(ib + 1) - 1
+               ish = xg%b_sh(k)
+               d = xg%r(:, g) - bas%sh_r(:, ish)
+               call collocation_shell(bas%sh_l(ish), bas%sh_np(ish), bas%sh_e(1:bas%sh_np(ish), ish), &
+                                      bas%sh_c(1:bas%sh_np(ish), ish), d, cs, gs)
+               nc = (bas%sh_l(ish) + 1)*(bas%sh_l(ish) + 2)/2
+               do m = 1, nc
+                  amax(kk) = max(amax(kk), abs(cs(m)))
+                  kk = kk + 1
+               end do
+            end do
+         end do
+      end do
+      nbad = count(abs(amax - xg%b_amax) > 1.0e-13_dp*amax)
+      call check(error, nbad == 0, to_string(nbad)//" of "//to_string(size(amax))//" per-function maxima differ")
+      call check(error, any(xg%b_amax > 0.0_dp), "no function has a nonzero maximum")
+      call xg%release()
+      call grid%destroy()
+      call bas%release()
+   end subroutine test_amax
 
    subroutine run_case(error, fname, nspin)
       type(error_type), allocatable, intent(out) :: error
