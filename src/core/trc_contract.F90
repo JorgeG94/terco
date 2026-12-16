@@ -2,87 +2,56 @@ module trc_contract
    !!
    !! Pairwise contraction of tensors of up to four indices: permute, then GEMM.
    !!
-   !! WHY. The RI-CCSD Lambda equations and densities, written without any o v^3
-   !! or v^4 array, are about 180 pairwise contractions of tensors of at most four
-   !! indices (a numpy prototype: 183 steps, 118 distinct index patterns). Taken in
-   !! the stored index orders with one GEMM each, 111 of them need an operand or the
-   !! result reordered first, in 24 distinct permutations: 19 of the 23 reorderings
-   !! of four indices, 4 of the 5 of three and the swap of two. A kernel per order
-   !! and the m, n, k and leading dimensions of every call written by hand is more
-   !! code, and more places to confuse two dimensions, than one plan that derives
-   !! them from the index letters.
+   !! WHY: the RI-CCSD Lambda equations and densities are about 180 pairwise contractions
+   !! of at most four-index tensors. Taken in their stored index orders, 111 of them need
+   !! an operand or result reordered first, in 24 distinct permutations. One plan that
+   !! derives the GEMM shapes from the index letters is less code than a kernel per order.
    !!
-   !! WHAT. A contraction is spelled as an einsum, "abcd,ed->abce", arrays stored
-   !! with the first index fastest. Every letter appears in exactly two of the
-   !! three tensors: no Hadamard index, no index summed within one tensor, no
-   !! repeated letter, no scalar result (the equations need none of these apart
-   !! from two traces, which their callers loop over).
-   !!
-   !! An index is one letter, a-z or A-Z, and case matters: "p" and "P" are two
-   !! indices. Trailing blanks are ignored; a blank anywhere else is refused, as is
-   !! any other character. The same holds for the spec of `contract_permute`.
+   !! WHAT: a contraction is spelled as an einsum, "abcd,ed->abce", with the first index
+   !! fastest. Every letter appears in exactly two of the three tensors: no Hadamard
+   !! index, no index summed within one tensor, no repeated letter, no scalar result.
+   !! Letters are one of a-z or A-Z, and case matters. Trailing blanks are ignored and
+   !! any other blank or character is refused.
    !!
    !!     type(trc_contract_plan_t) :: plan
    !!     call plan%build("ijcd,kd->ijck", shape(l2), shape(t1), error)
-   !!     ! work: contiguous, at least plan%work_size doubles (none when that is 0), present on the device
+   !!     ! work: contiguous, at least plan%work_size doubles (none when that is 0), on the device
    !!     call plan%apply(la, l2, t1, out, work, alpha, beta)
    !!
    !!     C = alpha contraction(A, B) + beta C
    !!
-   !! alpha and beta as in BLAS: C is not read when beta = 0, and a NaN beta gives NaN on every path.
-   !! An extent may be 0 (an empty virtual space): with C empty `apply` does nothing, with only the
-   !! contracted index empty it leaves C = beta C. A tensor above 2^31-1 elements is refused.
+   !! alpha and beta as in BLAS: C is not read when beta = 0, and a NaN beta gives NaN.
+   !! An extent of 0 is allowed. A tensor above 2^31-1 elements is refused.
    !!
-   !! REFUSALS. `build` and `contract_permute` set their `error` argument. `apply` of a plan that is
-   !! not built, or with a `work` shorter than `work_size`, writes nothing and sets `plan%status`,
-   !! which every `apply` clears first: check it after the call. (A component: `apply` is at the
-   !! eight-argument limit.) The refusal is also logged as an error, so that a caller who does not
-   !! look still leaves a trace.
+   !! REFUSALS: `build` and `contract_permute` set `error`. `apply` on an unbuilt plan, or
+   !! with a `work` shorter than `work_size`, writes nothing and sets `plan%status`, which
+   !! every `apply` clears first. The refusal is also logged as an error.
    !!
-   !! ONE PLAN PER THREAD. `apply` writes `plan%status`, whose message is allocatable: threads that
-   !! share a plan race on that allocation, so each needs a plan of its own. A copy by assignment of a
-   !! built plan will do. A plan holds no device data.
+   !! ONE PLAN PER THREAD: `apply` writes `plan%status`, an allocatable message, so threads
+   !! sharing a plan race on it. A plan holds no device data.
    !!
-   !! HOW. `build` picks, among the layouts a GEMM can read, the one that reorders
-   !! the fewest elements:
+   !! HOW: `build` picks the layout that reorders the fewest elements, among: the contracted
+   !! letters in A's or B's order; A's or B's free letters first in C (swapping the GEMM
+   !! operands); and, when C's last letter is also the last letter of one operand, a
+   !! strided batched GEMM over it with the other operand shared. The batch keeps factors
+   !! like b(c,d,P) in place, since reordering a v^2 naux copy costs more than the GEMMs.
    !!
-   !!   - the contracted letters in A's order or in B's, the free letters of each
-   !!     operand in the order they have in the operand or in C;
-   !!   - A's or B's free letters first in C (swapping the GEMM's operands);
-   !!   - if C's last letter is also the last letter of one operand, a strided
-   !!     batched GEMM over it, the other operand shared by every item. This is
-   !!     what keeps the factors b(c,d,P) in place when d is contracted against
-   !!     t(k,d): a reordered copy of v^2 naux doubles costs more than the GEMMs
-   !!     it feeds when the other side is only o wide.
+   !! A batch is taken only for cheap GEMMs: while the GEMM does at most
+   !! BATCH_FLOPS_PER_ELEMENT flops per element it saves from reordering. On one V100
+   !! (o = 20, v = 200, naux = 700) 40 flops per element gave 0.66 ms against 2.8 ms for
+   !! the reordered form, and 8000 gave 78 ms against 20 ms. Every loss seen was above
+   !! 1000. The value 500 lies between these and is not a measured crossover. It only
+   !! affects which layout is chosen, not the result.
    !!
-   !! A BATCH ONLY FOR CHEAP GEMMS. The items of a batch are smaller than the one
-   !! GEMM they replace and cuBLAS runs them slower, so the batch is taken only
-   !! while the GEMM does at most BATCH_FLOPS_PER_ELEMENT flops per element it
-   !! saves from being reordered. Measured on one V100, o = 20, v = 200,
-   !! naux = 700, batched against reordered, over the 28 contractions where the
-   !! question arises: with 40 flops per saved element the batch took 0.66 ms
-   !! against 2.8 ms (t(k,c) b(b,c,P)); with 8000 it took 78 ms against 20 ms
-   !! (an o^3 v^3 ring in 200 items, 1.7 TFLOP/s against 7); every loss seen
-   !! was above 1000.
+   !! Memory bound: the reordered layout is taken only while it needs at most
+   !! EXTRA_WORK_LIMIT (2^26 doubles, 512 MiB) more scratch than the batch. A plan's
+   !! `extra_work_limit`, set before `build`, replaces that; 0 asks for the least scratch.
+   !! It is a component, not an optional `build` argument, because nvfortran 26.9 -O3
+   !! segfaulted on an absent int64 dummy tested with `present`.
    !!
-   !! 500 is a value picked between those two, not a measured crossover: nothing was
-   !! measured there, and it is untuned on any other GPU or size. A GPU with other
-   !! GEMM rates (the FP64 tensor cores of an A100 or H100, say) can have its
-   !! crossover elsewhere. Only which layout is chosen depends on it, not the result.
-   !!
-   !! AND NEVER AT ANY MEMORY PRICE. The copy that speed asks for may be a whole factor, v^2 naux
-   !! doubles. The reordered layout is taken only while it needs at most EXTRA_WORK_LIMIT (2^26
-   !! doubles, 512 MiB) more scratch than the batch; above that the batch is taken whatever its speed.
-   !! A plan's `extra_work_limit`, set before `build`, replaces the bound: 0 asks for the least scratch.
-   !! (A component, not an optional argument of `build`: nvfortran 26.9 -O3 read the absent int64 dummy
-   !! of "limit = DEFAULT; if (present(x)) limit = x" and segfaulted.)
-   !!
-   !! Each array that still does not fit is reordered by one kernel into the
-   !! caller's work array (A, then B, then C's GEMM result, which is then
-   !! reordered into C). Nothing is allocated here.
-   !!
-   !! RESIDENCY. A, B, C and the work array must be present on the device, as for
-   !! trc_linalg. None of them may overlap C or the work array.
+   !! Each array that does not fit is reordered by one kernel into the caller's work array.
+   !! Nothing is allocated here. A, B, C and the work array must be on the device and must
+   !! not overlap C or the work array.
    !!
    use, intrinsic :: ieee_arithmetic, only: ieee_is_nan
    use pic_types, only: dp, int64

@@ -44,18 +44,12 @@ contains
 
    module function run_opt_capability_check(r) result(refusal)
       !!
-      !! Whether this run's method has a gradient at all, checked BEFORE any
-      !! SCF runs: every one of these conditions is already known from the
-      !! command line alone, so there is no need to spend an SCF on a probe
-      !! gradient just to find out (DL-FIND has no graceful way to decline a
-      !! run whose first evaluation fails). For --rimp2 and a double hybrid
-      !! the part of trc_run_gradient's own gradient_capability_check
-      !! (src/api/trc_capi.F90) a command line already settles --
-      !! rimp2_grad_reference_refusal, the same function and so the same
-      !! message; every step then reruns trc_run_rimp2 after its SCF
-      !! (trc_opt_options_t%rimp2), so the energy and gradient DL-FIND sees
-      !! are the correlated total's. Returns "" when a gradient is available,
-      !! the refusal message otherwise.
+      !! Whether this run's method has a gradient, checked before any SCF runs. Every condition
+      !! is known from the command line alone, and DL-FIND cannot decline a run whose first
+      !! evaluation fails. For --rimp2 and double hybrids the command line settles
+      !! `rimp2_grad_reference_refusal` (src/api/trc_capi.F90), with the same message; every
+      !! step then reruns trc_run_rimp2 after its SCF, so the energy and gradient DL-FIND sees
+      !! are the correlated total's. Returns "" when a gradient is available, else the refusal.
       !!
       type(run_t), intent(in) :: r
       character(len=:), allocatable :: refusal
@@ -80,23 +74,12 @@ contains
 
    module function run_opt_geometry_is_linear(natm, z, xyz, err) result(linear)
       !!
-      !! Whether the start geometry is linear, for --opt-zero-modes' own
-      !! auto-default (5 for a linear molecule's Cartesian P-RFO/NR/dimer
-      !! search, 6 otherwise -- DL-FIND's own zero-mode count for the rigid
-      !! translations/rotations a Cartesian search carries). Reuses
-      !! trc_vib's own moment-of-inertia rotor test (trc_vib_rotor,
-      !! MOMENT_LINEAR_TOL_AMUA2) rather than a separate geometric criterion,
-      !! so "linear" means the same thing everywhere in terco: trc_thermo's
-      !! own is_atom/is_linear picks its rotor formulas from the SAME
-      !! threshold, and this and that can never disagree on the same
-      !! geometry. trc_vib_rotor needs only masses and Cartesian coordinates,
-      !! no Hessian -- what this is available with at --opt's own start.
-      !!
-      !! This runs ONCE, on the start geometry: DL-FIND's own interface takes
-      !! `nzero` as a fixed parameter at cb_get_params (called once, before
-      !! the search begins, see trc_dlfind_bridge), so a search that bends a
-      !! started-linear molecule (or straightens a bent one) cannot have its
-      !! zero-mode count re-evaluated mid-search through that interface.
+      !! Whether the start geometry is linear, for --opt-zero-modes' default (5 for a linear
+      !! Cartesian search, 6 otherwise). It reuses trc_vib's moment-of-inertia test
+      !! (trc_vib_rotor, MOMENT_LINEAR_TOL_AMUA2), so "linear" means the same everywhere in
+      !! terco. It needs masses and coordinates only, not a Hessian. This runs once, on the start
+      !! geometry, because DL-FIND reads `nzero` once at cb_get_params, so the count cannot change
+      !! mid-search.
       !!
       integer, intent(in) :: natm
       integer, intent(in) :: z(natm)
