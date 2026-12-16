@@ -1,24 +1,15 @@
 module trc_basis_types
+   !! The basis and the screened shell-pair list: the two containers every integral path reads.
    !!
-   !! The basis and the screened shell-pair list: the two containers every
-   !! integral path reads.
+   !! `trc_basis_t` is a structure of arrays built once per geometry, from flat per-shell arrays
+   !! (`build`) or libcint's atm/bas/env layout (`from_libcint`). libcint's common_fac_sp is folded
+   !! into the stored coefficients exactly once, here. `trc_pairlist_t` is the shared screened
+   !! shell-pair list, with primitive-pair data precomputed per pair. Both move to the device with
+   !! `to_device` and leave it with `release`.
    !!
-   !! `trc_basis_t` is a structure of arrays built once per geometry, from flat
-   !! per-shell arrays (`build`) or libcint's `atm`/`bas`/`env` layout
-   !! (`from_libcint`), with libcint's common_fac_sp folded into the stored
-   !! coefficients exactly once, here. `trc_pairlist_t` is the shared screened
-   !! shell-pair list built from a basis and a threshold, with its primitive-pair
-   !! data precomputed once per pair. Both move to the device with `to_device`
-   !! and leave it with `release`.
-   !!
-   !! A core module, below everything that consumes the two types: the basis
-   !! reader, the integral wrappers, the Fock builds, XC, PCM, RI-MP2 and the SCF.
-   !! `trc_api` re-exports both, so callers of the public API see no change.
-   !!
-   !! `build` pushes the Boys table to the device (boys_init) as it always has.
-   !! The Rys root tables are not pushed here, since they belong to the eri
-   !! layer: every launcher of a kernel that reads them pushes them itself
-   !! (trc_integrals' DF wrappers, trc_eri's build, trc_scf_grad_df).
+   !! This is a core module, below everything that consumes the two types. `trc_api` re-exports both.
+   !! `build` pushes the Boys table to the device (boys_init). The Rys root tables are pushed by each
+   !! launcher of a kernel that reads them, not here.
    !!
    use pic_types, only: dp
    use trc_constants, only: PI
@@ -58,21 +49,13 @@ module trc_basis_types
                                             !! equal to nint(at_z) unless a caller
                                             !! placed a ghost (trc_set_elements)
       !
-      ! THE SPHERICAL AO SPACE. Computed unconditionally -- it is a cheap
-      ! by-product of the same loop that sets `sh_ao`, and a caller that
-      ! never asks for it pays nothing extra for having it sit there.
-      ! `spherical` is the only field that actually changes anything: it is
-      ! what trc_scf_driver reads to decide whether the SCF runs its own
-      ! matrices (S, H, D, F, C, eps) at `nao` or at `nao_sph`. The
-      ! integrals themselves never see this flag -- every kernel, generator
-      ! and screen stays Cartesian, exactly as today, and `nao` keeps
-      ! meaning "Cartesian functions" everywhere it already did.
+      ! THE SPHERICAL AO SPACE. Computed unconditionally, as a by-product of the loop that sets
+      ! `sh_ao`. `spherical` is the only field that changes anything: trc_scf_driver reads it to
+      ! decide whether the SCF runs its matrices at `nao` or `nao_sph`. The integrals never see it:
+      ! every kernel, generator and screen stays Cartesian, and `nao` still means Cartesian functions.
       !
-      ! `sh_ao_sph` is `sh_ao`'s own first-AO-of-the-shell offset, but into
-      ! the SPHERICAL numbering (2l+1 wide per shell instead of
-      ! (l+1)(l+2)/2): trc_sph.F90's block-sparse transforms are the only
-      ! reader, and need both offsets side by side to copy one shell's
-      ! block at a time.
+      ! `sh_ao_sph` is the shell's first-AO offset in the SPHERICAL numbering (2l+1 per shell). Only
+      ! trc_sph's block-sparse transforms read it.
       !
       logical :: spherical = .false.
       integer :: nao_sph = 0
@@ -91,23 +74,15 @@ module trc_basis_types
 
    type :: trc_pairlist_t
       !!
-      !! Screened shell-pair list.
+      !! Screened shell-pair list, built once per geometry from a basis and a threshold and consumed by
+      !! every operator. (The four-centre path has its own binned list, pair_bins_t.)
       !!
-      !! The four-centre path has had one of these since early on (`pair_bins_t`,
-      !! binned by (la, lb, K, size class) with a Schwarz pre-screen); the
-      !! one-electron and density-fitting paths had nothing and walked the full
-      !! nshell^2 square. This is the shared object: built once per geometry from
-      !! a basis and a threshold, consumed by every operator.
-      !!
-      !! It carries TWO bounds, because Schwarz is the right bound for
-      !! two-electron work and the wrong one for overlap. Both are rigorous upper
-      !! bounds on the contracted block, summed over primitive pairs:
-      !!
-      !!     sbound = sum_ij |c_i c_j| (pi/zeta_ij)^(3/2) exp(-xi_ij R_AB^2)
-      !!     vbound = sum_ij |c_i c_j| (2 pi/zeta_ij)     exp(-xi_ij R_AB^2)
-      !!
-      !! sbound bounds |S|; vbound bounds |V| once multiplied by the total nuclear
-      !! charge, since the Boys function never exceeds 1.
+      !! It carries two bounds, because Schwarz is the right bound for two-electron work and the wrong
+      !! one for overlap. Both are rigorous upper bounds on the contracted block:
+      !!     sbound = sum_ij |c_i c_j| (pi/zeta_ij)^(3/2) exp(-xi_ij R_AB^2)   bounds |S|
+      !!     vbound = sum_ij |c_i c_j| (2 pi/zeta_ij)     exp(-xi_ij R_AB^2)   bounds |V| after
+      !!                                                                    multiplying by the total
+      !!                                                                    nuclear charge
       !!
       integer :: npair = 0, nshell = 0
       real(dp) :: thresh = 0.0_dp
@@ -256,18 +231,10 @@ contains
 
    subroutine basis_subset(this, s0, s1, out)
       !!
-      !! Convenience adapter for callers that already hold libcint's layout.
-      !! NOT the primary interface -- it unpacks into raw arrays and delegates to
-      !! `build`, so there is one implementation of the import rules (notably the
-      !! common_fac_sp folding) rather than two that can drift.
-      !!
-      !!
-      !! Shells s0..s1 of this basis as a basis of their own, functions
-      !! renumbered from 1, atoms kept. Copied field by field: the stored
-      !! coefficients already carry common_fac_sp, and rebuilding from them
-      !! through `build` would fold it in a second time -- which is exactly
-      !! what happened to the first RI-MP2 auxiliary block, and the third time
-      !! this factor has bitten. Host side only; the caller moves it.
+      !! Shells s0..s1 of this basis as a basis of their own, functions renumbered from 1, atoms kept.
+      !! Copied field by field: the stored coefficients already carry common_fac_sp, and rebuilding
+      !! through `build` would fold it in a second time (this bit the first RI-MP2 auxiliary block).
+      !! Host side only; the caller moves it.
       !!
       class(trc_basis_t), intent(in) :: this
       integer, intent(in) :: s0, s1

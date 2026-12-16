@@ -1,72 +1,40 @@
 module trc_rccsd_grad
    !!
-   !! The analytic nuclear gradient of closed-shell RI-CCSD over an exact-ERI RHF reference, frozen core included:
-   !! d(E_RHF + E_RI-CCSD)/dR, and with `opts%triples` d(E_RHF + E_RI-CCSD(T))/dR.
+   !! Analytic nuclear gradient of closed-shell RI-CCSD over an exact-ERI RHF reference, frozen
+   !! core included; with `opts%triples`, of RI-CCSD(T).
    !!
-   !! THE CHAIN, from a converged trc_rccsd_solve:
-   !!   trc_rccsd_lambda        (l1, l2)
-   !!   trc_rccsd_density       gamma(p,q) and g3(pq,P) = sum_rs Gamma(pqrs) b(rs,P), active orbitals
-   !!   trc_rccsd_grad_fitted   the two-electron orbital Lagrangian Y(t,p) = sum_qP b(tq,P) g3(pq,P) over every
-   !!                           orbital t, and the three- and two-centre derivative terms
-   !!   trc_rimp2_grad          the Z-vector, the relaxed and energy-weighted densities and the four-centre
-   !!                           derivative: the RI-MP2 gradient's own routines, which take any correlation density
-   !!                           and Lagrangian in the (dm1mo, imat) form below
+   !! Chain, from a converged trc_rccsd_solve: trc_rccsd_lambda (l1, l2); trc_rccsd_density
+   !! (gamma and g3 over the active orbitals); trc_rccsd_grad_fitted (the two-electron orbital
+   !! Lagrangian Y and the three- and two-centre derivative terms); trc_rimp2_grad (Z-vector,
+   !! relaxed and energy-weighted densities, four-centre derivative), which takes any correlation
+   !! density and Lagrangian in the (dm1mo, imat) form.
    !!
-   !! ORBITAL RELAXATION. With p, q active, t any orbital, e the orbital energies and G = J - K/2 the exact
-   !! reference operator, the generalised Fock matrix of the correlation part is
+   !! Orbital relaxation: X(t,p) = e_t gamma(t,p) + Y(t,p) + 2 G[gamma](t,p) (p occupied), with
+   !! G = J - K/2. The relaxed density makes X symmetric. Virtual-occupied pairs are coupled
+   !! through G (Z-vector, CPHF). Frozen-active occupied pairs are decoupled, z = -(X_pq - X_qp)/
+   !! (e_p - e_q). Active-active occupied and virtual-virtual rotations are left out, because the
+   !! CCSD energy is invariant to them. `opts%canonical_rotations` solves them too, skipping pairs
+   !! closer than DEG_GAP, and `res%asym_active` reports the largest |X_pq - X_qp| either way.
+   !! In trc_rimp2_grad's form, dm1mo is the oo and vv blocks of gamma plus z, and imat = -Y. The
+   !! Z-vector RHS is X(a,i) - X(i,a) without gamma(a,i). Since f(a,i) = 0 for the reference,
+   !! gamma(a,i) is absorbed by the solve.
    !!
-   !!     X(t,p) = e_t gamma(t,p) + Y(t,p) + 2 G[gamma](t,p) (p occupied)
+   !! (T) terms (`opts%triples`, off by default, bit-identical otherwise): one reverse pass
+   !! (trc_rccsd_triples_reverse) gives E(T), the Lambda sources (added to every Lambda update),
+   !! and the full oo and vv blocks of the (T) density, added to the CCSD densities before any use.
+   !! No active rotation is solved for (T). E(T) is compared with the CCSD state's own value
+   !! (`res%e_t_difference`).
    !!
-   !! (Y(t,p) = 0 and gamma(t,p) = 0 for a frozen p), and the relaxed density gamma + z makes X symmetric:
+   !! Energy check: sum_p gamma(pp) e_p + 1/2 sum_p Y(p,p) must equal the correlation energy
+   !! (CCSD(T) with triples). A mismatch (other orbitals, another auxiliary basis, another metric
+   !! convention) is refused rather than turned into a gradient.
    !!
-   !!   virtual-occupied pairs (frozen occupied included)  coupled through G: the Z-vector (CPHF);
-   !!   frozen - active occupied pairs                     decoupled, z = -(X_pq - X_qp)/(e_p - e_q); the energy is
-   !!                                                      not invariant to them;
-   !!   active-active occupied and virtual-virtual         the CCSD energy IS invariant to these rotations, so
-   !!                                                      X_pq - X_qp vanishes at converged t and l: they are left
-   !!                                                      out, which also keeps a small gap from amplifying the
-   !!                                                      convergence noise. `opts%canonical_rotations` solves them
-   !!                                                      too (decoupled, same formula, pairs closer than DEG_GAP
-   !!                                                      skipped), which (T) will need; `res%asym_active` reports
-   !!                                                      the largest |X_pq - X_qp| of these pairs either way.
-   !!
-   !! In trc_rimp2_grad's form, which is then RI-MP2's own: dm1mo = the oo and vv blocks of gamma plus the decoupled
-   !! blocks of z, and imat(t,p) = -Y(t,p). Its Z-vector right-hand side 2 G[dm1mo](a,i) + imat(i,a) - imat(a,i) is
-   !! X(a,i) - X(i,a) without gamma(a,i), and its unknown is the whole relaxed virtual-occupied block. CCSD does have
-   !! an unrelaxed one (l1 and the t1 terms), but only gamma(a,i) + z(a,i) appears anywhere: the reference's f(a,i)
-   !! is zero, so gamma(a,i) is a shift of the multiplier and the solve absorbs it. The energy-weighted density is
-   !! then W_HF + sym(C X_relaxed C^T), as relaxed_densities forms it.
-   !!
-   !! THE (T) TERMS (`opts%triples`, off by default: nothing below changes then, bit for bit). One reverse pass over the
-   !! occupied-driven (T) (trc_rccsd_triples_reverse, the device routine) before the Lambda equations returns E(T), the
-   !! Lambda sources, the (T) increment of g3 and the full oo and vv blocks of the (T) one-particle density:
-   !!
-   !!   the Lambda equations   solved with the sources added to every update (trc_rccsd_lambda_solve's `source`)
-   !!   the densities          gamma_oo, gamma_vv and g3 of the CCSD plus those of (T), before anything uses them, so
-   !!                          the fitted terms, the Lagrangian and the Z-vector see the CCSD(T) densities and nothing
-   !!                          else changes. The oo and vv blocks are the full ones, off-diagonals included, so no
-   !!                          active occupied or virtual rotation is solved for (T): `canonical_rotations` stays off
-   !!                          and `res%asym_active` is a check of it, as it is for CCSD.
-   !!   no gamma_ov            f(a,i) = 0 for the reference, so a (T) gamma(a,i) only shifts the Z-vector's unknown
-   !!
-   !! The reverse pass's E(T) is compared with the CCSD state's own (T) when it was run (`res%e_t_difference`).
-   !!
-   !! THE ENERGY CHECK. sum_p gamma(pp) e_p + 1/2 sum_p Y(p,p) is the CCSD correlation energy at converged t and l
-   !! (with `opts%triples`, the CCSD(T) one).
-   !! It uses the caller's orbitals, the metric factor rebuilt for the fitted terms and the densities together, so a
-   !! mismatch (other orbitals than the CCSD's, a different auxiliary basis, another metric convention) is refused
-   !! rather than turned into a gradient.
-   !!
-   !! SCOPE AND REFUSALS (message in `res%message`, `res%ok` false, no gradient): an open shell, an ECP, PCM, a
-   !! Kohn-Sham or density-fitted reference (the caller says which, `opts`: the orbitals do not), a CCSD that was
-   !! refused, did not converge, was released or ran over several ranks, a Lambda solve that did not converge,
-   !! orbitals or an auxiliary basis that are not the CCSD's, a frozen orbital degenerate with a correlated one, a
-   !! basis above the derivative kernels, a ghost shell, and device memory that does not fit. The Lambda, density and
-   !! three-index stages check before they allocate; then the four-centre engine's build is checked here (engine_bytes)
-   !! and the Z-vector and derivative stages in trc_rimp2_grad. The orbitals' Cartesian copy (nao^2 doubles) is not
-   !! checked. One rank: no MPI call is made. A CCSD over several ranks is refused on every one of them.
-   !!
-   !! The CCSD state is read only; its integrals and amplitudes stay resident through the whole gradient.
+   !! Refusals (`res%message`, `res%ok` false, no gradient): open shell, ECP, PCM, Kohn-Sham or
+   !! density-fitted reference (the caller says which), CCSD refused, unconverged, released or
+   !! run over several ranks, unconverged Lambda, orbitals or auxiliary basis not the CCSD's,
+   !! frozen orbital degenerate with a correlated one, basis above the derivative kernels, ghost
+   !! shell, or device memory that does not fit. The CCSD state is read only, and its integrals
+   !! and amplitudes stay resident for the whole gradient. One rank: no MPI call.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_strings, only: to_string

@@ -1,88 +1,37 @@
 module trc_cphf
    !!
-   !! Coupled-perturbed Hartree-Fock: the orbital-response linear system this
-   !! milestone solves, and the static dipole polarizability built on top of it
-   !! as the validating property. Intended foundation for RI-MP2's Z-vector
-   !! equation and, later, a coupled-perturbed Kohn-Sham variant for
-   !! double-hybrid gradients -- neither is implemented here, this module only
-   !! solves the ground-state orbital Hessian system and the one property that
-   !! needs nothing but it.
+   !! Coupled-perturbed Hartree-Fock: the orbital-response linear system, and the static dipole
+   !! polarizability built on it as the validating property. Intended as the base for RI-MP2's
+   !! Z-vector and a later coupled-perturbed Kohn-Sham variant. Only the ground-state orbital
+   !! Hessian system and the polarizability are implemented here.
    !!
-   !! THE EQUATION (RHF)
-   !! -------------------
-   !! For a real, symmetric one-electron perturbation (a static field has no
-   !! AO-basis response, so this is the whole right-hand side), the response
-   !! orbital-rotation amplitudes U_ai solve
+   !! RHF equation: (e_a - e_i) U_ai + [A U]_ai = -B_ai, with the orbital Hessian action
+   !!     D_U = C_vir U C_occ^T + transpose,   [A U]_ai = 2 [C_vir^T G[D_U] C_occ]_ai,
+   !!     G[D_U] = J[D_U] - K[D_U]/2.
+   !! This is eri%fock_resident(b, D_U, G_U, j_scale=1, k_scale=1, density_screen=.false.).
+   !! The trial density is not the physical one and must not drive the Schwarz screen. The
+   !! result is the standard RHF orbital Hessian (Pople, Krishnan, Schlegel and Binkley,
+   !! Int. J. Quantum Chem. 16, 225 (1979); Helgaker, Jorgensen and Olsen, ch. 10).
    !!
-   !!     (e_a - e_i) U_ai + [A U]_ai = -B_ai
+   !! UHF equation: each spin's response picks up J from the other spin's trial density, and
+   !! its own K. [A U]^s = C_vir,s^T (J[D_U^a + D_U^b] - K[D_U^s]) C_occ,s. J is one
+   !! fock_resident call (k_scale=0) shared by both spins, and K is one call per spin with
+   !! k_scale=2 on the undoubled density, as in the UKS exchange term. There is no extra factor
+   !! of 2: RHF's 2 comes from folding two identical spin channels, which UHF does not do.
    !!
-   !! with the orbital Hessian action, built from one resident Fock-like build
-   !! rather than an AO integral derivative:
+   !! Solver: preconditioned conjugate gradient, with (e_a - e_i) as the diagonal
+   !! preconditioner (the Hessian is SPD for a stable ground state). All right-hand sides run
+   !! in one CG loop with their own alpha, beta and residuals, so each column's iterates equal a
+   !! solo solve. Their matvecs share one pass over the integrals per iteration
+   !! (eri%fock_resident_many_lent, density_screen off). A converged column drops out. The
+   !! sharing pays because the quartet is evaluated once for several densities. The Z-vector of
+   !! every root of an excited-state gradient is the intended customer.
+   !! trc_cphf_options_t%max_batch caps the columns in flight (about 4 nao^2 doubles per column
+   !! for HF, 5 with the XC response). 1 gives one column per pass. The density-fitted and UHF
+   !! solves are still one column at a time.
    !!
-   !!     D_U = C_vir U C_occ^T + (C_vir U C_occ^T)^T          (symmetric, AO)
-   !!     [A U]_ai = 2 [C_vir^T G[D_U] C_occ]_ai,   G[D_U] = J[D_U] - K[D_U]/2
-   !!
-   !! i.e. exactly eri%fock_resident(b, D_U, G_U, j_scale=1, k_scale=1,
-   !! density_screen=.false.) -- the trial density is not the SCF's physical
-   !! one, so it must not drive the Schwarz screen (trc_eri.F90's own warning
-   !! on both `fock_resident` and `fock`). The derivation (4(ai|jb) -
-   !! (ij|ab) - (ib|ja), contracted against the full permutation symmetry of
-   !! real two-electron integrals) is the standard RHF orbital-Hessian
-   !! result -- Pople, Krishnan, Schlegel and Binkley, Int. J. Quantum Chem.
-   !! 16, 225 (1979), or Helgaker/Jorgensen/Olsen, Molecular Electronic-
-   !! Structure Theory, the CPHF section of ch. 10 -- not rederived here;
-   !! see trc_eri.F90's header for why `fock_resident` is the entry point
-   !! this was always meant to reach ("the coupled-perturbed equations run
-   !! a hundred of them").
-   !!
-   !! THE EQUATION (UHF)
-   !! -------------------
-   !! Each spin channel's Fock response only picks up a J contribution from
-   !! the OTHER spin's trial density; its own K is spin-local:
-   !!
-   !!     D_U^s = C_vir,s U^s C_occ,s^T + transpose,   D_U^tot = D_U^a + D_U^b
-   !!     [A U]_ai^s = [C_vir,s^T (J[D_U^tot] - K[D_U^s]) C_occ,s]_ai
-   !!
-   !! J[D_U^tot] is one fock_resident call (j_scale=1, k_scale=0) shared by
-   !! both spins; K[D_U^s] is fock_resident(j_scale=0, k_scale=2) per spin --
-   !! the same "k_scale=2 on the undoubled density" trick trc_scf_fock.F90's
-   !! `scf_fock_build_g` uses for the ground-state UKS exchange term. No extra factor
-   !! of 2 here: RHF's 2 comes from folding two identical spin channels into
-   !! one solve, which UHF does not do.
-   !!
-   !! THE SOLVER
-   !! ----------
-   !! Preconditioned conjugate gradient, the diagonal (e_a - e_i) as the
-   !! preconditioner (SPD for a stable ground state, so CG is the right
-   !! choice over a general Krylov method), with an iteration count reported
-   !! per column. The right-hand sides are solved TOGETHER: one CG loop over
-   !! every column that has not converged, each with its own alpha, beta and
-   !! residual (so each column's iterates, and its iteration count, are those
-   !! of a solve of that column alone), whose matvecs are built in ONE pass
-   !! over the integrals per iteration (`eri%fock_resident_many_lent`,
-   !! density_screen off) rather than one pass per column. A column drops out
-   !! of the batch as it converges, so the last iterations are cheap. The
-   !! Fock pass costs less for several densities than for the same number of
-   !! passes (the quartet is evaluated once, the digestion is per density),
-   !! which is what the sharing buys; the Z-vector of every root of an
-   !! excited-state gradient is the intended customer.
-   !! `trc_cphf_options_t%max_batch` caps the columns in flight (memory: about
-   !! 4 nao^2 doubles each for HF, 5 with the XC response, the integrals'
-   !! working basis counted for nao: more for a decontracted basis) and 1
-   !! reverts to one column per pass. `trc_cphf_cg_t` is the shared CG state
-   !! machine: a solver builds the matvec for `cg%act(1:cg%na)` and calls
-   !! `advance`.
-   !! The density-fitted solves (`trc_cphf_solve_rhf_fitted`) and the UHF
-   !! solve are still one column at a time: the MO-basis fitted response has
-   !! no multi-vector form, and UHF's two-density matvec is not batched here.
-   !!
-   !! RESIDENCY. `cmo`, the right-hand sides and the solution are assumed
-   !! already on the device (the same contract eri%fock_resident itself
-   !! documents); only `eps` (nocc + nvirt) and the CG's own scalars (dot
-   !! products, read back by trc_linalg%dot_2d, exactly as DIIS's history
-   !! does) cross the bus. Every per-iteration matrix -- D_U, G_U, the GEMM
-   !! scratch, the CG vectors themselves -- stays resident for the life of
-   !! the solve.
+   !! Residency: cmo, the right-hand sides and the solution must already be on the device. Only
+   !! eps and the CG scalars (dot products, read back as in DIIS) cross the bus.
    !!
    use pic_types, only: dp
    use pic_logger, only: global_logger
@@ -417,19 +366,12 @@ contains
 
    subroutine trc_cphf_solve_rhf_fitted(resp, dfjk, lp, bvec, u, opts, res)
       !!
-      !! RHF CPHF with the DENSITY-FITTED orbital Hessian: the same equation
-      !! and the same preconditioned CG as trc_cphf_solve_rhf, but
-      !! [A U] - (e_a - e_i) U = 2 C_v^T (J_fit - K_fit/2)[D_U] C_o from `resp`
-      !! (trc_scf_df_response's df_rotation_t, over `dfjk`'s fit and the
-      !! orbitals `resp` was set up with: the MO-basis fitted orbital Hessian,
-      !! or its AO form when the MO blocks do not fit). This is the response
-      !! operator of a --df SCF: its orbitals are stationary for the fitted
-      !! energy, so a Z-vector or a property over that reference has to use it,
-      !! not the exact one. No screening is involved at all.
-      !!
-      !! Dimensions come from `resp` and the arrays: bvec/u (nvirt, nocc,
-      !! ncomp), nocc and nvirt `resp`'s own. bvec and u device-resident. Same
-      !! convergence test, breakdown and NaN handling as trc_cphf_solve_rhf.
+      !! RHF CPHF with the DENSITY-FITTED orbital Hessian: the same equation and PCG as
+      !! trc_cphf_solve_rhf, but the operator is (J_fit - K_fit/2)[D_U] from `resp`
+      !! (trc_scf_df_response's df_rotation_t). A --df SCF is stationary for the fitted energy,
+      !! so a Z-vector or property over that reference must use this operator, not the exact one.
+      !! No screening is involved. Convergence, breakdown and NaN handling are as in
+      !! trc_cphf_solve_rhf.
       !!
       type(df_rotation_t), intent(inout) :: resp
       type(df_jk_t), intent(in) :: dfjk
@@ -669,16 +611,11 @@ contains
 
    recursive subroutine trc_scf_polarizability_rhf(b, pl, eri, nocc, cmo, eps, alpha, opts, res, la)
       !!
-      !! Static dipole polarizability, RHF: alpha_xy = -2 [sum_ai mu^x_ai U^y_ai
-      !! + sum_ai mu^y_ai U^x_ai] (symmetrised -- see this routine's own
-      !! comment), with U solving (e_a-e_i) U^y + [A U^y] = -mu^y (the "B" of
-      !! this module's equation is the dipole integral itself, occ-virt MO
-      !! block -- a static field adds no AO-basis response, so there is no
-      !! other term).
-      !! `cmo`/`eps` are `res%cmo(:,:,1)`/`res%eps(:,1)`, HOST, exactly as
-      !! trc_scf_run hands them back. `pl` and `eri` are the caller's, already
-      !! built on the SAME basis `b` (not necessarily the ones trc_scf_run used
-      !! internally -- that engine is released when the SCF returns).
+      !! Static dipole polarizability, RHF: alpha_xy = -2 [sum_ai mu^x_ai U^y_ai + sum_ai mu^y_ai
+      !! U^x_ai] (symmetrised), with U solving (e_a - e_i) U^y + [A U^y] = -mu^y. A static field
+      !! adds no AO-basis response, so the right-hand side is just the occ-virt dipole block.
+      !! `cmo` and `eps` are the host arrays trc_scf_run returns. `pl` and `eri` are built on the
+      !! same basis `b`, not necessarily the one trc_scf_run used internally.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl

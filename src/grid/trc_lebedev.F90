@@ -1,29 +1,17 @@
 module trc_lebedev
-   !! Lebedev-Laikov angular quadrature on the unit sphere
+   !! Lebedev-Laikov angular quadrature on the unit sphere.
    !!
-   !! A Lebedev grid is a union of orbits of the octahedral group: pick a seed
-   !! point, apply every coordinate permutation and sign flip, and every point
-   !! produced carries the same weight. So the whole grid -- 5810 points at the
-   !! largest order -- is stored as 1287 (code, a, b, weight) records in
-   !! `trc_lebedev_data`, and expanded here.
+   !! A Lebedev grid is a union of orbits of the octahedral group. The whole grid (5810 points at the
+   !! largest order) is stored as 1287 (code, a, b, weight) records in `trc_lebedev_data` and expanded
+   !! here. The six orbit codes differ only in their seed point:
    !!
-   !! The six orbit types differ only in their seed:
+   !!    code 0 (1,0,0), code 1 (0,s,s), code 2 (t,t,t), code 3 (a,a,b), code 4 (a,b,0), code 5 (a,b,c),
    !!
-   !!    code 0   (1, 0, 0)                        6 points
-   !!    code 1   (0, s, s)      s = sqrt(1/2)    12 points
-   !!    code 2   (t, t, t)      t = sqrt(1/3)     8 points
-   !!    code 3   (a, a, b)      b = sqrt(1-2a^2) 24 points
-   !!    code 4   (a, b, 0)      b = sqrt(1-a^2)  24 points
-   !!    code 5   (a, b, c)      c = sqrt(1-a^2-b^2)  48 points
+   !! with s = sqrt(1/2), t = sqrt(1/3), and b, c fixed by the unit norm. `expand_orbit` applies every
+   !! permutation and sign flip to the seed and drops duplicates. A seed with a repeated or zero
+   !! coordinate has a smaller orbit, and the expected size is asserted. Weights sum to 1, so the 4*pi
+   !! of the sphere must be supplied by the caller.
    !!
-   !! Rather than tabulate each orbit's points, `expand_orbit` generates them
-   !! from the seed and discards duplicates -- which is where the smaller counts
-   !! come from, a seed with a repeated or zero coordinate having a smaller
-   !! orbit than the 48 of a general point. The expected size is asserted, so a
-   !! seed that collapsed further than it should cannot pass silently.
-   !!
-   !! Weights are normalised to sum to 1: the 4*pi of the sphere's surface is
-   !! not included and must be supplied by the caller if it is wanted.
    use pic_types, only: dp
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_lebedev_data, only: LEBEDEV_ORDERS, ORDER_OFFSET, ORBIT_CODE, &
