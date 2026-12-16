@@ -1,87 +1,31 @@
 module trc_xc_wb97m_v_xc
    !!
-   !! WB97M_V_XC: range-separated hybrid meta-GGA exchange-correlation kernel.
+   !! WB97M_V_XC: range-separated hybrid meta-GGA exchange-correlation kernel, hand-written.
+   !! ExchCXX (pinned 67be5c6) has no wB97M-V kernel. The form and every coefficient are
+   !! Mardirossian and Head-Gordon, J. Chem. Phys. 144, 214110 (2016), Eqs. 3-28 and the
+   !! "6 (Final)" column of Table 3. Nothing is translated from libxc (MPL-2.0). libxc and
+   !! pyscf are only the numerical reference that check_xc.F90 compares against.
    !!
-   !! HAND-WRITTEN, not translated: ExchCXX (~/dev/ExchCXX, pinned commit
-   !! 67be5c6) has no wB97M-V kernel (checked against its upstream HEAD, which
-   !! is the same commit, so there is nothing newer to pull either). The
-   !! functional form and every numeric coefficient below are Mardirossian and
-   !! Head-Gordon's own, J. Chem. Phys. 144, 214110 (2016) ("wB97M-V: A
-   !! combinatorially-optimized, range-separated hybrid, meta-GGA density
-   !! functional with VV10 nonlocal correlation"), Eqs. 3-28 and the "6
-   !! (Final)" column of Table 3. Nothing here is translated or copied from
-   !! libxc (MPL-2.0): libxc/pyscf served only as the NUMERICAL reference
-   !! check_xc.F90 compares against (reference_xc.dat, kernel "wb97m_v_xc").
+   !! This kernel is the semilocal part only, Eqs. 4-5. The exact-exchange and VV10 terms are
+   !! added by the caller through exx, exx_lr, omega, nlc_b and nlc_c, as for wb97x_v_xc.
    !!
-   !! This kernel is the SEMILOCAL exchange-correlation only -- Eqs. 4-5's
-   !! E_x^mGGA + E_c,ss^mGGA + E_c,os^mGGA. The exact-exchange terms
-   !! (c_x*E_x,sr^exact + E_x,lr^exact) and VV10's E_c,nl are added by the
-   !! caller through trc_xc_functional_t's exx/exx_lr/omega/nlc_b/nlc_c, the
-   !! same split wb97x_v_xc uses for its GGA counterpart.
+   !! Per spin: t = tau^UEG/tau with tau^UEG = (3/10)(6 pi^2)^(2/3) rho^(5/3), w = (t-1)/(t+1),
+   !! s2 = |grad rho|^2/rho^(8/3), u = gamma s2/(1 + gamma s2), with gamma = 0.004 (exchange),
+   !! 0.2 (same-spin correlation) and 0.006 (opposite-spin, on the averaged s2 and t).
+   !! Opposite-spin correlation is a Stoll-decomposed term (Eq. 20) built from the total PW92
+   !! energy density. Its eps_c is the MODIFIED PW92 (pw91_lda_mod_exc_vxc_polar), as libxc's
+   !! LDA_C_PW_MOD: plain PW92 was off by ~3e-7 at a w = 0 check point.
    !!
-   !! The functional (per spin sigma in {a,b}, Eqs. 6-28):
+   !! Each factor g(w,u) is a power series with the nonzero Table 3 coefficients (c_x, c_css,
+   !! c_cos). No g depends on sigma_ab, so vsigma_ab is identically zero. Every derivative was
+   !! checked against central differences at 1e-6.
    !!
-   !!   t_sigma  = tau_sigma^UEG / tau_sigma,   tau_sigma^UEG = (3/10)(6 pi^2)^(2/3) rho_sigma^(5/3)
-   !!   w_sigma  = (t_sigma - 1)/(t_sigma + 1)                                    [meta-GGA ingredient]
-   !!   s2_sigma = |grad rho_sigma|^2 / rho_sigma^(8/3)
-   !!   u_sigma  = gamma * s2_sigma / (1 + gamma * s2_sigma)                      [GGA ingredient]
+   !! exc_vxc_unpolar calls the polarised core at rho_a = rho_b = rho/2, sigma_ss = sigma/4 and
+   !! tau_s = tau/2, then reduces: vrho = (vrho_a + vrho_b)/2, vsigma = (vsigma_aa + vsigma_ab +
+   !! vsigma_bb)/4, vtau = (vtau_a + vtau_b)/2.
    !!
-   !! with gamma = 0.004 (exchange), 0.2 (same-spin correlation), 0.006
-   !! (opposite-spin, on s2_ab = (s2_a + s2_b)/2 and t_ab = (t_a + t_b)/2).
-   !! Exchange and same-spin correlation sum their two spins; opposite-spin is
-   !! one Stoll-decomposed (Eq. 20) term built from the TOTAL PW92 correlation
-   !! energy density, e_c,ab = rho*eps_c^PW92(rho_a,rho_b) - rho_a*eps_c^PW92
-   !! (rho_a,0) - rho_b*eps_c^PW92(0,rho_b). Every eps_c^PW92 value and its
-   !! rho-derivative is `pw91_lda_mod_exc_vxc_polar`'s -- the MODIFIED PW92
-   !! high-density correction, not the plain one (`trc_xc_pw91_lda`): checked
-   !! numerically against pyscf's WB97M_V at a w = 0 point, where every other
-   !! term is an exact constant (g = c_*00) and the plain PW92 missed by
-   !! ~3e-7 while the modified one matched to ~1e-13 -- libxc's own wb97m_v.c
-   !! uses LDA_C_PW_MOD internally, not LDA_C_PW, and this kernel now does
-   !! too. That translated ExchCXX kernel already matches libxc's
-   !! LDA_C_PW_MOD at check_xc's tolerance (not in `DISAGREES_WITH_LIBXC`),
-   !! so this kernel reuses it rather than re-deriving Perdew and Wang's
-   !! G(rs,zeta) closed form.
-   !!
-   !! Each inhomogeneity-correction factor is a short power series in w and u,
-   !! Eq. 2's f(x,y) with terco's selectable coefficients from Table 3's final
-   !! column (c_x,ij, c_css,ij, c_cos,ij; every other one of the 135 is zero):
-   !!
-   !!   g_x(w,u)   = c_x00 + c_x10*w + c_x01*u
-   !!   g_css(w,u) = c_css00 + c_css10*w + c_css20*w^2 + c_css43*w^4*u^3 + c_css04*u^4
-   !!   g_cos(w,u) = c_cos00 + c_cos10*w + c_cos20*w^2 + c_cos60*w^6
-   !!                + c_cos21*w^2*u + c_cos61*w^6*u
-   !!
-   !! No g touches sigma_ab (Eqs. 15, 24, 28 use only the diagonal s2_sigma),
-   !! so vsigma_ab is identically zero -- not screened out, just never
-   !! computed. Every analytic derivative below (vrho, vsigma, vtau per
-   !! spin/pair, and the unpolarised reduction two paragraphs down) was cross-
-   !! checked against central finite differences at 1e-6 before being
-   !! transcribed; see the commit message for the script.
-   !!
-   !! `exc_vxc_polar`'s core is the general two-spin formula; `exc_vxc_unpolar`
-   !! calls it at the symmetric point rho_a = rho_b = rho/2, sigma_aa = sigma_ab
-   !! = sigma_bb = sigma/4, tau_a = tau_b = tau/2 (an unpolarised density's
-   !! actual spin-resolution) and reduces the five polarised outputs by the
-   !! chain rule through that substitution:
-   !!
-   !!   eps   = eps_polar                          (same normalisation, no rho_b dependence left)
-   !!   vrho   = (vrho_a + vrho_b)/2
-   !!   vsigma = (vsigma_aa + vsigma_ab + vsigma_bb)/4
-   !!   vtau   = (vtau_a + vtau_b)/2
-   !!
-   !! because d(rho_a)/d(rho) = d(rho_b)/d(rho) = 1/2 and d(sigma_ss)/d(sigma)
-   !! = d(sigma_ab)/d(sigma) = 1/4 along that submanifold, with sigma_aa,
-   !! sigma_ab, sigma_bb independent of rho there (grad rho_a = grad rho_b =
-   !! grad rho / 2 regardless of rho itself). This is cheaper to get right
-   !! than a second from-scratch derivation and was validated the same way
-   !! (finite differences against the general formula, not assumed).
-   !!
-   !! Only `exc`/`exc_vxc` exist, the same as every other translated meta-GGA
-   !! kernel (tools/exchcxx_to_fortran.py's own comment): no fxc, so a
-   !! coupled-perturbed solve or an analytic gradient must refuse this
-   !! functional the way it already refuses every other meta-GGA.
-   !!
+   !! Only exc and exc_vxc exist, as for every translated meta-GGA. There is no fxc, so
+   !! coupled-perturbed solves must refuse this functional.
    use pic_types, only: dp
    use trc_xc_pw91_lda_mod, only: pw91_lda_mod_exc_vxc_polar
    use trc_xc_util, only: m_cbrt_3, m_cbrt_4, m_cbrt_one_ov_pi, m_pi, xc_cbrt, xc_erf
@@ -93,35 +37,12 @@ module trc_xc_wb97m_v_xc
    public :: wb97m_v_xc_exc_polar
    public :: wb97m_v_xc_exc_vxc_polar
 
-   ! libxc's own input sanitisation for a meta-GGA (work_mgga_inc.c's
-   ! WORK_MGGA_KERNEL, read -- not translated -- purely to match its
-   ! thresholds, since check_xc compares against its numbers): every
-   ! meta-GGA floors each spin's rho at `dens_threshold`, tau at
-   ! `tau_threshold`, and sigma at `dens_threshold^(4/3)` squared, before
-   ! the kernel ever sees them. wB97M-V's own dens_threshold is 1e-13
-   ! (hyb_mgga_xc_wb97mv.c's xc_func_info_type; `functionals.c` gives
-   ! every meta-GGA the same tau_threshold = 1e-20, and
-   ! sigma_threshold = dens_threshold^(4/3)). wB97M-V does NOT carry
-   ! XC_FLAGS_ENFORCE_FHC (checked the same way), so the separate
-   ! sigma <= 8 rho tau clamp SCAN-family functionals get does not apply
-   ! here -- confirming the paper's own functional form (no such bound in
-   ! Eqs. 3-28) needed no code to enforce it.
-   !
-   ! Getting this wrong was a real bug, not a tolerance problem: at
-   ! check_xc's worst polarised point, tau_b = 8.49e-21 is BELOW libxc's
-   ! 1e-20 floor, so libxc evaluates it at tau_b = 1e-20 while an
-   ! unfloored (or `tiny(1.0_dp)`-floored) evaluation here used the true,
-   ! smaller value -- amplified by t = tau^UEG/tau's sensitivity at tiny
-   ! tau into vsigma_bb/vtau_b differing by up to ~70%. Flooring rho/tau/
-   ! sigma at libxc's own thresholds instead of a bare "stay off literal
-   ! zero" value brings every check_xc output back under 1e-11 with no
-   ! loosened tolerance anywhere (see tools/xc_kernel_discovery.py, which
-   ! no longer lists this kernel at all).
-   !
-   ! dens_tol is the SKIP threshold (a density this small contributes
-   ! nothing worth computing, the fast zero path every kernel here has)
-   ! and is libxc's own dens_threshold too, so the two codes skip at
-   ! exactly the same point.
+   ! Inputs are floored as libxc does (work_mgga_inc.c, read to match its thresholds): rho at
+   ! dens_threshold (1e-13), tau at tau_threshold (1e-20), sigma at dens_threshold^(4/3) squared.
+   ! wB97M-V has no XC_FLAGS_ENFORCE_FHC, so no sigma <= 8 rho tau clamp applies. Without the
+   ! tau floor, a tau_b of 8.5e-21 gave vsigma_bb and vtau_b up to 70% off at check_xc's worst
+   ! point. With the floor every check_xc output is below 1e-11, with no loosened tolerance.
+   ! dens_tol is the skip threshold, and equals libxc's, so both codes skip at the same point.
    real(dp), parameter :: dens_tol = 1.0e-13_dp
    real(dp), parameter :: floor_rho = dens_tol
    real(dp), parameter :: floor_tau = 1.0e-20_dp
@@ -394,27 +315,12 @@ contains
 
    pure subroutine sr_attenuation(a, fx, dfx_da)
       !!
-      !! F_x(a) = 1 - (2/3) a [2 sqrt(pi) erf(1/a) - 3a + a^3 + (2a - a^3) exp(-1/a^2)],
-      !! Eq. 11, and its derivative dF_x/da (hand-differentiated and checked
-      !! against central finite differences; see the module header) -- the
-      !! SMALL-a form, exact in double precision up to a ~ 4 (checked against
-      !! 50-digit mpmath: 3.3e-12 relative at a = 4, still only 9e-12 at a = 5).
-      !!
-      !! Past that, a^3 and (2a - a^3)*exp(-1/a^2) are two O(a^3) terms whose
-      !! difference is F_x itself, O(1/a^2): at a = 450 (check_xc's worst
-      !! point, rho_b = 5e-12) the cancellation costs about eleven decimal
-      !! digits, which is exactly what turned up as a 70% relative miss in
-      !! this kernel's vtau/vsigma against libxc -- not a formula bug (an
-      !! arbitrary-precision evaluation of this SAME closed form reproduced
-      !! libxc to 1e-10), a genuine double-precision instability in it.
-      !!
-      !! `sr_attenuation_large_a` is the fix: F_x and dF_x/da as a power
-      !! series in x = 1/a (small when a is large), from this closed form's
-      !! own Taylor expansion around x = 0, carried to x^14/x^15 -- checked
-      !! against mpmath from a = 3 to a = 100 and at a = 450, better than
-      !! 1e-14 relative everywhere a > 4 is reached from here. The crossover
-      !! at a = 4.0 is where both forms already agree to ~1e-12, so switching
-      !! there introduces no discontinuity worth worrying about.
+      !! F_x(a), Eq. 11, and its derivative (hand-differentiated, checked by finite differences).
+      !! The closed form is exact in double precision up to a ~ 4. Beyond that its two O(a^3)
+      !! terms cancel to leave O(1/a^2). At a = 450 that costs about 11 digits, which showed up as
+      !! a 70% miss in vtau/vsigma against libxc. sr_attenuation_large_a therefore uses the
+      !! Taylor series in x = 1/a (to x^14), accurate to 1e-14 relative for a > 4, which is
+      !! where the switch happens.
       !!
       !$acc routine seq
       real(dp), intent(in) :: a

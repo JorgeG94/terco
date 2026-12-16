@@ -186,22 +186,12 @@
    end function close_enough
 
    pure subroutine pick_converged_level(ld, d2, rad_levels, picked, failed)
-      !! Picks the level a (primitive pair, type 1) or (lambda, type 2)
-      !! block converged at, from its ECP_NLEVEL-column snapshot: the same
-      !! "two consecutive close levels" test the original per-level loop
-      !! ran while the block's own state persisted across levels, now run
-      !! once over an already-materialised snapshot. `ld`, the
-      !! dummy-bound explicit shape (like `sh_e(maxnp, nshell)` elsewhere
-      !! in this file), is the CALLER's own fixed ceiling (D2MAX or
-      !! D2MAX2), not the actual `d2`: passing the caller's array
-      !! un-sliced, with its own real leading dimension, is what keeps
-      !! this a reference rather than a copy-in/copy-out temporary sized
-      !! by the runtime `d2` -- see `ecp_radial_type2_lab_levels`'s own
-      !! header for the same trap this avoids. `picked` defaults to the
-      !! last level and `failed` to true so a caller that never calls this
-      !! for an exhausted block still gets the same "use the finest
-      !! level, flag non-convergence" fallback the original fell through
-      !! to.
+      !! Picks the level a (primitive pair, type 1) or (lambda, type 2) block converged at, from its
+      !! ECP_NLEVEL-column snapshot. This is the "two consecutive close levels" test, run once over
+      !! the materialised snapshot. ld is the caller's fixed ceiling (D2MAX or D2MAX2), not the actual
+      !! d2. Passing the caller's array unsliced keeps this a reference, not a runtime-sized
+      !! copy-in/copy-out temporary. picked defaults to the last level and failed to true, so an
+      !! exhausted block falls back to the finest level and flags non-convergence.
       !$acc routine seq
       integer, intent(in) :: ld, d2
       real(dp), intent(in) :: rad_levels(0:ld - 1, 0:ECP_NLEVEL - 1)
@@ -348,21 +338,12 @@
       rad_ang_all = 0.0_dp
       do ip = 1, npi
          do jp = 1, npj
-            ! A primitive pair whose centre-shift prefactor has already
-            ! decayed past this floor contributes negligibly to gctr
-            ! (fac*rad_ang below) however rad_levels' own magnitude looks:
-            ! `ecp_radial_type1_rad_part_levels`'s exponent-shift (complete
-            ! the square around kaij, rather than evaluate exp(-aij*rn^2)
-            ! directly) trades a huge-but-finite intermediate for one that
-            ! would otherwise underflow outright, and that intermediate's
-            ! own growth tracks the SAME exponents this prefactor decays
-            ! by, so it never overtakes a floor this far below any value
-            ! that could matter (measured: a prefactor of 8.4e-251 next to
-            ! a "val" of 8.6e+187, net contribution ~1e-63) -- so this pair
-            ! never needs the quadrature run on it at all. A tight core
-            ! primitive far from the ECP centre (ecp_ints_ih_far's 25 bohr
-            ! I-H, ecp_ints_csh's Cs 1s next to the same-atom local channel)
-            ! reaches this routinely.
+            ! A primitive pair whose centre-shift prefactor has decayed past this floor contributes
+            ! negligibly to gctr, however large rad_levels' own magnitude looks. The exponent-shift in
+            ! ecp_radial_type1_rad_part_levels trades a huge intermediate for one that would underflow,
+            ! and that intermediate grows with the same exponents the prefactor decays by, so it never
+            ! overtakes the floor (measured: prefactor 8.4e-251 against a value of 8.6e+187, net ~1e-63).
+            ! Tight core primitives far from the ECP centre reach this routinely.
             if (abs(cei(ip)*cej(jp)) < 1.0e-150_dp) cycle
             rij = ei(ip)*rca + ej(jp)*rcb
             call ecp_radial_type1_rad_part_levels(rad_levels, D2MAX, li + lj, &
@@ -408,16 +389,11 @@
    pure subroutine ecp_type2_item(gctr, li, lj, lc, &
                                   rs, ws, ur, radi, radj, angi, angj, conv_fail)
       !!
-      !! The type-2 (semi-local) term for one (shell pair, ECP channel of
-      !! angular momentum lc). No nc/ic loop (trc_basis_t never holds a general
-      !! contraction), so the convergence state is indexed by `lab` alone.
-      !! `radi`/`radj`/`angi`/`angj` are K1b's global cache -- nothing here
-      !! rebuilds a radial or angular factor, or holds one at ECP_NRS size:
-      !! each `lab` (0..li+lj) is picked to its OWN converged level one at a
-      !! time (`ecp_radial_type2_lab_levels` + `pick_converged_level_t2`), and
-      !! only the picked, SLOT_SIZE-scale `rad_all` persists across lab values
-      !! -- it has to, since the final contraction below indexes it by i+j,
-      !! which repeats across different (i,j) pairs.
+      !! The type-2 (semi-local) term for one (shell pair, ECP channel lc). There is no nc/ic loop,
+      !! since trc_basis_t never holds a general contraction, so convergence is indexed by lab alone.
+      !! radi, radj, angi and angj come from K1b's global cache, and nothing here rebuilds them. Each
+      !! lab (0..li+lj) is picked to its own converged level one at a time. Only the picked
+      !! rad_all persists across lab values, since the final contraction indexes it by i+j.
       !!
       !$acc routine seq
       integer, intent(in) :: li, lj, lc

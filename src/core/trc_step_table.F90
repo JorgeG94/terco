@@ -1,28 +1,19 @@
 module trc_step_table
    !!
-   !! A named set of timed steps, shared by every driver that reports a table
-   !! like RI-MP2's: device-synced wall time per step, an optional flop count
-   !! (FLOP/s), an optional byte count for a bandwidth-bound step (B/s
-   !! instead, both SI-prefixed), an NVTX range opened and closed at the same device syncs as the
-   !! timer, and a report routine that prints the table the way RI-MP2 always
-   !! has. Lifted out of trc_rimp2_driver.F90 so trc_scf_df.F90 (DF-JK) reports
-   !! in exactly the same shape rather than a second copy of the same bookkeeping.
+   !! A named set of timed steps, shared by every driver that reports a table like RI-MP2's:
+   !! device-synced wall time per step, an optional flop count (FLOP/s) or byte count for a
+   !! bandwidth-bound step (B/s), an NVTX range at the same syncs as the timer, and a report
+   !! routine. It was lifted out of trc_rimp2_driver so that trc_scf_df reports in the same shape.
    !!
-   !! ONE OBJECT, N STEPS. `init` takes the step names and (for a bandwidth-bound
-   !! step) which ones report B/s instead of FLOP/s; `step_on`/`step_off`
-   !! bracket one call to a step, `add_flop`/`add_bytes` record its operation
-   !! count once (added, so a step called many times across an iteration loop
-   !! accumulates both time and operations the same way); `report` prints the
-   !! table, an optional "all dense algebra"-style subtotal row over a caller-
-   !! chosen subset of steps, and a total.
+   !! init takes the step names and which ones report B/s. step_on and step_off bracket a call.
+   !! add_flop and add_bytes accumulate, so a step run many times over an iteration loop sums both
+   !! time and operations. report prints the table, an optional subtotal over a chosen subset, and
+   !! a total.
    !!
-   !! OVER MPI RANKS each rank fills its own table; `reduce` (collective) turns
-   !! them into the job's: a step's time is the slowest rank's, since the job
-   !! waits for it, and its operations are summed over the ranks, except for a
-   !! step every rank runs in full (`replicated_steps` in `init`), whose work
-   !! counts once. A per-rank table instead shows one rank's share, and its
-   !! rate stays flat however many ranks run.
-   !!
+   !! Over MPI ranks, each rank fills its own table, and reduce (collective) combines them. A step's
+   !! time is the slowest rank's, since the job waits for it. Its operations are summed, except for
+   !! steps every rank runs in full (replicated_steps in init), which count once. A per-rank table
+   !! shows one rank's share.
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger
    use pic_timer, only: timer_type
@@ -230,18 +221,13 @@ contains
 
    subroutine step_table_report(this, t_total, rank, nranks, subtotal_mask, subtotal_label, rank_share)
       !!
-      !! One line per step: device time, operations (or bytes) executed and the
-      !! rate, each count printed with the SI prefix that keeps it under 1000
-      !! (trc_si); then, when `subtotal_mask` is given, one more line summing
-      !! the time and flops of the masked steps under `subtotal_label` (RI-MP2's
-      !! "all dense algebra" row); then a total, which says whose numbers these
-      !! are: "all N ranks" after `reduce`, else "rank r of N", or with `rank_share` "rank r's share of N" (a table
-      !! of work the ranks split, so that it is not read as the job's).
+      !! One line per step: device time, operations (or bytes) and the rate, each with the SI prefix
+      !! that keeps it under 1000 (trc_si). With subtotal_mask, one line sums the masked steps under
+      !! subtotal_label. Then a total, labelled by whose numbers they are: "all N ranks" after reduce,
+      !! "rank r of N", or "rank r's share of N" with rank_share.
       !!
-      !! A table where no step counted any operations or bytes (the XC gradient,
-      !! the RI-MP2 gradient's own step list) prints the time column alone: a
-      !! whole column of dashes read as if the counting had failed. Where some
-      !! steps count, a dash marks the ones that do not.
+      !! A table where no step counted operations or bytes prints the time column alone, since a
+      !! column of dashes reads as a failed count. Where some steps count, a dash marks the others.
       !!
       class(step_table_t), intent(in) :: this
       real(dp), intent(in) :: t_total

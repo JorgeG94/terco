@@ -1,17 +1,12 @@
 module trc_constants
    !!
-   !! The single source of truth for mathematical and physical constants and
-   !! atomic masses: every other module takes them from here, so a unit
-   !! conversion can't silently differ between two parts of the code.
+   !! The single source of truth for mathematical and physical constants and atomic masses. Every
+   !! other module takes them from here, so a unit conversion cannot differ between two parts of the code.
    !!
-   !! Values carry their provenance: CODATA 2018 (the exact SI values where the
-   !! 2019 redefinition fixed them), an exact definition, or derived from other
-   !! constants here. HARTREE_TO_KJMOL is the published CODATA value; recomputing
-   !! it from HARTREE_TO_J*NA_SI differs in the 13th digit, which is immaterial.
-   !!
-   !! BOHR_TO_ANGSTROM_CODATA2010 exists on purpose: PCM converts its cavity
-   !! radii with pyscf's 2010 value so the radii agree with pyscf bit for bit.
-   !!
+   !! Values are CODATA 2018 (exact SI where the 2019 redefinition fixed them), an exact definition,
+   !! or derived from other constants here. HARTREE_TO_KJMOL is the published CODATA value.
+   !! BOHR_TO_ANGSTROM_CODATA2010 is kept on purpose: PCM converts its cavity radii with pyscf's 2010
+   !! value so that the radii agree bit for bit.
    use pic_types, only: dp
    use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -266,18 +261,13 @@ contains
    end function trc_atomic_mass_average
 
    function trc_covalent_radius(z, error) result(radius)
-      !! Cordero et al., Dalton Trans. 2008, 2832-2838 ("Covalent radii
-      !! revisited") covalent radius, in Bohr, Z = 1..96 (the set stops at
-      !! curium; past it there is no consensus single-bond radius). This is
-      !! the table most codes use for distance-based bond perception.
+      !! Cordero et al., Dalton Trans. 2008, 2832-2838, covalent radii in Bohr for Z = 1..96 (the set
+      !! stops at curium, past which there is no consensus single-bond radius).
       !!
-      !! The ONLY consumer today is app/main.F90's build_opt_residues
-      !! (--opt-coords hdlc): a bond is perceived at
-      !! |r_i - r_j| <= scale * (radius_i + radius_j), scale = 1.3, loose
-      !! enough that a stretched bond mid-optimisation is not lost, and
-      !! residues are the connected components of that graph. Getting a
-      !! bond wrong here changes which internal coordinates DL-FIND builds
-      !! for HDLC, never an energy or a gradient.
+      !! Only consumer: app/main.F90's build_opt_residues (--opt-coords hdlc). A bond is perceived when
+      !! |r_i - r_j| <= 1.3 * (radius_i + radius_j), loose enough that a stretched bond mid-optimisation is
+      !! not lost. Residues are the connected components. A wrong bond changes the internal coordinates
+      !! DL-FIND builds, never an energy or gradient.
       integer, intent(in) :: z
       type(error_t), intent(inout) :: error
       real(dp) :: radius
