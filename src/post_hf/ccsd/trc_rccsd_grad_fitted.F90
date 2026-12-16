@@ -1,35 +1,23 @@
 module trc_rccsd_grad_fitted
    !!
-   !! The fitted side of the closed-shell RI-CCSD nuclear gradient: what needs the three-index two-particle density
-   !! g3(pq,P) = sum_rs Gamma(pqrs) b(rs,P) of trc_rccsd_density and the auxiliary integrals. The SCF side (the
-   !! Z-vector, the relaxed and energy-weighted densities, the four-centre and one-electron derivatives) is
-   !! trc_rimp2_grad's, shared; trc_rccsd_grad assembles.
+   !! Fitted side of the closed-shell RI-CCSD nuclear gradient. It forms the three-index
+   !! two-particle density g3(pq,P) of trc_rccsd_density and the auxiliary integral
+   !! derivatives. The SCF side (Z-vector, relaxed densities, four-centre and one-electron
+   !! derivatives) is shared with trc_rimp2_grad. trc_rccsd_grad assembles the result.
    !!
-   !! With J = (P|Q) = L L^T and b = (pq|Q) L^-T, the factors the CCSD was built from (trc_rccsd_ints), and p, q, r, s
-   !! active orbitals, t any orbital, mu nu the Cartesian AOs, Q the auxiliary functions:
+   !! With b = (pq|Q) L^-T, and p,q,r,s active orbitals, t any orbital:
+   !!     gamma3(pq,Q) = sum_P g3(pq,P) (L^-1)_PQ
+   !!     gamma2(P,Q)  = [L^-T (sum_pq g3(pq,.) b(pq,.)) L^-1]_PQ
+   !!     Y(t,p)       = sum_(q P) b(tq,P) g3(pq,P), over every orbital t, frozen ones included
+   !!     dE2/dR       = sum gamma3_ao(mu nu,Q) d(mu nu|Q)/dR - 1/2 sum gamma2 d(P|Q)/dR
    !!
-   !!     gamma3(pq,Q) = sum_P g3(pq,P) (L^-1)_PQ                      the density of the raw (pq|Q)
-   !!     gamma2(P,Q)  = [L^-T (sum_pq g3(pq,.) b(pq,.)) L^-1]_PQ      symmetric: Gamma(pqrs) = Gamma(rspq)
-   !!     G(nu,p,Q)    = sum_q C(nu,q) gamma3(qp,Q)
-   !!     Y(t,p)       = sum_(mu nu Q) C(mu,t) (mu nu|Q) G(nu,p,Q)     = sum_(q P) b(tq,P) g3(pq,P)
-   !!     dE2/dR       = sum_(mu nu Q) gamma3_ao(mu nu,Q) d(mu nu|Q)/dR - 1/2 sum_PQ gamma2 d(P|Q)/dR
+   !! Nothing larger than (nact^2, naux) is formed, so there is no o v^3 or v^4 array.
+   !! L is rebuilt with the same metric calls as the CCSD (rimp2_relax_metric_factor).
+   !! The caller checks at run time that sum_p Y(p,p) matches the two-electron energy.
    !!
-   !! with gamma3_ao(mu nu,Q) = sum_p C(mu,p) G(nu,p,Q). Y is the two-electron part of the orbital Lagrangian, over
-   !! EVERY orbital t, the frozen ones included: it comes from the raw integrals, so no b(tq,P) of a frozen t is
-   !! needed (trc_rccsd_ints holds active orbitals only). Nothing larger than (nact^2, naux) and the
-   !! (nao, nao, block) integrals is formed: no o v^3 and no v^4 array.
-   !!
-   !! L is rebuilt here with the calls that built it for the CCSD (rimp2_relax_metric_factor: the same metric
-   !! integrals, spherical fold and Cholesky). The caller checks the convention at run time: sum_p Y(p,p) is the
-   !! two-electron part of the energy only if g3 and L agree (trc_rccsd_grad, the energy check).
-   !!
-   !! MEMORY (device, doubles; x auxiliary functions, xc Cartesian ones, n Cartesian AOs, m = o + v). Held
-   !! beside the densities: 3 x^2 and xc^2 (the metric and gamma2), the 2 n m of the half-transformed Lagrangian and
-   !! the (o^2 + o v + v^2) xc of gamma3 over the Cartesian auxiliary functions (the densities are released once it
-   !! exists). Per Cartesian auxiliary function of a block: 2 n^2 + 2 n m + n max(o, v). The block is what fits the
-   !! free memory, or `aux_block`.
-   !!
-   !! One rank. A refusal is returned in `message`; nothing is left mapped.
+   !! Memory is held in doubles per auxiliary function (see the blocking in the drive
+   !! routine). `aux_block` or free device memory sets the block size. Single rank only.
+   !! A refusal is returned in `message` and nothing is left mapped.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_strings, only: to_string

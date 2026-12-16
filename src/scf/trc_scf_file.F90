@@ -26,37 +26,16 @@ module trc_scf_file
    !!   eps(n, nspin), cmo(n, n, nspin),            the orbitals and the density
    !!   dmat(n, n, nspin)
    !!
-   !! OLDER VERSIONS
-   !! --------------
-   !! A version 1, 2 or 3 file is still read: version 2 added at_elem (no ghost
-   !! check on a version 1 file, which predates ghost atoms); version 3 added
-   !! at_ncore and version 4 the ECP's own rows. A file older than version 4
-   !! loads into a run with no ECP (a version 3 file only if its own core
-   !! counts are all zero), and is refused by a run with one: a version 1 or 2
-   !! file cannot say whether its orbitals were built with an ECP, and a
-   !! version 3 file says only how many core electrons it replaced, not with
-   !! which potential -- two ECPs with the same core (ECP28MWB and ECP28MDF for
-   !! iodine) give different orbitals.
+   !! Versions 1 to 4 are read. Version 4 adds the ECP rows. A file older than
+   !! version 4 loads only into a run with no ECP, since it cannot say which ECP
+   !! built its orbitals (two ECPs with the same core give different orbitals).
    !!
-   !! WHAT A READ REFUSES
-   !! -------------------
-   !! Orbitals are only meaningful against the molecule, the basis and the AO
-   !! convention they were made in, and nothing about a wrong file would show
-   !! up as an error later: RI-MP2 would contract it and return a number. So
-   !! everything that defines the AO space is stored and compared on the way
-   !! in -- the atoms and positions, every shell's l, primitive count,
-   !! exponents, coefficients and centre (that also catches --cart against a
-   !! spherical run, and a different basis file of the same size), the
-   !! effective core potential row by row (l, r-power, primitive count,
-   !! exponents and coefficients, to the same tolerance as the shells), the
-   !! Cartesian component order this build was made with, the charge and spin,
-   !! the functional and the solvent. Nothing is converted: a mismatch is a
-   !! refusal, with the first difference named.
-   !!
-   !! Run settings that change only how closely the result was converged (the
-   !! screening threshold, the grid, the convergence criteria) are not
-   !! compared; the file carries the converged flag and the iteration count,
-   !! and the reader decides what to accept.
+   !! A read refuses any mismatch in what defines the AO space: atoms, every shell's
+   !! l, exponents, coefficients and centre, the ECP rows, the Cartesian order, charge,
+   !! spin, functional and solvent. Nothing is converted, and the first difference is
+   !! named. Settings that only change convergence (screening, grid, thresholds) are
+   !! not compared. The reader decides what to accept from the converged flag and
+   !! iteration count.
    !!
    use, intrinsic :: iso_fortran_env, only: int32, real64
    use pic_types, only: dp

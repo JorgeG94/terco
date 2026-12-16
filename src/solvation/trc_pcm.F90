@@ -2,41 +2,27 @@
 ! A polarisable continuum: the cavity, the surface charges, and the
 ! one-electron operator they add to the Fock matrix.
 !
-! The smooth switching/Gaussian (SWIG) discretisation of Lange and Herbert
-! [J. Chem. Phys. 133, 244111 (2010)], solved as C-PCM or IEF-PCM, following
-! pyscf's `pyscf.solvent.pcm` term for term (Lebedev points, switching
-! function, per-point exponents from the fitted xi of Table II in [J. Chem.
-! Phys. 122, 194110 (2005)], S and D matrices). Ported from metalquicha's
-! mqc_czt_pcm; the solute-surface integrals come from terco's own kernels
-! (trc_pcm_potential, trc_pcm_fock) rather than libcint's int1e_grids, and the
-! matrix builds are `do concurrent`.
+! Polarisable continuum: cavity, surface charges, and the one-electron operator they
+! add to the Fock matrix. SWIG discretisation (Lange and Herbert, J. Chem. Phys. 133,
+! 244111 (2010)), solved as C-PCM or IEF-PCM, following pyscf's solvent.pcm term for
+! term (Lebedev points, switching function, fitted xi of Table II in J. Chem. Phys.
+! 122, 194110 (2005)). Ported from metalquicha's mqc_czt_pcm.
 !
-! A surface point is a normalised spherical Gaussian of exponent zeta**2, not a
-! point charge. That keeps every element finite as points approach and the
-! cavity smooth through the switching region. Its potential at distance d is
-! erf(zeta d)/d.
+! A surface point is a normalised spherical Gaussian of exponent zeta**2, so every
+! element stays finite as points approach. Its potential at distance d is erf(zeta d)/d.
 !
 !     C-PCM:   K = S                          R = -f_eps I
 !     IEF-PCM: K = S - f_eps/(2 pi) D A S     R = -f_eps (I - D A/(2 pi))
 !
-! with f_eps = (eps - 1)/eps for C-PCM and (eps - 1)/(eps + 1) for IEF-PCM,
-! A the point areas, S carrying erf(zeta_ij r)/r off the diagonal and D its
-! normal derivative (SWIG eqs. 3.35-3.43 as pyscf writes them). The charges
-! solve K q = R v for the surface potential v; for IEF-PCM's nonsymmetric K the
-! transposed system is solved too and the two averaged, as pyscf does, which
-! makes E = q.v/2 variational in the density. The Fock matrix takes the FULL
-! potential of the charges (the half does not survive the derivative).
+! with f_eps = (eps - 1)/eps (C-PCM) or (eps - 1)/(eps + 1) (IEF-PCM). The charges
+! solve K q = R v. For IEF-PCM's nonsymmetric K, the transposed system is averaged
+! in, as in pyscf, which makes E = q.v/2 variational. The Fock matrix takes the full
+! potential of the charges.
 !
-! The solve is dense: K is formed once per geometry and LU-factored, then each
-! SCF iteration is two triangular solves, all through trc_linalg (cuSOLVER and
-! cuBLAS on device-resident matrices, LAPACK on the host), so an iteration moves
-! n numbers across the bus, not n^2, and avoids host BLAS threading (threaded
-! MKL and NVHPC's OpenMP runtime do not share a process). Memory is 8 n^2
-! bytes for C-PCM's K (three such matrices while IEF-PCM's are formed): fine
-! to a few thousand surface points (a 100-atom solute at 302 points per sphere
-! is ~10^4 points, ~1 GB) and the wall for large clusters. Everything touching
-! K goes through `solve` and `build_operators`, so a matrix-free K q under
-! conjugate gradients could replace both without the SCF noticing.
+! K is formed and LU-factored once per geometry. Each SCF iteration is then two
+! triangular solves on the device. Memory is 8 n^2 bytes for K, which suits a few
+! thousand surface points. Everything touching K goes through `solve` and
+! `build_operators`, so a matrix-free CG solve could replace both.
 #include "inc/trc_dc_index.inc"
 
 module trc_pcm
@@ -673,24 +659,13 @@ contains
    end subroutine pcm_sum_ranks
 
    subroutine pcm_operator(this, la, b, pl, dtot, vmat, e_diel, comm)
-      !! One SCF iteration's continuum: charges from this density, then their operator
-      !!
-      !! `dtot` (the total density, alpha plus beta) and `vmat` are Cartesian
-      !! and device-resident. `vmat` is overwritten with the full operator
-      !! the charges add to the Fock matrix; `e_diel` already carries the
-      !! half. Everything stays on the device; the charges come back (n
-      !! `comm`, when present with more than one rank, splits the two integral
-      !! passes (trc_pcm_potential and trc_pcm_fock, the parts that scale with
-      !! integral work rather than the replicated cavity solve) over a contiguous
-      !! range of surface points per rank (pcm_point_range). Each rank fills its
-      !! range of the full-length vector, zero elsewhere; summing across ranks
-      !! (adding exact zeros) reproduces the single-rank vector, and the broadcast
-      !! makes every rank's bits agree, as trc_fock's sum_ranks does. The solve and
-      !! energy are then identical replicated work. Absent `comm`, or one rank, this
-      !! is the unsplit path.
-      !! energy and everything after need no communication: once `this%v`
-      !! agrees, they are identical, replicated work on every rank.
-      !! Absent `comm`, or a single rank, this is exactly the unsplit path.
+      !! One SCF iteration's continuum: charges from this density, then their operator.
+      !! `dtot` (alpha plus beta) and `vmat` are Cartesian and on the device. `vmat` is
+      !! overwritten with the full operator, and `e_diel` already carries the half.
+      !! With `comm` and more than one rank, the two integral passes split the surface
+      !! points into contiguous ranges. Summing the zero-padded partial vectors reproduces
+      !! the single-rank result. The solve and energy are replicated on every rank.
+      !! Without `comm`, or with one rank, this is the unsplit path.
       class(trc_pcm_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: la   !! the caller's handles, initialised
       type(trc_basis_t), intent(in) :: b

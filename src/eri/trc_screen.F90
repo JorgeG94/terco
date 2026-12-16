@@ -1,31 +1,17 @@
 module trc_screen
    !!
-   !! Screening: the Schwarz bounds and the density block bound.
+   !! Screening: the Schwarz bounds and the density block bound. The bins in trc_bins
+   !! and the kernels in trc_binkernel apply them. This module computes the bounds.
    !!
-   !! Three reductions, in this order because each makes the next cheaper (the
-   !! bins in trc_bins and the kernels in trc_binkernel apply them; this module
-   !! computes the bounds):
+   !!   1. Permutational symmetry, 8-fold: only canonical quartets are stored.
+   !!   2. Schwarz: |(ij|kl)| <= Q(ij) Q(kl), with Q(ij) = sqrt(max |(ij|ij)|). Q uses
+   !!      the full Coulomb operator, not the range-separated one. Since the erf kernel
+   !!      is bounded by the Coulomb one in k-space, this loses no accuracy.
+   !!   3. Density: the bound carries the largest density block a quartet can touch,
+   !!      so late SCF iterations screen more. It is redone whenever D changes.
    !!
-   !!   1. PERMUTATIONAL SYMMETRY, 8-fold: only canonical quartets are stored
-   !!      (i >= j, k >= l, pair(i,j) >= pair(k,l)).
-   !!
-   !!   2. SCHWARZ: |(ij|kl)| <= Q(ij) Q(kl), Q(ij) = sqrt(max |(ij|ij)|).
-   !!      Rigorous (Cauchy-Schwarz), so discarding below a threshold bounds the
-   !!      error. Q is built with the full Coulomb operator and never adjusted for
-   !!      the range-separation omega: in k-space erf(omega r)/r has transform
-   !!      4*pi/k^2 * exp(-k^2/(4 omega^2)) <= 4*pi/k^2, so (ab|ab)_erf <=
-   !!      (ab|ab)_Coulomb for any charge distribution. A tighter omega-specific
-   !!      bound would only screen more, so this costs no accuracy. The prescreens
-   !!      in trc_batch.F90 and the generated kernels' `pcut` rest on the same fact.
-   !!
-   !!   3. DENSITY: a quartet's Fock contribution, not the integral's size, is what
-   !!      matters, so the bound carries the largest density block the quartet can
-   !!      touch. This makes late SCF iterations cheap and is redone whenever D
-   !!      changes.
-   !!
-   !! Q comes from our own engine on the diagonal quartets (O(N^2)), not libfint,
-   !! which is gfortran-only (see NOTES.md). libfint remains the oracle that
-   !! checks the bounds, in check_screen.
+   !! Q is computed with the in-house engine on the diagonal quartets, O(N^2). libfint
+   !! is gfortran-only and serves as the oracle in check_screen instead.
    !!
    use pic_types, only: dp
    use trc_tables, only: LTOT, NHERM_MAX
@@ -74,18 +60,9 @@ contains
       ! four launches instead of twenty-five.
       integer, parameter :: CHUNK = 65536
 
-      !
-      ! ONLY THE PAIRS THAT HAVE PRIMITIVES, AND ONLY A CHUNK AT A TIME.
-      !
-      ! This used to enumerate every one of the nbas(nbas+1)/2 pairs and
-      ! allocate `out` and a Hermite scratch of npair x 2*NHERM_MAX for all
-      ! of them at once, zero both on the HOST and let them cross the bus:
-      ! on a 123-atom slice in cc-pVDZ that is 200 thousand pairs and half
-      ! a gigabyte of scratch, for a result that is one number per pair.
-      ! Pairs whose primitives were all dropped contribute nothing and are
-      ! skipped outright; the rest go in chunks, with the scratch created on
-      ! the device and never copied, and the reduction to q done there too,
-      ! so only the bound itself comes back.
+      ! Only pairs that still have primitives are visited, and in chunks. Scratch stays on
+      ! the device and the reduction to q happens there, so only the bound crosses the bus.
+      ! On a 123-atom cc-pVDZ slice this avoids half a gigabyte of host scratch.
       !
       nbas = pairs%nbas
       npair = nbas*(nbas + 1)/2
@@ -179,24 +156,13 @@ contains
 
    subroutine screen_schwarz_bounds_hgp(pairs, q)
       !!
-      !! Q(i,j) = sqrt( max_{ab} |(ij|ij)_{ab,ab}| ) for every i >= j, computed from
-      !! the same contracted HGP primitive pairs (hp_*) the Fock kernels read, so no
-      !! second primitive-pair set is built (unlike `screen_schwarz_bounds` above, which is
-      !! no longer called in production).
+      !! Q(i,j) = sqrt( max_{ab} |(ij|ij)_{ab,ab}| ) for every i >= j, from the same
+      !! contracted HGP primitive pairs (hp_*) the Fock kernels read. Coefficients are
+      !! read as the kernels read them: basis_build already folds common_fac_sp into
+      !! sh_c, so folding it again would make the bound too small and unsafe.
       !!
-      !! Scale: `batch_build_pairs` (MMD) multiplied `common_fac_sp` into every primitive
-      !! coefficient, but `basis_build` already folds it into `sh_c`, so the old
-      !! route folded it twice and s/p bounds came out too small. That is not
-      !! conservative: a too-small Cauchy-Schwarz bound can screen away a quartet
-      !! that matters. Reading hp_c as the kernels do (build_structures passes
-      !! cfac = 1) avoids it.
-      !!
-      !! `hgp_quartet` is not class-specialised (its scratch is sized per class in
-      !! `work`), so it is correct for every class including f, even though
-      !! production routes f classes to Rys.
-      !!
-      !! `hp_*` must already be device-resident (they stay resident for the Fock
-      !! kernels); staging a copy here would be an implicit per-launch transfer.
+      !! `hp_*` must already be device-resident. Staging a copy here would be a
+      !! per-launch transfer.
       !!
       type(trc_shell_pairs_t), intent(in) :: pairs
       !! The shells (sh_l) and their primitive pairs, from hgp_build_pairs.
@@ -341,32 +307,15 @@ contains
       !! Rys-quadrature DIAGONAL kernel instead of `hgp_quartet`'s whole (ab|ab)
       !! Cartesian block.
       !!
-      !! WHY. `hgp_quartet` is one thread per shell pair, computing every one of
-      !! the pair's na*na = (batch_ncart(li)*batch_ncart(lj))^2 Cartesian elements to keep
-      !! the largest; for a (gg) pair na = 15, so na*na = 225 and the thread
-      !! also carries a VRR scratch sized per quartet. Cauchy-Schwarz only ever
-      !! needs the DIAGONAL of that block (see this module's header: M is a
-      !! Gram matrix, so its largest |element| sits on the diagonal), so this
-      !! routine launches one thread per (pair, component pair) instead -- na
-      !! threads for a (gg) pair, not one -- and each thread computes a single
-      !! (ab|ab) with no quartet-sized VRR scratch at all (schwarz_rys_item's
-      !! own per-thread scratch is a handful of scalars and three <=9x9 2D Rys
-      !! tables; see trc_schwarz_rys.F90's module header).
+      !! Why: hgp_quartet computes the whole (ab|ab) Cartesian block per shell pair, and
+      !! for a (gg) pair that is 225 elements per thread plus a per-quartet VRR scratch.
+      !! Cauchy-Schwarz needs only the diagonal of that Gram block, so this routine
+      !! launches one thread per (pair, component pair) and computes each diagonal
+      !! element with O(1) scratch (see trc_schwarz_rys.F90).
       !!
-      !! THE THREAD LIST IS FLATTENED ON THE HOST, NOT NESTED ON THE DEVICE. A
-      !! `do concurrent` nested over (pair, component), where the component
-      !! extent varies per pair and is small, risks nvfortran dropping the last
-      !! slice of a small varying outer extent (this project's own measured
-      !! trap); t_i/t_j/t_c below enumerate the flat (pair, component) list on
-      !! the host instead, and `schwarz_rys_batch` launches one `do concurrent`
-      !! over it.
-      !!
-      !! Chunked on total THREAD count (sum of na over the chunk's pairs), not
-      !! pair count: the old WBUDGET chunking above exists because hgp_quartet's
-      !! VRR scratch is na*na-ish and could overrun a work buffer; this kernel's
-      !! per-thread scratch is O(1) regardless of class, so the only thing that
-      !! needs bounding is how many threads' worth of `t_i`/`t_j`/`t_c`/`outc`
-      !! this routine allocates at once.
+      !! The (pair, component) thread list is flattened on the host. A nested
+      !! `do concurrent` over a small, varying component extent risks nvfortran dropping
+      !! the last slice (a measured trap). Chunks are bounded by total thread count.
       !!
       type(trc_shell_pairs_t), intent(in) :: pairs
       !! The shells (sh_l) and their primitive pairs, from hgp_build_pairs.

@@ -10,47 +10,22 @@
 #include "inc/trc_dc_index.inc"
 
 module trc_chelpg
-   !! Charges `q_A` on the nuclei that best reproduce the molecule's
-   !! electrostatic potential on a shell of points outside it:
+   !! Charges q_A on the nuclei that best reproduce the molecule's electrostatic
+   !! potential on a shell of points outside it (Breneman and Wiberg, J. Comput.
+   !! Chem. 11, 361 (1990)): minimise sum_g (V(g) - sum_A q_A/|r_g - R_A|)^2 subject
+   !! to sum_A q_A = Q. Only the total density enters, so the charges depend less on
+   !! the basis than population analysis does.
    !!
-   !!     minimise  sum_g ( V(g) - sum_A q_A / |r_g - R_A| )^2
-   !!     subject to  sum_A q_A = Q
+   !! Grid: a cubic lattice of spacing 0.3 Angstrom over the bounding box grown by 2.8
+   !! Angstrom, keeping points outside every van der Waals sphere and within 2.8
+   !! Angstrom of a nucleus. This is mqc's grid, not GPU4PySCF's (which measures from
+   !! the surface and smooths the cutoffs). On water/6-31G the two differ by 2.7e-4 e.
    !!
-   !! with `V(g) = sum_A Z_A/|r_g - R_A| - sum_{mu nu} D_mu,nu <mu|1/|r - r_g||nu>`
-   !! (Breneman and Wiberg, J. Comput. Chem. 11, 361 (1990)). The potential
-   !! is an observable of the total density, so the charges are much less
-   !! basis-set dependent than a population analysis, and they are the ones
-   !! to embed a fragment with: reproducing a field is what they are fitted
-   !! to do. R and U references alike: only the total density enters.
+   !! Fit: a total-charge constraint only, through one Lagrange multiplier, solved by
+   !! LU on the indefinite natm+1 system.
    !!
-   !! **The grid** is Breneman and Wiberg's, exactly as mqc builds it: a cubic
-   !! lattice of spacing `CHELPG_SPACING` (0.3 Angstrom) over the molecule's
-   !! bounding box grown by `CHELPG_HEAD_SPACE` (2.8 Angstrom) on every side,
-   !! starting at the box's low corner, keeping a point only when it lies
-   !! outside every atom's van der Waals sphere and within the head space of
-   !! at least one NUCLEUS. Inside a sphere a point charge's potential
-   !! diverges while the real one does not; far outside, every charge
-   !! distribution with the right multipoles looks alike.
-   !!
-   !! This is NOT GPU4PySCF's `eval_chelpg_layer_gpu` grid: that one (after
-   !! Q-Chem) measures the head space from the van der Waals SURFACE rather
-   !! than from the nucleus, grows the box by the head space plus the
-   !! outermost atom's radius, and by default smooths both cutoffs
-   !! (`ifqchem`). Same method, different points, different charges: on
-   !! water/6-31G at mqc's geometry, 2.7e-4 e from GPU4PySCF's default and
-   !! 5.7e-4 e from its unsmoothed variant (measured, GPU4PySCF 1.9.0, pyscf
-   !! 2.14). terco follows mqc.
-   !!
-   !! **The fit** carries the total-charge constraint only, through one
-   !! Lagrange multiplier, as mqc's does: no dipole constraint. The
-   !! `natm+1` system is symmetric but indefinite, so it is solved by LU.
-   !!
-   !! Refused: a ghost atom (charge zero -- whether it should carry a fitted
-   !! charge, and whether its sphere should exclude points, is a convention
-   !! terco has not chosen), an element without a tabulated radius, and a
-   !! basis above the potential kernel's `PCM_LMAX`. terco reads
-   !! all-electron bases only (the JSON reader refuses an ECP), so there is no
-   !! core potential to account for.
+   !! Refused: ghost atoms, elements without a tabulated radius, and bases above
+   !! PCM_LMAX. Only all-electron bases are read, so no core potential is needed.
    use pic_types, only: dp, default_int
    use pic_logger, only: logger => global_logger
    use pic_strings, only: to_string

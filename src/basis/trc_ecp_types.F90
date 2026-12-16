@@ -1,23 +1,11 @@
 module trc_ecp_types
    !!
-   !! The effective-core-potential data model: one flat set of ECP "rows",
-   !! structure of arrays, kept entirely separate from `trc_basis_t`'s orbital
-   !! shells.
-   !!
-   !! Each row is one (atom, l, r-power) GROUP of primitives, the same packing
-   !! PySCF/libcint use internally (`ecpbas`): `ecp_l == -1` marks the LOCAL
-   !! channel (the one with the highest angular momentum in the potential, not
-   !! necessarily the first one listed); every other row is a PROJECTED channel
-   !! acting through its own l. A channel whose primitives carry more than one
-   !! r-power is split into one row per power -- see trc_ecp_json.F90's reader
-   !! for why that split is not optional: a single row's radial routine
-   !! (trc_ecp_radial.F90's `ecp_rad_part`) applies ONE power to every primitive
-   !! in the row.
-   !!
-   !! Rows belonging to the same (atom, l) are written consecutively by the
-   !! reader (one channel's rows, in sequence, before the next channel's), which
-   !! is what lets the integral driver (src/eri/trc_ecp.F90) find a channel's
-   !! whole primitive set as one contiguous row range.
+   !! The ECP data model: one flat set of rows in structure-of-arrays form, separate
+   !! from the orbital shells. Each row is one (atom, l, r-power) group of primitives,
+   !! packed as in PySCF's `ecpbas`. `ecp_l == -1` marks the local channel, and every
+   !! other row is a projected channel with its own l. A channel with several r-powers is
+   !! split into one row per power, because ecp_rad_part applies one power per row.
+   !! Rows of the same (atom, l) are consecutive, so a channel is one contiguous range.
    !!
    use pic_types, only: dp
    implicit none
