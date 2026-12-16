@@ -1,7 +1,8 @@
 # AGENTS.md
 
-Guidance for AI coding agents (Claude Code, Codex, Copilot, ...) working on terco;
-humans welcome. Keep it under 200 lines; put more under `.claude/` and link it.
+Guidance for AI coding agents (Claude Code, Codex, Copilot, ...) working on
+terco. Humans are welcome to read it too. Keep it under 200 lines; put
+anything longer under `.claude/` and link it from here.
 
 ## What terco is
 
@@ -46,10 +47,11 @@ ctest --test-dir build --output-on-failure && test/validation.sh -B build
 
 GPU build: `-DCMAKE_Fortran_COMPILER=nvfortran -DTERCO_GPU_ARCH=cc70` (or your
 arch). `TERCO_LMAX=3` / `TERCO_DF_LMAX=3` build f functions and regenerate
-kernels. The host build is a validation target and must give the device
-build's numbers to within run-to-run noise: code correct only on the GPU is a
-bug. Debug on the CPU build first (faster, better diagnostics); use the GPU
-build to confirm and measure. GPU gotchas: `.claude/context/gpu-pitfalls.md`.
+kernels. The host build is a validation target and must give the same
+numbers as the device build: code that is correct only on the GPU is a bug.
+Debug on the CPU build first (faster, better diagnostics). Use the GPU build
+to confirm and to measure. GPU-only failures and build gotchas:
+`.claude/context/gpu-pitfalls.md`.
 
 Before pushing, run what CI runs on the files you touched:
 
@@ -115,8 +117,9 @@ before any non-trivial change. The rules that most often break builds:
   (`cuobjdump -res-usage`), never the `.o`: `-rdc` reports 0 there.
 
 **Fortran conventions**
-- Kinds come from `pic_types` (`dp`, `int32`, `int64`, ...): no `iso_fortran_env`
-  kinds, no `real(8)`, no `1.0d0`, no `iso_c_binding` kinds off the C boundary.
+- Kinds come from `pic_types` (`dp`, `int32`, `int64`, ...). No
+  `iso_fortran_env` kinds, no `real(8)`, no `1.0d0`, no `iso_c_binding` kinds
+  away from the C boundary.
 - Use pic instead of local copies: `pic_timer` (not `system_clock`),
   `pic_strings: to_string` (not `write(buf,"(i0)")`), `pic_sorting`,
   ... The list and the pinned tag are in `docs/pic_api.md`.
@@ -155,10 +158,7 @@ before any non-trivial change. The rules that most often break builds:
   - *Goldens*: `test/goldens/*.gold`, terco's own numbers at tight, measured
     tolerances (`compare_goldens.py`). Regenerate with `regen_goldens.py`
     for an intended numerical change that still passes the anchors.
-- **Quantum chemistry is not bitwise reproducible, and terco does not try to
-  be.** Atomics, GEMM libraries and reduction order move the last bits between
-  runs, builds and devices. Never assert bit-for-bit equality on the GPU, in
-  tests or reviews: compare at a tolerance above measured run-to-run noise.
+- Do not add tests that enforce bitwise reproducibility on the GPU.
 - Performance claims state the system, basis, thresholds, GPU and baseline,
   and show unchanged energies. Per-class claims come from nsys/ncu, not wall
   time alone.
@@ -171,16 +171,18 @@ before any non-trivial change. The rules that most often break builds:
   the body. Before merging, check overlap with the other open PRs. A clean
   textual merge can still fail to compile across a refactor. Details:
   `.claude/context/workflow.md`.
-- No AI-session links in commits or PR bodies (a `Co-Authored-By:` trailer is
-  fine). Commit messages say what changed and why (SKILL.md section 9).
+- No AI-session links in commits or PR bodies. A `Co-Authored-By:` trailer
+  is fine. Commit messages say what changed and why. See SKILL.md section 9
+  for the rest.
 - Never merge without the maintainer's say-so.
 - No plan or design documents in the repository: agent plans, briefs,
   progress logs, design notes or experiment write-ups (in `.claude/`,
   `docs/` or anywhere else). Keep them outside the tree. What a reader
   needs belongs in code comments (the why, with the measurement), the PR
   body and the user-facing docs.
-- No local paths in committed files (`/Users/...`, `/home/...`, `/tmp/...`,
-  scratchpad or log directories): name the repository file or describe the run.
+- No local paths in committed files: nothing from your machine
+  (`/Users/...`, `/home/...`, `/tmp/...`, scratchpad or log directories).
+  Name the repository-relative file, or describe the run and its result.
 - `AI_POLICY.md` applies to every contribution an agent drafts: disclose
   the tool, and leave review and merging to a human maintainer.
 
