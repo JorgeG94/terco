@@ -1,67 +1,16 @@
 !
-! Pulay's DIIS on the commutator (cdiis_t), and ADIIS (Hu & Yang, JCP 132,
-! 054109) on the convex hull of the Fock/density history while damping has
-! ended but the commutator is still too large for CDIIS to trust (adiis_t):
-! see trc_scf_driver's own header for the two owning most of the actual
-! theory. This module owns their histories, pushes a new iterate into
-! them, and extrapolates/combines a step, plus the plain subroutines both
-! share: the DIIS linear solve, the level shift and the damped step while
-! neither extrapolation is active.
+! Pulay's DIIS on the commutator (cdiis_t) and ADIIS (Hu & Yang, JCP 132, 054109)
+! on the Fock/density history (adiis_t), plus the DIIS solve, level shift and
+! damped step. trc_scf_driver's header covers the theory.
 !
-! HOST-RESIDENT, PACKED HISTORY. Every matrix the histories hold is
-! symmetric (F, D) or antisymmetric (the commutator), so each is kept as
-! its lower triangle, n(n+1)/2 values, and on the HOST, not the device. A
-! full-square device history was the largest single item of an SCF's
-! device memory: 2 x ndiis x nao^2 doubles, 20 of the 50 nao^2 live at the
-! peak of RHF/cc-pVTZ on gly20 (3298 functions), which is what ran
-! gly100 (16,258 functions) out of a 141 GB H200. Packed on the host it is
-! no device memory at all. A push packs the new pair on the device into
-! the caller's nao x nao scratch (`staging`), brings it down, and copies
-! it into its slot; the new B (or P) row is one host pass over the
-! history; the extrapolated step is another, into `staging`, uploaded and
-! unpacked into `fock`. GPU4PySCF's CDIIS packs the same way
-! (pack_tril), and moves its history to the host when the device is short
-! of memory. The cost is three triangles over the bus and two passes over
-! the history per DIIS iteration: on a V100 box, RHF/cc-pVTZ gly20 (3298
-! functions, the window full at ten) spends 0.12-0.18 s more per iteration
-! than the device history did, against 24 s per Fock build; gly10 (1678)
-! 0.04 s against 5.9 s. Iteration counts and energies did not move.
+! The histories are host-resident and packed (lower triangles of symmetric F, D
+! and antisymmetric commutator), which keeps them off the device. Only round-off
+! changes; iteration counts and energies are unchanged. Histories are ring
+! buffers (`ring_phys` maps logical to physical slots), and bcache/pcache hold
+! the dot products by physical slot so a push computes only one new row.
 !
-! What packing changes, numerically. F is stored as (F + F^T)/2 and the
-! commutator as (E - E^T)/2, their exactly symmetric and antisymmetric
-! parts: the full-square history carried each one's round-off-sized other
-! part along. <E_i, E_j> is 2 x the strict lower triangle's dot product,
-! and <D_i, F_j> the diagonal's plus 2 x the strict lower triangle's (the
-! density's off-diagonal is stored doubled for exactly that, and is read
-! by nothing but that dot product). The extrapolated F comes out exactly
-! symmetric. The dot products are host BLAS instead of cuBLAS. All of it is
-! round-off: iteration counts and energies are unchanged.
-!
-! RING BUFFER. Neither history is ever shifted. `head` is the physical
-! slot the newest entry landed in; a push advances it one slot (wrapping
-! at `ndiis`) and writes there, so the oldest entry's slot is simply the
-! one about to be overwritten -- nothing else moves. `ring_phys(head,
-! n_used, ndiis, l)` maps a LOGICAL position (1 = oldest, n_used = newest)
-! to the physical slot holding it; every loop that used to assume slot k
-! IS logical position k now goes through it instead.
-!
-! CACHED B / P. cdiis_t's `bcache(ndiis,ndiis)` and adiis_t's
-! `pcache(ndiis,ndiis)` hold every dot product <e_i,e_j> / <D_i,F_j> this
-! run has ever needed, indexed by PHYSICAL slot, kept across iterations.
-! A push computes only the new row and column against every slot written
-! so far (cdiis: one, symmetric; adiis: both, P is not), reusing every
-! older pair untouched since nothing about an entry still in the window
-! has changed. CDIIS dropping its oldest entry on a failed solve (see
-! cdiis_extrapolate's own comment) is then just `n_used = n_used - 1` --
-! the window shrinks, no data moves, and the freed slot's stale cache
-! entries are silently overwritten the next time a push lands there.
-!
-! EXPLICIT-SHAPE DUMMIES. Every one of these takes `fock`/`dold`/`errv`/
-! `staging` as plain arguments, never touching `st%anything` or a type's
-! own OTHER component inside a `do concurrent` body -- see trc_scf_fock's
-! own header for why that matters on the GPU build. The histories and
-! caches are host-only, so nothing here needs `!$acc enter data`;
-! `staging` must be device-resident (the SCF state's `w1`).
+! Routines take `fock`, `dold`, `errv` and `staging` as explicit-shape dummies
+! (see trc_scf_fock for why). `staging` must be device-resident.
 #include "inc/trc_dc_index.inc"
 
 module trc_scf_diis
@@ -175,15 +124,11 @@ contains
 
    subroutine cdiis_extrapolate(this, nao, nspin, fock, staging, ok)
       !!
-      !! An ill-conditioned subspace loses its oldest entry, not the step.
-      !! A failed solve followed by a plain Roothaan step is not neutral: on
-      !! water/def2-SVP PBE0 the history holds errors of order 1 next to the
-      !! newest at 1e-7, B's scaled pivots drop under solve_diis's 1e-14, and
-      !! plain steps grow the commutator x1.28 per iteration along one
-      !! direction, which keeps B singular: 65 iterations of runaway. Dropping
-      !! the oldest entries until the system solves keeps the extrapolation;
-      !! two distinct error vectors always solve, and that step cancels one
-      !! growing mode.
+      !! An ill-conditioned subspace loses its oldest entry, not the step: a
+      !! failed solve followed by a plain Roothaan step is not neutral. On
+      !! water/def2-SVP PBE0 the commutator grew x1.28 per iteration along one
+      !! direction, keeping B singular for 65 iterations. Dropping the oldest
+      !! entries until the system solves cancels that mode.
       !!
       class(cdiis_t), intent(inout) :: this
       integer, intent(in) :: nao, nspin
@@ -463,20 +408,16 @@ contains
 
    subroutine adiis_coeffs(m, pcache, head, ndiis, c)
       !!
-      !! ADIIS coefficients over the `m` logical positions cached in `pcache`
-      !! (physical slots, see this module's own header). Logical position `m`
-      !! is the newest, so Hu & Yang's "entry n" is the last index. Minimises
-      !! over the simplex {c >= 0, sum c = 1}
+      !! ADIIS coefficients over the `m` logical positions in `pcache`, with
+      !! logical position `m` the newest. Minimises over the simplex
+      !! {c >= 0, sum c = 1}
       !!
       !!     f(c) = 2 sum_i c_i <D_i - D_m, F_m>
       !!            + sum_ij c_i c_j <D_i - D_m, F_j - F_m>
       !!
-      !! read off pcache(i,j) = <D_i,F_j> as pcache(i,j) - pcache(i,m) -
-      !! pcache(m,j) + pcache(m,m) -- the same values combined in the same
-      !! expression as the un-cached form -- by projected gradient with
-      !! backtracking (a few hundred host flops once the dot products are in
-      !! hand). Starting with all weight on the newest entry means no progress
-      !! degrades to the plain Roothaan step.
+      !! with <D_i,F_j> read from pcache, by projected gradient with
+      !! backtracking. Starting from all weight on the newest entry means no
+      !! progress degrades to the plain Roothaan step.
       !!
       integer, intent(in) :: m, head, ndiis
       real(dp), intent(in) :: pcache(ndiis, ndiis)
