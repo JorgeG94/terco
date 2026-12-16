@@ -346,10 +346,10 @@ contains
       call profiler_start("dft: xc", nvtx_only=.true.)
       if (scf_config%nspin == 1) then
          call trc_xc_rks(scf_basis, grid_cache%xg, scf_config%func, scf_state%d_c(:, :, 1), scf_state%vxc_c(:, :, 1), &
-                         xres, trc_xc_options(rho_tol=scf_config%rho_tol, comm=comm), la)
+                         xres, trc_xc_options(rho_tol=scf_config%rho_tol, comm=comm, resident=.true.), la)
       else
          call trc_xc_uks(scf_basis, grid_cache%xg, scf_config%func, scf_state%d_c, scf_state%vxc_c, &
-                         xres, trc_xc_options(rho_tol=scf_config%rho_tol, comm=comm), la)
+                         xres, trc_xc_options(rho_tol=scf_config%rho_tol, comm=comm, resident=.true.), la)
       end if
       scf_energies%xc = xres%exc
       scf_energies%nelec_grid = xres%nelec

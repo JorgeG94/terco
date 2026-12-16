@@ -130,7 +130,10 @@ module trc_scf_df
       private
       logical :: ready = .false.
       integer :: n = 0, naux = 0, npack = 0
-      integer :: qb = 1       !! auxiliary functions per K block, chosen at setup
+      integer :: qb = 1       !! auxiliary functions per K block, re-derived whenever the workspace grows
+      integer, public :: qb_limit = 0
+      !! Set before `setup`: an upper bound on `qb` (0 for none), so a small system can be run over several
+      !! blocks, the last partial. For tests.
       integer :: omax = 0     !! current capacity of the density-factor workspace
       real(dp), allocatable, public :: bpk(:, :)      !! (npack, naux): B, packed mu >= nu
       !! B itself, already L^-T applied, device-resident; public for READING
@@ -165,6 +168,8 @@ module trc_scf_df
       procedure :: step_times => df_jk_step_times
       procedure :: dims => df_jk_dims
       procedure :: is_ready => df_jk_is_ready
+      procedure :: k_block => df_jk_k_block
+      procedure :: release_k_work => df_jk_release_k_work
    end type df_jk_t
 
 contains
@@ -174,12 +179,11 @@ contains
       !! `b` the orbital basis, `aux` the fitting basis (def2-universal-jkfit by
       !! default, see the CLI/C API), `pl` the orbital pair list, `lp` the
       !! linear-algebra handles (cuBLAS/cuSOLVER under OpenACC). `nocc_hint`
-      !! sizes the density-factor workspace up front (the expected occupied
-      !! count; `build` grows it if a density ever needs more factors than
-      !! that, so a wrong guess costs a reallocation, not a wrong answer).
+      !! (the expected occupied count) is accepted so callers need not change but sizes nothing: the K workspace
+      !! is allocated by the first `build`, from that density's rank (see `grow_yz`).
       !! `aux_block` is the (mu nu|P) build's own block size, in auxiliary
       !! functions; independent of `qb`, the per-ITERATION K block size, which
-      !! is chosen here from the device's free memory (see `choose_qb`).
+      !! is chosen from the byte budget and the device's free memory (see `choose_qb`).
       !!
       !! Idempotent: a second call on an object that already built its `bpk`
       !! returns immediately, exactly `trc_linalg_t%init`'s "created once" rule
@@ -197,7 +201,7 @@ contains
 
       type(trc_basis_t) :: aux_subset
       real(dp), allocatable :: jmc(:, :), tens(:, :, :), tsph(:, :, :)
-      integer :: n, naux, naux_c, npack, ablk, omax0
+      integer :: n, naux, naux_c, npack, ablk
       integer :: s0, s1, ish, p0, p0s, np, nps, mu, nu, q
       type(timer_type) :: tc
 
@@ -373,16 +377,10 @@ contains
       allocate (this%dpk(npack), this%jpk(npack), this%gq(naux))
       allocate (this%dsc(n, n), this%evals(n))
       allocate (this%kpos(n, n), this%kneg(n, n))
-      omax0 = max(n/4, 1)
-      if (present(nocc_hint)) omax0 = max(nocc_hint, 1)
-      this%qb = choose_qb(n, naux, omax0)
-      call dbg_mem("qb chosen (qb="//itoa_dbg(this%qb)//", omax0="//itoa_dbg(omax0)//")")
-      allocate (this%bblk(n, n, this%qb))
-      !$acc enter data create(this%dpk, this%jpk, this%gq, this%dsc, this%evals, this%kpos, this%kneg, &
-      !$acc                    this%bblk)
-      call dbg_mem("after fixed scratch + bblk")
-      call grow_yz(this, omax0)
-      call dbg_mem("after ypos/yneg/zpos/zneg (setup done)")
+      !$acc enter data create(this%dpk, this%jpk, this%gq, this%dsc, this%evals, this%kpos, this%kneg)
+      ! The K workspace (bblk, Y, Z) is allocated by the first `build` that needs it, from that density's rank, and
+      ! given back by `release_k_work`; setup holds none of it.
+      call dbg_mem("after fixed scratch (setup done)")
 
       this%ready = .true.
    end subroutine df_jk_setup
@@ -461,7 +459,8 @@ contains
          if (this%evals(k) < -eval_cut) nneg = nneg + 1
       end do
       call dbg_rank(npos, nneg)
-      if (max(npos, nneg) > this%omax) call grow_yz(this, max(npos, nneg))
+      ! The first build, or the first after `release_k_work`, allocates the workspace from this density's rank.
+      if (max(npos, nneg) > this%omax .or. .not. allocated(this%ypos)) call grow_yz(this, max(npos, nneg, 1))
       do concurrent(i=1:n, k=1:npos)
          this%ypos(i, k) = this%dsc(i, n - npos + k)*sqrt(this%evals(n - npos + k))
       end do
@@ -591,6 +590,12 @@ contains
       npack = this%npack
    end subroutine df_jk_dims
 
+   pure integer function df_jk_k_block(this) result(qb)
+      !! Auxiliary functions per K block now (what `choose_qb` last gave).
+      class(df_jk_t), intent(in) :: this
+      qb = this%qb
+   end function df_jk_k_block
+
    pure logical function df_jk_is_ready(this) result(r)
       !! The fit is usable: set up and its packed B in place (not lent to another object, such as
       !! trc_tddft_df's excitation operator, for the length of a solve).
@@ -602,16 +607,38 @@ contains
       class(df_jk_t), intent(inout) :: this
       if (.not. this%ready) return
       !$acc exit data delete(this%bpk, this%chol, this%dpk, this%jpk, this%gq, this%dsc, this%evals, &
-      !$acc                  this%kpos, this%kneg, this%bblk)
+      !$acc                  this%kpos, this%kneg)
+      if (allocated(this%bblk)) then
+         !$acc exit data delete(this%bblk)
+         deallocate (this%bblk)
+      end if
       if (allocated(this%ypos)) then
          !$acc exit data delete(this%ypos, this%yneg, this%zpos, this%zneg)
       end if
-      deallocate (this%bpk, this%chol, this%dpk, this%jpk, this%gq, this%dsc, this%evals, this%kpos, this%kneg, &
-                 this%bblk)
+      deallocate (this%bpk, this%chol, this%dpk, this%jpk, this%gq, this%dsc, this%evals, this%kpos, this%kneg)
       if (allocated(this%ypos)) deallocate (this%ypos, this%yneg, this%zpos, this%zneg)
       this%ready = .false.
       this%omax = 0
    end subroutine df_jk_release
+
+   subroutine df_jk_release_k_work(this)
+      !! Give back K's work arrays: the unpacked block `bblk`, the density factors and the half-transform buffers
+      !! (up to 4 GiB, the `choose_qb` budget; 3.8 GiB at 960 basis functions with omax 640, qb 235).
+      !! Only `bpk`, `chol` and the small J and factor arrays stay.
+      !! The next `build` allocates them again from its density's rank, so the numbers are unchanged. Called when
+      !! the SCF is done, so what follows (RI-MP2, the gradients, TDDFT) sizes its blocks against the memory
+      !! without them. A no-op when nothing is allocated.
+      class(df_jk_t), intent(inout) :: this
+      if (allocated(this%bblk)) then
+         !$acc exit data delete(this%bblk)
+         deallocate (this%bblk)
+      end if
+      if (allocated(this%ypos)) then
+         !$acc exit data delete(this%ypos, this%yneg, this%zpos, this%zneg)
+         deallocate (this%ypos, this%yneg, this%zpos, this%zneg)
+      end if
+      this%omax = 0
+   end subroutine df_jk_release_k_work
 
    subroutine df_jk_step_times(this, names, t)
       !! The setup/per-iteration table: time, GFLOP(/s) or GB/s per step, and
@@ -640,59 +667,62 @@ contains
 
    subroutine grow_yz(this, want_o)
       !!
-      !! The density-factor workspace: Y_pos/Y_neg (n, omax) and the half-
-      !! transform's Z_pos/Z_neg (n, omax*qb). Grows, never shrinks -- the same
-      !! rule `trc_linalg_t%grow_workspace` follows -- so a density that
-      !! occasionally needs more factors than the setup hint costs one
-      !! reallocation, not a wrong answer.
+      !! The K workspace: Y_pos/Y_neg (n, omax), the half-transform's Z_pos/Z_neg (n, omax*qb) and the
+      !! unpacked block `bblk` (n, n, qb). Grows in omax, never shrinks -- the same rule
+      !! `trc_linalg_t%grow_workspace` follows -- so a density that needs more factors than the setup hint costs
+      !! one reallocation, not a wrong answer. `qb` is re-derived from the new omax (`choose_qb`), so the byte
+      !! budget holds as omax grows; `bblk` is released first so the free-memory query does not count it twice.
       !!
       type(df_jk_t), intent(inout) :: this
       integer, intent(in) :: want_o
+      integer :: qb_new
       if (want_o <= this%omax .and. allocated(this%ypos)) return
       if (allocated(this%ypos)) then
          !$acc exit data delete(this%ypos, this%yneg, this%zpos, this%zneg)
          deallocate (this%ypos, this%yneg, this%zpos, this%zneg)
       end if
       this%omax = max(want_o, 1)
+      ! Give bblk back before the free-memory query, so the figure counts it as free: per_q covers the whole
+      ! workspace, and with the old bblk still resident it would be counted twice and qb come out too small.
+      if (allocated(this%bblk)) then
+         !$acc exit data delete(this%bblk)
+         deallocate (this%bblk)
+      end if
+      qb_new = choose_qb(this%n, this%naux, this%omax, this%qb_limit)
+      this%qb = qb_new
+      allocate (this%bblk(this%n, this%n, this%qb))
+      !$acc enter data create(this%bblk)
       allocate (this%ypos(this%n, this%omax), this%yneg(this%n, this%omax))
       allocate (this%zpos(this%n, this%omax*this%qb), this%zneg(this%n, this%omax*this%qb))
       !$acc enter data create(this%ypos, this%yneg, this%zpos, this%zneg)
    end subroutine grow_yz
 
-   integer function choose_qb(n, naux, omax) result(qb)
+   integer function choose_qb(n, naux, omax, limit) result(qb)
       !!
-      !! Auxiliary functions per K block: enough that k = omax*qb (the K
-      !! half-transform/accumulation GEMMs' own contraction length) reaches
-      !! `K_TARGET`, since a GEMM only clears ~90% of FP64 peak once its
-      !! contraction length is in the thousands -- QB_DEFAULT alone cleared that
-      !! for omax around a hundred or more (every case this was tuned against),
-      !! but not for a molecule with a genuinely small occupied/virtual count
-      !! (`omax` is read off D's eigenvalues at every build, not a size this
-      !! function controls). Capped, as before, by whatever the device's free
-      !! memory (the unpacked block plus the two half-transform factors, `omax`
-      !! columns each) will hold with half a gigabyte kept back for the
-      !! libraries' own workspace -- the same pattern as RI-MP2's `k_group`. A
-      !! fixed default on the host build, where there is no device memory query
-      !! and the arrays are small next to host RAM regardless.
+      !! Auxiliary functions per K block: as many as keep the unpacked block plus the two half-transform buffers,
+      !! 8 (n^2 + 2 n omax) bytes per function, within PACKED_BYTES (4 GiB), capped by the free device memory less 512 MiB
+      !! for the libraries' workspace (the same pattern as RI-MP2's `k_group`), by naux and by `limit` (when
+      !! positive; for tests). A GEMM's rate rises with its contraction length k = omax*qb, so the block is as
+      !! large as the bytes allow rather than a fixed 64 functions. The workspace exists only during the SCF
+      !! (`release_k_work`). Measured (V100, GPU 1, second run; the SAD guess's rank sets omax, 320 at w20 and 640
+      !! at w40): budget 2 / 4 / 8 GiB gives, at w20 def2-SVP (n 480), qb 470 / 941 / 1883, K accumulation
+      !! 3.54 / 4.31 / 4.99 TF/s, dfjk 0.770 / 0.724 / 0.694 s (qb 64: 2.12 TF/s, 0.985 s); at synthetic w40
+      !! cc-pVDZ (n 960), qb 117 / 235 / 470, accumulation 6.25 / 6.66 / 6.93 TF/s, dfjk 8.72 / 8.53 / 8.50 s
+      !! (qb 64: 9.09 s). 4 GiB takes most of the gain; 8 GiB adds 4% at w20 and 0.4% at w40 for twice the memory.
+      !! A host build has no device memory to ask and takes the budget alone. When one auxiliary function's block
+      !! alone (8 (n^2 + 2 n omax) bytes) exceeds the budget, n above about 23000, qb floors at 1 and the budget is
+      !! exceeded.
       !!
-      integer, intent(in) :: n, naux, omax
-      integer, parameter :: QB_DEFAULT = 64
-      integer, parameter :: K_TARGET = 4096
-      integer :: qb_target
-#ifdef TRC_DEVICE
-      integer(int64) :: free, per_q, fixed
-#endif
-      qb_target = max(QB_DEFAULT, (K_TARGET + max(omax, 1) - 1)/max(omax, 1))
-#ifdef TRC_DEVICE
-      free = int(acc_get_property(acc_get_device_num(acc_get_device_type()), acc_get_device_type(), &
-                                  acc_property_free_memory), int64)
+      integer, intent(in) :: n, naux, omax, limit
+      integer(int64), parameter :: PACKED_BYTES = 4096_int64*1024*1024
+      integer(int64) :: free, per_q, qb64
       per_q = 8_int64*(int(n, int64)*int(n, int64) + 2_int64*int(n, int64)*int(max(omax, 1), int64))
-      fixed = 512_int64*1024*1024
-      qb = int(min(int(qb_target, int64), max(1_int64, (free - fixed)/max(per_q, 1_int64))))
-#else
-      qb = qb_target
-#endif
-      qb = max(1, min(qb, naux))
+      qb64 = max(1_int64, PACKED_BYTES/per_q)
+      free = device_memory_free_bytes()
+      if (free >= 0) qb64 = min(qb64, max(1_int64, (free - 512_int64*1024*1024)/per_q))
+      qb64 = min(qb64, int(naux, int64))
+      if (limit > 0) qb64 = min(qb64, int(limit, int64))
+      qb = int(max(1_int64, qb64))
    end function choose_qb
 
    pure function itoa_dbg(i) result(t)
