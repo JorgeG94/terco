@@ -117,6 +117,7 @@ module trc_scf_driver
    use trc_scf_soscf, only: trc_scf_soscf_run
    use trc_scf_gdm_step, only: trc_scf_gdm_step_t, GDM_OFF, GDM_HANDOVER, GDM_ITERATE, GDM_STOP_MESSAGE
    use trc_scf_incremental, only: scf_incremental_t
+   use trc_xc, only: trc_xc_resident_release
    use trc_sym_scf, only: trc_sym_scf_t
    use trc_sym_geom, only: trc_sym_geom_t, sym_geom_atom_orbits
    use trc_sym_run, only: sym_run_skeleton_mode, sym_run_skeleton_size_rule, SYM_SKEL_AUTO, SYM_SKEL_OFF
@@ -464,6 +465,9 @@ contains
          if (scf_config%talk) call scf_driver_log_symmetry(sym, skeleton)
       end if
 
+      ! The XC builds below keep the collocated basis values on the device (trc_xc's `resident`); none may be left
+      ! over from an earlier run, and the end of the loop gives them back.
+      call trc_xc_resident_release()
       call scf_driver_loop_start(scf_config, loop)
       ! What the SCF is actually running on. Two callers can hand over the
       ! same molecule and basis name and different shells -- one had a
@@ -493,6 +497,7 @@ contains
          call scf_iteration_decide(scf_config, scf_options, scf_result, loop)
          if (loop%leave) exit
       end do
+      call trc_xc_resident_release()
       scf_result%n_increments = loop%incremental%n_increments
       scf_result%shift_dropped = loop%shift_guard%dropped
       scf_result%soscf_switch = loop%soscf_switch_iteration

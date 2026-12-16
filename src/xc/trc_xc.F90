@@ -150,6 +150,7 @@ module trc_xc
 
    public :: trc_xc_rks, trc_xc_uks, trc_xc_fxc_rks, trc_xc_rho, XC_RHO_TOL
    public :: trc_xc_options_t, trc_xc_options, trc_xc_result_t
+   public :: trc_xc_resident_release, trc_xc_resident_chunks, trc_xc_resident_filled
    public :: XC_NP_PAD, XC_NL_PAD, XC_CHUNK_RESERVE, xc_sort_by_shape
    public :: trc_xc_kernel_points_rks, trc_xc_kernel_points_t
    public :: trc_xc_fxc_cache_t, trc_xc_fxc_rks_apply, trc_xc_fxc_rks_apply_many, trc_xc_fxc_vec_chunk, trc_xc_fxc_vec_bytes
@@ -197,6 +198,8 @@ module trc_xc
    real(dp), parameter :: XC_KXC_RHO_MIN = 1.0e-32_dp
    !! Densities at or under this give zero, where the kernels' own
    !! thresholds already do (and the relative step needs rho > 0).
+   integer, parameter :: XC_CACHE_NFP = 6
+   !! trc_xc_chi_cache_t's fingerprint length.
    integer, parameter :: XC_FXC_NCOEF = 7
    !! trc_xc_fxc_cache_t's coefp columns: grad rho(1:3), vsigma, v2rho2,
    !! v2rhosigma, v2sigma2.
@@ -218,6 +221,11 @@ module trc_xc
       !! Split the batches over its ranks (RANKS in this module's header):
       !! a copy of the caller's handle, read only when `has_comm`.
       logical :: has_comm = .false.
+      logical :: resident = .false.
+      !! Keep the collocated basis values on the device across calls (trc_xc_chi_cache_t), for an SCF's
+      !! repeated builds on one grid; the caller ends it with trc_xc_resident_release.
+      integer(int64) :: resident_limit = -1
+      !! Largest bytes of those values; negative: what the free device memory allows (a test sets it).
    end type trc_xc_options_t
 
    type :: trc_xc_kernel_points_t
@@ -327,6 +335,36 @@ module trc_xc
       procedure :: release => fxc_cache_release
    end type trc_xc_fxc_cache_t
 
+   type :: trc_xc_chi_cache_t
+      !! The collocated basis values (chi and its three gradient tiles) of one SCF, kept on the device so that
+      !! every iteration after the first skips xc_zero and xc_collocate. They depend on the grid, the basis and
+      !! which batches density screening keeps, never on the density; this holds all three except the screen's
+      !! outcome, which it records (`active`) and compares each call. One lives in this module
+      !! (`resident_cache`), used only by calls whose options say `resident`; the SCF loop releases it
+      !! (trc_xc_resident_release) when its last XC build is done. `xc_drive` releases and rebuilds it on any
+      !! mismatch, so a stale tile is never read: the key is the spin count, functional family, grid and basis
+      !! sizes and sums, and the `active` mask. A cache that does not fit `limit` (or the free device memory
+      !! less 3 XC_CHUNK_RESERVE) is never made and xc_drive runs as it always did.
+      logical :: mapped = .false.
+      !! chi/gchi are allocated, and on the device where there is one.
+      logical :: filled = .false.
+      !! chi/gchi hold the collocation of the stored plan (set after the build pass).
+      integer :: nspin = 0, nbatch = 0, npts = 0, nao = 0, nchunk = 0
+      logical :: mgga = .false.
+      real(dp) :: fp(XC_CACHE_NFP) = 0.0_dp
+      !! Sums over the grid points, weights, shell centres, exponents, coefficients and the batches' functions.
+      integer(int64) :: limit = -1
+      !! Largest bytes this cache may take; negative (the default): what the free device memory allows.
+      integer(int64) :: total = 0
+      integer, allocatable :: active(:), cend(:)
+      !! (nbatch): the screen's outcome the tiles were built for; (nchunk): the last batch of each chunk.
+      integer(int64), allocatable :: cbase(:)
+      !! (nchunk): where the chunk's tile starts in `chi` (gchi's is three times that, in its own flat array).
+      real(dp), allocatable :: chi(:), gchi(:)
+   contains
+      procedure :: release => chi_cache_release
+   end type trc_xc_chi_cache_t
+
    type :: xc_fxc_apply_t
       !! How `fxc_apply_core` runs, bundled so the routine stays within the
       !! argument limit.
@@ -363,9 +401,12 @@ module trc_xc
       !! (xc_chunk_doubles, what the cap is compared with)
    end type trc_xc_result_t
 
+   type(trc_xc_chi_cache_t), save :: resident_cache
+   !! The one resident collocation (see the type), for calls whose options say `resident`.
+
 contains
 
-   function trc_xc_options(budget, rho_tol, comm) result(options)
+   function trc_xc_options(budget, rho_tol, comm, resident, resident_limit) result(options)
       !!
       !! A trc_xc_options_t from the caller's own optional settings, passed
       !! straight through: an absent one keeps its default. `comm` is copied
@@ -374,10 +415,14 @@ contains
       integer(int64), intent(in), optional :: budget
       real(dp), intent(in), optional :: rho_tol
       type(comm_t), intent(in), optional :: comm
+      logical, intent(in), optional :: resident
+      integer(int64), intent(in), optional :: resident_limit
       type(trc_xc_options_t) :: options
 
       if (present(budget)) options%budget = max(budget, 1_int64)
       if (present(rho_tol)) options%rho_tol = rho_tol
+      if (present(resident)) options%resident = resident
+      if (present(resident_limit)) options%resident_limit = resident_limit
       if (present(comm)) then
          options%comm = comm
          options%has_comm = .true.
@@ -615,6 +660,166 @@ contains
       w = per_tile*int(npp, int64)*int(nlp, int64) + 2_int64*nspin*int(nlp, int64)*int(nlp, int64) + 2_int64*npb
    end function xc_chunk_doubles
 
+   function xc_chunk_end(b0, bmax, slots, wb, lim_s, lim_w) result(b1)
+      !! The last batch of the chunk that starts at `b0` (at least one batch, at most through `bmax`): the chunk
+      !! stops before a batch that would take its tile slots over `lim_s` or its per-chunk doubles over `lim_w`.
+      integer, intent(in) :: b0, bmax
+      integer(int64), intent(in) :: slots(:), wb(:)
+      integer(int64), intent(in) :: lim_s, lim_w
+      integer :: b1
+      integer :: ib
+      integer(int64) :: need, wneed
+      need = 0
+      wneed = 0
+      b1 = b0 - 1
+      do ib = b0, bmax
+         if (ib > b0 .and. (need + slots(ib) > lim_s .or. wneed + wb(ib) > lim_w)) exit
+         need = need + slots(ib)
+         wneed = wneed + wb(ib)
+         b1 = ib
+      end do
+   end function xc_chunk_end
+
+   function xc_cache_fingerprint(b, xg) result(fp)
+      !! Host sums that change with the grid or the basis (geometry, level, basis set), for trc_xc_chi_cache_t.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_xc_grid_t), intent(in) :: xg
+      real(dp) :: fp(XC_CACHE_NFP)
+      fp(1) = sum(xg%r)
+      fp(2) = sum(xg%w)
+      fp(3) = sum(b%sh_r)
+      fp(4) = sum(b%sh_e)
+      fp(5) = sum(b%sh_c)
+      fp(6) = real(sum(int(xg%b_ao, int64)), dp)
+   end function xc_cache_fingerprint
+
+   function xc_cache_matches(b, xg, nspin, mgga, active) result(ok)
+      !! The resident cache holds the collocation of exactly this grid, basis, spin layout and screened batch set.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_xc_grid_t), intent(in) :: xg
+      integer, intent(in) :: nspin
+      logical, intent(in) :: mgga
+      integer, intent(in) :: active(:)
+      logical :: ok
+      ok = .false.
+      if (.not. (resident_cache%mapped .and. resident_cache%filled)) return
+      if (resident_cache%nspin /= nspin .or. resident_cache%mgga .neqv. mgga) return
+      if (resident_cache%nbatch /= xg%nbatch .or. resident_cache%npts /= xg%npts .or. resident_cache%nao /= b%nao) return
+      if (size(active) /= size(resident_cache%active)) return
+      if (any(active /= resident_cache%active)) return
+      ok = all(resident_cache%fp == xc_cache_fingerprint(b, xg))
+   end function xc_cache_matches
+
+   subroutine trc_xc_resident_release()
+      !! End of an SCF's XC builds: unmap and free the resident basis values. Safe when there are none.
+      call resident_cache%release()
+   end subroutine trc_xc_resident_release
+
+   integer function trc_xc_resident_chunks() result(n)
+      !! Chunks of the resident cache's plan; 0 when it holds nothing.
+      n = 0
+      if (resident_cache%mapped) n = resident_cache%nchunk
+   end function trc_xc_resident_chunks
+
+   logical function trc_xc_resident_filled() result(f)
+      !! The resident cache holds a collocation.
+      f = resident_cache%mapped .and. resident_cache%filled
+   end function trc_xc_resident_filled
+
+   subroutine chi_cache_release(this)
+      !! Unmap and free the tiles; safe on a cache that never built, and idempotent.
+      class(trc_xc_chi_cache_t), intent(inout) :: this
+      if (this%mapped) then
+         !$acc exit data delete(this%chi, this%gchi)
+      end if
+      if (allocated(this%chi)) deallocate (this%chi)
+      if (allocated(this%gchi)) deallocate (this%gchi)
+      if (allocated(this%active)) deallocate (this%active)
+      if (allocated(this%cend)) deallocate (this%cend)
+      if (allocated(this%cbase)) deallocate (this%cbase)
+      this%mapped = .false.
+      this%filled = .false.
+      this%nchunk = 0
+      this%total = 0
+   end subroutine chi_cache_release
+
+   subroutine xc_cache_plan(b, xg, run, mgga, active, slots, wb, cmode)
+      !! Decide whether the whole collocation fits (4 doubles a padded slot), and if so allocate the resident
+      !! cache and plan its chunks against the memory left, `cmode` 1; 0: no cache, run as before. The plan is
+      !! stored and followed on every later call, whatever the memory does.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_xc_grid_t), intent(in) :: xg
+      type(xc_run_t), intent(in) :: run
+      logical, intent(in) :: mgga
+      integer, intent(in) :: active(:)
+      integer(int64), intent(in) :: slots(:), wb(:)
+      integer, intent(out) :: cmode
+      integer(int64) :: nslot, bytes, free, lim_s, lim_w, tot
+      integer :: b0, b1, nc, ib
+      integer, allocatable :: cend(:)
+
+      cmode = 0
+      call resident_cache%release()
+      nslot = sum(slots)
+      bytes = 32_int64*max(nslot, 1_int64)
+      if (run%resident_limit >= 0) then
+         if (bytes > run%resident_limit) return
+      else
+         free = device_memory_free_bytes()
+         if (free >= 0) then
+            if (free - bytes < 3_int64*XC_CHUNK_RESERVE) return
+         else
+            if (bytes > 4_int64*XC_CHUNK_RESERVE) return
+         end if
+      end if
+      ! The chunks, against the memory the tiles leave: counted after they are allocated.
+      allocate (resident_cache%chi(max(nslot, 1_int64)), resident_cache%gchi(3_int64*max(nslot, 1_int64)))
+      !$acc enter data create(resident_cache%chi, resident_cache%gchi)
+      resident_cache%mapped = .true.
+      lim_s = huge(1_int64)
+      lim_w = huge(1_int64)
+      if (run%budget > 0) then
+         lim_s = run%budget
+      else
+         lim_w = xc_auto_chunk_doubles()
+      end if
+      allocate (cend(xg%nbatch))
+      nc = 0
+      b0 = 1
+      do while (b0 <= xg%nbatch)
+         b1 = xc_chunk_end(b0, xg%nbatch, slots, wb, lim_s, lim_w)
+         nc = nc + 1
+         cend(nc) = b1
+         b0 = b1 + 1
+      end do
+      allocate (resident_cache%cend(nc), resident_cache%cbase(nc), resident_cache%active(xg%nbatch))
+      resident_cache%cend = cend(1:nc)
+      resident_cache%nchunk = nc
+      tot = 0
+      b0 = 1
+      do ib = 1, nc
+         resident_cache%cbase(ib) = tot
+         tot = tot + max(sum(slots(b0:cend(ib))), 1_int64)
+         b0 = cend(ib) + 1
+      end do
+      ! A chunk with no active batch still takes a slot, so the plan can need a few more than the sum.
+      if (tot > size(resident_cache%chi, kind=int64)) then
+         !$acc exit data delete(resident_cache%chi, resident_cache%gchi)
+         deallocate (resident_cache%chi, resident_cache%gchi)
+         allocate (resident_cache%chi(tot), resident_cache%gchi(3_int64*tot))
+         !$acc enter data create(resident_cache%chi, resident_cache%gchi)
+      end if
+      resident_cache%total = tot
+      resident_cache%active = active
+      resident_cache%nspin = run%nspin
+      resident_cache%mgga = mgga
+      resident_cache%nbatch = xg%nbatch
+      resident_cache%npts = xg%npts
+      resident_cache%nao = b%nao
+      resident_cache%fp = xc_cache_fingerprint(b, xg)
+      cmode = 1
+   end subroutine xc_cache_plan
+
    function xc_auto_chunk_doubles() result(w)
       !! The chunk cap in doubles when the caller gave no budget:
       !! XC_CHUNK_BYTES, lowered to the free device memory less
@@ -651,7 +856,14 @@ contains
       type(trc_xc_result_t), intent(out) :: result
       type(trc_linalg_t), intent(inout) :: la
 
-      integer(int64) :: cap, wneed, wb, wcap
+      integer(int64) :: cap, wneed, wcap, base, gb, lim_s, lim_w
+      integer(int64), allocatable :: slots(:), wbat(:)
+      integer :: cmode, ic
+      !! 0: chi and gchi are this call's own, per chunk; 1: the resident cache's, collocated here to stay; 2: the
+      !! resident cache's, already filled
+      type(trc_xc_chi_cache_t) :: store
+      !! chi and gchi of the chunk at `base`: made per chunk (cmode 0), or the resident cache's arrays moved in
+      !! for the call (move_alloc keeps their device mapping) and back at the end
       real(dp) :: exc, nelec, t_points, t_pairs, rho_tol
       integer(int64) :: need, nchi
       type(trc_gemm_batch_t) :: gemm_shape
@@ -661,7 +873,7 @@ contains
       real(dp), allocatable :: cost(:)
       real(dp) :: es(2)
       logical :: split
-      real(dp), allocatable :: chi(:), gchi(:, :), xt(:, :), zt(:, :), dloc(:, :), vloc(:, :), eg(:), ng(:)
+      real(dp), allocatable :: xt(:, :), zt(:, :), dloc(:, :), vloc(:, :), eg(:), ng(:)
       real(dp), allocatable :: yt(:, :, :)
       !! meta-GGA only: (d chi/dx) D per direction and spin, then the tau
       !! potential tile in the same storage (see the module header)
@@ -737,23 +949,47 @@ contains
          nlp(ib) = ((nloc + XC_NL_PAD - 1)/XC_NL_PAD)*XC_NL_PAD
       end do
       !$acc update device(npp, nlp)
+      ! The resident collocation: reused when the grid, basis, spin layout and screened set are the ones it was
+      ! built for, else rebuilt (or not made, if it does not fit).
+      allocate (slots(xg%nbatch), wbat(xg%nbatch))
+      do ib = 1, xg%nbatch
+         slots(ib) = int(npp(ib), int64)*int(nlp(ib), int64)
+         wbat(ib) = xc_chunk_doubles(npp(ib), nlp(ib), xg%b_off(ib + 1) - xg%b_off(ib), nspin, mgga)
+      end do
+      lim_s = huge(1_int64)
+      lim_w = huge(1_int64)
+      if (run%budget > 0) then
+         lim_s = cap
+      else
+         lim_w = wcap
+      end if
+      cmode = 0
+      if (run%resident) then
+         if (xc_cache_matches(b, xg, nspin, mgga, active)) then
+            cmode = 2
+         else
+            call xc_cache_plan(b, xg, run, mgga, active, slots, wbat, cmode)
+         end if
+      end if
+      if (cmode > 0) then
+         call move_alloc(resident_cache%chi, store%chi)
+         call move_alloc(resident_cache%gchi, store%gchi)
+      end if
+      ic = 0
       b0 = 1
       do while (b0 <= xg%nbatch)
-         ! The chunk: as many batches as the budget holds, and at least one.
-         need = 0
-         wneed = 0
-         b1 = b0 - 1
-         do ib = b0, xg%nbatch
-            wb = xc_chunk_doubles(npp(ib), nlp(ib), xg%b_off(ib + 1) - xg%b_off(ib), nspin, mgga)
-            if (run%budget > 0) then
-               if (need + int(npp(ib), int64)*int(nlp(ib), int64) > cap .and. ib > b0) exit
-            else
-               if (wneed + wb > wcap .and. ib > b0) exit
-            end if
-            need = need + int(npp(ib), int64)*int(nlp(ib), int64)
-            wneed = wneed + wb
-            b1 = ib
-         end do
+         ! The chunk: as many batches as the budget holds, and at least one; a resident cache's plan, as it was made.
+         ic = ic + 1
+         base = 0
+         if (cmode > 0) then
+            b1 = resident_cache%cend(ic)
+            base = resident_cache%cbase(ic)
+         else
+            b1 = xc_chunk_end(b0, xg%nbatch, slots, wbat, lim_s, lim_w)
+         end if
+         gb = 3_int64*base
+         need = sum(slots(b0:b1))
+         wneed = sum(wbat(b0:b1))
          result%n_chunks = result%n_chunks + 1
          result%chunk_doubles = max(result%chunk_doubles, wneed)
          nchi = max(need, 1_int64)
@@ -785,9 +1021,13 @@ contains
             wk_off(k + 1) = nwork
          end do
 
-         allocate (chi(nchi), gchi(nchi, 3), xt(nchi, nspin), zt(nchi, nspin))
+         if (cmode == 0) then
+            allocate (store%chi(nchi), store%gchi(3_int64*nchi))
+            !$acc enter data create(store%chi, store%gchi)
+         end if
+         allocate (xt(nchi, nspin), zt(nchi, nspin))
          allocate (dloc(max(npairs, 1), nspin), vloc(max(npairs, 1), nspin), eg(np), ng(np))
-         !$acc enter data create(chi, gchi, xt, zt, dloc, vloc, eg, ng) copyin(c_off, pr_off, ord, pb_off, wk_off)
+         !$acc enter data create(xt, zt, dloc, vloc, eg, ng) copyin(c_off, pr_off, ord, pb_off, wk_off)
          if (mgga) then
             allocate (yt(nchi, 3, nspin))
             !$acc enter data create(yt)
@@ -797,13 +1037,19 @@ contains
          ! Padding rows and columns must be zero, not whatever the allocation
          ! held: a NaN there would poison the GEMM. chi feeds both GEMMs, Z
          ! the second; X, D_b and V_b are written in full.
-         call xc_zero(nchi, nspin, chi, zt)
-         ! A meta-GGA's GEMMs read grad chi too, so its padding must be zero
-         ! as well; Y and W then come out zero there without further help.
-         if (mgga) call xc_zero_grad(nchi, gchi)
-         call xc_collocate(nwork, nb, ord, wk_off, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, &
-                           xg%npts, xg%r, xg%b_off, xg%b_shoff, size(xg%b_sh), xg%b_sh, xg%b_shao, &
-                           c_off, npp, xg%nbatch, nchi, chi, gchi)
+         if (cmode == 2) then
+            ! The resident chi is whole, padding included: only Z is rebuilt.
+            call xc_zero_zt(nchi*nspin, zt)
+         else
+            call xc_zero(nchi, nspin, store%chi(base + 1:base + nchi), zt)
+            ! A meta-GGA's GEMMs read grad chi too, so its padding must be zero
+            ! as well; Y and W then come out zero there without further help.
+            if (mgga) call xc_zero_grad(nchi, store%gchi(gb + 1:gb + 3_int64*nchi))
+            call xc_collocate(nwork, nb, ord, wk_off, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, &
+                              xg%npts, xg%r, xg%b_off, xg%b_shoff, size(xg%b_sh), xg%b_sh, xg%b_shao, &
+                              c_off, npp, xg%nbatch, nchi, store%chi(base + 1:base + nchi), &
+                              store%gchi(gb + 1:gb + 3_int64*nchi))
+         end if
          call xc_gather(npairs, nb, ord, pb_off, nspin, b%nao, dmat, xg%b_aooff, size(xg%b_ao), xg%b_ao, &
                         nlp, xg%nbatch, dloc)
          ! X_b = chi_b D_b: one strided-batched GEMM per run of equal shape.
@@ -821,11 +1067,11 @@ contains
             if (ml > 0) then
                gemm_shape = trc_gemm_batch(mp, ml, ml, cnt)
                do s = 1, nspin
-                  call la%gemm_batched(gemm_shape, chi(c_off(ib) + 1), dloc(pr_off(ib) + 1, s), xt(c_off(ib) + 1, s))
+                  call la%gemm_batched(gemm_shape, store%chi(base + c_off(ib) + 1:), dloc(pr_off(ib) + 1, s), xt(c_off(ib) + 1, s))
                   if (mgga) then
                      ! Y_x = (d chi/dx)_b D_b, for tau.
                      do x = 1, 3
-                        call la%gemm_batched(gemm_shape, gchi(c_off(ib) + 1, x), dloc(pr_off(ib) + 1, s), &
+                        call la%gemm_batched(gemm_shape, store%gchi(gb + (x - 1)*nchi + c_off(ib) + 1:), dloc(pr_off(ib) + 1, s), &
                                              yt(c_off(ib) + 1, x, s))
                      end do
                   end if
@@ -835,10 +1081,12 @@ contains
          end do
          if (mgga) then
             call xc_points_mgga(np, p0, nspin, xg%npts, xg%w, xg%batch_of, xg%b_off, xg%b_aooff, c_off, npp, &
-                                active, xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, zt, yt, eg, ng)
+                                active, xg%nbatch, func%nk, kid, coef, nchi, store%chi(base + 1:base + nchi), &
+                                store%gchi(gb + 1:gb + 3_int64*nchi), xt, zt, yt, eg, ng)
          else
             call xc_points(np, p0, nspin, xg%npts, xg%w, xg%batch_of, xg%b_off, xg%b_aooff, c_off, npp, active, &
-                           xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, zt, eg, ng)
+                           xg%nbatch, func%nk, kid, coef, nchi, store%chi(base + 1:base + nchi), &
+                           store%gchi(gb + 1:gb + 3_int64*nchi), xt, zt, eg, ng)
          end if
          t_points = t_points + tm%get_elapsed_time()
          call tm%start()
@@ -862,11 +1110,11 @@ contains
             if (ml > 0) then
                gemm_shape = trc_gemm_batch(ml, ml, mp, cnt, transa="T")
                do s = 1, nspin
-                  call la%gemm_batched(gemm_shape, chi(c_off(ib) + 1), zt(c_off(ib) + 1, s), vloc(pr_off(ib) + 1, s))
+                  call la%gemm_batched(gemm_shape, store%chi(base + c_off(ib) + 1:), zt(c_off(ib) + 1, s), vloc(pr_off(ib) + 1, s))
                   if (mgga) then
                      ! V_b += sum_x (d chi/dx)_b^T W_x, W_x in Y_x's storage.
                      do x = 1, 3
-                        call la%gemm_batched(gemm_shape, gchi(c_off(ib) + 1, x), yt(c_off(ib) + 1, x, s), &
+                        call la%gemm_batched(gemm_shape, store%gchi(gb + (x - 1)*nchi + c_off(ib) + 1:), yt(c_off(ib) + 1, x, s), &
                                              vloc(pr_off(ib) + 1, s), beta=1.0_dp)
                      end do
                   end if
@@ -878,8 +1126,12 @@ contains
                          nlp, xg%nbatch, vloc)
          t_pairs = t_pairs + tm%get_elapsed_time()
 
-         !$acc exit data delete(chi, gchi, xt, zt, dloc, vloc, eg, ng, c_off, pr_off, ord, pb_off, wk_off)
-         deallocate (chi, gchi, xt, zt, dloc, vloc, eg, ng, ord, pb_off, wk_off)
+         !$acc exit data delete(xt, zt, dloc, vloc, eg, ng, c_off, pr_off, ord, pb_off, wk_off)
+         deallocate (xt, zt, dloc, vloc, eg, ng, ord, pb_off, wk_off)
+         if (cmode == 0) then
+            !$acc exit data delete(store%chi, store%gchi)
+            deallocate (store%chi, store%gchi)
+         end if
          if (mgga) then
             !$acc exit data delete(yt)
             deallocate (yt)
@@ -887,6 +1139,11 @@ contains
          b0 = b1 + 1
       end do
       !$acc end data
+      if (cmode > 0) then
+         call move_alloc(store%chi, resident_cache%chi)
+         call move_alloc(store%gchi, resident_cache%gchi)
+         if (cmode == 1) resident_cache%filled = .true.
+      end if
 
       ! Across ranks: sum, then rank 0's copy everywhere. A resident caller's
       ! V lives on the device and the data region above did not bring it
