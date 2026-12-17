@@ -18,18 +18,13 @@ module trc_basis_json
 
    type :: trc_basis_overrides_t
       !!
-      !! The rarely-set, never-combined-with-each-other knobs of
-      !! trc_basis_from_json, bundled so the call keeps one optional dummy
-      !! instead of one per knob (docs/CODE_STRUCTURE.md's arg-count limit --
-      !! `force_cart` stays its own dummy since nearly every caller sets it).
-      !! Build one with trc_basis_json_overrides(charges=..., prune=...), never
-      !! with the structure constructor: nvfortran 26.5 leaves an omitted
-      !! allocatable scalar component ALLOCATED (and .false.) when another
-      !! component comes from an allocatable component of a pointer target --
-      !! trc_capi's `trc_basis_overrides_t(charges=cx%at_z)` silently turned
-      !! pruning off -- and aborts with an internal compiler error on a
-      !! constructor mixing an allocatable and a default-initialised component.
-      !! Plain assignment inside the builder is correct under both compilers.
+      !! Rarely set knobs of trc_basis_from_json, bundled so the call keeps one optional dummy.
+      !! `force_cart` stays its own dummy since nearly every caller sets it. Build one with
+      !! trc_basis_json_overrides(charges=..., prune=...), not the structure constructor: nvfortran
+      !! 26.5 leaves an omitted allocatable scalar ALLOCATED (and .false.) when another component
+      !! comes from an allocatable pointer target (trc_capi's constructor silently turned pruning
+      !! off) and hits an internal compiler error mixing allocatable and default-initialised
+      !! components. Plain assignment inside the builder works with both compilers.
       !!
       private
       !! Private so the structure constructor is unreachable from outside
@@ -398,34 +393,17 @@ contains
 
    subroutine prune_block(sh)
       !!
-      !! PRUNING a general contraction's redundant primitives.
+      !! Pruning a general contraction's redundant primitives. cc-pVXZ sets share one exponent
+      !! list across a block's columns, and some columns are a single primitive that also appears,
+      !! with a small coefficient, in the contracted columns. That primitive adds no information:
+      !! the single-primitive column already spans it. So contracted column A can be replaced by
+      !! A' = A - c_A(p) B, which is A unchanged everywhere except exactly zero at p. No arithmetic
+      !! is needed, p is set to zero.
       !!
-      !! cc-pVXZ (and other correlation-consistent sets) share one exponent list
-      !! across a block's columns, and some of those columns are a single
-      !! primitive (coefficient 1 at one exponent, 0 at the rest) that is ALSO
-      !! used, with a small nonzero coefficient, inside the block's other
-      !! (contracted) columns. That primitive is not independent information:
-      !! the function it is part of is already in the basis set as the
-      !! single-primitive column's own AO, so the contracted column's component
-      !! along it can be transformed away without touching the SPAN of the
-      !! block's functions -- replace contracted column A by
-      !! A' = A - c_A(p)*B, B the single-primitive column with a 1 at p. B is
-      !! zero everywhere else, so A' is A UNCHANGED at every other primitive and
-      !! EXACTLY zero at p; no arithmetic is needed, p is just set to zero.
-      !!
-      !! This is pyscf 2.14's own "optimized general contraction" cc-pVXZ data,
-      !! reverse-engineered against the BSE files metalquicha ships: per-element
-      !! per-l primitive counts after this routine match pyscf's
-      !! `gto.basis.load` exactly (O/cc-pVQZ's 12-primitive s columns go to 9,
-      !! matching pyscf's shipped 9; the module header this feeds,
-      !! trc_decontract.F90, inherits the same win on the s/p sets of every
-      !! first-row atom). w20/cc-pVQZ: 1440 primitives at <=12/shell before this
-      !! routine, 1140 at <=9/shell after -- the same counts pyscf's bundled set
-      !! gives for the same molecule, same energy to round-off.
-      !!
-      !! Scoped to one JSON block (one shared exponent list) and one angular
-      !! momentum within it, so an SP block's S and P columns -- which share
-      !! exponents but are different operators -- never prune each other.
+      !! This reproduces pyscf 2.14's "optimized general contraction" cc-pVXZ counts (O/cc-pVQZ
+      !! s columns 12 to 9 primitives, matching pyscf's shipped set). w20/cc-pVQZ goes from 1440
+      !! to 1140 primitives, with the same energy to round-off. Scoped to one JSON block and one
+      !! angular momentum, so an SP block's S and P columns never prune each other.
       !!
       type(shell_t), intent(inout) :: sh(:)
       integer :: i, j, piv, nnz, keep
@@ -529,22 +507,13 @@ contains
 
    pure subroutine normalise(l, np, e, c)
       !!
-      !! metalquicha's normalisation (mqc_basis_normalization): each primitive
-      !! to unit self-overlap, then the contraction to unit self-overlap. That
-      !! is BSE's own convention (also gmshpc's and pyscf's): it makes <s|s> = 1
-      !! for a fully-built shell.
-      !!
-      !! terco's convention is not that one. `trc_basis_t%build` unconditionally
-      !! folds libcint's `common_fac_sp` into every s and p shell's coefficients
-      !! (trc_api.F90, duplicated in trc_ao_norm.F90 and trc_batch.F90 for the
-      !! same reason it is duplicated here rather than exported: it is three
-      !! lines, and the alternative widens trc_api's public surface for one
-      !! boundary conversion), which makes terco's OWN raw <s|s> come out
-      !! 1/(4*pi), not 1. Everything else that ever builds a shell -- the
-      !! hardcoded 6-31G in test/trc_test_basis.F90, trc_decontract.F90's split
-      !! shells -- hands `build` a coefficient with NO common_fac_sp in it, by
-      !! construction, so the single fold inside `build` lands on the right
-      !! number.
+      !! metalquicha's normalisation is each primitive to unit self-overlap, then the contraction
+      !! to unit self-overlap (BSE, gmshpc and pyscf use it). terco differs: `trc_basis_t%build`
+      !! folds libcint's `common_fac_sp` into every s and p coefficient (trc_api.F90; duplicated in
+      !! trc_ao_norm.F90 and trc_batch.F90, kept local to avoid widening trc_api's surface). So
+      !! terco's raw <s|s> is 1/(4 pi), not 1. Shells built elsewhere (the hardcoded 6-31G in
+      !! test/trc_test_basis.F90, decontracted split shells) pass coefficients without that factor,
+      !! so the single fold inside `build` is right for all of them.
       !!
       integer, intent(in) :: l, np
       real(dp), intent(in) :: e(np)

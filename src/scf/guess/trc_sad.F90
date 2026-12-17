@@ -1,30 +1,20 @@
 module trc_sad
-   !! Guesses built from free-atom calculations: SAD, and SADQ for ions
+   !! Guesses built from free-atom calculations: SAD, and SADQ for ions.
    !!
-   !! `trc_sad_build` is SAD, the superposition of atomic densities.
-   !! `trc_sadq_build` is SADQ: the same construction with the atoms CHARGED,
-   !! each atom's density coming from a free-atom SCF at its own fractional
-   !! electron count. SAD hands a cation the neutral atoms' density (as PySCF
-   !! does) and leaves the first iteration to absorb the difference, a long way
-   !! to come back from for a highly charged system. On a neutral molecule the
-   !! two agree.
+   !! `trc_sad_build` is SAD, the superposition of atomic densities. `trc_sadq_build` is SADQ: the same,
+   !! with each atom charged, its density from a free-atom SCF at its own fractional electron count.
+   !! SAD gives a cation the neutral atoms' density (as PySCF does), which a highly charged system
+   !! takes many iterations to recover from. On a neutral molecule the two agree.
    !!
-   !! One Hartree-Fock run per element in that element's own shells:
-   !! unrestricted with integer Hund's-rule occupations for a neutral atom (see
-   !! `build_atomic`'s "WHICH ATOM TO RUN"), restricted with fractional
-   !! occupations for a SADQ atom with a non-integer charge. The result is
-   !! SPHERICALLY AVERAGED (`sad_average_atom_density`) and placed on the diagonal
-   !! of the molecular density in the molecule's function order. An open Hund
-   !! shell's orientation is whatever the eigensolver's degenerate subspace
-   !! returned, which is not reproducible across GPUs, compilers or cuSOLVER
-   !! versions (only the energy is); averaging removes it, keeping the Hund
-   !! energy and electron count, so the guess is deterministic. Cached per
-   !! element: cholesterol runs four atomic SCFs, not seventy-four.
+   !! One Hartree-Fock run per element in its own shells: unrestricted with integer Hund occupations
+   !! for a neutral atom (see build_atomic), restricted with fractional occupations for a SADQ atom
+   !! with non-integer charge. The result is spherically averaged (sad_average_atom_density) and placed
+   !! on the diagonal of the molecular density. Averaging makes the guess deterministic, because the
+   !! orientation of an open Hund shell is not reproducible across GPUs, compilers and cuSOLVER
+   !! versions (the energy is). Results are cached per element, so cholesterol runs four atomic SCFs.
    !!
-   !! The atomic basis is `subset` of the molecular one over the atom's shell
-   !! range, with the atom list cut to that nucleus; `subset` copies the folded
-   !! coefficients as they are. An atom's shells must be contiguous (every
-   !! reader here guarantees it); an interleaved basis is refused.
+   !! The atomic basis is `subset` of the molecular one over the atom's shell range. An atom's shells
+   !! must be contiguous (every reader guarantees it); an interleaved basis is refused.
    use pic_types, only: dp
    use pic_logger, only: global_logger
    use trc_basis_types, only: trc_basis_t
@@ -313,32 +303,17 @@ contains
 
    subroutine sad_average_atom_density(ab, sph, d)
       !!
-      !! SPHERICAL AVERAGING. `d`, the atom's total (alpha+beta) density in `ab`'s
-      !! AO space, is replaced in place by its rotational average over every shell
-      !! pair: zero where l_i /= l_j, and (trace/(2l+1)) times the identity where
-      !! l_i == l_j.
+      !! Spherical averaging. `d`, the atom's total (alpha+beta) density in `ab`'s AO space, is replaced
+      !! in place by its rotational average over the shell pairs: zero where l_i /= l_j, and
+      !! (trace/(2l+1)) times the identity where l_i == l_j. By Schur's lemma the atom's overlap is a
+      !! scalar times the identity on each l_i == l_j block and zero elsewhere, so this keeps Tr(D S),
+      !! the electron count, while removing the arbitrary orientation of an open Hund shell.
       !!
-      !! Why: by Schur's lemma the atom's overlap S is a scalar times the identity
-      !! on an l_i == l_j shell pair and exactly zero for l_i /= l_j. A rotational
-      !! average commutes with every rotation, so the averaged density must look
-      !! like S block by block, and the multiple that preserves the block trace
-      !! (hence Tr(D S), the electron count) is trace/(2l+1). Zeroing l_i /= l_j
-      !! blocks costs nothing, since S is zero there.
-      !!
-      !! Cartesian atoms: six Cartesian d = five spherical d + an s-type
-      !! contaminant (x^2+y^2+z^2), and likewise for f and up (see trc_sph.F90).
-      !! SPH_T embeds only the pure l component, so T^T T /= I for l >= 2, and
-      !! replacing `d` by T * average(T^T d T) * T^T would discard the contaminant's
-      !! density and move Tr(d S). Instead only the delta the averaging makes is
-      !! applied, through T:
-      !!
-      !!     d := d + T * (average(T^T d T) - T^T d T) * T^T
-      !!
-      !! This preserves Tr(d S) exactly for any T, because S_sph = T^T S T is zero
-      !! for l_i /= l_j and scalar*identity for l_i == l_j, while the delta has zero
-      !! trace on every l_i == l_j block. `cart_to_sph_atom`/`sph_to_cart_atom` are
-      !! plain host copies of trc_sph.F90's block contraction (no `do concurrent`;
-      !! this runs once per cached element on an atom-sized matrix).
+      !! Cartesian atoms contain contaminants (six Cartesian d = five spherical d + an s-type
+      !! function), and SPH_T embeds only the pure part, so T^T T /= I. Only the averaging delta is
+      !! therefore applied, through T:  d := d + T (average(T^T d T) - T^T d T) T^T.
+      !! This preserves Tr(d S) exactly. `cart_to_sph_atom`/`sph_to_cart_atom` are plain host copies
+      !! of trc_sph's block contraction, run once per cached element.
       !!
       type(trc_basis_t), intent(in) :: ab
       logical, intent(in) :: sph

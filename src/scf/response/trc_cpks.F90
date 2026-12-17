@@ -1,89 +1,33 @@
 module trc_cpks
    !!
-   !! Coupled-perturbed Kohn-Sham: trc_cphf's orbital-Hessian solve extended
-   !! with the exchange-correlation kernel response, for LDA and GGA
-   !! functionals (restricted only here -- see this module's own limitations
-   !! below). Intended, with trc_cphf, as the foundation for double-hybrid
-   !! gradients; this module only adds the one missing term to trc_cphf's
-   !! equation, not a new solver.
+   !! Coupled-perturbed Kohn-Sham: trc_cphf's orbital-Hessian solve with the
+   !! exchange-correlation kernel response added, for restricted LDA and GGA. The
+   !! foundation for double-hybrid gradients. Only one term is added to trc_cphf's
+   !! equation; the solver is the same.
    !!
-   !! THE EQUATION (RKS)
-   !! -------------------
-   !! Same orbital-rotation amplitudes U_ai, same right-hand side convention,
-   !! as trc_cphf.F90's own header, with the orbital Hessian action now
-   !! carrying the XC kernel response alongside J and K:
-   !!
-   !!     D_U = C_vir U C_occ^T + (C_vir U C_occ^T)^T          (symmetric, AO)
+   !! RKS equation. With D_U = C_vir U C_occ^T + transpose, the orbital Hessian is
    !!     [A U]_ai = 2 [C_vir^T (J[D_U] - (a_x/2) K[D_U] + f_xc[D_U]) C_occ]_ai
+   !! where a_x is the functional's exact-exchange fraction and f_xc[D_U] is
+   !! trc_xc_fxc_rks, evaluated on the same grid batches as the ground-state potential.
    !!
-   !! a_x is the functional's own fraction of exact exchange (`func%exx`,
-   !! zero for a pure functional); `eri%fock_resident(..., k_scale=a_x)`
-   !! already folds the 1/2 into its own K, matching trc_scf_fock.F90's
-   !! `scf_fock_build_g` (k_scale = exx there too) -- see trc_eri.F90's own
-   !! `eri_fock` header ("j*J - k*K/2"). f_xc[D_U], the kernel response, is
-   !! `trc_xc_fxc_rks` (src/xc/trc_xc.F90): the second-derivative contraction
-   !! against the trial density D_U, on the SAME grid batches trc_xc_rks
-   !! builds the ground-state potential from.
+   !! Not supported, each refused by `cpks_refuse_reason` before the CG loop:
+   !! UKS (the spin-resolved kernel is not computed by trc_xc_fxc_rks), meta-GGA,
+   !! range-separated hybrids (need a short-range K response) and VV10 (no second
+   !! derivative of the nonlocal term).
    !!
-   !! WHAT THIS DOES NOT DO
-   !! ----------------------
-   !! Unrestricted (UKS): not implemented. The spin-resolved kernel response
-   !! needs v2rho2_aa/ab/bb, v2rhosigma_{a,b}_{aa,ab,bb} and
-   !! v2sigma2_{aa,ab,bb}_{aa,ab,bb} contracted against BOTH trial spin
-   !! densities, none of which `trc_xc_fxc_rks` computes -- a restricted-only
-   !! first version, per this branch's own instructions.
+   !! Ranks: fock_resident reduces G across ranks, so each rank holds the full G[D_U]
+   !! and computes the full XC response redundantly. The result is identical on every rank.
    !!
-   !! Meta-GGA, range-separated hybrids, VV10: refused outright by
-   !! `cpks_refuse_reason`, called before the CG loop starts. A meta-GGA
-   !! kernel is not translated at all here (`func%missing` is set and this
-   !! never reaches the refusal logic needed for the other two); a
-   !! range-separated hybrid needs a second, short-range-screened K response
-   !! this module does not build; VV10's nonlocal correlation has no second
-   !! derivative here. All three stop with a message naming the gap rather
-   !! than silently running the wrong physics.
+   !! Solver: trc_cphf's preconditioned CG, one recurrence per right-hand side, with
+   !! f_xc folded into the Fock-like build before the back-transforms. Right-hand
+   !! sides still iterating share one integral pass per matvec. The XC response is one
+   !! trc_xc_fxc_rks call per density. The collocation-cached many-density form is
+   !! slower here (V100, B3LYP/cc-pVDZ: 8 densities, 49-373 ms against 25-254 ms).
    !!
-   !! RANKS: correct under a distributed `eri`. `eri%fock_resident` reduces
-   !! `gmat` with `sum_ranks` (an allreduce then a broadcast), so every rank
-   !! holds the full G[D_U]; `trc_xc_fxc_rks` takes no communicator and
-   !! computes the full `v_resp` on every rank. `matvec`'s g_u + v_resp is
-   !! therefore full + full and identical across ranks. The only cost is the
-   !! XC response, done redundantly on each rank. trc_cphf's matvec gets the
-   !! same full G from the same call.
-   !!
-   !! THE SOLVER
-   !! ----------
-   !! trc_cphf's own preconditioned CG (`trc_cphf_cg_t`, shared, one
-   !! independent recurrence per right-hand side), the only change being one
-   !! extra term in `matvec`: `f_xc[D_U]` folded into the Fock-like build
-   !! before the two back-transforms. All the right-hand sides still
-   !! iterating share each matvec's integral pass (ONE
-   !! `fock_resident_many_lent` over the group, in groups of at most
-   !! `opts%max_batch`). Only with `max_batch == 1` (or one right-hand side
-   !! in all) is the matvec the unbatched `fock_resident`; with `max_batch > 1`
-   !! a shrunken active set of one still goes through `fock_resident_many_lent`,
-   !! which hands a single density to `fock_resident_lent` (same operator). The f_xc response stays one
-   !! `trc_xc_fxc_rks` per density. The many-density form against a cache of
-   !! the grid collocation (`trc_xc_fxc_rks_apply_many`, which TDDFT uses) was
-   !! tried and is slower here (V100, min of five calls, B3LYP, cc-pVDZ;
-   !! formamide 60 functions, benzene 120, triglycine 250): for 8 densities
-   !! 49, 160 and 373 ms against 25, 101 and 254 ms for eight
-   !! `trc_xc_fxc_rks` calls, which recollocate every time; for one density
-   !! 14, 36 and 77 ms against 3, 13 and 32 ms.
-   !!
-   !! A --df REFERENCE: trc_cpks_fitted_t
-   !! -----------------------------------
-   !! A --df KS SCF is stationary for its FITTED J and K, so its response
-   !! operator is the fitted one: trc_scf_df_response's df_rotation_t (the
-   !! MO-basis blocks of trc_cphf_solve_rhf_fitted) at k_scale = a_x, plus the
-   !! XC kernel, which is a grid quantity and never fitted: trc_cpks_kernel_t
-   !! forms D_U in the AO basis, calls trc_xc_fxc_rks_apply against its own
-   !! `cache` (collocated once, not every CG iteration -- trc_xc_fxc_cache_t's
-   !! own header) and projects the result on the orbitals. The same CG loop
-   !! again; the double-hybrid gradient's
-   !! Z-vector (trc_rimp2_grad.F90) is its caller. The kernel also serves the
-   !! right-hand side and the energy-weighted density there (`add_general`,
-   !! `add_rotation`'s `goo`), so every response of that gradient is the same
-   !! operator.
+   !! --df reference (trc_cpks_fitted_t): the response is the fitted one, so the J and K
+   !! parts come from trc_scf_df_response's df_rotation_t and the XC part is the grid
+   !! kernel, never fitted. trc_cpks_kernel_t collocates once through its own cache.
+   !! This serves the double-hybrid gradient's Z-vector (trc_rimp2_grad.F90).
    !!
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger
@@ -108,17 +52,11 @@ module trc_cpks
    public :: trc_cpks_kernel_t, trc_cpks_fitted_t
 
    type :: trc_cpks_kernel_t
-      !! The exchange-correlation kernel's share of a restricted Kohn-Sham
-      !! orbital Hessian, f_xc[X] (trc_xc_fxc_rks_apply, evaluated against
-      !! `cache`, built once from the reference density `dmat`) projected
-      !! on the orbitals: what a fitted CPKS solve and a Z-vector's
-      !! right-hand side add to the fitted J - (a_x/2) K of
-      !! trc_scf_df_response, whose MO-basis blocks cannot carry a grid term.
-      !! `cache` collocates the grid once and keeps as much of it resident
-      !! as device memory allows (trc_xc.F90's own trc_xc_fxc_cache_t) --
-      !! every X of this type's own CG loop reuses it, never recollocating
-      !! what fits. Every array is device-resident, mapped on its own
-      !! (never the type), and reaches a kernel only as an actual argument.
+      !! The XC kernel's share of a restricted orbital Hessian, f_xc[X], projected on the
+      !! orbitals. A fitted CPKS solve adds it to the fitted J - (a_x/2) K, because the
+      !! MO-basis blocks of trc_scf_df_response cannot carry a grid term. `cache` holds
+      !! the collocated grid, built once from `dmat` and reused by every CG iteration.
+      !! Arrays are mapped on their own, never the type.
       type(trc_xc_functional_t) :: func
       integer :: n = 0, nocc = 0, nvir = 0
       integer(int64) :: budget = 0
@@ -173,17 +111,11 @@ contains
    subroutine trc_cpks_solve_rks(b, eri, lp, xg, func, nao, nocc, nvirt, cmo, eps, dmat, ncomp, bvec, u, &
                                  opts, res, budget)
       !!
-      !! RKS CPKS: `ncomp` right-hand sides, trc_cphf_solve_rhf's own batched
-      !! CG (the Fock pass shared) with the XC kernel response folded into `matvec`;
-      !! `res%iterations(c)` is column c's own count, as if solved alone. `cmo`, `bvec` and
-      !! `u` are device-resident (trc_cphf_solve_rhf's own contract); `eps` and
-      !! `dmat` (the ground-state SCF density this functional was converged
-      !! with) are HOST, `dmat` copied to the device once for the life of this
-      !! solve. `xg` is the grid `dmat`'s own XC build used -- matching it is
-      !! what makes the quadrature error the same linear operator from one CG
-      !! iteration to the next, and the same one pyscf is compared against
-      !! when `xg` is built from a converged `trc_scf_result_t`'s own
-      !! `grid_r`/`grid_w`.
+      !! RKS CPKS: `ncomp` right-hand sides solved by trc_cphf_solve_rhf's batched CG,
+      !! with the XC kernel response folded into `matvec`. `res%iterations(c)` is the
+      !! count for column c. `cmo`, `bvec` and `u` are on the device, `eps` and `dmat` on
+      !! the host. `xg` must be the grid the ground-state XC build used, so the quadrature
+      !! error is the same linear operator in every CG iteration.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri

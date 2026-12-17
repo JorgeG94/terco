@@ -1,105 +1,34 @@
 !
-! VV10 (Vydrov & Van Voorhis 2010) nonlocal correlation's contribution to the
-! nuclear gradient, RKS and UKS, with grid response. Added into an existing
-! `grad(3,natm)`, the same convention trc_xc_grad%xc_grad_add's semilocal
-! term uses.
+! VV10 (Vydrov and Van Voorhis, 2010) nonlocal correlation contribution to the nuclear gradient,
+! RKS and UKS, with grid response. Added into `grad(3,natm)`, as xc_grad_add does for the semilocal term.
 !
-! THE FORMULA. The non-locality is already inside vrho/vsigma: E_nl is a
-! functional of rho and sigma alone,
+! E_nl = int dr rho(r) [beta + 1/2 int dr' rho(r') Phi(r,r')], so dE/dR = int [vrho drho/dR + vsigma dsigma/dR].
+! trc_vv10's pass 2 (the O(N^2) pair sum) produces vrho and vsigma at each point, and this module
+! reuses that output through the ordinary GGA contraction in trc_xc_grad (xc_grad_drive).
 !
-!     E_nl = int dr rho(r) [ beta + 1/2 int dr' rho(r') Phi(r,r') ]
-!     dE_nl/dR = int dr [ vrho(r) drho(r)/dR + vsigma(r) dsigma(r)/dR ]
+! Two nonlocal terms have no semilocal counterpart, and both are needed (about 4.5e-4 on water,
+! independent of grid size):
+!   - the partition-weight coefficient is dE/dw_i, not rho_i eps_i. A point's weight enters the
+!     pair sum twice, and the kernel's symmetry makes those equal, so dE/dw carries beta + F where
+!     the energy density carries beta + F/2 (`dedw` in `vv10_grad_kernel_body`).
+!   - the points themselves exert a force, because the kernel depends on where they are. This is
+!     `fexp`, which is -3 r_i times the same pair sum as vrho's dk/dr and dw0/dr terms. It is added
+!     at the point's owner, using the full Becke-weighted weight xg%w.
+! Both pieces close the grid-response gap that xc_grad_add documents for the semilocal term.
 !
-! and the O(N_grid^2) pair sum (trc_vv10's PASS 2) is spent entirely on
-! producing the two arrays `vrho`/`vsigma` at every point, exactly the way
-! trc_vv10's own energy path does. What is left is the ORDINARY GGA
-! contraction trc_xc_grad.F90 already implements for a semilocal kernel's
-! vrho/vsigma -- this module reuses that pipeline (trc_xc_grad's
-! xc_grad_drive, restricted GGA, with this module's own batch screen),
-! just reading `vrho(g)`/`vsigma(g)`/grad rho from VV10's own precomputed
-! arrays instead of calling `xc_eval_point`.
+! Energy-side reuse: vv10_density_tile (pass 1) and vv10_gather are exported from trc_vv10 unchanged.
+! Pass 2 is a separate gradient-only body (`vv10_grad_kernel_body`), since the energy body has no
+! dedw or fexp outputs. Merging them into one body is a possible refactor, not done here.
 !
-! THE NONLOCAL EXTRAS. Two things have no counterpart in a semilocal
-! functional's gradient, and neither is optional (measured at ~4.5e-4 on
-! water, and it does not shrink with the grid):
+! VV10 depends on the total density only, so `dens(nao,nao,nspin)` is summed once into `dtot`.
+! The grid is built here at the geometry of `b`, at the caller's `grid_level`, which is the SCF's
+! nlc_grid_level. VV10 uses its own coarser grid throughout, energy and gradient alike.
 !
-!   - the PARTITION-WEIGHT term's coefficient is `dE/dw_i`, not `rho_i eps_i`.
-!     A point's weight multiplies the pair sum TWICE over (once as the outer
-!     point, once inside every other point's inner sum), and the kernel's
-!     symmetry in its two position arguments makes those equal, so `dE/dw`
-!     carries `beta + F` where the energy density `eps` carries `beta + F/2`
-!     (trc_vv10.F90's own header: `eps = beta + 0.5 F`, `vrho` already needs
-!     `beta + F` on its own account -- `dedw` reuses that same combination,
-!     this module's own `vv10_grad_kernel_body`);
+! Single rank only. Splitting pass 2 would need an allreduce of vrho, vsigma, dedw and fexp, and
+! trc_run_gradient already refuses multi-rank runs.
 !
-!   - the points carry an EXPLICIT force of their own, because the kernel is
-!     a function of where they ARE, not only of what the density is there --
-!     nothing in a semilocal functional's `eps(rho, sigma)` depends on `r`
-!     directly the way VV10's `r^2` denominator does. One pass over outer
-!     point `i` alone is enough to capture both roles symmetry gives it (as
-!     an outer point in its own sum, and as an inner point inside every
-!     other point's sum): `vv10_nlc`'s `fexp` is `-3 r_i` times the same
-!     per-pair sum `vrho`'s own `dk/dr`/`dw0/dr` terms are built from, not
-!     `-1.5 r_i` -- the doubled coefficient IS that symmetry, not a second
-!     loop. Landed on the point's OWNER at the point's FULL (Becke-weighted)
-!     weight `xg%w`, not the bare quadrature weight `xg%qw` the partition
-!     term below uses.
-!
-! Both grid-response pieces close the SAME header gap xc_grad_add's own
-! "GRID RESPONSE" section documents for the semilocal term (point motion of
-! both grids, partition-weight motion, and their cross-cancellation via
-! `dft_partition_becke_grad_contract`) -- this module's own weight/point-motion
-! block is that section's VV10 analogue, with `dedw`/`fexp` in place of
-! `fxc = rho eps`/nothing.
-!
-! ENERGY-SIDE REUSE. `vv10_density_tile` (PASS 1: rho/grad-rho/sigma at every
-! outer point) and `vv10_gather` (the inner-grid survivor list `vv10_kernel`
-! reads) are trc_vv10's own, exported unchanged -- the gradient's outer-point
-! sweep is bit-identical O(N) work to the energy path's, so it is not
-! re-derived here. PASS 2 itself (`vv10_kernel_body`) is NOT reused as-is:
-! it has no `dedw`/`fexp` outputs, and `vv10_grad_kernel_body` below is a
-! second, gradient-only pass-2 body instead, reading the exact same
-! gathered arrays and the exact same `kvv`/`beta`/`w0`/`k` formulas (see
-! that routine's own comment for the one place its sign convention
-! differs). Folding the two bodies into one, with `dedw`/`fexp` as
-! optional outputs the energy path's own call site simply omits, is a
-! reasonable follow-up refactor, not attempted here.
-!
-! RESTRICTED AND UNRESTRICTED. VV10 is a functional of the TOTAL density
-! alone (trc_vv10.F90's own header), so this module's single entry point
-! takes `dens(nao,nao,nspin)` exactly as xc_grad_add does, forms
-! `dtot = dens(:,:,1) [+ dens(:,:,2)]` once, and runs the entire gradient
-! against that one density -- there is no separate alpha/beta contraction to
-! carry, unlike the semilocal GGA gradient's cross-spin Q2/rmatx terms.
-!
-! GRID. This module builds its OWN quadrature at `b`'s geometry, the same
-! reason xc_grad_add does (trc_scf_context keeps neither grid nor
-! functional alive past convergence) -- at the CALLER's chosen level
-! (`grid_level`, expected to be the SCF's own `nlc_grid_level`, not the
-! semilocal grid's `grid_level`: VV10 runs on its own, coarser grid
-! end-to-end, energy and gradient alike), with `atom`/`qw` attached so the
-! weight-response block below can read them -- the same two optional
-! arguments xc_grad_add passes its own grid build.
-!
-! SINGLE RANK. No communicator: PASS 2 here is a second, small O(N_grid^2)
-! sum next to the energy path's (coarser grid, no potential-matrix pass 3 to
-! pay for), and splitting it the way trc_vv10's own PASS 2 does would need an
-! allreduce over `vrho`/`vsigma`/`dedw`/`fexp` before the batch loop that
-! consumes them could run device-resident on every rank -- a real plumbing
-! change (a `comm_t` threaded through this module and trc_scf_gradient,
-! which takes none today) rather than something that falls out of the
-! existing single-rank call sites. `trc_run_gradient` already refuses a
-! multi-rank context outright (trc_capi.F90, "the gradient path is not
-! rank-split"), so every caller of this module is single-rank already;
-! left that way rather than half-plumbed.
-!
-! GPU. Measured correct and consistent with CPU to ~1e-11/1e-12 (the
-! fixed-density FD check, check_vv10_grad_fixedd_fd.F90, three repeated
-! GPU runs) -- built from the same idioms (`do concurrent`/`routine seq`,
-! the `TRC_DEVICE` CPU/GPU pass-2 split trc_vv10.F90's own header explains)
-! as the two modules it reuses. Not yet measured for its OWN cost next to
-! the rest of the gradient at more than one case; see the branch report
-! that added this module for the one case it does measure.
+! GPU: agrees with CPU to about 1e-11 to 1e-12 in the fixed-density finite-difference check
+! (check_vv10_grad_fixedd_fd.F90). Its own cost has been measured on one case only.
 #include "inc/trc_dc_index.inc"
 
 module trc_vv10_grad
@@ -196,22 +125,13 @@ contains
       !! (b%nao, b%nao, nspin), on host and device, as xc_grad_add_on_grid's.
       real(dp), intent(inout) :: grad(3, b%natm)
       type(xc_grad_options_t), intent(in) :: options
-      !! Grid response (ON by default; OFF recovers the Pulay-only term --
-      !! the piece check_dft_grad_vs_pyscf.F90 compares against pyscf,
-      !! whose own nlc gradient has no grid-response support to match
-      !! against) and the partition `xg`'s grid was built with.
+      !! Grid response (on by default). OFF gives the Pulay-only term, which is what
+      !! check_dft_grad_vs_pyscf.F90 compares against, since pyscf has no nlc grid response.
       !!
-      !! `rho_tol` is NOT read: unlike xc_grad_add's semilocal term, this
-      !! module always screens at `VV10_RHO_TOL` (trc_vv10's own
-      !! constant), everywhere -- the gather, the batch screen below, AND
-      !! `vv10_grad_kernel_body`'s own `ri < VV10_RHO_TOL` cutoff, which
-      !! has no caller-supplied tolerance threaded into it (it is a
-      !! `routine seq` body called from a `do concurrent`/GPU kernel, not
-      !! worth a plumbed-through argument for a value every OTHER screen
-      !! in this module already hard-codes). A `rho_tol` that moved three
-      !! of the four screens and not the fourth would be strictly worse
-      !! than none at all. Matches the energy path exactly:
-      !! `trc_vv10_rks`/`trc_vv10_uks` take no `rho_tol` either.
+      !! `rho_tol` is not read. This module always screens at `VV10_RHO_TOL` (trc_vv10's constant),
+      !! in the gather, the batch screen and `vv10_grad_kernel_body`, matching the energy path,
+      !! which also takes no `rho_tol`. Changing only some of the four screens would be worse
+      !! than none.
       type(step_table_t), intent(inout) :: timing
       !! As xc_grad_add's.
       type(trc_xc_grid_t), intent(in) :: xg

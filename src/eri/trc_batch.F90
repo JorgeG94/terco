@@ -1,35 +1,21 @@
 !
-! Batched 4-centre ERI over a work list of shell quartets.
+! Batched 4-centre ERIs over a work list of shell quartets. gfortran runs the `do concurrent`
+! serially and nvfortran with -stdpar=gpu offloads it. A logic bug shows up on the host in
+! seconds, and the GPU build adds only device concerns.
 !
-! One source, two targets: gfortran runs the `do concurrent` serially, nvfortran
-! with -stdpar=gpu offloads it.  That is deliberate -- a logic bug is found on
-! the host in seconds, and what the GPU build then adds is only device concerns.
+! One work item is one shell quartet. Per-thread state is scalars and the Boys vector. Large data
+! lives in global memory:
+!   E coefficients  computed once per primitive pair, since they depend only on geometry. Redoing
+!                   them per quartet would be O(N^4) work on an O(N^2) quantity.
+!   R tensor        a per-quartet scratch slice, reused across that quartet's primitive loops.
+!   output          written directly. Each quartet owns disjoint slots, so there are no atomics
+!                   and the result is deterministic.
 !
-! THE SHAPE
-! ---------
-! Work item = one shell quartet.  Per-thread state is scalars plus the Boys
-! vector; everything large lives in global memory:
+! Every batched array has the work-item index first and contiguous, so consecutive threads
+! touch consecutive addresses. This is the opposite of the natural CPU layout.
 !
-!   E coefficients  precomputed ONCE per primitive pair (they are geometry, not
-!                   kernel work) and read by every quartet that uses that pair.
-!                   Recomputing them per quartet would be O(N^4) work on an
-!                   O(N^2) quantity.
-!   R tensor        a per-quartet slice of scratch, reused across the primitive
-!                   loops of that quartet.
-!   output          written directly; each quartet owns disjoint slots, so no
-!                   atomics and a deterministic result.
-!
-! LAYOUT
-! ------
-! Every batched array puts the WORK-ITEM index first and contiguous, so
-! consecutive threads touch consecutive addresses.  This is the opposite of the
-! natural CPU layout and is the single highest-value decision here.
-!
-! KNOWN v1 COMPROMISE
-! -------------------
-! The R scratch is sized for the worst case (LTOT) for every quartet, whatever
-! that quartet's actual total degree.  Correct but wasteful; the fix is to sort
-! the work list by class and size per class.  Left until it is measured.
+! Known limitation: R scratch is sized for the worst case (LTOT) for every quartet. This is correct
+! but wasteful. Sorting the work list by class and size would fix it, and that has not been measured.
 #include "inc/trc_dc_index.inc"
 
 module trc_batch
@@ -135,28 +121,17 @@ contains
       allocate (pairs%off(nbas*nbas), pairs%n(nbas*nbas))
 
       !
-      ! COUNT, AND SKIP THE PAIRS THAT CANNOT MATTER.
+      ! COUNT AND SKIP THE PAIRS THAT CANNOT MATTER.
       !
-      ! This routine's output is used for one thing: the Schwarz bounds. Every
-      ! pair got a full Hermite expansion in three directions whether or not
-      ! its bound could ever survive screening -- and on an extended molecule
-      ! most pairs are far apart, so most of that work was thrown away
-      ! immediately afterwards. Measured on a 213-atom glycine chain, this
-      ! routine was 4.3 s of a 6.4 s setup.
+      ! The output here feeds only the Schwarz bounds. Every pair got a full Hermite expansion,
+      ! although on an extended molecule most pairs are far apart and their bounds are discarded
+      ! right away. On a 213-atom glycine chain this routine took 4.3 s of a 6.4 s setup.
       !
-      ! A pair's whole magnitude is bounded by its Gaussian product prefactor,
-      ! |ci cj| exp(-mu |AB|^2), which costs one exponential to evaluate
-      ! against the Hermite expansion's hundreds of operations. Below the
-      ! cutoff the pair's Schwarz bound is smaller still, so `bins_build_binned_pairs`
-      ! would drop it anyway; deciding here just stops the work being done
-      ! first.
-      !
-      ! The cutoff is three orders BELOW the screening threshold rather than at
-      ! it. The prefactor bounds the pair but is not the bound itself, and
-      ! buying that margin costs almost nothing -- the prefactor falls off as a
-      ! Gaussian, so a thousandfold tighter cutoff moves the distance at which
-      ! pairs die by very little.
-      !
+      ! A pair's magnitude is bounded by its Gaussian prefactor |ci cj| exp(-mu |AB|^2), which costs
+      ! one exponential, against hundreds of operations for the expansion. Pairs below the cutoff
+      ! would be dropped by `bins_build_binned_pairs` anyway, so this only avoids the work. The
+      ! cutoff is three orders below the screening threshold. The prefactor is not the bound itself,
+      ! and the margin costs little because the prefactor falls off as a Gaussian.
       bp_env = " "
       call get_environment_variable("TRC_BUILD_TIMING", bp_env)
       bp_t = len_trim(bp_env) > 0
@@ -402,16 +377,11 @@ contains
             call boys_eval(lt, tval, f)
 
             !
-            ! R recurrence, PING-PONG over two buffers.
-            !
-            ! Level n is built only from level n+1, so the whole (LTOT+1)-level
-            ! table was never needed -- two buffers are.  That cuts the scratch
-            ! from NHERM_MAX*(LTOT+1) = 1485 doubles per work item to 2*165,
-            ! i.e. 4.5x less footprint and, more to the point, 4.5x less DRAM
-            ! traffic.  Measured to matter far more than the contraction did.
+            ! R recurrence with ping-pong buffers. Level n depends only on level n+1, so two buffers
+            ! are enough instead of the (LTOT+1)-level table. Scratch drops from 1485 to 2*165 doubles
+            ! per work item, which cuts DRAM traffic 4.5x and matters more than the contraction did.
             !
             ! fac accumulates (-2 alpha)^n, which seeds R^n_000 at each level.
-            !
             fac = 1.0_dp
             do n = 1, lt
                fac = fac*(-2.0_dp*alpha)
@@ -443,24 +413,12 @@ contains
             nh_cd = nherm_of(lcd)
 
             !
-            ! TWO-PASS CONTRACTION.  The naive form evaluates
-            !     sum_{tuv} sum_{TUV} E^ab E^cd R
-            ! separately for every one of the ncart_ab * ncart_cd components,
-            ! costing ncart_ab*ncart_cd*nherm_ab*nherm_cd.  Factoring it as
-            !
-            !     T(h_ab)      = sum_{h_cd} sgn E^cd(h_cd) R(h_ab + h_cd)
-            !     (ab|cd)      = sum_{h_ab} E^ab(h_ab) T(h_ab)
-            !
-            ! costs nherm_ab*nherm_cd + ncart_ab*nherm_ab per ket component.
-            ! For (dd|dd) that is 89.5k against 1.59M -- about 18x.
-            !
-            ! T is only nherm_ab long (<= 35), so it stays a small thread-local
-            ! rather than needing scratch, which is the reason for doing one ket
-            ! component at a time instead of forming the whole T matrix.
-            !
-            ! hshift() carries the index arithmetic, so the hot loop is a pure
-            ! gather-multiply-add.
-            !
+            ! Two-pass contraction. The naive form evaluates sum E^ab E^cd R separately for every
+            ! component pair, which costs ncart_ab*ncart_cd*nherm_ab*nherm_cd. Factoring it as
+            !     T(h_ab) = sum_{h_cd} sgn E^cd(h_cd) R(h_ab + h_cd),   (ab|cd) = sum_{h_ab} E^ab(h_ab) T(h_ab)
+            ! costs nherm_ab*nherm_cd + ncart_ab*nherm_ab per ket component. For (dd|dd) that is 89.5k
+            ! against 1.59M, about 18x. T is at most 35 long, so it stays thread-local, which is why one
+            ! ket component is handled at a time. hshift() does the index arithmetic.
             do icd = 0, nc*nd - 1
                id = icd/nc
                ic = icd - id*nc
@@ -522,26 +480,19 @@ contains
                          sh_l, ao_off, pp_off, pp_n, pp_p, pp_r, pp_c, pp_e, &
                          rscr, out, dmat, jmat, kmat)
       !!
-      !! FUSED FOCK BUILD.  Integrals and digestion in one pass: each thread
-      !! computes its quartet into its own slice of `out` and immediately contracts
-      !! it, so the integrals never have to exist all at once.
+      !! Fused Fock build: integrals and digestion in one pass. Each thread computes its quartet into
+      !! its own slice of `out` and contracts it at once, so the integrals never all exist together.
       !!
       !!   J(mu,nu) += (mu nu|la si) D(la,si)
       !!   K(mu,la) += (mu nu|la si) D(nu,si)
       !!
-      !! The work list here is the full rectangular quartet set, so every ordered
-      !! (i,j,k,l) appears exactly once and no permutational prefactors are needed.
-      !! That is the honest way to validate the contraction before symmetry is
-      !! exploited; exploiting it is a later, separate change with its own check.
+      !! The work list is the full rectangular quartet set, so every ordered (i,j,k,l) appears once and
+      !! no permutational factors are needed. This is the simplest way to validate the contraction
+      !! before exploiting symmetry, which is a separate change with its own check.
       !!
-      !! ATOMICS.  Unlike the integral pass, whose output slots are disjoint, the
-      !! Fock elements are written by many quartets at once, so this needs
-      !! `!$acc atomic update` -- verified working and exact inside a
-      !! `do concurrent` by probe p01.  The consequence is that the result is NOT
-      !! bit-reproducible run to run, because the FP addition order varies.  This is
-      !! precisely the cost PLAN.md section 4.1 argues for designing away, and the
-      !! structure that would avoid it for J is noted in NOTES.md.
-      !!
+      !! Atomics: the Fock elements are written by many quartets at once, so this uses `!$acc atomic
+      !! update` (exact inside `do concurrent`). The FP addition order therefore varies, and the
+      !! result is not bit-reproducible from run to run.
       integer,  intent(in)    :: lo, hi, nchunk, nq, nbas, npp, nout, nao
       integer,  intent(in)    :: q_i(nq), q_j(nq), q_k(nq), q_l(nq), q_off(nq)
       integer,  intent(in)    :: sh_l(nbas), ao_off(nbas)
@@ -612,26 +563,18 @@ contains
                              sh_l, ao_off, pp_off, pp_n, pp_p, pp_r, pp_c, pp_e, &
                              rscr, out, dmat, jmat, kmat)
       !!
-      !! SYMMETRY-REDUCED FUSED FOCK BUILD.
+      !! Symmetry-reduced fused Fock build. The work list holds only canonical quartets (i>=j, k>=l,
+      !! pair_ij>=pair_kl). Each stands for up to eight ordered tuples with the same value:
+      !!   (i,j,k,l) (j,i,k,l) (i,j,l,k) (j,i,l,k) (k,l,i,j) (l,k,i,j) (k,l,j,i) (l,k,j,i)
       !!
-      !! The work list holds only canonical quartets (i>=j, k>=l, pair_ij>=pair_kl),
-      !! so each one stands for up to eight ordered tuples that share a value:
+      !! Rather than derive a multiplicity factor, which is where degenerate cases usually go wrong,
+      !! this enumerates the tuples and skips the ones that are not distinct. Three booleans decide
+      !! that: i/=j, k/=l, pair_ij/=pair_kl. This reproduces the full rectangular result exactly,
+      !! which is what the test checks.
       !!
-      !!   P1 (i,j,k,l)   P2 (j,i,k,l)   P3 (i,j,l,k)   P4 (j,i,l,k)
-      !!   P5 (k,l,i,j)   P6 (l,k,i,j)   P7 (k,l,j,i)   P8 (l,k,j,i)
-      !!
-      !! Rather than derive a multiplicity prefactor -- which is where these
-      !! routines usually go wrong, because the degenerate cases each want a
-      !! different factor -- this enumerates the tuples and skips the ones that are
-      !! not distinct.  Three booleans decide that: i/=j, k/=l, pair_ij/=pair_kl.
-      !! Slightly more code, no factors to get wrong, and it reproduces the full
-      !! rectangular result exactly, which is what the test asserts.
-      !!
-      !! For each distinct tuple (a,b,c,d) the contributions are the same two the
-      !! unsymmetrised version makes:
+      !! For each distinct tuple (a,b,c,d):
       !!     J(a,b) += V * D(c,d)
       !!     K(a,c) += V * D(b,d)
-      !!
       integer,  intent(in)    :: lo, hi, nchunk, nq, nbas, npp, nout, nao
       integer,  intent(in)    :: q_i(nq), q_j(nq), q_k(nq), q_l(nq), q_off(nq)
       integer,  intent(in)    :: sh_l(nbas), ao_off(nbas)

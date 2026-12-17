@@ -1,91 +1,33 @@
 module trc_scf_soscf
    !!
-   !! Second-order SCF (`--soscf`): once Pulay DIIS has brought a restricted
-   !! Hartree-Fock reference close, converge the rest of the way by trust-
-   !! region Newton on the orbital rotations, matrix-free. Ported from
-   !! metalquicha's `mqc_czt_soscf`/`mqc_orbital_rotation` (the step control)
-   !! and `mqc_czt_rhf`'s `run_soscf_phase` (the phase itself), onto terco's
-   !! own device-resident SCF.
+   !! Second-order SCF (`--soscf`): once DIIS has brought a restricted Hartree-Fock
+   !! reference close, finish with trust-region Newton on the orbital rotations,
+   !! matrix-free. Ported from metalquicha's mqc_czt_soscf and mqc_czt_rhf.
    !!
-   !! SCOPE. Restricted Hartree-Fock only, exactly like the backend this was
-   !! ported from: `mqc_czt_rhf.f90` is a closed-shell driver with no
-   !! `mqc_czt_uks` equivalent, and its own test suite refuses a continuum
-   !! solvent outright (`test_refuses_pcm`). `trc_scf_settings%resolve`
-   !! refuses `--soscf` with an open shell, a functional, `--pcm`, `--df` or
-   !! more than one rank before any of this ever runs, so none of those
-   !! combinations reaches here silently as plain DIIS.
+   !! Restricted Hartree-Fock only. `trc_scf_settings%resolve` refuses --soscf with an
+   !! open shell, a functional, --pcm, --df or more than one rank. `trc_scf_soscf_run`
+   !! is the entry point, called by `trc_scf_run`.
    !!
-   !! `trc_scf_soscf_run` IS THE PUBLIC ENTRY POINT. `trc_scf_run` is its one
-   !! caller. `scf_soscf_rotation_matrix` is ALSO public, but only so
-   !! check_soscf.F90 can test the matrix exponential on its own, at sizes
-   !! and random rotations the SCF path itself never happens to exercise --
-   !! nothing else in terco calls it.
+   !! Hessian action (`scf_soscf_hessian_apply_rhf`): (e_a-e_i) p + [A p], the equation
+   !! of trc_cphf.F90, applied in the SCF's own nao space. The trial density is folded
+   !! to Cartesian (scf_fock_to_cart) before the Fock build and back (scf_fock_to_sph).
    !!
-   !! BUNDLED ARGUMENTS. Three plain-value types below (`trc_soscf_dims_t`,
-   !! `trc_soscf_step_io_t`, `trc_soscf_hvp_scratch_t`) exist only to keep
-   !! every procedure here at the project's 8-argument limit, not to own or
-   !! share anything across calls. `trc_soscf_dims_t` is scalars only, so a
-   !! structure-constructor literal builds it safely; the other two have
-   !! allocatable components and are never built that way (this branch's own
-   !! no-pointer rule, and the nvfortran constructor defect it travels with)
-   !! -- each is a plain `type(...) :: x` declaration, filled by ordinary
-   !! `allocate` statements in the procedure that owns it, and read only
-   !! through intent(in)/(inout) dummies elsewhere. None of the three is ever
-   !! assigned FROM an existing `trc_basis_t`/`trc_eri_t`/`trc_linalg_t`/
-   !! `scf_ctx_t`-family object: those stay separate arguments everywhere
-   !! (the same `b, eri, lp` triple `trc_cphf.F90` passes around), because
-   !! copying one into a bundle's component would deep-copy its allocatable
-   !! device arrays -- for `trc_eri_t` for a large screened pair list, an
-   !! expensive wrong move, and for `mem:separate` as such, a residency bug:
-   !! the copy's arrays would carry a HOST address never entered into the
-   !! device present table.
+   !! One Newton iteration:
+   !!   1. Semicanonicalise (scf_soscf_semicanonicalize): diagonalise the occupied and
+   !!      virtual Fock blocks, so the Hessian diagonal is e_a - e_i.
+   !!   2. Gradient 4 F_ai (scf_soscf_gradient) and Hessian 4 times the action above.
+   !!   3. Step (scf_soscf_newton_step_rhf): level-shifted trust-region Newton, solved in
+   !!      a small Krylov subspace of Hessian-vector products.
+   !!   4. Backtrack (trc_scf_soscf_run): scale to the trust radius, rotate by the exact
+   !!      exponential (scf_soscf_rotation_matrix), and accept only if the energy fell.
+   !!      Otherwise halve the radius and retry.
    !!
-   !! THE ORBITAL HESSIAN ACTION (`scf_soscf_hessian_apply_rhf`)
-   !! -------------------------------------------------------------
-   !! `(e_a-e_i) p + [A p]`, `trc_cphf.F90`'s own equation (its header derives
-   !! it, citing Pople/Krishnan/Schlegel/Binkley 1979) -- but NOT a call into
-   !! `trc_cphf`, which is Cartesian-AO-only (its own tests force `cart=true`
-   !! at basis load): the trial density here is built in the SCF's own `nao`
-   !! space (spherical, when the basis is), and `eri%fock_resident` only ever
-   !! runs in the Cartesian one. So this module folds the trial density down
-   !! with `scf_fock_to_cart` before the Fock-like build and folds the result
-   !! back up with `scf_fock_to_sph` after it -- the SAME two calls
-   !! `trc_scf_driver`'s own iteration makes for the physical density every
-   !! step; `sph = .false.` makes both a plain copy, so a Cartesian basis
-   !! costs nothing extra.
+   !! Residency: the nao-sized matrices stay on the device for the whole phase. Only
+   !! dot products, orbital energies and the step's max-abs cross the bus.
    !!
-   !! THE ALGORITHM, ONE NEWTON ITERATION
-   !! ------------------------------------
-   !! 1. SEMICANONICALISE (`scf_soscf_semicanonicalize`): two small diagonalisations,
-   !!    occupied-occupied and virtual-virtual, that make the Fock matrix block
-   !!    diagonal within each -- a change of representation, not a step, and the
-   !!    one `scf_soscf_hessian_apply_rhf`'s Delta (e_a - e_i) needs to mean the
-   !!    Hessian's diagonal rather than `delta_ij F_ab - delta_ab F_ij`.
-   !! 2. DIFFERENTIATE: the gradient is `4 F_ai` (`scf_soscf_gradient`) and the
-   !!    Hessian is `4` times `scf_soscf_hessian_apply_rhf`'s `(e_a-e_i) p +
-   !!    [A p]`. The factor is the one `mqc_czt_soscf`'s own header derives
-   !!    (`HESSIAN_SCALE`); it cancels out of the Newton step and only sets the
-   !!    UNITS the curvature thresholds below are read in.
-   !! 3. STEP (`scf_soscf_newton_step_rhf`): the level-shifted trust-region Newton
-   !!    equations, solved in a small Krylov subspace built from
-   !!    Hessian-vector products -- one Fock build (`scf_soscf_hessian_apply_rhf`)
-   !!    per product, never written down in full.
-   !! 4. BACKTRACK (`trc_scf_soscf_run`): the step is scaled to the trust
-   !!    radius, the orbitals rotated by the exact matrix exponential
-   !!    (`scf_soscf_rotation_matrix`), and the energy rebuilt in full. Accepted
-   !!    only if it fell (or the model's own predicted gain is too small to
-   !!    measure); otherwise the radius halves and the step is retried.
-   !!
-   !! RESIDENCY. Every nao-by-anything matrix here -- the working orbitals,
-   !! the Fock matrices, the Krylov basis and its images, the rotation and its
-   !! scratch -- stays device-resident for the life of `trc_scf_soscf_run`,
-   !! the same contract `trc_cphf`/`trc_scf_driver` keep. The handful of
-   !! numbers that cross the bus are exactly the ones DIIS already crosses:
-   !! dot products (`la%dot_2d`), orbital energies after a semicanonicalisation
-   !! (small, read once per Newton iteration) and the trust-radius scaling
-   !! factor (`maxval(abs(step))`, read once per iteration too -- `step` is
-   !! `nvirt`-by-`nocc`, not the full rotation).
-   !!
+   !! Bundled arguments: trc_soscf_dims_t, trc_soscf_step_io_t and trc_soscf_hvp_scratch_t
+   !! only keep procedures within the 8-argument limit. They never copy a basis, eri or
+   !! linalg object, since that would deep-copy device arrays.
    use pic_types, only: dp, default_int
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
@@ -187,16 +129,10 @@ contains
 
    subroutine trc_scf_soscf_run(scf_basis, scf_context, scf_config, scf_state, scf_result, scf_energies, la, eri)
       !!
-      !! The second-order phase: `trc_scf_run`'s own DIIS loop calls this once
-      !! the commutator has fallen below `scf_config%soscf_start`, in place of
-      !! the rest of its own iterations. The DIIS iteration this took over
-      !! after is `scf_result%iterations` on entry (every iteration already
-      !! sets it, including the one that triggered the handover); the steps
-      !! left are `scf_config%max_iteration` beyond it. Updates `scf_result`
-      !! (density, orbitals, orbital energies, `converged`, `iterations`) in
-      !! place; `scf_state`/`scf_energies` are the same per-iteration scratch
-      !! and energy bundle the DIIS loop itself writes through, reused here
-      !! rather than duplicated.
+      !! The second-order phase. trc_scf_run's DIIS loop calls this once the commutator
+      !! is below `scf_config%soscf_start`, and it continues from `scf_result%iterations`
+      !! up to `scf_config%max_iteration`. It updates `scf_result` in place, reusing the
+      !! DIIS loop's `scf_state` and `scf_energies`.
       !!
       type(trc_basis_t), intent(in) :: scf_basis
       type(scf_ctx_t), intent(in) :: scf_context
@@ -545,17 +481,10 @@ contains
    end subroutine scf_soscf_diagonal
 
    subroutine scf_soscf_copy_eps(nao, n_mo, energies_mo, eps)
-      !! eps(1:n_mo) := energies_mo, device-resident: the final commit of
-      !! the semicanonical orbital energies into `scf_result%eps(:,1)`.
-      !! Done as a kernel on the device-resident arrays, not a host
-      !! assignment after `!$acc update self`: the latter leaves the
-      !! DEVICE copy of `eps` stale, so `trc_scf_run`'s own trailing
-      !! `!$acc update self(..., scf_result%eps)` pulls the OLD value
-      !! straight back over it (a GPU-only staleness bug, invisible on
-      !! the host build, where there is no separate device copy to go
-      !! stale). `eps(n_mo+1:nao)` -- the null states canonical
-      !! orthogonalisation dropped -- is left untouched: never written
-      !! here, never read as real by anything downstream.
+      !! eps(1:n_mo) := energies_mo, as a device kernel. A host assignment after
+      !! `!$acc update self` would leave the device copy stale, and the trailing
+      !! update in trc_scf_run would pull the old values back over it. The entries
+      !! eps(n_mo+1:nao) are left untouched.
       integer, intent(in) :: nao, n_mo
       real(dp), intent(in) :: energies_mo(n_mo)
       real(dp), intent(inout) :: eps(nao)
@@ -579,19 +508,11 @@ contains
 
    subroutine scf_soscf_newton_step_rhf(b, eri, lp, dims, cmo, energies_mo, io)
       !!
-      !! The trust-region Newton step, from Hessian-vector products alone:
-      !! builds a Krylov subspace off the preconditioned gradient, projects the
-      !! Hessian and the gradient into it, and solves the small, dense,
-      !! level-shifted subproblem there (`soscf_level_shifted_step`) -- the
-      !! same step control CASSCF's own optimiser would apply to a dense
-      !! Hessian, applied here to a projected one. `energies_mo` is HOST
-      !! (pulled once by the caller); `cmo` and `io%gradient`/`io%step` are
-      !! device resident. `io%lowest` is an UPPER BOUND on the true smallest
-      !! curvature (a Rayleigh-Ritz value), not the curvature itself. The
-      !! Hessian-vector product's own scratch (`trc_soscf_hvp_scratch_t`) is
-      !! local to this call, never a dummy here -- see this module's own
-      !! header on why the bundling stops at the arg-count limit, not at
-      !! "everything this touches".
+      !! Trust-region Newton step from Hessian-vector products alone. It builds a
+      !! Krylov subspace from the preconditioned gradient, projects the Hessian into
+      !! it, and solves the small level-shifted subproblem there. `energies_mo` is on
+      !! the host, `cmo` and `io%gradient`/`io%step` on the device. `io%lowest` is an
+      !! upper bound on the smallest curvature (a Rayleigh-Ritz value).
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
@@ -883,20 +804,11 @@ contains
    end subroutine soscf_pull_matrix
 
    pure function scf_soscf_ov_one_norm(nvirt, nocc, step) result(norm)
-      !! A 1-norm bound (the largest absolute COLUMN sum -- a true matrix
-      !! norm, unlike the largest single element) on the antisymmetric
-      !! `n_mo`-by-`n_mo` matrix `soscf_embed_kappa` builds from a step of
-      !! this shape, computed from the (small) occupied-virtual block
-      !! alone rather than the full matrix: column `i` (occupied) is
-      !! `step(:,i)`, so its abs-sum is the 1-norm of that column; column
-      !! `nocc+a` (virtual) is `-step(a,:)`, so its abs-sum is the 1-norm
-      !! of that ROW of `step`. `scf_soscf_rotation_matrix`'s own
-      !! scaling-and-squaring needs a bound like this on the matrix it is
-      !! actually exponentiating to converge; the largest single element
-      !! bounds nothing (a matrix with one huge entry and the rest zero
-      !! has a tiny operator norm; one with every entry equal to that same
-      !! "largest element" does not), which is how `exp(kappa)` lost
-      !! orthogonality at larger nvirt/nocc.
+      !! 1-norm (largest absolute column sum) of the antisymmetric kappa built from
+      !! `step`, computed from the occupied-virtual block alone. Occupied column i is
+      !! step(:,i); virtual column nocc+a is the row step(a,:). A true matrix norm is
+      !! needed for scaling and squaring. The largest single element is not one, and
+      !! using it lost orthogonality of exp(kappa) at larger nvirt/nocc.
       integer, intent(in) :: nvirt, nocc
       real(dp), intent(in) :: step(nvirt, nocc)
       real(dp) :: norm
@@ -929,19 +841,10 @@ contains
    end function soscf_trust0_env
 
    pure function scf_soscf_trust_after_rejection(trust, scaling) result(new_trust)
-      !! The trust radius a rejection leaves behind, given the step's own
-      !! (fixed, unscaled) size `scaling`: halving `trust` alone is a
-      !! no-op on the NEXT trial's actual step for as long as `trust`
-      !! stays above `scaling` (the cap is not binding, so the step tried
-      !! is the same `scaling`-sized one every time) -- the bug this
-      !! module's own history had, where a backtracking loop could retry
-      !! one identical step for every one of MAX_BACKTRACKS trials.
-      !! Snapping `trust` to at most `scaling` first makes the cap bind
-      !! from the very next trial on, so every rejection actually
-      !! produces a smaller step. A pure function, exported, so
-      !! check_soscf.F90 can test this arithmetic directly rather than
-      !! only through a full SCF run that may or may not happen to reject
-      !! a step on the system it has in hand.
+      !! Trust radius after a rejection. Halving `trust` alone does nothing while it
+      !! stays above the step's own size `scaling`, since the cap does not bind and the
+      !! same step is retried. So `trust` is first snapped to at most `scaling`. Exported
+      !! so check_soscf.F90 can test this directly.
       real(dp), intent(in) :: trust, scaling
       real(dp) :: new_trust
       new_trust = 0.5_dp*min(trust, scaling)
@@ -959,16 +862,10 @@ contains
 
    subroutine scf_soscf_rotation_matrix(lp, n, norm, kappa, rotation, scaled, term, next_term)
       !!
-      !! `exp(kappa)` for antisymmetric `kappa`, by scaling and squaring:
-      !! orthogonal to machine precision for any step size (ported from
-      !! metalquicha's `mqc_orbital_rotation%rotation_matrix`, same algorithm,
-      !! device-resident GEMMs). `norm` is a 1-norm bound on `kappa`
-      !! (`scf_soscf_ov_one_norm`), passed in rather than recomputed here: the
-      !! caller already knows it (from the small occupied-virtual step, not
-      !! the full n x n matrix), and pulling the full n x n `kappa` back to
-      !! the host just to recompute a bound on it would be the one
-      !! unnecessary device-to-host transfer this module otherwise avoids.
-      !! `scaled`/`term`/`next_term` are the caller's own n x n scratch.
+      !! exp(kappa) for antisymmetric kappa, by scaling and squaring, orthogonal to
+      !! machine precision for any step size (device GEMMs). `norm` is a 1-norm bound
+      !! from `scf_soscf_ov_one_norm`, passed in so the full kappa need not come back
+      !! to the host. `scaled`, `term` and `next_term` are the caller's scratch.
       !!
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: n

@@ -1,64 +1,12 @@
 !
-! The unrelaxed correlation densities of closed-shell, density-fitted CCSD, from the converged amplitudes and
-! Lambda multipliers, in the active MO space: the one-particle density and the three-index two-particle density.
-! What pyscf/cc/ccsd_rdm.py `_gamma1_intermediates` and `_gamma2_outcore` define (REAL orbitals, spatial, no
-! reference part), without ever forming an o v^3 or v^4 array. Orbital relaxation and the gradient are
-! trc_rccsd_grad's; (T) is not here.
-!
-! WHAT IS COMPUTED. With i, j active occupied, a, b virtual, p, q either, and gamma and Gamma the correlation
-! one- and two-particle densities symmetrised so that E_corr = sum_pq gamma(pq) f(pq) + 1/2 sum_pqrs Gamma(pqrs)
-! (pq|rs), Gamma carrying the eightfold symmetry of the integrals:
-!
-!     gamma_oo(i,j), gamma_ov(i,a), gamma_vv(a,b)          gamma_ov is also the vo block transposed
-!     g3(pq,P) = sum_rs Gamma(pqrs) b(rs,P)
-!
-! with b the three-index factors of trc_rccsd_ints, so (pq|rs) = sum_P b(pq,P) b(rs,P). g3 comes in the layout of
-! those factors, first orbital fastest: g3_oo(i + (j-1) no, P), g3_ov(i + (a-1) no, P), g3_vv(a + (b-1) nv, P);
-! g3_oo and g3_vv are symmetric in their pair, and g3_vo is g3_ov transposed. Hence
-!
-!     E_corr = sum_pp gamma(pp) eps(p) + 1/2 [ g3_oo . b_oo + 2 g3_ov . b_ov + g3_vv . b_vv ]
-!
-! at converged t. The densities give the Lagrangian E(t) + <l, residual(t)>, so the energy needs t converged and not
-! l; l has to be converged for what a gradient does with them.
-! The auxiliary index P is that of `ints%b_*`: with L the Cholesky factor of the metric,
-! trc_rccsd_ints forms b(pq,P) = sum_Q (pq|Q) L^-T(Q,P), so the density over the raw auxiliary functions Q is
-! g3 L^-1. `trc_rccsd_ints_t` does not keep L: the gradient rebuilds it (trc_rccsd_grad_fitted).
-!
-! NOTHING ELSE OF THE TWO-PARTICLE DENSITY IS NEEDED LATER. The orbital Lagrangian of a gradient is
-! X(t,p) = ... + sum_qrs (tq|rs) Gamma(pqrs) = ... + sum_qP b(tq,P) g3(pq,P) for any t (frozen orbitals
-! included; p, q active), and the three- and two-centre derivative densities are g3 transformed to the AO and
-! auxiliary bases and contracted with the fit. Gamma itself is never required, and is not kept. `ints` holds the
-! active orbitals only, so the gradient takes a frozen t from the raw (mu nu|Q) (trc_rccsd_grad_fitted).
-!
-! BLOCKS. pyscf's names, with Gamma assembled as pyscf's `_make_rdm2` does and then symmetrised: dovov, doooo,
-! doovv, dovvo and dooov are formed (they are o^2 v^2 at the largest) and contracted with b; dovvv and dvvvv
-! are not. Their contractions with b are re-ordered:
-!   - the six terms of dovvv that are a product through one occupied index end in GEMMs of an o^2 v^2 array with
-!     a three-index one;
-!   - dvvvv, and the one term of dovvv that contains it, go through
-!         C'(s,q,r,d) = sum_ij [tau(ij,sq) - 1/2 tau(ij,qs)] l2(ij,rd),
-!     built for a slab of `slab_batch` virtuals d at a time (v^3 slab_batch doubles, never v^4) and contracted
-!     with b_vv and with Bt(a,d;P) = sum_i t1(i,d) b_ov(i,a,P): with E(sr,qd) = C'(s,q,r,d),
-!         y(d,q;P) = sum_sr E(sr,qd) b_vv(sr,P),      g3_vv(s r) -= 4 sum_ad E(sr,ad) Bt(a,d;P),
-!         g3_vv(q,d) += 4 y(d,q),                      g3_ov(i,a) -= 2 sum_d t1(i,d) y(d,a).
-!
-! INPUTS. t2 and l2 must be pair-symmetric, t(j,i,b,a) = t(i,j,a,b), as the CCSD and Lambda solvers leave them
-! (not checked here; trc_rccsd_lambda checks t2). The integrals enter through b_oo, b_ov and b_vv only.
-!
-! MEMORY (o active occupied, v virtual, x auxiliary, doubles, host and device each). The result is
-! (o^2 + o v + v^2) x doubles of g3. During the build: 7 o^2 v^2, 2 o^3 v, 3 o^4, o v x, o^2 x, v^2 x, the
-! contraction plans' scratch (trc_contract; `work_doubles`) and the slab, 2 v^3 slab_batch + v slab_batch x.
-! `slab_batch` is `options%slab_batch`, else as many virtuals as SLAB_BUDGET holds, never more than a quarter of
-! the virtual space; the environment variable TERCO_CCDENS_D_CHUNK=<k> caps it (TESTING: forces several slabs on
-! a small molecule). Everything is sized and checked against the free device memory before anything is
-! allocated: a refusal states the bytes and leaves the result empty.
-!
-! FLOPS. The slabs are 2 o^2 v^4 + 4 v^4 x, the rest o^3 v^3 and o^2 v^2 x terms.
-!
-! RESIDENCY. The result arrays exist on host and device; the build writes the device copies, `pull` brings them
-! back. The build reads the device copies of the amplitudes, multipliers and factors.
-!
-! Failures are reported in `status`; none stops. No MPI call: one rank.
+! Unrelaxed correlation densities of closed-shell density-fitted CCSD: the
+! one-particle gamma and the three-index contraction g3(pq,P) = sum_rs
+! Gamma(pqrs) b(rs,P), without any o v^3 or v^4 array (after pyscf ccsd_rdm).
+! The energy is E_corr = sum_p gamma(pp) eps(p) + 1/2 [g3_oo.b_oo + 2 g3_ov.b_ov
+! + g3_vv.b_vv]. g3 is all the gradient needs from Gamma. The dovvv and dvvvv
+! terms run as GEMMs over slabs of `slab_batch` virtuals (TERCO_CCDENS_D_CHUNK
+! caps the slab, for testing). Inputs must be pair-symmetric (not checked).
+! Memory is checked against free device memory before allocation. One rank.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_density

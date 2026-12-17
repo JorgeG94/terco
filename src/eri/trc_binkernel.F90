@@ -1,17 +1,12 @@
 !
-! HGP over binned shell pairs: the quartet is formed on the device.
+! HGP over binned shell pairs: the quartet is formed on the device. One launch covers the
+! cross product of two bins. A thread turns its linear index into (ab, cd) pair indices,
+! reads two shell pairs and evaluates the quartet. Nothing enumerates or stores quartets on
+! the host.
 !
-! One launch covers the cross product of two bins.  A thread turns its own
-! linear index into (ab, cd) pair indices, reads two shell pairs, and evaluates
-! the quartet.  Nothing enumerates quartets on the host and nothing stores
-! them.
-!
-! Screening happened when the bin pair was admitted (trc_bins), so there is
-! no screening conditional here and every thread has real work.
-!
-! The digestion is fused and symmetry-aware, so the integral tensor is never
-! materialised either -- which is what removed the last large host allocation.
-!
+! Screening happens when the bin pair is admitted (trc_bins), so there is no screening
+! conditional here. The digestion is fused and symmetry-aware, so the integral tensor is never
+! materialised.
 !
 ! [1] J. L. Galvez Vallejo, G. M. J. Barca and M. S. Gordon,
 !     "High-performance GPU-accelerated evaluation of electron repulsion
@@ -128,23 +123,15 @@ contains
 
    pure subroutine comp(l, ic, px, py, pz)
       !!
-      !! LOCAL COPIES of trc_hgp's comp/binom/powi.
+      !! LOCAL COPIES of trc_hgp's comp/binom/powi. NVHPC does not inline an `!$acc routine seq`
+      !! helper across a module boundary, and binom and powi are called six times per (b', d')
+      !! term in the innermost HRR loop, so cross-module they were real calls there. The copies
+      !! exist because the ablation put the digestion at 31% of runtime. trc_hgp keeps the
+      !! originals for the standalone HGP path, and check_hgp validates those.
       !!
-      !! NVHPC does not inline an `!$acc routine seq` helper across a module
-      !! boundary, and these are called from the innermost loop of the HRR --
-      !! `binom` and `powi` six times per (b', d') term, which is up to sixteen
-      !! terms per component.  Cross-module they were real calls in the hottest
-      !! loop in the digestion.
-      !!
-      !! Duplication, and only justified because the ablation put the digestion at
-      !! 31% of runtime.  trc_hgp keeps the originals for the standalone HGP path
-      !! and check_hgp still validates those.
-      !!
-      !!
-      !! (l, ic) -> (px,py,pz), the component AT AN AO OFFSET (`ic` becomes
-      !! `mu = ao_off(si) + ic` etc below) -- OUTPUT layout, follows the build's
-      !! Cartesian order.  Generated so this deliberate second copy of trc_hgp's
-      !! `comp` cannot drift from it; see scripts/gen_cartcomp.py.
+      !! (l, ic) -> (px,py,pz): the component at an AO offset (`mu = ao_off(si) + ic`), OUTPUT
+      !! layout in the build's Cartesian order. Generated (scripts/gen_cartcomp.py), so this copy
+      !! of trc_hgp's `comp` cannot drift.
       !!
       !$acc routine seq
       integer, intent(in)  :: l, ic
@@ -221,24 +208,17 @@ contains
       if (skel .and. launch%nosym) error stop "terco: a skeleton Fock build needs an invariant density (not nosym)"
 
       thresh = launch%thresh
-      ! Order the pairs inside each bin by how much they matter, once, so
-      ! that neighbouring threads of a warp agree about screening. The
-      ! device copy has to be refreshed with the new order.
+      ! Order the pairs inside each bin by how much they matter, so neighbouring threads of a
+      ! warp agree about screening. The device copy is refreshed with the new order.
       !
-      ! OFF by default, on measurement. Ordering the pairs inside a bin by
-      ! how much they matter should make a warp's threads agree about
-      ! screening, and on the 28-atom cage it does: 3.7% off the cc-pVDZ
-      ! Fock time. On the 123-atom slice the same change COSTS 2.8%, with
-      ! either key -- the product with the density block, or the Schwarz
-      ! bound alone. The natural order follows the shell index, which
-      ! carries spatial locality into the density and Fock accesses, and on
-      ! a large system losing that costs more than the divergence saves.
-      ! Set TRC_BIN_SORT=1 to turn it on; TRC_BIN_SORT_Q=1 keys on the
-      ! bound alone.
+      ! OFF by default, on measurement: on the 28-atom cage it saves 3.7% of the cc-pVDZ Fock
+      ! time, but on the 123-atom slice it costs 2.8% with either key (density-weighted or
+      ! Schwarz alone). The natural order follows the shell index, which keeps spatial locality
+      ! in the density and Fock accesses. TRC_BIN_SORT=1 turns it on; TRC_BIN_SORT_Q=1 keys on
+      ! the bound alone.
       !
-      ! On bins closed under a point group the order changes only inside each
-      ! range of equal orbit size (bins_sort_by_weight), which keeps the
-      ! representatives first and every weight contiguous.
+      ! In bins closed under a point group the order changes only within each range of equal
+      ! orbit size (bins_sort_by_weight), keeping representatives first and weights contiguous.
       if (.not. b%sorted .and. bin_sort_on()) then
          if (orbits) then
             call bins_sort_by_weight(b, pairs%nbas, dsh, quartets%orb)
@@ -314,17 +294,13 @@ contains
       ! and not to `exit data`, which is a stale mapping and an illegal
       ! address rather than a wrong number.
       call plan%sort_by_class(CLASS_RADIX, by_mask=.true.)
-      ! The kernels read the segment's orbit weight themselves, so one launch
-      ! covers every weight of a (class, mask) run. A plan with no weights --
-      ! every non-skeleton build -- is handed an array of ones instead of a
-      ! branch in the kernels' per-segment prologue: one nseg-long copy per
-      ! Fock build against the ~8 memsets, 4 H2D copies and 3 stream syncs
-      ! nvfortran spends on each offload region it no longer launches.
+      ! The kernels read the segment's orbit weight, so one launch covers every weight of a
+      ! (class, mask) run. A plan with no weights (every non-skeleton build) is handed an array of
+      ! ones, instead of a branch in the kernel prologue: one nseg-long copy per Fock build
+      ! replaces the memsets, H2D copies and syncs nvfortran spends per offload region.
       !
-      ! AFTER the sort: sort_by_class folds nint(2*sW) into its key whenever
-      ! sW is allocated, and a plan that never carried weights has to keep
-      ! the segment order -- and so the accumulation order into jmat -- that
-      ! it has today.
+      ! AFTER the sort: sort_by_class folds nint(2*sW) into its key when sW is allocated, so a
+      ! plan without weights keeps its segment order and jmat accumulation order.
       if (.not. allocated(plan%sW)) then
          allocate (plan%sW(nseg))
          plan%sW = 1.0_dp
@@ -415,36 +391,18 @@ contains
       do while (c0 <= nseg)
          key = plan%class_key(c0, CLASS_RADIX)
          mask = plan%sM(c0)
-         ! ONE LAUNCH PER (class, mask). A skeleton plan's segments carry a
-         ! weight (an orbit size, halved on a diagonal bin pair) and the run
-         ! used to break wherever it changed, because the weight was folded
-         ! into jfac/kfac as a launch scalar. The kernels read plan%sW per
-         ! segment instead, so the weight no longer splits anything. Measured
-         ! per steady-state Fock build, cc-pVDZ, --econv 1e-10, V100 cc70:
-         ! benzene 85 -> 33 launches, naphthalene 88 -> 36, pentacene 90 -> 36,
-         ! SF6 218 -> 72, each landing on the number of distinct (class, mask)
-         ! groups. Both halves of the loss S15 measured -- kernels too small
-         ! to fill the card, and nvfortran's fixed ~8 memsets / 4 H2D copies /
-         ! 3 syncs per offload region -- scale with that count, so ERI time
-         ! per build fell benzene 8.50 -> 4.50 ms, naphthalene 15.70 -> 11.79,
-         ! pentacene 71.48 -> 66.61, SF6 14.89 -> 7.29.
+         ! ONE LAUNCH PER (class, mask). Skeleton-plan segments carry a weight (orbit size,
+         ! halved on a diagonal bin pair). It used to be folded into jfac/kfac, which split the
+         ! run wherever the weight changed. The kernels now read plan%sW per segment, so the
+         ! weight splits nothing. Steady-state Fock build, cc-pVDZ, V100: benzene 85 -> 33
+         ! launches, pentacene 90 -> 36, SF6 218 -> 72; ERI time per build benzene 8.50 -> 4.50
+         ! ms, pentacene 71.48 -> 66.61 ms, SF6 14.89 -> 7.29 ms.
          !
-         ! jfac and kfac stay SCALARS and stay unweighted: the kernels screen
-         ! on jfac /= 0 and kfac == 0 to choose the J-only, K-only and
-         ! combined digestions, and that separation is what keeps a J-only or
-         ! K-only launch correct. The weight rides on the integral (`wq`).
-         !
-         ! Moving it there is exact -- the weight and the quartet degeneracy
-         ! are both powers of two, and the skeleton energies of the serial
-         ! host build are bit-identical with the weight on `wq` and the run
-         ! still split. Merging the runs is what moves the last bits: the
-         ! chunked Rys and warp-role kernels map threads to work items in
-         ! blocks whose boundaries depend on the launch's own extent, so a
-         ! fused launch adds into G in a different order. On the serial host
-         ! build that moves benzene's converged energy by 9.3e-12 Eh against
-         ! a 1e-10 gate, with the iteration count unchanged (water 2.8e-14,
-         ! B2H6 6.5e-13). The symmetry-off plan never had a weight to fuse on
-         ! and stays bit-identical.
+         ! jfac and kfac stay unweighted scalars: the kernels choose the J-only, K-only and
+         ! combined digestions from jfac /= 0 and kfac == 0. The weight rides on the integral
+         ! (`wq`). Powers of two keep this exact, but merging runs changes the summation order
+         ! (benzene energy moves 9.3e-12 Eh against a 1e-10 gate). The symmetry-off plan has no
+         ! weight to fuse and is bit-identical.
          c1 = c0
          do while (c1 < nseg)
             if (plan%class_key(c1 + 1, CLASS_RADIX) /= key) exit
@@ -657,19 +615,12 @@ contains
    subroutine count_kept(nseg, nwork, sNB, sOA, sOB, sD, sOff, &
                          npair, sp_i, sp_j, sp_q, thresh, jfac, kfac, dsh, nbas, nkept)
       !!
-      !! Count the quartets that survive screening, using the same index
-      !! arithmetic and the same two tests as the kernel.  Diagnostic only: it
-      !! exists so the effect of density screening is a measured number rather
-      !! than an inference from wall-clock.
-      !!
-      !! A REDUCTION WITHOUT A REDUCTION CLAUSE. `do concurrent` gained
-      !! `reduce()` in Fortran 2023, but gfortran does not take it, and this used
-      !! to be the one OpenACC compute construct in terco (a `parallel loop
-      !! reduction`). Instead each thread counts one chunk of KEPT_CHUNK work
-      !! items into its own slot and the host adds the slots up: the same count,
-      !! exactly, since it is an integer. 4096 items a thread keeps the partial
-      !! array to 3.9 MB (488k int64 slots) at 2e9 work items and the launch at half a million
-      !! threads, plenty to fill the GPU.
+      !! Count the quartets that survive screening, with the same index arithmetic and tests as
+      !! the kernel. Diagnostic only: it turns the effect of density screening into a measured
+      !! number. It avoids a reduction clause (gfortran lacks `reduce()`, and this was the one
+      !! OpenACC compute construct in terco): each thread counts a chunk of KEPT_CHUNK items into
+      !! its own int64 slot and the host sums them. At 2e9 work items and 4096 items per thread,
+      !! the partial array is 3.9 MB.
       !!
       integer,  intent(in) :: nseg, npair, nbas
       integer(int64), intent(in) :: nwork
@@ -786,19 +737,11 @@ contains
       integer(int64) :: gt, nr, i
       integer :: lo, hi, mid, seg, t
 
-      ! `local()` is NOT optional here, and the reason is worth stating.
-      !
-      ! `do concurrent` privatises a scalar assigned before it is read, so
-      ! this loop is correct without it. But the OpenMP port converts the
-      ! construct to `!$omp parallel do`, where the default is SHARED -- and
-      ! then `lo`, `hi`, `mid`, `seg` and `t` are one set of variables torn
-      ! between every thread. That is a race, and it showed up as this
-      ! routine disagreeing with the folded digestion on a symmetric density
-      ! after conversion, which is exactly the failure `check_nosym` exists
-      ! to catch.
-      !
-      ! `tools/dc_locality_lint.py` now refuses a `do concurrent` that
-      ! assigns a scalar it has not named.
+      ! `local()` is NOT optional here. `do concurrent` privatises a scalar assigned before it is
+      ! read, but the OpenMP port turns the loop into `!$omp parallel do`, whose default is SHARED:
+      ! lo, hi, mid, seg and t would be shared across threads. This showed up as a disagreement
+      ! with the folded digestion on a symmetric density, which check_nosym exists to catch.
+      ! tools/dc_locality_lint.py refuses a `do concurrent` that assigns an unnamed scalar.
       nr = 0
       if (nwork >= rank + 1) nr = (nwork - rank - 1)/nranks + 1
       do concurrent(i=1:nr) local(gt, lo, hi, mid, seg, t)
@@ -827,27 +770,17 @@ contains
                                 pp_off, pp_n, pp_p, pp_r, pp_ra, pp_rb, pp_c, &
                                 ndens, dmat, jmat, kmat)
       !!
-      !! General-density item routine: no assumption that D is symmetric.
+      !! General-density item routine: no assumption that D is symmetric. The folded digestion
+      !! uses D_mn = D_nm and the caller symmetrises the result, which is wrong for the
+      !! coupled-perturbed Hessian's response density: J survives, but K loses its antisymmetric
+      !! part.
       !!
-      !! The folded six-atomic digestion collapses the eight permutations using
-      !! D_mn = D_nm and the caller then symmetrises the result. For the coupled-
-      !! perturbed Hessian's response density both steps are wrong: J survives,
-      !! being contracted against an index pair the integral is symmetric in, but
-      !! K loses its antisymmetric part.
-      !!
-      !! This is the ENUMERATED digestion, which was always general -- it reads
-      !! D_mn and D_nm as distinct and writes J and K into separate matrices. It
-      !! lives in the source behind the TRC_FOCK6 `#else` and stopped being
-      !! compiled when folding became the default; this is that branch, forced,
-      !! as its own routine.
-      !!
-      !! Any number of densities: scatter_nosym digests each quartet into every
-      !! one (eri%fock_nosym_many, the reference for non-symmetric densities).
-      !! Each density is an independent operand and accumulator, so the batch is
-      !! the same operator as ndens separate calls.
-      !!
-      !! Slower than the folded path by about what folding bought. The Hessian is
-      !! built once per makeEFP; the SCF Fock a hundred times.
+      !! This is the enumerated digestion, general in D_mn and D_nm, writing J and K separately.
+      !! It was the TRC_FOCK6 `#else` branch until folding became the default; this is that
+      !! branch, forced, as its own routine. Any number of densities: scatter_nosym digests each
+      !! quartet into every one (the reference for non-symmetric densities), each an independent
+      !! operand and accumulator. Slower than the folded path by about what folding saves; the Hessian is built once
+      !! per makeEFP, the SCF Fock a hundred times.
       !!
       !$acc routine seq
       integer,  intent(in)    :: t, nA, nB, offA, offB, npair, nbas, npp, nao
@@ -919,22 +852,13 @@ contains
       if (kfac /= 0.0_dp) dscr = max(dscr, dsh(si, sk), dsh(si, sl), dsh(sj, sk), dsh(sj, sl))
       if (qcut*dscr <= thresh) return
 
-      !
-      ! NO canonical swap between bra and ket.
-      !
-      ! An earlier version enforced pair_ab >= pair_cd by swapping the two
-      ! pairs per thread.  That silently destroyed the property the bins exist
-      ! to provide: bin A and bin B have different (l, K) types, so after a
-      ! per-thread swap some threads in a warp hold (A|B) and others (B|A),
-      ! with different loop bounds and different primitive counts.  Nsight
-      ! measured 21.3 of 32 threads active, against 30.1 before the binning.
-      !
-      ! The swap is not needed.  Symmetry only requires each unordered pair of
-      ! shell pairs once, and the bin loop already guarantees that: distinct
-      ! bins contribute every (A_i, B_j) exactly once, and the diagonal bin
-      ! walks its own triangle.  So "the two pairs differ" -- which is all the
-      ! digestion needs -- is a property of the bin pair, not of the shell
-      ! indices.
+      ! NO canonical swap between bra and ket. Swapping the two pairs per thread to enforce
+      ! pair_ab >= pair_cd destroyed the property the bins provide: bin A and bin B have
+      ! different (l, K) types, so threads in a warp would hold (A|B) and (B|A) with different
+      ! loop bounds (Nsight: 21.3 of 32 threads active, against 30.1 before binning).
+      ! Symmetry needs each unordered pair of shell pairs once, and the bin loop already
+      ! guarantees that: distinct bins contribute every (A_i, B_j) once, and the diagonal bin
+      ! walks its own triangle.
       !
       pij = si*(si - 1)/2 + sj
       pkl = sk*(sk - 1)/2 + sl

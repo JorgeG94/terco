@@ -132,27 +132,20 @@ module trc_scf_settings
       !! TRC_DECON_SHELL_COST and TRC_DECON_SCREEN_WHOLE override it; with
       !! more than one rank, rank 0's environment decides.
       logical :: incremental = .true.
-      !! Rebuild the two-electron matrix from the DENSITY DIFFERENCE, accumulating
-      !! onto the last one. G is linear in D, so this is exact but for the
-      !! screening, and the screening is the point: the difference shrinks as the
-      !! SCF converges while D does not. trc_scf_incremental decides which builds
-      !! are increments and carries the error argument; in short, the first build
-      !! is full, every later one is an increment, and convergence is declared only
-      !! on a full build, so the reported energy and density are a full build's.
-      !! The exchange-correlation potential and the continuum are rebuilt in full
-      !! from the density every iteration either way. Off for SAD's free atoms and
-      !! under `df` (a full build every iteration, nothing to screen);
-      !! TRC_INCREMENTAL=0 or 1 overrides it without a rebuild.
+      !! Rebuild the two-electron matrix from the DENSITY DIFFERENCE, accumulated onto the last
+      !! one. G is linear in D, so this is exact apart from screening, and the difference shrinks
+      !! as the SCF converges. trc_scf_incremental decides which builds are increments: the first
+      !! is full, later ones are increments, and convergence is declared only on a full build.
+      !! XC and the continuum are rebuilt in full every iteration. Off for SAD's free atoms and
+      !! under `df`; TRC_INCREMENTAL=0 or 1 overrides it without a rebuild.
       !!
-      !! Measured (V100, RHF cc-pVTZ, `eri_thresh` 3.16e-11, `conv_energy` 1e-8),
-      !! full builds / these defaults: gly10 14 / 14 iterations, 69.9 / 45.4 s;
-      !! gly20 14 / 14, 216.6 / 139.9 s; water20 12 / 12, 22.3 / 13.6 s; final
-      !! energies within 2e-12 Eh. The defaults before this schedule (screen 1e-4
-      !! tighter, from |FDS - SDF| < 1e-2, a full build every 20) took 69.8 s on
-      !! gly10: the first increment came at iteration 9 and cost more than a full
-      !! build. `incr_reset` and the three below are that schedule's knobs, each
-      !! with an environment hook (TRC_INCR_RESET, TRC_INCR_THRESH_SCALE,
-      !! TRC_INCR_EARLY_SCALE, TRC_INCR_EARLY_UNTIL, TRC_INCR_START).
+      !! Measured (V100, RHF cc-pVTZ, eri_thresh 3.16e-11, conv_energy 1e-8), full builds /
+      !! iterations with these defaults: gly10 14/14 (69.9 -> 45.4 s), gly20 14/14
+      !! (216.6 -> 139.9 s), water20 12/12 (22.3 -> 13.6 s), energies within 2e-12 Eh. The earlier
+      !! schedule took 69.8 s on gly10 because its first increment came at iteration 9 and cost
+      !! more than a full build. `incr_reset` and the three knobs below belong to this schedule,
+      !! with environment hooks TRC_INCR_RESET, TRC_INCR_THRESH_SCALE, TRC_INCR_EARLY_SCALE,
+      !! TRC_INCR_EARLY_UNTIL and TRC_INCR_START.
       real(dp) :: incr_predict = 1.0_dp
       !! The build after one whose commutator, times its ratio to the one
       !! before, falls below `incr_predict * conv_diis` is full: the
@@ -232,38 +225,24 @@ module trc_scf_settings
       !! backend's own default (1e-2, metalquicha's `DEFAULT_SOSCF_START`,
       !! the same scale as `ACCEL_SWITCH` there).
       logical :: gdm = .false.
-      !! Geometric direct minimisation (Van Voorhis and Head-Gordon, Mol. Phys.
-      !! 100, 1713 (2002)) as a step mode of the SCF loop (`trc_scf_gdm_step`):
-      !! once the commutator is below `gdm_start`, and from then on, each
-      !! iteration rotates the orbitals along a quasi-Newton (L-BFGS) direction
-      !! in the occupied-virtual space instead of extrapolating and
-      !! diagonalising, and a step is kept only if the energy went down. For
-      !! the cases where every DIIS variant hovers on a shoulder. DIIS, ADIIS,
-      !! damping and the level shift are off while it runs. MOM is not
-      !! dropped at the handover: if it has latched, the handover
-      !! diagonalisation occupies by maximum overlap. A state MOM holds off the
-      !! aufbau occupation is a saddle point, which a minimiser leaves for the
-      !! ground state (measured), so then GDM DECLINES and the run continues as
-      !! `mom` (`trc_scf_result_t%gdm_declined`); if MOM merely latched on the
-      !! aufbau occupation GDM goes on. A GDM run that ends on a non-aufbau
-      !! state warns (`gdm_off_aufbau`). Refused together
-      !! with `frac_occ` and `soscf` (`resolve`). Everything else (DFT, PCM,
-      !! `df`, incremental Fock builds, unrestricted, several ranks) works as
-      !! with DIIS: the step never builds a Fock matrix itself.
+      !! Geometric direct minimisation (Van Voorhis and Head-Gordon, Mol. Phys. 100, 1713 (2002))
+      !! as a step mode of the SCF loop (`trc_scf_gdm_step`). Once the commutator is below
+      !! `gdm_start`, each iteration rotates the orbitals along an L-BFGS direction in the
+      !! occupied-virtual space and keeps a step only if the energy falls. It is for cases where
+      !! every DIIS variant hovers on a shoulder. DIIS, ADIIS, damping and the level shift are
+      !! off while it runs. MOM is respected: a non-aufbau state is a saddle point, so GDM declines
+      !! and the run continues as `mom` (`trc_scf_result_t%gdm_declined`). A GDM run that ends on
+      !! a non-aufbau state warns (`gdm_off_aufbau`). Refused with `frac_occ` and `soscf`.
+      !! Everything else works as with DIIS.
       real(dp) :: gdm_start = 0.0_dp
-      !! The commutator norm below which DIIS hands over to GDM; 0 means
-      !! `DEFAULT_GDM_START`. The handover iteration diagonalises plainly
-      !! (undamped, unshifted, unextrapolated) so the density leaving it is
-      !! exactly that of `cmo`; GDM steps run from the next iteration and never
-      !! hand back. `huge(1.0_dp)` is GDM from iteration 2 (after the damped
-      !! start of an open shell). CAUTION: GDM only rotates, so it keeps the
-      !! occupation pattern of the handover diagonalisation and cannot see
-      !! negative curvature. Started far from convergence (a large value, a
-      !! poor guess) it can converge to a higher stationary state and report
-      !! converged: water/6-31G* B3LYP from a core guess ended 0.82 Eh above
-      !! the DIIS energy. The default hands over only once DIIS has settled the
-      !! occupation; a run that ends non-aufbau logs a warning suggesting a
-      !! smaller value.
+      !! Commutator norm below which DIIS hands over to GDM; 0 means `DEFAULT_GDM_START`. The
+      !! handover iteration diagonalises plainly (undamped, unshifted, unextrapolated), so the
+      !! density leaving it is that of `cmo`. GDM steps run from the next iteration and never
+      !! hand back. `huge(1.0_dp)` means GDM from iteration 2. CAUTION: GDM only rotates, so it
+      !! keeps the handover's occupation and cannot see negative curvature. Started far from
+      !! convergence it can converge to a higher stationary state (water/6-31G* B3LYP from a
+      !! core guess ended 0.82 Eh above the DIIS energy). The default hands over only once DIIS
+      !! has settled the occupation.
       real(dp) :: gdm_max_rotation = 0.0_dp
       !! Largest element of the orbital rotation (kappa) of one GDM step, radians; 0 means
       !! `DEFAULT_GDM_MAX_ROTATION`. A step that overshoots is rejected and
@@ -283,49 +262,28 @@ module trc_scf_settings
       !! its answer and a damped Roothaan step alone throws it 300 hartree
       !! away; raising the virtuals keeps the occupied space from collapsing.
       real(dp) :: level_shift_until = 0.0_dp
-      !! Keep `level_shift` on through DIIS/ADIIS until the commutator norm
-      !! falls below this; 0 (the default) drops it the iteration DIIS starts.
-      !! An iteration whose commutator is below `conv_diis` is never shifted,
-      !! with or without this option, so converged eigenvalues are unshifted.
-      !! The shift goes onto the extrapolated Fock matrix, so the
-      !! DIIS history and the commutator stay unshifted. For small-gap open
-      !! shells, where CDIIS swaps occupied and virtual orbitals every few
-      !! iterations and stalls with |FDS - SDF| near 1e-1.
-      !! A stall guard stops it from trapping a run that would converge
-      !! without it. The shift only damps the step, so with the threshold
-      !! below the commutator a shifted DIIS can sit above it indefinitely
-      !! (O3+ UHF/6-31G* converges in 36 iterations by default (SAD guess; 35
-      !! from SADQ), and not in 100 with a threshold of 1e-3, the commutator
-      !! parked at 2e-3 to 4e-3). So
-      !! the shift this option keeps on is dropped for the rest of the run,
-      !! and the SCF says so once, when the best commutator of the last
-      !! `SHIFT_STALL_WINDOW` (10) iterations shifted through this option is
-      !! not below `SHIFT_STALL_FACTOR` (0.5) times the best before them
-      !! (`scf_shift_guard_t` in trc_scf_driver). Both read only the broadcast
-      !! commutator and the iteration counts, so every rank drops it together.
-      !! The shift of the damped start is not watched.
+      !! Keep `level_shift` on through DIIS/ADIIS until the commutator norm falls below this;
+      !! 0 (the default) drops it when DIIS starts. An iteration with commutator below
+      !! `conv_diis` is never shifted, so converged eigenvalues are unshifted. The shift is
+      !! added to the extrapolated Fock matrix only, so the DIIS history and the commutator
+      !! stay unshifted. This helps small-gap open shells, where CDIIS swaps occupied and
+      !! virtual orbitals and stalls near |FDS - SDF| ~ 1e-1. A shift can also trap a run that
+      !! would converge without it (O3+ UHF/6-31G* converges in 36 iterations by default, but
+      !! not in 100 with a threshold of 1e-3). A stall guard therefore drops the shift for the
+      !! rest of the run if the best commutator of the last `SHIFT_STALL_WINDOW` (10) shifted
+      !! iterations is not below `SHIFT_STALL_FACTOR` (0.5) times the best before them
+      !! (`scf_shift_guard_t`, trc_scf_driver). It reads only broadcast values, so all ranks
+      !! drop it together. The damped start is not watched.
       logical :: mom = .false.
-      !! Maximum overlap method (Gilbert, Besley & Gill, JPCA 112, 13164)
-      !! while DIIS is on: occupy the orbitals that overlap most with the
-      !! previous density, p_j = c_j^T S D S c_j (the sum of squared overlaps
-      !! with the previous occupied space, `scf_driver_mom_weights`), instead
-      !! of the lowest ones. Stops aufbau flipping the occupation of
-      !! near-degenerate frontier orbitals between iterations. MOM starts, and
-      !! then stays on, at the first iteration with DIIS on AND either
-      !! `mom_follow_guess` (below) or a commutator norm below 0.1 (`MOM_START`
-      !! in trc_scf_driver). Before that it is aufbau: DIIS is on from
-      !! iteration 1 of a restricted run, and following a poor core guess
-      !! there converged water to a determinant 8 Eh up. The SAD, SADQ, SAP,
-      !! MINAO, GWH and core guesses are all built by terco and so wait for
-      !! that gate. The occupied orbitals stay in columns 1:nocc of `cmo`
-      !! (energy order within each block), so `eps` need not ascend across the
-      !! occupied/virtual boundary; the HOMO-LUMO gap check is skipped then.
-      !! Open shells, `--pcm`, `--df` and several ranks all combine with it:
-      !! it only reorders the columns of the eigenvectors of rank 0 (the number of
-      !! columns moved is broadcast with the other control values), and the
-      !! density that follows goes through the same Fock build as before.
-      !! With `--soscf`, MOM runs only until SOSCF takes over (see
-      !! `trc_scf_soscf_run`).
+      !! Maximum overlap method (Gilbert, Besley and Gill, JPCA 112, 13164) while DIIS is on:
+      !! occupy the orbitals with the largest overlap with the previous density,
+      !! p_j = c_j^T S D S c_j, instead of the lowest ones. This stops aufbau from flipping
+      !! near-degenerate frontier orbitals between iterations. MOM latches on at the first
+      !! DIIS iteration AND either `mom_follow_guess` or a commutator below 0.1 (MOM_START in
+      !! trc_scf_driver). Before that it is aufbau: following a poor core guess from iteration
+      !! 1 converged water to a determinant 8 Eh up. The occupied orbitals stay in columns
+      !! 1:nocc of `cmo`, so `eps` need not ascend across the occupied/virtual boundary.
+      !! With `--soscf`, MOM runs only until SOSCF takes over.
       logical :: mom_follow_guess = .false.
       !! The starting density is one the CALLER chose, so `mom` follows its
       !! occupation from the first DIIS iteration even when it is not aufbau:

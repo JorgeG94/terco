@@ -1,34 +1,31 @@
 module trc_uccsd_triples
    !!
-   !! The perturbative triples (T) of open-shell (UHF reference) RI-CCSD(T): the entry point, and the HOST REFERENCE.
+   !! Perturbative triples (T) of open-shell (UHF reference) RI-CCSD(T): the entry point and the HOST REFERENCE.
    !!
-   !! The reference is pyscf's cc/uccsd_t_slow.py (Apache-2.0, Qiming Sun) written out in loops, kept on purpose in its
-   !! source's form (every index free, full six-index arrays) so that it shares nothing with the device routine of
-   !! trc_uccsd_triples_dev, which it checks. Four spin cases (lower case alpha, upper case beta):
+   !! The reference is pyscf's cc/uccsd_t_slow.py (Apache-2.0, Qiming Sun), written as explicit loops with
+   !! full six-index arrays so it shares nothing with the device routine trc_uccsd_triples_dev, which it checks.
+   !! Spin cases (lower case alpha, upper case beta):
    !!
-   !!   aaa  W(ijk,abc) = sum_e t2aa(i,j,a,e) (kc|eb) - sum_m t2aa(m,k,b,c) (ia|jm),   V = (jb|kc) t1a(i,a)
-   !!        E += sum P6(W + V) r6(W) / D3                  (P6: the six simultaneous permutations, r6: the signed
-   !!                                                        occupied ones; pyscf's p6 and r6)
-   !!   bbb  W = sum_e t2bb(i,j,a,e) (kc|eb) - sum_m t2bb(i,m,a,b) (kc|jm),  V = (jb|kc) t1b(i,a), the same sum
-   !!   baa  (pyscf's name: I beta, j < k alpha; here aab) W(I,j,k,A,b,c) =
-   !!          2 t2ab(j,I,e,A) (kc|eb) + 2 t2ab(j,I,b,E) (kc|EA) + t2aa(j,k,b,e) (IA|ec)
-   !!        - 2 t2ab(m,I,b,A) (kc|jm) - 2 t2ab(j,M,b,A) (kc|IM) - t2aa(j,m,b,c) (IA|km)     (e, E, m, M summed)
-   !!        V = (jb|kc) t1b(I,A) + 2 (kc|IA) t1a(j,b);   R = (1 + P_jk,bc)(1 - P_jk) W;   E += sum (W + V) R / D3
-   !!   bba  (here abb) the same with the spins exchanged (pyscf's bba block, t2ab read transposed)
+   !!   aaa  W(ijk,abc) = sum_e t2aa(i,j,a,e) (kc|eb) - sum_m t2aa(m,k,b,c) (ia|jm), V = (jb|kc) t1a(i,a)
+   !!        E += sum P6(W + V) r6(W) / D3   (pyscf's p6 and r6)
+   !!   bbb  as aaa with the beta amplitudes
+   !!   baa  (aab in the code) W(I,j,k,A,b,c) = 2 t2ab(j,I,e,A)(kc|eb) + 2 t2ab(j,I,b,E)(kc|EA) + t2aa(j,k,b,e)(IA|ec)
+   !!        - 2 t2ab(m,I,b,A)(kc|jm) - 2 t2ab(j,M,b,A)(kc|IM) - t2aa(j,m,b,c)(IA|km);
+   !!        V = (jb|kc) t1b(I,A) + 2 (kc|IA) t1a(j,b); R = (1 + P_jk,bc)(1 - P_jk) W; E += sum (W + V) R / D3
+   !!   abb  the same with the spins exchanged
    !!   E(T) = (E_aaa + E_bbb + E_aab + E_abb) / 4
    !!
-   !! The f_ov terms of V are left out: CANONICAL UHF orbitals (f_ov = 0) are assumed, as everywhere in
-   !! trc_uccsd_inter. The integrals are the fitted ones of `ints`: the dense blocks it holds, and the blocks with
-   !! three virtual indices built here, for the call, from the factors ((ia|bc) = sum_P b_ov(i,a;P) b_vv(b,c;P)).
+   !! The f_ov terms of V are dropped: canonical UHF orbitals (f_ov = 0) are assumed, as in trc_uccsd_inter.
+   !! Integrals are the fitted ones of `ints`. Three-virtual blocks are built here from the factors,
+   !! (ia|bc) = sum_P b_ov(i,a;P) b_vv(b,c;P).
    !!
-   !! COST AND SIZE: o^3 v^4 loops and two o^3 v^3 arrays per case on the host, plus the o v^3 blocks. Small systems
-   !! only: a case whose six-index array passes 2^31-1 elements is refused, and so is one whose arrays the host cannot
-   !! allocate (a status, not an abort). It reads the HOST copies of `ints` and `amps` (current after `ints%build`;
-   !! after `amps%pull` if the amplitudes were changed on the device).
+   !! Cost: o^3 v^4 loops and two o^3 v^3 arrays per case on the host. Small systems only: a case whose
+   !! six-index array passes 2^31-1 elements, or that the host cannot allocate, is refused by status. It reads
+   !! the HOST copies of `ints` and `amps`, current after `ints%build` (and `amps%pull` after device changes).
    !!
-   !! DISPATCH. `uccsd_triples_run` runs the GEMM routine of trc_uccsd_triples_dev (`opts%use_device`, the default in
-   !! EVERY build: its kernels are `do concurrent` and its contractions GEMMs, so a host build runs it on the CPU) or
-   !! this reference, and fills the per-case energies either way.
+   !! Dispatch: uccsd_triples_run runs either the GEMM routine of trc_uccsd_triples_dev (`opts%use_device`, the
+   !! default in every build, so a host build runs it on the CPU) or this reference, and fills the per-case
+   !! energies.
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger

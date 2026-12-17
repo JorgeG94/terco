@@ -1,28 +1,17 @@
 module trc_scf_fock
+   !! The Fock build, one iteration's worth: the two-electron part (scf_fock_build_g, full or as an
+   !! increment, restricted or unrestricted, through `g_of_density`), the exchange-correlation potential
+   !! (scf_fock_build_vxc), the polarisable continuum operator (scf_fock_build_pcm), the energy at the
+   !! current density (scf_fock_energy), assembly of H + G (+ V_xc, + continuum) into the Fock matrix
+   !! (scf_fock_assemble), the orthogonalised commutator FDS - SDF (scf_fock_commutator_error), and the
+   !! Cartesian <-> spherical folds (scf_fock_to_cart / scf_fock_to_sph). See trc_scf_driver's header for
+   !! the physics.
    !!
-   !! The Fock build, one iteration's worth: the two-electron part
-   !! (scf_fock_build_g: in full or as an increment, restricted or unrestricted,
-   !! through the one `g_of_density`), the exchange-correlation potential (scf_fock_build_vxc), the
-   !! polarisable continuum's operator (scf_fock_build_pcm), the energy at the current
-   !! density (scf_fock_energy), assembling H + G (+ V_xc, + the continuum) into
-   !! the Fock matrix (scf_fock_assemble), the orthogonalised commutator FDS -
-   !! SDF (scf_fock_commutator_error), and the Cartesian <-> spherical folds every one
-   !! of them crosses through (scf_fock_to_cart/scf_fock_to_sph). See trc_scf_driver's own
-   !! header for what each piece means physically; this module is just where
-   !! the arithmetic now lives.
-   !!
-   !! THE CALLER PASSES OBJECTS, THE KERNELS SEE ARRAYS. Each public routine
-   !! takes the run's basis, context (`scf_ctx_t`), settings (`scf_settings_t`)
-   !! and per-iteration state (`scf_state_t`) and picks out what it needs, so
-   !! the SCF loop reads as one line per step. What the run borrows rather
-   !! than builds -- the linear-algebra handles, the ERI engine and pair list,
-   !! the DFT grids, the density fit -- comes as its own argument. A `do concurrent` body must never
-   !! name a derived-type component, though: under `-gpu=mem:separate` that is
-   !! what breaks. So `scf_fock_build_g` and `scf_fock_assemble`, the two with loops of their
-   !! own, hand the arrays to a private explicit-shape worker (`*_arrays`), whose
-   !! sizes come from the arrays themselves (1 x 1 where the run has no use for
-   !! one, matching trc_scf_state%alloc).
-   !!
+   !! The caller passes objects (basis, `scf_ctx_t`, `scf_settings_t`, `scf_state_t`), and the kernels
+   !! see arrays. Things the run borrows (linear-algebra handles, the ERI engine and pair list, DFT grids,
+   !! the density fit) are separate arguments. A `do concurrent` body must never name a derived-type
+   !! component under -gpu=mem:separate, so scf_fock_build_g and scf_fock_assemble hand their arrays to
+   !! private explicit-shape workers (`*_arrays`). Sizes come from the arrays (1 x 1 where unused).
    use pic_types, only: dp
    use pic_timer, only: timer_type
    use pic_mpi_lib, only: comm_t
@@ -323,25 +312,12 @@ contains
       type(timer_type) :: tm_vv10
       integer :: s
       !
-      ! NVTX_RANGES. Both the semilocal call and VV10's are bracketed here,
-      ! at the one call site that has both the functional's `nlc` flag and
-      ! `lp`. This file does not own a `step_table_t` -- `trc_scf_state`'s
-      ! `xcst` does -- so these ranges are drawn with `pic_profiler`
-      ! directly, the same two calls `step_table_t%step_on`/`step_off` make
-      ! internally.
+      ! NVTX ranges for the semilocal and VV10 calls are drawn here, the one site that has both the
+      ! functional's `nlc` flag and `lp`. The ranges use pic_profiler directly, like step_table_t does.
       !
-      ! Both branches call `lp%sync()` before their own `profiler_stop`:
-      ! without it, an async device launch left over from `trc_xc_rks`/
-      ! `trc_xc_uks` could still be running when the "dft: xc" NVTX range
-      ! closes, so a profiler would show it finishing inside "dft: vv10"
-      ! instead -- the xc row undercounting, the vv10 row overcounting. The
-      ! sync measured free here: `trc_xc_rks`/`trc_xc_uks` already force a
-      ! device-to-host transfer of `exc`/`nelec` (`xc_drive`'s own `!$acc
-      ! update self(eg, ng)`/`update self(vxc)`) before returning, so the
-      ! device is already idle by the time `lp%sync()` runs. VV10's own
-      ! sync (`tm_vv10`, a plain wall time handed back through `t_vv10` for
-      ! `xcst` to accumulate, rather than a `step_table_t` tick) stays for
-      ! the same reason.
+      ! Each branch calls `lp%sync()` before its profiler_stop. Without it, a device launch left from
+      ! trc_xc_rks/trc_xc_uks could finish inside the "dft: vv10" range and skew both rows. The sync
+      ! costs nothing in practice: trc_xc_rks/uks already copy exc and nelec back to the host.
       !
       call profiler_start("dft: xc", nvtx_only=.true.)
       if (scf_config%nspin == 1) then

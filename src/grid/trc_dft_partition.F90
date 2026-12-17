@@ -3,35 +3,22 @@
 module trc_dft_partition
    !! Becke partition of space into atomic cells
    !!
-   !! A molecular integral is done as a sum of atom-centred quadratures, which
-   !! requires a partition of unity: a set of weights w_A(r) summing to 1 at
-   !! every point, each concentrated near its atom. Becke's construction
-   !! [JCP 88, 2547 (1988)] builds them from the confocal elliptical coordinate
-   !! of each atom pair,
-   !!
-   !!    mu_AB = (|r - R_A| - |r - R_B|) / R_AB
-   !!
-   !! smoothed by a cutoff s(mu) that runs from 1 to 0 as mu goes -1 to 1. The
-   !! unnormalised cell function is the product over partners,
+   !! A molecular integral is a sum of atom-centred quadratures, which needs a partition
+   !! of unity: weights w_A(r) summing to 1 at every point, each concentrated near its
+   !! atom. Becke's construction [JCP 88, 2547 (1988)] uses the confocal coordinate
+   !! mu_AB = (|r - R_A| - |r - R_B|) / R_AB, smoothed by a cutoff s(nu), and
    !!
    !!    P_A(r) = prod_{B /= A} s(nu_AB),   w_A = P_A / sum_C P_C
    !!
-   !! Two cutoffs are offered. Becke's is three iterations of p(x) = x(3-x^2)/2,
-   !! which is smooth everywhere and non-zero everywhere -- so every atom
-   !! contributes at every point, and the cost is unavoidably natoms^2 per
-   !! point. Stratmann's [CPL 257, 213 (1996)] is a degree-5 polynomial that
-   !! reaches exactly +-1 at |mu| >= a, so distant pairs contribute exactly 0 or
-   !! 1 and can be skipped. That is what makes large systems affordable.
+   !! Becke's cutoff (three iterations of p(x) = x(3-x^2)/2) is non-zero everywhere, so
+   !! every pair contributes and the cost is natoms^2 per point. Stratmann's cutoff
+   !! [CPL 257, 213 (1996)] is exactly 0 or 1 beyond |mu| >= a, so distant pairs can be
+   !! skipped, which makes large systems affordable.
    !!
-   !! `nu` is `mu` after an adjustment for the two atoms having different sizes,
-   !! so that the cell boundary sits between them rather than halfway. Becke's
-   !! appendix gives the shift in terms of the radius ratio chi:
-   !!
-   !!    u = (chi - 1)/(chi + 1),   a = u/(u^2 - 1),  clamped to |a| <= 1/2
-   !!
-   !! which reduces to a = (1/chi - chi)/4. Treutler's variant uses the square
-   !! roots of the radii instead. Both are available; the choice changes the
-   !! weights slightly and must match whatever a reference is being compared to.
+   !! `nu` is `mu` shifted for the size difference of the two atoms, so the cell boundary
+   !! sits between them. Becke's shift is a = (1/chi - chi)/4 for the radius ratio chi,
+   !! clamped to |a| <= 1/2. Treutler's variant uses square roots of the radii. The choice
+   !! changes the weights slightly and must match the reference being compared to.
    use pic_types, only: dp, int64
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_dft_radial, only: dft_radial_bragg_radius
@@ -374,77 +361,27 @@ contains
    end subroutine partition_point
 
    subroutine dft_partition_becke_derivatives(points, atom_coords, atomic_numbers, owner, options, dweights, error)
-      !! dP_k/dR_A at fixed grid points, as (3, n_atoms, n_points)
+      !! dP_k/dR_A at fixed grid points, as (3, n_atoms, n_points).
       !!
-      !! The partition weight depends on every nuclear position, so moving any
-      !! atom changes the weight of every point -- including points owned by
-      !! other atoms. That is the whole content of the "grid response" term in
-      !! a DFT gradient, and omitting it leaves a gradient that looks entirely
-      !! reasonable and disagrees with finite differences at about 1e-4.
+      !! The partition weight depends on every nuclear position, so moving any atom changes
+      !! the weight of every point, including points owned by other atoms. That is the
+      !! "grid response" term of a DFT gradient; leaving it out gives a gradient that looks
+      !! reasonable and disagrees with finite differences at about 1e-4. The grid points are
+      !! held fixed here: their motion with the owning atom is added by the caller.
       !!
-      !! **The grid points are held fixed here.** Points move with the atom that
-      !! owns them, but that motion is a separate contribution which the caller
-      !! adds; mixing the two into one routine would make neither checkable.
+      !! The screening matches `dft_partition_becke_weights` (the energy's own), so the
+      !! active set is `partition_point`'s and an atom the energy drops contributes zero
+      !! here too. The derivative of the unscreened partition would not be the derivative
+      !! of the screened energy that ran.
       !!
-      !! SCREENED THE SAME WAY `dft_partition_becke_weights` IS. The energy this
-      !! feeds does not sum the UNSCREENED partition product over every
-      !! atom: `apply_partition` calls `dft_partition_becke_weights` at its
-      !! default `nu_max` (PARTITION_NU_MAX, or STRATMANN_A under that
-      !! scheme), which drops an atom from a point's active set once its
-      !! cutoff against that point is already below ~1e-9 relative, exactly
-      !! `dft_partition_becke_weights`'s own header. A gradient of the UNSCREENED
-      !! partition is not the exact derivative of the SCREENED energy that
-      !! actually ran -- a difference `partition_point`'s own screening
-      !! keeps below the energy's own truncation, so it never mattered for
-      !! the FD/pyscf numbers trc_xc_grad.F90's header reports on water-
-      !! and NH2-sized cases, but it is the difference between O(active^2)
-      !! and O(n_atoms^2) per point on anything larger, and this routine had
-      !! no screening at all before. The active-set build below (own atom,
-      !! then direct, then indirect cutoffs) is `partition_point`'s own,
-      !! unchanged, so the SAME atoms the energy keeps are the only ones
-      !! this derivative ever touches -- an atom the energy drops contributes
-      !! exactly zero here too, which is correct under the screening
-      !! approximation (the screened weight literally does not depend on
-      !! that atom's position), not an extra error on top of it.
+      !! Cost is O(active^2) per point with O(n_atoms) scratch. With cell_i = prod_{j /= i}
+      !! S(i,j), each factor S(i,j) depends only on R_i and R_j, so d(cell_i)/dR_a picks out
+      !! one factor. Prefix and suffix products give "all but one factor" without division,
+      !! so a factor that underflows to zero is never a 0/0.
       !!
-      !! O(active_atoms^2) PER POINT, O(n_atoms) scratch per point -- an
-      !! EARLIER version of this routine was unscreened O(n_atoms^3) (see
-      !! git history and check_dft_partition_deriv.F90's reference copy).
-      !!
-      !! cell_i = prod_{j /= i, j active} S(i,j), S(i,j) the fraction of the
-      !! (i,j) pair that goes to i (S(i,j) + S(j,i) = 1, from
-      !! `becke_cutoff`/`stratmann_cutoff` of the size-adjusted confocal
-      !! coordinate). Every factor S(i,j) depends on R_i and R_j ONLY -- so
-      !! d(cell_i)/dR_a for a /= i picks out exactly the ONE factor touching
-      !! a:
-      !!
-      !!     d(cell_i)/dR_a = [dS(i,a)/dR_a] * prod_{k /= i,a, active} S(i,k)     (a /= i)
-      !!     d(cell_i)/dR_i = sum_{j /= i, active} [dS(i,j)/dR_i] * prod_{k /= i,j, active} S(i,k)
-      !!
-      !! "prod_{k/=i,a} S(i,k)" is cell_i with ONE factor excluded, for every
-      !! active a in turn -- the classic prefix/suffix-product trick (never a
-      !! division, so a cutoff factor underflowing to exactly zero, which
-      !! value and derivative both do legitimately, is never a 0/0): for row
-      !! i, lay the active factors S(i,j) out in a list, take running
-      !! products from the front (`prefix`) and from the back (`suffix`),
-      !! and "all but the t-th" is `prefix(t-1)*suffix(t+1)`. One pass per
-      !! active row i gives every active a /= i AND the i = a term in the
-      !! same sweep, so the active-by-active derivative matrix this routine
-      !! ultimately needs (every d(cell_i)/dR_a, because `dtotal` below sums
-      !! over every active i) costs O(active) work `n_active` times --
-      !! O(active^2) total, with nothing sized n_atoms^2 kept around:
-      !! `dtotal`/`d_own` are O(n_atoms) (indexed by real atom, zero outside
-      !! the active set) and the S(i,j)/dS(i,j) values are recomputed on the
-      !! fly from `atom_r`/`shift`/`inv_distance` rather than stored.
-      !!
-      !! Checked against an UNSCREENED reference implementation on water
-      !! and formamide -- see check_dft_partition_deriv.F90 -- to ~1e-14 (at
-      !! `nu_max >= 1`, screening off on both sides; the two are NOT expected
-      !! to agree at the production `nu_max`, by design), and the active-set
-      !! build itself against `dft_partition_becke_weights`'s FD (perturbing one
-      !! atom and differencing the SCREENED weight) on a case large enough
-      !! for screening to actually drop atoms -- see
-      !! check_xc_grad_fd.F90's own larger case.
+      !! Checked against an unscreened reference (check_dft_partition_deriv.F90) to ~1e-14
+      !! with screening off on both sides, and the active-set build against a finite
+      !! difference of the screened weight (check_xc_grad_fd.F90).
       real(dp), intent(in) :: points(:, :)       !! (3, n_points), Bohr
       real(dp), intent(in) :: atom_coords(:, :)  !! (3, n_atoms), Bohr
       integer, intent(in) :: atomic_numbers(:)   !! Z per atom, for the radii
@@ -637,45 +574,26 @@ contains
 
    subroutine dft_partition_becke_grad_contract(points, atom_coords, atomic_numbers, owner, coef, options, &
                                                 grad, error)
-      !! sum_k coef_k dP_k/dR_A, plus the point-motion term, straight into
-      !! a (3, n_atoms) gradient
-      !!
-      !! What a DFT gradient's grid response needs from the partition is
-      !! not dP_k/dR_A itself but its contraction with one number per point
-      !! (the quadrature weight times the energy density), together with
-      !! the motion of the point with its owner: P_k depends on relative
-      !! positions only, so grad_{r_k} P_k = - sum_A dP_k/dR_A, landing on
-      !! owner(k). Both are accumulated here, per point, into `grad`:
+      !! sum_k coef_k dP_k/dR_A plus the point-motion term, straight into a (3, n_atoms)
+      !! gradient. The grid response needs, per point, the contraction of dP_k/dR_A with
+      !! one number (the quadrature weight times the energy density). P_k depends only on
+      !! relative positions, so grad_{r_k} P_k = -sum_A dP_k/dR_A lands on owner(k):
       !!
       !!     grad(:, A)        += coef_k dP_k/dR_A          (every active A)
       !!     grad(:, owner(k)) -= coef_k sum_A dP_k/dR_A
       !!
-      !! which is what `dft_partition_becke_derivatives` followed by that
-      !! double loop gives, without its dense (3, n_atoms, n_points) array:
-      !! that is O(n_atoms) memory per point, the limit on a large molecule.
+      !! This equals `dft_partition_becke_derivatives` followed by that double loop, without
+      !! its dense (3, n_atoms, n_points) array, which costs O(n_atoms) memory per point.
       !!
-      !! ON THE DEVICE, as `dft_partition_becke_weights`: one point per thread,
-      !! the per-point scratch in (chunk, ...) device arrays, point index
-      !! first. Everything the O(active^2) pair loops touch (distances,
-      !! factors, suffix products, derivative sums) is indexed by POSITION
-      !! in the point's active list, not by atom, so a warp reads and
-      !! writes whole columns instead of scattered entries; the running
-      !! prefix product of each row is a register. The active set per point
-      !! (the nu_max screen) is that of `dft_partition_becke_derivatives`, up
-      !! to round-off in the distances at the nu_max boundary. On top of it
-      !! this routine has a screen of its own, which that one does not: a row
-      !! whose cell falls below the floor (CELL_FLOOR, CELL_REL) counts as
-      !! zero, and a point whose owner cell does is skipped. The factors of
-      !! a cell product are multiplied nearest atoms first (N_NEAR_FIRST) and
-      !! the rows whose cell counts are moved to the front of the list, so a
-      !! product within round-off of the floor can fall on either side of
-      !! it. What the floor drops is bounded in `partition_grad_point`; each
-      !! point's dP/dR agrees with the dense routine to round-off, not bit
-      !! for bit, and the order the points' contributions are summed in
-      !! differs too (atomics on the device).
+      !! On the device (as `dft_partition_becke_weights`): one point per thread, scratch in
+      !! (chunk, ...) device arrays, point index first. Everything is indexed by position in
+      !! the point's active list, so a warp reads whole columns. The active set is the
+      !! nu_max screen of `dft_partition_becke_derivatives` plus a cell floor (CELL_FLOOR,
+      !! CELL_REL) that routine lacks. Results agree with the dense routine to round-off,
+      !! not bit for bit, and the summation order differs (atomics on the device).
       !!
-      !! `points`, `owner` and `coef` may already be on the device (the
-      !! XC gradient's are); `grad` is a host array, ADDED into.
+      !! `points`, `owner` and `coef` may already be on the device (the XC gradient's are);
+      !! `grad` is a host array, ADDED into.
       real(dp), intent(in) :: coef(:)
       !! (n_points) the per-point factor; a point with coef exactly 0 is
       !! skipped. Its size is the point count: `points` and `owner` may be
@@ -747,38 +665,20 @@ contains
                                         coef, shift, inv_distance, r_min, scheme, adjust, numax, &
                                         ract, cell, active, mark, grad)
       !!
-      !! One point of `dft_partition_becke_grad_contract`, row g of the scratch.
-      !!
-      !! The active set is `partition_point`'s. With cell_i = prod_{j active,
-      !! j /= i} S(i,j) and the point's weight P = cell_own / total, total the
-      !! sum of the active cells,
+      !! One point of `dft_partition_becke_grad_contract`, row g of the scratch. The active
+      !! set is `partition_point`'s. With cell_i = prod_{j active, j /= i} S(i,j), total the
+      !! sum of the active cells and P = cell_own / total,
       !!
       !!     dP/dR_c = (dcell_own/dR_c total - cell_own dtotal/dR_c) / total^2
-      !!     dtotal/dR_c = sum_{r /= c} S'(r,c) cell_r/S(r,c)               (A)
-      !!                 - sum_{r /= c} S'(r,c) cell_c/S(c,r)               (B)
+      !!     dtotal/dR_c = sum_{r /= c} S'(r,c) (cell_r/S(r,c) - cell_c/S(c,r)),
       !!
-      !! where S'(r,c) = dS(r,c)/dR_c, the only factor of cell_r that moves
-      !! with R_c (A), and (B) is cell_c's own derivative, using S(c,r) =
-      !! 1 - S(r,c). dcell_own/dR_c is the r = own term of (A) for c /= own
-      !! and (B) for c = own. Everything for nucleus c is a sum over r, so one
-      !! pass per c accumulates it in registers and adds it to the gradient
-      !! straight away: the per-point scratch is the active list, its
-      !! distances and the cells -- three columns, read the same way by every
-      !! thread of a warp -- and nothing of size active^2 or 3 x active is
-      !! read back and forth. That traffic was what bound the kernel.
+      !! S' = dS/dR_c and S(c,r) = 1 - S(r,c). Each nucleus c is one pass over the active
+      !! list, accumulated in registers and added to the gradient at once. A cell below
+      !! CELL_FLOOR (or below CELL_REL times the owner's cell) counts as zero; the terms
+      !! dropped are below 1e-14 relative, and no zero factor is ever divided by. This
+      !! keeps the work at active x significant rather than active^2.
       !!
-      !! "cell_r / S(r,c)" is the product of cell_r's other factors only while
-      !! cell_r is a normal number, and most active atoms' cells are far below
-      !! any that matters: a row whose cell is below CELL_FLOOR, or below
-      !! CELL_REL times the owner's cell, counts as zero (its product stops as
-      !! soon as it is there, and it leaves `total`). Its terms are that cell
-      !! times S'/S, at most 8/(1 - nu) |grad nu| for Becke's cutoff -- under
-      !! 1e-14 relative even at nu = 1 - 1e-6 -- and no factor that is exactly
-      !! zero is ever divided by. A nucleus whose cell is zero then needs only
-      !! (A), over the rows whose cell is not, so the pass over nuclei costs
-      !! active x significant rather than active^2. The pair algebra is
-      !! `pair_sij`'s, operation for operation, on scalars.
-      !!
+      !! The pair algebra is `pair_sij`'s, operation for operation, on scalars.
       !$acc routine seq
       integer, intent(in) :: k, g, n_atoms, n_points, chunk, scheme, adjust
       real(dp), intent(in) :: points(3, n_points), atom_coords(3, n_atoms)

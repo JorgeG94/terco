@@ -1,25 +1,15 @@
 module trc_dft_radial
-   !! Radial quadrature for DFT molecular grids
-   !!
-   !! The Treutler-Ahlrichs M4 mapping [JCP 102, 346 (1995)] takes the Chebyshev
-   !! nodes of the second kind on (-1, 1) to (0, infinity):
-   !!
-   !!    r(x) = -(xi/ln 2) (1 + x)^alpha ln((1 - x)/2)
-   !!
-   !! with alpha = 0.6 and xi an element-specific scale. The weight returned is
-   !! dr/di -- the mapping Jacobian times the Chebyshev weight -- and does *not*
-   !! include the r^2 of the volume element or the 4*pi of the sphere.
-   !!
-   !! That split is deliberate and worth stating, because getting it wrong gives
-   !! a grid that integrates to a plausible but wrong number rather than failing.
-   !! A caller assembling a molecular grid wants
-   !!
-   !!    volume weight = 4*pi * r^2 * dr * (angular weight)
-   !!
-   !! with the angular weight from `trc_lebedev`, whose weights sum to 1. This is
-   !! the same convention PySCF uses, which is what makes the two directly
-   !! comparable. `dft_radial_volume_weights` does the r^2 and 4*pi for callers that
-   !! want a ready-made spherical quadrature.
+    !!
+    !! Radial quadrature for DFT molecular grids. The Treutler-Ahlrichs M4 mapping (JCP 102, 346 (1995))
+    !! takes Chebyshev nodes of the second kind on (-1, 1) to (0, infinity):
+    !!    r(x) = -(xi/ln 2) (1 + x)^alpha ln((1 - x)/2),   alpha = 0.6, xi element-specific.
+    !!
+    !! The weight returned is dr/di, the mapping Jacobian times the Chebyshev weight. It does NOT
+    !! include r^2 or 4*pi. Getting this split wrong gives a grid that integrates to a plausible but
+    !! wrong number. A molecular grid needs volume weight = 4*pi * r^2 * dr * (angular weight), with
+    !! the angular weights from `trc_lebedev` (summing to 1). This is PySCF's convention.
+    !! `dft_radial_volume_weights` applies r^2 and 4*pi for callers that want the full quadrature.
+    !!
    use pic_types, only: dp
    use trc_constants, only: PI
    use trc_error, only: error_t, ERROR_VALIDATION

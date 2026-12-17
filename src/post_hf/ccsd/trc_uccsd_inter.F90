@@ -1,31 +1,20 @@
 !
-! The amplitudes, the MP2 starting guess and the energy functional of an open-shell (UHF
-! reference) RI-CCSD(T) calculation; the intermediates of the amplitude update are to join them.
+! Amplitudes, MP2 starting guess and energy functional of an open-shell (UHF) RI-CCSD(T)
+! calculation. Layout follows pyscf's uccsd.py, first index fastest. Lower case is alpha,
+! upper case beta: t1a(i,a), t1b(I,A), t2aa(i,j,a,b), t2ab(i,J,a,B), t2bb(I,J,A,B). The
+! t2aa and t2bb blocks are stored in full, antisymmetric in each pair.
 !
-! LAYOUT, pyscf's (uccsd.py), first index fastest. Lower case alpha, upper case beta:
+! Energy (pyscf's uccsd.energy, real orbitals), without the f_ov t1 terms:
+!     E = 1/4 sum t2aa [(ia|jb) - (ib|ja)] + 1/4 (bb) + sum t2ab (ia|JB)
+!       + 1/2 sum t1a t1a [(ia|jb) - (ib|ja)] + 1/2 (bb) + sum t1a t1b (ia|JB)
 !
-!     t1a(i,a)   t1b(I,A)   t2aa(i,j,a,b)   t2ab(i,J,a,B)   t2bb(I,J,A,B)
+! Canonical UHF orbitals are assumed, so f_ov vanishes at convergence. generate.py refuses
+! a reference with |f_ov| above 1e-9. ROHF or level-shifted references would need those terms.
 !
-! held in full: t2aa and t2bb are antisymmetric in (i,j) and in (a,b), t2ab has no symmetry.
+! Residency as in trc_rccsd_inter: every amplitude is on the host and the device.
 !
-! ENERGY, pyscf's uccsd.energy for real orbitals:
-!
-!     E = 1/4 sum t2aa(i,j,a,b) [(ia|jb) - (ib|ja)] + 1/4 (the same for bb) + sum t2ab(i,J,a,B) (ia|JB)
-!       + 1/2 sum t1a(i,a) t1a(j,b) [(ia|jb) - (ib|ja)] + 1/2 (the same for bb)
-!       + sum t1a(i,a) t1b(J,B) (ia|JB)
-!
-! without pyscf's sum f_ov t1 terms. CANONICAL UHF ORBITALS are assumed: the Fock matrix of each spin
-! is diagonal in its own orbitals, so f_ov is zero up to the SCF's convergence (generate.py's
-! gen_uccsd_ints refuses a reference whose |f_ov| exceeds 1e-9, and at the commutator the anchors are
-! converged to it is near 1e-11, times t1 below 1e-13 in E), exactly as trc_rccsd_inter assumes for the
-! restricted case. A non-canonical reference (ROHF orbitals, a level shift) would need those terms.
-!
-! RESIDENCY as trc_rccsd_inter: every amplitude exists on the host AND on the device (`enter data` in
-! `init`, `exit data` in `release`); `push` sends the host copy, `pull` brings the device one back. A
-! kernel gets an array only as an explicit-shape dummy of a `kernel_*` routine.
-!
-! DETERMINISM. The energy is summed from one partial per (j,b) (per (J,B) for the mixed part) in
-! ascending order on the host, so it does not depend on the thread count or on host against device.
+! Determinism: the energy is summed from one partial per (j,b) in ascending order on the
+! host, independent of thread count.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_inter

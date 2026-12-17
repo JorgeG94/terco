@@ -1,150 +1,67 @@
 !
-! The scalar ECP one-electron matrix, U = U_type1 (local) + U_type2
-! (semi-local), over a whole basis.
+! The scalar ECP one-electron matrix, U = U_type1 (local) + U_type2 (semi-local), over a basis.
+! Ported from libfint's src/cint_ecp.f90 and src/cint_ecp_drv.f90 (Apache-2.0), itself from
+! PySCF's pyscf/lib/gto/nr_ecp.c. The spin-orbit term (`ECPtype_so_cart`) is not ported.
 !
-! Ported from libfint's src/cint_ecp.f90 and src/cint_ecp_drv.f90
-! (Apache-2.0, from PySCF's pyscf/lib/gto/nr_ecp.c -- the spin-orbit term,
-! `ECPtype_so_cart`, is not ported: nothing here claims it).
+! Kernels are `do concurrent`, so host and device builds run the same code.
+!   K1  precomputes each ECP channel's radial potential U(r) on the grid, once and without the
+!       quadrature weight. K2 folds the weight in per level.
+!   K1b precomputes, once per (orbital shell, channel group), the semi-local radial factors,
+!       the angular factors and the local centre-shift factors. The earlier per-shell-pair
+!       port rebuilt these inside K2. Their size scales with ECP_NRS and the l ceilings, and
+!       keeping them in global mapped arrays leaves K2 a few scalars per thread. The earlier
+!       per-thread arrays were ~147 KB each and overran the stack at launch.
+!   K2  is one item per (orbital shell pair, ECP atom), summing that atom's channels into its own
+!       output slot (no atomics). K3 reduces the per-atom slots into the Cartesian matrix.
 !
-! AS `do concurrent` KERNELS, so the host and device builds run the same
-! code (no separate host port, per Jorge): K1 precomputes each ECP
-! CHANNEL's own radial potential on the whole grid once (plain U(r), no
-! quadrature weight -- the weight is level-dependent and is folded in by
-! K2 instead, once per level, which is what `trc_ecp_radial.F90`'s own
-! header means by "letting every shell pair's own adaptive level loop
-! slice a strided view of the SAME cached array"); K1b precomputes, once
-! per (orbital shell, ECP channel group) rather than once per shell pair,
-! the semi-local radial factors on the whole grid (`fac2_cache`), the
-! semi-local angular factors (`ang2_cache`), and the local term's static
-! centre-shift factors (`fac1_cache`) -- the three things the ORIGINAL,
-! per-shell-pair port used to rebuild from scratch inside K2's own item,
-! each scaling with ECP_NRS or with this module's angular-momentum
-! ceilings: moving them to K1b's global, mapped-once arrays is what keeps
-! K2's own item down to a handful of scalars per thread (measured:
-! ecp_type2_item's `radi`/`radj` alone were ECP_NRS*LC1MAX reals each,
-! ~147 KB, the dominant piece of a stack overrun that failed the kernel
-! launch outright -- see this file's git history). K2 is one item per
-! (orbital shell pair, ECP atom), summing that atom's own channels and
-! writing its own exclusive output slot (no atomics); K3 reduces K2's
-! per-atom slots into the Cartesian matrix.
+! ADAPTIVE CONVERGENCE. The level-by-level test needed a running value per primitive pair or
+! lambda across levels, up to NPMAX*NPMAX of them. `ecp_radial_type1_rad_part_levels` and
+! `ecp_radial_type2_lab_levels` (trc_ecp_radial.F90) instead materialise every level's cumulative
+! value in one call, and `pick_converged_level` selects the level the original test would stop at.
+! The convergence semantics and CPU numbers are unchanged, and nothing scales with the grid.
 !
-! ADAPTIVE CONVERGENCE WITHOUT PER-LEVEL STATE. The original per-level
-! call (halve the running value, add the next level's points, compare to
-! the last level) needed its running value to persist ACROSS levels for
-! every primitive pair (type 1) or lambda value (type 2) at once --
-! `NPMAX*NPMAX` pairs' worth, in the worst case. `trc_ecp_radial.F90`'s
-! `ecp_radial_type1_rad_part_levels`/`ecp_radial_type2_lab_levels`
-! replace that with a single call per pair/lambda that materialises every
-! level's cumulative value (same halve-then-add arithmetic, just written
-! into separate columns instead of overwritten in place), so this file's
-! own items process pairs/lambdas ONE AT A TIME and `pick_converged_level`
-! below picks, from that small (level-count)-sized snapshot, the exact
-! level the original's "two consecutive close levels" test would have
-! stopped at -- the same convergence semantics, the same CPU numbers, with
-! nothing here scaling with the radial grid.
+! FIXED SIZE, NO GENERAL CONTRACTIONS. Scratch arrays in `routine seq` items are sized by this
+! module's ceilings (ECP_ORB_LMAX, ECP_LMAX, ECP_NRS, NPMAX, from inc/trc_ecp_block_sizes.inc),
+! never by runtime shapes (gpu-pitfalls.md). `trc_basis_t` never holds a general contraction,
+! so the "nc" loops of PySCF and libfint are absent here.
 !
-! FIXED-SIZE, NO GENERAL CONTRACTIONS. Every scratch array a `routine seq`
-! item owns is sized to this module's own ceilings (`ECP_ORB_LMAX` from
-! trc_ecp_angular.F90, `ECP_LMAX`/`ECP_NRS` from trc_ecp_quadrature.F90,
-! `NPMAX`, all through inc/trc_ecp_block_sizes.inc), never to a runtime shape
-! (gpu-pitfalls.md's "no automatic arrays in routine seq"). The block kernels
-! whose scratch grows with l are in inc/trc_ecp_block.inc, instantiated here
-! (f, f) and in trc_ecp_gbra (g bra, f ket), which only the gradient of an f
-! basis reaches. `trc_basis_t` never holds a general contraction
-! (trc_ecp_radial.F90's own header), so every "nc" PySCF's C and libfint's
-! port carry is 1 here and the corresponding loop is simply absent.
+! NORMALISATION: common_fac_sp is folded into `trc_basis_t%sh_c` exactly once, in basis
+! construction (AGENTS.md). libfint's `scale_coeff` would fold it a second time, so it is dropped
+! here, keeping only the 4*pi / 16*pi^2 factor PySCF uses (ECP_DESIGN.md).
 !
-! NORMALISATION: common_fac_sp is folded into `trc_basis_t%sh_c` exactly
-! once, in basis construction (AGENTS.md). libfint's own `scale_coeff`
-! would fold it a SECOND time (it reads libcint's `env`, which does not
-! carry it), so this port drops that factor here, keeping only the
-! 4*pi / 16*pi^2 PySCF's own formula also carries -- ECP_DESIGN.md's note.
+! 3-CENTRE SCREEN. K2 runs only (shell pair, ECP atom) tasks whose bound reaches
+! ECP_SCREEN_THRESH. Unscreened, the task count grows as nshell**2 * natm_ecp / 2: 24 CH3I in
+! def2-SVP (600 shells, 24 ECP atoms) gives 4,327,200 tasks. Their single K2 launch took 30.3 s of
+! a 43 s V100 run, while 98.8 % of blocks had a largest element below 1e-20.
+! Per (orbital shell i, channel group g):
+!     q(i,g) = sqrt( 4*pi * sum_L step_L * sum_k w_k |U_g(r_k)| F_i(r_k)**2 ),
+!     F_i(r) = sum_p |c_p| (r + d)**l exp(-a_p (r - d)**2),   d = |R_C - R_i|.
+! Cauchy-Schwarz over points and levels then bounds a block element by sum_g q(i,g) q(j,g).
+! Running scales keep q(i,g) q(j,g) from underflowing. U_g is the potential the quadrature uses,
+! so a long-ranged potential gives a large q and nothing is dropped. Dropped tasks are never
+! computed and their convergence flags are not counted. `check_ecp_screen.F90` asserts
+! bound >= largest element on several systems (`trc_ecp_screen_stats_t`).
 !
-! 3-CENTRE SCREEN. K2 runs only the (shell pair, ECP atom) tasks whose
-! bound can reach ECP_SCREEN_THRESH. A task is one K2 launch item, and the
-! unscreened task count grows as nshell**2 * natm_ecp / 2: 24 CH3I in
-! def2-SVP (600 shells, 24 ECP atoms) is 4,327,200 tasks, whose single K2
-! launch took 30.3 s of a 43 s V100 run while 98.8 % of the blocks had a
-! largest element below 1e-20 (2,513,255 exactly zero). The bound is built
-! from every primitive of the shell and every row of the channel, so it
-! assumes no exponent ordering in either. Per (orbital shell i, channel
-! group g), `ecp_screen_item` returns
-!     q(i,g) = sqrt( 4*pi * sum over radial levels L of  step_L *
-!                    sum over the level's points k of  w_k |U_g(r_k)| F_i(r_k)**2 ),
-!     F_i(r) = sum_p |c_p| (r + d)**l exp(-a_p (r - d)**2),
-! with d = |R_C - R_i| and step_L the weight scale of level L (the stride of
-! its points in the finest grid), the weight the `*_levels` routines of
-! trc_ecp_radial.F90 give a level's points. The screen's level-L set holds
-! every point of the finest grid whose index is a multiple of step_L, which
-! is a superset of the points those routines add at level L (they add
-! 2**L - 1 new points to the previous level's set); the extra terms are
-! non-negative, so they only enlarge the bound. On the sphere of radius r about the ECP
-! centre C a point is at least |r - d| and at most r + d from R_i, so F_i
-! bounds the shell's largest value there; the angular integral of a product
-! (type 1) and the projection onto a channel's Y_lm (type 2, norm-
-! decreasing) are then at most 4*pi*F_i*F_j per radial point. Each level's
-! rule has positive weights, so Cauchy-Schwarz over its points and then
-! over the levels gives, for the sum Q of level rules of the product,
-!     Q(F_i F_j) <= sqrt( Q(F_i**2) Q(F_j**2) ),
-! and a block element, which is a combination of level rules each taken at
-! whichever level converged for it (per primitive pair or per lambda), is
-! bounded by  sum over the atom's groups of q(i,g) q(j,g), local and
-! semi-local alike. The sum over levels, not the largest level, is what
-! keeps the bound valid whatever level each component picked. q is formed
-! with a running scale so q(i,g)*q(j,g) is not lost to underflow of the
-! squares. U_g is the potential the quadrature actually uses (K1's cache),
-! so nothing here assumes it is short-ranged: a long-ranged one gives a
-! large q and nothing is dropped. A task whose bound is below
-! ECP_SCREEN_THRESH is dropped: its slot is never computed and its
-! convergence flag is not counted. The kept tasks are compacted into a
-! list K2 runs over, and `block_buffer`/`conv_fail` hold only that list.
-! check_ecp_screen.F90 asserts bound >= largest element on every task of
-! several systems, through `trc_ecp_screen_stats_t`.
+! THE GRADIENT (`trc_ecp_gradient`) reuses these items in one pass over all ECP atoms. The
+! derivative of a contracted shell is a shell of l+1 (coefficients 2a c) plus one of l-1
+! (coefficients c). Each task is a (derivative bra shell, real ket shell, ECP atom) triple
+! that survives the screen. Derivatives are folded onto the density, not the matrix: each task
+! reduces to three numbers w_c, with no atomics and no nao**2 array. Only the bra is
+! differentiated (D is symmetric, hence the factor 2). The host gives +w to the bra's atom and
+! -w to the ECP atom. A task whose bra shell sits on the ECP atom is skipped.
 !
-! THE GRADIENT (`trc_ecp_gradient`) reuses these items in one pass over all
-! ECP atoms. A Cartesian primitive obeys
-!     d/dR_c  x^l exp(-a r^2) = 2a x^(l+1) exp(-a r^2) - l_c x^(l-1) exp(-a r^2),
-! so the derivative of a contracted shell is a contracted shell of l + 1
-! (coefficients 2a c) and one of l - 1 (coefficients c). The "derivative
-! basis" is the real shells followed by those, and a task is a (derivative
-! bra shell, real ket shell, ECP atom) triple that survives the screen. The
-! fold back onto the parent functions is linear, so it is applied to the
-! density instead: for a derivative function mu' and component c,
-! `parent(c, mu')` and `coef(c, mu')` (1, -l_c, or 0) are built once on the
-! host, and the task's item reduces its block to
-!     w_c = 2 sum_{mu' nu} block(mu', nu) coef(c, mu') D(parent(c, mu'), nu),
-! three numbers in the task's own slot (no atomics, no nao**2 array). Only
-! the bra is differentiated (D is symmetric: the ket gives the same again,
-! hence the 2), and by translational invariance the ECP's own centre takes
-! minus the sum, so the host adds w to the bra shell's atom and -w to the
-! ECP atom. A task whose bra shell sits ON the ECP atom would add and take
-! the same w from one atom, and is not run.
+! MEMORY. The K1b caches are about 180 KB per (shell, channel group), so the gradient builds
+! them only for pairs some kept task reads (5 GB on 24 CH3I, against 11 GB for the energy
+! caches). ECP atoms are split into chunks only when the device cannot hold them all
+! (`ecp_grad_chunk_end`). CUDA reserves the largest per-thread stack frame of any kernel for
+! every resident thread (20,520 B for the task kernel, 3.4 GB on a V100), and the free-memory
+! query cannot see it, so `ecp_grad_probe` runs one task per kernel first and discards the result.
 !
-! The K1b caches are about 180 KB per (shell, channel group), so the
-! gradient builds them only for the (shell, ECP atom) pairs some kept task
-! reads (a fifth of them on 24 CH3I, 5 GB where the energy matrix's own
-! caches take 11 GB), and splits the ECP atoms into chunks only when the
-! device cannot hold them all beside the kernels' local memory
-! (`ecp_grad_chunk_end`).
-!
-! LOCAL MEMORY. Before a launch, CUDA reserves the largest per-thread stack
-! frame of any kernel launched so far for every thread that can be resident
-! and keeps it: the task kernel's 20,520 B frame (26,568 B for the g-bra one)
-! is 3.4 GB (4.4 GB) on a V100. The free-memory query cannot see it before
-! the launch, and OpenACC reports neither the frame, the stack limit nor the
-! resident threads, so the gradient takes it first: `ecp_grad_probe` runs
-! every kernel of a chunk on one task of its cheapest ECP atom and throws the
-! result away. The free memory the chunks are then sized from already counts
-! the reserve, whatever the device and the compiler made the frames.
-!
-! f FUNCTIONS. The raised shell of an f function is g. Those derivative
-! shells, and only those, have K1b columns of their own size (245 KB) and a
-! second task kernel over their tasks, both in trc_ecp_gbra; the task list
-! carries them after all the others. Every other column and task is the same
-! as without f functions, the ket of a g task included, so a basis without f
-! launches exactly what it did. g and higher orbital functions are refused,
-! and so is an f function with a projected h (l = 5) ECP channel, whose
-! angular factors would need l = 9 tables.
+! F FUNCTIONS. The raised shell of an f function is g. Only those derivative shells get K1b
+! columns of their own (245 KB) and a second task kernel, both in trc_ecp_gbra. Everything else
+! is unchanged, so a basis without f functions launches exactly what it did. g and higher
+! orbital functions are refused, as is an f function with a projected h (l = 5) channel, which
+! would need l = 9 tables.
 #include "inc/trc_dc_index.inc"
 
 module trc_ecp
@@ -258,27 +175,19 @@ contains
 
    subroutine trc_ecp_matrix_cart(b, ecp, mcart, error, screen, stats, split)
       !!
-      !! The same matrix, always Cartesian (never folded), `mcart(b%nao, b%nao)`
-      !! coming back freshly allocated and zeroed. `trc_ecp_matrix` is this plus
-      !! the spherical fold; `trc_scf_context` calls this directly so its own
-      !! Cartesian H_core (T + V_ne) picks up U BEFORE the ONE fold that already
-      !! covers both (ECP_DESIGN.md: "added to H_core ... BEFORE the spherical
-      !! fold" -- folding is linear, so U folded with T+V_ne together or on its
-      !! own gives the same number to round-off, but doing it together is one
-      !! fewer sph_cart_to_sph call per SCF geometry).
+      !! The same matrix, always Cartesian, `mcart(b%nao, b%nao)`, freshly allocated and zeroed.
+      !! `trc_ecp_matrix` is this plus the spherical fold. `trc_scf_context` calls this directly so
+      !! that its Cartesian H_core (T + V_ne) picks up U before the single fold. Folding is linear,
+      !! so the result matches to round-off, and one fewer sph_cart_to_sph call is made per geometry.
       !!
-      !! The 3-centre screen drops the (shell pair, ECP atom) tasks whose bound
-      !! is negligible (this file's header). `screen=.false.` runs every task
-      !! instead, so a test can compare the two; `stats` returns the task
+      !! The 3-centre screen drops negligible (shell pair, ECP atom) tasks (this file's header).
+      !! `screen=.false.` runs every task, so a test can compare the two. `stats` returns task
       !! counts and the bound's worst ratio to the largest element it bounds.
       !!
-      !! `split` present (0 < split < b%nshell): only the shell pairs (i, j)
-      !! with i > split >= j are built, the rectangle the derivative integrals
-      !! need (`trc_ecp_deriv_cart`), and ONLY that rectangle is allocated:
-      !! with nket = b%sh_ao(split + 1) - 1, `mcart(b%nao - nket, nket)`, row
-      !! mu - nket holding AO mu. The shells' AOs must be in shell order. The
-      !! square matrix over real and derivative shells together was 25 times
-      !! the rectangle's size on CH3I.
+      !! With `split` (0 < split < b%nshell) only the pairs (i, j) with i > split >= j are built,
+      !! the rectangle that `trc_ecp_deriv_cart` needs. Only that rectangle is allocated:
+      !! `mcart(b%nao - nket, nket)`, with row mu - nket holding AO mu. The square matrix over
+      !! real and derivative shells was 25 times larger on CH3I.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_ecp_t), intent(in) :: ecp
@@ -368,33 +277,19 @@ contains
 
    subroutine trc_ecp_deriv_cart(b, ecp, ia, d, error)
       !!
-      !! `d(mu, nu, c) = < d mu / d R_mu,c | U_ia | nu >`, the Cartesian ECP matrix
-      !! of ECP atom `ia` ALONE differentiated with respect to the centre of the
-      !! bra function, c = x, y, z; `d` comes back `(b%nao, b%nao, 3)`, zeroed
-      !! where nothing contributes. Both bra and ket are `b`'s Cartesian
-      !! functions, whatever `b%spherical` says.
+      !! `d(mu, nu, c) = <d mu / d R_mu,c | U_ia | nu>`: the Cartesian ECP matrix of ECP atom `ia`
+      !! alone, differentiated with respect to the bra function's centre (c = x, y, z). Returned as
+      !! `(b%nao, b%nao, 3)`, zeroed where nothing contributes. Both bra and ket are Cartesian.
       !!
-      !! THE TESTS' REFERENCE for dU/dR, not a production path: one ECP atom a
-      !! call, a dense (nao, nao, 3) result, folded on the host.
-      !! `trc_ecp_gradient` never calls it.
+      !! This is the tests' reference for dU/dR, not a production path. `trc_ecp_gradient` never
+      !! calls it. Only the bra is differentiated: the ket's derivative is the transpose, and the
+      !! ECP centre's derivative follows from translational invariance, so one atom at a time.
       !!
-      !! Only the bra is differentiated: the ket's derivative is the transpose,
-      !! and the derivative with respect to the ECP centre follows from the
-      !! integral's invariance under translating all three centres together,
-      !! which is why one atom's potential at a time.
-      !!
-      !! A Cartesian primitive obeys
-      !!     d/dR_c  x^l exp(-a r^2) = 2a x^(l+1) exp(-a r^2) - l_c x^(l-1) exp(-a r^2),
-      !! so the derivative of a shell is a shell of l + 1 and one of l - 1 per
-      !! primitive, and no radial or angular kernel is new: the energy matrix
-      !! over a basis of those uncontracted fake shells (their coefficients
-      !! carry 2a c and c), against the real shells as ket, is folded back
-      !! (libfint's cint_ecp_deriv, from PySCF's nr_ecp_deriv.c, does the same).
-      !! The fake shells follow the real ones in the basis, so `split` builds and
-      !! stores only the fake-bra, real-ket rectangle. That rectangle is the
-      !! energy matrix's, whose kernels stop at f, so this reference takes no f
-      !! function: l + 1 <= ECP_ORB_LMAX. `trc_ecp_gradient` does, through
-      !! trc_ecp_gbra.
+      !! The derivative of a primitive x^l exp(-a r^2) is a combination of l+1 and l-1 shells, so
+      !! the energy matrix over uncontracted fake shells (coefficients 2a c and c) gives the result,
+      !! folded back as in libfint's cint_ecp_deriv. The fake shells follow the real ones, so
+      !! `split` stores only the fake-bra, real-ket rectangle. The kernels stop at f, so this
+      !! reference takes no f function (l + 1 <= ECP_ORB_LMAX). `trc_ecp_gradient` does, via trc_ecp_gbra.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_ecp_t), intent(in) :: ecp
@@ -557,25 +452,19 @@ contains
 
    subroutine trc_ecp_gradient(b, ecp, density, grad, error, screen, stats)
       !!
-      !! ADDS d/dR_X sum_{mu nu} density(mu, nu) < mu | U | nu > into `grad(3, natm)`,
-      !! the ECP's own term of the analytic gradient, `density` the symmetric
-      !! Cartesian density the one-electron operators contract (D, or D + P for
-      !! RI-MP2). One pass over the kept (derivative bra shell, ket shell, ECP
-      !! atom) tasks, the density contracted inside each task (this file's
-      !! header, THE GRADIENT).
+      !! ADDS d/dR_X sum_{mu nu} density(mu, nu) <mu|U|nu> into `grad(3, natm)`, the ECP term of the
+      !! analytic gradient. `density` is the symmetric Cartesian density (D, or D + P for RI-MP2).
+      !! One pass over the kept (derivative bra shell, ket shell, ECP atom) tasks, with the density
+      !! contracted inside each task (this file's header, THE GRADIENT). Orbital shells up to f;
+      !! `trc_ecp_gradient_refusal` says what is not taken.
       !!
-      !! Orbital shells up to f; `trc_ecp_gradient_refusal` says what is not taken.
+      !! `density` is used on the device: a caller's mapped copy is read and must be current,
+      !! otherwise it is copied in. `grad` is host memory. `screen=.false.` runs every task, and
+      !! `stats` returns task and chunk counts. TERCO_ECP_GRAD_ATOM_CHUNK=<k> forces chunks of k
+      !! atoms (testing only).
       !!
-      !! `density` is used on the device: if the caller has it mapped already,
-      !! that copy is read and must be current; otherwise it is copied in for
-      !! the call. `grad` is host memory. `screen=.false.` runs every task and
-      !! `stats` returns the task and chunk counts, for the tests.
-      !! TERCO_ECP_GRAD_ATOM_CHUNK=<k> caps a chunk at k ECP atoms (TESTING:
-      !! forces the chunked path on a small molecule).
-      !!
-      !! On an error `grad` must not be used: the device-memory refusal is
-      !! made chunk by chunk, so the chunks before the refused one have
-      !! already added their terms to it.
+      !! On an error `grad` must not be used: the device-memory refusal happens chunk by chunk, so
+      !! earlier chunks have already added their terms.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_ecp_t), intent(in) :: ecp
@@ -975,20 +864,16 @@ contains
    end function ecp_grad_cheapest_atom
 
    subroutine ecp_grad_chunk_end(tk, natm_ecp, a0, a1, reserve, error)
-      !! The last ECP atom of the chunk starting at `a0`: as many atoms as the
-      !! device's free memory, less `reserve`, holds the K1b caches and task
-      !! slots of; all of them on the host build and in the usual case. A
-      !! refusal if it does not hold atom `a0` alone. `reserve` is
-      !! GRAD_MARGIN_BYTES: `ecp_grad_probe` has taken the local memory, so
-      !! the free memory already leaves it out.
-      !! TERCO_ECP_GRAD_ATOM_CHUNK=<k> caps the chunk at k atoms.
-      !!
-      !! The free memory is the OpenACC runtime's, and NVHPC keeps a pool of
-      !! freed blocks that could count as used. No allowance is made: on 24
-      !! CH3I (NVHPC 26.9, V100) the energy matrix's 10.6 GB of caches are
-      !! reported free again after their `exit data`, and the figure here is
-      !! the same to 50 MB with NVCOMPILER_ACC_MEM_MANAGE=0. Not tried on a
-      !! smaller card.
+       !! The last ECP atom of the chunk starting at `a0`: as many atoms as the free device memory,
+       !! less `reserve` (GRAD_MARGIN_BYTES, since `ecp_grad_probe` already accounts for local
+       !! memory), holds the K1b caches and task slots for. All of them on the host build and in
+       !! the usual case. Refuses if it cannot hold atom `a0` alone.
+       !! TERCO_ECP_GRAD_ATOM_CHUNK=<k> caps the chunk at k atoms.
+       !!
+       !! The free memory is the OpenACC runtime's and may count pooled freed blocks as used. No
+       !! allowance is made: on 24 CH3I (NVHPC 26.9, V100) the energy matrix's 10.6 GB of caches
+       !! is reported free again after `exit data`, and the figure agrees to 50 MB with
+       !! NVCOMPILER_ACC_MEM_MANAGE=0. Not tested on a smaller card.
       type(trc_ecp_grad_tasks_t), intent(in) :: tk
       integer, intent(in) :: natm_ecp, a0
       integer, intent(out) :: a1
@@ -1511,17 +1396,12 @@ contains
    pure subroutine ecp_screen_item(ish, g, nshell, sh_l, sh_np, maxnp, sh_e, sh_c, sh_r, &
                                    natm, at_r, ngroup, grp_atom, rs, ws, ur, qval)
       !!
-      !! The screen's per-(orbital shell, channel group) scalar q(i,g) of this
-      !! file's header: sqrt(4*pi * sum over levels of step_L * the level's
-      !! quadrature sum of w_k |U_g(r_k)| F_i(r_k)**2). Level `lvl`'s points
-      !! are every `step`-th point of the finest grid starting at `step-1`,
-      !! each weighted `step*ws`, the weight the level loops of
-      !! `ecp_radial_type1_rad_part_levels` and `ecp_radial_type2_lab_levels`
-      !! give a level's points. That set is a superset of the points those
-      !! loops add at the level (2**level - 1 new points per level); the extra
-      !! terms are non-negative, so they only enlarge the bound. The terms are accumulated in units of the largest
-      !! sqrt(w|U|)*F seen so far, so a shell whose F is far below 1e-154
-      !! still gives a nonzero q instead of squares that underflow.
+      !! The screen's per-(orbital shell, channel group) scalar q(i,g) (this file's header):
+      !! sqrt(4*pi * sum over levels of step_L * the level's quadrature sum of w_k |U_g(r_k)| F_i(r_k)**2).
+      !! Level `lvl` uses every `step`-th point of the finest grid, weighted `step*ws`. That set
+      !! contains the points the level loops add, and the extra terms only enlarge the bound.
+      !! Terms are accumulated in units of the largest sqrt(w|U|)*F seen so far, so a very small
+      !! F gives a nonzero q rather than underflowing squares.
       !!
       !$acc routine seq
       integer, intent(in) :: ish, g, nshell, maxnp, natm, ngroup

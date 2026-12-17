@@ -1,245 +1,69 @@
 module trc_tddft
+   !! Excitation energies of a closed-shell RHF/RKS reference: the lowest `nroots`
+   !! singlet roots by a block Davidson iteration, in the Tamm-Dancoff approximation
+   !! (TDA; CIS for Hartree-Fock) or the full RPA (TDHF, or Casida for Kohn-Sham),
+   !! with transition dipoles and oscillator strengths.
    !!
-   !! Excitation energies of a closed-shell RHF/RKS reference, in the
-   !! Tamm-Dancoff approximation (TDA; CIS for Hartree-Fock) or the full random
-   !! phase approximation (RPA: TDHF for Hartree-Fock, the Casida equations for
-   !! Kohn-Sham): the lowest `nroots` singlet roots by a block Davidson
-   !! iteration, with the transition dipoles and oscillator strengths.
+   !! TDA: A X = (e_a - e_i) X + C_occ^T (2 J[T] - c_x K[T] + 2 f_xc[T]) C_vir, with
+   !! T = C_occ X C_vir^T (non-symmetric) and c_x the exact-exchange fraction. The
+   !! exchange of a non-symmetric density is not that of its symmetric part, so the
+   !! kernels act on the symmetric and antisymmetric parts of T separately
+   !! (`fock_split_many_lent`). A is real symmetric and positive definite for a stable
+   !! reference, and its eigenvalues are the excitation energies in hartree.
    !!
-   !! THE EQUATION (singlet, restricted)
-   !! ----------------------------------
-   !! With X_ia the amplitude of the i -> a excitation (i occupied, a virtual)
-   !! and T = C_occ X C_vir^T its AO transition density (NON-symmetric):
+   !! RPA: with B the coupling, (A-B) m = w p and (A+B) p = w m, so w^2 is an
+   !! eigenvalue of (A-B)(A+B). J and f_xc see only the symmetric part of T, and A-B
+   !! has no J or f_xc term, so the antisymmetric batch carries K only. Folding the
+   !! symmetric and antisymmetric parts this way measured 159 s against 2306 s for
+   !! the enumerated kernel (40 waters, def2-SVP, PBE0, RPA, V100, NVHPC 26.9), with
+   !! the same roots to eight decimals.
    !!
-   !!     [A X]_ia = (e_a - e_i) X_ia
-   !!                + [C_occ^T (2 J[T] - c_x K[T] + 2 f_xc[T]) C_vir]_ia
+   !! The Davidson basis V serves both p and m (Stratmann, Scuseria, Frisch, J. Chem.
+   !! Phys. 109, 8218 (1998)). The subspace matrices Ap = V^T (A+B) V and
+   !! Am = V^T (A-B) V must be positive definite; if not, or if w^2 <= 0, the
+   !! reference is unstable or the roots are complex, and that is an error. This
+   !! tests the subspace only, so a returned result is not a stability certificate.
    !!
-   !! J[T]_mn = (mn|ls) T_ls and K[T]_mn = (ml|ns) T_ls, the pyscf get_jk(hermi=0)
-   !! convention; c_x is the functional's exact-exchange fraction (`func%exx`,
-   !! 1 for Hartree-Fock, where f_xc is absent). The exchange of a
-   !! non-symmetric density is not the exchange of its symmetric part, which is
-   !! why this uses `eri%fock_split_many_lent` (the folded kernels on the
-   !! symmetric and antisymmetric parts of T, the device-resident form of
-   !! `fock_split_many`; `fock_nosym_many` is its reference): it
-   !! returns j J - k K/2, so the call passes j_scale = 2 and k_scale = 2 c_x. f_xc[T] is
-   !! `trc_xc_fxc_rks_apply_many_lent` (it symmetrises T itself, the only part the
-   !! density response sees), against a cache built once from the ground-state
-   !! density. A is real symmetric and, for a stable ground state, positive
-   !! definite; the eigenvalues are the excitation energies in hartree.
+   !! Convention: X.X - Y.Y = 1 (TDA: Y = 0). pyscf's (X, Y) are normalised to 1/2,
+   !! so X(terco) = sqrt(2) X(pyscf). The transition dipole is
+   !! sqrt(2) sum_ia (X + Y)_ia <i|r|a> (length gauge) and f = (2/3) w |mu|^2.
    !!
-   !! THE RPA EQUATION
-   !! ----------------
-   !! With B_ia,jb = 2 (ia|jb) - c_x (ib|ja) + 2 f_xc the singlet RPA problem is
+   !! Solver: guesses are the unit vectors of the lowest orbital-energy differences;
+   !! each iteration orthonormalises the diagonally preconditioned residual
+   !! corrections and collapses the subspace to the Ritz vectors when it exceeds
+   !! `max_space`. All roots iterate as one block, so degenerate multiplets converge
+   !! together. Trial vectors are unit length, so the density screen stays valid
+   !! (see `tddft_orthonormalise`).
    !!
-   !!     [  A   B ] [X]       [X]
-   !!     [ -B  -A ] [Y]  = w  [Y]
+   !! Missed roots: Davidson tracks the lowest Ritz values, and a root in a symmetry
+   !! the guesses represent poorly can sit above that window and never be iterated
+   !! (formaldehyde 6-31+G HF skipped its 0.348172 Eh root for nroots = 3 to 5). Four
+   !! measures guard against this: (1) a buffer of max(2, nroots/2) extra Ritz
+   !! vectors, iterated to a looser tolerance; (2) generous guesses; (3) one probe
+   !! before convergence, using the next-lowest differences and two random vectors;
+   !! (4) `tddft_window` iterates candidate Ritz pairs whose interval reaches below
+   !! the window. Measure (4) is opt-in (`missed_root_iterations`, default 0), so
+   !! candidates are reported (`res%window_open`) but not iterated. Without (4) the
+   !! 0.348172 Eh root returned as 0.353367 Eh (TDA). Over 51 HF, B3LYP and PBE
+   !! cases, the probe, measure (4) and the larger subspace took TDA matvecs from
+   !! 1842 to 1928 and RPA from 3054 to 2939.
    !!
-   !! and, in p = X + Y and m = X - Y,  (A-B) m = w p,  (A+B) p = w m, so
-   !! w^2 is an eigenvalue of (A-B)(A+B). The two products are
+   !! The check is a heuristic, not a proof. `res%window_open` says when candidates
+   !! were left open, and the flag, not the log, is what a caller must test.
    !!
-   !!     (A+B) p = (e_a - e_i) p + P[ 4 J[Ts] - 2 c_x K[Ts] + 4 f_xc[Ts] ]
-   !!     (A-B) m = (e_a - e_i) m + P[           - 2 c_x K[Ta]          ]
+   !! Breakdown, NaN or Inf, non-positive excitation energies or running out of
+   !! iterations set `res%err` and `res%converged = .false.`. A NaN residual counts
+   !! as not converged (`.not. (r < tol)`), as in trc_cpks.
    !!
-   !! with P[G] = C_occ^T G C_vir, T = C_occ x C_vir^T the transition density of
-   !! a trial vector x, Ts = (T + T^T)/2 its symmetric and Ta = (T - T^T)/2 its
-   !! ANTISYMMETRIC part. (K[T] + K[T^T] = 2 K[Ts] and K[T] - K[T^T] = 2 K[Ta];
-   !! J[T^T] = J[T], so J sees only Ts, and f_xc, a functional of the density,
-   !! only the symmetric part.) A-B therefore has no J and no f_xc term: for a
-   !! pure functional it is the diagonal (e_a - e_i), and the antisymmetric
-   !! half of the batch is not built. Ts is exactly symmetric and Ta exactly
-   !! antisymmetric (`tddft_split_density`), the two cases the folded kernels
-   !! are exact for, so the symmetric batch is one `fock_folded_many_lent`
-   !! (j_scale = 4, k_scale = 4 c_x) and the antisymmetric one a second, K
-   !! only (j_scale = 0, k_scale = 4 c_x, `antisymmetric`), which keeps the
-   !! antisymmetric part of K that a symmetric fold would drop. The enumerated
-   !! `fock_nosym_many_lent` they replace costs several times as much per
-   !! density. Measured on one V100 (NVHPC 26.9; 40 waters, def2-SVP
-   !! Cartesian, PBE0, RPA, 5 roots, conv_tol 1e-5, missed_root_iterations 0;
-   !! total wall with the SCF): 2306 s through the enumerated kernel, 159 s
-   !! through the two folded batches, the five roots equal to the eight
-   !! printed decimals (Eh). f_xc[Ts] is `fxc_apply_many` as before.
+   !! Density-fitted route (--df): the solver is given the fit (`dfjk`) and every
+   !! (pq|rs) becomes sum_Q B^Q_pq B^Q_rs, so the excitation energies are the response
+   !! of the fitted energy. The MO blocks stay on the device and are blocked over the
+   !! auxiliary index (`trc_tddft_df.F90`). The XC kernel is not fitted.
    !!
-   !! The Davidson iteration holds ONE orthonormal basis V for both p and m
-   !! (Stratmann, Scuseria, Frisch, J. Chem. Phys. 109, 8218 (1998)) and the
-   !! products (A+B)V and (A-B)V. Its subspace problem is Am v = w u,
-   !! Ap u = w v, i.e. Am Ap u = w^2 u with the small PD matrices Ap = V^T
-   !! (A+B) V and Am = V^T (A-B) V: the symmetric Am^{1/2} Ap Am^{1/2} z = w^2 z
-   !! gives w and, with u = Am^{1/2} z/sqrt(w), v = Ap u/w, the Ritz vectors
-   !! p = V u, m = V v with p.m = 1. The residuals are r1 = (A+B)p - w m and
-   !! r2 = (A-B)m - w p; the convergence measure is sqrt((|r1|^2 + |r2|^2)/2),
-   !! the norm of the residual of the (X, Y) equation above. The corrections
-   !! are the diagonally preconditioned residuals of X (divided by e_a - e_i - w)
-   !! and of Y (divided by e_a - e_i + w), both added to V. Each iteration
-   !! sends the new trial vectors through one folded symmetric batch (their
-   !! Ts) and, when c_x /= 0, one folded antisymmetric batch (their Ta), and
-   !! ONE `fxc_apply_many` call.
-   !! A subspace Am or Ap that is not positive definite, or a non-positive
-   !! root w^2, is an error: the reference may be unstable (or the roots
-   !! complex). LIMITATION: this is tested on the Davidson subspace only,
-   !! V^T (A-B) V and V^T (A+B) V, never on the full A-B and A+B. A matrix that
-   !! is indefinite only along directions the subspace has not reached goes
-   !! unnoticed, so a returned result is not a stability certificate of the
-   !! reference; the converged roots themselves are valid for the RPA problem
-   !! the subspace did resolve.
-   !!
-   !! CONVENTION. X and Y are normalised X.X - Y.Y = 1 (the TDA's Y = 0, X.X = 1
-   !! included). pyscf's tdscf (X, Y) are normalised 2 (X.X - Y.Y) = 1, so
-   !! X(terco) = sqrt(2) X(pyscf) and Y(terco) = sqrt(2) Y(pyscf); the sign of
-   !! each root is arbitrary, a degenerate multiplet is an arbitrary
-   !! rotation. The transition dipole is sqrt(2) sum_ia (X + Y)_ia <i|r|a> (the
-   !! length gauge, pyscf's `transition_dipole`) and f = (2/3) w |mu|^2.
-   !!
-   !! THE SOLVER (TDA)
-   !! ----------------
-   !! Every new trial vector of an iteration goes through ONE `fock_split_many_lent`
-   !! call (two folded integral passes: symmetric and antisymmetric parts) and
-   !! ONE `fxc_apply_many` call, whatever the number of roots. The RPA matvec
-   !! below uses `fock_folded_many_lent` (one batch per symmetry). Both route the batch through the
-   !! kernels in chunks of a few densities (`eri_lent_chunk_size`), and both
-   !! are density-screened by default (`trc_tddft_options_t%density_screen`).
-   !! A density-keyed screen on a trial vector that shrinks would change the
-   !! operator between matvecs (see `eri%fock_nosym_many`), which is why the
-   !! coupled-perturbed solves keep it off; here it is safe because the Davidson
-   !! trial vectors do not shrink: every one is a correction orthogonalised
-   !! against the subspace and NORMALISED to unit length
-   !! (`tddft_orthonormalise`; the guesses are unit vectors, the Ritz restarts
-   !! orthonormal), so the transition densities are O(1) throughout and the
-   !! screen's bound does not tighten as the solve converges. The residual
-   !! tolerance, not the density, drives convergence.
-   !!
-   !! Guesses are the unit vectors of the lowest orbital-energy differences (a
-   !! tie at the cut is kept whole). Each
-   !! iteration diagonalises the subspace matrix, forms the residuals of the
-   !! lowest `nroots` Ritz pairs and, for every unconverged one, the
-   !! diagonally preconditioned correction -R/(d - w). The corrections are
-   !! orthonormalised against the subspace and each other (classical
-   !! Gram-Schmidt twice) and a correction that is numerically inside the span
-   !! is dropped. When the subspace would exceed `max_space` it collapses to
-   !! the current Ritz vectors. All the roots iterate together as a block, so a
-   !! degenerate multiplet is converged as one: nothing here assumes the roots
-   !! are non-degenerate (the amplitudes within a degenerate multiplet are an
-   !! arbitrary orthonormal rotation of each other).
-   !!
-   !! MISSED ROOTS. Davidson follows the lowest `nroots` RITZ values, and a
-   !! preconditioned correction of a Ritz vector stays in the symmetry of
-   !! that vector. A root of a symmetry the guesses represent poorly has a
-   !! Ritz value far above its eigenvalue, so with few guesses it can sit
-   !! above the tracked window and never be iterated. Measured twice:
-   !! formamide HF (Cs, A'/A''), nroots = 2 with 2*nroots guesses returned the
-   !! 1st and 3rd roots and skipped the 2nd (0.3464 Eh); formaldehyde 6-31+G
-   !! HF (C2v), nroots = 3, 4 and 5 all skipped the root at 0.348172 Eh. That
-   !! root is made of the HOMO-2 -> LUMO and HOMO-2 -> LUMO+4 pairs (94% of its
-   !! weight), ranks 9 and 13 of the orbital-energy differences, in a symmetry
-   !! sector in which neither the 7 guesses nor the first probe's unit vectors
-   !! (the 7 next differences, ranks 8 to 14, which do hold those two pairs)
-   !! could help: the probe put the sector's Ritz value at 0.46 Eh, above the
-   !! 5 Ritz vectors tracked (the roots at 0.157, 0.328, 0.353 and the buffer's
-   !! 0.362, 0.371), so no correction was ever made in it, and the returned
-   !! roots passed every residual test. Four measures: (1) a BUFFER of
-   !! max(2, nroots/2) extra Ritz vectors is iterated along with the wanted ones,
-   !! to a looser residual (BUFFER_TOL); (2) generous guesses, a tie at the cut
-   !! kept whole; (3) one PROBE before convergence is accepted: the unit vectors
-   !! of the next-lowest differences and two random vectors, which have weight in
-   !! every sector (a root whose lowest pairs rank beyond the probe is reached
-   !! only through them); (4) after the probe, `tddft_window` also iterates
-   !! CANDIDATE Ritz pairs beyond the buffer: those whose interval
-   !! [theta - |r|, theta + |r|] reaches below the nroots-th Ritz value (some
-   !! eigenvalue lies within |r| of theta, so it may be a root that belongs in
-   !! the window), that are not converged (|r| >= BUFFER_TOL) and have
-   !! |r| < theta/2; the candidates are iterated, the lowest first.
-   !! At most max(2, nroots) candidates are iterated at a time (the Ritz vectors
-   !! kept are nt + that many, nt = nroots + max(2, nroots/2), further limited
-   !! by max_space/2, or max_space/4 for the RPA: nroots = 1: 3 + 2 = 5, nroots
-   !! = 3: 5 + 3 = 8, nroots = 6: 9 + 6 = 15, for the default max_space), and
-   !! for `missed_root_iterations` iterations after the probe. Measure (4) is OPT-IN: the
-   !! default is 0, so the probe runs and the candidates are reported open
-   !! (`window_open`, the warning) but not iterated. The trade-off, measured: 40
-   !! waters, def2-SVP Cartesian, PBE0, TDA, 5 roots, conv_tol 1e-5 (V100, total
-   !! wall) take 233 s at 24 and 108 s at 0 with the same five roots to eight
-   !! decimals (candidates left open at both), while formaldehyde 6-31+G
-   !! Hartree-Fock at 0 returns the third root at 0.353367 Eh (TDA) and
-   !! 0.346886 Eh (RPA) instead of 0.348172 and 0.338715, and reports one
-   !! candidate open; setting the option to 24 recovers the root. Without (4)
-   !! the probe only RECORDED the sector. In the formaldehyde case the sector's pair then
-   !! descends from 0.464 to 0.3515 in one correction and converges to
-   !! 0.348172. A pair with |r| >= theta/2 is neither iterated nor counted
-   !! (see `tddft_window`). Cost, measured on the 51 Hartree-Fock, B3LYP and PBE
-   !! cases of the basis-set sweep (water, formaldehyde, STO-3G to aug-cc-pVDZ,
-   !! nroots = 3) against the solver without (3), (4) and the larger default
-   !! max_space (24*max(nroots, 3) instead of 12*nroots): TDA matvecs 1842 ->
-   !! 1928 in total (per case -3 to +4, median +2: the two random probe
-   !! vectors), RPA 3054 -> 2939 (-22 to +6, median 0: the larger subspace
-   !! collapses less); formaldehyde/6-31+G/HF, where a root is found, 56 -> 67
-   !! (TDA) and 106 -> 124 (RPA).
-   !!
-   !! WHAT THE CHECK DOES NOT COVER. The check is a heuristic, not a proof: no
-   !! Davidson variant guarantees the lowest roots without symmetry
-   !! information. `res%window_open` / `res%nwindow_open` say when it ended
-   !! with candidates open: candidates not iterated (the cap full or the
-   !! budget used up), still unconverged when the budget ended, or abandoned
-   !! because their correction lay in the space. Ritz pairs with |r| >= theta/2
-   !! (random probe vectors' pairs in the high spectrum) are not candidates: a
-   !! root only they could reach is NOT reported. `converged` stays
-   !! true then (the returned roots are eigenpairs and the lowest found), but
-   !! one of the roots may be missing, and the solver also logs a warning; the
-   !! flag, not the log, is what a caller must test. The tests compare the
-   !! lowest roots with the dense eigenvalues of A (A-B, A+B), not only with
-   !! pyscf's.
-   !!
-   !! A breakdown (no usable new direction while a root is unconverged), a NaN
-   !! or Inf anywhere, a non-positive excitation energy or running out of
-   !! iterations is an error (`res%err`, `res%converged = .false.`), never a
-   !! silently returned approximate answer. A NaN residual reads as not
-   !! converged (`.not. (r < tol)`), as in trc_cpks.
-   !!
-   !! THE FITTED ROUTE (--df)
-   !! -----------------------
-   !! A density-fitted reference converged on the fitted energy, so its excitation
-   !! energies are the response of THAT energy: the solver is given the fit
-   !! (`dfjk`, the object the SCF ran with) and every (pq|rs) of the products above
-   !! becomes sum_Q B^Q_pq B^Q_rs with the same B = T L^-T. Term by term, with i, j
-   !! occupied and a, b virtual and J, K1, K2 the three contractions of x
-   !! (trc_tddft_df.F90)
-   !!
-   !!     J[x]_ia  = sum_jb (ia|jb) x_jb          C_occ^T J[T] C_vir
-   !!     K1[x]_ia = sum_jb (ij|ab) x_jb          C_occ^T K[T] C_vir
-   !!     K2[x]_ia = sum_jb (ib|ja) x_jb          C_occ^T K[T^T] C_vir
-   !!
-   !! (T = C_occ x C_vir^T), the matvecs are
-   !!
-   !!     TDA   A x      = (e_a - e_i) x + 2 J - c_x K1 + 2 f_xc
-   !!     RPA   (A+B) x  = (e_a - e_i) x + 4 J - c_x (K1 + K2) + 4 f_xc[Ts]
-   !!           (A-B) x  = (e_a - e_i) x      - c_x (K1 - K2)
-   !!
-   !! which are the four-centre `fock_split_many_lent` / `fock_folded_many_lent`
-   !! results written in the MO basis: J[T^T] = J[T], and K[T] + K[T^T] = 2 K[Ts],
-   !! K[T] - K[T^T] = 2 K[Ta] give K1 + K2 and K1 - K2. A pure functional has no
-   !! exchange (c_x = 0): J and the diagonal only, and the fit needs B_ov alone. The
-   !! XC kernel is NOT fitted: it runs on the grid exactly as in the four-centre
-   !! route, from the same AO transition densities. Everything else (the Davidson
-   !! iteration, the guesses, the missed-root window, the transition dipoles, the
-   !! amplitudes) is shared, only the operator application is replaced. The x and
-   !! A x of an application are the only data that cross the host: the MO blocks
-   !! (nocc nvir naux and, with exchange, nocc^2 naux and nvir^2 naux doubles)
-   !! stay on the device, blocked over the auxiliary index to the free memory.
-   !! The orbitals are the fit's Cartesian AO space (a spherical basis is folded
-   !! to it by `trc_tddft_run`), and a spherical auxiliary basis is already folded
-   !! into B's auxiliary index.
-   !!
-   !! WHAT THIS DOES NOT DO
-   !! ---------------------
-   !! Triplets, UHF/UKS references, meta-GGA, VV10, range-separated and
-   !! double hybrids: `trc_tddft_refuse_reason` names
-   !! each refusal, and the solver reports it as an error before any work.
-   !! A basis with a shell above MULT_LMAX (f functions: the multipole integrals
-   !! of the transition dipole stop at d at every TERCO_LMAX) is refused the same
-   !! way, up front and before the SCF-sized work, with a message that names the
-   !! limit. The energies alone could be computed, but a TDDFT result without its
-   !! oscillator strengths (NaN or a flag the caller must remember to test) is a
-   !! surprise in a spectroscopy code, and a refusal is the one outcome nobody
-   !! can miss; a caller that wants energies of an f basis has to ask for that
-   !! explicitly once the dipoles reach f.
-   !!
+   !! Not supported: triplets, UHF/UKS, meta-GGA, VV10, range-separated and double
+   !! hybrids (`trc_tddft_refuse_reason` names each refusal), and bases with f
+   !! functions (the transition dipole integrals stop at d). Refusals happen before
+   !! any work, because a TDDFT result without oscillator strengths is a surprise.
    use pic_types, only: dp, int64, default_int
    use pic_blas_interfaces, only: pic_gemm
    use pic_lapack_interfaces, only: pic_syev
@@ -331,47 +155,27 @@ module trc_tddft
       !! Most Davidson iterations (matvec passes).
       integer :: missed_root_iterations = 0
       !! Iterations after the probe in which Ritz pairs beyond the buffer are still
-      !! iterated (`tddft_window`, module header MISSED ROOTS). The default 0 iterates
-      !! no candidate after the probe: they are reported open (`window_open`,
-      !! `nwindow_open` and the warning, which names this option), so the run stays
-      !! honest. A positive value (24 was the previous default) iterates them and
-      !! trades matvecs against the missed-root guarantee: the sector the probe reaches
-      !! descends into the window in the first few iterations, so it is a safety bound,
-      !! not a typical count. Measured on 40 waters, def2-SVP Cartesian, PBE0, TDA,
-      !! 5 roots, conv_tol 1e-5 (V100, total wall): 233 s at 24 against 108 s at 0,
-      !! the same five roots to eight decimals, candidates left open at both.
-      !! Formaldehyde 6-31+G Hartree-Fock needs it: at 0 the third root is 0.353367 Eh
-      !! (TDA) and 0.346886 Eh (RPA) instead of 0.348172 and 0.338715, with one
-      !! candidate reported open. A negative value is refused.
+      !! iterated (`tddft_window`, module header). The default 0 reports them open
+      !! (`window_open`, `nwindow_open`, the warning) without iterating them. A positive
+      !! value (24 was the old default) is a safety bound, not a typical count: 40 waters,
+      !! PBE0, TDA, V100 took 233 s at 24 and 108 s at 0, with the same five roots to
+      !! eight decimals. Formaldehyde 6-31+G HF needs it: at 0 the third root is
+      !! 0.353367 Eh (TDA) instead of 0.348172. A negative value is refused.
       logical :: density_screen = .true.
-      !! Screen the matvec's two-electron integrals by the trial densities
-      !! themselves, as the SCF Fock build does. Per launch of the kernels
-      !! (a chunk of a few trial densities, `eri_lent_chunk_size`) the bound
-      !! is the largest density block over the densities in the launch, per
-      !! shell pair (for the exchange-only antisymmetric pass of the TDA, the
-      !! antisymmetric part's); a quartet is dropped when its Schwarz bound
-      !! times that block (weighted by the kernel's J and K factors) is below
-      !! the integral threshold, the criterion of the SCF Fock build, so each
-      !! dropped quartet contributes below it.
-      !! The trial vectors are orthonormal (see the module header), their
-      !! densities O(1), so the bound does not tighten as the solve converges:
-      !! the operator is the same from one matvec to the next up to the
-      !! threshold. The coupled-perturbed solves (CPHF, CPKS, the Z-vector of
-      !! the excited-state gradient) do NOT use this: their vectors shrink to
-      !! zero and they always run with the screen off.
-      !! Measured on one V100 (NVHPC 26.9; def2-SVP Cartesian, TDA, 5 roots,
-      !! conv_tol 1e-5, total wall including the SCF; the roots are identical to
-      !! all eight printed decimals in Eh with the screen on and off), shipped
-      !! device route. 40 waters (1000 functions), PBE0, missed_root_iterations
-      !! 0: 193 s before the chunked matvec, 146 s chunked and unscreened, 108 s
-      !! chunked and screened (the default). 40 waters, PBE0, missed_root_iterations 24:
-      !! 384 s before, 233 s now; PBE, missed_root_iterations 24: 43 s before, 32 s now.
-      !! gly20 (1525 functions), PBE0, budget 0: 162 s before, 88 s now. Water
-      !! hexamer (150 functions), PBE0, missed_root_iterations 24: 3.14 s before, 3.16 s
-      !! screened and 3.49 s unscreened now (the whole batch is one launch at
-      !! this size, and the unscreened path is not faster on small systems
-      !! either). False runs the unscreened matvec, which is slower, and the run
-      !! says so in the log.
+      !! Screen the matvec's two-electron integrals by the trial densities, as the SCF
+      !! Fock build does. Per kernel launch (a chunk of a few densities,
+      !! `eri_lent_chunk_size`) the bound is the largest density block per shell pair; a
+      !! quartet is dropped when its Schwarz bound times that block is below the
+      !! integral threshold. Trial vectors are orthonormal, so the bound does not
+      !! tighten as the solve converges and the operator stays fixed from one matvec to
+      !! the next. The coupled-perturbed solves (CPHF, CPKS, Z-vector) always run with
+      !! the screen off, because their vectors shrink to zero.
+      !! Measured on one V100 (NVHPC 26.9, TDA, 5 roots, roots identical to eight
+      !! decimals screened or not): 40 waters, PBE0, budget 0 took 193 s before chunking,
+      !! 146 s chunked and unscreened, 108 s chunked and screened. gly20 (1525
+      !! functions) took 162 s before and 88 s now. On a water hexamer (150 functions)
+      !! the screen is neutral (3.16 s against 3.49 s unscreened). False runs the
+      !! unscreened matvec and the log says so.
       integer :: nguess = 0
       !! Unit-vector guesses; 0 takes max(2*nroots, nroots + 4), capped at the
       !! dimension and extended over a tie at the cut. A probe with the
@@ -818,16 +622,10 @@ contains
    subroutine tddft_op_apply(this, b, eri, la, nvec, x, ax, xg)
       !!
       !! ax(:, :, k) := A x(:, :, k) for k = 1..nvec, x and ax HOST arrays
-      !! (nocc, nvir, nvec): ONE `fock_split_many_lent` and ONE
-      !! `fxc_apply_many` call whatever nvec is (the four-centre route; the fitted
-      !! route serves a pass above `nvec_max` in pieces of that size, each piece
-      !! rebuilding the non-resident chunks of the fitted blocks). tmat and gmat stay on the
-      !! device between the two cuBLAS transforms, so what crosses per call is
-      !! x up and ax down (nocc nvir nvec doubles each), not nao^2 nvec; the
-      !! host still holds tmat, gmat and (functional) vxc, three
-      !! (nao, nao, nvec) arrays, as the mapped arrays' host side, and the
-      !! lent build adds device scratch of two (nvec, nao_w, nao_w) arrays and
-      !! two (nao_w, nao_w). `xg` is needed exactly when `setup` was given a
+      !! (nocc, nvir, nvec). ONE `fock_split_many_lent` and ONE `fxc_apply_many` call
+      !! whatever nvec is. The fitted route runs passes above `nvec_max` in pieces.
+      !! tmat and gmat stay on the device between the two cuBLAS transforms, so only
+      !! x and ax cross per call. `xg` is needed exactly when `setup` was given a
       !! functional.
       !!
       class(trc_tddft_op_t), intent(inout) :: this
@@ -965,17 +763,13 @@ contains
 
    subroutine tddft_op_apply_rpa(this, b, eri, la, nvec, x, ax, xg)
       !!
-      !! ax(:, :, k, 1) := (A+B) x(:, :, k) and ax(:, :, k, 2) := (A-B)
-      !! x(:, :, k) for k = 1..nvec, x and ax HOST arrays (nocc, nvir, nvec
-      !! [, 2]): ONE `fock_folded_many_lent` call on the symmetric parts of the
-      !! transition densities (j_scale = 4, k_scale = 4 c_x), a second on the
-      !! antisymmetric parts, K only (j_scale = 0, `antisymmetric`), only when
-      !! c_x /= 0 or `force_antisym`, and ONE `fxc_apply_many` call (the
-      !! symmetric parts), whatever nvec is (four-centre route; the fitted route
-      !! splits a pass above `nvec_max` into pieces of that size). With `force_antisym` and c_x = 0
-      !! the antisymmetric half of the Fock result is zero and is set without
-      !! a launch. The module header derives the products. Scratch is
-      !! (nao, nao, 2 nvec) twice, plus (nao, nao, nvec) for a functional.
+      !! ax(:, :, k, 1) := (A+B) x(:, :, k) and ax(:, :, k, 2) := (A-B) x(:, :, k) for
+      !! k = 1..nvec, x and ax HOST arrays (nocc, nvir, nvec [, 2]). ONE
+      !! `fock_folded_many_lent` call on the symmetric parts of T (j_scale = 4,
+      !! k_scale = 4 c_x), a second on the antisymmetric parts with K only
+      !! (`antisymmetric`) when c_x /= 0 or `force_antisym`, and ONE `fxc_apply_many`
+      !! call on the symmetric parts. With `force_antisym` and c_x = 0 the antisymmetric
+      !! half is zero and set without a launch. The module header derives the products.
       !!
       class(trc_tddft_op_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -1448,32 +1242,21 @@ contains
 
    subroutine tddft_window(sp, nr, theta, rnorm, nkc, track, buffer_tol, win)
       !! Which of the nkc Ritz pairs (theta ascending, residual norms rnorm) are
-      !! iterated, and how many candidates the check leaves open.
+      !! iterated, and how many candidates stay open.
       !!
-      !! The lowest sp%nt are always iterated. A further pair is a CANDIDATE
-      !! when it may hold a root that belongs in the wanted window and is not
-      !! converged: its Ritz interval [theta - |r|, theta + |r|] reaches below
-      !! the nr-th Ritz value (some eigenvalue lies within |r| of theta), its
-      !! residual is at least `buffer_tol`, and |r| < theta/2. A pair with
-      !! |r| >= theta/2 is too poorly resolved to say anything and is neither
-      !! iterated nor counted: the random probe's Ritz pairs in the high part of
-      !! the spectrum are of that kind (|r| = 0.5 to 2 theta), and counting
-      !! them as open (|r| < theta) flagged most of the 52 sweep cases, and
-      !! iterating them too cost 20 to 55% more matvecs on HNC/6-31+G/HF and left
-      !! them open anyway. So this check does not speak for such pairs: a root that only
-      !! one of them could reach is outside what `window_open` reports (header,
-      !! WHAT THE CHECK DOES NOT COVER).
-      !! With `track` (after the probe, for at most `missed_root_iterations` iterations) the
-      !! candidates are iterated, the lowest first, until sp%nkcap - sp%nt of
-      !! them are taken. ONE COUNT per candidate, so a candidate at index 25
-      !! costs one slot, not 25 (win%act marks the kept indices,
-      !! win%kept_index(1:win%nact) lists them in order, and a collapse keeps
-      !! exactly those). win%nopen counts every
-      !! candidate, iterated or not; evaluated at the end of a solve, where every
-      !! iterated one has converged to `buffer_tol` except after an early exit,
-      !! it is the number of candidates left open (not iterated, cut short by the
-      !! cap or the budget, or abandoned because the correction lay in the
-      !! space), and the solver reports it as `window_open`.
+      !! The lowest sp%nt are always iterated. A further pair is a CANDIDATE when its
+      !! Ritz interval [theta - |r|, theta + |r|] reaches below the nr-th Ritz value,
+      !! it is not converged (|r| >= `buffer_tol`) and |r| < theta/2. Pairs with
+      !! |r| >= theta/2 (typically the random probe's pairs in the high spectrum) are
+      !! too poorly resolved to judge, so they are neither iterated nor counted; a
+      !! root only they could reach is outside what `window_open` reports.
+      !!
+      !! With `track` (after the probe, for at most `missed_root_iterations` iterations)
+      !! the candidates are iterated, lowest first, until sp%nkcap - sp%nt are taken.
+      !! Each costs one slot whatever its index; win%act and win%kept_index record the
+      !! kept indices, and a collapse keeps exactly those. win%nopen counts the
+      !! candidates left open at the end of a solve, and the solver reports it as
+      !! `window_open`.
       type(tddft_space_t), intent(in) :: sp
       integer, intent(in) :: nr, nkc
       real(dp), intent(in) :: theta(:), rnorm(:)

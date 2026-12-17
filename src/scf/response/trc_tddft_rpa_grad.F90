@@ -1,40 +1,27 @@
 module trc_tddft_rpa_grad
    !!
-   !! Analytic nuclear gradients of full-RPA (TDHF / Casida TDDFT) singlet
-   !! excited states of a closed-shell RHF/RKS reference, for several roots at
-   !! once: the Furche-Ahlrichs Z-vector gradient with Y /= 0, term by term
-   !! that of pyscf's grad/tdrhf.py and grad/tdrks.py `grad_elec`.
+   !! Analytic nuclear gradients of full-RPA (TDHF / Casida TDDFT) singlet excited states of a
+   !! closed-shell RHF/RKS reference, for several roots at once. It is the Furche-Ahlrichs Z-vector
+   !! gradient with Y /= 0, term by term as in pyscf's grad/tdrhf.py and grad/tdrks.py grad_elec.
+   !! It is trc_tddft_grad with the (X, Y) pair in place of the TDA amplitude. With terco's
+   !! X.X - Y.Y = 1 (pyscf's x and y are these over sqrt(2)):
    !!
-   !! It is trc_tddft_grad (read its header first) with the (X, Y) pair in
-   !! place of the TDA amplitude. What changes, with terco's X.X - Y.Y = 1
-   !! (pyscf's x, y are these over sqrt(2)):
-   !!
-   !!     xpy = (X + Y)^T/sqrt(2),  xmy = (X - Y)^T/sqrt(2)   pyscf `xpy`, `xmy`
+   !!     xpy = (X + Y)^T/sqrt(2),  xmy = (X - Y)^T/sqrt(2)
    !!     T+ = C_occ (X + Y) C_vir^T,  T- = C_occ (X - Y) C_vir^T
-   !!     S = (T+ + T+^T)/sqrt(2)     symmetric, from X + Y   (pyscf dm[1])
-   !!     A = (T-^T - T-)/sqrt(2)     antisymmetric, from X - Y (pyscf dm[2])
+   !!     S = (T+ + T+^T)/sqrt(2)                   symmetric, from X + Y
+   !!     A = (T-^T - T-)/sqrt(2)                   antisymmetric, from X - Y
    !!     P_d = C_occ (-(X X^T + Y Y^T)) C_occ^T + C_vir (X^T X + Y^T Y) C_vir^T
-   !!                                 the unrelaxed difference density
    !!
-   !! and then
-   !!  - the Z-vector's right-hand side takes the occupied-occupied and
-   !!    virtual-virtual blocks of G[S] with xpy and those of G[A] with xmy;
-   !!  - so do the energy-weighted density's blocks (pyscf `im0`);
-   !!  - the XC response (f_xc, k_xc, and the grid-point derivatives) sees
-   !!    only X + Y, through S;
-   !!  - the two-electron derivative is the same three bilinear forms, with
-   !!    S and A now built from different matrices.
-   !! With Y = 0 every line reduces to trc_tddft_grad's, and a TDA result
-   !! (whose `yamp` is zero) gives its numbers.
+   !! The Z-vector right-hand side and the energy-weighted density take the occupied-occupied and
+   !! virtual-virtual blocks of G[S] with xpy and of G[A] with xmy. The XC response sees only X + Y,
+   !! through S. The two-electron derivative uses the same three bilinear forms. With Y = 0 every
+   !! line reduces to trc_tddft_grad, and a TDA result (yamp = 0) gives its numbers.
    !!
-   !! The state, the Fock, f_xc, Z-vector, XC-response and one-electron steps
-   !! are trc_tddft_grad's, shared as they stand; the right-hand side, the
-   !! relaxed density and the pairs of the derivative sweep are here.
+   !! The state, Fock, f_xc, Z-vector, XC response and one-electron steps are shared with
+   !! trc_tddft_grad. This module holds the right-hand side, the relaxed density and the pairs.
    !!
-   !! SCOPE. As trc_tddft_grad: restricted, singlet, LDA/GGA and global
-   !! hybrids, no density fitting; the orbitals are Cartesian AO coefficients
-   !! (nao, nmo) as in trc_tddft_grad.
-   !!
+   !! Scope: as trc_tddft_grad (restricted, singlet, LDA/GGA and global hybrids, no density fitting,
+   !! Cartesian AO coefficients (nao, nmo)).
    use pic_types, only: dp, int32
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
@@ -396,16 +383,12 @@ contains
 
    subroutine trc_tddft_rpa_gradient_rks(b, pl, eri, la, ref, td, opts, xg)
       !!
-      !! The nuclear gradient of the total energy (ground state plus
-      !! excitation energy) of every root of `td`, a converged
-      !! `trc_tddft_solve_rks` result (`tda = .false.`, so with Y; a TDA
-      !! result has Y = 0 and gives the numbers of `trc_tddft_gradient_rks`)
-      !! for the closed-shell reference `ref`: `opts%grad(3, natm, nroots)`,
-      !! hartree per bohr. The arguments and `opts` are those of
-      !! `trc_tddft_gradient_rks`. A refusal (an unconverged `td`, a result
-      !! without `yamp`, what trc_tddft_grad_refuse_reason says, a failed
-      !! Z-vector solve) is in `opts%err`, with `opts%grad` unallocated.
-      !! This module's header has the method.
+      !! Nuclear gradient of the total energy (ground plus excitation) of every root of `td`, a
+      !! converged trc_tddft_solve_rks result with tda = .false., so Y is present (a TDA result has
+      !! Y = 0 and gives the trc_tddft_gradient_rks numbers). Reference `ref`; output
+      !! opts%grad(3, natm, nroots) in Eh/bohr. Arguments and opts are those of
+      !! trc_tddft_gradient_rks. A refusal (unconverged td, no yamp, a refusal reason, or a failed
+      !! Z-vector solve) sets opts%err and leaves opts%grad unallocated.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl

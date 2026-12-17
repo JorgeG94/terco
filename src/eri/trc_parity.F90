@@ -1,23 +1,16 @@
 module trc_parity
-   !! Parity skipping, host side: which axis of the molecule is the dead one,
-   !! which shells lie in its plane, and the
-   !! axis permutation inside the integral engine that makes it the z axis of
-   !! the kernels.
-   !!
-   !! A coordinate d is DEAD for a quartet when all four centres have it
-   !! equal to zero. Every component integral of odd combined parity in a
-   !! dead coordinate is then exactly zero, and a masked kernel variant leaves
-   !! those out. The rule is tied to the detected group:
-   !! axis d is a candidate only if the group contains the mirror
-   !! sigma_d (the operation that flips d alone), and a shell is in its plane
-   !! when its centre has coordinate d EXACTLY zero, which is what `sym_geom_detect`
-   !! writes for an atom on a symmetry element. With the symmetry off, or the
-   !! group C1, there is no group and nothing is masked.
-   !!
-   !! One axis only: the one with the most shells in its plane,
-   !! ties to z. The engine's frame then reads the molecule's axes in a
-   !! cyclic order, kernel axis k being molecule axis axperm(k), with
-   !! axperm(3) the dead axis.
+    !! Parity skipping, host side: which axis of the molecule is dead, which shells lie in its
+    !! plane, and the axis permutation inside the integral engine that makes it the kernel z axis.
+    !!
+    !! A coordinate d is dead for a quartet when all four centres have it equal to zero. Component
+    !! integrals of odd parity in a dead coordinate are exactly zero, and a masked kernel variant
+    !! skips them. The axis d is a candidate only if the detected group contains the mirror sigma_d,
+    !! and a shell is in its plane when its centre has coordinate d exactly zero (as `sym_geom_detect`
+    !! writes it). With symmetry off, or group C1, nothing is masked.
+    !!
+    !! One axis is chosen: the one with the most shells in its plane, ties to z. The engine's frame
+    !! reads the molecule axes cyclically, kernel axis k being molecule axis axperm(k), with
+    !! axperm(3) the dead axis.
    use pic_types, only: dp
    use trc_sym_group, only: trc_sym_group_t
    use trc_cart_perm, only: cart_perm_powers

@@ -1,155 +1,52 @@
 !
-! The perturbative triples (T) of closed-shell RI-CCSD(T) on the DEVICE, driven by OCCUPIED triples i >= j >= k: the
-! same quantity as `rccsd_triples_reference` (trc_rccsd_triples) and `rccsd_triples_dev_run` (trc_rccsd_triples_dev,
-! the virtual-triple-driven routine), restructured so that every library call is sized by the VIRTUAL space.
+! Perturbative triples (T) of closed-shell RI-CCSD(T) on the device. The loop runs over occupied
+! triples i >= j >= k, like `rccsd_triples_dev_run` (trc_rccsd_triples_dev), which loops over
+! virtual triples. The result is the same, but every library call is sized by the virtual space.
 !
-! WHY. The virtual-triple routine stores W(i,j,k) blocks of no^3 per triple a >= b >= c, so its gemms have m = no
-! and k = nv or no: millions of skinny products. Here one occupied triple holds three arrays over ALL virtuals (nv^3
-! each), filled by tall gemms of (nv^2 x (nv + no))((nv + no) x n), n = nv or nv times a run of triples, with only
-! no (no + 1) (no + 2) / 6 triples. Measured on one GH200 (H10O5, cc-pVTZ / cc-pVTZ-RIFIT, frozen core, no 20,
-! nv 265, naux 705, default budget, E(T) the same to all 12 printed digits), seconds: the virtual-triple routine
-! 11.90 (gemms 6.82 + 2.14, energy 2.92); this one 3.42 (wide gemms 1.73 at 35 TFLOP/s, per-array gemms 1.04 at
-! 27 TFLOP/s, energy 0.59, repacks and slice gathers 0.02).
+! Why: the virtual-triple routine's gemms have m = no, so there are millions of skinny products.
+! Here each occupied triple gets three arrays over all virtuals, built by tall gemms. Measured on
+! one GH200 (H10O5, cc-pVTZ/cc-pVTZ-RIFIT, frozen core, no 20, nv 265, naux 705): 11.90 s for the
+! virtual-triple routine against 3.42 s here, with E(T) equal to all 12 printed digits.
 !
-! THE ALGEBRA (an exact rewrite of the reference, no approximation). For an ORDERED occupied triple (o1,o2,o3) and
-! ordered virtuals (x,y,z), pairs (o1,x), (o2,y), (o3,z):
+! Algebra (exact, no approximation): for an occupied triple (i,j,k) and ordered virtuals (p,q,r),
+!   W(p,q,r) = Q1(p,q,r) + Q2(p,r,q) + Q3(q,p,r) + Q4(q,r,p) + Q5(r,p,q) + Q6(r,q,p),
+! where Qn = q[...] over the six orderings of (i,j,k), each a particle term minus a hole term.
+! V adds the three ovov(...) t1 products, and X = W + V. With R(P) = 3 W(P) + S_same - 2 S_opp,
+!   E_ijk = sum_{a>=b>=c} 1/(s_v D) sum_P X(P) R(P),   E(T) = (1/3) sum_{i>=j>=k} m_o E_ijk,
+! with s_v and m_o = 1, 2, 6 for distinct, two-equal and all-equal indices. The 1/3 is the
+! reference's factor 2 times the 1/6 of symmetrising over pair permutations. Triples with
+! i = j = k contribute zero and are skipped (`diagonal_triples` computes them for tests).
 !
-!     q[o1,o2,o3](x,y,z) = sum_f (o1 x|f y) t2(o3,o2,z,f) - sum_m (o1 x|o2 m) t2(m,o3,y,z)
-!         (o1 x|f y) = ovvv(o1,x,f,y),  (o1 x|o2 m) = ooov(o2,m,o1,x)
+! Structure: the particle and hole parts of each term share one gemm over nv + no. The A'_o
+! slices (ovvv and t2 columns) are cached as slots keyed by (orbital, layout), so a block of
+! occupied orbitals is built once. Triples are visited in blocks of B = S/4 orbitals, which
+! keeps every block triple's slices resident. Tiles of consecutive k at one (i,j) are
+! computed by wide gemms (n = nv times the run length).
 !
-! the reference's get_w(a,b,c)(i,j,k). For an occupied triple (i,j,k) and Q1 = q[i,j,k], Q2 = q[i,k,j],
-! Q3 = q[j,i,k], Q4 = q[j,k,i], Q5 = q[k,i,j], Q6 = q[k,j,i], for any ordered virtual triple (p,q,r)
+! Measured with all slices cached, for scale: no 20, nv 265, naux 705, 40 slots (2 no) gave
+! 0.029 s of slice builds, against 0.022 s gathering from the dense block. The blocked order
+! on (H2O)9 cc-pVTZ/cc-pVTZ-RIFIT (no 36, nv 477, naux 1269) took 0.31 s of slice work with
+! 72 builds, against 53.7 s for 6208 builds in canonical order. Tiles of 4 triples were
+! fastest. The default budget is 2 GiB, with at least one triple per tile.
 !
-!     W(p,q,r) = Q1(p,q,r) + Q2(p,r,q) + Q3(q,p,r) + Q4(q,r,p) + Q5(r,p,q) + Q6(r,q,p)
-!     V(p,q,r) = ovov(i,p,j,q) t1(k,r) + ovov(i,p,k,r) t1(j,q) + ovov(j,q,k,r) t1(i,p),   X = W + V
-!     D(p,q,r) = e_i + e_j + e_k - e_p - e_q - e_r
+! Energy kernels: each tile gathers the V blocks compactly, and a `do concurrent` over
+! (c, b, triple) sums over a. Items with c > b return 0. Two more loops add the rows per triple
+! in index order, so there are no atomics and no dependence on thread scheduling. Per-triple
+! energies go to their canonical positions, so E(T) is identical for any slice cache, block size
+! or tile size (tested).
 !
-! (the array of the occupied arrangement sigma(i,j,k) is read at the same arrangement sigma of the virtual arguments).
-! Then, with R(P) = 3 W(P) + S_same - 2 S_opp, S_even = W(abc) + W(bca) + W(cab), S_odd = W(acb) + W(bac) + W(cba)
-! and "same" the parity class of the ordering P,
+! Work sharing: `parts` ranks split the work by occupied pair (i,j), i >= j, dealt by decreasing
+! cost to the least-loaded part. Every rank computes the same table (`rccsd_triples_ijk_pair_owners`).
+! This does not shrink the slice work, which is accepted because slice building is a small share
+! of (T). A block triple with no owned triple is skipped before its slices are built.
 !
-!     E_ijk = sum_{a>=b>=c} 1/(s_v D) sum_{P in orderings of (a,b,c)} X(P) R(P),   s_v = 1, 2, 6 (distinct, two, three equal)
-!     E(T)  = (1/3) sum_{i>=j>=k} m_o E_ijk,                                      m_o = 6, 3, 1 (distinct, two, three equal)
+! Device memory: tvb and tvb2 (nv + no) nv no^2 each, the slots S nv^2 (nv + no), the tile
+! Q 3 nv^3 T doubles, plus small vm, vt and sum arrays. Per tile, Q is 24 nv^3 bytes per triple.
+! Residency as in trc_rccsd_triples_dev: `ints` and `amps` must be current on the device, the
+! scratch maps its own arrays in `init` and unmaps them in `release`, and it records `ints%stamp`.
 !
-! The 1/3 is the reference's factor 2 times the 1/6 of symmetrising X over the six pair permutations. V in three
-! terms uses (ia|jb) = (jb|ia), which the fitted ovov has; the products below read t2 in the index order of q and use
-! no symmetry of it, and the integral slices are built from the factors with b_vv(a,c;P) = b_vv(c,a;P) (SLICE CACHE),
-! which the fitted factor has to round-off. The a = b = c terms are kept. An i = j = k triple contributes zero (W is then
-! symmetric in (a,b,c) and R vanishes): it is skipped, and `diagonal_triples` computes it (round-off zeros, tested).
-!
-! TERMS. Only the sum W matters, so each array may carry the particle part of one arrangement and the hole part of
-! another. For rho = (r1,r2,r3) the term T_rho pairs the particle part of rho with the hole part of (r3,r2,r1) (a
-! bijection of the six, so every hole part appears once), read in rho's argument order:
-!
-!   T_rho(u,v,w) = sum_f ovvv(r1,u,f,v) t2(r3,r2,w,f) - sum_m t2(m,r1,v,u) ooov(r2,m,r3,w)
-!                = sum_{K = 1..nv+no} A'_{r1}((u,v), K) B'_{r2 r3}(K, w)
-!   A'_o = [ovvv(o,x,f,y) | t2(m,o,y,x)]             (nv^2 x (nv + no)): depends on r1 only
-!   B'_{o2 o3} = [t2(o3,o2,w,f) ; -ooov(o2,m,o3,w)]  ((nv + no) x nv): depends on (r2,r3) only
-!
-! The particle and hole parts share one gemm with nv + no contraction columns; the hole alone, (nv x no)(no x nv^2),
-! was bound by writing Q twice (3.70 s of separate particle and hole gemms became 2.78 s fused). All B' are built
-! once per call into tvb (nv + no, nv, no, no), and tvb2(:,:,o3,o2) = tvb(:,:,o2,o3) so that a run over o3 is also
-! contiguous (242 MB each here). Every gemm operand is read in place.
-!
-! THREE FRAMES. With A'_o, T_rho comes out of F((u,v),w) = A'_{r1} B'_{r2 r3} in the frame rho (storage positions
-! 1,2,3 carry the virtuals of r1,r2,r3). With the slot held swapped, A2'_o((v,u),K) = A'_o((u,v),K), the same tall
-! gemm writes it in the frame (r2,r1,r3). Two terms that end in the same frame share an array (beta = 0, then 1):
-!
-!   U1 frame (i,j,k) = T(i,j,k) [A'_i, B'_jk] + T(j,i,k) [A2'_j, B'_ik]
-!   U2 frame (i,k,j) = T(i,k,j) [A'_i, B'_kj] + T(k,i,j) [A2'_k, B'_ij]
-!   U3 frame (j,k,i) = T(j,k,i) [A'_j, B'_ki] + T(k,j,i) [A2'_k, B'_ji]
-!   W(p,q,r) = U1(p,q,r) + U2(p,r,q) + U3(q,r,p),   (p,q,r) the virtuals of (i,j,k);  i = j: U3 = U2;  j = k: U2 = U1
-!
-! 18 Q loads per point. Tall rather than cyclic: writing a term in another frame by the transposed product
-! F(w,(u,v)) = B'^T A'^T (four arrays, 24 loads) has the short-m shape 265 x 70225, which measured 21 TFLOP/s on this
-! card with or without pre-transposed operands, against 28.6 for the tall 70225 x 265 and 33-35 for tall and wide
-! (70225 x 1060 or more). The four-array version took 3.08 s of gemms for the same flops and 4.11 s in all.
-!
-! SLICE CACHE. No (ia|bc) block exists (trc_rccsd_ints): the integral columns of A'_o and A2'_o are built from the
-! factors into S slots keyed by (orbital, layout). The rows b_ov(o,x;P) are strided (o fastest), so one kernel gathers
-! them into bo(x,P) (nv naux); then A'_o((x,(y,f))) = sum_P bo(x,P) b_vv((y,f),P) = (o x|y f) = (o x|f y) is ONE gemm
-! (nv, nv^2, naux, 2 nv^3 naux flops) with b_vv read in place, straight into the slot. A2'_o(x,y,f) = A'_o(y,x,f): when
-! the other layout of the same orbital is cached it is a permuting copy from that slot (2 nv^3 doubles moved instead of
-! the gemm), else the gemm and an in-place exchange of x and y. The run needs A'_j and A2'_j together, so most second
-! layouts are copies. A kernel appends the t2 columns. S = clamp(slice_bytes / (8 nv^2 (nv + no)), 4, 2 no); with
-! `slice_bytes` = 0 the device build sizes the whole plan to 80% of the free device memory, and at least 2 GiB short
-! of all of it (queried before the plan is mapped, so what the CCSD left mapped is counted); the slices get what the
-! rest of the plan leaves of that. The host build gives them 16 GiB.
-!
-! Measured on GH200 with every slice cached (seconds of slice work, "repacks and slice builds", which also holds the
-! tvb repacks): no 20, nv 265, naux 705, S = 40 = 2 no: 0.029 for 40 builds, against 0.022 gathering them from the
-! dense block (the 20 gemms are 0.52 TFLOP); (H2O)6 cc-pVTZ, no 24, nv 318, naux 846: 0.187 for 272 builds with
-! 8 GiB (S = 31 of 48), against 0.246 gathering, and 0.042 for 48 builds with S = 48 = 2 no, where the whole (T) went
-! from 9.34 s to 9.06 s: hence 16 GiB (13.3 GB of slots there, 5.1 GB more than at 8 GiB; the dense block it
-! replaces was 6.2 GB). Three role slots in the first version took 1520 gathers and 0.69 s.
-!
-! BLOCKED ORDER. A triple reads A'_i, A'_j, A2'_j and A2'_k. With S < 2 no the canonical order cycles A2'_k, k = 1..j,
-! for every (i,j), and least-recently-used eviction then drops exactly the slice needed next. So the occupied orbitals
-! are cut into blocks of B = S / 4 (B = no, one block and the canonical order, when S >= 2 no) and the triples are
-! visited block triple by block triple, IB >= JB >= KB with KB fastest, inside one i, j, k-fastest with i in IB, j in
-! JB, k in KB (and i >= j >= k). A block triple reads at most 4 B <= S slices (A' of IB and JB, A2' of JB and KB):
-! `pin_block` stamps the cached ones, then builds the rest (A' before A2' of one orbital, so the second is a copy), so
-! nothing is evicted inside a block triple and the eviction between them only drops slices the next one does not read.
-! Builds become about B per IB, per (IB,JB) and per block triple. Measured on GH200, (H2O)9 cc-pVTZ / cc-pVTZ-RIFIT
-! (no 36, nv 477, naux 1269), E(T) the same to all 12 printed digits, seconds of the (T) less the mapping in `init`
-! (4 to 47 s for the same plan from run to run): S = 18 (16 GiB) in the canonical order 6208 builds, 53.7 s of slice
-! work, 233 (the sum of the stages); the same S blocked (B = 4) 729 builds (559 GEMM, 170 copies), 5.2 s, 186-189;
-! S sized from free memory, 72 = 2 no (74.9 GB of scratch, device peak 90.1 of 97.9 GB), 72 builds, 0.31 s, 184-185.
-!
-! WIDE GEMMS. A tile is a run of consecutive k at one (i,j), cut where (i,j) changes, at the end of the block KB or at
-! capacity, stored as q(nv^3, triple, frame) so one frame's arrays are consecutive in k. Over a run k = k0..kb four of
-! the six products are one gemm each with n = nv (kb - k0 + 1): U1 [A'_i, tvb2(:,:,k,j)] and [A2'_j, tvb2(:,:,k,i)],
-! U2 [A'_i, tvb(:,:,k,j)], U3 [A'_j, tvb(:,:,k,i)]; the swapped parts of U2 and U3 have the slot A2'_k and stay one
-! gemm per triple. At i = j U3 is not computed (it is U2); at the j = k end of a run the U2 products stop at k = j - 1
-! (U2 is U1 there); a skipped i = j = k triple is left out of the run. No array is computed twice.
-! Measured (energy and gemms per tile size, seconds): tiles of 1 triple 3.91 in all (gemms 2.02 + 1.05), 2 triples
-! 3.61, 4 triples 3.42 (wide 1.73 at 35 TFLOP/s), 8 triples 3.40, 18 triples 3.40: the default budget, 2 GiB, holds
-! 4 triples at nv = 265 (447 MB each).
-!
-! ENERGY. Per tile, V's blocks are gathered compactly (vm = the three nv x nv matrices ovov(i,:,j,:), ovov(i,:,k,:),
-! ovov(j,:,k,:) and vt = the three t1 rows, 1.7 MB per triple) so that the item reads them from cache, with what
-! depends on (b,c) only read outside the loop over a. Then a `do concurrent` over the flattened (c, b, triple) index;
-! items with c > b return 0, the others loop a = b..nv, form the six W, X and R and return the row sum. Two more
-! `do concurrent` add the rows of each triple in index order (first over c for each (b, triple), then over b). Which
-! index the item loops over was measured with six arrays (energy kernels, s): over a 2.94, over c 3.42, over b 4.76;
-! threads sweeping 2-D (c,b) blocks were slower (8x4 2.82, 16x2 2.82, 4x8 3.04 against 2.33). Energy kernels went
-! 2.25 (six arrays) -> 2.05 (compact V) -> 0.97 (four arrays) -> 0.59 (three, tiles of 4). The per-triple energies
-! come to the host, are stored at the triple's canonical position (i, then j, then k fastest) whatever block triple
-! computed them, and are added with m_o in that order; then times 1/3. No atomics, no dependence on thread
-! scheduling: the tile size and the block size only change how the work is cut, and E(T) and the per-triple
-! energies are the same for any slice cache (tested): bitwise on the V100 and the GH200, to the last bit of a triple
-! (3e-20) with a host BLAS, whose gemm may round a column differently as the tile's width changes.
-!
-! WORK SHARE. `parts` runs (one per MPI rank, one device each) can split the triples: the unit is the occupied PAIR
-! (i,j), i >= j, whose cost is its number of computed triples (j, less the i = j = k one unless `diagonal_triples`).
-! The pairs are visited by decreasing cost, ties in canonical order, and each goes to the part with the fewest triples
-! so far (ties to the lowest part): every rank recomputes the same table (`rccsd_triples_ijk_pair_owners`), and the
-! largest part exceeds the mean by at most (1 - 1/parts) times the costliest pair (no - 1, or no with the diagonal;
-! equality at no = 1, diagonal on, 2 parts). Pairs, not triples, because a tile is a run of k at one (i,j) and so never
-! spans two owners. The deal does NOT shrink the slice work: pairs of equal j go round-robin, so every part reads
-! nearly every slice and builds about the slices of the one-part run (model, no 36, 18 slots, blocks of 4: 729 builds
-! for one part, 729 for each part of 2 and of 4). That is accepted: slice building is a small share of (T) (0.3 s of
-! 184 s at that size, 0.03 s of 3.4 s with every slice cached); smaller cases build fewer (h2o2 test, 4 slots: 94 builds
-! for one part, at most 50 for a part of 2); a block-aware deal is the lever if it ever matters. A
-! block triple with no owned triple is skipped before its slices are built. A part computes only its triples, leaves 0
-! at the others' canonical positions of `triple_energies` and sums its own in canonical order, so the per-triple
-! vectors of all parts add to the one-part run's (tested, to round-off of the gemm width) and their E(T) add to its
-! E(T).
-!
-! TILES. Q is 3 nv^3 T doubles (24 nv^3 bytes per triple); T = budget / (24 nv^3), `tile_triples` forces it
-! (tests). `budget_bytes` = 0 means 2 GiB, raised to one triple if that is more (a default must not refuse a large
-! virtual space); an explicit budget below one triple is a refusal. The three slots are kept for a degenerate triple
-! too, so the plan does not depend on which triples a tile holds.
-!
-! DEVICE MEMORY, doubles: tvb and tvb2 (nv + no) nv no^2 each, the slots S nv^2 (nv + no), Q 3 nv^3 T, vm 3 nv^2 T,
-! vt 3 nv T, row sums nv^2 T, column sums nv T, bo nv naux, plus T energies and 7 T integers. At no = 20, nv = 265,
-! naux = 705, S = 40, T = 4: 484 MB + 6401 MB + 1787 MB + 7 MB + 3 MB + 1.5 MB = 8685 MB (logged as the device scratch).
-!
-! RESIDENCY, as trc_rccsd_triples_dev: `ints` and `amps` must be current on the device; the scratch maps its own
-! arrays (`enter data create` in `init`, `exit data delete` in `release`) and records `ints%stamp`.
-!
-! INDEX RANGES. Q, the slots and every flat kernel index are 64-bit (3 nv^3 T passes 2^31 already at nv = 265). The
-! gemm dimensions and leading dimensions are 32-bit: nv^2 and no^2 are checked in `init`.
+! Index ranges: Q, the slots and the flat kernel indices are 64-bit, since 3 nv^3 T passes 2^31
+! already at nv = 265. The gemm dimensions are 32-bit, and `init` checks nv^2 and no^2.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_triples_ijk

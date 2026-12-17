@@ -1,29 +1,11 @@
 !
-! The grid, batched and screened for the XC integrator.
-!
-! A molecular grid is tens of thousands of points, and a basis function has
-! support on a small fraction of them. Evaluating every function at every
-! point is the arithmetic the device does faster without getting anywhere:
-! it scales as n_points x n_ao when the useful work scales as n_points x
-! (functions nearby). This container is the difference between the two.
-!
-! The design is GauXC's (BSD; Williams-Young et al.), taken as a design and
-! not as code:
-!
-!   1. cut the points into compact spatial BATCHES, by splitting the
-!      bounding box along its longest axis at its midpoint until a box holds
-!      at most `max_pts` points;
-!   2. give every shell a CUTOFF RADIUS beyond which all its primitives are
-!      below `tol`;
-!   3. for each batch keep only the shells whose radius reaches its box.
-!
-! Everything downstream then works on a batch's LOCAL basis: `b_sh` lists
-! its shells, `b_ao` the global AO index of each local function, and the
-! kernels never see the rest.
-!
-! The points are stored PERMUTED, batch after batch, so that a batch is a
-! contiguous range and a thread's neighbours in the launch are its
-! neighbours in space. `batch_of` maps a point back to its batch.
+! The grid, batched and screened for the XC integrator, following GauXC's
+! design (BSD; Williams-Young et al.): points are cut into compact spatial
+! batches (box split along its longest axis to at most `max_pts` points),
+! each shell gets a cutoff radius beyond which its primitives are below
+! `tol`, and each batch keeps only the shells reaching its box. Kernels see
+! only the batch's local basis (`b_sh`, `b_ao`). Points are stored permuted
+! batch by batch, so a batch is contiguous; `batch_of` maps a point to it.
 #include "inc/trc_dc_index.inc"
 
 module trc_xc_batch
@@ -42,17 +24,12 @@ module trc_xc_batch
       real(dp), allocatable :: r(:, :)      !! (3, npts), permuted
       real(dp), allocatable :: w(:)         !! (npts), permuted
       real(dp), allocatable :: qw(:)        !! (npts), permuted; the quadrature weight
-                                             !! alone, before the Becke partition --
-                                             !! trc_dft_grid_t's own `quad_weights`,
-                                             !! carried through the SAME permutation/
-                                             !! screen as `r`/`w`. Only trc_xc_grad's
-                                             !! grid-response term reads it (the energy
-                                             !! path has no use for the two weights
-                                             !! separately); HOST-only, never mapped to
-                                             !! the device, because the grid-response
-                                             !! term's own partition-derivative call
-                                             !! (trc_dft_partition's own, OpenMP, not
-                                             !! OpenACC) is host code too.
+                                             !! alone, before the Becke partition (the
+                                             !! grid's `quad_weights`), permuted and
+                                             !! screened like `r`/`w`. Only trc_xc_grad's
+                                             !! grid-response term reads it. HOST-only,
+                                             !! never mapped to the device, since its
+                                             !! partition-derivative call is host code.
       integer, allocatable :: atom(:)       !! (npts), permuted; the atom that OWNS the
                                              !! point (trc_dft_grid_t's own `atom`).
                                              !! Unlike `qw`, this IS mapped to the
@@ -301,14 +278,9 @@ contains
 
       ! --- 4. the largest value of every local function on its batch --------
       !
-      ! What the integrator's density screening is built on: with these,
-      ! max |D_uv| chi_u chi_v over a batch is bounded without evaluating a
-      ! single point, and a batch the density cannot reach is skipped by
-      ! both kernels. Computed once per grid, on the device, one thread per
-      ! batch walking its own points -- so the maximum is a plain running
-      ! max with no atomics -- with the basis handed over as flat arrays the
-      ! way the integrator does it. Four seconds of host time on cholesterol
-      ! before this ran anywhere else.
+      ! Density screening relies on these: max |D_uv| chi_u chi_v over a batch
+      ! is bounded without evaluating points, so unreachable batches are skipped.
+      ! Computed once per grid on the device, one thread per batch (no atomics).
       !
       this%b_amax = 0.0_dp
       call batch_maxima(nb, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, n, this%r, &

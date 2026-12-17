@@ -1,82 +1,43 @@
 !
 ! Exchange tiles: density-aware pruning of the bin launch plan, before launch.
 !
-! A segment of the launch plan is a whole bin pair, admitted on the Schwarz
-! bound alone (trc_bins), and the density screen happens in the kernel, per
-! thread. That is right for Coulomb, whose weight D_ab Q_ab Q_cd does not fall
-! off with the distance between the two pairs, but exchange couples them
-! through D_ac, D_ad, D_bc and D_bd, which do. When the MD J engine forms J
-! (any basis with an f shell) the bins form exchange alone, and on an extended
-! molecule most of the launched threads only find out that their quartet is
-! negligible: measured on gly30 cc-pVTZ (thresh 3.16e-11, second SCF
-! iteration), 27% of the 1.74e10 launched quartets survived the exchange
-! screen.
+! The bin launch admits whole bin pairs on the Schwarz bound alone, and the density screen runs
+! per thread in the kernel. That suits Coulomb, whose weight does not fall off with distance.
+! Exchange couples the pairs through D_ac, D_ad, D_bc and D_bd, which do fall off. On an
+! extended molecule most launched threads find their quartet negligible: on gly30 cc-pVTZ,
+! 27% of the 1.74e10 launched quartets survived the exchange screen.
 !
-! TILES. Each bin is cut into tiles: runs of at most TILE_PAIRS consecutive
-! pairs whose leading shell stays within TILE_SPAN shell blocks (TILE_BLOCK
-! consecutive shells each). A tile keeps its largest Schwarz bound and the
-! hull [tb1, tb2] of the blocks its pairs touch. Per Fock build, the
-! density bound dsh is reduced to its block maxima db(I, J), and for every
-! level m (L_m = 10^-m) and block I the hull of the blocks J with
-! db(I, J) > L_m; a tile's reach at level m is the union of those hulls over
-! its own blocks.
+! Tiles: each bin is cut into runs of at most TILE_PAIRS pairs whose leading shell stays
+! within TILE_SPAN shell blocks. Per Fock build, the density bound is reduced to block maxima
+! db(I, J), and each tile gets a reach at each level L_m = 10^-m: the hull of the blocks J with
+! db(I, J) > L_m, over its own blocks.
 !
-! THE TEST. For a bra tile A and a ket tile B, every quartet's exchange
-! weight is at most Q_A Q_B max db over A's blocks x B's blocks. Take the
-! level m with L_m <= thresh/(Q_A Q_B): if B's block hull misses A's reach at
-! m, every block pair has db <= L_m, so every quartet of A x B has
-! Q_ab Q_cd D <= thresh and fails the kernel's own screen. Dropping the tile
-! pair therefore drops nothing the kernel would have kept: the energies are
-! the same, quartet for quartet. The kernel's per-quartet screen still runs on
-! what survives.
+! Test: for bra tile A and ket tile B, if B's block hull misses A's reach at the level
+! m <= thresh/(Q_A Q_B), every quartet of A x B fails the kernel's own screen, so dropping the
+! tile pair changes no energy. The kernel's per-quartet screen still runs on the survivors.
+! A bin pair that keeps most of its area is launched whole, since tiling then only adds segments.
 !
-! A bin pair whose surviving tile area is most of its full area is launched
-! whole, as before: on a compact system, where little dies, tiling would only
-! cut the launch into more and smaller segments.
+! Measured (V100, RHF cc-pVTZ, second SCF iteration, full J+K): gly30 28.5 -> 26.6 s and gly50
+! 59.7 -> 53.9 s, with the launch cut from 1.74e10 to 1.14e10 quartets (4.88e10 to 2.10e10 for
+! gly50). Rejected threads cost about 0.1 ns each, which is why a 35-57% cut in the launch buys
+! only 7-10%. Tile span trades hull size against warp sharing: span 16 was the best of those
+! tried (27.0 / 54.8 s for gly30 / gly50), against 28.3 / 57.3 s with no span limit.
 !
-! MEASURED (V100, RHF cc-pVTZ, thresh 3.16e-11, second SCF iteration, full
-! J + K build; the J part is MD J's and unchanged): gly30 28.5 -> 26.6 s and
-! gly50 59.7 -> 53.9 s against the same build untiled, the launch cut from
-! 1.74e10 to 1.14e10 and from 4.88e10 to 2.10e10 quartets with the kernels'
-! survivors unchanged. On the first iteration's SAD density, 6.3 -> 3.3 s
-! and 14.6 -> 6.8 s. The rejected threads are cheap (about 0.1 ns each),
-! which is why cutting 35-57% of the launch buys 7-10%, not more. A tile's
-! shape is a trade between its hull and the segments it makes: 64 pairs
-! with no span limit gave 28.3 / 57.3 s, span 4 33.8 / 67.4 s (tiny tiles,
-! warps no longer share a ket pair), span 16 27.0 / 54.8 s, span 32 the
-! times above; 32-pair tiles were no better than 64.
+! Locality comes from shell order, which follows atom order in the input. A chain listed residue
+! by residue gives compact tiles. A scrambled input gives wide hulls and nothing pruned, which is
+! slower but never wrong.
 !
-! LOCALITY comes from the shell order: tiles are runs of a bin's pairs in
-! their canonical order, which follows the shell index, which follows the
-! order of the atoms in the input. A chain listed residue by residue (the gly
-! inputs) gives tiles that are compact in space; a scrambled input gives wide
-! hulls and nothing pruned, never a wrong answer.
+! The tiles live in trc_pair_quartets_t (trc_eri_data) and follow the pair order. Only
+! exchange-only launches (jfac = 0, kfac /= 0) are tiled. TRC_EXCHANGE_TILES=0 disables tiling
+! for measurement.
 !
-! The tiles live in trc_pair_quartets_t (trc_eri_data): like its slots they
-! follow the pair order inside the bins and are rebuilt with them.
-!
-! Only exchange-only launches are tiled (jfac = 0, kfac /= 0): a Coulomb
-! launch keeps nearly every bin pair, and TRC_EXCHANGE_TILES=0 turns the
-! tiling off for measurement.
-!
-! GRADIENT PRODUCT TEST. The two-electron gradient's exchange-only Rys pass
-! behind the MD Coulomb gradient (trc_grad) is tiled the same way, with a
-! different kernel test: it rejects a quartet when
-!     qcut * max(dsh(si,sk) dsh(sj,sl), dsh(si,sl) dsh(sj,sk)) <= thresh*kmarg,
-! qcut = Q_ab Q_cd (RHF and UHF alike: dsh is the maximum over the spins), si,
-! sj the shells of the bra pair and sk, sl those of the ket pair. All four dsh
-! entries are CROSS blocks, one shell from each pair, so for a tile pair (A, B)
-! with C the largest db over A's blocks x B's blocks every product is at most
-! C*C, and qcut <= Q_A Q_B. If Q_A Q_B C^2/kmarg <= thresh, every quartet of
-! the tile pair fails the kernel's test, and the tile pair may be dropped. That
-! is the exchange test above run on db' = db^2/kmarg with the unchanged cut
-! thresh/(Q_A Q_B), and bin_tiles_reach(.., kmarg) forms db', so the
-! thresholds, the Schwarz admission and the levels need no second code path.
-! (max of squares is the square of the max, so the block maxima, hulls and
-! levels see the right thing.) The levels only round conservatively
-! (lowest_level and cut_level), the symmetrisation of db only raises it, and
-! the relative 1e-9 on db' only keeps more, so the test drops a subset of what
-! the kernel drops: the survivors are the same.
+! Gradient product test: the exchange-only Rys pass behind the MD Coulomb gradient (trc_grad)
+! is tiled the same way, with a different kernel test. It rejects a quartet when
+!     qcut * max(dsh(si,sk) dsh(sj,sl), dsh(si,sl) dsh(sj,sk)) <= thresh*kmarg
+! with qcut = Q_ab Q_cd. All four dsh entries are cross blocks. The test therefore reuses the
+! exchange test on db' = db^2/kmarg (bin_tiles_reach(.., kmarg)), so the thresholds, Schwarz
+! admission and levels need no second code path. The levels round conservatively, so the test
+! drops a subset of what the kernel drops, and the survivors are the same.
 #include "inc/trc_dc_index.inc"
 
 module trc_bin_tiles
@@ -303,17 +264,12 @@ contains
    end function block_of
 
    subroutine bin_tiles_reach(this, dsh, kmarg)
-      !! This build's reach of every tile, from the shell-pair density bound.
-      !! `dsh` must be present on the device; only its block maxima come back.
+      !! This build's reach of every tile, from the shell-pair density bound. `dsh` must be on the
+      !! device; only its block maxima come back.
       !!
-      !! With `kmarg` > 0 the reach is that of the gradient's PRODUCT test
-      !! (see the module header, GRADIENT PRODUCT TEST): the block maxima are
-      !! first made symmetric, then replaced by db^2/kmarg, so that the cut
-      !! thresh/(Q_A Q_B) the plan hands the levels now stands for
-      !! Q_A Q_B C^2/kmarg <= thresh, that is
-      !! Q max(D_ac D_bd, D_ad D_bc) <= thresh*kmarg for every quartet of the
-      !! tile pair (both factors are cross blocks, at most C). `db` then holds
-      !! the replaced values.
+      !! With `kmarg` > 0 the reach is that of the gradient product test (module header). The
+      !! block maxima are made symmetric, then replaced by db^2/kmarg, so the cut thresh/(Q_A Q_B)
+      !! stands for the gradient test's bound. `db` then holds the replaced values.
       type(trc_bin_tiles_t), intent(inout) :: this
       real(dp), intent(in) :: dsh(this%nbas, this%nbas)
       real(dp), intent(in), optional :: kmarg
@@ -438,19 +394,10 @@ contains
    end subroutine block_max_item
 
    subroutine bin_tiles_plan(this, plan, b, thresh, bin_pbase, orb)
-      !! The launch plan of trc_bin_plan_t%build, with every Schwarz-admitted
-      !! bin pair either kept whole or cut into the tile pairs that can carry
-      !! exchange at this density (see the module header). Needs this
-      !! build's `reach`.
-      !!
-      !! With `orb` the plan is the skeleton plan of trc_bin_plan_t%build_skeleton
-      !! (one side of each bin pair restricted to representatives, weights in
-      !! sW), cut the same way: the tiles are those of the representative
-      !! ranges against the whole other bin.
-      !!
-      !! A plan with orbit weights (skeleton) or parity masks is built here,
-      !! by the host walk; any other goes to plan_device, which builds the
-      !! same segments on the device.
+      !! The launch plan of trc_bin_plan_t%build (see the module header). With `orb` it is the
+      !! skeleton plan of build_skeleton, with one side restricted to representatives and the
+      !! weights in sW. A plan with orbit weights or parity masks is built by the host walk; any
+      !! other goes to plan_device.
       type(trc_bin_tiles_t), intent(in) :: this
       type(trc_bin_plan_t), intent(inout) :: plan
       type(pair_bins_t), intent(in) :: b
@@ -746,23 +693,16 @@ contains
 
 
    subroutine plan_device(this, plan, b, thresh, bin_pbase)
-      !! bin_tiles_plan for a plan with neither orbit weights nor parity masks:
-      !! every segment's mask (sM) is 0 and sW stays unallocated.
+      !! bin_tiles_plan for a plan with neither orbit weights nor parity masks: every segment's
+      !! mask (sM) is 0 and sW stays unallocated.
       !!
-      !! The launch plan of trc_bin_plan_t%build, with every Schwarz-admitted
-      !! bin pair either kept whole or cut into the tile pairs that can carry
-      !! exchange at this density (see the module header). Needs this
-      !! build's `reach`.
+      !! The launch plan of trc_bin_plan_t%build: each Schwarz-admitted bin pair is kept whole or
+      !! cut into the tile pairs that carry exchange at this density. Needs this build's reach.
       !!
-      !! ON THE DEVICE. The plan was a serial host walk over every admitted
-      !! bin pair's tile pairs, twice (count, then fill), with the GPU idle:
-      !! 0.14-0.40 s of a 4.4 s Fock build on gly50 cc-pVDZ (V100), growing
-      !! as the density spreads. It is now two `do concurrent` passes over
-      !! (bin pair, bra tile) slots -- count, then fill -- with only the
-      !! per-pair decision and the prefix sums between them on the host,
-      !! O(slots). The segments come out in the host walk's order: bin pairs
-      !! as `walk` visited them, a cut pair's bra tiles ascending, each
-      !! tile's runs ascending, its diagonal triangle last.
+      !! On the device: the host walk over every bin pair cost 0.14-0.40 s of a 4.4 s Fock build
+      !! on gly50 cc-pVDZ (V100), with the GPU idle. Two do concurrent passes over
+      !! (bin pair, bra tile) slots (count, then fill) now do the work, with only the prefix sums
+      !! on the host. The segments keep the host walk's order.
       type(trc_bin_tiles_t), intent(in) :: this
       type(trc_bin_plan_t), intent(inout) :: plan
       type(pair_bins_t), intent(in) :: b

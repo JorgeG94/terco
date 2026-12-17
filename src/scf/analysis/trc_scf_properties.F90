@@ -3,32 +3,20 @@
 ! moment and, for an unrestricted reference, the spin expectation <S^2>.
 !
 module trc_scf_properties
-   !! Two one-shot observables of a converged SCF, both functions of the
-   !! density matrices alone.
+   !! Two one-shot observables of a converged SCF, both functions of the density matrices alone.
    !!
-   !! **Dipole moment** of the SCF determinant held (an excited one under MOM): mu = sum_A Z_A R_A - sum_{mn} D_mn <m|r|n>, atomic
-   !! units, origin at (0, 0, 0) (pyscf's `dip_moment` default). `D` is the
-   !! TOTAL density (alpha plus beta), `Z_A` the nuclear charge the SCF used:
-   !! zero on a ghost atom, and the bare Z minus the core electrons on an atom
-   !! that carries an effective core potential, which is what the valence-only
-   !! density neutralises. The solvent's apparent surface charges are not part
-   !! of it: a PCM run reports the polarised solute's own dipole. For a
-   !! charged molecule the value depends on the origin, as it does in pyscf.
+   !! **Dipole moment** of the SCF determinant held (an excited one under MOM):
+   !! mu = sum_A Z_A R_A - sum_mn D_mn <m|r|n>, in atomic units with the origin at (0, 0, 0)
+   !! (pyscf's `dip_moment` default). D is the total density, and Z_A is the nuclear charge the
+   !! SCF used: zero on a ghost atom, and bare Z minus core electrons under an ECP. PCM surface
+   !! charges are excluded. For a charged molecule the value depends on the origin, as in pyscf.
    !!
-   !! **<S^2>.** The single-determinant value on the held orbitals, pyscf's
-   !! `spin_square`:
+   !! **<S^2>** is the single-determinant value on the held orbitals (pyscf's `spin_square`):
+   !! <S^2> = Sz (Sz + 1) + N_beta - Tr(D_a S D_b S), with Sz = (N_alpha - N_beta) / 2. The trace
+   !! is the same for idempotent densities whichever orbitals were filled. 2S + 1 = sqrt(4 <S^2> + 1).
    !!
-   !!     <S^2> = Sz (Sz + 1) + N_beta - sum_{i in alpha, j in beta} |<i|j>|^2
-   !!
-   !! with Sz = (N_alpha - N_beta) / 2 and the sum over the occupied overlaps
-   !! written as Tr(D_a S D_b S), which is the same number for idempotent
-   !! densities and does not care which orbitals an SCF with a maximum-overlap
-   !! or fixed occupation chose to fill. 2S + 1 follows from it as
-   !! sqrt(4 <S^2> + 1), as pyscf reports it.
-   !!
-   !! Both routines work in terco's Cartesian AO space: a caller holding a
-   !! spherical density moves it there first (`sph_sph_to_cart`), which keeps
-   !! the traces unchanged (Tr(T D T^T M) = Tr(D T^T M T)).
+   !! Both work in terco's Cartesian AO space. A spherical density is moved there first
+   !! (`sph_sph_to_cart`), which leaves the traces unchanged.
    use pic_types, only: dp
    use pic_strings, only: to_string
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t

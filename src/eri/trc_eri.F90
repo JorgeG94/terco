@@ -3,23 +3,14 @@ module trc_eri
    !! The four-centre Fock build, behind one object.
    !!
    !! `trc_eri_t` is built from a basis and a threshold, owns every four-centre
-   !! structure (pair bins, HGP primitive pairs, Schwarz bounds), stays
-   !! device-resident, and replaces three differently-conventioned build routines:
-   !!
-   !!     call eri%build(basis, thresh)
-   !!     do while (.not. converged)
-   !!        call eri%fock(basis, dmat, vhf)
-   !!        ! F = Hcore + vhf; diagonalise, DIIS, new density -- the caller's
-   !!     end do
-   !!     call eri%release()
+   !! structure (pair bins, HGP primitive pairs, Schwarz bounds), and stays
+   !! device-resident. Usage: `build(basis, thresh)`, then `fock(basis, dmat, vhf)`
+   !! per iteration, then `release()`.
    !!
    !! `fock` returns the two-electron part only, vhf = J - K/2 for the TOTAL
-   !! density D (trace = nelec). NOT 2J - K, which is twice this and is what the
-   !! internal kernel and benchmarks produce: an SCF written against 2J - K
-   !! converged smoothly to -98.50 for water instead of -75.99, since a factor of
-   !! two in the two-electron energy does not diverge. The kernel accumulates a
-   !! folded half-matrix at twice scale, so vhf = (raw + raw^T)/8; both factors
-   !! are applied here.
+   !! density D. It is NOT 2J - K: an SCF written against 2J - K converged
+   !! smoothly to -98.50 for water instead of -75.99, since a factor of two in the
+   !! energy does not diverge.
    !!
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger
@@ -84,22 +75,14 @@ module trc_eri
    !! max|A_d| <= SPLIT_ASYM_TOL max|D_d|: round-off of forming D - D^T.
    integer, parameter :: MATVEC_CHUNK_MIN = 3
    !! The fewest densities `fock_split_many_lent` and `fock_nosym_many_lent`
-   !! send through one launch of the kernels when the batch has that many.
-   !! The per-class kernels take `dmat(ndens, nw, nw)` and `jmat(ndens, nw, nw)`,
-   !! and their cost PER DENSITY grows with ndens on a large system, where the
-   !! arrays outgrow the GPU cache; a launch of too few densities, on a small
-   !! one, is too small to fill the GPU. Measured (V100, NVHPC 26.9, PBE0,
-   !! def2-SVP Cartesian, TDDFT-TDA, 5 roots, tol 1e-5, missed-root budget 0,
-   !! total wall of the run, the roots identical to every printed digit):
-   !! 40 waters (1000 functions, 8 MB per density) 193 s for the whole batch
-   !! and 171, 146, 145, 147, 167 s for chunks of 1, 2, 3, 4, 6 densities;
-   !! gly20 (1525 functions, 18.6 MB per density) 162 s whole and 122, 125, 137 s
-   !! for chunks of 2, 3, 6; PBE (J only) on 40 waters 39 s whole, 36.6 s at 2,
-   !! 33.3 s at 3. The water hexamer (150 functions, 0.18 MB per density,
-   !! missed_root_iterations 24) went the other way: 3.14 s whole, 3.37 s in chunks of 3.
-   !! Between 0.18 MB and 8 MB per density nothing was measured, so the
-   !! byte rule below (`MATVEC_CHUNK_BYTES`) puts the switch where the two
-   !! ends of the data leave it, not where a measurement found it.
+   !! send through one launch. Cost per density grows with ndens on a large
+   !! system (arrays outgrow the GPU cache), but a small launch cannot fill
+   !! the GPU. Measured (V100, PBE0 TDA, 5 roots): 40 waters (8 MB per density)
+   !! 193 s whole, 145-171 s in chunks of 1-6; gly20 162 s whole, 122-137 s in
+   !! chunks of 2-6. The 150-function water hexamer (0.18 MB per density) went
+   !! the other way: 3.14 s whole, 3.37 s in chunks of 3. Between those sizes
+   !! nothing was measured, so the byte rule (`MATVEC_CHUNK_BYTES`) sets the
+   !! switch from the two ends.
    integer(int64), parameter :: MATVEC_CHUNK_BYTES = 24000000_int64
    !! A batch whose densities (one (nw, nw) double matrix each) total more than
    !! this is split into chunks of `max(MATVEC_CHUNK_MIN, MATVEC_CHUNK_BYTES /
@@ -131,18 +114,14 @@ module trc_eri
       !! usually j_scale = 0). omega < 0 (erfc short-range) is not
       !! implemented. See scripts/gen_perclass.py for the substitution.
       logical :: density_screen = .true.
-      !! Weight the Schwarz bound by the density it multiplies before
-      !! screening: a quartet whose density elements are all negligible
-      !! contributes nothing however large its integral.
+      !! Weight the Schwarz bound by the density it multiplies before screening.
       !!
-      !! A COUPLED-PERTURBED SOLVE (CPHF, CPKS, the Z-vector) MUST SET FALSE.
-      !! Its density is a trial vector the solver drives towards zero, so a
-      !! screen keyed on the density's magnitude tightens as the solve
-      !! proceeds -- the operator stops being the same linear map from one
-      !! matvec to the next and the iteration cannot converge. False
-      !! recovers the plain Schwarz screen, which depends on the basis alone
-      !! and leaves the operator fixed. The one exception is the TDDFT
-      !! Davidson matvec (trc_tddft), whose trial vectors stay at unit norm.
+      !! A COUPLED-PERTURBED SOLVE (CPHF, CPKS, the Z-vector) MUST SET FALSE. Its
+      !! trial density shrinks towards zero, so a density-keyed screen makes the
+      !! operator change from one matvec to the next and the solve cannot converge.
+      !! False gives the plain Schwarz screen, which depends on the basis alone.
+      !! The exception is the TDDFT Davidson matvec, whose trial vectors stay at
+      !! unit norm.
       logical :: count_survivors = .false.
       !! `fock_resident` only: also count the quartets that survive
       !! screening, into this%nkept. A full extra pass, so it is opt-in.
@@ -234,53 +213,27 @@ module trc_eri
       integer :: mdj_force = -1
       !! TRC_MDJ at build time (`mdj_force_env`), rank 0's on every rank.
       integer :: grad_j_engine = TRC_J_ENGINE_AUTO
-      !! Which engine forms the Coulomb part of `gradient`, set by the caller
-      !! before the call (a component, not an argument: the gradient's argument
-      !! list is at archcheck's limit). TRC_J_ENGINE_MDJ: the McMurchie-Davidson
-      !! J engine's gradient (trc_mdj `gradient`) forms d/dX Tr(D J[D]) and the
-      !! Rys kernels run with jfac = 0, exchange only (not at all for a pure
-      !! functional); the sum is the fused result. TRC_J_ENGINE_BINS: the fused
-      !! Rys J+K gradient. TRC_J_ENGINE_AUTO, the default, is the MD route
-      !! where it exists and pays: always without exchange, and with exchange
-      !! from MDJ_GRAD_MIN_NAO functions up (`eri_mdj_grad_pays`: below that
-      !! the MD route's fixed cost loses to the fused pass). TRC_MDJ_GRAD=0 in
-      !! the environment turns AUTO into the fused route and TRC_MDJ_GRAD=1
-      !! into the MD route at any size (for A/B runs; a named engine is never
-      !! overridden).
-      !! The fused gradient runs, whatever is asked, for a skeleton (point-group)
-      !! gradient, a range-separated (omega > 0) call and jfac = 0: those have no
-      !! MD route yet. A basis above f has no analytic gradient at all
-      !! (`eri_grad_lmax_refusal`; eri%gradient stops on it), and the MD gradient
-      !! kernels cover every shell through f in every build. (A shell on no atom
-      !! is refused outright.)
-      !! A skeleton gradient is thus fused whatever the engine, so a comparison
-      !! of it with a full gradient compares two engines under AUTO: the two
-      !! agree to each one's screening error (check_sym_grad pins BINS for the
-      !! symmetry comparison and has a separate full-MD against skeleton-fused
-      !! case at a tighter threshold). When a symmetric run's skeleton decision
-      !! changes between geometry steps the Coulomb gradient engine changes with
-      !! it: a difference at the screening-error level (<= 1e-11 measured at
-      !! thresh 1e-12 on the check_sym cases).
+      !! Which engine forms the Coulomb part of `gradient`, set by the caller as a
+      !! component (the argument list is at archcheck's limit). TRC_J_ENGINE_MDJ:
+      !! the McMurchie-Davidson J gradient, with the Rys kernels run exchange-only
+      !! (jfac = 0). TRC_J_ENGINE_BINS: the fused Rys J+K gradient.
+      !! TRC_J_ENGINE_AUTO (default): MD where it pays (always without exchange,
+      !! and with exchange from MDJ_GRAD_MIN_NAO functions up). TRC_MDJ_GRAD=0/1
+      !! forces the fused or MD route for A/B runs. A skeleton, omega > 0 or
+      !! jfac = 0 call runs fused, since those have no MD route. A basis above f
+      !! is refused (`eri_grad_lmax_refusal`).
       !!
-      !! The default route is the MD Coulomb gradient + exchange-only Rys pass. That pass
-      !! screens on the exchange density blocks only (the Coulomb blocks multiply
-      !! nothing in its Gamma) and, being the pass behind this route, on the
-      !! PRODUCT of two exchange blocks with a margin (trc_grad's EXCHANGE-ONLY
-      !! paragraph and GRAD_K_PRODUCT_MARGIN, which carry the measurements and
-      !! the limits of the calibration). With the single-block exchange screen
-      !! HF was slower than fused on a compact cluster (40 waters 1.39 -> 1.75 s).
-      !! MEASURED: one V100, NVHPC 26.9, def2-SVP, thresh 1e-12, two-electron
-      !! gradient stage, fused -> default (MD Coulomb + exchange-only Rys with the
-      !! product screen): HF glycine 20-mer 2.23 -> 1.23 s, 50-mer 13.1 -> 4.67 s,
-      !! 40 waters 1.34 -> 1.29 s; PBE 2.36 -> 0.49, 13.35 -> 2.76, 1.46 -> 0.54 s.
-      !! The two gradients agree to <= 5e-11 Eh/Bohr in these runs (HF, PBE, PBE0).
-      !! Timed only for closed-shell, double-zeta, up to d; open-shell,
-      !! triple-zeta and f were validated for correctness but not timed.
+      !! The default route is MD Coulomb plus an exchange-only Rys pass, screened
+      !! on the PRODUCT of two exchange blocks with a margin (trc_grad's
+      !! GRAD_K_PRODUCT_MARGIN). A single-block exchange screen was slower on a
+      !! compact cluster (40 waters 1.39 -> 1.75 s). Measured, one V100, def2-SVP,
+      !! thresh 1e-12, fused -> default: HF glycine 20-mer 2.23 -> 1.23 s,
+      !! 50-mer 13.1 -> 4.67 s; PBE 2.36 -> 0.49 s. The gradients agree to
+      !! <= 5e-11 Eh/Bohr. Only closed-shell double-zeta up to d was timed.
       !!
-      !! ACCURACY. At equal threshold the MD gradient is the more accurate of the
-      !! two. Coulomb-only gradient, CHFCl2 6-31G*, error against each engine's
-      !! own result at thresh 1e-15: MD 4.3e-11 and Rys 4.0e-10 at 1e-12; MD
-      !! 1.2e-10 and Rys 1.7e-7 at 1e-10.
+      !! MD is also the more accurate route at equal threshold. CHFCl2 6-31G*
+      !! Coulomb-only error at 1e-12: MD 4.3e-11, Rys 4.0e-10. At 1e-10: MD 1.2e-10,
+      !! Rys 1.7e-7.
       integer :: mdj_grad_force = -1
       !! TRC_MDJ_GRAD at build time (`mdj_grad_force_env`), rank 0's on every
       !! rank: 0 makes eri%gradient's default (j_engine AUTO) keep the fused
@@ -436,15 +389,10 @@ contains
 
    subroutine eri_build(this, b, thresh, comm, batch_res, decontract, sym)
       !!
-      !! Everything that depends on the geometry and not on the density.
-      !!
-      !! Two structures, both of which the four-centre path needs and neither of
-      !! which a caller should have to assemble: the HGP primitive pairs the
-      !! kernels read, and the Schwarz vector, now formed from THOSE pairs
-      !! directly (trc_screen.F90's screen_schwarz_bounds_hgp) rather than from a second,
-      !! MMD-only primitive-pair set built and discarded just to feed it -- see
-      !! that routine's header for why this is not only faster but also closes a
-      !! scale mismatch the MMD route had.
+      !! Everything that depends on the geometry and not on the density: the HGP
+      !! primitive pairs the kernels read, and the Schwarz vector, formed from those
+      !! pairs directly (screen_schwarz_bounds_hgp). This also closes a scale
+      !! mismatch the old MMD-only pair set had.
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -501,16 +449,10 @@ contains
       this%has_f = maxval(b%sh_l) >= 3
 
       !
-      ! SPLIT A GENERAL CONTRACTION BEFORE ANYTHING IS BUILT.
-      !
-      ! Everything below -- pairs, Schwarz, the HGP primitive pairs, the bins,
-      ! the density bound -- is built over `wb`, which is the split basis when
-      ! there is one and the caller's basis otherwise. Only the transform of D
-      ! on the way in and G on the way out knows the difference, so every
-      ! entry point and every caller gets this for free. See trc_decontract
-      ! for why it is worth 2.4x on cc-pVDZ.
-      !
-      ! TRC_NO_DECONTRACT=1 forces the old path, for bisecting a discrepancy.
+      ! General contractions are split before anything is built: pairs, Schwarz,
+      ! HGP pairs, bins and the density bound all use `wb`, the split basis. Only
+      ! the D and G transforms know the difference (worth 2.4x on cc-pVDZ; see
+      ! trc_decontract). TRC_NO_DECONTRACT=1 forces the old path.
       !
       bt_env = " "
       call get_environment_variable("TRC_NO_DECONTRACT", bt_env)
@@ -538,20 +480,12 @@ contains
          return
       end if
       !
-      ! WHICH ENGINE FORMS J DECIDES THE SPLIT, AND THE SPLIT FEEDS THE RULE
-      ! THAT DECIDES THE ENGINE.
-      !
-      ! MD J wants every general contraction split (`md_coulomb`: its cost
-      ! goes with primitive pairs), the bins want the policy's own working
-      ! basis. eri_mdj_size_rule picks the engine from the working basis's
-      ! counts, and it was fitted on the all-split working basis. So the
-      ! all-split basis is built first and the rule judged on exactly what
-      ! it was fitted on. Only when it then gives J to the bins, and the
-      ! policy would keep something whole, is the engine rebuilt over the
-      ! policy's basis, with the verdict kept: the rule is not re-asked on
-      ! counts it was never fitted to. A g basis (MD exchange), TRC_MDJ=1
-      ! and a caller's md_coulomb (no exact exchange) are MD J already, and
-      ! TRC_MDJ=0 is the bins already: one pass each.
+      ! The engine that forms J decides the split, and the split feeds the rule
+      ! that decides the engine. MD J wants every general contraction split; the
+      ! bins want the policy's working basis. eri_mdj_size_rule was fitted on the
+      ! all-split basis, so that basis is built first and the rule judged on it.
+      ! Only if the bins then get J and the policy keeps something whole is the
+      ! engine rebuilt, with the verdict kept.
       !
       if (this%needs_md .or. this%mdj_force == 1) decon%md_coulomb = .true.
       if (decon%md_coulomb .or. this%mdj_force == 0) then
@@ -796,14 +730,9 @@ contains
       call tm%start()
 
       !
-      ! THE HGP PAIRS GO ON THE DEVICE ONCE, HERE -- NOT IMPLICITLY, PER
-      ! SCHWARZ LAUNCH.
-      !
-      ! They stay resident for the Fock kernels regardless of what Schwarz
-      ! does with them, so entering them before computing the bound (instead
-      ! of after, alongside everything else below) costs nothing extra and
-      ! is what lets screen_schwarz_bounds_rys read them without a transfer of its
-      ! own. The exit pairing these before `eri_release` is unchanged.
+      ! The HGP pairs go on the device once, here. They stay resident for the Fock
+      ! kernels anyway, so entering them before the Schwarz bound lets
+      ! screen_schwarz_bounds_rys read them without a transfer.
       !
       !$acc enter data copyin(this%pairs%off, this%pairs%n, this%pairs%p, this%pairs%r, &
       !$acc                   this%pairs%ra, this%pairs%rb, this%pairs%c)
@@ -819,23 +748,12 @@ contains
       call tm%start()
 
       !
-      ! ON A SPLIT BASIS THE BOUND CARRIES THE TRANSFORM'S AMPLITUDE.
-      !
-      ! `qs` bounds a primitive integral, but what has to stay below
-      ! `thresh` is the error in the contracted matrix the caller gets
-      ! back, and one contracted quartet is the sum of every primitive
-      ! quartet its shells can form. `dec%amp` is the column sum of |C|
-      ! that turns one into the other; see build_maps in trc_decontract
-      ! for the measurement that says it is worth 1.04e-05 Ha on water.
-      !
-      ! Scaled here rather than inside screen_schwarz_bounds_rys so that routine
-      ! stays a statement about integrals, and because both consumers --
-      ! the pair prune in bins_build_binned_pairs and the exact per-quartet
-      ! test in the kernel, which reads sp_q -- then get it for free.
-      !
-      ! `amp` is also there, over the caller's own shells, when nothing was
-      ! split but a general contraction was kept whole: it then screens as
-      ! its split would have (trc_decontract's `whole_amplitude`).
+      ! On a split basis the bound carries the transform's amplitude. `qs` bounds
+      ! a primitive integral, but the error that must stay below `thresh` is in
+      ! the contracted matrix. `dec%amp` (the column sum of |C|) converts one to
+      ! the other; without it the error was 1.04e-05 Ha on water (trc_decontract).
+      ! It is scaled here so both the bins' pair prune and the kernel's per-quartet
+      ! test get it. `amp` also covers a general contraction kept whole.
       if (allocated(this%dec%amp)) then
          do i = 1, b%nshell
             do j = 1, i
@@ -1189,18 +1107,13 @@ contains
    end function bin_launch
 
    logical function mdj_requested(force, pure_functional, size_rule, j_engine) result(res)
-      !! Whether the Coulomb part of a resident Fock build comes from the
-      !! McMurchie-Davidson J engine instead of the bins. TRC_MDJ=1 forces it
-      !! on and TRC_MDJ=0 off (`force`, read once at build time by
-      !! `mdj_force_env` and made the same on every rank), so both stay
-      !! measurable; then `j_engine` (trc_fock_options_t's), if it names an
-      !! engine; otherwise on when the functional is pure (no exact exchange,
-      !! so the bins are skipped altogether) or when `size_rule` says so. The
-      !! callers pass eri_mdj_size_rule's verdict (eri%mdj_extended) for a
-      !! density-screened build; a coupled-perturbed build (density_screen =
-      !! .false.) keeps the rule that predates it, MD J for an f basis
-      !! (eri%has_f), so its numbers do not move. See eri_mdj_size_rule for
-      !! the measurements.
+      !! Whether the Coulomb part of a resident Fock build comes from the MD J
+      !! engine instead of the bins. TRC_MDJ=1 forces it on and TRC_MDJ=0 off
+      !! (read once at build time). Otherwise `j_engine` decides if it names an
+      !! engine; failing that, MD J is used for a pure functional (no exchange) or
+      !! when `size_rule` says so. A coupled-perturbed build (density_screen false)
+      !! keeps the older rule, MD J for an f basis, so its numbers do not move.
+      !! See eri_mdj_size_rule for the measurements.
       integer, intent(in) :: force
       logical, intent(in) :: pure_functional, size_rule
       integer, intent(in) :: j_engine
@@ -1264,20 +1177,12 @@ contains
 
    pure logical function mdj_grad_requested(force, j_engine) result(res)
       !! Whether the Coulomb part of eri%gradient comes from the MD J gradient
-      !! (trc_mdj's `gradient`) instead of the fused Rys kernels. ON by
-      !! default (the MD route was faster on every closed-shell double-zeta
-      !! system timed and is more accurate at equal threshold; see
-      !! `grad_j_engine`). A caller that names
-      !! an engine gets it (`j_engine` = TRC_J_ENGINE_MDJ or _BINS); the
-      !! default, TRC_J_ENGINE_AUTO, is MD unless TRC_MDJ_GRAD=0 is in the
-      !! environment or the system is small (the caller asks
-      !! `eri_mdj_grad_pays` when `force` is unset), so a whole run can be
-      !! switched back to the
-      !! fused kernels without touching its callers while a check that names
-      !! its engine stays what it says. Unlike eri%fock's TRC_MDJ the
-      !! environment does not beat an explicit argument. The caller still
-      !! runs the fused kernels where the MD route does not exist (skeleton,
-      !! omega > 0, jfac = 0).
+      !! instead of the fused Rys kernels. Default ON (faster on every closed-shell
+      !! double-zeta system timed, and more accurate). A named `j_engine` is always
+      !! honoured. Under AUTO, TRC_MDJ_GRAD=0 forces the fused route, and small
+      !! systems use it too (`eri_mdj_grad_pays`). Unlike eri%fock's TRC_MDJ, the
+      !! environment does not override an explicit argument. The fused kernels still
+      !! run where no MD route exists (skeleton, omega > 0, jfac = 0).
       integer, intent(in) :: force, j_engine
       select case (j_engine)
       case (TRC_J_ENGINE_MDJ)
@@ -1290,110 +1195,37 @@ contains
    end function mdj_grad_requested
 
    pure logical function eri_mdj_grad_pays(nao, kfac) result(res)
-      !! Whether the default takes the MD Coulomb gradient for a density of
-      !! `nao` functions: always without exchange (the Rys pass then does not
-      !! run at all), otherwise from MDJ_GRAD_MIN_NAO functions up. The MD
-      !! route has a fixed cost the fused pass does not, about 40 ms on a V100:
-      !! its per-geometry bounds and some eighty Hermite launches, each a
-      !! fraction of a millisecond of latency whatever its size. Measured, RHF
-      !! def2-SVP, thresh 1e-12, one V100, two-electron gradient, fused against
-      !! MD route: 10 waters (250 functions) 0.050 against 0.090 s, 20 waters
-      !! 0.138 / 0.178, 25 waters (625) 0.244 / 0.242, 30 waters 0.418 / 0.392,
-      !! 40 waters 1.39 / 1.29; the first 60 atoms of a glycine chain 0.454 /
-      !! 0.422, the first 30 0.139 / 0.194. PBE on 6 waters: 0.045 / 0.037.
+      !! Whether the default takes the MD Coulomb gradient for `nao` functions:
+      !! always without exchange, otherwise from MDJ_GRAD_MIN_NAO up. MD has a
+      !! fixed cost of about 40 ms on a V100 (per-geometry bounds and Hermite
+      !! launches). RHF def2-SVP, thresh 1e-12, two-electron gradient, fused / MD
+      !! in seconds: 10 waters (250 functions) 0.050 / 0.090; 20 waters 0.138 /
+      !! 0.178; 25 waters (625) 0.244 / 0.242; 40 waters 1.39 / 1.29.
       integer, intent(in) :: nao
       real(dp), intent(in) :: kfac
       res = kfac == 0.0_dp .or. nao >= MDJ_GRAD_MIN_NAO
    end function eri_mdj_grad_pays
 
    pure logical function eri_mdj_size_rule(nshell, npair, nprim_pairs, nao) result(res)
-      !! Whether MD J plus exchange-only bins beats the bins' shared J+K
-      !! pass for a hybrid or HF build, from four counts `build` has anyway:
-      !! the working basis's shells and functions, its Schwarz-significant
-      !! shell pairs and their primitive pairs (before the primitive prune).
+      !! Whether MD J plus exchange-only bins beats the bins' shared J+K pass for
+      !! a hybrid or HF build. Inputs are counts `build` already has: working-basis
+      !! shells and functions, Schwarz-significant pairs, and primitive pairs.
+      !! The bins share one quartet list, so J is cheap on compact clusters (the
+      !! bins win), while MD J wins on extended chains. The fit is a power law:
+      !!   fill = npair / (nshell (nshell+1)/2)    ppp = nprim_pairs / npair
+      !!   fpa  = nao / nshell                     npair = size
+      !!   MD J chosen when 3.97 + 0.464 ln(fill) + 1.144 ln(ppp) - 2.227 ln(fpa)
+      !!                     - 0.254 ln(npair) < 0
+      !! The coefficients were fitted on RHF and B3LYP rows without f; f was not fitted.
       !!
-      !! In the bins J and K share one quartet list, so J costs only the
-      !! quartets that are Coulomb- but not exchange-significant. On a
-      !! compact cluster that is few of them, and the bins win; along an
-      !! extended chain it is most, and MD J, whose Hermite stage is cheap
-      !! per primitive quartet, wins. The fit is a power law in
-      !!   fill = npair / (nshell (nshell + 1) / 2)   compactness: K shares J's quartets
-      !!   ppp  = nprim_pairs / npair                 contraction: MD J pays per primitive pair
-      !!   fpa  = nao / nshell                        functions per shell: bins pay per Cartesian quartet
-      !!   npair                                      size
-      !! and MD J is chosen when its predicted log time ratio is negative:
-      !!   3.97 + 0.464 ln(fill) + 1.144 ln(ppp) - 2.227 ln(fpa) - 0.254 ln(npair) < 0
-      !! Every sign is the one the cost argument predicts. The coefficients
-      !! are a linear programme's (hinge loss weighted by |ln ratio|) over the
-      !! RHF and B3LYP rows below without f; the f rows were not fitted.
-      !!
-      !! Measured, Tesla V100-DGXS-32GB, RHF, --thresh 1e-11, full builds
-      !! (--no-incremental), mean Fock s/build of builds 2-4, TRC_MDJ=0 / 1;
-      !! `*` marks the engine the rule picks:
-      !!
-      !!   cc-pVDZ:
-      !!     water10 240 0.027* / 0.037;  water20 480 0.137* / 0.169
-      !!     water30 720 0.426* / 0.478;  water40 960 0.991* / 1.033
-      !!     gly5 379 0.096* / 0.110;  gly10 734 0.437 / 0.405*
-      !!     gly15 1089 1.032 / 0.834*;  gly20 1444 1.946 / 1.349*
-      !!     gly50 3574 14.640 / 5.477*;  NA-040 886 2.106 / 1.968*
-      !!   def2-SVP:
-      !!     water10 240 0.017* / 0.030;  water20 480 0.089* / 0.130
-      !!     water30 720 0.264* / 0.360;  water40 960 0.606* / 0.772
-      !!     gly5 379 0.052* / 0.075;  gly10 734 0.213* / 0.259
-      !!     gly15 1089 0.508* / 0.543;  gly20 1444 0.931 / 0.881*
-      !!     gly50 3574 6.448 / 3.720*;  NA-040 886 1.078* / 1.263
-      !!   6-31G*:
-      !!     water10 190 0.012* / 0.025;  water20 380 0.047* / 0.085
-      !!     water30 570 0.124* / 0.213;  water40 760 0.273* / 0.444
-      !!     gly5 349 0.039* / 0.069;  gly10 679 0.151* / 0.232
-      !!     gly15 1009 0.362* / 0.489;  gly20 1339 0.665* / 0.814
-      !!     gly50 3319 4.449 / 3.559*
-      !!   def2-SVPD:
-      !!     water10 390 0.149* / 0.167;  water20 780 1.659 / 1.650*
-      !!     water30 1170 6.779 / 6.162*;  water40 1560 18.502 / 15.415*
-      !!     gly5 574 0.418* / 0.431;  gly10 1109 1.963 / 1.801*
-      !!     gly15 1644 4.724 / 3.892*;  gly20 2179 8.848 / 6.463*
-      !!     gly50 5389 72.466 / 27.377*
-      !!   aug-cc-pVDZ:
-      !!     water10 410 0.253* / 0.260;  water20 820 2.851 / 2.588*
-      !!     water30 1230 12.225 / 9.714*;  water40 1640 36.399 / 24.815*
-      !!     gly5 636 1.065 / 0.970*;  gly10 1231 5.445 / 4.321*
-      !!     gly15 1826 13.995 / 9.690*;  gly20 2421 27.715 / 16.773*
-      !!     gly50 5991 280.655 / 87.308*
-      !!   def2-TZVP:
-      !!     water10 430 0.144* / 0.186;  water20 860 0.862 / 0.899*
-      !!     gly5 753 0.988 / 0.993*;  gly10 1463 4.470 / 3.939*
-      !!     gly20 2883 19.396 / 12.828*
-      !!   cc-pVTZ:
-      !!     water10 580 0.359 / 0.350*;  water20 1160 2.420 / 2.042*
-      !!     gly5 868 1.726 / 1.458*;  gly10 1678 7.644 / 5.561*
-      !!     gly20 3298 34.297 / 17.174*
-      !!   cc-pVDZ B3LYP:
-      !!     water20 480 0.141* / 0.173;  gly10 734 0.441 / 0.427*
-      !!     gly20 1444 1.954 / 1.391*;  gly50 3574 14.694 / 5.533*
-      !!   def2-SVP B3LYP:
-      !!     water40 960 0.618* / 0.806;  gly20 1444 0.936 / 0.910*
-      !!   cc-pVDZ PBE:
-      !!     water20 480 0.085 / 0.067*;  gly10 734 0.246 / 0.125*
-      !!     gly20 1444 1.109 / 0.474*;  gly50 3574 9.040 / 2.901*
-      !!   def2-SVP PBE:
-      !!     water40 960 0.356 / 0.338*;  gly20 1444 0.531 / 0.374*
-      !!
-      !! The table's nao is the caller's basis; the rule's counts are the
-      !! working basis's (larger on a split general contraction). The rule
-      !! picks the faster engine in 67 of 69 rows; it misses water20
-      !! def2-TZVP (4.4% slower) and gly5 def2-TZVP (0.5%). The rule it
-      !! replaces (MD J for an f basis or a pure functional, bins otherwise)
-      !! lost 3.2x at gly50 aug-cc-pVDZ, 2.7x at gly50 cc-pVDZ and 29% at
-      !! water10 def2-TZVP. B3LYP's exchange is HF's, and its rows follow the
-      !! HF ones; a pure functional (PBE) always takes MD J, which wins every
-      !! PBE row. The two engines' iteration-4 energies agree to 3.5e-9
-      !! (gly50 6-31G*; most below 1e-9), and converged (--econv 1e-12)
-      !! NA-040 cc-pVDZ gives -2270.555778831719 by MD J (this rule) against
-      !! -2270.555778831765 by the bins, with 1e-14 references of
-      !! -2270.555778834471 (bins) and -2270.555778834457 (MD J): the
-      !! threshold's own 2.7e-9 is the same with either engine.
+      !! Measured on V100 (RHF, thresh 1e-11, s per Fock build, bins / MD J), the
+      !! rule picks the faster engine in 67 of 69 rows. Examples (cc-pVDZ):
+      !! water40 0.991 / 1.033; gly20 1.946 / 1.349 (MD J); gly50 14.640 / 5.477
+      !! (MD J). The rule misses water20 def2-TZVP (4.4% slower) and gly5
+      !! def2-TZVP (0.5%). The replaced rule lost 3.2x at gly50 aug-cc-pVDZ and
+      !! 2.7x at gly50 cc-pVDZ. A pure functional (PBE) always takes MD J, which
+      !! wins every PBE row. Energies agree between engines to 3.5e-9 (iteration 4)
+      !! and to 2.7e-9 at convergence (NA-040 cc-pVDZ).
       integer, intent(in) :: nshell, npair, nao
       real(dp), intent(in) :: nprim_pairs
       res = eri_mdj_size_score(nshell, npair, nprim_pairs, nao) < 0.0_dp
@@ -1606,27 +1438,18 @@ contains
       !! multiply by one at every step. omega < 0 (erfc/short-range) is
       !! not implemented, same restriction as eri_fock's own.
       logical, intent(in), optional :: skeleton
-      !! Return the SKELETON gradient: only the
-      !! orbit representatives of one side of each bin pair are launched,
-      !! weighted by their orbit size, so `grad` is NOT a gradient until the
-      !! caller projects it onto the symmetric subspace
-      !! (`sym_scf_grad_symmetrize` of trc_sym_scf, which trc_scf_gradient
-      !! already applies). Unlike `fock`'s skeleton that projection is not a
-      !! correction but the whole of the symmetry: measured, the raw skeleton
-      !! gradient differs from the full one by 0.58 to 1.84 against
-      !! components of 0.27 to 2.14. Requires `build` to have been given the
-      !! point group and `density` to be invariant under it (the density
-      !! bound is then symmetrized too). Default false.
+      !! Return the SKELETON gradient: only the orbit representatives of one side
+      !! of each bin pair are launched, weighted by orbit size. `grad` is NOT a
+      !! gradient until the caller projects it onto the symmetric subspace
+      !! (sym_scf_grad_symmetrize, already applied by trc_scf_gradient). Unlike the
+      !! Fock skeleton, the projection is the whole of the symmetry: raw components
+      !! differ from the full gradient by 0.58 to 1.84. Requires `build` to have
+      !! been given the point group and a group-invariant density. Default false.
       !!
-      !! NOT ALWAYS CHEAPER, and there is no size rule for it (the skeleton
-      !! Fock build has none either). When every pair orbit is a singleton --
-      !! a PLANAR Cs molecule, where the only operation is the molecular
-      !! plane and every atom is its own image -- the restriction drops
-      !! nothing, while a diagonal bin pair still becomes the rectangle
-      !! reps(A) x A at weight 1/2 instead of the triangle, so the plan grows
-      !! slightly: measured on HOCl/6-31G*, 9355 work items against the full
-      !! plan's 9142 (+2.3%), with the raw skeleton gradient already equal to
-      !! the full one. check_sym_grad's test_cs_planar pins that.
+      !! Not always cheaper, and there is no size rule. On a planar Cs molecule
+      !! (every pair orbit a singleton) the plan grows slightly: HOCl/6-31G* 9355
+      !! work items against 9142 for the full plan. check_sym_grad's
+      !! test_cs_planar pins this.
       real(dp), allocatable :: dwork(:, :, :), dtot(:, :), gmd(:, :)
       integer :: ndens, nw, id
       real(dp) :: jfac, kfac, ow, jrys
@@ -1766,44 +1589,26 @@ contains
 
    subroutine eri_gradient_pairs(this, b, pool, pairs, ncol, grad, error, omega)
       !!
-      !! One gradient PER COLUMN from one pass over the integral derivatives:
-      !! every density of `pool` goes through the same sweep, and column c of
-      !! `grad` is the sum over the pairs with `column == c` of
-      !!     d/dR |integrals  Tr( D_left (coulomb J - exchange K)[D_right] ),
-      !! the densities held fixed in the AO basis. This is what an
-      !! excited-state gradient needs: one column per root, the ground-state
-      !! and response densities in a shared pool. The kernels contract each
-      !! quartet's derivative integrals against every column in a block of
-      !! RYSG_PAIRS_NCB at once (more columns run further sweeps), so the
-      !! cost of the integrals is paid once per block, not once per column.
+      !! One gradient PER COLUMN from one pass over the integral derivatives.
+      !! Column c of `grad` is the sum over pairs with `column == c` of
+      !!     d/dR Tr( D_left (J - K)[D_right] ), densities held fixed.
+      !! An excited-state gradient needs one column per root, with ground-state and
+      !! response densities in one shared pool. Columns are contracted in blocks of
+      !! RYSG_PAIRS_NCB, so the integral cost is paid once per block.
       !!
-      !! A pair with left == right counts once; a cross pair counts BOTH
-      !! orderings, so give a cross pair once, never mirrored. The closed-shell
-      !! energy 1/2 D.J[D] - 1/4 D.K[D] is the pair (1, 1, 0.5, 0.25).
-      !! `eri%gradient` differentiates Tr(D (J - K/2)[D]), twice that energy,
-      !! so its column is the pair (1, 1, 1, 0.5); for UHF it is (Dtot, Dtot,
-      !! 1, 0), (Da, Da, 0, 1) and (Db, Db, 0, 1).
+      !! A pair with left == right counts once. A cross pair counts both orderings,
+      !! so give it once, never mirrored. The closed-shell energy 1/2 D.J[D] -
+      !! 1/4 D.K[D] is the pair (1, 1, 0.5, 0.25). eri%gradient differentiates
+      !! twice that, so its column is (1, 1, 1, 0.5).
       !!
-      !! Pool densities may be symmetric or antisymmetric (an X-Y response
-      !! density), told apart on the host. The Coulomb part of any pair with an
-      !! antisymmetric member vanishes identically and the exchange of a mixed
-      !! pair too; an antisymmetric-antisymmetric pair keeps its exchange with
-      !! the sign the transposes give it. A matrix that is neither is refused.
+      !! Pool densities must be EXACTLY symmetric or antisymmetric; symmetrise
+      !! before the call. A residue up to 1e-9 max|D| is tolerated and snapped to
+      !! the nearest class. A matrix farther from both is refused, with the two
+      !! measured norms in the message. Coulomb terms with an antisymmetric member
+      !! vanish, and mixed exchange vanishes.
       !!
-      !! Pass EXACTLY symmetric or exactly antisymmetric densities: symmetrise
-      !! (D+D^T)/2 or (X-X^T)/2 before the call. The classification tolerates
-      !! a residue of 1e-9 times max|D| only so that a density built from
-      !! round-off-level operations (an X-Y from a converged solve) is not
-      !! refused; that residue is not corrected, the kernel treats the matrix
-      !! as the symmetric or antisymmetric one it is nearest to, so a
-      !! residue of that size moves the gradient by about the same relative
-      !! amount. A matrix farther from both is refused and the message
-      !! carries the two measured norms.
-      !!
-      !! Two-electron part only, same scope line as `eri_gradient`: the
-      !! caller adds the one-electron, overlap, nuclear-repulsion and XC
-      !! terms. No skeleton option and no hybrid scaling (fold k_scale into
-      !! `exchange`).
+      !! Two-electron part only, as `eri_gradient`: no skeleton, no hybrid scaling
+      !! (fold k_scale into `exchange`).
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -1994,16 +1799,10 @@ contains
    subroutine eri_fock_nosym(this, b, dmat, gmat, k_scale, j_scale, &
                              density_screen, omega)
       !!
-      !! J - K/2 for a density that is NOT symmetric.
-      !!
-      !! Routes through the enumerated kernel, which reads D_mn and D_nm as
-      !! distinct and writes J and K separately, so no fold is applied and the
-      !! antisymmetric part of K survives. This is what the coupled-perturbed
-      !! Hessian needs; mqc calls it `build_fock_direct_nosym`.
-      !!
-      !! With density_screen the bound is symmetrised (see `fock_nosym_many`),
-      !! because the kernel reads both D(i,j) and D(j,i); an earlier one-orientation
-      !! bound could drop a quartet whose transposed block is the large one.
+      !! J - K/2 for a density that is NOT symmetric. Uses the enumerated kernel,
+      !! which reads D_mn and D_nm separately, so the antisymmetric part of K
+      !! survives. The coupled-perturbed Hessian needs this. With density_screen the
+      !! bound is symmetrised over both orientations, since the kernel reads both.
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -2013,19 +1812,11 @@ contains
       real(dp), intent(in), optional :: omega
       !! Range-separation parameter, bohr^-1; see eri%fock's omega.
       logical, intent(in), optional :: density_screen
-      !! Weight the Schwarz bound by the density it multiplies before
-      !! screening. Default true, which is what an SCF wants: a quartet whose
-      !! density elements are all negligible contributes nothing however large
-      !! its integral.
-      !!
-      !! A COUPLED-PERTURBED SOLVE (CPHF, CPKS, the Z-vector) MUST PASS FALSE.
-      !! Its density is a trial vector the solver drives towards zero, so a
-      !! screen keyed on the density's magnitude tightens as the solve
-      !! proceeds -- the operator stops being the same linear map from one
-      !! matvec to the next and the iteration cannot converge. False
-      !! recovers the plain Schwarz screen, which depends on the basis alone
-      !! and leaves the operator fixed. The one exception is the TDDFT
-      !! Davidson matvec (trc_tddft), whose trial vectors stay at unit norm.
+      !! Weight the Schwarz bound by the density before screening. Default true,
+      !! which is what an SCF wants. A COUPLED-PERTURBED SOLVE (CPHF, CPKS,
+      !! Z-vector) MUST PASS FALSE: its trial density shrinks to zero, so a
+      !! density-keyed screen makes the operator change between matvecs. The
+      !! exception is the TDDFT Davidson matvec, whose trial vectors stay at unit norm.
 
       type(trc_fock_options_t) :: o
 
@@ -2038,42 +1829,25 @@ contains
 
    subroutine eri_fock_nosym_many(this, b, ndens, dmats, gmats, opts)
       !! eri_fock_nosym for `ndens` densities in ONE pass over the integrals:
-      !! gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2, every quartet
-      !! evaluated once and digested into each density's own J and K by the
-      !! enumerated kernel (the bin kernels' `ndens`). No density need be
-      !! symmetric, and the antisymmetric part of each K survives. This is the
-      !! matvec of a TDDFT (TDA/RPA) Davidson solve, whose transition
-      !! densities are non-symmetric and come many per iteration.
-      !!
-      !! Host arrays in and out, (nao, nao, ndens) as `fock_resident_many_lent`
-      !! has them. Like `fock_nosym` it has no MD route: a basis with g
-      !! functions stops.
+      !! gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2. No symmetry is
+      !! assumed, and the antisymmetric part of K survives. This is the TDDFT
+      !! (TDA/RPA) Davidson matvec. Host arrays, (nao, nao, ndens). Like
+      !! `fock_nosym` it has no MD route, so g functions stop it.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens
       real(dp), intent(in)  :: dmats(this%nao, this%nao, ndens)
       real(dp), intent(out) :: gmats(this%nao, this%nao, ndens)
       type(trc_fock_options_t), intent(in), optional :: opts
-      !! What to build: j_scale, k_scale and omega as in `fock`; only
-      !! density_screen's default differs. Absent, the build is J - K/2 of
-      !! the Coulomb operator with density_screen FALSE, and a present value
-      !! is taken as given, so a caller that constructs one must set
-      !! density_screen itself (the type's default is true). count_survivors,
-      !! j_engine and skeleton are not read: this routine has no MD route
-      !! and takes no skeleton.
+      !! What to build: j_scale, k_scale and omega as in `fock`. Absent, the build
+      !! is J - K/2 with density_screen FALSE; a present `opts` is taken as given,
+      !! so set density_screen explicitly (the type default is true). j_engine,
+      !! skeleton and count_survivors are not read: there is no MD route here.
       !!
-      !! density_screen weights the Schwarz bound by the density before
-      !! screening. The callers of this entry point are response solves,
-      !! whose trial densities shrink as the solve converges, and a screen
-      !! keyed on them makes the operator change from one matvec to the next
-      !! (see `fock_nosym`). True is for a density that is not a solver's
-      !! trial vector.
-      !!
-      !! Over a batch the bound is the maximum across the densities and
-      !! across both orientations of each shell block (a non-symmetric
-      !! density's block (i,j) and (j,i) differ and the enumerated digestion
-      !! reads both), so every density sees at least the quartets it would
-      !! alone.
+      !! Response-solve callers pass density_screen false (see `fock_nosym`). Over
+      !! a batch the bound is the maximum across densities and across both
+      !! orientations of each shell block, so every density sees at least the
+      !! quartets it would alone.
 
       real(dp), allocatable :: jmat(:, :, :), kmat(:, :, :), dwork(:, :, :)
       real(dp), allocatable :: dp_w(:, :), gp_w(:, :)
@@ -2159,29 +1933,20 @@ contains
 
    subroutine eri_fock_resident(this, b, dmat, gmat, opts)
       !!
-      !! Fock build with the density and result ALREADY ON THE DEVICE.
-      !!
-      !! `fock` copies the density up and the result back every call. At 832
-      !! functions that is 11 MB each way, and the coupled-perturbed equations run
-      !! a hundred of them for matrices that never need to be on the host at all.
-      !!
-      !! Here the caller owns the residency:
+      !! Fock build with the density and result ALREADY ON THE DEVICE. `fock`
+      !! copies both every call (11 MB each way at 832 functions), which a
+      !! coupled-perturbed solve running a hundred builds cannot afford. The caller
+      !! owns residency:
       !!
       !!     !$acc enter data copyin(dmat) create(gmat)
-      !!     do ...
-      !!        call eri%fock_resident(b, dmat, gmat)   ! nothing crosses
-      !!     end do
+      !!     do ...; call eri%fock_resident(b, dmat, gmat); end do
       !!     !$acc update self(gmat)
       !!     !$acc exit data delete(dmat, gmat)
       !!
-      !! A SEPARATE ENTRY POINT rather than a flag on `fock`. Passing a host array
-      !! to this routine is a segfault, not a wrong number, and a flag makes that
-      !! one typo away; two names make it a compile-time choice.
-      !!
-      !! The scratch it needs -- three working-basis matrices, see
-      !! `fock_resident_lent` -- is allocated per call here. A caller with device
-      !! memory to spare between builds lends it to `fock_resident_lent` instead;
-      !! the SCF lends its linear-algebra workspace.
+      !! A separate entry point, not a flag on `fock`: passing a host array here is
+      !! a segfault, and two names make that a compile-time choice. Scratch (three
+      !! working-basis matrices) is allocated per call; `fock_resident_lent` takes
+      !! caller-lent scratch instead.
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -2430,35 +2195,19 @@ contains
    end subroutine eri_fock_resident_many
 
    subroutine eri_fock_resident_many_lent(this, b, ndens, dmats, gmats, opts, work)
-      !! eri_fock_resident for `ndens` densities in ONE pass over the
-      !! integrals: gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2, every
-      !! quartet evaluated once and digested into each density's own G (the
-      !! bin kernels' `ndens`). An unrestricted SCF's two exchange builds
-      !! (trc_scf_fock's g_uks) are the case it is for: the integrals are most
-      !! of a K build, the per-density digestion the rest.
+      !! eri_fock_resident for `ndens` densities in ONE pass over the integrals:
+      !! gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2. Used for an
+      !! unrestricted SCF's two exchange builds (trc_scf_fock's g_uks), where the
+      !! integrals dominate. MD paths take one density at a time, so when one would
+      !! run this loops eri_fock_resident per density, with identical results. The
+      !! rule is eri_mdj_size_rule, fitted to RHF. For UHF, MD J did better still
+      !! (cation doublets cc-pVDZ, s/build bins / MD J: gly10 0.652 / 0.535,
+      !! NA-040 3.122 / 2.480), so the rule leaves some UHF time unused.
       !!
-      !! The MD paths (MD J; MD exchange for the g classes) take one density
-      !! at a time, so when either would run -- a basis with classes routed to
-      !! MD exchange, or a Coulomb part mdj_requested would give to MD J --
-      !! this is eri_fock_resident once per density instead: the same
-      !! numbers, without the shared pass. eri_mdj_size_rule decides it as for one
-      !! density, though it was fitted to RHF: unrestricted, MD J did better
-      !! still (V100, cation doublets, cc-pVDZ, 1e-11, s/build bins / MD J:
-      !! gly10 0.652 / 0.535, gly15 1.406 / 1.105, NA-040 3.122 / 2.480; and
-      !! where the rule keeps the bins, water40 1.449 / 1.266, gly5 0.164 /
-      !! 0.142), so the rule leaves some UHF time on the table, never loses it.
-      !!
-      !! Density-screened unless opts%density_screen is false, the bound being
-      !! the maximum over the densities per shell pair (each sees at least the
-      !! quartets it would alone). A coupled-perturbed solve, whose trial
-      !! densities shrink as it converges and must not drive the screen, sets
-      !! density_screen false: the bound is then the plain Schwarz one, as
-      !! `fock_resident` has it, so the operator is the same from one matvec
-      !! to the next, and MD J is chosen by the rule
-      !! `fock_resident_lent` has for that flag (`mdj_requested`), so a
-      !! batched coupled-perturbed build and a single one pick the same engine.
-      !! The default is true, which is what every SCF caller of this routine
-      !! wants.
+      !! Density-screened unless opts%density_screen is false, with the bound the
+      !! maximum over densities per shell pair. A coupled-perturbed solve sets
+      !! density_screen false so the operator is fixed, and then picks the same
+      !! engine as a single build (`mdj_requested`). The default is true.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens
@@ -2578,20 +2327,11 @@ contains
 
    pure logical function screen_on(flag) result(res)
       !!
-      !! Shell-block density bound, computed on the device.
-      !!
-      !! The host version reads a density that has to be there anyway. This one
-      !! exists so `fock_resident` never pulls the density down: one thread per
-      !! shell pair, each scanning its own block, writing `dsh` in place while it
-      !! is device-resident.
-      !!
-      !! `density_screen` with its default applied, in one place.
-      !!
-      !! Written as a function rather than repeated three times because the
-      !! default is the DANGEROUS one for a response solve: a caller that forgets
-      !! the argument gets a screen that changes with the trial vector, and a
-      !! CPHF that will not converge for a reason nothing in the output points
-      !! at. One place to read the default is one place to get it wrong.
+      !! Shell-block density bound, computed on the device so `fock_resident`
+      !! never pulls the density down: one thread per shell pair, writing `dsh` in
+      !! place. This is also where the `density_screen` default is applied, since
+      !! the default is the DANGEROUS one for a response solve. Keeping it in one
+      !! place keeps it easy to read.
       logical, intent(in), optional :: flag
       res = .true.
       if (present(flag)) res = flag
@@ -2743,19 +2483,13 @@ contains
    subroutine eri_fock_many(this, b, ndens, dmats, gmats, k_scale, j_scale, &
                             density_screen, omega)
       !!
-      !! Many densities, one pass over the integrals.
+      !! Many densities, one pass over the integrals. Integral evaluation dominates
+      !! a direct scheme, so contracting each quartet against all densities gives
+      !! roughly one integral pass instead of N (dynamic polarizabilities need about
+      !! a hundred right-hand sides). The ceiling is one over the digestion fraction,
+      !! measured at 24-37%, so a 2.7x to 4.2x speedup.
       !!
-      !! The point of the whole exercise: in a direct scheme the integral
-      !! evaluation dominates and the contractions against it are nearly free, so
-      !! contracting one quartet against every density in hand is the difference
-      !! between one integral pass and N of them. The coupled-perturbed equations
-      !! for dynamic polarizabilities need about a hundred right-hand sides.
-      !!
-      !! The ceiling is one over the digestion fraction -- measured at 24 to 37%
-      !! here, so between 2.7x and 4.2x, approached slowly.
-      !!
-      !! This is `fock_folded_many` with the density index fastest on both
-      !! sides (the C API's layout); see it for the semantics.
+      !! This is `fock_folded_many` with the density index fastest (the C API layout).
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -2769,18 +2503,11 @@ contains
       real(dp), intent(in), optional :: omega
       !! Range-separation parameter, bohr^-1; see eri%fock's omega.
       logical, intent(in), optional :: density_screen
-      !! Weight the Schwarz bound by the density before screening (default
-      !! true). A COUPLED-PERTURBED SOLVE MUST PASS FALSE -- see `eri_fock`.
-      !!
-      !! Over a batch the bound is the maximum across every density, so all of
-      !! them see the same quartets whichever way this is set; that is what
-      !! keeps a batch bit-comparable with the same densities passed one at a
-      !! time.
-      !!
-      !! No skeleton option: this host-array entry point (the C API's
-      !! trc_fock_many) always runs the full plan, also on an engine built with
-      !! the point group. The SCF's several-density build is
-      !! `fock_resident_many_lent`, which has it.
+      !! Weight the Schwarz bound by the density before screening (default true).
+      !! A COUPLED-PERTURBED SOLVE MUST PASS FALSE (see `eri_fock`). Over a batch
+      !! the bound is the maximum across densities, so a batch is bit-comparable
+      !! with the same densities passed one at a time. No skeleton option: this
+      !! host-array entry (the C API's trc_fock_many) always runs the full plan.
 
       real(dp), allocatable :: din(:, :, :), gout(:, :, :)
       type(trc_fock_options_t) :: o
@@ -2804,27 +2531,18 @@ contains
 
    subroutine eri_fock_folded_many(this, b, ndens, dmats, gmats, opts, antisymmetric, err)
       !!
-      !! gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2 of `ndens`
-      !! densities in ONE pass of the FOLDED kernels, host arrays in and out,
-      !! (nao, nao, ndens) as `fock_nosym_many` has them.
+      !! gmats(:, :, d) = j_scale J[D_d] - k_scale K[D_d]/2 of `ndens` densities in
+      !! ONE pass of the FOLDED kernels (host arrays, (nao, nao, ndens)). The fold
+      !! is exact only for a density with a definite symmetry:
+      !!   - symmetric (default): the full J - K/2;
+      !!   - `antisymmetric`: gives K[A] but NOT J[A], so the caller must pass
+      !!     j_scale = 0 (J[A] is zero anyway). This routine does not force it.
+      !! A density with no symmetry belongs to `fock_split_many`. jfac and kfac are
+      !! per launch.
       !!
-      !! The folded digestion adds four of the eight exchange images of a
-      !! quartet into one accumulator and the final fold supplies the rest, so
-      !! it is exact only for a density with a definite symmetry:
-      !!   - SYMMETRIC (the default): the whole J - K/2, symmetric result;
-      !!   - `antisymmetric`: the fold is (raw - raw^T)/2, which gives K[A]
-      !!     (antisymmetric) but NOT J[A] -- the Coulomb half of the folded
-      !!     digestion is wrong for an antisymmetric density, and J[A] is zero
-      !!     anyway. Pass j_scale = 0 there: this routine does not force it.
-      !! A density with no symmetry belongs to `fock_split_many` (or the
-      !! reference, `fock_nosym_many`). jfac and kfac are per launch, so a
-      !! caller that needs both kinds makes two calls.
-      !!
-      !! Why not `fock_nosym_many` for everything: on a V100 (gly10 6-31G*,
-      !! 679 functions) the enumerated kernel costs 2.4-3 s per density against
-      !! 0.35 s per trial vector for the split, and in an LMAX=3 build its
-      !! launch reserves 26.5 GB of per-thread stack (169,600 B per thread).
-      !! The other routines refer here for these numbers.
+      !! Why not the enumerated kernel for everything: on a V100 (gly10 6-31G*)
+      !! it costs 2.4-3 s per density against 0.35 s per trial vector for the split,
+      !! and an LMAX=3 build reserves 26.5 GB of per-thread stack.
       !!
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
@@ -2937,46 +2655,23 @@ contains
 
    subroutine eri_fock_split_many(this, b, ndens, dmats, gmats, opts)
       !!
-      !! `fock_nosym_many`'s result -- gmats(:, :, d) = j_scale J[D_d] -
-      !! k_scale K[D_d]/2 for densities with NO symmetry -- from the folded
-      !! kernels, by splitting each D = S + A into its symmetric and
-      !! antisymmetric parts:
-      !!   G[D] = G[S]  (one folded batch, with j_scale and k_scale)
-      !!        + G[A]  (one folded batch, exchange only, antisymmetric fold)
-      !! because J[A] = 0 (the integral is symmetric in the pair it is
-      !! contracted with) and the folded fold of an antisymmetric K is
-      !! (raw - raw^T)/2. Same interface, defaults and layout as
-      !! `fock_nosym_many`, which stays as the reference implementation;
-      !! agreement is ~1e-14 for omega = 0 and omega > 0 (check_fock_split).
+      !! `fock_nosym_many`'s result (gmats(:,:,d) = j_scale J[D_d] - k_scale K[D_d]/2
+      !! for densities with NO symmetry) from the folded kernels, by splitting each
+      !! D = S + A:
+      !!   G[D] = G[S] (folded, with j_scale and k_scale) + G[A] (folded, exchange only)
+      !! This is exact since J[A] = 0. Same interface as `fock_nosym_many`, which is
+      !! the reference; they agree to ~1e-14 (check_fock_split).
       !!
-      !! The antisymmetric batch is skipped, so an exactly symmetric input
-      !! costs ONE launch, when k_scale is zero (J[A] = 0, nothing is left)
-      !! or when every A_d is at round-off: max|A_d| <= 1e-14 max|D_d|
-      !! (SPLIT_ASYM_TOL). That drops at most ~1e-14 relative to the
-      !! exchange the nosym kernel would add, below the 1e-12 a response
-      !! solve is gated on; `nsplit_passes` reports whether it ran.
+      !! The A batch is skipped when k_scale is zero or max|A_d| <= 1e-14 max|D_d|
+      !! (SPLIT_ASYM_TOL), so an exactly symmetric input costs one launch.
+      !! `nsplit_passes` reports whether it ran. The A batch is screened at the
+      !! Schwarz threshold, so split and nosym differ at threshold level.
       !!
-      !! This is the host-array entry point and the reference: the two
-      !! batches go through `fock_folded_many`, which moves the densities up
-      !! and the results down each call. A caller that already holds the
-      !! densities on the device (the TDDFT matvecs) takes
-      !! `fock_split_many_lent`, which does the same split without those
-      !! transfers or any host loop over the (nao, nao, ndens) arrays.
-      !!
-      !! The exchange-only A batch is screened at the Schwarz threshold,
-      !! where the J+K build keeps quartets down to thresh/4, so split and
-      !! nosym differ at threshold level (2e-10 at thresh 1e-10 on gly3
-      !! 6-31G*), as the existing K-only passes do.
-      !!
-      !! MPI: `need_a` is decided on each rank from its own copy of the
-      !! densities, and the two batches end in a collective sum, so it is safe
-      !! only while the densities are bit-identical on every rank (the
-      !! response solvers' are).
-      !!
-      !! With opts%density_screen true the S and A batches are screened by
-      !! their own bounds rather than the bound of D, so a screened split is
-      !! not the screened nosym build; the default (false) is what response
-      !! solves need.
+      !! MPI: `need_a` is decided per rank, and the batches end in a collective sum,
+      !! so this is safe only while the densities are bit-identical on every rank.
+      !! With density_screen true, S and A are screened by their own bounds, so a
+      !! screened split is not the screened nosym build. Response solves use the
+      !! default (false). `fock_split_many_lent` does the same split on device.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens
@@ -3019,19 +2714,12 @@ contains
 
    logical function eri_split_on_device(this) result(ok)
       !! Whether `fock_split_many_lent`, `fock_folded_many_lent` and
-      !! `fock_nosym_many_lent` run their device route; the one place that decides. Each falls back to its
-      !! host-array routine, with unchanged results, when either holds:
-      !!   - `this%distributed`: the rank sum (`sum_ranks`) is a host MPI
-      !!     reduction, and the split sums each of its two passes, which a
-      !!     single sum of the total would not reproduce bit for bit;
-      !!   - `this%needs_md`: the host routines refuse g functions, and the
-      !!     fallback keeps that refusal in one place.
-      !! `opts%density_screen` is NOT a condition: the screening bound is built
-      !! on the device (`bound_add_device`), per chunk and pass, from the
-      !! working-basis densities the launch actually carries. The fallback
-      !! routes are not chunked and bound the whole batch at once.
-      !! An active decontraction is covered: the device expand and fold are
-      !! the host ones' arithmetic, element for element.
+      !! `fock_nosym_many_lent` run their device route. Each falls back to the
+      !! host-array routine, with unchanged results, when `this%distributed` (the
+      !! host MPI reduction would not reproduce the split bit for bit) or
+      !! `this%needs_md` (the host routines refuse g functions). `density_screen`
+      !! is not a condition: the bound is built on the device per chunk.
+      !! A decontraction is handled element for element.
       class(trc_eri_t), intent(in) :: this
       ok = .not. (this%distributed .or. this%needs_md)
    end function eri_split_on_device
@@ -3159,26 +2847,13 @@ contains
 
    subroutine eri_fock_folded_many_lent(this, b, ndens, dmats, gmats, opts, antisymmetric, err)
       !!
-      !! `fock_folded_many` for device-resident densities and results: ONE
-      !! folded batch (one launch per chunk), gmats(:, :, d) = j_scale J[D_d] -
-      !! k_scale K[D_d]/2 for a symmetric density, K only for an
-      !! `antisymmetric` one, with nothing of size nao^2 ndens crossing to the
-      !! host. It is `fock_split_many_lent` without the split: each density is
-      !! used as given, so the caller guarantees the symmetry. A density that
-      !! is not EXACTLY symmetric (antisymmetric) gives a wrong result, as in
-      !! `fock_folded_many`; the host and the device agree on what exact
-      !! means, `D(i,j) == D(j,i)` bit for bit.
-      !!
-      !! Why it exists: the RPA matvec's transition densities are the symmetric
-      !! part Ts and the antisymmetric part Ta of one trial vector, each exactly
-      !! of its symmetry, and sending them through `fock_nosym_many_lent` (the
-      !! enumerated kernel) costs several times the folded one per density (see
-      !! `fock_folded_many`'s numbers).
-      !!
-      !! Chunking, the per-chunk screening bound, `count_survivors`, the launch
-      !! counters and the host fallback (`eri_split_on_device`) are those of
-      !! `fock_split_many_lent`; `nsplit_passes` is 1 after the call.
-      !! `antisymmetric` with j_scale /= 0 is refused, as in the host routine.
+      !! `fock_folded_many` for device-resident densities and results: ONE folded
+      !! batch, with nothing of size nao^2 ndens crossing to the host. It is
+      !! `fock_split_many_lent` without the split, so the caller must guarantee each
+      !! density's symmetry (exact bit-for-bit D(i,j) == D(j,i)). The RPA matvec
+      !! uses it for the symmetric and antisymmetric parts of a trial vector, which
+      !! is several times cheaper than the enumerated kernel. `antisymmetric` with
+      !! j_scale /= 0 is refused.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens
@@ -3257,60 +2932,24 @@ contains
 
    subroutine eri_fock_split_many_lent(this, b, ndens, dmats, gmats, opts)
       !!
-      !! `fock_split_many` for device-resident densities and results: the
-      !! same split D = S + A, the same two folded batches, the same
-      !! skip rule for the antisymmetric one, with nothing of size
-      !! nao^2 ndens crossing to the host and no host loop over it.
-      !! The symmetric and antisymmetric parts, the max|A| test, the
-      !! relayout to the kernels' (ndens, nw, nw) operand, the zeroed
-      !! accumulator (created on the device, never copied up), the launch and
-      !! the fold back into `gmats` all run on the device. What reaches the
-      !! host is 2 ndens doubles for the test (a row maximum reduced on the
-      !! device) when k_scale /= 0.
+      !! `fock_split_many` for device-resident densities and results: the same
+      !! split D = S + A and the same two folded batches, with nothing of size
+      !! nao^2 ndens crossing to the host. Why it exists: the host route pulled the
+      !! transition densities down and back every matvec. On a V100 (40 waters,
+      !! def2-SVP, TDA) the excited-state phase went from 34.8 s to 30.9 s (PBE) and
+      !! 402.5 s to 376.3 s (PBE0), with identical iterations and energies.
       !!
-      !! Why it exists: with the host route, per matvec the transition
-      !! densities were pulled to the host, split and re-laid out by host
-      !! loops, pushed up, and the results made the same trip back. On a V100
-      !! (NVHPC 26.9; 40 waters, def2-SVP Cartesian, TDA, 5 roots, tol 1e-5)
-      !! the excited-state phase took 34.8 s (PBE) and 402.5 s (PBE0) with the
-      !! GPU idle 6.1 s and 42.9 s of it; with this route and the device-side
-      !! XC result, 30.9 s and 376.3 s, idle 2.6 s and 19.1 s, and identical
-      !! iteration traces and excitation energies.
+      !! Chunks: `eri_lent_chunk_size` densities per launch (or `this%many_chunk`).
+      !! The antisymmetric pass is decided once for the whole batch, so chunking
+      !! does not change results with the screen off (bit for bit on the host). The
+      !! launch counters describe the plan, which is the same for every launch.
       !!
-      !! CHUNKS. The batch goes through the kernels `eri_lent_chunk_size`
-      !! densities at a time (or `this%many_chunk`), each chunk through the
-      !! symmetric pass and then, when the batch needs it, the antisymmetric
-      !! one; the measurements are with `MATVEC_CHUNK_MIN`. Each density's own
-      !! arithmetic and the order of its two passes are those of the whole
-      !! batch, so with the screen off a result does not depend on the chunking
-      !! (bit for bit on the host build; the device atomics reorder sums
-      !! either way). The antisymmetric pass is decided ONCE over the whole
-      !! batch (a chunk of exactly symmetric densities in a batch that needs
-      !! the pass still runs it, as the whole-batch route did, so its
-      !! round-off-level A parts are added as before) and `nsplit_passes` is that
-      !! decision. The device scratch is two (nchunk, nw, nw) arrays and two
-      !! (nw, nw) (plus the (nao, 2, ndens) row maxima), where it was two
-      !! (ndens, nw, nw): created here and deleted on every path out. The
-      !! launch counters (`nlaunch`, `nwork`, ...) are the LAST launch's: they
-      !! describe the plan, which does not depend on the densities or on the
-      !! chunk, so every launch reports the same values.
-      !!
-      !! SCREENING. With opts%density_screen true each launch is screened by
-      !! the largest density block of the densities IT carries (`dsh`, the
-      !! maximum over the chunk, symmetric part for the first pass and
-      !! antisymmetric part for the second; both are exactly symmetric in
-      !! their blocks, so one orientation of `dsh` serves the folded kernels).
-      !! That is `fock_split_many`'s bound over a chunk instead of over the
-      !! batch: with one chunk the two agree exactly, with several this one is
-      !! never larger, and a density sharing a chunk with a much larger one
-      !! is screened by the larger (never dropped for it). Screening drops a
-      !! quartet only when its bound is below the integral threshold. With
-      !! `count_survivors` this%nkept is the number of quartets that passed
-      !! both screens, summed over the launches (an extra counting pass each);
-      !! without it nkept is 0 after the call.
-      !!
-      !! The host route is taken instead (`dmats` pulled down, `gmats` pushed
-      !! up) when `eri_split_on_device` says so; see it for the conditions.
+      !! Screening (density_screen true): each launch is screened by the largest
+      !! density block of its own chunk (`dsh`). This is never larger than the
+      !! whole-batch bound, and a quartet is dropped only if its bound is below the
+      !! integral threshold. With `count_survivors`, nkept counts the quartets that
+      !! passed both screens; otherwise it is 0. The host route is taken when
+      !! `eri_split_on_device` says so.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens
@@ -3399,33 +3038,16 @@ contains
    subroutine eri_fock_nosym_many_lent(this, b, ndens, dmats, gmats, opts)
       !!
       !! `fock_nosym_many` for device-resident densities and results: the
-      !! enumerated kernel on `ndens` densities with no symmetry, the
-      !! relayout, the zeroed accumulators, the launch and
-      !! gmats = j_scale J - k_scale K/2 all on the device, so nothing of
-      !! size nao^2 ndens crosses to the host. Nothing in src/ calls it now:
-      !! the RPA matvec's densities are exactly symmetric or antisymmetric, so
-      !! it uses `fock_folded_many_lent`. It stays as the device reference for
-      !! a density with no symmetry (check_fock_split). Element for element the
-      !! host routine's arithmetic.
+      !! enumerated kernel on `ndens` densities with no symmetry, all on the device.
+      !! Nothing in src/ calls it now (the RPA densities are exactly symmetric or
+      !! antisymmetric, so they use `fock_folded_many_lent`). It remains the device
+      !! reference for a density with no symmetry (check_fock_split).
       !!
-      !! CHUNKS, as `fock_split_many_lent`: `eri_lent_chunk_size` densities
-      !! (or `this%many_chunk`) per launch, each density's result independent
-      !! of the chunking when the screen is off. Device scratch: three
-      !! (nchunk, nw, nw) arrays and two (nw, nw), created here and deleted on
-      !! every path out. The launch counters are the last launch's.
-      !!
-      !! SCREENING. With opts%density_screen true each launch is screened by
-      !! the maximum, over the chunk's densities, of every shell block of
-      !! |D| AND of its transpose block (`symmetrise_bound_device`): the
-      !! enumerated kernel digests D(i,j) and D(j,i) of the same quartet, so
-      !! the bound must hold for both orientations. That is `fock_nosym_many`'s
-      !! bound over a chunk instead of the batch: equal with one chunk, never
-      !! larger with several. `count_survivors` is not read here (the counting
-      !! pass exists for the folded kernels only): `nkept`, `nsplit_passes` and
-      !! `nlent_launch` are reset on entry, so nkept is 0 after this route.
-      !!
-      !! The host route is taken instead (`dmats` pulled down, `gmats` pushed
-      !! up) when `eri_split_on_device` says so; see it for the conditions.
+      !! Chunks as `fock_split_many_lent`. Screening (density_screen true) uses the
+      !! maximum of every shell block of |D| and of its transpose, since the
+      !! enumerated kernel reads both orientations. `count_survivors` is not read
+      !! here, so nkept is 0 after this route. The host route is taken when
+      !! `eri_split_on_device` says so.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: ndens

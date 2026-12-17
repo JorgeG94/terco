@@ -1,107 +1,34 @@
 !
 ! RI-MP2 for a closed-shell reference, on the device.
 !
-! With the auxiliary basis {P} and its metric J_PQ = (P|Q) = L L^T,
+! With the auxiliary basis {P}, metric J_PQ = (P|Q) = L L^T and B_ia^Q = sum_P (ia|P) (L^-T)_PQ,
+! (ia|jb) = sum_Q B_ia^Q B_jb^Q. The energy splits into opposite- and same-spin parts,
+!   E_os = sum_ijab (ia|jb)^2 / D_ijab,   E_ss = sum_ijab [(ia|jb)^2 - (ia|jb)(ib|ja)] / D_ijab,
+! with D = e_i + e_j - e_a - e_b. SCS and SOS weights are applied to the two parts at no cost.
 !
-!     B_ia^Q = sum_P (ia|P) (L^-T)_PQ        so that  (ia|jb) = sum_Q B_ia^Q B_jb^Q
+! Steps: (P|Q) by trc_df_2c and Cholesky; (mu nu|P) by trc_df_3c in auxiliary blocks of at most
+! `aux_block` functions; (ia|P) by a GEMM per block and destination rank, then one exchange;
+! B = X L^-T by a triangular solve; K(ia,jb) by GEMMs over Q, then a kernel summing over b.
+! Each unordered pair (i, j) is computed once, which halves the GEMM work.
 !
-! and the correlation energy splits into its opposite- and same-spin parts,
+! Ranks: B is distributed. Rank r owns the rows ia with i in its contiguous block of occupied
+! orbitals, so memory per rank is nocc nvir naux / nranks. The integrals are split by auxiliary
+! shell instead: rank r builds (mu nu|P) only for its own P range. Building all of P on every
+! rank was half the run (ionic05 cc-pVTZ/cc-pVTZ-RIFIT on 16 A100s: 9.50 s of 19.18 s).
+! The exchange is nranks - 1 pairwise shifts. The pair energies come from a ring: at step s
+! rank r holds the block of rank r + s. Steps 0 (own block, j >= i), 0 < s < n/2 (all pairs),
+! and n/2 for even n (the two ranks split the meeting blocks) cover each pair exactly once.
+! A CUDA-aware MPI gets the device buffers directly, otherwise they go through the host
+! (trc_mpi_device decides at run time). The distribution follows Stocks, Palethorpe and
+! Barca, JCTC 2024, 20, 7503.
 !
-!     E_os = sum_ijab (ia|jb)^2 / D_ijab
-!     E_ss = sum_ijab [(ia|jb)^2 - (ia|jb)(ib|ja)] / D_ijab,   D = e_i + e_j - e_a - e_b
+! Steps 3-5 are cuBLAS from OpenACC through trc_linalg (host: pic-blas and LAPACK); the two
+! kernels are `do concurrent`. Memory: arrays that outlive a stage are allocated and mapped in
+! the driver; a stage's scratch is allocated, mapped and released within that stage.
 !
-! E_MP2 = E_os + E_ss; SCS and SOS are weights on the two and cost nothing.
-!
-! THE STEPS
-! ---------
-!   1. (P|Q) by trc_df_2c, Cholesky on the device (trc_linalg%potrf).
-!   2. (mu nu|P) by trc_df_3c for this rank's auxiliary shells, a block of
-!      them at a time so the tensor never exceeds `aux_block` functions
-!      deep; each block is an auxiliary basis of its own, built from a
-!      shell range, and the kernels see nothing unusual.
-!   3. (ia|P) = C_occ^T (mu nu|P) C_vir for every correlated i and this
-!      rank's P, a fastest: one GEMM and one strided batch per auxiliary
-!      block and destination rank. Then one exchange, after which each rank
-!      holds X(ia, P) for its own occupied block and every P.
-!   4. B = X L^-T: one triangular solve from the right, on this rank's rows.
-!   5. K(ia, jb) = sum_Q B(ia, Q) B(jb, Q) for the pairs this rank owns, a
-!      group of occupied i per GEMM; then a kernel over (j, a) summing b
-!      with the denominators. Both (ia|jb) and (ib|ja) are in K. The pair
-!      energy is symmetric -- swapping i with j and a with b leaves
-!      (ia|jb)^2/D and (ia|jb)(ib|ja)/D as they were -- so each unordered
-!      pair is computed once and an i /= j pair counted twice, which takes
-!      the GEMMs, nearly all of RI-MP2, to about half the work.
-!
-! RANKS: B IS DISTRIBUTED
-! -----------------------
-! The correlated occupied orbitals are split into one contiguous block per
-! rank, O_r, and rank r holds only B_r, the rows ia with i in O_r: nocc nvir
-! naux / nranks doubles instead of all of them, which is what bounds the
-! system on one device.
-!
-! The integrals are split the other way, by auxiliary shell: rank r builds
-! (mu nu|P) only for P in P_r, a contiguous shell range holding about
-! naux/nranks Cartesian functions, and transforms it for every occupied
-! orbital, which is the same transform work as before. Built on every
-! rank, they had been half of the run: ionic05 cc-pVTZ/cc-pVTZ-RIFIT on
-! 16 A100s, 9.50 s of 19.18. That leaves rank r with X(ia, P in P_r) for
-! every i. The block of rows for O_q goes to rank q, and the block for
-! O_r is written straight into this rank's own X, so a one-rank run sends
-! nothing and needs no extra memory. The exchange is nranks - 1 pairwise
-! shifts. At step k rank r sends to r + k and receives from r - k, and
-! what it receives is X(O_r, P_{r-k}), a contiguous column block of X.
-! The send buffer is about one rank's share of B and is freed before the
-! ring's two visiting buffers are allocated, so the peak memory does not
-! change.
-!
-! The pairs then come from a ring. At step s = 0 .. nranks/2 rank r holds
-! the block of rank r + s (its own at s = 0, then each step passes the held
-! block one rank to the left) and computes the pairs (i in O_r, j in
-! O_{r+s}):
-!   s = 0             j >= i inside its own block;
-!   0 < s < n/2       every pair of the two blocks;
-!   s = n/2, n even   the blocks r and r + n/2 meet twice, once on each
-!                     rank, so the lower rank takes the first half of its
-!                     own rows and the higher rank the second half of the
-!                     visiting block's: each pair once.
-! Every unordered pair (i, j) is then computed by exactly one rank, and
-! E_os and E_ss are summed over the ranks at the end. On one rank only
-! s = 0 runs, which is the single-device algorithm.
-!
-! A CUDA-aware MPI is handed the device buffers directly, which between
-! GPUs joined by NVLink moves a block in a fraction of the time; any other
-! MPI gets them through the host (trc_mpi_device decides, at run time). This
-! is the distribution of Stocks, Palethorpe and Barca, JCTC 2024, 20, 7503.
-!
-! Steps 3-5 are cuBLAS from OpenACC through trc_linalg, pic-blas and LAPACK
-! on the host; the two kernels are `do concurrent`.
-!
-! THE CODE
-! --------
-! trc_rimp2_run and trc_urimp2_run are sequencers: each reads as the list
-! in THE STEPS and calls one module procedure per step. rimp2_stage_*
-! are the restricted run's steps (the open-shell run reuses
-! rimp2_stage_metric, rimp2_stage_aux_block, rimp2_stage_block_3c and
-! rimp2_stage_solve_b, and the log lines rimp2_log_metric,
-! rimp2_log_transform, rimp2_log_solve and rimp2_log_report);
-! urimp2_stage_* are the open-shell run's own. What the stages hand each
-! other apart from arrays is a few small host types: rimp2_layout_t
-! (urimp2_layout_t), the sizes and this rank's share, fixed once the setup
-! stages have run, and rimp2_ring_t, the ring step and group in hand with
-! the pair energies. Memory: an array that outlives a stage is allocated
-! and mapped (`enter data`/`exit data`) in the driver and passed down; a
-! stage's own scratch is allocated, mapped and released inside that stage.
-! One pair crosses a routine boundary: rimp2_stage_aux_block puts the
-! auxiliary block's basis on the device (`to_device`) and the driver
-! releases it at the end of the block. In the restricted run the
-! half-transformed block and the K workspace are the driver's; in the
-! open-shell run the half-transformed block and the same-spin K workspace
-! are the stages' own (urimp2_stage_spin_transform, urimp2_stage_same_spin)
-! and the mixed-spin K workspace is the driver's.
-!
-! Module trc_rimp2_driver, not trc_rimp2: the C entry is bound to the
-! symbol trc_rimp2, and a binding label may not equal a module name
-! (F2018 19.2); gfortran silently resolves the call to the wrong thing.
+! Module trc_rimp2_driver, not trc_rimp2: the C entry is bound to the symbol trc_rimp2, and a
+! binding label may not equal a module name (F2018 19.2). gfortran silently resolves the call
+! to the wrong thing otherwise.
 #include "inc/trc_dc_index.inc"
 
 module trc_rimp2_driver
@@ -132,16 +59,11 @@ module trc_rimp2_driver
    !! rather than NaN, and why the padded terms are exactly zero anyway.
 
    !
-   ! THE STEPS, AS TIMED, through the shared trc_step_table (src/core/
-   ! trc_step_table.F90): each is device time to completion -- the clock is
-   ! read after a device sync, since cuBLAS returns before its kernels end --
-   ! and the floating-point operations it executes, so verbose output can say
-   ! how close each step runs to the device's peak. The integral steps are
-   ! time only: their operation counts are not GEMM-shaped and depend on the
-   ! screening. Each step is also an NVTX range of the same name (a no-op
-   ! unless built with TERCO_NVTX), opened and closed at the same device
-   ! syncs as the timer, so on an Nsight Systems timeline a range covers its
-   ! kernels and not only their launches.
+    ! Step timers come from the shared trc_step_table. Each reads device time after a sync,
+    ! since cuBLAS returns before its kernels finish, and reports the flop count so verbose
+    ! output can show distance from peak. The integral steps are time only, because their
+    ! operation counts depend on screening. Each step is also an NVTX range (a no-op unless
+    ! built with TERCO_NVTX) opened and closed at the same syncs as the timer.
    !
    integer, parameter :: NSTEP = 9
     !! number of algorithmic steps in the procedure
@@ -260,27 +182,14 @@ contains
 
    recursive subroutine trc_rimp2_run(b, aux, pl, nocc, cmo, eps, res, opts, la, packed_b)
       !!
-      !! `cmo` (nao, nao) and `eps` (nao) are the RHF orbitals, occupied first;
-      !! `nocc` doubly occupied, `opts%nfrozen` of them left out of the
-      !! correlation (see `trc_rimp2_options_t`'s own header for `opts`, optional
-      !! throughout, as a whole; its `comm` splits the work over ranks). `pl` is
-      !! the orbital basis's pair list. `la` optional, made here if absent.
+      !! `cmo`/`eps`: the RHF orbitals (nao, nao) and energies (nao), occupied first. `nocc` is
+      !! the number of doubly occupied orbitals; `opts%nfrozen` of them are left out of the
+      !! correlation. `opts` and `la` are optional. `pl` is the orbital basis's pair list.
       !!
-      !! `packed_b`: the fitted B of a density-fitted J/K object
-      !! (trc_scf_df.F90's `df_jk_t%bpk`, allocated once that object is set
-      !! up), fitted on an auxiliary basis the CALLER has checked is the same
-      !! one as `aux` (same JSON path/contents -- trc_capi.F90's trc_run_rimp2
-      !! is the one library caller that does; `trc_rimp2_run` only checks the
-      !! dimensions agree, not that the basis itself is really the same one).
-      !! Passed as the array rather than the object so that post_hf does not
-      !! depend on scf. When present, steps 1 (metric, Cholesky), 2 (the
-      !! (mu nu|P) build) and 4 (B = X L^-T) are skipped entirely: `packed_b`
-      !! is already B, (npack, naux) device-resident (packed mu >= nu, L^-T
-      !! applied), and the occupied/virtual half-transform of step 3 run on it
-      !! directly IS RI-MP2's own B -- L^-T acts only on the auxiliary index,
-      !! the half-transform only on (mu, nu), and the two commute. `aux` is
-      !! still used for its shell structure (the block loop below only needs
-      !! auxiliary function COUNTS and offsets, identical either way).
+      !! `packed_b`: a pre-fitted B, (npack, naux), already device-resident, from a density-fitted
+      !! J/K object. The caller must have checked that it was fitted on the same auxiliary basis
+      !! as `aux`. Steps 1, 2 and 4 are then skipped: L^-T acts only on the auxiliary index and
+      !! the half-transform only on (mu, nu), so the two commute. `aux` still supplies the shells.
       !!
       !! run a restricted ri-mp2 calculation
       type(trc_basis_t), intent(in) :: b, aux
@@ -471,29 +380,14 @@ contains
 
    subroutine rimp2_driver_mo_to_cart(b, csph, epssph, ccart, epscart)
       !!
-      !! `trc_rimp2_run`/`trc_urimp2_run`'s own fold for a spherical orbital
-      !! basis: `csph`/`epssph` are an SCF's own (b%nao_sph, b%nao_sph)/
-      !! (b%nao_sph) orbitals and energies (`trc_scf_result_t%cmo`/`eps`,
-      !! already at the SCF's own `scf_space_nao` size); `ccart`/`epscart`
-      !! come back (b%nao, b%nao)/(b%nao), the Cartesian AO space RI-MP2's own
-      !! three-centre tensor is built in.
+      !! `trc_rimp2_run`/`trc_urimp2_run`'s fold for a spherical orbital basis. `csph`/`epssph`
+      !! are the SCF's orbitals and energies in the spherical AO space. `ccart`/`epscart` come
+      !! back in the Cartesian AO space, which RI-MP2's three-centre tensor is built in.
       !!
-      !! Every real MO is `sph_mo_to_cart`'s T C_sph, trc_sph.F90's one-sided
-      !! fold (an MO's AO row crosses the spherical/Cartesian boundary, its
-      !! column -- the MO label -- does not: MO-space quantities do not care
-      !! which AO representation produced them). The Cartesian AO count is
-      !! always at least the spherical MO count (a Cartesian shell never has
-      !! fewer functions than its spherical one), so `b%nao - b%nao_sph`
-      !! columns are left over; they are filled with a ZERO coefficient
-      !! vector and `PAD_EPS`, a finite energy well outside any real
-      !! spectrum. `rimp2_stage_dimensions`' `nv = nao - nocc` (nao = b%nao here)
-      !! then runs over these padded columns exactly as it would a real
-      !! virtual, but every (ia|jb) with a or b among them is a GEMM
-      !! contraction against a zero `C_vir` column and comes out exactly
-      !! zero -- PAD_EPS only has to keep `1/(e_i + e_j - e_a - e_b)` FINITE
-      !! (0 * finite = 0), not physically meaningful, since it is always
-      !! multiplied by that zero. This is what lets `trc_rimp2_run` itself
-      !! stay unchanged, Cartesian-interface, for a spherical caller.
+      !! Each MO is T C_sph (`sph_mo_to_cart`). A Cartesian shell never has fewer functions than
+      !! its spherical one, so the extra `b%nao - b%nao_sph` columns get a zero coefficient
+      !! vector and energy `PAD_EPS`. Their (ia|jb) terms are exactly zero, and `PAD_EPS` only
+      !! keeps the denominators finite (0 * finite = 0). This leaves `trc_rimp2_run` unchanged.
       !!
       type(trc_basis_t), intent(in) :: b
       real(dp), intent(in)  :: csph(b%nao_sph, b%nao_sph), epssph(b%nao_sph)
@@ -517,63 +411,26 @@ contains
 
    recursive subroutine trc_urimp2_run(b, aux, pl, nalpha, nbeta, cmo, eps, res, opts, la)
       !!
-      !! RI-MP2 for an UNRESTRICTED (UHF or UKS) reference, on the device, one
-      !! rank only.
+      !! RI-MP2 for an UNRESTRICTED (UHF or UKS) reference, on the device, one rank only.
       !!
-      !! The metric, its Cholesky factor and (mu nu|P) do not know about spin --
-      !! they are built exactly once, as trc_rimp2_run's own steps 1-2 -- and
-      !! transformed TWICE, into B_a (from C_occ_a, C_vir_a) and B_b (from
-      !! C_occ_b, C_vir_b), by the same GEMM-plus-strided-batch half-transform
-      !! and the same triangular solve as the restricted routine's steps 3-4,
-      !! called once per spin.
-      !!
-      !! Three pair blocks follow, all from B_a and B_b:
+      !! The metric and (mu nu|P) are spin-independent and built once. They are transformed
+      !! twice, into B_a and B_b, by the same half-transform and triangular solve as the
+      !! restricted run. Three pair terms follow:
       !!
       !!   E_aa = 1/2 sum_{ij in a, ab in a} (ia|jb)[(ia|jb) - (ib|ja)] / D
       !!   E_bb = 1/2 sum_{ij in b, ab in b} (ia|jb)[(ia|jb) - (ib|ja)] / D
       !!   E_ab =     sum_{i in a, J in b, a in a, B in b} (ia|JB)^2 / D
       !!
-      !! E_aa and E_bb reuse trc_rimp2_run's own K GEMM and `pair_energy` kernel
-      !! verbatim -- same occupied-pair triangle (j >= i), same weight (2 off
-      !! the diagonal, 1 on it) -- and only the same-spin half of what that
-      !! kernel returns (`pss`) is kept; the opposite-spin half it also computes
-      !! (`pos`) has no meaning for two electrons of the SAME spin and is
-      !! discarded. The overall 1/2 is the one difference from the restricted
-      !! energy: expanding the standard spin-orbital result
+      !! E_aa and E_bb reuse the restricted K GEMM and `pair_energy` kernel, keeping only the
+      !! same-spin half. The 1/2 comes from the spin-orbital expansion and matches
+      !! metalquicha's run_czt_uri_mp2 (mqc_czt_mp2.f90) checked against a conventional transform.
+      !! E_ab has no exchange term and needs the full alpha-beta rectangle.
       !!
-      !!     E_aa = 1/4 sum_{ijab} [(ia|jb) - (ib|ja)]^2 / D     (i, j, a, b all
-      !!                                                           independent,
-      !!                                                           no triangle)
+      !! Multi-rank is refused (`urimp2_stage_dimensions`). Each spin pair would need its own
+      !! ring, and E_ab needs a third distribution that the ring does not provide.
       !!
-      !! and using (ia|jb)^2 = (ib|ja)^2 over that full range gives exactly
-      !! 1/2 sum_{ijab} (ia|jb)[(ia|jb)-(ib|ja)]/D -- restricted's own full
-      !! double sum, weighted down to the triangle the same way restricted's
-      !! E_ss is -- hence the 1/2 that sits outside the triangle sum in
-      !! `urimp2_stage_same_spin`. See
-      !! metalquicha's run_czt_uri_mp2 (mqc_czt_mp2.f90) for the same algebra
-      !! checked against a conventional (non-fitted) transform.
-      !!
-      !! E_ab has no such symmetry -- i (alpha) and J (beta) are already
-      !! distinguishable electrons, so there is no exchange term and no pair to
-      !! fold in half: the full rectangle of i against J, one GEMM
-      !! K(iA, JB) = sum_Q B_a(iA, Q) B_b(JB, Q) per group of alpha occupied
-      !! orbitals, and a kernel that only needs K itself (no transpose, no
-      !! second read) since there is nothing to subtract.
-      !!
-      !! MULTI-RANK: refused. The restricted ring distributes one occupied
-      !! block of B and lets it meet itself (aa) through a ring of nranks/2
-      !! steps; an open-shell run would need that ring run independently for aa
-      !! (over alpha's block) and bb (over beta's, a different size whenever
-      !! nalpha /= nbeta), plus a THIRD distribution for ab that is not a ring
-      !! at all -- alpha's block never needs to meet another alpha block, only
-      !! every beta block, so the "pass one step left" structure the ring
-      !! exists for buys nothing there. Three different distributions behind
-      !! one call is not a clean generalisation of the one the restricted path
-      !! has, so this round runs one rank only and `urimp2_stage_dimensions` refuses anything else,
-      !! with a message that says so.
-      !!
-      !! `cmo`/`eps`: alpha in column/row 1, beta in 2 (trc_scf_result_t's layout). `res%cmo`/`res%eps`
-      !! pass straight through for a Cartesian, nspin = 2 result only; fold a spherical one first.
+      !! `cmo`/`eps` hold alpha in column/row 1 and beta in 2. They pass straight through only for
+      !! a Cartesian, nspin = 2 result; fold a spherical one first.
       type(trc_basis_t), intent(in) :: b, aux
       type(trc_pairlist_t), intent(in) :: pl
       integer, intent(in) :: nalpha, nbeta
@@ -720,46 +577,23 @@ contains
 
       ok = .false.
       lay%nao = b%nao
-      ! `cmo`/`eps` of `trc_rimp2_run` are declared (b%nao, b%nao)/(b%nao): ALWAYS the
-      ! Cartesian AO space, whether `b` itself is spherical or not. A
-      ! caller whose SCF ran spherical (`b%spherical`) does not hand this
-      ! its raw (b%nao_sph, b%nao_sph) orbitals -- that would read past
-      ! the end of a smaller array under sequence association -- but
-      ! `rimp2_driver_mo_to_cart`'s own fold-and-pad result instead: every real
-      ! MO transformed into the Cartesian AO space (C_cart = T C_sph, MO
-      ! space itself does not care which AO representation it came from),
-      ! padded out to `b%nao` columns with zero-coefficient, PAD_EPS
-      ! "virtuals" that contribute exactly zero to every pair energy.
-      ! `trc_rimp2_run` never reads `b%spherical` itself.
-      !
-      ! The auxiliary basis `aux` is a separate question: it follows its
-      ! own `aux%spherical` (trc_capi.F90's `basis_json` sets it to match
-      ! the orbital basis, pyscf's own `auxmol.cart = mol.cart` rule, but
-      ! `trc_rimp2_run` only ever reads `aux%spherical`). `aux%nao`, the
-      ! CARTESIAN count, is every kernel call and block-walk
-      ! (always Cartesian); `naux`, folded when `aux%spherical`, is every
-      ! other dimension -- the metric, its Cholesky factor, `xr`'s own
-      ! width, and (via `packed_b`'s column count) what a chained call's own aux count
-      ! is checked against.
+       ! `cmo`/`eps` of `trc_rimp2_run` are (b%nao, b%nao)/(b%nao), always the Cartesian AO space,
+       ! whatever `b%spherical` says. A spherical caller therefore passes the fold-and-pad result
+       ! of `rimp2_driver_mo_to_cart`, not its raw orbitals, which would be read past their end.
+       ! `trc_rimp2_run` never reads `b%spherical` itself.
+       !
+       ! The auxiliary basis follows its own `aux%spherical` (trc_capi.F90 sets it to match the
+       ! orbital basis, as pyscf does). `aux%nao`, the Cartesian count, sizes every kernel call
+       ! and block walk. `naux`, folded when `aux%spherical`, sizes the metric, its Cholesky
+       ! factor, `xr`, and the column count checked against `packed_b`.
       lay%naux = merge(aux%nao_sph, aux%nao, aux%spherical)
       lay%nfz = max(op%nfrozen, 0)
       lay%no = nocc - lay%nfz
-      ! For a spherical caller, `nao` (Cartesian) is bigger than the
-      ! true spherical MO count `b%nao_sph` -- rimp2_driver_mo_to_cart's own
-      ! header explains why `trc_rimp2_run` is never told that -- so `nv`
-      ! runs over `b%nao - b%nao_sph` zero-coefficient pad
-      ! "virtuals" that cost real GEMM flops and contribute nothing.
-      ! Measured from shell counts alone (no kernel change, not
-      ! profiled): water/cc-pVDZ(sph) is nv=20 Cartesian vs. 19 true
-      ! (1 pad column, one O d-shell's 6-vs-5), formamide/cc-pVDZ(sph)
-      ! is nv=48 vs. 45 (3 pad columns, one d-shell per heavy atom) --
-      ! a 5-7% larger nv, which an O(nv^2) GEMM (the dominant scaling
-      ! of the half-transform/pair-energy steps) turns into an
-      ! 11-14% larger flop count; any O(nv^3) term costs proportionally
-      ! more still. Don't change the kernels for this -- it is the
-      ! price of keeping `trc_rimp2_run` Cartesian-only and reusing it
-      ! unchanged for a spherical caller (rimp2_driver_mo_to_cart's own
-      ! header).
+       ! For a spherical caller, `nao` (Cartesian) exceeds the spherical MO count `b%nao_sph`,
+       ! so `nv` includes zero-coefficient pad virtuals that cost GEMM flops and add nothing.
+       ! Counted from shell sizes: water/cc-pVDZ(sph) has nv = 20 vs 19 true, and formamide
+       ! 48 vs 45, a 5-7% larger nv and 11-14% more flops in the O(nv^2) steps. This is the
+       ! price of keeping `trc_rimp2_run` Cartesian-only (see `rimp2_driver_mo_to_cart`).
       lay%nv = lay%nao - nocc
       res%naux = lay%naux
       res%nocc = lay%no
@@ -1603,15 +1437,11 @@ contains
 
    subroutine exchange_x(comm, nv8, bn, plo, soff, ysend, xr, direct)
       !!
-      !! Step 3's exchange. Rank r holds X(ia, P in P_r) for every i, with the
-      !! rows for O_q (q /= r) packed in `ysend` from soff(q). It needs
-      !! X(ia in O_r, P) for every P. The exchange runs nranks - 1 shifts: at
-      !! step k rank r sends its segment to rank r + k and receives from rank
-      !! r - k the columns P_{r-k} of its own X, which are contiguous in `xr`.
-      !! As in ring_shift, each send is posted non-blocking before the blocking
-      !! receive, so neither side can wait on the other. Messages go in
-      !! MSG_CHUNK pieces. Sender and receiver compute the same count,
-      !! bn(dest) nv |P_r|, so an empty one is skipped on both sides.
+       !! Step 3's exchange. Rank r sends each rank q the rows of X for O_q in `ysend`, and
+       !! receives X(O_r, P) for all P. The exchange is nranks - 1 shifts: at step k rank r sends
+       !! to r + k and receives the columns P_{r-k}, contiguous in `xr`. Each send is posted
+       !! non-blocking before the blocking receive, and messages go in MSG_CHUNK pieces. Sender
+       !! and receiver compute the same count, so an empty message is skipped on both sides.
       !!
       type(comm_t), intent(in) :: comm
       integer, intent(in) :: bn(0:), plo(0:)
@@ -1768,19 +1598,13 @@ contains
 
    subroutine pair_energy(i, jfirst, no, nv, ldk, roff, coff, ldt, nji, eo, ev, ki, kt, part)
       !!
-      !! For occupied i and the pairs j = jfirst.., one thread per (j, a), with a
-      !! fastest and b summed inside: part(2 ja - 1) = w sum_b (ia|jb)^2 / D and
-      !! part(2 ja) = w sum_b [(ia|jb)^2 - (ia|jb)(ib|ja)] / D, w = 1 for j = i
-      !! and 2 otherwise -- the (j, i) pair is the same numbers again and is
-      !! never computed. No reduction crosses threads; the host adds 2 nji
-      !! numbers. Diagonal terms are in the sum: (ia|ia)^2 - (ia|ia)^2 = 0 for
-      !! the same-spin part, as it must.
-      !!
-      !! (ia|jb) is K(roff + a, coff + (j - jfirst) nv + b) and (ib|ja) is
-      !! K(roff + b, coff + (j - jfirst) nv + a) = K_i^T(ja, b): with a fastest
-      !! across threads, both are unit-stride reads. From K alone one of the
-      !! two is always strided by nv across a warp, which held this kernel to a
-      !! fifth of the device's bandwidth.
+       !! For occupied i and pairs j = jfirst.., one thread per (j, a), with a fastest and b
+       !! summed inside: part(2 ja - 1) = w sum_b (ia|jb)^2 / D and part(2 ja) = w sum_b
+       !! [(ia|jb)^2 - (ia|jb)(ib|ja)] / D, with w = 1 for j = i and 2 otherwise. No reduction
+       !! crosses threads. Diagonal terms cancel in the same-spin part, as they must.
+       !! With a fastest, both (ia|jb) and (ib|ja) are unit-stride reads. Reading K alone,
+       !! one of them strides by nv across a warp, which held this kernel to a fifth of the
+       !! device bandwidth.
       !!
       integer, intent(in) :: i, jfirst, no, nv, ldk, roff, coff, ldt, nji
       real(dp), intent(in) :: eo(no), ev(nv), ki(ldk, *), kt(ldt, nv)

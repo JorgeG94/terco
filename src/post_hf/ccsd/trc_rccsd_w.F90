@@ -1,153 +1,45 @@
 !
-! The two-particle intermediates Woooo, Wvoov and Wvovo of a closed-shell
-! RI-CCSD(T) calculation.
+! The two-particle intermediates Woooo, Wvoov and Wvovo of a closed-shell RI-CCSD(T)
+! calculation, after Hirata, Podeszwa, Tobita and Bartlett, JCP 120, 2581 (2004), as in
+! pyscf's cc_Woooo, cc_Wvoov and cc_Wvovo. Chemists' notation, real spatial orbitals.
+! Wvvvv, the ladder and the amplitude update live elsewhere.
 !
-! Hirata, Podeszwa, Tobita and Bartlett, JCP 120, 2581 (2004), as
-! pyscf/cc/rintermediates.py's cc_Woooo, cc_Wvoov and cc_Wvovo write them,
-! ported from the same author's mqc_czt_rcc.f90 (cc_woooo, cc_wvoov, cc_wvovo,
-! accumulate_wvoov, accumulate_wvovo). Wvvvv, the ladder and the amplitude
-! update are not here. Chemists' notation, spatial orbitals, REAL orbitals
-! (so (ia|jb) = (jb|ia) and (ij|ka) = (ka|ij)); the integral blocks and the
-! amplitudes are those of trc_rccsd_ints and trc_rccsd_inter.
+! Layout (first index fastest, same as PySCF, so no permutation to compare):
+!     Woooo(k,l,i,j), Wvoov(a,k,i,c), Wvovo(a,k,c,i)
 !
-! LAYOUT, as in mqc (first index fastest), which is PySCF's index order for
-! each of them, so no permutation is needed to compare:
+! Terms, with each integral written in the index order of the array that holds it:
+!   Woooo(k,l,i,j) = (ki|lj) + sum_c ooov(k,i,l,c) t1(j,c) + sum_c ooov(l,j,k,c) t1(i,c)
+!                    + sum_cd ovov(k,c,l,d) tau(i,j,c,d)
+!   Wvoov(a,k,i,c) = ovov(k,c,i,a) + sum_d ovvv(k,c,a,d) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a)
+!                    - 1/2 sum_ld ovov(l,d,k,c) t2(i,l,d,a) - 1/2 sum_ld ovov(l,c,k,d) t2(i,l,a,d)
+!                    - sum_ld ovov(l,d,k,c) t1(i,d) t1(l,a) + sum_ld ovov(l,d,k,c) t2(i,l,a,d)
+!   Wvovo(a,k,c,i) = oovv(k,i,a,c) + sum_d ovvv(k,d,a,c) t1(i,d) - sum_l ooov(k,i,l,c) t1(l,a)
+!                    - 1/2 sum_ld ovov(l,c,k,d) t2(i,l,d,a) - sum_ld ovov(l,c,k,d) t1(i,d) t1(l,a)
 !
-!     Woooo(k,l,i,j)   Wklij
-!     Wvoov(a,k,i,c)   Wakic
-!     Wvovo(a,k,c,i)   Wakci
+! GEMM mapping: the (ia|bc) t1 and ooov t1 terms are GEMMs into the scratch r, so the base
+! kernels only permute and scatter. The old thread-per-element form read (ia|bc) with a stride
+! of o*v doubles, about 44 GB of traffic per W term at o = 25, v = 130. Measured on adenine
+! cc-pVDZ (o = 25, v = 130, 15 iterations, one V100) the W step went from 2.148 s to 0.811 s
+! with the same energy (-1.469113199066 Eh). (ia|bc) is never built: (kc|ad) is contracted
+! from the factors b_ov and b_vv, t1 first.
 !
-! THE TERMS (ovoo(l,c,k,i) = (lc|ki) = ooov(k,i,l,c); ovvo(k,c,a,i) = (kc|ai)
-! = ovov(k,c,i,a); every integral below is written in the index order of the
-! array that holds it here).
+! Deviations from mqc, none of which changes a number beyond rounding: a1 is ints%ovov read
+! with "T" (no copy); the packs akl and a2 are rebuilt per call into scratch buffers that are
+! dead at that point, rather than kept for the life of the integrals (which cost 9.3 GB at
+! o = 24, v = 1002); the two Wvoov products are chained into one R before being added to W.
 !
-!   Woooo(k,l,i,j) = (ki|lj)                              oooo(k,i,l,j)
-!     + sum_c ooov(k,i,l,c) t1(j,c)        einsum 'lcki,jc->klij'   (ovoo)
-!     + sum_c ooov(l,j,k,c) t1(i,c)        einsum 'kclj,ic->klij'
-!     + sum_cd ovov(k,c,l,d) tau(i,j,c,d)  einsum 'kcld,ijcd->klij' + 'kcld,ic,jd->klij'
+! Residency: every array exists on host and device (enter data in init, exit data in release).
+! Each component is mapped on its own and the parent type is never mapped. Kernels take
+! explicit-shape dummies and never name x%name in a do concurrent body, because that is an
+! illegal address under mem:separate that the host build hides.
 !
-!   Wvoov(a,k,i,c) =
-!     + ovov(k,c,i,a)                                      eris.ovvo.transpose(2,0,3,1)
-!     + sum_d ovvv(k,c,a,d) t1(i,d)                        'kcad,id->akic'
-!     - sum_l ooov(l,i,k,c) t1(l,a)                        'kcli,la->akic'
-!     - 1/2 sum_ld ovov(l,d,k,c) t2(i,l,d,a)               'ldkc,ilda->akic'
-!     - 1/2 sum_ld ovov(l,c,k,d) t2(i,l,a,d)               'lckd,ilad->akic'
-!     -     sum_ld ovov(l,d,k,c) t1(i,d) t1(l,a)           'ldkc,id,la->akic'
-!     +     sum_ld ovov(l,d,k,c) t2(i,l,a,d)               'ldkc,ilad->akic'
+! Scratch (trc_rccsd_wscratch_t%init, 8 bytes per element, host and device): b1, b2 and r are
+! o^2 v^2, and f1 is max(o,v) o naux. Total 5 o^2 v^2 + o^4 + max(o,v) o naux doubles, which is
+! about 425 MB + 16 MB at no = 25, nv = 130, naux = 630. A block above 2^31-1 elements is refused.
 !
-!   Wvovo(a,k,c,i) =
-!     + oovv(k,i,a,c)                                      eris.oovv.transpose(2,0,3,1)
-!     + sum_d ovvv(k,d,a,c) t1(i,d)                        'kdac,id->akci'
-!     - sum_l ooov(k,i,l,c) t1(l,a)                        'lcki,la->akci'
-!     - 1/2 sum_ld ovov(l,c,k,d) t2(i,l,d,a)               'lckd,ilda->akci'
-!     -     sum_ld ovov(l,c,k,d) t1(i,d) t1(l,a)           'lckd,id,la->akci'
-!
-! HOW EACH BECOMES GEMMS. The terms with the contracted index inside two
-! compound pairs are the O(N^6) ones. The (ia|bc) t1 (o^2 v^2 naux) and ooov t1
-! (o^3 v^2) terms are GEMMs too, into the scratch `r` (below), and the base kernel
-! only permutes. A thread per element of W summing d itself read (ia|bc) with a stride
-! of o v doubles between neighbouring threads (a different cache sector per
-! lane), about 44 GB of traffic for each of Wvoov and Wvovo at o = 25, v = 130,
-! against the 0.9 GB of reading (ia|bc) once for each. Measured on adenine
-! cc-pVDZ (o = 25, v = 130, 15 iterations, one V100): the W step took 2.148 s
-! that way and takes 0.811 s as GEMMs, with the same energy (-1.469113199066
-! Eh); the ring GEMMs of the same shape run at 5.6 TFLOP/s and W now at 4.2
-! (its count grew 3 % with the new GEMMs, so compare the times). Now the base
-! kernels read contiguously, their index running over the FIRST index of what
-! they read, and scatter the writes (each W element is written once).
-!
-! No (ia|bc) block exists (trc_rccsd_ints): its t1 terms are contracted from the
-! factors, (kc|ad) = sum_P b_ov(kc,P) b_vv(ad,P), t1 first.
-!
-!   Wvoov   T(k,c,a,i) = sum_d (kc|ad) t1(i,d) - sum_l ooov(l,i,k,c) t1(l,a):
-!             N1a(a,i;P) = sum_d b_vv(a,d;P) t1(i,d), a batch over P of GEMMs
-!             "N","T" M = v, N = o, K = v (in `f1`), then ONE GEMM "N","T"
-!             M = o v, N = v o, K = naux, b_ov against N1a (beta = 0),
-!             then over i, a batch of o GEMMs "T","N" (the (l; k c) block
-!             ooov(:,i,:,:) has column stride o^2, A item i starts at ooov(1,i,1,1),
-!             stride o) M = o v, N = v, K = o into T(:,:,:,i), alpha = -1, beta = 1.
-!             T lives in `r`; W(a,k,i,c) = ovov(k,c,i,a) + T(k,c,a,i) is the base
-!             kernel (threads over (k,c,i,a), k fastest); T is dead after that
-!             kernel, and the first big GEMM (beta = 0) replaces `r`.
-!   Wvovo   T(k,i,a,c) = sum_d (kd|ac) t1(i,d) - sum_l ooov(k,i,l,c) t1(l,a):
-!             O1(k,i;P) = sum_d b_ov(k,d;P) t1(i,d), a batch over P of GEMMs "N","T"
-!             M = o, N = o, K = v (in `f1`), then ONE GEMM "N","T" M = o^2, N = v^2,
-!             K = naux, O1 against b_vv (beta = 0); it replaces a batch of v^2 small
-!             GEMMs over the (k; d) blocks of the dense (ia|bc). Then over
-!             c, a batch of v GEMMs "N","N"
-!             M = o^2, N = v, K = o on ooov(:,:,:,c) (stride o^3), alpha = -1,
-!             beta = 1, into T(:,:,:,c). W(a,k,c,i) = oovv(k,i,a,c) + T(k,i,a,c).
-!   The accumulate kernels read R(k,c,i,a) in storage order and scatter into W.
-!
-!   Woooo   the tau term is one GEMM, M = o^2, N = o^2, K = v^2 (o^4 v^2):
-!             W(kl;ij) += akl(kl;cd) . tau(ij;cd)^T         akl(k,l,c,d) = ovov(k,c,l,d)
-!           tau is already (ij;cd) in memory. The copy and the two t1 terms
-!           (o^4 v) are the base kernel that runs first.
-!   Wvoov   the four amplitude terms group by the integral ordering they carry
-!           (mqc's grouping) into two products over the compound (l,d), both
-!           accumulated in R((k,c),(i,a)) (M = N = K = o v, o^3 v^3):
-!             R  = a1(kc;ld) . b1(ld;ia) + a2(kc;ld) . b2(ld;ia)
-!             a1(k,c,l,d) = ovov(l,d,k,c)   (the stored block as a (ld;kc) matrix, so a1 is
-!                                                            its transpose: the GEMM reads it with "T")
-!             a2(k,c,l,d) = ovov(l,c,k,d)                   (a pack, built once)
-!             b1(l,d,i,a) = -1/2 t2(i,l,d,a) - t1(i,d) t1(l,a) + t2(i,l,a,d)
-!             b2(l,d,i,a) = -1/2 t2(i,l,a,d)
-!           then Wvoov(a,k,i,c) += R(k,c,i,a). The base kernel (ovov, (ia|bc) t1, ooov t1)
-!           runs first.
-!   Wvovo   one product, a2(kc;ld) . b3(ld;ia) with b3 = -1/2 t2(i,l,d,a) - t1(i,d) t1(l,a)
-!           (packed into the b1 buffer), then Wvovo(a,k,c,i) += R(k,c,i,a).
-!
-! DEVIATIONS FROM mqc, none of which changes a number beyond rounding:
-!   - a1 is `ints%ovov` itself read with "T", not mqc's pack ovov(l,d,k,c) (no copy of
-!     o^2 v^2 doubles; the stored block is symmetric only to rounding, which "T" respects);
-!   - the packs akl and a2 are rebuilt from `ints%ovov` on every call, into a per-call
-!     buffer that is dead at that point (b2 for akl, b1 then b2 for a2; SCRATCH below),
-!     instead of being kept as two more o^2 v^2 arrays for the life of the integrals;
-!   - the two Wvoov products are chained in one R (second GEMM with beta = 1) and
-!     accumulated into W once, so W = base + (R1 + R2) where mqc has (base + R1) + R2;
-!   - Woooo takes tau from `inter` (built by `rccsd_inter_build_tau`), as mqc takes
-!     its `tau` argument.
-!
-! RESIDENCY. Every array of the types here exists on the host AND on the device
-! (`enter data` in `init`, `exit data` in `release`, on the same `x%name`
-! expression). The device copy is the one the kernels write; `pull` brings W
-! back to the host, `push` sends the host copy up. Each component is mapped on
-! its own and the parent type is never mapped, so a kernel gets an array only as
-! an explicit-shape dummy of a `kernel_*` routine and never names `x%name` in a
-! `do concurrent` body (an illegal address under mem:separate that the host
-! build hides). The scratch's host copies of b1, b2, r are never read.
-!
-! SCRATCH, allocated once by `trc_rccsd_wscratch_t%init` (o = active occupied,
-! v = virtual, 8 bytes each, host and device; no = 25, nv = 130 in the last column):
-!
-!     b1       o^2 v^2   b1 (Wvoov), then a2 for Wvoov's second GEMM, then b3 (Wvovo): per call
-!     b2       o^2 v^2   akl (Woooo), then b2 (Wvoov), then a2 for Wvovo's GEMM: per call
-!     r        o^2 v^2   T (the (ia|bc) t1 and ooov t1 terms) until the base kernel has read it,
-!                        then the GEMM result R(kc;ia): per call
-!     f1  max(o,v) o naux  N1a (Wvoov), then O1 (Wvovo): per call
-!
-! and `trc_rccsd_w_t` holds Woooo (o^4), Wvoov, Wvovo (o^2 v^2 each). In all
-! 5 o^2 v^2 + o^4 + max(o,v) o naux doubles: 425.6 MB + 16.4 MB (naux 630) a side
-! at no = 25, nv = 130.
-!
-! akl(k,l,c,d) = ovov(k,c,l,d) and a2(k,c,l,d) = ovov(l,c,k,d) are packed where they are
-! used, from `ints%ovov`, into whichever of b1 and b2 is dead then: Woooo runs first,
-! with all three buffers free; Wvoov's first GEMM is the last reader of b1; Wvovo never
-! reads b2. Keeping them for the life of the integrals cost two more o^2 v^2 (9.3 GB at
-! o = 24, v = 1002), which is what a 96 GB device lacked at (H2O)6 aug-cc-pVQZ; the two
-! extra pack kernels are one pass over o^2 v^2 each per call. cuBLAS runs on the OpenACC
-! synchronous queue (trc_linalg), so a pack after a GEMM that read the same buffer waits
-! for it. A block above
-! 2^31-1 elements is refused by either `init` (the scratch's in `ws%status`, W's in
-! `w%status`), not wrapped.
-!
-! STALE PACKS. `init` of the scratch records `ints%stamp`. After `ints%build` is called again (new geometry or
-! orbitals, even with the same no and nv) every routine here refuses with a
-! message and writes nothing: re-`init` the scratch after `ints%build`.
-!
-! Failures are reported in `ws%status` (a routine whose arguments differ in
-! (no, nv), or are not built, sets it and returns without writing anything);
-! none stops. No MPI call: over several ranks the first rank alone builds W (trc_rccsd_driver, RANKS).
+! Stale packs: init records ints%stamp. After ints%build runs again, every routine here refuses
+! with a message, so re-init the scratch after ints%build. Failures go to ws%status and nothing
+! is written. No MPI call: over several ranks, the first rank alone builds W.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_w
@@ -425,13 +317,8 @@ contains
       !! the intermediates
       !! ---------------------------------------------------------------------
       !! Woooo(k,l,i,j) = (ki|lj) + sum_c ooov(k,i,l,c) t1(j,c) + sum_c ooov(l,j,k,c) t1(i,c)
-      !!                  + sum_cd ovov(k,c,l,d) tau(i,j,c,d)
-      !!
-      !! pyscf cc_Woooo: einsum('lcki,jc->klij', ovoo, t1) + einsum('kclj,ic->klij', ovoo, t1)
-      !! + einsum('kcld,ijcd->klij', ovov, t2) + einsum('kcld,ic,jd->klij', ovov, t1, t1)
-      !! + oooo.transpose(0,2,1,3); the last two ovov terms are the tau term. Needs
-      !! `rccsd_inter_build_tau` at the current amplitudes. One base kernel, then one GEMM
-      !! with K = nv nv (module header).
+      !!                  + sum_cd ovov(k,c,l,d) tau(i,j,c,d). The tau term is one GEMM with
+      !! K = nv^2, after one base kernel. Needs rccsd_inter_build_tau at the current amplitudes.
       type(trc_rccsd_ints_t), intent(in) :: ints
       type(trc_rccsd_amps_t), intent(in) :: amps
       type(trc_rccsd_inter_t), intent(in) :: inter

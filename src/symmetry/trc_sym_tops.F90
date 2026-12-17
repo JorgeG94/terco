@@ -1,53 +1,23 @@
 module trc_sym_tops
-   !! Point groups of molecules whose principal moments are not all distinct
-   !! (symmetric and spherical tops, linear molecules, single atoms): a port of
-   !! the degenerate branch of pyscf 2.14.0 `pyscf/symm/geom.py`, so that terco
-   !! runs such a molecule in the Abelian group and frame pyscf gives it.
+   !! Point groups of molecules whose principal moments are not all distinct (symmetric and spherical tops, linear molecules,
+   !! single atoms): a port of the degenerate branch of pyscf 2.14.0 pyscf/symm/geom.py, so that terco runs such a molecule
+   !! in the Abelian group and frame pyscf gives it.
    !!
-   !! What is ported, with the pyscf functions (line numbers of 2.14.0):
-   !!  - `detect_symm` (l.188-346): the dispatch SO3 / Dooh, Coov / T, O, I /
-   !!    symmetric top, and the naming of the full group (Dn, Dnh, Dnd, Cnv, Cnh,
-   !!    Sn, Cn) from the axis search;
-   !!  - `SymmSys` (l.~600-812): the atoms grouped by class and rounded distance
-   !!    (`group_atoms_by_distance`), `symmetric_for`, `has_icenter`,
-   !!    `has_rotation`, `has_mirror`, `has_improper_rotation`,
-   !!    `search_possible_rotations`, `search_c2x`, `search_mirrorx`,
-   !!    `search_c_highest`, with the same candidate order and tolerances;
-   !!  - `_search_ot_group`, `_search_i_group`, `_remove_dupvec`,
-   !!    `_pseudo_vectors`, `_make_axes`, `_refine` (l.824-959);
-   !!  - `get_subgroup` (l.347-415): the full group to the Abelian group pyscf
-   !!    uses (`mol.groupname`), with its axes; `alias_axes` / `closest_axes`
-   !!    (l.118-141) for the O, T families.
+   !! Ported functions (pyscf 2.14.0 line numbers): detect_symm (l.188-346: the dispatch and the naming of the full group),
+   !! SymmSys (l.~600-812: atom classes and the symmetric_for, has_* and search_* routines, same candidate order and
+   !! tolerances), _search_ot_group, _search_i_group, _refine and the helpers (l.824-959), get_subgroup (l.347-415: full
+   !! group to the Abelian group, mol.groupname), alias_axes and closest_axes (l.118-141).
    !!
-   !! NOT ported, and why:
-   !!  - the 2nd and 3rd order Casimir tensors that `detect_symm` uses to gate
-   !!    the T/O/I and symmetric-top branches (`w2`, `w3` degeneracies): the gate
-   !!    only decides whether to try the search, and the search itself verifies
-   !!    every axis with `has_rotation`. The difference is a molecule with
-   !!    accidentally equal moments, where pyscf runs on LAPACK's arbitrary axes
-   !!    of the degenerate plane and this port searches properly;
-   !!  - the case `n = -1` of `detect_symm` (no equal moments): that is the
-   !!    existing terco path in `trc_sym_geom`;
-   !!  - requested subgroups of the cylindrical groups (see `trc_sym_geom`);
-   !!  - groups that pyscf's `get_subgroup` maps to a name it cannot use (S6,
-   !!    S10, ... give 'C3', 'C5'): `kind = 0` is returned and the caller keeps C1.
+   !! NOT ported: the Casimir-tensor gate of the T/O/I and symmetric-top branches (the search verifies every axis anyway; the
+   !! only difference is a molecule with accidentally equal moments); the n = -1 case (the existing path in trc_sym_geom);
+   !! requested subgroups of the cylindrical groups; and groups whose pyscf subgroup name is unusable (S6, S10 give C3, C5),
+   !! which return kind = 0 so the caller keeps C1.
    !!
-   !! LAPACK. pyscf takes the unique axis of a symmetric top from `eigh`, whose
-   !! sign is arbitrary. `search_c2x` (candidates of nonzero height) and
-   !! `search_mirrorx` depend on that sign, so for a top whose perpendicular C2
-   !! axes or mirrors are not all equivalent by symmetry the choice between
-   !! equivalent ones can differ from pyscf's on another LAPACK. The labels and
-   !! SO dimensions do not depend on it. Here the sign is fixed (the largest
-   !! component of the unique axis is positive).
+   !! LAPACK: pyscf takes a symmetric top's unique axis from eigh, whose sign is arbitrary, and the C2 and mirror searches
+   !! depend on it. Here the sign is fixed (largest component positive). Labels and SO dimensions do not depend on it.
    !!
-   !! The linear molecule. pyscf takes z along the molecule and x, y from `eigh`
-   !! (arbitrary in the plane). Here x is the projection of the input axis with
-   !! the smallest component along z, so an input along z gives the identity.
-   !! The group is D2h with an inversion centre, C2v without (`get_subgroup`
-   !! keeps 'Dooh' / 'Coov' for the spherical basis, whose irreps descend to
-   !! D2h / C2v by `irrep_id % 10`; with a Cartesian basis pyscf itself uses
-   !! D2h / C2v). A single atom is D2h with the input axes ('SO3' descends to
-   !! D2h for a Cartesian basis).
+   !! Linear molecules: z along the molecule, x the projection of the input axis with the smallest z component, so an input
+   !! along z gives the identity. The group is D2h with inversion, C2v without.
    use pic_types, only: dp
    use pic_sorting, only: sort
    use pic_strings, only: to_string
@@ -880,18 +850,15 @@ contains
    end function cn_name
 
    subroutine sym_tops_axes(d, cls, tol, mom, kind, topname, abel, ax)
-      !! The degenerate branch of pyscf `detect_symm` (l.188-346) followed by
-      !! `get_subgroup`. `d` are the atoms about the charge centre, `cls` the
-      !! atom classes, `tol` pyscf's `TOLERANCE`, `mom` the eigenvalues
-      !! (ascending) and eigenvectors (columns) of the second-moment tensor,
-      !! whether the moments 1,2 and 2,3 are equal, and whether the molecule
-      !! is a single atom or linear.
+      !! The degenerate branch of pyscf `detect_symm` (l.188-346), followed by `get_subgroup`. `d` are the atoms about the
+      !! charge centre, `cls` the atom classes, `tol` pyscf's TOLERANCE, `mom` the eigenvalues (ascending) and eigenvectors
+      !! (columns) of the second-moment tensor, and the flags say whether moments 1,2 and 2,3 are equal and whether the
+      !! molecule is a single atom or linear.
       !!
-      !! `kind` = 1: the full group `topname` was found; `abel` and `ax` (rows
-      !! x, y, z) are pyscf's `groupname` and `_symm_axes`. `kind` = 2: no axis
-      !! of order 2 or more (accidental degeneracy): `ax` are the axes pyscf then
-      !! tests for D2h and its subgroups (the generic path of `trc_sym_geom`
-      !! continues with them). `kind` = 0: pyscf's group is not usable.
+      !! `kind` = 1: the full group `topname` was found; `abel` and `ax` (rows x, y, z) are pyscf's `groupname` and
+      !! `_symm_axes`. `kind` = 2: no axis of order 2 or more (accidental degeneracy); `ax` are the axes pyscf then tests
+      !! for D2h and its subgroups, which the generic path of `trc_sym_geom` continues with.
+      !! `kind` = 0: pyscf's group is not usable.
       real(dp), intent(in) :: d(:, :)
       integer, intent(in) :: cls(:)
       real(dp), intent(in) :: tol

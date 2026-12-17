@@ -1,15 +1,11 @@
 !
-! The --opt stub for a build with TERCO_ENABLE_DLFIND=OFF (the default --
-! see that option's own comment in the root CMakeLists.txt). Same public
-! interface as app/trc_dlfind_bridge.F90 (the TERCO_ENABLE_DLFIND=ON
-! build), so app/main.F90 never branches on which of the two it was built
-! against: it calls trc_dlfind_available() first and, finding it false,
-! refuses --opt with a message instead of ever calling trc_dlfind_optimize.
+! The --opt stub for a build with TERCO_ENABLE_DLFIND=OFF (the default; see that option in the root CMakeLists.txt). Same
+! public interface as app/trc_dlfind_bridge.F90, so app/main.F90 never branches on which build it has: it calls
+! trc_dlfind_available() first and refuses --opt with a message when that is false.
 !
-! fpm compiles every file under src/ and cannot skip this one. A fpm build
-! that opts in to DL-FIND (docs/sphinx/install.md, fpm) defines TERCO_ENABLE_DLFIND and gets
-! the real bridge from src/opt/; the guard keeps the two modules from
-! colliding. CMake compiles this file only with TERCO_ENABLE_DLFIND off.
+! fpm compiles every file under src/ and cannot skip this one. An fpm build that opts in to DL-FIND defines
+! TERCO_ENABLE_DLFIND and gets the real bridge from src/opt/; the guard keeps the two modules from colliding.
+! CMake compiles this file only with TERCO_ENABLE_DLFIND off.
 #ifndef TERCO_ENABLE_DLFIND
 module trc_dlfind_bridge
    use, intrinsic :: iso_c_binding, only: c_int, c_ptr

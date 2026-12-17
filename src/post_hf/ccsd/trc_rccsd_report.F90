@@ -1,19 +1,10 @@
 module trc_rccsd_report
-   !! The arithmetic behind the per-rank and whole-job lines of a distributed RI-CCSD(T) report.
-   !!
-   !! WHY. The step table of a run over several ranks is rank 0's own (its work, its rate), so read alone it looks like
-   !! the job's throughput when it is one rank's share of it. The report adds each rank's counted work and rate, and one
-   !! line for the job: the work of all ranks over the wall seconds, and the mean per GPU (one rank per GPU).
-   !!
-   !! WHAT THE JOB'S WORK IS. The FLOP the hardware executed over the wall seconds. Work every rank does in full (the
-   !! integral build, here) is counted once per rank, N times in the job's total, which is not the work of one
-   !! single-rank run.
-   !!
-   !! WHERE THE WORK COMES FROM. Each rank counts its own GEMMs in its step table (a follower's ladder passes included,
-   !! `rccsd_ladder_partial` records into the table it is given), so `rccsd_report_counted_flops` is exactly what
-   !! the table prints as the rank's total, and the ranks' counts are gathered, not derived on rank 0 from the d ranges:
-   !! a formula there would be exact only while the ranges, the pair symmetry and the iteration count are rederived the
-   !! way the ranks used them. In the (T) each rank's counted GEMM flops come back from the routine itself.
+   !! Arithmetic for the per-rank and whole-job lines of a distributed RI-CCSD(T) report.
+   !! The step table shows rank 0's share only, so the job line sums every rank's counted
+   !! work over the wall seconds, and gives the mean per GPU (one rank per GPU). Each rank
+   !! counts its own GEMMs, including ladder passes on followers, and the counts are
+   !! gathered rather than derived on rank 0. Work every rank does in full (the integral
+   !! build) is counted once per rank.
    use pic_types, only: dp
    use trc_step_table, only: step_table_t
    use trc_rccsd_steps, only: RCCSD_ST_INTEGRALS, RCCSD_ST_INTER, RCCSD_ST_ENERGY

@@ -1,32 +1,21 @@
 !
-! hipBLAS, hipSOLVER and the HIP runtime, as C interfaces.
+! hipBLAS, hipSOLVER and the HIP runtime, as C interfaces. Only what trc_linalg calls. ROCm's Fortran route, hipfort, is slow
+! to build and one more thing to install; hipBLAS ships a Fortran module but hipSOLVER does not. The C ABI is stable, so
+! these declarations are the whole dependency.
 !
-! Only what trc_linalg calls. ROCm's own Fortran route is hipfort, which is
-! slow to build and one more thing to install; hipBLAS ships a Fortran module
-! but hipSOLVER does not. The C ABI is stable, so these declarations are the
-! whole dependency.
+! Everything is a plain `bind(c)` declaration: handles are `type(c_ptr)`, enums are `integer(c_int)` with the values from
+! hipblas-common.h and hipsolver-types.h, and scalars are passed by reference (the default pointer mode is host). Arrays are
+! assumed-size `real(c_double)`, so a device address from `!$omp target data use_device_addr(...)` passes straight through.
+! The solvers' workspace and info are raw device pointers (`omp_target_alloc`): rocSOLVER memsets its workspace, and
+! hipMemset rejects a host address, which is what use_device_addr yields under unified shared memory.
 !
-! Everything is a plain `bind(c)` declaration: handles are `type(c_ptr)`, enums
-! are `integer(c_int)` with the values from hipblas-common.h and
-! hipsolver-types.h, and scalars alpha/beta/result are passed by reference
-! (the handles' default pointer mode is host). Arrays are `real(c_double)`
-! assumed-size so the caller can hand a device address obtained from
-! `!$omp target data use_device_addr(...)` straight through. The solvers'
-! workspace and info are raw device pointers (`omp_target_alloc`): rocSOLVER
-! memsets its workspace, and hipMemset rejects a host address, which is what
-! use_device_addr yields under unified shared memory.
-!
-! It also carries the few OpenACC runtime queries terco makes under
-! TRC_DEVICE (the free device memory a budget is cut from, and the device a
-! rank binds to), on the OpenMP and HIP runtimes: hip_get_property is
-! acc_get_property and so on, so each `use openacc` site has a `use trc_hip`
-! beside it that renames them back (`acc_get_property => hip_get_property`).
-! The HIP build defines TRC_DEVICE too: it selects the device algorithms (the
-! `do concurrent` scatters with atomics) over the serial host loops, which
-! under OpenMP offload would run on the host over device-mapped arrays.
+! It also carries the few OpenACC runtime queries terco makes under TRC_DEVICE (the free device memory and the device a rank
+! binds to), on the OpenMP and HIP runtimes. hip_get_property is acc_get_property and so on: each `use openacc` site has a
+! `use trc_hip` beside it that renames them back. The HIP build defines TRC_DEVICE too, which selects the device algorithms
+! (`do concurrent` scatters with atomics) over the serial host loops; under OpenMP offload those would run on the host over
+! device-mapped arrays.
 !
 ! Only compiled into a TERCO_HIP build; otherwise the module is empty.
-!
 module trc_hip
    use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_int64_t, c_double, c_size_t
 #ifdef TERCO_HIP

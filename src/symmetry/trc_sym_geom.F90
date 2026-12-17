@@ -1,118 +1,38 @@
 module trc_sym_geom
    !! Point-group detection, orientation and symmetrization of a geometry.
    !!
-   !! Algorithm. Shift to the centre of nuclear charge (the pyscf choice: a
-   !! ghost atom weighs the charge of its element + 0.3, as in the pyscf
-   !! `SymmSys`), diagonalize the charge-weighted second-moment tensor
-   !! sum_i (w_i / W) d_i d_i^T (the "first Cartesian tensor" of the pyscf
-   !! `detect_symm`), and, when its three eigenvalues are distinct, test
-   !! all 7 sign masks in the principal frame: a mask is a symmetry when
-   !! every atom maps onto an equivalent atom within `tol`. Two atoms are
-   !! equivalent when element, ghost status and basis identity all match.
-   !! The passing masks form the largest Abelian group of the D2h family
-   !! (`detected`); the group actually reported (`group`) is capped by
+   !! Algorithm: shift to the centre of nuclear charge (ghost atoms weigh their
+   !! element's charge + 0.3, as in pyscf's SymmSys), diagonalize the charge-weighted
+   !! second-moment tensor, and, when its eigenvalues are distinct, test all 7 sign
+   !! masks in the principal frame. A mask is a symmetry when every atom maps onto an
+   !! equivalent atom within `tol`. The passing masks give the largest Abelian group
+   !! of the D2h family (`detected`). The reported `group` is capped by
    !! `SYM_GROUP_ENABLED`, or is the subgroup the caller `requested`.
    !!
-   !! REQUESTED SUBGROUPS. With `requested` (a group name), `group` is that
-   !! group when it is a proper subgroup of `detected` that has a rule in
-   !! `has_subgroup_rule` (today C2v -> Cs, C2v -> C2, D2 -> C2, C2h -> Cs,
-   !! C2h -> C2, C2h -> Ci, and D2h -> C2v, C2h, Cs, C2, Ci; not D2h -> D2, which
-   !! pyscf refuses: D2 is not in its SUBGROUP table for D2h); `detected` still
-   !! names the full group. The elements and the frame are those of pyscf
-   !! 2.14.0 for `gto.M(..., symmetry='H')` (`Mole._build_symmetry`):
-   !!  1. if the detected axes are the input axes (each a signed unit
-   !!     vector, within 1e-5) and the elements of H hold in the input frame,
-   !!     pyscf keeps the input frame (axes = identity). terco does the same:
-   !!     `rot` is the identity (`input_frame_holds`);
-   !!  2. else `as_subgroup`: the frame of the full group, turned for H. For
-   !!     C2v -> Cs the axes are turned by 90 degrees about y (x becomes the
-   !!     C2 axis, z the old x, the normal of the mirror kept); for
-   !!     C2v -> C2 the C2v frame is kept as it is; for D2 -> C2 the D2 frame
-   !!     is kept (z is the D2 axis closest to the input z, which is the C2 axis).
-   !!     For every subgroup of C2h (Cs, C2, Ci) pyscf keeps the C2h frame as
-   !!     it is (`get_subgroup` returns the C2h axes, `as_subgroup` changes
-   !!     them for C2v only).
-   !!     For every subgroup of D2h (C2v, C2h, Cs, C2, Ci) pyscf keeps the D2h
-   !!     frame as it is (`as_subgroup` turns the axes for a C2v group name only,
-   !!     and a D2h top group is named D2h): z is the D2h z, so the C2v and C2
-   !!     axis, the C2h axis and the Cs normal are the same axis of the molecule.
-   !!  Step 1 matters: the two mirrors of a nonplanar C2v molecule give
-   !!  different SO blocks, and which one is kept depends on the input
-   !!  orientation. Planar molecules have one choice, the molecular plane.
+   !! Requested subgroups follow pyscf 2.14.0 `gto.M(..., symmetry='H')`. The frame
+   !! rule: keep the input frame if the detected axes are the input axes and the
+   !! elements hold there (`input_frame_holds`); otherwise use the full group's frame,
+   !! turned as pyscf's `as_subgroup` does for that pair. The choice matters for the
+   !! two mirrors of a nonplanar C2v molecule, which give different SO blocks.
+   !! To add a pair (G, H): make `has_subgroup_rule(G, H)` true, give H's frame in
+   !! `frame_order` when `top == G`, and add a pyscf anchor to `check_sym_subgroup`.
    !!
-   !! HOW TO ADD A PAIR (full group G, subgroup H), the local change for the
-   !! stages that enable a group: (a) make H's name true in
-   !! `has_subgroup_rule(G, H)`; (b) in `frame_order`, give H's frame when
-   !! `top == G` (the `top` argument is the detected group; copy what
-   !! pyscf `as_subgroup` does for that pair: a rotation of G's axes, or
-   !! none), reusing G's own axis order; (c) add a pyscf anchor for the
-   !! pair to `check_sym_subgroup`. Nothing else changes: `sym_run_choose_group`
-   !! accepts any enabled subgroup that `sym_run_is_subgroup` allows.
+   !! Frames (pyscf 2.14.0 `symm/geom.py`): z is the principal axis that the group
+   !! singles out (mirror normal for Cs, C2 axis for C2/C2v/C2h). The other axes follow
+   !! pyscf's cyclic or alias rules. For D2 the alias rule depends on LAPACK's
+   !! eigenvector signs, so the B2/B3 labels can be exchanged relative to pyscf. For
+   !! planar C2v and D2h molecules pyscf turns the frame (`_adjust_planar_c2v`,
+   !! `_adjust_planar_d2h`); water then has its in-plane O-H orbital in B2. Ci and
+   !! C1 have no fixed axes. Here each principal axis has a positive largest component
+   !! and y is flipped when needed so that det(rot) = +1. A sign flip changes no label.
    !!
-   !! Result: the reported group, the frame (`rot`, `shift`), the atom
-   !! permutation `perm(natm, nop)` in the operation order of the group, the
-   !! symmetrized coordinates in the standard frame (`r_std`) and in the
-   !! input frame (`r_sym`), and the residual |r_sym - r|.
+   !! Degenerate moments (symmetric and spherical tops, linear molecules, atoms) use
+   !! `trc_sym_tops`, which ports pyscf's axis search and `get_subgroup`. Linear
+   !! molecules and atoms accept no requested subgroup.
    !!
-   !! Frame conventions follow pyscf 2.14.0 `symm/geom.py`, `detect_symm`
-   !! and `as_subgroup` (all eight Abelian groups):
-   !!  - C1: no rotation, no shift (pyscf resets both).
-   !!  - Cs: z is the mirror normal; x, y are the other principal axes in
-   !!    cyclic order (mirror normal P1 -> axes P2, P3, P1; and so on). A Cs
-   !!    reached from a C2v molecule follows the pyscf `symmetry='Cs'`
-   !!    subgroup of C2v: x is the C2 axis, and z is the normal of the
-   !!    molecular plane when the molecule is planar.
-   !!  - C2: z is the rotation axis; x, y are the other principal axes in
-   !!    cyclic order. C2 has only C1 below it, so a molecule whose largest
-   !!    Abelian group is C2 is reported as C2 (and only such a molecule: a
-   !!    C2h or D2 is reported once enabled). A C2 requested on a C2v
-   !!    molecule has the C2v axes, on a D2 molecule the D2 axes, on a C2h
-   !!    molecule the C2h axes.
-   !!  - D2: pyscf `detect_symm` renames the principal axes with
-   !!    `alias_axes(axes, eye)`: z is the principal axis whose component
-   !!    along the input z is largest (ties within 1e-5: the last of the
-   !!    principal axes, which are in ascending order of the moment), then x
-   !!    the same on the input x among the remaining two, and y the last.
-   !!    Then pyscf swaps x and y when the three axes, with the signs LAPACK
-   !!    gave them, are left-handed. That sign is not defined (it depends on
-   !!    the LAPACK build), so for a molecule in a general orientation the
-   !!    B2/B3 labels of pyscf are those of terco or exchanged; terco takes
-   !!    the right-handed choice (no swap, y flipped). In an input whose
-   !!    axes are the molecular axes the swap never happens (axes = identity).
-   !!  - C2v: z is the C2 axis; x, y are the other principal axes in cyclic
-   !!    order (C2 axis P1 -> x, y = P2, P3; P2 -> P3, P1; P3 -> P1, P2). A
-   !!    planar molecule is turned about z so that x is the normal of its
-   !!    plane (pyscf `_adjust_planar_c2v`): water lies in the yz plane, its
-   !!    in-plane O-H bonding orbital is B2 and its out-of-plane lone pair B1.
-   !!  - C2h: z is the C2 axis, which is also the normal of the mirror sigma_h
-   !!    (xy); x, y are the other principal axes in cyclic order, as for C2
-   !!    (pyscf's `Ag, Bg, Au, Bu`: x and y span Bu, z is Au, Rz is Ag). A Cs, C2
-   !!    or Ci requested on a C2h molecule has this frame.
-   !!  - D2h: the principal axes in ascending order of the second moment
-   !!    (x, y, z = P1, P2, P3), with no `alias_axes` (unlike D2), so the frame
-   !!    does not depend on LAPACK's eigenvector signs and a sign change of an axis
-   !!    changes no D2h label. A planar molecule is turned by pyscf
-   !!    `_adjust_planar_d2h` (`d2h_order`): x is the plane normal, and z the in-plane
-   !!    axis chosen by counting the atoms off each axis. Measured on ethylene
-   !!    (in the xy plane, C=C along x): pyscf axes (z_in, y_in, x_in). pyscf's
-   !!    frame there is left-handed; terco flips y, which changes no label.
-   !!  - Ci: the inversion fixes no axis, so the orientation is free; the
-   !!    principal axes in order (1, 2, 3). The labels (Ag, Au) do not depend on it.
-   !!    A Ci requested on a C2h molecule has the C2h frame.
-   !! pyscf takes the sign of each axis from LAPACK, so it is arbitrary
-   !! there; here the largest component of each principal axis is positive
-   !! and y is flipped when needed so that det(rot) = +1. A sign flip of an
-   !! axis changes no label of the groups above.
-   !!
-   !! Moments that are not all distinct (symmetric and spherical tops, linear
-   !! molecules, single atoms): `trc_sym_tops` ports pyscf's axis search and
-   !! `get_subgroup`, which give the Abelian group and the axes. The frame
-   !! is then used as it is (pyscf's `_symm_axes`, signs aside); only a requested
-   !! C2v -> Cs turns it. Linear molecules and atoms accept no requested subgroup.
-   !! "Not all distinct" means within what noise of `tol` per coordinate can
-   !! move them (see the tests in `sym_geom_detect`). When moments are that close but
-   !! the principal frame verifies a larger group than the top search (an
-   !! accidental near-degeneracy), the principal frame is kept.
+   !! Result: the group, the frame (`rot`, `shift`), `perm(natm, nop)`, the
+   !! symmetrized coordinates in the standard (`r_std`) and input (`r_sym`) frames,
+   !! and the residual |r_sym - r|.
    use pic_types, only: dp
    use pic_logger, only: global_logger
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
@@ -156,14 +76,10 @@ contains
       !! atom with the lowest index it reaches, so the count does not depend
       !! on the order of the operations.
       !!
-      !! COST. O(natm**2 * nop): there are natm * nop merge steps and each one
-      !! relabels the WHOLE array (`where (lab == hi) lab = lo`), rather than
-      !! following parent pointers. A union-find would be near-linear, and is
-      !! not worth it here -- terco's largest symmetric test molecule is 36
-      !! atoms in a group of order 8, so this is ~10^4 integer compares, run
-      !! once per geometry on tables the detection has already built, against
-      !! a Fock build of 10^8 and up. The size rule
-      !! (`trc_sym_run`'s sym_run_skeleton_size_rule) is the only caller.
+      !! Cost is O(natm**2 * nop) by whole-array relabelling. A union-find would be
+      !! near-linear but is not worth it: at 36 atoms and order 8 this is ~10^4
+      !! integer compares per geometry, against a Fock build of 10^8 and up.
+      !! The only caller is `trc_sym_run`'s sym_run_skeleton_size_rule.
       integer, intent(in) :: perm(:, :)
       integer :: lab(size(perm, 1))
       integer :: natm, nop, ia, k, lo, hi
@@ -741,17 +657,11 @@ contains
       end do
       call eig3(t, ev, vec)
 
-      ! The moments are second moments (Bohr^2), so their tests scale with the
-      ! geometry tolerance as follows. Moving each atom by up to tl per component
-      ! (|delta| <= sqrt(3) tl) changes the tensor by at most 2 sqrt(3) r_max tl
-      ! + 3 tl^2 in norm, and a gap between two eigenvalues by twice that: two
-      ! moments within `gap` can belong to a top whose atoms are noisy within
-      ! tl. (A threshold not tied to tl, such as 1e-6 of the largest moment,
-      ! splits NH3, CH4 and SF6 with 1e-6 Bohr noise into C1, Cs or Ci.) A
-      ! molecule is linear when its second moment off the axis is below tl^2:
-      ! compared with a length, a bent molecule with an atom 1e-3 Bohr off the
-      ! axis would count as linear, and its C2v test would pass or fail with
-      ! the azimuth of the bend.
+      ! Moment tests scale with the geometry tolerance tl. Moving each atom by up to tl
+      ! changes the tensor by about 2 sqrt(3) r_max tl + 3 tl^2, so eigenvalue gaps
+      ! below twice that are noise. A threshold not tied to tl (such as 1e-6 of the
+      ! largest moment) splits NH3, CH4 and SF6 into the wrong groups. A molecule is
+      ! linear when its off-axis second moment is below tl^2.
       rmax = 0.0_dp
       do i = 1, natm
          rmax = max(rmax, norm2(d(:, i)))

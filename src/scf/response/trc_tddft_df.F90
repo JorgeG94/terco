@@ -1,75 +1,40 @@
 module trc_tddft_df
    !!
-   !! The two-electron part of the TDA and RPA excitation operators over a
-   !! density-fitted (--df) RHF/RKS reference: the products
+   !! The two-electron part of the TDA and RPA excitation operators over a density-fitted
+   !! (--df) RHF/RKS reference, with every four-centre integral replaced by the fit the
+   !! SCF converged with, (pq|rs) = sum_Q B^Q_pq B^Q_rs (B = T L^-T, `df_jk_t%bpk`):
    !!
    !!     J[x]_ia  = sum_jb (ia|jb) x_jb
    !!     K1[x]_ia = sum_jb (ij|ab) x_jb
    !!     K2[x]_ia = sum_jb (ib|ja) x_jb
    !!
-   !! with every four-centre integral replaced by the fit it was converged
-   !! with, (pq|rs) = sum_Q B^Q_pq B^Q_rs (B = T L^-T, `df_jk_t%bpk`), so the
-   !! excitation energies are the response of the FITTED energy.
-   !! `trc_tddft` combines them (its header has the derivation, term by term
-   !! against the four-centre matvec): TDA 2 J - c_x K1, RPA (A+B) 4 J - c_x
-   !! (K1 + K2) and (A-B) -c_x (K1 - K2). The XC kernel is not fitted and not here.
+   !! `trc_tddft` combines them (its header has the derivation): TDA 2 J - c_x K1; RPA
+   !! (A+B) 4 J - c_x (K1 + K2) and (A-B) -c_x (K1 - K2). The XC kernel is not here.
    !!
-   !! THE PACKED B. The rebuilds read it, so `setup` takes it over from the
-   !! `df_jk_t` (a move, no copy, the device mapping untouched) and `restore`
-   !! gives it back: no application needs the fit passed down every call, and
-   !! nothing else touches the fit in between.
+   !! `setup` takes the packed B over from `df_jk_t` (a move, no copy) and `restore`
+   !! returns it, so no application needs the fit passed down.
    !!
-   !! THE TENSORS, built once per solve by one pass over the packed B. For a
-   !! chunk of np auxiliary functions, with C_o, C_v the occupied and virtual
-   !! orbitals (the fit's Cartesian AO space; a spherical auxiliary set needs
-   !! nothing here, `df_jk_t` has folded it into B's auxiliary index):
+   !! Tensors are built once per solve from one pass over the packed B, for chunks of np
+   !! auxiliary functions in the fit's Cartesian AO space (a spherical auxiliary set is
+   !! already folded into B): boo(i, j, Q) (exchange only), bov(Q, i, a), and bvv(a, Q, b)
+   !! (exchange only). They come from one half-transform GEMM and three batched GEMMs, the
+   !! construction `df_rotation_t` uses for CPHF.
    !!
-   !!     boo(i, j, Q)  = B^Q_ij        (nocc, nocc, np)   only with exchange
-   !!     bov(Q, i, a)  = B^Q_ia        (np, nocc, nvir)
-   !!     bvv(a, Q, b)  = B^Q_ab        (nvir, np, nvir)   only with exchange
+   !! One application on nvec trial vectors is done chunk by chunk (outer) and in groups of
+   !! at most VMAX vectors (inner). Each product is one GEMM or one batched GEMM, with the
+   !! auxiliary contraction always inside a GEMM, so no reduction kernel is needed. bov
+   !! stores the auxiliary index fastest, so the K2 pairs are contiguous. K2 contracts x
+   !! with the small occupied index first, which is about nvir/nocc times fewer flops than
+   !! the virtual-first order.
    !!
-   !! (a pure functional needs bov alone: nocc nvir naux doubles). They come
-   !! from ONE half-transform GEMM of the unpacked block, C^T B, and three
-   !! batched GEMMs against C_v and C_o -- the construction `df_rotation_t`
-   !! uses for the CPHF Hessian -- and no AO quantity exists after that.
-   !!
-   !! ONE APPLICATION on nvec trial vectors x (nocc, nvir, nvec): the chunks are the outer loop (a chunk that is
-   !! not resident is rebuilt once, into the slot) and the groups of at most VMAX vectors the inner one; per
-   !! chunk and group, all GEMMs on the device through `trc_linalg_t`:
-   !!
-   !!   J   t = bov x (the group at once), J += bov^T t           2 GEMMs
-   !!   K1  W(i, k, b, Q) = sum_j boo(j, i, Q) x(j, b, k)        1 batched GEMM
-   !!       (x reordered once to (j, k, b), shared by every Q), then
-   !!       K1(i, k, a) += W((i, k), (b, Q)) bvv((b, Q), a)       1 GEMM
-   !!   K2  u(Q, (j, k), i) = sum_b bov(Q, i, b) x(b, (j, k))    1 batched GEMM
-   !!       (batched over i; x reordered once to (b, j, k)), then
-   !!       K2((k, i), a) += u((Q, j), (k, i))^T bov((Q, j), a)   1 GEMM
-   !!
-   !! so the contraction over the auxiliary index is always INSIDE one GEMM
-   !! (the (b, Q) pair of bvv, the (Q, j) pair of the K2 products is one contiguous index
-   !! of both operands) and there is no reduction kernel. `bov` is stored with the
-   !! auxiliary index FASTEST, (Q, i, a): that makes the K2 pair (Q, j) contiguous, and J's two GEMMs plain
-   !! ones. K2 contracts x with the SMALL index first (the o^2 v form): 4 np nocc^2 nvir flops per chunk and
-   !! vector against the 4 np nocc nvir^2 of contracting a virtual pair first, nvir/nocc (about 4) times fewer. K1
-   !! has no such form: 2 np nocc nvir (nocc + nvir), 4 np nocc nvir for J. Every application is
-   !! ONE launch of each product per chunk and group of at most VMAX vectors, and the chunks are the
-   !! outer loop, so a chunk that has to be rebuilt is built once per application, not once per group.
-   !!
-   !! MEMORY AND BLOCKING. bvv is nvir^2 naux doubles and does not always fit
-   !! beside the packed B the SCF keeps. `setup` sizes, from the device's free
-   !! memory (a half gigabyte kept back, and the transition densities the
-   !! caller keeps), the chunk `qblk` (auxiliary functions per pass) and how
-   !! many chunks keep their blocks resident for the whole solve (`nres`
-   !! functions). The remaining chunks are REBUILT from the packed B inside
-   !! every application, into one reused slot -- device work (an unpack, the
-   !! half-transform and three batched GEMMs per chunk), never a host
-   !! fallback -- so a solve whose blocks do not fit is slower, not refused.
-   !! A system for which not even one auxiliary function fits stops with the
-   !! sizes (`err`). TERCO_TDDFT_DF_BLOCK=<q> forces the chunk to q functions
-   !! and TERCO_TDDFT_DF_RESIDENT=<m> keeps at most m functions resident, 0 none
-   !! (TESTING: both force the blocked and the rebuilt paths on a small
-   !! molecule; `tddft_df_set_blocks` is the same hook for a test program,
-   !! which cannot set the environment).
+   !! Memory: bvv is nvir^2 naux doubles and may not fit beside the packed B. `setup`
+   !! sizes the chunk `qblk` and the number of resident chunks `nres` from the device's
+   !! free memory (half a gigabyte kept back). Non-resident chunks are rebuilt from the
+   !! packed B inside each application, on the device, so a solve that does not fit is
+   !! slower, not refused. If not one auxiliary function fits, the solve stops with `err`.
+   !! TERCO_TDDFT_DF_BLOCK=<q> and TERCO_TDDFT_DF_RESIDENT=<m> force the blocked and rebuilt
+   !! paths on a small molecule for testing; `tddft_df_set_blocks` does the same for a test
+   !! program.
    !!
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger

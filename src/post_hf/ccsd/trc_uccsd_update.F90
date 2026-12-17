@@ -1,76 +1,27 @@
 !
-! The amplitude update of an open-shell (UHF reference) RI-CCSD calculation, (t1', t2') = update(t1, t2), for
-! canonical UHF orbitals, as ONE Jacobi step: t' = t + R/D with R the CCSD residual, which is pyscf's
-! uccsd.update_amps (checked against it, test/check_uccsd_run.F90).
+! Amplitude update of an open-shell (UHF) RI-CCSD calculation: (t1', t2') = update(t1, t2),
+! as one Jacobi step t' = t + R/D, with R the CCSD residual. Matches pyscf's
+! uccsd.update_amps (test/check_uccsd_run.F90).
 !
-! FORMULATION: T1-DRESSED FACTORS. t1 is folded into the three-index factors once per iteration
-! (trc_uccsd_dress: B~ = Lambda^p B Lambda^h per spin, the dressed Fock f~), after which the doubles
-! equations have the shape of CCD with dressed integrals <pq||rs>~ (from B~) and the undressed <kl||cd>
-! (the ov factors do not change). In spin orbitals (sums over all spin orbitals; P(ij) X = X - X(i<->j)):
+! Formulation: t1 is folded into dressed three-index factors once per iteration
+! (trc_uccsd_dress), so the doubles equations take the CCD shape with dressed integrals.
+! The spin-blocked equations are derived term by term from a spin-orbital
+! implementation (test/uccsd_oracle.F90). The sign of the quadratic W_kbcj term is the
+! one that reproduces pyscf; the opposite sign is off by 2e-3 on NH2.
 !
-!   R_i^a  = f~_ai + sum_kc f~_kc t_ik^ac + 1/2 sum_kcd <ak||cd>~ t_ik^cd - 1/2 sum_klc <kl||ic>~ t_kl^ac
-!   R_ij^ab = <ab||ij>~ + P(ab) sum_c F_bc t_ij^ac - P(ij) sum_k F_kj t_ik^ab + 1/2 sum_cd <ab||cd>~ t_ij^cd
-!           + 1/2 sum_kl W_klij t_kl^ab + P(ij) P(ab) sum_kc W_kbcj t_ik^ac
-!   F_bc = f~_bc - 1/2 sum_kld <kl||cd> t_kl^bd       F_kj = f~_kj + 1/2 sum_lcd <kl||cd> t_jl^cd
-!   W_klij = <kl||ij>~ + 1/2 sum_cd <kl||cd> t_ij^cd    W_kbcj = <kb||cj>~ - 1/2 sum_ld <kl||cd> t_jl^db
+! Denominators: t1' = R'/(e_i - e_a) and t2' = R'/(e_i + e_j - e_a - e_b). The eps-diagonal
+! parts of the dressed Fock matrices are left out of both sides of the step.
 !
-! (W_kbcj's quadratic sign is the one that reproduces pyscf; with +1/2 every t2 block is off by 2e-3 on NH2).
+! Cost: o^3 v^3 GEMMs per iteration for the rings and dressed blocks. The ladders
+! (trc_uccsd_ladder) are the o^2 v^4 part.
 !
-! SPIN BLOCKS in the factor form actually computed (lower case alpha, upper case beta; same-spin written for
-! alpha, beta is the same code with the spins swapped). With the doubles' contraction of b_ov
+! Buffers: four o^2 v^2 work buffers s1..s4, lent in turn to each stage. The doubles
+! accumulate into `newamps`. `uccsd_update_bytes` gives their total size.
 !
-!     X(i,c,P) = sum_kd t2aa(i,k,c,d) b_ov(kd,P) + sum_KD t2ab(i,K,c,D) b_ov(KD,P)        (X of beta alike)
+! Residency: every array exists on the host and the device, and `step` writes only the
+! device copy. `step` reads `amps` and writes `newamps`, which must be distinct arrays.
 !
-! and Ut = btvo + X (trc_uccsd_dress), every Coulomb-type ring term and <ab||ij>~ collapse into Ut Ut^T, the
-! quadratic ring parts with them (the symmetric part of btvo X^T + X btvo^T + X X^T is what P(ij)P(ab) keeps).
-! The matrices below are pairs of (occupied, virtual) indices, ((i,a),(k,c)) and so on:
-!
-!     Pt((i,a),(k,c))  = t2aa(i,k,a,c)          Pab((i,a),(K,C)) = t2ab(i,K,a,C)
-!     Pov((k,c),(l,d)) = (kd|lc)                Ox((k,c),(j,b))  = (kj|bc)~ = sum_P btoo(kj,P) B~(bc,P)
-!     A3((J,a),(k,C)) = t2ab(k,J,a,C)           A4((i,B),(K,c)) = t2ab(i,K,c,B)
-!     Pab1((k,C),(L,d)) = (kd|LC)               Oab((k,C),(i,B)) = (ki|BC)~     Oba((K,c),(J,a)) = (KJ|ac)~
-!
-! (Pt and Pov are symmetric matrices.) Each same-spin block is accumulated into z and antisymmetrised once,
-! R = z - z(j,i,a,b) - z(i,j,b,a) + z(j,i,b,a), so every term enters z with the factor that makes its P(ij)P(ab)
-! image right (1/4 for a term already antisymmetric in both pairs, 1/2 in one):
-!
-!   aa ring:   z(i,j,a,b) += S(ia,jb),  S = 1/2 Ut Ut^T + Pt Wx - 1/2 Pab Q,
-!              Wx = -Ox - 1/2 Pov Pt,   Q((K,C),(j,b)) = Pov_beta Pab^T              (beta: Pab^T for Pab)
-!   aa others: z += 1/4 Wo(kl;ij)^T t2(kl;ab), Wo = (ki|lj)~ + 1/2 sum_cd (kc|ld) t2(i,j,c,d)
-!              z += 1/2 sum_c t2(i,j,a,c) Fbar(b,c) - 1/2 sum_k t2(i,k,a,b) Fbar(k,j)
-!              z += the same-spin ladder at i < j, a < b only (trc_uccsd_ladder)
-!   ab:        R(i,J,a,B) = S_ab(ia,JB) + E3(Ja,iB) + E4(iB,Ja) + Wo_ab^T t2ab + the mixed ladder
-!                         + sum_c Fbar_a(a,c) t2ab(iJcB) + sum_C Fbar_b(B,C) t2ab(iJaC)
-!                         - sum_k Fbar_a(k,i) t2ab(kJaB) - sum_K Fbar_b(K,J) t2ab(iKaB)
-!              S_ab = Ut_a Ut_b^T - Ox_a^T Pab - Pt_a (Pov_a Pab) - Pab Ox_b - (Pov_b Pab^T)^T Pt_b
-!              E3 = A3 (-Oab + Pab1 A4^T),   E4 = -A4 Oba
-!              Wo_ab(kL,iJ) = (ki|LJ)~ + sum_cD (kc|LD) t2ab(i,J,c,D)
-!   T1 (trc_uccsd_dress): R_ia = f~_ai + Pt f~_ov + Pab f~_OV + sum_cP B~(a,c,P) X(i,c,P) - sum_kP btoo(k,i,P) X(k,a,P)
-!
-! with the Fbar of trc_uccsd_dress. Every eps-diagonal part of f~ and F is left out on both sides of the step, so
-! t1' = R'/(e_i - e_a) and t2' = R'/(e_i + e_j - e_a - e_b) (pyscf's form; module trc_uccsd_dress). The
-! derivation was checked term by term against a spin-orbital implementation (test/uccsd_oracle.F90) and that
-! against pyscf.
-!
-! COST, o^3 v^3 GEMMs per iteration (m = n = k = o v of the blocks they read): the same-spin rings 4 each, the
-! mixed rings 9 (Wx, Q1, Q2 and Ox are recomputed where the next ring needs them rather than kept: one fewer
-! o^2 v^2 buffer), and the dressed oovv blocks (o^2 v^2 naux each, six). The ladders (trc_uccsd_ladder) are the
-! o^2 v^4 part.
-!
-! BUFFERS. The update owns FOUR o^2 v^2 work buffers s1..s4 of `nbig` doubles, lent in turn to every stage:
-! the packs of t2 and of the ovov blocks, the dressed oovv blocks and their t1 correction, the ring matrices,
-! and s1 as the same-spin ladder's packed accumulator. No intermediate owns one; the doubles' accumulators are
-! `newamps`'s own t2 blocks. nbig = max over the shapes that pass through them:
-!     (oa va)^2, (ob vb)^2, (oa vb)^2, (ob va)^2, oa ob va vb, and the dressed-oovv corrections oa^3 va,
-!     ob^3 vb, oa^2 ob vb, ob^2 oa va
-! plus two o^4 buffers (nwo = max(oa, ob)^4) for Wo, the dressing (trc_uccsd_dress) and the ladder's blocks.
-! `uccsd_update_bytes` is their sum.
-!
-! RESIDENCY. Every array here exists on the host AND on the device (`enter data` in `init`, `exit data` in
-! `release`); the device copy is the one written. `step` reads `amps` and writes `newamps`, both on the device
-! (it never writes `amps`; `newamps` must not be `amps`). A kernel gets an array only as an explicit-shape dummy.
-!
-! STALE. `init` records `ints%stamp`; `step` refuses (status, nothing written) after `ints%build` ran again.
+! Stale: `init` records `ints%stamp`, and `step` refuses after `ints%build` runs again.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_update
