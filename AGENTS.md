@@ -158,6 +158,7 @@ before any non-trivial change. The rules that most often break builds:
   - *Goldens*: `test/goldens/*.gold`, terco's own numbers at tight, measured
     tolerances (`compare_goldens.py`). Regenerate with `regen_goldens.py`
     for an intended numerical change that still passes the anchors.
+- Do not add tests that enforce bitwise reproducibility on the GPU.
 - Performance claims state the system, basis, thresholds, GPU and baseline,
   and show unchanged energies. Per-class claims come from nsys/ncu, not wall
   time alone.
