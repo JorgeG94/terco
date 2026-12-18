@@ -55,6 +55,18 @@ module trc_linalg
    integer(int64), save :: hip_ws_n = 0
    type(c_ptr), save :: hip_info = c_null_ptr
    integer, save :: hip_users = 0
+#elif defined(TRC_DEVICE)
+   ! One cuBLAS and one cuSOLVER handle per process, made by the first
+   ! linalg_init and kept until the process ends; every trc_linalg_t uses
+   ! this pair. A caller that builds many contexts in one process (mqc runs
+   ! each many-body term in a fresh context) would otherwise create and
+   ! destroy a pair per context, and creating one needs device memory: late
+   ! in a long run the OpenACC runtime's cache can hold so much of the device
+   ! that cusolverDnCreate fails (an aVQZ (H2O)20 expansion, ~24 terms per
+   ! process, stopped that way on its smallest terms).
+   type(cublasHandle), save :: shared_hb
+   type(cusolverDnHandle), save :: shared_hs
+   logical, save :: shared_ready = .false.
 #endif
 
    type :: trc_gemm_batch_t
@@ -234,12 +246,21 @@ contains
          if (st /= 0) error stop "trc_linalg: hipsolverCreate failed"
          hip_users = hip_users + 1
 #elif defined(TRC_DEVICE)
-         st = cublasCreate(this%hb)
-         if (st /= 0) error stop "trc_linalg: cublasCreate failed"
-         st = cusolverDnCreate(this%hs)
-         if (st /= 0) error stop "trc_linalg: cusolverDnCreate failed"
-         st = cublasSetStream(this%hb, acc_get_cuda_stream(acc_async_sync))
-         st = cusolverDnSetStream(this%hs, acc_get_cuda_stream(acc_async_sync))
+         ! The process-wide pair (module header), made on first use. Both are
+         ! bound to the OpenACC synchronous queue of the device current at that
+         ! moment, which is the process's device: it is chosen once, before the
+         ! first context.
+         if (.not. shared_ready) then
+            st = cublasCreate(shared_hb)
+            if (st /= 0) error stop "trc_linalg: cublasCreate failed"
+            st = cusolverDnCreate(shared_hs)
+            if (st /= 0) error stop "trc_linalg: cusolverDnCreate failed"
+            st = cublasSetStream(shared_hb, acc_get_cuda_stream(acc_async_sync))
+            st = cusolverDnSetStream(shared_hs, acc_get_cuda_stream(acc_async_sync))
+            shared_ready = .true.
+         end if
+         this%hb = shared_hb
+         this%hs = shared_hs
          !$acc enter data create(this%devinfo)
 #endif
          this%n = 0
@@ -298,7 +319,10 @@ contains
    end subroutine linalg_sync
 
    subroutine linalg_release(this)
-    !! at the end relrease the handles
+    !! Release what this object owns: its workspace and, on a device build, its
+    !! info word. On the CUDA build the cuBLAS and cuSOLVER handles are the
+    !! process-wide pair and stay alive; on the HIP build they are this
+    !! object's and are destroyed.
       class(trc_linalg_t), intent(inout) :: this
 #if defined(TERCO_HIP)
       integer :: st
@@ -309,11 +333,10 @@ contains
          if (hip_users == 0) call hip_free_scratch()
       end if
 #elif defined(TRC_DEVICE)
-      integer :: st
       if (this%ready) then
+         ! The handles are the process-wide pair (module header): left alive
+         ! for the next context, not destroyed here.
          !$acc exit data delete(this%devinfo)
-         st = cublasDestroy(this%hb)
-         st = cusolverDnDestroy(this%hs)
       end if
 #endif
       ! `reserve` can run before `init`, so the workspace is released
