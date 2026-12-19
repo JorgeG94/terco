@@ -64,38 +64,17 @@ module trc_scf_context
    end type trc_grid_cache_t
 
    type :: trc_pair_eri_cache_t
-      !! The shell-pair list and (when built) the four-centre engine from
-      !! ONE `scf_ctx_t%setup` call, kept apart from `scf_ctx_t` so a caller
-      !! that wants them ALIVE past that call's own `release` (trc_capi.F90's
-      !! context handle) can hand them straight to a gradient run at the
-      !! SAME geometry and threshold right after -- the same pattern
-      !! `trc_grid_cache_t` already uses for the DFT grid, and for the same
-      !! reason: a gradient that follows the SCF immediately has nothing
-      !! left to learn from rebuilding a pair list and a Schwarz screen the
-      !! SCF already paid for at this geometry. `thresh_built` is what a
-      !! reuser must match EXACTLY (bit for bit -- both sides read it from
-      !! the same `scf_settings_eri_thresh_env` call) before trusting `pl`/`eri` at all;
-      !! `has_eri` is false under `--df`, where `scf_context_setup` never calls
-      !! `eri%build` (trc_scf_df's own J/K, not the four-centre engine).
+      !! The shell-pair list and (when built) the four-centre engine from one `setup`
+      !! call, kept apart from `scf_ctx_t` so a caller (trc_capi.F90's context handle) can
+      !! pass them to a gradient at the same geometry and threshold after `release`. This
+      !! is the pattern `trc_grid_cache_t` uses for the DFT grid.
       !!
-      !! FINGERPRINT. `thresh_built` is the only gate a C API caller ever
-      !! needs (a geometry or basis change already clears `built` through
-      !! `invalidate_runs`, before a reuser could reach this far), but a
-      !! Fortran caller that keeps one `trc_pair_eri_cache_t` across more
-      !! than one `trc_scf_run`/`trc_scf_gradient` call, at a DIFFERENT
-      !! geometry, with no such invalidation to rely on, would otherwise
-      !! get a gradient from stale pair data, or out-of-bounds indexing if
-      !! `nshell` changed. `nshell_built`/`natm_built`/`at_r_built` are
-      !! that caller's own safety net: set once, at build time
-      !! (`scf_context_setup`), and checked by `matches` before ANY reuse,
-      !! Fortran or C API alike. `batch_res_built` is the quartet-bin
-      !! batching the engine was actually built with (`trc_scf_settings`'s
-      !! own `opts%batch_res`) -- `trc_scf_gradient`'s OWN fresh build
-      !! always uses the default (1), so a cache built at any other value
-      !! would give a reused-vs-fresh gradient that differs by more than
-      !! round-off; `matches` is the pair list's own gate (thresh and
-      !! geometry only), so the ERI engine's reuse checks `batch_res_built`
-      !! on top, in trc_scf_grad.F90.
+      !! Reuse is gated by fingerprint. `thresh_built` must match exactly. The `nshell`,
+      !! `natm` and `at_r` fields guard Fortran callers that keep one cache across calls at
+      !! different geometries, where a stale pair list would give a wrong gradient or
+      !! out-of-bounds indexing. `batch_res_built` must match the default batching of a
+      !! fresh gradient, or the reused and fresh results differ beyond round-off. `has_eri`
+      !! is false under `--df`, where the four-centre engine is never built.
       type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
       real(dp) :: thresh_built = -1.0_dp
@@ -323,18 +302,12 @@ contains
          else if (present(comm)) then
             call pair_eri_cache%eri%build(b, config%eri_thresh_run, comm, batch_res=opts%batch_res, &
                                            decontract=decontract)
-            ! Not when `comm` is a real split (nranks > 1): each rank then
-            ! holds only ITS share of the quartets, which is not what a
-            ! reuser (a single-rank gradient right after, trc_capi.F90's
-            ! trc_run_gradient) expects of "the SCF's own engine" --
-            ! trc_run_hessian already refuses more than one rank, so this
-            ! is a backstop, not the gate. `.and.` is not guaranteed to
-            ! short-circuit, hence the nested `if` rather than one
-            ! expression that would call `comm%size()` even when absent.
-            ! Marked unusable for a reuser, NOT released: this SCF's own
-            ! Fock builds (scf_fock_build_g -> fock_resident) read `pec%eri` every
-            ! iteration, and on deallocated bins they segfault on the host,
-            ! which nvfortran's handler turns into a silent spin.
+            ! Not when `comm` is a real split (nranks > 1): each rank then holds only its
+            ! share of the quartets, which a single-rank reuser (trc_capi.F90's
+            ! trc_run_gradient) cannot use. trc_run_hessian already refuses more than one
+            ! rank, so this is a backstop. The `.and.` may not short-circuit, hence the
+            ! nested `if`. Marked unusable for a reuser, NOT released: this SCF's own Fock
+            ! builds read `pec%eri` every iteration and would segfault on deallocated bins.
             if (comm%size() > 1) pair_eri_cache%has_eri = .false.
          else
             call pair_eri_cache%eri%build(b, config%eri_thresh_run, batch_res=opts%batch_res, &
@@ -530,34 +503,20 @@ contains
    end function nuclear_repulsion
 
    subroutine scf_context_orthogonalize(la, n, s, x, err, lindep_thresh, ndropped)
-      !! X = Sn^(-1/2) D, symmetric orthogonalisation of the UNIT-DIAGONAL overlap
-      !! Sn = D S D (D = diag(1/sqrt(S_ii))), row-scaled back by D -- or, once
-      !! `lindep_thresh` is positive and some Sn eigenvalue falls below it,
-      !! CANONICAL orthogonalisation: those columns of U are zeroed rather than
-      !! divided by sqrt(sqrt(w)), which is what makes symmetric orthogonalisation
-      !! diverge on a near-null mode. A zeroed column decouples that mode from
-      !! X^T F X. `s`'s own diagonal is not unit (every spherical d function has
-      !! S_ii = 5/(4*pi), libcint's normalisation convention), so deciding on `s`'s
-      !! own eigenvalues would drop a different subspace than pyscf's
-      !! `remove_linear_dep_`/ORCA, which both normalise first -- matching that is
-      !! the whole point of `d`. `d`'s row-scaling does not commute with the
-      !! eigendecomposition, so the resulting X is no longer symmetric; it still
-      !! satisfies X^T S X = U_k U_k^T (the kept-subspace projector in the SAME
-      !! sense the old symmetric X did -- U_k U_k^T = U_k w_k^-1/2 U_k^T S U_k
-      !! w_k^-1/2 U_k^T with S = D^-1 Sn D^-1, since D Sn U_k = D U_k w_k, i.e. the
-      !! row-scaling cancels against itself), which is all `X^T F X` / `C = X C'`
-      !! / the commutator's `X^T (FDS-SDF) X` / the null projector's `X^T S X`
-      !! ever need. Once per geometry, on the host side.
+      !! X = Sn^(-1/2) D, symmetric orthogonalisation of the unit-diagonal overlap
+      !! Sn = D S D (D = diag(1/sqrt(S_ii))), row-scaled back by D. Once `lindep_thresh`
+      !! is positive and some Sn eigenvalue falls below it, CANONICAL orthogonalisation
+      !! zeroes those columns of U instead of dividing by sqrt(w). Normalising first
+      !! matches pyscf's remove_linear_dep_ and ORCA; deciding on the raw S would drop a
+      !! different subspace, since spherical d functions have S_ii = 5/(4 pi). The
+      !! row-scaled X is not symmetric, but X^T S X still projects onto the kept subspace,
+      !! which is all X^T F X, C = X C' and the null projector need. Once per geometry, on
+      !! the host.
       !!
-      !! `err` instead of `error stop` on either failure (the overlap's own
-      !! diagonalisation not converging, or -- when the caller left
-      !! lindep_thresh at 0, so canonical orthogonalisation never engages --
-      !! a non-positive eigenvalue): a malformed overlap must come back as a
-      !! clean SCF failure, the same way `scf_context_setup`'s other refusals
-      !! (the LMAX ceiling, a missing --df fit) already do, not take the
-      !! whole process down. Structured so every path still reaches the
-      !! matching `!$acc end data` -- `return`ing out of an OpenACC `data`
-      !! region partway through is not something the directive allows.
+      !! Failures (the overlap's diagonalisation not converging, or a non-positive
+      !! eigenvalue when lindep_thresh = 0) set `err` rather than `error stop`, so the SCF
+      !! fails cleanly. Every path still reaches the matching `!$acc end data`, because an
+      !! OpenACC data region cannot be left by a return.
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: n
       real(dp), intent(in) :: s(n, n)
@@ -678,40 +637,18 @@ contains
    end subroutine sum_flat
 
    subroutine scf_context_project_density(lp, nao, nspin, nocc, cmo_old, s_new, dmat)
-      !! A warm-start density at a NEW geometry (same molecule/basis, so
-      !! `nao` is unchanged) from a PREVIOUS geometry's converged occupied
-      !! orbitals, re-orthonormalised in the new overlap `s_new`: for each
-      !! spin's occupied block C (nao x nocc), M = C^T S' C is its overlap
-      !! under S'; `scf_context_orthogonalize`'s own symmetric/canonical orthogonalisation
-      !! works on ANY symmetric positive matrix handed to it, not only the
-      !! AO overlap, so calling it on M gives an X with X^T M X = I (with
-      !! `lindep_thresh` absent, nothing is dropped, so the kept-subspace
-      !! projector `scf_context_orthogonalize`'s own X^T M X builds is the
-      !! full identity here -- see that routine's own header for why X,
-      !! row-scaled by M's diagonal, still satisfies this with no functions
-      !! dropped, even though X is no longer M^(-1/2) itself). C' = C X is
-      !! once again orthonormal under S' (C'^T S' C' = X^T M X = I by
-      !! construction). D' = occ_s C' C'^T. At S' = S this is the identity
-      !! transform (M = I already, X = I); trc_capi.F90's TRC_GUESS_PROJECTED
-      !! is the public way to this. test/standalone/bench_warmstart.F90 measured it
-      !! against the plain density warm start at water/def2-SVP, steps
-      !! 0.005-1.0 Bohr: both needed the same iteration count at every step
-      !! (HF 10/13/15, B3LYP 8/10/12).
+      !! A warm-start density at a new geometry (same nao) from the previous geometry's
+      !! converged occupied orbitals, re-orthonormalised in the new overlap S'. For each
+      !! spin's occupied block C, M = C^T S' C and X from `scf_context_orthogonalize` on M
+      !! give C' = C X with C'^T S' C' = I, and D' = occ_s C' C'^T. At S' = S this is the
+      !! identity transform. `trc_capi.F90`'s TRC_GUESS_PROJECTED is the public entry. On
+      !! water/def2-SVP the projected start converged in the same iterations as the plain
+      !! density start at every step (HF 10/13/15, B3LYP 8/10/12; test/standalone/bench_warmstart.F90).
       !!
-      !! A near-singular M (an occupied orbital that left the space, e.g a
-      !! very large step) is not refused here -- `scf_context_orthogonalize`'s own
-      !! `lindep_thresh=0` default only error-stops on a NON-positive-
-      !! definite M (checked on its own unit-diagonal normalisation, which
-      !! does not change positive-definiteness: a congruence by an invertible
-      !! diagonal), which this call never raises
-      !! (`lindep_thresh` absent): nocc columns of a full-rank C projected
-      !! through a nonsingular S' make M positive definite by
-      !! construction (it is a Gram matrix of independent vectors), so a
-      !! near-null mode is never actually reached by this routine's own
-      !! use. Host arrays in and out, the same residency the guess block
-      !! calling this already assumes; `scf_context_orthogonalize`'s own `!$acc data`
-      !! moves the (small, nocc x nocc) eigenproblem to the device and
-      !! back.
+      !! M is a Gram matrix of independent columns, so it is positive definite and the
+      !! call never reaches the near-singular path; the `lindep_thresh` default is absent.
+      !! Host arrays in and out; the small nocc x nocc problem runs on the device inside
+      !! `scf_context_orthogonalize`.
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: nao, nspin
       integer, intent(in) :: nocc(2)

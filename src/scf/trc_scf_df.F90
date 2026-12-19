@@ -2,77 +2,27 @@
 
 module trc_scf_df
    !!
-   !! Density-fitted J and K for a restricted (closed-shell) reference,
-   !! resident on the device. Every array THIS object owns -- `bpk`, the
-   !! packed density/J factors, the K half-transform -- is Cartesian-sized
-   !! (`n = b%nao`), whether the orbital basis `b` is spherical or not: a
-   !! spherical caller folds S/H/D/F through `trc_scf_fock.F90`'s `scf_fock_to_cart`/
-   !! `scf_fock_to_sph` at the boundary, and this object never sees the difference.
-   !! The AUXILIARY basis is a separate question (see `df_jk_setup`'s own
-   !! comment): it follows its own `aux%spherical`, independent of `b`'s.
+   !! Density-fitted J and K for a restricted reference, resident on the device. Arrays this object owns are
+   !! Cartesian-sized (`n = b%nao`) whatever the orbital basis's `spherical`; the spherical caller folds S/H/D/F at the
+   !! boundary. The auxiliary basis follows its own `aux%spherical`.
    !!
-   !! With the auxiliary basis {P}, its metric M = (P|Q) = L L^T and the
-   !! three-index tensor T(mu nu, P) = (mu nu|P),
+   !! With M = (P|Q) = L L^T and T(mu nu, P) = (mu nu|P): B(mu nu, Q) = sum_P T(mu nu, P) (L^-T)_PQ, so that
+   !! (mu nu|lam sig) = sum_Q B(mu nu, Q) B(lam sig, Q). B is symmetric in (mu, nu) and stored packed (mu >= nu): 21 GB
+   !! against 43 GB dense at w40 cc-pVDZ.
    !!
-   !!     B(mu nu, Q) = sum_P T(mu nu, P) (L^-T)_PQ      so that
-   !!     (mu nu|lam sig) = sum_Q B(mu nu, Q) B(lam sig, Q)
+   !! Per iteration, J is two bandwidth-bound GEMVs on the packed storage:
+   !!     gamma(Q) = sum_{mu>=nu} w(mu,nu) B(mu nu, Q) D(mu,nu),  w = 2 off the diagonal, 1 on it;   J = B gamma.
+   !! K needs a factor D = Y Y^T. The density need not be idempotent (damping, SAD/SAP), so it is always diagonalised, and
+   !! every eigenvalue with |n_k| > EVAL_REL_TOL max|n| is kept: K[D] = K[D_pos] - K[D_neg]. Per auxiliary block: unpack
+   !! B_q densely, X_q = B_q Y (one strided GEMM batch), then K += Z Z^T over lower panels, mirrored once at the end.
    !!
-   !! B is symmetric in (mu, nu) -- (mu nu|P) does not see which index came
-   !! first -- so it is stored PACKED, one copy of mu >= nu, which halves the
-   !! device memory a dense (nao, nao, naux) tensor would need (21 GB packed
-   !! against 43 GB dense at w40 cc-pVDZ).
+   !! G = j_scale J[D] - (k_scale/2) K[D] for the total density, the convention of `trc_eri_t%fock_resident`, so --df and the
+   !! four-centre path agree up to the fitting error. pack_index is module-level and `!$acc routine seq`, because a
+   !! `do concurrent` body can only call same-module routine seq procedures.
    !!
-   !! THE BUILD, PER ITERATION
-   !! ------------------------
-   !! J, two GEMVs on the packed storage (bandwidth-bound: no transpose, no
-   !! unpacking, 8 bytes moved per (pair, aux function) touched, twice):
-   !!
-   !!     gamma(Q) = sum_{mu>=nu} w(mu,nu) B(mu nu, Q) D(mu,nu),   w = 2 off the
-   !!                                                               diagonal, 1 on it
-   !!     J(mu,nu) = sum_Q B(mu nu, Q) gamma(Q)                    (packed; mu,nu and
-   !!                                                               nu,mu read the same entry)
-   !!
-   !! K needs a density factor, D = Y Y^T. The SCF's density is not always
-   !! idempotent (damping mixes densities; SAD/SAP are not from orbitals), so
-   !! this always diagonalises it (`lp%syev`, one nao_c x nao_c symmetric
-   !! eigenproblem per iteration -- see df_jk_build's own header for pyscf's
-   !! rule and why the orbital-only shortcut is not taken yet) and keeps every
-   !! eigenvalue with |n_k| > EVAL_REL_TOL max|n|: Y_pos = U sqrt(n_k) for the positive ones,
-   !! Y_neg = U sqrt(|n_k|) for the negative ones (K is linear in D, so
-   !! K[D] = K[D_pos] - K[D_neg] exactly). Then, one auxiliary block at a time:
-   !!
-   !!     unpack B_q to a dense (n, n, qb) scratch (both triangles filled)
-   !!     X_q = B_q Y            one strided GEMM batch over the block, giving
-   !!                             Z(mu, (i,q)), n x (o qb), per factor
-   !!     K += Z Z^T             lower block panels only, one GEMM each (cuBLAS
-   !!                             dsyrk ran at 38% of peak here), accumulated
-   !!                             over blocks and mirrored once at the end
-   !!
-   !! and G = j_scale J[D] - (k_scale/2) K[D] for D the TOTAL density, the SAME convention `trc_eri_t%fock_resident`
-   !! returns (see trc_scf_fock.F90's scf_fock_build_g, which reads this object's `build`
-   !! in its own branch) -- `--df` and the four-centre path must agree up to the
-   !! fitting error, and matching the sign/scale convention exactly is how.
-   !!
-   !! PACKED INDEXING. idx(mu, nu) = mu(mu-1)/2 + nu for mu >= nu (1-based,
-   !! lower-triangular, mu the slower index): `pack_index`, a module-level pure
-   !! function (`!$acc routine seq`), not a type-bound one, for the same reason
-   !! RI-MP2's `pair_energy_body` is module-level -- a `do concurrent` body may
-   !! not call a procedure from another module, but a local pure function is
-   !! exactly the pattern already in use (trc_rimp2_driver.F90's `ncart`).
-   !!
-   !! SETUP, ONCE PER GEOMETRY: metric, Cholesky, (mu nu|P) by auxiliary block
-   !! (trc_df_3c, same blocking RI-MP2 uses for its own three-index build),
-   !! packed into `bpk` as each block lands, then B = T L^-T, one triangular
-   !! solve from the right over every packed row at once (`trc_linalg%trsm`,
-   !! the same call RI-MP2's step 4 makes on its own packed rows).
-   !!
-   !! OWNERSHIP AND REUSE. `setup` is create-once (the `ready` flag, exactly
-   !! trc_linalg_t%init's own pattern): a caller that owns this object across
-   !! more than one `trc_scf_run` -- trc_capi.F90's context handle is the one
-   !! that does -- gets the metric/Cholesky/(mu nu|P)/trsm done exactly once,
-   !! and a correlated step that follows (RI-MP2) can read `bpk` (public,
-   !! read-only) for the same reason: it is already (mu nu|P) contracted
-   !! against L^-T, over the same auxiliary basis, with nothing more to redo.
+   !! SETUP, ONCE PER GEOMETRY: metric, Cholesky, (mu nu|P) by auxiliary block packed into `bpk`, then B = T L^-T in one trsm.
+   !! `setup` is create-once (the `ready` flag), so a handle that survives several trc_scf_run calls does this once. RI-MP2
+   !! reads `bpk` read-only: it is already contracted against L^-T over the same auxiliary basis.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
@@ -108,23 +58,12 @@ module trc_scf_df
                                                    "B = T L^-T", "J gamma", "J build", "density factor", &
                                                    "unpack B", "K half-transform", "K accum (gemm)"]
    real(dp), parameter :: EVAL_REL_TOL = 1.0e-10_dp
-   !! RELATIVE to the density factor's own largest |eigenvalue|, not an
-   !! absolute 1e-12 -- the absolute cut kept every eigenvalue down near
-   !! machine noise regardless of scale, which on a damped (non-
-   !! idempotent) density's genuinely continuous spectrum between 0 and
-   !! the occupation number kept dozens of factor columns with no
-   !! physical weight (measured: ~240 average at w40, nocc=200, before
-   !! this change). A dropped eigenvalue n_k contributes a K element of
-   !! at most |n_k| * max|(mu nu|lam sig)| -- bounded here by max|n|
-   !! itself, since (mu nu|lam sig) <= 1 in the orthonormal-orbital basis
-   !! Y is built in -- so every dropped eigenvalue biases K by at most
-   !! EVAL_REL_TOL * max|n| ~ 1e-10 in the units D itself is in (electron
-   !! count), two orders tighter than the 1e-8 |FDS-SDF| convergence gate
-   !! this driver already stops at, and dropping O(10) such eigenvalues
-   !! per iteration (the typical noise-rank size cut here) still sums to
-   !! under the gate. Verified empirically below: w20/w40 cc-pVDZ and
-   !! cc-pVTZ energies are unchanged to 1e-10 Eh with this cut against
-   !! the old absolute one.
+   !! The cut is RELATIVE to the density factor's own largest |eigenvalue|, not an absolute 1e-12. An absolute cut kept
+   !! eigenvalues down at machine noise on a damped density's continuous spectrum: about 240 factor columns with no
+   !! physical weight at w40, nocc=200 (measured). A dropped n_k changes K by at most |n_k| max|(mu nu|lam sig)|, which
+   !! is bounded by max|n| here, so each dropped eigenvalue biases K by at most EVAL_REL_TOL max|n| ~ 1e-10 electrons.
+   !! That is two orders below the 1e-8 |FDS-SDF| gate, and O(10) dropped eigenvalues per iteration still sum below it.
+   !! w20/w40 cc-pVDZ and cc-pVTZ energies are unchanged to 1e-10 Eh against the old absolute cut.
 
    type :: df_jk_t
       private
@@ -170,23 +109,13 @@ module trc_scf_df
 contains
 
    subroutine df_jk_setup(this, b, aux, pl, lp, err, nocc_hint, aux_block)
+      !! `b` the orbital basis, `aux` the fitting basis (def2-universal-jkfit by default), `pl` the orbital pair list,
+      !! `lp` the linear-algebra handles. `nocc_hint` sizes the density-factor workspace; a wrong guess costs a
+      !! reallocation in `build`, not a wrong answer. `aux_block` is the (mu nu|P) block size in auxiliary functions,
+      !! independent of `qb`, the per-iteration K block chosen from free device memory (`choose_qb`).
       !!
-      !! `b` the orbital basis, `aux` the fitting basis (def2-universal-jkfit by
-      !! default, see the CLI/C API), `pl` the orbital pair list, `lp` the
-      !! linear-algebra handles (cuBLAS/cuSOLVER under OpenACC). `nocc_hint`
-      !! sizes the density-factor workspace up front (the expected occupied
-      !! count; `build` grows it if a density ever needs more factors than
-      !! that, so a wrong guess costs a reallocation, not a wrong answer).
-      !! `aux_block` is the (mu nu|P) build's own block size, in auxiliary
-      !! functions; independent of `qb`, the per-ITERATION K block size, which
-      !! is chosen here from the device's free memory (see `choose_qb`).
-      !!
-      !! Idempotent: a second call on an object that already built its `bpk`
-      !! returns immediately, exactly `trc_linalg_t%init`'s "created once" rule
-      !! -- the object is meant to survive across more than one `trc_scf_run`
-      !! on the same geometry (trc_capi.F90's handle), and the caller need not
-      !! track whether this is the first call or the fifth.
-      !!
+      !! Idempotent: a second call on an object that already built `bpk` returns at once (the trc_linalg_t%init rule).
+      !! A handle that survives several `trc_scf_run` calls on one geometry need not track whether this is the first call.
       class(df_jk_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b, aux
       type(trc_pairlist_t), intent(in) :: pl
@@ -221,17 +150,10 @@ contains
       end if
 
       n = b%nao
-      ! The auxiliary basis follows ITS OWN `spherical` tag, independent
-      ! of the orbital basis's -- trc_capi.F90's `basis_json`/
-      ! `trc_set_jkfit_json` set it to match the orbital basis by
-      ! construction (pyscf's own `auxmol.cart = mol.cart` rule), but
-      ! this object only ever reads `aux%spherical` itself, same as every
-      ! other aux-basis-aware piece below. `naux_c`, the CARTESIAN count,
-      ! sizes the (mu nu|P) build's own kernel calls and block walk
-      ! (always Cartesian, like every kernel); `naux`, spherical-folded
-      ! when `aux%spherical`, is every OTHER dimension below -- the
-      ! metric, its Cholesky factor, `bpk`'s own column count, and (via
-      ! `this%naux`) what a chained RI-MP2 step checks against its own.
+      ! The auxiliary basis follows its OWN `spherical` tag, independent of the orbital basis's. trc_capi sets it to
+      ! match by construction (pyscf's auxmol.cart = mol.cart), but this object only ever reads aux%spherical.
+      ! `naux_c` (the Cartesian count) sizes the (mu nu|P) kernel calls and block walk; `naux` (spherical-folded when
+      ! aux%spherical) is every other dimension below: the metric, its Cholesky factor, bpk's columns, and this%naux.
       naux_c = aux%nao
       naux = merge(aux%nao_sph, aux%nao, aux%spherical)
       npack = n*(n + 1)/2
@@ -239,19 +161,10 @@ contains
       this%naux = naux
       this%npack = npack
 
-      ! `lp`'s own eigensolver workspace: a caller that already `%init`'d
-      ! it (trc_capi.F90's own `cx%la%init(n)`, at the SCF's own space --
-      ! `b%nao_sph` when `b%spherical`) sized it for a SMALLER n than this
-      ! object's own density-factor `syev` (build()'s own `this%dsc`,
-      ! Cartesian, `n = b%nao`) ever runs at: every OTHER caller already
-      ! passes a Cartesian `n` (RI-MP2's own `trc_rimp2_run`/
-      ! `trc_urimp2_run`, or `--df` before a spherical orbital basis was
-      ! supported, when `b%nao_sph` and `b%nao` happened to always be
-      ! equal), so this went unnoticed until a spherical `--df` run first
-      ! made the two sizes differ -- `trc_linalg_t%init` only ever GROWS
-      ! (`grow_workspace`, never shrinks), so calling it here with the
-      ! size `build` actually needs is always safe and a no-op when a
-      ! caller already sized `lp` this large or larger.
+      ! `lp` may already be initialised by the caller at the SCF's own space (b%nao_sph when spherical), which can be
+      ! smaller than the Cartesian n of the density-factor syev here. trc_linalg_t%init only grows its workspace, so
+      ! calling it here with the size `build` needs is always safe, and a no-op when the caller sized it larger.
+      ! (A spherical --df run was the first to make the two sizes differ.)
       call lp%init(n)
 
       call dbg_mem("before B")
@@ -291,21 +204,10 @@ contains
       call this%tbl%add_flop(ST_CHOL, int(naux, int64)**3/3)
       call dbg_mem("after Cholesky")
 
-      ! The setup block size, queried HERE -- after bpk AND the metric's
-      ! Cholesky factor (naux*naux*8 bytes, ~226 MB even at w40's
-      ! naux=5320, but Cholesky's own cuSOLVER workspace is not that small
-      ! and is still resident at this point too) are both already spoken
-      ! for, not back when only bpk was -- because that earlier query (one
-      ! round's own bug, caught by the local-memory fix above freeing
-      ! enough headroom for the naux/4 default to pass a free-memory check
-      ! that did not yet know about the Cholesky step's own footprint) let
-      ! `scf_df_choose_setup_block` approve an ablk whose tensor then OOM'd against
-      ! what the metric and Cholesky had since consumed. naux/4 at a time (the old,
-      ! size-blind default) allocates a dense (n, n, naux/4) tensor for the
-      ! (mu nu|P) build that alone can exceed what is left after bpk+the
-      ! metric+Cholesky: w40's n=1000, naux=5320 asks for another 10.6 GB. Free-
-      ! memory-aware, same pattern as the per-iteration K block
-      ! (`choose_qb`) and RI-MP2's own `k_group`.
+      ! The setup block size is queried AFTER bpk and the metric's Cholesky factor are resident: naux^2 * 8 bytes
+      ! (~226 MB at w40's naux=5320) plus cuSOLVER's workspace. An earlier query, taken before the Cholesky step, approved
+      ! a block that then ran out of memory. A dense (n, n, naux/4) tensor at w40 (n=1000, naux=5320) would need another
+      ! 10.6 GB, so the size is free-memory aware, as `choose_qb` and RI-MP2's `k_group` are.
       ablk = scf_df_choose_setup_block(n, naux_c, aux%spherical)
       if (present(aux_block)) ablk = max(aux_block, 1)
       call dbg_mem("ablk chosen (ablk="//itoa_dbg(ablk)//")")
@@ -388,17 +290,10 @@ contains
    end subroutine df_jk_setup
 
    subroutine df_jk_build(this, lp, d_c, gmat_c, j_scale, k_scale)
-      !!
-      !! G = j_scale J[D] - (k_scale/2) K[D], D the total density: the same convention
-      !! `trc_eri_t%fock_resident` returns (trc_scf_fock.F90's scf_fock_build_g branches
-      !! on `cfg%df` into this instead of the four-centre call, never both).
-      !! `gmat_c` is OVERWRITTEN, not accumulated into -- the caller has
-      !! nothing else to add for the restricted case `--df` is scoped to (P1).
-      !!
-      !! K is skipped entirely when `k_scale == 0` (a pure functional): J is
-      !! two GEMVs and nothing else runs, which is the point of fitting both
-      !! under one flag rather than offering a DF-J-only mode.
-      !!
+      !! G = j_scale J[D] - (k_scale/2) K[D] for the total density, as `trc_eri_t%fock_resident` returns it
+      !! (scf_fock_build_g branches on `cfg%df` into this instead of the four-centre call, never both). `gmat_c` is
+      !! OVERWRITTEN, not accumulated into: restricted only (P1). K is skipped when k_scale == 0 (a pure functional);
+      !! J alone is two GEMVs.
       class(df_jk_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: lp
       real(dp), intent(in) :: d_c(this%n, this%n)
@@ -511,30 +406,13 @@ contains
          call this%tbl%step_off(lp, ST_KHLF, tc)
          call this%tbl%add_flop(ST_KHLF, 2_int64*int(n, int64)**2*int(npos + nneg, int64)*int(qb_cur, int64))
 
-         ! K += Z Z^T as a plain GEMM, not cuBLAS's own dsyrk (dsyrk only
-         ! ever touches the upper triangle, but at a fraction of dgemm's
-         ! rate -- measured at w40 cc-pVDZ: dsyrk 2947 GFLOP/s, ~38% of
-         ! this V100's FP64 peak, a GEMM at 90%+) -- and split into
-         ! NB_KPANEL column panels, each a GEMM over its own diagonal
-         ! block down to row n, so the REDUNDANT half of a full dense
-         ! GEMM's work (computing the upper triangle too) is mostly not
-         ! done at all rather than done cheaply: executed flops fall to
-         ! (NB_KPANEL+1)/(2*NB_KPANEL) of the full dense product (0.5625
-         ! at 8), while every panel is still GEMM-shaped (large K, M
-         ! shrinking panel to panel, N fixed at the panel width) so the
-         ! per-flop rate stays close to the dense GEMM's own. `zpos(r0,1)`/
-         ! `kpos(r0,r0)` passed to an assumed-size `a(lda,*)` dummy is
-         ! ordinary Fortran sequence association -- the same idiom any
-         ! BLAS call into a sub-matrix uses -- and OpenACC's
-         ! `host_data use_device` resolves it by offset within the whole
-         ! array's own device registration, the same as any other strided
-         ! sub-array passed to `lp%gemm` elsewhere in this file.
-         ! `add_flop` below is EXECUTED flops (2*M*N*K per panel, standard
-         ! GEMM count); the USEFUL flops -- the lower triangle only, what
-         ! this was computing before NB_KPANEL>1 existed -- are n*(n+1)*k,
-         ! essentially half of a full dense GEMM's 2*n*n*k, so dividing
-         ! that by the panelled scheme's own executed total gives the
-         ! fraction of this round's savings that NB_KPANEL actually buys.
+         ! K += Z Z^T is a plain GEMM per column panel, not cuBLAS dsyrk. dsyrk touches only the upper triangle, but it ran
+         ! at 38% of this V100's FP64 peak (2947 GFLOP/s at w40 cc-pVDZ), against 90%+ for a GEMM. Each NB_KPANEL panel is
+         ! a GEMM over its diagonal block down to row n, so the redundant upper half is mostly never computed: executed
+         ! flops fall to (NB_KPANEL+1)/(2 NB_KPANEL) of a dense product (0.5625 at 8). The zpos/kpos sub-matrix arguments
+         ! are ordinary sequence association, resolved by host_data use_device as elsewhere in this file.
+         ! add_flop counts EXECUTED flops (2 M N K per panel). The useful lower-triangle flops, n (n+1) k, over that total
+         ! give the fraction of the savings NB_KPANEL actually buys.
          call this%tbl%step_on(lp, ST_KSYRK, tc)
          if (npos > 0) then
             ktot = npos*qb_cur
@@ -660,21 +538,11 @@ contains
    end subroutine grow_yz
 
    integer function choose_qb(n, naux, omax) result(qb)
-      !!
-      !! Auxiliary functions per K block: enough that k = omax*qb (the K
-      !! half-transform/accumulation GEMMs' own contraction length) reaches
-      !! `K_TARGET`, since a GEMM only clears ~90% of FP64 peak once its
-      !! contraction length is in the thousands -- QB_DEFAULT alone cleared that
-      !! for omax around a hundred or more (every case this was tuned against),
-      !! but not for a molecule with a genuinely small occupied/virtual count
-      !! (`omax` is read off D's eigenvalues at every build, not a size this
-      !! function controls). Capped, as before, by whatever the device's free
-      !! memory (the unpacked block plus the two half-transform factors, `omax`
-      !! columns each) will hold with half a gigabyte kept back for the
-      !! libraries' own workspace -- the same pattern as RI-MP2's `k_group`. A
-      !! fixed default on the host build, where there is no device memory query
-      !! and the arrays are small next to host RAM regardless.
-      !!
+      !! Auxiliary functions per K block: enough that k = omax*qb (the contraction length of the K half-transform and
+      !! accumulation GEMMs) reaches `K_TARGET`, since a GEMM only clears ~90% of FP64 peak once that length is in the
+      !! thousands. QB_DEFAULT alone did that for omax of a hundred or more, but not for a small occupied count (`omax`
+      !! is read off D's eigenvalues at every build). Capped by free device memory, with half a gigabyte kept back for the
+      !! libraries' workspace, as RI-MP2's `k_group`. The host build uses a fixed default: there is no device memory query.
       integer, intent(in) :: n, naux, omax
       integer, parameter :: QB_DEFAULT = 64
       integer, parameter :: K_TARGET = 4096
@@ -696,24 +564,14 @@ contains
    end function choose_qb
 
    pure function itoa_dbg(i) result(t)
+      !! Auxiliary functions per (mu nu|P) SETUP block: naux/4 unless the device's free memory, AFTER `bpk` (the largest
+      !! single allocation) is resident, would not hold the dense (n, n, ablk) scratch of that block's build. Then as many
+      !! as fit, with half a gigabyte kept back, as in `choose_qb`.
       !!
-      !! Auxiliary functions per (mu nu|P) SETUP block: as many as naux/4 (the
-      !! old, size-blind default) unless the device's free memory -- AFTER
-      !! `bpk` (p x naux, the largest single allocation this object ever
-      !! makes) is already resident -- would not hold the dense (n, n, ablk)
-      !! scratch tensor that block's build needs, in which case as many as
-      !! fit with half a gigabyte kept back. Same pattern as `choose_qb`.
+      !! TERCO_DF_MEM_DEBUG=1 prints one line per stage with the free device memory, flushed at once: a device OOM kills
+      !! the process before an unflushed print reaches the pipe. Debug only; the host build prints 0.
       !!
-      !!
-      !! TERCO_DF_MEM_DEBUG=1: one line per stage, the device's free memory
-      !! right then, flushed immediately -- a device OOM kills the process
-      !! before an unflushed `print` ever reaches the pipe, which is what
-      !! made an earlier attempt at this (a plain `print` with no flush)
-      !! print nothing at all for the stage that actually failed. Debug only;
-      !! a no-op allocation-free query otherwise, on the host build too
-      !! (prints 0, which is honest: there is no device to ask).
-      !!
-      !! Plain integer-to-string, for `dbg_mem`'s own labels only.
+      !! Plain integer-to-string, for `dbg_mem`'s labels only.
       integer, intent(in) :: i
       character(len=16) :: t
       write (t, "(i0)") i

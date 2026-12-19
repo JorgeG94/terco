@@ -1,44 +1,28 @@
 !
-! Pulay's DIIS on the open-shell (UHF reference) coupled-cluster amplitudes, and the size of an amplitude
-! step, on the device: trc_rccsd_diis's scheme (the history of new vectors and of the steps e = new - old,
-! B = <e_i, e_j> by cuBLAS dots in a fixed order, the bordered system solved on the host by the restricted
-! module's `rccsd_diis_solve`, a breakdown restarting the history, a step that is not finite never pushed) on a
-! vector of the five amplitude blocks.
+! Pulay DIIS for the open-shell (UHF) coupled-cluster amplitudes, and the size of an amplitude step,
+! on the device. This is trc_rccsd_diis's scheme on a vector of the five amplitude blocks. The
+! history holds new vectors and steps e = new - old. B = <e_i, e_j> comes from cuBLAS dots in a
+! fixed order, and the bordered system is solved on the host by `rccsd_diis_solve`. A breakdown
+! restarts the history, and a non-finite step is never pushed.
 !
-! THE VECTOR. [t1a, t1b, t2aa packed, t2bb packed, t2ab]. The same-spin doubles are antisymmetric in (i,j) and
-! in (a,b) (the update writes all four elements of an orbit and zeroes i = j and a = b, a DIIS combination is
-! linear), so the history keeps one element per orbit, i < j and a < b, pair(i,j) fastest
-! (pair(x,y) = x + (y-1)(y-2)/2): npo npv instead of o^2 v^2 for each spin, npo = o(o-1)/2, npv = v(v-1)/2. A
-! stored amplitude is the antisymmetrised average (t(ijab) - t(jiab) - t(ijba) + t(jiba))/4, a stored error
-! element twice that of the step, so that the plain dot of two packed errors is the dot of the full
-! antisymmetric steps (four elements of equal magnitude per orbit): B, hence the weights, are the full
-! vector's to round-off. The extrapolation is one GEMM into `comb` and one kernel per block that writes the
-! full amplitudes back (all four elements of an orbit, the diagonals 0). t1 of both spins and t2ab, which has no
-! symmetry, are stored whole. The working amplitudes are always full.
+! The vector is [t1a, t1b, t2aa packed, t2bb packed, t2ab]. Same-spin doubles are antisymmetric, so
+! the history stores one element per orbit (i < j, a < b). That gives npo npv instead of o^2 v^2 per
+! spin. The stored amplitude is the antisymmetrised average, and the stored error is twice the step
+! so that dots of packed errors equal dots of full antisymmetric steps. The weights therefore match
+! the full vector to round-off. t1 and t2ab are stored whole. The working amplitudes are always full.
 !
-! THE STEP. Every push reports `step_max`, the largest |new - old| over the FULL five blocks (from the amplitudes
-! themselves, as partial maxima of fixed interleaved runs per block, then on the host: exact in any order), and
-! `step_norm2` = ||e||_2 of the full step (the packed dot above).
+! Each push reports `step_max`, the largest |new - old| over all five blocks, and `step_norm2`, the
+! norm of the full step.
 !
-! MEMORY (o, v per spin as above, 8 bytes a double, host and device each): n = oa va + ob vb + npo_a npv_a +
-! npo_b npv_b + oa ob va vb stored doubles a vector; 2 n size of history (vectors and errors) and n of `comb`
-! when size >= 2, else one error slot; 5 npart partial maxima.
+! Memory: about 2 n per history slot, plus one more n for `comb` (or one error slot if size < 2),
+! plus five partial maxima, where n is the packed vector length. Residency follows the other UHF
+! CCSD modules: every array exists on host and device, and only the device copy is used.
 !
-! RESIDENCY. Every array exists on the host AND on the device (`enter data` in `init`, `exit data` in
-! `release`); the device copy is the one used, the host copy is never read. A kernel gets an array only as an
-! explicit-shape dummy of a `kernel_*` routine. A stored vector is addressed with default integers: n above
-! 2^31-1 is refused by `init`.
-!
-! HOST HISTORY (`init(..., host=.true.)`, size >= 2), trc_rccsd_diis's scheme on this vector: `vec`, `err` and
-! `comb` live on the host, page-locked (`device_memory_pin`), and a column is on the device only while it is used. A
-! push maps the next slot's error and vector columns, computes the step and the packed new amplitudes into them
-! with the same kernels, copies them up and unmaps them; each older error column comes down in turn for its dot
-! with the new one. The extrapolation is one host GEMV over the contiguous columns into `comb`, which goes down and
-! is unpacked by the same kernels. Device bytes: two columns and the partials, 8 (2 n + 5 npart + size), instead
-! of 8 ((2 size + 1) n + 5 npart + size). `step_max` and `step_norm2` are bitwise those of the device history; B
-! and the weights are equal to round-off, and the extrapolated amplitudes differ at round-off (host GEMV against
-! cuBLAS). The driver (trc_uccsd_driver) chooses it when the device history would take more than
-! RCCSD_DIIS_FREE_FRACTION of the free device memory.
+! Host history (`init(..., host=.true.)`): the vectors, errors and `comb` live on the host, page-locked,
+! and a column goes to the device only while in use. The extrapolation is one host GEMV. The
+! results agree with the device history: step_max and step_norm2 bitwise, B and the weights to
+! round-off, and the extrapolated amplitudes to round-off. The driver chooses this mode when the
+! device history would exceed RCCSD_DIIS_FREE_FRACTION of free device memory.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_diis

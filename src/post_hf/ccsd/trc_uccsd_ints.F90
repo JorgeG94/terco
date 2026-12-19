@@ -1,61 +1,18 @@
 module trc_uccsd_ints
    !!
-   !! The density-fitted integral blocks of an open-shell (UHF reference) RI-CCSD(T) calculation.
+   !! Density-fitted integral blocks of an open-shell (UHF) RI-CCSD(T) calculation.
+   !! The unrestricted sibling of trc_rccsd_ints. Lower case is alpha, upper case
+   !! beta. Per spin, `ints%spin(s)` holds the oooo/ooov/oovv/ovov blocks and the
+   !! b_oo, b_ov, b_vv factors. Mixed-spin blocks are type components named by
+   !! spin, e.g. ooov_ab, ovov_ab (Fortran names cannot tell ooOV from ooov).
    !!
-   !! The unrestricted sibling of trc_rccsd_ints: the same fit, (pq|rs) = sum_P B^P_pq B^P_rs with
-   !! B = X L^-T and J = (P|Q) = L L^T, the same chemists' notation and the same first-index-fastest
-   !! layout, now with two sets of orbitals. Lower case is alpha, upper case beta:
+   !! By default `build` forms only what the solver and (T) read (ovov, ooov and
+   !! the mixed ovov_ab, ooov_ab, ooov_ba); `opts%all_blocks` forms the rest for
+   !! the pyscf checks. Skipping them saves 3.5 GB of 8.2 at luciferin cc-pVDZ.
    !!
-   !!     i, j, k, l   alpha active occupied (noa)    a, b   alpha virtual (nva)
-   !!     I, J, K, L   beta active occupied (nob)     A, B   beta virtual (nvb)
-   !!
-   !! The same number `nfrozen` of lowest orbitals is left out of the correlation in each spin
-   !! (pyscf's integer `frozen` for a UHF reference). Per spin s, `ints%spin(s)` holds
-   !!
-   !!     oooo(i,j,k,l) = (ij|kl)      ooov(i,j,k,a) = (ij|ka)
-   !!     oovv(i,j,a,b) = (ij|ab)      ovov(i,a,j,b) = (ia|jb)
-   !!     b_oo(i + (j-1) no, P)   b_ov(i + (a-1) no, P)   b_vv(a + (b-1) nv, P)
-   !!     eps_o, eps_v
-   !!
-   !! and the mixed-spin blocks are components of the type, the suffix naming the spins of the first
-   !! pair and then of the second (Fortran names cannot tell ooOV from ooov by case):
-   !!
-   !!     oooo_ab(i,j,K,L) = (ij|KL)   ooov_ab(i,j,K,A) = (ij|KA)   ooov_ba(I,J,k,a) = (IJ|ka)
-   !!     oovv_ab(i,j,A,B) = (ij|AB)   oovv_ba(I,J,a,b) = (IJ|ab)   ovov_ab(i,a,J,B) = (ia|JB)
-   !!
-   !! (pyscf's ooOO, OVoo, ovOO, ooVV, OOvv and ovOV, the two mixed ooov blocks transposed to the
-   !! (ij|ka) order.) Nothing with three or four virtual indices is formed: as in the restricted code,
-   !! those contractions are to be done from b_ov and b_vv.
-   !!
-   !! WHICH BLOCKS. The solver (trc_uccsd_update, _inter, _dress, _ladder) and the (T) (trc_uccsd_triples, _dev)
-   !! read the factors, ovov, ooov and the mixed ovov_ab, ooov_ab, ooov_ba only: they rebuild every dressed
-   !! (ij|ab) and (ij|kl) from the factors each iteration. So by default `build` forms only those, and oooo, oovv,
-   !! oooo_ab, oovv_ab and oovv_ba stay unallocated; `opts%all_blocks` forms them too (the checks probe them
-   !! against pyscf). The four o^2 v^2 blocks left out are 4 of the 7 the type would hold: at luciferin cc-pVDZ
-   !! (o 46, v 228 per spin, naux 1160) 3.5 GB of 8.2.
-   !!
-   !! PIPELINE. trc_rccsd_ints's `rccsd_ints_fit` with both spins: the metric, its Cholesky factor and every
-   !! block of (mu nu|P) are made once, the half transform takes the active orbitals of both spins side
-   !! by side (alpha columns first), and each spin's three factors come out of it by its own strided
-   !! batches, then one triangular solve per factor. Every dense block is then one GEMM of two factors on
-   !! the device: ten per-spin blocks and six mixed ones.
-   !!
-   !! RESIDENCY, as trc_rccsd_ints: after `build` every array exists on the host AND on the device and
-   !! the two copies are equal. Each component is mapped on its own (the per-spin ones through the
-   !! `spin(s)` element, which is a plain component of the parent), and neither the parent nor `spin` is
-   !! ever mapped: a kernel gets a block only as an explicit-shape dummy argument.
-   !!
-   !! FEWER THAN TWO CORRELATED ELECTRONS (the H atom; Li or Na with a frozen core): every correlation energy is
-   !! exactly zero (one electron has no partner to correlate with, and canonical orbitals make its singles vanish).
-   !! `build` then forms nothing at all, not even the orbital energies: it records the spaces and the stamp, and
-   !! `uncorrelated()` is true. The MP2 energy is 0, the solver (trc_uccsd_driver) returns a converged zero result
-   !! without an iteration and the (T) (trc_uccsd_triples) a zero E(T); no device array of zero extent is made.
-   !!
-   !! LIMITS of this first unit. Otherwise a spin with no active occupied orbital (triplet H2, or a frozen core that
-   !! empties the beta spin of a triplet) is refused: it would make zero-extent device arrays, which nothing here
-   !! handles yet. f_ov = 0 is assumed downstream (canonical UHF orbitals), as in the restricted code.
-   !!
-   !! BUILD STAMP and RANKS as trc_rccsd_ints (the stamp comes from the same counter).
+   !! Fewer than two correlated electrons: every correlation energy is zero, and
+   !! `build` forms nothing (`uncorrelated()` is true). A spin with no active
+   !! occupied orbital is refused.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use trc_rccsd_steps, only: RCCSD_ST_METRIC, RCCSD_ST_BLOCKS, rccsd_steps_gemm_flops

@@ -1,15 +1,10 @@
 module trc_app
-   !! What the `terco` command needs that the library does not: reading a
-   !! geometry file, finding a basis set by name, and talking to the C API's
-   !! NUL-terminated strings.
+   !! What the `terco` command needs that the library does not: reading a geometry file, finding a basis set by name, and
+   !! talking to the C API's NUL-terminated strings.
    !!
-   !! Support for the `terco` command line program (app/main.F90).
-   !!
-   !! The program drives the library through its context API (trc_capi), the
-   !! same surface a C or Python host uses, so every guess and option the
-   !! context offers is reachable from the command line without a second
-   !! implementation of any of it. What lives here is only what a context
-   !! does not do: turn an xyz file into nuclear charges and Bohr
+   !! Support for the `terco` command line program (app/main.F90). The program drives the library through its context API
+   !! (trc_capi), the same surface a C or Python host uses, so every guess and option the context offers is reachable from
+   !! the command line. Here is only what a context does not do: turn an xyz file into nuclear charges and Bohr
    !! coordinates, and turn `--basis def2-svp` into a file path.
    use, intrinsic :: iso_c_binding, only: c_char, c_int, c_null_char
    use pic_types, only: dp, default_int
@@ -165,18 +160,14 @@ contains
    subroutine app_resolve_basis(name, path, err)
       !! A basis set given on the command line, as a file path.
       !!
-      !! Anything that names an existing file is used as is. Otherwise it is a
-      !! name: lower-cased, with ".json" added unless it is already there, and
-      !! looked up in each directory of $TERCO_BASIS_PATH (colon-separated) in
-      !! order, then in the installed basis directory, then in the source
-      !! tree's basis_sets and test/basis_sets. The files are Basis Set
+      !! Anything that names an existing file is used as is. Otherwise it is a name: lower-cased, with ".json" added unless
+      !! already there, and looked up in each directory of $TERCO_BASIS_PATH (colon-separated) in order, then in the
+      !! installed basis directory, then in the source tree's basis_sets and test/basis_sets. The files are Basis Set
       !! Exchange JSON, as trc_basis_from_json reads them.
       !!
-      !! A name with "*" or "/" (6-31G*, 6-311+G**) is looked up under Basis
-      !! Set Exchange's own file name first, "*" as "_st_" and "/" as "_sl_",
-      !! "+" kept (6-311+g_st__st_.json; basis_set_exchange's
-      !! transform_basis_name), then with "*" as "s", the spelling of the
-      !! files terco ships (6-31gs.json), then as typed.
+      !! A name with "*" or "/" (6-31G*, 6-311+G**) is first looked up under the Basis Set Exchange file name ("*" as "_st_",
+      !! "/" as "_sl_", "+" kept: 6-311+g_st__st_.json), then with "*" as "s" (the spelling of the shipped files, 6-31gs.json),
+      !! then as typed.
       character(len=*), intent(in) :: name
       character(len=:), allocatable, intent(out) :: path
       type(error_t), intent(inout) :: err

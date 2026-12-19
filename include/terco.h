@@ -123,30 +123,14 @@ int trc_basis_maxl(trc_handle_t handle, int* maxl);
 
 /**
  *
- * Shell-data accessors.
+ * Shell-data accessors. A caller with its own basis-construction path can read back the
+ * shells this handle holds and compare them, so a conversion bug shows up as a wrong
+ * exponent or coefficient rather than a wrong energy later. They work on any basis handle.
+ * Size queries come first: trc_basis_shell_count gives NSHELL, and
+ * trc_basis_shell_max_primitives gives MAXNP.
  *
- * A caller that already has its own basis-construction path (cyclone's
- * GAMESS-to-terco converter is the motivating one) can otherwise check
- * only the AO count and the final energy against its own input; these
- * four let it read back the shells THIS handle actually holds, so a
- * conversion bug shows up as a wrong exponent or coefficient instead of
- * only a wrong energy several steps later. They work on ANY basis
- * handle -- one built directly through trc_basis_create* /
- * trc_basis_create_libcint, or borrowed from a context through
- * trc_context_basis -- since both are the same `basis_box`.
- *
- * Caller-provided buffers with a size query first, as trc_hessian/
- * trc_multipole_count already do: trc_basis_shell_count for NSHELL,
- * then trc_basis_shell_info's three NSHELL-long buffers, and
- * trc_basis_shell_max_primitives for MAXNP to size
- * trc_basis_shell_primitives' two MAXNP*NSHELL buffers.
- *
- * Number of shells, so a caller can size trc_basis_shell_info's
- * buffers. NOT split by decontraction (src/basis/trc_decontract.F90):
- * that split lives inside trc_eri_t, built from a copy of this
- * basis, and never touches the trc_basis_t this handle itself
- * holds -- this is always the basis as the caller (or
- * trc_basis_from_json) built it.
+ * The count is of the basis as the caller (or trc_basis_from_json) built it, not split by
+ * decontraction (that split lives in trc_eri_t).
  */
 int trc_basis_shell_count(trc_handle_t handle, int* nshell);
 
@@ -176,40 +160,20 @@ int trc_basis_shell_max_primitives(trc_handle_t handle, int* maxnp);
 int trc_basis_shell_info(trc_handle_t handle, int* atom, int* l, int* nprim);
 
 /**
- * Per-shell exponents and contraction coefficients, each
- * (MAXNP, NSHELL) in Fortran column-major order -- the SAME layout
- * trc_basis_create's own `exps`/`coefs` arguments take -- sized
- * from trc_basis_shell_max_primitives and trc_basis_shell_count. A
- * primitive past a shell's own NPRIM (trc_basis_shell_info) is
- * zero, exactly as a caller building a basis would pad a shorter
- * shell in the same buffer.
+ * Per-shell exponents and contraction coefficients, each (MAXNP, NSHELL) in column-major
+ * order (the layout trc_basis_create takes). Sized from trc_basis_shell_max_primitives and
+ * trc_basis_shell_count. Primitives past a shell's NPRIM are zero.
  *
- * COEFFICIENTS: `basis_build` folds libcint's common_fac_sp into the
- * STORED coefficient exactly once, on the way in
- * (0.282094791773878143 for an s shell, 0.488602511902919921 for a
- * p shell, 1 for l >= 2 -- AGENTS.md's "libcint's common_fac_sp
- * normalisation is applied exactly once, in basis construction");
- * this entry divides that one factor back out before handing the
- * coefficient back, the same exact inverse
- * test/trc_test_basis.F90's `unpack_basis` already relies on.
+ * Coefficients: `basis_build` folds libcint's common_fac_sp into the stored coefficient
+ * once (0.282094791773878143 for s, 0.488602511902919921 for p, 1 for l >= 2). This entry
+ * divides that factor back out, which is the exact inverse.
  *
- * WHAT THAT RECOVERS DEPENDS ON HOW THIS BASIS WAS BUILT.
- * trc_basis_create/trc_basis_create_libcint call `build` directly
- * on the caller's own coefficients with NOTHING else done to them,
- * so for a handle built either way this is EXACTLY the caller's own
- * input, unchanged -- the case cyclone's GAMESS-to-terco conversion
- * check (the motivating one) is in: it builds its own arrays and
- * can compare them here bit for bit.
- *
- * trc_set_basis_json/trc_basis_from_json is NOT that case:
- * trc_basis_json.F90's own `read_element` renormalises every
- * shell's coefficients to unit primitive AND unit contraction
- * self-overlap (its own `normalise`, BSE's/pyscf's own convention)
- * BEFORE handing them to `build`, which folds common_fac_sp in on
- * top of THAT. Undoing only the common_fac_sp fold then does not
- * reach the JSON file's own literal number -- a caller on that path
- * sees terco's fully renormalised coefficient instead (exponents
- * are untouched either way, since `normalise` only rescales `c`).
+ * What this recovers depends on how the basis was built. For trc_basis_create and
+ * trc_basis_create_libcint, the caller's coefficients go to `build` untouched, so the result
+ * is bit-for-bit the caller's input. For trc_set_basis_json, trc_basis_json.F90 first
+ * renormalises each shell to unit primitive and unit contraction self-overlap. Undoing only
+ * common_fac_sp then gives the renormalised coefficient, not the JSON file's literal number.
+ * Exponents are unchanged either way.
  */
 int trc_basis_shell_primitives(trc_handle_t handle, double* exps, double* coefs);
 
@@ -343,22 +307,11 @@ int trc_scf(trc_handle_t basis, int nalpha, int nbeta, const char* functional, i
 
 /**
  *
- * The same SCF run collectively by every rank of a communicator: the
- * Fock build, the XC batches and the grid partition are split across
- * the ranks and every rank returns the identical result. `fcomm` is the
- * Fortran handle of the communicator (MPI_Comm_c2f from C, or the
- * integer a Fortran caller holds), and every rank of it must call this
- * together, because building terco's own communicator from it duplicates
- * it. Each rank binds its own device before anything else -- the caller
- * does not.
- *
- * ANY intra-communicator is accepted, not just MPI_COMM_WORLD: this is
- * what lets GAMESS hand in DDI's compute communicator, whose data-server
- * ranks never call here at all, and what lets a fragment method hand in
- * a per-fragment sub-communicator later. -1 is trc_scf on one rank in
- * any build; in a build without MPI every other handle is also the
- * single rank there is, because that is what pic-mpi's serial backend's
- * comm_from_handle gives back.
+ * The same SCF run collectively over a communicator: the Fock build, XC batches and grid are
+ * split across ranks, and every rank returns the identical result. `fcomm` is the Fortran
+ * handle of the communicator, and every rank must call together. Each rank binds its own
+ * device. Any intra-communicator is accepted (see trc_build_comm). -1 is the one-rank SCF.
+ * Without MPI every handle is the single rank.
  *
  */
 int trc_scf_mpi(int fcomm, trc_handle_t basis, int nalpha, int nbeta, const char* functional, int grid_level, double conv_energy, double conv_density, int max_iter, const void* dguess, int verbose, double* energy, double* e_xc, double* dmat, double* eps, int* niter);
@@ -398,62 +351,31 @@ int trc_destroy(trc_handle_t handle);
 int trc_set_molecule(trc_handle_t handle, int natm, const double* z, const double* xyz, int charge, int multiplicity);
 
 /**
- * Place a GHOST atom: one with basis functions but no nucleus and no
- * electrons. `elements(i)` (1..118) names the element whose basis
- * trc_set_basis_json looks up and whose shape every atom-driven piece
- * (the DFT/NLC grid, SAD/SADQ/SAP) follows for atom `i`; `trc_set_molecule`'s
- * own `z(i)` stays what drives the physics (nuclear repulsion and
- * attraction, the electron count, PCM's nuclear potential, the
- * Hellmann-Feynman gradient terms). A ghost is `z(i) == 0` with
- * `elements(i) >= 1`: a monomer run in its dimer's basis, say,
- * z(i) = 0 but elements(i) names the atom whose shells still sit
- * there. A normal atom needs no call here -- trc_set_molecule
- * already defaults `elements` to nint(z).
+ * Places a GHOST atom: basis functions but no nucleus and no electrons. `elements(i)`
+ * (1..118) names the element whose basis and grid shape atom `i`. `z(i)` from
+ * trc_set_molecule still drives the physics. A ghost has `z(i) == 0` with `elements(i) >= 1`
+ * (for example a monomer run in its dimer's basis). A normal atom needs no call here, since
+ * trc_set_molecule defaults `elements` to nint(z).
  *
- * Call this AFTER trc_set_molecule and BEFORE trc_set_basis_json/
- * trc_set_aux_json/trc_set_jkfit_json: those look the basis up by
- * element, so changing it after they ran would leave the loaded
- * shells on the wrong atoms. Refused once any of the three has run;
- * call trc_set_molecule again (which also resets `elements`) to
- * start over.
+ * Call this after trc_set_molecule and before trc_set_basis_json, trc_set_aux_json and
+ * trc_set_jkfit_json, which look the basis up by element. Refused once any of them has run;
+ * call trc_set_molecule again (which resets `elements`) to start over.
  *
- * `natm` must equal trc_set_molecule's own count, in the same atom
- * order; terco copies `elements`, the caller's array need not
- * outlive this call. Invalidates the last SCF/gradient/
- * polarizability result exactly as trc_set_molecule does, resets a
- * TRC_GUESS_GIVEN guess to SAD (the old density's shape no longer
- * has to match) and releases any --df fit.
- *
- * trc_set_charge and trc_set_geometry keep whatever `elements` this
- * call (or trc_set_molecule's own default) last set -- neither
- * changes the atom count or which element sits where.
+ * `natm` must match trc_set_molecule's count, in the same order. terco copies `elements`.
+ * Like trc_set_molecule, this invalidates the last result, resets a TRC_GUESS_GIVEN guess to
+ * SAD and releases any --df fit. trc_set_charge and trc_set_geometry keep `elements`.
  */
 int trc_set_elements(trc_handle_t handle, int natm, const int* elements);
 
 /**
- * Change the electron count on the SAME molecule, basis, auxiliary
- * and jkfit bases -- unlike trc_set_molecule, which always
- * releases any --df fit, this keeps `cx%dfjk`/`cx%df_fit_ok`: a
- * fit depends on the geometry and the two bases (the metric, the
- * three-centre tensor and its Cholesky factor -- see
- * trc_scf_df.F90's `df_jk_setup`'s own header, "meant to survive
- * across more than one trc_scf_run on the same geometry"), never
- * on the electron count, so an ionisation series on one handle
- * (N, N+1, N-1, ...) fits once and reuses it for every charge
- * state instead of repeating the metric/Cholesky/3c/trsm for each.
+ * Changes the electron count on the same molecule and bases. Unlike trc_set_molecule, this
+ * keeps the --df fit: the fit depends on geometry and bases, not on the electron count, so an
+ * ionisation series (N, N+1, N-1, ...) on one handle fits once. The multiplicity check is as
+ * in trc_set_molecule. Whether charge and multiplicity fit the electron count is checked by
+ * trc_run_scf.
  *
- * Same multiplicity check as trc_set_molecule (2S+1 >= 1); whether
- * charge and multiplicity actually fit the electron count is
- * trc_run_scf's own check, exactly as it is reached through
- * trc_set_molecule.
- *
- * Invalidates the last SCF/gradient/polarizability result
- * (invalidate_runs) and any TRC_GUESS_GIVEN density: a density
- * from the OLD electron count's own occupation is not a guess for
- * the new one, even where its shape happens to still match, so
- * the guess kind resets to TRC_GUESS_SAD. Every other guess kind
- * (CORE/GWH/SAD/SADQ/SAP) carries no state keyed to the old
- * charge and is left as the caller set it.
+ * Invalidates the last result. A TRC_GUESS_GIVEN density belongs to the old electron count,
+ * so that guess resets to TRC_GUESS_SAD. Other guess kinds are left as set.
  */
 int trc_set_charge(trc_handle_t handle, int charge, int multiplicity);
 
@@ -484,26 +406,13 @@ int trc_set_basis_json(trc_handle_t handle, const char* path);
 int trc_set_aux_json(trc_handle_t handle, const char* path);
 
 /**
- * An explicit effective core potential, a MolSSI BSE JSON file's own
- * `ecp_potentials`/`ecp_electrons` -- overriding auto-attach from the
- * orbital basis file itself (ECP_DESIGN.md's DECIDED rule 2: a basis
- * file that carries its own ecp_potentials attaches automatically
- * when trc_set_basis_json loads it; this picks a DIFFERENT file
- * instead). Call this BEFORE trc_set_basis_json: the attach itself
- * happens there, once the molecule's elements are known, so a basis
- * already loaded is refused (TRC_ERR_STATE) rather than left stale.
- * A caller still passes the BARE atomic number to trc_set_molecule
- * either way -- terco reduces it internally (at_z -= ncore per atom)
- * and lowers the electron count by the same sum; nothing about
- * trc_set_molecule or trc_set_charge changes.
- *
- * trc_set_basis_json refuses (TRC_ERR_BADARG) an orbital basis that is
- * valence-only for an element this file has no ECP for, or one with
- * another core count: every real atom whose basis entry carries
- * ecp_potentials needs an ECP replacing exactly that many electrons.
- * While this path is set, trc_set_basis_arrays and
- * trc_set_basis_libcint are refused (TRC_ERR_STATE): neither can attach
- * an ECP. trc_set_molecule clears it.
+ * Sets an explicit ECP from a MolSSI BSE JSON file (`ecp_potentials`, `ecp_electrons`), in
+ * place of the one auto-attached from the orbital basis file. Call it before
+ * trc_set_basis_json, which does the attach once the elements are known. The caller still
+ * passes bare atomic numbers to trc_set_molecule. Reduction and electron counting are
+ * internal. trc_set_basis_json refuses (TRC_ERR_BADARG) a basis that is valence-only for an
+ * element without an ECP, or one with a different core count. While this path is set,
+ * trc_set_basis_arrays and trc_set_basis_libcint are refused. trc_set_molecule clears it.
  */
 int trc_set_ecp_json(trc_handle_t handle, const char* path);
 
@@ -545,30 +454,13 @@ int trc_set_nlc_grid(trc_handle_t handle, int grid_level);
 int trc_set_pcm(trc_handle_t handle, const char* model, double eps, int lebedev, double radii_scale);
 
 /**
- * Override the PCM cavity radii table (trc_pcm_radii.F90) with
- * explicit, FINAL (already-scaled) per-atom radii in bohr,
- * trc_set_molecule's own atom order -- for a caller whose own PCM
- * reference used a different van der Waals table or scale than
- * terco's default (pyscf's modified Bondi, radii_scale 1.2): mqc's
- * own convention is plain Bondi (hydrogen 1.20 Angstrom, not
- * terco's 1.10) times 1.2, which the two backends otherwise
- * disagree on by construction (water cpcm/PBE0: E_diel -0.011577
- * here against -0.010200 there, 556 against 566 kept surface
- * points) -- not a bug in either, a different cavity. This makes
- * them agree by construction instead.
- *
- * natm = 0, or a NULL radii, clears the override, back to the
- * table and radii_scale; natm must otherwise equal the molecule's
- * own atom count. Invalidates the last SCF result, as trc_set_pcm
- * does. Kept across trc_set_charge (the molecule, and so the
- * cavity's atoms, are unchanged); cleared by trc_set_molecule,
- * which can change the atom count and order the override was
- * given in.
- *
- * A GHOST atom (trc_set_elements) would get no PCM sphere, so an
- * entry here for one is IGNORED, not refused: the override is only
- * ever read for an atom that still has a sphere to place. (PCM with
- * ghosts is refused at trc_run_scf for now; see elements_refusal.)
+ * Overrides the PCM cavity radii (trc_pcm_radii.F90) with explicit, final per-atom radii in
+ * bohr, in trc_set_molecule's atom order. Use it when a caller's reference used a different
+ * radius table or scale. For example, mqc uses plain Bondi times 1.2, which gives a different
+ * cavity from terco's default (water cpcm/PBE0: E_diel -0.011577 here against -0.010200
+ * there). natm = 0 or a NULL radii clears the override. Otherwise natm must match the atom
+ * count. It is kept across trc_set_charge and cleared by trc_set_molecule. An entry for a
+ * ghost atom is ignored, since a ghost has no PCM sphere.
  */
 int trc_set_pcm_radii(trc_handle_t handle, int natm, const void* radii);
 
@@ -635,23 +527,12 @@ int trc_set_incremental(trc_handle_t handle, int on);
 int trc_set_level_shift(trc_handle_t handle, double shift);
 
 /**
- * The SCF's convergence aids beyond trc_set_convergence's DIIS size
- * and trc_set_level_shift (trc_scf_options_t's own comments have the
- * measurements behind each default):
- *
- *   adiis       1 turns on ADIIS (Hu & Yang) between the damped start
- *               and CDIIS; 0 off (the default). It earns its keep on
- *               hard cases -- small gaps, charged open shells -- where
- *               CDIIS alone stalls with |FDS - SDF| stuck near 1e-2.
- *   ndamp       damped steps before DIIS; -1 by spin (0 closed shell,
- *               4 open shell), the default.
- *   damp        weight of the new density while damping, (0, 1];
- *               default 0.3.
- *   diis_start  commutator norm below which DIIS may start; -1 by spin,
- *               the default.
- *
- * Takes effect at the next trc_run_scf, for every SCF the handle runs
- * after it (trc_fukui_hirshfeld's three included).
+ * SCF convergence aids beyond trc_set_convergence and trc_set_level_shift (measurements are in
+ * trc_scf_options_t's comments). `adiis` 1 turns on ADIIS (Hu and Yang) between the damped
+ * start and CDIIS, which helps hard cases where CDIIS stalls near |FDS - SDF| = 1e-2. `ndamp`
+ * is the number of damped steps before DIIS (-1 chooses by spin: 0 closed shell, 4 open).
+ * `damp` is the new-density weight while damping, in (0, 1] (default 0.3). `diis_start` is the
+ * commutator norm below which DIIS may start (-1 by spin). Takes effect at the next trc_run_scf.
  */
 int trc_set_scf_accel(trc_handle_t handle, int adiis, int ndamp, double damp, double diis_start);
 
@@ -675,68 +556,38 @@ int trc_set_scf_accel(trc_handle_t handle, int adiis, int ndamp, double damp, do
 int trc_set_soscf(trc_handle_t handle, int enable, double soscf_start);
 
 /**
- * Two aids for small-gap SCFs (charged open shells, a Fukui ion)
- * where CDIIS stalls with the occupation flipping between iterations.
- * Both act on the eigenproblem of rank 0 alone, so unlike trc_set_soscf
- * they are not refused with an open shell, a functional, a continuum
- * solvent, --df or more than one rank (O3+ 6-31G* with both aids gives
- * the same energy and iteration count on one, two and three devices,
- * with and without IEF-PCM):
+ * Two aids for small-gap SCFs (charged open shells, a Fukui ion) where CDIIS stalls with the
+ * occupation flipping. Both act on rank 0's eigenproblem alone, so they work with open shells,
+ * functionals, continuum solvents, --df and several ranks.
  *
- *   mom                1 occupies by maximum overlap with the previous
- *                      density, starting at the first iteration with
- *                      DIIS on and either a starting density the caller
- *                      chose (trc_set_guess GIVEN, PROJECTED) or
- *                      |FDS - SDF| < 0.1, and staying on; aufbau before
- *                      that. The guesses terco builds itself (SAD, SADQ,
- *                      SAP, MINAO, GWH, core) wait for the 0.1 gate. 0
- *                      aufbau throughout (the default).
- *   level_shift_until  keep trc_set_level_shift's shift on through
- *                      DIIS until |FDS - SDF| falls below this; 0 (the
- *                      default) drops it when DIIS starts. An iteration
- *                      that can converge is never shifted. A shift this
- *                      keeps on is dropped for the rest of the run, with
- *                      one message, once the commutator has not improved
- *                      by a factor 2 over 10 such iterations: a
- *                      threshold below where the shifted run parks must
- *                      not stop a run from converging.
+ *   mom                1 occupies by maximum overlap with the previous density, once DIIS
+ *                      starts from a caller-chosen density or |FDS - SDF| < 0.1. 0 (default)
+ *                      is aufbau.
+ *   level_shift_until  keeps the level shift on through DIIS until |FDS - SDF| falls below
+ *                      this. 0 (default) drops it at DIIS start. The shift is dropped for the
+ *                      rest of the run if the commutator does not halve over 10 iterations.
  *
- * Takes effect at the next trc_run_scf, for every SCF the handle runs
- * after it (trc_fukui_hirshfeld's three included). With `mom` a symmetry
- * request of on/auto runs in C1 and a named group is refused. (ABI 1.26.)
+ * Takes effect at the next trc_run_scf. With `mom`, a symmetry request of on/auto runs in C1
+ * and a named group is refused. (ABI 1.26.)
  */
 int trc_set_scf_stabilise(trc_handle_t handle, int mom, double level_shift_until);
 
 /**
- * Geometric direct minimisation (Van Voorhis and Head-Gordon, Mol. Phys.
- * 100, 1713 (2002)), an aid for SCFs that DIIS cannot converge: an
- * L-BFGS minimisation over occupied-virtual orbital rotations that takes
- * over from DIIS once |FDS - SDF| < `start`, and accepts a step only if
- * the energy does not rise (trc_scf_options_t%gdm has the details).
+ * Geometric direct minimisation (Van Voorhis and Head-Gordon, Mol. Phys. 100, 1713 (2002)),
+ * an L-BFGS minimisation over occupied-virtual rotations that takes over from DIIS once
+ * |FDS - SDF| < `start`. A step is accepted only if the energy does not rise.
  *
- *   on            1 turns GDM on; 0 off (the default).
- *   start         commutator norm at which DIIS hands over; 0 for the
- *                 library's default (0.1). Must be >= 0.
- *   max_rotation  largest element of the orbital rotation (kappa) of one step; 0 for the
- *                 library's default (0.2). Must be >= 0.
+ *   on            1 turns GDM on; 0 (default) off.
+ *   start         commutator norm at which DIIS hands over; 0 means the default (0.1).
+ *   max_rotation  largest kappa element of one step; 0 means the default (0.2).
  *
- * Works with restricted and unrestricted references, functionals
- * (VV10 included), continuum solvents, density fitting and several
- * ranks; refused at the next trc_run_scf together with fractional
- * occupations and with trc_set_soscf. Measured caveats: it keeps the
- * occupation it starts from, so started too early from a poor guess it
- * can land on a higher state (the run warns when the final orbitals are
- * not in aufbau order); with trc_set_scf_stabilise's mom, a non-aufbau
- * occupation held by MOM at the handover makes GDM decline and the run
- * continues as a MOM run; and where DIIS works it is slower (about 1.8
- * times the iterations on a flat mode), so it is an aid for stalled
- * cases, not a default. A 39-atom open-shell cation (UKS
- * wB97X-V/def2-SVP, IEF-PCM) that DIIS left unconverged after 100
- * iterations converged in 46, to the same energy on 1, 2 and 3 GPUs.
- *
- * Takes effect at the next trc_run_scf, for every SCF the handle runs
- * after it (trc_fukui_hirshfeld's three included). With `on` a symmetry
- * request of on/auto runs in C1 and a named group is refused. (ABI 1.27.)
+ * Caveats: GDM keeps the starting occupation, so a poor early start can land on a higher
+ * state (the run warns if the final orbitals are not in aufbau order). It is about 1.8 times
+ * slower than DIIS where DIIS works, so it is an aid for stalled SCFs, not a default. A
+ * 39-atom open-shell cation (UKS wB97X-V/def2-SVP, IEF-PCM) that DIIS left unconverged after
+ * 100 iterations converged in 46, to the same energy on 1, 2 and 3 GPUs. Refused with
+ * fractional occupations and trc_set_soscf. With `on`, a symmetry request of on/auto runs
+ * in C1 and a named group is refused. (ABI 1.27.)
  */
 int trc_set_gdm(trc_handle_t handle, int on, double start, double max_rotation);
 
@@ -900,46 +751,21 @@ int trc_set_rccsd(trc_handle_t handle, int triples, int nfrozen, int aux_block);
 int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double conv_amplitude, int max_iterations, int diis_size);
 
 /**
- * How the particle-particle ladder is formed, which routine computes (T)
- * and how much memory the tiled one may take; none of them changes the
- * energy. `ladder` is 0 to choose by operation count, 1 to assemble the
- * (ac|bd) integrals in column batches, 2 to contract the three-index
- * factors directly and never form them. `triples_routine` is 0 for the
- * build's default (the ijk routine in a device build, the reference
- * one in a host build), 1 for the reference routine, which runs on the
- * host from the host copies, 2 for the tiled routine, the device one
- * over virtual triples, which also runs on the host, more slowly, 3 for
- * the ijk routine, the device one over occupied triples. `triples_budget_mib`
- * is the memory, in MiB and not necessarily whole, of the working tile of
- * the routine that runs: the tiled routine's W (6 o^3 doubles, 48 o^3
- * bytes per triple of virtuals, o active occupied orbitals) or the ijk
- * routine's Q (24 v^3 bytes per occupied triple, v virtual orbitals).
- * 0 is the routine's default: 1024 MiB for the tiled routine, 2048 MiB
- * for the ijk one. Only the ijk routine raises its default to one
- * triple when that is more, so its default never refuses; the tiled
- * routine does not, and its 1024 MiB default does not hold one triple
- * from o = 282. The reference routine has no budget. A budget below one
- * triple of the routine that runs (the default one counts: the ijk
- * routine in a device build and over several ranks; 1024 MiB holds one
- * ijk triple only up to v = 355) makes the (T) step refuse once the
- * RI-CCSD has converged (trc_run_rccsd returns TRC_ERR_UNSUPPORTED, the
- * converged RI-CCSD stays readable). The tile is not all of (T)'s
- * memory: the tiled routine's repacked amplitudes come on top, and the
- * ijk routine's cache of integral slices is sized by the code, not by
- * the budget: on a device build from the free device memory as
- * max(min(0.8 free, free - 2 GiB) - the rest of its plan, 0) bytes,
- * never fewer than 4 slices (so it can exceed 80 % of the free memory)
- * nor more than 2 o; in a host build, or when the free memory is
- * unknown, 16 GiB under the same clamp. A
- * negative, NaN or infinite budget, or one above 1e12 MiB, is refused.
- * An unrestricted (UHF) reference has its own ladder and (T): trc_run_rccsd refuses `ladder` 1 or 2 and
- * `triples_routine` 2 or 3 for it; `triples_routine` 0 is its GEMM routine in every build (on the device in a
- * device build, on the CPU in a host build), 1 its host reference (small systems only), and the budget is the
- * GEMM routine's tile (2048 MiB by default, raised to one triple; a triple takes about 16 v^3 bytes, v the larger
- * virtual count of the two spins: the two frames of a mixed-spin tile). An explicit budget below one triple makes
- * the (T) refuse as above, and
- * trc_run_rccsd warns of it before the iterations.
- * Clears a stored RI-CCSD result.
+ * Chooses the particle-particle ladder form and the (T) routine, and caps the tiled routine's
+ * memory. None of these changes the energy. `ladder`: 0 by operation count, 1 (ac|bd)
+ * integrals in column batches, 2 three-index factors contracted directly. `triples_routine`:
+ * 0 the build default (ijk on device, reference on host), 1 host reference, 2 tiled
+ * virtual-triples (device, slower), 3 ijk occupied-triples (device).
+ *
+ * `triples_budget_mib` is the working-tile size in MiB. The tiled routine takes 48 o^3 bytes
+ * per virtual triple, and ijk takes 24 v^3 bytes per occupied triple. Default 0 gives 1024 MiB
+ * (tiled) or 2048 MiB (ijk), raised to one triple if larger. A budget below one triple makes
+ * (T) refuse after the RI-CCSD converges (TRC_ERR_UNSUPPORTED; the RI-CCSD result stays).
+ * Repacked amplitudes and the ijk integral-slice cache are not governed by the budget. A
+ * negative, NaN, infinite or above-1e12 budget is refused.
+ *
+ * A UHF reference refuses `ladder` 1 or 2 and `triples_routine` 2 or 3. Its default tile is
+ * 2048 MiB, raised to one triple of about 16 v^3 bytes. Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
 
@@ -950,167 +776,40 @@ int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine
 int trc_run_scf(trc_handle_t handle);
 
 /**
- * Move every atom to a NEW geometry, same molecule and atom order
- * `trc_set_molecule` built (same count, same nuclear charges, same
- * charge/multiplicity) -- the one call a geometry optimiser's step
- * loop needs between gradients. Built on `hessian_set_geometry`
- * (trc_run_hessian's own displacement primitive, PRIVATE until now):
- * moves the orbital basis's centres in place, and the auxiliary/
- * jkfit bases' if present, then invalidates exactly as that routine
- * does -- the last SCF/gradient/polarizability/Hessian result, the
- * DFT grid cache and the --df fit, all geometry-dependent.
+ * Moves every atom to a new geometry with the same molecule, atom order, charges and
+ * charge/multiplicity. This is the call a geometry optimiser needs between gradients. It
+ * moves the centres of the orbital, auxiliary and jkfit bases in place, then invalidates the
+ * last SCF, gradient, polarizability and Hessian results, the DFT grid cache and the --df fit.
  *
- * `trc_set_molecule` is NOT a substitute for this: it replaces
- * `cx%at_z`/`cx%at_r` and invalidates the same things, but it never
- * touches a basis already built (`cx%bb`/`cx%ab`/`cx%jb`) -- the
- * shells stay at their OLD centres, which is correct for setting up
- * a NEW molecule before any basis exists, and wrong for moving the
- * atoms of one that already has one. A caller wanting the latter
- * (an optimiser, or trc_run_hessian's own displacements) uses this.
+ * trc_set_molecule is not a substitute: it leaves already-built bases at their old centres,
+ * which is right only for a new molecule.
  *
- * `xyz` is atom-major Bohr (x1 y1 z1 x2 ...), the same convention
- * `trc_set_molecule` takes and `trc_gradient` returns, length
- * 3*natm. A guess density/orbitals carried across the move (SAD
- * stays SAD; TRC_GUESS_GIVEN's density and TRC_GUESS_PROJECTED's
- * "this context's last converged orbitals" are both still valid at
- * the new geometry -- that overlap-reprojection is exactly what
- * TRC_GUESS_PROJECTED is for) is a caller choice, not this call's.
+ * `xyz` is atom-major Bohr (x1 y1 z1 x2 ...), length 3*natm. The caller decides whether a
+ * guess carries over. SAD is unaffected. A TRC_GUESS_GIVEN density or TRC_GUESS_PROJECTED
+ * orbitals are still valid at the new geometry, and projection is what TRC_GUESS_PROJECTED is
+ * for.
  */
 int trc_set_geometry(trc_handle_t handle, const double* xyz);
 
 /**
- * The full analytic RHF/UHF nuclear gradient at the converged SCF
- * this context already holds (trc_scf_grad%trc_scf_gradient: the
- * one-electron terms, eri%gradient's two-electron part, and nuclear
- * repulsion -- see that module's own header for the assembly order
- * and the factor of 1/2). When the orbital basis is spherical,
- * `trc_scf_gradient` itself folds D and W to the Cartesian space the
- * derivative kernels need (T D T^T) before touching an integral;
- * nothing here has to know which case it is in.
+ * The analytic RHF/UHF nuclear gradient at the converged SCF (trc_scf_gradient). Reuses
+ * `cx%la`. Runs VV10, meta-GGA, LDA/GGA and hybrid functionals (`func` is looked up again with
+ * the SCF's grid settings, since the quadrature must match), PCM, and several ranks (rank 0
+ * computes and broadcasts). `cx%kgrid` is reused only when its settings match.
  *
- * Reuses `cx%la` (initialised once per context by `trc_run_scf`,
- * released only at `trc_destroy`) rather than a `trc_linalg_t` of
- * its own: a second handle here would need its own release before
- * going out of scope (trc_linalg_t has no finalizer), for no reason
- * -- the gradient's GEMMs are the same size `cx%la` was already
- * sized for.
+ * Refused: a double hybrid on a meta-GGA base, and RI-MP2 except over a restricted RHF or
+ * LDA/GGA KS reference on one rank (gradient_capability_check).
  *
- * NOT refused any more: a functional with VV10 nonlocal correlation
- * (wB97X-V). `trc_scf_gradient` adds trc_vv10_grad%vv10_grad_add's
- * term on top of the semilocal one, on VV10's own grid
- * (`cx%opts%nlc_grid_level`, the SAME level the SCF itself converged
- * it on). Meta-GGAs run too (trc_xc_grad's tau term), wB97M-V
- * included: a meta-GGA with VV10 and its own range-separated
- * exchange, each piece the same one its GGA counterpart uses.
+ * After a converged trc_run_rccsd this is the gradient of E_RHF + E_RI-CCSD(T), frozen core
+ * included (ABI 1.39 and 1.41). On water/cc-pVDZ it matches pyscf to within 1e-8 Eh/Bohr. It is
+ * refused (TRC_ERR_UNSUPPORTED, see trc_check_rccsd_gradient) for open shell, Kohn-Sham, ECP,
+ * PCM, --df, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit.
  *
- * REFUSED, clearly, rather than attempted:
- *   - a double hybrid on a meta-GGA base (none is registered): its
- *     relaxed gradient would need a meta-GGA CPKS kernel.
- *   - RI-MP2 over anything but a restricted RHF or LDA/GGA KS
- *     reference on one rank: an unrestricted one (UHF, UKS), a
- *     meta-GGA, range-separated or VV10 functional, a
- *     spin-component-scaled double hybrid (none is registered), a
- *     multi-rank context, or dropped functions
- *     (gradient_capability_check's own messages).
- *
- * RI-CCSD (ABI 1.39) AND RI-CCSD(T) (ABI 1.41). After a converged
- * trc_run_rccsd this is d(E_RHF + E_RI-CCSD)/dR, or with (T)
- * d(E_RHF + E_RI-CCSD(T))/dR, frozen core included, as the run's
- * trc_set_rccsd had it (trc_rccsd_grad%trc_rccsd_gradient: with (T) a
- * reverse pass over the triples, then Lambda, densities, Z-vector,
- * derivative integrals). The (T) of the gradient is always the
- * occupied-driven reverse pass with its own sizes: trc_set_rccsd_algorithm's
- * `triples_routine` and budget choose how the energy's (T) is computed only.
- * The integrals are rebuilt and the solver restarted from the amplitudes
- * the run left on the host (one iteration on water/cc-pVDZ), so no device
- * memory is held between the two calls. trc_set_rccsd_convergence's
- * thresholds, iteration limit and DIIS size also drive the Lambda
- * equations: the gradient is as converged as they are (water/cc-pVDZ with
- * the SCF and amplitudes at their defaults: 1e-8 Eh/Bohr from pyscf, 1.2e-8
- * with (T)).
- * trc_set_rccsd's aux_block does not bound the gradient's own three-index
- * blocks, which are sized from the free device memory. Refused,
- * TRC_ERR_UNSUPPORTED (what the settings decide, trc_check_rccsd_gradient
- * says before the SCF): an open shell (the open-shell RI-CCSD(T) has no
- * gradient) or Kohn-Sham reference, an effective core potential, PCM, a
- * --df reference, an SCF taken from a file (trc_load_scf), a basis above
- * the derivative kernels' ceilings, ghost atoms, a frozen orbital
- * degenerate with a correlated one, more than one rank, device memory
- * that does not fit, and a run whose (T) failed after the RI-CCSD
- * converged.
- * TRC_ERR_NOCONV when the Lambda or Z-vector equations do not converge.
- * After a RI-CCSD that did not converge the gradient is the SCF's, as
- * trc_energy is. trc_run_hessian still refuses after RI-CCSD.
- *
- * RI-MP2 AND DOUBLE HYBRIDS. After a successful trc_run_rimp2 the
- * energy this context reports (trc_energy) is E_ref + c E_RI-MP2 --
- * E_ref the RHF or KS energy, c a double hybrid's PT2 fraction or one
- * -- and this differentiates THAT: trc_rimp2_grad%trc_rimp2_gradient,
- * with the same frozen core, pair-list threshold and (for a KS
- * reference) functional and grid settings the energy used. A
- * four-centre reference keeps its Z-vector against the exact orbital
- * Hessian (CPHF, or CPKS with the XC kernel); a --df one
- * (trc_set_df) differentiates the fitted SCF it converged, its
- * Z-vector, potentials and two-electron derivative all over
- * `cx%dfjk` (the XC kernel and potential derivative on the SCF's
- * grid). A later trc_run_scf clears the RI-MP2 result, and the
- * gradient is the SCF's again. (ABI 1.15: a double hybrid's
- * gradient was refused before.)
- *   - --df outside the DF-SCF's own scope (unrestricted,
- *     range-separated -- the SCF refuses those first), or with the fit
- *     gone. A --df gradient otherwise runs the FITTED J/K gradient
- *     (trc_scf_grad_df.F90) over `cx%dfjk`, the fit the SCF used.
- *     (ABI 1.34: a spherical orbital basis was refused before.)
- *
- * NOT refused any more: PCM (C-PCM/IEF-PCM). `trc_scf_run` releases
- * its own continuum at the end of a run, the same as its pair list
- * and ERI engine (trc_scf_grad.F90's own header), so this rebuilds
- * one fresh, below, at `cx%opts%pcm_model`/`pcm_eps`/`pcm_lebedev`/
- * `pcm_radii_scale`/`pcm_radii_override` -- the SAME settings
- * `trc_run_scf` built its own continuum with, at a geometry
- * `cx%scf_ok` already guarantees is unchanged. `trc_scf_gradient`
- * solves it at this run's own density (one more triangular solve
- * through the already-factored K) and adds grad_qv + grad_nuc +
- * grad_solver (`trc_pcm_grad%pcm_grad_add`'s own header).
- *
- * A multi-rank context (`cx%fcomm /= -1`) is NOT refused: the
- * gradient is not rank-split yet, so rank 0 computes it alone and
- * broadcasts it, with a warning (see the comment at the call). Only
- * rank 0's device rebuilds the full pair list, Schwarz screen and ERI
- * structures for it, which is the memory a split SCF avoided; a real
- * split is the follow-up. `eri%gradient` itself already supports one
- * (`this%rank`/`this%nranks`, `sum_ranks`'s allreduce) once
- * `trc_scf_gradient` passes its `eri%build` a `comm`.
- *
- * A plain LDA/GGA functional, a GLOBAL hybrid of one (b3lyp and
- * friends), or a RANGE-SEPARATED hybrid (wb97x and friends: nonzero
- * `func%omega`/`exx_lr`, `nlc_b`/`nlc_c` still zero) is NOT refused:
- * `func` is looked up again here (same `xc_functional_by_name`
- * trc_set_method already validated the name with) and handed to
- * `trc_scf_gradient`, along with the SAME grid settings
- * (`cx%opts%grid_level`, `grid_max_pts`, `rho_tol`) the SCF itself
- * converged with -- the gradient's quadrature has to be the SCF's,
- * or the two are not derivatives of the same energy.
- * `trc_scf_gradient` itself builds the erf(omega r)/r long-range
- * exchange term (a second eri%gradient pass, its own header) and
- * trc_xc_grad%xc_grad_add computes the functional's semilocal
- * GGA part exactly as for any other GGA -- see that module's own
- * header on why `omega`/`exx_lr` do not affect it.
- *
- * GRID REUSE. `cx%kgrid`, the SCF's own grid(s) kept alive since
- * `trc_run_scf` (`context_box%kgrid`'s own header), is handed
- * straight to `trc_scf_gradient` when it is built AND matches
- * every setting the gradient's quadrature has to match the SCF's
- * on (`reuse_grid`/`reuse_nlc`, below) -- the same list this
- * routine's own header already promises (grid level, max points
- * per batch, rho_tol, nlc grid level); geometry and basis are
- * covered for free, because ANY change to either would have
- * cleared `cx%scf_ok` (`invalidate_runs`) before this point could
- * ever be reached. Otherwise `trc_scf_gradient` rebuilds exactly as
- * it always has -- this is a pure performance path, never a
- * correctness one: `grid`/`xg` are read-only there, so a mismatch
- * caught here is the only thing standing between "reuse" and
- * "quietly wrong".
+ * RI-MP2 and double hybrids: the gradient is that of E_ref + c E_RI-MP2, the energy trc_energy
+ * reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
+ * RI-MP2 result (ABI 1.15 and 1.34 lifted earlier refusals for double hybrids and spherical
+ * bases). PCM: the continuum is rebuilt with the same pcm_* settings, and its gradient terms are
+ * added.
  */
 int trc_run_gradient(trc_handle_t handle);
 
@@ -1178,82 +877,28 @@ int trc_set_hessian_step(trc_handle_t handle, double step);
 int trc_hessian_step(trc_handle_t handle, double* step);
 
 /**
- * A finite-difference Cartesian Hessian from this context's own
- * analytic gradient, central differences at trc_set_hessian_step's
- * own h (default 0.005 Bohr) around the converged SCF this context
- * already holds (trc_run_scf; trc_gradient's reference "run the
- * SCF first" state requirement, same as trc_run_gradient):
+ * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
+ * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
  *
  *   H[k,j] = (g_j(x + h e_k) - g_j(x - h e_k)) / (2h)     Eh/Bohr^2
  *
- * k = 3*(atom-1)+{x,y,z}, 1-based, row = the displaced coordinate,
- * then symmetrised, H <- (H + H^T)/2. 6N displaced SCF+gradient
- * pairs plus one more to restore the reference state (below).
+ * then symmetrised. This is 6N displaced SCF+gradient runs, plus one to restore the reference.
  *
- * REFUSED UP FRONT, before any displacement spends SCF time:
- *   - no SCF yet, or one that did not converge (TRC_ERR_STATE);
- *   - more than one rank (trc_set_comm): the loop below is already
- *     written so a later split is "rank r takes k = r, r+P, ..."
- *     plus a reduction over the gradients, but nothing here runs
- *     that split yet (TRC_ERR_UNSUPPORTED);
- *   - anything trc_run_gradient itself would refuse (an RI-MP2/
- *     double-hybrid reference outside the RI-MP2 gradient's scope,
- *     --df outside its own scope -- gradient_capability_check, the
- *     SAME check trc_run_gradient makes, so the two can never
- *     disagree about what runs);
- *   - PCM: the analytic PCM gradient is validated, a finite
- *     difference of it is not yet;
- *   - a non-positive step (trc_set_hessian_step already refuses
- *     one, so this is the backstop, not the primary gate).
+ * Refused before any displacement: no converged SCF (TRC_ERR_STATE); several ranks (no rank
+ * split yet); anything trc_run_gradient would refuse, via the same check; PCM (its finite
+ * difference is not validated); a non-positive step.
  *
- * RI-MP2 AND DOUBLE HYBRIDS. When this context holds an RI-MP2
- * result (trc_run_rimp2 after the reference SCF), every displaced
- * SCF is followed by its own trc_run_rimp2, so each gradient is the
- * correlated one trc_run_gradient returns there -- the derivative of
- * E_ref + c E_RI-MP2, the energy trc_energy reports (c a double
- * hybrid's PT2 fractions, or one) -- and the Hessian is that
- * energy's. The restored reference gets its trc_run_rimp2 again too.
- * (ABI 1.19: this was refused before.) Without an RI-MP2 result the
- * Hessian is the SCF energy's, as trc_run_gradient's gradient is.
+ * With an RI-MP2 result, every displaced SCF is followed by trc_run_rimp2, so the Hessian is
+ * that of E_ref + c E_RI-MP2. (ABI 1.19: this was refused before.)
  *
- * SCF CONVERGENCE AT THE DISPLACED POINTS. FD noise is of order
- * (gradient error)/(2h) = 100x the gradient error at h = 0.005, so
- * the displaced SCFs need tighter convergence than a single point
- * (water/STO-3G: HESSIAN_MAX_CONV_ENERGY/HESSIAN_MAX_CONV_DIIS
- * below say how much). This context's OWN conv_energy/conv_diis (trc_set_
- * convergence) are tightened to at least those floors for every
- * displaced SCF -- never loosened, so a caller who already asked
- * for tighter still gets it -- and restored to the caller's own
- * values before this returns, success or failure.
+ * FD noise is about (gradient error)/(2h), so the displaced SCFs use the tighter of the
+ * caller's and HESSIAN_MAX_CONV_ENERGY / HESSIAN_MAX_CONV_DIIS. Those settings are restored
+ * afterwards. Each displaced SCF warm-starts from this run's converged density, so no drift
+ * builds up over 6N points. The guess kind and density are restored too.
  *
- * WARM START. Every displaced SCF starts from THIS run's own
- * converged density (TRC_GUESS_GIVEN), not the previous
- * displacement's -- no guess drift accumulates across 6N points.
- * The reference density, this context's guess kind/density and
- * conv_energy/conv_diis are all restored before returning.
- *
- * A displaced SCF that fails to converge, or a gradient that
- * fails, stops the loop (TRC_ERR_NOCONV or whatever status that
- * call returned) rather than filling the Hessian with whatever
- * that point produced; the context is still restored to the
- * reference geometry/density before returning, as on success.
- *
- * RESTORING THE REFERENCE STATE. After the loop (success or
- * failure), the geometry goes back to the one this context held
- * when trc_run_hessian was called, and the reference SCF is RE-RUN
- * (warm-started from its own converged density, so it reconverges
- * in very few iterations) rather than merely remembered -- cheap
- * next to 6N displaced solves, and it leaves cx%res/cx%grad in
- * whatever state an ordinary trc_run_scf leaves them (grad_ok
- * false; call trc_run_gradient again for the reference gradient).
- * This context's guess kind/density, as set before this call, are
- * restored afterwards too, for the same reason the convergence
- * settings are: trc_run_hessian's own internal warm start must not
- * leak into what a caller sees after it returns.
- *
- * trc_hessian reads the result out; cx%hess is deallocated and
- * hess_ok left false on any failure, so a caller cannot read a
- * partial Hessian by mistake.
+ * A failed displaced SCF or gradient stops the loop with its status and leaves the Hessian
+ * unset. The reference SCF is then re-run, so cx%res and cx%grad are as an ordinary
+ * trc_run_scf leaves them. trc_hessian reads the result out.
  */
 int trc_run_hessian(trc_handle_t handle);
 
@@ -1267,25 +912,13 @@ int trc_run_hessian(trc_handle_t handle);
 int trc_hessian(trc_handle_t handle, double* hess);
 
 /**
- * The static dipole polarizability at the converged SCF this
- * context already holds: CPHF (trc_cphf%trc_scf_polarizability)
- * for RHF or UHF, Hartree-Fock only; CPKS
- * (trc_cpks%trc_scf_polarizability_rks) when a functional is set --
- * restricted only, trc_cpks has no unrestricted entry. Builds its
- * own pair list and ERI engine at the context's own screening
- * threshold, and (for CPKS) its own XC grid from `cx%res%grid_r`/
- * `grid_w` -- the SAME quadrature `trc_run_scf` converged the
- * density with, since a CPKS response built on a different grid is
- * not a derivative of the energy that converged. All three are
- * released before returning; `cx%la` is reused, as `trc_run_gradient`
- * reuses it.
+ * Static dipole polarizability at the converged SCF: CPHF for RHF or UHF (Hartree-Fock only),
+ * or CPKS for a restricted functional. CPKS uses the SCF's own grid, since a response on a
+ * different grid is not the derivative of the converged energy. Builds its own pair list and
+ * ERI engine at the context's screening threshold.
  *
- * REFUSED, as `trc_run_gradient` is and for the same reasons: a
- * correlated (RI-MP2 or double-hybrid) reference, `--df`, PCM, or a
- * multi-rank context. An unrestricted functional reference is
- * refused here too (`trc_cpks` has nothing else to call). A
- * meta-GGA or double-hybrid functional cannot reach this point at
- * all -- `trc_set_method` already refused it.
+ * Refused, as for trc_run_gradient: RI-MP2 or double-hybrid references, --df, PCM, several
+ * ranks, and unrestricted functionals (trc_cpks has no unrestricted entry).
  */
 int trc_run_polarizability(trc_handle_t handle);
 
@@ -1364,28 +997,19 @@ int trc_set_tddft_density_screen(trc_handle_t handle, int on);
 int trc_check_tddft(trc_handle_t handle, int gradient);
 
 /**
- * The excitation energies, oscillator strengths and (RPA) de-excitation
- * weights of the lowest trc_set_tddft roots at the converged
- * closed-shell SCF this context holds, TDA or full RPA, Hartree-Fock or
- * a LDA/GGA/global-hybrid functional (trc_tddft_run.F90's header has the
- * method). Builds its own pair list and ERI engine at the context's
- * screening threshold and, for Kohn-Sham, reuses the SCF's grid when the
- * context kept it. Results: trc_tddft_nroots, trc_tddft_energies,
- * trc_tddft_character, trc_tddft_energy. (ABI 1.35: a spherical orbital
- * basis was refused before. ABI 1.36: a --df reference was refused before; it
- * is now solved over the fit the SCF converged with, and the pair
- * list is the transition dipoles' alone.)
+ * Excitation energies, oscillator strengths and (RPA) de-excitation weights of the lowest
+ * trc_set_tddft roots, at the converged closed-shell SCF. TDA or full RPA, for HF or an
+ * LDA/GGA/global-hybrid functional (see trc_tddft_run.F90). Builds its own pair list and ERI
+ * engine at the context's screening threshold, and reuses the SCF's grid for Kohn-Sham when
+ * kept. Results are read by trc_tddft_nroots, trc_tddft_energies, trc_tddft_character and
+ * trc_tddft_energy. --df references are solved over the fit the SCF converged with (ABI 1.36).
  *
- * After it, trc_run_gradient is the gradient of the TARGET root's total
- * energy (trc_set_tddft), grid response included unless it was turned
- * off; a later trc_run_scf drops the result and the gradient is the
- * SCF's again. trc_run_hessian refuses.
+ * Afterwards trc_run_gradient gives the gradient of the target root (grid response included
+ * unless turned off). A later trc_run_scf drops the result. trc_run_hessian refuses.
  *
- * Refused with TRC_ERR_STATE (no converged SCF, or a --df fit dropped
- * since the SCF) or TRC_ERR_UNSUPPORTED (trc_check_tddft's list, and
- * a non-aufbau reference, RI-MP2/RI-CCSD results held, more than one
- * rank, symmetry that is not lenient);
- * TRC_ERR_NOCONV when the Davidson iteration does not converge.
+ * Refused: TRC_ERR_STATE with no converged SCF or a dropped --df fit; TRC_ERR_UNSUPPORTED
+ * for the trc_check_tddft list, a non-aufbau reference, held RI-MP2 or RI-CCSD results,
+ * several ranks, or non-lenient symmetry. TRC_ERR_NOCONV if the Davidson iteration fails.
  */
 int trc_run_tddft(trc_handle_t handle);
 
@@ -1463,88 +1087,25 @@ int trc_tddft_energy(trc_handle_t handle, double* energy);
 int trc_run_rimp2(trc_handle_t handle);
 
 /**
- * RI-CCSD, and (T) when trc_set_rccsd asked for it, on the converged
- * Hartree-Fock reference in the context, with the auxiliary basis
- * trc_set_aux_json set. A restricted (RHF) reference runs the
- * closed-shell solver, whose equations are those of the DF-CCSD and (T)
- * of PySCF's rccsd/ccsd_t. An unrestricted (UHF) one, open-shell or a
- * closed shell forced unrestricted (trc_set_unrestricted), runs the
- * open-shell solver (PySCF's uccsd/uccsd_t, canonical UHF orbitals), on
- * one rank; trc_rccsd_spin_energies and trc_rccsd_spin_dimensions give its
- * spin parts and spaces (ABI 1.40: refused before).
+ * Fills in the RI-CCSD(T) run on the converged HF reference: the closed-shell solver for
+ * RHF (PySCF's rccsd/ccsd_t), or the open-shell solver for UHF (PySCF's uccsd/uccsd_t, on one
+ * rank). Refused with TRC_ERR_STATE (no converged SCF or no aux basis) or TRC_ERR_UNSUPPORTED
+ * (reason in trc_message: Kohn-Sham, ECP, non-aufbau, a (T) routine over several ranks, or a
+ * basis above the build's ceilings, plus UHF-specific limits). Each refusal is checked before
+ * any work.
  *
- * Refused, with TRC_ERR_STATE: no SCF has run, it did not converge, or
- * no auxiliary basis was set. Refused, with TRC_ERR_UNSUPPORTED, each
- * with its reason in trc_message: a Kohn-Sham reference, an effective core potential, linearly
- * dependent functions dropped (the message names trc_set_lindep), a
- * non-aufbau reference (an occupation kept by mom or reached by gdm, as
- * for trc_run_rimp2), the (T) routine over several ranks (above), a basis
- * above this build's density-fitting ceilings (TERCO_DF_LMAX,
- * TERCO_DF_LMAX_AUX). A frozen core that leaves no
- * occupied orbital is TRC_ERR_BADARG. A continuum solvent is not
- * refused, as for RI-MP2: the correlation is computed on the orbitals of
- * the solvated SCF without a solvent response of its own. For an
- * unrestricted reference also TRC_ERR_UNSUPPORTED: more than one rank,
- * the closed-shell ladder forms (trc_set_rccsd_algorithm ladder 1 or 2),
- * the closed-shell (T) routines (triples_routine 2 or 3, with (T)), a
- * spin with no occupied orbital at all while the other has two or more
- * (triplet H2; the integrals' message, passed on), and the open-shell
- * solver's own refusals (device memory, with the sizes); and
- * TRC_ERR_BADARG for a frozen core larger than either spin's occupied
- * count or one that leaves a spin without an active occupied orbital
- * while the other keeps two or more. Fewer than two correlated electrons
- * in all (the H atom; Li or Na with its core frozen) is not refused: the
- * run succeeds at once with every correlation energy exactly 0 (MP2,
- * CCSD and (T)), converged with 0 iterations, and says so in the log.
+ * RI-MP2 and RI-CCSD share trc_energy, and the later run wins. TRC_ERR_NOCONV if the iteration
+ * fails: trc_rccsd_energy then holds the last energies with converged = 0. If CCSD converges
+ * but (T) fails, the status is the (T) one and the converged CCSD stays readable.
  *
- * RI-MP2 and RI-CCSD share trc_energy, and the later run wins: a
- * successful trc_run_rccsd drops a stored RI-MP2 result, and
- * trc_run_rimp2 drops a stored RI-CCSD one. A refused run leaves the
- * other method's result alone; it drops its own method's earlier one
- * (as trc_run_rimp2 does), the result being that of the call just made.
+ * Device memory is about 14.8 o^2 v^2 + (o^2 + o v + v^2) naux + 2 diis (o v + o^2 v^2) doubles
+ * plus about 1.2 GB of scratch, with o occupied, v virtual, naux and diis as in the code. The
+ * 14.8 is an old fit, so treat it as approximate. (T) needs a routine-dependent working set
+ * (docs/sphinx/cli.md).
  *
- * TRC_ERR_NOCONV when the iteration does not converge; the last
- * energies are then in trc_rccsd_energy (converged = 0), (T) is not run
- * and trc_energy is the SCF energy. When the CCSD converged but (T)
- * failed (for example for device memory), the return is the (T) status
- * (TRC_ERR_UNSUPPORTED) with its message; trc_rccsd_energy still gives
- * the converged CCSD with has_triples = 0, and trc_energy is the CCSD
- * total. Device memory, with o active occupied orbitals, v virtual
- * orbitals, naux auxiliary functions and diis the DIIS size: the
- * iterations hold 14.8 o^2 v^2 + (o^2 + o v + v^2) naux + 2 diis (o v +
- * o^2 v^2) doubles plus about 1.2 GB of ladder scratch (the coefficient
- * 14.8 was fitted before the dense (ia|bc) block of o v^3 doubles was
- * removed and has not been re-derived since, so it may be off by an
- * unknown amount). (T) adds, by routine: the ijk one (the default in a
- * device build and over ranks) 2 o^2 v^2 + 2 o^3 v doubles, its tile of
- * trc_set_rccsd_algorithm (2 GiB by default) and a cache of integral
- * slices sized from the free device memory (16 GiB on a host); the
- * tiled one 2 o^2 v^2 + o^3 v doubles, its tile (1 GiB by default) and
- * a dense (ia|bc) copy of o v^3 doubles built on entry. docs/sphinx/cli.md has the details
- * worked out. Over ranks (trc_set_comm, one rank per device, every rank
- * calls this together): the integrals are built on every rank, the CCSD
- * iterations run on the first and its result and amplitudes reach the
- * others, and the (T) is shared (only the occupied-driven device routine
- * does so, and triples_routine 0 picks it over several ranks; 1 or 2 is
- * TRC_ERR_UNSUPPORTED there). Every rank returns the same status and
- * energies. After a converged closed-shell run trc_run_gradient is the
- * RI-CCSD gradient, or the RI-CCSD(T) one with (T) (its own header: only for the
- * references it takes), and trc_run_hessian and trc_run_polarizability
- * refuse; after an open-shell run all three refuse. When the gradient
- * can follow, the converged amplitudes (o v + o^2 v^2 doubles) stay in
- * host memory until the result is dropped. The device memory of the
- * open-shell solver and of its (T) is set out in trc_uccsd_driver's and
- * trc_uccsd_triples_dev's headers.
- *
- * On a handle with trc_set_df the call releases the SCF's density fit
- * before the solve, converged or not (the solver fits its own integrals
- * and the amplitudes need that device memory: 16 GB at (H2O)6
- * aug-cc-pVQZ). Until trc_run_scf runs again, which fits anew,
- * trc_run_tddft returns TRC_ERR_STATE, and trc_run_rimp2 fits its own
- * integrals where it would have reused the SCF's (the same energy). The
- * RI-CCSD gradient does not use the fit; where no RI-CCSD result is held
- * (the run did not converge), a trc_run_gradient that needs the fit
- * returns TRC_ERR_STATE until then.
+ * After a converged run, trc_run_gradient gives the RI-CCSD (or RI-CCSD(T)) gradient, and
+ * trc_run_hessian and trc_run_polarizability refuse. With trc_set_df the density fit is
+ * released before the solve, because the solver needs that device memory.
  */
 int trc_run_rccsd(trc_handle_t handle);
 
@@ -1673,48 +1234,21 @@ int trc_select_device(int rank, int* dev);
 int trc_select_device_env(int* dev);
 
 /**
- * One of trc_constants' own CODATA 2018 values, by the TRC_CONST_*
- * selector above, so a host that keeps its own copy of these (a
- * GAMESS-input front end converting Angstrom to Bohr, say) can read
- * terco's instead of carrying a second literal that can drift from
- * this library's. Process-wide; no handle; TRC_ERR_BADARG and
- * `value` left at 0 for an `id` this build does not know (an older
- * caller asking for a selector a newer header added, or a typo).
- *
- *   TRC_CONST_BOHR_TO_ANGSTROM    Bohr radius, Angstrom
- *   TRC_CONST_HARTREE_TO_EV       Hartree energy, eV
- *   TRC_CONST_HARTREE_TO_KCALMOL  Hartree energy, kcal/mol (the
- *                                 thermochemical calorie)
- *   TRC_CONST_AMU_TO_ME           atomic mass unit, electron masses
- *   TRC_CONST_KB_SI               Boltzmann constant, J/K
- *   TRC_CONST_NA_SI               Avogadro constant, mol^-1
+ * Returns one of trc_constants' CODATA 2018 values, selected by TRC_CONST_*. Hosts can use it
+ * instead of carrying a second copy. Process-wide, no handle. An unknown `id` gives
+ * TRC_ERR_BADARG with `value` 0. The selectors are BOHR_TO_ANGSTROM, HARTREE_TO_EV,
+ * HARTREE_TO_KCALMOL (thermochemical kcal), AMU_TO_ME, KB_SI and NA_SI.
  */
 int trc_physical_constant(int id, double* value);
 
 /**
- * Look up a functional by name (case-insensitive, trc_xc_functional's
- * own table) without a context: `flags` is a bitmask --
- *
- *   1  known      -- runnable today (trc_set_method would accept it)
- *   2  hybrid     -- exx or exx_lr nonzero (some exact exchange)
- *   4  range-separated -- omega nonzero
- *   8  VV10       -- nlc_b nonzero (nonlocal correlation)
- *   16 meta-GGA   -- depends on the kinetic-energy density tau; runs
- *      (bit 1) unless it also needs the density Laplacian (r2SCAN-L),
- *      which terco does not evaluate (bit 64)
- *   32 double hybrid -- xc_is_double_hybrid (pt2_cos or pt2_css nonzero)
- *   64 listed but not runnable -- trc_xc_functional_t%missing is set;
- *      bit 1 is then NOT set, and `exx`/`c_os`/`c_ss`/the other bits
- *      reflect only whatever the table's own entry set before
- *      giving up (most "missing" entries set nothing at all, so
- *      every other bit and output reads zero -- that is the table's
- *      gap, not this entry's)
- *
- * `exx` is the fraction of ordinary (full-range) exact exchange;
- * `c_os`/`c_ss` are the opposite-/same-spin RI-MP2 weights a double
- * hybrid adds on top (both 0 for anything that is not one). An
- * unknown name returns a non-OK status with flags = 0 and every
- * output zeroed, rather than TRC_OK with nothing found.
+ * Looks up a functional by name (case-insensitive) without a context. `flags` is a bitmask:
+ * 1 known and runnable, 2 hybrid (exx or exx_lr nonzero), 4 range-separated (omega nonzero),
+ * 8 VV10 (nlc_b nonzero), 16 meta-GGA (tau; bit 1 is set unless it also needs the Laplacian,
+ * bit 64), 32 double hybrid, 64 listed but not runnable. For bit 64 the other outputs reflect
+ * only what the table set before giving up, so they may read zero. `exx` is the full-range
+ * exact-exchange fraction, and `c_os`/`c_ss` are the RI-MP2 weights a double hybrid adds (both
+ * 0 otherwise). An unknown name returns a non-OK status with flags = 0 and zeroed outputs.
  */
 int trc_functional_info(const char* name, int* flags, double* exx, double* c_os, double* c_ss);
 
@@ -1928,55 +1462,21 @@ int trc_spin_square(trc_handle_t handle, double* s2, double* multiplicity);
 int trc_chelpg_charges(trc_handle_t handle, double* charges);
 
 /**
- * Hirshfeld-condensed Fukui indices by finite difference in the
- * electron count, ported from metalquicha's mqc_czt_fukui
- * (fukui_indices/fukui_from_states, "hirshfeld" scheme only): three
- * SCFs on THIS handle -- the converged neutral already here, plus
- * N+1 and N-1, both doublets --
+ * Hirshfeld-condensed Fukui indices by finite difference in the electron count (the
+ * "hirshfeld" scheme of metalquicha's mqc_czt_fukui). Three SCFs run on this handle, the
+ * neutral plus N+1 and N-1 (both doublets), with f_A+ = q_A(N) - q_A(N+1) and
+ * f_A- = q_A(N-1) - q_A(N). All three use the same partition, basis and --df fit.
  *
- *   f_A+ = q_A(N) - q_A(N+1)      f_A- = q_A(N-1) - q_A(N)
+ * Only for a closed-shell neutral (multiplicity 1, two or more electrons), as in mqc.
+ * Each ion runs unseeded from the handle's guess kind, with SAD becoming SADQ. A stored
+ * density belongs to the neutral, so the ions fall back to TRC_GUESS_GWH.
  *
- * condensed by trc_hirshfeld_populations, the SAME partition for all
- * three states (mqc_czt_fukui.f90's own header: "the three
- * calculations share one czt_molecule_t, so they see the same
- * geometry and the same basis functions by construction" -- here,
- * the same context_box, and trc_set_charge keeps the SAME basis and
- * --df fit across all three, its own header).
+ * The charge and multiplicity are restored afterwards, and the neutral SCF is re-run so
+ * cx%res matches them again, on success or failure.
  *
- * ONLY for a closed-shell neutral (multiplicity 1, at least two
- * electrons): mqc's own fukui_indices refuses anything else,
- * verbatim -- a radical's ions are not both doublets, and guessing
- * what they should be is a caller decision this entry point does
- * not make.
- *
- * Each ion runs UNSEEDED, from the handle's own guess kind (so
- * `--guess minao` reaches the ions: a SAD guess stalls an NA-040-type
- * nitrosamine anion that minao converges), except that SAD becomes
- * SADQ, the charged-atom guess the CLI picks for any ion, and a guess
- * that is a stored density (TRC_GUESS_GIVEN, TRC_GUESS_PROJECTED)
- * belongs to the neutral, so the ions fall back to TRC_GUESS_GWH,
- * mqc's own default when no neutral orbitals are offered. A caller wanting the
- * neutral's orbitals to seed the ions instead (mqc's "neutral"
- * mode) drives the three states by hand: trc_set_charge,
- * trc_set_guess(TRC_GUESS_GIVEN, ...) and trc_run_scf, exactly what
- * this function does internally but with its own density.
- *
- * Leaves the handle's charge and multiplicity as it found them:
- * restored after the two ion SCFs, and the neutral SCF is RE-RUN
- * (warm-started from its own converged density) before this
- * returns, success or failure -- trc_run_hessian's own restore
- * pattern (same file, below), because cx%res has to match
- * cx%charge/cx%multiplicity again, not merely the two scalar
- * fields.
- *
- * TRC_ERR_STATE: no converged SCF yet. TRC_ERR_BADARG: multiplicity
- * is not 1, fewer than two electrons, an element outside
- * Hirshfeld's H-Kr recipe, or the condensed indices failing their
- * one-electron sum rule. TRC_ERR_NOCONV: an ion did not converge.
- * With more than one rank (trc_set_comm) every rank must make this
- * call, as for trc_run_scf: the three SCFs are collective, and the
- * Hirshfeld analysis is replicated (every rank holds the same density
- * and returns the same indices).
+ * TRC_ERR_STATE: no converged SCF. TRC_ERR_BADARG: multiplicity not 1, fewer than two
+ * electrons, an element outside Hirshfeld's H-Kr recipe, or a failed sum rule.
+ * TRC_ERR_NOCONV: an ion did not converge. With several ranks every rank must call.
  */
 int trc_fukui_hirshfeld(trc_handle_t handle, double* f_plus, double* f_minus, double* f_zero, double* q_n, double* q_np1, double* q_nm1);
 
@@ -1995,26 +1495,16 @@ int trc_mo_energies(trc_handle_t handle, double* eps);
 int trc_rimp2_energy(trc_handle_t handle, double* e_os, double* e_ss);
 
 /**
- * Point-group symmetry for the SCF (ABI 1.23). Off by default: a fresh
- * context's request is "off" ("default" is a name for it), so nothing
- * changes until a caller asks. "on" (or "auto") asks for the largest
- * Abelian group of the molecule, D2h or a subgroup (symmetric and
- * spherical tops and linear molecules use their largest Abelian
- * subgroup), reports in the caller's input frame and runs in C1, with
- * one log line, where the symmetric SCF is not supported. A group name
- * is strict, and must be the detected group
- * or a subgroup of it (else trc_run_scf refuses). `tol` is the geometry
- * tolerance in Bohr, or 0 for the default (1e-5). With a group other
- * than C1, trc_run_scf moves the molecule to the symmetrised, oriented
- * standard frame and runs the SCF, and any gradient, there; trc_geometry,
- * trc_gradient, trc_mo_coefficients, trc_density and the borrowed
- * handles report that frame for a named group and the input frame for
- * "on"/"auto" (trc_set_symmetry_report_frame overrides).
- * A named group is refused at the run, not here, for: density
- * fitting, PCM, fractional occupations, SOSCF, more than one rank, a
- * given or projected guess, RI-MP2, CPHF/CPKS, the Hessian, Fukui
- * indices and restarts; an on/auto request falls back to C1 there.
- * A request longer than 32 characters is refused.
+ * Abelian point-group symmetry for the SCF (ABI 1.23). Off by default. "on" or "auto" uses
+ * the largest Abelian group of the molecule (D2h or a subgroup), reports in the caller's
+ * input frame, and runs in C1 where the symmetric SCF does not apply. A group name is strict:
+ * it must be the detected group or a subgroup. `tol` is the geometry tolerance in Bohr (0
+ * means 1e-5). For a named group other than C1, the SCF and gradient run in the symmetrised
+ * standard frame, and the report functions use that frame (trc_set_symmetry_report_frame
+ * overrides). A named group is refused at the run for density fitting, PCM, fractional
+ * occupations, SOSCF, several ranks, given or projected guesses, RI-MP2, CPHF/CPKS, the
+ * Hessian, Fukui indices and restarts. An on/auto request falls back to C1 there instead.
+ * Requests longer than 32 characters are refused.
  */
 int trc_set_symmetry(trc_handle_t handle, const char* group, double tol);
 
@@ -2145,24 +1635,13 @@ int trc_message(trc_handle_t handle, char* buf, int buflen);
 int trc_timing_count(trc_handle_t handle, int* n);
 
 /**
- * The stage times of the context's last run, one named value per call,
- * in the order the stages ran: `index` counts from 0 up to
- * trc_timing_count - 1, `name` receives a NUL-terminated dotted name
- * ("scf.fock_first", "rimp2.step.cholesky", ...) in `name_len` chars,
- * `value` the seconds, or a count when the last name component starts
- * with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices;
- * a shorter one that cannot hold the name and its NUL is refused with
- * TRC_ERR_BADARG (trc_message says the length needed), never cut.
- * An index outside 0 .. n-1 is TRC_ERR_BADARG too. Only stages the run
- * had are listed: "scf.*" after trc_run_scf, "dft.*" with a functional,
- * "dfjk.*" with density fitting, "pcm.*" with a continuum, "rimp2.*"
- * once the RI-MP2 energy step of the latest trc_run_rimp2 has run (not
- * when a gradient took the pair energies from its amplitudes).
- * TRC_ERR_STATE before any SCF. The times are the library's own timers
- * (the ones the verbose tables print): each Fock, XC and step-table
- * timer stops after a synchronous device call or an explicit device
- * wait. A new method adds names under its own prefix; no existing name
- * changes.
+ * The stage times of the last run, one named value per call, in run order. `index` runs from
+ * 0 to trc_timing_count - 1. `name` gets a NUL-terminated dotted name ("scf.fock_first",
+ * "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
+ * with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
+ * with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
+ * stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+ * any SCF. Timers stop after a synchronous device call or an explicit device wait.
  */
 int trc_timing(trc_handle_t handle, int index, char* name, int name_len, double* value);
 

@@ -1,26 +1,16 @@
 !!
 !! Dense linear algebra on matrices that live on the device.
 !!
-!! The SCF keeps its nao x nao matrices resident across iterations, and a
-!! Fock build on the device is worth much less if the diagonalisation drags
-!! them back every step: metalquicha measured 0.33 s of Fock against 0.92 s
-!! of host LAPACK plus copies at 832 functions, and the ratio only worsens
-!! with size since the eigenproblem is cubic. So the eigenproblem, the
-!! products and the dot products are cuSOLVER and cuBLAS here, reached from
-!! OpenACC through `host_data use_device` on arrays the caller has already
-!! put on the device.
+!! The SCF keeps its nao x nao matrices resident across iterations. Diagonalising on the host
+!! would copy them back each step: metalquicha measured 0.33 s of Fock against 0.92 s of host
+!! LAPACK plus copies at 832 functions, and the gap grows with size. So the eigenproblem, the
+!! products and the dot products go to cuSOLVER and cuBLAS, reached from OpenACC through
+!! `host_data use_device` on arrays the caller has already put on the device.
 !!
-!! Under a host build the same calls go to pic-blas on the same arrays,
-!! which are then simply host arrays, and the directives are comments. One
-!! source, two builds, the same numbers to rounding -- which is how every
-!! terco driver is arranged, and the reason a CI runner without a GPU can
-!! still validate the SCF. pic-blas rather than raw BLAS because its
-!! wrappers carry explicit interfaces: nothing in terco is called through
-!! an implicit one.
-!!
-!! Every array argument must be present on the device in the OpenACC build.
-!! A host array passed here under -acc is a segfault, not a wrong number,
-!! and that is by design: it cannot pass silently.
+!! A host build sends the same calls to pic-blas on ordinary host arrays, and the directives are
+!! comments. One source, two builds, the same numbers to rounding. Every array argument must be
+!! present on the device in the OpenACC build. A host array passed under -acc is a segfault, not
+!! a wrong number, so it cannot pass silently.
 !!
 module trc_linalg
    use, intrinsic :: iso_c_binding, only: c_int, c_size_t
@@ -115,25 +105,12 @@ module trc_linalg
       procedure :: init => linalg_init
       procedure :: reserve => linalg_reserve
       procedure :: release => linalg_release
-      ! gemm and dot CANNOT be made into true `generic ::` bindings: every
-      ! existing call site that offsets into a larger array -- a scalar
-      ! element standing for "the sub-matrix starting here"
-      ! (trc_rimp2_driver's tens(1,1,q)), or a higher-rank section fed to
-      ! dot's flat x(*) (estore(:,:,:,i), everywhere in the ADIIS code) --
-      ! relies on sequence association, and Fortran resolves a GENERIC
-      ! reference by exact type/kind/rank agreement only: sequence
-      ! association is a property of a resolved reference to one specific
-      ! procedure, not of overload resolution, so gfortran (and, by the
-      ! same standard rule, nvfortran) rejects the call outright before it
-      ! ever reaches the raw specific. Confirmed with a minimal reproducer
-      ! (`call gemm('T', big(1,1,2), 3)` inside a two-specific generic
-      ! fails to resolve even though only one candidate has the right
-      ! first-argument type). So the raw forms keep their own plain names,
-      ! and the shape-inferred forms get their OWN names alongside them --
-      ! every existing `lp%gemm("N", ...)` / `lp%dot(n, x, y)` call is
-      ! completely unaffected. The batched form keeps flat `a(*)` dummies
-      ! for the same reason, and takes its shape from a trc_gemm_batch_t
-      ! instead of seventeen positional arguments.
+      ! gemm and dot cannot be `generic ::` bindings. Call sites offset into larger arrays (a scalar
+      ! element standing for a sub-matrix, or a higher-rank section fed to dot's flat x(*)), and
+      ! that relies on sequence association. Generic resolution is by exact type, kind and rank,
+      ! so gfortran and nvfortran reject such calls before they reach the specific. The raw forms
+      ! keep their names, and the shape-inferred forms get their own. The batched form keeps flat
+      ! `a(*)` dummies for the same reason and takes its shape from a trc_gemm_batch_t.
       procedure :: gemm => linalg_gemm_raw
       procedure :: gemm_mat => linalg_gemm_matrix
       procedure :: gemm_batched => linalg_gemm_batched
@@ -218,21 +195,13 @@ contains
 #endif
 
    subroutine linalg_init(this, n)
-    !! Handles, and the library streams set to the OpenACC synchronous queue
-    !! so a kernel that wrote a matrix has finished before cuBLAS reads it.
-    !! `n` is the largest eigenproblem the caller will solve.
+    !! Creates the handles and sets the library streams to the OpenACC synchronous queue, so a
+    !! kernel that wrote a matrix has finished before cuBLAS reads it. `n` is the largest
+    !! eigenproblem the caller will solve. Handles are created once: a second init keeps them, so
+    !! one object can serve a whole calculation.
     !!
-    !! CREATED ONCE. A second init on a ready object keeps its handles, so one
-    !! object can be made at the start of a calculation and carried through
-    !! all of it -- the SAD atoms, the SCF, the XC quadrature, RI-MP2 --
-    !! instead of each of them creating and destroying cuBLAS and cuSOLVER.
-    !!
-    !! The eigensolver's workspace is NOT made here: `syev` grows `dwork` to
-    !! what its own n needs, when it first needs it. Made here at the
-    !! context's full n, before the SAD atoms, it sat in the OpenACC
-    !! runtime's cache once the SCF's `reserve` replaced it with the larger
-    !! buffer it shares with the Fock build: 4 nao^2 of device memory held
-    !! for nothing.
+    !! The eigensolver workspace is not allocated here. `syev` grows `dwork` to its own n on first
+    !! use. Allocating it at the full n early left 4 nao^2 of device memory idle.
       class(trc_linalg_t), intent(inout) :: this
       integer, intent(in) :: n
 #ifdef TRC_DEVICE
@@ -438,18 +407,11 @@ contains
 
    subroutine linalg_sym_from_upper(this, n, s, lds, c, ldc)
       !!
-      !! C = S + S^T, n x n, at the device's bandwidth (the same cuBLAS geam
-      !! as `transpose`, alpha = beta = 1 instead of beta = 0): the unpack a
-      !! packed-triangular object (trc_scf_df.F90's K block) needs, once the
-      !! packed run for each column has already been copied into S's UPPER
-      !! triangle (diagonal included, lower zeroed) by a plain, both-sides-
-      !! contiguous copy -- see that caller's own comment for why the packed
-      !! layout makes that copy trivial where the old (mu, nu) gather was not.
-      !! The caller is responsible for S's diagonal: this geam reads it from
-      !! BOTH operands (S and S^T agree there), so a non-zero diagonal comes
-      !! out doubled -- zero it in S first and add it back after, or halve
-      !! C's diagonal afterward; either is the caller's O(n) problem, not
-      !! this routine's.
+      !! C = S + S^T at device bandwidth (cuBLAS geam, alpha = beta = 1). This unpacks a
+      !! packed-triangular object (the K block in trc_scf_df.F90) after the caller has copied each
+      !! packed column into S's upper triangle. The caller must handle S's diagonal: geam reads it
+      !! from both operands, so a nonzero diagonal comes out doubled. Zero it in S first and add it
+      !! back afterwards, or halve C's diagonal.
       !!
       class(trc_linalg_t), intent(in) :: this
       integer, intent(in) :: n, lds, ldc
@@ -530,23 +492,19 @@ contains
    end function trc_gemm_batch
 
    subroutine linalg_gemm_batched(this, g, a, b, c, alpha, beta)
-    !! `g%count` GEMMs of one shape, C_i = alpha op(A_i) op(B_i) + beta C_i,
-    !! with A_i at a(1 + (i-1) g%sa), likewise B and C; alpha and beta
-    !! default to 1 and 0 as in gemm_mat. cublasDgemmStridedBatched on
-    !! the device, a loop of the raw gemm on the host.
+    !! `g%count` GEMMs of one shape, C_i = alpha op(A_i) op(B_i) + beta C_i, with A_i at
+    !! a(1 + (i-1) g%sa), likewise B and C. alpha and beta default to 1 and 0 as in gemm_mat.
+    !! Device: cublasDgemmStridedBatched. Host: a loop of the raw gemm.
     !!
-    !! The transposes live in `g`, not in this call, because they decide
-    !! the default leading dimensions and strides trc_gemm_batch computed:
-    !! a transpose given here could disagree with the layout `g` was built
-    !! for, and that is a wrong number, not an error. alpha and beta stay
-    !! here because they change from call to call on one shape (the
-    !! meta-GGA V accumulates with beta = 1 on the descriptor the plain
-    !! V uses with beta = 0).
+    !! The transposes live in `g`, because they fix the leading dimensions and strides that
+    !! trc_gemm_batch computed. A transpose given here could disagree with that layout, which
+    !! gives a wrong number, not an error. alpha and beta stay here because they change between
+    !! calls on one shape (the meta-GGA V uses beta = 1 on the descriptor the plain V uses with
+    !! beta = 0).
     !!
-    !! The flat dummies are what lets a caller hand in the start of a tile
-    !! inside a larger array, `chi(c_off(ib) + 1)`, by sequence
-    !! association; under `host_data use_device` that is the device
-    !! address of that element, exactly what cuBLAS needs.
+    !! The flat dummies let a caller pass the start of a tile inside a larger array,
+    !! `chi(c_off(ib) + 1)`, by sequence association. Under `host_data use_device` that is the
+    !! device address of that element, which is what cuBLAS needs.
       class(trc_linalg_t), intent(in) :: this
       type(trc_gemm_batch_t), intent(in) :: g
       real(dp), intent(in) :: a(*), b(*)
@@ -828,19 +786,13 @@ contains
    end subroutine linalg_trsm
 
    subroutine linalg_syev_raw(this, n, a, lda, w, info)
-      !! Symmetric eigenproblem: A is overwritten with its eigenvectors, W gets
-      !! the eigenvalues ascending. Upper triangle is read.
+      !! Symmetric eigenproblem: A is overwritten with its eigenvectors, W gets the eigenvalues
+      !! ascending. The upper triangle is read.
       !!
-      !! `info` is optional so this stays source-compatible with every existing
-      !! caller that never checks it (trc_scf_df.F90's own call among them):
-      !! absent, a diagonalisation failure is still `error stop` (unchanged
-      !! behaviour). Present, the caller gets LAPACK's/cuSOLVER's own info/
-      !! devinfo code back instead of a crash -- the SCF's own two callers
-      !! (trc_scf_context.F90%sym_orthog, trc_scf_driver.F90%orbitals_and_
-      !! density) use this to report a clean `error_t`/non-convergence instead:
-      !! a malformed input matrix (a density read past the end of an
-      !! undersized buffer is one real cause) must not take the whole process
-      !! down with it.
+      !! `info` is optional, so existing callers that never check it still compile. If absent, a
+      !! failure is `error stop`, as before. If present, the caller gets the LAPACK or cuSOLVER
+      !! info code back. The SCF callers use this to return an `error_t` instead of crashing, for
+      !! example when a density read past an undersized buffer gives a malformed matrix.
       class(trc_linalg_t), intent(inout) :: this
       integer, intent(in) :: n, lda
       real(dp), intent(inout) :: a(lda, *)
@@ -926,25 +878,17 @@ contains
 
    subroutine linalg_gemm_matrix(this, a, b, c, transa, transb, alpha, beta)
       !!
-      !! Shape-inferred matrix product: C = alpha op(A) op(B) + beta C, where
-      !! transa/transb ("N" by default) say whether A/B enter transposed and
-      !! alpha/beta (1 and 0 by default) match BLAS's. m, n and k are read off
-      !! the shapes of A and B after the requested transpose, not taken from
-      !! the caller, so a conformant call needs nothing beyond the matrices
-      !! themselves; a shape mismatch is an `error stop`, not a wrong number
-      !! silently read past the end of an array.
+      !! Shape-inferred matrix product: C = alpha op(A) op(B) + beta C. transa and transb ("N" by
+      !! default) say whether A and B are transposed. alpha and beta default to 1 and 0. m, n and k
+      !! come from the shapes of A and B after the transpose, so a shape mismatch is an `error stop`
+      !! and not a silent read past the end of an array.
       !!
-      !! A, B and C must be `contiguous`. A non-contiguous actual argument
-      !! (a strided section, or a section that is not a leading run of whole
-      !! columns) makes the compiler materialise a HOST temporary for the
-      !! dummy, and the `host_data use_device` below then hands cuBLAS a host
-      !! address -- a segfault, not a wrong answer. Pass whole matrices, or a
-      !! contiguous section such as `fock(:,:,s)` or `estore(:,:,:,k)`.
+      !! A, B and C must be `contiguous`. A non-contiguous actual argument makes the compiler copy
+      !! it to a host temporary, and `host_data use_device` then hands cuBLAS a host address (a
+      !! segfault). Pass whole matrices or contiguous sections such as `fock(:,:,s)`.
       !!
-      !! Reaches the exact same library entry point as the raw gemm --
-      !! pic_gemm on the host, cublasDgemm_v2 on the device -- with the shapes
-      !! computed here, so the result is bitwise identical to the equivalent
-      !! raw call.
+      !! This reaches the same entry point as the raw gemm (pic_gemm on the host, cublasDgemm_v2
+      !! on the device), so the result is bitwise identical to the equivalent raw call.
       !!
       class(trc_linalg_t), intent(in) :: this
       real(dp), intent(in), contiguous :: a(:, :), b(:, :)
@@ -1017,16 +961,10 @@ contains
 
    subroutine linalg_syev_matrix(this, a, w, info)
       !!
-      !! Symmetric eigenproblem, shape-inferred: A is square and `contiguous`,
-      !! n = size(a,1). A is overwritten with its eigenvectors, W gets the
-      !! eigenvalues ascending, exactly as the raw syev leaves them -- this
-      !! only reads n and lda off A's shape before calling it, so the result
-      !! is bitwise identical to the equivalent raw call.
-      !!
-      !! A non-contiguous actual argument would force a HOST temporary and
-      !! then hand the GPU a host address under `host_data use_device` inside
-      !! the raw call -- a segfault. Pass a whole matrix or a contiguous
-      !! section.
+      !! Symmetric eigenproblem, shape-inferred: A is square and `contiguous`, n = size(a,1). A is
+      !! overwritten with its eigenvectors and W gets the ascending eigenvalues, as the raw syev
+      !! leaves them. Same result as the raw call. A non-contiguous argument would segfault for the
+      !! reason given in the product routine above.
       !!
       class(trc_linalg_t), intent(inout) :: this
       real(dp), intent(inout), contiguous :: a(:, :)
@@ -1064,31 +1002,17 @@ contains
 
    subroutine trc_release_local_mem_reservation()
       !!
-      !! The CUDA driver's per-thread "local" stack, reserved across the WHOLE
-      !! device (every resident thread the GPU could ever run concurrently, not
-      !! what the kernel that triggered it actually launched) the first time any
-      !! kernel with a frame bigger than the current limit runs -- and never
-      !! given back on its own. Measured here: `trc_pc_k2222_pcs2222` (the
-      !! (dd|dd) four-centre class) has the largest stack frame in this whole
-      !! library, 59568 bytes (`cuobjdump -res-usage`); on a V100 (80 SMs x 2048
-      !! threads/SM = 163840 resident threads) that reservation is
-      !! 163840*59568 = 9.09 GiB, matching the ~8.9 GiB this branch measured for
-      !! the SAD guess's first non-DF Fock build (SAD always needs this class --
-      !! cc-pVDZ oxygen's own d shell against itself -- regardless of `--df`).
-      !! Nothing after the guess launches that four-centre path under `--df`
-      !! (scf_fock_build_g never calls `eri%fock_resident` there), so MOST of the
-      !! reservation -- everything above what the DF path's own largest kernel
-      !! still needs, see `SMALL_STACK` below -- is pure waste for the rest of
-      !! a `--df` run. `cudaDeviceSetLimit` on `cudaLimitStackSize` shrinks it
-      !! back down immediately to that smaller, still-sufficient size; a later
-      !! kernel that genuinely needs a bigger frame than THAT grows it again on
-      !! its own next launch, at that kernel's own one-time cost, not this
-      !! one's -- which is exactly the failure this function's own SMALL_STACK
-      !! choice has to avoid: regrowing at the worst possible moment, with
-      !! almost no free memory left, is a crash instead of a reservation.
+      !! Reserves the CUDA per-thread stack for the whole device (every resident thread), the first
+      !! time a kernel with a larger frame runs. The reservation is not released on its own. The
+      !! largest frame here is `trc_pc_k2222_pcs2222` (59568 B, `cuobjdump -res-usage`). On a V100
+      !! that is 163840 threads x 59568 B = 9.09 GiB, which is most of the free memory during the
+      !! SAD guess. SAD needs that class even under `--df`, but nothing after the guess does, so
+      !! the limit is shrunk to SMALL_STACK. A later kernel that needs more regrows it at its own
+      !! launch, which is the failure SMALL_STACK avoids: regrowing late, with almost no free
+      !! memory, is a crash rather than a reservation.
       !!
-      !! A no-op on the host build (no device, nothing to reserve), and on the
-      !! AMD build, which sizes the scratch stack per launch.
+      !! A no-op on the host build, and on the AMD build, which sizes the scratch stack per launch.
+      !!
       !!
 #if defined(TRC_DEVICE) && !defined(TERCO_HIP)
       interface
@@ -1102,20 +1026,11 @@ contains
       end interface
       integer(c_int), parameter :: CUDA_LIMIT_STACK_SIZE = 0
       integer(c_size_t), parameter :: SMALL_STACK = 32768_c_size_t
-      !! NOT CUDA's 1 KiB default: the three-centre DF kernels
-      !! (trc_df_3c_k223, measured 28784 B/thread -- the next generation
-      !! above it, the def2-universal-jkfit g-function classes, could be
-      !! larger still) run AFTER this reset, inside the very fit this
-      !! reset is clearing room for, and dropping below their own need
-      !! only moves the regrowth -- at a moment chosen to have the LEAST
-      !! free memory of the whole run, right after the fit's own setup
-      !! block has claimed everything scf_df_choose_setup_block thought was safe
-      !! -- to a cuLaunchKernel OOM instead of a cuMemAlloc one (measured:
-      !! it did, at trc_df_3c_k223, with 1024 here). 32 KiB clears every
-      !! three-centre and two-centre DF kernel class measured so far with
-      !! margin, while still giving back the four-centre classes' own
-      !! excess (the next ones down from k2222's 59568 B are the other
-      !! four-centre p/d combinations, all still well above 32 KiB).
+      !! NOT CUDA's 1 KiB default. The three-centre DF kernels (trc_df_3c_k223, 28784 B/thread, with
+      !! larger classes possible) run after this reset. Dropping below their need only moves the
+      !! regrowth to the point of least free memory, where it fails as a cuLaunchKernel OOM. With
+      !! 1024 that happened in trc_df_3c_k223. 32 KiB covers every three-centre and two-centre DF
+      !! kernel measured so far with margin, and still releases the four-centre classes' excess.
       integer(c_int) :: ierr
       ierr = cudadevicesetlimit(CUDA_LIMIT_STACK_SIZE, SMALL_STACK)
       if (ierr /= 0) error stop "trc_linalg: cudaDeviceSetLimit(cudaLimitStackSize) failed"

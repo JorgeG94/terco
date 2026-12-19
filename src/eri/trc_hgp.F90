@@ -1,40 +1,15 @@
 !
-! Head-Gordon-Pople: Obara-Saika vertical recurrences inside the primitive
-! loop, horizontal transfer outside it.
+! Head-Gordon-Pople: Obara-Saika vertical recurrences inside the primitive loop,
+! horizontal transfer outside it.
 !
-! WHY, ALONGSIDE THE MMD PATH
-! ---------------------------
-! Asadchev & Valeev (arXiv:2307.03452) put matrix-form MD's arithmetic intensity
-! at 4.2 FLOP/byte for (ff|ff) and 16.0 for (ii|ii), against a V100 machine
-! balance of ~9, and say that at low angular momenta the scheme is memory-bound.
-! We work at (dd|dd) and below, i.e. below their weakest case -- and every
-! operation-reducing change to the MD kernel here moved nothing, which is what
-! memory-bound looks like from the inside.
+! Matrix-form Mc Murchie-Davidson is memory-bound at low angular momentum (Asadchev
+! and Valeev, arXiv:2307.03452). HGP moves the horizontal transfer out of the
+! per-primitive loop, so it runs once per contracted quartet. The hot-loop working
+! set [a0|c0] stays in registers for s and p targets.
 !
-! HGP attacks that directly:
-!
-!   1. The horizontal transfer has no exponent dependence, so it runs ONCE on
-!      contracted integrals instead of once per primitive combination.  For a
-!      contracted basis that lifts most of the work out of the hot loop.
-!   2. The hot-loop working set is [a0|c0], which for an s,p target is 10x10
-!      doubles -- small enough to stay in registers, so intensity rises rather
-!      than falls.  (At d it is 35x35 and does not, which is exactly the
-!      crossover worth measuring.)
-!
-! THE HORIZONTAL TRANSFER, IN CLOSED FORM
-! ---------------------------------------
-! Rather than iterating (a,b+1_i|..) = (a+1_i,b|..) + AB_i (a,b|..) through
-! intermediate b levels -- which needs a differently-shaped array at every
-! level -- the recurrence is used in its unrolled form:
-!
-!   (a b|c d) = sum_{b' <= b} sum_{d' <= d} Cb(b') Cd(d') [a+b', 0 | c+d', 0]
-!
+! Horizontal transfer in closed form:
+!   (a b|c d) = sum_{b'<=b} sum_{d'<=d} Cb(b') Cd(d') [a+b', 0 | c+d', 0]
 !   Cb(b') = prod_i binom(b_i, b'_i) AB_i^(b_i - b'_i)
-!
-! One expression, no intermediate levels, obviously equivalent to the
-! recurrence, and cheap because b and d are small: (b_x+1)(b_y+1)(b_z+1) terms,
-! at most 4 on average through d.  It runs on contracted data, so the cost is
-! per quartet rather than per primitive pair.
 #include "inc/trc_dc_index.inc"
 
 module trc_hgp
@@ -72,31 +47,17 @@ contains
 
    subroutine hgp_build_pairs(sh_np, sh_e, sh_c, sh_r, cfac, prune, pairs, want)
       !!
-      !! Primitive-pair data for HGP.  Differs from the MMD builder: no Hermite E
-      !! coefficients, but the centres A and B are needed (for PA and AB) and the
-      !! coefficient carries K_ab = exp(-mu |AB|^2), which in the MMD path was
-      !! hiding inside E_000.
+      !! Primitive-pair data for HGP. The centres A and B are needed for PA and AB, and
+      !! the prefactor K_ab = exp(-mu |AB|^2) is folded into the coefficient.
       !!
+      !! Only primitive pairs whose Schwarz factor exceeds `cut` are kept. On a 123-atom
+      !! silica slice in cc-pVDZ this cuts primitive pairs 3.2x and primitive quartets
+      !! tenfold, which is what makes cc-pVDZ cost about the same as 6-31G*.
       !!
-      !! Every primitive pair whose own Schwarz factor is above `cut` is kept,
-      !! and only those. A generally contracted shell carries every primitive
-      !! of its atom's set -- cc-pVDZ silicon has twelve s exponents from 1e5
-      !! down to 0.03 -- and for two centres a bohr or more apart most of those
-      !! 144 pairs are zero to double precision. Kept, they cost the kernel a
-      !! 12^4 primitive quartet loop for the sake of nothing. Counted on a
-      !! 123-atom silica slice in cc-pVDZ, the pruning cuts the primitive pairs
-      !! by 3.2x and the primitive quartets by ten, which is the difference
-      !! between cc-pVDZ costing ten times 6-31G* and costing about the same.
-      !!
-      !! The factor is the s-type sqrt((ab|ab)) of the primitive pair,
-      !!
+      !! The factor is the s-type sqrt((ab|ab)) of the pair,
       !!     |ca cb| exp(-mu |AB|^2) sqrt(2) pi^(5/4) / (p (2p)^(1/4)),
-      !!
-      !! which bounds the pair's contribution to any (ab|cd) by that times the
-      !! ket's bound. `camp` is what the kernel will multiply the pair by: the
-      !! coefficients themselves on the contracted path, the largest coefficient
-      !! over the columns on the primitive-shell path, where sh_c is unity and
-      !! the coefficients are applied in the kernel.
+      !! which bounds the pair's contribution to any (ab|cd) by that times the ket's bound.
+      !! `camp` is the multiplier the kernel applies to the pair.
       !!
       integer,  intent(in)  :: sh_np(:)
       !! (nbas) primitives per shell; its size is the shell count.
@@ -146,18 +107,11 @@ contains
       end if
       allocate (keep(size(sh_e, 1), size(sh_e, 1), nslot))
       keep = .false.
-      !
-      ! ONE EXPONENTIAL PER SHELL PAIR BEFORE ANY PRIMITIVE PAIR.
-      !
-      ! The factor below falls with mu = a b/(a + b) and rises with the
-      ! coefficients, so the largest any primitive pair of a shell pair can
-      ! reach is bounded using the SMALLEST exponent on each side and the
-      ! largest amplitude. That is an O(1) test, and on a 123-atom silica
-      ! slice in cc-pVDZ it settles 70% of the 400 thousand shell pairs
-      ! without touching their primitives -- the loop below was evaluating
-      ! 57 million exponentials, single-threaded, and throwing nearly all
-      ! of the results away. It is why the GPU sat idle for six seconds
-      ! between the atomic guess and the Schwarz bounds.
+      ! One O(1) bound per shell pair, before any primitive pair. The factor falls with
+      ! mu = ab/(a+b), so the smallest exponents and largest amplitude bound the best
+      ! primitive pair. On the 123-atom silica slice this settles 70% of the shell pairs
+      ! without touching their primitives. The per-primitive exp() loop it replaces
+      ! evaluated 57 million exponentials, almost all discarded.
       !
       allocate (emin(nbas), amax(nbas))
       do i = 1, nbas
@@ -236,27 +190,11 @@ contains
          end do
       end do
 
-      ! ORDER EACH SHELL PAIR'S PRIMITIVE PAIRS BY |c|/p, LARGEST FIRST.
-      !
-      ! The kernel bounds a primitive quartet by
-      !     2 pi^2.5 |c_p| |c_q| / (zeta eta sqrt(zeta + eta))
-      !       <= 2 pi^2.5 (|c_p|/zeta) (|c_q|/eta) / sqrt(zeta),
-      ! and with the ket pairs in this order the bound falls monotonically
-      ! along the ket loop, so the loop can EXIT at the first quartet below
-      ! the cutoff rather than test and skip each one. That distinction is
-      ! the whole point on a GPU: a skipped iteration still costs a warp the
-      ! iteration, a shortened loop does not. Selection sort, in place, on
-      ! at most a few hundred entries per shell pair.
-      !
-      ! The key is |c|/p and nothing else: it must be the quantity the
-      ! kernel's exit tests. It used to be weighted by the prune amplitudes
-      ! as well, which with `camp = sh_c` counted the coefficients twice:
-      ! the order was then |c|^2/p, the bound no longer fell along the loop,
-      ! and the exit dropped primitive quartets it should have kept. A
-      ! segmented shell of one primitive never noticed; a contracted shell
-      ! with uneven coefficients did -- the silica slice in cc-pVDZ with
-      ! Si's 7-primitive p kept whole was 9.2e-08 Eh off at 1e-11 because
-      ! of it, 2.3e-10 with this key.
+      ! Order each shell pair's primitive pairs by |c|/p, largest first. The kernel's
+      ! quartet bound falls monotonically along the ket loop in this order, so the loop
+      ! can exit at the first quartet below the cutoff. The key must be exactly |c|/p.
+      ! Weighting it by the amplitudes as well counted the coefficients twice and dropped
+      ! quartets it should have kept: 9.2e-08 Eh error, against 2.3e-10 with this key.
       !
       do i = 1, nbas
          do j = 1, nbas
@@ -309,27 +247,17 @@ contains
                         pp_off, pp_n, pp_p, pp_r, pp_ra, pp_rb, pp_c, out, &
                         nwork, w_off, work)
       !!
-      !! Not class-specialised -- unlike pc_dispatch's generated kernels, which
-      !! only exist up to d (trc_rys_select.F90's HGP_LMAX), this runs hgp_quartet
-      !! at whatever (la,lb,lc,ld) its arguments carry, up to the build's own
-      !! LMAX. trc_screen.F90's screen_schwarz_bounds_hgp is a second caller for exactly
-      !! that reason: the Schwarz bound needs (ab|ab) at every class the build
-      !! supports, f included, even for a class the production Fock path routes
-      !! to Rys instead of HGP.
+      !! Unlike the generated Rys kernels (up to d), this runs at any (la,lb,lc,ld) up to
+      !! the build's LMAX. screen_schwarz_bounds_hgp in trc_screen.F90 also calls it, for
+      !! the (ab|ab) bounds of classes the Fock path sends to Rys.
       !!
-      !! Quartets lo..hi, each into `out` at q_off; VRR scratch is `work`
-      !! at w_off, hgp_scratch_size(la+lb, lc+ld) doubles per quartet.
+      !! Quartets lo..hi go into `out` at q_off. VRR scratch is `work` at w_off, with
+      !! hgp_scratch_size(la+lb, lc+ld) doubles per quartet. The scratch is passed in
+      !! rather than declared on the stack: per-thread stacks sized for the largest class
+      !! would reserve tens of GB on a V100 or A100 at the first launch.
       !!
-      !! The scratch is the caller's, not the thread's. CUDA reserves a
-      !! kernel's per-thread stack for every thread the device can hold, so
-      !! stack arrays sized for the build's largest class (169.6 KB per
-      !! thread at TERCO_LMAX=3, NCUM = 84) would reserve 27.8 GB on a V100
-      !! and 37.5 GB on an A100 at the first launch. Sized per quartet from
-      !! `work`, the stack stays small and the scratch is what each class needs.
-      !!
-      !! The caller guarantees each quartet's slice fits and does not overlap
-      !! another's: w_off(iq) + hgp_scratch_size(la+lb, lc+ld) <= nwork.
-      !! Nothing here checks it.
+      !! The caller guarantees each quartet's slice fits and does not overlap another:
+      !! w_off(iq) + hgp_scratch_size(la+lb, lc+ld) <= nwork. This is not checked here.
       integer,  intent(in)    :: lo, hi, nq, nbas, npp, nout
       integer,  intent(in)    :: q_i(nq), q_j(nq), q_k(nq), q_l(nq), q_off(nq)
       integer,  intent(in)    :: sh_l(nbas)

@@ -1,97 +1,26 @@
 !
-! The one-particle intermediates and the energy functional of a closed-shell
-! RI-CCSD(T) calculation: tau, Foo, Fvv, Fov, Loo, Lvv, E(t1, t2) and the MP2
-! starting amplitudes.
+! The one-particle intermediates and energy functional of a closed-shell RI-CCSD(T): tau, Foo, Fvv, Fov, Loo, Lvv, E(t1, t2)
+! and the MP2 starting amplitudes, from Hirata, Podeszwa, Tobita and Bartlett, JCP 120, 2581 (2004), Eqs. (37)-(41), as
+! pyscf/cc/rintermediates.py writes them. Chemists' notation, spatial real orbitals, first index fastest.
 !
-! Hirata, Podeszwa, Tobita and Bartlett, JCP 120, 2581 (2004), Eqs. (37)-(41),
-! as pyscf/cc/rintermediates.py and rccsd.energy write them, ported from the
-! same author's mqc_czt_rcc.f90 (build_tau, cc_foo, cc_fvv, cc_fov, cc_loo,
-! cc_lvv, rccsd_correlation_energy, mp2_guess). Chemists' notation, spatial
-! orbitals, REAL orbitals (so (ia|jb) = (jb|ia) and (ij|ka) = (ka|ij)).
+! CANONICAL ORBITALS: f_ov = 0 and the Fock matrix is diagonal. The bare foo/fvv that pyscf adds to Foo, Fvv (and so Loo,
+! Lvv) is NOT in these arrays; it is diag(eps), subtracted back out in update_amps. To compare with pyscf's cc_Foo, add eps_o
+! on the diagonal. With a level shift, the shift must be added to the Fvv, Lvv (and Foo, Loo) diagonals.
 !
-! LAYOUT, as in mqc (first index fastest):
+! GEMMS. Foo and Fvv are O(o^3 v^2), the only O(N^5) steps: Foo = L taup^T and Fvv = -taur^T lq, with L(k,c,l,d) =
+! 2 (kc|ld) - (kd|lc) built once. Lvv uses the fitted factors because no (ia|bc) block exists: N1(k,a;P) = sum_d t1(k,d)
+! b_vv(d,a;P) is one GEMM, kept in `n1` for the T2 equation.
 !
-!     t1(i,a)   t2(i,j,a,b)   tau(i,j,a,b)   Foo(k,i)   Fvv(a,c)   Fov(k,c)
-!     Loo(k,i)  Lvv(a,c)
+! RESIDENCY. Each array exists on host and device (`enter data` in init, `exit data` in release). Kernels use device copies,
+! and each component is mapped on its own, never the parent type, so kernels get arrays only as explicit-shape dummies
+! (an illegal address under mem:separate that the host build hides).
 !
-! which is also PySCF's index order for each of them.
+! STALE PACKS. init packs lov, lq, lam and records ints%stamp. After ints%build is called again, every routine taking `ints`
+! refuses until the scratch is re-initialised. rccsd_inter_energy takes no `ints`, so its caller keeps them in step.
 !
-! CANONICAL ORBITALS are assumed: the Fock matrix is diagonal, f_ov = 0. The
-! bare `foo`/`fvv` pyscf adds to Foo, Fvv (and so to Loo, Lvv) is therefore
-! NOT in these arrays, exactly as in mqc: it is diag(eps_o), diag(eps_v), and
-! update_amps subtracts the same diagonal straight back out. To compare with
-! pyscf's cc_Foo, add eps_o on the diagonal. The `f_ov t1` terms of Loo, Lvv
-! and the 2 f_ov t1 term of the energy are zero for the same reason. Leaving the
-! diagonal out is exact only while the amplitude denominators are exactly the Fock
-! diagonal (e_i - e_a, ...): a level shift would have to be added to the Fvv, Lvv
-! diagonal (and the Foo, Loo one) here.
-!
-! The linear-algebra handle `la` is taken intent(in): the caller initialises it
-! first (as `trc_rccsd_ints_t%build` does).
-!
-! How each becomes GEMMs (the work is O(o^3 v^2) for Foo, Fvv and O(o^2 v^2)
-! or O(o v^2 naux) for the rest; only Foo and Fvv are O(N^5)):
-!
-!     L(k,c,l,d) = 2 (kc|ld) - (kd|lc)   built once (`init` of the scratch),
-!                  it is the combination of Foo, Fvv, Fov and the energy
-!     Foo  = L_(k;cld) . taup_(i;cld)^T         taup(i,c,l,d) = tau(i,l,c,d)
-!     Fvv  = - taur_(kld;a)^T . lq_(kld;c)      taur(k,l,d,a) = tau(k,l,a,d)
-!                                               lq(k,l,d,c)   = L(k,c,l,d)
-!     Fov  = L_(kc;ld) . t1_(ld)                (a matrix-vector product)
-!     Loo  = Foo + lam_(ki;lc) . t1_(lc)        lam = 2 (ki|lc) - (li|kc)
-!     Lvv  = Fvv + sum_kd [2 (kd|ac) - (kc|ad)] t1(k,d), from the fitted factors
-!            ((kd|ac) = sum_P b_ov(kd,P) b_vv(ac,P); no (ia|bc) block exists):
-!              N1(k,a;P) = sum_d t1(k,d) b_vv(d,a;P)    ONE GEMM (o, v naux, v), kept
-!                                                       in `n1` for the T2 equation
-!              direct    2 b_vv(ac;P) u(P), u = b_ov^T t1   two matrix-vector products
-!              exchange  - sum_(k,P) N1(k,a;P) b_ov(k,c;P)   ONE GEMM (v, v, o naux) of
-!                        N1 and b_ov permuted to (k,P,.) (`n1p`, and `bovp` packed once);
-!                        2 o v^2 naux flops, o times fewer than one GEMM into an
-!                        o^2 v^2 R((k,c),(k',a)) followed by its trace over k = k'
-!
-! RESIDENCY. Every array of the three types here exists on the host AND on the
-! device (`enter data` in `init`, `exit data` in `release`, on the same
-! `x%name` expression). The device copy is the one the kernels use; `push`
-! sends the host copy of the amplitudes, `pull` brings results back. Each
-! component is mapped on its own and the parent type is never mapped, so a
-! kernel gets an array only as an explicit-shape dummy argument of a
-! `kernel_*` routine below and never names `x%name` in a `do concurrent`
-! body (an illegal address under mem:separate that the host build hides).
-! `trc_rccsd_ints_t` follows the same rule.
-!
-! DETERMINISM. The energy is summed from one partial per (j,b) in ascending
-! order of that pair, on the host, so it does not depend on the thread count
-! or on host against device. The GEMMs are the library's.
-!
-! SCRATCH, allocated once by `trc_rccsd_scratch_t%init` (o = active occupied,
-! v = virtual, 8 bytes each, device and host):
-!
-!     lov      o^2 v^2    L(k,c,l,d), kept for the life of the integrals
-!     pack1    o^2 v^2    taup (Foo), then taur (Fvv): the only per-call scratch
-!     lq       o^2 v^2    lq(k,l,d,c), read by Fvv alone; not allocated when `init` is told it is lent
-!     lam      o^3 v      Loo's combination, kept for the life of the integrals
-!     part_s, part_d  o v   energy partials
-!     n1       o v naux   N1(k,a;P), written by Lvv and read by the T2 equation
-!     n1p      o v naux   N1 as (k,P,a) for Lvv; per call, the T1 equation borrows it
-!     bovp     o v naux   b_ov as (k,P,c), kept for the life of the integrals
-!     u        naux
-!
-! Every block is addressed with a default integer: a block above 2^31-1
-! elements is refused by `init` (status), not wrapped.
-!
-! STALE PACKS. `init` packs lov, lq and lam from the integrals once and records
-! `ints%stamp`. After `ints%build` is called again (new geometry or orbitals,
-! even with the same no and nv) the stamp differs and every routine that takes
-! `ints` refuses with a message: re-`init` the scratch. `rccsd_inter_energy`
-! takes no `ints`, so it cannot check; its caller keeps the scratch and the
-! integrals in step.
-!
-! Failures are reported in `scratch%status` (a routine whose `ints`, `amps`, `inter`
-! or `scr` differ in (no, nv), or are not built, sets it and returns without touching
-! anything); none stops.
-!
-! RANKS. No MPI call here: every rank that holds the integrals can run these routines on its own device; under
-! several ranks rank 0 runs these routines, the ladder alone being cut over all the ranks (trc_rccsd_driver, RANKS).
+! DETERMINISM: the energy is summed from one partial per (j,b) in ascending order, on the host.
+! FAILURES are reported in scratch%status; none stops. Under several ranks rank 0 runs these routines and only the
+! ladder is cut over all ranks (trc_rccsd_driver, RANKS).
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_inter

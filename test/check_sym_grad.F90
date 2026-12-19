@@ -293,10 +293,12 @@ contains
       integer(int64) :: st
       integer :: i, j, n
       n = ctx%ns
-      st = int(seed, int64)*2654435761_int64 + 12345_int64
+      ! MINSTD (Park and Miller): 48271*(2**31 - 1) < 2**47, so no int64 operation
+      ! overflows; the state stays in [1, 2**31 - 2].
+      st = 1_int64 + mod(int(seed, int64)*2654435761_int64 + 12345_int64, 2147483646_int64)
       do j = 1, n
          do i = 1, j
-            st = mod(st*6364136223846793005_int64 + 1442695040888963407_int64, 2_int64**62)
+            st = mod(48271_int64*st, 2147483647_int64)
             ds(i, j) = scale*(real(mod(st/1024_int64, 20001_int64), dp)/10000.0_dp - 1.0_dp)
             ds(j, i) = ds(i, j)
          end do
@@ -556,17 +558,49 @@ contains
                  to_string(e, "es10.3"))
    end subroutine compare_two_pass
 
+   subroutine compare_spin_split(ctx, dc, error)
+      !! D = 2 Da is the RHF solution, so the UHF (ndens = 2) gradient of D/2,
+      !! D/2 must be the RHF gradient of D. Both are formed with the density
+      !! factor left out of the screen (`eri%grad_density_screen`), Schwarz
+      !! only. With it, the two runs keep different quartets: the UHF factor
+      !! is the larger spin block, half the RHF one for D/2, D/2 (see
+      !! trc_grad.F90), so the two gradients differ at screening level. On
+      !! the MINSTD densities at THRESH = 1e-10 that was up to 6.4e-10 (CH2FCl
+      !! spherical), 6.7e-11 at 1e-11, 8.5e-13 at 1e-12 and 1.2e-13 at 1e-14:
+      !! it follows the threshold, so it is screening, not a spin-path error.
+      !! Schwarz alone keeps the same quartets for both, which leaves rounding.
+      type(ctx_t), intent(inout) :: ctx
+      real(dp), intent(in) :: dc(ctx%nc, ctx%nc)
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), allocatable :: dw(:, :, :), g1(:, :), g2(:, :)
+      real(dp) :: e, gmax
+      allocate (dw(ctx%nc, ctx%nc, 2), g1(3, ctx%bas%natm), g2(3, ctx%bas%natm))
+      ctx%eri%grad_density_screen = .false.
+      dw(:, :, 1) = dc
+      call ctx%eri%gradient(ctx%bas, dw(:, :, 1:1), g1)
+      dw(:, :, 1) = 0.5_dp*dc
+      dw(:, :, 2) = 0.5_dp*dc
+      call ctx%eri%gradient(ctx%bas, dw, g2)
+      ctx%eri%grad_density_screen = .true.
+      gmax = maxval(abs(g1))
+      e = maxval(abs(g1 - g2))
+      print "(a,a,a,es10.3,a,es10.3)", "  ", trim(ctx%label), " UHF(D/2, D/2) vs RHF(D), Schwarz screen only: max|g| ", &
+         gmax, "  err ", e
+      call check(error, e <= TOL_REL*max(1.0_dp, gmax), trim(ctx%label)// &
+                 ": the UHF (ndens = 2) gradient of D/2, D/2 differs from the RHF gradient of D by "// &
+                 to_string(e, "es10.3"))
+   end subroutine compare_spin_split
+
    subroutine run_densities(ctx, scf, smaller, error)
       !! The operator and spin axes on one or two densities.
       type(ctx_t), intent(inout) :: ctx
       logical, intent(in) :: scf, smaller
       type(error_type), allocatable, intent(out) :: error
-      real(dp), allocatable :: ds(:, :), dc(:, :), g1(:, :), g2(:, :)
-      real(dp) :: e
+      real(dp), allocatable :: ds(:, :), dc(:, :)
       integer :: id
       character(len=96) :: base
 
-      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc), g1(3, ctx%bas%natm), g2(3, ctx%bas%natm))
+      allocate (ds(ctx%ns, ctx%ns), dc(ctx%nc, ctx%nc))
       base = ctx%label
       do id = 1, merge(2, 1, scf)
          if (id == 1) then
@@ -578,15 +612,11 @@ contains
             ctx%label = trim(base)//" scf"
          end if
          call to_cart(ctx, ds, dc)
-         call compare_grad(ctx, dc, 1, 1.0_dp, 1.0_dp, 0.0_dp, "J+K ", smaller, error, gfull=g1)
+         call compare_grad(ctx, dc, 1, 1.0_dp, 1.0_dp, 0.0_dp, "J+K ", smaller, error)
          if (allocated(error)) return
-         call compare_grad(ctx, dc, 2, 1.0_dp, 1.0_dp, 0.0_dp, "J+K ", smaller, error, gfull=g2)
+         call compare_grad(ctx, dc, 2, 1.0_dp, 1.0_dp, 0.0_dp, "J+K ", smaller, error)
          if (allocated(error)) return
-         ! D = 2 Da is the RHF solution, so the two must be the same gradient.
-         e = maxval(abs(g1 - g2))
-         call check(error, e <= TOL_REL*max(1.0_dp, maxval(abs(g1))), trim(ctx%label)// &
-                    ": the UHF (ndens = 2) gradient of D/2, D/2 differs from the RHF gradient of D by "// &
-                    to_string(e, "es10.3"))
+         call compare_spin_split(ctx, dc, error)
          if (allocated(error)) return
          call compare_grad(ctx, dc, 1, 1.0_dp, 0.0_dp, 0.0_dp, "J   ", smaller, error)
          if (allocated(error)) return

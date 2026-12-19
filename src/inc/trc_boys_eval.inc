@@ -1,13 +1,12 @@
 !
 ! F_0..F_m(t) into f(0:m), for any m <= BOYS_MMAX, as an INCLUDE.
 !
-! Pure and side-effect free so it runs inside a device kernel. It is a
-! file to include after `contains` rather than a module procedure to
-! import, because stdpar only inlines within a translation unit: called
-! across a module boundary it is a real device call per primitive
-! quartet, with every argument passed by address. Each kernel module
-! includes its own copy; the guard keeps a unit from getting two. The
-! including module supplies dp and the table constants from trc_boys.
+! Pure and side-effect free so it runs inside a device kernel. It is
+! included after `contains` rather than imported as a module procedure,
+! because stdpar only inlines within a translation unit; across a module
+! boundary every primitive quartet would be a real device call. Each
+! kernel module includes its own copy. The including module supplies dp
+! and the table constants from trc_boys.
 !
 #ifndef TRC_BOYS_EVAL_INC
 #define TRC_BOYS_EVAL_INC

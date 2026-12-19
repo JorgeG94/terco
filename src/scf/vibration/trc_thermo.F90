@@ -1,41 +1,16 @@
 module trc_thermo
    !!
    !! Ideal-gas rigid-rotor-harmonic-oscillator (RRHO) thermochemistry from
-   !! trc_vib's own vibrational frequencies.
+   !! trc_vib's vibrational frequencies.
    !!
-   !! Follows pyscf's hessian/thermo.py `thermo()` formulas and conventions
-   !! (read, not guessed -- see the comments below for where each term maps),
-   !! because that is this project's external reference, with three
-   !! deliberate inputs pyscf's own convenience wrapper does not expose:
-   !!
-   !!   * the rotational symmetry number sigma is a REQUIRED argument. pyscf's
-   !!     own `thermo()` derives it from point-group detection
-   !!     (`rotational_symmetry_number`); this module leaves that to the
-   !!     caller (the CLI's own symmetry detection, or 1 if it has none),
-   !!     exactly so a caller is never silently handed sigma=1 for a water
-   !!     molecule (sigma=2) without choosing to be.
-   !!   * the spin multiplicity is a REQUIRED argument, for the same reason:
-   !!     a default of 1 would silently give an open-shell molecule S_elec=0.
-   !!   * ONE vibrational mode set. trc_vib never returns a translation or
-   !!     rotation mode in the first place (see that module's own header), so
-   !!     "which frequencies enter which term" is pyscf's single rule --
-   !!     every nu > 0 enters ZPE and the vibrational partition function,
-   !!     nu <= 0 (imaginary) is skipped everywhere -- with no second,
-   !!     inconsistent mode set to reconcile.
-   !!
-   !! UNITS, deliberately pyscf's split, not SI throughout: energies (ZPE, the
-   !! thermal corrections, the totals) in Hartree per molecule; entropies and
-   !! heat capacities in cal/(mol K), the units thermochemistry tables are
-   !! usually reported in. Converting between the two uses
-   !! KB_HARTREE (the Boltzmann constant in Hartree/K -- pyscf's own `R_Eh` is
-   !! numerically this SAME constant, kB/HARTREE2J, despite the name: pyscf
-   !! reports its own S/Cv in Eh/K, per molecule, not cal/(mol K)) and
-   !! R_CALMOLK (kB * Avogadro, in the thermochemical calorie) respectively;
-   !! both from trc_constants, never recomputed here.
-   !!
-   !! NO low-frequency cutoff. pyscf's `thermo()` applies none beyond nu > 0
-   !! (read its source: `idx = freq.real > 0`, nothing else), so a cutoff
-   !! such as "drop nu < 10 cm^-1" is not applied here either.
+   !! Follows pyscf's hessian/thermo.py `thermo()`, the external reference.
+   !! Deliberately not defaulted: the rotational symmetry number sigma (water
+   !! must never silently get 1 instead of 2) and the spin multiplicity (a
+   !! default 1 would give an open shell S_elec=0). Every nu > 0 enters ZPE and
+   !! the vibrational partition function; imaginary nu is skipped, as in pyscf.
+   !! Energies are in Hartree per molecule, entropies and Cv in cal/(mol K)
+   !! (KB_HARTREE and R_CALMOLK from trc_constants). No low-frequency cutoff is
+   !! applied beyond nu > 0, as in pyscf.
    !!
    use pic_types, only: dp
    use pic_strings, only: to_string

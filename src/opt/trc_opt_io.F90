@@ -1,31 +1,16 @@
 !
-! Small, self-contained helpers trc_dlfind_bridge.F90 needs: NUL-terminated
-! C strings, POSIX setenv, and the three XYZ/JSON writers DL-FIND's own
-! `error stop` forces to run from INSIDE a callback (trc_dlfind_bridge's own
-! fail_eval -- there is no "after api_dl_find returns" on that path).
+! Small self-contained helpers for trc_dlfind_bridge.F90: NUL-terminated C strings, POSIX setenv,
+! and the XYZ and JSON writers. They run from inside a DL-FIND callback, because DL-FIND's
+! error stop gives no "after api_dl_find returns" point on the failure path (fail_eval).
 !
-! WHY THIS DUPLICATES PART OF src/cli/trc_app.F90 RATHER THAN MOVING IT THERE.
-! opt_io_f_string/opt_io_set_env/opt_io_write_opt_xyz_frame/opt_io_write_traj_xyz_frames/
-! opt_io_write_opt_failure_json used to live in trc_app (src/cli/trc_app.F90),
-! which trc_dlfind_bridge.F90 could reach because both were compiled
-! straight into the terco_cli executable together. Now that the bridge is
-! built into libterco_opt (TERCO_ENABLE_DLFIND=ON only), it can no longer
-! reach anything in app/: CODE_STRUCTURE.md's "entry points are leaves"
-! rule, and not just a style point here -- app/ is not installed or
-! exported, so a caller outside terco's own build (cyclone, linking only
-! libterco_opt.so and terco_opt.h) could not link against it even if the
-! rule were bent. Moving these five routines OUT of trc_app instead would
-! break the OPPOSITE build: app/main.F90's ordinary (non-crash) --opt finish
-! path (write_opt_xyz/write_traj_xyz) calls them unconditionally, compiled
-! into terco_cli in EVERY build, DLFIND=ON or OFF, so trc_app.F90 must
-! keep its own copies regardless. Five small file-writers, stable since
-! they were written, duplicated once rather than reshuffling module
-! boundaries across both the CLI and the library for them.
+! These duplicate part of src/cli/trc_app.F90 on purpose. The bridge is built into libterco_opt,
+! which may not reach app/ (app/ is not installed or exported, and CODE_STRUCTURE.md says entry
+! points are leaves). trc_app.F90 keeps its own copies anyway, since app/main.F90's ordinary --opt
+! finish path calls them in every build, DLFIND on or off.
 !
-! Compiled only with TERCO_ENABLE_DLFIND (src/opt/CMakeLists.txt defines it on
-! terco_opt). fpm compiles everything under src/ and cannot skip this
-! directory; without the macro (fpm's default, no DL-FIND) this file is
-! empty and src/cli/trc_dlfind_stub.F90 provides the module instead.
+! Compiled only with TERCO_ENABLE_DLFIND, which src/opt/CMakeLists.txt sets on terco_opt. fpm
+! compiles everything under src/, so without the macro this file is empty and
+! src/cli/trc_dlfind_stub.F90 provides the module instead.
 #ifdef TERCO_ENABLE_DLFIND
 module trc_opt_io
    use, intrinsic :: iso_c_binding, only: c_char, c_int, c_null_char

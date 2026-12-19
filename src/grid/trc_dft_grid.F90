@@ -1,23 +1,17 @@
 module trc_dft_grid
-   !! Molecular integration grid for DFT
+   !! Molecular integration grid for DFT.
    !!
-   !! Assembles the three pieces into one quadrature. Each atom gets a spherical
-   !! product grid -- a Treutler-Ahlrichs radial mesh times a Lebedev sphere --
-   !! and the Becke partition then decides how much of each point belongs to the
-   !! atom that produced it, so the atomic grids together cover space once.
-   !!
-   !! The weight of a point is
+   !! Each atom gets a spherical product grid (a Treutler-Ahlrichs radial mesh times a Lebedev sphere), and the Becke
+   !! partition decides how much of each point belongs to the atom that produced it, so the atomic grids together cover
+   !! space once. The weight of a point is
    !!
    !!    w = 4*pi * r^2 * dr * w_lebedev * w_becke
    !!
-   !! where w_lebedev sums to 1 over the sphere. The 4*pi therefore appears
-   !! exactly once, here; `trc_dft_radial` deliberately leaves it out of its
-   !! weights so it cannot be applied twice.
+   !! where w_lebedev sums to 1 over the sphere. The 4*pi appears exactly once, here; `trc_dft_radial` leaves it out of its
+   !! weights so that it cannot be applied twice.
    !!
-   !! Grid size follows a `level` from 0 to 9, with radial and angular counts
-   !! chosen per element period. These are the same tables PySCF uses, which is
-   !! what makes a level-for-level comparison meaningful. Level 3 is the usual
-   !! default and is the one a production calculation should start from.
+   !! The grid size follows `level` (0 to 9), with radial and angular counts chosen per element period. These are the
+   !! tables PySCF uses, which is what makes a level-for-level comparison meaningful. Level 3 is the usual default.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use trc_constants, only: PI

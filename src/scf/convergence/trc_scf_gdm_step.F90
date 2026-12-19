@@ -1,125 +1,52 @@
 module trc_scf_gdm_step
-   !! Geometric direct minimisation (GDM) as a step mode of `trc_scf_run`'s
-   !! loop: Van Voorhis and Head-Gordon, Mol. Phys. 100, 1713 (2002).
+   !! Geometric direct minimisation (GDM) as a step mode of trc_scf_run's loop (Van Voorhis and Head-Gordon,
+   !! Mol. Phys. 100, 1713 (2002)).
    !!
-   !! The loop's iteration is "Fock build at the current density, energy,
-   !! commutator, new density". GDM replaces only the last part, the root-only
-   !! "DIIS + level shift + diagonalise", with a step in the orbital rotation
-   !! space, so everything the loop already supports (RHF/UHF, DFT with VV10,
-   !! PCM, density fitting, incremental Fock builds, linear-dependence
-   !! removal, several ranks) works unchanged: the step never builds a Fock
-   !! matrix, it is handed the one the loop built. One Fock build per
-   !! iteration, as with DIIS. The numerical pieces (L-BFGS, preconditioner,
-   !! accept rule, step cap) are `trc_scf_gdm`; the orbital-rotation device
-   !! kernels are `trc_scf_soscf`'s.
+   !! GDM replaces only the last part of the loop's iteration (DIIS, level shift, diagonalise) with a step in orbital-rotation
+   !! space. Everything the loop supports works unchanged, and the step never builds a Fock matrix: it takes the one the
+   !! loop built. The L-BFGS, preconditioner, accept rule and step cap are in trc_scf_gdm; the rotation kernels are in
+   !! trc_scf_soscf.
    !!
-   !! THE ITERATION. The Fock matrix and energy handed in belong to the TRIAL
-   !! orbitals C_try the previous call left in `scf_result%cmo`. Then
+   !! ITERATION. The Fock matrix and energy handed in belong to the trial orbitals C_try left in scf_result%cmo.
+   !!   1. The first call accepts the trial unconditionally.
+   !!   2. Later calls accept it when E_try <= E_acc + slack (scf_gdm_step_judge). The slack is gdm_slack (1e-10) when both
+   !!      energies come from full, deterministic Fock builds; if either is from an incremental build it is the larger of
+   !!      that and GDM_NOISE_BOUND, since the incremental error is real noise. A negative gdm_slack is never widened. There
+   !!      is no other excuse: a tiny predicted gain is judged by the same rule (a gain excuse once accepted real rises of
+   !!      8e-9 on a flat mode, and the energy random-walked).
+   !!   3. Rejected: history untouched, the step scale halves and C_try is rebuilt from the ACCEPTED orbitals. After eleven
+   !!      halvings the history is dropped and steepest descent is tried; if that too breaks down, or was already steepest
+   !!      descent, the run stops, not converged.
+   !!   4. Accepted: g_new (in the frame of C_try) becomes C_acc; s = scale d and y = g_new - g_acc enter the L-BFGS history;
+   !!      d = -H g_new, or preconditioned steepest descent with the history reset if that is not a descent direction. d is
+   !!      capped so no rotation exceeds the maximum; C_try = C_acc exp(kappa(d)).
+   !!   5. The density is rebuilt from the occupied columns of C_try.
    !!
-   !!  1. the first call accepts the trial unconditionally;
-   !!  2. later calls judge it (`scf_gdm_step_judge`): accepted when
-   !!     E_try <= E_acc + slack. The slack is the option's (`gdm_slack`,
-   !!     1e-10) whenever both energies come from FULL Fock builds, which are
-   !!     deterministic; it is the larger of that and `GDM_NOISE_BOUND` when
-   !!     either E_acc or E_try came from an INCREMENTAL build, whose
-   !!     accumulated screening error is a real noise source (the driver
-   !!     passes `incr_build`, and the accepted point's kind is kept in
-   !!     `acc_incr`). A negative `gdm_slack` is an explicit demand for a
-   !!     decrease and is never widened. No other excuse exists: a step that
-   !!     promises a tiny first-order gain is still judged by the same rule
-   !!     (the earlier "predicted gain below 1e-9" excuse accepted real rises
-   !!     of 8e-9 on a flat mode and let the energy random-walk);
-   !!  3. rejected: the history is untouched, the step scale halves and
-   !!     C_try = C_acc exp(scale kappa(d)) is rebuilt from the ACCEPTED
-   !!     orbitals along the SAME direction. After eleven halvings the judge
-   !!     reports breakdown: the history is dropped and the preconditioned
-   !!     steepest-descent direction at the accepted point is tried with a
-   !!     fresh scale; if that breaks down too the run stops, not converged.
-   !!     When the direction that broke down WAS the steepest descent (empty
-   !!     history, or the non-descent fallback of step 4: `restarted`) there is
-   !!     nothing else to try and the run stops at once;
-   !!  4. accepted: the gradient g_new = hessian_factor F_ai in the frame of
-   !!     C_try is formed, which becomes C_acc; the pair s = scale d (the step
-   !!     actually taken, d already capped), y = g_new - g_acc goes into the
-   !!     L-BFGS history; d = -H g_new, replaced by preconditioned steepest
-   !!     descent (and the history reset) if it is not a descent direction;
-   !!     d is capped so no rotation exceeds the maximum EVERY time; and
-   !!     C_try = C_acc exp(kappa(d));
-   !!  5. the density is rebuilt from the occupied columns of C_try.
+   !! MOVING FRAME. d, g and the history live in the frame of the point they were formed at; s and y are compared across frames
+   !! with no transport (GDM's own approximation). Steps are small, and the curvature test (scf_gdm_curvature_tol) drops a
+   !! pair the approximation spoils. Vector layout: per spin, the occupied-virtual elements of C^T F C at (i-1)*nvir + a,
+   !! alpha then beta, in the retained space n_mo; one history for both spins.
    !!
-   !! THE MOVING FRAME. d, g and the history live in the orbital frame of the
-   !! point they were formed at. s and y are compared in successive frames
-   !! with no transport between them (GDM's own approximation, the paper's
-   !! section 3): since each step is small the frames are close, and the
-   !! curvature test of the history (`scf_gdm_curvature_tol`) drops a pair
-   !! that the approximation spoils.
+   !! ENERGY NOISE. The incremental build's error was about 1e-7 Eh early and about a hundred times less late, so
+   !! GDM_NOISE_BOUND covers the late value. A REJECTED step requests a full Fock build next (full_due), so the retry is judged
+   !! on full builds.
    !!
-   !! VECTOR LAYOUT. One host vector for the whole problem: per spin block the
-   !! occupied-virtual elements of C^T F C at index (i-1)*nvir + a, spins
-   !! concatenated (alpha then beta); one history for both spins since there
-   !! is one energy. The block of one spin is, in memory, the column-major
-   !! array (nvir, nocc), which is how it goes to the device kernels.
-   !! Everything lives in the retained orbital space n_mo = nao - n_lindep. A
-   !! spin block with no occupied or no virtual orbital has nothing to rotate.
+   !! HANDOVER. scf_gdm_mode latches at the first iteration past the damped start whose commutator is below gdm_start. That
+   !! iteration is a plain undamped, unshifted diagonalisation, so its density is exactly the idempotent density of cmo, and
+   !! it keeps the occupation the run had (aufbau, or maximum overlap if MOM had latched).
    !!
-   !! THE ENERGY NOISE. The accept slack (`trc_scf_settings` default
-   !! `DEFAULT_GDM_SLACK`, 1e-10) is the convergence threshold: a rise below
-   !! it cannot matter, and with full builds (no noise source at all) it is
-   !! the whole rule. The incremental Fock build's accumulated error has been
-   !! measured at ~1e-7 Eh on a hard case in the loose early phase and about
-   !! a hundred times less late (trc_scf_incremental, rule 0); `GDM_NOISE_BOUND`
-   !! covers the late value, and only comparisons that involve an incremental
-   !! energy get it. A REJECTED step requests a full Fock build for the next
-   !! iteration (the driver sets `full_due`), so the retry is judged on a
-   !! build free of accumulated increments' error; E_acc may still be an
-   !! incremental energy, which is why the wide bound follows E_acc too.
+   !! MOM. A state MOM holds off the aufbau occupation is a saddle of the energy in rotation space. On water cc-pVDZ with HOMO
+   !! and LUMO swapped, GDM reached that state to 1e-11 Eh and then ran away to the ground state. So when the handover occupies
+   !! a non-aufbau set (mom_swaps > 0), GDM declines (scf_gdm_decline) and the run continues as a MOM run.
    !!
-   !! HANDOVER AND THE END. `scf_gdm_mode` latches: the first iteration past the
-   !! damped start whose commutator is below `gdm_start` is a plain
-   !! undamped, unshifted, unextrapolated diagonalisation (so the density it
-   !! leaves is exactly the idempotent density of `cmo`); GDM steps run from
-   !! the next one, never handing back. The occupation of that diagonalisation
-   !! is the one GDM keeps (a rotation never changes the number of occupied
-   !! orbitals): aufbau, or, when MOM had latched before the handover, maximum
-   !! overlap (the driver keeps ORB_MOM for this one iteration).
+   !! STARTED TOO EARLY. A minimiser that starts far from convergence cannot see negative curvature and can end on a saddle.
+   !! scf_gdm_finish counts virtuals below the highest occupied orbital per spin (gdm_off_aufbau); non-zero is a WARNING.
+   !! It leaves the semicanonical orbitals of the last ACCEPTED point, never a rejected trial's.
    !!
-   !! MOM AND GDM. A state MOM holds off the aufbau occupation (an excited
-   !! state) is a saddle point of the energy in orbital-rotation space, which a
-   !! minimiser leaves: measured on water cc-pVDZ with HOMO and LUMO swapped,
-   !! GDM reaches the MOM state to 1e-11 Eh and, with a numerical seed along the
-   !! one downhill direction, runs away from it to the ground state in ten more
-   !! iterations, converged, no warning. So when the handover diagonalisation
-   !! had MOM occupy a non-aufbau set (`mom_swaps` > 0 on either spin) GDM
-   !! DECLINES (`scf_gdm_decline`, `declined`): it never takes a step and the
-   !! run continues as a `mom` run. If MOM merely latched on the aufbau
-   !! occupation (a stall at a minimum) GDM goes on.
-   !!
-   !! STARTED TOO EARLY. A minimiser started far from convergence keeps the
-   !! occupation of its first diagonalisation and cannot see negative
-   !! curvature, so it can end on an excited or saddle solution: after the
-   !! final semicanonicalisation `scf_gdm_finish` counts, per spin, the virtual
-   !! orbitals below the highest occupied one (`off_aufbau`, in
-   !! `scf_result%gdm_off_aufbau`); non-zero is a WARNING. `scf_gdm_finish` leaves in
-   !! `scf_result` the SEMICANONICAL orbitals (occupied-occupied and
-   !! virtual-virtual blocks of the Fock matrix diagonalised) of the last
-   !! ACCEPTED point, its density in `scf_state%dold` and its energies in
-   !! `scf_energies` (the apparent surface charge included: the driver stores
-   !! it in `scf_energies%pcm_qtotal` at every Fock build), never a rejected
-   !! trial's.
-   !!
-   !! RANKS. Only the root rank holds the state and takes the step. Every rank
-   !! calls `scf_gdm_mode`, `scf_gdm_report` and `scf_gdm_finish`, which
-   !! need nothing else: `rejected` and `stopped` reach the others through the
-   !! driver's existing root-to-all flag broadcast, and `scf_gdm_finish`
-   !! broadcasts the accepted density and energies once at the end.
-   !!
-   !! DEVICE RESIDENCY. The accepted orbitals and Fock matrix, the work
-   !! matrices of the rotation and of the gradient, and two small vectors stay
-   !! on the device between iterations (`enter data` in `gdm_setup`, `exit
-   !! data` in `scf_gdm_release`, which the driver calls on every path out of
-   !! the loop). The only things that cross the bus per accepted step are the
-   !! gradient and the diagonal Fock elements (device to host, nocc*nvir and
-   !! n_mo numbers), and the rotation amplitudes (host to device).
+   !! RANKS. Only the root rank holds the state and takes the step; the others call the mode, report and finish routines, and
+   !! the driver's flag broadcast carries `rejected` and `stopped`. Accepted orbitals, Fock matrix and work matrices stay on the
+   !! device between iterations (gdm_setup enters, scf_gdm_release exits on every path out of the loop). Per step only the
+   !! gradient and diagonal Fock elements go down and the rotation amplitudes go up.
    use pic_types, only: dp
    use pic_logger, only: global_logger
    use pic_strings, only: to_string

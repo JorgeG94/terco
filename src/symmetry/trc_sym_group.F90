@@ -1,19 +1,11 @@
 module trc_sym_group
-   !! The eight Abelian point groups of the D2h family as data.
-   !!
-   !! In the standard orientation every operation of D2h is a diagonal sign
-   !! matrix diag(sx, sy, sz), so an operation is a 3-bit mask: bit 0 set
-   !! flips x, bit 1 flips y, bit 2 flips z, and composition is `ieor`.
-   !! E = 0, C2x = 6 (flips y, z), C2y = 5, C2z = 3, i = 7, sx = 1 (the
-   !! mirror perpendicular to x flips x), sy = 2, sz = 4.
-   !!
-   !! The order of operations in each group, and the order and names of its
-   !! irreps, follow pyscf: `pyscf/symm/param.py` of pyscf 2.14.0
-   !! (`OPERATOR_TABLE`, `IRREP_ID_TABLE`, `CHARACTER_TABLE`), so labels
-   !! compare directly with pyscf anchors. Every irrep is one-dimensional
-   !! and its characters are +1 or -1.
-   !!
-   !! Pure data and logic: nothing here touches the basis or the SCF.
+    !! The eight Abelian point groups of D2h as data. In the standard orientation every operation is
+    !! a diagonal sign matrix, so an operation is a 3-bit mask (bit 0 flips x, bit 1 flips y, bit 2
+    !! flips z) and composition is `ieor`.
+    !!
+    !! The operation order, irrep order and irrep names follow pyscf 2.14.0 (`pyscf/symm/param.py`),
+    !! so labels compare directly with pyscf. Every irrep is one-dimensional with characters +1 or -1.
+    !! Pure data and logic: nothing here touches the basis or the SCF.
    use pic_ascii, only: to_lower
    use trc_error, only: error_t, ERROR_VALIDATION
    implicit none

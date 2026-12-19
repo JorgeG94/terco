@@ -1,16 +1,14 @@
 !
-! The sizes of the ECP block kernels of trc_ecp_block.inc, for the module's
+! Sizes of the ECP block kernels of trc_ecp_block.inc, for the module's
 ! specification part. The including module defines first:
 !
 !    ECP_BLOCK_LBRA   highest l of the bra shell the instance handles
 !    ECP_BLOCK_LKET   highest l of the ket shell
 !
-! and uses dp, int64, ECP_LMAX and ECP_NRS. Two instances exist: trc_ecp (f
-! bra, f ket: the energy matrix and every gradient task whose derivative bra
-! is f or below) and trc_ecp_gbra (g bra, f ket: the derivative of an f
-! shell). One instance sized for g would make every task carry g's scratch:
-! the K1b columns grow by a third and the task kernel's per-thread stack, and
-! with it the local memory the GPU reserves, by more than half.
+! and uses dp, int64, ECP_LMAX and ECP_NRS. Two instances exist: trc_ecp
+! (f bra, f ket) and trc_ecp_gbra (g bra, f ket, for the derivative of an
+! f shell). Sizing one instance for g would grow every task's scratch by
+! a third, and the GPU's local-memory reservation by more than half.
 !
    integer, parameter :: NPMAX = 16       !! primitives per orbital shell or ECP row
    real(dp), parameter :: ECP_NEGLIGIBLE = 1.0e-20_dp

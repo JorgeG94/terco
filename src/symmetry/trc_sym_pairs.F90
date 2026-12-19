@@ -1,70 +1,23 @@
 module trc_sym_pairs
-   !! Shell-pair orbit tables of a point group: the host-side input of the
-   !! skeleton Fock build.
    !!
-   !! Every operation g of the group sends shell s of the working basis to
-   !! shell `shmap(s, g)` and a shell pair {a, b} to the pair {ga, gb}. Pairs
-   !! are unordered, so the image of a pair stored as (a, b) may well be
-   !! stored as (b', a'); the lookup is symmetric. A pair that maps to itself
-   !! (possibly with a sign on its AO components, possibly swapped) is a pair
-   !! with a nontrivial stabilizer: it simply has fewer distinct images.
+   !! Shell-pair orbit tables of a point group: the host-side input of the skeleton Fock build.
    !!
-   !! What is built
-   !!  - `shmap`: the shell map of the *working* basis (the decontracted one
-   !!    the four-centre build uses). It is read off the AO map of a
-   !!    `trc_sym_ao_t` built on that basis, so the shell-to-shell
-   !!    correspondence is the one the AO signs belong to, and it is checked
-   !!    against the atom permutation `geom%perm`.
-   !!  - `img(p, g)`: the pair that operation g sends pair p to.
-   !!  - `rep(p)`: the representative of the orbit of p, the image with the
-   !!    smallest canonical key (max(i,j)*(max(i,j)-1)/2 + min(i,j)). The key
-   !!    does not depend on the order of the pair list, so every rank, and
-   !!    every reordering of the list, picks the same representative.
-   !!  - `osz(p)`: the orbit size, the number of distinct images of p.
-   !!  - `rep_list`: the representatives, in ascending canonical key.
-   !!  - `q(p)`: the Schwarz bound of p, taken as the maximum over its orbit.
+   !! Each operation g sends shell s to shell shmap(s, g) and the pair {a, b} to {ga, gb}. Pairs are unordered, so a stored
+   !! pair's image may be stored swapped; the lookup is symmetric. A pair mapped to itself has a nontrivial stabilizer.
    !!
-   !! Screening that is invariant by construction
-   !!  - Q: the symmetry-equivalent Q values differ in the last bits, and the
-   !!    significance cut `Q_ab Q_max > thresh` can then keep p and drop gp.
-   !!    `sym_pairs_symmetrize_q` replaces the triangular Q array by its orbit
-   !!    maximum *before* the pairs are selected and binned, so the set of
-   !!    significant pairs is closed and the size bucket is shared by an
-   !!    orbit. `sym_pairs_build` refuses a pair list that is not closed.
-   !!  - dsh(I,J), the largest |D| over a shell block: `sym_pairs_symmetrize_dsh`
-   !!    takes the orbit maximum (O(nshell^2 * nop)); do it after every density
-   !!    update, before the density screen.
+   !!  - `shmap`: the shell map of the working (decontracted) basis, read off a trc_sym_ao_t and checked against geom%perm.
+   !!  - `img(p, g)`: the pair g sends p to. `rep(p)`: the orbit representative with the smallest canonical key
+   !!    max(i,j)(max(i,j)-1)/2 + min(i,j), independent of list order, so every rank picks the same one.
+   !!  - `osz(p)`: orbit size. `rep_list`: representatives in ascending key. `q(p)`: Schwarz bound, maximum over the orbit.
    !!
-   !! Weights. The weight of a pair as a bra is its orbit size `osz`, and the
-   !! sum of `osz` over the representatives of a set closed under the group
-   !! is the size of the set. Two further factors belong to the *plan*, not
-   !! to this module, because they depend on which bin pair is launched:
-   !!  - 1/2 on a diagonal bin pair (A, A), launched as the rectangle
-   !!    reps(A) x A instead of the triangle;
-   !!  - 1/2 on the quartets with ab = cd, which the existing digestion
-   !!    already applies per quartet.
+   !! Screening invariant by construction: Q values of symmetry-equivalent pairs differ in the last bits, so
+   !! sym_pairs_symmetrize_q replaces Q by its orbit maximum before selection (sym_pairs_build refuses an open list), and
+   !! sym_pairs_symmetrize_dsh does the same for the shell-block densities after every update.
    !!
-   !! How S14.2 consumes this (bins, plan, launch scalars)
-   !!  1. Before `bins_build_binned_pairs`: call `sym_pairs_shell_map` once,
-   !!     `sym_pairs_symmetrize_q` on the triangular Q. Then bin as today.
-   !!  2. Call `sym_pairs_build` on the binned pair list (`sp_i`, `sp_j`,
-   !!     `sp_q`; the arrays may be in any order).
-   !!  3. Close the bins: the bin key of pair p is the key of `rep(p)` (the
-   !!     size bucket, angular momenta and contraction degree are equal over an
-   !!     orbit; the check tests the bucket). Within a bin store the
-   !!     representatives first, ordered by `osz`, so each weight is a
-   !!     contiguous sub-range. Split large bins only at orbit boundaries (the
-   !!     cap becomes BIN_CAP + |G|).
-   !!  4. For an unordered bin pair {A, B}, A /= B, launch the rectangle
-   !!     reps(A) x B (or reps(B) x A, whichever has fewer quartets), once per
-   !!     weight `osz`, with jfac and kfac multiplied by that weight. For the
-   !!     diagonal pair (A, A) launch reps(A) x A with an extra 1/2.
-   !!  5. Symmetrize the resulting skeleton G once, after the fold, with
-   !!     `trc_sym_scf`'s symmetrizer.
-   !!  Per bin pair the weighted count of quartets then equals the full one;
-   !!  `check_sym_pairs` tests exactly that without any integral.
-   !!
-   !! Host code only. Nothing here is called by the SCF or the Fock build yet.
+   !! Weights: a pair as a bra has weight osz. The plan adds 1/2 on a diagonal bin pair (A, A) and 1/2 on quartets with
+   !! ab = cd. Consumption: bin by rep(p), store representatives first ordered by osz, launch reps(A) x B once per weight
+   !! with jfac and kfac scaled by it, then symmetrise G once. check_sym_pairs tests the weighted quartet count without
+   !! any integral. Host code only; nothing calls it yet.
    use pic_types, only: dp, int64, int_index
    use pic_sorting, only: sort_index
    use pic_strings, only: to_string
@@ -220,20 +173,11 @@ contains
    end subroutine sym_pairs_symmetrize_dsh
 
    function sym_pairs_wanted(shmap, sh_l) result(want)
-      !! want(i, j): the ordered shell pair (i, j) is one the unique-pair build
-      !! must form primitive pairs for. Those are the orbit representatives
-      !! (the member of an orbit with the smallest canonical key) in the
-      !! orders that are used:
-      !!  - (i, j) with i >= j, the order the Schwarz bound is computed in;
-      !!  - the order of every image: the bins store a pair with its higher-l
-      !!    shell first (index order breaks a tie), and the image of a pair
-      !!    (a, b) stored so is (ga, gb), in this order, whichever of the
-      !!    orbit's members it is. An image is rebuilt from the representative
-      !!    in that order by sign flips alone, so that order of the
-      !!    representative has to exist.
-      !! Needs no pair list, only the shell map and the shells' l: O(nshell^2
-      !! nop) integer work. The ordered pairs of all other orbit members are
-      !! rebuilt, never formed.
+      !! want(i, j): the ordered shell pair (i, j) must have primitive pairs formed by the unique-pair build. These are the
+      !! orbit representatives (smallest canonical key) in the orders used: (i, j) with i >= j for the Schwarz bound, and
+      !! the order of every image, since bins store the higher-l shell first. An image is rebuilt from the representative
+      !! by sign flips alone, so that order of the representative must exist. It needs only the shell map and the shell l
+      !! values (O(nshell^2 nop) integer work); the other orbit members' pairs are rebuilt, never formed.
       integer, intent(in) :: shmap(:, :), sh_l(:)
       logical, allocatable :: want(:, :)
       logical, allocatable :: isrep(:, :)

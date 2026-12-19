@@ -1,34 +1,23 @@
 module trc_sym_run
-   !! The user-facing side of symmetry: what a run asks for (`off`, `auto`, or
-   !! a named group), which group that means for a detected geometry, and the
-   !! per-irrep occupations a user can fix. The detection, the SO basis and
-   !! the SCF are `trc_sym_geom`, `trc_sym_ao` and `trc_sym_scf`; this module
-   !! only decides and parses, so the CLI, the Fortran API and the C ABI
-   !! share one set of rules and one set of messages.
+   !! The user-facing side of symmetry: what a run asks for (`off`, `auto` or a named
+   !! group), which group that means for a detected geometry, and the per-irrep
+   !! occupations a user can fix. Detection, the SO basis and the SCF live in
+   !! `trc_sym_geom`, `trc_sym_ao` and `trc_sym_scf`. This module only decides and
+   !! parses, so the CLI, the Fortran API and the C ABI share one set of rules.
    !!
-   !! RULES. `off` never reaches the symmetry code. `auto` uses
-   !! the largest enabled subgroup of the detected group (`trc_sym_geom`
-   !! applies the cap). Symmetry is opt-in: the request of a fresh C-ABI
-   !! context and of a CLI run without `--symmetry` is `off` (`default` is a
-   !! name for it). `on`/`auto` is lenient: the results are reported in the
-   !! user's input frame, and a path the symmetric SCF does not support runs
-   !! in C1 instead of being refused. A named group is strict: the standard
-   !! frame, and those paths are refused. The Fortran library entry `trc_scf_run` has no default: `sym` is absent
-   !! unless the caller passes it, and `trc_sym_request_t` itself starts at
-   !! `SYM_OFF`. A named group must be the detected group or one of
-   !! its subgroups, else the run is refused. The caller passes the named
-   !! group to `sym_geom_detect(..., requested=)`, which reports it in pyscf's
-   !! frame for that subgroup; a group the build does not
-   !! support yet (`SYM_GROUP_ENABLED`) is refused with its own message, after
-   !! the subgroup test so that a wrong group is reported as wrong first.
-   !! `C1` is always allowed and means "no symmetry in the SCF".
+   !! `off` never reaches the symmetry code, and is the default for a fresh C-ABI context
+   !! and a CLI run without `--symmetry`. `auto` uses the largest enabled subgroup of the
+   !! detected group. `on` and `auto` are lenient: results are reported in the user's
+   !! frame, and a path the symmetric SCF does not support falls back to C1. A named group
+   !! is strict: standard frame, and unsupported paths are refused. The Fortran
+   !! `trc_scf_run` has no default: `sym` is absent unless passed. A named group must be
+   !! the detected group or one of its subgroups, and must be enabled in this build
+   !! (`SYM_GROUP_ENABLED`). `C1` is always allowed.
    !!
-   !! IRREP OCCUPATIONS are given as electrons per irrep, in pyscf's
-   !! `irrep_nelec` spirit: "A'=6,A\"=2" for a restricted run (even counts,
-   !! each orbital holds two), "A'=4/3,A\"=1/1" for an unrestricted one
-   !! (alpha/beta). Irreps that are not listed hold no electrons. The text is
-   !! parsed against the irrep names of the group actually used, so a typo is
-   !! reported with the valid names.
+   !! Irrep occupations are electrons per irrep, in pyscf's `irrep_nelec` style:
+   !! "A'=6,A""=2" for restricted (even counts), "A'=4/3,A""=1/1" for unrestricted
+   !! (alpha/beta). Unlisted irreps hold no electrons. Typos are reported with the valid
+   !! irrep names of the group in use.
    use pic_types, only: dp
    use pic_ascii, only: to_lower
    use pic_strings, only: to_string
@@ -390,99 +379,31 @@ contains
    end function sym_run_skeleton_mode
 
    pure logical function sym_run_skeleton_size_rule(natm, norbit) result(res)
-      !! Whether the skeleton Fock build is worth
-      !! using on a molecule of `natm` atoms sitting in `norbit` orbits of the
-      !! group (`sym_geom_atom_orbits` of trc_sym_geom). It is, when the mean
-      !! atom orbit size is at least SYM_SKEL_MIN_ORBIT, i.e. when
-      !!   natm >= 2 * norbit.
-      !! Nothing else about the molecule enters: not the basis, not the atom
-      !! count on its own.
+      !! Whether the skeleton Fock build is worth using for `natm` atoms in `norbit` orbits
+      !! of the group. It is when the mean atom orbit size natm/norbit is at least
+      !! SYM_SKEL_MIN_ORBIT, i.e. natm >= 2 * norbit. The skeleton build computes one shell
+      !! quartet per orbit, so its saving is the orbit reduction. Orbit size is a cheap
+      !! proxy available before the engine is built. It tracks the measured quartet
+      !! reduction (cc-pVDZ, density-screened): water C2v 1.47x at 1.50, SF6 D2h 2.44x at
+      !! 1.75, B2H6 D2h 3.34x at 2.67, benzene D2h 3.53x at 3.00, naphthalene 3.79x and
+      !! pentacene 3.85x at 3.60. The basis does not enter.
       !!
-      !! WHY ORBIT SIZE AND NOT SIZE. The skeleton build computes one shell
-      !! quartet per orbit and weights it, so what it SAVES is the orbit
-      !! reduction, and what it COSTS is the extra launches the weights and
-      !! `bins_skel_cut_first`'s bra/ket swap create. The mean atom orbit size
-      !! is a cheap proxy for the saving, available before the engine is built
-      !! (the decision has to be made then: the engine is built with the group
-      !! or without it). It tracks the measured skeleton-plan quartet reduction
-      !! across every system the project has counted -- cc-pVDZ, tau = 1e-10,
-      !! density-screened:
+      !! Measured ERI time (V100, cc-pVDZ, nvfortran 26.5, per steady-state Fock build, the
+      !! skeleton on against --symmetry off): SF6 0.44x (full plan chosen), benzene 1.41x,
+      !! naphthalene 2.07x, pentacene 2.78x (skeleton chosen). Energies match the C1 run to
+      !! 2.9e-13 to 1.4e-12 Eh against a 1e-10 gate.
       !!
-      !!   system       group  natm/norbit  skel. quartet reduction
-      !!   water         C2v      1.50          1.47x
-      !!   tops_sf6      D2h      1.75          2.44x
-      !!   b2h6_d2h      D2h      2.67          3.34x
-      !!   benzene       D2h      3.00          3.53x
-      !!   naphthalene   D2h      3.60          3.79x
-      !!   pentacene     D2h      3.60          3.85x
+      !! THE THRESHOLD IS PROVISIONAL. SF6 loses at 1.75 and benzene wins at 3.00, so the
+      !! break-even lies in between and the threshold sits at the low end to decline only
+      !! what was measured to lose. B2H6 (2.67) is the untimed case that would settle it.
       !!
-      !! A molecule whose atoms sit on many symmetry elements at once has
-      !! small orbits however many atoms or functions it has: SF6's sulfur is
-      !! fixed by all eight operations of D2h and each fluorine by four, and a
-      !! planar molecule's own plane fixes every atom (which is why planar D2h
-      !! reaches an effective order of 4 and not 8). That is also why the
-      !! basis does not enter: S15 measured benzene at 0.46x (cc-pVDZ, 114 bf)
-      !! and 0.48x (cc-pVTZ, 264 bf) and naphthalene at 0.98x and 0.99x across
-      !! the same 2.3x increase, while naphthalene at 412 bf was a wash and
-      !! pentacene at 378 bf a 2.14x win.
+      !! Rejected predictors: the atom count (the data allow thresholds in (7, 12] only, and
+      !! those also decline B2H6), the number of inequivalent atoms (SF6 and benzene both
+      !! have 4), and quartets per launch against device fill (SF6 and benzene were at the
+      !! same fill, yet their gains differ).
       !!
-      !! MEASURED ERI TIME. These four numbers come from stage W2, NOT from the
-      !! change that added this rule, which ran on a host build with no GPU;
-      !! the rule itself has not been re-measured on a device. W2's settings:
-      !! cc-pVDZ, integral screening --thresh 1e-12 (terco's default, not
-      !! overridden; the tau = 1e-10 on the quartet table above is the
-      !! shell-pair pre-pass's own screen, not this one), convergence gate
-      !! --econv 1e-10, the default SAD atomic guess, Tesla V100-DGXS-32GB
-      !! (cc70), nvfortran 26.5, -stdpar=gpu -acc -gpu=cc70,mem:separate,
-      !! TERCO_LMAX=3, ERI time per steady-state Fock build from nsys as the
-      !! difference between two consecutive --iterations runs, baseline the
-      !! same build with --symmetry off. `*` marks what this rule chooses:
-      !!
-      !!   system            natm  norbit  natm/norbit  ERI on/off
-      !!   tops_sf6             7       4     1.75        0.44x   (full*)
-      !!   benzene             12       4     3.00        1.41x   (skeleton*)
-      !!   naphthalene_d2h     18       5     3.60        2.07x   (skeleton*)
-      !!   pentacene_d2h       36      10     3.60        2.78x   (skeleton*)
-      !!
-      !! Energies are unaffected either way: |dE| between the symmetric and
-      !! the C1 run on the same symmetrized geometry was 2.9e-13 to 1.4e-12 Eh
-      !! against a 1e-10 gate, with identical iteration counts (S15).
-      !!
-      !! THE THRESHOLD IS PROVISIONAL. It sits inside an interval no run has
-      !! measured (below), and the rule has not been timed on a device since it
-      !! replaced the atom-count rule; B2H6 is the run that would settle it.
-      !!
-      !! WHERE THE THRESHOLD COMES FROM. SF6 loses with a 2.44x reduction and
-      !! benzene wins with 3.53x, so break-even is a reduction somewhere in
-      !! (2.44x, 3.53x), i.e. a mean orbit size somewhere in (1.75, 3.00).
-      !! The threshold is set at the LOW end of that interval, so the rule
-      !! declines only what was measured to lose and keeps the skeleton build
-      !! wherever it might still pay -- an over-eager rule would now cost time,
-      !! since post-W2 benzene at 12 atoms is a win. B2H6 (2.67, 3.34x) is the
-      !! one system inside the interval, and the run that would settle the
-      !! threshold; the table above lists it and the rest.
-      !!
-      !! REJECTED PREDICTORS, on this same data:
-      !!  - the atom count: the four ERI rows allow a threshold anywhere in
-      !!    (7, 12], and every such threshold also declines 8-atom b2h6_d2h,
-      !!    whose 3.34x reduction is closer to benzene's than to SF6's. The
-      !!    pre-W2 crossover near twenty atoms is stale: benzene is now a win.
-      !!  - the number of inequivalent atoms, `norbit`: it does not separate
-      !!    the data at all (SF6 and benzene both have 4).
-      !!  - predicted quartets per launch against the device's fill threshold
-      !!    (~164k work items, 80 SMs at 128-thread blocks): W0 measured
-      !!    benzene and SF6 at the SAME ~46% of quartets in launches too small
-      !!    to fill the card after fusion, yet benzene gains 1.41x and SF6
-      !!    loses 2.3x, so fill is not what separates them. The reduction
-      !!    (3.55x against 2.44x) and the launch inflation over the C1 plan
-      !!    (1.57x against 3.43x) are, and both follow from the orbit sizes.
-      !!
-      !! The groups of order 2 and 4 (Cs, Ci, C2, C2v, C2h) are declined
-      !! wherever an atom sits on a symmetry element, which is most of them --
-      !! water at 1.47x, and a planar Cs molecule has no nontrivial shell-pair
-      !! orbit at all. So, measured, such groups do not default to the skeleton
-      !! build: a ~1.5x reduction cannot pay for the launches when 2.44x does
-      !! not.
+      !! Groups of order 2 and 4 (Cs, Ci, C2, C2v, C2h) are declined: an atom on a symmetry
+      !! element is common there, and a ~1.5x reduction does not pay for the extra launches.
       !!
       !! TRC_SYM_SKELETON=0/1 forces either path.
       integer, intent(in) :: natm, norbit

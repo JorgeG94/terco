@@ -1,18 +1,13 @@
 !
-! F_0..F_m(t) into f(0:m) from ONE interpolated order and the downward
-! recurrence, as an INCLUDE (same reason as trc_boys_eval.inc).
+! F_0..F_m(t) into f(0:m) from one interpolated order and the downward recurrence. This is an
+! INCLUDE, like trc_boys_eval.inc.
 !
-! boys_eval interpolates every order on its own: m + 1 Chebyshev series,
-! six table loads each. In the MD Fock row kernels each thread rebuilds R
-! per primitive quartet, so at L = 6 that was 42 table loads per quartet
-! in every one of 18 threads, and ncu had the kernel stalled 43% of the
-! time on a full load/store queue. Here only F_m is interpolated and
-!
+! boys_eval interpolates every order separately (m + 1 Chebyshev series, six loads each). In the MD
+! Fock kernels that meant 42 table loads per quartet at L = 6 in every thread, and ncu showed a 43%
+! stall on the load/store queue. Here only F_m is interpolated and
 !     F_{k-1}(t) = (2t F_k(t) + exp(-t))/(2k - 1),
-!
-! which is stable downward for every t (each step adds positive terms), so
-! the cost is six loads and one exponential whatever m is. Above BOYS_TMAX
-! the asymptotic F_0 and the upward recurrence, as in boys_eval.
+! which is stable downward for every t (each step adds positive terms). Cost is six loads and one
+! exponential for any m. Above BOYS_TMAX the asymptotic F_0 and the upward recurrence are used.
 !
 #ifndef TRC_BOYS_DOWN_INC
 #define TRC_BOYS_DOWN_INC

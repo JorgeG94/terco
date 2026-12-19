@@ -1,10 +1,9 @@
 module trc_tddft_run
    !!
-   !! TDDFT / TDHF excitation energies and the excited-state gradient of one
-   !! root, from a converged closed-shell SCF: the entry the C ABI and the
-   !! `terco` command line call, and the one to use from Fortran without
-   !! assembling the pair list, the integral engine, the XC grid and the
-   !! reference by hand.
+   !! TDDFT / TDHF excitation energies and the excited-state gradient of one root, from a
+   !! converged closed-shell SCF. This is the entry the C ABI and the `terco` command line
+   !! call, and the one to use from Fortran without assembling the pair list, integral
+   !! engine, XC grid and reference by hand.
    !!
    !!     type(trc_tddft_run_options_t) :: opts
    !!     type(trc_tddft_run_result_t) :: res
@@ -15,47 +14,30 @@ module trc_tddft_run
    !!     call trc_tddft_run_gradient(bas, la, scf, nocc, sopts, opts, res)
    !!     ! res%omega, res%osc, res%ynorm, res%grad (3, natm) of root 2
    !!
-   !! WHAT IT BUILDS. A pair list and a four-centre engine at the SCF's
-   !! screening threshold and decontraction policy (the one trc_run_polarizability
-   !! uses: the response runs on the SCF's working basis), and for Kohn-Sham the
-   !! XC grid. The grid is the SCF's own: a caller that kept the SCF's
-   !! `trc_grid_cache_t` passes it and nothing is rebuilt; otherwise it is
-   !! regenerated from the same settings (level, rotation, batch size), and the
-   !! point count is checked against the SCF's.
+   !! It builds a pair list and four-centre engine at the SCF's screening threshold and
+   !! decontraction policy, and for Kohn-Sham the XC grid. A caller that kept the SCF's
+   !! `trc_grid_cache_t` passes it and nothing is rebuilt; otherwise the grid is
+   !! regenerated from the same settings and its point count checked against the SCF's.
    !!
-   !! GRID RESPONSE IS ON BY DEFAULT. The SCF's grid moves with the nuclei, so the
-   !! exact derivative of terco's own excitation energy includes the motion of
-   !! the points and of the partition weights. `grid_response` (default true)
-   !! needs the partition that built the grid, which is why the grid is rebuilt
-   !! with `dft_grid_build` (or taken from the cache) rather than from the SCF's
-   !! bare points. Turn it off to get the Pulay-only gradient, which is what
-   !! pyscf's tdrks computes (about 1e-5 Eh/bohr away on water PBE).
+   !! Grid response is on by default: the SCF's grid moves with the nuclei, so the exact
+   !! derivative of the excitation energy includes the motion of the points and partition
+   !! weights. Set `grid_response` false for the Pulay-only gradient, which is what pyscf's
+   !! tdrks computes (about 1e-5 Eh/bohr away on water PBE).
    !!
-   !! WHAT IS REFUSED, in `res%err` and before any work (trc_tddft_run_refusal):
-   !! triplets, UHF/UKS, meta-GGAs, range-separated hybrids, VV10, double
-   !! hybrids, a reference with functions dropped for linear dependence
-   !! (`scf%n_lindep > 0`: the dropped-function path is untested), an f basis,
-   !! a root outside 1..nroots, a continuum solvent, and the GRADIENT of a
-   !! density-fitted reference.
+   !! Refused in `res%err`, before any work (trc_tddft_run_refusal): triplets, UHF/UKS,
+   !! meta-GGAs, range-separated and double hybrids, VV10, references with linearly
+   !! dependent functions dropped (`scf%n_lindep > 0`, untested), f bases, roots outside
+   !! 1..nroots, continuum solvents, and the gradient of a density-fitted reference.
    !!
-   !! A DENSITY-FITTED REFERENCE (`sopts%df`) is solved over the fit the SCF
-   !! converged with, `dfjk` (the `scf_dfjk` it was run with): the excitation
-   !! energies are those of the fitted energy (trc_tddft's THE FITTED ROUTE),
-   !! the four-centre engine is never built, and the pair list is only the
-   !! transition dipoles'. The excited-state gradient is not implemented over a
-   !! fit yet and is refused.
+   !! A density-fitted reference (`sopts%df`) is solved over the fit the SCF converged with
+   !! (`dfjk`), so the energies are those of the fitted energy and the four-centre engine
+   !! is never built. The pair list then serves only the transition dipoles.
    !!
-   !! SPHERICAL BASES. Every integral, XC and multipole kernel stays Cartesian
-   !! (trc_sph.F90's header), so a spherical SCF's orbitals C_sph (nao_sph, nao_sph)
-   !! are folded ONCE per call, in `run_state_build`, to Cartesian AO coefficients
-   !! C_cart = T C_sph (nao, nao_sph) and the density to T D T^T. The solver and
-   !! the gradient then run unchanged over C_cart with nmo = nao_sph < nao: T maps
-   !! spherical functions into the Cartesian space exactly, so
-   !! C_cart^T S_cart C_cart = 1 and every AO quantity (trial and transition
-   !! densities, the relaxed density, W, the transition dipole) is the exact
-   !! Cartesian image of the spherical one. The fold is one host/device round
-   !! trip per call (O(nao nmo) for the orbitals, O(nao^2) for the density), not
-   !! per iteration.
+   !! Spherical bases: integral, XC and multipole kernels stay Cartesian (trc_sph.F90), so
+   !! the spherical orbitals are folded once per call in `run_state_build`, C_cart = T C_sph,
+   !! and the density to T D T^T. The solver and gradient then run unchanged in Cartesian
+   !! space with nmo = nao_sph, and every AO quantity is the exact Cartesian image of the
+   !! spherical one. The fold is one host/device round trip per call, not per iteration.
    !!
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger

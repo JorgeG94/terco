@@ -1,39 +1,22 @@
 module trc_scf_grad
    !!
-   !! The analytic gradients are validated (pyscf, finite differences, CPU =
-   !! GPU); single rank only. See docs/sphinx/overview.md.
+   !! Analytic HF/UHF nuclear gradient: one-electron (trc_1e_gradient),
+   !! two-electron (eri%gradient) and nuclear repulsion, at a converged
+   !! trc_scf_result_t. Validated against pyscf and finite differences, CPU = GPU,
+   !! single rank only (docs/sphinx/overview.md). With `func` present this is the
+   !! KS gradient: the exact-exchange piece is scaled by `func%exx`, and the
+   !! LDA/GGA/meta-GGA XC term is added.
    !!
-   !! The full analytic HF/UHF nuclear gradient: one-electron (trc_1e_gradient),
-   !! two-electron (eri%gradient) and nuclear repulsion, assembled at a
-   !! converged trc_scf_result_t. With `func` present (optional, see
-   !! trc_scf_gradient's own header) this is the KS-DFT gradient instead:
-   !! eri%gradient's exact-exchange piece scaled by `func%exx`, plus
-   !! trc_xc_grad%xc_grad_add's LDA/GGA/meta-GGA exchange-correlation term.
+   !! Order matters: eri%gradient overwrites `grad` (it starts from zero), while
+   !! the other two terms add into it. So eri%gradient is called first.
    !!
-   !! ORDER MATTERS. eri%gradient starts `grad` from zero (its own header: "the
-   !! two-electron part ONLY"); trc_1e_gradient and scf_grad_nuclear_repulsion
-   !! both ADD into whatever `grad` already holds. So the assembly below calls
-   !! eri%gradient first and the other two after -- reversing that order would
-   !! have eri%gradient discard the one-electron and nuclear-repulsion terms.
+   !! Factor of 1/2: eri%gradient returns the derivative of Tr(D, J - K/2) without
+   !! the 1/2 that gives the two-electron energy, so its output is twice
+   !! d(e_two)/dR and is halved here. Found by a clean 2x, atom-by-atom mismatch
+   !! against finite differences of the true energy.
    !!
-   !! THE FACTOR OF 1/2. eri%gradient's own convention (test/check_rys_grad_fd.F90's
-   !! E2 = Tr(D, eri%fock(D)), no 1/2 -- that is what it is checked against, both
-   !! there and vs pyscf) is the derivative of Tr(D, J(D) - K(D)/2) WITHOUT the
-   !! 1/2 that turns it into the actual two-electron ENERGY. scf_fock_energy's own
-   !! e_two is 0.5*Tr(D, gmat) (trc_scf_fock.F90): half of that same trace. So
-   !! eri%gradient's raw output is exactly TWICE d(e_two)/dR, and has to be
-   !! halved here before it is added to the one-electron and nuclear-repulsion
-   !! terms, which are both already in the "actual energy" convention (verified
-   !! against finite differences of the true SCF energy, not a doubled one).
-   !! Found by a clean 2x, atom-by-atom mismatch against a fixed-density finite
-   !! difference of the real e1 + e2 + e_nuc, not by inspection.
-   !!
-   !! trc_scf_run does not keep its pair list or ERI engine alive past
-   !! convergence (trc_scf_context%release at the end of the run), so
-   !! trc_scf_gradient rebuilds both at the converged geometry -- the same
-   !! thing every eri%gradient caller in test/ already does, and the Schwarz
-   !! screen it needs is the expensive part regardless of whether the gradient
-   !! is wanted.
+   !! trc_scf_run releases its pair list and ERI engine at convergence, so the
+   !! gradient rebuilds both. The Schwarz screen is the expensive part either way.
    !!
    use pic_types, only: dp
    use pic_timer, only: timer_type
@@ -64,19 +47,12 @@ module trc_scf_grad
    public :: trc_scf_grad_sym_t, trc_scf_grad_reuse_t
 
    type :: trc_scf_grad_sym_t
-      !! The symmetry the molecule was run in, as `trc_scf_gradient` takes it
-      !! (its `sym`): the group and the two switches that go with it, which
-      !! mean nothing apart from it and so travel as one optional argument.
-      !! Present, the four-centre term is built as a SKELETON (eri%gradient's
-      !! own `skeleton`) unless `skeleton` declines it, and then projected
-      !! onto the symmetric subspace inside `two_electron_4c`, and the
-      !! finished gradient is averaged over the group with the atom
-      !! permutation (`sym_scf_grad_symmetrize` of trc_sym_scf) unless
-      !! `project` declines that, which zeroes the components the group
-      !! forbids. The molecule's basis must sit on `geometry%r_std`, so the
-      !! gradient is in the standard frame. The density must be invariant
-      !! under the group, which is what an SO-blocked SCF produces. Absent,
-      !! nothing is done and the four-centre term is the full C1 build.
+      !! The molecule's symmetry, as `trc_scf_gradient` takes it (`sym`). Present,
+      !! the four-centre term is a SKELETON unless `skeleton` declines it, and is
+      !! projected onto the symmetric subspace. The finished gradient is averaged
+      !! over the group unless `project` declines. The basis must sit on
+      !! `geometry%r_std`, and the density must be group-invariant (as an
+      !! SO-blocked SCF gives). Absent, the four-centre term is the full C1 build.
       type(trc_sym_geom_t) :: geometry   !! the group and its atom permutations (trc_sym_geom)
       logical :: project = .true.
       !! Project the FINISHED gradient (default true). False keeps the
@@ -87,21 +63,13 @@ module trc_scf_grad
       !! XC term would move the gradient away from the symmetry-off one
       !! (trc_capi.F90's trc_run_gradient).
       logical :: skeleton = .true.
-      !! Build the four-centre term as a skeleton (default TRUE). False takes
-      !! the full C1 four-centre build and leaves `project` to symmetrize the
-      !! finished gradient (the comparison path of check_sym_grad).
+      !! Build the four-centre term as a skeleton (default TRUE). False takes the
+      !! full C1 build and leaves `project` to symmetrize (check_sym_grad's path).
       !!
-      !! The caller decides because the skeleton is not always the smaller
-      !! build. On a molecule whose every pair orbit is a singleton -- a
-      !! PLANAR Cs molecule -- the restriction to representatives drops
-      !! nothing while a diagonal bin pair still becomes the full rectangle
-      !! at weight 1/2, so the plan GROWS: HOCl/6-31G* 9355 work items
-      !! against the full gradient's 9142. The same is true of the skeleton FOCK build, which is why
-      !! trc_scf_driver consults `sym_run_skeleton_size_rule` (trc_sym_run) and
-      !! reports its verdict as `trc_scf_result_t%sym_skeleton`; passing
-      !! that verdict here keeps one decision for both builds, so
-      !! TRC_SYM_SKELETON, --sym-skeleton, [scf] symmetry_skeleton and
-      !! trc_set_symmetry_skeleton govern the gradient as well.
+      !! The skeleton is not always smaller. On a planar Cs molecule every pair
+      !! orbit is a singleton, so the plan grows (HOCl/6-31G*: 9355 work items vs
+      !! 9142 for the full build). trc_scf_driver's `sym_run_skeleton_size_rule`
+      !! decides for both the Fock and gradient builds (`trc_scf_result_t%sym_skeleton`).
    end type trc_scf_grad_sym_t
 
    type :: trc_scf_grad_reuse_t
@@ -149,23 +117,14 @@ contains
    end subroutine scf_grad_nuclear_repulsion
 
    subroutine scf_grad_energy_weighted_density(lp, nao, nspin, cmo, eps, nocc, wmat)
-      !! W = sum_s occ_s * sum_{i=1}^{nocc(s)} eps(i,s) c(:,i,s) c(:,i,s)^T,
-      !! occ_s = 2 restricted (nspin=1, the one spin channel IS both
-      !! electrons) or 1 per channel unrestricted -- the standard
-      !! energy-weighted (Lagrangian) density the overlap's Pulay force is
-      !! contracted against. Built the same way trc_scf_driver's own
-      !! fractional-occupation branch builds a column-scaled density
-      !! (orbitals_and_density's `t(i,j) = cmo(i,j)*sqrt(ofrac(j))`), except
-      !! the two factors here (C and C*eps) differ, so it is a plain GEMM
-      !! rather than linalg_density's single-scalar-times-C-C^T.
+      !! W = sum_s occ_s * sum_i eps(i,s) c(:,i,s) c(:,i,s)^T, the energy-weighted
+      !! (Lagrangian) density the overlap's Pulay force contracts against. occ_s is
+      !! 2 restricted, 1 per channel unrestricted. C and C*eps differ, so this is
+      !! a plain GEMM rather than linalg_density.
       !!
-      !! DEVICE RESIDENCY. `lp%gemm_mat` is cuBLAS under `!$acc
-      !! host_data use_device(...)` (trc_linalg.F90's linalg_gemm_raw),
-      !! which only FETCHES a device pointer for data already present --
-      !! it creates none. `cmo`/`eps`/`wmat` must already be present
-      !! (the caller's job, same as every other trc_linalg_t call in this
-      !! tree); the local scratch `cw` is this routine's own, entered and
-      !! exited here.
+      !! `cmo`, `eps` and `wmat` must already be on the device (the caller's job).
+      !! `lp%gemm_mat` uses host_data use_device, which fetches pointers but creates
+      !! none. The local scratch `cw` is entered and exited here.
       type(trc_linalg_t), intent(inout) :: lp
       integer,  intent(in)  :: nao, nspin
       integer,  intent(in)  :: nocc(2)
@@ -197,58 +156,23 @@ contains
    subroutine trc_scf_gradient(b, lp, nspin, nalpha, nbeta, cmo, eps, thresh, grad, &
                                func, grid_level, grid_max_pts, grid_response, rho_tol, nlc_grid_level, grid_rotation, &
                                dfjk, aux, verbose, grid_cache, grid_reuse, pair_eri_cache, reused, sym, ecp)
-      !! The full RHF/UHF analytic gradient at the converged orbitals
-      !! `cmo`/`eps`: eri%gradient (two-electron) + trc_1e_gradient
-      !! (overlap Pulay term, kinetic, nuclear attraction) +
-      !! scf_grad_nuclear_repulsion. Takes orbitals and electron counts
-      !! rather than a trc_scf_result_t so a C API caller that only kept
-      !! `cmo`/`eps` (trc_capi.F90's box handle, after trc_run_scf moved
-      !! them out of its own local `res`) can call this directly, with no
-      !! second copy of the density/aufbau-occupation bookkeeping: D is
-      !! rebuilt here from cmo/eps/nocc exactly the way trc_scf_driver
-      !! itself builds it (lp%density, occ=2 restricted or 1 per channel).
+      !! Full RHF/UHF analytic gradient at converged `cmo`/`eps`: eri%gradient
+      !! (two-electron), trc_1e_gradient (overlap, kinetic, nuclear attraction) and
+      !! scf_grad_nuclear_repulsion. It takes orbitals rather than a result, so a
+      !! C API caller that kept only cmo/eps can use it. D is rebuilt here from
+      !! cmo/eps/nocc.
       !!
-      !! SPHERICAL BASES. `cmo`/`eps` are sized at whatever space the SCF
-      !! itself ran in -- `b%nao_sph` when `b%spherical`, `b%nao`
-      !! (Cartesian) otherwise, same `merge` trc_capi.F90's own
-      !! `scf_space_nao` uses -- but every kernel below (eri%gradient,
-      !! trc_1e_gradient) is Cartesian throughout (trc_scf_driver.F90's own
-      !! "SPHERICAL BASES" header: "Everything touching a kernel stays
-      !! Cartesian"). D and W are therefore built in the SCF's own space
-      !! first, then folded to Cartesian with `sph_sph_to_cart` -- T D T^T,
-      !! the same transform trc_scf_driver folds the Fock-build density on
-      !! each iteration -- before anything here touches an integral. This
-      !! is EXACT, not an approximation: contracting the Cartesian
-      !! derivative integrals with T D T^T equals contracting the
-      !! spherical ones with D directly, because T is exactly the
-      !! (per-shell) change of basis the SCF's own spherical AOs are
-      !! defined by. When the basis is not spherical, `b%nao_sph` still
-      !! exists structurally (every shell's would-be spherical count) but
-      !! plays no role here: the fold is skipped and `density`/`wmat` are
-      !! filled directly at `b%nao`, unchanged from before this feature.
+      !! Spherical bases: cmo/eps may be in the spherical space, but every kernel
+      !! is Cartesian. D and W are therefore built in the SCF's space and folded to
+      !! Cartesian as T D T^T (sph_sph_to_cart) before any integral. This is exact,
+      !! since T is the same per-shell change of basis the SCF uses.
       !!
-      !! `func` ABSENT is the Hartree-Fock gradient, unchanged. PRESENT
-      !! adds the exchange-correlation term (trc_xc_grad%xc_grad_add,
-      !! LDA/GGA only -- see its own refusals) and scales eri%gradient's
-      !! exact-exchange piece by the functional's `exx`, exactly as
-      !! trc_scf_fock.F90 scales the Fock build's K by the same field.
-      !!
-      !! RANGE-SEPARATED HYBRIDS: `func%exx_lr`/`func%omega`, same meaning
-      !! as trc_scf_fock's scf_fock_build_g. When `func%exx_lr` is nonzero, a SECOND
-      !! eri%gradient pass builds the long-range exchange gradient
-      !! (j_scale = 0, k_scale = exx_lr, omega) and adds it on top of the
-      !! full-range one, next to it -- exactly how scf_fock_build_g assembles the
-      !! energy (eri%fock_resident with j_scale=0, k_scale=exx_lr,
-      !! omega, added into gmat_c). This routine computes that term for
-      !! ANY func with exx_lr /= 0, and so does xc_grad_add's
-      !! semilocal GGA term below (func%omega/exx_lr do not reach it --
-      !! see that module's own header) -- an RSH functional like wB97X is
-      !! NOT refused anywhere in this path any more.
-      !!
-      !! VV10 (func%nlc_b/nlc_c nonzero, e.g. wB97X-V) is NOT refused
-      !! either any more: trc_vv10_grad%vv10_grad_add adds the
-      !! nonlocal correlation term on top, on its own grid (`nlc_grid_level`,
-      !! below) -- single rank only, see that module's own header.
+      !! `func` absent gives the HF gradient. `func` present adds the XC term
+      !! (trc_xc_grad%xc_grad_add, LDA/GGA) and scales the exact-exchange piece by
+      !! `func%exx`. Range-separated hybrids (`func%exx_lr` nonzero) add a second
+      !! long-range eri%gradient pass with k_scale = exx_lr and omega. VV10
+      !! (`func%nlc_b`/`nlc_c` nonzero) adds trc_vv10_grad%vv10_grad_add on its own
+      !! grid (single rank).
       type(trc_basis_t),  intent(inout) :: b
       type(trc_linalg_t), intent(inout) :: lp
       integer,            intent(in)    :: nspin, nalpha, nbeta
@@ -271,18 +195,11 @@ contains
       !! Fortran-side caller with no opinion) falls back to xc_grad_add's
       !! own defaults.
       type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
-      !! The SCF's own pair list and (outside `--df`) four-centre engine,
-      !! kept alive since `trc_scf_run` (trc_scf_context.F90's
-      !! `trc_pair_eri_cache_t`) -- reused INSTEAD of a fresh build when
-      !! `pair_eri_cache%matches(b, thresh)`: the build threshold EXACTLY
-      !! (both sides read the same deterministic `scf_settings_eri_thresh_env`)
-      !! and the cache's own geometry/basis fingerprint, the backstop a
-      !! Fortran caller needs (the C API's `cx%scf_ok` covers geometry for
-      !! that caller). The engine is reused only when, on top of that,
-      !! `batch_res_built` is the default (1), the batching this routine's
-      !! own fresh build uses, or "with cache" and "without" would differ by
-      !! more than round-off. A mismatch, or no cache, rebuilds both: a pure
-      !! performance path, never a correctness one, same as the grid's.
+      !! The SCF's pair list and four-centre engine (trc_pair_eri_cache_t) are
+      !! reused when `pair_eri_cache%matches(b, thresh)`: same threshold and same
+      !! geometry/basis fingerprint. The engine is reused only when `batch_res_built`
+      !! is the default, so cached and fresh results agree to round-off. A mismatch,
+      !! or no cache, rebuilds both. This is a performance path only.
       logical, intent(out), optional :: reused
       !! Set to whether this call actually took the reuse path (the pair
       !! list, and -- outside `--df` -- the four-centre engine too) rather
@@ -662,19 +579,13 @@ contains
       !! Absent, this routine builds its own and releases it (the
       !! recursive call below, with one).
       type(trc_scf_grad_sym_t), intent(in), optional :: sym
-      !! Required by `skeleton`, and read only then: the SKELETON
-      !! four-centre gradient over the engine's pair
-      !! orbits, projected onto the symmetric subspace HERE rather than by
-      !! trc_scf_gradient's end-of-routine call. The projection has to
-      !! happen where the skeleton is formed, because a default DFT run
-      !! suppresses the end-of-routine one on purpose (the input-axes grid
-      !! breaks the symmetry at its own error) and a skeleton four-centre
-      !! term cannot be left unprojected: it is not a correction but the
-      !! whole of the symmetry -- the raw skeleton gradient differs from the
-      !! full one by 0.58 to 1.84 against components of 0.27 to 2.14
-      !! Both range-separation passes
-      !! below share the plan, so both are skeleton, and the projector is
-      !! applied once to their sum.
+      !! Used only when `skeleton` is set: the SKELETON four-centre gradient over
+      !! the engine's pair orbits, projected onto the symmetric subspace here.
+      !! The projection must happen at formation, because a default DFT run skips
+      !! the end-of-routine projection (its input-axes grid breaks symmetry), and an
+      !! unprojected skeleton is wrong, not merely a correction: raw components
+      !! differ from the full gradient by 0.58 to 1.84. Both range-separation
+      !! passes share the plan and the projector is applied once to their sum.
       real(dp), allocatable :: grad_lr(:, :)
       logical :: skel
 

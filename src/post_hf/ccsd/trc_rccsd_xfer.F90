@@ -1,25 +1,20 @@
 !
-! The two transfers of a CCSD iteration over ranks (trc_rccsd_driver, RANKS): the amplitudes from the first rank to
-! each other rank, and each other rank's partial ladder to the first rank. Point to point, o^2 v^2 doubles at most,
-! never an all-ranks reduction: a follower sends its partial once, the first rank receives it into a staging array
-! and adds it to its own with a kernel on the device, nothing comes back, and a rank whose share is empty sends
-! nothing.
+! The two transfers of a CCSD iteration over ranks (trc_rccsd_driver, RANKS):
+! amplitudes from the first rank to each other rank, and each other rank's
+! partial ladder back to the first rank. Point to point, at most o^2 v^2
+! doubles. The first rank adds a received partial into its own on the device,
+! and a rank with an empty share sends nothing.
 !
-! PAIR SYMMETRY HALVES THE DATA. When t2(i,j,a,b) = t2(j,i,b,a) (every production run: `tau_symmetric`, which the
-! control word carries) only the unique half is sent: with p = (i,a), q = (j,b), the N (N + 1) / 2 elements p <= q,
-! N = o v, at the packed position p + q (q - 1) / 2. The ladder of the half form's one-contraction path has the
-! same symmetry exactly (h = N + N^T, a sum that is the same in either order). trc_rccsd_diis has the same pairing
-! but keeps its pack/unpack kernels private and averages the two halves, which a lossless transfer must not do, so the
-! pair is written here. The unpacked amplitudes are symmetric to the bit; the ladder of the half form
-! symmetrises tau when it gathers it, so a rank whose t2 was symmetric only to round-off computes the same
-! ladder from the unpacked one. The general (non-symmetric) case sends the whole arrays, from the arrays themselves.
+! Pair symmetry halves the data. When t2(i,j,a,b) = t2(j,i,b,a) (every
+! production run), only the unique half p <= q is sent, with p = (i,a) and
+! q = (j,b), at packed position p + q (q - 1) / 2. trc_rccsd_diis averages
+! the halves, which a lossless transfer must not do, so the pack is written here.
+! The general case sends the full arrays.
 !
-! TWO PATHS, ONE SWITCH. `trc_mpi_device_direct()` (trc_mpi_device: the build's default, TERCO_MPI_DEVICE=0/1 in the
-! environment overrides it) decides, read once by `init`. Direct: the device array goes to MPI inside
-! `host_data use_device`, by pic-mpi's specific names and in the chunks RI-MP2's ring uses (trc_rimp2_driver:
-! comm_isend_real_dp_array_n, comm_recv_real_dp_array_n, MSG_CHUNK doubles), so nothing passes through the host.
-! Host: `update self` before the send and `update device` after the receive, the generic calls. A build without a
-! device has only the second, and its `update` and `host_data` lines are no-ops.
+! Two paths, one switch: trc_mpi_device_direct() (TERCO_MPI_DEVICE overrides).
+! Direct sends the device array through `host_data use_device` in RI-MP2's
+! chunks. Host does `update self` before and `update device` after. Without a
+! device, the update and host_data lines are no-ops.
 !
 ! The t1 (o v doubles) always goes through the host, in one message.
 #include "inc/trc_dc_index.inc"

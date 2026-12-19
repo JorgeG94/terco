@@ -203,20 +203,12 @@ contains
 
    pure integer function bin_key(la, lb, kab, s, g) result(res)
       !!
-      !! Bin identity is (type, size), and TYPE CARRIES THE CONTRACTION DEGREE as
-      !! well as the angular momenta, which is the shell-type assignment of [1].
-      !!
-      !! That last part is not cosmetic.  Binning on (la, lb) alone lets a bin hold
-      !! shell pairs with K = 36, 18, 6, 3 and 1 side by side, and 6-31G oxygen has
-      !! all of those.  The kernel's primitive loops then run wildly different trip
-      !! counts within one warp, which is the same divergence the class sort fixed
-      !! at the quartet level, reappearing one loop deeper.
-      !!
-      !!
-      !! `g` separates the pairs with a generally contracted side from the rest:
-      !! a segment is then either all single-column, and goes to the scalar
-      !! kernel, or all multi-column, and goes to the blocked one -- no launch
-      !! carries both, so neither pays the other's registers or divergence.
+      !! Bin identity is (type, size), where TYPE carries the contraction degree as well as the
+      !! angular momenta (the shell-type assignment of [1]). Binning on (la, lb) alone puts
+      !! shell pairs with K = 36, 18, 6, 3 and 1 in one bin (6-31G oxygen has all of them), so
+      !! the primitive loops diverge within a warp. `g` separates generally contracted pairs:
+      !! a segment is all single-column (scalar kernel) or all multi-column (blocked kernel),
+      !! and no launch carries both.
       !!
       integer, intent(in) :: la, lb, kab, s, g
       !! `g` carries two bits: 1, a pair with a general side, and BIN_G_MASKED. Radix 4 keeps
@@ -286,20 +278,12 @@ contains
          end do
       end do
 
+      ! ANGULAR-MOMENTUM CANONICAL, not index canonical. (ab|cd) = (ba|cd), so a pair is stored
+      ! with its higher-l shell first and a (ps) bin never exists: (sp) holds all s-p pairs.
+      ! At LMAX=2 this takes the nine (la, lb) types to six and the reachable classes from 45
+      ! to 21: same work, fewer and fatter launches. The index order breaks ties, and the Fock
+      ! matrix is folded with its transpose afterwards, which makes the swap invisible.
       !
-      ! ANGULAR-MOMENTUM CANONICAL, not index canonical.
-      !
-      ! (ab|cd) = (ba|cd), so a pair is free to be stored with its higher-l
-      ! shell first, and doing so means a (ps) bin never exists: every pair
-      ! of an s and a p shell lands in (sp). At LMAX=2 that takes the nine
-      ! (la, lb) types down to six and, with the bra >= ket triangle the
-      ! segment loop already walks, the reachable classes from 45 to 21.
-      ! Same work, fewer and fatter launches. The index order is the
-      ! tiebreak when the momenta match, so the canonical enumeration
-      ! within a bin is unchanged. The Fock matrix is folded with its own
-      ! transpose afterwards, which is what makes the swap invisible.
-      !
-      ! pass 1: count
       n = 0
       do i = 1, nbas
          do j = 1, i
@@ -444,22 +428,16 @@ contains
    end function bin_cap_value
 
    subroutine build_orbit_bins(shells, q, thresh, b, pp_n, sres, sym, orb)
-      !!
-      !! The bins of the skeleton Fock build: closed under the point group, the
-      !! representatives of each bin first.
-      !!
-      !! The same pairs, keys and sizes as bins_build_binned_pairs, with three
-      !! differences:
-      !!  - the contraction degree in a pair's key is that of its orbit's
-      !!    representative, so the whole orbit lands in one bin (the Schwarz bucket
-      !!    is shared because Q is invariant; a bucket that is not is refused);
-      !!  - a bin is cut into chunks of whole orbits, each past the cap by less
-      !!    than the order of the group (so, a chunk is a closed set too);
-      !!  - inside a chunk the representatives come first, grouped by orbit size
-      !!    (ascending, so each weight is a contiguous range), then the other
-      !!    members; the order inside each of these ranges is the canonical one.
-      !! `orb` records the ranges. Nothing changes for the full Fock build, which
-      !! walks the same pairs in another order.
+      !! The bins of the skeleton Fock build: closed under the point group, representatives of
+      !! each bin first. Differences from bins_build_binned_pairs:
+      !!  - a pair's contraction degree is that of its orbit's representative, so a whole orbit
+      !!    lands in one bin (Q is invariant, so the Schwarz bucket is shared; a mismatch is
+      !!    refused);
+      !!  - a bin is cut into chunks of whole orbits, each past the cap by less than the group
+      !!    order (so each chunk is also closed);
+      !!  - inside a chunk the representatives come first, grouped by orbit size (ascending, so
+      !!    each weight is contiguous), then the other members. `orb` records the ranges.
+      !! The full Fock build walks the same pairs in another order and is unchanged.
       !!
       type(trc_bin_shells_t), intent(in) :: shells
       real(dp), intent(in)  :: q(:)
@@ -726,24 +704,14 @@ contains
    end subroutine arrange_orbits
 
    subroutine split_large_bins(b)
-      !!
-      !! Split every bin of more than BIN_CAP pairs into consecutive chunks of at
-      !! most BIN_CAP, appended as new bins with the same (type, size, g).
-      !!
-      !! Widening the kernels' within-segment index instead would cost registers
-      !! in the hottest loop, which is the binding constraint there. Splitting
-      !! costs nothing in the kernels: the quartets are the same ones. A split
-      !! bin's own triangle becomes each chunk's triangle plus the rectangle
-      !! between every two chunks, which the launcher's bra >= ket walk over
-      !! bin pairs already produces, each quartet once. Everything per bin --
-      !! primitive layout, K, density bound, class -- is derived later from
-      !! bin_off/bin_cnt and the metadata copied here, never from the bin's
-      !! index. Bins at or below the cap are untouched, so a system that never
-      !! reaches it gets bit-identical results.
-      !!
-      !! First reached around 14,000 basis functions (a 9514-shell system,
-      !! where one bin outgrew 65,536 pairs and its triangle 2**31).
-      !!
+      !! Split every bin larger than BIN_CAP pairs into consecutive chunks of at most BIN_CAP,
+      !! appended as new bins with the same (type, size, g). Splitting leaves the quartets
+      !! unchanged: a split bin's triangle becomes each chunk's triangle plus the rectangles
+      !! between chunk pairs, which the bra >= ket walk already produces. Everything per bin is
+      !! derived from bin_off/bin_cnt, not from the bin index, and bins at or below the cap are
+      !! untouched (bit-identical results). The cap is first reached near 14,000 basis
+      !! functions (one bin exceeded 65,536 pairs, its triangle 2**31). Widening the within-segment
+      !! index instead would cost registers in the hottest loop.
       type(pair_bins_t), intent(inout) :: b
       integer :: k, c, nextra, nb, ich, nch, cap
       integer, allocatable :: off(:), cnt(:), sz(:), la(:), lb(:), g(:)
@@ -789,33 +757,19 @@ contains
    end subroutine split_large_bins
 
    subroutine bins_build_pair_quartets(b, pairs, quartets)
+      !! Build the bin-interleaved primitive-pair tables from the pairs hgp_build_pairs built.
+      !! Called after bins_build_binned_pairs, and again whenever bins_sort_by_weight changes
+      !! the slot order.
       !!
-      !! Build the bin-interleaved primitive-pair tables from the primitive
-      !! pairs hgp_build_pairs already built. Called once after
-      !! bins_build_binned_pairs, and again whenever the slot order inside bins
-      !! changes (bins_sort_by_weight).
+      !! K is constant within a bin except for pairs clamped at KCAP, so bin_k(b) is the
+      !! maximum kept count over the bin. Slots beyond a pair's own count are never read (the
+      !! loop bound is `sq_n`), but they are filled (qp_c = 0, qp_z = 1, P at the A centre)
+      !! so no entry is uninitialised.
       !!
-      !! K is constant inside a bin except for pairs clamped at KCAP (bin_key),
-      !! so bin_k(b) -- the max kept primitive-pair count over the bin's pairs --
-      !! equals every pair's own count for the common case and only pads for the
-      !! rare KCAP-clamped bin. A padding slot (k beyond that PAIR's own count,
-      !! k <= bin_k(b)) is never read: the kernel's loop bound is the pair's own
-      !! count (`sq_n`), exactly as pp_n(key) was. It is still filled, with
-      !! qp_c = 0, qp_z = 1 and P at the A centre, so the storage has no
-      !! uninitialised entries and nothing downstream has to know which slots
-      !! are real.
-      !!
-      !!
-      !! The new tables are NOT fields of `b`. An earlier version added them to
-      !! pair_bins_t, which is itself mirrored whole by an `!$acc enter data
-      !! copyin(this%bins, this%bins%sp_i, ...)` at the call site -- and growing
-      !! that type's allocatable-component count that way made nvfortran 26.5
-      !! miscompile an UNRELATED host loop two modules away (an internal
-      !! "bitcast with differing sizes" in code that never touches a bin). They
-      !! live in their own trc_pair_quartets_t instead, which is never mapped
-      !! whole -- its arrays go to the device one by one -- and the caller
-      !! passes it back in on a rebuild so the reuse-the-allocation logic below
-      !! still applies.
+      !! The tables are NOT fields of `b`. Adding them to pair_bins_t, which is mapped whole
+      !! with `enter data copyin(this%bins, ...)`, made nvfortran 26.5 miscompile an unrelated
+      !! host loop. They live in trc_pair_quartets_t, which is never mapped whole, and the
+      !! caller passes it back in on rebuilds so the allocation is reused.
       !!
       type(pair_bins_t), intent(in) :: b
       type(trc_shell_pairs_t), intent(in) :: pairs
@@ -934,20 +888,15 @@ contains
    end subroutine bins_build_pair_quartets
 
    subroutine bins_pair_image_source(i, j, nbas, pp_n, orb, key_src, sg)
-      !! The pair (i, j) has no primitive pairs of its own: it is an image of a
-      !! representative that has. Finds an operation g that sends (i, j) to a
-      !! shell pair (u, v) whose primitive pairs were built, and returns that
-      !! pair's key and the signs that turn its centres into (i, j)'s.
+      !! The pair (i, j) has no primitive pairs of its own: it is an image of a representative
+      !! that has. Finds an operation g sending (i, j) to a built pair (u, v), and returns that
+      !! pair's key and the signs that map its centres onto (i, j)'s.
       !!
-      !! The operations are diagonal sign matrices, so g is its own inverse: g
-      !! sends i to u and u back to i, and the image of the pair (u, v) -- the
-      !! same exponents, the same combined coefficient, the product centre and
-      !! the two shell centres with the axes flipped by g's mask -- is the
-      !! pair (i, j), in this very order. Nothing about the angular components
-      !! enters: the image shell is a shell of the basis with its own centre,
-      !! and its integrals are the integrals of the flipped geometry. (The
-      !! component signs of trc_sym_ao relate the *Fock matrix elements* of
-      !! equivalent shells; they are not part of the pair data.)
+      !! The operations are diagonal sign matrices, so g is its own inverse, and the image of
+      !! (u, v) (same exponents and coefficients, centres with axes flipped by g's mask) is
+      !! (i, j) in this order. Angular components do not enter: the image shell's integrals are
+      !! those of the flipped geometry. The component signs of trc_sym_ao relate Fock matrix
+      !! elements, not pair data.
       integer, intent(in) :: i, j, nbas
       integer, intent(in) :: pp_n(:)
       type(trc_bin_orbits_t), intent(in) :: orb
@@ -969,58 +918,13 @@ contains
    end subroutine bins_pair_image_source
 
    subroutine bins_sort_by_weight(b, nbas, dsh, orb)
-      !!
-      !! Order the pairs INSIDE each bin along a Morton curve through the pair
-      !! centroid.
-      !!
-      !! WHY
-      !! ---
-      !! Screening that removes work only pays if the removal is warp-uniform. A
-      !! thread whose quartet fails the density test returns immediately, but it
-      !! keeps its slot and its warp still runs until the slowest SURVIVING lane
-      !! finishes. Scattered rejections therefore buy almost nothing: measured, 29%
-      !! of quartets rejected at w128 bought about 4% of wall clock, and 7.5% at
-      !! Gly30 bought 4%.
-      !!
-      !! gpu4pyscf avoids this by compacting survivors into a task list before the
-      !! integral kernel launches, so every thread does real work. Compaction here
-      !! would cost two extra passes over ~2e9 work items, which is most of the
-      !! saving.
-      !!
-      !! This is the cheap way to the same place. Consecutive threads take
-      !! consecutive ket indices within a bin, so if the ket pairs are ordered so
-      !! that neighbours are spatially close, then for a fixed bra the density
-      !! bound varies smoothly along the index and rejections come in runs rather
-      !! than scattered. Whole warps then fail together and genuinely exit early.
-      !!
-      !! This is a permutation within a bin. Bin identity (type, size class) is
-      !! untouched, every pair still appears exactly once, and the diagonal
-      !! lower-triangle indexing is order-independent -- so results are unchanged
-      !! up to atomic accumulation order.
-      !!
-      !! MEASURED, AND IT LOSES.  w128 went 5.03 -> 5.68 s (+13%), Gly30 unchanged,
-      !! sum(G) bit-identical so the permutation itself is right.  The reason is
-      !! that the ORIGINAL order was already the good one for memory: pairs are
-      !! generated i-major, so consecutive ket indices share a shell and their
-      !! primitive-pair data is largely reused across a warp.  Morton order
-      !! scatters those loads, and the cache locality lost exceeds the warp
-      !! clustering gained -- the survivor count is identical either way, so the
-      !! clustering bought nothing measurable at all.
-      !!
-      !! ORDER THE PAIRS INSIDE EACH BIN BY HOW MUCH THEY MATTER.
-      !!
-      !! A warp takes 32 consecutive pairs of a bin, and each thread decides on
-      !! its own whether its quartet survives the Schwarz and density test. If
-      !! neighbouring pairs are unrelated, a warp is a mix of threads that work
-      !! and threads that returned, and it runs at the speed of the ones that
-      !! work while the rest wait. Ordering by the product of the Schwarz bound
-      !! and the largest density block -- the quantity the per-quartet test is
-      !! built from -- makes neighbours agree far more often.
-      !!
-      !! Once, and then never again: the density this is keyed on is the guess
-      !! at the first build, and it moves slowly enough that the order stays a
-      !! good heuristic for the whole SCF. That makes the cost a fixed charge
-      !! against every later build rather than a per-build tax.
+      !! Order the pairs inside each bin by the product of the Schwarz bound and the largest
+      !! density block, the quantity the per-quartet test is built from. A warp is 32
+      !! consecutive pairs and runs at the speed of its slowest surviving lane, so neighbours
+      !! that pass or fail together let whole warps exit early. The order is computed once, from
+      !! the first-build guess density, and kept for the whole SCF. A Morton (spatial) order was
+      !! tried and lost (w128 5.03 -> 5.68 s): i-major generation already reuses primitive-pair
+      !! data across a warp. The order is a permutation within a bin, so results are unchanged.
       !!
       type(pair_bins_t), intent(inout) :: b
       integer,  intent(in) :: nbas
@@ -1246,26 +1150,15 @@ contains
 
    pure integer function size_index(qq, res) result(res_)
       !!
-      !! Schwarz bound -> decade bucket.  int() toward zero keeps the later
-      !! s_ab + s_cd test conservative.
-      !!
-      !!
-      !! Schwarz bound -> decade bucket, ceiling and clamped to SMAX, matching
-      !! [1].  Ceiling rather than truncation: truncation is conservative and
-      !! over-admits by up to a decade in EACH factor, which measured as 37% more
+      !! Schwarz bound -> decade bucket, ceiling and clamped to SMAX (as in [1]). Ceiling, not
+      !! truncation: truncation over-admits by up to a decade per factor, measured at 37% more
       !! work than the exact canonical count at 75 waters.
       !!
-      !!
-      !! MEASURED, on the 123-atom silica slice and the T8 cage: raising `res`
-      !! above 1 enumerates MORE quartets, not fewer, and costs up to 1.6x.
-      !! The bucket is a CEILING on -log10(Q), so at res = 1 the admission test
-      !! `s_a + s_b <= T` rejects pairs whose exact product is above threshold
-      !! -- two pairs at Q = 0.8 both round to bucket 1 and are refused at
-      !! T = 1. That over-rejection is why the coarse bucket looks cheap: it
-      !! is not screening harder, it is discarding work it should keep, about
-      !! 0.5% of the surviving quartets on the slice. A finer bucket rounds
-      !! less and hands that work back. So res is a knob for accuracy at the
-      !! pre-launch screen, not for speed, and 1 stays the default.
+      !! Measured on the 123-atom silica slice and the T8 cage: res > 1 enumerates MORE
+      !! quartets, not fewer, and costs up to 1.6x. At res = 1, two pairs at Q = 0.8 both land
+      !! in bucket 1 and are refused at T = 1. That over-rejection (about 0.5% of survivors on
+      !! the slice) is why a coarse bucket looks cheap. res is an accuracy knob for the
+      !! pre-launch screen, not a speed knob, and 1 stays the default.
       !!
       real(dp), intent(in) :: qq
       integer, intent(in) :: res
@@ -1526,19 +1419,12 @@ contains
 
 
    subroutine bins_plan_build_skeleton(this, b, orb, thresh, bin_pbase, canonical)
-      !!
-      !! The skeleton launch plan.
-      !!
-      !! The bins are closed under the group, so for two different bins A and B
-      !! the sum over A x B of a function f with f(g p, g q) = R f(p, q) R^T is
-      !! the sum over the representatives p of A, weighted by their orbit size, of
-      !! the sum over all of B -- and the same with the roles exchanged, so the
-      !! side with fewer quartets is cut. A bin against itself is the rectangle
-      !! reps(A) x A with an extra 1/2 (the triangle's own factor, which no
-      !! rectangle carries; the kernels apply the ab = cd 1/2 only on a
-      !! triangle). A segment holds the representatives of one orbit size, so its
-      !! weight is one number, kept in sW and applied by the kernels per segment.
-      !! The result, symmetrized once, is the full matrix.
+      !! The skeleton launch plan. The bins are closed under the group, so for bins A and B the
+      !! sum over A x B equals the sum over the representatives of A, weighted by orbit size,
+      !! times the sum over all of B. The side with fewer quartets is therefore cut. A bin
+      !! against itself is reps(A) x A with an extra 1/2 (the triangle factor, which the kernels
+      !! apply only on a triangle). A segment holds the representatives of one orbit size, so its
+      !! weight is a single number, kept in sW. The result is symmetrised once.
       !!
       class(trc_bin_plan_t), intent(inout) :: this
       type(pair_bins_t), intent(in) :: b
@@ -1724,26 +1610,15 @@ contains
    end subroutine bins_plan_emit
 
    pure logical function density_reject(b, ka, kb, thresh) result(res)
+      !! Density screen at bin-pair granularity. Q_ab Q_cd times the largest reachable density
+      !! block bounds a quartet. Only the (ab) and (cd) blocks are known bin-locally; the four
+      !! cross blocks would need every (i,k) shell pair, so this is a partial, conservative test.
       !!
-      !! Density screen at bin-pair granularity.
-      !!
-      !! A quartet's Fock contribution is bounded by Q_ab Q_cd times the largest
-      !! density block it can reach.  Over a bin pair the reachable blocks are
-      !! (ab), (cd) and the four cross combinations, and only the first two are
-      !! known bin-locally -- the cross terms would need every (i,k) shell pair.
-      !! Using the two that are known keeps this a bin-level test; it is therefore
-      !! a partial screen, and deliberately conservative.
-      !!
-      !! NOT ARMED, and it cannot be as written: bin_dm(k) bounds the density
-      !! blocks of pairs WITHIN bin k, which bounds the Coulomb terms D_ab and
-      !! D_cd but says nothing about D_ac, D_ad, D_bc, D_bd -- the exchange
-      !! blocks, between a shell of the bra pair and a shell of the ket pair.
-      !! Arming it on this bound drops real exchange contributions: measured on
-      !! the 123-atom silica slice in cc-pVDZ, the third SCF energy moved by
-      !! 0.5 Hartree. A sound bin-level test would need the largest density
-      !! block between the two bins' shell sets, which is not a per-bin
-      !! quantity. The per-quartet test in the kernel, which reads dsh for all
-      !! six blocks, is the one that screens on the density.
+      !! NOT ARMED, and it cannot be as written: bin_dm(k) bounds only the Coulomb blocks
+      !! D_ab and D_cd. The exchange blocks D_ac, D_ad, D_bc, D_bd are not covered. Arming it
+      !! dropped real exchange terms: the third SCF energy on the 123-atom silica slice (cc-pVDZ)
+      !! moved by 0.5 Hartree. The per-quartet test in the kernel, which reads dsh for all six
+      !! blocks, is the one that screens on density.
       type(pair_bins_t), intent(in) :: b
       integer,  intent(in) :: ka, kb
       real(dp), intent(in) :: thresh

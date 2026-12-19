@@ -4,27 +4,22 @@
 #endif
 module trc_device_memory
    !!
-   !! Does an allocation fit on the device now? One place for the free-memory query and the refusal text, so a
-   !! module that is about to map a large array can refuse (a status) where the runtime would abort.
+   !! Does an allocation fit on the device now? One place for the free-memory query and the refusal text, so a module about
+   !! to map a large array can refuse (a status) where the runtime would abort. The free memory is the OpenACC runtime's
+   !! `acc_property_free_memory`, read at the time of the call. On a host build, or when the query gives nothing, it is -1
+   !! and every request fits. A caller asks about its OWN bytes before mapping them, or about the largest set of arrays it
+   !! holds at once if it maps and frees in turn.
    !!
-   !! The free memory is the OpenACC runtime's `acc_property_free_memory`, read at the time of the call; on a host
-   !! build, or when the query gives nothing, it is -1 and every request fits. A caller asks about its OWN bytes
-   !! before it maps them, and about the largest set of arrays it holds at once if it maps and frees in turn.
+   !! POOL. The nvfortran runtime keeps freed memory in a pool. No margin is added here: the figure is what the query
+   !! returns. Measured on one 32 GB V100 (NVHPC 26.5): naphthalene cc-pVTZ maps its (T) scratch of about 20 GB right after
+   !! the CCSD arrays are released and is not refused, so freed memory is reported free.
    !!
-   !! POOL. The nvfortran runtime keeps memory it has freed in a pool. No margin is added for that here: the figure
-   !! is exactly what the query returns. Measured (26.5, one 32 GB V100): naphthalene cc-pVTZ maps its (T) scratch
-   !! of about 20 GB right after the CCSD work arrays are released and is not refused, so freed memory is reported
-   !! free; caffeine cc-pVTZ, which aborted in CUDA before these checks, is refused at the W scratch.
+   !! TEST HOOK. `device_memory_set_cap(n)` with n > 0 makes the query answer n, so a host build can exercise every refusal.
+   !! The RI-CCSD options (`device_free_cap`) set it for the duration of a call; 0 restores the real query. Not for production use.
    !!
-   !! TEST HOOK. `device_memory_set_cap(n)` with n > 0 makes the query answer n instead of asking the device, so a
-   !! host build can exercise every refusal. The RI-CCSD options (`trc_rccsd_options_t%device_free_cap`, and the
-   !! triples options' `device_free_cap` of `trc_rccsd_triples`) set it for the duration of a call; 0 (the default)
-   !! restores the real query. Not for production use: the value is never read from the environment.
-   !!
-   !! PINNING. `device_memory_pin` page-locks a host array for the device runtime (cudaHostRegister) and
-   !! `device_memory_unpin` undoes it. This is the one place the CUDA runtime is called for it: a host build and the
-   !! HIP build have nothing to register and both routines do nothing there (`locked` false, `code` 0), so a caller
-   !! warns only on a non-zero `code`. libterco links libcudart already in a CUDA device build.
+   !! PINNING. `device_memory_pin` page-locks a host array for the device runtime (cudaHostRegister); `device_memory_unpin`
+   !! undoes it. This is the one place the CUDA runtime is called for it. On a host build and the HIP build both routines
+   !! do nothing (`locked` false, `code` 0), so a caller warns only on a non-zero `code`.
    use pic_types, only: dp, int64
    use pic_format, only: to_string_fixed
    use trc_error, only: error_t, ERROR_VALIDATION

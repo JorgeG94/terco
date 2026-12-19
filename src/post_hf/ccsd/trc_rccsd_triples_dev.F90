@@ -1,70 +1,40 @@
 !
-! The perturbative triples (T) of closed-shell RI-CCSD(T) on the DEVICE: the same quantity as
-! `rccsd_triples_reference` (trc_rccsd_triples), with the same algebra, restructured only in how many triples go
-! through each gemm and each kernel launch.
+! Perturbative triples (T) of closed-shell RI-CCSD(T) on the device. The result is the same as
+! `rccsd_triples_reference` (trc_rccsd_triples), with the same algebra, but triples are grouped
+! into tiles so that each gemm and kernel launch covers many of them.
 !
-! THE ALGEBRA (unchanged, see trc_rccsd_triples). For each virtual triple a >= b >= c and each of the six
-! permutations p = (u,v,w) of (a,b,c) the six W of Rendell, Lee and Komornicki
+! Algebra (unchanged, see trc_rccsd_triples): for each virtual triple a >= b >= c and each
+! permutation (u,v,w) of (a,b,c), W_p(i,j,k) = sum_f (iu|fv) t2(k,j,w,f) - sum_m (ij|mu)' t2(m,k,v,w),
+! with (ij|mu)' = ooov(j,m,i,u). Then V, Z and the 36-term WMAP sum. The a = b = c triples are kept,
+! so the per-pair partial sums match the host routine.
 !
-!     W_p(i,j,k) = sum_f (iu|fv) t2(k,j,w,f) - sum_m (ij|mu)' t2(m,k,v,w),      (ij|mu)' = ooov(j,m,i,u)
+! Tiles: a run of consecutive triples in a = 1..nv, b = 1..a, c = 1..b, sized by the W budget
+! (6 no^3 doubles per triple; default 1 GiB, `budget_bytes`, or `tile_triples` in tests). A tile is
+! cut into segments (a, b, c0..c1), each of which holds the W blocks of nc triples contiguously.
+! Per segment there are twelve library calls: the particle product is a gemm for p = 1, 3 and
+! a batched gemm over c for the other permutations, reading ovvv and the repacked t2 in place.
+! The hole product accumulates into the same W with no scatter pass. The batched products are
+! skinny in m, so stacking them into one tall gemm would need a layout ovvv does not provide.
 !
-! then V, Z and the thirty-six-term sum of the WMAP table. The a = b = c triples are kept (they contribute zero for a
-! closed shell, but keeping them keeps every per-pair partial equal to the host routine's).
+! Energy: two `do concurrent` per tile. The first runs over (i, j, triple), one thread per item,
+! looping over k and forming X, Z and the 36-term sum from W in place. This avoids atomics and
+! per-point partial arrays. The second sums row values per triple. Per-triple energies are added
+! in ascending triple order, and pairs in pair order, as the host routine does. The result does
+! not depend on thread scheduling or, beyond gemm round-off, on the tile size.
 !
-! TILES. A tile is a run of consecutive triples in the order a = 1..nv, b = 1..a, c = 1..b (c fastest), as many as
-! the memory budget lets the W tile hold: 6 no^3 doubles per triple (default budget 1 GiB, `budget_bytes` to change
-! it, `tile_triples` to force a size in tests). A tile is cut into SEGMENTS (a, b, c0..c1), the pieces of one
-! (a,b) pair it contains: at no = 25, nv = 130 a 1 GiB tile holds 1431 triples, about 11 pairs' worth at the
-! top of the range. Per segment, with nc = c1 - c0 + 1, o = no, v = nv, the W blocks W(i,j,k) of the nc triples
-! are stored contiguously (i fastest) for each p, so the particle product writes them in place and the hole
-! product accumulates into them with no scatter pass. Twelve library calls per segment:
+! Device memory: the two repacks (2 no^2 nv^2 doubles) and oop (no^3 nv) sit on top of the W
+! budget, and so does a device copy of the dense (ia|bc) block (no nv^3), which `ints` no longer
+! holds. `rccsd_triples_dev_run_scratch` builds that copy from the factors on entry and frees it
+! on exit. `init` and the copy check free memory before mapping and refuse if it does not fit.
 !
-!   particle, W = ovvv-block x tt2, tt2(f,(j,k,w)) = t2(k,j,w,f) (one repack of t2, built once per call):
-!     p = 1, 3  (c is the third index)  one gemm (o x v)(v x o^2 nc): the integral block ovvv(:,u,:,v) is read in
-!               place (lda = o v, no copy), tt2 supplies the nc columns blocks of c0..c1
-!     p = 2, 4  (c in the pair, u fixed)  one gemm_batched over c: A_c = ovvv(:,u,:,c) in place (stride o v^2),
-!               the tt2 block of w shared, m = o, n = o^2, k = v, nc items
-!     p = 5, 6  the same with u = c varying: A_c = ovvv(:,c,:,v), stride o
-!   hole, W -= oop x t2, oop(i,j,m,u) = ooov(j,m,i,u) (one repack, o^3 v) and t2r(m,k,c,v) = t2(m,k,v,c):
-!     p = 1..4  one gemm (o^2 x o)(o x o nc): the oop block of u shared, the t2 or t2r columns (k,c) of c0..c1 in place
-!     p = 5, 6  one gemm_batched over c: A_c = oop(:,:,:,c), the t2 block shared, o^2 x o x o, nc items
+! Residency: `ints` blocks and `amps` must be current on the device (after `trc_rccsd_solve` and
+! `ints%build`, or after `amps%push()` for host edits). The scratch maps its own arrays (`enter
+! data create` in `init`, `exit data delete` in `release`) and records `ints%stamp`, and a stale
+! scratch is refused.
 !
-! The batched particle products are the shape of the host routine's stacked (nc o x v)(v x o^2) product without
-! its repack (mmt), skinny in m (= o) and large in n (= o^2) and in the batch; stacking them into one tall gemm
-! needs the integral columns (i,c) contiguous, which ovvv does not give, and a tall output (i,c,j,k) which is not the
-! per-triple block the next stage reads.
-!
-! ENERGY. Two `do concurrent` per tile. The first runs over the flattened (i, j, triple) index; its item routine
-! loops over k and, for each (i,j,k), forms the six X = W + V/2, the six Z, the 36-term sum (the WMAP table
-! written out: six calls of `triples_pair_term`, each with its row of the table) and returns the sum over k. It
-! reads W in place and builds nothing: V comes from ovov and t1, D3 from eps. One thread per (i,j,triple) rather
-! than per (i,j,k,triple) so that no atomic and no per-point partial array is needed, and the row sums fix their
-! own order. The second sums the no^2 row values of each triple in index order. The per-triple energies are copied
-! to the host and added into the per-pair array in ascending triple order; the pairs are then summed in pair order,
-! exactly as the host routine does, so the result does not depend on the tile size beyond round-off in the gemms,
-! nor on run-to-run thread scheduling.
-!
-! DEVICE MEMORY, doubles unless noted: tt2 and t2r each no^2 nv^2, oop no^3 nv, the W tile 6 no^3 T, the row sums
-! no^2 T, the triple energies T, and 3 T integers, T the tile. For no = 25, nv = 130 and the default budget
-! (T = 1431): 84.5 MB + 84.5 MB + 16.9 MB + 1.07 GB + 7.2 MB + negligible.
-!
-! RESIDENCY. The blocks of `ints` and the amplitudes of `amps` must be on the device and current (they are after
-! `trc_rccsd_solve` and after `ints%build`; a caller that edits an amplitude on the host `amps%push()`es first). The
-! scratch type maps its own arrays (`enter data create` in `init`, `exit data delete` in `release`, on the same
-! expression) and records `ints%stamp`: `rccsd_triples_dev_run_scratch` refuses a scratch whose stamp is not the
-! integrals' (after `ints%build` again, `init` anew). Each kernel gets every array as an explicit-shape dummy and
-! names no `x%component`. The library's own cuBLAS handle is made and destroyed inside `rccsd_triples_dev_run`.
-!
-! MEMORY NOT IN THE BUDGET. `budget_bytes` counts the W tile only. The three repacks (tt2, t2r: 2 no^2 nv^2 doubles,
-! oop: no^3 nv doubles) and the row sums are on top of it, and so is the dense (ia|bc), no nv^3 doubles, which `ints`
-! no longer holds: `rccsd_triples_dev_run_scratch` builds a device copy from the factors (`ints%fill_ovvv`, one gemm)
-! on entry and frees it on exit (2.98 GB at no = 20, nv = 265). `init` and that copy ask trc_device_memory whether
-! their bytes fit before they map them, and refuse (status) when they do not.
-!
-! INDEX RANGES. The W tile is indexed with 64-bit integers throughout (6 no^3 T can pass 2^31 for a large budget);
-! the gemm dimensions are 32-bit and checked in `init` (no^2 nv, no nv^2 and the sizes of the repacked arrays,
-! no^2 nv^2 and no^3 nv, below 2^31 - 1), and so is the size of the (ia|bc) copy, no nv^3, whose blocks the gemms
-! address from default-integer offsets.
+! Index ranges: the W tile uses 64-bit indices (6 no^3 T can pass 2^31). The gemm dimensions are
+! 32-bit and checked in `init`, as is the size of the (ia|bc) copy, whose blocks gemm addresses
+! with default-integer offsets.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_triples_dev

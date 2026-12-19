@@ -1,40 +1,31 @@
 module trc_sym_scf
+   !!
    !! The SCF in the symmetry-adapted basis: per-irrep orthogonalisation and
-   !! diagonalisation, orbital labels, symmetrisation of D and F, and of the
-   !! gradient. The Fock BUILD is unchanged (full C1, in the AO basis); this
-   !! module only changes how a Fock matrix becomes orbitals.
+   !! diagonalisation, orbital labels, and symmetrisation of D, F and the gradient. The Fock
+   !! build is unchanged (full C1 in the AO basis); this module only changes how a Fock
+   !! matrix becomes orbitals.
    !!
-   !! One block per irrep i, with the SO columns U_i of `trc_sym_ao`:
-   !!   S_i = U_i^T S U_i,  D_i = diag(S_i)^(-1/2),  Sn_i = D_i S_i D_i = V w V^T
-   !!   X_i = D_i V_k w_k^(-1/2)        (the kept eigenpairs, w_k >= lindep_thresh)
-   !!   T_i = U_i X_i                   (nao x nk_i), so T_i^T S T_i = 1
-   !! which is canonical orthogonalisation with the same normalise-first rule
-   !! and threshold as `scf_context_orthogonalize`, applied block by block. An
-   !! iteration is then, per block, Fp_i = T_i^T F T_i, Fp_i = C' e C'^T and
-   !! C_i = T_i C'. The matrix `T` is built once per geometry (`prepare`).
+   !! One block per irrep, with the SO columns U_i of `trc_sym_ao`: S_i = U_i^T S U_i,
+   !! Sn_i = D_i S_i D_i (D_i = diag(S_i)^(-1/2)), X_i = D_i V_k w_k^(-1/2) over the kept
+   !! eigenpairs, and T_i = U_i X_i so that T_i^T S T_i = 1. This is canonical orthogonalisation
+   !! with the same normalise-first rule and threshold as `scf_context_orthogonalize`, block by
+   !! block. Each iteration does Fp_i = T_i^T F T_i, diagonalises it, and maps back with
+   !! C_i = T_i C'. T is built once per geometry (`prepare`).
    !!
-   !! Nothing is dropped in a compact basis, so the eigenvalues are those of
-   !! the C1 problem exactly. With functions dropped, the number dropped per
-   !! block can differ from the C1 count (the normalisation is by the SO
-   !! diagonal, not the AO one); the MOs past `nmo` get a large energy and a
-   !! zero vector, as the null shift of the C1 path places them last.
+   !! Nothing is dropped in a compact basis, so the eigenvalues are exactly the C1 ones. With
+   !! functions dropped, the count per block can differ from C1 (normalisation by the SO
+   !! diagonal, not the AO one); MOs past `nmo` get a large energy and a zero vector.
    !!
-   !! The merged MO list is sorted by energy (a k-way merge of the ascending
-   !! block spectra, ties to the lower irrep), so aufbau is the first `nocc`
-   !! columns exactly as in C1. `mo_irrep(m, spin)` is the irrep of MO m.
-   !! Fixed per-irrep occupations (`irrep_nocc`, the `irrep_nelec` of pyscf)
-   !! occupy the lowest orbitals of each irrep instead.
+   !! The merged MO list is sorted by energy (k-way merge, ties to the lower irrep), so aufbau
+   !! occupies the first `nocc` columns as in C1. `mo_irrep(m, spin)` gives the irrep of MO m.
+   !! Fixed per-irrep occupations (`irrep_nocc`) fill the lowest orbitals of each irrep.
    !!
-   !! One `trc_linalg_t` per block, so each eigensolve has the workspace of
-   !! its own size; `release` releases every one, and `prepare` calls it
-   !! first and on each of its error paths.
+   !! One `trc_linalg_t` per block (workspace of its own size); `release` frees them all.
    !!
-   !! DEVICE DATA (GPU build). `prepare` maps `t`, `cblk`, `wk`, `fk`,
-   !! `epsb`, `imap` and `isgn` with `enter data`, and `release` unmaps them;
-   !! `diagonalize` and `symmetrize` expect F, D and the scratch they are
-   !! given to be present. The merge index `ord` is mapped for the length of
-   !! one call (`data copyin`). Setup (S_i, X_i, T_i) is host code, except
-   !! the eigensolve of Sn_i, which runs in an `acc data` region.
+   !! Device data (GPU build): `prepare` maps t, cblk, wk, fk, epsb, imap and isgn with
+   !! `enter data`, and `release` unmaps them. `diagonalize` and `symmetrize` expect their
+   !! arguments present. The merge index `ord` is mapped for one call only. Setup is host code,
+   !! except the eigensolve of Sn_i, which runs in an `acc data` region.
    use pic_types, only: dp
    use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC

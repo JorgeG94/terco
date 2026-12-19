@@ -1,33 +1,24 @@
 module trc_sym_frame
-   !! The exact AO rotation between the standard frame a symmetric run works
-   !! in and the user's input frame it reports in.
    !!
-   !! A symmetric run moves the molecule: `x_std = rot (x - shift)`
-   !! (`trc_sym_geom_t`). An AO of the run is a function of `x_std`,
-   !! centred on `A_std`, with the angular part `p(x_std - A_std)`. Seen from
-   !! the input frame the same function is `p(rot (x - A_in))` around
-   !! `A_in = shift + rot^T A_std`. A homogeneous polynomial of degree `l`
-   !! rotated by `rot` is again one, so, per shell and exactly,
+   !! The exact AO rotation between the standard frame a symmetric run works in and the
+   !! user's input frame it reports in. The run uses x_std = rot (x - shift)
+   !! (`trc_sym_geom_t`). An AO centred on A_std with angular part p(x_std - A_std) looks
+   !! from the input frame like p(rot (x - A_in)), with A_in = shift + rot^T A_std. A
+   !! homogeneous polynomial of degree l rotated by `rot` stays one, so per shell
    !!
    !!     p_mu(rot y) = sum_nu  D(nu, mu)  p_nu(y)
    !!
-   !! with `p_nu` the AOs of the same shell on the input-frame axes, and `D`
-   !! the l-th symmetric tensor power of `rot` on the Cartesian monomials
-   !! (every Cartesian component of a terco shell shares the shell's
-   !! normalisation, so no normalisation factor enters; `check_sym_frame`
-   !! confirms it against the overlap matrix). Orbitals follow as
-   !! `C_in = D C_std`, a density as `D_in = D D_std D^T`, and the overlap
-   !! satisfies `S_std = D^T S_in D`.
+   !! where D is the l-th symmetric tensor power of `rot` on the Cartesian monomials. Terco's
+   !! Cartesian components share the shell normalisation, so no factor enters; `check_sym_frame`
+   !! confirms this against the overlap. Orbitals map as C_in = D C_std, densities as
+   !! D_in = D D_std D^T, and S_std = D^T S_in D.
    !!
-   !! Spherical shells: the real solid harmonics are `T`-combinations of the
-   !! Cartesian components (`SPH_T`). Rotation keeps the harmonic subspace,
-   !! so `D T = T X` is solvable exactly, `X = (T^T T)^-1 T^T D T`, and `X`
-   !! is the block used in the spherical AO space.
+   !! Spherical shells: the real solid harmonics are T-combinations of the Cartesian components
+   !! (`SPH_T`). Rotation keeps the harmonic subspace, so D T = T X is solved exactly by
+   !! X = (T^T T)^-1 T^T D T.
    !!
-   !! Only the 3x3 rotation matters, never a particular group; any `l` up to
-   !! the build's `TERCO_LMAX` works for Cartesian shells, and up to
-   !! `SPH_LMAX` (4, or 5 in an h build) for spherical ones. The shell blocks are small dense
-   !! matrices applied shell by shell, so the cost is O(nao^2) per call.
+   !! Only the 3x3 rotation matters, for any l up to TERCO_LMAX (Cartesian) or SPH_LMAX (spherical).
+   !! The blocks are applied shell by shell, so the cost is O(nao^2) per call.
    use pic_types, only: dp
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_basis_types, only: trc_basis_t

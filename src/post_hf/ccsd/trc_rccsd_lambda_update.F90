@@ -1,66 +1,29 @@
 !
-! One update of the closed-shell, density-fitted CCSD Lambda equations: from (l1, l2), the converged CCSD
-! amplitudes and the intermediates of trc_rccsd_lambda_inter, the next (l1, l2), what pyscf/cc/ccsd_lambda.py
-! `update_lambda` gives, without any o v^3 or v^4 array. Chemists' notation, spatial orbitals, REAL orbitals,
-! canonical (f_ov = 0). The iteration is trc_rccsd_lambda.
+! One update of the closed-shell, density-fitted CCSD Lambda equations, as pyscf/cc/ccsd_lambda.py update_lambda: from
+! (l1, l2) and the converged CCSD amplitudes and intermediates of trc_rccsd_lambda_inter, the next (l1, l2), with no o v^3
+! or v^4 array. Chemists' notation, spatial real orbitals, canonical (f_ov = 0). The iteration is trc_rccsd_lambda.
 !
-! CONVENTION (pyscf's). With r(t) = D (t' - t) the CCSD residual of trc_rccsd_update (t' its update,
-! D1 = e_i - e_a, D2 = e_i + e_j - e_a - e_b), (l1, l2) make
-!     Lag(t) = E(t) + 2 sum_ia l1(i,a) r1(i,a) + sum_ijab [2 l2(i,j,a,b) - l2(i,j,b,a)] r2(i,j,a,b)
-! stationary in t. The update is affine in (l1, l2): its residual D (l' - l) is half of dLag/dt1 for l1, and
-! for l2 the R with 2 R(i,j,a,b) - R(i,j,b,a) = dLag/dt2 (pair-symmetric variations). These identities hold at
-! CONVERGED CCSD amplitudes (r(t) = 0) only: as pyscf's, the l2-dependent terms use the amplitude equations
-! (check_rccsd_lambda_update: the finite difference of Lag agrees to 1e-14 there, and differs at order one away
-! from them once l2 is non-zero). The terms that vanish with r(t), w3 l2 among them, are tested at random
-! amplitudes against the dense equations.
+! With r(t) = D (t' - t) the CCSD residual, (l1, l2) make Lag(t) = E(t) + 2 sum l1 r1 + sum [2 l2 - l2^T] r2 stationary.
+! The update is affine in (l1, l2), and these identities hold only at CONVERGED amplitudes, as in pyscf (a finite
+! difference of Lag agrees to 1e-14 there and is off at order one elsewhere once l2 is non-zero).
 !
-! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (no 25, nv 130, naux 630), 0.138 s without the DIIS:
-! the ladder 0.068 s, the two rings 0.021 s, N and Q 0.014 s, A and Y 0.013 s, the woooo and one-body terms
-! 0.009 s, the rest 0.012 s; 6 TFLOP/s overall.
+! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (no 25, nv 130, naux 630): 0.138 s per update without DIIS, of
+! which the ladder is 0.068 s and the two rings 0.021 s; 6 TFLOP/s overall.
 !
-! l2 MUST be pair-symmetric, l2(j,i,b,a) = l2(i,j,a,b), as t2 is: the ladder takes its one-contraction path and
-! the equations use the symmetry to swap index pairs. `step` does not check it. The result is pair-symmetric
-! exactly (it is x + x^T over a symmetric denominator).
+! l2 MUST be pair-symmetric, as t2 is: the ladder's one-contraction path and the pair swaps rely on it. `step` does not
+! check it. The result is pair-symmetric exactly (x + x^T over a symmetric denominator).
 !
-! THE TERMS. v1, v2, v4 are the CCSD's Lvv, Loo, Fov (no orbital energies), the stored intermediates are those of
-! trc_rccsd_lambda_inter, theta(j,k,c,d) = 2 t2(j,k,c,d) - t2(j,k,d,c), L = 2 (ia|jb) - (ib|ja),
-! lam(i,j,k,a) = 2 (ij|ka) - (kj|ia). The one-particle quantities of l are
-!     mvv(b,a) = sum_klc l2(klca) theta(klcb)        mvv1(b,c) = mvv(b,c) + sum_j t1(j,b) l1(j,c)
-!     moo(i,j) = sum_kcd l2(kicd) theta(kjcd)        moo1(i,k) = moo(i,k) + sum_c l1(i,c) t1(k,c)
-! The l2 right-hand side is g(i,j,a,b) + g(j,i,b,a) over D2, with g summed from
-!   - m3 = 1/2 R + 1/2 sum_kl woooo(ijkl) l2(klab) + 1/2 sum_kl (ka|lb) [sum_cd l2(ijcd) t2(klcd)],
-!     R = rccsd_ladder_transposed(l2). After the symmetrisation this is pyscf's bare ladder, woooo term,
-!     1/2 ovov (l2 tau) and (kb|ac) slab term together (trc_rccsd_ladder, TRANSPOSED DRESSING);
-!   - the terms with v1, v2 and (jk|ia) l1;
-!   - the two rings with wovvo and wovvo_x;
-!   - 1/2 (ia|jb) + l1(ia) v4(jb) - (ia|jc) mvv1(c,b) - moo1(i,k) (ka|jb) + (ia|cb) l1(j,c), the last through
-!     the three-index factors.
-! The l1 right-hand side is over D1. Its terms with (ia|bc) all end in one contraction of an o v naux array with
-! b_vv, plus one of an o^2 naux array with b_ov; wvvvo . l2 is never formed:
-!     N(i,k,b,d) = - sum_jc [l2(ijbc) - 1/2 l2(ijcb)] theta(jkcd)
-!     A(i,k,c,d) = 3/2 sum_jb l2(ijbc) t2(kjbd) - N(i,k,c,d)
-!     Q(i,b;P)   = sum_c b_ov(ic,P) mvv1(c,b) + sum_kd [2 N(i,k,b,d) - 2 l2(ikbd) + l2(ikdb)] b_ov(kd,P)
-!     Y(i,k;P)   = sum_cd A(i,k,c,d) b_vv(cd,P)
-! entering as - sum_bP Q(i,b;P) b_vv(ab,P) - sum_kP Y(i,k;P) b_ov(ka,P).
+! The l2 right-hand side is g(i,j,a,b) + g(j,i,b,a) over D2, with g = (ladder, woooo, 1/2 ovov and slab terms, the two rings
+! with wovvo and wovvo_x, and the one-body and (ia|cb) terms), all in the three-index factors. The l1 right-hand side is over
+! D1; its (ia|bc) terms end in one contraction of an o v naux array with b_vv (N, A, Q, Y intermediates), so wvvvo . l2
+! is never formed.
 !
-! SIZES (o active occupied, v virtual, doubles of 8 bytes, host and device each). `init` holds, beyond the
-! integrals and amplitudes: the CCSD one-particle intermediates and their scratch, the Lambda intermediates
-! (trc_rccsd_lambda_inter, SIZES), the ladder and its scratch, theta, w2, w3 (o^2 v^2 each), s1, s2 (o^3 v),
-! x1, x2 (o^4) and y (o^2 naux). BORROWED from the one-particle scratch, which nothing reads after the
-! intermediates are built: scr%pack1 (o^2 v^2, here w1), scr%n1p (o v naux: Q, and the dressed factor of the
-! l1 term of l2), scr%u (naux). Two o^2 v^2 arrays are not held: scr%lq (read only by the build of the
-! one-particle intermediates) is freed once they are built, and the ladder's taut (a per-call scratch) is
-! freed at `init` and lent w3 for each call of `step`. `init` allocates the work arrays before the ladder's
-! scratch (a ladder sized from the free memory takes what is left, less the bt it is told to reserve) and the
-! ladder's v^2 naux factor bt, which the assembled and direct plans would otherwise allocate at the first step,
-! so that a refusal for either is `init`'s. `step` allocates nothing. Every contraction above o^2 v^2 is a GEMM; o^3 v^3
-! flops come from the ladder's correction-free path, the woooo term, the two rings and N, A.
+! SIZES (o active occupied, v virtual, 8-byte doubles, host and device each). `init` holds the intermediates, the ladder and
+! its scratch, theta, w2, w3 (o^2 v^2 each), s1, s2 (o^3 v), x1, x2 (o^4) and y (o^2 naux). It borrows scratch that nothing
+! reads once the CCSD intermediates are built. `step` allocates nothing, and every contraction above o^2 v^2 is a GEMM.
 !
-! RESIDENCY. As in trc_rccsd_update: the arrays exist on host and device, the kernels read and write the device
-! copies, `step` leaves `lnew` on the device. The host copies of `inter`, `im` and `lad` are not written by `init`
-! (`init_device`): they hold nothing until pulled.
-!
-! Failures are reported in `status`; none stops. No MPI call: one rank, the whole ladder.
+! RESIDENCY. As in trc_rccsd_update: arrays exist on host and device, kernels use the device copies, and `step` leaves
+! `lnew` on the device. Failures are reported in `status`; none stops. No MPI call: one rank, the whole ladder.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_lambda_update

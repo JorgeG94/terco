@@ -1,64 +1,30 @@
 !
-! The T1 dressing of an open-shell (UHF reference) RI-CCSD amplitude update: the dressed three-index
-! factors, the dressed Fock matrix, and what follows from them once the doubles' contraction X exists
-! (the ring factor Ut, the one-particle intermediates and the T1 equation). Spin-generic: every
-! routine here is called once per spin on that spin's data, with the other spin entering only through
-! the Coulomb sum z.
+! T1 dressing of the open-shell (UHF) RI-CCSD amplitude update: the dressed three-index factors,
+! the dressed Fock matrix, the ring factor Ut and the T1 equation. Spin-generic: each routine runs
+! once per spin on that spin's data, and the other spin enters only through the Coulomb sum z.
 !
-! T1-DRESSED FACTORS. Per spin, with t(i,a) the singles, Lambda^p = 1 - t1^T and Lambda^h = 1 + t1
-! (t1 the virtual-occupied block of an orbital-sized matrix), the dressed factor of an orbital pair is
-! B~(p,q,P) = sum_rs Lambda^p(r,p) B(r,s,P) Lambda^h(s,q), (pq|rs)~ = sum_P B~(pq,P) B~(rs,P). Its blocks:
+! Dressing, per spin, with singles t(i,a), Lambda^p = 1 - t1^T and Lambda^h = 1 + t1, gives
+! B~(p,q,P) = sum_rs Lambda^p(r,p) B(r,s,P) Lambda^h(s,q). The blocks used are goo, btoo, btvo and
+! gvo, all built from b_ov, b_vv and t1. B~(a,b) is never stored whole: consumers dress it per batch.
 !
-!     goo(i,k,P)  = sum_c b_ov(i,c,P) t(k,c)                     btoo = b_oo + goo   (B~ of (i,k))
-!     B~(i,a)     = b_ov(i,a)                                     (unchanged)
-!     B~(a,b)     = b_vv(a,b,P) - sum_k t(k,a) b_ov(k,b,P)        never stored whole: dressed per batch by its
-!                                                                 consumers (trc_uccsd_ladder, trc_uccsd_update)
-!     yT(i,a,P)   = sum_c t(i,c) b_vv(a,c,P)
-!     btvo(i,a,P) = B~(a,i,P) = b_ov(i,a,P) + yT(i,a,P) - sum_k t(k,a) btoo(k,i,P)
-!     gvo(k,a,P)  = sum_c B~(a,c,P) t(k,c) = yT(k,a,P) - sum_l t(l,a) goo(l,k,P)
+! Dressed Fock: f~ = Lambda^p^T (diag(eps) + Delta) Lambda^h, with Delta_rs = sum_kc t(k,c)
+! [(rs|kc) - (rc|ks)]. The Coulomb part is summed over both spins, the exchange over this one.
+! The eps terms are not stored. The update is the Jacobi step t' = (residual without them)/D, which
+! equals t + R/D with the full residual, as in pyscf's update_amps. The reference Fock is diag(eps),
+! and only the t1 part is fitted, as in pyscf's DF-UCCSD.
 !
-! btvo is stored (i,a) like b_ov (i fastest), so that it combines with the doubles' X below.
+! After the doubles' contraction X, `uccsd_dress_finish` forms the ring factor ut = btvo + x, and
+! the dressed Fock blocks of the doubles. `uccsd_dress_t1` adds the factor terms of the T1 equation
+! and its denominator (e_i - e_a). The B~(a,c) term is written as x b_vv^T - (x b_ov^T) t1, so the
+! dressed b_vv is not needed.
 !
-! DRESSED FOCK. f~ = Lambda^p^T (diag(eps) + Delta) Lambda^h with Delta_rs = sum_kc t(k,c) [(rs|kc) - (rc|ks)],
-! the Coulomb part summed over BOTH spins and the exchange over this one. In factor form, with
-! z(P) = sum_kc t(k,c) b_ov(kc,P) per spin and Z = z_alpha + z_beta:
+! Work per spin, with o and v the active counts and P the auxiliary count: O(o^2 P) and O(o v P)
+! arrays, plus a few dressed-Fock blocks. `uccsd_dress_bytes` counts exactly these. Summed over the
+! spins this is about (2 o^2 + 5 o v) P, which is small next to the amplitudes.
 !
-!     f~(k,c) = sum_P b_ov(kc,P) Z(P)  - sum_lP goo(k,l,P) b_ov(l,c,P)
-!     f~(i,j) = sum_P btoo(ij,P) Z(P)  - sum_kP goo(i,k,P) btoo(k,j,P)               (+ eps_i delta_ij)
-!     f~(a,b) = sum_P B~(ab,P) Z(P)    - sum_kP gvo(k,a,P) b_ov(k,b,P)               (+ eps_a delta_ab)
-!     f~(a,i) = sum_P btvo(ia,P) Z(P)  - sum_kP gvo(k,a,P) btoo(k,i,P)               (+ (eps_a - eps_i) t(i,a))
-!
-! The eps terms in brackets are NOT held: the update is the Jacobi step t' = (residual without them)/D, which
-! is t + R/D with the full residual R, and is how pyscf's update_amps writes it. The exchange part comes from
-! (pk|kq)~ - Lambda(pk|kq) = sum_P [B~(p,k) - B(X_p, C_k)] B~(k,q): the bracket is goo for p occupied and gvo
-! for p virtual. The reference Fock (exact integrals, the SCF's) is diag(eps); only the t1 part is fitted, as
-! in pyscf's DF-UCCSD.
-!
-! AFTER X. trc_uccsd_update forms X(i,c,P) = sum_kd t2(i,k,c,d) b_ov(kd,P) + sum_KD t2ab b_ov(KD,P) (this
-! spin's doubles against both spins' b_ov) into `x`, then `uccsd_dress_finish` makes
-!
-!     ut(i,a,P)    = btvo(i,a,P) + x(i,a,P)                       the ring factor: every Coulomb-type ring
-!                                                                 term and <ab||ij>~ of the doubles is Ut Ut^T
-!     fbar_vv(b,c) = f~(b,c) - sum_kP b_ov(k,c,P) x(k,b,P)        F_bc of the doubles
-!     fbar_oo(k,j) = f~(k,j) + sum_cP b_ov(k,c,P) x(j,c,P)        F_kj of the doubles
-!
-! and `uccsd_dress_t1` adds the factor terms of the T1 equation and its denominator:
-!
-!     t1'(i,a) = [ f~(a,i) + sum_kc f~(k,c) t2(i,k,a,c) + sum_KC f~(K,C) t2ab(i,K,a,C)        (from the update)
-!                + sum_cP B~(a,c,P) x(i,c,P) - sum_kP btoo(k,i,P) x(k,a,P) ] / (e_i - e_a)
-!
-! the B~(a,c) term as x b_vv^T - (x b_ov^T) t1, so the dressed b_vv is not needed here either.
-!
-! WORK, per spin (o, v this spin's active occupied and virtual counts, P the auxiliary functions), 8 bytes a
-! double, host and device each: goo, btoo o^2 P; btvo, gvo, x, ut o v P; bovp (b_ov as (k,P,c), packed once
-! by `init`) o v P; z P; the dressed Fock and the intermediates: bz_ov, fov, fvo 3 o v, foo, fbar_oo, m_oo
-! 3 o^2, fvv, fbar_vv 2 v^2 (`uccsd_dress_bytes` counts exactly these, check_uccsd_run). Shared by the spins:
-! pa, pb o P max(o, v) each, the (k,P,x) packs the Fock and T1 GEMMs need.
-! In all about (2 o^2 + 5 o v) P per spin plus 2 o P max(o, v): small next to the amplitudes.
-!
-! RESIDENCY. Every array exists on the host AND on the device (`enter data` in `init`, `exit data` in
-! `release`); the device copy is the one written, the host copies are never read. A kernel gets an array only
-! as an explicit-shape dummy of a `kernel_*` routine.
+! Residency: every array exists on host and device (`enter data` in `init`, `exit data` in
+! `release`). The device copy is the one written, and the host copies are never read. Kernels take
+! only explicit-shape dummies.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_dress

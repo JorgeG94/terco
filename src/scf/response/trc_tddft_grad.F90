@@ -1,86 +1,42 @@
 module trc_tddft_grad
    !!
-   !! Analytic nuclear gradients of TDA (CIS for Hartree-Fock) singlet excited
-   !! states of a closed-shell RHF/RKS reference, for several roots at once.
-   !! The method is the Z-vector (Furche-Ahlrichs) gradient, term by term that
-   !! of pyscf's grad/tdrks.py `grad_elec` (singlet, Y = 0), and this module
-   !! cites it where a line follows it.
+   !! Analytic nuclear gradients of TDA (CIS for Hartree-Fock) singlet excited states of a
+   !! closed-shell RHF/RKS reference, for several roots at once. It is the Z-vector (Furche and
+   !! Ahlrichs) gradient, term by term as in pyscf's grad/tdrks.py grad_elec (singlet, Y = 0).
    !!
-   !! NORMALISATION. terco's X (trc_tddft) has unit norm, pyscf's x half of it
-   !! (sum x^2 = 1/2). With T = C_occ X C_vir^T (the AO transition density,
-   !! NON-symmetric) and R = T^T/sqrt(2) = pyscf's `dmxpy` = `dmxmy`:
+   !! Normalisation: terco's X has unit norm, pyscf's x half of it. With T = C_occ X C_vir^T and
+   !! R = T^T/sqrt(2):
+   !!     S = R + R^T = (T + T^T)/sqrt(2)           pyscf dm[1], symmetric
+   !!     A = R - R^T = (T^T - T)/sqrt(2)           pyscf dm[2], antisymmetric
+   !!     P_d = C_occ (-X X^T) C_occ^T + C_vir (X^T X) C_vir^T     pyscf dmzoo, unrelaxed
+   !! The operator is G[D] = 2 J[D] - c_x K[D] (+ 2 f_xc[D]), the same as the excitation matvec.
    !!
-   !!     S = R + R^T = (T + T^T)/sqrt(2)      pyscf dm[1], symmetric
-   !!     A = R - R^T = (T^T - T)/sqrt(2)      pyscf dm[2], antisymmetric
-   !!     P_d = C_occ (-X X^T) C_occ^T + C_vir (X^T X) C_vir^T
-   !!                                          pyscf `dmzoo`, the unrelaxed
-   !!                                          difference density
+   !! Steps, one pass over all roots each:
+   !!  1. G[P_d], G[S], G[A] through folded batches, f_xc through trc_xc_fxc_rks_apply_many, and the
+   !!     k_xc term E_xc'''[S, S, .] through trc_xc_kxc_rks_apply. With the MO blocks these form
+   !!     the Z-vector right-hand sides (pyscf wvo).
+   !!  2. One CPKS (CPHF for HF) solve with ncomp = nroots. Only the setup is batched; each CG
+   !!     runs its own integral passes.
+   !!  3. Relaxed difference density P = P_d + sym(Z), and the energy-weighted density W.
+   !!  4. Root gradient = ground-state gradient + h^x.P - S^x.W + d/dR[P.G_hf[C C^T]
+   !!     + 1/2 S.G_hf[S] - c_x/2 A.K[A]] + the XC terms (trc_xc_grad_response_many).
+   !!     Both two-electron derivatives come from one sweep of the integral derivatives.
    !!
-   !! and the operator G[D] = 2 J[D] - c_x K[D] (+ 2 f_xc[D]) is the one the
-   !! excitation-energy matvec uses.
+   !! Two-electron pairs, with B(U, V) = U.(2J - c_x K)[V]: B(P, o) with o = C_occ C_occ^T, counted
+   !! in both orderings, plus the ground state's energy (o, o, 2, c_x); B(S, S)/2; and -c_x A.K[A]/2.
+   !! The last is needed because the exchange of a non-symmetric X is not that of its symmetric
+   !! part. An antisymmetric pair uses K[A^T] = -K[A]. Each root is a column of the sweep, and
+   !! roots_per_sweep (default 2, at most 4) caps how many share a pass.
    !!
-   !! THE STEPS (one pass over all roots each)
-   !!  1. G[P_d], G[S] and G[A] for every root through two folded batches
-   !!     (`eri%fock_folded_many`: P_d and S symmetric, A antisymmetric and
-   !!     exchange only); f_xc[P_d] and f_xc[S] through one
-   !!     `trc_xc_fxc_rks_apply_many`; the k_xc term k1ao = E_xc'''[S, S, .]
-   !!     through one `trc_xc_kxc_rks_apply`. Together with the MO blocks of
-   !!     G[S] and G[A] these are the right-hand sides w_ai of the Z-vector
-   !!     equation (pyscf `wvo`).
-   !!  2. ONE CPKS (CPHF for Hartree-Fock) solve with ncomp = nroots, for the
-   !!     Z vectors of all roots. trc_cpks_solve_rks and trc_cphf_solve_rhf run
-   !!     the right-hand sides one after another, each CG with its own
-   !!     integral passes: only the right-hand sides' setup is batched.
-   !!  3. The relaxed difference density P = P_d + sym(Z) and the
-   !!     energy-weighted density W of the excitation (pyscf `im0 + zeta dm1`,
-   !!     without its ground-state part, which is the ground state's W).
-   !!  4. The gradient of root k is the ground-state gradient plus
-   !!       h^x . P - S^x . W                          (trc_1e_gradient)
-   !!       + d/dR [ P.G_hf[C C^T] + 1/2 S.G_hf[S] - c_x/2 A.K[A] ]
-   !!                                                  (eri%gradient_pairs)
-   !!       + the XC terms (trc_xc_grad_response_many with P and 2 sym(T)),
-   !!     where the two-electron derivative of every root and the ground state
-   !!     come from the same sweep of the integral derivatives.
+   !! Grid: the XC terms are Pulay-only unless grid_response is set, which matches pyscf's tdrks.
+   !! Without it the result is not the exact derivative of the energy on the moving grid. The
+   !! error is the grid's point-motion and weight terms, which check_tddft_grad's finite-difference
+   !! case measures. grid_response needs a grid from build_from_grid with partition set.
    !!
-   !! THE TWO-ELECTRON PAIRS. pyscf contracts the bra derivative integrals with
-   !! the ground density (veff1[0] with P, veff1[1] with C C^T), with S
-   !! (veff1[2], twice) and with the antisymmetric A (veff1[3]). Those are the
-   !! four-centre derivatives of three bilinear forms at fixed densities, with
-   !! B(U, V) = U . (2 J - c_x K)[V]:
-   !!     B(P, o) with o = C_occ C_occ^T       the relaxed density against the
-   !!                                          ground one; a cross pair counts
-   !!                                          both orderings, so (coulomb 1,
-   !!                                          exchange c_x/2)
-   !!     B(S, S)/2                            (S, S, 1, c_x/2)
-   !!     -c_x A.K[A]/2                        (A, A, 0, -c_x/2): the exchange of a
-   !!                                          non-symmetric X is not that of its
-   !!                                          symmetric part, and A is where the
-   !!                                          rest lives. The sign: an
-   !!                                          antisymmetric pair's exchange is
-   !!                                          taken with the transposed density,
-   !!                                          K[A^T] = -K[A] (gradient_pairs)
-   !! and the ground state's energy is the pair (o, o, 2, c_x). Each root is a
-   !! column of the sweep; `roots_per_sweep` (default 2, at most 4) caps how many roots share one pass.
-   !!
-   !! GRID. The XC terms are Pulay only unless `grid_response` is set (pyscf's
-   !! tdrks has no grid response either: compare with it off). The default is
-   !! therefore NOT the exact derivative of terco's energy with a grid that
-   !! moves with the nuclei (the SCF's grids do): it misses the grid's
-   !! point-motion and partition-weight terms, which check_tddft_grad's
-   !! finite-difference case measures. Set `grid_response` for the exact
-   !! gradient; the grid must then come from `build_from_grid` with `partition`
-   !! set to its own, exactly as trc_xc_grad_response_many requires.
-   !!
-   !! SCOPE. Restricted, singlet, TDA, LDA/GGA and hybrid functionals with an
-   !! exchange fraction c_x, no density fitting; the refusals are
-   !! trc_tddft_refuse_reason's. The orbitals are Cartesian AO coefficients
-   !! (nao, nmo): a spherical SCF's are folded by the caller (trc_tddft_run), so
-   !! every AO matrix here is Cartesian and nmo may be below nao. A degenerate root has no
-   !! unique gradient (any rotation inside the multiplet is an equally good X);
-   !! a warning is logged when two computed roots lie within 1e-6 hartree. The
-   !! dense algebra (AO/MO transforms, the Z-vector's right-hand side) runs on the
-   !! host.
-   !!
+   !! Scope: restricted, singlet, TDA, LDA/GGA and hybrids, no density fitting (refusals in
+   !! trc_tddft_refuse_reason). Orbitals are Cartesian (nao, nmo); the caller folds a spherical
+   !! SCF. A degenerate root has no unique gradient, so a warning is logged when two roots lie
+   !! within 1e-6 Eh. The dense algebra runs on the host.
    use pic_types, only: dp, int32, int64
    use pic_blas_interfaces, only: pic_gemm
    use pic_logger, only: global_logger
@@ -707,15 +663,11 @@ contains
 
    subroutine trc_tddft_gradient_rks(b, pl, eri, la, ref, td, opts, xg)
       !!
-      !! The nuclear gradient of the total energy (ground state plus
-      !! excitation energy) of every root of `td`, a converged
-      !! `trc_tddft_solve_rks` result for the closed-shell reference `ref`:
-      !! `opts%grad(3, natm, nroots)`, hartree per bohr. `b` and `pl` are on the
-      !! device, `eri` is built for `b` (the engine the solve used does),
-      !! `xg` is the grid the SCF converged on for Kohn-Sham and absent for
-      !! Hartree-Fock. A refusal (trc_tddft_grad_refuse_reason, an unconverged
-      !! `td`, a failed Z-vector solve) is in `opts%err`, with `opts%grad`
-      !! unallocated. This module's header has the method.
+      !! Nuclear gradient of the total energy (ground plus excitation) of every root of `td`, a
+      !! converged trc_tddft_solve_rks result for the closed-shell reference `ref`. Output is
+      !! opts%grad(3, natm, nroots) in Eh/bohr. b and pl are device-resident, and eri is built for
+      !! b. xg is the SCF grid for Kohn-Sham, absent for Hartree-Fock. A refusal or a failed
+      !! Z-vector solve sets opts%err and leaves opts%grad unallocated.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl

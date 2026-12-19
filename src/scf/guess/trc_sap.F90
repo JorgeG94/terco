@@ -1,29 +1,13 @@
 module trc_sap
    !! The superposition-of-atomic-potentials guess
    !!
-   !! SAP builds a one-electron Hamiltonian from free-atom potentials and
-   !! diagonalises it, rather than superposing densities and diagonalising the
-   !! Fock matrix they make. Lehtola (JCTC 15 1593, 2019): the atomic potential is
-   !! what an electron in the molecule sees, and carries the atomic shell
-   !! structure into the guess orbitals directly.
-   !!
-   !!   H_sap = T + V_ne + sum_A Vscr_A(|r - R_A|)
-   !!
-   !! Two qualifications. First, this is not the cheap SAP: Lehtola's uses
-   !! tabulated potentials with no atomic calculation. No table is in this tree
-   !! (and inventing one is not to be done quietly), so `Vscr_A` comes from the
-   !! free-atom SCF SAD already runs and caches, and SAP costs SAD plus a
-   !! quadrature: it is for guess quality, not speed. A real table would change
-   !! only `atom_screen`.
-   !!
-   !! Second, a Hartree-Fock atom's effective potential is nonlocal; this uses a
-   !! local approximation (the atom's Hartree potential plus the Dirac-Slater
-   !! exchange of its density), as the tabulated potentials do. That is why SAP is
-   !! a guess and not a method.
-   !!
-   !! The nuclear attraction -Z/r is singular and already exact, so it is not
-   !! quadratured: T and V_ne come in as analytic matrices and only the smooth,
-   !! short-ranged screening potential is integrated.
+   !! SAP diagonalises H = T + V_ne + sum_A Vscr_A(|r - R_A|), with free-atom
+   !! screening potentials (Lehtola, JCTC 15 1593, 2019), instead of
+   !! superposing densities. Vscr_A comes from the cached free-atom SAD, not
+   !! Lehtola's tables, so SAP is for guess quality, not speed; a real table
+   !! would change only `atom_screen`. The atomic potential is local
+   !! (Hartree plus Dirac-Slater), an approximation to the nonlocal HF atom.
+   !! T and V_ne are analytic; only the smooth screening term is quadratured.
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger
    use pic_timer, only: timer_type
@@ -64,60 +48,42 @@ module trc_sap
    integer(int64), parameter :: SAP_TENSOR_BYTES = 2147483648_int64
    !! Device bytes the three-centre tensor may take at once.
    !!
-   !! `trc_df_3c` returns the whole (nao, nao, naux) tensor with naux one function
-   !! per atom, so all atoms at once wants nao^2 * natm doubles (17 GB for 150
-   !! waters in cc-pVDZ). The sum over atoms is order-free, so it is grouped to
-   !! fit here.
-   !!
-   !! A memory budget only: pass count does not matter (silica slice, sixteen
-   !! passes to one: 21.78 s against 21.77), since the three-centre integrals are
-   !! the whole cost. Set well under a card because the SCF's resident arrays
-   !! are already on it.
+   !! `trc_df_3c` returns the whole (nao, nao, naux) tensor, with one auxiliary
+   !! function per atom, so all atoms at once needs nao^2 * natm doubles (17 GB
+   !! for 150 waters in cc-pVDZ). The atom sum is order-free, so it is grouped
+   !! to fit. This is a memory budget only: pass count does not change the
+   !! cost (silica slice, 16 passes vs 1: 21.78 s vs 21.77 s). The budget stays
+   !! well under a card because the SCF's resident arrays are already on it.
 
    integer, parameter :: SAP_BATCH = 128
    !! Points per quadrature batch for the assembly.
 
    !
    integer, parameter :: SAP_GRID_LEVEL = 3
-   !! Quadrature level for the screening integral.
-   !!
-   !! This is the DFT default, deliberately. A cheaper grid was tried first, on
-   !! the reasoning that a throwaway guess needs no converged XC grid, but
-   !! quadrature error here is a wrong operator, not a small perturbation. On the
-   !! 123-atom silica slice, cc-pVDZ, at iteration 12:
-   !!
-   !!              E(12)                 dE(12)     guess cost
-   !!   level 0    -11194.245761258     -9.5e-05      7 s
-   !!   level 1    -11194.245769153     -9.9e-05     25 s
-   !!   level 3    -11194.245774662     -3.3e-10     80 s
-   !!   SAD        -11194.245774661     -6.0e-09      <1 s
-   !!
-   !! Level 3 beats SAD by about one iteration; levels 0 and 1 are not converging.
-   !! So SAP is currently a loss at this size (it saves ~12 s and costs 80, of
-   !! which 18 is `assemble` and 4 the per-point potential, both host-side and
-   !! single-threaded). The fix is to move those to the device as trc_xc does, not
-   !! to coarsen the grid. On small molecules it earns its place (water/6-31G: 9
-   !! iterations against 10, no measurable cost).
-   !!
-   !! TRC_SAP_LEVEL overrides it, and an explicit `level` argument overrides both.
+   !! Quadrature level for the screening integral: the DFT default. A cheaper
+   !! grid is rejected because quadrature error is a wrong operator, not a
+   !! small perturbation. Silica slice (123 atoms, cc-pVDZ), E(12) and cost:
+   !!   level 0  -11194.245761258   7 s    level 1  -11194.245769153  25 s
+   !!   level 3  -11194.245774662  80 s    SAD      -11194.245774661  <1 s
+   !! Level 3 beats SAD by about one iteration; levels 0 and 1 do not converge.
+   !! The 80 s is mostly host-side assembly (18 s) and per-point potential (4 s
+   !! on the host); moving those to the device, as trc_xc does, is the fix.
+   !! TRC_SAP_LEVEL overrides the default; an explicit `level` overrides both.
 
 contains
 
    subroutine trc_sap_screen_table(b, ish0, ish1, centre, z, dblk, r, vscr, nel, error)
       !!
-      !! The radial screening potential of one free atom, on that element's own
-      !! radial mesh.
+      !! The radial screening potential of one free atom, on that element's
+      !! own radial mesh:
       !!
       !!   Vscr(r) = V_H[rho](r) + v_x[rho](r)
+      !!   V_H(r)  = 4 pi [ (1/r) int_0^r s^2 rho ds + int_r^inf s rho ds ]
+      !!   v_x(r)  = -(3 rho / pi)^(1/3)                     Dirac-Slater
       !!
-      !! with rho the spherically averaged free-atom density and
-      !!
-      !!   V_H(r) = 4 pi [ (1/r) int_0^r s^2 rho ds + int_r^inf s rho ds ]
-      !!   v_x(r) = -(3 rho / pi)^(1/3)                      Dirac-Slater
-      !!
-      !! `nel` comes back as 4 pi int r^2 rho dr: a check on the quadrature and the
-      !! coefficient of the tail, since past the last node the atom is a point charge
-      !! -nel, so Vscr = nel/r and V_ne + Vscr goes to zero for a neutral atom.
+      !! with rho the spherically averaged free-atom density. `nel` returns
+      !! 4 pi int r^2 rho dr, a check on the quadrature and the tail: beyond the
+      !! last node the atom is a point charge -nel, so Vscr = nel/r.
       !!
       type(trc_basis_t), intent(in) :: b
       integer,  intent(in) :: ish0, ish1     !! the atom's shell range in `b`
@@ -234,32 +200,18 @@ contains
 
    subroutine trc_sap_build(b, pl, tmat, vmat, hsap, error, verbose, path)
       !!
-      !! The screening potential from FITTED atomic charge distributions.
-      !!
-      !! Lehtola's Gaussian fits make this a three-centre contraction instead of a
-      !! quadrature:
-      !!
-      !!   Vscr(mu,nu) = sum_A (mu nu | rho_A),   rho_A = sum_p c_p g_p
-      !!
-      !! with one contracted s shell per atom (naux = atom count). It is the same
-      !! integral density fitting does, on the device, and replaces a host-side grid
-      !! assembly that cost 80 s on a 123-atom slab; the grid path below is kept as
+      !! The screening potential from FITTED atomic charges, as a three-centre
+      !! contraction Vscr(mu,nu) = sum_A (mu nu | rho_A), with one s shell per
+      !! atom (naux = atom count). It runs on the device, replacing a host grid
+      !! assembly that cost 80 s on a 123-atom slab. The grid path is kept as
       !! the independent check.
       !!
-      !! NORMALISATION, THE TRAP. The published coefficients are charges over
-      !! unit-normalised distributions, summing to -Z (checked by
-      !! trc_fitted_shell_from_json). Two things must happen:
-      !!
-      !! Sign: `(mu nu | P)` is for a POSITIVE unit charge, but an electron in the
-      !! field of Z electrons has energy +Z/R, so the coefficient passed is
-      !! -c_published and the far field is +Z/R.
-      !!
-      !! Normalisation: `basis_build` multiplies by common_fac_sp(l) only, so the
-      !! engine integrates (sh_c / common_fac_sp) exp(-alpha r^2), and a unit charge
-      !! distribution is (alpha/pi)^(3/2) exp(-alpha r^2). The coefficient passed is
-      !! therefore -c_published * (alpha/pi)^(3/2), NOT the wavefunction
-      !! normalisation (2 alpha/pi)^(3/4) used for every other basis, which gives a
-      !! smooth exponent-dependent error that still converges, silently.
+      !! Normalisation trap: the published coefficients are charges over
+      !! unit-normalised Gaussians summing to -Z. Pass -c_published (sign: an
+      !! electron's energy is +Z/R) times (alpha/pi)^(3/2), not the wavefunction
+      !! factor (2 alpha/pi)^(3/4), because basis_build applies only
+      !! common_fac_sp(l). The wrong factor still converges, with an
+      !! exponent-dependent error, so it goes unnoticed.
       !!
       type(trc_basis_t),    intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl

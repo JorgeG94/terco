@@ -1,89 +1,53 @@
 !
-! The (T) response of closed-shell RI-CCSD(T) on the DEVICE: one reverse-mode pass over the occupied-driven (T)
-! (trc_rccsd_triples_ijk), in the same U frames, the same A' slice cache, the same B' table (tvb) and the same runs of k as
-! the energy. It returns what the host reference (trc_rccsd_triples_response) returns, in the same type: E(T), the
-! adjoints t1bar, t2bar, b_oo_bar, b_ov_bar, b_vv_bar, the Lambda sources, the (T) increment of g3 and the (T) density.
-! The equations and their meaning are in the header of the host reference; this one is about how they are laid out.
+! The (T) response of closed-shell RI-CCSD(T) on the device: one reverse-mode pass over the
+! occupied-driven (T) of trc_rccsd_triples_ijk, in the same frames, slice cache, B' table and
+! k runs as the energy. It returns what the host reference trc_rccsd_triples_response returns:
+! E(T), the adjoints t1bar, t2bar, b_oo_bar, b_ov_bar, b_vv_bar, the Lambda sources, the (T)
+! increment of g3 and the (T) density. The equations are in the host reference's header.
 !
-! ONE PASS. For an occupied triple (i,j,k), i >= j >= k, the forward products of the energy fill the frames U1, U2, U3 of
-! the tile (rccsd_triples_ijk_run_products, the same call). Then, for the triples of the tile:
+! One pass. The forward products fill the frames U1, U2, U3 of each occupied triple. Then, per
+! tile:
+!   point kernel: W and V at the six permutations, R(W) and R(W + V) over the denominator D,
+!                 and the adjoints Wbar = c R(2W + V)/D and Vbar = c R(W)/D, the energy term and
+!                 its derivative with respect to D.
+!   sums:         the energy and the dE/dD sums over the point, by matrix-vector products with
+!                 vectors of ones.
+!   V adjoints:   Vbar contracted with t1 and ovov by strided-batched GEMMs, one kernel per role
+!                 of V with one writer per element. The launches are per tile, not per triple.
+!   Ubar:         Wbar in the three frames is merged into array m as Wbar(x,y,z) + Wbar(x,z,y) +
+!                 Wbar(z,x,y) over the frames m is assigned. No atomics.
+!   Abar, Bbar:   each forward product has two reverse products, as wide GEMMs over a run of k.
 !
-!   point kernel   one `do concurrent` over the flattened (p,q,r,triple) index: W and V at the six permutations of the point,
-!                  R(W) and R(W + V) over the denominator D, and four values written at the point: Wbar = c R(2W + V)/D,
-!                  Vbar = c R(W)/D, the energy term c (W + V) R(W)/D and its derivative with respect to D. (The energy of
-!                  the response is summed over all of (p,q,r), where the forward energy kernel takes p >= q >= r.)
-!   sums           the energy, dE/dD summed over the point (the diagonal of the oo density) and over each virtual index
-!                  (the diagonal of the vv density) by matrix-vector products with a vector of ones, then one small kernel
-!   V adjoints     Vbar contracted with t1 and with ovov: matrix-vector products into per-triple buffers, then one kernel per
-!                  role of V with ONE writer per element of ovovbar and t1bar (the three roles of V are separate launches:
-!                  their blocks coincide when two occupied indices are equal). The sums and these products are launched per
-!                  TILE, not per triple (strided-batched GEMMs, the stride the size of one triple's block, and two kernels):
-!                  a few launches a tile where one call each per triple is some 14 times the number of triples
-!   Ubar           Wbar in the three frames, written over the U frames (they are not needed any more) by a kernel with one
-!                  writer per element, the two merges of the i = j and j = k cases included: array m at (x,y,z) is the sum of
-!                  Wbar(x,y,z) (frame 1), Wbar(x,z,y) (frame 2) and Wbar(z,x,y) (frame 3) over the frames the array map
-!                  assigns to m. No atomics anywhere.
-!   Abar, Bbar     each forward product has two reverse products. Over a run k = k0..kb at one (i,j) they are wide GEMMs
-!                  like the forward ones: Abar(slot) += Ubar(run) B'^T is one call with contraction length nv nk, and
-!                  tvbbar += A'^T Ubar(run) one call with n = nv nk (the transposed, short-m shape: m = nv + no). The two
-!                  per-triple products of A2'(k) are one call each per triple.
+! Abar cache. Each slice-cache slot has an adjoint of its size, flushed when the slot is rebuilt
+! or at the end:
+!   b_ov_bar(o,x;P) += sum_{yf} Abar(x,y,f) b_vv(yf;P),  b_vv_bar(yf;P) += sum_x Abar(x,y,f) b_ov(o,x;P),
+!   t2bar(m,o,y,x) += Abar(x,y,nv+m).
+! Flushes are linear, so each build flushes separately.
 !
-! ABAR CACHE. Every slot of the slice cache has an adjoint array of its size (`abar`), accumulated while the slice is cached.
-! When a slot is rebuilt for another slice (the cache evicts it inside `rccsd_triples_ijk_pin_block`) or at the end, its
-! adjoint is flushed: for a slot of layout 2 first with x and y exchanged, then
+! B' adjoints: tvbbar and tvbbar2 are accumulated separately and merged at the end, as the
+! adjoint of tvb(:,:,o2,o3) = tvbbar(:,:,o2,o3) + tvbbar2(:,:,o3,o2). Rows f give t2bar, rows
+! nv + m give the ooov adjoint, which becomes b_oo_bar and b_ov_bar by four GEMMs.
 !
-!     b_ov_bar(o,x;P) += sum_{y f} Abar(x,y,f) b_vv(y f;P)      b_vv_bar(y f;P) += sum_x Abar(x,y,f) b_ov(o,x;P)
-!     t2bar(m,o,y,x)  += Abar(x,y,nv+m)
+! Off-diagonal density: pairs closer than `direct_threshold` (all pairs in check mode) take
+! their elements from the numerator form gamma_ab = sum X(a..) RW(b..), with X = (W + V)/D and
+! RW = R(W)/D, as the host reference does.
+!   virtual pairs: formed in the main pass from the tile's frames, with partial sums over the
+!                  third index, 12 nv^2 flops per pair and triple, no GEMM.
+!   occupied pairs: a second pass after the reverse products. For each (l >= m) and each orbital
+!                  p of a pair, the triple {p,l,m} is built once and its Gram matrix is
+!                  accumulated by one GEMM. The builds are at most 3x the forward W work
+!                  however many pairs there are. Orbitals are cut into groups when the cubes do
+!                  not fit, and the log states the rebuild cost.
 !
-! and the adjoint is zeroed. Flushes are linear, so the two layouts of an orbital, or a slice evicted and built again,
-! flush separately; the flushes are as many as the builds. The flush is found after the pin of a block triple (the slot
-! holding a slice other than the one its adjoint belongs to), so the helpers of the energy are used as they are.
+! Pair decisions come from the orbital energies before anything runs, so the plan counts their
+! arrays. Device memory, in doubles: the energy plan, the slot adjoints, tvbbar and tvbbar2, four
+! cubes of nv^3 (Wbar, Vbar, the energy term and its D derivative), the V-adjoint buffers, t2bar,
+! ovovbar, ooovbar, t1bar and the b adjoints. rccsd_triples_reverse_bytes counts them, and init
+! refuses a plan that does not fit under the minimum slot count, by name. GEMM dimensions are
+! checked below 2^31 - 1 (rccsd_triples_reverse_gemm_limit).
 !
-! B' ADJOINTS. The B' products of a run are written at the positions of tvb2 (for the products whose B' is read as
-! tvb2(:,:,k,j)) or of tvb: `tvbbar2` and `tvbbar` accumulate them separately and are merged at the end, as the adjoint of
-! tvb(:,:,o2,o3) = tvbbar(:,:,o2,o3) + tvbbar2(:,:,o3,o2). Its rows f give t2bar(o3,o2,w,f), its rows nv + m the adjoint of
-! ooov, which with ovovbar becomes b_oo_bar and b_ov_bar by four GEMMs. No array of the pass has the shape (o,v,v,v) but
-! the slice cache and its adjoint, which the plan sizes as the energy sizes its own.
-!
-! OFF-DIAGONAL DENSITY. The invariance identity of the host reference: the rotation numerators from the adjoints by
-! GEMMs on the device, the elements from them on the host. The pairs closer than `direct_threshold` (every pair with
-! `all_direct`, the check mode) take their elements from the numerator form instead, as the host reference does:
-!
-!     gamma_ab = sum over triples c sum_(pqr) X(a..) RW(b..) ,  X = (W + V)/D,  RW = R(W)/D  (positions symmetrised)
-!
-!   virtual pairs, in the main pass. After the sums of a tile, X is written into the (finished) energy-term cube from the
-!                  frames, and one kernel forms, for every pair and triple, the three position sums of X(a..) Vbar(b..) +
-!                  Vbar(a..) X(b..) (Vbar = c RW, so c is in it) as partial sums over the third index, which a second
-!                  kernel adds in order into the pair's element: 12 nv^2 flops a pair and triple, no GEMM, no new cube.
-!   occupied pairs, a second pass after the reverse products, with the same frames, slices and B'. For every (l >= m) and
-!                  every distinct orbital p involved in a pair, the triple {p,l,m} (sorted, the i = j = k one too) is built
-!                  once, its X and RW are written in the arrangement (p,l,m) as columns of two sets of cubes, and the Gram
-!                  matrix of the group is accumulated by one GEMM, G += w X^T RW (w = 2 for l /= m, else 1), contraction
-!                  nv^3. The element of the pair is -(G(p,q) + G(q,p))/2. The builds are |P| no (no + 1)/2 triples
-!                  against the forward no^3/6, so at most 3 times the forward W work however many pairs there are
-!                  (|P| <= no); the Gram GEMMs cost 2 nv^3 |P|^2 per (l,m), small beside the builds while |P| < nv/4.
-!                  The cubes of `group` orbitals (two sets of nv^3 doubles per orbital; X and RW) are held; when the
-!                  orbitals involved are more than a group, the orbitals are cut in groups and each pair of groups is
-!                  run over (l,m) with both resident (twice the cubes), rebuilding: the cost then grows with the number
-!                  of groups, which the log states. Slices are pinned a triple at a time in the cache of the main pass;
-!                  with fewer than 2 no slots they are rebuilt as needed.
-!
-! The pairs and their counts are decided from the orbital energies before anything runs, so the plan counts their arrays.
-! `n_direct_oo`, `n_direct_vv` count the pairs below the threshold and `direct_vs_invariance` is as in the host reference.
-!
-! DEVICE MEMORY, doubles: what the energy plan holds (tvb and tvb2, the slots, the Q tile of 3 nv^3 T, vm, vt, bo, ...) plus
-! the adjoints of the slots (one slice each), tvbbar and tvbbar2, four cubes nv^3 T (Wbar, Vbar, the energy term and its D
-! derivative), the V-adjoint and sum buffers, t2bar, ovovbar, ooovbar (o^3 v), t1bar and the b adjoints of the three
-! blocks (v^2 naux the largest). `rccsd_triples_reverse_bytes` counts them; `init` refuses a plan that does not fit under the
-! least slot count (4, or 2 no) by name, before anything is allocated. Every GEMM dimension is checked below 2^31 - 1
-! (`rccsd_triples_reverse_gemm_limit`), also by name. The direct pairs add the pair lists and elements, the partial
-! sums (nv chp ncap, at most max(2^21, nv ncap) doubles: a launch takes at least one pair) and, for the occupied pairs,
-! the cube sets and the Gram matrix (`rccsd_triples_reverse_direct_plan`, which also refuses by name a budget below one
-! orbital's cubes and a dot-product length nv^3 beyond 2^31 - 1).
-!
-! RESIDENCY AND RANKS. As the energy: `ints` and `amps` current on the device, one part (the response is not split over
-! ranks here). The kernels and their item routines take every array as an explicit-shape or assumed-size dummy and name
-! no `x%component`.
+! Residency and ranks: as the energy. ints and amps are on the device, and the response is not
+! split over ranks. Kernels take arrays only as explicit-shape or assumed-size dummies.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_triples_reverse
