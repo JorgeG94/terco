@@ -215,6 +215,14 @@ memory that does not fit, or a run whose (T) failed after the RI-CCSD converged
 do not converge. `trc_check_rccsd_gradient` answers what the settings alone
 decide.
 
+`trc_opt_set_rccsd(opts, 1)` makes `libterco_opt` optimise on this energy and
+gradient: `trc_opt_run` reruns `trc_run_rccsd` after every SCF, with the context's
+`trc_set_rccsd` settings. It asks `trc_check_rccsd_gradient` before the first SCF
+and returns its refusal. A P-RFO or Newton-Raphson search with terco's own Hessian
+source, and a combination with `trc_opt_set_rimp2` or `trc_opt_set_tddft`, are
+refused with `TRC_ERR_UNSUPPORTED`. A step whose RI-CCSD does not converge or whose
+(T) fails is a failed evaluation, which is DL-FIND's `error stop` path.
+
 The convergence settings of `trc_set_rccsd_convergence` (amplitude threshold,
 iteration limit, DIIS size) also drive the Lambda equations, so the gradient is
 as converged as they are. The integrals are rebuilt for the gradient and the

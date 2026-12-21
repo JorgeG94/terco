@@ -49,6 +49,7 @@ module trc_dlfind_bridge
                        trc_energy, trc_converged, trc_iterations, trc_nspin, trc_nao, &
                        trc_set_guess, trc_density, trc_message, trc_run_hessian, trc_hessian, &
                        trc_run_rimp2, trc_check_rimp2_gradient, trc_check_gradient_upfront, trc_symmetry_requested, &
+                       trc_run_rccsd, trc_check_rccsd_gradient, &
                        trc_run_tddft, trc_check_tddft, trc_tddft_energy, trc_tddft_nroots, trc_tddft_energies, &
                        trc_tddft_character, trc_tddft_target_root, &
                        trc_symmetry_suppress_default, TRC_OK, TRC_ERR_NOCONV, TRC_ERR_UNSUPPORTED, TRC_GUESS_GIVEN, &
@@ -219,6 +220,12 @@ module trc_dlfind_bridge
          !! runs through scf_at_geometry, so NEB images and cb_get_hessian's
          !! trc_run_hessian (which reruns RI-MP2 at each displacement when
          !! the context holds a result) are covered too.
+      logical :: rccsd = .false.
+         !! Run trc_run_rccsd after every converged SCF (--riccsd, --riccsd-t, trc_opt_set_rccsd):
+         !! the energy DL-FIND sees is then trc_energy's E_RHF + E_RI-CCSD, or RI-CCSD(T) when
+         !! trc_set_rccsd asked for the triples, and the gradient trc_run_gradient's derivative of
+         !! it. An RI-CCSD that does not converge, or a (T) that fails, fails the evaluation:
+         !! trc_energy would otherwise be the SCF's, or the RI-CCSD's without its (T).
       logical :: tddft = .false.
          !! Run trc_run_tddft after every converged SCF (--tddft, trc_opt_set_tddft): the
          !! energy DL-FIND sees is then trc_tddft_energy's, E_SCF + omega of the root
@@ -712,9 +719,38 @@ contains
          end block
       end if
 
-      if (.not. res%failed .and. opts%tddft .and. opts%hessian_source == TRC_OPT_HESS_TERCO .and. &
-          ((opts%target_kind == TRC_OPT_TARGET_SADDLE .and. opts%saddle_method == TRC_OPT_SADDLE_PRFO) .or. &
-           opts%algorithm == TRC_OPT_ALG_NR)) then
+      if (.not. res%failed .and. opts%rccsd .and. (opts%rimp2 .or. opts%tddft)) then
+         ! The later run drops the earlier one's result (trc_run_rccsd), so which energy a step would
+         ! have depends on the call order here, not on what the caller asked for.
+         res%failed = .true.
+         res%refusal_status = int(TRC_ERR_UNSUPPORTED)
+         res%message = "geometry optimisation refused before its first step: RI-CCSD cannot be combined with "// &
+                       "RI-MP2 or an excited state (choose one energy to optimise)"
+      end if
+      if (.not. res%failed .and. opts%rccsd .and. wants_terco_hessian(opts)) then
+         ! As for the excited state below: trc_run_hessian refuses after an RI-CCSD.
+         res%failed = .true.
+         res%refusal_status = int(TRC_ERR_UNSUPPORTED)
+         res%message = "geometry optimisation refused before its first step: an RI-CCSD optimisation cannot take "// &
+                       "terco's own Hessian (hessian source terco) for a P-RFO saddle search or a Newton-"// &
+                       "Raphson step; use the DL-FIND Hessian source (--opt-init-hessian dlfind)"
+      end if
+      if (.not. res%failed .and. opts%rccsd) then
+         ! As for RI-MP2 above: a refusal at the first evaluation would be DL-FIND's `error stop`.
+         block
+            integer(c_int) :: st
+            character(kind=c_char) :: message_buffer(MSG_LEN)
+            st = trc_check_rccsd_gradient(handle)
+            if (st /= TRC_OK) then
+               res%failed = .true.
+               res%refusal_status = int(st)
+               st = trc_message(handle, message_buffer, int(size(message_buffer), c_int))
+               res%message = "geometry optimisation refused before its first step: "// &
+                             opt_io_f_string(message_buffer)
+            end if
+         end block
+      end if
+      if (.not. res%failed .and. opts%tddft .and. wants_terco_hessian(opts)) then
          ! terco's own finite-difference Hessian needs the gradient of the energy it differences, and the
          ! excited-state gradient has no Hessian (trc_run_hessian refuses after trc_run_tddft): cb_get_hessian would
          ! decline at every point and DL-FIND would quietly use its own finite differences instead.
@@ -1689,6 +1725,18 @@ contains
             return
          end if
       end if
+      if (cur_opts%rccsd) then
+         ! Anything but TRC_OK fails the step, TRC_ERR_NOCONV included (trc_opt_options_t%rccsd).
+         st = trc_run_rccsd(context)
+         if (st /= TRC_OK) then
+            block
+               character(kind=c_char) :: message_buffer(MSG_LEN)
+               st = trc_message(context, message_buffer, int(size(message_buffer), c_int))
+               why = "trc_run_rccsd: "//opt_io_f_string(message_buffer)
+            end block
+            return
+         end if
+      end if
       if (cur_opts%tddft) then
          ! trc_run_scf cleared the previous geometry's excitation energies: this geometry's roots
          ! must be there before trc_run_gradient differentiates the followed one.
@@ -2025,6 +2073,17 @@ contains
          end block
       end if
    end subroutine write_failure_outputs
+
+   pure function wants_terco_hessian(opts) result(wants)
+      !! Whether this run would ask cb_get_hessian for terco's own Hessian: a P-RFO saddle search or a
+      !! Newton-Raphson step with the terco source. Where trc_run_hessian refuses the method,
+      !! cb_get_hessian could only decline, and DL-FIND would quietly use its own differences instead.
+      type(trc_opt_options_t), intent(in) :: opts
+      logical :: wants
+      wants = opts%hessian_source == TRC_OPT_HESS_TERCO .and. &
+              ((opts%target_kind == TRC_OPT_TARGET_SADDLE .and. opts%saddle_method == TRC_OPT_SADDLE_PRFO) .or. &
+               opts%algorithm == TRC_OPT_ALG_NR)
+   end function wants_terco_hessian
 
    pure function opt_str_set(s) result(set)
       !! Whether an optional trc_opt_options_t path field was actually

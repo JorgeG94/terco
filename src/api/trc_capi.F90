@@ -4980,9 +4980,12 @@ contains
       !! trc_set_unrestricted (with or without (T)), a functional, an effective core potential,
       !! PCM, density fitting (trc_set_df), an SCF loaded from a file,
       !! symmetry with a named group, l above the derivative kernels'
-      !! ceilings, more than one rank. Collective over trc_set_comm's
-      !! communicator. What only a finished run knows (convergence, dropped
-      !! functions, the occupation, degeneracies, memory) is not checked.
+      !! ceilings, a shell on no atom, a frozen core that leaves no
+      !! correlated orbital, more than one rank. Collective over
+      !! trc_set_comm's communicator. What only a finished run knows
+      !! (convergence, dropped functions, the occupation, degeneracies,
+      !! memory) is not checked. A geometry optimiser asks this before its
+      !! first step (trc_opt_run with trc_opt_set_rccsd).
       !! (ABI 1.39; (T) accepted since 1.41.)
       type(c_ptr), value :: handle
       integer(c_int) :: status
@@ -5017,6 +5020,10 @@ contains
       if (len(why) == 0) then
          if (maxval(cx%bb%b%sh_l) > min(DF_LMAX, DFG_LMAX) .or. maxval(cx%ab%b%sh_l) > min(DF_LMAX_AUX, DFG_LMAX_AUX)) then
             why = "a basis is above the density-fitting (derivative) kernels' ceiling (TERCO_DF_LMAX, TERCO_DF_LMAX_AUX)"
+         else if (any(cx%bb%b%sh_at == 0) .or. any(cx%ab%b%sh_at == 0)) then
+            why = "a shell sits on no atom (a ghost or probe function): it has nowhere to put its force"
+         else if (frozen_core_count(cx%cc_nfrozen, cx) >= nelec/2) then
+            why = "the frozen core must leave at least one occupied orbital to correlate"
          end if
       end if
       if (len(why) > 0) then
