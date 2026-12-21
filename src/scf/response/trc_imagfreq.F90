@@ -1,0 +1,555 @@
+module trc_imagfreq
+   !!
+   !! Static and imaginary-frequency response of a converged closed-shell Hartree-Fock reference to a uniform
+   !! field and its gradient: the polarizabilities a dispersion potential is built from, and the occupied-virtual
+   !! amplitudes behind them, which a caller can contract per localised orbital.
+   !!
+   !!     type(trc_imagfreq_options_t) :: opts
+   !!     type(trc_imagfreq_result_t) :: res
+   !!     call trc_scf_run(bas, nocc, nocc, sopts, scf)
+   !!     call trc_imagfreq_solve(bas, la, scf, nocc, sopts, opts, res)
+   !!     if (res%err%has_error()) ...
+   !!     ! res%dd(:, :, 0) static, res%dd(:, :, k) at i res%freq(k)
+   !!
+   !! Equations, for a real drive h (matrix elements h_ia) and the response S(iv) that is even in v:
+   !!
+   !!     (A+B) S + v D = -2 h,   v S - (A-B) D = 0,   alpha_kl(iv) = -2 sum_ia h^k_ia S^l_ia
+   !!
+   !! At v = 0 this is the coupled-perturbed polarizability of trc_cphf. Every occupied orbital responds, cores
+   !! included; dropping them is a choice for whoever distributes the amplitudes over orbitals.
+   !!
+   !! Drives: x, y, z and the traceless quadrupole Q_xx = (2 xx - yy - zz)/2, Q_xy = 3 xy/2, ..., positions taken
+   !! from `origin` (the centre of mass by default, with average atomic masses). Q_zz = -Q_xx - Q_yy is not
+   !! solved, its row and column are sums. The tensors have no other factor: a GAMESS potential file divides the
+   !! quadrupole-quadrupole block by three on top of this.
+   !!
+   !! Frequencies: by default the 12 Gauss-Legendre nodes t mapped to v = 0.3 (1+t)/(1-t), with the weights of
+   !! the integral over v from 0 to infinity (trc_imagfreq_nodes). Slot 0 of every result is the static one, always
+   !! solved because its matrix is the stability test of the reference.
+   !!
+   !! Method: the dense matrices A+B and A-B (trc_imagfreq_dense). It suits small molecules: memory grows as
+   !! (nocc nvir)^2 and is checked against the free device memory (`memory_limit`) before anything is built. An
+   !! iterative solver would sit behind the same call, chosen by `opts%solver`.
+   !!
+   !! A density-fitted reference is solved over its own fit (`dfjk`), an exact one with exact integrals; mixing the
+   !! two is refused, since the response would not be the derivative of the energy it came from.
+   !!
+   !! Refused in `res%err`, before any work: unrestricted and Kohn-Sham references, a continuum solvent, an
+   !! unconverged SCF, spherical bases (a fragment potential is Cartesian by convention), functions above d (the
+   !! moments stop there), functions dropped for linear dependence, effective core potentials, a gap that is not
+   !! positive, unusable frequencies, a fit that does not match, and a molecule over the memory limit. An unstable
+   !! reference is an error too, found when its matrix is factorised. Single rank: under MPI every rank that calls
+   !! this does the whole solve.
+   !!
+   use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+   use pic_types, only: dp, int64
+   use pic_logger, only: global_logger
+   use pic_strings, only: to_string
+   use pic_timer, only: timer_type
+   use trc_basis_types, only: trc_basis_t, trc_pairlist_t
+   use trc_constants, only: PI, trc_atomic_mass_average
+   use trc_decontract, only: decontract_options_for_exchange
+   use trc_device_memory, only: device_memory_free_bytes
+   use trc_eri, only: trc_eri_t
+   use trc_error, only: error_t, ERROR_VALIDATION
+   use trc_imagfreq_dense, only: imagfreq_dense_t, imagfreq_dense_bytes, ST_DRIVES, ST_FITTED, ST_CONTRACT, ST_ENGINE
+   use trc_integrals, only: trc_multipoles, integrals_multipole_lmax_refusal
+   use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
+   use trc_scf_df, only: df_jk_t
+   use trc_scf_settings, only: trc_scf_options_t, trc_scf_result_t, scf_settings_eri_thresh_env
+   use trc_tddft_df, only: df_excitation_t, df_request_t, DF_RESERVE
+   implicit none
+   private
+
+   public :: trc_imagfreq_options_t, trc_imagfreq_result_t
+   public :: trc_imagfreq_solve, trc_imagfreq_nodes, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
+   public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE
+
+   integer, parameter :: TRC_IMAGFREQ_AUTO = 0
+   !! The library's choice; today always the dense solver.
+   integer, parameter :: TRC_IMAGFREQ_DENSE = 1
+   !! The dense matrices, one Cholesky factorisation per frequency.
+
+   integer, parameter :: N_NODES = 12
+   !! Default frequencies, the number a fragment potential file carries.
+   real(dp), parameter :: NODE_SCALE = 0.3_dp
+   !! The v0 of the default frequencies, hartree.
+   integer(int64), parameter :: FALLBACK_DEVICE_BYTES = 32000000000_int64
+   integer(int64), parameter :: FALLBACK_RESIDENT_BYTES = 4000000000_int64
+   !! When the free device memory is unknown (a host build): a 32 GB card less 4 GB for what the SCF and the
+   !! integral engine keep resident. `memory_limit` overrides it.
+   integer, parameter :: N_MOMENTS = 9
+   !! Raw moments used: three dipoles, then xx yy zz xy xz yz.
+   integer, parameter :: MOMENT_SLOT(N_MOMENTS) = [1, 2, 3, 4, 8, 12, 5, 6, 9]
+   !! Their places in trc_multipoles' (nao, nao, 39).
+
+   integer, parameter :: N_DRIVES = 8, N_SOLVED_QUAD = 5, N_QUAD = 6
+   !! All drives, the quadrupoles among them, and the quadrupole components reported.
+
+   type :: trc_imagfreq_options_t
+      !! What to compute and how.
+      integer :: solver = TRC_IMAGFREQ_AUTO
+      real(dp), allocatable :: freq(:)
+      !! Imaginary frequencies v >= 0 in hartree. Not allocated: the 12 default nodes. Size 0: static only.
+      logical :: quadrupole = .true.
+      !! Solve the five quadrupole drives beside the three dipoles.
+      real(dp), allocatable :: origin(:)
+      !! (3) origin of the drives, bohr. Not allocated: the centre of mass.
+      integer(int64) :: memory_limit = 0
+      !! Device bytes the solve may use; 0 asks the device for what is free.
+      integer :: host_max_pairs = 0
+      !! Run the matrix algebra in host LAPACK when nocc nvir is at most this; 0 keeps all of it on the device.
+      !! Provisional: the crossover has not been measured on a GPU. Results agree to round-off either way.
+      logical :: verbose = .false.
+      !! Log the size of the problem and a table of the time per step.
+   end type trc_imagfreq_options_t
+
+   type :: trc_imagfreq_result_t
+      !! The response. Frequency slot 0 is static, slots 1.. are the requested ones in their order.
+      type(error_t) :: err
+      logical :: converged = .false.
+      integer :: nocc = 0, nvir = 0
+      integer :: ndrive = 0
+      !! Drives solved: 8, or 3 without the quadrupoles.
+      real(dp) :: origin(3) = 0.0_dp
+      real(dp), allocatable :: freq(:)
+      !! (0:nfreq) hartree.
+      real(dp), allocatable :: weight(:)
+      !! (0:nfreq) quadrature weights of the default nodes; zero in slot 0 and for frequencies the caller chose.
+      real(dp), allocatable :: h(:, :, :)
+      !! (nocc, nvir, ndrive) the drives <i|h|a>, in the order x y z Q_xx Q_yy Q_xy Q_xz Q_yz.
+      real(dp), allocatable :: s(:, :, :, :)
+      !! (nocc, nvir, ndrive, 0:nfreq) the amplitudes S of the module header, orbitals in the SCF's order.
+      real(dp), allocatable :: dd(:, :, :)
+      !! (3, 3, 0:nfreq) dipole-dipole polarizability, bohr^3.
+      real(dp), allocatable :: dq(:, :, :)
+      !! (3, 6, 0:nfreq) dipole-quadrupole, bohr^4; quadrupole order xx yy zz xy xz yz. Depends on the origin.
+      real(dp), allocatable :: qq(:, :, :)
+      !! (6, 6, 0:nfreq) quadrupole-quadrupole, bohr^5, without a GAMESS file's factor 1/3.
+      real(dp) :: residual = 0.0_dp
+      !! The largest residual of the equations relative to their right-hand side.
+      real(dp) :: seconds = 0.0_dp
+      !! Wall time of the solve.
+   end type trc_imagfreq_result_t
+
+contains
+
+   subroutine trc_imagfreq_solve(b, la, scf, nocc, sopts, opts, res, dfjk)
+      !! The response of `scf`, the converged SCF of `nocc` doubly occupied orbitals with settings `sopts` in the
+      !! basis `b` (on the device). `la` is initialised for `b%nao`. `dfjk` is the fit a density-fitted
+      !! reference converged with; it is lent for the call and handed back. A failure is `res%err`, and the
+      !! arrays of `res` are then unallocated.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: nocc
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(out) :: res
+      type(df_jk_t), intent(inout), optional :: dfjk
+      type(imagfreq_dense_t) :: dense
+      type(timer_type) :: tm
+      character(len=:), allocatable :: reason
+      integer(int64) :: limit
+
+      call tm%start()
+      reason = reference_refusal(b, scf, nocc, sopts)
+      if (len(reason) == 0) reason = option_refusal(opts)
+      if (len(reason) == 0) reason = fit_refusal(b, sopts, dfjk)
+      if (len(reason) > 0) then
+         call res%err%set(ERROR_VALIDATION, reason)
+         return
+      end if
+      res%nocc = nocc
+      res%nvir = b%nao - nocc
+      res%ndrive = merge(N_DRIVES, 3, opts%quadrupole)
+      limit = device_budget(opts)
+      if (trc_imagfreq_memory_bytes(nocc, res%nvir, res%ndrive) > limit) then
+         call res%err%set(ERROR_VALIDATION, "trc_imagfreq: the dense response of "//to_string(nocc)//" occupied and "// &
+                          to_string(res%nvir)//" virtual orbitals needs "// &
+                          gigabytes(trc_imagfreq_memory_bytes(nocc, res%nvir, res%ndrive))//" GB against a limit of "// &
+                          gigabytes(limit)//" GB (largest nocc*nvir: "// &
+                          to_string(trc_imagfreq_max_pairs(limit, res%ndrive))//"); no iterative solver is implemented yet")
+         return
+      end if
+      call set_frequencies(opts, res)
+      call set_origin(b, opts, res)
+      if (.not. res%err%has_error()) call dense_response(b, la, scf, sopts, opts, res, dense, dfjk)
+      call dense%release()
+      call tm%stop()
+      res%seconds = tm%get_elapsed_time()
+      if (res%err%has_error()) then
+         if (allocated(res%h)) deallocate (res%h)
+         if (allocated(res%s)) deallocate (res%s)
+         return
+      end if
+      res%converged = .true.
+      if (opts%verbose) then
+         call global_logger%info("  imagfreq: largest relative residual "//to_string(res%residual, "es9.2"))
+         call dense%tbl%report(res%seconds, 0, 1)
+      end if
+   end subroutine trc_imagfreq_solve
+
+   subroutine dense_response(b, la, scf, sopts, opts, res, dense, dfjk)
+      !! The dense route from checked input: drives, matrices, solve, tensors. Releases all it maps except `dense`,
+      !! which is the caller's.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_scf_result_t), intent(in) :: scf
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_dense_t), intent(inout) :: dense
+      type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_pairlist_t) :: pl
+      type(trc_eri_t) :: eri
+      type(df_excitation_t) :: dfx
+      type(df_request_t) :: req
+      type(timer_type) :: tc, tfit
+      real(dp), allocatable :: cmo(:, :), de(:, :)
+      real(dp) :: thresh
+      integer :: no, nv, i, a
+
+      no = res%nocc
+      nv = res%nvir
+      allocate (cmo(b%nao, b%nao), de(no, nv))
+      cmo = scf%cmo(:, :, 1)
+      do a = 1, nv
+         do i = 1, no
+            de(i, a) = scf%eps(no + a, 1) - scf%eps(i, 1)
+         end do
+      end do
+      if (sopts%df) then
+         ! The fit first: it sizes its blocks by what the matrices will leave, and may refuse.
+         req%exchange = .true.
+         req%extra_bytes = trc_imagfreq_memory_bytes(no, nv, res%ndrive)
+         call tfit%start()
+         call dfx%setup(dfjk, la, cmo(:, 1:no), cmo(:, no + 1:), req, res%err)
+         if (res%err%has_error()) return
+         call la%sync()
+         call tfit%stop()
+      end if
+      call dense%setup(no, nv, no*nv <= opts%host_max_pairs)
+      if (sopts%df) call dense%tbl%add_time(ST_FITTED, tfit%get_elapsed_time())
+      if (opts%verbose) then
+         call global_logger%info("  imagfreq: dense response, "//to_string(no)//" occupied x "//to_string(nv)// &
+                                 " virtual = "//to_string(no*nv)//" pairs, "//to_string(res%ndrive)//" drives, "// &
+                                 to_string(size(res%freq))//" frequencies, "// &
+                                 gigabytes(trc_imagfreq_memory_bytes(no, nv, res%ndrive))//" GB, "// &
+                                 trim(merge("exact ", "fitted", .not. sopts%df))//" integrals, algebra on the "// &
+                                 merge("host  ", "device", dense%on_host))
+      end if
+      thresh = scf_settings_eri_thresh_env(sopts%eri_thresh)
+      !$acc enter data copyin(cmo)
+
+      call dense%tbl%step_on(la, ST_DRIVES, tc)
+      call pl%build(b, thresh)
+      call pl%to_device()
+      call drive_elements(b, pl, la, cmo, res)
+      call pl%release()
+      call dense%tbl%step_off(la, ST_DRIVES, tc)
+
+      if (sopts%df) then
+         call dense%build_fitted(la, dfx)
+         call dfx%restore(dfjk)
+         call dfx%release()
+      else
+         call dense%tbl%step_on(la, ST_ENGINE, tc)
+         call eri%build(b, thresh, decontract=decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp))
+         call dense%tbl%step_off(la, ST_ENGINE, tc)
+         call dense%build_exact(b, eri, la, cmo)
+         call eri%release()
+      end if
+      !$acc exit data delete(cmo)
+      call dense%assemble(la, de)
+
+      allocate (res%s(no, nv, res%ndrive, 0:ubound(res%freq, 1)))
+      call dense%solve(la, res%ndrive, ubound(res%freq, 1), res%h, res%freq, res%s, res%err)
+      res%residual = dense%residual
+      if (res%err%has_error()) return
+      call dense%tbl%step_on(la, ST_CONTRACT, tc)
+      call contract_tensors(res)
+      call dense%tbl%step_off(la, ST_CONTRACT, tc)
+   end subroutine dense_response
+
+   pure function trc_imagfreq_memory_bytes(nocc, nvir, ndrive) result(bytes)
+      !! Device bytes of the dense solver for `ndrive` drives, 8 (4 nov^2 + 6 nov ndrive) with nov = nocc nvir;
+      !! what `memory_limit` is compared with. A fit's blocks and the integral batches come on top
+      !! (imagfreq_dense_bytes).
+      integer, intent(in) :: nocc, nvir, ndrive
+      integer(int64) :: bytes
+      bytes = imagfreq_dense_bytes(nocc, nvir, ndrive)
+   end function trc_imagfreq_memory_bytes
+
+   pure function trc_imagfreq_max_pairs(limit, ndrive) result(nov)
+      !! The largest nocc nvir whose dense solve fits in `limit` bytes.
+      integer(int64), intent(in) :: limit
+      integer, intent(in) :: ndrive
+      integer :: nov
+      real(dp) :: half_b
+      if (limit <= 0) then
+         nov = 0
+         return
+      end if
+      ! 4 nov^2 + 6 ndrive nov = limit/8; the loops take back what the square root rounded.
+      half_b = 0.75_dp*ndrive
+      nov = int(sqrt(half_b**2 + real(limit, dp)/32.0_dp) - half_b)
+      do while (imagfreq_dense_bytes(1, nov + 1, ndrive) <= limit)
+         nov = nov + 1
+      end do
+      do while (imagfreq_dense_bytes(1, nov, ndrive) > limit)
+         nov = nov - 1
+      end do
+   end function trc_imagfreq_max_pairs
+
+   pure subroutine trc_imagfreq_nodes(n, freq, weight)
+      !! `n` imaginary frequencies, ascending, and the weights of the integral over [0, infinity): Gauss-Legendre
+      !! t in (-1, 1) with v = v0 (1+t)/(1-t) and dv/dt = 2 v0/(1-t)^2, v0 = 0.3 hartree.
+      integer, intent(in) :: n
+      real(dp), intent(out) :: freq(n), weight(n)
+      integer, parameter :: NEWTON_STEPS = 20
+      !! From this start Newton converges quadratically; six steps reach round-off for any n used here.
+      real(dp) :: t, dt, p0, p1, p2, dp1
+      integer :: k, j, it
+
+      do k = 1, n
+         t = -cos(PI*(k - 0.25_dp)/(n + 0.5_dp))
+         do it = 1, NEWTON_STEPS
+            p0 = 1.0_dp
+            p1 = t
+            do j = 2, n
+               p2 = ((2*j - 1)*t*p1 - (j - 1)*p0)/j
+               p0 = p1
+               p1 = p2
+            end do
+            dp1 = n*(t*p1 - p0)/(t*t - 1.0_dp)
+            dt = p1/dp1
+            t = t - dt
+            if (abs(dt) <= 2.0_dp*epsilon(t)) exit
+         end do
+         freq(k) = NODE_SCALE*(1.0_dp + t)/(1.0_dp - t)
+         weight(k) = 2.0_dp/((1.0_dp - t*t)*dp1**2)*2.0_dp*NODE_SCALE/(1.0_dp - t)**2
+      end do
+   end subroutine trc_imagfreq_nodes
+
+   subroutine set_frequencies(opts, res)
+      !! Slot 0 static, then the caller's frequencies (no weights) or the default nodes.
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      integer :: nf
+      nf = N_NODES
+      if (allocated(opts%freq)) nf = size(opts%freq)
+      allocate (res%freq(0:nf), res%weight(0:nf))
+      res%freq = 0.0_dp
+      res%weight = 0.0_dp
+      if (allocated(opts%freq)) then
+         if (nf > 0) res%freq(1:nf) = opts%freq
+      else
+         call trc_imagfreq_nodes(nf, res%freq(1:nf), res%weight(1:nf))
+      end if
+   end subroutine set_frequencies
+
+   subroutine set_origin(b, opts, res)
+      !! The caller's origin or the centre of mass. A ghost centre (no nuclear charge) weighs nothing.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      real(dp) :: mass, total
+      integer :: k
+      if (allocated(opts%origin)) then
+         res%origin = opts%origin
+         return
+      end if
+      total = 0.0_dp
+      do k = 1, b%natm
+         if (.not. abs(b%at_z(k)) > 0.0_dp) cycle
+         mass = trc_atomic_mass_average(b%at_elem(k), res%err)
+         if (res%err%has_error()) return
+         total = total + mass
+         res%origin = res%origin + mass*b%at_r(:, k)
+      end do
+      res%origin = res%origin/total
+   end subroutine set_origin
+
+   subroutine drive_elements(b, pl, la, cmo, res)
+      !! res%h, the drives between occupied and virtual orbitals. `cmo` is device-resident.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: cmo(b%nao, b%nao)
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      real(dp), allocatable :: moments(:, :, :), ao(:, :, :), half(:, :, :), mo(:, :, :)
+      type(trc_gemm_batch_t) :: gb
+      integer :: n, no, nv, k, nm
+      integer(int64) :: n8
+
+      n = b%nao
+      n8 = n
+      no = res%nocc
+      nv = res%nvir
+      nm = merge(N_MOMENTS, 3, res%ndrive > 3)
+      allocate (moments(n, n, 39))
+      call trc_multipoles(b, pl, res%origin, moments)
+      allocate (ao(n, n, nm), half(n, nv, nm), mo(no, nv, nm))
+      do k = 1, nm
+         ao(:, :, k) = moments(:, :, MOMENT_SLOT(k))
+      end do
+      deallocate (moments)
+      !$acc enter data copyin(ao) create(half, mo)
+      gb = trc_gemm_batch(n, nv, n, nm, lda=n, ldb=n, ldc=n, sa=n8*n8, sb=0_int64, sc=n8*nv)
+      call la%gemm_batched(gb, ao, cmo(1, no + 1), half)
+      gb = trc_gemm_batch(no, nv, n, nm, lda=n, ldb=n, ldc=no, sa=0_int64, sb=n8*nv, sc=int(no, int64)*nv, transa="T")
+      call la%gemm_batched(gb, cmo, half, mo)
+      !$acc update self(mo)
+      !$acc exit data delete(ao, half, mo)
+      allocate (res%h(no, nv, res%ndrive))
+      res%h(:, :, 1:3) = mo(:, :, 1:3)
+      if (res%ndrive > 3) then
+         ! Q_ab = (3 r_a r_b - d_ab r^2)/2, from xx yy zz xy xz yz in slots 4 to 9
+         res%h(:, :, 4) = mo(:, :, 4) - 0.5_dp*(mo(:, :, 5) + mo(:, :, 6))
+         res%h(:, :, 5) = mo(:, :, 5) - 0.5_dp*(mo(:, :, 4) + mo(:, :, 6))
+         res%h(:, :, 6:8) = 1.5_dp*mo(:, :, 7:9)
+      end if
+      deallocate (ao, half, mo)
+   end subroutine drive_elements
+
+   subroutine contract_tensors(res)
+      !! The tensors from h and S, on the host: at most 64 dot products of length nocc nvir per frequency, on
+      !! amplitudes that come back to the host anyway.
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      real(dp) :: raw(N_DRIVES, N_DRIVES)
+      real(dp), parameter :: EXPAND(N_QUAD, N_SOLVED_QUAD) = reshape([1.0_dp, 0.0_dp, -1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, &
+                                                     0.0_dp, 1.0_dp, -1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, &
+                                                     0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, 0.0_dp, 0.0_dp, &
+                                                     0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, 0.0_dp, &
+                                                     0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp], [N_QUAD, N_SOLVED_QUAD])
+      !! The six quadrupole components (xx yy zz xy xz yz) from the five solved (xx yy xy xz yz).
+      integer :: f, k, l, nf
+
+      nf = ubound(res%freq, 1)
+      allocate (res%dd(3, 3, 0:nf), res%dq(3, 6, 0:nf), res%qq(6, 6, 0:nf))
+      res%dq = 0.0_dp
+      res%qq = 0.0_dp
+      do f = 0, nf
+         raw = 0.0_dp
+         do l = 1, res%ndrive
+            do k = 1, res%ndrive
+               raw(k, l) = -2.0_dp*sum(res%h(:, :, k)*res%s(:, :, l, f))
+            end do
+         end do
+         res%dd(:, :, f) = raw(1:3, 1:3)
+         res%dq(:, :, f) = matmul(raw(1:3, 4:8), transpose(EXPAND))
+         res%qq(:, :, f) = matmul(EXPAND, matmul(raw(4:8, 4:8), transpose(EXPAND)))
+      end do
+   end subroutine contract_tensors
+
+   function device_budget(opts) result(bytes)
+      !! The bytes the matrices may take: the caller's limit, else the device's free memory less the reserve the
+      !! other response solvers keep for the libraries, else the fallback card.
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      integer(int64) :: bytes
+      if (opts%memory_limit > 0) then
+         bytes = opts%memory_limit
+         return
+      end if
+      bytes = device_memory_free_bytes()
+      if (bytes >= 0) then
+         bytes = max(bytes - DF_RESERVE, 0_int64)
+      else
+         bytes = FALLBACK_DEVICE_BYTES - FALLBACK_RESIDENT_BYTES
+      end if
+   end function device_budget
+
+   function reference_refusal(b, scf, nocc, sopts) result(msg)
+      !! Why `scf` is not a reference this solver takes, or an empty string.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: nocc
+      type(trc_scf_options_t), intent(in) :: sopts
+      character(len=:), allocatable :: msg
+
+      msg = integrals_multipole_lmax_refusal(b)
+      if (len(msg) > 0) then
+         msg = "trc_imagfreq: "//msg
+      else if (scf%nspin /= 1) then
+         msg = "trc_imagfreq: needs a restricted closed-shell reference; UHF and ROHF are not implemented"
+      else if (len_trim(sopts%functional) > 0) then
+         msg = "trc_imagfreq: needs a Hartree-Fock reference; the Kohn-Sham response ("//trim(sopts%functional)// &
+               ") is not implemented"
+      else if (len_trim(sopts%pcm_model) > 0) then
+         msg = "trc_imagfreq: a continuum solvent has no response here"
+      else if (.not. scf%converged) then
+         msg = "trc_imagfreq: the SCF did not converge, so it has no response"
+      else if (b%spherical) then
+         msg = "trc_imagfreq: needs a Cartesian basis (load it with force_cart); spherical functions are not implemented"
+      else if (scf%n_lindep /= 0) then
+         msg = "trc_imagfreq: the reference dropped "//to_string(scf%n_lindep)//" functions for linear dependence, "// &
+               "which is not implemented"
+      else if (size(scf%cmo, 1) /= b%nao .or. size(scf%cmo, 2) /= b%nao) then
+         msg = "trc_imagfreq: the reference's orbitals are not square in this basis ("//to_string(size(scf%cmo, 1))// &
+               " x "//to_string(size(scf%cmo, 2))//", expected "//to_string(b%nao)//")"
+      else if (nocc < 1 .or. nocc >= b%nao) then
+         msg = "trc_imagfreq: "//to_string(nocc)//" occupied orbitals of "//to_string(b%nao)// &
+               " leave no occupied-virtual pair to respond"
+      else if (any(abs(b%at_z) > 0.0_dp .and. abs(b%at_z - real(b%at_elem, dp)) > 0.0_dp)) then
+         msg = "trc_imagfreq: effective core potentials (or altered nuclear charges) are not supported yet"
+      else if (.not. scf%eps(nocc + 1, 1) > maxval(scf%eps(1:nocc, 1))) then
+         msg = "trc_imagfreq: the reference has no positive gap between its occupied and virtual orbitals"
+      end if
+   end function reference_refusal
+
+   function option_refusal(opts) result(msg)
+      !! Why these options cannot be honoured, or an empty string.
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      character(len=:), allocatable :: msg
+      msg = ""
+      if (opts%solver /= TRC_IMAGFREQ_AUTO .and. opts%solver /= TRC_IMAGFREQ_DENSE) then
+         msg = "trc_imagfreq: unknown solver "//to_string(opts%solver)//" (only the dense one is implemented)"
+         return
+      end if
+      if (allocated(opts%freq)) then
+         if (.not. all(ieee_is_finite(opts%freq) .and. opts%freq >= 0.0_dp)) then
+            msg = "trc_imagfreq: imaginary frequencies must be finite and not negative"
+            return
+         end if
+      end if
+      if (allocated(opts%origin)) then
+         if (size(opts%origin) /= 3) then
+            msg = "trc_imagfreq: the origin needs three coordinates"
+         else if (.not. all(ieee_is_finite(opts%origin))) then
+            msg = "trc_imagfreq: the origin is not finite"
+         end if
+      end if
+   end function option_refusal
+
+   function fit_refusal(b, sopts, dfjk) result(msg)
+      !! Why the fit and the reference do not belong together, or an empty string.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(df_jk_t), intent(in), optional :: dfjk
+      character(len=:), allocatable :: msg
+      integer :: nfit, naux, npack
+      msg = ""
+      if (.not. present(dfjk)) then
+         if (sopts%df) msg = "trc_imagfreq: a density-fitted reference needs the fit its SCF converged with (dfjk)"
+         return
+      end if
+      if (.not. sopts%df) then
+         msg = "trc_imagfreq: a fit was given for a reference that is not density-fitted"
+      else if (.not. dfjk%is_ready()) then
+         msg = "trc_imagfreq: the fit of the density-fitted reference is gone (it was released)"
+      else
+         call dfjk%dims(nfit, naux, npack)
+         if (nfit /= b%nao) msg = "trc_imagfreq: the fit was built for another basis ("//to_string(nfit)// &
+                                  " functions against "//to_string(b%nao)//")"
+      end if
+   end function fit_refusal
+
+   function gigabytes(bytes) result(text)
+      !! `bytes` in units of 1e9, as text.
+      integer(int64), intent(in) :: bytes
+      character(len=:), allocatable :: text
+      text = trim(adjustl(to_string(real(bytes, dp)/1.0e9_dp, "f12.3")))
+   end function gigabytes
+
+end module trc_imagfreq

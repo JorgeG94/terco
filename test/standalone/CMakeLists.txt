@@ -166,6 +166,10 @@ target_link_libraries(bench_schwarz PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_tddft_grad time_tddft_grad.F90)
 target_compile_definitions(time_tddft_grad PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_tddft_grad PRIVATE ${main_lib} terco_test_basis)
+# Wall time of the static and imaginary-frequency polarizabilities (bench_imagfreq.F90's own header). Not a pass/fail.
+add_executable(bench_imagfreq bench_imagfreq.F90)
+target_compile_definitions(bench_imagfreq PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(bench_imagfreq PRIVATE ${main_lib} terco_test_basis)
 # Wall time of eri%gradient_pairs against eri%gradient (time_grad_pairs.F90's
 # own header). Not a pass/fail.
 add_executable(time_grad_pairs time_grad_pairs.F90)
@@ -181,7 +185,7 @@ add_executable(time_rccsd_triples_reverse time_rccsd_triples_reverse.F90)
 target_compile_definitions(time_rccsd_triples_reverse PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_rccsd_triples_reverse PRIVATE ${main_lib})
 target_include_directories(time_rccsd_triples_reverse PRIVATE ${CMAKE_BINARY_DIR}/modules)
-foreach(b time_tddft_grad time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
+foreach(b time_tddft_grad bench_imagfreq time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
   target_include_directories(${b} PRIVATE ${CMAKE_BINARY_DIR}/modules)
 endforeach()
 
