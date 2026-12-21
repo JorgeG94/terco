@@ -834,9 +834,12 @@ int trc_gradient(trc_handle_t handle, double* grad);
  * trc_set_unrestricted (with or without (T)), a functional, an effective core potential,
  * PCM, density fitting (trc_set_df), an SCF loaded from a file,
  * symmetry with a named group, l above the derivative kernels'
- * ceilings, more than one rank. Collective over trc_set_comm's
- * communicator. What only a finished run knows (convergence, dropped
- * functions, the occupation, degeneracies, memory) is not checked.
+ * ceilings, a shell on no atom, a frozen core that leaves no
+ * correlated orbital, more than one rank. Collective over
+ * trc_set_comm's communicator. What only a finished run knows
+ * (convergence, dropped functions, the occupation, degeneracies,
+ * memory) is not checked. A geometry optimiser asks this before its
+ * first step (trc_opt_run with trc_opt_set_rccsd).
  * (ABI 1.39; (T) accepted since 1.41.)
  */
 int trc_check_rccsd_gradient(trc_handle_t handle);

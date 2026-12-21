@@ -191,11 +191,12 @@ RI-CCSD is Hartree-Fock only: a closed shell on RHF (over several ranks the ladd
 an open shell (`[molecule] unpaired`, or an odd electron count) on UHF, on one rank, where a frozen core that
 leaves the beta spin no correlated orbital while the alpha spin keeps two or more is refused (fewer than two
 correlated electrons in all, the H atom or Li with its core frozen, give exactly zero); with no effective core
-potential. It is refused with `[scf] functional`, `[driver]` `hessian` or `optimize`, and with `method =
+potential. It is refused with `[scf] functional`, `[driver] hessian`, and with `method =
 "rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
 = true` with `method = "ri-ccsd"` or `"ri-ccsd(t)"` is the analytic gradient of
 E_RHF + E_RI-CCSD or E_RHF + E_RI-CCSD(T) (`--grad`; a closed shell only, one
-rank, no `solvation.model`, `scf.density_fitted` or `scf.restart`); `amplitude_tol`, `max_iterations`
+rank, no `solvation.model`, `scf.density_fitted` or `scf.restart`), and
+`[driver] optimize = true` optimises the geometry on it, under the same limits; `amplitude_tol`, `max_iterations`
 and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because
 the method needs every orbital: lower the threshold (0 drops none). See
@@ -326,6 +327,10 @@ starts from. What the correlated gradient refuses (an unrestricted
 reference, PCM) is refused: by `optimize` before the first SCF, by a
 `hessian` without `optimize` after the reference SCF, before any
 displacement runs.
+
+With RI-CCSD or RI-CCSD(T) `optimize` likewise reruns the method at every step;
+`hessian` is refused, and a P-RFO saddle search or the `nr` algorithm needs
+`[opt] initial_hessian = "dlfind"`.
 
 ### `[analysis]`
 

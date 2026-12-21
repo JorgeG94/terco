@@ -70,6 +70,7 @@ module trc_dlfind_bridge
       integer :: maxiter = 100
       real(dp) :: gtol = 4.5e-4_dp
       logical :: rimp2 = .false.
+      logical :: rccsd = .false.
       logical :: tddft = .false.
       real(dp) :: tddft_gap_warn = 0.005_dp
       logical :: tddft_strict = .false.

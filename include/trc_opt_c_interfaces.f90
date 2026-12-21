@@ -170,6 +170,24 @@ module trc_opt_c_interfaces
          integer(c_int), value :: enable
       end function trc_opt_set_rimp2
 
+      integer(c_int) function trc_opt_set_rccsd(handle, enable) bind(c) result(res)
+         !! Non-zero: run trc_run_rccsd after every SCF of the optimisation, so each step's energy and
+         !! gradient are those of E_RHF + E_RI-CCSD, or RI-CCSD(T) when trc_set_rccsd on the context asked
+         !! for the triples (its frozen core and trc_set_rccsd_convergence apply too). Needs the auxiliary
+         !! basis on the context (trc_set_aux_*). trc_opt_run checks the setup with
+         !! trc_check_rccsd_gradient before the first SCF and returns its refusal instead of starting: a
+         !! closed-shell, exact-ERI RHF reference without ECP or PCM, on one rank. Also refused there, with
+         !! TRC_ERR_UNSUPPORTED: together with trc_opt_set_rimp2 or trc_opt_set_tddft, and a P-RFO saddle
+         !! search or a Newton-Raphson step with terco's own Hessian (trc_opt_set_hessian_source, the
+         !! default), which RI-CCSD does not have: choose the DL-FIND Hessian source. An RI-CCSD that does
+         !! not converge at some step fails that evaluation (see this module's header: DL-FIND's
+         !! `error stop`). Zero (the default): the SCF energy and gradient.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: enable
+      end function trc_opt_set_rccsd
+
       integer(c_int) function trc_opt_set_tddft(handle, enable, gap_warn) bind(c) result(res)
          !! Non-zero: optimise the geometry of the excited state the context follows (the target root of
          !! trc_set_tddft, read from the context at every step): run trc_run_tddft after every SCF of the
@@ -372,7 +390,8 @@ module trc_opt_c_interfaces
          !! trc_opt_set_rimp2, a setup the RI-MP2 gradient refuses (an
          !! unrestricted reference, PCM, no auxiliary basis, ...) is refused
          !! BEFORE the first SCF, with trc_check_rimp2_gradient's own status
-         !! (TRC_ERR_UNSUPPORTED or TRC_ERR_STATE) and message -- but see
+         !! (TRC_ERR_UNSUPPORTED or TRC_ERR_STATE) and message, and likewise
+         !! with trc_opt_set_rccsd and trc_check_rccsd_gradient -- but see
          !! this module's own header: DL-FIND's `error stop` can still end the
          !! calling PROCESS before this function ever returns at all.
          import :: c_double, c_int, c_ptr

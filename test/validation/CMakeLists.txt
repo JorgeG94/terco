@@ -1102,6 +1102,14 @@ if(TERCO_BUILD_APP)
     unset(_cli_tddft_opt_probe)
     unset(_cli_tddft_opt_workdir)
 
+    # --riccsd --opt and --riccsd-t --opt: the coupled-cluster total reaches the
+    # optimiser from the command line -- see check_cli_rccsd_opt.F90's own header.
+    set(_cli_rccsd_opt_workdir ${TERCO_TEST_BINARY_DIR}/cli_rccsd_opt_work)
+    terco_add_check(check_cli_rccsd_opt check_cli_rccsd_opt.F90 NEEDS_BASIS
+                    ARGS $<TARGET_FILE:terco_cli> ${_cli_rccsd_opt_workdir})
+    target_link_libraries(check_cli_rccsd_opt PRIVATE test-drive::test-drive)
+    unset(_cli_rccsd_opt_workdir)
+
     # --logger's effect on --opt/--opt-freq's own output -- the step
     # table at info, the SCF driver's full per-iteration table only at
     # verbose/debug, never a per-displacement SCF table under --opt-freq's
@@ -1181,8 +1189,8 @@ if(TERCO_BUILD_APP)
     terco_add_check(check_opt_followed_state check_opt_followed_state.F90)
     target_link_libraries(check_opt_followed_state PRIVATE test-drive::test-drive terco::terco_opt)
 
-    # --opt with RI-MP2 and a double hybrid through terco_opt.h
-    # (trc_opt_set_rimp2): each step's energy is the correlated total whose
+    # --opt with RI-MP2, a double hybrid, RI-CCSD and RI-CCSD(T) through terco_opt.h
+    # (trc_opt_set_rimp2, trc_opt_set_rccsd): each step's energy is the correlated total whose
     # gradient DL-FIND gets -- see check_opt_correlated.F90's own header.
     terco_add_check(check_opt_correlated check_opt_correlated.F90 NEEDS_BASIS)
     target_link_libraries(check_opt_correlated PRIVATE test-drive::test-drive terco_c_interfaces
