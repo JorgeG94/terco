@@ -25,6 +25,9 @@ target_link_libraries(check_selftest PRIVATE test-drive::test-drive)
 #
 terco_add_check(check_linalg_mat check_linalg_mat.F90)
 target_link_libraries(check_linalg_mat PRIVATE test-drive::test-drive)
+# The imaginary-frequency response's nodes, dense solver, assembly and memory rule on small model matrices (check_imagfreq_dense.F90's header).
+terco_add_check(check_imagfreq_dense check_imagfreq_dense.F90)
+target_link_libraries(check_imagfreq_dense PRIVATE test-drive::test-drive)
 # trc_contract's reorderings and pairwise contractions against plain loops (see check_contract.F90's header).
 terco_add_check(check_contract check_contract.F90)
 target_link_libraries(check_contract PRIVATE test-drive::test-drive)

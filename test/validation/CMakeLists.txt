@@ -2670,6 +2670,27 @@ set_tests_properties(terco/check_tddft_df_water_cart_hf_envblocks PROPERTIES WOR
                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_TDDFT_DF_BLOCK=8;TERCO_TDDFT_DF_RESIDENT=0")
 
 #
+# Static and imaginary-frequency dipole and quadrupole polarizabilities (src/scf/response/trc_imagfreq.F90) against
+# pyscf integrals and a dense solution of the coupled equations (generate.py's imagfreq_* cases): water in a doubly
+# augmented basis, formamide with exact and with fitted integrals, and an unstable reference that must be refused.
+# One executable; see check_imagfreq.F90's own header.
+#
+terco_add_check(check_imagfreq check_imagfreq.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/d-aug-cc-pvdz.json none imagfreq_water_d-aug-cc-pvdz_exact.ref)
+target_link_libraries(check_imagfreq PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_imagfreq_formamide
+         COMMAND check_imagfreq formamide.xyz basis_sets/6-31gs.json none imagfreq_formamide_6-31gs_exact.ref)
+add_test(NAME terco/check_imagfreq_formamide_df
+         COMMAND check_imagfreq formamide.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json
+                 imagfreq_formamide_6-31gs_df.ref)
+add_test(NAME terco/check_imagfreq_unstable
+         COMMAND check_imagfreq o2.xyz basis_sets/6-31gs.json none none unstable)
+set_tests_properties(terco/check_imagfreq_formamide terco/check_imagfreq_formamide_df terco/check_imagfreq_unstable
+                     PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+set_tests_properties(terco/check_imagfreq_formamide_df PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+#
 # The third functional derivative contracted with two densities
 # (trc_xc_kxc_rks_apply, src/xc/trc_xc.F90), LDA and GGA, against pyscf's
 # libxc eval_xc(deriv=3) (test/pyscf_refs/generate.py's gen_kxc, grid

@@ -4475,6 +4475,90 @@ def _df_run_td(make_td, rpa_, nroots, label):
     raise ConvergenceError(f"{label}: pyscf's Davidson never converged to the dense lowest {nroots} fitted roots")
 
 
+def gen_imagfreq(molname, basname, fitted):
+    """check_imagfreq.F90: static and imaginary-frequency dipole and quadrupole polarizabilities of an RHF
+    reference, from pyscf integrals and orbitals alone (no terco probe). A and B are built whole from
+    transformed integrals, exact or, with `fitted`, from the three-index tensor of
+    mf.density_fit(def2-universal-jkfit), and each frequency is solved as the coupled 2 n system
+    (A+B) S + v D = g, v S - (A-B) D = 0 by LU: neither the reduction nor the Cholesky factorisations of
+    trc_imagfreq. Everything is a molecular property in the xyz frame, so no AO order enters. ORIGIN is the
+    centre of mass pyscf's own average masses give; the check passes it to terco. Written per frequency (static
+    first, then the 12 nodes): DD (3, 3), DQ (3, 6), QQ (6, 6), traceless quadrupoles in the order
+    xx yy zz xy xz yz; and DD_LIMIT = 4 h (A-B) h, what v^2 DD tends to at high frequency."""
+    from pyscf import lib
+    from pyscf.data import elements as pyscf_elements
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    auxfile = TEST / "basis_sets" / "def2-universal-jkfit.json"
+    inputs = [basfile, TEST / (molname + ".xyz")]
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=True, unit='Angstrom', verbose=0)
+    label = f"imagfreq {molname}/{basname}/{'df' if fitted else 'exact'}"
+
+    def make_mf():
+        m = scf.RHF(mol)
+        return m.density_fit(auxbasis=bse_json_basis(auxfile, elements)) if fitted else m
+
+    mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-13, conv_tol_grad=1.0e-9)
+    c = mf.mo_coeff
+    nmo = c.shape[1]
+    no = mol.nelectron // 2
+    nv = nmo - no
+    n = no * nv
+    if fitted:
+        inputs.append(auxfile)
+        b3 = np.vstack([lib.unpack_tril(block) for block in mf.with_df.loop()])
+        b3 = np.einsum('Lmn,mp,nq->Lpq', b3, c, c, optimize=True)
+        ovov = np.einsum('Lia,Ljb->iajb', b3[:, :no, no:], b3[:, :no, no:], optimize=True)
+        oovv = np.einsum('Lij,Lab->ijab', b3[:, :no, :no], b3[:, no:, no:], optimize=True)
+    else:
+        ao = mol.intor('int2e')
+        co, cv = c[:, :no], c[:, no:]
+        ovov = np.einsum('mnls,mi,na,lj,sb->iajb', ao, co, cv, co, cv, optimize=True)
+        oovv = np.einsum('mnls,mi,nj,la,sb->ijab', ao, co, co, cv, cv, optimize=True)
+    gap = np.diag((mf.mo_energy[None, no:] - mf.mo_energy[:no, None]).ravel())
+    k1 = oovv.transpose(0, 2, 1, 3).reshape(n, n)
+    k2 = ovov.transpose(0, 3, 2, 1).reshape(n, n)
+    apb = gap + 4.0 * ovov.reshape(n, n) - k1 - k2
+    amb = gap - k1 + k2
+
+    mass = np.array([pyscf_elements.MASSES[elements[sym]] for sym, _ in atoms])
+    origin = mass @ mol.atom_coords() / mass.sum()
+    with mol.with_common_orig(origin):
+        r = mol.intor('int1e_r')
+        rr = mol.intor('int1e_rr').reshape(3, 3, mol.nao_nr(), mol.nao_nr())
+    trace = rr[0, 0] + rr[1, 1] + rr[2, 2]
+    quad = [1.5 * rr[i, j] - (0.5 * trace if i == j else 0.0)
+            for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))]
+    h = np.array([(c[:, :no].T @ m @ c[:, no:]).ravel() for m in list(r) + quad]).T
+
+    t, w = np.polynomial.legendre.leggauss(12)
+    freq = np.concatenate(([0.0], 0.3 * (1.0 + t) / (1.0 - t)))
+    weight = 0.6 * w / (1.0 - t) ** 2
+    full = np.zeros((9, 9, len(freq)))
+    eye = np.eye(n)
+    for f, v in enumerate(freq):
+        sol = np.linalg.solve(np.block([[apb, v * eye], [v * eye, -amb]]), np.vstack([-2.0 * h, 0.0 * h]))
+        full[:, :, f] = -2.0 * h.T @ sol[:n]
+
+    ref = RefWriter(f"imagfreq_{molname}_{basname}_{'df' if fitted else 'exact'}.ref")
+    ref.header(label, inputs)
+    ref.real("E_SCF", mf.e_tot)
+    ref.vector("ORIGIN", origin)
+    ref.vector("FREQ", freq[1:])
+    ref.vector("WEIGHT", weight)
+    ref.matrix3("DD", full[:3, :3])
+    ref.matrix3("DQ", full[:3, 3:])
+    ref.matrix3("QQ", full[3:, 3:])
+    ref.matrix("DD_LIMIT", 4.0 * h[:, :3].T @ amb @ h[:, :3])
+    ref.real("GRAD_NORM", grad_norm)
+    ref.end()
+    ref.write()
+    iso = np.einsum('iif->f', full[:3, :3]) / 3.0
+    print(f"  {label}: nao {mol.nao_nr()} nov {n} E {mf.e_tot:.10f} |g| {grad_norm:.1e} alpha(0) {iso[0]:.8f} "
+          f"C6 {3.0 / np.pi * np.sum(weight * iso[1:] ** 2):.6f}")
+
+
 def gen_tddft_df(molname, space, funcname):
     """check_tddft_df.F90: TDA and RPA singlets over a density-fitted reference. pyscf runs
     mf.density_fit(auxbasis=def2-universal-jkfit) on terco's own grid (a functional), tightly converged,
@@ -9033,6 +9117,9 @@ CASES = {
     "tddft_sph_formamide_hf": lambda: gen_tddft_sph("formamide", "hf", True),
     "tddft_sph_formamide_pbe": lambda: gen_tddft_sph("formamide", "pbe", False),
     "tddft_sph_formamide_b3lyp": lambda: gen_tddft_sph("formamide", "b3lyp", False),
+    "imagfreq_water_exact": lambda: gen_imagfreq("water", "d-aug-cc-pvdz", False),
+    "imagfreq_formamide_exact": lambda: gen_imagfreq("formamide", "6-31gs", False),
+    "imagfreq_formamide_df": lambda: gen_imagfreq("formamide", "6-31gs", True),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),
