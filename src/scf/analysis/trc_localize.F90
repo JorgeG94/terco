@@ -43,14 +43,14 @@ module trc_localize
    use trc_device_memory, only: device_memory_fits
    use trc_error, only: error_t, ERROR_GENERIC, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
-   use trc_moments, only: trc_moments_build, moments_lmax_refusal, N_SECOND_MOMENTS
+   use trc_moments, only: trc_ao_moments_t, moments_lmax_refusal, N_SECOND_MOMENTS
    use trc_scf_settings, only: trc_scf_result_t
    use trc_step_table, only: step_table_t
    implicit none
    private
 
    public :: trc_localize_options_t, trc_lmo_t
-   public :: trc_localize_boys, localize_boys_rotate, localize_core_orbitals, localize_order
+   public :: trc_localize_boys, trc_localize_refusal, localize_boys_rotate, localize_core_orbitals, localize_order
 
    real(dp), parameter :: ENERGY_TIE = 1.0e-6_dp
       !! Hartree. Symmetry-equivalent orbitals agree to 1e-9 with a tightly converged SCF.
@@ -98,7 +98,7 @@ module trc_localize
 
 contains
 
-   subroutine trc_localize_boys(b, la, scf, nocc, opts, lmo)
+   subroutine trc_localize_boys(b, la, scf, nocc, opts, lmo, ao_moments)
       !! Localise the valence orbitals of `scf`, the converged closed-shell SCF of `nocc` doubly occupied orbitals in
       !! the Cartesian basis `b` (on the device). `la` is initialised.
       type(trc_basis_t), intent(in) :: b
@@ -107,6 +107,8 @@ contains
       integer, intent(in) :: nocc
       type(trc_localize_options_t), intent(in) :: opts
       type(trc_lmo_t), intent(out) :: lmo
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      !! The moment matrices of `b`, already built about any point: the integrals are then not computed again.
       type(step_table_t) :: table
       type(timer_type) :: whole, clock
       real(dp), allocatable :: moments(:, :, :), u(:, :)
@@ -114,7 +116,7 @@ contains
       character(len=:), allocatable :: reason
 
       call whole%start()
-      reason = localize_refusal(b, scf, nocc, opts, lmo%ncore)
+      reason = trc_localize_refusal(b, scf, nocc, opts, lmo%ncore)
       if (len(reason) > 0) then
          call lmo%err%set(ERROR_VALIDATION, "trc_localize: "//reason)
          return
@@ -123,6 +125,7 @@ contains
       lmo%nlmo = nocc - lmo%ncore
       ! The result does not depend on the origin; one inside the molecule keeps the most digits.
       centre = sum(b%at_r, dim=2)/b%natm
+      if (present(ao_moments)) centre = ao_moments%origin
       if (.not. device_memory_fits(lmo%err, "trc_localize: the moment integrals", &
                                    8_int64*N_SECOND_MOMENTS*(int(b%nao, int64)*(b%nao + lmo%nlmo) + &
                                                              int(lmo%nlmo, int64)**2))) return
@@ -130,7 +133,11 @@ contains
 
       call table%step_on(la, ST_INTEGRALS, clock)
       allocate (moments(lmo%nlmo, lmo%nlmo, N_SECOND_MOMENTS), u(lmo%nlmo, lmo%nlmo))
-      call orbital_moments(b, la, lmo%nlmo, scf%cmo(:, lmo%ncore + 1:nocc, 1), centre, moments)
+      if (present(ao_moments)) then
+         call transform_moments(la, b%nao, lmo%nlmo, scf%cmo(:, lmo%ncore + 1:nocc, 1), ao_moments%values, moments)
+      else
+         call orbital_moments(b, la, lmo%nlmo, scf%cmo(:, lmo%ncore + 1:nocc, 1), centre, moments)
+      end if
       call table%step_off(la, ST_INTEGRALS, clock)
 
       call table%step_on(la, ST_SWEEPS, clock)
@@ -300,28 +307,40 @@ contains
       real(dp), intent(in) :: c(b%nao, n), centre(3)
       real(dp), intent(out) :: mo(n, n, N_SECOND_MOMENTS)
       type(trc_pairlist_t) :: pairs
-      type(trc_gemm_batch_t) :: gb
-      real(dp), allocatable :: ao(:, :, :), half(:, :, :)
-      integer(int64) :: nao8, n8
-      nao8 = b%nao
-      n8 = n
+      type(trc_ao_moments_t) :: ao
       call pairs%build(b, PAIR_THRESHOLD)
       call pairs%to_device()
-      allocate (ao(b%nao, b%nao, N_SECOND_MOMENTS), half(b%nao, n, N_SECOND_MOMENTS))
-      !$acc enter data copyin(c) create(ao, half, mo)
-      call trc_moments_build(b, pairs, centre, N_SECOND_MOMENTS, ao)
-      gb = trc_gemm_batch(b%nao, n, b%nao, N_SECOND_MOMENTS, lda=b%nao, ldb=b%nao, ldc=b%nao, &
+      call ao%build(b, pairs, centre)
+      call transform_moments(la, b%nao, n, c, ao%values, mo)
+      call ao%release()
+      call pairs%release()
+   end subroutine orbital_moments
+
+   subroutine transform_moments(la, nao, n, c, ao, mo)
+      !! mo = C^T ao C for the nine matrices `ao`, which are on the device. `c` and `mo` are host arrays; a `c` that is on
+      !! the device already is used there.
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: nao, n
+      real(dp), intent(in) :: c(nao, n), ao(nao, nao, N_SECOND_MOMENTS)
+      real(dp), intent(out) :: mo(n, n, N_SECOND_MOMENTS)
+      type(trc_gemm_batch_t) :: gb
+      real(dp), allocatable :: half(:, :, :)
+      integer(int64) :: nao8, n8
+      nao8 = nao
+      n8 = n
+      allocate (half(nao, n, N_SECOND_MOMENTS))
+      !$acc enter data copyin(c) create(half, mo)
+      gb = trc_gemm_batch(nao, n, nao, N_SECOND_MOMENTS, lda=nao, ldb=nao, ldc=nao, &
                           sa=nao8*nao8, sb=0_int64, sc=nao8*n8)
       call la%gemm_batched(gb, ao, c, half)
-      gb = trc_gemm_batch(n, n, b%nao, N_SECOND_MOMENTS, lda=b%nao, ldb=b%nao, ldc=n, &
+      gb = trc_gemm_batch(n, n, nao, N_SECOND_MOMENTS, lda=nao, ldb=nao, ldc=n, &
                           sa=0_int64, sb=nao8*n8, sc=n8*n8, transa="T")
       call la%gemm_batched(gb, c, half, mo)
       call la%sync()
       !$acc update self(mo)
-      !$acc exit data delete(c, ao, half, mo)
-      call pairs%release()
-      deallocate (ao, half)
-   end subroutine orbital_moments
+      !$acc exit data delete(c, half, mo)
+      deallocate (half)
+   end subroutine transform_moments
 
    subroutine finish_orbitals(scf, centre, moments, u, lmo)
       !! Order, signs and everything derived from U. `moments(:, :, 1:3)` are the rotated dipoles, the others canonical.
@@ -372,8 +391,9 @@ contains
       call pic_gemm(lmo%u, scaled, lmo%fock, transa="T")
    end subroutine finish_orbitals
 
-   function localize_refusal(b, scf, nocc, opts, ncore) result(msg)
-      !! Why this reference cannot be localised, or an empty string; `ncore` is the core count to use.
+   function trc_localize_refusal(b, scf, nocc, opts, ncore) result(msg)
+      !! Why this reference cannot be localised, or an empty string; `ncore` is the core count to use. Costs nothing: a
+      !! caller with other work to do first asks here.
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
       integer, intent(in) :: nocc
@@ -402,6 +422,6 @@ contains
       else if (.not. (opts%angle_tol > 0.0_dp)) then
          msg = "angle_tol must be positive"
       end if
-   end function localize_refusal
+   end function trc_localize_refusal
 
 end module trc_localize
