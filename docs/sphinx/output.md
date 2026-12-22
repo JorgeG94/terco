@@ -312,7 +312,8 @@ coefficients have terco's component order and normalisation and belong to the ba
 
 An `--efp` run has no SCF, so its file holds only the common keys and `"efp"` (energies in Hartree): `"fragments"`,
 `"potentials"` (the files), `"potential of fragment"` (for each fragment, which file, from 1), `"placement misfit"` (the
-worst rms distance of a fragment's atoms from its potential's, Bohr), `"electrostatic energy"`, `"polarization energy"`,
+worst rms distance of a fragment's atoms from its potential's, Bohr), `"mean placement misfit"`,
+`"placed by best fit"` (`--efp-fit`), `"electrostatic energy"`, `"polarization energy"`,
 `"exchange-repulsion energy"`, `"dispersion energy"` with its parts `"dispersion e6"`, `"dispersion e7"` and
 `"dispersion e8"`, `"charge-transfer energy"`, their sum `"interaction energy"`, `"charge penetration"` (whether the
 electrostatics include it), `"induction iterations"` and `"close pairs"`. A term that a potential lacks the data for has

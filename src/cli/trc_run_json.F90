@@ -142,6 +142,8 @@ contains
       call json%add(obj, names)
       call json%add(obj, "potential of fragment", type_of)
       call json%add(obj, "placement misfit", energy%worst_misfit)
+      call json%add(obj, "mean placement misfit", energy%mean_misfit)
+      call json%add(obj, "placed by best fit", r%cli%is_set("efp-fit"))
       call json%add(obj, "electrostatic energy", energy%electrostatics)
       if (energy%has_polarization) call json%add(obj, "polarization energy", energy%polarization)
       if (energy%has_repulsion) call json%add(obj, "exchange-repulsion energy", energy%exchange_repulsion)
