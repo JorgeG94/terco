@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["lmo_response_formamide"] -> gen_lmo_response
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 1bd52ee378748ca19766e448f5bea210ab6fcde7094f1acaf004aae92e3643a5
+# hash: c441cca118918feec976e96576a2bcc4a440a74cb84878736237e17ab0e57ceb
 # files: test/basis_sets/6-31gs.json test/formamide.xyz
 # numbers: metalquicha's MAKEFP potential, not pyscf's
 NLMO 9
