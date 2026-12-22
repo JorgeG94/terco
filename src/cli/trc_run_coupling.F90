@@ -24,8 +24,17 @@ contains
       else if (r%cc) then
          why = "RI-CCSD couplings are not implemented"
       end if
-      if (len(why) > 0) call run_die(r, "--spin-spin-coupling: "//why, RUN_CODE_UNSUPPORTED)
+      if (len(why) > 0) call die_coupling(r, why)
    end subroutine run_coupling_parse
+
+   subroutine die_coupling(r, why)
+      !! End the run with the reason `run_coupling_parse` refuses it for. In a routine of its own because nvfortran 26.9
+      !! passed a wrong length for a message joined in that routine's call to `run_die`, and printed "terco: -"
+      !! (trc_run_cc's `die_options_alone` has the same defect).
+      type(run_t), intent(in) :: r
+      character(len=*), intent(in) :: why
+      call run_die(r, "--spin-spin-coupling: "//why, RUN_CODE_UNSUPPORTED)
+   end subroutine die_coupling
 
    module subroutine run_coupling_check(r)
       !! The library's own refusals, before the SCF.
