@@ -22,6 +22,7 @@ module trc_run
                        trc_scf_events, TRC_SCF_NEVENTS, trc_diagnostics, TRC_NDIAGNOSTICS, TRC_ERR_BADARG, &
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
    use trc_app, only: app_f_string
+   use trc_efp_energy, only: trc_efp_energy_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
                             RUN_CODE_INVALID_STATE, RUN_CODE_SCF_NOT_CONVERGED, RUN_CODE_LIBRARY_ERROR
    use trc_thermo, only: trc_thermo_result_t
@@ -41,6 +42,7 @@ module trc_run
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
    public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, run_makefp_write
+   public :: run_efp
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
@@ -641,6 +643,24 @@ module trc_run
          type(json_value), pointer, intent(in) :: root
          type(run_t), intent(in) :: r
       end subroutine run_makefp_json
+
+      module subroutine run_efp(r, xyz)
+         !! --efp: the interaction energy of the geometry's fragments, its report and its --json file, without an SCF
+         !! (trc_run_efp_energy.F90). The process ends there.
+         implicit none
+         type(run_t), intent(inout) :: r
+         real(dp), intent(in) :: xyz(:, :)
+            !! (3, atoms), Bohr
+      end subroutine run_efp
+
+      module subroutine run_write_efp_json(r, energy, potentials, type_of)
+         !! The whole --json file of an --efp run (trc_run_json.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+         type(trc_efp_energy_t), intent(in) :: energy
+         character(len=*), intent(in) :: potentials(:)
+         integer, intent(in) :: type_of(:)
+      end subroutine run_write_efp_json
 
       module function method(r) result(m)
          implicit none

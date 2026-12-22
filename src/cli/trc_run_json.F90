@@ -115,6 +115,60 @@ contains
       call json%destroy(root)
    end subroutine run_write_json
 
+   module subroutine run_write_efp_json(r, energy, potentials, type_of)
+      type(run_t), intent(in) :: r
+      type(trc_efp_energy_t), intent(in) :: energy
+      character(len=*), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      type(json_core) :: json
+      type(json_value), pointer :: root, obj, names, timings
+      integer :: k
+
+      call json%initialize()
+      call json%create_object(root, "")
+      call json%add(root, "program", "terco")
+      call json%add(root, "schema_version", SCHEMA_VERSION)
+      call json%add(root, "version", VERSION)
+      call json%add(root, "status", "ok")
+      call run_input_echo(r%cli, json, root)
+      call json%add(root, "geometry", r%geom)
+      call json%add(root, "method", "EFP2")
+      call json%create_object(obj, "efp")
+      call json%add(obj, "fragments", size(type_of))
+      call json%create_array(names, "potentials")
+      do k = 1, size(potentials)
+         call json%add(names, "", trim(potentials(k)))
+      end do
+      call json%add(obj, names)
+      call json%add(obj, "potential of fragment", type_of)
+      call json%add(obj, "placement misfit", energy%worst_misfit)
+      call json%add(obj, "electrostatic energy", energy%electrostatics)
+      if (energy%has_polarization) call json%add(obj, "polarization energy", energy%polarization)
+      if (energy%has_repulsion) call json%add(obj, "exchange-repulsion energy", energy%exchange_repulsion)
+      if (energy%has_e6) then
+         call json%add(obj, "dispersion energy", energy%dispersion)
+         call json%add(obj, "dispersion e6", energy%dispersion_e6)
+         if (energy%has_e7) call json%add(obj, "dispersion e7", energy%dispersion_e7)
+         if (energy%has_e8) call json%add(obj, "dispersion e8", energy%dispersion_e8)
+      end if
+      if (energy%has_transfer) call json%add(obj, "charge-transfer energy", energy%charge_transfer)
+      call json%add(obj, "interaction energy", energy%total)
+      call json%add(obj, "charge penetration", energy%has_penetration)
+      call json%add(obj, "induction iterations", energy%induction_iterations)
+      call json%add(obj, "close pairs", energy%close_pairs)
+      call json%add(root, obj)
+      call add_build(json, root)
+      call json%create_object(timings, "timings")
+      call json%add(timings, "total_wall", r%wall%get_elapsed_time())
+      call json%add(root, timings)
+      call json%print(root, r%json)
+      if (json%failed()) then
+         call json%destroy(root)
+         call run_die(r, "cannot write "//r%json)
+      end if
+      call json%destroy(root)
+   end subroutine run_write_efp_json
+
    function run_status(r) result(status)
       !! "ok" for a run that did what it was asked, "not converged" for one whose SCF, RI-CCSD or optimisation did
       !! not converge (the exit status is 2, the numbers are the last iterate), and "error" for a (T) that failed

@@ -936,6 +936,14 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_makefp PRIVATE terco_makefp_reference)
   unset(_cli_makefp_probe)
 
+  # --efp through the CLI: the interaction energy of fragments against metalquicha's, from the command line, from a TOML
+  # file and from a potential --make-efp just wrote -- see check_cli_efp.F90's own header.
+  set(_cli_efp_probe ${TERCO_TEST_BINARY_DIR}/cli_efp_probe.json)
+  terco_add_check(check_cli_efp check_cli_efp.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_efp_probe})
+  target_link_libraries(check_cli_efp PRIVATE test-drive::test-drive)
+  unset(_cli_efp_probe)
+
   # trc_main's own CLI-string lowercasing (--func, --guess, ...) --
   # see check_cli_lowercase.F90's own header for the nvfortran miscompile
   # this guards against.

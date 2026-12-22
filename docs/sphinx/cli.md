@@ -129,6 +129,9 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
 | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12, as metalquicha; more change the exponents) |
 | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
+| `--efp` | the EFP2 interaction energy of rigid fragments, without an SCF: electrostatics with charge penetration, polarization, exchange repulsion, dispersion (E6, E7, E8) and charge transfer. Takes the potential files, separated by commas: `terco cluster.xyz --efp water.efp,ammonia.efp`. The geometry lists the fragments one after another, each with the atoms of one potential in its order; each must be that potential's own geometry, moved rigidly (to 1e-3 Bohr rms). A term that a potential lacks the data for is left out for all fragments, with a warning. Runs on one rank |
+| `--efp-damping` | damping of the induction field, the a of 1 - exp(-a r²)(1 + a r²) in 1/Bohr² (0, none; GAMESS uses 0.6 in clusters) |
+| `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free). Smaller blocks give the same energy |
 | `--tddft` | singlet excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |

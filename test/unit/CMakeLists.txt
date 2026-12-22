@@ -34,6 +34,9 @@ target_link_libraries(check_moments PRIVATE test-drive::test-drive)
 # Foster-Boys sweeps, orbital order, centroid shifts and memory rule on small model matrices (check_localize.F90's header).
 terco_add_check(check_localize check_localize.F90)
 target_link_libraries(check_localize PRIVATE test-drive::test-drive)
+# The EFP2 interaction energy of fragments, from potentials in test/efp/, against metalquicha's (check_efp_energy.F90's header).
+terco_add_check(check_efp_energy check_efp_energy.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_efp_energy PRIVATE test-drive::test-drive terco_test_basis)
 # trc_contract's reorderings and pairwise contractions against plain loops (see check_contract.F90's header).
 terco_add_check(check_contract check_contract.F90)
 target_link_libraries(check_contract PRIVATE test-drive::test-drive)

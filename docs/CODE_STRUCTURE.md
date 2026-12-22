@@ -20,7 +20,7 @@ A module may use modules in its own layer or any layer above it in this table
 | `grid` | `src/grid/` | DFT grids and partitions |
 | `eri` | `src/eri/` | Screening, shell-pair bins, integral drivers, Fock and gradient launchers |
 | `xc` | `src/xc/` | XC integration, functionals, VV10 |
-| `solvation` | `src/solvation/` | PCM |
+| `solvation` | `src/solvation/` | PCM; in `efp/`, the EFP2 interaction energy of effective fragments: the potential file, placement, multipoles and induction, integrals between fragments, pair terms |
 | `scf` | `src/scf/` | SCF driver, DIIS, DF-JK, SOSCF, restart; `guess/`, `gradient/`, `response/` (CPHF/CPKS), `analysis/`, `vibration/` |
 | `post_hf` | `src/post_hf/` | RI-MP2 energy and gradient (built on the SCF's results, Z-vector and gradient pieces) in `rimp2/`; closed-shell RI-CCSD and RI-CCSD(T) energies, and their gradients ((T) response; Lambda equations: intermediates, affine update, DIIS solver; densities; relaxation), in `ccsd/` |
 | `api` | `src/api/` | Fortran API and C ABI |

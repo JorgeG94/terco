@@ -4743,6 +4743,91 @@ def gen_makefp(molname, basname, reference):
     ref.write()
 
 
+def gen_efp_energy(name, potentials):
+    """check_efp_energy.F90 and check_cli_efp.F90: the EFP2 interaction energy of test/efp/<name>.xyz, one of `potentials`
+    (test/efp/*.efp) for each fragment. No pyscf: the terms are metalquicha's, from <name>.log in the directory
+    TERCO_MQC_EFP names, the output of a deck with method "efp2" on those files. POLARIZATION_DAMPED, which a deck cannot
+    ask for, is solved here: the induced dipoles as one dense system, the static field from finite differences of the
+    potential, and every field between two fragments times 1 - exp(-a r^2)(1 + a r^2), a = DAMPING."""
+    directory = os.environ.get("TERCO_MQC_EFP")
+    if not directory:
+        print("  TERCO_MQC_EFP is not set: no metalquicha energies to read, the committed reference stays")
+        return
+    log = (Path(directory) / (name + ".log")).read_text()
+    geometry = TEST / "efp" / (name + ".xyz")
+    atoms = np.array([[float(x) for x in line.split()[1:4]] for line in geometry.read_text().splitlines()[2:]])
+    damping = 0.1  # far stronger than GAMESS's 0.6, which changes these energies by 5e-8 at most
+
+    ref = RefWriter(f"efp_energy_{name}.ref")
+    ref.header(f"efp_energy {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
+    ref.comment("numbers: metalquicha's EFP2 terms, not pyscf's; the damped polarization is gen_efp_energy's own")
+    for key, label in (("ELECTROSTATICS", "electrostatics"), ("POLARIZATION", "polarization"),
+                       ("REPULSION", "exchange repulsion"), ("DISPERSION", "dispersion"),
+                       ("TRANSFER", "charge transfer"), ("TOTAL", "total")):
+        ref.real(key, re.search(rf"^ +{label} +(-?[0-9]*\.[0-9]+)", log, re.M).group(1))
+    ref.real("DAMPING", damping)
+    ref.real("POLARIZATION_DAMPED", _efp_polarization(potentials, atoms / 0.529177210903, damping))
+    ref.end()
+    ref.write()
+
+
+def _efp_polarization(potentials, atoms, damping):
+    """-1/2 sum mu . F of fragments superposed on `atoms` (Bohr), by one dense solve"""
+    points, sites, first = [], [], 0
+    for f, name in enumerate(potentials):
+        lines = (TEST / "efp" / (name + ".efp")).read_text().splitlines()
+        def rows(title):
+            text = "\n".join(_efp_section(lines, title)).replace(">\n", " ")
+            return np.array([[float(x) for x in record.split()[1:]] for record in text.splitlines()])
+        where = rows("COORDINATES (BOHR)")
+        n = int(np.count_nonzero(where[:, 4]))
+        own, placed = where[:n, :3], atoms[first:first + n]
+        first += n
+        u, _, vt = np.linalg.svd((own - own.mean(0)).T @ (placed - placed.mean(0)))
+        turn = (u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt).T
+        def move(x):
+            return turn @ (x - own.mean(0)) + placed.mean(0)
+        monopoles, dipoles, second = rows("MONOPOLES"), rows("DIPOLES"), rows("QUADRUPOLES")
+        for k in range(len(where)):
+            xx, yy, zz, xy, xz, yz = second[k]
+            tensor = turn @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ turn.T
+            points.append((f, move(where[k, :3]), monopoles[k].sum(), turn @ dipoles[k], tensor))
+        text = "\n".join(_efp_section(lines, "POLARIZABLE POINTS")).replace(">\n", " ").splitlines()
+        for centre, alpha in zip(text[::2], text[1::2]):
+            xx, yy, zz, xy, xz, yz, yx, zx, zy = [float(x) for x in alpha.split()]
+            tensor = turn @ np.array([[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]]) @ turn.T
+            sites.append((f, move(np.array([float(x) for x in centre.split()[1:4]])), tensor))
+
+    def damp(r):
+        return 1.0 - np.exp(-damping * r @ r) * (1.0 + damping * r @ r)
+
+    def potential(r, q, d, m):
+        n = np.linalg.norm(r)
+        return q / n + d @ r / n**3 + 0.5 * (3.0 * r @ m @ r - n * n * np.trace(m)) / n**5
+
+    def field(r, *moments):
+        def slope(h):
+            return np.array([(potential(r - h * e, *moments) - potential(r + h * e, *moments)) / (2.0 * h)
+                             for e in np.eye(3)])
+        return (4.0 * slope(5.0e-4) - slope(1.0e-3)) / 3.0
+
+    n = len(sites)
+    static = np.zeros((n, 3))
+    matrix = np.eye(3 * n)
+    for i, (fi, xi, alpha) in enumerate(sites):
+        for fk, xk, *moments in points:
+            if fk != fi:
+                static[i] += damp(xi - xk) * field(xi - xk, *moments)
+        for j, (fj, xj, _) in enumerate(sites):
+            if fj != fi:
+                r = xi - xj
+                d = np.linalg.norm(r)
+                matrix[3 * i:3 * i + 3, 3 * j:3 * j + 3] -= damp(r) * alpha @ (
+                    3.0 * np.outer(r, r) / d**5 - np.eye(3) / d**3)
+    dipoles = np.linalg.solve(matrix, np.concatenate([alpha @ f for (_, _, alpha), f in zip(sites, static)]))
+    return -0.5 * dipoles @ static.reshape(-1)
+
+
 def gen_tddft_df(molname, space, funcname):
     """check_tddft_df.F90: TDA and RPA singlets over a density-fitted reference. pyscf runs
     mf.density_fit(auxbasis=def2-universal-jkfit) on terco's own grid (a functional), tightly converged,
@@ -9592,6 +9677,8 @@ CASES = {
     "makefp_water_df": lambda: gen_makefp("water_rot", "cc-pvdz", "df"),
     "makefp_water_f_exact": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "exact"),
     "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
+    "efp_energy_dimer": lambda: gen_efp_energy("water_dimer", ["water"] * 2),
+    "efp_energy_mixed": lambda: gen_efp_energy("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"]),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),

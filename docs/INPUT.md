@@ -323,6 +323,17 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
 | `memory` | float | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
 
+### `[efp]`
+
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry` and the `[output]`
+table can be given beside it.
+
+| Key | Type | Flag | Meaning |
+|---|---|---|---|
+| `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
+| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none) |
+| `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
+
 ### `[driver]`
 
 | Key | Type | Flag | Meaning |

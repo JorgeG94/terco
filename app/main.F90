@@ -64,7 +64,7 @@ program trc_main
                        run_cc_parse, run_cc_configure, run_cc_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
                        run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, &
-                       run_makefp_write, &
+                       run_makefp_write, run_efp, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
    use trc_dlfind_bridge, only: trc_dlfind_available, trc_opt_options_t, trc_opt_result_t, trc_dlfind_optimize, &
                                 TRC_OPT_COORDS_CARTESIAN, TRC_OPT_COORDS_HDLC, TRC_OPT_COORDS_HDLC_TC, &
@@ -336,6 +336,12 @@ program trc_main
    call r%cli%add_option("make-efp-screen-sweeps", "most sweeps of a screening fit of --make-efp (12); more change the "// &
                          "exponents")
    call r%cli%add_option("make-efp-memory", "device memory the response of --make-efp may use, GiB (default: what is free)")
+   call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
+                         "separated by commas. The geometry has the fragments one after another, each with the atoms of "// &
+                         "one potential in its order and its rigid geometry")
+   call r%cli%add_option("efp-damping", "damping of --efp's induction field, 1/Bohr^2: the a of "// &
+                         "1 - exp(-a r^2)(1 + a r^2), at most 2 (0, none; GAMESS uses 0.6 in clusters)")
+   call r%cli%add_option("efp-memory", "device memory for one block of --efp's orbital matrices, GiB (default: what is free)")
    call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
                        "derivative of terco's own energy, whose grid moves with the nuclei")
    call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
@@ -564,6 +570,7 @@ program trc_main
    ! ---- inputs ----------------------------------------------------------
    call app_read_xyz(r%geom, r%natm, r%z, xyz, r%title, r%err)
    if (r%err%has_error()) call run_die(r, r%err%get_message())
+   if (r%cli%is_set("efp") .or. r%cli%is_set("efp-damping") .or. r%cli%is_set("efp-memory")) call run_efp(r, xyz)
 
    call r%cli%get("basis", r%basis_arg, r%err)
    call app_resolve_basis(r%basis_arg, r%basis_path, r%err)
