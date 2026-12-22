@@ -7548,6 +7548,134 @@ def gen_opt_ts(case, atoms_ang, mass_z, charge=0, mult=1, gtol=1.0e-8, maxiter=6
           f"n_imaginary={n_imaginary} lowest_freq={freq_cm1.min():.4f} cm-1")
 
 
+def _field_response(mf):
+    """Dipole (e bohr) and static polarizability (bohr^3) of a converged RHF/RKS: alpha from the
+    dense orbital Hessian solved exactly. pyscf's own Krylov solve stops near a residual of 1e-6,
+    which a finite difference with h = 0.005 would turn into 1e-4."""
+    mol = mf.mol
+    with mol.with_common_orig((0.0, 0.0, 0.0)):
+        rints = mol.intor_symmetric("int1e_r", comp=3)
+    dm = mf.make_rdm1()
+    mu = -np.einsum("xij,ji->x", rints, dm) + mol.atom_charges() @ mol.atom_coords()
+    occ = mf.mo_occ > 0
+    co, cv = mf.mo_coeff[:, occ], mf.mo_coeff[:, ~occ]
+    no, nv = co.shape[1], cv.shape[1]
+    vresp = mf.gen_response(mf.mo_coeff, mf.mo_occ, hermi=1)
+    unit = np.eye(nv * no).reshape(nv * no, nv, no)
+    dms = 2.0 * np.einsum("ua,kai,vi->kuv", cv, unit, co, optimize=True)
+    veff = vresp(dms + dms.transpose(0, 2, 1))
+    amat = np.einsum("ua,kuv,vi->aik", cv, veff, co, optimize=True).reshape(nv * no, nv * no)
+    amat[np.diag_indices(nv * no)] += (mf.mo_energy[~occ][:, None] - mf.mo_energy[occ][None, :]).ravel()
+    rvo = np.einsum("ua,xuv,vi->xai", cv, rints, co, optimize=True).reshape(3, -1)
+    u = -np.linalg.solve(amat, rvo.T).T
+    return mu, -4.0 * rvo @ u.T
+
+
+def _field_derivatives_fd(xyzname, basname, funcname, cart, h=0.005):
+    """The converged mean field at the molecule's geometry with its polarizability, and
+    d(dipole)/dR (3, 3 natm) and d(polarizability)/dR (6, 3 natm; xx, yy, zz, xy, xz, yz) as
+    Richardson-extrapolated central differences (steps h and 2 h, bohr) of pyscf's dipole and exactly
+    solved polarizability, every geometry converged on its own. For a functional the grid (level 3,
+    pyscf's defaults, which terco's own grid follows) is rebuilt at every geometry, so the
+    differences hold the grid response. Last, how far the extrapolation moved the h values."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    atoms = _xyz_atoms(xyzname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+    symbols = [s for s, _ in atoms]
+    coords0 = gto.M(atom=atoms, basis=bas, unit='Angstrom', verbose=0).atom_coords()
+    state = {"dm": None}
+
+    def at(coords):
+        mol = gto.M(atom=list(zip(symbols, coords)), basis=bas, cart=cart, unit='Bohr', verbose=0)
+
+        def make_mf():
+            if funcname == "hf":
+                m = scf.RHF(mol)
+            else:
+                m = dft.RKS(mol)
+                m.xc = PYSCF[funcname]
+                m.grids.level = 3
+            # The extra cycle after convergence may end up to three times above conv_tol_grad,
+            # which converge_tight then refuses.
+            m.conv_check = False
+            return m
+
+        mf, _ = converge_tight(make_mf, state["dm"], f"field derivatives {xyzname}/{basname}/{funcname}",
+                               conv_tol=1.0e-13, conv_tol_grad=1.0e-9)
+        state["dm"] = mf.make_rdm1()
+        return mf, *_field_response(mf)
+
+    mf0, _, alpha0 = at(coords0)
+    packed = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+    ndof = 3 * len(atoms)
+    dmu, dalpha, raw = np.zeros((3, ndof)), np.zeros((6, ndof)), 0.0
+    for j in range(ndof):
+        d = {}
+        for step in (h, 2.0 * h):
+            shift = np.zeros(ndof)
+            shift[j] = step
+            _, mup, ap = at(coords0 + shift.reshape(-1, 3))
+            _, mum, am = at(coords0 - shift.reshape(-1, 3))
+            d[step] = np.concatenate([(mup - mum), [(ap - am)[kl] for kl in packed]]) / (2.0 * step)
+        best = (4.0 * d[h] - d[2.0 * h]) / 3.0
+        raw = max(raw, float(np.abs(best - d[h]).max()))
+        dmu[:, j], dalpha[:, j] = best[:3], best[3:]
+    return mf0, alpha0, dmu, dalpha, raw
+
+
+def gen_field_derivatives(xyzname, basname, funcname, cart):
+    """check_field_derivatives.F90: d(dipole)/dR and d(polarizability)/dR of a closed-shell molecule."""
+    mf, alpha0, dmu, dalpha, raw = _field_derivatives_fd(xyzname, basname, funcname, cart)
+    label = f"field derivatives {xyzname}/{basname}/{funcname}"
+    w = RefWriter(f"field_deriv_{xyzname}_{basname}_{funcname}.ref")
+    w.header(label, [TEST / "basis_sets" / (basname + ".json"), TEST / (xyzname + ".xyz")])
+    w.comment(f"Richardson, h = 0.005 and 0.01 bohr; the extrapolation moved the h = 0.005 values by at most {raw:.1e}")
+    w.int_("NAT", mf.mol.natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("ALPHA", alpha0)
+    w.matrix("DMU", dmu)
+    w.matrix("DALPHA", dalpha)
+    w.end()
+    w.write()
+    print(f"  {label}: E {mf.e_tot:.12f}  max|dmu| {np.abs(dmu).max():.4f}  max|dalpha| {np.abs(dalpha).max():.4f}  "
+          f"sum rules {np.abs(dmu.reshape(3, -1, 3).sum(1)).max():.1e} "
+          f"{np.abs(dalpha.reshape(6, -1, 3).sum(1)).max():.1e}  Richardson moved {raw:.1e}")
+
+
+def gen_ir_raman(xyzname, basname):
+    """check_cli_ir_raman.F90: RHF frequencies, IR intensities (km/mol), Raman activities (A^4/amu)
+    and depolarisation ratios: the modes of pyscf's analytic Hessian (terco's isotope masses), the
+    derivatives of _field_derivatives_fd."""
+    mf, alpha0, dmu, dalpha, raw = _field_derivatives_fd(xyzname, basname, "hf", False)
+    mol = mf.mol
+    mass = np.array([_TRC_ATOMIC_MASS[int(z)] for z in mol.atom_charges()], dtype=np.float64)
+    va = harmonic_analysis(mol, mf.Hessian().kernel(), mass=mass, imaginary_freq=False)
+    # norm_mode is L / sqrt(m), so its projection is d/dQ with Q in sqrt(amu) bohr.
+    modes = np.asarray(va['norm_mode'].real, dtype=np.float64).reshape(-1, 3 * mol.natm)
+    norm = np.sqrt((modes.reshape(-1, mol.natm, 3)**2 * mass[None, :, None]).sum((1, 2)))
+    modes = modes / norm[:, None]
+    bohr, hartree = 0.529177210903e-10, 4.3597447222071e-18
+    km_mol = np.pi * 6.02214076e23 / (3 * 299792458.0**2) * hartree * bohr / 1.66053906660e-27 * 1e-3
+    ir = km_mol * ((modes @ dmu.T)**2).sum(1)
+    xx, yy, zz, xy, xz, yz = (modes @ dalpha.T).T
+    a2 = ((xx + yy + zz) / 3)**2
+    g2 = ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2) / 2 + 3 * (xy**2 + xz**2 + yz**2)
+    label = f"ir_raman {xyzname}/{basname}"
+    w = RefWriter(f"ir_raman_{xyzname}_{basname}.ref")
+    w.header(label, [TEST / "basis_sets" / (basname + ".json"), TEST / (xyzname + ".xyz")])
+    w.comment(f"Richardson moved the derivatives by at most {raw:.1e}")
+    w.int_("N_MODES", len(ir))
+    w.vector("FREQ_CM1", np.asarray(va['freq_wavenumber'].real))
+    w.vector("IR_KM_MOL", ir)
+    w.vector("RAMAN_A4_AMU", (45 * a2 + 7 * g2) * 0.529177210903**4)
+    w.vector("DEPOLARIZATION", 3 * g2 / (45 * a2 + 4 * g2))
+    w.matrix("ALPHA", alpha0)
+    w.end()
+    w.write()
+    print(f"  {label}: IR {ir}  Raman {(45 * a2 + 7 * g2) * 0.529177210903**4}")
+
+
 def gen_vib_thermo(case, atoms_ang, mass_z, sigma, mult=1, temperature=298.15, pressure=101325.0):
     """RHF/STO-3G: pyscf's own analytic Hessian, harmonic_analysis (with
     exclude_trans/exclude_rot, imaginary_freq=False so an unstable mode
@@ -9109,6 +9237,12 @@ CASES = {
          ("C", (-0.048836927914860, 0.000171974332794, 0.002721376658496)),
          ("N", (-0.011216583188155, 0.002265299995869, 1.197236031527656))],
         [1, 6, 7]),
+    "field_deriv_h2o2_hf": lambda: gen_field_derivatives("h2o2", "cc-pvdz", "hf", cart=False),
+    "field_deriv_water_svwn": lambda: gen_field_derivatives("water", "6-31gs", "svwn", cart=True),
+    "field_deriv_h2o2_pbe": lambda: gen_field_derivatives("h2o2", "6-31g", "pbe", cart=True),
+    "field_deriv_water_b3lyp": lambda: gen_field_derivatives("water", "cc-pvdz", "b3lyp", cart=False),
+    "ir_raman_water": lambda: gen_ir_raman("water_mqc", "sto-3g"),
+    "ir_raman_ethylene": lambda: gen_ir_raman("c2h4_d2h", "sto-3g"),
     "vib_thermo_water": lambda: gen_vib_thermo(
         "water",
         [("O", (0.00000000000000, 0.00000000009155, 0.10077199490609)),

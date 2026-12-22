@@ -8,4 +8,5 @@ target_sources(
           trc_tddft_grad.F90          # TDA/CIS excited-state nuclear gradients for several roots: Z-vector, one gradient_pairs sweep, XC response
           trc_tddft_rpa_grad.F90      # the same for the full RPA (TDHF / Casida TDDFT): X + Y and X - Y in the Z-vector and the derivative pairs
           trc_tddft_run.F90           # the entry the C ABI and CLI call: energies and one root's gradient from a converged SCF, grid response on by default
+          trc_field_derivatives.F90   # d(dipole)/dR and d(polarizability)/dR from field responses only: IR and Raman
 )

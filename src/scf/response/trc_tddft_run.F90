@@ -34,7 +34,7 @@ module trc_tddft_run
    !! is never built. The pair list then serves only the transition dipoles.
    !!
    !! Spherical bases: integral, XC and multipole kernels stay Cartesian (trc_sph.F90), so
-   !! the spherical orbitals are folded once per call in `run_state_build`, C_cart = T C_sph,
+   !! the spherical orbitals are folded once per call in `tddft_run_state_build`, C_cart = T C_sph,
    !! and the density to T D T^T. The solver and gradient then run unchanged in Cartesian
    !! space with nmo = nao_sph, and every AO quantity is the exact Cartesian image of the
    !! spherical one. The fold is one host/device round trip per call, not per iteration.
@@ -64,6 +64,8 @@ module trc_tddft_run
    public :: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
    public :: trc_tddft_run_solve, trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, trc_tddft_run_gap_note
    public :: trc_tddft_run_pair_label
+   ! The reference's pair list, engine, grid and Cartesian orbitals, shared with trc_field_derivatives.
+   public :: run_state_t, tddft_run_state_build, tddft_run_state_release
 
    real(dp), parameter :: SCREEN_NEAR_DEGENERATE = 1.0e-6_dp
    !! Roots closer than this (hartree) have no unique gradient.
@@ -297,7 +299,7 @@ contains
       !$acc exit data delete(csph, dsph, ccart, dcart)
    end subroutine run_cartesian_orbitals
 
-   subroutine run_state_build(b, scf, nocc, sopts, grid_response, state, err, cache)
+   subroutine tddft_run_state_build(b, scf, nocc, sopts, grid_response, state, err, cache)
       !! The pair list, the engine, the grid and the reference of `scf`.
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
@@ -366,9 +368,9 @@ contains
          state%own_grid = .true.
       end if
       call state%ref%set(nocc, ccart, scf%eps(1:size(ccart, 2), 1), dcart, state%func)
-   end subroutine run_state_build
+   end subroutine tddft_run_state_build
 
-   subroutine run_state_release(state)
+   subroutine tddft_run_state_release(state)
       type(run_state_t), intent(inout) :: state
       if (.not. state%built) return
       if (state%own_grid) call state%xg%release()
@@ -376,7 +378,7 @@ contains
       call state%pl%release()
       state%built = .false.
       state%eri_built = .false.
-   end subroutine run_state_release
+   end subroutine tddft_run_state_release
 
    subroutine solve_on_state(b, la, state, topts, td, cache, dfjk)
       !! The solver on the state's grid, or the cache's; over `dfjk`'s fit when it is given.
@@ -559,9 +561,9 @@ contains
          call res%err%set(ERROR_VALIDATION, trim(reason))
          return
       end if
-      call run_state_build(b, scf, req%nocc, req%sopts, .false., state, res%err, cache)
+      call tddft_run_state_build(b, scf, req%nocc, req%sopts, .false., state, res%err, cache)
       if (res%err%has_error()) then
-         call run_state_release(state)
+         call tddft_run_state_release(state)
          return
       end if
       topts%nroots = req%opts%nroots
@@ -573,7 +575,7 @@ contains
       topts%density_screen = req%opts%density_screen
       topts%verbose = req%opts%verbose
       call solve_on_state(b, la, state, topts, res%td, cache, dfjk)
-      call run_state_release(state)
+      call tddft_run_state_release(state)
       if (.not. res%td%converged) then
          res%err = res%td%err
          return
@@ -645,9 +647,9 @@ contains
          return
       end if
       call warn_degenerate(res%omega, opts%target_root)
-      call run_state_build(b, scf, nocc, sopts, opts%grid_response, state, res%err, cache)
+      call tddft_run_state_build(b, scf, nocc, sopts, opts%grid_response, state, res%err, cache)
       if (res%err%has_error()) then
-         call run_state_release(state)
+         call tddft_run_state_release(state)
          return
       end if
       call single_root(res%td, opts%target_root, one)
@@ -658,7 +660,7 @@ contains
       gopts%grid_response = opts%grid_response .and. state%dft
       if (gopts%grid_response) gopts%partition = state%grid%partition
       call gradient_on_state(b, la, state, opts%tda, one, gopts, cache)
-      call run_state_release(state)
+      call tddft_run_state_release(state)
       if (gopts%err%has_error()) then
          res%err = gopts%err
          return
