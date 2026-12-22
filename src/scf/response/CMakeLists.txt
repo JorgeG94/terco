@@ -12,4 +12,5 @@ target_sources(
           trc_triplet_response.F90    # the static response to a triplet perturbation: trc_cphf's CG over exchange plus the spin-difference kernel
           trc_nmr_isotopes.F90        # the observed isotopes' g factors and the units of a spin-spin coupling
           trc_spin_coupling.F90       # Fermi-contact spin-spin couplings: orbitals at the nuclei, one triplet response per nucleus
+          trc_field_derivatives.F90   # d(dipole)/dR and d(polarizability)/dR from field responses only: IR and Raman
 )

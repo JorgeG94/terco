@@ -96,7 +96,9 @@ class RestaleTests(unittest.TestCase):
                           "tddft_open_ch2_triplet_ccpvdz_bhhlyp", "tddft_open_ch2_triplet_daugccpvdz_b3lyp",
                           "spin_coupling_water_cart_hf", "spin_coupling_water_cart_svwn",
                           "spin_coupling_water_cart_pbe", "spin_coupling_formaldehyde_sph_hf",
-                          "spin_coupling_formaldehyde_sph_b3lyp"})
+                          "spin_coupling_formaldehyde_sph_b3lyp",
+                          "field_deriv_h2o2_hf", "field_deriv_water_svwn", "field_deriv_h2o2_pbe",
+                          "field_deriv_water_b3lyp", "ir_raman_water", "ir_raman_ethylene"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',

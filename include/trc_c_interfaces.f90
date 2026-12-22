@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 43
+   integer(c_int), parameter :: TRC_ABI_MINOR = 44
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1379,6 +1379,60 @@ module trc_c_interfaces
          integer(c_int), intent(out) :: mass(*)
          real(c_double), intent(out) :: g_factor(*)
       end function trc_spin_coupling_isotopes
+
+      integer(c_int) function trc_check_field_derivatives(handle, raman) bind(c) result(res)
+         !! Whether trc_run_field_derivatives will be refused for this context's current settings,
+         !! answered before any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the reason in trc_message --
+         !! an unrestricted reference, --df, PCM, an ECP, a meta-GGA, range-separated, VV10 or
+         !! double-hybrid functional, functions above the dipole or gradient integrals' ceiling, several
+         !! ranks. TRC_ERR_STATE before the molecule and basis are set. (ABI 1.44.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: raman
+      end function trc_check_field_derivatives
+
+      integer(c_int) function trc_run_field_derivatives(handle, raman) bind(c) result(res)
+         !! The nuclear derivatives of the dipole moment and, with `raman` non-zero, of the static
+         !! polarizability, analytic, at the converged closed-shell SCF: HF, LDA, GGA and global
+         !! hybrids, Cartesian or spherical basis (trc_field_derivatives.F90 has the method). For a
+         !! functional the grid moves with the nuclei. trc_dipole_derivatives and
+         !! trc_polarizability_derivatives read them; trc_polarizability then has the polarizability
+         !! too. Projected on the normal modes they are the IR intensities and Raman activities.
+         !!
+         !! The error is first order in the SCF density's: converge it tightly (trc_run_hessian leaves
+         !! the reference at 1e-9, so call this after it). A later SCF or change of setting drops the
+         !! result.
+         !!
+         !! TRC_ERR_STATE without a converged SCF; TRC_ERR_UNSUPPORTED for what
+         !! trc_check_field_derivatives lists, a non-aufbau reference, functions dropped for linear
+         !! dependence, or an RI-MP2, RI-CCSD or TDDFT result held; TRC_ERR_NOCONV when a response solve
+         !! fails. (ABI 1.44.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: raman
+      end function trc_run_field_derivatives
+
+      integer(c_int) function trc_dipole_derivatives(handle, dmu) bind(c) result(res)
+         !! d mu_k / d x_j from trc_run_field_derivatives, atomic units (e): 9 natm doubles, the dipole
+         !! component k running fastest, then x, y, z of atom 1, of atom 2, ... TRC_ERR_STATE without a
+         !! result. (ABI 1.44.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: dmu(*)
+      end function trc_dipole_derivatives
+
+      integer(c_int) function trc_polarizability_derivatives(handle, dalpha) bind(c) result(res)
+         !! d alpha / d x_j from trc_run_field_derivatives with `raman` set, bohr^2: 18 natm doubles, the
+         !! components xx, yy, zz, xy, xz, yz running fastest, then x, y, z of atom 1, of atom 2, ...
+         !! TRC_ERR_STATE without a Raman result. (ABI 1.44.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), intent(out) :: dalpha(*)
+      end function trc_polarizability_derivatives
 
       integer(c_int) function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) bind(c) result(res)
          !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),

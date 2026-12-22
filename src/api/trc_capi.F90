@@ -115,6 +115,8 @@ module trc_capi
                             TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_FLIP
    use trc_spin_coupling, only: trc_spin_coupling_options_t, trc_spin_coupling_result_t, trc_spin_coupling_run, &
                                 trc_spin_coupling_refusal
+   use trc_field_derivatives, only: trc_field_deriv_options_t, trc_field_deriv_result_t, trc_field_derivatives_run, &
+                                    trc_field_derivatives_refusal
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_constants, only: BOHR_TO_ANGSTROM, HARTREE_TO_EV, HARTREE_TO_KCALMOL, AMU_TO_ME, KB_SI, NA_SI
@@ -192,6 +194,7 @@ module trc_capi
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
    public :: trc_check_spin_coupling, trc_run_spin_coupling, trc_spin_coupling_matrices, trc_spin_coupling_isotopes
+   public :: trc_check_field_derivatives, trc_run_field_derivatives, trc_dipole_derivatives, trc_polarizability_derivatives
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -254,9 +257,12 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 43
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 44
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.44: trc_run_field_derivatives, trc_check_field_derivatives, trc_dipole_derivatives and
+   !!       trc_polarizability_derivatives: d(dipole)/dR and d(polarizability)/dR for IR intensities
+   !!       and Raman activities.
    !! 1.43: excitation energies of an unrestricted reference (trc_run_tddft refused it before) and the collinear
    !!       spin-flip TDA (trc_set_tddft with `singlet` -2, which meant 1 before); new trc_tddft_spin_squares and
    !!       trc_tddft_character_spins; trc_tddft_spins returns -1 and -2 for these roots.
@@ -462,6 +468,10 @@ module trc_capi
       ! trc_run_spin_coupling's own result. Cleared with polar_ok.
       type(trc_spin_coupling_result_t) :: coupling
       logical :: coupling_ok = .false.
+      ! trc_run_field_derivatives' result, of the SCF it ran on; `fd_ok` is
+      ! cleared where polar_ok is, and by a new SCF.
+      type(trc_field_deriv_result_t) :: fd
+      logical :: fd_ok = .false.
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -1880,6 +1890,7 @@ contains
       cx%grad_ok = .false.
       cx%polar_ok = .false.
       cx%coupling_ok = .false.
+      cx%fd_ok = .false.
       cx%hess_ok = .false.
       cx%rimp2_timed = .false.
       call cx%kgrid%release()
@@ -3739,6 +3750,7 @@ contains
       cx%tddft_ok = .false.
       cx%rimp2_timed = .false.   ! trc_timing must not report the previous run's rimp2.*
       cx%grad_ok = .false.
+      cx%fd_ok = .false.
       cx%sym_active = .false.
       cx%sym_ran = .false.
       cx%opts%grid_rotation = [1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp, 0.0_dp, 0.0_dp, 0.0_dp, 1.0_dp]
@@ -5934,6 +5946,157 @@ contains
       status = TRC_OK
    end function trc_spin_coupling_isotopes
 
+   function field_context_refusal(cx, raman) result(refusal)
+      !! What the field derivatives refuse from the settings, the molecule and the basis alone.
+      type(context_box), intent(in) :: cx
+      logical, intent(in) :: raman
+      character(len=:), allocatable :: refusal
+      integer :: nelec, nalpha, nbeta, nspin
+      integer :: nocc(2)
+      refusal = trc_field_derivatives_refusal(cx%opts, raman, cx%bb%b)
+      if (len(refusal) > 0) return
+      nelec = nint(sum(cx%at_z)) - cx%charge
+      nalpha = (nelec + cx%multiplicity - 1)/2
+      nbeta = nelec - nalpha
+      call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
+      if (nspin /= 1 .or. cx%opts%frac_occ) then
+         refusal = "only a closed-shell restricted reference is implemented (UHF/UKS is refused)"
+      else if (cx%ecp%has_ecp) then
+         refusal = "effective core potentials are not implemented"
+      else if (cx%fcomm /= -1) then
+         refusal = "the response path is not rank-split; run it on a single rank"
+      else if (symmetry_wanted(cx) .and. .not. sym_lenient(cx)) then
+         refusal = "symmetry is not supported with the field response yet; use symmetry = off"
+      end if
+   end function field_context_refusal
+
+   function trc_check_field_derivatives(handle, raman) result(status) bind(c, name="trc_check_field_derivatives")
+      !! Whether trc_run_field_derivatives will be refused for this context's current settings,
+      !! answered before any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the reason in trc_message --
+      !! an unrestricted reference, --df, PCM, an ECP, a meta-GGA, range-separated, VV10 or
+      !! double-hybrid functional, functions above the dipole or gradient integrals' ceiling, several
+      !! ranks. TRC_ERR_STATE before the molecule and basis are set. (ABI 1.44.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: raman
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=:), allocatable :: refusal
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. (cx%have_mol .and. cx%have_basis)) then
+         cx%message = "trc_check_field_derivatives: set the molecule and the basis first"
+         return
+      end if
+      status = TRC_OK
+      refusal = field_context_refusal(cx, raman /= 0_c_int)
+      if (len(refusal) == 0) return
+      cx%message = refusal
+      status = TRC_ERR_UNSUPPORTED
+   end function trc_check_field_derivatives
+
+   function trc_run_field_derivatives(handle, raman) result(status) bind(c, name="trc_run_field_derivatives")
+      !! The nuclear derivatives of the dipole moment and, with `raman` non-zero, of the static
+      !! polarizability, analytic, at the converged closed-shell SCF: HF, LDA, GGA and global
+      !! hybrids, Cartesian or spherical basis (trc_field_derivatives.F90 has the method). For a
+      !! functional the grid moves with the nuclei. trc_dipole_derivatives and
+      !! trc_polarizability_derivatives read them; trc_polarizability then has the polarizability
+      !! too. Projected on the normal modes they are the IR intensities and Raman activities.
+      !!
+      !! The error is first order in the SCF density's: converge it tightly (trc_run_hessian leaves
+      !! the reference at 1e-9, so call this after it). A later SCF or change of setting drops the
+      !! result.
+      !!
+      !! TRC_ERR_STATE without a converged SCF; TRC_ERR_UNSUPPORTED for what
+      !! trc_check_field_derivatives lists, a non-aufbau reference, functions dropped for linear
+      !! dependence, or an RI-MP2, RI-CCSD or TDDFT result held; TRC_ERR_NOCONV when a response solve
+      !! fails. (ABI 1.44.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: raman
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=*), parameter :: WHO = "trc_run_field_derivatives"
+      character(len=:), allocatable :: refusal
+      type(trc_field_deriv_options_t) :: opts
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      if (symmetry_wanted(cx) .and. sym_lenient(cx)) call sym_to_c1(handle, cx, "the field response", .true.)
+      cx%fd_ok = .false.
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = WHO//": run a converged SCF first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = field_context_refusal(cx, raman /= 0_c_int)
+      if (len(refusal) == 0) then
+         if (.not. reference_is_aufbau(cx)) then
+            refusal = "the response needs an aufbau reference (this SCF holds a non-aufbau occupation)"
+         else if (cx%rimp2_ok .or. ccsd_energy_held(cx) .or. cx%tddft_ok) then
+            refusal = "only the SCF's own derivatives are implemented, and this context holds an RI-MP2, RI-CCSD "// &
+                      "or TDDFT result (run the SCF again to drop it)"
+         end if
+      end if
+      if (len(refusal) > 0) then
+         cx%message = WHO//": "//refusal
+         return
+      end if
+      opts%raman = raman /= 0_c_int
+      opts%verbose = cx%opts%verbose
+      ! The response builds its own engine, as trc_run_polarizability does: the SCF's would only sit beside it.
+      call cx%peri%release()
+      if (tddft_grid_reusable(cx)) then
+         call trc_field_derivatives_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%fd, cx%kgrid)
+      else
+         call trc_field_derivatives_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%fd)
+      end if
+      if (cx%fd%err%has_error()) then
+         cx%message = WHO//": "//cx%fd%err%get_message()
+         status = tddft_failure_status(cx%fd%err)
+         return
+      end if
+      cx%alpha = cx%fd%alpha
+      cx%polar_ok = .true.
+      cx%fd_ok = .true.
+      status = TRC_OK
+   end function trc_run_field_derivatives
+
+   function trc_dipole_derivatives(handle, dmu) result(status) bind(c, name="trc_dipole_derivatives")
+      !! d mu_k / d x_j from trc_run_field_derivatives, atomic units (e): 9 natm doubles, the dipole
+      !! component k running fastest, then x, y, z of atom 1, of atom 2, ... TRC_ERR_STATE without a
+      !! result. (ABI 1.44.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: dmu(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fd_ok) return
+      dmu(1:9*cx%natm) = real(reshape(cx%fd%dmu, [9*cx%natm]), c_double)
+      status = TRC_OK
+   end function trc_dipole_derivatives
+
+   function trc_polarizability_derivatives(handle, dalpha) result(status) bind(c, name="trc_polarizability_derivatives")
+      !! d alpha / d x_j from trc_run_field_derivatives with `raman` set, bohr^2: 18 natm doubles, the
+      !! components xx, yy, zz, xy, xz, yz running fastest, then x, y, z of atom 1, of atom 2, ...
+      !! TRC_ERR_STATE without a Raman result. (ABI 1.44.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: dalpha(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fd_ok .or. .not. cx%fd%has_raman) return
+      dalpha(1:18*cx%natm) = real(reshape(cx%fd%dalpha, [18*cx%natm]), c_double)
+      status = TRC_OK
+   end function trc_polarizability_derivatives
+
    function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) result(status) &
       bind(c, name="trc_set_tddft")
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -7678,6 +7841,7 @@ contains
       cx%grad_ok = .false.
       cx%polar_ok = .false.
       cx%coupling_ok = .false.
+      cx%fd_ok = .false.
       ! A loaded result has no grid of its own -- any grid `trc_run_scf`
       ! kept on this handle belongs to a DIFFERENT (possibly stale) run,
       ! so `trc_run_gradient` must rebuild (this function's own header,

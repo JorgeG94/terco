@@ -268,6 +268,20 @@ After a converged run `trc_run_hessian` and
 every rank calling `trc_run_rccsd` together) the ladder of every iteration and the (T)
 are shared and every rank returns the same status and energies; see {doc}`theory`.
 
+## Dipole and polarizability derivatives (C ABI)
+
+After a converged `trc_run_scf`, `trc_run_field_derivatives(handle, raman)` (ABI 1.44) computes the nuclear derivatives
+that infrared intensities and Raman activities are projected from: always the dipole's, and with `raman` nonzero the
+static polarizability's too. `trc_dipole_derivatives` then copies out d mu_k / d R (3 x 3 natm, k fastest) and
+`trc_polarizability_derivatives` d alpha_kl / d R (6 x 3 natm, kl = xx, yy, zz, xy, xz, yz), both in atomic units and
+against the coordinates 3 (atom - 1) + xyz. `trc_check_field_derivatives(handle, raman)` gives the refusal
+without running anything, so a caller can ask before the SCF.
+
+They need no Hessian, and the library does not do the projection behind the C ABI: contract them with the Cartesian
+displacements of any program's normal modes. From Fortran, `trc_field_derivatives` holds the derivatives and
+`trc_vib_intensities` the projection (`trc_vib_ir_intensities`, `trc_vib_raman_activities`), which takes modes as
+`trc_vib` returns them.
+
 ## Point-group symmetry (C ABI)
 
 Symmetry is off until a caller asks (ABI 1.23). Set the request before

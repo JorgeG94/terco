@@ -1059,6 +1059,12 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
 
+  # --ir and --raman: the JSON's vibrational_analysis against pyscf's modes and
+  # finite-difference derivatives, and against metalquicha's activities.
+  terco_add_check(check_cli_ir_raman check_cli_ir_raman.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_ir_raman_probe.json)
+  target_link_libraries(check_cli_ir_raman PRIVATE test-drive::test-drive)
+
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP
   # alone, not TERCO_ENABLE_DLFIND) -- it is exactly the path the default
@@ -2347,6 +2353,24 @@ endforeach()
 set_tests_properties(terco/check_tddft_grad_formamide_svwn terco/check_tddft_grad_formamide_pbe
                      terco/check_tddft_grad_formamide_b3lyp terco/check_tddft_grad_fd_pbe
                      PROPERTIES LABELS LONG)
+
+#
+# Nuclear derivatives of the dipole and of the static polarizability
+# (src/scf/response/trc_field_derivatives.F90; IR intensities and Raman activities)
+# against finite differences over pyscf's own, HF and all three functional rungs,
+# Cartesian and spherical bases, with the translational sum rules and the refusals.
+#
+foreach(_c h2o2:cc-pvdz:hf water:6-31gs:svwn h2o2:6-31g:pbe water:cc-pvdz:b3lyp)
+  string(REPLACE ":" ";" _cl ${_c})
+  list(GET _cl 0 _mol)
+  list(GET _cl 1 _bas)
+  list(GET _cl 2 _f)
+  terco_add_check(check_field_derivatives_${_f} check_field_derivatives.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS ${_mol}.xyz basis_sets/${_bas}.json field_deriv_${_mol}_${_bas}_${_f}.ref ${_f})
+  target_link_libraries(check_field_derivatives_${_f} PRIVATE test-drive::test-drive)
+  set_target_properties(check_field_derivatives_${_f} PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${TERCO_TEST_BINARY_DIR}/mod_check_field_derivatives_${_f})
+endforeach()
 
 #
 # Full-RPA (TDHF / Casida TDDFT) excited-state nuclear gradients

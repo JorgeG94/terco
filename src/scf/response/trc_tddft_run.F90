@@ -75,7 +75,7 @@ module trc_tddft_run
    public :: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
    public :: trc_tddft_run_solve, trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, trc_tddft_run_gap_note
    public :: trc_tddft_run_pair_label
-   ! What trc_spin_coupling starts from too: the pair list, the engine, the grid and the folded reference of an SCF.
+   ! What trc_spin_coupling and trc_field_derivatives start from too: the pair list, the engine, the grid and the folded reference of an SCF.
    public :: tddft_run_state_t, tddft_run_state_build, tddft_run_state_release
    public :: TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_UNRESTRICTED, TDDFT_SPIN_FLIP
 

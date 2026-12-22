@@ -275,6 +275,7 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `polarizability` | the static polarizability (CPHF/CPKS) |
 | `spin_spin_coupling` | the Fermi-contact spin-spin couplings |
 | `hessian` | the Hessian and the vibrational analysis |
+| `ir-raman` | the IR intensities and Raman activities |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
 | `output` | writing the summary and the other output files |
@@ -305,6 +306,12 @@ adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (ato
 one computed), `"atoms"` (each with its `"atom"` index, `"element"`, `"isotope"` and
 `"g_factor"`; an empty isotope beyond Cl), and the symmetric matrices `"j_hz"` (Hz, for
 those isotopes) and `"reduced_1e19_T2_per_J"`, a row per atom.
+
+`--ir` and `--raman` add `"vibrational_analysis"`, with the key names and units metalquicha writes, so its spectrum
+scripts read either program's file: `"n_modes"`, `"frequencies_cm1"` (negative for an imaginary mode) and
+`"ir_intensities_km_mol"`, and with `--raman` also `"raman_activities_A4_amu"`, `"raman_depolarization_ratios"` (0 for
+a mode with no activity) and the `"polarizability_bohr3"` tensor. Every array has one entry per mode, in the order of
+`"frequencies"`.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

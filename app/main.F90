@@ -26,6 +26,8 @@ program trc_main
                        trc_energy_parts, trc_converged, trc_iterations, trc_rimp2_energy, &
                        trc_set_pcm, trc_pcm_energy, trc_save_scf, trc_load_scf, &
                        trc_run_gradient, trc_gradient, trc_set_gradient_grid_response, trc_run_polarizability, trc_polarizability, &
+                       trc_check_field_derivatives, trc_run_field_derivatives, trc_dipole_derivatives, &
+                       trc_polarizability_derivatives, &
                        trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
@@ -36,6 +38,7 @@ program trc_main
    use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
                                 xc_is_double_hybrid
    use trc_vib, only: trc_vibrational_analysis
+   use trc_vib_intensities, only: trc_vib_ir_intensities, trc_vib_raman_activities
    use trc_thermo, only: trc_thermochemistry
    use trc_constants, only: ATM_TO_PA
    use trc_error, only: hess_err_t => error_t
@@ -54,7 +57,7 @@ program trc_main
                    BUILD_CART_ORDER, BUILD_MPI, BUILD_MULTICORE, BUILD_COMMIT, BUILD_COMPILER, &
                    BUILD_COMPILER_VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, &
                        run_note_noconv, run_summary, run_write_json, run_scf_record, run_properties, run_scan_json_arg, &
-                       run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
+                       run_gradient_summary, run_hessian_summary, run_library_message, run_build_masses, run_charges_summary, &
                        run_fukui_summary, &
                        run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz, &
                        run_opt_geometry_is_linear, run_write_labelled_xyz, run_parse_opt_global_options, &
@@ -91,7 +94,7 @@ program trc_main
    integer :: iarg, arglen, ncmd
    real(dp), allocatable :: xyz(:, :)
    real(c_double), allocatable :: gradbuf(:), hessbuf(:), chargebuf(:)
-   real(c_double), allocatable :: alphabuf(:)
+   real(c_double), allocatable :: alphabuf(:), derivbuf(:)
    real(c_double), allocatable :: fplusbuf(:), fminusbuf(:), fzerobuf(:), qnbuf(:), qnp1buf(:), qnm1buf(:)
    real(dp), allocatable :: mass(:), displacement(:, :, :)
    type(hess_err_t) :: herr
@@ -335,6 +338,10 @@ program trc_main
                        "displacement, so it is the correlated total's Hessian (refused where --grad "// &
                        "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
                        "validated), checked before any displacement runs; single rank only for now")
+   call r%cli%add_flag("ir", "infrared intensities (km/mol) of the --hessian normal modes, from analytic dipole "// &
+                       "derivatives: closed-shell HF, LDA, GGA or global hybrid, exact integrals; implies --hessian")
+   call r%cli%add_flag("raman", "static Raman activities (A^4/amu) and depolarisation ratios of the --hessian normal "// &
+                       "modes, from analytic polarizability derivatives, with the --ir intensities; implies --hessian")
    call r%cli%add_option("step", "--hessian's displacement, Bohr (0.005)", default="0.005")
    call r%cli%add_option("temperature", "temperature for --hessian's thermochemistry, K (298.15)", &
                          default="298.15")
@@ -740,7 +747,9 @@ program trc_main
       call run_die(r, "--grad-grid-response and --no-grad-grid-response contradict each other")
    end if
    r%grad_grid_response = .not. r%cli%is_set("no-grad-grid-response")
-   r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq")
+   r%raman = r%cli%is_set("raman")
+   r%ir = r%raman .or. r%cli%is_set("ir")
+   r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq") .or. r%ir
    cart = r%cli%is_set("cart")
    if (r%hessian) then
       call r%cli%get("step", r%hess_step, r%err)
@@ -1502,6 +1511,16 @@ program trc_main
    ! As --tddft's check: an unrestricted spin state, --df, a core potential and the functional are known now.
    call run_coupling_check(r)
 
+   if (r%ir) then
+      ! What the IR and Raman derivatives refuse, before any SCF is paid for.
+      r%stage = "input"
+      if (r%rimp2 .or. r%cc) call run_die(r, "--ir/--raman: RI-MP2, double-hybrid and RI-CCSD derivatives are not "// &
+                                          "implemented (HF, LDA, GGA and global hybrids only)", RUN_CODE_UNSUPPORTED)
+      if (trc_check_field_derivatives(r%h, merge(1_c_int, 0_c_int, r%raman)) /= TRC_OK) then
+         call run_die(r, trim(merge("--raman", "--ir   ", r%raman))//": "//run_library_message(r), RUN_CODE_UNSUPPORTED)
+      end if
+   end if
+
    r%stage = merge("optimization", "scf         ", r%opt)
    if (r%opt) then
       allocate (opt_residues(r%natm))
@@ -1828,6 +1847,26 @@ program trc_main
                                temperature_k=r%temperature_k, pressure_pa=r%pressure_atm*ATM_TO_PA)
       if (herr%has_error()) call run_die(r, "--hessian: thermochemistry: "//herr%get_message())
       r%hess_ok = .true.
+   end if
+   if (r%ir .and. r%hess_ok) then
+      ! After the Hessian, which leaves the reference SCF converged tightly (the derivatives are first order in its
+      ! error), and on the same modes.
+      r%stage = "ir-raman"
+      call run_api(r, trc_run_field_derivatives(r%h, merge(1_c_int, 0_c_int, r%raman)))
+      allocate (derivbuf(9*r%natm))
+      call run_api(r, trc_dipole_derivatives(r%h, derivbuf))
+      call trc_vib_ir_intensities(reshape(real(derivbuf, dp), [3, 3*r%natm]), displacement, r%ir_km_mol, herr)
+      deallocate (derivbuf)
+      if (r%raman .and. .not. herr%has_error()) then
+         allocate (derivbuf(18*r%natm), alphabuf(9))
+         call run_api(r, trc_polarizability_derivatives(r%h, derivbuf))
+         call trc_vib_raman_activities(reshape(real(derivbuf, dp), [6, 3*r%natm]), displacement, r%raman_a4_amu, &
+                                       r%raman_depol, herr)
+         call run_api(r, trc_polarizability(r%h, alphabuf))
+         r%alpha = reshape(real(alphabuf, dp), [3, 3])
+         deallocate (derivbuf, alphabuf)
+      end if
+      if (herr%has_error()) call run_die(r, "--ir/--raman: "//herr%get_message())
    end if
 
    r%stage = "analysis"

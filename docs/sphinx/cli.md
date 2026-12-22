@@ -106,6 +106,8 @@ terco water.xyz -b def2-svp -f pbe0 --df --grad   # the DF gradient follows the 
 | `--polarizability` | static dipole polarizability (CPHF, or CPKS for a restricted `--func`) at the converged SCF, written to `--json` under `"polarizability"` (the 3x3 tensor and its isotropic value, a.u.). Refused at input with a spherical basis (add `--cart`), `--rimp2` or a double hybrid, `--riccsd`, `--df`, `--pcm`, a named `--symmetry` group, an unrestricted functional or more than one rank |
 | `--spin-spin-coupling` | indirect nuclear spin-spin coupling constants at the converged closed-shell SCF, **the Fermi-contact term only**, printed in Hz and written to `--json` as `"spin_spin_coupling"` (see [below](#spin-spin-couplings)) |
 | `--hessian` | finite-difference Cartesian Hessian, then harmonic frequencies and RRHO thermochemistry |
+| `--ir` | infrared intensities (km/mol) of the harmonic modes; implies `--hessian`. Closed-shell Hartree-Fock and LDA, GGA or global-hybrid Kohn-Sham with exact integrals; anything else (`--uhf`, `--df`, `--pcm`, meta-GGA, range separation, VV10, `--rimp2`, ...) is refused before the SCF |
+| `--raman` | static Raman activities (A^4/amu) and depolarisation ratios as well; implies `--ir`, with the same limits. Both go to `--json` under `"vibrational_analysis"` ({doc}`output`); the equations are in {doc}`theory` |
 | `--step` | `--hessian`'s displacement, Bohr (0.005) |
 | `--temperature`, `--pressure`, `--symmetry-number`, `--masses` | `--hessian`'s thermochemistry inputs |
 | `--opt` | optimise the geometry with DL-FIND (needs a `-DTERCO_ENABLE_DLFIND=ON` build; see {doc}`install`) |
