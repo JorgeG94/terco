@@ -575,7 +575,7 @@ are split across ranks by surface point.
   before scanning the rest (measurements in `trc_dft_partition.F90`).
 - **The analytic Hessian** (`src/scf/hessian/`, `trc_set_hessian_method`) is
   Hartree-Fock or Kohn-Sham, restricted or unrestricted, with four-centre
-  integrals. It contracts the second
+  integrals or, for a closed shell, density-fitted ones. It contracts the second
   derivatives straight into the 3N x 3N matrix, then takes the perturbations in
   batches of atoms: a batch's derivative Fock matrices are built in one pass,
   transformed on the device, and its CPHF equations solved together. Nothing of
@@ -588,7 +588,11 @@ are split across ranks by surface point.
   in `trc_vv10_response.F90`) goes over the grid in chunks: the second
   derivatives, the derivative potentials of a batch's atoms, and the kernel of
   the coupled-perturbed equations. The grid is held fixed, so the matrix is
-  translationally invariant only as far as the grid is converged. RI-MP2
+  translationally invariant only as far as the grid is converged. Over a
+  density-fitted reference `trc_df_hess.F90` replaces the four-centre passes and
+  `trc_cphf_fit.F90` the response's Fock builds. Exchange goes through the
+  occupied orbitals; its half-transformed (basis, occupied, auxiliary) tensors
+  stay on the host and cross to the device a block at a time. RI-MP2
   over RHF adds its own part (`src/post_hf/rimp2/trc_rimp2_hess.F90`): the
   reference's CPHF solutions, one Z-vector and the amplitudes' derivatives, a
   few occupied orbitals at a time, with no second set of coupled-perturbed
