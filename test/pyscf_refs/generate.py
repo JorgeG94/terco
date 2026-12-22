@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -4557,6 +4558,103 @@ def gen_imagfreq(molname, basname, fitted):
     iso = np.einsum('iif->f', full[:3, :3]) / 3.0
     print(f"  {label}: nao {mol.nao_nr()} nov {n} E {mf.e_tot:.10f} |g| {grad_norm:.1e} alpha(0) {iso[0]:.8f} "
           f"C6 {3.0 / np.pi * np.sum(weight * iso[1:] ** 2):.6f}")
+
+
+def gen_moments():
+    """check_moments.F90's first and second moments, s to f, about a point that is no centre, against pyscf's
+    int1e_r and int1e_rr. The probe is fixed here and in that program: one uncontracted s, p, d and f shell on
+    each of two centres, their axis in no coordinate direction (contracted shells are renormalised by pyscf and
+    not by the probe).
+    Written: MM (nao, nao, 9) in the order x y z xx yy zz xy xz yz."""
+    coords = [(0.1, -0.3, 0.2), (1.3, 0.6, 0.9)]
+    labels = ['Be', 'Li']
+    bas = {lab: [[l, [0.7 + 0.4 * l + 0.1 * (i + 1), 1.0]] for l in range(4)] for i, lab in enumerate(labels)}
+    mol = gto.M(atom=list(zip(labels, coords)), basis=bas, cart=True, unit='Bohr', spin=None, verbose=0)
+    nao = mol.nao_nr()
+    with mol.with_common_orig((0.3, -0.2, 0.5)):
+        r1 = mol.intor('int1e_r_cart').reshape(3, nao, nao)
+        r2 = mol.intor('int1e_rr_cart').reshape(3, 3, nao, nao)
+    mm = np.array(list(r1) + [r2[i, j] for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))])
+    perm = ao_permutation([0, 1, 2, 3] * 2)
+    ref = RefWriter("moments.ref")
+    ref.header("check_moments", [TEST / "check_moments.F90"])
+    ref.int_("NAO", nao)
+    ref.matrix3("MM", np.moveaxis(mm[:, perm][:, :, perm], 0, 2))
+    ref.end()
+    ref.write()
+
+
+def gen_lmo_response(molname, basname):
+    """check_lmo_response.F90: per localised orbital, metalquicha's MAKEFP potential. No pyscf: the numbers are
+    those of the file <molname>.efp in the directory TERCO_MQC_EFP names, which metalquicha wrote for an RHF deck
+    with driver "MakeFP" on test/<molname>.xyz, this basis, scf tolerance 1e-13, density_tolerance 1e-11 and
+    gradient_tolerance 1e-10. The file prints ten decimals. Written, orbitals in metalquicha's order and every
+    tensor in Fortran order of its plain Cartesian indices: CENTROID (3, n), FOCK (n, n), STATIC (3, 3, n),
+    DYNAMIC (9, n, 12); and at the frequencies SLOTS, to keep the reference small, DIPQUAD (27, n, k) with the
+    dipole first and QUADQUAD (81, n, k)."""
+    directory = os.environ.get("TERCO_MQC_EFP")
+    if not directory:
+        print("  TERCO_MQC_EFP is not set: no metalquicha potentials to read, the committed reference stays")
+        return
+    lines = (Path(directory) / (molname + ".efp")).read_text().splitlines()
+
+    def numbers(line):
+        return [float(x) for x in re.findall(r'-?\d*\.\d+', line)]
+
+    def points(title):
+        """The points and the values under each, of one section"""
+        at = next(k for k, line in enumerate(lines) if line.strip() == title) + 1
+        where, values = [], []
+        while lines[at].strip() != "STOP":
+            if lines[at].startswith("CT"):
+                where.append(numbers(lines[at])[:3])
+                values.append([])
+            else:
+                values[-1] += numbers(lines[at])
+            at += 1
+        return np.array(where), np.array(values)
+
+    def cartesian(nine):
+        """xx yy zz yx zx zy xy xz yz, the measuring index first, as a matrix"""
+        a = np.zeros((3, 3))
+        for value, row, column in zip(nine, (0, 1, 2, 1, 2, 2, 0, 0, 1), (0, 1, 2, 0, 0, 1, 1, 2, 2)):
+            a[row, column] = value
+        return a
+
+    centroid, static = points("POLARIZABLE POINTS")
+    n = len(centroid)
+    _, dynamic = points("DYNAMIC POLARIZABLE POINTS")
+    _, dipquad = points("DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")
+    _, quadquad = points("LMOQQPOL DYNAMIC POLARIZABLE POINTS")
+    at = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS") + 1
+    packed = []
+    while lines[at].strip() != "LMO CENTROIDS":
+        packed += numbers(lines[at])
+        at += 1
+    fock = np.zeros((n, n))
+    fock[np.tril_indices(n)] = packed
+    fock = fock + np.tril(fock, -1).T
+
+    slots = [1, 6, 12]
+    dyn = np.array([cartesian(v).ravel(order="F") for v in dynamic]).reshape(12, n, 9)
+    # Three groups of indices as the file runs through them: (a, c, b) of the dipole a and the pair (b, c), and
+    # (a, b, c, d), the last fastest.
+    dq = np.array([v.reshape(3, 3, 3).transpose(0, 2, 1).ravel(order="F") for v in dipquad]).reshape(12, n, 27)
+    qq = np.array([v.reshape(3, 3, 3, 3).ravel(order="F") for v in quadquad]).reshape(12, n, 81)
+    pick = [k - 1 for k in slots]
+    ref = RefWriter(f"lmo_response_{molname}_{basname}.ref")
+    ref.header(f"lmo_response {molname}/{basname}", [TEST / "basis_sets" / (basname + ".json"), TEST / (molname + ".xyz")])
+    ref.comment("numbers: metalquicha's MAKEFP potential, not pyscf's")
+    ref.int_("NLMO", n)
+    ref.vector("SLOTS", slots)
+    ref.matrix("CENTROID", centroid.T)
+    ref.matrix("FOCK", fock)
+    ref.matrix3("STATIC", np.moveaxis([cartesian(v) for v in static], 0, 2))
+    ref.matrix3("DYNAMIC", dyn.transpose(2, 1, 0))
+    ref.matrix3("DIPQUAD", dq[pick].transpose(2, 1, 0))
+    ref.matrix3("QUADQUAD", qq[pick].transpose(2, 1, 0))
+    ref.end()
+    ref.write()
 
 
 def gen_tddft_df(molname, space, funcname):
@@ -9120,6 +9218,10 @@ CASES = {
     "imagfreq_water_exact": lambda: gen_imagfreq("water", "d-aug-cc-pvdz", False),
     "imagfreq_formamide_exact": lambda: gen_imagfreq("formamide", "6-31gs", False),
     "imagfreq_formamide_df": lambda: gen_imagfreq("formamide", "6-31gs", True),
+    "moments": gen_moments,
+    "lmo_response_h2o2": lambda: gen_lmo_response("h2o2_c1", "6-31gs"),
+    "lmo_response_formamide": lambda: gen_lmo_response("formamide", "6-31gs"),
+    "lmo_response_water": lambda: gen_lmo_response("water_rot", "cc-pvdz"),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),

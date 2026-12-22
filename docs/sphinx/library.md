@@ -129,6 +129,13 @@ origin at the centre of mass. The solver holds dense matrices of (occupied x vir
 device memory is refused (`memory_limit` overrides the limit). Kohn-Sham, open-shell, PCM, ECP and spherical-basis
 references are refused.
 
+`trc_localize_boys` (module `trc_localize`) localises the valence occupied orbitals of the same reference by the
+Foster-Boys criterion and returns the rotation, the coefficients, the centroids and the Fock matrix between the
+localised orbitals. `trc_lmo_response_run` (module `trc_lmo_response`) distributes the response over them: a static and a
+dynamic dipole polarizability, a dipole-quadrupole and a quadrupole-quadrupole tensor per orbital, at its centroid, in
+the conventions of a MAKEFP potential as metalquicha writes it. Both take shells up to f. Reaching the sweep limit is an
+error.
+
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28

@@ -6,4 +6,5 @@ target_sources(
           trc_fukui.F90        # Hirshfeld-condensed Fukui indices: f+/f-/f0 from three states' charges
           trc_scf_properties.F90  # dipole moment and UHF <S^2> from the converged density
           trc_chelpg.F90       # CHELPG atomic charges: point charges fitted to the electrostatic potential on a grid
+          trc_localize.F90     # Foster-Boys localised valence orbitals: rotation, coefficients, centroids, Fock matrix
 )

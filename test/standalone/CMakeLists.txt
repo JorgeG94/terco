@@ -166,7 +166,8 @@ target_link_libraries(bench_schwarz PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_tddft_grad time_tddft_grad.F90)
 target_compile_definitions(time_tddft_grad PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_tddft_grad PRIVATE ${main_lib} terco_test_basis)
-# Wall time of the static and imaginary-frequency polarizabilities (bench_imagfreq.F90's own header). Not a pass/fail.
+# Wall time of the static and imaginary-frequency polarizabilities, the Boys localisation and the distribution over the
+# localised orbitals (bench_imagfreq.F90's own header). Not a pass/fail.
 add_executable(bench_imagfreq bench_imagfreq.F90)
 target_compile_definitions(bench_imagfreq PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(bench_imagfreq PRIVATE ${main_lib} terco_test_basis)
