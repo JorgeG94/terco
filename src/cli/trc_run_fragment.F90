@@ -1,7 +1,7 @@
 submodule (trc_run) trc_run_fragment
    !! The CLI side of the effective fragment potential (`--make-efp`, `--make-efp-*`): the options, what the method refuses
    !! before any work, the call into the library, the report and the `"makefp"` object of `--json` (bodies of `trc_run`).
-   !! No potential file is written: the JSON carries every number one is made of.
+   !! trc_run_efp_file.F90 writes the potential file.
    use json_module, only: json_core, json_value
    use pic_strings, only: to_string
    use trc_app, only: app_element_symbol
@@ -96,7 +96,8 @@ contains
 
       r%makefp = r%cli%is_set("make-efp")
       any_option = r%cli%is_set("make-efp-dispersion") .or. r%cli%is_set("make-efp-vdw-scale") .or. &
-                   r%cli%is_set("make-efp-screen-sweeps") .or. r%cli%is_set("make-efp-memory")
+                   r%cli%is_set("make-efp-screen-sweeps") .or. r%cli%is_set("make-efp-memory") .or. &
+                   r%cli%is_set("make-efp-file")
       if (.not. r%makefp) then
          if (any_option) call die_options_alone(r)
          return
@@ -104,6 +105,7 @@ contains
       call parse_values(r)
       why = combination_refusal(r)
       if (len(why) > 0) call run_die(r, "--make-efp: "//why, RUN_CODE_UNSUPPORTED)
+      call run_makefp_file(r)
    end subroutine run_makefp_parse
 
    module subroutine run_makefp_configure(r)
@@ -201,7 +203,7 @@ contains
             fp%rms(2), ""
          call global_logger%info(trim(line))
          call global_logger%info(RULE)
-         if (len(r%json) == 0) call global_logger%info("   --json FILE writes every number of the potential")
+         call global_logger%info("   potential file: "//r%makefp_file)
       end associate
 
    contains

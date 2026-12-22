@@ -40,7 +40,7 @@ module trc_run
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
-   public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary
+   public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, run_makefp_write
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
@@ -198,6 +198,7 @@ module trc_run
       real(dp) :: makefp_vdw = 0.0_dp          !! --make-efp-vdw-scale
       integer :: makefp_sweeps = 0             !! --make-efp-screen-sweeps
       real(dp) :: makefp_memory = 0.0_dp       !! --make-efp-memory, GiB
+      character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
       logical :: makefp_ran = .false.
       type(run_makefp_t) :: fp
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
@@ -612,6 +613,19 @@ module trc_run
          implicit none
          type(run_t), intent(inout) :: r
       end subroutine run_makefp_execute
+
+      module subroutine run_makefp_file(r)
+         !! The name of the potential file into r%makefp_file, refusing before any work to replace another program's
+         !! (trc_run_efp_file.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_file
+
+      module subroutine run_makefp_write(r)
+         !! The potential as a GAMESS MAKEFP file, r%makefp_file (trc_run_efp_file.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_write
 
       module subroutine run_makefp_summary(r)
          !! The potential's expansion points and localised orbitals as two tables (trc_run_fragment.F90)
