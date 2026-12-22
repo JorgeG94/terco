@@ -2705,6 +2705,41 @@ foreach(_c "water cart svwn" "water cart pbe" "water cart b3lyp" "formaldehyde s
                        SKIP_REGULAR_EXPRESSION "SKIP")
 endforeach()
 
+# Unrestricted TDA and RPA roots and the collinear spin-flip TDA against pyscf's dense matrices, the spin-resolved
+# kernel against differences of the UKS potential, and (extras) the closed-shell limit, the one-electron atom, the
+# zero mode of OH, metalquicha's spin-flip pins and the refusals. See check_tddft_open.F90's own header.
+terco_add_check(check_tddft_open check_tddft_open.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS nh2.xyz basis_sets/6-31gs.json nh2 631gs cart hf 1
+                     ${TERCO_TEST_BINARY_DIR}/tddft_open_nh2_631gs_hf_probe.bin)
+target_link_libraries(check_tddft_open PRIVATE test-drive::test-drive)
+foreach(_c "nh2 631gs cart svwn 1" "nh2 631gs cart pbe 1" "nh2 631gs cart b3lyp 1"
+        "ch2_triplet ccpvdz sph hf 2" "ch2_triplet ccpvdz sph pbe 2" "ch2_triplet ccpvdz sph bhhlyp 2"
+        "ch2_triplet daugccpvdz sph b3lyp 2" "nh2 631gs cart hf 1 extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _bastag)
+  list(GET _c 2 _space)
+  list(GET _c 3 _f)
+  list(GET _c 4 _unpaired)
+  set(_t ${_mol}_${_bastag}_${_f})
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+    set(_t extras)
+  endif()
+  set(_bas basis_sets/6-31gs.json)
+  if(_bastag STREQUAL "ccpvdz")
+    set(_bas basis_sets/cc-pvdz.json)
+  elseif(_bastag STREQUAL "daugccpvdz")
+    set(_bas basis_sets/d-aug-cc-pvdz.json)
+  endif()
+  add_test(NAME terco/check_tddft_open_${_t}
+           COMMAND check_tddft_open ${_mol}.xyz ${_bas} ${_mol} ${_bastag} ${_space}
+                   ${_f} ${_unpaired} ${TERCO_TEST_BINARY_DIR}/tddft_open_${_t}_probe.bin ${_mode})
+  set_tests_properties(terco/check_tddft_open_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+endforeach()
+
 # Fermi-contact spin-spin couplings: the reduced couplings against pyscf's formula and dense triplet response, and
 # (extras) metalquicha's pinned water values, the units, the refusals and the C ABI. See check_spin_coupling.F90's
 # own header.

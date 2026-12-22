@@ -69,6 +69,7 @@ contains
                      new_unittest("CLI [tddft] table of a TOML file: CIS matches pyscf", test_toml), &
                      new_unittest("CLI --tddft on a spherical basis: TDA and RPA match pyscf", test_spherical), &
                      new_unittest("CLI --tddft-spin triplet and both match the triplet anchors", test_triplets), &
+                     new_unittest("CLI --uhf --tddft: an open shell, and spin flip from TOML, match pyscf", test_open_shell), &
                      new_unittest("CLI --df --tddft: TDA and RPA match the fitted pyscf anchors", test_df), &
                      new_unittest("CLI --tddft-missed-root-iterations and its TOML key reach the solver", test_missed_root), &
                      new_unittest("CLI --no-tddft-density-screen and its TOML key reach the solver", test_density_screen) &
@@ -195,6 +196,71 @@ contains
       end do
       call json%destroy()
    end subroutine test_triplets
+
+   subroutine test_open_shell(error)
+      !! NH2 with nothing but --uhf 1 --tddft, and tddft_spin_flip_ch2.toml: the roots, <S^2> and the JSON's words.
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      real(dp) :: om_ref(5), osc_ref(5), om_flip(4), s2_flip(4), e_ref, s2
+      real(dp), allocatable :: omega(:), osc(:), ynorm(:), s2_out(:)
+      integer, allocatable :: hole_spin(:), particle_spin(:)
+      character(len=:), allocatable :: word, method
+      integer :: u
+      logical :: found, f2, f3
+
+      call ref_require("tddft_open_nh2_631gs_hf.ref", u)
+      call ref_read_real(u, "E_SCF", e_ref)
+      call ref_read_vector(u, "OMEGA_TDA", 5, om_ref)
+      call ref_read_vector(u, "OSC_TDA", 5, osc_ref)
+      call ref_close(u)
+      call run_cli(error, 'nh2.xyz -b basis_sets/6-31gs.json --cart --uhf 1 --tddft --tddft-roots 5', g_probe//'.open', json)
+      if (allocated(error)) return
+      call read_roots(error, json, 5, omega, osc, ynorm)
+      if (allocated(error)) return
+      call check(error, maxval(abs(omega - om_ref)) < TOL_OMEGA .and. maxval(abs(osc - osc_ref)) < TOL_OSC, &
+                 "open-shell roots vs pyscf, "//to_string(maxval(abs(omega - om_ref)), "es10.2"))
+      if (allocated(error)) return
+      call json%get("tddft.spin", word, found)
+      call check(error, found .and. word == "unrestricted", "tddft.spin of an open shell")
+      if (allocated(error)) return
+      call json%get("excited_states.states(1).spin", word, found)
+      call check(error, found .and. word == "unrestricted", "excited_states: the spin of an open shell's state")
+      if (allocated(error)) return
+      call json%destroy()
+
+      call ref_require("tddft_open_ch2_triplet_ccpvdz_bhhlyp.ref", u)
+      call ref_read_real(u, "E_SCF", e_ref)
+      call ref_read_vector(u, "OMEGA_TDA", 5, om_ref)
+      call ref_read_vector(u, "OSC_TDA", 5, osc_ref)
+      call ref_read_vector(u, "OMEGA_RPA", 5, om_ref)
+      call ref_read_vector(u, "OSC_RPA", 5, osc_ref)
+      call ref_read_vector(u, "OMEGA_FLIP", 4, om_flip)
+      call ref_read_vector(u, "S2_FLIP", 4, s2_flip)
+      call ref_close(u)
+      call run_cli(error, 'tddft_spin_flip_ch2.toml', g_probe//'.flip', json)
+      if (allocated(error)) return
+      call read_roots(error, json, 4, omega, osc, ynorm)
+      if (allocated(error)) return
+      call json%get("tddft.spin squares", s2_out, found)
+      call check(error, found .and. maxval(abs(omega - om_flip)) < TOL_OMEGA, "spin-flip roots vs pyscf, "// &
+                 to_string(maxval(abs(omega - om_flip)), "es10.2"))
+      if (allocated(error)) return
+      call check(error, maxval(abs(s2_out - s2_flip)) < TOL_OSC, "<S^2> vs pyscf")
+      if (allocated(error)) return
+      call json%get("tddft.dominant hole spin", hole_spin, found)
+      call json%get("tddft.dominant particle spin", particle_spin, f2)
+      call check(error, found .and. f2, "the JSON has no pair spins")
+      if (allocated(error)) return
+      call check(error, all(hole_spin == 1) .and. all(particle_spin == 2), "a spin flip goes from alpha to beta")
+      if (allocated(error)) return
+      call json%get("excited_states.method", method, found)
+      call json%get("excited_states.states(1).spin", word, f2)
+      call json%get("excited_states.states(1).spin_square", s2, f3)
+      call check(error, found .and. f2 .and. f3, "excited_states of a spin flip misses a key")
+      if (allocated(error)) return
+      call check(error, method == "sf-tda" .and. word == "spin-flip" .and. s2 == s2_out(1), "excited_states of a spin flip")
+      call json%destroy()
+   end subroutine test_open_shell
 
    subroutine test_tda(error)
       type(error_type), allocatable, intent(out) :: error
@@ -580,7 +646,7 @@ contains
       if (allocated(error)) return
       call expect_refusal(error, BASE//' --tddft-spin both --opt', '.both.out', "singlets only")
       if (allocated(error)) return
-      call expect_refusal(error, BASE//' --tddft-spin quintet', '.spin.out', "must be singlet, triplet or both")
+      call expect_refusal(error, BASE//' --tddft-spin quintet', '.spin.out', "must be singlet, triplet, both or flip")
       if (allocated(error)) return
       call expect_refusal(error, BASE//' -f tpss', '.mgga.out', "meta-GGA")
       if (allocated(error)) return
@@ -590,7 +656,17 @@ contains
       if (allocated(error)) return
       call expect_refusal(error, BASE//' -f b2plyp', '.dh.out', "double-hybrid")
       if (allocated(error)) return
-      call expect_refusal(error, BASE//' --uhf 2', '.uhf.out', "closed-shell only")
+      call expect_refusal(error, BASE//' --uhf 2 --tddft-spin triplet', '.uhf.out', "for closed-shell references")
+      if (allocated(error)) return
+      call expect_refusal(error, BASE//' --tddft-spin flip', '.flip.out', "needs a high-spin reference")
+      if (allocated(error)) return
+      call expect_refusal(error, BASE//' --uhf 2 --tddft-spin flip --tddft-approx rpa', '.fliprpa.out', "Tamm-Dancoff")
+      if (allocated(error)) return
+      call expect_refusal(error, BASE//' --uhf 2 --grad', '.uhfgrad.out', "closed-shell singlets only")
+      if (allocated(error)) return
+      call expect_refusal(error, BASE//' --uhf 2 --df', '.uhfdf.out', "density-fitted (--df)")
+      if (allocated(error)) return
+      call expect_refusal(error, BASE//' --uhf 2 -f tpss', '.uhfmeta.out', "meta-GGA")
       if (allocated(error)) return
       call expect_refusal(error, BASE//' --hessian', '.hessian.out', "no Hessian")
       if (allocated(error)) return

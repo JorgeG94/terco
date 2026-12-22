@@ -43,6 +43,7 @@ module check_capi_tddft_suite
                                trc_tddft_nroots, trc_tddft_window_open, &
                                trc_tddft_energies, trc_timing, trc_timing_count, TRC_TIMING_NAME_MAX, &
                                trc_tddft_character, trc_tddft_energy, trc_tddft_target_root, trc_tddft_spins, trc_abi_version, &
+                               trc_tddft_spin_squares, trc_tddft_character_spins, &
                                trc_set_aux_json, trc_set_jkfit_json, trc_set_df, trc_set_rimp2, trc_run_rimp2, &
                                trc_save_scf, trc_load_scf, &
                                TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_BADARG, TRC_ERR_STATE, TRC_ERR_NULL, TRC_ABI_MINOR
@@ -69,6 +70,7 @@ contains
                   new_unittest("--df: the energies match the fitted pyscf anchor, the gradient is refused", test_df), &
                   new_unittest("state: before the run, after a new SCF, the Hessian", test_state), &
                   new_unittest("triplets and both manifolds: energies, spins, no gradient", test_triplets), &
+                  new_unittest("open shell and spin flip: energies, <S^2>, spins, no gradient", test_open_shell), &
                   new_unittest("refusals", test_refusals), &
                   new_unittest("missed-root iterations: 0 is the default, 24 reaches the solver", &
                                test_missed_root), &
@@ -493,6 +495,100 @@ contains
       end if
       rc = trc_destroy(handle)
    end subroutine test_triplets
+
+   subroutine test_open_shell(error)
+      !! Triplet CH2 (HF/cc-pVDZ, spherical): trc_set_tddft's default gives the unrestricted roots, singlet = -2 the
+      !! spin-flip ones with trc_tddft_spin_squares; both against pyscf. A triplet solve and any gradient are refused.
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: handle
+      real(c_double) :: omega(5), osc(5), ynorm(5), dipole(15), s2(5)
+      real(dp) :: om_ref(5), osc_ref(5), om_rpa(5), osc_rpa(5), om_flip(4), s2_flip(4), e_ref
+      real(dp), allocatable :: at_r(:, :)
+      integer, allocatable :: zint(:)
+      integer(c_int) :: rc, spin(5), hs(5), ps(5)
+      integer :: u, natm
+      logical :: ok
+
+      call ref_require("tddft_open_ch2_triplet_ccpvdz_hf.ref", u)
+      call ref_read_real(u, "E_SCF", e_ref)
+      call ref_read_vector(u, "OMEGA_TDA", 5, om_ref)
+      call ref_read_vector(u, "OSC_TDA", 5, osc_ref)
+      call ref_read_vector(u, "OMEGA_RPA", 5, om_rpa)
+      call ref_read_vector(u, "OSC_RPA", 5, osc_rpa)
+      call ref_read_vector(u, "OMEGA_FLIP", 4, om_flip)
+      call ref_read_vector(u, "S2_FLIP", 4, s2_flip)
+      call ref_close(u)
+      call open_handle(error, handle, "", "basis_sets/cc-pvdz.json", ok, xyz="ch2_triplet.xyz", spherical=.true.)
+      if (allocated(error)) return
+      call read_xyz("ch2_triplet.xyz", natm, zint, at_r)
+
+      ! Still a closed shell: nothing to flip.
+      rc = trc_set_tddft(handle, 4_c_int, 1_c_int, -2_c_int, 1_c_int, 1_c_int)
+      call check(error, rc == TRC_OK, "trc_set_tddft takes a spin flip: "//message_of(handle))
+      if (allocated(error)) return
+      rc = trc_check_tddft(handle, 0_c_int)
+      call check(error, rc == TRC_ERR_UNSUPPORTED .and. &
+                 index(message_of(handle), "high-spin") > 0, "spin flip of a closed shell: "//message_of(handle))
+      if (.not. allocated(error)) then
+         rc = trc_set_molecule(handle, int(natm, c_int), real(zint, c_double), reshape(at_r, [3*natm]), 0_c_int, 3_c_int)
+         rc = trc_set_basis_json(handle, "basis_sets/cc-pvdz.json"//c_null_char)
+         rc = trc_set_tddft(handle, 5_c_int, 1_c_int, 0_c_int, 1_c_int, 1_c_int)
+         rc = trc_check_tddft(handle, 0_c_int)
+         call check(error, rc == TRC_ERR_UNSUPPORTED .and. &
+                    index(message_of(handle), "closed-shell") > 0, "triplets of an open shell: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_set_tddft(handle, 5_c_int, 1_c_int, 1_c_int, 1_c_int, 1_c_int)
+         rc = trc_check_tddft(handle, 1_c_int)
+         call check(error, rc == TRC_ERR_UNSUPPORTED .and. &
+                    index(message_of(handle), "gradient") > 0, "an open shell's gradient: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_check_tddft(handle, 0_c_int)
+         call check(error, rc == TRC_OK, "an open shell is accepted: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_run_scf(handle)
+         rc = trc_run_tddft(handle)
+         call check(error, rc == TRC_OK, "trc_run_tddft, open shell: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_energies(handle, 5_c_int, omega, osc, ynorm, dipole)
+         rc = trc_tddft_spins(handle, 5_c_int, spin)
+         rc = trc_tddft_character_spins(handle, 5_c_int, hs, ps)
+         call check(error, rc == TRC_OK .and. all(spin == -1) .and. all(hs == ps) .and. all(hs >= 1) .and. &
+                    maxval(abs(omega - om_ref)) < 1.0e-6_dp .and. maxval(abs(osc - osc_ref)) < 1.0e-5_dp, &
+                    "the unrestricted roots match pyscf")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_spin_squares(handle, 5_c_int, s2)
+         call check(error, rc == TRC_ERR_UNSUPPORTED, "no <S^2> for unrestricted roots")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_set_tddft(handle, 4_c_int, 1_c_int, -2_c_int, 1_c_int, 1_c_int)
+         rc = trc_run_tddft(handle)
+         call check(error, rc == TRC_OK, "trc_run_tddft, spin flip: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_energies(handle, 4_c_int, omega, osc, ynorm, dipole)
+         rc = trc_tddft_spins(handle, 4_c_int, spin)
+         call check(error, all(spin(:4) == -2) .and. maxval(abs(omega(:4) - om_flip)) < 1.0e-6_dp, &
+                    "the spin-flip roots match pyscf")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_spin_squares(handle, 3_c_int, s2)
+         call check(error, rc == TRC_ERR_BADARG, "an array too short for <S^2>")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_spin_squares(handle, 4_c_int, s2)
+         call check(error, rc == TRC_OK .and. maxval(abs(s2(:4) - s2_flip)) < 1.0e-5_dp, "<S^2> matches pyscf")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_run_gradient(handle)
+         call check(error, rc == TRC_ERR_UNSUPPORTED, "a spin-flip state's gradient is refused: "//message_of(handle))
+      end if
+      rc = trc_destroy(handle)
+   end subroutine test_open_shell
 
    subroutine expect_unsupported(error, functional, tddft_spin, word)
       !! trc_check_tddft on a handle with `functional` (and the spin of trc_set_tddft) refuses with `word`.

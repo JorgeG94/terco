@@ -4645,6 +4645,133 @@ def gen_tddft_triplet(molname, space, funcname):
     (TEST / probe_rel).unlink()
 
 
+def _open_shell_dense(mf, nroots):
+    """The lowest unrestricted TDA and RPA roots of `mf` (UHF/UKS) with their length-gauge oscillator strengths, from
+    the dense A and B that pyscf's own response function gives column by column (tdscf.uhf.TDHF.gen_vind, which is
+    [[A, B], [-B, -A]] for a pure functional too): no Davidson of either code. RPA roots with |w^2| < 1e-6 Eh^2, the
+    rotations of a degenerate open shell, are left out."""
+    from pyscf.tdscf import uhf as tduhf
+    vind, _ = tduhf.TDHF(mf).gen_vind()
+    na, nb = mf.mol.nelec
+    nmo = mf.mo_energy[0].size
+    nov = na * (nmo - na) + nb * (nmo - nb)
+    m = np.asarray(vind(np.eye(2 * nov)[:nov])).T
+    a, b = m[:nov], -m[nov:]
+    if max(np.abs(a - a.T).max(), np.abs(b - b.T).max()) > 1.0e-7:
+        raise ConvergenceError("pyscf's unrestricted response matrix is not symmetric")
+    a, b = 0.5 * (a + a.T), 0.5 * (b + b.T)
+    ao_r = mf.mol.intor_symmetric("int1e_r", comp=3)
+    dip = np.hstack([np.einsum("xpq,pi,qa->xia", ao_r, c[:, :n], c[:, n:]).reshape(3, -1)
+                     for c, n in zip(mf.mo_coeff, (na, nb))])
+    w, x = np.linalg.eigh(a)
+    tda = (w[:nroots], 2.0 / 3.0 * w[:nroots] * np.sum((dip @ x[:, :nroots]) ** 2, axis=0))
+    s, u = np.linalg.eigh(a - b)
+    if s[0] <= 0.0:
+        raise ConvergenceError("A - B is not positive definite: an unstable reference")
+    half = (u * np.sqrt(s)) @ u.T
+    w2, z = np.linalg.eigh(half @ (a + b) @ half)
+    if w2[0] < -1.0e-6:
+        raise ConvergenceError("a negative RPA w^2: an unstable reference")
+    keep = np.flatnonzero(w2 > 1.0e-6)[:nroots]
+    w = np.sqrt(w2[keep])
+    # X + Y = (A - B)^(1/2) Z / sqrt(w), normalised to X.X - Y.Y = 1.
+    xpy = half @ z[:, keep] / np.sqrt(w)
+    return tda, (w, 2.0 / 3.0 * w * np.sum((dip @ xpy) ** 2, axis=0))
+
+
+def _spin_flip_dense(mf, nroots):
+    """The lowest collinear spin-flip TDA roots (alpha occupied to beta virtual) of the high-spin `mf` and <S^2> of
+    each: the matrix delta_ij delta_ab (e^b_a - e^a_i) - c_x (ij|ab) written out from four-index integrals. <S^2> = <S_z>(<S_z> + 1) + |S+ psi|^2 with S+ applied in the biorthogonal
+    form (metalquicha's formula, which its own determinant expansion confirms)."""
+    from pyscf import ao2mo
+    mol = mf.mol
+    na, nb = mol.nelec
+    (ca, cb), (ea, eb) = mf.mo_coeff, mf.mo_energy
+    co, cv = ca[:, :na], cb[:, nb:]
+    no, nv = co.shape[1], cv.shape[1]
+    cx = 1.0 if not hasattr(mf, "xc") else mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)[2]
+    ijab = ao2mo.general(mol, (co, co, cv, cv), compact=False).reshape(no, no, nv, nv)
+    a = -cx * ijab.transpose(0, 2, 1, 3).reshape(no * nv, no * nv)
+    a[np.diag_indices(no * nv)] += (eb[nb:][None, :] - ea[:na][:, None]).ravel()
+    w, v = np.linalg.eigh(0.5 * (a + a.T))
+    o = ca.T @ mf.get_ovlp() @ cb
+    ms = 0.5 * (na - nb) - 1.0
+    s2 = []
+    for k in range(nroots):
+        x = v[:, k].reshape(no, nv)
+        s2.append(ms * (ms + 1.0) + np.sum(o[:na, nb:] * x) ** 2 + np.sum((x @ o[na:, nb:].T) ** 2)
+                  + np.sum((o[:na, :nb].T @ x) ** 2) + np.sum(o[na:, :nb] ** 2))
+    return w[:nroots], np.array(s2)
+
+
+def gen_tddft_open(molname, bastag, space, funcname, unpaired):
+    """check_tddft_open.F90: excitation energies of a UHF/UKS reference on terco's own grid: the unrestricted TDA and
+    RPA roots with their oscillator strengths (_open_shell_dense), and for a triplet the collinear spin-flip roots and
+    <S^2> (_spin_flip_dense). Written: E_SCF, OMEGA_TDA, OSC_TDA, OMEGA_RPA, OSC_RPA[, OMEGA_FLIP, S2_FLIP]."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP", "bhhlyp": "HYB_GGA_XC_BHANDHLYP"}
+    basname = {"631gs": "6-31gs", "ccpvdz": "cc-pvdz", "daugccpvdz": "d-aug-cc-pvdz"}[bastag]
+    xyzname = molname + ".xyz"
+    probe_rel = f"tddft_open_{molname}_{bastag}_{funcname}_probe.bin"
+    run_bin("check_tddft_open", [xyzname, f"basis_sets/{basname}.json", molname, bastag, space, funcname,
+                                 str(unpaired), str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    n, natm, na, nb, nroots, nflip = (r.i8() for _ in range(6))
+    tags = tuple(r.str_(16) for _ in range(4))
+    e_t = r.f8(1)[0]
+    td_t = [r.f8(nroots) for _ in range(4)]
+    flip_t = [r.f8(nflip) for _ in range(2)] if nflip else []
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, bastag, space, funcname):
+        raise RuntimeError(f"gen_tddft_open {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                spin=unpaired, verbose=0)
+    if (mol.nao_nr(), mol.natm, mol.nelec) != (n, natm, (na, nb)):
+        raise RuntimeError(f"gen_tddft_open {probe_rel}: molecule mismatch")
+    label = f"tddft_open {molname}/{basname}/{space}/{funcname}"
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.UHF(mol)
+        m = dft.UKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8, 3.0e-8):
+        try:
+            mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+            break
+        except ConvergenceError:
+            if conv_tol_grad == 3.0e-8:
+                raise
+    (om_tda, osc_tda), (om_rpa, osc_rpa) = _open_shell_dense(mf, nroots)
+    fields = [("OMEGA_TDA", om_tda), ("OSC_TDA", osc_tda), ("OMEGA_RPA", om_rpa), ("OSC_RPA", osc_rpa)]
+    mine = td_t
+    if nflip:
+        fields += list(zip(("OMEGA_FLIP", "S2_FLIP"), _spin_flip_dense(mf, nflip)))
+        mine = td_t + flip_t
+    w = RefWriter(f"tddft_open_{molname}_{bastag}_{funcname}.ref")
+    w.header(f"{label} (unrestricted roots{', spin flip' if nflip else ''})",
+             [TEST / "check_tddft_open.F90", basfile, TEST / xyzname])
+    w.real("E_SCF", mf.e_tot)
+    for tag, vec in fields:
+        w.vector(tag, vec)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t - mf.e_tot):.2e}  " +
+          "  ".join(f"{tag} {np.abs(a - b).max():.2e}" for a, (tag, b) in zip(mine, fields)))
+    (TEST / probe_rel).unlink()
+
+
 def gen_spin_coupling(molname, space, funcname):
     """check_spin_coupling.F90: the Fermi-contact reduced coupling of every pair of nuclei, atomic units, by the
     formula of pyscf.prop.ssc's make_fc (that module is a separate package and is not needed here): the contact
@@ -9206,6 +9333,14 @@ CASES = {
     "tddft_triplet_water_cart_b3lyp": lambda: gen_tddft_triplet("water", "cart", "b3lyp"),
     "tddft_triplet_formaldehyde_sph_hf": lambda: gen_tddft_triplet("formaldehyde", "sph", "hf"),
     "tddft_triplet_formaldehyde_sph_b3lyp": lambda: gen_tddft_triplet("formaldehyde", "sph", "b3lyp"),
+    "tddft_open_nh2_631gs_hf": lambda: gen_tddft_open("nh2", "631gs", "cart", "hf", 1),
+    "tddft_open_nh2_631gs_svwn": lambda: gen_tddft_open("nh2", "631gs", "cart", "svwn", 1),
+    "tddft_open_nh2_631gs_pbe": lambda: gen_tddft_open("nh2", "631gs", "cart", "pbe", 1),
+    "tddft_open_nh2_631gs_b3lyp": lambda: gen_tddft_open("nh2", "631gs", "cart", "b3lyp", 1),
+    "tddft_open_ch2_triplet_ccpvdz_hf": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "hf", 2),
+    "tddft_open_ch2_triplet_ccpvdz_pbe": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "pbe", 2),
+    "tddft_open_ch2_triplet_ccpvdz_bhhlyp": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "bhhlyp", 2),
+    "tddft_open_ch2_triplet_daugccpvdz_b3lyp": lambda: gen_tddft_open("ch2_triplet", "daugccpvdz", "sph", "b3lyp", 2),
     "spin_coupling_water_cart_hf": lambda: gen_spin_coupling("water", "cart", "hf"),
     "spin_coupling_water_cart_svwn": lambda: gen_spin_coupling("water", "cart", "svwn"),
     "spin_coupling_water_cart_pbe": lambda: gen_spin_coupling("water", "cart", "pbe"),

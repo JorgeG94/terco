@@ -65,7 +65,7 @@ class RestaleTests(unittest.TestCase):
         # _gen_tddft_one / _gen_tddft_grad_one / _gen_tddft_rpa_grad_one by gen_rimp2 / gen_scf_df / gen_cphf / gen_cphf_uhf / gen_cpks / gen_tddft /
         # gen_rpa / gen_tddft_grad / gen_tddft_rpa_grad, and by gen_tddft_s1_min and gen_tddft_sph (the
         # six tddft_sph_* cases) and gen_tddft_df (the twelve tddft_df_* cases),
-        # gen_tddft_triplet (the six tddft_triplet_* cases) and gen_spin_coupling (the five spin_coupling_* cases) directly. Update
+        # gen_tddft_triplet (the six tddft_triplet_* cases), gen_tddft_open (the eight tddft_open_* cases) and gen_spin_coupling (the five spin_coupling_* cases) directly. Update
         # this set when a new generator starts calling it.
         src = edit_once(SOURCE, "conv_tol_grad=1.0e-8, max_cycle=200,",
                         "conv_tol_grad=1.0e-8, max_cycle=201,")
@@ -90,6 +90,10 @@ class RestaleTests(unittest.TestCase):
                           "tddft_triplet_water_cart_hf", "tddft_triplet_water_cart_svwn",
                           "tddft_triplet_water_cart_pbe", "tddft_triplet_water_cart_b3lyp",
                           "tddft_triplet_formaldehyde_sph_hf", "tddft_triplet_formaldehyde_sph_b3lyp",
+                          "tddft_open_nh2_631gs_hf", "tddft_open_nh2_631gs_svwn",
+                          "tddft_open_nh2_631gs_pbe", "tddft_open_nh2_631gs_b3lyp",
+                          "tddft_open_ch2_triplet_ccpvdz_hf", "tddft_open_ch2_triplet_ccpvdz_pbe",
+                          "tddft_open_ch2_triplet_ccpvdz_bhhlyp", "tddft_open_ch2_triplet_daugccpvdz_b3lyp",
                           "spin_coupling_water_cart_hf", "spin_coupling_water_cart_svwn",
                           "spin_coupling_water_cart_pbe", "spin_coupling_formaldehyde_sph_hf",
                           "spin_coupling_formaldehyde_sph_b3lyp"})
