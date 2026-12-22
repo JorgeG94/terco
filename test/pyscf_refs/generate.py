@@ -7724,8 +7724,9 @@ def gen_hessian_dft(case):
                     own.non0tab = None
             return mf
         # DIIS's last step can leave |g| a little above the tolerance it stopped at, which
-        # converge_tight refuses: the first tolerance that ends below itself.
-        for tol in (2.0e-10, 3.0e-10, 5.0e-10, 1.0e-9):
+        # converge_tight refuses: the first tolerance that ends below itself. The Hessian's error is
+        # linear in |g|: at 1.7e-10 the M06-2X cation's oxygen block is off by 1.6e-8.
+        for tol in (2.0e-11, 5.0e-11, 1.0e-10, 2.0e-10, 3.0e-10, 5.0e-10, 1.0e-9):
             try:
                 return converge_tight(make_mf, None, f"hessian_dft {case}", conv_tol=1.0e-13, conv_tol_grad=tol)
             except ConvergenceError as err:
