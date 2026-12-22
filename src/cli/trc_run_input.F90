@@ -131,11 +131,11 @@ module trc_run_input
       run_input_key_t("tddft", "grid_response", "tddft-grid-response", KIND_BOOL_ON), &
       run_input_key_t("tddft", "gap_warning", "tddft-gap-warn", KIND_FLOAT), &
       run_input_key_t("tddft", "strict_root", "tddft-strict-root", KIND_BOOL), &
-      run_input_key_t("makefp", "enabled", "makefp", KIND_BOOL), &
-      run_input_key_t("makefp", "dispersion", "makefp-dispersion", KIND_STRING), &
-      run_input_key_t("makefp", "vdw_scale", "makefp-vdw-scale", KIND_FLOAT), &
-      run_input_key_t("makefp", "screen_sweeps", "makefp-screen-sweeps", KIND_INT), &
-      run_input_key_t("makefp", "memory", "makefp-memory", KIND_FLOAT), &
+      run_input_key_t("makefp", "enabled", "make-efp", KIND_BOOL), &
+      run_input_key_t("makefp", "dispersion", "make-efp-dispersion", KIND_STRING), &
+      run_input_key_t("makefp", "vdw_scale", "make-efp-vdw-scale", KIND_FLOAT), &
+      run_input_key_t("makefp", "screen_sweeps", "make-efp-screen-sweeps", KIND_INT), &
+      run_input_key_t("makefp", "memory", "make-efp-memory", KIND_FLOAT), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &
       run_input_key_t("driver", "hessian", "hessian", KIND_BOOL), &

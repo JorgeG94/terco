@@ -124,11 +124,11 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 
 | Flag | Meaning |
 |---|---|
-| `--makefp` | every number of an effective fragment potential (GAMESS MAKEFP) after a closed-shell Hartree-Fock SCF, exact or `--df`, in a Cartesian basis up to f (`--cart` where the file is spherical); two tables, and all of it in `--json` under `"makefp"`. No potential file is written |
-| `--makefp-dispersion` | the dynamic tensors: `all` (the default) or `dipole` (no dipole-quadrupole and quadrupole-quadrupole) |
-| `--makefp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
-| `--makefp-screen-sweeps` | most sweeps of a screening fit (12, as metalquicha; more change the exponents) |
-| `--makefp-memory` | device memory the response may use, GiB (what is free) |
+| `--make-efp` | every number of an effective fragment potential (GAMESS MAKEFP) after a closed-shell Hartree-Fock SCF, exact or `--df`, up to f functions; implies `--cart`, and `--gconv` defaults to 1e-7. `terco geom.xyz --make-efp` is a complete command. Two tables, and all of it in `--json` under `"makefp"`. No potential file is written |
+| `--make-efp-dispersion` | the dynamic tensors: `all` (the default) or `dipole` (no dipole-quadrupole and quadrupole-quadrupole) |
+| `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
+| `--make-efp-screen-sweeps` | most sweeps of a screening fit (12, as metalquicha; more change the exponents) |
+| `--make-efp-memory` | device memory the response may use, GiB (what is free) |
 | `--tddft` | singlet excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |

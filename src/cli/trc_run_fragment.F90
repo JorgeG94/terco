@@ -1,5 +1,5 @@
 submodule (trc_run) trc_run_fragment
-   !! The CLI side of the effective fragment potential (`--makefp`, `--makefp-*`): the options, what the method refuses
+   !! The CLI side of the effective fragment potential (`--make-efp`, `--make-efp-*`): the options, what the method refuses
    !! before any work, the call into the library, the report and the `"makefp"` object of `--json` (bodies of `trc_run`).
    !! No potential file is written: the JSON carries every number one is made of.
    use json_module, only: json_core, json_value
@@ -11,19 +11,19 @@ submodule (trc_run) trc_run_fragment
    implicit none
 
    ! An option as the user met it: the flag, and the TOML key that gives the same setting.
-   character(len=*), parameter :: N_DISPERSION = "--makefp-dispersion ([makefp] dispersion)"
-   character(len=*), parameter :: N_VDW = "--makefp-vdw-scale ([makefp] vdw_scale)"
-   character(len=*), parameter :: N_SWEEPS = "--makefp-screen-sweeps ([makefp] screen_sweeps)"
-   character(len=*), parameter :: N_MEMORY = "--makefp-memory ([makefp] memory)"
+   character(len=*), parameter :: N_DISPERSION = "--make-efp-dispersion ([makefp] dispersion)"
+   character(len=*), parameter :: N_VDW = "--make-efp-vdw-scale ([makefp] vdw_scale)"
+   character(len=*), parameter :: N_SWEEPS = "--make-efp-screen-sweeps ([makefp] screen_sweeps)"
+   character(len=*), parameter :: N_MEMORY = "--make-efp-memory ([makefp] memory)"
 
 contains
 
    subroutine die_options_alone(r)
-      !! The refusal of `--makefp-*` options given without `--makefp`, in a routine of its own (see trc_run_cc.F90's
+      !! The refusal of `--make-efp-*` options given without `--make-efp`, in a routine of its own (see trc_run_cc.F90's
       !! `die_options_alone` for why a first `run_die` call lives apart).
       type(run_t), intent(in) :: r
 
-      call run_die(r, "the --makefp-* options (the [makefp] table) need --makefp ([makefp] enabled = true)")
+      call run_die(r, "the --make-efp-* options (the [makefp] table) need --make-efp ([makefp] enabled = true)")
    end subroutine die_options_alone
 
    subroutine parse_values(r)
@@ -31,8 +31,8 @@ contains
       type(run_t), intent(inout) :: r
       character(len=:), allocatable :: sval
 
-      if (r%cli%is_set("makefp-dispersion")) then
-         call r%cli%get("makefp-dispersion", sval, r%err)
+      if (r%cli%is_set("make-efp-dispersion")) then
+         call r%cli%get("make-efp-dispersion", sval, r%err)
          call run_check(r, N_DISPERSION)
          sval = run_to_lower_alloc(trim(sval))
          if (sval == "all") then
@@ -43,19 +43,19 @@ contains
             call run_die(r, N_DISPERSION//" must be all or dipole, got '"//sval//"'")
          end if
       end if
-      if (r%cli%is_set("makefp-vdw-scale")) then
-         call r%cli%get("makefp-vdw-scale", r%makefp_vdw, r%err)
+      if (r%cli%is_set("make-efp-vdw-scale")) then
+         call r%cli%get("make-efp-vdw-scale", r%makefp_vdw, r%err)
          call run_check(r, N_VDW)
          if (.not. (r%makefp_vdw > 0.0_dp .and. r%makefp_vdw <= 100.0_dp)) call run_die(r, N_VDW//" must be positive "// &
                                                                                    "and at most 100")
       end if
-      if (r%cli%is_set("makefp-screen-sweeps")) then
-         call r%cli%get("makefp-screen-sweeps", r%makefp_sweeps, r%err)
+      if (r%cli%is_set("make-efp-screen-sweeps")) then
+         call r%cli%get("make-efp-screen-sweeps", r%makefp_sweeps, r%err)
          call run_check(r, N_SWEEPS)
          if (r%makefp_sweeps < 1) call run_die(r, N_SWEEPS//" must be at least 1")
       end if
-      if (r%cli%is_set("makefp-memory")) then
-         call r%cli%get("makefp-memory", r%makefp_memory, r%err)
+      if (r%cli%is_set("make-efp-memory")) then
+         call r%cli%get("make-efp-memory", r%makefp_memory, r%err)
          call run_check(r, N_MEMORY)
          if (.not. (r%makefp_memory > 0.0_dp .and. r%makefp_memory <= 1.0e6_dp)) call run_die(r, N_MEMORY//" must be "// &
                                                                                         "positive and at most 1e6 GiB")
@@ -81,7 +81,7 @@ contains
       else if (r%tddft) then
          why = "cannot be combined with --tddft"
       else if (r%opt) then
-         why = "cannot be combined with --opt: optimise first, then run --makefp on the optimised geometry"
+         why = "cannot be combined with --opt: optimise first, then run --make-efp on the optimised geometry"
       else if (r%nranks > 1) then
          why = "the response path is not rank-split; run it on a single rank"
       else if (r%df .and. r%cli%is_set("restart")) then
@@ -94,16 +94,16 @@ contains
       character(len=:), allocatable :: why
       logical :: any_option
 
-      r%makefp = r%cli%is_set("makefp")
-      any_option = r%cli%is_set("makefp-dispersion") .or. r%cli%is_set("makefp-vdw-scale") .or. &
-                   r%cli%is_set("makefp-screen-sweeps") .or. r%cli%is_set("makefp-memory")
+      r%makefp = r%cli%is_set("make-efp")
+      any_option = r%cli%is_set("make-efp-dispersion") .or. r%cli%is_set("make-efp-vdw-scale") .or. &
+                   r%cli%is_set("make-efp-screen-sweeps") .or. r%cli%is_set("make-efp-memory")
       if (.not. r%makefp) then
          if (any_option) call die_options_alone(r)
          return
       end if
       call parse_values(r)
       why = combination_refusal(r)
-      if (len(why) > 0) call run_die(r, "--makefp: "//why, RUN_CODE_UNSUPPORTED)
+      if (len(why) > 0) call run_die(r, "--make-efp: "//why, RUN_CODE_UNSUPPORTED)
    end subroutine run_makefp_parse
 
    module subroutine run_makefp_configure(r)

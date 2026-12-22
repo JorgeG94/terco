@@ -79,7 +79,7 @@ module trc_run
    character(len=*), parameter, public :: BUILD_TYPE = TERCO_BUILD_TYPE
 
    type :: run_makefp_t
-      !! The potential `--makefp` read back from the library: the arrays of the trc_makefp_* getters, flat, in their order
+      !! The potential `--make-efp` read back from the library: the arrays of the trc_makefp_* getters, flat, in their order
       integer :: npoint = 0, nlmo = 0, ncore = 0, nocc = 0, nao = 0, nfreq = 0
       real(c_double), allocatable :: points(:), mass(:), nuclear(:)
       integer(c_int), allocatable :: atoms(:)
@@ -192,12 +192,12 @@ module trc_run
       logical :: polar = .false.
       logical :: polar_ran = .false.
       real(dp) :: alpha(3, 3) = 0.0_dp
-      ! --makefp (trc_run_fragment.F90): a zero setting is the library's default
+      ! --make-efp (trc_run_fragment.F90): a zero setting is the library's default
       logical :: makefp = .false.
-      logical :: makefp_quadrupole = .true.    !! --makefp-dispersion all; false for dipole
-      real(dp) :: makefp_vdw = 0.0_dp          !! --makefp-vdw-scale
-      integer :: makefp_sweeps = 0             !! --makefp-screen-sweeps
-      real(dp) :: makefp_memory = 0.0_dp       !! --makefp-memory, GiB
+      logical :: makefp_quadrupole = .true.    !! --make-efp-dispersion all; false for dipole
+      real(dp) :: makefp_vdw = 0.0_dp          !! --make-efp-vdw-scale
+      integer :: makefp_sweeps = 0             !! --make-efp-screen-sweeps
+      real(dp) :: makefp_memory = 0.0_dp       !! --make-efp-memory, GiB
       logical :: makefp_ran = .false.
       type(run_makefp_t) :: fp
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
@@ -595,7 +595,7 @@ module trc_run
       end subroutine run_tddft_summary
 
       module subroutine run_makefp_parse(r)
-         !! --makefp and the --makefp-* options into r%makefp*, refusing what the method does not cover
+         !! --make-efp and the --make-efp-* options into r%makefp*, refusing what the method does not cover
          !! (trc_run_fragment.F90)
          implicit none
          type(run_t), intent(inout) :: r
@@ -881,7 +881,7 @@ contains
       else if (r%tddft) then
          why = "--tddft"
       else if (r%makefp) then
-         why = "--makefp"
+         why = "--make-efp"
       else if (r%df) then
          why = "--df"
       else if (len(r%pcm) > 0) then

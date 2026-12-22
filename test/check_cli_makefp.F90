@@ -1,11 +1,11 @@
 module check_cli_makefp_suite
    !!
-   !! The CLI's `--makefp`: the whole path a user runs (app/main.F90 -> trc_set_makefp, trc_run_scf, trc_run_makefp),
+   !! The CLI's `--make-efp`: the whole path a user runs (app/main.F90 -> trc_set_makefp, trc_run_scf, trc_run_makefp),
    !! read back from its --json summary:
    !!  1. every field of water's potential, exact, against metalquicha's (makefp_reference.F90);
    !!  2. the same with --df, from a TOML file with a [makefp] table;
    !!  3. the options reach the run, and the JSON lists the stage times;
-   !!  4. what is refused, with the reason, before the SCF, and --makefp-* without --makefp.
+   !!  4. what is refused, with the reason, before the SCF, and --make-efp-* without --make-efp.
    !! Arguments: the terco executable and a scratch path for its --json output. Run from test/.
    !!
    use pic_types, only: dp
@@ -28,10 +28,11 @@ contains
    subroutine collect_cli_makefp(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
-                  new_unittest("CLI --makefp: every number matches metalquicha's potential", test_exact), &
+                  new_unittest("CLI --make-efp: every number matches metalquicha's potential", test_exact), &
                   new_unittest("CLI [makefp] table of a TOML file, density-fitted", test_toml), &
-                  new_unittest("CLI --makefp-* reach the run, stage times", test_options), &
-                  new_unittest("CLI --makefp refusals, before the SCF", test_refusals) &
+                  new_unittest("CLI --make-efp-* reach the run, stage times", test_options), &
+                  new_unittest("CLI --make-efp alone: Cartesian and tightly converged", test_alone), &
+                  new_unittest("CLI --make-efp refusals, before the SCF", test_refusals) &
                   ]
    end subroutine collect_cli_makefp
 
@@ -118,7 +119,7 @@ contains
 
    subroutine test_exact(error)
       type(error_type), allocatable, intent(out) :: error
-      call against_reference(error, "water_rot.xyz -b basis_sets/cc-pvdz.json --cart --makefp --econv 1e-12 "// &
+      call against_reference(error, "water_rot.xyz -b basis_sets/cc-pvdz.json --cart --make-efp --econv 1e-12 "// &
                              "--gconv 1e-10", "", "makefp_water_rot_cc-pvdz_exact.ref")
    end subroutine test_exact
 
@@ -130,7 +131,7 @@ contains
    subroutine test_options(error)
       type(error_type), allocatable, intent(out) :: error
       type(json_file) :: json
-      character(len=*), parameter :: BASE = "water_rot.xyz -b basis_sets/6-31gs.json --cart --makefp"
+      character(len=*), parameter :: BASE = "water_rot.xyz -b basis_sets/6-31gs.json --cart --make-efp"
       real(dp), allocatable :: plain(:), scaled(:), swept(:)
       real(dp) :: total, stages
       logical :: found
@@ -144,26 +145,51 @@ contains
       if (allocated(error)) return
       call check(error, total >= stages .and. stages > 0.0_dp, "the stages are part of the total")
       if (allocated(error)) return
-      call run_cli(error, BASE//" --makefp-vdw-scale 0.8 --makefp-dispersion dipole --makefp-memory 1", ".vdw.json", json)
+      call run_cli(error, BASE//" --make-efp-vdw-scale 0.8 --make-efp-dispersion dipole --make-efp-memory 1", ".vdw.json", json)
       if (allocated(error)) return
       call json%get("makefp.screening.screen2", scaled, found)
-      call check(error, maxval(abs(scaled - plain)) > 1.0e-3_dp, "--makefp-vdw-scale changes nothing")
+      call check(error, maxval(abs(scaled - plain)) > 1.0e-3_dp, "--make-efp-vdw-scale changes nothing")
       if (allocated(error)) return
       call json%info("makefp.polarizabilities.quadrupole quadrupole", found=found)
       call json%destroy()
-      call check(error,.not. found, "--makefp-dispersion dipole still makes quadrupole tensors")
+      call check(error,.not. found, "--make-efp-dispersion dipole still makes quadrupole tensors")
       if (allocated(error)) return
-      call run_cli(error, BASE//" --makefp-screen-sweeps 3", ".sweeps.json", json)
+      call run_cli(error, BASE//" --make-efp-screen-sweeps 3", ".sweeps.json", json)
       if (allocated(error)) return
       call json%get("makefp.screening.screen2", swept, found)
       call json%destroy()
-      call check(error, maxval(abs(swept - plain)) > 1.0e-3_dp, "--makefp-screen-sweeps changes nothing")
+      call check(error, maxval(abs(swept - plain)) > 1.0e-3_dp, "--make-efp-screen-sweeps changes nothing")
    end subroutine test_options
+
+   subroutine test_alone(error)
+      !! With no other flag a spherical basis is read as Cartesian (25 functions, not 24) and the SCF is converged past
+      !! the default 1e-5; an explicit --gconv still wins.
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: BASE = "water.xyz -b basis_sets/cc-pvdz.json --make-efp"
+      type(json_file) :: json
+      integer :: nao
+      real(dp) :: tight, loose
+      logical :: found
+      call run_cli(error, BASE, ".alone.json", json)
+      if (allocated(error)) return
+      call json%get("makefp.basis functions", nao, found)
+      if (found) call json%get("scf convergence.final commutator norm", tight, found)
+      call json%destroy()
+      call check(error, found .and. nao == 25, "the basis is not Cartesian")
+      if (allocated(error)) return
+      call check(error, tight < 1.0e-7_dp, "the SCF stopped above 1e-7")
+      if (allocated(error)) return
+      call run_cli(error, BASE//" --gconv 1e-3", ".loose.json", json)
+      if (allocated(error)) return
+      call json%get("scf convergence.final commutator norm", loose, found)
+      call json%destroy()
+      call check(error, found .and. loose > 1.0e-7_dp, "--gconv is ignored")
+   end subroutine test_alone
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       character(len=*), parameter :: GEOMETRY = "water.xyz -b basis_sets/6-31gs.json"
-      character(len=*), parameter :: BASE = GEOMETRY//" --cart --makefp"
+      character(len=*), parameter :: BASE = GEOMETRY//" --cart --make-efp"
       call refused(BASE//" -f pbe", "Hartree-Fock reference")
       call refused(BASE//" --uhf 2", "closed shell")
       call refused(BASE//" --pcm cpcm --eps 78.3553", "--pcm")
@@ -172,12 +198,11 @@ contains
       call refused(BASE//" --tddft", "--tddft")
       call refused(BASE//" --opt", "--opt")
       call refused(BASE//" --symmetry c2v", "symmetry")
-      call refused("water.xyz -b basis_sets/cc-pvdz.json --makefp", "add --cart")
-      call refused(BASE//" --makefp-memory 1e-7", "against a limit")
-      call refused(BASE//" --makefp-dispersion octupole", "must be all or dipole")
-      call refused(BASE//" --makefp-vdw-scale 0", "must be positive")
-      call refused(BASE//" --makefp-screen-sweeps 0", "at least 1")
-      call refused(GEOMETRY//" --makefp-vdw-scale 0.8", "need --makefp")
+      call refused(BASE//" --make-efp-memory 1e-7", "against a limit")
+      call refused(BASE//" --make-efp-dispersion octupole", "must be all or dipole")
+      call refused(BASE//" --make-efp-vdw-scale 0", "must be positive")
+      call refused(BASE//" --make-efp-screen-sweeps 0", "at least 1")
+      call refused(GEOMETRY//" --make-efp-vdw-scale 0.8", "need --make-efp")
 
    contains
 

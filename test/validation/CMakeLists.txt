@@ -928,7 +928,7 @@ if(TERCO_BUILD_APP)
   endforeach()
   unset(_cli_tddft_probe)
 
-  # --makefp through the CLI: every field against metalquicha's potential, exact and from a TOML file with --df, the
+  # --make-efp through the CLI: every field against metalquicha's potential, exact and from a TOML file with --df, the
   # options and the refusals -- see check_cli_makefp.F90's own header.
   set(_cli_makefp_probe ${TERCO_TEST_BINARY_DIR}/cli_makefp_probe.json)
   terco_add_check(check_cli_makefp check_cli_makefp.F90 NEEDS_BASIS NEEDS_PYSCF_REF

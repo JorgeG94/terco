@@ -108,6 +108,8 @@ program trc_main
       !! Hessian's displaced points -- see the two trc_set_verbose pairs
       !! below.
    logical :: cart
+   real(dp), parameter :: MAKE_EFP_GCONV = 1.0e-7_dp
+      !! The |FDS - SDF| threshold of a --make-efp run without --gconv
    ! --opt
    character(len=:), allocatable :: opt_base, opt_refusal
    integer :: opt_base_slash
@@ -320,16 +322,17 @@ program trc_main
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
                        "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
-   call r%cli%add_flag("makefp", "every number of an effective fragment potential (GAMESS MAKEFP) from the converged "// &
-                       "closed-shell Hartree-Fock SCF, exact or --df, in a Cartesian basis (--cart): distributed "// &
+   call r%cli%add_flag("make-efp", "every number of an effective fragment potential (GAMESS MAKEFP) from the converged "// &
+                       "closed-shell Hartree-Fock SCF, exact or --df: distributed "// &
                        "multipoles, screening exponents, localised orbitals, static and imaginary-frequency "// &
-                       "polarizabilities. Two summary tables are printed and all of it goes to --json under 'makefp'")
-   call r%cli%add_option("makefp-dispersion", "the dynamic tensors of --makefp: all (dipole-dipole, dipole-quadrupole "// &
+                       "polarizabilities. Implies --cart, and --gconv defaults to 1e-7. Two summary "// &
+                       "tables are printed and all of it goes to --json under 'makefp'")
+   call r%cli%add_option("make-efp-dispersion", "the dynamic tensors of --make-efp: all (dipole-dipole, dipole-quadrupole "// &
                          "and quadrupole-quadrupole; the default) or dipole")
-   call r%cli%add_option("makefp-vdw-scale", "innermost layer of --makefp's screening grid in van der Waals radii (0.7)")
-   call r%cli%add_option("makefp-screen-sweeps", "most sweeps of a screening fit of --makefp (12); more change the "// &
+   call r%cli%add_option("make-efp-vdw-scale", "innermost layer of --make-efp's screening grid in van der Waals radii (0.7)")
+   call r%cli%add_option("make-efp-screen-sweeps", "most sweeps of a screening fit of --make-efp (12); more change the "// &
                          "exponents")
-   call r%cli%add_option("makefp-memory", "device memory the response of --makefp may use, GiB (default: what is free)")
+   call r%cli%add_option("make-efp-memory", "device memory the response of --make-efp may use, GiB (default: what is free)")
    call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
                        "derivative of terco's own energy, whose grid moves with the nuclei")
    call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
@@ -681,6 +684,8 @@ program trc_main
    call run_check(r, "--econv")
    call r%cli%get("gconv", r%gconv, r%err)
    call run_check(r, "--gconv")
+   ! The default is an energy's; the response and the multipoles are first order in the error it leaves in the orbitals.
+   if (r%cli%is_set("make-efp") .and. .not. r%cli%is_set("gconv")) r%gconv = MAKE_EFP_GCONV
    call r%cli%get("diis", r%ndiis, r%err)
    call run_check(r, "--diis")
    if (r%ndiis < 1) call run_die(r, "--diis must be at least 1")
@@ -748,7 +753,8 @@ program trc_main
    end if
    r%grad_grid_response = .not. r%cli%is_set("no-grad-grid-response")
    r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq")
-   cart = r%cli%is_set("cart")
+   ! A fragment potential is Cartesian by convention, whatever the basis file says.
+   cart = r%cli%is_set("cart") .or. r%cli%is_set("make-efp")
    if (r%hessian) then
       call r%cli%get("hessian-method", sval, r%err)
       call run_check(r, "--hessian-method")
@@ -880,7 +886,7 @@ program trc_main
    end if
 
    if (r%makefp .and. r%sym_wanted .and. .not. r%sym_lenient) then
-      call run_die(r, "--makefp: symmetry is not supported with a fragment potential; use --symmetry off", RUN_CODE_UNSUPPORTED)
+      call run_die(r, "--make-efp: symmetry is not supported with a fragment potential; use --symmetry off", RUN_CODE_UNSUPPORTED)
    end if
    ! --polarizability: what trc_run_polarizability would refuse, said before the SCF rather than after it. The library's
    ! own refusals stay as the backstop (an aufbau-violating reference, a Cartesian-only basis: checked below, once the
@@ -1460,11 +1466,6 @@ program trc_main
    ! another shell spans, which changes no energy but does change those coefficients (trc_basis_json, `prune_block`).
    if (r%makefp) call app_set_env("TRC_PRUNE_PRIMITIVES", "0")
    call run_api(r, trc_set_basis_json(r%h, app_c_string(r%basis_path)))
-   if (r%makefp) then
-      call run_api(r, trc_is_spherical(r%h, r%sph))
-      if (r%sph /= 0) call run_die(r, "--makefp: a fragment potential is Cartesian and this basis is spherical; "// &
-                                   "add --cart", RUN_CODE_UNSUPPORTED)
-   end if
    if (r%polar) then
       ! The response is Cartesian-only (trc_cphf/trc_cpks know nothing of the spherical AO count). Known once the basis
       ! is loaded, still before any SCF, so it is an input refusal.
@@ -1526,7 +1527,7 @@ program trc_main
    end if
    if (r%makefp) then
       call run_makefp_configure(r)
-      ! What the basis and the electron count refuse (a spherical basis, l above f, an ECP, the memory), before the SCF
+      ! What the basis and the electron count refuse (l above f, an ECP, the memory), before the SCF
       r%stage = "input"
       call run_api(r, trc_check_makefp(r%h))
       r%stage = "setup"
