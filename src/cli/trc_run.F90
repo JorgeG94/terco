@@ -140,7 +140,9 @@ module trc_run
       real(dp) :: tddft_gap_warn = 0.005_dp   !! --opt warns when the followed root is this close (Eh) to another; 0 never
       logical :: tddft_strict = .false.        !! --tddft-strict-root: --opt fails when the followed root's dominant pair changes
       logical :: tddft_ran = .false.
-      integer :: tddft_n = 0                    !! roots solved
+      character(len=:), allocatable :: tddft_spin   !! --tddft-spin: "singlet" (the default), "triplet" or "both"
+      integer, allocatable :: tddft_spins(:)    !! (tddft_n) each root's multiplicity, 1 or 3
+      integer :: tddft_n = 0                    !! roots solved (twice --tddft-roots with --tddft-spin both)
       integer :: tddft_open = 0                 !! candidate Ritz pairs the missed-root check left open (0: window closed)
       real(dp), allocatable :: tddft_omega(:), tddft_osc(:), tddft_ynorm(:), tddft_weight(:)   !! (tddft_n)
       real(dp), allocatable :: tddft_dipole(:, :)   !! (3, tddft_n)

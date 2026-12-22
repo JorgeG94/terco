@@ -322,7 +322,7 @@ the SUMMARY rows show the same quantities under shorter labels that fit the
 block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...; for an open shell
 `ri-ccsd active occ. a`/`b`, `ri-ccsd virtuals a`/`b`, `ri-mp2 opposite spin`, `ri-mp2 same spin` and
 `ri-ccsd (t) aaa` ... `abb`);
-`--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none), and with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
+`--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"multiplicities"` (1 or 3 per root), `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none) and an `"excited_states"` object, the same roots one object per state under metalquicha's keys; with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
 whose default is decided from the system (the charge, the guess, ...)
 appear in `"input"` only when the run was given one explicitly.
 `--riccsd --grad` adds the gradient keys, with `"gradient of": "scf energy +

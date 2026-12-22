@@ -83,6 +83,7 @@ contains
       end if
       if (r%cc .and. r%cc_ran) call add_ccsd(json, root, r)
       if (r%tddft_ran) call add_tddft(json, root, r)
+      if (r%tddft_ran) call add_excited_states(json, root, r)
       ! The final SCF's frontier orbitals, Eh: the restricted (or alpha) set,
       ! and for an unrestricted run the beta set under its own keys.
       if (r%has_homo(1)) call json%add(root, "homo energy", r%homo(1))
@@ -337,7 +338,7 @@ contains
    end subroutine add_ccsd_open
    subroutine add_tddft(json, root, r)
       !! TDDFT/TDHF: the roots' excitation energies (Eh and eV), oscillator strengths, ||Y||^2 (zero for the TDA),
-      !! transition dipoles and dominant orbital pairs, and the target root's total energy, the one --grad and --opt
+      !! transition dipoles, multiplicities (1 or 3) and dominant orbital pairs, and the target root's total energy, the one --grad and --opt
       !! differentiate, and `candidates open`, the Ritz pairs the missed-root check left
       !! open (0 when none). Arrays are per root, in ascending energy; the root numbers count from 1.
       type(json_core), intent(inout) :: json
@@ -347,7 +348,7 @@ contains
       integer :: k
       call json%create_object(obj, "tddft")
       call json%add(obj, "approximation", merge("tda", "rpa", r%tddft_tda))
-      call json%add(obj, "spin", "singlet")
+      call json%add(obj, "spin", r%tddft_spin)
       call json%add(obj, "roots", r%tddft_n)
       call json%add(obj, "candidates open", r%tddft_open)
       call json%add(obj, "target root", r%tddft_root)
@@ -355,6 +356,7 @@ contains
       if (len(r%func) > 0) call json%add(obj, "grid response", r%tddft_grid_response)
       call json%add(obj, "excitation energies", r%tddft_omega)
       call json%add(obj, "excitation energies ev", r%tddft_omega*HARTREE_TO_EV)
+      call json%add(obj, "multiplicities", r%tddft_spins)
       call json%add(obj, "oscillator strengths", r%tddft_osc)
       call json%add(obj, "y norms", r%tddft_ynorm)
       call json%add(obj, "dominant hole", r%tddft_hole)
@@ -367,6 +369,37 @@ contains
       call json%add(obj, rows)
       call json%add(root, obj)
    end subroutine add_tddft
+
+   subroutine add_excited_states(json, root, r)
+      !! The same roots under metalquicha's keys, "excited_states", one object per state, so that its plotting and
+      !! validation scripts read a terco run unchanged. `transition_dipole` is in atomic units, as there.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: obj, states, entry
+      real(dp) :: ground
+      integer :: k
+
+      ground = real(r%tddft_etot, dp) - r%tddft_omega(r%tddft_root)
+      call json%create_object(obj, "excited_states")
+      call json%add(obj, "n_states", r%tddft_n)
+      call json%add(obj, "method", merge("tda", "rpa", r%tddft_tda))
+      call json%add(obj, "spin", r%tddft_spin)
+      call json%create_array(states, "states")
+      do k = 1, r%tddft_n
+         call json%create_object(entry, "")
+         call json%add(entry, "state", k)
+         call json%add(entry, "spin", merge("triplet", "singlet", r%tddft_spins(k) == 3))
+         call json%add(entry, "excitation_energy_hartree", r%tddft_omega(k))
+         call json%add(entry, "excitation_energy_ev", r%tddft_omega(k)*HARTREE_TO_EV)
+         call json%add(entry, "total_energy_hartree", ground + r%tddft_omega(k))
+         call json%add(entry, "oscillator_strength", r%tddft_osc(k))
+         call json%add(entry, "transition_dipole", r%tddft_dipole(:, k))
+         call json%add(states, entry)
+      end do
+      call json%add(obj, states)
+      call json%add(root, obj)
+   end subroutine add_excited_states
 
    subroutine add_build(json, root)
       !! What this binary was built as, so a benchmark can tell a device

@@ -62,9 +62,9 @@ rely exclusively on do concurrent to do the parallelization of the quartets.
   and RI-CCSD(T), one rank. Validated against PySCF's DF-CCSD(T) and
   DF-UCCSD(T). See {doc}`theory` for the method and its limits, and
   {doc}`cli` for the options.
-- **Excited states**: closed-shell singlet TDA/CIS and full-RPA (TDHF,
-  Casida) excitation energies and oscillator strengths, and the analytic
-  gradient of a chosen root, so excited-state geometry optimisation works;
+- **Excited states**: closed-shell singlet and triplet TDA/CIS and full-RPA
+  (TDHF, Casida) excitation energies and oscillator strengths, and the analytic
+  gradient of a chosen singlet root, so excited-state geometry optimisation works;
   RHF or RKS with an LDA, GGA or global-hybrid functional, validated against
   pyscf's tdscf ({doc}`cli`).
 - **Solvation**: C-PCM and IEF-PCM SCF energies, RKS and UKS, any

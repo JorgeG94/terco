@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 41
+#define TRC_ABI_MINOR 42
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -935,8 +935,10 @@ int trc_polarizability(trc_handle_t handle, double* alpha);
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
  * in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
  * Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;
- * `singlet` must be non-zero (triplets are not implemented and are
- * TRC_ERR_UNSUPPORTED); `target_root` is the root, 1-based and at most
+ * `singlet` is 1 for singlets, 0 for triplets and 2 for both manifolds
+ * (`nroots` of each, merged by energy: 2 nroots roots, whose spins
+ * trc_tddft_spins gives), and any other non-zero value means 1; there is
+ * no gradient unless it is 1 (0 and 2 since ABI 1.42). `target_root` is the root, 1-based and at most
  * `nroots`, whose gradient trc_run_gradient returns and whose total
  * energy trc_tddft_energy reports; `grid_response` (non-zero, the
  * default of a context that never calls this) differentiates the
@@ -988,10 +990,10 @@ int trc_set_tddft_density_screen(trc_handle_t handle, int on);
  * trc_run_gradient after it) will be refused for this context's CURRENT
  * settings, answered from the settings alone, before any SCF runs:
  * TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run
- * would give -- a triplet, an unrestricted reference, a meta-GGA,
+ * would give -- an unrestricted reference, a meta-GGA,
  * range-separated, VV10 or double-hybrid functional, an f basis,
  * a continuum solvent, more than one rank, an RI-MP2 or RI-CCSD
- * result held, and with `gradient` a --df reference (the excited-state gradient over a
+ * result held, and with `gradient` a triplet or a --df reference (the excited-state gradient over a
  * fit is not implemented yet; the energies are, ABI 1.36). A geometry optimiser asks this
  * before its first step.
  * What only a finished SCF knows (functions dropped by canonical
@@ -1043,6 +1045,14 @@ int trc_tddft_window_open(trc_handle_t handle, int* nopen);
  * and fewer than trc_tddft_nroots is TRC_ERR_BADARG (nothing is written).
  */
 int trc_tddft_energies(trc_handle_t handle, int n, double* omega, double* oscillator, double* ynorm, double* dipole);
+
+/**
+ * The spin multiplicity of each root of the last trc_run_tddft, in the order of trc_tddft_energies: 1 for
+ * a singlet, 3 for a triplet (one entry per triplet, not per component). `spin` holds trc_tddft_nroots
+ * values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG (nothing is
+ * written). (ABI 1.42.)
+ */
+int trc_tddft_spins(trc_handle_t handle, int n, int* spin);
 
 /**
  * The dominant orbital pair of each root of the last trc_run_tddft:

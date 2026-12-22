@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter :: TRC_ABI_MINOR = 42
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1334,8 +1334,10 @@ module trc_c_interfaces
          !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
          !! in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
          !! Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;
-         !! `singlet` must be non-zero (triplets are not implemented and are
-         !! TRC_ERR_UNSUPPORTED); `target_root` is the root, 1-based and at most
+         !! `singlet` is 1 for singlets, 0 for triplets and 2 for both manifolds
+         !! (`nroots` of each, merged by energy: 2 nroots roots, whose spins
+         !! trc_tddft_spins gives), and any other non-zero value means 1; there is
+         !! no gradient unless it is 1 (0 and 2 since ABI 1.42). `target_root` is the root, 1-based and at most
          !! `nroots`, whose gradient trc_run_gradient returns and whose total
          !! energy trc_tddft_energy reports; `grid_response` (non-zero, the
          !! default of a context that never calls this) differentiates the
@@ -1408,10 +1410,10 @@ module trc_c_interfaces
          !! trc_run_gradient after it) will be refused for this context's CURRENT
          !! settings, answered from the settings alone, before any SCF runs:
          !! TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run
-         !! would give -- a triplet, an unrestricted reference, a meta-GGA,
+         !! would give -- an unrestricted reference, a meta-GGA,
          !! range-separated, VV10 or double-hybrid functional, an f basis,
          !! a continuum solvent, more than one rank, an RI-MP2 or RI-CCSD
-         !! result held, and with `gradient` a --df reference (the excited-state gradient over a
+         !! result held, and with `gradient` a triplet or a --df reference (the excited-state gradient over a
          !! fit is not implemented yet; the energies are, ABI 1.36). A geometry optimiser asks this
          !! before its first step.
          !! What only a finished SCF knows (functions dropped by canonical
@@ -1481,6 +1483,18 @@ module trc_c_interfaces
          real(c_double), intent(out) :: ynorm(*)
          real(c_double), intent(out) :: dipole(*)
       end function trc_tddft_energies
+
+      integer(c_int) function trc_tddft_spins(handle, n, spin) bind(c) result(res)
+         !! The spin multiplicity of each root of the last trc_run_tddft, in the order of trc_tddft_energies: 1 for
+         !! a singlet, 3 for a triplet (one entry per triplet, not per component). `spin` holds trc_tddft_nroots
+         !! values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG (nothing is
+         !! written). (ABI 1.42.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: n
+         integer(c_int), intent(out) :: spin(*)
+      end function trc_tddft_spins
 
       integer(c_int) function trc_tddft_character(handle, n, hole, particle, weight) bind(c) result(res)
          !! The dominant orbital pair of each root of the last trc_run_tddft:

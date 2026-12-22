@@ -9,7 +9,8 @@ module trc_tddft_df
    !!     K2[x]_ia = sum_jb (ib|ja) x_jb
    !!
    !! `trc_tddft` combines them (its header has the derivation): TDA 2 J - c_x K1; RPA
-   !! (A+B) 4 J - c_x (K1 + K2) and (A-B) -c_x (K1 - K2). The XC kernel is not here.
+   !! (A+B) 4 J - c_x (K1 + K2) and (A-B) -c_x (K1 - K2). A triplet has no J
+   !! (`df_request_t%coulomb`): its J products are skipped. The XC kernel is not here.
    !!
    !! `setup` takes the packed B over from `df_jk_t` (a move, no copy) and `restore`
    !! returns it, so no application needs the fit passed down.
@@ -103,6 +104,8 @@ module trc_tddft_df
       !! The most trial vectors one application will be given; sizes the per-group scratch reserve.
       integer(int64) :: extra_bytes = 0
       !! Device bytes left to the caller beside this object.
+      logical :: coulomb = .true.
+      !! J products will be asked for; false (a triplet) and `jx` is returned zero without a launch over the blocks.
    end type df_request_t
 
    type :: df_pass_t
@@ -126,6 +129,8 @@ module trc_tddft_df
       !! The most vectors, and vector groups, one `apply` received (what the solve actually asked of the blocks).
       logical :: exchange = .false.
       !! boo and bvv exist (a hybrid reference).
+      logical :: coulomb = .true.
+      !! J is formed (`df_request_t%coulomb`).
       logical :: k2 = .false.
       !! The K2 scratch exists (`df_request_t%k2`).
       real(dp), allocatable :: bpk(:, :)
@@ -304,6 +309,7 @@ contains
       call choose_blocks(plan, req%extra_bytes, this%qblk, this%nres, err)
       if (err%has_error()) return
       this%exchange = exchange
+      this%coulomb = req%coulomb
       this%k2 = plan%k2
       this%n = n
       this%nocc = no
@@ -387,7 +393,7 @@ contains
       !! jx(:, k) = J[x_k] and, with exchange, k1(:, k) = K1[x_k] and (`want_k2`) k2(:, k) = K2[x_k] for the nvec
       !! vectors x(:, k) (nocc nvir flattened), all device-resident, in one pass over the blocks: the chunks are the
       !! outer loop and the groups of at most VMAX vectors the inner one (module header). `k1` is not touched
-      !! without exchange, `k2` unless `want_k2`.
+      !! without exchange, `k2` unless `want_k2`; `jx` is zero without `coulomb`.
       class(df_excitation_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: nvec
@@ -420,8 +426,11 @@ contains
             if (want_k2) call reorder_xq(no, nv, pass%g, x(1, pass%g0 + 1), this%xq((grp - 1)*nov*VMAX + 1))
          end do
       end if
+      if (.not. this%coulomb) call zero_vector(int(nov, int64)*nvec, jx)
       call this%tbl%step_off(lp, ST_DF_REST, tc)
       do c = 1, nchunk
+         ! A triplet of a pure functional has no product to form.
+         if (.not. (this%coulomb .or. this%exchange)) exit
          pass%p0 = (c - 1)*this%qblk + 1
          pass%np = min(this%qblk, this%naux - pass%p0 + 1)
          pass%want_k2 = want_k2
@@ -549,11 +558,13 @@ contains
       xo = int(pass%grp - 1, int64)*nov*VMAX
       beta = merge(0.0_dp, 1.0_dp, pass%p0 == 1)
       ! J: t = B_ov^T x, J += B_ov t
-      call this%tbl%step_on(lp, ST_DF_J, tc)
-      call lp%gemm("N", "N", np, g, nov, 1.0_dp, blocks%bov(ov + 1), np, x, nov, 0.0_dp, this%tq, np)
-      call lp%gemm("T", "N", nov, g, np, 1.0_dp, blocks%bov(ov + 1), np, this%tq, np, beta, jx, nov)
-      call this%tbl%step_off(lp, ST_DF_J, tc)
-      call this%tbl%add_flop(ST_DF_J, 4_int64*np*nov*g)
+      if (this%coulomb) then
+         call this%tbl%step_on(lp, ST_DF_J, tc)
+         call lp%gemm("N", "N", np, g, nov, 1.0_dp, blocks%bov(ov + 1), np, x, nov, 0.0_dp, this%tq, np)
+         call lp%gemm("T", "N", nov, g, np, 1.0_dp, blocks%bov(ov + 1), np, this%tq, np, beta, jx, nov)
+         call this%tbl%step_off(lp, ST_DF_J, tc)
+         call this%tbl%add_flop(ST_DF_J, 4_int64*np*nov*g)
+      end if
       if (.not. this%exchange) return
       ! K1: W(i, k, b, Q) = sum_j B_oo(j, i, Q) x(j, k, b), K1(i, k, a) += W((i, k), (b, Q)) B_vv((b, Q), a)
       call this%tbl%step_on(lp, ST_DF_K1, tc)
@@ -576,6 +587,16 @@ contains
       call this%tbl%step_off(lp, ST_DF_K2, tc)
       call this%tbl%add_flop(ST_DF_K2, 4_int64*np*no*no*nv*g)
    end subroutine chunk_products
+
+   subroutine zero_vector(n, x)
+      !! x := 0, on the device.
+      integer(int64), intent(in) :: n
+      real(dp), intent(out) :: x(n)
+      integer(int64) :: i
+      do concurrent(i=1:n)
+         x(i) = 0.0_dp
+      end do
+   end subroutine zero_vector
 
    subroutine reorder_x(no, nv, g, x, xk)
       !! xk(j, k, b) = x(j, b, k): the vectors beside each other along the second index, so one GEMM

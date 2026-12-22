@@ -82,7 +82,7 @@ module check_tddft_rpa_suite
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_tddft, only: trc_tddft_options_t, trc_tddft_result_t, trc_tddft_op_t, trc_tddft_solve_rks, &
                         trc_tddft_reference_t, &
-                        trc_tddft_refuse_reason
+                        trc_tddft_refuse_reason, TDDFT_SPIN_BOTH
    use trc_test_basis, only: read_xyz
    use trc_basis_json, only: trc_basis_from_json
    use trc_error, only: error_t
@@ -688,15 +688,15 @@ contains
       type(error_t) :: err
 
       ! Pure refusal logic.
-      o%singlet = .false.
-      call check_refused(error, trc_tddft_refuse_reason(o), "triplet", "singlet")
+      o%spin = TDDFT_SPIN_BOTH
+      call check_refused(error, trc_tddft_refuse_reason(o), "both manifolds at once", "one manifold")
       if (allocated(error)) return
       o = trc_tddft_options_t()
       o%tda = .false.
       call check(error, len_trim(trc_tddft_refuse_reason(o)) == 0, "the RPA must not be refused")
       if (allocated(error)) return
-      o%singlet = .false.
-      call check_refused(error, trc_tddft_refuse_reason(o), "RPA triplet", "singlet")
+      o%spin = TDDFT_SPIN_BOTH
+      call check_refused(error, trc_tddft_refuse_reason(o), "RPA of both manifolds", "one manifold")
       if (allocated(error)) return
       o = trc_tddft_options_t()
       call check_refused(error, trc_tddft_refuse_reason(o, nspin=2), "UHF/UKS", "closed-shell")
@@ -726,11 +726,11 @@ contains
       call fixture_build(error)
       if (allocated(error)) return
       o = fx%opts
-      o%singlet = .false.
+      o%spin = TDDFT_SPIN_BOTH
       call solve(o, td, err)
-      call check(error, err%has_error() .and. .not. td%converged, "singlet=.false. must be an error")
+      call check(error, err%has_error() .and. .not. td%converged, "both manifolds in one solve must be an error")
       if (allocated(error)) return
-      call check(error, index(err%get_message(), "singlet") > 0, "refusal message: "//err%get_message())
+      call check(error, index(err%get_message(), "one manifold") > 0, "refusal message: "//err%get_message())
       if (allocated(error)) return
 
       ! More roots than occupied-virtual pairs.

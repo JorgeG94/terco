@@ -123,11 +123,11 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 
 | Flag | Meaning |
 |---|---|
-| `--tddft` | singlet excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
+| `--tddft` | excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |
 | `--tddft-approx` | `tda` (the default; CIS for Hartree-Fock) or `rpa` (TDHF / Casida) |
-| `--tddft-spin` | `singlet`; `triplet` is refused |
+| `--tddft-spin` | `singlet` (the default), `triplet`, or `both`: `--tddft-roots` of each, merged by energy. Energies only for the last two |
 | `--tddft-tol`, `--tddft-iterations` | Davidson residual norm (1e-8) and iteration limit (50) |
 | `--tddft-missed-root-iterations` | iterations after the probe that still iterate candidate Ritz pairs, the missed-root guard (0, the default: none is iterated and they are reported open, naming this option; 24 recovers a root the guesses miss, at about twice the wall time on 40 waters; `--grad` and `--opt`, which follow a root by index, use 24 unless this is given) |
 | `--tddft-cpks-tol` | residual norm of the gradient's Z-vector (1e-9) |
@@ -157,13 +157,20 @@ block counts both warnings (`tddft_state_changes`, `tddft_gap_warnings`).
 `--opt-init-hessian terco` with `--opt-algorithm nr` or a P-RFO saddle search is
 refused with `--tddft`: the excited-state gradient has no Hessian to difference.
 
-Refused before the SCF, with the reason: triplets, an open shell, meta-GGAs,
+A triplet has no Coulomb term and the spin-difference exchange-correlation
+kernel; its oscillator strength is zero by spin. If the closed shell is unstable
+against spin polarisation (stretched bonds, diradicals; common for Hartree-Fock)
+the triplet solve stops and says that the reference is triplet-unstable:
+converge an unrestricted reference instead.
+
+Refused before the SCF, with the reason: `--grad` or `--opt` of a triplet, an open shell, meta-GGAs,
 range-separated hybrids, VV10, double hybrids, an f basis,
 `--df` with `--grad` or `--opt` (the energies over a fit are implemented, the gradient
 is not yet), `--pcm`, `--rimp2`, `--riccsd`, `--hessian` and more than one rank.
 
 ```sh
 terco water.xyz -b 6-31gs -f pbe --tddft --tddft-roots 4                 # energies
+terco water.xyz -b 6-31gs -f pbe --tddft --tddft-spin both               # singlets and triplets
 terco water.xyz -b 6-31g -f pbe --tddft --tddft-root 2 --grad            # gradient of root 2
 terco h2co.xyz -b 6-31g --tddft --tddft-root 1 --opt                     # S1 geometry (CIS)
 ```

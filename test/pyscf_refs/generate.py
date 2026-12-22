@@ -4568,6 +4568,83 @@ def gen_tddft_df(molname, space, funcname):
     (TEST / probe_rel).unlink()
 
 
+def gen_tddft_triplet(molname, space, funcname):
+    """check_tddft_triplet.F90: the lowest triplet TDA and RPA roots of an RHF/RKS reference on terco's own grid,
+    over exact integrals and over mf.density_fit(auxbasis=def2-universal-jkfit): the eigenvalues of the matrix
+    that pyscf's own response function (gen_vind with td.singlet = False) builds column by column
+    (_df_dense_roots), so no Davidson of either code enters the reference. `space` as gen_tddft_df.
+    Written: E_SCF, E_SCF_DF, OMEGA_TDA, OMEGA_RPA, OMEGA_TDA_DF, OMEGA_RPA_DF."""
+    PYSCF = {"hf": None, "svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    basname = "6-31gs" if space == "cart" else "cc-pvdz"
+    xyzname = molname + ".xyz"
+    probe_rel = f"tddft_triplet_{molname}_{space}_{funcname}_probe.bin"
+    run_bin("check_tddft_triplet", [xyzname, f"basis_sets/{basname}.json", "basis_sets/def2-universal-jkfit.json",
+                                    molname, space, funcname, str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    n, natm, no, nroots = (r.i8() for _ in range(4))
+    tags = tuple(r.str_(16) for _ in range(3))
+    e_t = r.f8(2)
+    om_t = [r.f8(nroots) for _ in range(4)]
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, space, funcname):
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    if len(atoms) != natm:
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: natm mismatch terco {natm} xyz {len(atoms)}")
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    auxfile = TEST / "basis_sets" / "def2-universal-jkfit.json"
+    aux = bse_json_basis(auxfile, elements)
+    charge = sum(elements[sym] for sym, _ in atoms) - 2 * no
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                charge=charge, spin=0, verbose=0)
+    if mol.nao_nr() != n:
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: nao mismatch terco {n} pyscf {mol.nao_nr()}")
+    label = f"tddft_triplet {molname}/{basname}/{space}/{funcname}"
+    energies, grads, omegas = [], [], []
+    for fitted in (False, True):
+        def make_mf():
+            if funcname == "hf":
+                m = scf.RHF(mol)
+            else:
+                m = dft.RKS(mol)
+                m.xc = PYSCF[funcname]
+                m.grids.coords = np.ascontiguousarray(pts)
+                m.grids.weights = wts
+                m.grids.non0tab = None
+            return m.density_fit(auxbasis=aux) if fitted else m
+
+        for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8, 3.0e-8):
+            try:
+                mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+                break
+            except ConvergenceError:
+                if conv_tol_grad == 3.0e-8:
+                    raise
+        energies.append(mf.e_tot)
+        grads.append(grad_norm)
+        for rpa_ in (False, True):
+            td = mf.TDA() if not rpa_ else (mf.TDHF() if funcname == "hf" else mf.TDDFT())
+            td.singlet = False
+            omegas.append(_df_dense_roots(td, rpa_, nroots))
+    w = RefWriter(f"tddft_triplet_{molname}_{space}_{funcname}.ref")
+    w.header(f"{label} (triplets, exact and density-fitted)", [TEST / "check_tddft_triplet.F90", basfile, auxfile,
+                                                               TEST / xyzname])
+    w.real("E_SCF", energies[0])
+    w.real("E_SCF_DF", energies[1])
+    for tag, om in zip(("OMEGA_TDA", "OMEGA_RPA", "OMEGA_TDA_DF", "OMEGA_RPA_DF"), omegas):
+        w.vector(tag, om)
+    w.real("GRAD_NORM", max(grads))
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t[0] - energies[0]):.2e} {abs(e_t[1] - energies[1]):.2e}  |d(omega)| "
+          + " ".join(f"{np.abs(a - b).max():.2e}" for a, b in zip(om_t, omegas)))
+    (TEST / probe_rel).unlink()
+
+
 def gen_tddft_s1_min():
     """The first singlet excited state (TDA / CIS, RHF/STO-3G) of formaldehyde at the geometry
     test/formaldehyde_s1.xyz, which terco's S1 geometry optimisation converges to
@@ -9045,6 +9122,12 @@ CASES = {
     "tddft_df_formamide_sph_hf": lambda: gen_tddft_df("formamide", "sph", "hf"),
     "tddft_df_formamide_sph_pbe": lambda: gen_tddft_df("formamide", "sph", "pbe"),
     "tddft_df_formamide_sph_b3lyp": lambda: gen_tddft_df("formamide", "sph", "b3lyp"),
+    "tddft_triplet_water_cart_hf": lambda: gen_tddft_triplet("water", "cart", "hf"),
+    "tddft_triplet_water_cart_svwn": lambda: gen_tddft_triplet("water", "cart", "svwn"),
+    "tddft_triplet_water_cart_pbe": lambda: gen_tddft_triplet("water", "cart", "pbe"),
+    "tddft_triplet_water_cart_b3lyp": lambda: gen_tddft_triplet("water", "cart", "b3lyp"),
+    "tddft_triplet_formaldehyde_sph_hf": lambda: gen_tddft_triplet("formaldehyde", "sph", "hf"),
+    "tddft_triplet_formaldehyde_sph_b3lyp": lambda: gen_tddft_triplet("formaldehyde", "sph", "b3lyp"),
     "kxc": gen_kxc,
     "rimp2_uhf": gen_rimp2_uhf,
     "scf_df": gen_scf_df,

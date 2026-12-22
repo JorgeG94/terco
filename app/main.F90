@@ -257,19 +257,19 @@ program trc_main
                          ": the two frames of a mixed-spin tile); "// &
                          "a budget below one triple of the routine that runs is warned of before the iterations; "// &
                          "no effect on the reference routine")
-   call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
+   call r%cli%add_flag("tddft", "excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
                        "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &
                        "--tddft-root, with --opt its geometry optimisation (not yet over --df, whose energies "// &
                        "are the response of the fitted energy). Refused with triplets, UHF/UKS, "// &
                        "meta-GGAs, range-separated hybrids, VV10, double hybrids, an f basis, --pcm, --rimp2, "// &
                        "--riccsd, --hessian and more than one rank")
-   call r%cli%add_option("tddft-roots", "number of singlet roots wanted (3)")
+   call r%cli%add_option("tddft-roots", "number of roots wanted (3), of each spin with --tddft-spin both")
    call r%cli%add_option("tddft-root", "the root --grad and --opt differentiate, counted from 1 (1); at most "// &
                          "--tddft-roots (give one more to watch the next root's gap while optimising)")
    call r%cli%add_option("tddft-approx", "tda (Tamm-Dancoff; CIS for Hartree-Fock; the default) or rpa (TDHF / "// &
                          "Casida, which also reports ||Y||^2)")
-   call r%cli%add_option("tddft-spin", "singlet (the only one implemented; triplet is refused)")
+   call r%cli%add_option("tddft-spin", "singlet (the default), triplet, or both; --grad and --opt take singlet only")
    call r%cli%add_option("tddft-tol", "Davidson residual norm of the excitation energies (1e-8)")
    call r%cli%add_option("tddft-iterations", "most Davidson iterations (50)")
    call r%cli%add_option("tddft-missed-root-iterations", "iterations after the probe in which candidate Ritz pairs "// &

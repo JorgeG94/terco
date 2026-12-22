@@ -11,7 +11,7 @@ module check_capi_tddft_suite
    !!     grid's derivative (about 1e-5);
    !!  3. state: the roots are not there before trc_run_tddft, trc_run_scf drops them and the gradient is the SCF's
    !!     again, trc_run_hessian refuses after a TDDFT run;
-   !!  4. what is refused, with TRC_ERR_UNSUPPORTED and a message: a triplet (trc_set_tddft), a meta-GGA, a
+   !!  4. what is refused, with TRC_ERR_UNSUPPORTED and a message: a triplet's gradient, a meta-GGA, a
    !!     range-separated hybrid, a double hybrid, an open shell (trc_check_tddft), and a bad root (TRC_ERR_BADARG).
    !!  5. state rules: SCF, TDDFT, SCF, TDDFT gives identical roots and no roots in between; RI-MP2 after TDDFT drops the
    !!     roots and the gradient is RI-MP2's; an effective core potential (HI/def2-SVP) refuses the excited-state
@@ -42,7 +42,7 @@ module check_capi_tddft_suite
                                trc_set_tddft_missed_root_iterations, trc_set_tddft_density_screen, trc_check_tddft, trc_run_tddft, &
                                trc_tddft_nroots, trc_tddft_window_open, &
                                trc_tddft_energies, trc_timing, trc_timing_count, TRC_TIMING_NAME_MAX, &
-                               trc_tddft_character, trc_tddft_energy, trc_tddft_target_root, trc_abi_version, &
+                               trc_tddft_character, trc_tddft_energy, trc_tddft_target_root, trc_tddft_spins, trc_abi_version, &
                                trc_set_aux_json, trc_set_jkfit_json, trc_set_df, trc_set_rimp2, trc_run_rimp2, &
                                trc_save_scf, trc_load_scf, &
                                TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_BADARG, TRC_ERR_STATE, TRC_ERR_NULL, TRC_ABI_MINOR
@@ -68,6 +68,7 @@ contains
                   new_unittest("spherical basis: TDA and RPA gradients of a root vs pyscf", test_spherical), &
                   new_unittest("--df: the energies match the fitted pyscf anchor, the gradient is refused", test_df), &
                   new_unittest("state: before the run, after a new SCF, the Hessian", test_state), &
+                  new_unittest("triplets and both manifolds: energies, spins, no gradient", test_triplets), &
                   new_unittest("refusals", test_refusals), &
                   new_unittest("missed-root iterations: 0 is the default, 24 reaches the solver", &
                                test_missed_root), &
@@ -436,6 +437,63 @@ contains
       rc = trc_destroy(handle)
    end subroutine test_state
 
+   subroutine test_triplets(error)
+      !! Water HF/6-31G* (Cartesian): trc_set_tddft with singlet = 0 against the triplet anchor, and with 2 both
+      !! manifolds, told apart by trc_tddft_spins; the gradient after either is refused.
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: handle
+      real(c_double) :: omega(6), osc(6), ynorm(6), dipole(18)
+      real(dp) :: om_ref(3), e_ref
+      integer(c_int) :: rc, nroots, spin(6)
+      integer :: u
+      logical :: ok
+
+      call open_handle(error, handle, "", "basis_sets/6-31gs.json", ok)
+      if (allocated(error)) return
+      call ref_require("tddft_triplet_water_cart_hf.ref", u)
+      call ref_read_real(u, "E_SCF", e_ref)
+      call ref_read_real(u, "E_SCF_DF", e_ref)
+      call ref_read_vector(u, "OMEGA_TDA", 3, om_ref)
+      call ref_close(u)
+      rc = trc_set_force_cartesian(handle, 1_c_int)
+      rc = trc_set_tddft(handle, 3_c_int, 1_c_int, 0_c_int, 1_c_int, 1_c_int)
+      call check(error, rc == TRC_OK, "trc_set_tddft takes a triplet: "//message_of(handle))
+      if (.not. allocated(error)) then
+         rc = trc_run_scf(handle)
+         rc = trc_run_tddft(handle)
+         call check(error, rc == TRC_OK, "trc_run_tddft, triplets: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_energies(handle, 6_c_int, omega, osc, ynorm, dipole)
+         rc = trc_tddft_spins(handle, 6_c_int, spin)
+         call check(error, rc == TRC_OK .and. all(spin(:3) == 3) .and. maxval(abs(omega(:3) - om_ref)) < 1.0e-6_dp &
+                    .and. all(osc(:3) == 0.0_c_double), "the triplet roots match pyscf")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_run_gradient(handle)
+         call check(error, rc == TRC_ERR_UNSUPPORTED .and. index(message_of(handle), "singlets only") > 0, &
+                    "a triplet's gradient is refused: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_set_tddft(handle, 3_c_int, 1_c_int, 2_c_int, 1_c_int, 1_c_int)
+         rc = trc_run_tddft(handle)
+         call check(error, rc == TRC_OK, "trc_run_tddft, both: "//message_of(handle))
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_nroots(handle, nroots)
+         rc = trc_tddft_spins(handle, 5_c_int, spin)
+         call check(error, nroots == 6 .and. rc == TRC_ERR_BADARG, "both manifolds hold six roots; five are too few")
+      end if
+      if (.not. allocated(error)) then
+         rc = trc_tddft_energies(handle, 6_c_int, omega, osc, ynorm, dipole)
+         rc = trc_tddft_spins(handle, 6_c_int, spin)
+         call check(error, rc == TRC_OK .and. count(spin == 3) == 3 .and. count(spin == 1) == 3 .and. &
+                    maxval(abs(pack(omega, spin == 3) - om_ref)) < 1.0e-6_dp .and. all(omega(2:) >= omega(:5)), &
+                    "both manifolds, ascending, the triplets those of pyscf")
+      end if
+      rc = trc_destroy(handle)
+   end subroutine test_triplets
+
    subroutine expect_unsupported(error, functional, tddft_spin, word)
       !! trc_check_tddft on a handle with `functional` (and the spin of trc_set_tddft) refuses with `word`.
       type(error_type), allocatable, intent(out) :: error
@@ -448,15 +506,10 @@ contains
       call open_handle(error, handle, functional, "basis_sets/sto-3g.json", ok)
       if (allocated(error)) return
       rc = trc_set_tddft(handle, 2_c_int, 1_c_int, tddft_spin, 1_c_int, 1_c_int)
-      if (tddft_spin == 0_c_int) then
-         call check(error, rc == TRC_ERR_UNSUPPORTED .and. index(message_of(handle), word) > 0, &
-                    "a triplet is refused by trc_set_tddft: "//message_of(handle))
-      else
-         rc = trc_check_tddft(handle, 1_c_int)
-         call check(error, rc == TRC_ERR_UNSUPPORTED, "'"//functional//"' must be refused, status "//to_string(int(rc)))
-         if (.not. allocated(error)) call check(error, index(message_of(handle), word) > 0, &
-                                                "the message for '"//functional//"' says: "//message_of(handle))
-      end if
+      rc = trc_check_tddft(handle, 1_c_int)
+      call check(error, rc == TRC_ERR_UNSUPPORTED, "'"//functional//"' must be refused, status "//to_string(int(rc)))
+      if (.not. allocated(error)) call check(error, index(message_of(handle), word) > 0, &
+                                             "the message for '"//functional//"' says: "//message_of(handle))
       rc = trc_destroy(handle)
    end subroutine expect_unsupported
 
@@ -466,7 +519,9 @@ contains
       integer(c_int) :: rc
       logical :: ok
 
-      call expect_unsupported(error, "", 0_c_int, "triplet")
+      call expect_unsupported(error, "", 0_c_int, "singlets only")
+      if (allocated(error)) return
+      call expect_unsupported(error, "", 2_c_int, "singlets only")
       if (allocated(error)) return
       call expect_unsupported(error, "tpss", 1_c_int, "meta-GGA")
       if (allocated(error)) return

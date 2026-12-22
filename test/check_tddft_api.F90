@@ -25,7 +25,7 @@ module check_tddft_api_suite
    !!     antisymmetric for Ta, against the same products formed through the enumerated `fock_nosym_many` on the
    !!     split densities: Hartree-Fock (both products), B3LYP (A-B, which has no xc term, so the whole product), PBE
    !!     (A-B is the diagonal, with and without `force_antisym`, which must also leave A+B alone);
-   !!  5. what is refused before any work: triplets, meta-GGA, range-separated,
+   !!  5. what is refused before any work: triplet gradients, meta-GGA, range-separated,
    !!     VV10 and double-hybrid functionals, an f basis, an unknown
    !!     functional, a root outside 1..nroots, the --df gradient and a continuum solvent.
    !! Run from test/. A test-drive suite.
@@ -43,7 +43,8 @@ module check_tddft_api_suite
    use trc_tddft, only: trc_tddft_op_t, trc_tddft_reference_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
-                            trc_tddft_run_gradient, trc_tddft_run_refusal, trc_tddft_run_gap_note
+                            trc_tddft_run_gradient, trc_tddft_run_refusal, trc_tddft_run_gap_note, &
+                            TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET
    use trc_test_basis, only: read_xyz
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_vector, ref_read_matrix3
@@ -1054,10 +1055,16 @@ contains
       call expect_refusal(error, opts, sopts, "missed_root_iterations")
       if (allocated(error)) return
       opts%missed_root_iterations = 24
-      opts%singlet = .false.
-      call expect_refusal(error, opts, sopts, "triplet")
+      opts%spin = 2
+      call expect_refusal(error, opts, sopts, "one manifold")
       if (allocated(error)) return
-      opts%singlet = .true.
+      opts%spin = TDDFT_SPIN_TRIPLET
+      call check(error, len_trim(trc_tddft_run_refusal(sopts, opts)) == 0, "triplet energies are accepted")
+      if (allocated(error)) return
+      call check(error, index(trc_tddft_run_refusal(sopts, opts, gradient=.true.), "singlets only") > 0, &
+                 "a triplet gradient is refused")
+      if (allocated(error)) return
+      opts%spin = TDDFT_SPIN_SINGLET
       opts%target_root = opts%nroots + 1
       call expect_refusal(error, opts, sopts, "target root")
       if (allocated(error)) return

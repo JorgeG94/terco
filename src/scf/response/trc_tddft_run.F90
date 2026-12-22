@@ -24,7 +24,11 @@ module trc_tddft_run
    !! weights. Set `grid_response` false for the Pulay-only gradient, which is what pyscf's
    !! tdrks computes (about 1e-5 Eh/bohr away on water PBE).
    !!
-   !! Refused in `res%err`, before any work (trc_tddft_run_refusal): triplets, UHF/UKS,
+   !! Triplets: `opts%spin = TDDFT_SPIN_TRIPLET`, or TDDFT_SPIN_BOTH for both manifolds, each root
+   !! labelled in `res%spin`. A triplet-unstable reference is an error that says so. Their gradients
+   !! do not exist (refused).
+   !!
+   !! Refused in `res%err`, before any work (trc_tddft_run_refusal): UHF/UKS,
    !! meta-GGAs, range-separated and double hybrids, VV10, references with linearly
    !! dependent functions dropped (`scf%n_lindep > 0`, untested), f bases, roots outside
    !! 1..nroots, continuum solvents, and the gradient of a density-fitted reference.
@@ -34,7 +38,7 @@ module trc_tddft_run
    !! is never built. The pair list then serves only the transition dipoles.
    !!
    !! Spherical bases: integral, XC and multipole kernels stay Cartesian (trc_sph.F90), so
-   !! the spherical orbitals are folded once per call in `run_state_build`, C_cart = T C_sph,
+   !! the spherical orbitals are folded once per call in `tddft_run_state_build`, C_cart = T C_sph,
    !! and the density to T D T^T. The solver and gradient then run unchanged in Cartesian
    !! space with nmo = nao_sph, and every AO quantity is the exact Cartesian image of the
    !! spherical one. The fold is one host/device round trip per call, not per iteration.
@@ -55,7 +59,8 @@ module trc_tddft_run
    use trc_scf_context, only: trc_grid_cache_t
    use trc_sph, only: sph_mo_to_cart, sph_sph_to_cart
    use trc_tddft, only: trc_tddft_options_t, trc_tddft_result_t, trc_tddft_reference_t, trc_tddft_solve_rks, &
-                        trc_tddft_solve_rks_fitted, trc_tddft_refuse_reason
+                        trc_tddft_solve_rks_fitted, trc_tddft_refuse_reason, &
+                        TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
    use trc_tddft_grad, only: trc_tddft_grad_options_t, trc_tddft_gradient_rks
    use trc_tddft_rpa_grad, only: trc_tddft_rpa_gradient_rks
    implicit none
@@ -64,6 +69,9 @@ module trc_tddft_run
    public :: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
    public :: trc_tddft_run_solve, trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, trc_tddft_run_gap_note
    public :: trc_tddft_run_pair_label
+   ! What trc_spin_coupling starts from too: the pair list, the engine, the grid and the folded reference of an SCF.
+   public :: tddft_run_state_t, tddft_run_state_build, tddft_run_state_release
+   public :: TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
 
    real(dp), parameter :: SCREEN_NEAR_DEGENERATE = 1.0e-6_dp
    !! Roots closer than this (hartree) have no unique gradient.
@@ -71,11 +79,12 @@ module trc_tddft_run
    type :: trc_tddft_run_options_t
       !! What to compute. Every default is the library's recommended one.
       integer :: nroots = 3
-      !! Lowest singlet roots wanted (at least 1).
+      !! Lowest roots wanted (at least 1); of each manifold with TDDFT_SPIN_BOTH.
       logical :: tda = .true.
       !! True: Tamm-Dancoff (CIS for Hartree-Fock). False: the full RPA.
-      logical :: singlet = .true.
-      !! Only singlets exist; false is refused.
+      integer :: spin = TDDFT_SPIN_SINGLET
+      !! TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET or TDDFT_SPIN_BOTH: two solves on one reference, merged by
+      !! energy into 2*nroots roots (`res%spin`). Gradients take the singlet alone.
       integer :: target_root = 1
       !! The root `trc_tddft_run_gradient` differentiates, 1-based, at most `nroots`.
       real(dp) :: conv_tol = 1.0e-8_dp
@@ -109,7 +118,11 @@ module trc_tddft_run
       type(error_t) :: err
       !! The refusal or failure of the last call; no error when it succeeded.
       integer :: nroots = 0
+      !! Roots held: the request's count, twice that when both manifolds were solved.
       integer :: iterations = 0
+      !! Davidson iterations (the two solves' sum for both manifolds).
+      integer :: nwindow_open = 0
+      !! Candidate pairs the missed-root check left open (trc_tddft_result_t%nwindow_open), both solves'.
       logical :: tda = .true.
       !! The approximation of the solve this result holds; the gradient needs the same one.
       integer :: target_root = 0
@@ -118,8 +131,10 @@ module trc_tddft_run
       !! The ground-state SCF energy the roots sit on.
       real(dp), allocatable :: omega(:)
       !! (nroots) excitation energies, hartree.
+      integer, allocatable :: spin(:)
+      !! (nroots) TDDFT_SPIN_SINGLET or TDDFT_SPIN_TRIPLET, each root's manifold.
       real(dp), allocatable :: osc(:)
-      !! (nroots) oscillator strengths.
+      !! (nroots) oscillator strengths; zero for a triplet, by spin.
       real(dp), allocatable :: ynorm(:)
       !! (nroots) sum Y^2 (X.X - Y.Y = 1): zero for the TDA, the RPA's de-excitation weight.
       real(dp), allocatable :: tdip(:, :)
@@ -135,7 +150,7 @@ module trc_tddft_run
       !! (3, natm) hartree/bohr: the full gradient of E_SCF + omega(target_root).
       integer :: cpks_iterations = 0
       type(trc_tddft_result_t) :: td
-      !! The solver's own result, amplitudes included, for the gradient.
+      !! The solver's own result, amplitudes included, for the gradient. Of the singlets when both were solved.
    end type trc_tddft_run_result_t
 
    type :: trc_tddft_run_request_t
@@ -145,7 +160,7 @@ module trc_tddft_run
       type(trc_tddft_run_options_t) :: opts
    end type trc_tddft_run_request_t
 
-   type :: run_state_t
+   type :: tddft_run_state_t
       !! What a solve or a gradient builds and tears down.
       type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
@@ -161,7 +176,7 @@ module trc_tddft_run
       logical :: built = .false.
       logical :: eri_built = .false.
       !! The four-centre engine exists (not for a density-fitted reference, which never uses it).
-   end type run_state_t
+   end type tddft_run_state_t
 
 contains
 
@@ -181,7 +196,7 @@ contains
       logical :: found
 
       probe%nroots = opts%nroots
-      probe%singlet = opts%singlet
+      if (opts%spin /= TDDFT_SPIN_BOTH) probe%spin = opts%spin
       probe%missed_root_iterations = opts%missed_root_iterations
       msg = ""
       if (len_trim(sopts%functional) > 0) then
@@ -197,7 +212,12 @@ contains
       if (len_trim(msg) > 0) return
       if (opts%target_root < 1 .or. opts%target_root > opts%nroots) then
          msg = "trc_tddft: the target root "//to_string(opts%target_root)//" is outside 1.."//to_string(opts%nroots)
-      else if (sopts%df .and. present(gradient)) then
+      else if (present(gradient) .and. opts%spin /= TDDFT_SPIN_SINGLET) then
+         if (gradient) msg = "trc_tddft: excited-state gradients exist for singlets only; a triplet (or both-manifold) "// &
+                             "run gives energies"
+      end if
+      if (len_trim(msg) > 0) return
+      if (sopts%df .and. present(gradient)) then
          if (gradient) msg = "trc_tddft: the excited-state gradient over a density-fitted (--df) reference is not "// &
                              "implemented yet"
       end if
@@ -297,14 +317,14 @@ contains
       !$acc exit data delete(csph, dsph, ccart, dcart)
    end subroutine run_cartesian_orbitals
 
-   subroutine run_state_build(b, scf, nocc, sopts, grid_response, state, err, cache)
+   subroutine tddft_run_state_build(b, scf, nocc, sopts, grid_response, state, err, cache)
       !! The pair list, the engine, the grid and the reference of `scf`.
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
       integer, intent(in) :: nocc
       type(trc_scf_options_t), intent(in) :: sopts
       logical, intent(in) :: grid_response
-      type(run_state_t), intent(inout) :: state
+      type(tddft_run_state_t), intent(inout) :: state
       type(error_t), intent(inout) :: err
       type(trc_grid_cache_t), intent(inout), optional :: cache
       type(trc_decontract_options_t) :: policy
@@ -366,23 +386,23 @@ contains
          state%own_grid = .true.
       end if
       call state%ref%set(nocc, ccart, scf%eps(1:size(ccart, 2), 1), dcart, state%func)
-   end subroutine run_state_build
+   end subroutine tddft_run_state_build
 
-   subroutine run_state_release(state)
-      type(run_state_t), intent(inout) :: state
+   subroutine tddft_run_state_release(state)
+      type(tddft_run_state_t), intent(inout) :: state
       if (.not. state%built) return
       if (state%own_grid) call state%xg%release()
       if (state%eri_built) call state%eri%release()
       call state%pl%release()
       state%built = .false.
       state%eri_built = .false.
-   end subroutine run_state_release
+   end subroutine tddft_run_state_release
 
    subroutine solve_on_state(b, la, state, topts, td, cache, dfjk)
       !! The solver on the state's grid, or the cache's; over `dfjk`'s fit when it is given.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
-      type(run_state_t), intent(inout) :: state
+      type(tddft_run_state_t), intent(inout) :: state
       type(trc_tddft_options_t), intent(in) :: topts
       type(trc_tddft_result_t), intent(out) :: td
       type(trc_grid_cache_t), intent(inout), optional :: cache
@@ -402,7 +422,7 @@ contains
       !! The TDA or RPA gradient of a one-root result on the state's grid, or the cache's.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
-      type(run_state_t), intent(inout) :: state
+      type(tddft_run_state_t), intent(inout) :: state
       logical, intent(in) :: tda
       type(trc_tddft_result_t), intent(in) :: one
       type(trc_tddft_grad_options_t), intent(inout) :: gopts
@@ -422,28 +442,78 @@ contains
       end if
    end subroutine gradient_on_state
 
-   subroutine characterise(td, nocc, res)
-      !! The dominant orbital pair, its share, ||Y||^2 and the oscillator
-      !! strengths of every root, into `res`.
+   subroutine append_roots(td, nocc, res)
+      !! The roots of one solve into `res`, in ascending order with those already there (a tie keeps
+      !! the earlier solve's first): energies, strengths, ||Y||^2, and the dominant orbital pair with its share.
       type(trc_tddft_result_t), intent(in) :: td
       integer, intent(in) :: nocc
       type(trc_tddft_run_result_t), intent(inout) :: res
+      type(trc_tddft_run_result_t) :: old
       real(dp), allocatable :: share(:, :)
-      integer :: k, nr
+      integer :: n0, nr, i, k, m
       integer :: best(2)
 
+      n0 = 0
+      if (allocated(res%omega)) then
+         n0 = size(res%omega)
+         call move_alloc(res%omega, old%omega)
+         call move_alloc(res%spin, old%spin)
+         call move_alloc(res%osc, old%osc)
+         call move_alloc(res%tdip, old%tdip)
+         call move_alloc(res%ynorm, old%ynorm)
+         call move_alloc(res%hole, old%hole)
+         call move_alloc(res%particle, old%particle)
+         call move_alloc(res%weight, old%weight)
+      end if
       nr = size(td%omega)
-      allocate (res%ynorm(nr), res%hole(nr), res%particle(nr), res%weight(nr))
+      allocate (res%omega(n0 + nr), res%spin(n0 + nr), res%osc(n0 + nr), res%tdip(3, n0 + nr), res%ynorm(n0 + nr), &
+                res%hole(n0 + nr), res%particle(n0 + nr), res%weight(n0 + nr))
       allocate (share(size(td%xamp, 1), size(td%xamp, 2)))
-      do k = 1, nr
-         res%ynorm(k) = sum(td%yamp(:, :, k)**2)
-         share = td%xamp(:, :, k)**2 - td%yamp(:, :, k)**2
-         best = maxloc(abs(share))
-         res%hole(k) = nocc - best(1) + 1
-         res%particle(k) = best(2)
-         res%weight(k) = share(best(1), best(2))/sum(share)
+      i = 1
+      k = 1
+      do m = 1, n0 + nr
+         if (takes_old(i, k)) then
+            res%omega(m) = old%omega(i)
+            res%spin(m) = old%spin(i)
+            res%osc(m) = old%osc(i)
+            res%tdip(:, m) = old%tdip(:, i)
+            res%ynorm(m) = old%ynorm(i)
+            res%hole(m) = old%hole(i)
+            res%particle(m) = old%particle(i)
+            res%weight(m) = old%weight(i)
+            i = i + 1
+         else
+            res%omega(m) = td%omega(k)
+            res%spin(m) = td%spin
+            res%osc(m) = td%osc(k)
+            res%tdip(:, m) = td%tdip(:, k)
+            res%ynorm(m) = sum(td%yamp(:, :, k)**2)
+            share = td%xamp(:, :, k)**2 - td%yamp(:, :, k)**2
+            best = maxloc(abs(share))
+            res%hole(m) = nocc - best(1) + 1
+            res%particle(m) = best(2)
+            res%weight(m) = share(best(1), best(2))/sum(share)
+            k = k + 1
+         end if
       end do
-   end subroutine characterise
+      res%nroots = n0 + nr
+      res%iterations = res%iterations + td%iterations
+      res%nwindow_open = res%nwindow_open + td%nwindow_open
+
+   contains
+
+      pure function takes_old(i, k) result(old_first)
+         !! Whether the next root is the earlier solve's `i`, not this one's `k`.
+         integer, intent(in) :: i, k
+         logical :: old_first
+         old_first = .false.
+         if (i > n0) return
+         old_first = .true.
+         if (k > nr) return
+         old_first = old%omega(i) <= td%omega(k)
+      end function takes_old
+
+   end subroutine append_roots
 
    subroutine result_reset(res)
       !! No roots, no gradient, no error: what a failed or refused solve leaves, so a stale result cannot be read.
@@ -454,13 +524,14 @@ contains
       res%iterations = 0
       res%target_root = 0
       if (allocated(res%grad)) deallocate (res%grad)
-      if (allocated(res%omega)) deallocate (res%omega, res%osc, res%tdip)
-      if (allocated(res%ynorm)) deallocate (res%ynorm, res%hole, res%particle, res%weight)
+      res%nwindow_open = 0
+      if (allocated(res%omega)) deallocate (res%omega, res%spin, res%osc, res%tdip, res%ynorm, res%hole, &
+                                            res%particle, res%weight)
    end subroutine result_reset
 
    subroutine trc_tddft_run_solve(b, la, scf, nocc, sopts, opts, res, cache)
       !!
-      !! The lowest `opts%nroots` singlet roots of the converged restricted SCF
+      !! The lowest `opts%nroots` roots (`opts%spin`: singlets, triplets or both) of the converged restricted SCF
       !! `scf` (orbitals in the SCF's own space: Cartesian, or spherical when `b%spherical`; `nocc` doubly occupied,
       !! `sopts` the settings the SCF ran with): `res%omega`, `res%osc`,
       !! `res%ynorm`, `res%tdip` and the dominant pairs. A refusal or a failed
@@ -530,8 +601,9 @@ contains
       type(trc_tddft_run_result_t), intent(inout) :: res
       type(trc_grid_cache_t), intent(inout), optional :: cache
       type(df_jk_t), intent(inout), optional :: dfjk
-      type(run_state_t) :: state
+      type(tddft_run_state_t) :: state
       type(trc_tddft_options_t) :: topts
+      type(trc_tddft_result_t) :: triplets
       character(len=256) :: reason
       integer :: nfit, naux_fit, npack_fit
 
@@ -559,33 +631,34 @@ contains
          call res%err%set(ERROR_VALIDATION, trim(reason))
          return
       end if
-      call run_state_build(b, scf, req%nocc, req%sopts, .false., state, res%err, cache)
+      call tddft_run_state_build(b, scf, req%nocc, req%sopts, .false., state, res%err, cache)
       if (res%err%has_error()) then
-         call run_state_release(state)
+         call tddft_run_state_release(state)
          return
       end if
       topts%nroots = req%opts%nroots
       topts%tda = req%opts%tda
-      topts%singlet = req%opts%singlet
       topts%conv_tol = req%opts%conv_tol
       topts%max_iteration = req%opts%max_iteration
       topts%missed_root_iterations = req%opts%missed_root_iterations
       topts%density_screen = req%opts%density_screen
       topts%verbose = req%opts%verbose
+      if (req%opts%spin /= TDDFT_SPIN_BOTH) topts%spin = req%opts%spin
       call solve_on_state(b, la, state, topts, res%td, cache, dfjk)
-      call run_state_release(state)
+      if (res%td%converged .and. req%opts%spin == TDDFT_SPIN_BOTH) then
+         topts%spin = TDDFT_SPIN_TRIPLET
+         call solve_on_state(b, la, state, topts, triplets, cache, dfjk)
+         res%td%converged = triplets%converged
+         res%td%err = triplets%err
+      end if
+      call tddft_run_state_release(state)
       if (.not. res%td%converged) then
          res%err = res%td%err
          return
       end if
-      res%nroots = req%opts%nroots
-      res%iterations = res%td%iterations
       res%e_scf = scf%energy
-      res%omega = res%td%omega
-      res%osc = res%td%osc
-      res%tdip = res%td%tdip
-      if (allocated(res%ynorm)) deallocate (res%ynorm, res%hole, res%particle, res%weight)
-      call characterise(res%td, req%nocc, res)
+      call append_roots(res%td, req%nocc, res)
+      if (req%opts%spin == TDDFT_SPIN_BOTH) call append_roots(triplets, req%nocc, res)
       res%converged = .true.
    end subroutine run_solve
 
@@ -597,6 +670,7 @@ contains
       type(trc_tddft_result_t), intent(out) :: one
       one%converged = .true.
       one%nroots = 1
+      one%spin = td%spin
       allocate (one%omega(1), source=td%omega(k:k))
       allocate (one%xamp(size(td%xamp, 1), size(td%xamp, 2), 1), source=td%xamp(:, :, k:k))
       allocate (one%yamp(size(td%xamp, 1), size(td%xamp, 2), 1), source=td%yamp(:, :, k:k))
@@ -618,7 +692,7 @@ contains
       type(trc_tddft_run_options_t), intent(in) :: opts
       type(trc_tddft_run_result_t), intent(inout) :: res
       type(trc_grid_cache_t), intent(inout), optional :: cache
-      type(run_state_t) :: state
+      type(tddft_run_state_t) :: state
       type(trc_tddft_run_options_t) :: solved
       type(trc_tddft_result_t) :: one
       type(trc_tddft_grad_options_t) :: gopts
@@ -645,9 +719,9 @@ contains
          return
       end if
       call warn_degenerate(res%omega, opts%target_root)
-      call run_state_build(b, scf, nocc, sopts, opts%grid_response, state, res%err, cache)
+      call tddft_run_state_build(b, scf, nocc, sopts, opts%grid_response, state, res%err, cache)
       if (res%err%has_error()) then
-         call run_state_release(state)
+         call tddft_run_state_release(state)
          return
       end if
       call single_root(res%td, opts%target_root, one)
@@ -658,7 +732,7 @@ contains
       gopts%grid_response = opts%grid_response .and. state%dft
       if (gopts%grid_response) gopts%partition = state%grid%partition
       call gradient_on_state(b, la, state, opts%tda, one, gopts, cache)
-      call run_state_release(state)
+      call tddft_run_state_release(state)
       if (gopts%err%has_error()) then
          res%err = gopts%err
          return

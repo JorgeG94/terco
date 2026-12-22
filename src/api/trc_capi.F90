@@ -111,7 +111,8 @@ module trc_capi
    use trc_cpks, only: trc_scf_polarizability_rks
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
-                            trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid
+                            trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid, &
+                            TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_constants, only: BOHR_TO_ANGSTROM, HARTREE_TO_EV, HARTREE_TO_KCALMOL, AMU_TO_ME, KB_SI, NA_SI
@@ -174,6 +175,7 @@ module trc_capi
    public :: trc_set_tddft, trc_set_tddft_convergence, trc_set_tddft_missed_root_iterations, &
              trc_set_tddft_density_screen, trc_run_tddft, trc_check_tddft
    public :: trc_tddft_nroots, trc_tddft_energies, trc_tddft_character, trc_tddft_energy, trc_tddft_target_root, &
+             trc_tddft_spins, &
              trc_tddft_window_open
    !! Fortran only (no bind(c), not in terco.h): the geometry optimiser's
    !! own up-front gradient check.
@@ -246,9 +248,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.42: triplet excitation energies: trc_set_tddft takes `singlet` 0 (triplets, refused before) and 2 (both
+   !!       manifolds); new trc_tddft_spins.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -5766,8 +5770,10 @@ contains
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
       !! in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
       !! Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;
-      !! `singlet` must be non-zero (triplets are not implemented and are
-      !! TRC_ERR_UNSUPPORTED); `target_root` is the root, 1-based and at most
+      !! `singlet` is 1 for singlets, 0 for triplets and 2 for both manifolds
+      !! (`nroots` of each, merged by energy: 2 nroots roots, whose spins
+      !! trc_tddft_spins gives), and any other non-zero value means 1; there is
+      !! no gradient unless it is 1 (0 and 2 since ABI 1.42). `target_root` is the root, 1-based and at most
       !! `nroots`, whose gradient trc_run_gradient returns and whose total
       !! energy trc_tddft_energy reports; `grid_response` (non-zero, the
       !! default of a context that never calls this) differentiates the
@@ -5791,14 +5797,16 @@ contains
                       to_string(int(nroots))
          return
       end if
-      if (singlet == 0_c_int) then
-         status = TRC_ERR_UNSUPPORTED
-         cx%message = "trc_set_tddft: only singlet excitations are implemented (triplets are refused)"
-         return
-      end if
       cx%td_opts%nroots = int(nroots)
       cx%td_opts%tda = tda /= 0_c_int
-      cx%td_opts%singlet = .true.
+      select case (singlet)
+      case (0_c_int)
+         cx%td_opts%spin = TDDFT_SPIN_TRIPLET
+      case (2_c_int)
+         cx%td_opts%spin = TDDFT_SPIN_BOTH
+      case default
+         cx%td_opts%spin = TDDFT_SPIN_SINGLET
+      end select
       cx%td_opts%target_root = int(target_root)
       cx%td_opts%grid_response = grid_response /= 0_c_int
       cx%tddft_ok = .false.
@@ -5935,10 +5943,10 @@ contains
       !! trc_run_gradient after it) will be refused for this context's CURRENT
       !! settings, answered from the settings alone, before any SCF runs:
       !! TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run
-      !! would give -- a triplet, an unrestricted reference, a meta-GGA,
+      !! would give -- an unrestricted reference, a meta-GGA,
       !! range-separated, VV10 or double-hybrid functional, an f basis,
       !! a continuum solvent, more than one rank, an RI-MP2 or RI-CCSD
-      !! result held, and with `gradient` a --df reference (the excited-state gradient over a
+      !! result held, and with `gradient` a triplet or a --df reference (the excited-state gradient over a
       !! fit is not implemented yet; the energies are, ABI 1.36). A geometry optimiser asks this
       !! before its first step.
       !! What only a finished SCF knows (functions dropped by canonical
@@ -6139,7 +6147,7 @@ contains
       call c_f_pointer(handle, cx)
       status = TRC_ERR_STATE
       if (.not. cx%tddft_ok) return
-      nopen = int(cx%td%td%nwindow_open, c_int)
+      nopen = int(cx%td%nwindow_open, c_int)
       status = TRC_OK
    end function trc_tddft_window_open
 
@@ -6175,6 +6183,32 @@ contains
       dipole(1:3*nr) = real(reshape(cx%td%tdip, [3*nr]), c_double)
       status = TRC_OK
    end function trc_tddft_energies
+
+   function trc_tddft_spins(handle, n, spin) result(status) bind(c, name="trc_tddft_spins")
+      !! The spin multiplicity of each root of the last trc_run_tddft, in the order of trc_tddft_energies: 1 for
+      !! a singlet, 3 for a triplet (one entry per triplet, not per component). `spin` holds trc_tddft_nroots
+      !! values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG (nothing is
+      !! written). (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: n
+      integer(c_int), intent(out) :: spin(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: nr
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%tddft_ok) return
+      nr = cx%td%nroots
+      if (n < nr) then
+         status = TRC_ERR_BADARG
+         cx%message = "trc_tddft_spins: the array holds "//to_string(int(n))//" roots, "//to_string(nr)//" were solved"
+         return
+      end if
+      spin(1:nr) = int(cx%td%spin, c_int)
+      status = TRC_OK
+   end function trc_tddft_spins
 
    function trc_tddft_character(handle, n, hole, particle, weight) result(status) bind(c, name="trc_tddft_character")
       !! The dominant orbital pair of each root of the last trc_run_tddft:

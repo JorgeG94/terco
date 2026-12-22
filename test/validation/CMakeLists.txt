@@ -2669,6 +2669,37 @@ set_tests_properties(terco/check_tddft_df_water_cart_hf_envblocks PROPERTIES WOR
                      SKIP_REGULAR_EXPRESSION "SKIP"
                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_TDDFT_DF_BLOCK=8;TERCO_TDDFT_DF_RESIDENT=0")
 
+# Triplet TDA and RPA roots over exact integrals and over a fit against pyscf's singlet=False, both manifolds in
+# one call, the triplet kernel against differences of the UKS potential, and (extras) the triplet-unstable
+# reference and the refused gradients. See check_tddft_triplet.F90's own header.
+terco_add_check(check_tddft_triplet check_tddft_triplet.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json water cart hf
+                     ${TERCO_TEST_BINARY_DIR}/tddft_triplet_water_cart_hf_probe.bin)
+target_link_libraries(check_tddft_triplet PRIVATE test-drive::test-drive)
+set_tests_properties(terco/check_tddft_triplet PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+foreach(_c "water cart svwn" "water cart pbe" "water cart b3lyp" "formaldehyde sph hf" "formaldehyde sph b3lyp"
+        "water cart hf extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _space)
+  list(GET _c 2 _f)
+  string(REPLACE ";" "_" _t "${_c}")
+  set(_bas basis_sets/6-31gs.json)
+  if(_space STREQUAL "sph")
+    set(_bas basis_sets/cc-pvdz.json)
+  endif()
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+  endif()
+  add_test(NAME terco/check_tddft_triplet_${_t}
+           COMMAND check_tddft_triplet ${_mol}.xyz ${_bas} basis_sets/def2-universal-jkfit.json ${_mol} ${_space} ${_f}
+                   ${TERCO_TEST_BINARY_DIR}/tddft_triplet_${_t}_probe.bin ${_mode})
+  set_tests_properties(terco/check_tddft_triplet_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+                       SKIP_REGULAR_EXPRESSION "SKIP")
+endforeach()
+
 #
 # The third functional derivative contracted with two densities
 # (trc_xc_kxc_rks_apply, src/xc/trc_xc.F90), LDA and GGA, against pyscf's

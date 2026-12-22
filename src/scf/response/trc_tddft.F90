@@ -1,6 +1,6 @@
 module trc_tddft
    !! Excitation energies of a closed-shell RHF/RKS reference: the lowest `nroots`
-   !! singlet roots by a block Davidson iteration, in the Tamm-Dancoff approximation
+   !! singlet or triplet roots by a block Davidson iteration, in the Tamm-Dancoff approximation
    !! (TDA; CIS for Hartree-Fock) or the full RPA (TDHF, or Casida for Kohn-Sham),
    !! with transition dipoles and oscillator strengths.
    !!
@@ -17,6 +17,14 @@ module trc_tddft
    !! symmetric and antisymmetric parts this way measured 159 s against 2306 s for
    !! the enumerated kernel (40 waters, def2-SVP, PBE0, RPA, V100, NVHPC 26.9), with
    !! the same roots to eight decimals.
+   !!
+   !! Triplets (`options%spin`): the alpha and beta halves of the transition density
+   !! have opposite signs, so the Coulomb term vanishes and f_xc becomes the
+   !! spin-difference kernel (f_aa - f_ab)/2; K, A-B and everything of the solver are the
+   !! singlet's. The operator holds the spin (`trc_tddft_op_t%spin`), the solver below it
+   !! only labels its result. The transition dipole and the oscillator strength are zero by
+   !! spin and no integral is evaluated for them. A triplet root at or below zero, or a
+   !! non-positive A+B, is the triplet instability of the reference and is reported as that.
    !!
    !! The Davidson basis V serves both p and m (Stratmann, Scuseria, Frisch, J. Chem.
    !! Phys. 109, 8218 (1998)). The subspace matrices Ap = V^T (A+B) V and
@@ -60,7 +68,7 @@ module trc_tddft
    !! of the fitted energy. The MO blocks stay on the device and are blocked over the
    !! auxiliary index (`trc_tddft_df.F90`). The XC kernel is not fitted.
    !!
-   !! Not supported: triplets, UHF/UKS, meta-GGA, VV10, range-separated and double
+   !! Not supported: UHF/UKS, meta-GGA, VV10, range-separated and double
    !! hybrids (`trc_tddft_refuse_reason` names each refusal), and bases with f
    !! functions (the transition dipole integrals stop at d). Refusals happen before
    !! any work, because a TDDFT result without oscillator strengths is a surprise.
@@ -93,6 +101,12 @@ module trc_tddft
    public :: trc_tddft_solve_rks, trc_tddft_solve_rks_fitted, trc_tddft_refuse_reason, tddft_set_pass_cap
    public :: tddft_window, tddft_window_t, tddft_space_t
    !! Public for the unit test of the window rule (a synthetic Ritz set).
+
+   integer, parameter, public :: TDDFT_SPIN_SINGLET = 1
+   !! `spin` of the options, the operator and the results: the manifold's multiplicity.
+   integer, parameter, public :: TDDFT_SPIN_TRIPLET = 3
+   integer, parameter, public :: TDDFT_SPIN_BOTH = 13
+   !! Both manifolds of a closed shell: two solves, which `trc_tddft_run` makes and merges. No operator has it.
 
    real(dp), parameter :: OSC_PREFACTOR = 2.0_dp/3.0_dp
    !! The 2/3 of the oscillator strength f = (2/3) w |mu|^2, atomic units.
@@ -129,12 +143,12 @@ module trc_tddft
 
    type :: trc_tddft_options_t
       integer :: nroots = 3
-      !! Lowest singlet roots wanted.
+      !! Lowest roots wanted.
       logical :: tda = .true.
       !! True: the Tamm-Dancoff approximation (CIS for Hartree-Fock). False:
       !! the full RPA (TDHF / Casida), see the module header.
-      logical :: singlet = .true.
-      !! Only singlets are implemented; false is refused.
+      integer :: spin = TDDFT_SPIN_SINGLET
+      !! The manifold: TDDFT_SPIN_SINGLET or TDDFT_SPIN_TRIPLET.
       real(dp) :: conv_tol = 1.0e-6_dp
       !! Converged when ||A X - w X|| (Frobenius, X normalised) is below this
       !! for every root; for the RPA the residual of the (X, Y) equation,
@@ -189,6 +203,8 @@ module trc_tddft
       !! The refusal, breakdown, NaN or non-convergence that stopped the solve;
       !! no error when `converged`.
       integer :: nroots = 0
+      integer :: spin = TDDFT_SPIN_SINGLET
+      !! The manifold the roots belong to. The gradients take a singlet only.
       integer :: iterations = 0
       !! Davidson iterations taken.
       integer :: nmatvec = 0
@@ -229,7 +245,7 @@ module trc_tddft
       !! (nocc, nvir, nroots) de-excitation amplitudes Y_ia; zero for the TDA.
       real(dp), allocatable :: tdip(:, :)
       !! (3, nroots) transition dipoles <0|r|n>, atomic units
-      !! (sqrt(2) sum_ia (X + Y)_ia <i|r|a>).
+      !! (sqrt(2) sum_ia (X + Y)_ia <i|r|a>); zero for a triplet.
       real(dp), allocatable :: osc(:)
       !! (nroots) oscillator strengths (2/3) w |mu|^2.
       character(len=24), allocatable :: step_names(:)
@@ -307,6 +323,11 @@ module trc_tddft
       logical :: dft = .false.
       real(dp) :: cx = 1.0_dp
       !! Exact-exchange fraction applied to K.
+      integer :: spin = TDDFT_SPIN_SINGLET
+      !! The spin of the trial densities, set before `setup` (it picks the XC kernel): what a triplet changes
+      !! is here and in `coulomb`, nothing in the solver.
+      logical :: coulomb = .true.
+      !! The Coulomb term exists: not for a triplet. Set by `setup`.
       logical :: density_screen = .false.
       !! Screen the matvec's integrals by the trial densities
       !! (`trc_tddft_options_t%density_screen`, which the solve copies here
@@ -390,8 +411,9 @@ contains
             return
          end if
       end if
-      if (.not. opts%singlet) then
-         msg = "trc_tddft: only singlet excitations are implemented (triplets are refused)"
+      if (opts%spin /= TDDFT_SPIN_SINGLET .and. opts%spin /= TDDFT_SPIN_TRIPLET) then
+         msg = "trc_tddft: the solver takes one manifold, singlet or triplet (spin code "//to_string(opts%spin)// &
+               " is refused; trc_tddft_run solves both)"
       else if (opts%nroots < 1) then
          msg = "trc_tddft: nroots must be at least 1"
       else if (opts%missed_root_iterations < 0) then
@@ -457,8 +479,10 @@ contains
       character(len=256) :: reason
       integer :: n, nocc, nvir, i, a
       integer(int64) :: free_dev, cache_cap
+      logical :: triplet
 
       call this%release()
+      triplet = this%spin == TDDFT_SPIN_TRIPLET
       reason = ""
       if (ref%dft) reason = trc_tddft_refuse_reason(probe, ref%func)
       if (len_trim(reason) > 0) then
@@ -491,6 +515,7 @@ contains
          end do
       end do
       this%cx = 1.0_dp
+      this%coulomb = .not. triplet
       this%dft = ref%dft
       if (this%dft) then
          this%func = ref%func
@@ -498,6 +523,7 @@ contains
       end if
       !$acc enter data copyin(this%cocc, this%cvir, this%de)
       if (this%dft) then
+         this%cache%triplet = triplet
          if (present(dfjk)) then
             ! The fit's blocks and the cached basis values share what the SCF left. The cache takes at most
             ! 1/XC_CACHE_SHARE of it and always leaves XC_DF_FLOOR bytes (the blocks' minimum and the libraries'): unbounded
@@ -523,7 +549,7 @@ contains
       this%ready = .true.
       if (present(dfjk)) then
          call this%dfx%setup(dfjk, la, this%cocc, this%cvir, df_request_t(this%cx /= 0.0_dp, &
-                             this%rpa .and. this%cx /= 0.0_dp, this%nvec_max, tddft_df_reserve(this)), err)
+                             this%rpa .and. this%cx /= 0.0_dp, this%nvec_max, tddft_df_reserve(this), this%coulomb), err)
          if (err%has_error()) then
             call this%release()
             return
@@ -666,11 +692,18 @@ contains
          call la%gemm_mat(this%cocc, x(:, :, k), half)
          call la%gemm_mat(half, this%cvir, tmat(:, :, k), transb="T")
       end do
-      call eri%fock_split_many_lent(b, nvec, tmat, gmat, &
-                                    trc_fock_options_t(j_scale=2.0_dp, k_scale=2.0_dp*this%cx, &
-                                                      density_screen=this%density_screen, &
-                                                      count_survivors=this%count_survivors))
-      if (this%density_screen) this%napply_screened = this%napply_screened + 1
+      if (this%coulomb .or. this%cx /= 0.0_dp) then
+         call eri%fock_split_many_lent(b, nvec, tmat, gmat, &
+                                       trc_fock_options_t(j_scale=merge(2.0_dp, 0.0_dp, this%coulomb), &
+                                                         k_scale=2.0_dp*this%cx, density_screen=this%density_screen, &
+                                                         count_survivors=this%count_survivors))
+         if (this%density_screen) this%napply_screened = this%napply_screened + 1
+      else
+         ! A triplet of a pure functional has no two-electron term at all.
+         do k = 1, nvec
+            call tddft_zero_matrix(n, gmat(:, :, k))
+         end do
+      end if
       if (this%dft) then
          ! Without a budget the routine's default keeps every vector in one pass.
          if (this%has_budget) then
@@ -817,11 +850,20 @@ contains
          call la%gemm_mat(half, this%cvir, tmat(:, :, k), transb="T")
       end do
       call tddft_split_density(n, nvec, antisym, tmat)
-      call eri%fock_folded_many_lent(b, nvec, tmat(:, :, 1:nvec), gmat(:, :, 1:nvec), &
-                                     trc_fock_options_t(j_scale=4.0_dp, k_scale=4.0_dp*this%cx, &
-                                                       density_screen=this%density_screen, &
-                                                       count_survivors=this%count_survivors))
-      nkept_sym = eri%nkept
+      nkept_sym = 0
+      if (this%coulomb .or. this%cx /= 0.0_dp) then
+         call eri%fock_folded_many_lent(b, nvec, tmat(:, :, 1:nvec), gmat(:, :, 1:nvec), &
+                                        trc_fock_options_t(j_scale=merge(4.0_dp, 0.0_dp, this%coulomb), &
+                                                          k_scale=4.0_dp*this%cx, density_screen=this%density_screen, &
+                                                          count_survivors=this%count_survivors))
+         nkept_sym = eri%nkept
+         if (this%density_screen) this%napply_screened = this%napply_screened + 1
+      else
+         ! A triplet of a pure functional has no two-electron term at all.
+         do k = 1, nvec
+            call tddft_zero_matrix(n, gmat(:, :, k))
+         end do
+      end if
       if (antisym) then
          if (this%cx /= 0.0_dp) then
             call eri%fock_folded_many_lent(b, nvec, tmat(:, :, nvec + 1:ndens), gmat(:, :, nvec + 1:ndens), &
@@ -836,7 +878,6 @@ contains
             end do
          end if
       end if
-      if (this%density_screen) this%napply_screened = this%napply_screened + 1
       if (this%dft) then
          if (this%has_budget) then
             call trc_xc_fxc_rks_apply_many_lent(b, xg, this%cache, nvec, tmat, vxc, this%budget, la)
@@ -1050,7 +1091,7 @@ contains
    subroutine tddft_op_dipoles(this, b, pl, la, nvec, x, tdip)
       !! tdip(:, k) = sqrt(2) sum_ia x(i, a, k) <i|r|a>, the singlet transition
       !! dipole of an excitation with unit-norm amplitudes, origin at zero
-      !! (immaterial: <i|a> = 0). x host (nocc, nvir, nvec).
+      !! (immaterial: <i|a> = 0). x host (nocc, nvir, nvec). Zero, by spin, for a triplet operator.
       class(trc_tddft_op_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl
@@ -1062,6 +1103,10 @@ contains
       integer :: n, c, k
 
       if (.not. this%ready) error stop "trc_tddft: operator used before setup"
+      if (this%spin == TDDFT_SPIN_TRIPLET) then
+         tdip = 0.0_dp
+         return
+      end if
       n = this%nao
       ! All TRC_NMULT components are evaluated for the 3 dipoles: terco has no
       ! dipole-only multipole routine (trc_cphf/trc_cpks do the same), and this
@@ -1353,7 +1398,15 @@ contains
       sp%m = sp%m + nnew
    end subroutine tddft_rpa_probe
 
-   subroutine tddft_rpa_subspace(sp, ap, am, w2, zc, err)
+   pure function tddft_triplet_unstable(what) result(msg)
+      !! The error of a triplet-unstable reference; `what` is the evidence.
+      character(len=*), intent(in) :: what
+      character(len=:), allocatable :: msg
+      msg = "trc_tddft: the reference is triplet-unstable: "//what//", so this closed shell is a saddle point "// &
+            "against spin polarisation and a lower unrestricted solution exists; converge an unrestricted reference"
+   end function tddft_triplet_unstable
+
+   subroutine tddft_rpa_subspace(sp, spin, ap, am, w2, zc, err)
       !! The RPA subspace problem (module header): Ap = V^T (A+B) V and
       !! Am = V^T (A-B) V of the m columns in use, symmetrised, then the
       !! eigenvalues w2 (ascending) of Am^{1/2} Ap Am^{1/2} and its
@@ -1362,6 +1415,9 @@ contains
       !! subspace is tested: instability along a direction V has not reached is
       !! not detected.
       type(tddft_space_t), intent(in) :: sp
+      integer, intent(in) :: spin
+      !! The manifold, for the message: A+B holds the Coulomb term and the kernel, so its instability is the
+      !! manifold's own; A-B is exchange alone, the same for both spins.
       real(dp), intent(inout) :: ap(:, :), am(:, :), zc(:, :)
       real(dp), intent(out) :: w2(:)
       character(len=*), intent(out) :: err
@@ -1406,6 +1462,8 @@ contains
       call pic_syev(zc(1:m, 1:m), w2(1:m), "V", "U", linfo)
       if (linfo /= 0 .or. .not. all(ieee_is_finite(w2(1:m)))) then
          err = "trc_tddft: the subspace eigenproblem broke down (NaN or LAPACK failure)"
+      else if (.not. (w2(1) > 0.0_dp) .and. spin == TDDFT_SPIN_TRIPLET) then
+         err = tddft_triplet_unstable("a triplet RPA root has w^2 = "//to_string(w2(1), "es10.2")//" Eh^2")
       else if (.not. (w2(1) > 0.0_dp)) then
          err = "trc_tddft: a non-positive RPA root w^2 ("//to_string(w2(1), "es10.2")//" Eh^2): A+B is not " &
                //"positive definite in the Davidson subspace, the reference may be unstable"
@@ -1437,7 +1495,7 @@ contains
       type(tddft_window_t) :: win
       logical :: collapsed, have_th
       type(timer_type) :: th
-      character(len=256) :: reason
+      character(len=512) :: reason
       character(len=1024) :: logline
       logical :: done, probed
 
@@ -1486,7 +1544,7 @@ contains
          collapsed = .false.
          m = sp%m
 
-         call tddft_rpa_subspace(sp, ap, am, w2, zc, reason)
+         call tddft_rpa_subspace(sp, op%spin, ap, am, w2, zc, reason)
          if (len_trim(reason) > 0) then
             call tddft_fail(res, ERROR_GENERIC, trim(reason))
             exit
@@ -1634,8 +1692,8 @@ contains
 
    subroutine trc_tddft_solve_rks(b, pl, eri, la, ref, opts, res, xg)
       !!
-      !! The lowest `opts%nroots` singlet roots (TDA, or the RPA when
-      !! `opts%tda` is false) of the closed-shell
+      !! The lowest `opts%nroots` roots of the manifold `opts%spin` (TDA, or
+      !! the RPA when `opts%tda` is false) of the closed-shell
       !! reference `ref` (module header; `trc_tddft_reference_t%set` builds it
       !! from a `trc_scf_run` result, with the functional and its grid for
       !! Kohn-Sham and without for Hartree-Fock) and, for Kohn-Sham, `xg`, the
@@ -1656,11 +1714,13 @@ contains
 
       res%converged = .false.
       res%nroots = opts%nroots
+      res%spin = opts%spin
       reason = tddft_refusal(b, ref, opts)
       if (len_trim(reason) > 0) then
          call tddft_fail(res, ERROR_VALIDATION, trim(reason))
          return
       end if
+      op%spin = opts%spin
       call op%setup(b, la, ref, res%err, xg)
       if (res%err%has_error()) then
          res%converged = .false.
@@ -1691,6 +1751,7 @@ contains
 
       res%converged = .false.
       res%nroots = opts%nroots
+      res%spin = opts%spin
       reason = tddft_refusal(b, ref, opts)
       if (len_trim(reason) > 0) then
          call tddft_fail(res, ERROR_VALIDATION, trim(reason))
@@ -1699,6 +1760,7 @@ contains
       op%nvec_max = tddft_max_block(opts, ref%nocc*(size(ref%cmo, 2) - ref%nocc))
       if (pass_cap > 0) op%nvec_max = min(op%nvec_max, pass_cap)
       op%rpa = .not. opts%tda
+      op%spin = opts%spin
       call op%setup(b, la, ref, res%err, xg, dfjk)
       if (res%err%has_error()) then
          res%converged = .false.
@@ -1960,7 +2022,10 @@ contains
       if (op%fitted .and. have_th) call op%dfx%tbl%add_time(ST_DF_HOST, th%get_elapsed_time())
       if (done) then
          call tddft_report_window(res, win%nopen)
-         if (wsub(1) <= 0.0_dp) then
+         if (wsub(1) <= 0.0_dp .and. op%spin == TDDFT_SPIN_TRIPLET) then
+            call tddft_fail(res, ERROR_GENERIC, tddft_triplet_unstable("its lowest triplet root is "// &
+                                                                       to_string(wsub(1), "es10.2")//" Eh"))
+         else if (wsub(1) <= 0.0_dp) then
             call tddft_fail(res, ERROR_GENERIC, "trc_tddft: a non-positive excitation energy ("// &
                             to_string(wsub(1), "es10.2")//" Eh): the reference may be unstable (or a triplet-like " &
                             //"instability)")
