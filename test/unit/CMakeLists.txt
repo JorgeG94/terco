@@ -625,6 +625,10 @@ target_link_libraries(check_pcm_cavity PRIVATE test-drive::test-drive)
 #
 terco_add_check(check_vib_thermo_vs_pyscf check_vib_thermo_vs_pyscf.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_vib_thermo_vs_pyscf PRIVATE test-drive::test-drive)
+# The dipole-integral gradient against finite differences, and the IR and Raman
+# intensity formulas on closed forms (check_dipole_grad.F90's header).
+terco_add_check(check_dipole_grad check_dipole_grad.F90 NEEDS_BASIS)
+target_link_libraries(check_dipole_grad PRIVATE test-drive::test-drive)
 #
 # Its solute-surface integrals (gen_1e.py's --pcm kernels) on fixed inputs
 # against pyscf's int3c2e/fakemol path: water/6-31G* (d) at every ceiling,

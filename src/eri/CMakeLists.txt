@@ -16,6 +16,7 @@ target_sources(
           trc_ecp_grad_types.F90  # the ECP gradient's data
           trc_ecp_gbra.F90      # the ECP gradient's kernels for a g derivative bra
           trc_ecp.F90           # the scalar ECP one-electron matrix
+          trc_dipole_grad.F90  # nuclear derivatives of the dipole integrals
           trc_mdj.F90        # the McMurchie-Davidson J engine (no quartets)
           trc_mdg.F90        # MD exchange for the g classes above TERCO_RYS_G_LTOT
           trc_eri.F90        # the four-centre Fock builds
