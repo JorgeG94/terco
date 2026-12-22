@@ -48,13 +48,14 @@ module trc_imagfreq
    use pic_timer, only: timer_type
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_constants, only: PI, trc_atomic_mass_average
-   use trc_decontract, only: decontract_options_for_exchange
+   use trc_decontract, only: trc_decontract_options_t, decontract_options_for_exchange, decontract_options_equal
    use trc_device_memory, only: device_memory_free_bytes
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_imagfreq_dense, only: imagfreq_dense_t, imagfreq_dense_bytes, ST_DRIVES, ST_FITTED, ST_CONTRACT, ST_ENGINE
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
-   use trc_moments, only: trc_moments_build, moments_lmax_refusal, N_FIRST_MOMENTS, N_SECOND_MOMENTS
+   use trc_moments, only: trc_ao_moments_t, trc_moments_build, moments_lmax_refusal, N_FIRST_MOMENTS, N_SECOND_MOMENTS
+   use trc_scf_context, only: trc_pair_eri_cache_t
    use trc_scf_df, only: df_jk_t
    use trc_scf_settings, only: trc_scf_options_t, trc_scf_result_t, scf_settings_eri_thresh_env
    use trc_tddft_df, only: df_excitation_t, df_request_t, DF_RESERVE
@@ -63,6 +64,7 @@ module trc_imagfreq
 
    public :: trc_imagfreq_options_t, trc_imagfreq_result_t
    public :: trc_imagfreq_solve, trc_imagfreq_nodes, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
+   public :: trc_imagfreq_refusal, trc_imagfreq_memory_refusal, trc_imagfreq_centre
    public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE
 
    integer, parameter :: TRC_IMAGFREQ_AUTO = 0
@@ -96,6 +98,9 @@ module trc_imagfreq
       integer :: host_max_pairs = 0
       !! Run the matrix algebra in host LAPACK when nocc nvir is at most this; 0 keeps all of it on the device.
       !! Provisional: the crossover has not been measured on a GPU. Results agree to round-off either way.
+      logical :: keep_on_device = .false.
+      !! Leave `h` and `s` on the device for whoever contracts them next; the caller then calls the result's
+      !! `release_device`. Without effect when the algebra ran on the host.
       logical :: verbose = .false.
       !! Log the size of the problem and a table of the time per step.
    end type trc_imagfreq_options_t
@@ -126,11 +131,25 @@ module trc_imagfreq
       !! The largest residual of the equations relative to their right-hand side.
       real(dp) :: seconds = 0.0_dp
       !! Wall time of the solve.
+      logical :: on_device = .false.
+      !! `h` and `s` are on the device too (`keep_on_device`).
+      logical :: engine_reused = .false.
+      !! The exact integrals came from the engine in `pair_eri_cache`.
+   contains
+      procedure :: release_device => result_release_device
    end type trc_imagfreq_result_t
 
 contains
 
-   subroutine trc_imagfreq_solve(b, la, scf, nocc, sopts, opts, res, dfjk)
+   subroutine result_release_device(this)
+      !! Drop the device copies of `h` and `s`; the host ones stay. Safe when there are none.
+      class(trc_imagfreq_result_t), intent(inout) :: this
+      if (.not. this%on_device) return
+      !$acc exit data delete(this%h, this%s)
+      this%on_device = .false.
+   end subroutine result_release_device
+
+   subroutine trc_imagfreq_solve(b, la, scf, nocc, sopts, opts, res, dfjk, ao_moments, pair_eri_cache)
       !! The response of `scf`, the converged SCF of `nocc` doubly occupied orbitals with settings `sopts` in the
       !! basis `b` (on the device). `la` is initialised for `b%nao`. `dfjk` is the fit a density-fitted
       !! reference converged with; it is lent for the call and handed back. A failure is `res%err`, and the
@@ -143,15 +162,18 @@ contains
       type(trc_imagfreq_options_t), intent(in) :: opts
       type(trc_imagfreq_result_t), intent(out) :: res
       type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      !! The moment matrices of `b` about the drives' origin, already on the device: they are not computed again, and
+      !! their origin takes the place of `opts%origin`.
+      type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
+      !! What the SCF kept (trc_scf_run's argument of that name). Its integral engine is used when it is the one this
+      !! routine would build: same basis, geometry, threshold and split, without a point group.
       type(imagfreq_dense_t) :: dense
       type(timer_type) :: tm
       character(len=:), allocatable :: reason
-      integer(int64) :: limit
 
       call tm%start()
-      reason = reference_refusal(b, scf, nocc, sopts)
-      if (len(reason) == 0) reason = option_refusal(opts)
-      if (len(reason) == 0) reason = fit_refusal(b, sopts, dfjk)
+      reason = trc_imagfreq_refusal(b, scf, nocc, sopts, opts, dfjk)
       if (len(reason) > 0) then
          call res%err%set(ERROR_VALIDATION, reason)
          return
@@ -159,22 +181,21 @@ contains
       res%nocc = nocc
       res%nvir = b%nao - nocc
       res%ndrive = merge(N_DRIVES, 3, opts%quadrupole)
-      limit = device_budget(opts)
-      if (trc_imagfreq_memory_bytes(nocc, res%nvir, res%ndrive) > limit) then
-         call res%err%set(ERROR_VALIDATION, "trc_imagfreq: the dense response of "//to_string(nocc)//" occupied and "// &
-                          to_string(res%nvir)//" virtual orbitals needs "// &
-                          gigabytes(trc_imagfreq_memory_bytes(nocc, res%nvir, res%ndrive))//" GB against a limit of "// &
-                          gigabytes(limit)//" GB (largest nocc*nvir: "// &
-                          to_string(trc_imagfreq_max_pairs(limit, res%ndrive))//"); no iterative solver is implemented yet")
-         return
-      end if
       call set_frequencies(opts, res)
-      call set_origin(b, opts, res)
-      if (.not. res%err%has_error()) call dense_response(b, la, scf, sopts, opts, res, dense, dfjk)
+      if (present(ao_moments)) then
+         res%origin = ao_moments%origin
+      else if (allocated(opts%origin)) then
+         res%origin = opts%origin
+      else
+         call trc_imagfreq_centre(b, res%origin, res%err)
+      end if
+      if (.not. res%err%has_error()) call dense_response(b, la, scf, scf%cmo(:, :, 1), sopts, opts, res, dense, dfjk, &
+                                                         ao_moments, pair_eri_cache)
       call dense%release()
       call tm%stop()
       res%seconds = tm%get_elapsed_time()
       if (res%err%has_error()) then
+         call res%release_device()
          if (allocated(res%h)) deallocate (res%h)
          if (allocated(res%s)) deallocate (res%s)
          return
@@ -186,30 +207,35 @@ contains
       end if
    end subroutine trc_imagfreq_solve
 
-   subroutine dense_response(b, la, scf, sopts, opts, res, dense, dfjk)
+   subroutine dense_response(b, la, scf, cmo, sopts, opts, res, dense, dfjk, ao_moments, pair_eri_cache)
       !! The dense route from checked input: drives, matrices, solve, tensors. Releases all it maps except `dense`,
-      !! which is the caller's.
+      !! which is the caller's. `cmo`, the SCF's orbitals, is used where it is when it is on the device already.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_scf_result_t), intent(in) :: scf
+      real(dp), intent(in) :: cmo(b%nao, b%nao)
       type(trc_scf_options_t), intent(in) :: sopts
       type(trc_imagfreq_options_t), intent(in) :: opts
       type(trc_imagfreq_result_t), intent(inout) :: res
       type(imagfreq_dense_t), intent(inout) :: dense
       type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
       type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
+      type(trc_ao_moments_t) :: own
+      type(trc_decontract_options_t) :: policy
       type(df_excitation_t) :: dfx
       type(df_request_t) :: req
       type(timer_type) :: tc, tfit
-      real(dp), allocatable :: cmo(:, :), de(:, :)
+      real(dp), allocatable :: de(:, :)
       real(dp) :: thresh
+      logical :: lent
       integer :: no, nv, i, a
 
       no = res%nocc
       nv = res%nvir
-      allocate (cmo(b%nao, b%nao), de(no, nv))
-      cmo = scf%cmo(:, :, 1)
+      allocate (de(no, nv))
       do a = 1, nv
          do i = 1, no
             de(i, a) = scf%eps(no + a, 1) - scf%eps(i, 1)
@@ -239,10 +265,20 @@ contains
       !$acc enter data copyin(cmo)
 
       call dense%tbl%step_on(la, ST_DRIVES, tc)
-      call pl%build(b, thresh)
-      call pl%to_device()
-      call drive_elements(b, pl, la, cmo, res)
-      call pl%release()
+      if (present(ao_moments)) then
+         call drive_elements(la, b%nao, cmo, ao_moments%values, res)
+      else
+         call pl%build(b, thresh)
+         call pl%to_device()
+         if (res%ndrive > N_FIRST_MOMENTS) then
+            call own%build(b, pl, res%origin)
+            call drive_elements(la, b%nao, cmo, own%values, res)
+            call own%release()
+         else
+            call dipole_elements(b, pl, la, cmo, res)
+         end if
+         call pl%release()
+      end if
       call dense%tbl%step_off(la, ST_DRIVES, tc)
 
       if (sopts%df) then
@@ -250,16 +286,31 @@ contains
          call dfx%restore(dfjk)
          call dfx%release()
       else
-         call dense%tbl%step_on(la, ST_ENGINE, tc)
-         call eri%build(b, thresh, decontract=decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp))
-         call dense%tbl%step_off(la, ST_ENGINE, tc)
-         call dense%build_exact(b, eri, la, cmo)
-         call eri%release()
+         policy = decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp)
+         lent = present(pair_eri_cache)
+         if (lent) lent = pair_eri_cache%matches(b, thresh) .and. pair_eri_cache%has_eri .and. &
+                          .not. pair_eri_cache%orbits_built
+         if (lent) lent = decontract_options_equal(pair_eri_cache%decontract_built, policy)
+         res%engine_reused = lent
+         if (lent) then
+            call dense%build_exact(b, pair_eri_cache%eri, la, cmo)
+         else
+            call dense%tbl%step_on(la, ST_ENGINE, tc)
+            call eri%build(b, thresh, decontract=policy)
+            call dense%tbl%step_off(la, ST_ENGINE, tc)
+            call dense%build_exact(b, eri, la, cmo)
+            call eri%release()
+         end if
       end if
       !$acc exit data delete(cmo)
       call dense%assemble(la, de)
 
       allocate (res%s(no, nv, res%ndrive, 0:ubound(res%freq, 1)))
+      if (opts%keep_on_device .and. .not. dense%on_host) then
+         ! Mapped here, one reference more than the solve's own: what it leaves on the device then stays.
+         !$acc enter data copyin(res%h) create(res%s)
+         res%on_device = .true.
+      end if
       call dense%solve(la, res%ndrive, ubound(res%freq, 1), res%h, res%freq, res%s, res%err)
       res%residual = dense%residual
       if (res%err%has_error()) return
@@ -345,54 +396,65 @@ contains
       end if
    end subroutine set_frequencies
 
-   subroutine set_origin(b, opts, res)
-      !! The caller's origin or the centre of mass. A ghost centre (no nuclear charge) weighs nothing.
+   subroutine trc_imagfreq_centre(b, origin, err)
+      !! The default origin of the drives, the centre of mass. A ghost centre (no nuclear charge) weighs nothing.
       type(trc_basis_t), intent(in) :: b
-      type(trc_imagfreq_options_t), intent(in) :: opts
-      type(trc_imagfreq_result_t), intent(inout) :: res
+      real(dp), intent(out) :: origin(3)
+      type(error_t), intent(inout) :: err
       real(dp) :: mass, total
       integer :: k
-      if (allocated(opts%origin)) then
-         res%origin = opts%origin
-         return
-      end if
+      origin = 0.0_dp
       total = 0.0_dp
       do k = 1, b%natm
          if (.not. abs(b%at_z(k)) > 0.0_dp) cycle
-         mass = trc_atomic_mass_average(b%at_elem(k), res%err)
-         if (res%err%has_error()) return
+         mass = trc_atomic_mass_average(b%at_elem(k), err)
+         if (err%has_error()) return
          total = total + mass
-         res%origin = res%origin + mass*b%at_r(:, k)
+         origin = origin + mass*b%at_r(:, k)
       end do
-      res%origin = res%origin/total
-   end subroutine set_origin
+      origin = origin/total
+   end subroutine trc_imagfreq_centre
 
-   subroutine drive_elements(b, pl, la, cmo, res)
-      !! res%h, the drives between occupied and virtual orbitals. `cmo` is device-resident.
+   subroutine dipole_elements(b, pl, la, cmo, res)
+      !! `drive_elements` for the dipoles alone, which need three of the nine moment matrices. `cmo` is device-resident.
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, b%nao)
       type(trc_imagfreq_result_t), intent(inout) :: res
-      real(dp), allocatable :: ao(:, :, :), half(:, :, :), mo(:, :, :)
+      real(dp), allocatable :: ao(:, :, :)
+      allocate (ao(b%nao, b%nao, N_FIRST_MOMENTS))
+      !$acc enter data create(ao)
+      call trc_moments_build(b, pl, res%origin, N_FIRST_MOMENTS, ao)
+      call drive_elements(la, b%nao, cmo, ao, res)
+      !$acc exit data delete(ao)
+      deallocate (ao)
+   end subroutine dipole_elements
+
+   subroutine drive_elements(la, n, cmo, ao, res)
+      !! res%h, the drives between occupied and virtual orbitals, from the moment matrices `ao` (the first three are the
+      !! dipoles, which is all that is read without the quadrupoles). `cmo` and `ao` are device-resident.
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: n
+      real(dp), intent(in) :: cmo(n, n), ao(n, n, *)
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      real(dp), allocatable :: half(:, :, :), mo(:, :, :)
       type(trc_gemm_batch_t) :: gb
-      integer :: n, no, nv, nm
+      integer :: no, nv, nm
       integer(int64) :: n8
 
-      n = b%nao
       n8 = n
       no = res%nocc
       nv = res%nvir
       nm = merge(N_SECOND_MOMENTS, N_FIRST_MOMENTS, res%ndrive > 3)
-      allocate (ao(n, n, nm), half(n, nv, nm), mo(no, nv, nm))
-      !$acc enter data create(ao, half, mo)
-      call trc_moments_build(b, pl, res%origin, nm, ao)
+      allocate (half(n, nv, nm), mo(no, nv, nm))
+      !$acc enter data create(half, mo)
       gb = trc_gemm_batch(n, nv, n, nm, lda=n, ldb=n, ldc=n, sa=n8*n8, sb=0_int64, sc=n8*nv)
       call la%gemm_batched(gb, ao, cmo(1, no + 1), half)
       gb = trc_gemm_batch(no, nv, n, nm, lda=n, ldb=n, ldc=no, sa=0_int64, sb=n8*nv, sc=int(no, int64)*nv, transa="T")
       call la%gemm_batched(gb, cmo, half, mo)
       !$acc update self(mo)
-      !$acc exit data delete(ao, half, mo)
+      !$acc exit data delete(half, mo)
       allocate (res%h(no, nv, res%ndrive))
       res%h(:, :, 1:3) = mo(:, :, 1:3)
       if (res%ndrive > 3) then
@@ -401,7 +463,7 @@ contains
          res%h(:, :, 5) = mo(:, :, 5) - 0.5_dp*(mo(:, :, 4) + mo(:, :, 6))
          res%h(:, :, 6:8) = 1.5_dp*mo(:, :, 7:9)
       end if
-      deallocate (ao, half, mo)
+      deallocate (half, mo)
    end subroutine drive_elements
 
    subroutine contract_tensors(res)
@@ -450,6 +512,40 @@ contains
          bytes = FALLBACK_DEVICE_BYTES - FALLBACK_RESIDENT_BYTES
       end if
    end function device_budget
+
+   function trc_imagfreq_refusal(b, scf, nocc, sopts, opts, dfjk) result(msg)
+      !! Why `trc_imagfreq_solve` would refuse these arguments, or an empty string. Costs nothing: a caller with other
+      !! work to do before the response asks here first.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: nocc
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(df_jk_t), intent(in), optional :: dfjk
+      character(len=:), allocatable :: msg
+      msg = reference_refusal(b, scf, nocc, sopts)
+      if (len(msg) == 0) msg = option_refusal(opts)
+      if (len(msg) == 0) msg = fit_refusal(b, sopts, dfjk)
+      if (len(msg) == 0) msg = trc_imagfreq_memory_refusal(nocc, b%nao - nocc, opts)
+   end function trc_imagfreq_refusal
+
+   function trc_imagfreq_memory_refusal(nocc, nvir, opts) result(msg)
+      !! Why the dense response of this many orbitals does not fit, or an empty string
+      integer, intent(in) :: nocc, nvir
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      character(len=:), allocatable :: msg
+      integer(int64) :: limit, needed
+      integer :: ndrive
+      msg = ""
+      ndrive = merge(N_DRIVES, 3, opts%quadrupole)
+      limit = device_budget(opts)
+      needed = trc_imagfreq_memory_bytes(nocc, nvir, ndrive)
+      if (needed <= limit) return
+      msg = "trc_imagfreq: the dense response of "//to_string(nocc)//" occupied and "//to_string(nvir)// &
+            " virtual orbitals needs "//gigabytes(needed)//" GB against a limit of "//gigabytes(limit)// &
+            " GB (largest nocc*nvir: "//to_string(trc_imagfreq_max_pairs(limit, ndrive))// &
+            "); no iterative solver is implemented yet"
+   end function trc_imagfreq_memory_refusal
 
    function reference_refusal(b, scf, nocc, sopts) result(msg)
       !! Why `scf` is not a reference this solver takes, or an empty string.

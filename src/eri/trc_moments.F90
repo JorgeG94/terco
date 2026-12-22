@@ -25,6 +25,7 @@ module trc_moments
    private
 
    public :: trc_moments_build, moments_lmax_refusal
+   public :: trc_ao_moments_t
    public :: MOMENTS_LMAX, N_FIRST_MOMENTS, N_SECOND_MOMENTS
 
    integer, parameter :: MOMENTS_LMAX = 3
@@ -36,7 +37,39 @@ module trc_moments
    integer, parameter :: N_POWER = (MOMENTS_LMAX + 1)*(MOMENTS_LMAX + 2)*(MOMENTS_LMAX + 3)/6
       !! Cartesian components of all shells through MOMENTS_LMAX
 
+   type :: trc_ao_moments_t
+      !! The nine matrices of one basis about one point, on the device from `build` to `release`, for callers that hand
+      !! them to several users (`trc_makefp` to the localisation and the response).
+      real(dp) :: origin(3) = 0.0_dp
+      real(dp), allocatable :: values(:, :, :)
+         !! (nao, nao, N_SECOND_MOMENTS); the host copy is never filled
+   contains
+      procedure :: build => ao_moments_build
+      procedure :: release => ao_moments_release
+   end type trc_ao_moments_t
+
 contains
+
+   subroutine ao_moments_build(this, b, pairs, origin)
+      !! `trc_moments_build` with all components into an array of its own. `b` and `pairs` are on the device.
+      class(trc_ao_moments_t), intent(inout) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pairs
+      real(dp), intent(in) :: origin(3)
+      call this%release()
+      this%origin = origin
+      allocate (this%values(b%nao, b%nao, N_SECOND_MOMENTS))
+      !$acc enter data create(this%values)
+      call trc_moments_build(b, pairs, origin, N_SECOND_MOMENTS, this%values)
+   end subroutine ao_moments_build
+
+   subroutine ao_moments_release(this)
+      !! Safe on an object never built
+      class(trc_ao_moments_t), intent(inout) :: this
+      if (.not. allocated(this%values)) return
+      !$acc exit data delete(this%values)
+      deallocate (this%values)
+   end subroutine ao_moments_release
 
    function moments_lmax_refusal(b) result(msg)
       !! "" when the moments cover every shell of `b`, otherwise why not

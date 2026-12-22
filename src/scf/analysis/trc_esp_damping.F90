@@ -216,7 +216,7 @@ module trc_esp_damping
 
 contains
 
-   subroutine trc_damping_parameters(b, density, centres, damping, error, options, steps)
+   subroutine trc_damping_parameters(b, density, centres, damping, error, options, steps, pairs)
       !! Both damping functions' exponents for the density and its distributed multipoles
       !!
       !! `density` is the total (both spins), in terco's CARTESIAN AO space, (nao, nao), as the other analyses take it: a
@@ -230,6 +230,8 @@ contains
       type(trc_damping_options_t), intent(in), optional :: options
       type(step_table_t), intent(inout), optional :: steps
          !! Adds this call's times to a table shared by many calls; an empty one is set up here
+      type(trc_pairlist_t), intent(in), optional :: pairs
+         !! `b`'s shell pairs, on the device with `b`, at a threshold no looser than this module's own 1e-13
 
       type(trc_damping_options_t) :: opts
       type(step_table_t) :: table
@@ -253,7 +255,7 @@ contains
       npt = size(grid, 2)
       allocate (attraction(npt))
       !$acc enter data create(attraction)
-      call electron_attraction(b, density, npt, grid, opts%block_points, attraction, table, error)
+      call electron_attraction(b, density, npt, grid, opts%block_points, attraction, table, error, pairs)
       if (.not. error%has_error()) then
          if (.not. fits_on_device(opts, npt)) then
             call step_on(ST_FROM_DEVICE, clock)
@@ -768,7 +770,7 @@ contains
 
    ! ------------------------------------------------------------------ the potential
 
-   subroutine electron_attraction(b, density, npt, grid, block_points, attraction, table, error)
+   subroutine electron_attraction(b, density, npt, grid, block_points, attraction, table, error, pairs)
       !! sum_{mu nu} D_mu,nu <mu|1/|r - r_g||nu> at every point: minus the electrons' potential
       !!
       !! `grid` and `attraction` are on the device, and the result is left there.
@@ -778,41 +780,53 @@ contains
       real(dp), intent(inout) :: attraction(npt)
       type(step_table_t), intent(inout) :: table
       type(error_t), intent(inout) :: error
+      type(trc_pairlist_t), intent(in), optional :: pairs
 
       type(trc_basis_t) :: b_device
-      if (b%on_device) then
-         call attraction_blocks(b, density, npt, grid, block_points, attraction, table, error)
+      type(trc_pairlist_t) :: own
+      type(timer_type) :: clock
+      if (b%on_device .and. present(pairs)) then
+         call attraction_blocks(b, pairs, density, npt, grid, block_points, attraction, table, error)
+      else if (b%on_device) then
+         call step_on(ST_SETUP, clock)
+         call own%build(b, PAIR_THRESH)
+         call own%to_device()
+         call step_off(table, ST_SETUP, clock)
+         call attraction_blocks(b, own, density, npt, grid, block_points, attraction, table, error)
+         call own%release()
       else
          ! The kernel reads the basis on the device; a caller outside an SCF may hand over a host-only one.
          b_device = b
          b_device%on_device = .false.
          call b_device%to_device()
-         call attraction_blocks(b_device, density, npt, grid, block_points, attraction, table, error)
+         call own%build(b_device, PAIR_THRESH)
+         call own%to_device()
+         call attraction_blocks(b_device, own, density, npt, grid, block_points, attraction, table, error)
+         call own%release()
          call b_device%release()
       end if
    end subroutine electron_attraction
 
-   subroutine attraction_blocks(b, density, npt, grid, block_points, attraction, table, error)
-      !! `electron_attraction` with `b` on the device, one launch per block of points
+   subroutine attraction_blocks(b, pairs, density, npt, grid, block_points, attraction, table, error)
+      !! `electron_attraction` with `b` and its pair list on the device, one launch per block of points
       type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pairs
       integer, intent(in) :: npt, block_points
       real(dp), intent(in) :: density(b%nao, b%nao), grid(3, npt)
       real(dp), intent(inout) :: attraction(npt)
       type(step_table_t), intent(inout) :: table
       type(error_t), intent(inout) :: error
 
-      type(trc_pairlist_t) :: pairs
       type(timer_type) :: clock
       real(dp), allocatable :: zeta(:)
       integer(int64) :: resident, free, budget
       integer :: block, first, last, n_chunk, n_pair
 
       call step_on(ST_SETUP, clock)
-      call pairs%build(b, PAIR_THRESH)
       n_pair = pairs%npair
       n_chunk = max(1, (n_pair + PCM_PAIR_CHUNK - 1)/PCM_PAIR_CHUNK)
-      ! What stays on the device beside the block: the density, the pair list and the fit's five vectors to come
-      resident = 8_int64*int(b%nao, int64)**2 + 32_int64*n_pair + 64_int64*pairs%npp + 40_int64*npt
+      ! What the device still has to take beside the block: the density and the fit's five vectors to come
+      resident = 8_int64*int(b%nao, int64)**2 + 40_int64*npt
       budget = 8*BLOCK_ITEMS
       free = device_memory_free_bytes()
       if (free >= 0) budget = min(budget, (free - resident)/2)
@@ -820,14 +834,10 @@ contains
       if (block_points > 0) block = min(block_points, npt)
       call step_off(table, ST_SETUP, clock)
       if (.not. device_memory_fits(error, "damping: the potential on "//to_string(npt)//" grid points", &
-                                   resident + int(block, int64)*(8_int64*n_chunk + 8))) then
-         call pairs%release()
-         return
-      end if
+                                   resident + int(block, int64)*(8_int64*n_chunk + 8))) return
 
       call step_on(ST_TO_DEVICE, clock)
       allocate (zeta(block), source=POINT_ZETA)
-      call pairs%to_device()
       !$acc enter data copyin(density, zeta)
       call step_off(table, ST_TO_DEVICE, clock)
 
@@ -840,7 +850,6 @@ contains
 
       call step_on(ST_FROM_DEVICE, clock)
       !$acc exit data delete(density, zeta)
-      call pairs%release()
       call step_off(table, ST_FROM_DEVICE, clock)
    end subroutine attraction_blocks
 
