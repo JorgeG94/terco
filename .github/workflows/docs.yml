@@ -5,11 +5,10 @@ name: docs
 # CPU build and verified by hand (docs/sphinx's own pages say so). This
 # workflow only ever runs sphinx-build.
 
+# PAUSED to avoid compiling: only lint and session-links run by themselves for now. Revert the pull request that added this
+# line to restore the triggers.
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
