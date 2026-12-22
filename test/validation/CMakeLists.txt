@@ -1054,6 +1054,12 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
 
+  # --ir and --raman: the JSON's vibrational_analysis against pyscf's modes and
+  # finite-difference derivatives, and against metalquicha's activities.
+  terco_add_check(check_cli_ir_raman check_cli_ir_raman.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_ir_raman_probe.json)
+  target_link_libraries(check_cli_ir_raman PRIVATE test-drive::test-drive)
+
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP
   # alone, not TERCO_ENABLE_DLFIND) -- it is exactly the path the default

@@ -101,6 +101,7 @@ contains
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)
+      if (allocated(r%ir_km_mol)) call add_vibrational_intensities(json, root, r)
       if (r%opt) call add_optimization(json, root, r)
       if (allocated(r%hirshfeld_charges) .or. allocated(r%chelpg_charges)) call add_charges(json, root, r)
       if (len(r%fukui) > 0 .and. allocated(r%fukui_f_plus)) call add_fukui(json, root, r)
@@ -709,6 +710,30 @@ contains
 
       call json%add(root, tobj)
    end subroutine add_hessian
+
+   subroutine add_vibrational_intensities(json, root, r)
+      !! --ir and --raman: "vibrational_analysis", one entry per mode in the order of "frequencies". The object and its
+      !! keys are metalquicha's, so that its spectrum scripts read this file as they read its own.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: vobj, rows
+      integer :: i
+      call json%create_object(vobj, "vibrational_analysis")
+      call json%add(vobj, "n_modes", size(r%freq_cm1))
+      call json%add(vobj, "frequencies_cm1", r%freq_cm1)
+      call json%add(vobj, "ir_intensities_km_mol", r%ir_km_mol)
+      if (allocated(r%raman_a4_amu)) then
+         call json%add(vobj, "raman_activities_A4_amu", r%raman_a4_amu)
+         call json%add(vobj, "raman_depolarization_ratios", r%raman_depol)
+         call json%create_array(rows, "polarizability_bohr3")
+         do i = 1, 3
+            call json%add(rows, "", r%alpha(i, :))
+         end do
+         call json%add(vobj, rows)
+      end if
+      call json%add(root, vobj)
+   end subroutine add_vibrational_intensities
 
    subroutine add_optimization(json, root, r)
       !!

@@ -30,7 +30,7 @@ module trc_run
    private
    public :: run_t, VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, run_summary, run_write_json, &
              run_note_noconv, run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
-             run_fukui_summary
+             run_fukui_summary, run_library_message
    public :: run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz
    public :: run_parse_opt_global_options
    public :: run_opt_geometry_is_linear, run_write_labelled_xyz, run_to_lower_alloc
@@ -181,7 +181,7 @@ module trc_run
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
          !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
-         !! polarizability, hessian, optimization, analysis or output.
+         !! polarizability, hessian, ir-raman, optimization, analysis or output.
       logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
@@ -233,6 +233,10 @@ module trc_run
       real(dp), allocatable :: hess(:, :)            !! (3*natm, 3*natm), Eh/Bohr^2
       real(dp), allocatable :: freq_cm1(:), redmass_amu(:), force_const(:)
       logical :: hess_ok = .false.
+      ! --ir, --raman: the normal modes' infrared intensities and, with --raman, their Raman activities and
+      ! depolarisation ratios (`alpha` is then set too)
+      logical :: ir = .false., raman = .false.
+      real(dp), allocatable :: ir_km_mol(:), raman_a4_amu(:), raman_depol(:)
       logical :: is_linear = .false.
       integer :: n_tr = 0
       type(trc_thermo_result_t) :: thermo
