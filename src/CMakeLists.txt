@@ -693,9 +693,10 @@ list(LENGTH _hess_sources _nhess)
 message(STATUS "terco: ${_nhess} Hessian kernel modules in ${_hess_dir}")
 target_sources(${main_lib} PRIVATE ${_hess_sources})
 # The RI-MP2 Hessian's three- and two-centre kernels (scripts/gen_df_hess.py),
-# at the density-fitting ceilings; the orbital one also stops at f.
+# at the density-fitting ceilings, the orbital one no higher than the
+# four-centre kernels': the Hessian needs both, over the same shell pairs.
 set(_df_hess_lmax ${TERCO_LMAX})
-if(NOT "${TERCO_DF_LMAX}" STREQUAL "")
+if(NOT "${TERCO_DF_LMAX}" STREQUAL "" AND TERCO_DF_LMAX LESS TERCO_LMAX)
   set(_df_hess_lmax ${TERCO_DF_LMAX})
 endif()
 set(_df_hess_dir "${CMAKE_BINARY_DIR}/generated_df_hess")

@@ -5343,6 +5343,9 @@ contains
          why = "integer aufbau occupations only"
       else if (cx%rimp2_ok .and. (len_trim(cx%opts%functional) > 0 .or. cx%res%nspin /= 1)) then
          why = "RI-MP2 over a restricted Hartree-Fock reference only (run the SCF again to drop the RI-MP2 result)"
+      else if (cx%rimp2_ok .and. cx%res%n_lindep > 0) then
+         why = "RI-MP2 needs every basis function, and canonical orthogonalisation dropped "// &
+               to_string(cx%res%n_lindep)//" (trc_set_lindep)"
       else if (ccsd_energy_held(cx)) then
          why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
       else if (cx%tddft_ok) then

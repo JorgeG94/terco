@@ -182,7 +182,8 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       type(trc_hess_orbitals_t), intent(in) :: orbitals
       !! One spin channel on the host, in the SCF's own space (spherical or Cartesian), ascending
-      !! energies. Fewer orbitals than functions when the SCF dropped linear dependencies.
+      !! energies, as many as there are functions: the space left when the SCF drops linear
+      !! dependencies moves with the nuclei, which the equations do not have.
       type(trc_rimp2_hess_options_t), intent(in) :: opts
       type(trc_rimp2_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
@@ -201,6 +202,9 @@ contains
          return
       end if
 
+      ! Before the reference's own Hessian, which costs far more than finding out.
+      call dimensions(w, b, aux, orbitals, opts)
+      if (.not. fits_device(w, error)) return
       ref_opts%eri_thresh = opts%eri_thresh
       ref_opts%decontract = opts%decontract
       ref_opts%conv_residual = opts%conv_residual
@@ -267,6 +271,9 @@ contains
       if (size(orbitals%c, 2) /= size(orbitals%eps, 1) .or. &
           size(orbitals%c, 1) /= merge(b%nao_sph, b%nao, b%spherical)) then
          why = "the orbitals do not fit the basis"
+      else if (size(orbitals%c, 2) < size(orbitals%c, 1)) then
+         why = "needs every basis function, and canonical orthogonalisation dropped "// &
+               to_string(size(orbitals%c, 1) - size(orbitals%c, 2))
       else if (nocc < 1 .or. nocc >= size(orbitals%eps, 1)) then
          why = "needs at least one occupied and one virtual orbital"
       else if (opts%nfrozen < 0 .or. opts%nfrozen >= nocc) then
@@ -284,8 +291,56 @@ contains
       end if
    end function refusal
 
+   subroutine dimensions(w, b, aux, orbitals, opts)
+      type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b, aux
+      type(trc_hess_orbitals_t), intent(in) :: orbitals
+      type(trc_rimp2_hess_options_t), intent(in) :: opts
+      w%n = b%nao
+      ! The engine's working basis may be larger: setup corrects it.
+      w%nw = b%nao
+      w%m = size(orbitals%eps, 1)
+      w%nocc = orbitals%nocc(1)
+      w%nf = opts%nfrozen
+      w%no = w%nocc - w%nf
+      w%nv = w%m - w%nocc
+      w%nov = w%no*w%nv
+      w%nxc = aux%nao
+      w%nx = merge(aux%nao_sph, aux%nao, aux%spherical)
+      w%natm = b%natm
+      w%ndof = 3*b%natm
+   end subroutine dimensions
+
+   pure subroutine needs(w, resident, per_atom, per_group, per_aux)
+      !! Device bytes: what stays, and what each atom, occupied orbital of a group and auxiliary
+      !! function of a block adds.
+      type(work_t), intent(in) :: w
+      real(dp), intent(out) :: resident, per_atom, per_group, per_aux
+      real(dp) :: n
+      n = real(w%n, dp)
+      ! t, c, Gamma and one more tensor of their shape.
+      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp))
+      ! Three perturbations' tensors and MO matrices, or their derivative Fock matrices.
+      per_atom = 3.0_dp*8.0_dp*(3.0_dp*real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp) + real(w%nw, dp)**2)
+      per_group = 3.0_dp*8.0_dp*real(w%nov, dp)*real(w%nv, dp)
+      ! (mu nu|P), its three derivatives and one atom's, the derivative density, and the half-transformed ones.
+      per_aux = 8.0_dp*(6.0_dp*n*n + 7.0_dp*n*real(w%no, dp))
+   end subroutine needs
+
+   logical function fits_device(w, error) result(fits)
+      !! Whether the smallest batches fit, with `error` set when they do not.
+      type(work_t), intent(in) :: w
+      type(error_t), intent(inout) :: error
+      real(dp) :: resident, per_atom, per_group, per_aux
+      call needs(w, resident, per_atom, per_group, per_aux)
+      fits = device_memory_fits(error, "the analytic RI-MP2 Hessian (its amplitudes, "//to_string(w%nov)// &
+                                " squared, stay on the device)", &
+                                int(resident + per_atom + per_group + 32.0_dp*per_aux, int64), &
+                                "use a smaller basis or a device with more memory")
+   end function fits_device
+
    subroutine setup(w, b, aux, la, eri, orbitals, opts)
-      !! The dimensions, the orbitals over both function sets, the atom maps and the engine.
+      !! The orbitals over both function sets, the atom maps and the engine.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(inout) :: b, aux
       type(trc_linalg_t), intent(inout) :: la
@@ -302,18 +357,7 @@ contains
       call w%pl%build(b, opts%eri_thresh)
       call w%pl%to_device()
       call eri%build(b, opts%eri_thresh, decontract=opts%decontract)
-      w%n = b%nao
       w%nw = eri%nao_w
-      w%m = size(orbitals%eps, 1)
-      w%nocc = orbitals%nocc(1)
-      w%nf = opts%nfrozen
-      w%no = w%nocc - w%nf
-      w%nv = w%m - w%nocc
-      w%nov = w%no*w%nv
-      w%nxc = aux%nao
-      w%nx = merge(aux%nao_sph, aux%nao, aux%spherical)
-      w%natm = b%natm
-      w%ndof = 3*b%natm
 
       allocate (w%c(w%n, w%m), w%cw(w%nw, w%m))
       allocate (w%eps, source=orbitals%eps(:, 1))
@@ -373,10 +417,8 @@ contains
       type(trc_rimp2_hess_options_t), intent(in) :: opts
       type(error_t), intent(inout) :: error
       real(dp) :: free, resident, per_atom, per_group, per_aux, n, fock
-      integer(int64) :: least
       character(len=16) :: value
       integer :: asked, stat, length
-      logical :: fits
       asked = opts%atom_batch
       if (asked <= 0) then
          call get_environment_variable("TRC_HESS_ATOM_BATCH", value, length, stat)
@@ -389,21 +431,12 @@ contains
          end if
       end if
       n = real(w%n, dp)
-      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp))
-      ! Per atom: three perturbations' tensors and MO matrices, or their derivative Fock matrices.
-      per_atom = 3.0_dp*8.0_dp*(3.0_dp*real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp) + real(w%nw, dp)**2)
-      per_group = 3.0_dp*8.0_dp*real(w%nov, dp)*real(w%nv, dp)
-      ! (mu nu|P), its three derivatives and one atom's, the derivative density, and the half-transformed ones.
-      per_aux = 8.0_dp*(6.0_dp*n*n + 7.0_dp*n*real(w%no, dp))
+      call needs(w, resident, per_atom, per_group, per_aux)
       fock = 8.0_dp*(2.0_dp*n*n + 2.5_dp*real(eri%nao_w, dp)**2)
-      least = int(resident + per_atom + per_group + 32.0_dp*per_aux, int64)
-      fits = device_memory_fits(error, "the analytic RI-MP2 Hessian (its amplitudes, "//to_string(w%nov)// &
-                                " squared, stay on the device)", least, &
-                                "use a smaller basis or a device with more memory")
-      if (.not. fits) return
+      if (.not. fits_device(w, error)) return
       free = real(device_memory_free_bytes(), dp)
       if (free < 0.0_dp) then
-         free = max(HOST_BUDGET, 2.0_dp*real(least, dp))
+         free = max(HOST_BUDGET, 2.0_dp*(resident + per_atom + per_group + 32.0_dp*per_aux))
       else
          free = MEMORY_SHARE*free
       end if
@@ -786,6 +819,8 @@ contains
       allocate (fx(w%n, w%n, 3, na), ds(w%n, w%n, 3), row(w%n, w%n))
       !$acc enter data create(fx, ds, row)
       call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
+      ! ds too: the kernels write it only for the pairs in the list.
+      call rimp2_relax_zero_vector(size(ds, kind=int64), ds)
       call hess_integrals_core_matrices(b, w%pl, slot, na, fx, ds)
       do k = 1, bt%ny
          a = (k + 2)/3
