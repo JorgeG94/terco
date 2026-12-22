@@ -200,6 +200,9 @@ module trc_run
       real(dp) :: makefp_vdw = 0.0_dp          !! --make-efp-vdw-scale
       integer :: makefp_sweeps = 0             !! --make-efp-screen-sweeps
       real(dp) :: makefp_memory = 0.0_dp       !! --make-efp-memory, GiB
+      integer :: makefp_solver = 0             !! --make-efp-solver, trc_set_makefp_response's numbers
+      real(dp) :: makefp_tolerance = 0.0_dp    !! --make-efp-tolerance
+      integer :: makefp_iterations = 0         !! --make-efp-iterations
       character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
       logical :: makefp_ran = .false.
       type(run_makefp_t) :: fp

@@ -107,6 +107,7 @@ module trc_capi
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
+   use trc_imagfreq, only: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
    use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal, MAKEFP_N_STAGE, &
                          MAKEFP_STAGES
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
@@ -189,7 +190,7 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
-   public :: trc_set_makefp, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
+   public :: trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
              trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
              trc_makefp_quadrupole_tensors
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
@@ -254,7 +255,8 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
-   !! 1.42: effective fragment potential data (trc_set_makefp, trc_check_makefp, trc_run_makefp, trc_makefp_*).
+   !! 1.42: effective fragment potential data (trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp,
+   !! trc_makefp_*).
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -5809,6 +5811,36 @@ contains
       cx%fp_ok = .false.
       status = TRC_OK
    end function trc_set_makefp
+
+   function trc_set_makefp_response(handle, solver, tolerance, max_iteration) result(status) &
+      bind(c, name="trc_set_makefp_response")
+      !! How trc_run_makefp solves the response equations (ABI 1.42). `solver` 0 (the default) holds the dense matrices
+      !! when they fit in the memory of trc_set_makefp and is iterative when they do not, 1 is dense, 2 iterative.
+      !! `tolerance` is the relative residual the iterative solver stops at, `max_iteration` the iterations after
+      !! which it is an error; zero is the default of either, 1e-7 and 60. TRC_ERR_BADARG for another solver, a
+      !! negative value or a tolerance of 1 or more. Drops a stored potential.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: solver, max_iteration
+      real(c_double), value :: tolerance
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_makefp_options_t) :: defaults
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (.not. any(int(solver) == [TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE]) .or. &
+          max_iteration < 0 .or. .not. (tolerance >= 0.0_c_double .and. tolerance < 1.0_c_double)) then
+         cx%message = "trc_set_makefp_response: solver must be 0, 1 or 2, tolerance from 0 to below 1 and max_iteration "// &
+                      "not negative"
+         return
+      end if
+      cx%fp_opts%solver = int(solver)
+      cx%fp_opts%tolerance = merge(real(tolerance, dp), defaults%tolerance, tolerance > 0.0_c_double)
+      cx%fp_opts%max_iteration = merge(int(max_iteration), defaults%max_iteration, max_iteration > 0)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp_response
 
    function trc_check_makefp(handle) result(status) bind(c, name="trc_check_makefp")
       !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:

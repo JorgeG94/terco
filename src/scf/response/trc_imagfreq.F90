@@ -27,9 +27,10 @@ module trc_imagfreq
    !! the integral over v from 0 to infinity (casimir_nodes). Slot 0 of every result is the static one, always
    !! solved because its matrix is the stability test of the reference.
    !!
-   !! Method: the dense matrices A+B and A-B (trc_imagfreq_dense). It suits small molecules: memory grows as
-   !! (nocc nvir)^2 and is checked against the free device memory (`memory_limit`) before anything is built. An
-   !! iterative solver would sit behind the same call, chosen by `opts%solver`.
+   !! Methods, chosen by `opts%solver`. The dense matrices A+B and A-B (trc_imagfreq_dense) suit small molecules: memory
+   !! grows as (nocc nvir)^2. The iterative solver (trc_imagfreq_iterative) applies them instead, and its memory grows as
+   !! nocc nvir. The automatic choice is dense when that fits in the free device memory (`memory_limit`), iterative
+   !! otherwise. Both solve the same equations with the same integrals; the iterative answer carries its tolerance.
    !!
    !! A density-fitted reference is solved over its own fit (`dfjk`), an exact one with exact integrals; mixing the
    !! two is refused, since the response would not be the derivative of the energy it came from.
@@ -38,7 +39,8 @@ module trc_imagfreq
    !! unconverged SCF, spherical bases (a fragment potential is Cartesian by convention), functions above f (the
    !! moments stop there), functions dropped for linear dependence, effective core potentials, a gap that is not
    !! positive, unusable frequencies, a fit that does not match, and a molecule over the memory limit. An unstable
-   !! reference is an error too, found when its matrix is factorised. Single rank: under MPI every rank that calls
+   !! reference is an error too, found when its matrix is factorised; the iterative solver finds it only if its space
+   !! contains the unstable direction. Single rank: under MPI every rank that calls
    !! this does the whole solve.
    !!
    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
@@ -54,6 +56,9 @@ module trc_imagfreq
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_imagfreq_dense, only: imagfreq_dense_t, imagfreq_dense_bytes, ST_DRIVES, ST_FITTED, ST_CONTRACT, ST_ENGINE
+   use trc_imagfreq_iterative, only: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t, &
+                                     imagfreq_iterative_bytes, imagfreq_iterative_min_space, imagfreq_iterative_space, &
+                                     ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_moments, only: trc_ao_moments_t, trc_moments_build, moments_lmax_refusal, N_FIRST_MOMENTS, N_SECOND_MOMENTS
    use trc_scf_context, only: trc_pair_eri_cache_t
@@ -66,12 +71,18 @@ module trc_imagfreq
    public :: trc_imagfreq_options_t, trc_imagfreq_result_t
    public :: trc_imagfreq_solve, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
    public :: trc_imagfreq_refusal, trc_imagfreq_memory_refusal, trc_imagfreq_centre
-   public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE
+   public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+   public :: trc_imagfreq_iterative_bytes
 
    integer, parameter :: TRC_IMAGFREQ_AUTO = 0
-   !! The library's choice; today always the dense solver.
+   !! Dense if it fits in memory, iterative if not.
    integer, parameter :: TRC_IMAGFREQ_DENSE = 1
    !! The dense matrices, one Cholesky factorisation per frequency.
+   integer, parameter :: TRC_IMAGFREQ_ITERATIVE = 2
+   !! Applications of the operator in one space shared by every drive and frequency.
+   integer, parameter :: BATCH_EXACT = 16, BATCH_FITTED = 32
+   !! Vectors per pass of the iterative solver when memory allows. The integral engine cuts an exact pass into launches
+   !! of its own size, so a longer one gains nothing; a fitted pass rebuilds the blocks that are not resident once.
 
    integer(int64), parameter :: FALLBACK_DEVICE_BYTES = 32000000000_int64
    integer(int64), parameter :: FALLBACK_RESIDENT_BYTES = 4000000000_int64
@@ -98,6 +109,13 @@ module trc_imagfreq
       integer :: coulomb_chunk = 0
       !! Densities per launch of the exact Coulomb builds; 0 takes the integral engine's rule. The results do not
       !! depend on it beyond round-off.
+      real(dp) :: tolerance = 1.0e-7_dp
+      !! Relative residual the iterative solver stops at. The molecule's tensors are second order in it, the shares of
+      !! localised orbitals first order.
+      integer :: max_iteration = 60
+      !! Of the iterative solver; reaching it is an error.
+      integer :: max_space = 0
+      !! Vectors the iterative solver holds before it restarts; 0 takes what memory allows, up to its default.
       logical :: keep_on_device = .false.
       !! Leave `h` and `s` on the device for whoever contracts them next; the caller then calls the result's
       !! `release_device`. Without effect when the algebra ran on the host.
@@ -129,6 +147,10 @@ module trc_imagfreq
       !! (6, 6, 0:nfreq) quadrupole-quadrupole, bohr^5, without a GAMESS file's factor 1/3.
       real(dp) :: residual = 0.0_dp
       !! The largest residual of the equations relative to their right-hand side.
+      integer :: solver = TRC_IMAGFREQ_DENSE
+      !! The solver that ran.
+      integer :: iterations = 0, applications = 0, restarts = 0
+      !! Of the iterative solver: applications counts the vectors A+B and A-B were applied to.
       real(dp) :: seconds = 0.0_dp
       !! Wall time of the solve.
       logical :: on_device = .false.
@@ -169,6 +191,7 @@ contains
       !! What the SCF kept (trc_scf_run's argument of that name). Its integral engine is used when it is the one this
       !! routine would build: same basis, geometry, threshold and split, without a point group.
       type(imagfreq_dense_t) :: dense
+      type(imagfreq_iterative_t) :: iterative
       type(timer_type) :: tm
       character(len=:), allocatable :: reason
 
@@ -180,7 +203,7 @@ contains
       end if
       res%nocc = nocc
       res%nvir = b%nao - nocc
-      res%ndrive = merge(N_DRIVES, 3, opts%quadrupole)
+      res%ndrive = drive_count(opts)
       call set_frequencies(opts, res)
       if (present(ao_moments)) then
          res%origin = ao_moments%origin
@@ -189,9 +212,19 @@ contains
       else
          call trc_imagfreq_centre(b, res%origin, res%err)
       end if
-      if (.not. res%err%has_error()) call dense_response(b, la, scf, scf%cmo(:, :, 1), sopts, opts, res, dense, dfjk, &
-                                                         ao_moments, pair_eri_cache)
+      res%solver = chosen_solver(nocc, res%nvir, opts)
+      if (.not. res%err%has_error()) then
+         if (res%solver == TRC_IMAGFREQ_ITERATIVE) then
+            call iterative_prepare(b, la, scf, sopts, opts, res, iterative, ao_moments)
+            if (.not. res%err%has_error()) call iterative_iterate(b, la, scf%cmo(:, :, 1), sopts, res, iterative, dfjk, &
+                                                                  pair_eri_cache)
+            if (.not. res%err%has_error()) call iterative_collect(la, opts, res, iterative)
+         else
+            call dense_response(b, la, scf, scf%cmo(:, :, 1), sopts, opts, res, dense, dfjk, ao_moments, pair_eri_cache)
+         end if
+      end if
       call dense%release()
+      call iterative%release()
       call tm%stop()
       res%seconds = tm%get_elapsed_time()
       if (res%err%has_error()) then
@@ -203,7 +236,11 @@ contains
       res%converged = .true.
       if (opts%verbose) then
          call global_logger%info("  imagfreq: largest relative residual "//to_string(res%residual, "es9.2"))
-         call dense%tbl%report(res%seconds, 0, 1)
+         if (res%solver == TRC_IMAGFREQ_ITERATIVE) then
+            call iterative%tbl%report(res%seconds, 0, 1)
+         else
+            call dense%tbl%report(res%seconds, 0, 1)
+         end if
       end if
    end subroutine trc_imagfreq_solve
 
@@ -221,26 +258,18 @@ contains
       type(df_jk_t), intent(inout), optional :: dfjk
       type(trc_ao_moments_t), intent(in), optional :: ao_moments
       type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
-      type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
-      type(trc_ao_moments_t) :: own
       type(trc_decontract_options_t) :: policy
       type(df_excitation_t) :: dfx
       type(df_request_t) :: req
       type(timer_type) :: tc, tfit
       real(dp), allocatable :: de(:, :)
       real(dp) :: thresh
-      logical :: lent
-      integer :: no, nv, i, a
+      integer :: no, nv
 
       no = res%nocc
       nv = res%nvir
-      allocate (de(no, nv))
-      do a = 1, nv
-         do i = 1, no
-            de(i, a) = scf%eps(no + a, 1) - scf%eps(i, 1)
-         end do
-      end do
+      call energy_differences(scf, no, nv, de)
       if (sopts%df) then
          ! The fit first: it sizes its blocks by what the matrices will leave, and may refuse.
          req%exchange = .true.
@@ -267,20 +296,7 @@ contains
       !$acc enter data copyin(cmo)
 
       call dense%tbl%step_on(la, ST_DRIVES, tc)
-      if (present(ao_moments)) then
-         call drive_elements(la, b%nao, cmo, ao_moments%values, res)
-      else
-         call pl%build(b, thresh)
-         call pl%to_device()
-         if (res%ndrive > N_FIRST_MOMENTS) then
-            call own%build(b, pl, res%origin)
-            call drive_elements(la, b%nao, cmo, own%values, res)
-            call own%release()
-         else
-            call dipole_elements(b, pl, la, cmo, res)
-         end if
-         call pl%release()
-      end if
+      call make_drives(b, la, cmo, thresh, res, ao_moments)
       call dense%tbl%step_off(la, ST_DRIVES, tc)
 
       if (sopts%df) then
@@ -289,12 +305,8 @@ contains
          call dfx%release()
       else
          policy = decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp)
-         lent = present(pair_eri_cache)
-         if (lent) lent = pair_eri_cache%matches(b, thresh) .and. pair_eri_cache%has_eri .and. &
-                          .not. pair_eri_cache%orbits_built
-         if (lent) lent = decontract_options_equal(pair_eri_cache%decontract_built, policy)
-         res%engine_reused = lent
-         if (lent) then
+         res%engine_reused = engine_matches(b, thresh, policy, pair_eri_cache)
+         if (res%engine_reused) then
             call dense%build_exact(b, pair_eri_cache%eri, la, cmo)
          else
             call dense%tbl%step_on(la, ST_ENGINE, tc)
@@ -320,6 +332,238 @@ contains
       call contract_tensors(res)
       call dense%tbl%step_off(la, ST_CONTRACT, tc)
    end subroutine dense_response
+
+   subroutine iterative_prepare(b, la, scf, sopts, opts, res, iterative, ao_moments)
+      !! The iterative route up to the first vectors: the space, the drives (res%h) and the systems.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_scf_result_t), intent(in) :: scf
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_iterative_t), intent(inout) :: iterative
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      type(imagfreq_iterative_size_t) :: dims
+      type(imagfreq_iterative_options_t) :: plan
+      type(timer_type) :: tc
+      real(dp), allocatable :: de(:, :)
+
+      dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1))
+      plan = iteration_plan(dims, sopts%df, opts)
+      call energy_differences(scf, res%nocc, res%nvir, de)
+      if (opts%verbose) then
+         call global_logger%info("  imagfreq: iterative response, "//to_string(res%nocc)//" occupied x "// &
+                                 to_string(res%nvir)//" virtual = "//to_string(res%nocc*res%nvir)//" pairs, "// &
+                                 to_string(res%ndrive)//" drives, "//to_string(size(res%freq))//" frequencies, "// &
+                                 gigabytes(imagfreq_iterative_bytes(dims, plan%space, plan%batch))//" GB for a space of "// &
+                                 to_string(plan%space)//" vectors, "//trim(merge("exact ", "fitted", .not. sopts%df))// &
+                                 " integrals")
+      end if
+      call iterative%setup(dims, plan)
+      call iterative%tbl%step_on(la, ST_ITERATIVE_DRIVES, tc)
+      call make_drives(b, la, scf%cmo(:, :, 1), scf_settings_eri_thresh_env(sopts%eri_thresh), res, ao_moments)
+      call iterative%tbl%step_off(la, ST_ITERATIVE_DRIVES, tc)
+      call iterative%begin(la, de, res%h, res%freq, res%err)
+   end subroutine iterative_prepare
+
+   subroutine iterative_iterate(b, la, cmo, sopts, res, iterative, dfjk, pair_eri_cache)
+      !! Apply the operator and extend the space until the systems are solved or `res%err` is set. `cmo`, the SCF's
+      !! orbitals, is used where it is when it is on the device already.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: cmo(b%nao, b%nao)
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_iterative_t), intent(inout) :: iterative
+      type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
+      type(trc_eri_t) :: eri
+      type(trc_decontract_options_t) :: policy
+      type(df_excitation_t) :: dfx
+      type(df_request_t) :: request
+      type(timer_type) :: tc
+      real(dp) :: thresh
+
+      !$acc enter data copyin(cmo)
+      if (sopts%df) then
+         ! After the vectors are allocated: the fit sizes its blocks from what they left.
+         call iterative%tbl%step_on(la, ST_ITERATIVE_FITTED, tc)
+         request = df_request_t(exchange=.true., k2=.true., nvec_max=iterative%opts%batch, &
+                                extra_bytes=fitted_pass_bytes(iterative%dims, iterative%opts%batch))
+         call dfx%setup(dfjk, la, cmo(:, 1:res%nocc), cmo(:, res%nocc + 1:), request, res%err)
+         call iterative%tbl%step_off(la, ST_ITERATIVE_FITTED, tc)
+         do while (iterative%nnew > 0 .and. .not. res%err%has_error())
+            call iterative%apply_fitted(la, dfx)
+            call iterative%advance(la, res%err)
+         end do
+         call dfx%restore(dfjk)
+      else
+         thresh = scf_settings_eri_thresh_env(sopts%eri_thresh)
+         policy = decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp)
+         res%engine_reused = engine_matches(b, thresh, policy, pair_eri_cache)
+         if (.not. res%engine_reused) then
+            call iterative%tbl%step_on(la, ST_ITERATIVE_ENGINE, tc)
+            call eri%build(b, thresh, decontract=policy)
+            call iterative%tbl%step_off(la, ST_ITERATIVE_ENGINE, tc)
+         end if
+         do while (iterative%nnew > 0 .and. .not. res%err%has_error())
+            if (res%engine_reused) then
+               call iterative%apply_exact(b, pair_eri_cache%eri, la, cmo)
+            else
+               call iterative%apply_exact(b, eri, la, cmo)
+            end if
+            call iterative%advance(la, res%err)
+         end do
+         if (.not. res%engine_reused) call eri%release()
+      end if
+      !$acc exit data delete(cmo)
+      res%residual = iterative%residual
+      res%iterations = iterative%iterations
+      res%applications = iterative%applications
+      res%restarts = iterative%restarts
+   end subroutine iterative_iterate
+
+   subroutine iterative_collect(la, opts, res, iterative)
+      !! The amplitudes and the tensors of a finished solve
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_iterative_t), intent(inout) :: iterative
+      type(timer_type) :: tc
+      call iterative%tbl%step_on(la, ST_ITERATIVE_CONTRACT, tc)
+      call iterative%finish()
+      allocate (res%s(res%nocc, res%nvir, res%ndrive, 0:ubound(res%freq, 1)))
+      !$acc enter data create(res%s)
+      call iterative%solution(la, res%s)
+      if (opts%keep_on_device) then
+         !$acc enter data copyin(res%h)
+         res%on_device = .true.
+      else
+         !$acc exit data delete(res%s)
+      end if
+      call contract_tensors(res)
+      call iterative%tbl%step_off(la, ST_ITERATIVE_CONTRACT, tc)
+   end subroutine iterative_collect
+
+   subroutine energy_differences(scf, no, nv, de)
+      !! de(i, a) = e_a - e_i, host
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: no, nv
+      real(dp), allocatable, intent(out) :: de(:, :)
+      integer :: i, a
+      allocate (de(no, nv))
+      do a = 1, nv
+         do i = 1, no
+            de(i, a) = scf%eps(no + a, 1) - scf%eps(i, 1)
+         end do
+      end do
+   end subroutine energy_differences
+
+   subroutine make_drives(b, la, cmo, thresh, res, ao_moments)
+      !! res%h, from the caller's moment matrices or from ones made here. `cmo` is used where it is when it is on the
+      !! device already.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: cmo(b%nao, b%nao)
+      real(dp), intent(in) :: thresh
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      type(trc_pairlist_t) :: pl
+      type(trc_ao_moments_t) :: own
+      !$acc enter data copyin(cmo)
+      if (present(ao_moments)) then
+         call drive_elements(la, b%nao, cmo, ao_moments%values, res)
+      else
+         call pl%build(b, thresh)
+         call pl%to_device()
+         if (res%ndrive > N_FIRST_MOMENTS) then
+            call own%build(b, pl, res%origin)
+            call drive_elements(la, b%nao, cmo, own%values, res)
+            call own%release()
+         else
+            call dipole_elements(b, pl, la, cmo, res)
+         end if
+         call pl%release()
+      end if
+      !$acc exit data delete(cmo)
+   end subroutine make_drives
+
+   function engine_matches(b, thresh, policy, pair_eri_cache) result(lent)
+      !! Whether the SCF's integral engine is the one this module would build
+      type(trc_basis_t), intent(in) :: b
+      real(dp), intent(in) :: thresh
+      type(trc_decontract_options_t), intent(in) :: policy
+      type(trc_pair_eri_cache_t), intent(in), optional :: pair_eri_cache
+      logical :: lent
+      lent = present(pair_eri_cache)
+      if (lent) lent = pair_eri_cache%matches(b, thresh) .and. pair_eri_cache%has_eri .and. &
+                       .not. pair_eri_cache%orbits_built
+      if (lent) lent = decontract_options_equal(pair_eri_cache%decontract_built, policy)
+   end function engine_matches
+
+   pure function fitted_pass_bytes(dims, batch) result(bytes)
+      !! What a fitted pass allocates beside the blocks: J, K1 and K2 of `batch` vectors
+      type(imagfreq_iterative_size_t), intent(in) :: dims
+      integer, intent(in) :: batch
+      integer(int64) :: bytes
+      bytes = 24_int64*dims%nocc*dims%nvir*batch
+   end function fitted_pass_bytes
+
+   function iteration_plan(dims, fitted, opts) result(plan)
+      !! The space and the pass of an iterative solve. The space is offered half the budget: the rest is for the
+      !! integral engine or, over a fit, for its blocks, which are rebuilt in every pass when they do not fit.
+      type(imagfreq_iterative_size_t), intent(in) :: dims
+      logical, intent(in) :: fitted
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(imagfreq_iterative_options_t) :: plan
+      integer(int64) :: limit
+      limit = device_budget(opts)/2
+      plan%batch = merge(BATCH_FITTED, BATCH_EXACT, fitted)
+      do while (plan%batch > 1 .and. imagfreq_iterative_bytes(dims, imagfreq_iterative_min_space(dims), plan%batch) > limit)
+         plan%batch = plan%batch/2
+      end do
+      plan%space = imagfreq_iterative_space(dims, limit, plan%batch)
+      if (opts%max_space > 0) plan%space = opts%max_space
+      plan%tolerance = opts%tolerance
+      plan%max_iteration = opts%max_iteration
+      plan%verbose = opts%verbose
+   end function iteration_plan
+
+   function chosen_solver(nocc, nvir, opts) result(solver)
+      !! The caller's solver, or the automatic choice
+      integer, intent(in) :: nocc, nvir
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      integer :: solver
+      solver = opts%solver
+      if (solver /= TRC_IMAGFREQ_AUTO) return
+      solver = TRC_IMAGFREQ_DENSE
+      if (trc_imagfreq_memory_bytes(nocc, nvir, drive_count(opts)) > device_budget(opts)) solver = TRC_IMAGFREQ_ITERATIVE
+   end function chosen_solver
+
+   pure function drive_count(opts) result(ndrive)
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      integer :: ndrive
+      ndrive = merge(N_DRIVES, N_FIRST_MOMENTS, opts%quadrupole)
+   end function drive_count
+
+   pure function frequency_count(opts) result(nfreq)
+      !! Beside the static one
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      integer :: nfreq
+      nfreq = CASIMIR_N
+      if (allocated(opts%freq)) nfreq = size(opts%freq)
+   end function frequency_count
+
+   pure function trc_imagfreq_iterative_bytes(nocc, nvir, opts) result(bytes)
+      !! The least device bytes an iterative solve runs in: the smallest space, one vector per pass
+      !! (`imagfreq_iterative_bytes`). What `memory_limit` is compared with.
+      integer, intent(in) :: nocc, nvir
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      integer(int64) :: bytes
+      type(imagfreq_iterative_size_t) :: dims
+      dims = imagfreq_iterative_size_t(nocc, nvir, drive_count(opts), frequency_count(opts))
+      bytes = imagfreq_iterative_bytes(dims, imagfreq_iterative_min_space(dims), 1)
+   end function trc_imagfreq_iterative_bytes
 
    pure function trc_imagfreq_memory_bytes(nocc, nvir, ndrive) result(bytes)
       !! Device bytes of the dense solver for `ndrive` drives, 8 (4 nov^2 + 6 nov ndrive) with nov = nocc nvir;
@@ -356,8 +600,7 @@ contains
       type(trc_imagfreq_options_t), intent(in) :: opts
       type(trc_imagfreq_result_t), intent(inout) :: res
       integer :: nf
-      nf = CASIMIR_N
-      if (allocated(opts%freq)) nf = size(opts%freq)
+      nf = frequency_count(opts)
       allocate (res%freq(0:nf), res%weight(0:nf))
       res%freq = 0.0_dp
       res%weight = 0.0_dp
@@ -502,21 +745,26 @@ contains
    end function trc_imagfreq_refusal
 
    function trc_imagfreq_memory_refusal(nocc, nvir, opts) result(msg)
-      !! Why the dense response of this many orbitals does not fit, or an empty string
+      !! Why the response of this many orbitals does not fit, or an empty string
       integer, intent(in) :: nocc, nvir
       type(trc_imagfreq_options_t), intent(in) :: opts
       character(len=:), allocatable :: msg
       integer(int64) :: limit, needed
-      integer :: ndrive
       msg = ""
-      ndrive = merge(N_DRIVES, 3, opts%quadrupole)
       limit = device_budget(opts)
-      needed = trc_imagfreq_memory_bytes(nocc, nvir, ndrive)
-      if (needed <= limit) return
-      msg = "trc_imagfreq: the dense response of "//to_string(nocc)//" occupied and "//to_string(nvir)// &
-            " virtual orbitals needs "//gigabytes(needed)//" GB against a limit of "//gigabytes(limit)// &
-            " GB (largest nocc*nvir: "//to_string(trc_imagfreq_max_pairs(limit, ndrive))// &
-            "); no iterative solver is implemented yet"
+      if (chosen_solver(nocc, nvir, opts) == TRC_IMAGFREQ_ITERATIVE) then
+         needed = trc_imagfreq_iterative_bytes(nocc, nvir, opts)
+         if (needed <= limit) return
+         msg = "trc_imagfreq: the iterative response of "//to_string(nocc)//" occupied and "//to_string(nvir)// &
+               " virtual orbitals needs at least "//gigabytes(needed)//" GB against a limit of "//gigabytes(limit)//" GB"
+      else
+         needed = trc_imagfreq_memory_bytes(nocc, nvir, drive_count(opts))
+         if (needed <= limit) return
+         msg = "trc_imagfreq: the dense response of "//to_string(nocc)//" occupied and "//to_string(nvir)// &
+               " virtual orbitals needs "//gigabytes(needed)//" GB against a limit of "//gigabytes(limit)// &
+               " GB (largest nocc*nvir: "//to_string(trc_imagfreq_max_pairs(limit, drive_count(opts)))// &
+               "); the iterative solver needs "//gigabytes(trc_imagfreq_iterative_bytes(nocc, nvir, opts))//" GB"
+      end if
    end function trc_imagfreq_memory_refusal
 
    function reference_refusal(b, scf, nocc, sopts) result(msg)
@@ -562,10 +810,16 @@ contains
       type(trc_imagfreq_options_t), intent(in) :: opts
       character(len=:), allocatable :: msg
       msg = ""
-      if (opts%solver /= TRC_IMAGFREQ_AUTO .and. opts%solver /= TRC_IMAGFREQ_DENSE) then
-         msg = "trc_imagfreq: unknown solver "//to_string(opts%solver)//" (only the dense one is implemented)"
-         return
+      if (.not. any(opts%solver == [TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE])) then
+         msg = "trc_imagfreq: unknown solver "//to_string(opts%solver)
+      else if (.not. (opts%tolerance > 0.0_dp .and. opts%tolerance < 1.0_dp)) then
+         msg = "trc_imagfreq: the tolerance must be between 0 and 1"
+      else if (opts%max_iteration < 1) then
+         msg = "trc_imagfreq: max_iteration must be at least 1"
+      else if (opts%max_space < 0) then
+         msg = "trc_imagfreq: max_space must not be negative"
       end if
+      if (len(msg) > 0) return
       if (allocated(opts%freq)) then
          if (.not. all(ieee_is_finite(opts%freq) .and. opts%freq >= 0.0_dp)) then
             msg = "trc_imagfreq: imaginary frequencies must be finite and not negative"

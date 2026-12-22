@@ -40,7 +40,7 @@ module trc_makefp
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_esp_damping, only: trc_damping_centres_t, trc_damping_options_t, trc_damping_t, trc_damping_parameters
    use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, trc_imagfreq_refusal, &
-                           trc_imagfreq_memory_refusal, trc_imagfreq_centre
+                           trc_imagfreq_memory_refusal, trc_imagfreq_centre, TRC_IMAGFREQ_AUTO
    use trc_integrals, only: PCM_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_lmo_response, only: trc_lmo_response_options_t, trc_lmo_response_t, trc_lmo_response_run
@@ -87,6 +87,11 @@ module trc_makefp
       !! Device bytes the response may use; 0 asks the device for what is free.
       integer :: host_max_pairs = 0
       !! Run the response's matrix algebra in host LAPACK when nocc nvir is at most this (`trc_imagfreq_options_t`).
+      integer :: solver = TRC_IMAGFREQ_AUTO
+      !! The response's solver (`TRC_IMAGFREQ_*` of trc_imagfreq): dense if it fits in memory, iterative if not.
+      real(dp) :: tolerance = 1.0e-7_dp
+      !! Relative residual of the iterative solver (metalquicha's `dynamic_tolerance`), and its most iterations.
+      integer :: max_iteration = 60
       logical :: verbose = .false.
       !! Log a summary, the time per stage and each stage's own table.
    end type trc_makefp_options_t
@@ -421,6 +426,9 @@ contains
       stage%quadrupole = opts%quadrupole
       stage%memory_limit = opts%memory_limit
       stage%host_max_pairs = opts%host_max_pairs
+      stage%solver = opts%solver
+      stage%tolerance = opts%tolerance
+      stage%max_iteration = opts%max_iteration
       stage%keep_on_device = .true.
       stage%verbose = opts%verbose
    end function response_options
