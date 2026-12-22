@@ -1935,6 +1935,17 @@ set_tests_properties(terco/check_capi_polarizability PROPERTIES WORKING_DIRECTOR
                                                   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
 #
+# trc_check_nmr, trc_run_nmr and trc_nmr_shieldings through the context API,
+# against a reference of check_nmr below.
+add_executable(check_capi_nmr ${TERCO_TEST_SOURCE_DIR}/check_capi_nmr.F90)
+target_compile_definitions(check_capi_nmr PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_nmr PRIVATE ${main_lib} terco_test_basis terco_c_interfaces terco_pyscf_ref_io
+                                             test-drive::test-drive)
+add_test(NAME terco/check_capi_nmr COMMAND check_capi_nmr)
+set_tests_properties(terco/check_capi_nmr PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
+#
 # trc_set_unrestricted, trc_set_level_shift and trc_set_charge, through
 # the context API: forced UHF on a closed shell matches RHF, a level
 # shift only changes the path (not the converged energy), and an
@@ -2265,6 +2276,20 @@ foreach(_t scf_cpks scf_cpks_pbe scf_cpks_b3lyp scf_cpks_formamide_pbe)
   set_target_properties(${_t} PROPERTIES Fortran_MODULE_DIRECTORY
                         ${TERCO_TEST_BINARY_DIR}/mod_${_t})
 endforeach()
+
+#
+# GIAO nuclear magnetic shieldings (src/scf/response/trc_nmr.F90) against
+# pyscf.prop.nmr's equations on terco's own grid (generate.py's gen_nmr), and
+# once more with the nuclear-moment integrals in many small blocks.
+#
+terco_add_check(check_nmr check_nmr.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_nmr PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_nmr_blocked COMMAND check_nmr)
+set_tests_properties(
+  terco/check_nmr_blocked PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_NMR_BLOCK=40")
+# Both write the same probe files.
+set_tests_properties(terco/check_nmr terco/check_nmr_blocked PROPERTIES RESOURCE_LOCK nmr_probe)
 
 #
 # Batched coupled-perturbed solves (trc_cphf_cg_t, opts%max_batch): every

@@ -2,7 +2,7 @@ submodule (trc_run) trc_run_json
    !! The `--json` summary writer of the `terco` command (bodies of `trc_run`).
    use json_module, only: json_core, json_value
    use pic_strings, only: to_string
-   use trc_app, only: BOHR_PER_ANGSTROM
+   use trc_app, only: app_element_symbol, BOHR_PER_ANGSTROM
    use trc_constants, only: HARTREE_TO_EV
    use, intrinsic :: iso_c_binding, only: c_null_char
    use trc_capi, only: trc_timing, trc_timing_count, TRC_OK, TRC_TIMING_NAME_MAX
@@ -98,6 +98,7 @@ contains
          call json%add(root, "spin multiplicity", r%spin_multiplicity)
       end if
       if (r%polar_ran) call add_polarizability(json, root, r)
+      if (r%nmr_ran) call add_nmr(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)
@@ -289,6 +290,48 @@ contains
       call json%add(pobj, "isotropic", (r%alpha(1, 1) + r%alpha(2, 2) + r%alpha(3, 3))/3.0_dp)
       call json%add(root, pobj)
    end subroutine add_polarizability
+
+   subroutine add_nmr(json, root, r)
+      !! The nuclear magnetic shieldings, ppm, in metalquicha's layout: per atom the invariants, the tensor and its
+      !! diamagnetic and paramagnetic parts, rows the field direction and columns the nuclear moment's.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: obj, atoms, atom
+      integer :: ia
+      call json%create_object(obj, "nmr_shielding")
+      call json%add(obj, "units", "ppm")
+      call json%add(obj, "gauge", "giao")
+      call json%create_array(atoms, "atoms")
+      do ia = 1, size(r%nmr_isotropic)
+         call json%create_object(atom, "")
+         call json%add(atom, "atom", ia)
+         call json%add(atom, "element", trim(app_element_symbol(r%z(ia))))
+         call json%add(atom, "isotropic", r%nmr_isotropic(ia))
+         call json%add(atom, "anisotropy", r%nmr_anisotropy(ia))
+         call add_tensor(json, atom, "tensor", r%nmr_sigma(:, :, ia))
+         call add_tensor(json, atom, "diamagnetic", r%nmr_dia(:, :, ia))
+         call add_tensor(json, atom, "paramagnetic", r%nmr_para(:, :, ia))
+         call json%add(atoms, atom)
+      end do
+      call json%add(obj, atoms)
+      call json%add(root, obj)
+   end subroutine add_nmr
+
+   subroutine add_tensor(json, parent, name, tensor)
+      !! A 3x3 tensor as an array of its rows.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: parent
+      character(len=*), intent(in) :: name
+      real(dp), intent(in) :: tensor(3, 3)
+      type(json_value), pointer :: rows
+      integer :: i
+      call json%create_array(rows, name)
+      do i = 1, 3
+         call json%add(rows, "", tensor(i, :))
+      end do
+      call json%add(parent, rows)
+   end subroutine add_tensor
 
    subroutine add_ccsd(json, root, r)
       !! RI-CCSD(T): the correlation energies, and the totals only when the CCSD converged, so a script that reads a

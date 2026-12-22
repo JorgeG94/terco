@@ -52,7 +52,7 @@ module trc_giao
    !! Highest R tensor: raised, differentiated, and the field's own gradient.
    integer, parameter :: NHR = (LRMAX + 1)*(LRMAX + 2)*(LRMAX + 3)/6
    integer, parameter :: LPOT = 2*GIAO_LMAX + 1
-   integer, parameter :: NHP = (LPOT + 1)*(LPOT + 2)*(LPOT + 3)/6
+   integer, parameter :: NPOT = (LPOT + 1)*(LPOT + 2)*(LPOT + 3)/6
    !! Order and length of the Hermite potential `gauge_contract` reads.
    integer, parameter :: PAIR_CHUNK = 32
    !! Primitive pairs one (nucleus, chunk) item sums before its nine atomics.
@@ -192,7 +192,7 @@ contains
       !! sum_tuv E^{ax bx}_t E^{ay by}_u E^{az bz}_v pot_tuv
       !$acc routine seq
       integer,  intent(in) :: ax, ay, az, bx, by, bz
-      real(dp), intent(in) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NHP)
+      real(dp), intent(in) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NPOT)
       integer :: t, u, v
       real(dp) :: su, sv
       s = 0.0_dp
@@ -216,7 +216,7 @@ contains
       !$acc routine seq
       integer,  intent(in) :: la, lb
       real(dp), intent(in) :: cf
-      real(dp), intent(in) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NHP), ua(3), ra(3)
+      real(dp), intent(in) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NPOT), ua(3), ra(3)
       real(dp), intent(inout) :: block(NC2, 3)
       integer  :: ia, ib, n, ax, ay, az, bx, by, bz
       real(dp) :: x0, rx, ry, rz, h
@@ -464,7 +464,7 @@ contains
       integer  :: ii, jj, la, lb, ki, kj, d, ic, h, cur, nh
       real(dp) :: ea, eb, zeta, cf, r2
       real(dp) :: ra(3), ua(3), pa(3), pb(3), pc(3)
-      real(dp) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), r(NHR, 0:1), pot(NHP), block(NC2, 3)
+      real(dp) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), r(NHR, 0:1), pot(NPOT), block(NC2, 3)
 
       ii = p_i(n)
       jj = p_j(n)
@@ -596,7 +596,7 @@ contains
       real(dp), intent(inout) :: hmat(nao, nao, 3)
       integer  :: s, k, kk, h, d
       real(dp) :: pa(3), pb(3), ra(3), ua(3)
-      real(dp) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NHP), block(NC2, 3)
+      real(dp) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NPOT), block(NC2, 3)
       s = s0 + i
       do d = 1, 3
          do h = 1, NC2

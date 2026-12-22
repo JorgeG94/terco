@@ -315,6 +315,7 @@ optimize = true        # the first singlet excited state
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
+| `nmr` | bool | `--nmr` | GIAO nuclear magnetic shielding tensors of a closed-shell SCF (Hartree-Fock, LDA, GGA, global hybrids), written to `--json` as `"nmr_shielding"` (ppm); refused before the SCF (error code `unsupported`, stage `input`) for an open shell, a meta-GGA, range-separated, VV10 or double-hybrid functional, RI-MP2, RI-CCSD, `density_fitted`, PCM, an ECP, f shells or more than one rank, and (code `invalid_input`) for a named symmetry group |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 

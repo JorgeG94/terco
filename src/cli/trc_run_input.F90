@@ -65,7 +65,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 120
+   integer, parameter :: NKEYS = 121
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -133,6 +133,7 @@ module trc_run_input
       run_input_key_t("tddft", "strict_root", "tddft-strict-root", KIND_BOOL), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &
+      run_input_key_t("driver", "nmr", "nmr", KIND_BOOL), &
       run_input_key_t("driver", "hessian", "hessian", KIND_BOOL), &
       run_input_key_t("driver", "optimize", "opt", KIND_BOOL), &
       run_input_key_t("analysis", "charges", "charges", KIND_STRING), &

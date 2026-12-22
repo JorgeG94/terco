@@ -273,6 +273,7 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
+| `nmr` | the nuclear magnetic shieldings |
 | `hessian` | the Hessian and the vibrational analysis |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
@@ -300,6 +301,11 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+`--nmr` adds `"nmr_shielding"`: `"units"` (`"ppm"`), `"gauge"` (`"giao"`) and `"atoms"`, one object per atom with
+`"atom"` (from 1), `"element"`, `"isotropic"`, `"anisotropy"` (s3 - (s1 + s2)/2 of the symmetrized tensor, s3 the
+principal value furthest from the isotropic one) and the 3x3 `"tensor"`, `"diamagnetic"` and `"paramagnetic"`, whose rows
+are the direction of the field and columns that of the nuclear moment. The tensor is not symmetric. Only the total is
+independent of the origin (0, 0, 0) its two parts are split at.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

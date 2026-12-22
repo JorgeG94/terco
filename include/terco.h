@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 41
+#define TRC_ABI_MINOR 42
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -930,6 +930,37 @@ int trc_run_polarizability(trc_handle_t handle);
  * computed, a.u., column-major (3, 3).
  */
 int trc_polarizability(trc_handle_t handle, double* alpha);
+
+/**
+ * Whether trc_run_nmr will be refused for this context's current settings, answered before
+ * any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run would give.
+ * Refused: an open shell, --df, PCM, an effective core potential, shells above d, a
+ * meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank. (ABI 1.42.)
+ */
+int trc_check_nmr(trc_handle_t handle);
+
+/**
+ * Nuclear magnetic shielding tensors of every atom at the converged closed-shell SCF, with
+ * gauge-including atomic orbitals: Hartree-Fock, LDA, GGA and global hybrids, exact
+ * integrals, s, p and d shells, Cartesian or spherical. Read them with trc_nmr_shieldings.
+ *
+ * Refused (TRC_ERR_UNSUPPORTED) for the trc_check_nmr list, a non-aufbau reference, held
+ * RI-MP2 or RI-CCSD results, dropped linear dependencies, or non-lenient symmetry.
+ * TRC_ERR_STATE with no converged SCF; TRC_ERR_NOCONV if the response does not converge.
+ * A ghost atom has a shielding too. (ABI 1.42.)
+ */
+int trc_run_nmr(trc_handle_t handle);
+
+/**
+ * The shieldings trc_run_nmr computed, ppm, in the atom order they were given. `natm` is the
+ * atoms the arrays hold; fewer than the molecule's is TRC_ERR_BADARG. The tensors are
+ * sigma[atom][moment][field] in C, sigma(field, moment, atom) in Fortran, not symmetric.
+ * The diamagnetic and paramagnetic parts sum to it; only the sum is independent of the
+ * gauge origin (0, 0, 0) they are split at. The anisotropy is s3 - (s1 + s2)/2 of the
+ * symmetrized tensor, s3 the principal value furthest from the isotropic one.
+ * TRC_ERR_STATE without a stored result. (ABI 1.42.)
+ */
+int trc_nmr_shieldings(trc_handle_t handle, int natm, double* sigma, double* diamagnetic, double* paramagnetic, double* isotropic, double* anisotropy);
 
 /**
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),

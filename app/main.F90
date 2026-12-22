@@ -26,6 +26,7 @@ program trc_main
                        trc_energy_parts, trc_converged, trc_iterations, trc_rimp2_energy, &
                        trc_set_pcm, trc_pcm_energy, trc_save_scf, trc_load_scf, &
                        trc_run_gradient, trc_gradient, trc_set_gradient_grid_response, trc_run_polarizability, trc_polarizability, &
+                       trc_check_nmr, &
                        trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
@@ -63,6 +64,7 @@ program trc_main
                        run_read_xyz_frames, run_to_lower_alloc, run_frontier, run_parse_charges, &
                        run_cc_parse, run_cc_configure, run_cc_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
+                       run_nmr_parse, run_nmr_execute, run_nmr_summary, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
    use trc_dlfind_bridge, only: trc_dlfind_available, trc_opt_options_t, trc_opt_result_t, trc_dlfind_optimize, &
                                 TRC_OPT_COORDS_CARTESIAN, TRC_OPT_COORDS_HDLC, TRC_OPT_COORDS_HDLC_TC, &
@@ -319,6 +321,9 @@ program trc_main
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
                        "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
+   call r%cli%add_flag("nmr", "nuclear magnetic shielding tensors with gauge-including orbitals at the converged "// &
+                       "closed-shell SCF (Hartree-Fock, LDA, GGA and global hybrids; s, p and d shells), written to "// &
+                       "--json under 'nmr_shielding' (ppm)")
    call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
                        "derivative of terco's own energy, whose grid moves with the nuclei")
    call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
@@ -729,6 +734,7 @@ program trc_main
    r%df = r%cli%is_set("df")
    r%grad = r%cli%is_set("grad")
    r%polar = r%cli%is_set("polarizability")
+   r%nmr = r%cli%is_set("nmr")
    if (r%cli%is_set("grad-grid-response") .and. r%cli%is_set("no-grad-grid-response")) then
       call run_die(r, "--grad-grid-response and --no-grad-grid-response contradict each other")
    end if
@@ -872,6 +878,8 @@ program trc_main
       end if
       if (len(sval) > 0) call run_die(r, "--polarizability: "//sval, RUN_CODE_UNSUPPORTED)
    end if
+
+   call run_nmr_parse(r)
 
    if (r%rimp2 .or. r%cc) then
       ! RI-MP2 (restricted or unrestricted, UHF/UKS) now follows the
@@ -1490,6 +1498,14 @@ program trc_main
       call run_api(r, trc_check_tddft(r%h, merge(1_c_int, 0_c_int, r%grad .or. r%opt)))
    end if
 
+   if (r%nmr) then
+      ! Before any SCF: the basis, an ECP and the functional's kind are known now.
+      r%stage = "input"
+      st = trc_check_nmr(r%h)
+      if (st /= TRC_OK) call run_api(r, st)
+      r%stage = "setup"
+   end if
+
    r%stage = merge("optimization", "scf         ", r%opt)
    if (r%opt) then
       allocate (opt_residues(r%natm))
@@ -1782,6 +1798,10 @@ program trc_main
       r%polar_ran = .true.
       deallocate (alphabuf)
    end if
+   if (r%nmr .and. r%conv /= 0) then
+      r%stage = "nmr"
+      call run_nmr_execute(r)
+   end if
    r%stage = "hessian"
    if (r%hessian .and. r%conv /= 0) then
       ! trc_run_hessian's own refusals (--pcm, an RI-MP2/double-hybrid
@@ -1862,6 +1882,7 @@ program trc_main
    if (r%rank0 .and. r%sym_ran) call run_symmetry_summary(r)
    if (r%rank0) call run_summary(r)
    if (r%rank0 .and. r%tddft_ran) call run_tddft_summary(r)
+   if (r%rank0 .and. r%nmr_ran) call run_nmr_summary(r)
    if (r%rank0 .and. allocated(r%gradient)) then
       if (r%grad .and. r%conv /= 0) call run_gradient_summary(r)
    end if
