@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_rimp2_water_cc-pvtz"] -> gen_hessian_rimp2
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: c52d1871b9a893b59bb1c1050650da44c9e1b4da41f6751d0caffd219f42d2a8
+# hash: e56bdb4d8ae2d41ac4eedfa73f43377e5759ee93790fae0f2e47d454fe1ffba3
 # files: test/basis_sets/cc-pvtz.json test/basis_sets/cc-pvtz-rifit.json test/check_hessian_rimp2.F90
 # STEPS (0.02, 0.04, 0.08) Bohr, EXTRAPOLATION 1.1e-07
 NAT 3

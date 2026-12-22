@@ -273,6 +273,8 @@ contains
       integer :: n
       opts = o
       opts%eri_thresh = 1.0e-13_dp
+      ! The asymmetry is linear in the residual: cc-pVTZ leaves 8e-9 at the default 1e-8.
+      opts%conv_residual = 1.0e-9_dp
       opts%nfrozen = c%nfrozen
       n = size(scf%eps, 1) - scf%n_lindep
       call la%init(b%nao)
