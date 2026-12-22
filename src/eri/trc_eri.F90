@@ -152,6 +152,9 @@ module trc_eri
 
    type :: trc_eri_t
       real(dp) :: thresh = 1.0e-10_dp
+      real(dp) :: thresh_built = 1.0e-10_dp
+      !! `thresh` as given to the build. A caller may change that one for a pass; what is built
+      !! once and kept (ensure_md) goes by this one.
       integer :: nbas = 0, nao = 0
       type(pair_bins_t) :: bins
       type(trc_shell_pairs_t) :: pairs
@@ -445,6 +448,7 @@ contains
 
       call this%release()
       this%thresh = thresh
+      this%thresh_built = thresh
       this%nao = b%nao
       this%needs_md = maxval(b%sh_l) > 3
       this%has_f = maxval(b%sh_l) >= 3
@@ -517,6 +521,7 @@ contains
       if (this%mdj_score < -WHOLE_BINS_CREDIT) return
       call this%release()
       this%thresh = thresh
+      this%thresh_built = thresh
       this%nao = b%nao
       this%needs_md = maxval(b%sh_l) > 3
       this%has_f = maxval(b%sh_l) >= 3
@@ -1310,20 +1315,22 @@ contains
 
    subroutine ensure_md(this, b)
       !! The MD pair list, built on first use. An object built with the point
-      !! group gives it the pair orbit weights, for the skeleton bra.
+      !! group gives it the pair orbit weights, for the skeleton bra. Its cuts are fixed here, so they follow the
+      !! threshold the object was built with: a caller may be running a pass at a looser one (the analytic
+      !! Hessian's first CPHF iterations), and the list outlives that pass.
       class(trc_eri_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       if (this%md%built) return
       if (this%quartets%orb%built) then
          if (this%dec%active) then
-            call this%md%build(this%pb, this%bins, this%thresh, bins_rep_weights(this%bins, this%quartets%orb))
+            call this%md%build(this%pb, this%bins, this%thresh_built, bins_rep_weights(this%bins, this%quartets%orb))
          else
-            call this%md%build(b, this%bins, this%thresh, bins_rep_weights(this%bins, this%quartets%orb))
+            call this%md%build(b, this%bins, this%thresh_built, bins_rep_weights(this%bins, this%quartets%orb))
          end if
       else if (this%dec%active) then
-         call this%md%build(this%pb, this%bins, this%thresh)
+         call this%md%build(this%pb, this%bins, this%thresh_built)
       else
-         call this%md%build(b, this%bins, this%thresh)
+         call this%md%build(b, this%bins, this%thresh_built)
       end if
    end subroutine ensure_md
 
