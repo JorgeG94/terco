@@ -581,7 +581,7 @@ contains
       call json%destroy()
       do k = 1, size(REFUSED)
          call terco('water.xyz -b basis_sets/6-31g.json --cart --nmr '//trim(REFUSED(k)), 'nmr_refused', rc)
-         call expect_error(error, 'nmr_refused', rc, 'input', 'unsupported')
+         call expect_error(error, 'nmr_refused', rc, 'input', 'unsupported', says='nmr')
          if (allocated(error)) return
       end do
       ! A named group is refused by --symmetry's own check, whose code is the one of a bad option.
@@ -687,12 +687,14 @@ contains
       call json%destroy()
    end subroutine test_toml_keys
 
-   subroutine expect_error(error, name, rc, stage, code)
+   subroutine expect_error(error, name, rc, stage, code, says)
       !! The file `name` says status error, from `stage`, with the machine-readable `code`, and a message; the exit
-      !! status is 1. The message is not compared: the code is the interface.
+      !! status is 1. The message is not compared, the code being the interface, but it holds `says` if that is given:
+      !! a message whose length the compiler mispassed is cut to a character or two.
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: name, stage, code
       integer, intent(in) :: rc
+      character(len=*), intent(in), optional :: says
       type(json_file) :: json
       character(len=:), allocatable :: message
       call check(error, rc == 1, "exit status "//to_string(rc)//", not 1")
@@ -708,6 +710,10 @@ contains
       message = get_text(json, 'error.message')
       call check(error, len(message) > 0 .and. message /= '<missing>', "the error has no message")
       if (allocated(error)) return
+      if (present(says)) then
+         call check(error, index(message, says) > 0, "the message does not say '"//says//"': "//message)
+         if (allocated(error)) return
+      end if
       call check(error, get_real(json, 'schema_version') == 1.0_dp, "the error file has no schema_version 1")
       call json%destroy()
    end subroutine expect_error
