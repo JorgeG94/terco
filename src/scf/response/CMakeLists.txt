@@ -10,5 +10,6 @@ target_sources(
           trc_imagfreq_dense.F90      # dense A+B and A-B, exact or fitted, and one Cholesky solve per imaginary frequency
           trc_imagfreq.F90            # static and imaginary-frequency dipole/quadrupole polarizabilities of an RHF reference: the entry, its refusals and the memory limit
           trc_lmo_response.F90        # the same polarizabilities distributed over localised orbitals, at their centroids
+          trc_makefp.F90              # every number of an effective fragment potential: localisation, multipoles, response and screening in one call, sharing their device data
           trc_tddft_run.F90           # the entry the C ABI and CLI call: energies and one root's gradient from a converged SCF, grid response on by default
 )
