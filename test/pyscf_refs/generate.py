@@ -7576,6 +7576,48 @@ def gen_hessian_rhf(case, basname, atoms_ang, cart):
     w.write()
 
 
+def gen_hessian_uhf(case, basname, atoms_ang, charge, spin, cart):
+    """check_hessian_uhf.F90: pyscf's analytic UHF Hessian at a fixed
+    geometry, in terco's own basis file. pyscf has none for an empty spin
+    channel (H2+): there it is the five-point difference of its analytic
+    gradient, good to about 1e-9."""
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    basis_arg = bse_json_basis(basfile, {sym: zof[sym] for sym in symbols})
+    mol = gto.M(atom=atoms_ang, basis=basis_arg, unit='Angstrom', cart=cart, charge=charge, spin=spin, verbose=0)
+    n3 = 3 * mol.natm
+
+    def converged(m):
+        return converge_tight(lambda: scf.UHF(m), None, f"hessian_uhf {case}",
+                              conv_tol=1.0e-13, conv_tol_grad=1.0e-10)
+    mf, gnorm = converged(mol)
+    if mol.nelec[1] > 0:
+        hobj = mf.Hessian()
+        hobj.conv_tol = 1.0e-12
+        hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    else:
+        step = 0.01
+        hess = np.zeros((n3, n3))
+        for k in range(n3):
+            for mult, weight in ((-2, 1.0), (-1, -8.0), (1, 8.0), (2, -1.0)):
+                r = mol.atom_coords()
+                r[k // 3, k % 3] += mult * step
+                moved = mol.set_geom_(r, unit='Bohr', inplace=False)
+                hess[k] += weight * converged(moved)[0].nuc_grad_method().kernel().ravel() / (12.0 * step)
+    w = RefWriter(f"hessian_uhf_{case}.ref")
+    w.header("hessian_uhf " + case, [basfile, ROOT / "test" / "check_hessian_uhf.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)
+    w.int_("NALPHA", mol.nelec[0])
+    w.int_("NBETA", mol.nelec[1])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
 def gen_vib_thermo(case, atoms_ang, mass_z, sigma, mult=1, temperature=298.15, pressure=101325.0):
     """RHF/STO-3G: pyscf's own analytic Hessian, harmonic_analysis (with
     exclude_trans/exclude_rot, imaginary_freq=False so an unstable mode
@@ -9150,6 +9192,17 @@ CASES = {
         "water2_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                                ("H", (-0.4200, -0.6300, -0.4800)), ("O", (1.1000, 2.2000, -1.5000)),
                                ("H", (1.9500, 2.5000, -1.1800)), ("H", (0.7300, 2.9800, -1.9400))], cart=True),
+    "hessian_uhf_water_cation_6-31gs": lambda: gen_hessian_uhf(
+        "water_cation_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=1, spin=1, cart=True),
+    "hessian_uhf_water_triplet_cc-pvdz": lambda: gen_hessian_uhf(
+        "water_triplet_cc-pvdz", "cc-pvdz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=0, spin=2, cart=False),
+    "hessian_uhf_water_cation_cc-pvtz": lambda: gen_hessian_uhf(
+        "water_cation_cc-pvtz", "cc-pvtz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=1, spin=1, cart=False),
+    "hessian_uhf_h2_cation_cc-pvdz": lambda: gen_hessian_uhf(
+        "h2_cation_cc-pvdz", "cc-pvdz", [("H", (0.1000, 0.2000, -0.5000)), ("H", (-0.2000, 0.3000, 0.6000))], charge=1, spin=1, cart=False),
     "vib_thermo_water": lambda: gen_vib_thermo(
         "water",
         [("O", (0.00000000000000, 0.00000000009155, 0.10077199490609)),

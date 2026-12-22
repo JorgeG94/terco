@@ -2247,6 +2247,9 @@ target_link_libraries(scf_cphf_uhf PRIVATE test-drive::test-drive)
 # tighter. check_capi_hessian_rhf drives it through the C ABI.
 terco_add_check(check_hessian_rhf check_hessian_rhf.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_rhf PRIVATE test-drive::test-drive)
+# The unrestricted one (gen_hessian_uhf), open shells and an empty beta channel.
+terco_add_check(check_hessian_uhf check_hessian_uhf.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_uhf PRIVATE test-drive::test-drive)
 add_executable(check_capi_hessian_rhf ${TERCO_TEST_SOURCE_DIR}/check_capi_hessian_rhf.F90)
 target_compile_definitions(check_capi_hessian_rhf PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(check_capi_hessian_rhf PRIVATE ${main_lib} terco_c_interfaces terco_pyscf_ref_io

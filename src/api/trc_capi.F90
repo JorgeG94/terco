@@ -78,7 +78,7 @@ module trc_capi
                                 XC_AVAILABLE_FUNCTIONALS, XC_FAMILY_MGGA
    use trc_tables, only: TRC_ERI_LMAX => LMAX
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
-   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, trc_scf_hessian_uhf
    use trc_hess_integrals, only: TRC_HESS_LMAX
    use pic_mpi_lib, only: comm_t, comm_from_handle, bcast
    use pic_logger, only: global_logger
@@ -254,7 +254,7 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
-   !! 1.42: analytic RHF Hessian: new trc_set_hessian_method and trc_hessian_method. The default
+   !! 1.42: analytic RHF and UHF Hessian: new trc_set_hessian_method and trc_hessian_method. The default
    !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
@@ -5290,8 +5290,8 @@ contains
    function trc_set_hessian_method(handle, method) result(status) bind(c, name="trc_set_hessian_method")
       !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
       !! differences of the analytic gradient, for everything that has one; or
-      !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for closed-shell
-      !! Hartree-Fock with four-centre integrals on one rank. Invalidates the last Hessian.
+      !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for RHF and UHF
+      !! with four-centre integrals on one rank. Invalidates the last Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5330,8 +5330,6 @@ contains
       why = ""
       if (len_trim(cx%opts%functional) > 0) then
          why = "Hartree-Fock only, and a functional is set"
-      else if (cx%res%nspin /= 1 .or. cx%nalpha /= cx%nbeta) then
-         why = "a restricted closed shell only"
       else if (cx%opts%frac_occ .or. .not. reference_is_aufbau(cx)) then
          why = "integer aufbau occupations only"
       else if (cx%rimp2_ok) then
@@ -5425,7 +5423,13 @@ contains
       hopts%verbose = cx%opts%verbose
       hopts%eri_thresh = cx%opts%eri_thresh
       hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
-      call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, hres, err)
+      if (cx%res%nspin == 2) then
+         call trc_scf_hessian_uhf(cx%bb%b, cx%la, [cx%nalpha, cx%nbeta], cx%res%cmo(:, 1:nmo, :), cx%res%eps(1:nmo, :), &
+                                  hopts, hres, err)
+      else
+         call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, &
+                                  hres, err)
+      end if
       if (err%has_error()) then
          cx%message = "trc_run_hessian: "//err%get_message()
          status = merge(TRC_ERR_BADARG, TRC_ERR_NOCONV, err%get_code() == ERROR_VALIDATION)
@@ -5439,7 +5443,7 @@ contains
 
    function trc_run_hessian(handle) result(status) bind(c, name="trc_run_hessian")
       !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
-      !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (closed-shell Hartree-Fock,
+      !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (RHF or UHF,
       !! one rank; what it does not cover is TRC_ERR_UNSUPPORTED, never a silent fallback). The rest
       !! of this comment is about the default, TRC_HESSIAN_FD.
       !!

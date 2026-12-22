@@ -2,7 +2,8 @@ module check_capi_hessian_rhf_suite
    !!
    !! trc_set_hessian_method(TRC_HESSIAN_ANALYTIC) through the C ABI: water/6-31G* against the
    !! pyscf anchor check_hessian_rhf uses, from an SCF at the default, loose convergence (the
-   !! entry continues it); the finite-difference Hessian of the same context; and what the
+   !! entry continues it); the finite-difference Hessian of the same context; the UHF
+   !! water cation; and what the
    !! analytic one must refuse instead of answering for something else.
    !!
    use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_null_ptr, c_null_char
@@ -11,7 +12,7 @@ module check_capi_hessian_rhf_suite
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_vector, ref_read_matrix
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_force_cartesian, &
-                               trc_set_method, trc_set_convergence, trc_set_unrestricted, trc_run_scf, trc_run_hessian, &
+                               trc_set_method, trc_set_convergence, trc_run_scf, trc_run_hessian, &
                                trc_hessian, trc_set_hessian_method, trc_hessian_method, trc_set_df, trc_set_jkfit_json, &
                                TRC_OK, TRC_ERR_BADARG, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_HESSIAN_FD, &
                                TRC_HESSIAN_ANALYTIC
@@ -30,6 +31,7 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest("analytic vs pyscf from a loose SCF, and vs the finite difference", test_analytic), &
+                  new_unittest("UHF: the water cation vs pyscf from a loose SCF", test_uhf), &
                   new_unittest("bad arguments and what the analytic Hessian does not cover", test_refusals) &
                   ]
    end subroutine collect_capi_hessian_rhf
@@ -106,21 +108,54 @@ contains
       rc = trc_destroy(h)
    end subroutine test_analytic
 
+   subroutine test_uhf(error)
+      !! The water cation against check_hessian_uhf's anchor, from the same loose SCF.
+      type(error_type), allocatable, intent(out) :: error
+      type(c_ptr) :: h
+      integer(c_int) :: rc
+      integer :: u, n
+      real(dp) :: z(3), r(3, 3), e, href(9, 9)
+      real(c_double) :: ha(9, 9)
+      ha = 0.0_c_double
+      call ref_require("hessian_uhf_water_cation_6-31gs.ref", u)
+      call ref_read_int(u, "NAT", n)
+      call ref_read_vector(u, "Z", 3, z)
+      call ref_read_matrix(u, "COORDS", 3, 3, r)
+      call ref_read_int(u, "NALPHA", n)
+      call ref_read_int(u, "NBETA", n)
+      call ref_read_real(u, "E_SCF", e)
+      call ref_read_matrix(u, "HESS", 9, 9, href)
+      call ref_close(u)
+      h = c_null_ptr
+      rc = trc_create(h)
+      if (rc == TRC_OK) rc = trc_set_molecule(h, 3_c_int, real(z, c_double), reshape(real(r, c_double), [9]), 1_c_int, 2_c_int)
+      if (rc == TRC_OK) rc = trc_set_force_cartesian(h, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_basis_json(h, "basis_sets/6-31gs.json"//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-8_c_double, 1.0e-4_c_double, 100_c_int, 8_c_int)
+      if (rc == TRC_OK) rc = trc_set_hessian_method(h, TRC_HESSIAN_ANALYTIC)
+      if (rc == TRC_OK) rc = trc_run_scf(h)
+      if (rc == TRC_OK) rc = trc_run_hessian(h)
+      if (rc == TRC_OK) rc = trc_hessian(h, ha)
+      print '(a,es10.2)', "  UHF, analytic from a loose SCF: worst |H - H_pyscf| ", maxval(abs(ha - href))
+      call check(error, rc == TRC_OK .and. all(abs(ha - href) < TOL), "UHF analytic vs pyscf, status "// &
+                 to_string(int(rc))//", worst "//to_string(real(maxval(abs(ha - href)), dp), "es10.2"))
+      rc = trc_destroy(h)
+   end subroutine test_uhf
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       type(c_ptr) :: h
       integer(c_int) :: rc
       real(dp) :: href(9, 9)
       integer :: k
-      character(len=12), parameter :: WHAT(3) = [character(len=12) :: "a functional", "UHF", "--df"]
+      character(len=12), parameter :: WHAT(2) = [character(len=12) :: "a functional", "--df"]
       do k = 1, size(WHAT)
          call setup(h, trim(merge("pbe", "   ", k == 1)), href, rc)
          if (rc == TRC_OK) rc = trc_set_hessian_method(h, 7_c_int)
          call check(error, rc == TRC_ERR_BADARG, "method 7 must be a bad argument")
          if (.not. allocated(error)) then
             rc = trc_set_hessian_method(h, TRC_HESSIAN_ANALYTIC)
-            if (k == 2) rc = trc_set_unrestricted(h, 1_c_int)
-            if (k == 3) then
+            if (k == 2) then
                rc = trc_set_jkfit_json(h, "basis_sets/def2-universal-jkfit.json"//c_null_char)
                if (rc == TRC_OK) rc = trc_set_df(h, 1_c_int)
             end if
