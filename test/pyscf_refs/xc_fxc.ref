@@ -3,8 +3,8 @@
 # generator: test/pyscf_refs/generate.py CASES["xc_fxc"] -> gen_xc_fxc
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 460d00ce3eb1a30a754cb8ab7d2320cb865329cafae3c58f47f19793dd502a33
-# files: test/check_xc_fxc.F90 src/xc/trc_xc_functional_fxc.F90
+# hash: 7d845c28972078f076e32733cb0580211db6c5c33bd0e9dfe303ff5a4f61b2ae
+# files: test/check_xc_fxc.F90
 NKERNEL 80
 NPOINT 6
 X 7 6
