@@ -36,7 +36,7 @@ module trc_cphf
    !! Residency: cmo, the right-hand sides and the solution must already be on the device. Only
    !! eps and the CG scalars (dot products, read back as in DIIS) cross the bus.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use pic_logger, only: global_logger
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_integrals, only: trc_multipoles, TRC_NMULT, integrals_multipole_lmax_refusal
