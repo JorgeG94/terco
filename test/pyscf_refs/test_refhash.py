@@ -85,7 +85,9 @@ class RestaleTests(unittest.TestCase):
                           "tddft_df_water_sph_hf", "tddft_df_water_sph_pbe", "tddft_df_water_sph_b3lyp",
                           "tddft_df_formamide_cart_hf", "tddft_df_formamide_cart_pbe",
                           "tddft_df_formamide_cart_b3lyp", "tddft_df_formamide_sph_hf",
-                          "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp"})
+                          "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp",
+                          "field_deriv_h2o2_hf", "field_deriv_water_svwn", "field_deriv_h2o2_pbe",
+                          "field_deriv_water_b3lyp", "ir_raman_water", "ir_raman_ethylene"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',
