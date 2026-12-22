@@ -898,10 +898,14 @@ int trc_hessian_method(trc_handle_t handle, int* method);
 /**
  * The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
  * TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
- * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback). A functional's
+ * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+ * for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
  * integration grid is held fixed, as in most programs: the frequencies differ from the
- * finite difference's, whose grid moves, by what the grid leaves unconverged. The rest
- * of this comment is about the default, TRC_HESSIAN_FD.
+ * finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+ * that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+ * from its own density: that replaces the energy, orbitals and density and drops the stored
+ * gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+ * The rest of this comment is about the default, TRC_HESSIAN_FD.
  *
  * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
  * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
