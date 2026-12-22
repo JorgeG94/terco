@@ -45,6 +45,7 @@ module trc_scf_hess
    use trc_step_table, only: step_table_t
    implicit none
    private
+   public :: SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
    public :: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, scf_hess_nuclear_repulsion
 
    type :: trc_hess_options_t
@@ -81,9 +82,9 @@ module trc_scf_hess
    !! About 4.5 nao^2 doubles each (trc_cphf). Eight is its own default; a Hessian has 3 natm
    !! right-hand sides to share a pass, and the gain per column flattens.
 
-   real(dp), parameter :: MEMORY_SHARE = 0.8_dp
+   real(dp), parameter :: SCF_HESS_MEMORY_SHARE = 0.8_dp
    !! Of the free device memory, what the batches may plan with.
-   real(dp), parameter :: MEMORY_RESERVE = 1.0e9_dp
+   real(dp), parameter :: SCF_HESS_MEMORY_RESERVE = 1.0e9_dp
    !! Bytes kept for the quartet survivor lists (trc_hess_integrals' COMPACT_CAP) and small arrays.
    !! Not the kernels' private arrays: CUDA reserves local memory once for every resident thread, and the SCF's
    !! (dd|dd) Fock kernel (59568 B a thread, trc_linalg's trc_release_local_mem_reservation) took three times what
@@ -308,7 +309,7 @@ contains
       na = natm
       free = real(device_memory_free_bytes(), dp)
       if (free >= 0.0_dp) then
-         free = MEMORY_SHARE*free - MEMORY_RESERVE
+         free = SCF_HESS_MEMORY_SHARE*free - SCF_HESS_MEMORY_RESERVE
          sq = 8.0_dp*real(job%nw, dp)**2
          ! Per perturbation, over the whole batch: F, S, B, U and r in the MO basis.
          mo = 5.0_dp*8.0_dp*real(job%nmo, dp)*real(job%nocc, dp)
@@ -318,8 +319,8 @@ contains
          end do
          na = int(min((free - fixed)/(3.0_dp*(sq + mo)), (free - 4.5_dp*nfock*sq)/(3.0_dp*mo), real(natm, dp)))
          if (na < 1 .and. asked < 1) then
-            call error%set(ERROR_GENERIC, "the analytic Hessian needs room for one atom's derivative Fock matrices, "// &
-                           to_string(nint((3.0_dp*(sq + mo) + fixed + MEMORY_RESERVE)/1.0e6_dp/MEMORY_SHARE))// &
+            call error%set(ERROR_VALIDATION, "the analytic Hessian needs room for one atom's derivative Fock matrices, "// &
+                           to_string(nint((3.0_dp*(sq + mo) + fixed + SCF_HESS_MEMORY_RESERVE)/1.0e6_dp/SCF_HESS_MEMORY_SHARE))// &
                            " MB of free device memory")
             return
          end if
@@ -559,7 +560,7 @@ contains
       integer :: nb, i0, j0, ni, nj
       nb = ncol
       free = real(device_memory_free_bytes(), dp)
-      if (free >= 0.0_dp) nb = int(max(1.0_dp, min(real(ncol, dp), MEMORY_SHARE*free/(2.0_dp*8.0_dp*(m + ncol)))))
+      if (free >= 0.0_dp) nb = int(max(1.0_dp, min(real(ncol, dp), SCF_HESS_MEMORY_SHARE*free/(2.0_dp*8.0_dp*(m + ncol)))))
       allocate (ablk(m, nb), bblk(m, nb), pblk(nb, nb))
       !$acc enter data create(ablk, bblk, pblk)
       do j0 = 0, ncol - 1, nb

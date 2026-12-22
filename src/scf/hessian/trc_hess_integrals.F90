@@ -401,7 +401,8 @@ contains
    subroutine hess_integrals_core_matrices(b, pl, slot, ns, fx, ds)
       !! The derivative core Hamiltonians (T + V)^x of the batch, half of each
       !! (h^x = fx + fx^T), added to `fx`, and the overlap's bra derivative
-      !! ds(mu, nu, x) = d<mu|nu>/dR_x(centre of mu), overwritten. S^x of an atom is
+      !! ds(mu, nu, x) = d<mu|nu>/dR_x(centre of mu), written for the listed pairs
+      !! only: the caller clears it. S^x of an atom is
       !! ds restricted to the atom's rows, plus the transpose.
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl
