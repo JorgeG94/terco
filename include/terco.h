@@ -43,7 +43,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 43
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -963,6 +963,101 @@ int trc_run_polarizability(trc_handle_t handle);
 int trc_polarizability(trc_handle_t handle, double* alpha);
 
 /**
+ * What trc_run_makefp computes (ABI 1.43). A context that never calls this has the defaults, which are
+ * GAMESS's and metalquicha's: `ncore` -1, the core orbitals that get no localised orbital, counted by element;
+ * `quadrupole` 1, the dipole-quadrupole and quadrupole-quadrupole tensors beside the dipole ones; `vdw_scale` 0.7,
+ * the innermost layer of the screening grid in van der Waals radii; `screen_sweeps` 12, the most sweeps of a
+ * screening fit (more change the exponents). `memory_mib` 0 lets the response use the free device memory, a
+ * positive value caps it. A zero `vdw_scale` or `screen_sweeps` is the default; a negative one is TRC_ERR_BADARG.
+ * Drops a stored potential.
+ */
+int trc_set_makefp(trc_handle_t handle, int ncore, int quadrupole, double vdw_scale, int screen_sweeps, double memory_mib);
+
+/**
+ * Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
+ * TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
+ * run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or
+ * above the build's TERCO_LMAX), an effective core potential, a ghost atom, an element above krypton, no valence
+ * orbital left, a response over the memory limit, a named symmetry group, more than one rank. (ABI 1.43.)
+ */
+int trc_check_makefp(trc_handle_t handle);
+
+/**
+ * Every number of an effective fragment potential (GAMESS MAKEFP) of the converged closed-shell Hartree-Fock SCF
+ * this context holds, exact or density-fitted (trc_set_df): distributed multipoles, screening exponents,
+ * localised orbitals and their static and imaginary-frequency polarizabilities. No file is written. Settings:
+ * trc_set_makefp. Results: trc_makefp_dimensions, then trc_makefp_points, _multipoles, _screening, _orbitals,
+ * _polarizabilities and _quadrupole_tensors. The charge-transfer data are the SCF's own: trc_mo_coefficients and
+ * trc_mo_energies. Stage times: trc_timing, "makefp.*". The SCF's integral engine is reused while the context
+ * still holds it. A later trc_run_scf or a changed setting drops the potential. (ABI 1.43.)
+ *
+ * Refused: TRC_ERR_STATE with no converged SCF or a dropped density fit; TRC_ERR_UNSUPPORTED for the
+ * trc_check_makefp list, a non-aufbau reference and functions dropped for linear dependence. TRC_ERR_NOCONV when
+ * the localisation does not converge or the reference is not a minimum.
+ */
+int trc_run_makefp(trc_handle_t handle);
+
+/**
+ * The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all
+ * doubly occupied orbitals (nocc = ncore + nlmo), basis functions, imaginary frequencies, and whether the
+ * quadrupole tensors were made (1) or not (0). TRC_ERR_STATE without a potential. (ABI 1.43.)
+ */
+int trc_makefp_dimensions(trc_handle_t handle, int* npoint, int* nlmo, int* ncore, int* nocc, int* nao, int* nfreq, int* quadrupole);
+
+/**
+ * The expansion points, the atoms in input order and then the midpoints of the bonds: `points` (3, npoint) in
+ * Bohr; `atoms` (2, npoint), 1-based, (i, 0) for atom i and (i, j) with i > j for the midpoint of atoms i and j;
+ * `mass` (npoint) in amu and `nuclear` (npoint) the nuclear charge, both zero at a midpoint. `npoint` is what the
+ * caller's arrays hold: fewer than trc_makefp_dimensions says is TRC_ERR_BADARG, and nothing is written. The
+ * same holds for every size argument of the getters below. (ABI 1.43.)
+ */
+int trc_makefp_points(trc_handle_t handle, int npoint, double* points, int* atoms, double* mass, double* nuclear);
+
+/**
+ * The electrons' multipoles at the expansion points, atomic units, positions from the point, raw (not
+ * traceless), with the electron's sign: `electronic` (npoint) is minus the electrons there; `dipole` (3, npoint)
+ * x y z; `quadrupole` (6, npoint) xx yy zz xy xz yz; `octupole` (10, npoint) xxx yyy zzz xxy xxz xyy yyz xzz yzz
+ * xyz. The nuclear charges are trc_makefp_points's. (ABI 1.43.)
+ */
+int trc_makefp_multipoles(trc_handle_t handle, int npoint, double* electronic, double* dipole, double* quadrupole, double* octupole);
+
+/**
+ * The charge-penetration exponents at the expansion points: `screen2` (npoint) of 1 - exp(-a r), 1/Bohr, and
+ * `screen` (npoint) of 1 - exp(-a r^2), 1/Bohr^2 (a potential file's SCREEN2 and SCREEN, whose first column is 1).
+ * `rms` (2) are the two fits' misfits in kcal/mol per unit charge and `converged` (2) whether each stopped before
+ * its last allowed sweep, screen2's first; not converged is the usual case and no error. (ABI 1.43.)
+ */
+int trc_makefp_screening(trc_handle_t handle, int npoint, double* screen2, double* screen, double* rms, int* converged);
+
+/**
+ * The localised valence orbitals, in ascending order of their Fock matrix element: `centroid` (3, nlmo) in Bohr;
+ * `coefficients` (nao, nlmo), AO index first; `fock` (nlmo, nlmo), hartree. The coefficients follow
+ * trc_cart_order and trc_set_ao_norm exactly as trc_mo_coefficients does: with TRC_AO_NORM_UNIT they are those of
+ * a GAMESS file but for the order of the components within a shell. The largest coefficient of each orbital is
+ * positive. They belong to the basis this context holds: trc_set_basis_json drops from a general contraction
+ * (cc-pVXZ) what another shell spans, so its coefficients are not the file's unless TRC_PRUNE_PRIMITIVES=0 is
+ * in the environment; the other trc_set_basis_* entries keep what they are given. (ABI 1.43.)
+ */
+int trc_makefp_orbitals(trc_handle_t handle, int nao, int nlmo, double* centroid, double* coefficients, double* fock);
+
+/**
+ * The dipole polarizabilities per localised orbital, Bohr^3: `static_pol` (3, 3, nlmo) and `dynamic_pol`
+ * (3, 3, nlmo, nfreq) at the imaginary frequencies `frequency` (nfreq), hartree, ascending, with the weights
+ * `weight` (nfreq) of the integral over them. Column-major; the measuring operator's index is the first, the
+ * field's the second (a single orbital's tensor is not symmetric). (ABI 1.43.)
+ */
+int trc_makefp_polarizabilities(trc_handle_t handle, int nlmo, int nfreq, double* frequency, double* weight, double* static_pol, double* dynamic_pol);
+
+/**
+ * The higher dispersion tensors per localised orbital and imaginary frequency, about the orbital's centroid,
+ * column-major. `dipquad` (3, 3, 3, nlmo, nfreq), Bohr^4: element (a, b, c) is the traceless quadrupole (b, c) that
+ * a dipole field a induces. `quadquad` (3, 3, 3, 3, nlmo, nfreq), Bohr^5: (a, b) induced by the field gradient
+ * (c, d), with the factor 1/3 of a potential file. TRC_ERR_STATE when trc_set_makefp switched them off.
+ * (ABI 1.43.)
+ */
+int trc_makefp_quadrupole_tensors(trc_handle_t handle, int nlmo, int nfreq, double* dipquad, double* quadquad);
+
+/**
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
  * in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
  * Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;
@@ -1674,7 +1769,7 @@ int trc_timing_count(trc_handle_t handle, int* n);
  * "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
  * with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
  * with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
- * stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+ * stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*, makefp.*). TRC_ERR_STATE before
  * any SCF. Timers stop after a synchronous device call or an explicit device wait.
  */
 int trc_timing(trc_handle_t handle, int index, char* name, int name_len, double* value);
