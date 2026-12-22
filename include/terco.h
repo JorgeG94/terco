@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 41
+#define TRC_ABI_MINOR 43
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -751,23 +751,36 @@ int trc_set_rccsd(trc_handle_t handle, int triples, int nfrozen, int aux_block);
 int trc_set_rccsd_convergence(trc_handle_t handle, double conv_energy, double conv_amplitude, int max_iterations, int diis_size);
 
 /**
- * Chooses the particle-particle ladder form and the (T) routine, and caps the tiled routine's
+ * Chooses the particle-particle ladder form and the (T) routine, and caps the (T) routine's
  * memory. None of these changes the energy. `ladder`: 0 by operation count, 1 (ac|bd)
  * integrals in column batches, 2 three-index factors contracted directly. `triples_routine`:
  * 0 the build default (ijk on device, reference on host), 1 host reference, 2 tiled
- * virtual-triples (device, slower), 3 ijk occupied-triples (device).
+ * virtual-triples (device, slower), 3 ijk occupied-triples (device), 4 vtile (device, occupied
+ * triples in tiles of virtuals, no array of v^3), 5 vblock (ABI 1.42; device, blocks of three
+ * virtual tiles and of occupied orbitals, memory set by the two widths alone; reads t2 from the
+ * node's amplitude store when `TERCO_RCCSD_T_STORE=on`). 3, 4 and 5 share their work over ranks.
  *
  * `triples_budget_mib` is the working-tile size in MiB. The tiled routine takes 48 o^3 bytes
  * per virtual triple, and ijk takes 24 v^3 bytes per occupied triple. Default 0 gives 1024 MiB
- * (tiled) or 2048 MiB (ijk), raised to one triple if larger. A budget below one triple makes
+ * (tiled) or 2048 MiB (ijk, raised to one triple if larger). For vtile and vblock the budget is
+ * the whole plan, and 0 sizes it from the free device memory. A budget below one triple makes
  * (T) refuse after the RI-CCSD converges (TRC_ERR_UNSUPPORTED; the RI-CCSD result stays).
  * Repacked amplitudes and the ijk integral-slice cache are not governed by the budget. A
  * negative, NaN, infinite or above-1e12 budget is refused.
  *
- * A UHF reference refuses `ladder` 1 or 2 and `triples_routine` 2 or 3. Its default tile is
+ * A UHF reference refuses `ladder` 1 or 2 and `triples_routine` 2 to 5. Its default tile is
  * 2048 MiB, raised to one triple of about 16 v^3 bytes. Clears a stored RI-CCSD result.
  */
 int trc_set_rccsd_algorithm(trc_handle_t handle, int ladder, int triples_routine, double triples_budget_mib);
+
+/**
+ * Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+ * verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+ * node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+ * refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+ * worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+ */
+int trc_set_rccsd_gather(trc_handle_t handle, int mode);
 
 /**
  * Needs the molecule and the basis. Builds the guess it was asked for,
@@ -1093,9 +1106,10 @@ int trc_run_rimp2(trc_handle_t handle);
  * Fills in the RI-CCSD(T) run on the converged HF reference: the closed-shell solver for
  * RHF (PySCF's rccsd/ccsd_t), or the open-shell solver for UHF (PySCF's uccsd/uccsd_t, on one
  * rank). Refused with TRC_ERR_STATE (no converged SCF or no aux basis) or TRC_ERR_UNSUPPORTED
- * (reason in trc_message: Kohn-Sham, ECP, non-aufbau, a (T) routine over several ranks, or a
- * basis above the build's ceilings, plus UHF-specific limits). Each refusal is checked before
- * any work.
+ * (reason in trc_message: Kohn-Sham, ECP, non-aufbau, the reference or tiled (T) routine over
+ * several ranks, or a basis above the build's ceilings, plus UHF-specific limits, among them the
+ * closed-shell (T) routines 2 to 5 and the streamed or node-shared (vv|P)). Each refusal is
+ * checked before any work.
  *
  * RI-MP2 and RI-CCSD share trc_energy, and the later run wins. TRC_ERR_NOCONV if the iteration
  * fails: trc_rccsd_energy then holds the last energies with converged = 0. If CCSD converges
@@ -1105,6 +1119,10 @@ int trc_run_rimp2(trc_handle_t handle);
  * plus about 1.2 GB of scratch, with o occupied, v virtual, naux and diis as in the code. The
  * 14.8 is an old fit, so treat it as approximate. (T) needs a routine-dependent working set
  * (docs/sphinx/cli.md).
+ *
+ * Over ranks (trc_set_comm, one rank per device) every rank calls this together and returns the
+ * same status and energies. The ijk, vtile and vblock (T) routines share their work;
+ * triples_routine 0 picks ijk there.
  *
  * After a converged run, trc_run_gradient gives the RI-CCSD (or RI-CCSD(T)) gradient, and
  * trc_run_hessian and trc_run_polarizability refuse. With trc_set_df the density fit is

@@ -89,7 +89,7 @@ module trc_capi
    use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_gradient, rccsd_grad_reference_refusal
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
-                                RCCSD_TRIPLES_DEVICE_IJK
+                                RCCSD_TRIPLES_DEVICE_IJK, RCCSD_TRIPLES_DEVICE_VTILE, RCCSD_TRIPLES_DEVICE_VBLOCK
    use trc_rccsd_triples_dev, only: rccsd_triples_dev_triple_bytes
    use trc_rccsd_triples_ijk, only: rccsd_triples_ijk_triple_bytes
    use trc_uccsd_ints, only: trc_uccsd_ints_t, trc_uccsd_ints_options_t
@@ -155,7 +155,8 @@ module trc_capi
              trc_set_jkfit_libcint, &
              trc_set_batching, trc_set_guess, trc_set_comm, trc_set_verbose, &
              trc_set_rimp2, trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, &
-             trc_run_rccsd, trc_rccsd_energy, trc_rccsd_energy_parts, trc_rccsd_spin_energies, &
+             trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared, trc_set_rccsd_gather, trc_run_rccsd, trc_rccsd_energy, &
+             trc_rccsd_energy_parts, trc_rccsd_spin_energies, &
              trc_rccsd_spin_dimensions, trc_core_orbitals, &
              trc_rccsd_dimensions, trc_run_scf, trc_run_rimp2, trc_nao, trc_nspin, trc_energy, &
              trc_energy_parts, &
@@ -246,9 +247,13 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 43
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.43: trc_set_rccsd_gather: whether a multi-rank RI-CCSD solve that took the slab route gathers its
+   !!       converged t2 onto the ranks (0, auto) or ends slabs-only (-1, off).
+   !! 1.42: trc_set_rccsd_algorithm accepts triples_routine 5, the vblock (T) routine (the vtile routine, 4, was
+   !!       added without a bump).
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -409,6 +414,9 @@ module trc_capi
       real(dp) :: cc_conv_energy = 0.0_dp, cc_conv_amplitude = 0.0_dp
       integer :: cc_max_iterations = 0, cc_diis_size = 0
       integer :: cc_ladder = 0, cc_triples_routine = 0
+      integer :: cc_vv_stream = 0   !! trc_set_rccsd_vv_stream: 0 auto, 1 on, -1 off
+      integer :: cc_vv_shared = 0   !! trc_set_rccsd_vv_shared: 0 auto, 1 on, 2 split, -1 off
+      integer :: cc_gather = 0      !! trc_set_rccsd_gather: 0 auto, -1 off
       real(dp) :: cc_triples_mib = 0.0_dp
       logical :: ccsd_ok = .false.
       type(trc_rccsd_result_t) :: ccsd
@@ -3545,20 +3553,24 @@ contains
 
    function trc_set_rccsd_algorithm(handle, ladder, triples_routine, triples_budget_mib) result(status) &
       bind(c, name="trc_set_rccsd_algorithm")
-      !! Chooses the particle-particle ladder form and the (T) routine, and caps the tiled routine's
+      !! Chooses the particle-particle ladder form and the (T) routine, and caps the (T) routine's
       !! memory. None of these changes the energy. `ladder`: 0 by operation count, 1 (ac|bd)
       !! integrals in column batches, 2 three-index factors contracted directly. `triples_routine`:
       !! 0 the build default (ijk on device, reference on host), 1 host reference, 2 tiled
-      !! virtual-triples (device, slower), 3 ijk occupied-triples (device).
+      !! virtual-triples (device, slower), 3 ijk occupied-triples (device), 4 vtile (device, occupied
+      !! triples in tiles of virtuals, no array of v^3), 5 vblock (ABI 1.42; device, blocks of three
+      !! virtual tiles and of occupied orbitals, memory set by the two widths alone; reads t2 from the
+      !! node's amplitude store when `TERCO_RCCSD_T_STORE=on`). 3, 4 and 5 share their work over ranks.
       !!
       !! `triples_budget_mib` is the working-tile size in MiB. The tiled routine takes 48 o^3 bytes
       !! per virtual triple, and ijk takes 24 v^3 bytes per occupied triple. Default 0 gives 1024 MiB
-      !! (tiled) or 2048 MiB (ijk), raised to one triple if larger. A budget below one triple makes
+      !! (tiled) or 2048 MiB (ijk, raised to one triple if larger). For vtile and vblock the budget is
+      !! the whole plan, and 0 sizes it from the free device memory. A budget below one triple makes
       !! (T) refuse after the RI-CCSD converges (TRC_ERR_UNSUPPORTED; the RI-CCSD result stays).
       !! Repacked amplitudes and the ijk integral-slice cache are not governed by the budget. A
       !! negative, NaN, infinite or above-1e12 budget is refused.
       !!
-      !! A UHF reference refuses `ladder` 1 or 2 and `triples_routine` 2 or 3. Its default tile is
+      !! A UHF reference refuses `ladder` 1 or 2 and `triples_routine` 2 to 5. Its default tile is
       !! 2048 MiB, raised to one triple of about 16 v^3 bytes. Clears a stored RI-CCSD result.
       type(c_ptr), value :: handle
       integer(c_int), value :: ladder, triples_routine
@@ -3573,9 +3585,9 @@ contains
          call refuse(cx, "trc_set_rccsd_algorithm: ladder must be 0 (auto), 1 (assembled) or 2 (direct)")
          return
       end if
-      if (triples_routine < 0 .or. triples_routine > 3) then
+      if (triples_routine < 0 .or. triples_routine > 5) then
          call refuse(cx, "trc_set_rccsd_algorithm: triples_routine must be 0 (the build's default), 1 (reference), "// &
-                     "2 (tiled) or 3 (ijk)")
+                     "2 (tiled), 3 (ijk), 4 (vtile) or 5 (vblock)")
          return
       end if
       ! Written so a NaN and an infinity fail: every comparison with a NaN is false. The upper bound keeps the byte
@@ -3592,6 +3604,80 @@ contains
       call drop_ccsd_amplitudes(cx)
       status = TRC_OK
    end function trc_set_rccsd_algorithm
+
+   function trc_set_rccsd_vv_stream(handle, mode) result(status)
+      !! Whether the RI-CCSD ladder takes its tiles of the fitted (vv|P) from the host copy and sends them to the device,
+      !! so that the device never needs to hold (vv|P) for it: 0 auto (on where (vv|P) is more than a quarter of the free
+      !! device memory), 1 on, -1 off. On needs the half ladder form (`trc_set_rccsd_algorithm` ladder 0): an assembled
+      !! or direct one is refused when the run starts. The energy does not change. The environment variable
+      !! TERCO_RCCSD_VV_STREAM stands in for 0. Clears a stored RI-CCSD result.
+      !! NOT a C entry point: a `bind(c)` function here is an additive ABI change (TRC_ABI_MINOR) that is not made yet, so
+      !! only Fortran callers (the CLI) reach it.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: mode
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (mode < -1 .or. mode > 1) then
+         call refuse(cx, "trc_set_rccsd_vv_stream: mode must be -1 (off), 0 (auto) or 1 (on)")
+         return
+      end if
+      cx%cc_vv_stream = int(mode)
+      cx%ccsd_ok = .false.
+      status = TRC_OK
+   end function trc_set_rccsd_vv_stream
+
+   function trc_set_rccsd_vv_shared(handle, mode) result(status)
+      !! Whether the host copy of the streamed RI-CCSD (vv|P) is ONE array per node, in an MPI shared-memory window the ranks
+      !! of the node map, instead of a private copy on every rank: 0 auto (shared when the stream is on and some node of the
+      !! run has more than one rank), 1 on (needs the stream on and a communicator), 2 split (as on, with the rows divided over
+      !! the nodes of the run, each reading the others' part with MPI_Get; auto does it where a whole copy is more than a
+      !! quarter of a node's available memory), -1 off. The energy does not change; the
+      !! host memory of a node drops from one copy per rank to one. The environment variable TERCO_RCCSD_VV_SHARED stands in
+      !! for 0. Clears a stored RI-CCSD result.
+      !! NOT a C entry point, as `trc_set_rccsd_vv_stream`: only Fortran callers (the CLI) reach it.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: mode
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (mode < -1 .or. mode > 2) then
+         call refuse(cx, "trc_set_rccsd_vv_shared: mode must be -1 (off), 0 (auto), 1 (on) or 2 (split over the nodes)")
+         return
+      end if
+      cx%cc_vv_shared = int(mode)
+      cx%ccsd_ok = .false.
+      status = TRC_OK
+   end function trc_set_rccsd_vv_shared
+
+   function trc_set_rccsd_gather(handle, mode) result(status) bind(c, name="trc_set_rccsd_gather")
+      !! Whether a multi-rank RI-CCSD solve that took the slab route gathers its converged t2 onto the ranks: 0 auto (the memory
+      !! verdict of the node decides), -1 off (the solve ends slabs-only: only the vblock (T) reads the amplitudes, through the
+      !! node's amplitude store). There is no "on": a gather the memory verdict refused cannot be forced, so any other value is
+      !! refused. The energy does not change. A solve that did not take the slab route, or one rank, ignores it. Over ranks the
+      !! worst setting wins, so every rank ends the same way. Clears a stored RI-CCSD result.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: mode
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (mode /= 0 .and. mode /= -1) then
+         call refuse(cx, "trc_set_rccsd_gather: mode must be -1 (off) or 0 (auto)")
+         return
+      end if
+      cx%cc_gather = int(mode)
+      cx%ccsd_ok = .false.
+      status = TRC_OK
+   end function trc_set_rccsd_gather
 
    subroutine trc_build_comm(fcomm, comm, ok, status)
       !! Converts a caller's Fortran communicator handle `fcomm` into terco's own comm_t. Every
@@ -6617,12 +6703,13 @@ contains
       end if
       if (nranks > 1 .and. cx%cc_triples .and. (cx%cc_triples_routine == 1 .or. cx%cc_triples_routine == 2)) then
          ! The settings are the same on every rank, so every rank refuses together, before any work. Over ranks only
-         ! the occupied-driven routine shares the (T) (trc_rccsd_triples, RANKS); triples_routine 0 (auto) picks it
-         ! there, host build or not, so only an explicit reference or virtual-triple choice is refused.
+         ! the ijk, vtile and vblock routines share the (T) (trc_rccsd_triples, RANKS);
+         ! triples_routine 0 (auto) picks ijk
+         ! there, host build or not, so only an explicit reference or tiled choice is refused.
          status = TRC_ERR_UNSUPPORTED
-         cx%message = "trc_run_rccsd: over "//trim(itoa(nranks))//" ranks the (T) runs only with the occupied-driven "// &
-                      "routine (trc_set_rccsd_algorithm triples_routine 0 or 3); the reference (1) and the "// &
-                      "virtual-triple routine (2) run on one rank"
+         cx%message = "trc_run_rccsd: over "//trim(itoa(nranks))//" ranks the (T) runs only with the ijk, "// &
+                      "vtile or vblock routine (trc_set_rccsd_algorithm triples_routine 0, 3, 4 or 5); the "// &
+                      "reference (1) and the tiled routine (2) run on one rank"
       end if
    end subroutine rccsd_refusal
 
@@ -6666,10 +6753,19 @@ contains
                       "closed-shell ones; an unrestricted reference runs its own chunked ladder: set ladder 0 (auto)"
          return
       end if
-      if (cx%cc_triples .and. (cx%cc_triples_routine == 2 .or. cx%cc_triples_routine == 3)) then
-         cx%message = "trc_run_rccsd: the (T) routines tiled (2) and ijk (3) of trc_set_rccsd_algorithm are "// &
-                      "closed-shell ones; an unrestricted reference has the GEMM routine (0, auto) and the host "// &
-                      "reference (1)"
+      if (cx%cc_triples .and. cx%cc_triples_routine >= 2) then
+         cx%message = "trc_run_rccsd: the (T) routines 2 (tiled), 3 (ijk), 4 (vtile) and 5 (vblock) of "// &
+                      "trc_set_rccsd_algorithm are closed-shell ones; an unrestricted reference has the GEMM routine "// &
+                      "(0, auto) and the host reference (1)"
+         return
+      end if
+      ! The streamed and the node-shared (vv|P) are the closed-shell solver's: the open-shell one keeps no (vv|P) block
+      ! for them to stream. Off (-1) and auto (0) are what it does anyway; only on (1) is refused.
+      if (cx%cc_vv_stream == 1 .or. cx%cc_vv_shared > 0) then
+         cx%message = "trc_run_rccsd: the streamed and the node-shared "// &
+                      "(vv|P) (trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared: Fortran-only, not in the C ABI) are "// &
+                      "closed-shell options; an unrestricted reference builds its own integrals: leave them "// &
+                      "off or auto"
          return
       end if
       status = TRC_OK
@@ -6693,7 +6789,15 @@ contains
       if (cx%cc_max_iterations > 0) opts%max_iterations = cx%cc_max_iterations
       if (cx%cc_diis_size > 0) opts%diis_size = cx%cc_diis_size
       opts%ladder%form = cx%cc_ladder
+      opts%vv_stream = cx%cc_vv_stream
+      opts%vv_shared = cx%cc_vv_shared
+      opts%gather = cx%cc_gather
       triples_opts%verbose = cx%opts%verbose
+      ! the virtual-tiled (T) decides itself where (vv|P) is read from (`rccsd_triples_finish`: a quarter of the free device
+      ! memory maps it, else it streams), so the solve does not put it back; the stream forced on or off for the run is forced
+      ! for the (T) too
+      if (cx%cc_triples .and. (cx%cc_triples_routine == 4 .or. cx%cc_triples_routine == 5)) opts%remap_vv = .false.
+      triples_opts%device%vv_stream = cx%cc_vv_stream
       if (cx%cc_triples_routine == 1) triples_opts%use_device = .false.
       if (cx%cc_triples_routine == 2) then
          triples_opts%use_device = .true.
@@ -6702,6 +6806,14 @@ contains
       if (cx%cc_triples_routine == 3) then
          triples_opts%use_device = .true.
          triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_IJK
+      end if
+      if (cx%cc_triples_routine == 4) then
+         triples_opts%use_device = .true.
+         triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VTILE
+      end if
+      if (cx%cc_triples_routine == 5) then
+         triples_opts%use_device = .true.
+         triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
       end if
       ! A positive budget never rounds to 0 bytes, which would mean the routine's default budget.
       if (cx%cc_triples_mib > 0.0_dp) then
@@ -6722,14 +6834,17 @@ contains
 
       budget = triples_opts%device%budget_bytes
       if (budget <= 0 .or. .not. triples_opts%use_device) return
+      ! the virtual-tiled routine's plan depends on the tile width and the auxiliary count: its own refusal says it
+      if (triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_VTILE .or. &
+          triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_VBLOCK) return
       no = cx%nalpha - frozen_core_count(cx%cc_nfrozen, cx)
       nv = size(cx%res%eps, 1) - cx%nalpha
       if (triples_opts%device_routine == RCCSD_TRIPLES_DEVICE_IJK) then
          per_triple = rccsd_triples_ijk_triple_bytes(nv)
-         routine = "occupied-driven (ijk)"
+         routine = "ijk"
       else
          per_triple = rccsd_triples_dev_triple_bytes(no)
-         routine = "virtual-triple (tiled)"
+         routine = "tiled"
       end if
       if (budget < per_triple) then
          msg = "trc_run_rccsd: the (T) budget of "//to_string(budget)//" bytes does not hold one triple of the "// &
@@ -6820,6 +6935,12 @@ contains
          call keep_ccsd_amplitudes(cx, state%amps%t1, state%amps%t2)
       end if
       if (cx%cc_triples) then
+         ! a solve that left the amplitudes as the ranks' slabs (the whole t2 could not be gathered): only the vblock routine
+         ! reads them, from the node's amplitude store, so `auto` takes it; an explicit other routine is refused with the reason
+         if (collective .and. cx%cc_triples_routine == 0 .and. state%result%slabs_only) then
+            triples_opts%use_device = .true.
+            triples_opts%device_routine = RCCSD_TRIPLES_DEVICE_VBLOCK
+         end if
          call rccsd_triples_finish(state, err, triples_opts)
          if (err%has_error()) then
             cx%message = "trc_run_rccsd: (T) failed: "//err%get_message()
@@ -6835,7 +6956,7 @@ contains
    subroutine uccsd_options(cx, bopts, opts, triples_opts)
       !! The unrestricted integrals', solver's and (T)'s options from the context's settings (rccsd_options' rules: a 0
       !! setting keeps the solver's default). The (T) routine: 0 (auto) the GEMM routine, 1 the host reference
-      !! (uccsd_refusal has refused 2 and 3); a budget is the GEMM routine's tile.
+      !! (uccsd_refusal has refused 2 to 5); a budget is the GEMM routine's tile.
       type(context_box), intent(in) :: cx
       type(trc_uccsd_ints_options_t), intent(out) :: bopts
       type(trc_uccsd_options_t), intent(out) :: opts
@@ -6993,9 +7114,10 @@ contains
       !! Fills in the RI-CCSD(T) run on the converged HF reference: the closed-shell solver for
       !! RHF (PySCF's rccsd/ccsd_t), or the open-shell solver for UHF (PySCF's uccsd/uccsd_t, on one
       !! rank). Refused with TRC_ERR_STATE (no converged SCF or no aux basis) or TRC_ERR_UNSUPPORTED
-      !! (reason in trc_message: Kohn-Sham, ECP, non-aufbau, a (T) routine over several ranks, or a
-      !! basis above the build's ceilings, plus UHF-specific limits). Each refusal is checked before
-      !! any work.
+      !! (reason in trc_message: Kohn-Sham, ECP, non-aufbau, the reference or tiled (T) routine over
+      !! several ranks, or a basis above the build's ceilings, plus UHF-specific limits, among them the
+      !! closed-shell (T) routines 2 to 5 and the streamed or node-shared (vv|P)). Each refusal is
+      !! checked before any work.
       !!
       !! RI-MP2 and RI-CCSD share trc_energy, and the later run wins. TRC_ERR_NOCONV if the iteration
       !! fails: trc_rccsd_energy then holds the last energies with converged = 0. If CCSD converges
@@ -7005,6 +7127,10 @@ contains
       !! plus about 1.2 GB of scratch, with o occupied, v virtual, naux and diis as in the code. The
       !! 14.8 is an old fit, so treat it as approximate. (T) needs a routine-dependent working set
       !! (docs/sphinx/cli.md).
+      !!
+      !! Over ranks (trc_set_comm, one rank per device) every rank calls this together and returns the
+      !! same status and energies. The ijk, vtile and vblock (T) routines share their work;
+      !! triples_routine 0 picks ijk there.
       !!
       !! After a converged run, trc_run_gradient gives the RI-CCSD (or RI-CCSD(T)) gradient, and
       !! trc_run_hessian and trc_run_polarizability refuse. With trc_set_df the density fit is

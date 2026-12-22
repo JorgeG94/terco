@@ -9,6 +9,9 @@ module trc_rccsd_steps
    !! The rows from RCCSD_ST_METRIC to RCCSD_ST_BLOCKS sit inside RCCSD_ST_INTEGRALS and are its pieces, so
    !! they do not sum to it. Every other row is a stage of one iteration, summed over iterations.
    !!
+   !! Since the partial sums of the intermediates (trc_rccsd_update, PARTIAL SUMS) the rows of the stages hold each
+   !! rank's own part of Foo, Fvv, Fov, Woooo, the T1 tau terms and the ladder's Y, and the first rank's counts are its part.
+   !!
    !! Flops are 2 m n k per GEMM (triangular solves and Cholesky included, batched counts multiplied in).
    !! Kernel-only work (packs, denominators, base kernels, energy, DIIS) has time but no count, so a mixed
    !! stage shows a rate below the GEMM rate. The ladder and T2 rings are nearly pure GEMM. Integral
@@ -40,8 +43,10 @@ module trc_rccsd_steps
    integer, parameter, public :: RCCSD_ST_ENERGY = 16    !! the energy of the new amplitudes
    integer, parameter, public :: RCCSD_NSTEP = 16
    integer, parameter, public :: RCCSD_ST_BCAST = 17     !! several ranks only: the amplitudes to the other ranks, once an iteration
+   !! (with the communication of the distributed DIIS, trc_rccsd_ddiis)
    integer, parameter, public :: RCCSD_ST_WAIT = 18      !! several ranks only: the ranks arriving at the end of the ladder's passes
-   integer, parameter, public :: RCCSD_ST_REDUCE = 19    !! several ranks only: the partial ladders to the first rank
+   integer, parameter, public :: RCCSD_ST_REDUCE = 19    !! several ranks only: the partial ladders to the first rank, and the
+   !! allreduces of the partial sums of the intermediates, the T1 terms and the energy (trc_rccsd_update, PARTIAL SUMS)
    integer, parameter, public :: RCCSD_NSTEP_MULTI = 19  !! rows of the table of a run over several ranks
    integer, parameter, public :: RCCSD_NAME_LEN = 24     !! the step table's name width
 
@@ -51,7 +56,7 @@ module trc_rccsd_steps
       "T2 ring terms", "DIIS", "energy"]
 
    character(len=RCCSD_NAME_LEN), parameter, public :: RCCSD_MULTI_STEP_NAME(RCCSD_NSTEP_MULTI) = &
-      [character(len=RCCSD_NAME_LEN) :: RCCSD_STEP_NAME, "amplitudes to ranks", "ladder wait (idle)", "ladder to first rank"]
+      [character(len=RCCSD_NAME_LEN) :: RCCSD_STEP_NAME, "amplitudes to ranks", "ladder wait (idle)", "sums over ranks"]
    !! the rows of a run over several ranks: the single-rank ones, then the two transfers of an iteration (the amplitudes
    !! from the first rank to each other, the partial ladders from each other rank to the first; point to point, packed
    !! when pair-symmetric, bytes counted on the first rank) and the idle time at the ladder's barrier, which is where a

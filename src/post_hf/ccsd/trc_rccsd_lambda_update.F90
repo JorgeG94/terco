@@ -21,6 +21,8 @@
 ! SIZES (o active occupied, v virtual, 8-byte doubles, host and device each). `init` holds the intermediates, the ladder and
 ! its scratch, theta, w2, w3 (o^2 v^2 each), s1, s2 (o^3 v), x1, x2 (o^4) and y (o^2 naux). It borrows scratch that nothing
 ! reads once the CCSD intermediates are built. `step` allocates nothing, and every contraction above o^2 v^2 is a GEMM.
+! No ladder plan holds the ladder's v^2 naux factor bt: `init` allocates it after the ladder's scratch, whose plan is made for
+! the free memory less bt (`options%bt_held`, so that an untiled half plan has no tile of its own and reads bt in place).
 !
 ! RESIDENCY. As in trc_rccsd_update: arrays exist on host and device, kernels use the device copies, and `step` leaves
 ! `lnew` on the device. Failures are reported in `status`; none stops. No MPI call: one rank, the whole ladder.
@@ -145,13 +147,11 @@ contains
       if (this%status%has_error()) return
       ! rccsd_ladder_transposed never runs the dressing, whose packs the plan allocates all the same
       if (opts%ladder%virtual_batch == 0) opts%ladder%virtual_batch = 1
-      ! AUTO takes up to half of the free memory for its work arrays: bt (v^2 naux), allocated below, is left out of it
-      opts%ladder%reserve_bytes = opts%ladder%reserve_bytes + 8_int64*ints%nv*ints%nv*ints%naux
+      opts%ladder%bt_held = .true.
       call this%ls%init(ints, opts%ladder)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return
-      ! bt exists before the caller sizes anything else from the free memory (the assembled and direct plans
-      ! would allocate it at the first step)
+      ! bt exists before the caller sizes anything else from the free memory (no plan holds it)
       call rccsd_ladder_reserve_bt(ints, this%ls)
       if (this%ls%status%has_error()) call fail(this, this%ls%status)
       if (this%status%has_error()) return

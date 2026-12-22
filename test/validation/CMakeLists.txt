@@ -121,6 +121,48 @@ set_tests_properties(
   PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP" ENVIRONMENT
              "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_LAMBDA_WOOVO_CHUNK=2;TERCO_RCCSD_LADDER_D_CHUNK=1")
 
+# The half-form ladder's block / tile / pass loop (trc_rccsd_ladder `ladder_half`): one block and one tile is the pre-tile
+# whole-bt path bit for bit on a host build (a private copy of it is the reference), c_tile x d_block plans agree with the
+# untiled run to the batch tolerance, the host tile source is the resident one bit for bit, and the planner's bytes are
+# the allocated bytes. No reference file.
+terco_add_check(check_rccsd_ladder_tiles check_rccsd_ladder_tiles.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_ladder_tiles PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_ladder_tiles PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The (vv|P) stream of the RI-CCSD ladder (src/post_hf/ccsd/trc_rccsd_stream.F90, opts%vv_stream): whole runs with the
+# stream on equal the runs with it off (energies 1e-12, host amplitudes bit for bit) at tile heights 1, 3 and nv on both
+# tau paths, an explicit assembled or direct ladder with the stream on is refused, the decision rule and the auto rule.
+# No reference values: the stream is compared with the run that does not stream. The `env` entries read
+# TERCO_RCCSD_VV_STREAM, set here: a good word decides an auto run, a bad one is a clear refusal.
+terco_add_check(check_rccsd_vv_stream check_rccsd_vv_stream.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_vv_stream PRIVATE test-drive::test-drive terco_rccsd_test_support)
+# the cases of the main entry assume the variable is unset or auto: ctest gives it `auto`, whatever the caller's shell has
+set_tests_properties(terco/check_rccsd_vv_stream PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP"
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=auto")
+# a value longer than the buffer that reads it is cut by the runtime (status -1): an error, not a shorter word
+set(_long_word "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+add_test(NAME terco/check_rccsd_vv_stream_env_long COMMAND check_rccsd_vv_stream env ${_long_word})
+set_tests_properties(terco/check_rccsd_vv_stream_env_long PROPERTIES
+  WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${_long_word};TERCO_RCCSD_VV_SHARED=auto")
+foreach(word on off maybe)
+  add_test(NAME terco/check_rccsd_vv_stream_env_${word} COMMAND check_rccsd_vv_stream env ${word})
+  set_tests_properties(terco/check_rccsd_vv_stream_env_${word} PROPERTIES
+    WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=${word};TERCO_RCCSD_VV_SHARED=auto")
+endforeach()
+# the same for TERCO_RCCSD_VV_SHARED (the host copy of the streamed (vv|P) one per node): the `envshared` entries run its own suite
+add_test(NAME terco/check_rccsd_vv_stream_envshared_long COMMAND check_rccsd_vv_stream envshared ${_long_word})
+set_tests_properties(terco/check_rccsd_vv_stream_envshared_long PROPERTIES
+  WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=${_long_word}")
+foreach(word on off maybe)
+  add_test(NAME terco/check_rccsd_vv_stream_envshared_${word} COMMAND check_rccsd_vv_stream envshared ${word})
+  set_tests_properties(terco/check_rccsd_vv_stream_envshared_${word} PROPERTIES
+    WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} SKIP_REGULAR_EXPRESSION "SKIP"
+    ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_RCCSD_VV_STREAM=auto;TERCO_RCCSD_VV_SHARED=${word}")
+endforeach()
+
 # The amplitude update, DIIS and the iteration driver (src/post_hf/ccsd/trc_rccsd_update.F90, _diis.F90,
 # _driver.F90) against pyscf's update_amps, the converged DF-CCSD energy and amplitudes of the same references,
 # plus an independent host implementation of update_amps and DIIS on a linear problem. Same SKIP guard.
@@ -135,12 +177,64 @@ terco_add_check(check_rccsd_memory check_rccsd_memory.F90 NEEDS_BASIS)
 target_link_libraries(check_rccsd_memory PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_memory PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
+# The partial sums of the RI-CCSD intermediates and T1 terms over a rank's own virtuals (src/post_hf/ccsd/trc_rccsd_update.F90,
+# PARTIAL SUMS): k ranks' sums, run one after the other in one process, equal the whole one-rank intermediate (Foo, Fvv, Fov, the
+# energy's partials, Woooo's tau term, the ladder's Y, the T1 tau terms). Same SKIP guard.
+terco_add_check(check_rccsd_partial check_rccsd_partial.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_partial PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_partial PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The new doubles amplitudes as slabs by the last virtual index (src/post_hf/ccsd/trc_rccsd_slab.F90): S of every moved term over
+# k ranks in one process against the whole update's t2, pair-exact to the bit, the pair-symmetric denominator, the step.
+terco_add_check(check_rccsd_slab check_rccsd_slab.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_slab PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_slab PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The regrouped ring terms (two (o v)^3 GEMMs instead of three, D = 2 Wvoov - Wvovo formed in one product,
+# src/post_hf/ccsd/trc_rccsd_w.F90 `rccsd_w_wring`, trc_rccsd_slab.F90 `rccsd_slab_ring_terms`) against the reference Wvoov and
+# Wvovo routines and the three-term sum of the PySCF lines, whole range and slabs.
+terco_add_check(check_rccsd_ring check_rccsd_ring.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_ring PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_ring PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The raw rows of b_vv of a rank's own virtuals (`rccsd_ints_keep_rows`) and the slab form's readers that moved onto them (the
+# rows of D and Wvovo, the T1 partials, the b_vv terms of Lvv and N1): bit for bit and against the whole-b_vv path, k ranks in one
+# process.
+terco_add_check(check_rccsd_vv_rows check_rccsd_vv_rows.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_vv_rows PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_vv_rows PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
 # The perturbative triples (src/post_hf/ccsd/trc_rccsd_triples.F90, the host reference) against pyscf's (T) at the
 # converged and at the fixed amplitudes of the same references, an independent all-(a,b,c) host evaluation, c batch
 # invariance and the refusals. Same SKIP guard.
 terco_add_check(check_rccsd_triples check_rccsd_triples.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_rccsd_triples PRIVATE test-drive::test-drive terco_rccsd_test_support)
 set_tests_properties(terco/check_rccsd_triples PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The virtual-tiled (T) (src/post_hf/ccsd/trc_rccsd_triples_vtile.F90) against the host reference, the occupied-driven
+# routine per occupied triple and pyscf, at several tile widths, groups and refusals, on the molecules of
+# check_rccsd_triples, plus random integrals and a device memory cap between its scratch and ijk's. Same SKIP guard.
+terco_add_check(check_rccsd_triples_vtile check_rccsd_triples_vtile.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_triples_vtile PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_vtile PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The (T) by blocks of three virtual tiles (src/post_hf/ccsd/trc_rccsd_triples_vblock.F90): units, kinds, deal and plan bytes,
+# then the packs, slices and E(T) against the host reference, the occupied-driven routine and pyscf. Same SKIP guard.
+terco_add_check(check_rccsd_triples_vblock check_rccsd_triples_vblock.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_rccsd_triples_vblock PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_vblock PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The store-fed route of the occupied-driven (T) (src/post_hf/ccsd/trc_rccsd_triples_ijk.F90) against the resident one, with t2
+# and ints%ovov poisoned and no tvb or tvb2. Not on any .ref `# files:` line. Same SKIP guard.
+terco_add_check(check_rccsd_triples_ijk_store check_rccsd_triples_ijk_store.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_triples_ijk_store PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_ijk_store PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+# The block-pair deal of the occupied-driven (T): owner tables, E(T) independent of the deal, the slice builds against a
+# cache simulation, agreed blocks. Not on any .ref `# files:` line. Same SKIP guard.
+terco_add_check(check_rccsd_triples_deal check_rccsd_triples_deal.F90 NEEDS_BASIS)
+target_link_libraries(check_rccsd_triples_deal PRIVATE test-drive::test-drive terco_rccsd_test_support)
+set_tests_properties(terco/check_rccsd_triples_deal PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 # RI-CCSD(T) through the C ABI (trc_set_rccsd, trc_set_rccsd_convergence, trc_set_rccsd_algorithm, trc_run_rccsd,
 # trc_rccsd_energy): the energies against the same references, the setters' arguments, every refusal, the
@@ -1053,6 +1147,11 @@ if(TERCO_BUILD_APP)
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_hessian_probe})
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
+
+  # TERCO_RCCSD_T_STORE=on must not change any run but --riccsd-t -- see check_cli_tstore_env.F90's own header.
+  terco_add_check(check_cli_tstore_env check_cli_tstore_env.F90
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_tstore_env_probe)
+  target_link_libraries(check_cli_tstore_env PRIVATE test-drive::test-drive)
 
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP
