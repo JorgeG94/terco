@@ -81,8 +81,19 @@ module trc_imagfreq
    integer, parameter :: TRC_IMAGFREQ_ITERATIVE = 2
    !! Applications of the operator in one space shared by every drive and frequency.
    integer, parameter :: BATCH_EXACT = 16, BATCH_FITTED = 32
-   !! Vectors per pass of the iterative solver when memory allows. The integral engine cuts an exact pass into launches
-   !! of its own size, so a longer one gains nothing; a fitted pass rebuilds the blocks that are not resident once.
+   !! Vectors per pass of the iterative solver when memory allows. An exact pass is one launch per integral class.
+   !! GH200, 123 atoms in 6-31G (841 functions, 5.7 MB per density), s per vector in launches of 1, 4 (the engine's
+   !! rule), 8 and 16: J and K 0.424, 0.242, 0.227, 0.222; K alone 0.362, 0.163, 0.138, 0.131. A fitted pass rebuilds
+   !! the blocks that are not resident once.
+   integer(int64), parameter :: LAUNCH_BYTES = 130000000_int64
+   !! An exact pass holds fewer vectors when their densities (nao^2 doubles each) exceed this: the same atoms in
+   !! 6-31G** (1417 functions, 16 MB per density), launches of 4, 8 and 16: J and K 0.940, 0.891, 0.912; K alone 0.588,
+   !! 0.530, 0.543.
+   integer, parameter :: BATCH_LEAST = 4
+   !! Of an exact pass, whatever the size, while memory allows.
+   real(dp), parameter :: THRESH_SHARE = 1.0e-3_dp
+   !! The iterative solver's integral threshold is this fraction of its tolerance, or the SCF's if that is larger. It
+   !! is a Schwarz bound alone and fixed for the solve, so the operator is one linear operator throughout.
 
    integer(int64), parameter :: FALLBACK_DEVICE_BYTES = 32000000000_int64
    integer(int64), parameter :: FALLBACK_RESIDENT_BYTES = 4000000000_int64
@@ -150,7 +161,9 @@ module trc_imagfreq
       integer :: solver = TRC_IMAGFREQ_DENSE
       !! The solver that ran.
       integer :: iterations = 0, applications = 0, restarts = 0
-      !! Of the iterative solver: applications counts the vectors A+B and A-B were applied to.
+      !! Of the iterative solver: applications counts the vectors A+B was applied to.
+      integer :: applications_minus = 0
+      !! Those A-B was applied to; the same vectors over a fit.
       real(dp) :: seconds = 0.0_dp
       !! Wall time of the solve.
       logical :: on_device = .false.
@@ -348,7 +361,7 @@ contains
       type(timer_type) :: tc
       real(dp), allocatable :: de(:, :)
 
-      dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1))
+      dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1), shared=sopts%df)
       plan = iteration_plan(dims, sopts%df, opts)
       call energy_differences(scf, res%nocc, res%nvir, de)
       if (opts%verbose) then
@@ -356,7 +369,8 @@ contains
                                  to_string(res%nvir)//" virtual = "//to_string(res%nocc*res%nvir)//" pairs, "// &
                                  to_string(res%ndrive)//" drives, "//to_string(size(res%freq))//" frequencies, "// &
                                  gigabytes(imagfreq_iterative_bytes(dims, plan%space, plan%batch))//" GB for a space of "// &
-                                 to_string(plan%space)//" vectors, "//trim(merge("exact ", "fitted", .not. sopts%df))// &
+                                 to_string(plan%space)//" vectors"//trim(merge("     ", " each", sopts%df))//", "// &
+                                 trim(merge("exact ", "fitted", .not. sopts%df))// &
                                  " integrals")
       end if
       call iterative%setup(dims, plan)
@@ -382,7 +396,7 @@ contains
       type(df_excitation_t) :: dfx
       type(df_request_t) :: request
       type(timer_type) :: tc
-      real(dp) :: thresh
+      real(dp) :: thresh, loose, lent_thresh
 
       !$acc enter data copyin(cmo)
       if (sopts%df) then
@@ -400,10 +414,15 @@ contains
       else
          thresh = scf_settings_eri_thresh_env(sopts%eri_thresh)
          policy = decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp)
+         loose = max(thresh, THRESH_SHARE*iterative%opts%tolerance)
          res%engine_reused = engine_matches(b, thresh, policy, pair_eri_cache)
-         if (.not. res%engine_reused) then
+         if (res%engine_reused) then
+            ! The SCF's pair list with the looser cut on quartets; the engine is handed back as it came.
+            lent_thresh = pair_eri_cache%eri%thresh
+            pair_eri_cache%eri%thresh = loose
+         else
             call iterative%tbl%step_on(la, ST_ITERATIVE_ENGINE, tc)
-            call eri%build(b, thresh, decontract=policy)
+            call eri%build(b, loose, decontract=policy)
             call iterative%tbl%step_off(la, ST_ITERATIVE_ENGINE, tc)
          end if
          do while (iterative%nnew > 0 .and. .not. res%err%has_error())
@@ -414,12 +433,17 @@ contains
             end if
             call iterative%advance(la, res%err)
          end do
-         if (.not. res%engine_reused) call eri%release()
+         if (res%engine_reused) then
+            pair_eri_cache%eri%thresh = lent_thresh
+         else
+            call eri%release()
+         end if
       end if
       !$acc exit data delete(cmo)
       res%residual = iterative%residual
       res%iterations = iterative%iterations
       res%applications = iterative%applications
+      res%applications_minus = iterative%applications_minus
       res%restarts = iterative%restarts
    end subroutine iterative_iterate
 
@@ -518,7 +542,11 @@ contains
       type(imagfreq_iterative_options_t) :: plan
       integer(int64) :: limit
       limit = device_budget(opts)/2
-      plan%batch = merge(BATCH_FITTED, BATCH_EXACT, fitted)
+      plan%batch = BATCH_FITTED
+      if (.not. fitted) then
+         plan%batch = int(min(int(BATCH_EXACT, int64), LAUNCH_BYTES/(8_int64*int(dims%nocc + dims%nvir, int64)**2)))
+         plan%batch = max(plan%batch, BATCH_LEAST)
+      end if
       do while (plan%batch > 1 .and. imagfreq_iterative_bytes(dims, imagfreq_iterative_min_space(dims), plan%batch) > limit)
          plan%batch = plan%batch/2
       end do
@@ -555,14 +583,16 @@ contains
    end function frequency_count
 
    pure function trc_imagfreq_iterative_bytes(nocc, nvir, opts) result(bytes)
-      !! The least device bytes an iterative solve runs in: the smallest space, one vector per pass
-      !! (`imagfreq_iterative_bytes`). What `memory_limit` is compared with.
+      !! The least device bytes an iterative solve runs in, exact or fitted, whichever needs more: the smallest space,
+      !! one vector per pass (`imagfreq_iterative_bytes`). What `memory_limit` is compared with.
       integer, intent(in) :: nocc, nvir
       type(trc_imagfreq_options_t), intent(in) :: opts
       integer(int64) :: bytes
       type(imagfreq_iterative_size_t) :: dims
       dims = imagfreq_iterative_size_t(nocc, nvir, drive_count(opts), frequency_count(opts))
       bytes = imagfreq_iterative_bytes(dims, imagfreq_iterative_min_space(dims), 1)
+      dims%shared = .true.
+      bytes = max(bytes, imagfreq_iterative_bytes(dims, imagfreq_iterative_min_space(dims), 1))
    end function trc_imagfreq_iterative_bytes
 
    pure function trc_imagfreq_memory_bytes(nocc, nvir, ndrive) result(bytes)

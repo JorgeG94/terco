@@ -11,7 +11,8 @@ module check_imagfreq_suite
    !!  5. the host-algebra route equals the device one, and a caller's frequency list equals the default nodes;
    !!  6. with a fit: chunks of auxiliary functions, resident, rebuilt and mixed, equal the unblocked matrices;
    !!  7. the iterative solver against the dense one: at two tolerances, in a space so small that it restarts, over a
-   !!     fit whose blocks are rebuilt, at its memory limit; what it must report instead of an answer;
+   !!     fit whose blocks are rebuilt, at its memory limit, with the SCF's integral engine, which it must hand back
+   !!     as it came; what it must report instead of an answer;
    !!  8. the refusals, by the words that name them, and the memory limit at the exact byte, where the automatic
    !!     choice changes solver.
    !! Mode "unstable" instead runs singlet O2 with (pi*_x)^2 occupied: its real RHF solution lies above the complex
@@ -27,6 +28,7 @@ module check_imagfreq_suite
    use trc_constants, only: PI
    use trc_linalg, only: trc_linalg_t
    use trc_error, only: error_t
+   use trc_scf_context, only: trc_pair_eri_cache_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
    use trc_scf_df, only: df_jk_t
    use trc_tddft_df, only: tddft_df_set_blocks
@@ -81,6 +83,7 @@ contains
                   new_unittest("iterative against dense", test_iterative), &
                   new_unittest("iterative with restarts", test_restarts), &
                   new_unittest("iterative over fit chunks", test_iterative_chunks), &
+                  new_unittest("iterative with the SCF's engine", test_iterative_lent), &
                   new_unittest("iterative failures and memory", test_iterative_limits), &
                   new_unittest("refusals and memory limit", test_refusals) &
                   ]
@@ -349,8 +352,9 @@ contains
       call solve(opts, res)
       call compare_amplitudes(error, res, base, TOL_ITER, "iterative")
       if (allocated(error)) return
-      call check(error, res%residual <= opts%tolerance .and. res%applications <= size(base%h, 1)*size(base%h, 2), &
-                 "residual and applications")
+      call check(error, res%residual <= opts%tolerance .and. &
+                 max(res%applications, res%applications_minus) <= size(base%h, 1)*size(base%h, 2) .and. &
+                 min(res%applications, res%applications_minus) > 0, "residual and applications")
       if (allocated(error)) return
       d = 0.0_dp
       do f = 0, 12
@@ -398,6 +402,30 @@ contains
       call tddft_df_set_blocks(0, -1)
       call compare_amplitudes(error, res, base, TOL_ITER, "iterative, no resident blocks")
    end subroutine test_iterative_chunks
+
+   subroutine test_iterative_lent(error)
+      !! The engine an SCF kept: the iterative solver screens with a looser threshold of its own and must put the
+      !! SCF's back, or the next user of the engine would screen with the wrong one.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_imagfreq_options_t) :: opts
+      type(trc_imagfreq_result_t) :: res
+      type(trc_scf_result_t) :: own
+      type(trc_pair_eri_cache_t) :: cache
+      real(dp) :: before, after
+      if (sopts%df) return
+      call trc_scf_run(bas, nocc, nocc, sopts, own, la=la, pair_eri_cache=cache)
+      before = cache%eri%thresh
+      opts%origin = origin
+      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      call trc_imagfreq_solve(bas, la, scf, nocc, sopts, opts, res, pair_eri_cache=cache)
+      after = cache%eri%thresh
+      call cache%release()
+      call check(error, res%engine_reused, "the SCF's engine is used")
+      if (allocated(error)) return
+      call check(error, before == sopts%eri_thresh .and. after == before, "the engine's threshold is put back")
+      if (allocated(error)) return
+      call compare_amplitudes(error, res, base, TOL_ITER, "iterative, the SCF's engine")
+   end subroutine test_iterative_lent
 
    subroutine test_iterative_limits(error)
       !! What the iterative solver must not return as an answer, and the memory it starts at
