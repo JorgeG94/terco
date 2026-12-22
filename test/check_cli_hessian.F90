@@ -49,7 +49,9 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [new_unittest("--hessian's JSON vs pyscf, water", test_cli), &
                    new_unittest("--hessian with a double hybrid: thermochemistry from the double-hybrid total", &
-                                test_cli_dh)]
+                                test_cli_dh), &
+                   new_unittest("--hessian-method analytic vs pyscf, and its refusal of a functional", &
+                                test_cli_analytic)]
    end subroutine collect_cli_hessian
 
    subroutine test_cli(error)
@@ -235,6 +237,48 @@ contains
       call ref_read_real(uu, 'G_TOT', gtot_ref)
       call ref_close(uu)
    end subroutine read_water_ref
+
+   subroutine test_cli_analytic(error)
+      !! --hessian-method analytic at the CLI's default convergence, frequencies against pyscf's. No
+      !! finite-difference error here, so the tolerance is a hundredth of FREQ_TOL.
+      type(error_type), allocatable, intent(out) :: error
+      character(len=:), allocatable :: base, method, json_path
+      real(dp), allocatable :: freq_ref(:), freq(:)
+      type(json_file) :: json
+      logical :: found
+      integer :: rc, n_modes
+      real(dp) :: thermo(5)
+      json_path = probe_json//".analytic"
+      base = trim(cli_exe)//" vib_thermo_water.xyz -b basis_sets/sto-3g.json --hessian --hessian-method analytic "// &
+             "--symmetry-number 2 --silent --json "//json_path
+      call execute_command_line(base//" > "//json_path//".out 2>&1", exitstat=rc, wait=.true.)
+      if (rc /= 0) then
+         call test_failed(error, "the CLI run failed, exit code "//to_string(rc))
+         return
+      end if
+      call json%initialize()
+      call json%load(filename=json_path)
+      call json%get("hessian.method", method, found)
+      if (found) found = method == "analytic"
+      if (found) call json%get("frequencies.frequencies_cm1", freq, found)
+      call json%destroy()
+      if (.not. found) then
+         call test_failed(error, "the JSON has no analytic Hessian with frequencies")
+         return
+      end if
+      call read_water_ref(n_modes, freq_ref, thermo(1), thermo(2), thermo(3), thermo(4), thermo(5))
+      if (size(freq) /= n_modes) then
+         call test_failed(error, "the number of modes is not pyscf's")
+         return
+      end if
+      print "(a,es10.2)", "  analytic frequencies vs pyscf, worst, cm^-1 ", maxval(abs(freq - freq_ref))
+      if (.not. all(abs(freq - freq_ref) < 0.01_dp*FREQ_TOL)) then
+         call test_failed(error, "analytic frequencies vs pyscf, worst "//to_string(maxval(abs(freq - freq_ref)), "es10.2"))
+         return
+      end if
+      call execute_command_line(base//" -f pbe > "//json_path//".out 2>&1", exitstat=rc, wait=.true.)
+      if (rc == 0) call test_failed(error, "--hessian-method analytic accepted a functional")
+   end subroutine test_cli_analytic
 
 end module check_cli_hessian_suite
 

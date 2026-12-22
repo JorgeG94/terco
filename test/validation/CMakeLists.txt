@@ -2242,6 +2242,19 @@ endforeach()
 terco_add_check(scf_cphf_uhf scf_cphf_uhf.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(scf_cphf_uhf PRIVATE test-drive::test-drive)
 
+# The analytic RHF Hessian (src/scf/hessian), through its Fortran entry:
+# against pyscf (gen_hessian_rhf), batched against whole, screened against
+# tighter. check_capi_hessian_rhf drives it through the C ABI.
+terco_add_check(check_hessian_rhf check_hessian_rhf.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_rhf PRIVATE test-drive::test-drive)
+add_executable(check_capi_hessian_rhf ${TERCO_TEST_SOURCE_DIR}/check_capi_hessian_rhf.F90)
+target_compile_definitions(check_capi_hessian_rhf PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_hessian_rhf PRIVATE ${main_lib} terco_c_interfaces terco_pyscf_ref_io
+                                                      test-drive::test-drive)
+add_test(NAME terco/check_capi_hessian_rhf COMMAND check_capi_hessian_rhf)
+set_tests_properties(terco/check_capi_hessian_rhf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
 #
 # Coupled-perturbed KS (src/scf/response/trc_cpks.F90): the static dipole
 # polarizability, RKS on water and formamide for SVWN (LDA), PBE and

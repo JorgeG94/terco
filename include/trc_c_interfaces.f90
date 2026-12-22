@@ -32,13 +32,15 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_GUESS_SAP = 5
    integer(c_int), parameter :: TRC_GUESS_PROJECTED = 6
    integer(c_int), parameter :: TRC_GUESS_MINAO = 7
+   integer(c_int), parameter :: TRC_HESSIAN_FD = 0
+   integer(c_int), parameter :: TRC_HESSIAN_ANALYTIC = 1
    integer(c_int), parameter :: TRC_AO_NORM_SHELL = 0
    integer(c_int), parameter :: TRC_AO_NORM_UNIT = 1
    integer(c_int), parameter :: TRC_TIMING_NAME_MAX = 64
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter :: TRC_ABI_MINOR = 42
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1268,7 +1270,31 @@ module trc_c_interfaces
          real(c_double), intent(out) :: step
       end function trc_hessian_step
 
+      integer(c_int) function trc_set_hessian_method(handle, method) bind(c) result(res)
+         !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+         !! differences of the analytic gradient, for everything that has one; or
+         !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for closed-shell
+         !! Hartree-Fock with four-centre integrals on one rank. Invalidates the last Hessian.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: method
+      end function trc_set_hessian_method
+
+      integer(c_int) function trc_hessian_method(handle, method) bind(c) result(res)
+         !! The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: method
+      end function trc_hessian_method
+
       integer(c_int) function trc_run_hessian(handle) bind(c) result(res)
+         !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+         !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (closed-shell Hartree-Fock,
+         !! one rank; what it does not cover is TRC_ERR_UNSUPPORTED, never a silent fallback). The rest
+         !! of this comment is about the default, TRC_HESSIAN_FD.
+         !!
          !! Finite-difference Cartesian Hessian from the analytic gradient, central differences at
          !! trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
          !!
