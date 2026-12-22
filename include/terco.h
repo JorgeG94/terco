@@ -41,7 +41,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 41
+#define TRC_ABI_MINOR 42
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -930,6 +930,48 @@ int trc_run_polarizability(trc_handle_t handle);
  * computed, a.u., column-major (3, 3).
  */
 int trc_polarizability(trc_handle_t handle, double* alpha);
+
+/**
+ * Whether trc_run_field_derivatives will be refused for this context's current settings,
+ * answered before any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the reason in trc_message --
+ * an unrestricted reference, --df, PCM, an ECP, a meta-GGA, range-separated, VV10 or
+ * double-hybrid functional, functions above the dipole or gradient integrals' ceiling, several
+ * ranks. TRC_ERR_STATE before the molecule and basis are set. (ABI 1.42.)
+ */
+int trc_check_field_derivatives(trc_handle_t handle, int raman);
+
+/**
+ * The nuclear derivatives of the dipole moment and, with `raman` non-zero, of the static
+ * polarizability, analytic, at the converged closed-shell SCF: HF, LDA, GGA and global
+ * hybrids, Cartesian or spherical basis (trc_field_derivatives.F90 has the method). For a
+ * functional the grid moves with the nuclei. trc_dipole_derivatives and
+ * trc_polarizability_derivatives read them; trc_polarizability then has the polarizability
+ * too. Projected on the normal modes they are the IR intensities and Raman activities.
+ *
+ * The error is first order in the SCF density's: converge it tightly (trc_run_hessian leaves
+ * the reference at 1e-9, so call this after it). A later SCF or change of setting drops the
+ * result.
+ *
+ * TRC_ERR_STATE without a converged SCF; TRC_ERR_UNSUPPORTED for what
+ * trc_check_field_derivatives lists, a non-aufbau reference, functions dropped for linear
+ * dependence, or an RI-MP2, RI-CCSD or TDDFT result held; TRC_ERR_NOCONV when a response solve
+ * fails. (ABI 1.42.)
+ */
+int trc_run_field_derivatives(trc_handle_t handle, int raman);
+
+/**
+ * d mu_k / d x_j from trc_run_field_derivatives, atomic units (e): 9 natm doubles, the dipole
+ * component k running fastest, then x, y, z of atom 1, of atom 2, ... TRC_ERR_STATE without a
+ * result. (ABI 1.42.)
+ */
+int trc_dipole_derivatives(trc_handle_t handle, double* dmu);
+
+/**
+ * d alpha / d x_j from trc_run_field_derivatives with `raman` set, bohr^2: 18 natm doubles, the
+ * components xx, yy, zz, xy, xz, yz running fastest, then x, y, z of atom 1, of atom 2, ...
+ * TRC_ERR_STATE without a Raman result. (ABI 1.42.)
+ */
+int trc_polarizability_derivatives(trc_handle_t handle, double* dalpha);
 
 /**
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
