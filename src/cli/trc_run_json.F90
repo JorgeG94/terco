@@ -98,6 +98,7 @@ contains
          call json%add(root, "spin multiplicity", r%spin_multiplicity)
       end if
       if (r%polar_ran) call add_polarizability(json, root, r)
+      if (r%makefp_ran) call run_makefp_json(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)

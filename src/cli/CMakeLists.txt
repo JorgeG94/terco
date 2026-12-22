@@ -42,6 +42,7 @@ add_executable(
   trc_run_json.F90
   trc_run_cc.F90
   trc_run_excited.F90
+  trc_run_fragment.F90
   trc_run_input.F90
   ${_dlfind_bridge_src})
 set_target_properties(
@@ -154,6 +155,9 @@ if(TERCO_ENABLE_TESTING AND TARGET check_cli_opt)
 endif()
 if(TERCO_ENABLE_TESTING AND TARGET check_cli_opt_logging)
   add_dependencies(check_cli_opt_logging terco_cli)
+endif()
+if(TERCO_ENABLE_TESTING AND TARGET check_cli_makefp)
+  add_dependencies(check_cli_makefp terco_cli)
 endif()
 if(TERCO_ENABLE_TESTING AND TARGET check_opt_vs_mqc)
   add_dependencies(check_opt_vs_mqc terco_cli)
