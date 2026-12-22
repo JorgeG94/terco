@@ -18,7 +18,7 @@ module trc_df_hess_integrals
    !! so one evaluation serves every atom. A second-derivative job writes half of a symmetric
    !! result: the caller adds the transpose.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_df_hess_kernels, only: df_hess_d1_dispatch, df_hess_d2_dispatch, DFH_LMAX, DFH_LMAX_AUX
    use trc_hess_integrals, only: hess_integrals_pair_classes, hess_integrals_pair_class
@@ -186,10 +186,10 @@ contains
 
    subroutine clear_tensor(m, n, a)
       integer, intent(in) :: m, n
-      real(dp), intent(inout) :: a(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         a(i, j) = 0.0_dp
+      real(dp), intent(inout) :: a(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         a(i) = 0.0_dp
       end do
    end subroutine clear_tensor
 

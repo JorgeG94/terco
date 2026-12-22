@@ -5344,6 +5344,9 @@ contains
          why = "integer aufbau occupations only"
       else if (cx%rimp2_ok .and. (len_trim(cx%opts%functional) > 0 .or. cx%res%nspin /= 1)) then
          why = "RI-MP2 over a restricted Hartree-Fock reference only (run the SCF again to drop the RI-MP2 result)"
+      else if (cx%rimp2_ok .and. cx%res%n_lindep > 0) then
+         why = "RI-MP2 needs every basis function, and canonical orthogonalisation dropped "// &
+               to_string(cx%res%n_lindep)//" (trc_set_lindep)"
       else if (ccsd_energy_held(cx)) then
          why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
       else if (cx%tddft_ok) then
@@ -5487,7 +5490,8 @@ contains
       end if
       if (err%has_error()) then
          cx%message = "trc_run_hessian: "//err%get_message()
-         status = merge(TRC_ERR_BADARG, TRC_ERR_NOCONV, err%get_code() == ERROR_VALIDATION)
+         ! Not covered, or no room on the device; otherwise a CPHF that did not converge.
+         status = merge(TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV, err%get_code() == ERROR_VALIDATION)
          return
       end if
       call move_alloc(hres%hess, cx%hess)
@@ -5499,10 +5503,14 @@ contains
    function trc_run_hessian(handle) result(status) bind(c, name="trc_run_hessian")
       !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
       !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
-      !! not cover is TRC_ERR_UNSUPPORTED, never a silent fallback). A functional's
+      !! not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+      !! for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
       !! integration grid is held fixed, as in most programs: the frequencies differ from the
-      !! finite difference's, whose grid moves, by what the grid leaves unconverged. The rest
-      !! of this comment is about the default, TRC_HESSIAN_FD.
+      !! finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+      !! that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+      !! from its own density: that replaces the energy, orbitals and density and drops the stored
+      !! gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+      !! The rest of this comment is about the default, TRC_HESSIAN_FD.
       !!
       !! Finite-difference Cartesian Hessian from the analytic gradient, central differences at
       !! trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:

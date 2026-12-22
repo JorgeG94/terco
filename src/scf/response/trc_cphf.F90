@@ -1047,41 +1047,43 @@ contains
       !! legal `do concurrent` body on its own -- see trc_scf_fock.F90's own
       !! header for why that split matters on the GPU build.
       !! ----------------------------------------------------------------------
+      !! One flat index, here and in the helpers below: a stacked vector comes in with n = 1, and
+      !! nvfortran 26.5 has skipped the last outer slice of a two-index loop with a small n.
       integer, intent(in) :: m, n
-      real(dp), intent(inout) :: a(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         a(i, j) = 0.0_dp
+      real(dp), intent(inout) :: a(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         a(i) = 0.0_dp
       end do
    end subroutine cphf_zero_matrix
 
    subroutine cphf_copy_matrix(m, n, a, c)
       integer, intent(in) :: m, n
-      real(dp), intent(in) :: a(m, n)
-      real(dp), intent(inout) :: c(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         c(i, j) = a(i, j)
+      real(dp), intent(in) :: a(int(m, int64)*n)
+      real(dp), intent(inout) :: c(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         c(i) = a(i)
       end do
    end subroutine cphf_copy_matrix
 
    subroutine cphf_neg_matrix(m, n, a, c)
       integer, intent(in) :: m, n
-      real(dp), intent(in) :: a(m, n)
-      real(dp), intent(inout) :: c(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         c(i, j) = -a(i, j)
+      real(dp), intent(in) :: a(int(m, int64)*n)
+      real(dp), intent(inout) :: c(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         c(i) = -a(i)
       end do
    end subroutine cphf_neg_matrix
 
    subroutine cphf_add_matrix(m, n, a, bb, c)
       integer, intent(in) :: m, n
-      real(dp), intent(in) :: a(m, n), bb(m, n)
-      real(dp), intent(inout) :: c(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         c(i, j) = a(i, j) + bb(i, j)
+      real(dp), intent(in) :: a(int(m, int64)*n), bb(int(m, int64)*n)
+      real(dp), intent(inout) :: c(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         c(i) = a(i) + bb(i)
       end do
    end subroutine cphf_add_matrix
 
@@ -1089,22 +1091,22 @@ contains
       !! y := y + alpha*x
       integer, intent(in) :: m, n
       real(dp), intent(in) :: alpha
-      real(dp), intent(in) :: x(m, n)
-      real(dp), intent(inout) :: y(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         y(i, j) = y(i, j) + alpha*x(i, j)
+      real(dp), intent(in) :: x(int(m, int64)*n)
+      real(dp), intent(inout) :: y(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         y(i) = y(i) + alpha*x(i)
       end do
    end subroutine cphf_axpy_matrix
 
    subroutine cphf_precond_matrix(m, n, diagv, r, z)
       !! z := r / diagv, the diagonal (e_a-e_i) preconditioner.
       integer, intent(in) :: m, n
-      real(dp), intent(in) :: diagv(m, n), r(m, n)
-      real(dp), intent(inout) :: z(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         z(i, j) = r(i, j)/diagv(i, j)
+      real(dp), intent(in) :: diagv(int(m, int64)*n), r(int(m, int64)*n)
+      real(dp), intent(inout) :: z(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         z(i) = r(i)/diagv(i)
       end do
    end subroutine cphf_precond_matrix
 
@@ -1112,22 +1114,22 @@ contains
       !! p := z + beta*p
       integer, intent(in) :: m, n
       real(dp), intent(in) :: beta
-      real(dp), intent(in) :: z(m, n)
-      real(dp), intent(inout) :: p(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         p(i, j) = z(i, j) + beta*p(i, j)
+      real(dp), intent(in) :: z(int(m, int64)*n)
+      real(dp), intent(inout) :: p(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         p(i) = z(i) + beta*p(i)
       end do
    end subroutine cphf_combine_p
 
    subroutine cphf_add_diag(m, n, diagv, pin, apout)
       !! apout := apout + diagv * pin (elementwise)
       integer, intent(in) :: m, n
-      real(dp), intent(in) :: diagv(m, n), pin(m, n)
-      real(dp), intent(inout) :: apout(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         apout(i, j) = apout(i, j) + diagv(i, j)*pin(i, j)
+      real(dp), intent(in) :: diagv(int(m, int64)*n), pin(int(m, int64)*n)
+      real(dp), intent(inout) :: apout(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         apout(i) = apout(i) + diagv(i)*pin(i)
       end do
    end subroutine cphf_add_diag
 

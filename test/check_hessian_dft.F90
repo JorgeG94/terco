@@ -64,10 +64,12 @@ contains
                   new_unittest("UKS: LDA", uks_lda), &
                   new_unittest("UKS: GGA, spherical basis", uks_gga), &
                   new_unittest("UKS: meta-GGA", uks_mgga), &
+                  new_unittest("UKS: hybrid meta-GGA", uks_hybrid_mgga), &
                   new_unittest("UKS: range-separated GGA", uks_rsh), &
                   new_unittest("UKS: range-separated GGA with VV10", uks_vv10), &
                   new_unittest("UKS: no beta electron", uks_no_beta), &
                   new_unittest("small chunks and one atom at a time", test_chunks), &
+                  new_unittest("VV10 over more atoms than one group holds", test_vv10_groups), &
                   new_unittest("a double hybrid is refused", test_refusal) &
                   ]
    end subroutine collect_hessian_dft
@@ -121,6 +123,11 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call against_pyscf(error, "cation", "tpss")
    end subroutine uks_mgga
+
+   subroutine uks_hybrid_mgga(error)
+      type(error_type), allocatable, intent(out) :: error
+      call against_pyscf(error, "cation", "m062x")
+   end subroutine uks_hybrid_mgga
 
    subroutine uks_rsh(error)
       type(error_type), allocatable, intent(out) :: error
@@ -192,6 +199,28 @@ contains
       call finish(r)
    end subroutine test_chunks
 
+   subroutine test_vv10_groups(error)
+      !! VV10's derivatives go VV10_COLUMNS/3 = 4 atoms at a time: six atoms in one batch take a
+      !! second group, one atom a batch never does.
+      type(error_type), allocatable, intent(out) :: error
+      type(run_t) :: r
+      type(trc_hess_result_t) :: whole, single
+      type(trc_hess_options_t) :: o
+      character(len=:), allocatable :: msg
+      call converge("waters", "wb97x-v", r)
+      o%conv_residual = 1.0e-8_dp
+      call hessian(r, o, whole, msg)
+      call check(error, len(msg) == 0, msg)
+      if (allocated(error)) return
+      o%atom_batch = 1
+      call hessian(r, o, single, msg)
+      call check(error, len(msg) == 0, msg)
+      if (allocated(error)) return
+      call check(error, all(abs(whole%hess - single%hess) < 1.0e-10_dp), "one atom a batch differs by "// &
+                 to_string(maxval(abs(whole%hess - single%hess)), "es10.2"))
+      call finish(r)
+   end subroutine test_vv10_groups
+
    subroutine test_refusal(error)
       type(error_type), allocatable, intent(out) :: error
       type(run_t) :: r
@@ -225,6 +254,12 @@ contains
       select case (system)
       case ("water")
          continue
+      case ("waters")
+         z = [z, z]
+         xyz = reshape([xyz, xyz], [3, 6])
+         xyz(1, 4:6) = xyz(1, 4:6) + 3.0_dp*ANG
+         r%na = 10
+         r%nb = 10
       case ("cation")
          r%nb = 4
       case ("triplet")

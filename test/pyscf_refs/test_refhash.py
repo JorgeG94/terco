@@ -96,7 +96,7 @@ class RestaleTests(unittest.TestCase):
                           "hessian_dft_water_r2scan", "hessian_dft_water_m062x", "hessian_dft_water_wb97x-v",
                           "hessian_dft_water_wb97m-v", "hessian_dft_cation_svwn", "hessian_dft_cation_tpss",
                           "hessian_dft_cation_wb97x", "hessian_dft_triplet_pbe", "hessian_dft_h2p_tpss",
-                          "hessian_dft_h3_wb97x-v",
+                          "hessian_dft_h3_wb97x-v", "hessian_dft_cation_m062x",
                           "hessian_df_6-31gs_hf", "hessian_df_cc-pvdz_hf", "hessian_df_6-31gs_pbe",
                           "hessian_df_cc-pvdz_pbe", "hessian_df_cc-pvdz_b3lyp", "hessian_df_6-31gs_r2scan",
                           "hessian_df_cc-pvdz_m062x"})

@@ -20,7 +20,7 @@ module trc_xc_hess
    !! product per batch of points and atom with a function there. A chunk of batches is limited
    !! to TILE_DOUBLES (environment TRC_XC_HESS_TILE, for the tests).
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use trc_basis_types, only: trc_basis_t
    use trc_cphf, only: trc_cphf_kernel_t
    use trc_linalg, only: trc_linalg_t
@@ -789,11 +789,13 @@ contains
    end subroutine nonlocal_displaced
 
    subroutine clear(m, n, a)
+      !! One flat index: n is a few columns, and nvfortran 26.5 has skipped the last outer slice
+      !! of a two-index loop with a small outer extent.
       integer, intent(in) :: m, n
-      real(dp), intent(inout) :: a(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         a(i, j) = 0.0_dp
+      real(dp), intent(inout) :: a(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         a(i) = 0.0_dp
       end do
    end subroutine clear
 

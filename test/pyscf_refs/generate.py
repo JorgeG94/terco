@@ -9482,6 +9482,7 @@ CASES = {
     "hessian_dft_cation_svwn": lambda: gen_hessian_dft("cation_svwn"),
     "hessian_dft_triplet_pbe": lambda: gen_hessian_dft("triplet_pbe"),
     "hessian_dft_cation_tpss": lambda: gen_hessian_dft("cation_tpss"),
+    "hessian_dft_cation_m062x": lambda: gen_hessian_dft("cation_m062x"),
     "hessian_dft_cation_wb97x": lambda: gen_hessian_dft("cation_wb97x"),
     "hessian_dft_h3_wb97x-v": lambda: gen_hessian_dft("h3_wb97x-v"),
     "hessian_dft_h2p_tpss": lambda: gen_hessian_dft("h2p_tpss"),
