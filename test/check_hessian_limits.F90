@@ -4,6 +4,7 @@ module check_hessian_limits_suite
    !! same molecule: batches planned from a small device memory (`device_memory_set_cap`; the host
    !! reports none, so nothing else in CI runs the planner), the refusal below the reserve, and the
    !! CPHF's density screen of two spins at a threshold where its trial densities are rescaled.
+   !! The CPHF in one space against one by one, and with inner integrals too loose to converge on.
    !! Over a density fit: blocks shrunk until an atom fits beside them.
    !! RI-MP2: waters far apart, where the pair list drops shell pairs, and what it refuses.
    !!
@@ -36,6 +37,9 @@ contains
                   new_unittest("RHF: batches planned from a small device memory", test_rhf_planned), &
                   new_unittest("RHF: a device without room is refused", test_rhf_refused), &
                   new_unittest("UHF: the density screen at a loose threshold", test_uhf_screen), &
+                  new_unittest("RHF: the CPHF in one space or one by one", test_shared_space), &
+                  new_unittest("UHF: the CPHF in one space or one by one", test_shared_space_uhf), &
+                  new_unittest("RHF: rough inner integrals do not reach the Hessian", test_inner_threshold), &
                   new_unittest("RHF over a density fit: blocks shrunk to fit", test_fitted_planned), &
                   new_unittest("RI-MP2: waters far apart, screened vs tighter", test_rimp2_separated), &
                   new_unittest("RI-MP2: no room, or orbitals missing, is refused", test_rimp2_refused) &
@@ -125,6 +129,93 @@ contains
       call same(error, screened, plain, 1.0e-7_dp)
       call b%release()
    end subroutine test_uhf_screen
+
+   subroutine test_shared_space(error)
+      !! Two waters at the default thresholds.
+      type(error_type), allocatable, intent(out) :: error
+      call one_space_or_many(error, 2, 0)
+   end subroutine test_shared_space
+
+   subroutine test_shared_space_uhf(error)
+      !! The water cation at the default thresholds: a column stacks two spins of different size.
+      type(error_type), allocatable, intent(out) :: error
+      call one_space_or_many(error, 1, 1)
+   end subroutine test_shared_space_uhf
+
+   subroutine one_space_or_many(error, nwater, charge)
+      type(error_type), allocatable, intent(out) :: error
+      integer, intent(in) :: nwater, charge
+      type(trc_basis_t) :: b
+      type(trc_scf_result_t) :: scf
+      type(trc_hess_result_t) :: one, many
+      type(trc_hess_options_t) :: o
+      type(error_t) :: err
+      call waters(nwater, 3.0_dp, "6-31gs", b)
+      call converge(b, scf, charge)
+      call default_hessian(b, scf, charge, o, one, err)
+      if (.not. err%has_error()) then
+         o%shared_space = .false.
+         call default_hessian(b, scf, charge, o, many, err)
+      end if
+      call b%release()
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call check(error, one%max_iterations < many%max_iterations, "one space takes no fewer iterations: "// &
+                 to_string(one%max_iterations)//", one by one "//to_string(many%max_iterations))
+      if (allocated(error)) return
+      call same(error, one, many, 1.0e-8_dp)
+   end subroutine one_space_or_many
+
+   subroutine test_inner_threshold(error)
+      !! CPHF iterations that start with integrals cut at 1e-6, whose error alone keeps the residual near 1e-2 and
+      !! the Hessian 1e-5 or more off: the engine's own have to finish the solve and form what is assembled. And cut at
+      !! 1e-4, where they cannot start at all.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: b
+      type(trc_scf_result_t) :: scf
+      type(trc_hess_result_t) :: tight, rough
+      type(trc_hess_options_t) :: o
+      type(error_t) :: err
+      real(dp), parameter :: INNER(2) = [1.0e-6_dp, 1.0e-4_dp]
+      integer :: i
+      call waters(2, 3.0_dp, "6-31gs", b)
+      call converge(b, scf)
+      o%inner_threshold = 0.0_dp
+      call default_hessian(b, scf, 0, o, tight, err)
+      do i = 1, size(INNER)
+         if (err%has_error()) exit
+         o%inner_threshold = INNER(i)
+         call default_hessian(b, scf, 0, o, rough, err)
+         if (err%has_error()) exit
+         call check(error, rough%first_threshold, INNER(i), "the inner threshold was not used")
+         if (.not. allocated(error)) call same(error, tight, rough, 1.0e-8_dp)
+         if (allocated(error)) exit
+      end do
+      call b%release()
+      if (allocated(error)) return
+      call check(error,.not. err%has_error(), err%get_message())
+   end subroutine test_inner_threshold
+
+   subroutine default_hessian(b, scf, charge, o, res, err)
+      !! At the default thresholds.
+      type(trc_basis_t), intent(inout) :: b
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: charge
+      type(trc_hess_options_t), intent(in) :: o
+      type(trc_hess_result_t), intent(out) :: res
+      type(error_t), intent(out) :: err
+      type(trc_linalg_t) :: la
+      integer :: n, nelec
+      n = size(scf%eps, 1) - scf%n_lindep
+      nelec = nint(sum(b%at_z)) - charge
+      call la%init(b%nao)
+      if (charge == 0) then
+         call trc_scf_hessian_rhf(b, la, nelec/2, scf%cmo(:, 1:n, 1), scf%eps(1:n, 1), o, res, err)
+      else
+         call trc_scf_hessian_uhf(b, la, [(nelec + 1)/2, nelec/2], scf%cmo(:, 1:n, :), scf%eps(1:n, :), o, res, err)
+      end if
+      call la%release()
+   end subroutine default_hessian
 
    subroutine test_fitted_planned(error)
       type(error_type), allocatable, intent(out) :: error

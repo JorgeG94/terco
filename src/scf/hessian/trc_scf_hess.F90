@@ -23,6 +23,14 @@ module trc_scf_hess
    !!   R + R^T,  R^xy = 2 U^x.(B - r)^y - 2 S^x_oo.Q^y,
    !!   Q^y_ij = F^y_ij + G[D^y]_ij/2 - (e_i + e_j) S^y_ij/2.
    !!
+   !! The iterations can use looser integrals than the result. With G~ the looser G, A~ U^x = -B~^x
+   !! is solved, and then one pass at the SCF's threshold gives G[P^x], P^x = D^x + D_U the whole first-order
+   !! density, and from it the true residual r^x = -b^x - G[P^x]_ai - (e_a - e_i) U^x_ai, b^x = F^x_ai - S^x_ai e_i. If
+   !! that is too large it is solved for again. G is symmetric, 4 U^y.G[D^x] = -2 S^x_oo.G[D_U^y]_oo, so
+   !! the pass that checks U also serves the assembly, and G[D^x] alone is never needed at full precision:
+   !!
+   !!   R^xy = 2 U^x.(b - r)^y - 2 S^x_oo.Q^y,   Q^y_ij = F^y_ij + G[P^y]_ij/2 - (e_i + e_j) S^y_ij/2.
+   !!
    !! Unrestricted, every matrix above has a spin, G_s[X] = J[X_a + X_b] - K[X_s], D^x_s =
    !! -C_o S^x_oo C_o^T, and the response is the sum over the spins with 1 for each 2 of R. A column
    !! stacks the two spins, so the products are the same. The two-electron skeleton and F^x_s
@@ -53,6 +61,7 @@ module trc_scf_hess
    use trc_cphf_fit, only: trc_cphf_fit_t
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_cphf_solve_channels, &
                        trc_cphf_orbitals_t, trc_cphf_problem_t
+   use trc_cphf_shared, only: trc_cphf_space_t, SCREEN_ERROR
    use trc_decontract, only: trc_decontract_options_t, decon_t
    use trc_df_hess, only: trc_df_hess_t, trc_df_hess_refusal
    use trc_device_memory, only: device_memory_free_bytes
@@ -90,6 +99,15 @@ module trc_scf_hess
       integer :: cphf_batch = 0
       !! Densities per pass over the integrals, in the CPHF matvecs and in G[D^x]. 0: up to
       !! CPHF_BATCH_MAX, fewer if the device memory asks for it.
+      logical :: shared_space = .true.
+      !! Solve the CPHF equations of a batch in one space (trc_cphf_shared), where the device memory holds
+      !! one. Otherwise one by one.
+      real(dp) :: inner_threshold = 1.0e-8_dp
+      !! With the shared space and the density screen: the integral threshold the CPHF iterations start with,
+      !! where that is looser than eri_thresh. They finish at eri_thresh, and so is the residual the
+      !! solution is accepted by (module header). 0: iterate at eri_thresh throughout. One GH200, HF, the whole
+      !! Hessian at 0, 1e-8 and 1e-7: 53, 48 and 51 s (decaglycine/6-31G*), 297, 230 and 246 s (a 123-atom silica
+      !! slice/6-31G). One equation at a time takes 76 and 379 s.
       logical :: density_screen = .true.
       !! Screen the integrals of the CPHF matvecs and of G[D^x] by the densities.
       !! TRC_HESS_DENSITY_SCREEN=0 or 1 overrides it.
@@ -131,6 +149,9 @@ module trc_scf_hess
       !! The atoms per batch used.
       integer :: max_iterations = 0
       !! The slowest perturbation's CPHF iterations.
+      real(dp) :: first_threshold = 0.0_dp
+      !! The integral threshold the CPHF iterations started with: looser than eri_thresh where
+      !! trc_hess_options_t%inner_threshold was used.
       integer(int64) :: nkept_d2 = 0, nkept_fx = 0
       !! Quartets evaluated for the second derivatives and, over all batches, for F^x.
    end type trc_hess_result_t
@@ -138,6 +159,10 @@ module trc_scf_hess
    integer, parameter :: CPHF_BATCH_MAX = 12
    !! About 4.5 nao^2 doubles each, 6.5 unrestricted (trc_cphf). Eight is its own default; a Hessian has 3 natm
    !! right-hand sides to share a pass, and the gain per column flattens.
+
+   integer, parameter :: SPACE_ROUNDS = 8, SPACE_MIN = 100
+   !! The shared CPHF space holds this many vectors for each equation, and at least so many. Seven rounds
+   !! took 5.7 (trc_cphf_shared's slice).
 
    real(dp), parameter :: SCF_HESS_MEMORY_SHARE = 0.8_dp
    !! Of the free device memory, what the batches may plan with.
@@ -203,6 +228,20 @@ module trc_scf_hess
       type(column_store_t) :: cols
       type(step_table_t) :: steps
    end type hess_job_t
+
+   type :: batch_t
+      !! The perturbations solved for together. Device-resident, mapped one by one.
+      integer :: ncol = 0
+      real(dp) :: inner = 0.0_dp
+      !! The integral threshold the solve starts at, the engine's own or looser.
+      type(trc_cphf_space_t) :: space
+      real(dp), allocatable :: fmo(:, :, :)
+      !! (nmo, occupied, columns), alpha's occupied orbitals and then beta's: F^x, and then `fold_overlap`'s matrix.
+      real(dp), allocatable :: gmo(:, :, :)
+      !! G of the first-order density, over the same.
+      real(dp), allocatable :: u(:, :), r(:, :), s_oo(:, :), q(:, :)
+      !! The stacked columns (column_store_t).
+   end type batch_t
 
 contains
 
@@ -701,67 +740,183 @@ contains
       real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
       type(error_t), intent(inout) :: error
 
-      type(trc_cphf_options_t) :: copts
-      type(trc_cphf_result_t) :: cres
+      type(batch_t) :: w
       type(timer_type) :: tc
-      real(dp), allocatable :: fmo(:, :, :)
       real(dp), allocatable :: smo(:, :, :)
-      real(dp), allocatable :: gxmo(:, :, :)
-      !! (nmo, occupied, columns), alpha's occupied orbitals and then beta's.
-      real(dp), allocatable :: bv(:, :), u(:, :), s_oo(:, :), q(:, :)
-      !! The stacked columns (column_store_t).
-      character(len=:), allocatable :: hint
-      integer :: ncol, k0, s
+      real(dp) :: thresh
+      integer :: ncol, k0
+      logical :: shared
 
       ncol = 3*(a1 - a0 + 1)
       k0 = 3*(a0 - 1)
-      allocate (fmo(job%nmo, job%nocc, ncol), smo(job%nmo, job%nocc, ncol), source=0.0_dp)
-      !$acc enter data copyin(fmo, smo)
-      call derivative_matrices(job, b, eri, lp, [a0, a1], half, fmo, smo)
+      w%ncol = ncol
+      allocate (w%fmo(job%nmo, job%nocc, ncol), smo(job%nmo, job%nocc, ncol), source=0.0_dp)
+      !$acc enter data copyin(w%fmo, smo)
+      call derivative_matrices(job, b, eri, lp, [a0, a1], half, w%fmo, smo)
 
       call job%steps%step_on(lp, STEP_G, tc)
-      allocate (gxmo(job%nmo, job%nocc, ncol))
-      !$acc enter data create(gxmo)
+      allocate (w%s_oo(job%noo, ncol), w%q(job%noo, ncol))
+      !$acc enter data create(w%s_oo, w%q)
+      call fold_overlap(job, ncol, smo, w%fmo, w%s_oo)
+      !$acc exit data delete(smo)
+      deallocate (smo)
+      allocate (w%gmo(job%nmo, job%nocc, ncol), w%u(job%nov, ncol), w%r(job%nov, ncol))
+      !$acc enter data create(w%gmo, w%u, w%r)
+      call clear(size(w%gmo, kind=int64), w%gmo)
+      call clear(size(w%u, kind=int64), w%u)
       call job%cp%init(eri, b%nao, min(job%nfock, ncol))
-      call response_potential(job, b, eri, lp, smo, gxmo)
-      allocate (bv(job%nov, ncol), s_oo(job%noo, ncol), q(job%noo, ncol))
-      !$acc enter data create(bv, s_oo, q)
-      do s = 1, job%nspin
-         call right_hand_sides(job%nmo, job%nocc, ncol, job%nov, job%noo, job%ch(s)%nocc, job%ch(s)%o0, job%ch(s)%ov0, &
-                               job%ch(s)%oo0, job%cp%orb(s)%eps, fmo, smo, gxmo, bv, s_oo, q)
-      end do
-      !$acc update self(s_oo, q)
-      job%cols%s(:, k0 + 1:k0 + ncol) = s_oo
-      job%cols%q(:, k0 + 1:k0 + ncol) = q
-      !$acc exit data delete(fmo, smo, gxmo, s_oo, q)
-      deallocate (fmo, smo, gxmo, s_oo, q)
+      shared = .false.
+      if (job%opts%shared_space .and. job%nov > 0) then
+         call w%space%init(job%cp, ncol, space_capacity(job, ncol))
+         shared = w%space%capacity > 0
+      end if
+      thresh = eri%thresh
+      w%inner = thresh
+      if (shared .and. job%cp%density_screen .and. .not. job%fitted) then
+         w%inner = max(thresh, job%opts%inner_threshold)
+      end if
+      job%res%first_threshold = w%inner
+      eri%thresh = w%inner
+      call response_potential(job, b, eri, lp, ncol, w%gmo, s_oo=w%s_oo)
+      eri%thresh = thresh
       call job%steps%step_off(lp, STEP_G, tc)
 
       if (job%nov > 0) then
          call job%steps%step_on(lp, STEP_CPHF, tc)
-         allocate (u(job%nov, ncol))
-         !$acc enter data create(u)
-         copts%conv_residual = job%opts%conv_residual
-         copts%max_iteration = job%opts%max_iteration
-         copts%keep_residual = .true.
-         call trc_cphf_solve_channels(b, eri, lp, job%cp, bv, u, copts, cres)
-         job%res%max_iterations = max(job%res%max_iterations, maxval(cres%iterations))
-         if (.not. cres%converged) then
-            ! NO2/6-31G from the default guess is the common case: a UHF saddle point 2 mEh above the minimum.
-            hint = ""
-            if (index(cres%message, "breakdown") > 0) hint = "; an SCF solution that is not a minimum "// &
-                                                             "(an internal instability) does this, so try another guess"
-            call error%set(ERROR_GENERIC, "the analytic Hessian: "//trim(cres%message)//hint)
+         call residual(job, ncol, w%fmo, w%gmo, w%u, w%r)
+         if (shared) then
+            call solve_shared(job, b, eri, lp, w, error)
+         else
+            call solve_one_by_one(job, b, eri, lp, ncol, w%u, w%r, error)
          end if
-         !$acc update self(u, bv)
-         job%cols%u(:, k0 + 1:k0 + ncol) = u
-         job%cols%v(:, k0 + 1:k0 + ncol) = bv - reshape(cres%residual, [job%nov, ncol])
-         !$acc exit data delete(u)
+         call w%space%release()
+         ! r := B - r, B without G where gmo has the solution's own potential in it.
+         call accepted_side(job, ncol, merge(0.0_dp, 1.0_dp, w%inner > thresh), w%fmo, w%gmo, w%r)
+         !$acc update self(w%u, w%r)
+         job%cols%u(:, k0 + 1:k0 + ncol) = w%u
+         job%cols%v(:, k0 + 1:k0 + ncol) = w%r
          call job%steps%step_off(lp, STEP_CPHF, tc)
       end if
+      call occupied_side(job, ncol, w%fmo, w%gmo, w%q)
+      !$acc update self(w%s_oo, w%q)
+      job%cols%s(:, k0 + 1:k0 + ncol) = w%s_oo
+      job%cols%q(:, k0 + 1:k0 + ncol) = w%q
       call job%cp%release()
-      !$acc exit data delete(bv)
+      !$acc exit data delete(w%fmo, w%gmo, w%u, w%r, w%s_oo, w%q)
    end subroutine perturb_batch
+
+   integer function space_capacity(job, ncol) result(capacity)
+      !! The trial vectors the CPHF space of `ncol` equations may hold, 0 if the device has too little
+      !! memory left for it to pay.
+      type(hess_job_t), intent(in) :: job
+      integer, intent(in) :: ncol
+      real(dp) :: free, column
+      column = 8.0_dp*real(job%nov, dp)
+      capacity = min(job%nov, max(SPACE_ROUNDS*ncol, SPACE_MIN))
+      free = real(device_memory_free_bytes(), dp)
+      if (free >= 0.0_dp) then
+         ! Beside a vector and its product, the round's own two arrays.
+         free = SCF_HESS_MEMORY_SHARE*free - SCF_HESS_MEMORY_RESERVE - 2.0_dp*column*ncol
+         capacity = int(min(real(capacity, dp), max(0.0_dp, free/(2.0_dp*column))))
+      end if
+      if (capacity < min(job%nov, 3*ncol)) capacity = 0
+   end function space_capacity
+
+   subroutine solve_one_by_one(job, b, eri, lp, ncol, u, r, error)
+      !! A u = r by conjugate gradients, one space for each equation. Leaves the residuals in r.
+      type(hess_job_t), intent(inout) :: job
+      type(trc_basis_t), intent(in) :: b
+      type(trc_eri_t), intent(inout) :: eri
+      type(trc_linalg_t), intent(inout) :: lp
+      integer, intent(in) :: ncol
+      real(dp), intent(inout) :: u(job%nov, ncol), r(job%nov, ncol)
+      type(error_t), intent(inout) :: error
+      type(trc_cphf_options_t) :: copts
+      type(trc_cphf_result_t) :: cres
+      copts%conv_residual = job%opts%conv_residual
+      copts%max_iteration = job%opts%max_iteration
+      copts%keep_residual = .true.
+      call negate(size(r, kind=int64), r)
+      call trc_cphf_solve_channels(b, eri, lp, job%cp, r, u, copts, cres)
+      job%res%max_iterations = max(job%res%max_iterations, maxval(cres%iterations))
+      call response_error(cres, error)
+      r = reshape(cres%residual, shape(r))
+      !$acc update device(r)
+   end subroutine solve_one_by_one
+
+   subroutine solve_shared(job, b, eri, lp, w, error)
+      !! A u = r for the batch in one space. Leaves the residuals in r. An integral threshold `inner` looser
+      !! than the engine's own serves the first iterations, down to what its error lets the residual reach.
+      !! gmo then becomes G[D^x + D_U] at the engine's own, and what residual that shows is solved for in turn,
+      !! with those integrals: the vectors are small by then, and the density screen drops most of the work.
+      type(hess_job_t), intent(inout) :: job
+      type(trc_basis_t), intent(in) :: b
+      type(trc_eri_t), intent(inout) :: eri
+      type(trc_linalg_t), intent(inout) :: lp
+      type(batch_t), intent(inout) :: w
+      type(error_t), intent(inout) :: error
+      type(trc_cphf_result_t) :: cres
+      real(dp), allocatable :: du(:, :)
+      real(dp) :: thresh, now, worst
+      integer :: k, iterations
+      logical :: first
+      w%space%opts%conv_residual = job%opts%conv_residual
+      w%space%opts%max_iteration = job%opts%max_iteration
+      thresh = eri%thresh
+      now = w%inner
+      if (w%inner > thresh) w%space%opts%conv_residual = max(SCREEN_ERROR*w%inner, job%opts%conv_residual)
+      iterations = 0
+      first = .true.
+      allocate (du(job%nov, w%ncol))
+      !$acc enter data create(du)
+      do
+         call clear(size(du, kind=int64), du)
+         eri%thresh = now
+         w%space%checked = now > thresh
+         call w%space%solve(b, eri, lp, job%cp, w%r, du, cres)
+         eri%thresh = thresh
+         iterations = iterations + maxval(cres%iterations)
+         call add(size(w%u, kind=int64), du, w%u)
+         if (w%inner <= thresh) exit
+         ! Looser integrals may break the solve down. The engine's own finish it.
+         if (.not. cres%converged .and. (now <= thresh .or. iterations >= job%opts%max_iteration)) exit
+         if (first) then
+            call clear(size(w%gmo, kind=int64), w%gmo)
+            call response_potential(job, b, eri, lp, w%ncol, w%gmo, s_oo=w%s_oo, u=du)
+            first = .false.
+         else
+            call response_potential(job, b, eri, lp, w%ncol, w%gmo, u=du)
+         end if
+         call residual(job, w%ncol, w%fmo, w%gmo, w%u, w%r)
+         worst = 0.0_dp
+         do k = 1, w%ncol
+            worst = max(worst, sqrt(lp%dot(job%nov, w%r(:, k), w%r(:, k))))
+         end do
+         if (job%opts%verbose) call global_logger%info("  hessian: CPHF residual "//to_string(worst, "es8.1")//" after "// &
+                                                   to_string(int(w%space%nproduct))//" products")
+         cres%converged = worst < job%opts%conv_residual
+         if (cres%converged) exit
+         w%space%opts%conv_residual = job%opts%conv_residual
+         if (now > thresh) call w%space%empty()
+         now = thresh
+         w%space%opts%max_iteration = job%opts%max_iteration - iterations
+      end do
+      !$acc exit data delete(du)
+      job%res%max_iterations = max(job%res%max_iterations, iterations)
+      call response_error(cres, error)
+   end subroutine solve_shared
+
+   subroutine response_error(cres, error)
+      type(trc_cphf_result_t), intent(in) :: cres
+      type(error_t), intent(inout) :: error
+      character(len=:), allocatable :: hint
+      if (cres%converged) return
+      ! NO2/6-31G from the default guess is the common case: a UHF saddle point 2 mEh above the minimum.
+      hint = ""
+      if (index(cres%message, "breakdown") > 0) hint = "; an SCF solution that is not a minimum "// &
+                                                       "(an internal instability) does this, so try another guess"
+      call error%set(ERROR_GENERIC, "the analytic Hessian: "//trim(cres%message)//hint)
+   end subroutine response_error
 
    subroutine derivative_matrices(job, b, eri, lp, atoms, half, fmo, smo)
       !! F^x and S^x at fixed density of the atoms atoms(1)..atoms(2), all orbitals by
@@ -960,22 +1115,31 @@ contains
       !$acc exit data delete(dsc, ca, da, rows)
    end subroutine overlap_to_mo
 
-   subroutine response_potential(job, b, eri, lp, smo, gmo)
-      !! gmo(:, i, k) = C^T G[D^x] C_occ, D^x = -(electrons an orbital) C_o S^x_oo C_o^T the density
-      !! the orthonormality of the moving basis imposes.
+   subroutine response_potential(job, b, eri, lp, ncol, gmo, s_oo, u)
+      !! gmo(:, i, k) += C^T G[D] C_occ. D sums D^x = -(electrons an orbital) C_o S^x_oo C_o^T, the density the
+      !! orthonormality of the moving basis imposes, with `s_oo`, and that of the rotations `u`, if given.
+      !! A density fit takes the first alone.
       type(hess_job_t), intent(inout) :: job
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: lp
-      real(dp), intent(in), contiguous :: smo(:, :, :)
-      real(dp), intent(inout), contiguous :: gmo(:, :, :)
+      integer, intent(in) :: ncol
+      real(dp), intent(inout) :: gmo(job%nmo, job%nocc, ncol)
+      real(dp), intent(in), optional :: s_oo(job%noo, ncol), u(job%nov, ncol)
       integer :: k0, k, n, s
-      do k0 = 0, size(smo, 3) - 1, job%cp%nb
-         n = min(job%cp%nb, size(smo, 3) - k0)
+      do k0 = 0, ncol - 1, job%cp%nb
+         n = min(job%cp%nb, ncol - k0)
          do s = 1, job%nspin
             do k = 1, n
-               call overlap_density(job%cp%orb(s), job%ch(s)%o0, lp, job%occ, smo(:, :, k0 + k), job%cp%d(:, :, k, s))
-               if (job%fitted) call overlap_factor(job%cp%orb(s), lp, job%occ, smo(:, :, k0 + k), job%cp%fit%y(:, :, k))
+               if (present(s_oo)) then
+                  call overlap_density(job%cp, s, lp, job%occ, s_oo(job%ch(s)%oo0 + 1, k0 + k), job%cp%d(:, :, k, s))
+                  ! Half the density's factor: d = y C_o^T + C_o y^T.
+                  if (job%fitted) call lp%gemm("N", "N", b%nao, job%ch(s)%nocc, job%ch(s)%nocc, -0.5_dp*job%occ, &
+                                               job%cp%orb(s)%c, b%nao, s_oo(1, k0 + k), job%ch(s)%nocc, 0.0_dp, &
+                                               job%cp%fit%y(1, 1, k), b%nao)
+               end if
+               if (present(u)) call job%cp%rotation_density(lp, s, job%occ, u(job%ch(s)%ov0 + 1, k0 + k), &
+                                                            merge(1.0_dp, 0.0_dp, present(s_oo)), job%cp%d(:, :, k, s))
             end do
          end do
          call job%cp%build(b, eri, lp, n)
@@ -989,46 +1153,27 @@ contains
       end do
    end subroutine response_potential
 
-   subroutine overlap_density(orb, o0, lp, occ, smo, d)
-      !! d = -occ C_o S_oo C_o^T for one spin's columns of `smo`, those after o0.
-      type(trc_cphf_orbitals_t), intent(in) :: orb
-      integer, intent(in) :: o0
+   subroutine overlap_density(cp, s, lp, occ, soo, d)
+      !! d = -occ C_o S_oo C_o^T for one spin.
+      type(trc_cphf_problem_t), intent(inout) :: cp
+      integer, intent(in) :: s
       type(trc_linalg_t), intent(inout) :: lp
       real(dp), intent(in) :: occ
-      real(dp), intent(in), contiguous :: smo(:, :)
+      real(dp), intent(in) :: soo(*)
       real(dp), intent(inout), contiguous :: d(:, :)
-      real(dp), allocatable :: t(:, :), soo(:, :)
-      integer :: nocc
-      nocc = orb%nocc
+      integer :: n, nocc
+      n = size(d, 1)
+      nocc = cp%orb(s)%nocc
       if (nocc == 0) then
          call clear(size(d, kind=int64), d)
          return
       end if
-      allocate (t(size(d, 1), nocc), soo(nocc, nocc))
-      !$acc enter data create(t, soo)
-      call occupied_block(size(smo, 1), nocc, smo(:, o0 + 1:o0 + nocc), soo)
-      call lp%gemm_mat(orb%c(:, 1:nocc), soo, t)
-      call lp%gemm_mat(t, orb%c(:, 1:nocc), d, transb="T", alpha=-occ)
-      !$acc exit data delete(t, soo)
+      call lp%gemm("N", "N", n, nocc, nocc, -occ, cp%orb(s)%c, n, soo, nocc, 0.0_dp, cp%half, n)
+      call lp%gemm("N", "T", n, n, nocc, 1.0_dp, cp%half, n, cp%orb(s)%c, n, 0.0_dp, d, n)
    end subroutine overlap_density
 
-   subroutine overlap_factor(orb, lp, occ, smo, y)
-      !! y = -(occ/2) C_o S_oo, half of overlap_density's d = y C_o^T + C_o y^T, for a closed shell.
-      type(trc_cphf_orbitals_t), intent(in) :: orb
-      type(trc_linalg_t), intent(inout) :: lp
-      real(dp), intent(in) :: occ
-      real(dp), intent(in), contiguous :: smo(:, :)
-      real(dp), intent(inout), contiguous :: y(:, :)
-      real(dp), allocatable :: soo(:, :)
-      allocate (soo(orb%nocc, orb%nocc))
-      !$acc enter data create(soo)
-      call occupied_block(size(smo, 1), orb%nocc, smo, soo)
-      call lp%gemm_mat(orb%c(:, 1:orb%nocc), soo, y, alpha=-0.5_dp*occ)
-      !$acc exit data delete(soo)
-   end subroutine overlap_factor
-
    subroutine potential_to_mo(orb, o0, lp, g, gmo)
-      !! One spin's C^T g C_occ into its columns of `gmo`, those after o0.
+      !! Add one spin's C^T g C_occ to its columns of `gmo`, those after o0.
       type(trc_cphf_orbitals_t), intent(in) :: orb
       integer, intent(in) :: o0
       type(trc_linalg_t), intent(inout) :: lp
@@ -1041,7 +1186,7 @@ contains
       allocate (t(size(g, 1), nocc))
       !$acc enter data create(t)
       call lp%gemm_mat(g, orb%c(:, 1:nocc), t)
-      call lp%gemm_mat(orb%c, t, gmo(:, o0 + 1:o0 + nocc), transa="T")
+      call lp%gemm_mat(orb%c, t, gmo(:, o0 + 1:o0 + nocc), transa="T", beta=1.0_dp)
       !$acc exit data delete(t)
    end subroutine potential_to_mo
 
@@ -1134,39 +1279,144 @@ contains
       end do
    end subroutine gather_rows
 
-   subroutine occupied_block(nmo, nocc, s, soo)
-      integer, intent(in) :: nmo, nocc
-      real(dp), intent(in) :: s(nmo, nocc)
-      real(dp), intent(inout) :: soo(nocc, nocc)
-      integer :: ij, i, j
-      do concurrent(ij=0:nocc*nocc - 1) local(i, j)
-         j = ij/nocc + 1
-         i = ij - (j - 1)*nocc + 1
-         soo(i, j) = s(i, j)
+   subroutine fold_overlap(job, ncol, smo, fmo, s_oo)
+      !! F^x := F^x - S^x e: with e_i in the virtual-occupied block, B without G[D^x], and with
+      !! (e_i + e_j)/2 in the occupied one, Q without G[D^x]/2 (module header). And S^x_oo.
+      type(hess_job_t), intent(in) :: job
+      integer, intent(in) :: ncol
+      real(dp), intent(in) :: smo(job%nmo, job%nocc, ncol)
+      real(dp), intent(inout) :: fmo(job%nmo, job%nocc, ncol), s_oo(job%noo, ncol)
+      integer :: s
+      do s = 1, job%nspin
+         call spin_fold(job%nmo, job%nocc, ncol, job%noo, job%ch(s)%nocc, job%ch(s)%o0, job%ch(s)%oo0, &
+                        job%cp%orb(s)%eps, smo, fmo, s_oo)
       end do
-   end subroutine occupied_block
+   end subroutine fold_overlap
 
-   subroutine right_hand_sides(nmo, ntot, ncol, nov, noo, nocc, o0, ov0, oo0, eps, f, s, g, bv, s_oo, q)
-      !! One spin's B, S_oo and Q (module header) from the three MO matrices, into the stacked
-      !! columns.
-      integer, intent(in) :: nmo, ntot, ncol, nov, noo, nocc, o0, ov0, oo0
-      real(dp), intent(in) :: eps(nmo), f(nmo, ntot, ncol), s(nmo, ntot, ncol), g(nmo, ntot, ncol)
-      real(dp), intent(inout) :: bv(nov, ncol), s_oo(noo, ncol), q(noo, ncol)
+   subroutine occupied_side(job, ncol, fmo, gmo, q)
+      !! Q (module header).
+      type(hess_job_t), intent(in) :: job
+      integer, intent(in) :: ncol
+      real(dp), intent(in) :: fmo(job%nmo, job%nocc, ncol), gmo(job%nmo, job%nocc, ncol)
+      real(dp), intent(inout) :: q(job%noo, ncol)
+      integer :: s
+      do s = 1, job%nspin
+         call spin_occupied(job%nmo, job%nocc, ncol, job%noo, job%ch(s)%nocc, job%ch(s)%o0, job%ch(s)%oo0, fmo, gmo, q)
+      end do
+   end subroutine occupied_side
+
+   subroutine residual(job, ncol, fmo, gmo, u, r)
+      !! r = -B - (e_a - e_i) u, B with the potential in gmo.
+      type(hess_job_t), intent(in) :: job
+      integer, intent(in) :: ncol
+      real(dp), intent(in) :: fmo(job%nmo, job%nocc, ncol), gmo(job%nmo, job%nocc, ncol), u(job%nov, ncol)
+      real(dp), intent(inout) :: r(job%nov, ncol)
+      integer :: s
+      do s = 1, job%nspin
+         call spin_residual(job%nmo, job%nocc, ncol, job%nov, job%ch(s)%nocc, job%ch(s)%o0, job%ch(s)%ov0, &
+                            job%cp%orb(s)%eps, fmo, gmo, u, r)
+      end do
+   end subroutine residual
+
+   subroutine accepted_side(job, ncol, g_scale, fmo, gmo, r)
+      !! r := B - r, B with g_scale times the potential in gmo.
+      type(hess_job_t), intent(in) :: job
+      integer, intent(in) :: ncol
+      real(dp), intent(in) :: g_scale
+      real(dp), intent(in) :: fmo(job%nmo, job%nocc, ncol), gmo(job%nmo, job%nocc, ncol)
+      real(dp), intent(inout) :: r(job%nov, ncol)
+      integer :: s
+      do s = 1, job%nspin
+         call spin_accepted(job%nmo, job%nocc, ncol, job%nov, job%ch(s)%nocc, job%ch(s)%o0, job%ch(s)%ov0, g_scale, &
+                            fmo, gmo, r)
+      end do
+   end subroutine accepted_side
+
+   subroutine spin_fold(nmo, ntot, ncol, noo, nocc, o0, oo0, eps, s, f, s_oo)
+      integer, intent(in) :: nmo, ntot, ncol, noo, nocc, o0, oo0
+      real(dp), intent(in) :: eps(nmo), s(nmo, ntot, ncol)
+      real(dp), intent(inout) :: f(nmo, ntot, ncol), s_oo(noo, ncol)
       integer(int64) :: flat
-      integer :: p, i, k, io, ij
-      do concurrent(flat=0:int(nmo, int64)*nocc*ncol - 1) local(p, i, k, io, ij)
+      integer :: p, i, k
+      do concurrent(flat=0:int(nmo, int64)*nocc*ncol - 1) local(p, i, k)
          k = int(flat/(int(nmo, int64)*nocc)) + 1
          i = int(mod(flat/nmo, int(nocc, int64))) + 1
          p = int(mod(flat, int(nmo, int64))) + 1
-         io = o0 + i
          if (p > nocc) then
-            bv(ov0 + (i - 1)*(nmo - nocc) + p - nocc, k) = f(p, io, k) - eps(i)*s(p, io, k) + g(p, io, k)
+            f(p, o0 + i, k) = f(p, o0 + i, k) - eps(i)*s(p, o0 + i, k)
          else
-            ij = oo0 + (i - 1)*nocc + p
-            s_oo(ij, k) = s(p, io, k)
-            q(ij, k) = f(p, io, k) + 0.5_dp*g(p, io, k) - 0.5_dp*(eps(p) + eps(i))*s(p, io, k)
+            f(p, o0 + i, k) = f(p, o0 + i, k) - 0.5_dp*(eps(p) + eps(i))*s(p, o0 + i, k)
+            s_oo(oo0 + (i - 1)*nocc + p, k) = s(p, o0 + i, k)
          end if
       end do
-   end subroutine right_hand_sides
+   end subroutine spin_fold
+
+   subroutine spin_occupied(nmo, ntot, ncol, noo, nocc, o0, oo0, f, g, q)
+      integer, intent(in) :: nmo, ntot, ncol, noo, nocc, o0, oo0
+      real(dp), intent(in) :: f(nmo, ntot, ncol), g(nmo, ntot, ncol)
+      real(dp), intent(inout) :: q(noo, ncol)
+      integer(int64) :: flat
+      integer :: p, i, k
+      do concurrent(flat=0:int(nocc, int64)*nocc*ncol - 1) local(p, i, k)
+         k = int(flat/(int(nocc, int64)*nocc)) + 1
+         i = int(mod(flat/nocc, int(nocc, int64))) + 1
+         p = int(mod(flat, int(nocc, int64))) + 1
+         q(oo0 + (i - 1)*nocc + p, k) = f(p, o0 + i, k) + 0.5_dp*g(p, o0 + i, k)
+      end do
+   end subroutine spin_occupied
+
+   subroutine spin_residual(nmo, ntot, ncol, nov, nocc, o0, ov0, eps, f, g, u, r)
+      integer, intent(in) :: nmo, ntot, ncol, nov, nocc, o0, ov0
+      real(dp), intent(in) :: eps(nmo), f(nmo, ntot, ncol), g(nmo, ntot, ncol), u(nov, ncol)
+      real(dp), intent(inout) :: r(nov, ncol)
+      integer(int64) :: flat, nrot
+      integer :: a, i, k, ai
+      nrot = int(nmo - nocc, int64)*nocc
+      do concurrent(flat=0:nrot*ncol - 1) local(a, i, k, ai)
+         k = int(flat/nrot) + 1
+         ai = int(mod(flat, nrot))
+         i = ai/(nmo - nocc) + 1
+         a = nocc + mod(ai, nmo - nocc) + 1
+         ai = ov0 + ai + 1
+         r(ai, k) = -f(a, o0 + i, k) - g(a, o0 + i, k) - (eps(a) - eps(i))*u(ai, k)
+      end do
+   end subroutine spin_residual
+
+   subroutine spin_accepted(nmo, ntot, ncol, nov, nocc, o0, ov0, g_scale, f, g, r)
+      integer, intent(in) :: nmo, ntot, ncol, nov, nocc, o0, ov0
+      real(dp), intent(in) :: g_scale
+      real(dp), intent(in) :: f(nmo, ntot, ncol), g(nmo, ntot, ncol)
+      real(dp), intent(inout) :: r(nov, ncol)
+      integer(int64) :: flat, nrot
+      integer :: a, i, k, ai
+      nrot = int(nmo - nocc, int64)*nocc
+      do concurrent(flat=0:nrot*ncol - 1) local(a, i, k, ai)
+         k = int(flat/nrot) + 1
+         ai = int(mod(flat, nrot))
+         i = ai/(nmo - nocc) + 1
+         a = nocc + mod(ai, nmo - nocc) + 1
+         ai = ov0 + ai + 1
+         r(ai, k) = f(a, o0 + i, k) + g_scale*g(a, o0 + i, k) - r(ai, k)
+      end do
+   end subroutine spin_accepted
+
+   subroutine negate(n, x)
+      integer(int64), intent(in) :: n
+      real(dp), intent(inout) :: x(n)
+      integer(int64) :: i
+      do concurrent(i=1:n)
+         x(i) = -x(i)
+      end do
+   end subroutine negate
+
+   subroutine add(n, x, y)
+      integer(int64), intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer(int64) :: i
+      do concurrent(i=1:n)
+         y(i) = y(i) + x(i)
+      end do
+   end subroutine add
 
 end module trc_scf_hess

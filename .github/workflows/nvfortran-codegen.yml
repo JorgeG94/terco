@@ -7,20 +7,10 @@ name: nvfortran codegen
 # at a sweep of path lengths. No GPU needed; it is slow, so it runs only when
 # the generated kernels can have changed, nightly, and by hand.
 
+# PAUSED to avoid compiling: only lint and session-links run by themselves for now. Revert the pull request that added this
+# line to restore the triggers.
 on:
-  pull_request:
-    paths:
-      - 'scripts/gen_perclass.py'
-      - 'scripts/gen_rys*.py'
-      - 'scripts/rys_inline.py'
-      - 'scripts/gen_vrr.py'
-      - 'scripts/gen_hrr.py'
-      - 'src/generated/**'
-      - 'tools/check_fort2_paths.sh'
-      - '.github/workflows/nvfortran-codegen.yml'
   workflow_dispatch:
-  schedule:
-    - cron: '0 14 * * *'
 
 permissions:
   contents: read
