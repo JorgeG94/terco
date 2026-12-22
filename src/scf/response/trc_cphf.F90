@@ -25,8 +25,8 @@ module trc_cphf
    !! preconditioner (the Hessian is SPD for a stable ground state). All right-hand sides run
    !! in one CG loop with their own alpha, beta and residuals, so each column's iterates equal a
    !! solo solve. Their matvecs share one pass over the integrals per iteration
-   !! (eri%fock_resident_many_lent, density_screen off). A converged column drops out. The
-   !! sharing pays because the quartet is evaluated once for several densities. The Z-vector of
+   !! (eri%fock_resident_many_lent, density_screen off except for the analytic Hessian). A
+   !! converged column drops out. The sharing pays because the quartet is evaluated once for several densities. The Z-vector of
    !! every root of an excited-state gradient is the intended customer.
    !! trc_cphf_options_t%max_batch caps the columns in flight (about 4 nao^2 doubles per column
    !! for HF, 6 for UHF, 5 with the XC response). 1 gives one column per pass. The UHF solve runs
@@ -40,7 +40,7 @@ module trc_cphf
    use pic_logger, only: global_logger
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_integrals, only: trc_multipoles, TRC_NMULT, integrals_multipole_lmax_refusal
-   use trc_eri, only: trc_eri_t, trc_fock_options_t
+   use trc_eri, only: trc_eri_t, trc_fock_options_t, TRC_J_ENGINE_AUTO, TRC_J_ENGINE_BINS
    use trc_linalg, only: trc_linalg_t
    use trc_scf_settings, only: trc_scf_result_t
    use trc_scf_df, only: df_jk_t
@@ -104,6 +104,12 @@ module trc_cphf
       type(trc_cphf_exchange_t) :: exchange
       class(trc_cphf_kernel_t), allocatable :: kernel
       !! A functional's part, if any.
+      logical :: density_screen = .false.
+      !! Screen the integrals of `build` by the densities as well. In trc_cphf_solve_channels the
+      !! search directions shrink as the solve converges, so later passes skip more, and what they
+      !! skip is an absolute error of the integral threshold's size in the residual: harmless while
+      !! far below conv_residual, divergence otherwise (screen_scale). Gly10/STO-3G at 1e-12:
+      !! 43% fewer quartets over the solve and the same 10 iterations.
       integer :: nao = 0, nb = 0, nspin = 0
       real(dp), allocatable :: d(:, :, :, :), g(:, :, :, :)
       !! (nao, nao, nb, nspin), device-resident.
@@ -623,6 +629,9 @@ contains
       type(trc_cphf_result_t), intent(out) :: res
 
       real(dp), allocatable :: half(:, :), d_ut(:, :), diagonal(:, :)
+      real(dp), allocatable :: scale(:)
+      !! What each active column's trial density is divided by (screen_scale), one without the
+      !! density screen.
       type(trc_cphf_cg_t) :: cg
       integer :: ov0(2)
       integer :: nao, ncomp, c0, nc, nov, i, a, s, n
@@ -643,7 +652,7 @@ contains
       if (opts%keep_residual) allocate (res%residual(nov, 1, ncomp))
       if (nov == 0) return
 
-      allocate (half(nao, maxval(cp%orb%nocc)), d_ut(nao, nao), diagonal(nov, 1))
+      allocate (half(nao, maxval(cp%orb%nocc)), d_ut(nao, nao), diagonal(nov, 1), scale(cp%nb))
       !$acc enter data create(half, d_ut)
       n = 0
       do s = 1, size(cp%orb)
@@ -682,6 +691,13 @@ contains
          !! occupied-virtual block. The spins go by their first element: a partial section of
          !! a component may be copied.
          integer :: k, kk, sp, no, nv
+         scale = 1.0_dp
+         if (cp%density_screen) then
+            do k = 1, cg%na
+               scale(k) = screen_scale(sqrt(lp%dot_2d(cg%p(:, :, cg%act(k)), cg%p(:, :, cg%act(k)))), &
+                                       eri%thresh, opts%conv_residual)
+            end do
+         end if
          do sp = 1, size(cp%orb)
             no = cp%orb(sp)%nocc
             nv = cp%orb(sp)%nvirt
@@ -691,7 +707,7 @@ contains
                   cycle
                end if
                kk = cg%act(k)
-               call lp%gemm("N", "N", nao, no, nv, occ, cp%orb(sp)%c(:, no + 1:no + nv), nao, &
+               call lp%gemm("N", "N", nao, no, nv, occ/scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, &
                             cg%p(ov0(sp) + 1, 1, kk), nv, 0.0_dp, half, nao)
                call lp%gemm("N", "T", nao, nao, no, 1.0_dp, half, nao, cp%orb(sp)%c, nao, 0.0_dp, cp%d(:, :, k, sp), nao)
                call lp%transpose(nao, nao, cp%d(:, :, k, sp), nao, d_ut, nao)
@@ -706,7 +722,7 @@ contains
             do k = 1, cg%na
                kk = cg%act(k)
                call lp%gemm("N", "N", nao, no, nao, 1.0_dp, cp%g(:, :, k, sp), nao, cp%orb(sp)%c, nao, 0.0_dp, half, nao)
-               call lp%gemm("T", "N", nv, no, nao, 1.0_dp, cp%orb(sp)%c(:, no + 1:no + nv), nao, half, nao, 0.0_dp, &
+               call lp%gemm("T", "N", nv, no, nao, scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, half, nao, 0.0_dp, &
                             cg%ap(ov0(sp) + 1, 1, kk), nv)
             end do
          end do
@@ -717,6 +733,19 @@ contains
       end subroutine matvec
 
    end subroutine trc_cphf_solve_channels
+
+   pure real(dp) function screen_scale(pnorm, thresh, tol) result(scale)
+      !! The divisor of a search direction of norm `pnorm` before a density-screened build. One, the
+      !! direction at its own size, while the integral threshold is at most SCREEN_MARGIN*tol. A
+      !! looser threshold divides by less, down to the norm itself, which makes the screen's error
+      !! relative to the direction. Always the own size, at a threshold of 1e-6 and tol = 1e-5,
+      !! diverges for acetate/6-31G and takes 41 iterations for 7 on water/d-aug-cc-pVDZ.
+      real(dp), intent(in) :: pnorm, thresh, tol
+      real(dp), parameter :: SCREEN_MARGIN = 1.0e-5_dp
+      scale = 1.0_dp
+      if (thresh > SCREEN_MARGIN*tol) scale = min(1.0_dp, max(pnorm, SCREEN_MARGIN*tol/thresh))
+      if (.not. (scale > 0.0_dp)) scale = 1.0_dp
+   end function screen_scale
 
    subroutine potential_init(this, eri, nao, nb)
       class(trc_cphf_problem_t), intent(inout) :: this
@@ -744,7 +773,8 @@ contains
    end subroutine potential_release
 
    subroutine potential_build(this, b, eri, lp, n)
-      !! g from the first n densities of d, unscreened by them (this module's header).
+      !! g from the first n densities of d, unscreened by them (this module's header) unless
+      !! `density_screen` is set.
       class(trc_cphf_problem_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
@@ -774,11 +804,15 @@ contains
       type(trc_eri_t), intent(inout) :: eri
       integer, intent(in) :: n, s
       real(dp), intent(in) :: j_scale
-      integer :: k
+      integer :: k, engine
+      ! The screen must not change which engine forms J: MD J takes one density at a time, and
+      ! sharing the quartets between the columns is worth more. So: what an unscreened build picks.
+      engine = TRC_J_ENGINE_AUTO
+      if (this%density_screen .and. this%exchange%full /= 0.0_dp .and. .not. eri%has_f) engine = TRC_J_ENGINE_BINS
       if (j_scale /= 0.0_dp .or. this%exchange%full /= 0.0_dp) then
          call eri%fock_resident_many_lent(b, n, this%d(:, :, :, s), this%g(:, :, :, s), &
-                                          trc_fock_options_t(j_scale=j_scale, k_scale=this%exchange%full, &
-                                                             density_screen=.false.), this%work)
+                                          trc_fock_options_t(j_scale=j_scale, k_scale=this%exchange%full, j_engine=engine, &
+                                                             density_screen=this%density_screen), this%work)
       else
          do k = 1, n
             call cphf_zero_matrix(this%nao, this%nao, this%g(:, :, k, s))
@@ -787,7 +821,7 @@ contains
       if (this%exchange%lr == 0.0_dp) return
       call eri%fock_resident_many_lent(b, n, this%d(:, :, :, s), this%glr, &
                                        trc_fock_options_t(j_scale=0.0_dp, k_scale=this%exchange%lr, &
-                                                          omega=this%exchange%omega, density_screen=.false.), this%work)
+                                                          omega=this%exchange%omega, density_screen=this%density_screen), this%work)
       do k = 1, n
          call cphf_axpy_matrix(this%nao, this%nao, 1.0_dp, this%glr(:, :, k), this%g(:, :, k, s))
       end do

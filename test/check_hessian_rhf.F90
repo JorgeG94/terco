@@ -38,6 +38,7 @@ contains
                   new_unittest("two waters, 6-31G* Cartesian, vs pyscf", test_water2), &
                   new_unittest("one atom at a time gives the one-batch Hessian", test_batches), &
                   new_unittest("separated waters, screened vs tighter", test_screening), &
+                  new_unittest("the density screen at a loose threshold", test_density_screen), &
                   new_unittest("an unconverged CPHF is an error", test_noconv) &
                   ]
    end subroutine collect_hessian_rhf
@@ -159,6 +160,38 @@ contains
       call check(error, worst < 1.0e-8_dp, "translational sum rule, "//to_string(worst, "es10.2"))
       call b%release()
    end subroutine test_screening
+
+   subroutine test_density_screen(error)
+      !! Water with diffuse functions at an integral threshold of 1e-6, where a CPHF screened by its
+      !! search directions at their own shrinking size needs 41 iterations and is 1.5e-6 off.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: LOOSE = 1.0e-6_dp
+      integer, allocatable :: z(:)
+      real(dp), allocatable :: r(:, :), h(:, :), h1(:, :), href(:, :)
+      real(dp) :: e_ref
+      type(trc_basis_t) :: b
+      type(trc_scf_result_t) :: scf
+      type(trc_hess_result_t) :: screened, plain
+      type(trc_hess_options_t) :: o
+      character(len=:), allocatable :: msg
+      call read_case("water_cc-pvdz", z, r, e_ref, href)
+      call converge(z, r, "d-aug-cc-pvdz", .false., 1.0e-12_dp, b, scf)
+      call hessian(b, scf, LOOSE, o, h, screened, msg)
+      call check(error, len(msg) == 0, msg)
+      if (allocated(error)) return
+      o%density_screen = .false.
+      call hessian(b, scf, LOOSE, o, h1, plain, msg)
+      call check(error, len(msg) == 0, msg)
+      if (allocated(error)) return
+      print '(a,i0,a,i0,a,es10.2)', "  density screen: ", screened%max_iterations, " CPHF iterations, ", &
+         plain%max_iterations, " without; Hessians differ by ", maxval(abs(h - h1))
+      call check(error, screened%max_iterations <= plain%max_iterations + 1, "the density screen slows the CPHF: "// &
+                 to_string(screened%max_iterations)//" iterations, "//to_string(plain%max_iterations)//" without")
+      if (allocated(error)) return
+      call check(error, all(abs(h - h1) < TOL), "the density screen moves the Hessian by "// &
+                 to_string(maxval(abs(h - h1)), "es10.2"))
+      call b%release()
+   end subroutine test_density_screen
 
    subroutine test_noconv(error)
       type(error_type), allocatable, intent(out) :: error

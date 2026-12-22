@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_rhf_water2_6-31gs"] -> gen_hessian_rhf
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: ebc6dabf8adb02b21347c8d0257266253c92ab4d373d428cefee86e073314e0f
+# hash: a241459aa0b1fd245fbface2d6ec8d0a71cb97a223195b96d25890a8e7bed769
 # files: test/basis_sets/6-31gs.json test/check_hessian_rhf.F90
 # GRAD_NORM 3.233e-12
 NAT 6
