@@ -45,6 +45,13 @@ module trc_rimp2_hess
    !! reference's own Hessian, so its solves are tighter here. It comes out symmetric only if every
    !! response is right: `asymmetry` in the result is the check.
    !!
+   !! A DOUBLE HYBRID, E = E_KS + c E_RI-MP2, has the same equations: h + G[D_HF] becomes the
+   !! Kohn-Sham matrix and G[X] its derivative J[X] - a K[X]/2 + f_xc[X]. Only the functional is not
+   !! linear in the density, so where Hartree-Fock has G^X[D] and P.G^XY[D_HF], a Kohn-Sham
+   !! reference has the derivatives of V_xc^X and E_xc^XY along P, and dT(D)/dY also holds the third
+   !! derivative f_xc'[D_KS^Y, P] (trc_xc_hess' along_*). c multiplies the result. The integration
+   !! grid is held fixed, as in the reference's own Hessian.
+   !!
    !! WORK AND MEMORY. The amplitudes and their derivatives are (nocc nvir)^2 naux per
    !! perturbation, the fitted integrals' transformations nao^2 nocc naux. t is held on the
    !! device, (nocc nvir)^2; its derivative never is, but for a few occupied orbitals at a time.
@@ -71,12 +78,15 @@ module trc_rimp2_hess
    use trc_rimp2_relax, only: rimp2_relax_metric_factor, rimp2_relax_z_to_cart, rimp2_relax_next_aux_block, &
                               rimp2_relax_reorder_last_two, rimp2_relax_zero_vector
    use trc_scf_hess, only: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, trc_scf_hessian_rhf, &
-                           scf_hess_expand_orbitals, scf_hess_column_products
+                           trc_scf_hessian_ks, scf_hess_expand_orbitals, scf_hess_column_products
    use trc_sph, only: sph_mo_to_cart, sph_metric_cart_to_sph, sph_cols_sph_to_cart_block, sph_fold_cols_cart_to_sph
+   use trc_scf_driver, only: trc_grid_cache_t
    use trc_step_table, only: step_table_t
+   use trc_xc_functional, only: trc_xc_functional_t, XC_FAMILY_MGGA
+   use trc_xc_hess, only: trc_xc_hess_t
    implicit none
    private
-   public :: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t
+   public :: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t, trc_rimp2_hess_refusal
 
    type :: trc_rimp2_hess_options_t
       real(dp) :: eri_thresh = 1.0e-10_dp
@@ -94,17 +104,22 @@ module trc_rimp2_hess
       !! Cartesian auxiliary functions per block of (mu nu|P) and its derivatives. 0: from the memory.
       integer :: group_size = 0
       !! Active occupied orbitals whose amplitude derivatives are held at once. 0: from the memory.
+      type(trc_xc_functional_t) :: func
+      !! The Kohn-Sham reference's functional, an LDA or GGA with or without global exact exchange:
+      !! its own semilocal part and `exx`. Without kernels: Hartree-Fock.
+      real(dp) :: scale = 1.0_dp
+      !! c in E = E_ref + c E_RI-MP2, a double hybrid's perturbative fraction.
       logical :: verbose = .false.
       !! Log the timing tables, at PERFORMANCE.
    end type trc_rimp2_hess_options_t
 
    type :: trc_rimp2_hess_result_t
       real(dp), allocatable :: hess(:, :)
-      !! (3 natm, 3 natm) Eh/Bohr^2 of E_RHF + E_RI-MP2. Not allocated after an error.
+      !! (3 natm, 3 natm) Eh/Bohr^2 of E_ref + c E_RI-MP2. Not allocated after an error.
       real(dp), allocatable :: correlation(:, :)
-      !! E_RI-MP2's part of it.
+      !! c E_RI-MP2's part of it.
       real(dp) :: e_corr = 0.0_dp
-      !! E_RI-MP2 of the amplitudes used.
+      !! E_RI-MP2 of the amplitudes used, without c.
       real(dp) :: asymmetry = 0.0_dp
       !! Largest |H - H^T| element of the correlation part before it was symmetrised.
       integer :: atom_batch = 0
@@ -157,6 +172,14 @@ module trc_rimp2_hess
       type(trc_pairlist_t) :: pl
       type(trc_cphf_problem_t) :: cp
       !! The reference's response potential and its orbitals.
+      type(trc_hess_operator_t) :: op
+      !! The reference's two-electron part.
+      logical :: kohn_sham = .false.
+      !! `cp`'s kernel is the functional's trc_xc_hess_t.
+      real(dp) :: xc_bytes = 0.0_dp
+      !! What its passes take of the device.
+      real(dp), allocatable :: dks(:, :, :), prel(:, :, :)
+      !! (n, n, 1), Kohn-Sham: the reference's density and P = C D C^T.
       type(step_table_t) :: steps
    end type work_t
 
@@ -168,6 +191,8 @@ module trc_rimp2_hess
       !! F^Y, S^Y and G^Y[D] at fixed coefficients, over all orbitals.
       real(dp), allocatable :: u(:, :, :), cy(:, :, :), df(:, :, :), dd0(:, :, :)
       !! U, C U, the whole derivative of the MO Fock matrix, d0^Y.
+      real(dp), allocatable :: kd(:, :, :)
+      !! f_xc'[D_KS^Y, P] over all orbitals, Kohn-Sham only.
       real(dp), allocatable :: di(:, :, :), dc(:, :, :), dgam(:, :, :)
       !! (ia|P)^Y less half of c J^Y, c^Y and Gamma^Y.
       real(dp), allocatable :: ro(:, :, :), rv(:, :, :)
@@ -176,8 +201,8 @@ module trc_rimp2_hess
 
 contains
 
-   subroutine trc_rimp2_hessian(b, aux, la, orbitals, opts, res, error)
-      !! The Hessian of E_RHF + E_RI-MP2 at converged RHF orbitals, into res%hess.
+   subroutine trc_rimp2_hessian(b, aux, la, orbitals, opts, res, error, grids)
+      !! The Hessian of E_ref + c E_RI-MP2 at converged closed-shell orbitals, into res%hess.
       type(trc_basis_t), intent(inout) :: b, aux
       type(trc_linalg_t), intent(inout) :: la
       type(trc_hess_orbitals_t), intent(in) :: orbitals
@@ -187,8 +212,11 @@ contains
       type(trc_rimp2_hess_options_t), intent(in) :: opts
       type(trc_rimp2_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
+      type(trc_grid_cache_t), intent(in), optional :: grids
+      !! The SCF's integration grids, for a Kohn-Sham reference.
 
       type(work_t) :: w
+      type(trc_xc_functional_t) :: func
       type(trc_hess_options_t) :: ref_opts
       type(trc_hess_result_t) :: ref
       type(trc_eri_t) :: eri
@@ -197,6 +225,12 @@ contains
       integer :: a0
 
       why = refusal(b, aux, orbitals, opts)
+      if (len(why) == 0 .and. opts%func%nk > 0) then
+         why = "a Kohn-Sham reference needs the SCF's integration grids"
+         if (present(grids)) then
+            if (grids%grid_built) why = ""
+         end if
+      end if
       if (len(why) > 0) then
          call error%set(ERROR_VALIDATION, "the analytic RI-MP2 Hessian: "//why)
          return
@@ -210,12 +244,21 @@ contains
       ref_opts%conv_residual = opts%conv_residual
       ref_opts%keep_response = .true.
       ref_opts%verbose = opts%verbose
-      associate (nocc => orbitals%nocc(1))
-         call trc_scf_hessian_rhf(b, la, nocc, orbitals%c(:, :, 1), orbitals%eps(:, 1), ref_opts, ref, error)
-      end associate
+      func = opts%func
+      if (func%nk > 0) then
+         ! The Kohn-Sham part of a double hybrid, whose perturbative one is this module's.
+         func%pt2_cos = 0.0_dp
+         func%pt2_css = 0.0_dp
+         call trc_scf_hessian_ks(b, la, orbitals, func, grids, ref_opts, ref, error)
+      else
+         associate (nocc => orbitals%nocc(1))
+            call trc_scf_hessian_rhf(b, la, nocc, orbitals%c(:, :, 1), orbitals%eps(:, 1), ref_opts, ref, error)
+         end associate
+      end if
       if (error%has_error()) return
 
       call setup(w, b, aux, la, eri, orbitals, opts)
+      if (func%nk > 0) call kohn_sham_setup(w, b, la, func, grids)
       w%uvo = reshape(ref%u, [w%nv, w%nocc, w%ndof])
       call choose_sizes(w, eri, opts, error)
       if (.not. error%has_error()) then
@@ -224,8 +267,12 @@ contains
          !$acc enter data copyin(half)
          call fitted_skeleton(w, b, aux, la, half)
          call relaxation(w, b, eri, la, opts, error)
-         if (.not. error%has_error()) call reference_skeleton(w, b, eri, la, half)
-         !$acc exit data copyout(half)
+         if (.not. error%has_error()) then
+            if (w%kohn_sham) call relaxed_kernel(w, b, la, func)
+            call reference_skeleton(w, b, eri, la, half)
+         else
+            !$acc exit data delete(half)
+         end if
       end if
       if (.not. error%has_error()) then
          allocate (w%col_u(w%m**2, w%ndof), w%col_g(w%m**2, w%ndof), w%col_a(w%m**2, w%ndof), &
@@ -235,9 +282,12 @@ contains
                                                    to_string(w%ng)//" occupied orbitals per group, "// &
                                                    to_string(w%nblk)//" auxiliary functions per block")
          do a0 = 0, w%natm - 1, w%na
-            call perturb_batch(w, b, aux, eri, la, a0, min(w%na, w%natm - a0))
+            call perturb_batch(w, b, aux, eri, la, a0, min(w%na, w%natm - a0), half)
          end do
+         !$acc exit data copyout(half)
          call assemble(w, la, half, corr, res%asymmetry)
+         corr = opts%scale*corr
+         res%asymmetry = abs(opts%scale)*res%asymmetry
          ! A NaN is unordered: only "every element is finite" catches it.
          if (all(abs(corr) <= huge(1.0_dp))) then
             res%hess = ref%hess + corr
@@ -255,6 +305,18 @@ contains
       end if
    end subroutine trc_rimp2_hessian
 
+   pure function trc_rimp2_hess_refusal(func) result(why)
+      !! What this Hessian does not cover of a Kohn-Sham reference, or an empty string.
+      type(trc_xc_functional_t), intent(in) :: func
+      character(len=:), allocatable :: why
+      why = ""
+      if (func%nk > 0 .and. (func%family == XC_FAMILY_MGGA .or. func%exx_lr /= 0.0_dp .or. func%nlc_b /= 0.0_dp)) then
+         why = "RI-MP2 over a Kohn-Sham reference with an LDA or GGA only, without range separation or VV10"
+      else if (func%pt2_cos /= func%pt2_css) then
+         why = "no double hybrid with spin-component scaling"
+      end if
+   end function trc_rimp2_hess_refusal
+
    function refusal(b, aux, orbitals, opts) result(why)
       !! Why this Hessian cannot run on these inputs, or "".
       type(trc_basis_t), intent(in) :: b, aux
@@ -267,6 +329,8 @@ contains
          why = "a closed shell with one set of orbitals only"
          return
       end if
+      why = trc_rimp2_hess_refusal(opts%func)
+      if (len(why) > 0) return
       nocc = orbitals%nocc(1)
       if (size(orbitals%c, 2) /= size(orbitals%eps, 1) .or. &
           size(orbitals%c, 1) /= merge(b%nao_sph, b%nao, b%spherical)) then
@@ -319,9 +383,10 @@ contains
       real(dp) :: n
       n = real(w%n, dp)
       ! t, c, Gamma and one more tensor of their shape.
-      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp))
+      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp)) + w%xc_bytes
       ! Three perturbations' tensors and MO matrices, or their derivative Fock matrices.
       per_atom = 3.0_dp*8.0_dp*(3.0_dp*real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp) + real(w%nw, dp)**2)
+      if (w%kohn_sham) per_atom = per_atom + 3.0_dp*8.0_dp*n*real(w%m, dp)
       per_group = 3.0_dp*8.0_dp*real(w%nov, dp)*real(w%nv, dp)
       ! (mu nu|P), its three derivatives and one atom's, the derivative density, and the half-transformed ones.
       per_aux = 8.0_dp*(6.0_dp*n*n + 7.0_dp*n*real(w%no, dp))
@@ -392,6 +457,40 @@ contains
       call w%steps%step_off(la, ST_SETUP, tc)
    end subroutine setup
 
+   subroutine kohn_sham_setup(w, b, la, func, grids)
+      !! The functional's terms at the reference's density.
+      type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_xc_functional_t), intent(in) :: func
+      type(trc_grid_cache_t), intent(in) :: grids
+      w%kohn_sham = .true.
+      w%op%k = func%exx
+      w%cp%exchange%full = func%exx
+      allocate (w%dks(w%n, w%n, 1), w%prel(w%n, w%n, 1))
+      !$acc enter data create(w%dks, w%prel)
+      call la%gemm("N", "T", w%n, w%n, w%nocc, 2.0_dp, w%c, w%n, w%c, w%n, 0.0_dp, w%dks, w%n)
+      allocate (trc_xc_hess_t :: w%cp%kernel)
+      select type (xc => w%cp%kernel)
+      type is (trc_xc_hess_t)
+         call xc%setup(b, la, func, grids%xg, grids%xg_nlc, w%dks)
+         w%xc_bytes = xc%along_bytes()
+      end select
+   end subroutine kohn_sham_setup
+
+   subroutine relaxed_kernel(w, b, la, func)
+      !! P, and the functional's derivatives along it.
+      type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_xc_functional_t), intent(in) :: func
+      call ao_density(la, w%n, w%m, w%c, w%d, w%prel)
+      select type (xc => w%cp%kernel)
+      type is (trc_xc_hess_t)
+         call xc%along_setup(b, la, func, w%dks, w%prel)
+      end select
+   end subroutine relaxed_kernel
+
    subroutine teardown(w, eri)
       type(work_t), intent(inout) :: w
       type(trc_eri_t), intent(inout) :: eri
@@ -401,6 +500,13 @@ contains
       end if
       if (allocated(w%cp%orb)) then
          !$acc exit data delete(w%cp%orb(1)%c)
+      end if
+      if (w%kohn_sham) then
+         select type (xc => w%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%release()
+         end select
+         !$acc exit data delete(w%dks, w%prel)
       end if
       !$acc exit data delete(w%c, w%eps, w%cw, w%at_ao, w%at_aux, w%at_auxc)
       !$acc exit data delete(w%jl, w%dj, w%gamma2, w%d0, w%d, w%wmo, w%gp0, w%t1)
@@ -662,13 +768,15 @@ contains
       allocate (rhs(w%nv*w%nocc, 1), z(w%nv*w%nocc, 1))
       !$acc enter data create(rhs, z)
       call w%cp%init(eri, w%n, 1)
-      call potential_mo(w, b, eri, la, 1, 2.0_dp, w%d, w%t1)
+      call potential_mo(w, b, eri, la, 1, w%d, w%t1)
+      call symmetrise(w%m, 1.0_dp, w%t1)
       call z_right_hand_side(w%m, w%nocc, w%nv, w%t1, w%gp0, rhs)
       copts%conv_residual = opts%conv_residual
       call trc_cphf_solve_channels(b, eri, la, w%cp, rhs, z, copts, cres)
       if (cres%converged) then
          call add_rotation(w%m, w%nocc, w%nv, z, w%d)
-         call potential_mo(w, b, eri, la, 1, 2.0_dp, w%d, w%t1)
+         call potential_mo(w, b, eri, la, 1, w%d, w%t1)
+         call symmetrise(w%m, 1.0_dp, w%t1)
          call energy_weighted(w%m, w%nocc, w%eps, w%d, w%t1, w%gp0, w%wmo)
          call symmetrise(w%m, 0.5_dp, w%wmo)
       else
@@ -680,16 +788,17 @@ contains
       call w%steps%step_off(la, ST_ZVEC, tc)
    end subroutine relaxation
 
-   subroutine potential_mo(w, b, eri, la, nd, alpha, dmo, gmo)
-      !! gmo(:, :, k) = alpha C^T G[C dmo(:, :, k) C^T] C for `nd` symmetric MO densities.
+   subroutine potential_mo(w, b, eri, la, nd, dmo, gmo, kmo)
+      !! gmo(:, :, k) = C^T G[C dmo(:, :, k) C^T] C for `nd` symmetric MO densities, and with
+      !! `kmo`, of a Kohn-Sham reference, the same of f_xc'[., P].
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: nd
-      real(dp), intent(in) :: alpha
       real(dp), intent(in) :: dmo(w%m, w%m, nd)
       real(dp), intent(inout) :: gmo(w%m, w%m, nd)
+      real(dp), intent(inout), optional :: kmo(w%m, w%m, nd)
       real(dp), allocatable :: half(:, :)
       integer :: k0, k, nk
       allocate (half(w%n, w%m))
@@ -703,7 +812,17 @@ contains
          call w%cp%build(b, eri, la, nk)
          do k = 1, nk
             call la%gemm("N", "N", w%n, w%m, w%n, 1.0_dp, w%cp%g(1, 1, k, 1), w%n, w%c, w%n, 0.0_dp, half, w%n)
-            call la%gemm("T", "N", w%m, w%m, w%n, alpha, w%c, w%n, half, w%n, 0.0_dp, gmo(1, 1, k0 + k), w%m)
+            call la%gemm("T", "N", w%m, w%m, w%n, 1.0_dp, w%c, w%n, half, w%n, 0.0_dp, gmo(1, 1, k0 + k), w%m)
+         end do
+         if (.not. present(kmo)) cycle
+         call rimp2_relax_zero_vector(int(w%n, int64)**2*nk, w%cp%g)
+         select type (xc => w%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%along_add(b, la, nk, w%cp%d, w%cp%g)
+         end select
+         do k = 1, nk
+            call la%gemm("N", "N", w%n, w%m, w%n, 1.0_dp, w%cp%g(1, 1, k, 1), w%n, w%c, w%n, 0.0_dp, half, w%n)
+            call la%gemm("T", "N", w%m, w%m, w%n, 1.0_dp, w%c, w%n, half, w%n, 0.0_dp, kmo(1, 1, k0 + k), w%m)
          end do
       end do
       !$acc exit data delete(half)
@@ -725,6 +844,7 @@ contains
 
    subroutine reference_skeleton(w, b, eri, la, half)
       !! P.h^XY + W.S^XY + Tr P G^XY[D_HF], half of it, into `half`; P and W the AO forms of D and W.
+      !! Kohn-Sham: and E_xc^XY's derivative along P, but for what the atoms' passes add.
       !! The kernels take one density, E2(X) = 1/2 Tr X G^XY[X]. The bilinear form is
       !! (E2(D_HF + P) - E2(D_HF - P))/2: two passes.
       type(work_t), intent(inout) :: w
@@ -745,6 +865,12 @@ contains
       call hess_integrals_one_electron(b, w%pl, wao, p, half)
       !$acc exit data delete(p, wao)
       deallocate (p, wao)
+      if (w%kohn_sham) then
+         select type (xc => w%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%along_skeleton(b, la, w%dks, w%prel, half)
+         end select
+      end if
 
       allocate (p(w%nw, w%nw), dhf(w%nw, w%nw), dpm(w%nw, w%nw), part(3*w%natm, 3*w%natm))
       !$acc enter data create(p, dhf, dpm, part)
@@ -753,14 +879,14 @@ contains
       do s = 1, -1, -2
          call rimp2_relax_zero_vector(int(w%ndof, int64)**2, part)
          call combine(int(w%nw, int64)**2, 1.0_dp, dhf, real(s, dp), p, dpm)
-         call hess_integrals_two_electron(eri, dpm, w%natm, part, nkept, trc_hess_operator_t())
+         call hess_integrals_two_electron(eri, dpm, w%natm, part, nkept, w%op)
          call axpy(int(w%ndof, int64)**2, 0.5_dp*s, part, half)
       end do
       !$acc exit data delete(p, dhf, dpm, part)
       call w%steps%step_off(la, ST_D2_REF, tc)
    end subroutine reference_skeleton
 
-   subroutine perturb_batch(w, b, aux, eri, la, a0, na)
+   subroutine perturb_batch(w, b, aux, eri, la, a0, na, half)
       !! The perturbations of atoms a0 + 1 .. a0 + na: every response, and the columns the assembly
       !! reads.
       type(work_t), intent(inout) :: w
@@ -768,6 +894,7 @@ contains
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: a0, na
+      real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
       type(batch_t) :: bt
       integer :: ny
       ny = 3*na
@@ -775,10 +902,14 @@ contains
       bt%ny = ny
       allocate (bt%f(w%m, w%m, ny), bt%s(w%m, w%m, ny), bt%gxd(w%m, w%m, ny))
       !$acc enter data create(bt%f, bt%s, bt%gxd)
-      call derivative_matrices(w, b, eri, la, bt)
+      call derivative_matrices(w, b, eri, la, bt, half)
 
       allocate (bt%u(w%m, w%m, ny), bt%cy(w%n, w%m, ny), bt%df(w%m, w%m, ny), bt%dd0(w%m, w%m, ny))
       !$acc enter data create(bt%u, bt%cy, bt%df, bt%dd0)
+      if (w%kohn_sham) then
+         allocate (bt%kd(w%m, w%m, ny))
+         !$acc enter data create(bt%kd)
+      end if
       call orbital_response(w, b, eri, la, bt)
 
       allocate (bt%di(w%nov, w%nx, ny), bt%dc(w%nov, w%nx, ny), bt%dgam(w%nov, w%nx, ny))
@@ -796,17 +927,22 @@ contains
 
       call store_columns(w, b, eri, la, bt)
       !$acc exit data delete(bt%f, bt%s, bt%gxd, bt%u, bt%cy, bt%df, bt%dd0, bt%ro, bt%rv)
+      if (w%kohn_sham) then
+         !$acc exit data delete(bt%kd)
+      end if
    end subroutine perturb_batch
 
-   subroutine derivative_matrices(w, b, eri, la, bt)
-      !! F^Y = h^Y + G^Y[D_HF], S^Y and G^Y[P], C^T M C over all orbitals.
+   subroutine derivative_matrices(w, b, eri, la, bt, half)
+      !! F^Y = h^Y + G^Y[D_HF], S^Y and G^Y[P], C^T M C over all orbitals. Kohn-Sham: with V_xc^Y and
+      !! its derivative along P, and the rest of E_xc^XY's into `half`.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       type(batch_t), intent(inout) :: bt
+      real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
       type(timer_type) :: tc
-      real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :), density(:, :), row(:, :)
+      real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :), density(:, :), row(:, :), spent(:, :)
       integer :: slot(w%natm)
       integer :: a, x, k, na
       integer(int64) :: nkept
@@ -822,6 +958,17 @@ contains
       ! ds too: the kernels write it only for the pairs in the list.
       call rimp2_relax_zero_vector(size(ds, kind=int64), ds)
       call hess_integrals_core_matrices(b, w%pl, slot, na, fx, ds)
+      if (w%kohn_sham) then
+         ! The reference's own Hessian has what this adds to its second derivatives.
+         allocate (spent(3*w%natm, 3*w%natm))
+         !$acc enter data create(spent)
+         call rimp2_relax_zero_vector(size(spent, kind=int64), spent)
+         select type (xc => w%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%matrices(b, la, w%dks, slot, 1, fx, spent)
+         end select
+         !$acc exit data delete(spent)
+      end if
       do k = 1, bt%ny
          a = (k + 2)/3
          x = k - 3*(a - 1)
@@ -837,19 +984,34 @@ contains
       !$acc enter data create(fx, density)
       call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
       call la%gemm("N", "T", w%nw, w%nw, w%nocc, 2.0_dp, w%cw, w%nw, w%cw, w%nw, 0.0_dp, density, w%nw)
-      call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, trc_hess_operator_t())
+      call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, w%op)
       do k = 1, bt%ny
          a = (k + 2)/3
          call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, bt%f(1, 1, k))
       end do
       call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
       call ao_density(la, w%nw, w%m, w%cw, w%d, density)
-      call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, trc_hess_operator_t())
+      call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, w%op)
       do k = 1, bt%ny
          a = (k + 2)/3
          call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 0.0_dp, bt%gxd(1, 1, k))
       end do
       !$acc exit data delete(fx, density)
+      if (w%kohn_sham) then
+         deallocate (fx)
+         allocate (fx(w%n, w%n, 3, na))
+         !$acc enter data create(fx)
+         call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
+         select type (xc => w%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%along_matrices(b, la, w%dks, w%prel, slot, fx, half)
+         end select
+         do k = 1, bt%ny
+            a = (k + 2)/3
+            call half_to_mo(la, w%n, w%m, w%c, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, bt%gxd(1, 1, k))
+         end do
+         !$acc exit data delete(fx)
+      end if
       call w%steps%step_off(la, ST_FX, tc)
    end subroutine derivative_matrices
 
@@ -888,7 +1050,11 @@ contains
          call reference_density(w%m, w%nocc, w%nv, uvo(1, 1, k), bt%s(1, 1, k), bt%u(1, 1, k))
       end do
       call w%cp%init(eri, w%n, min(w%nfock, bt%ny))
-      call potential_mo(w, b, eri, la, bt%ny, 1.0_dp, bt%u, g)
+      if (w%kohn_sham) then
+         call potential_mo(w, b, eri, la, bt%ny, bt%u, g, bt%kd)
+      else
+         call potential_mo(w, b, eri, la, bt%ny, bt%u, g)
+      end if
       call w%cp%release()
       do k = 1, bt%ny
          call rotation_matrix(w%m, w%nf, w%nocc, w%nv, w%eps, uvo(1, 1, k), bt%s(1, 1, k), bt%f(1, 1, k), g(1, 1, k), &
@@ -1128,7 +1294,7 @@ contains
          call axpy(int(m2, int64), 1.0_dp, bt%dd0(1, 1, k), density(1, 1, k))
       end do
       call w%cp%init(eri, w%n, min(w%nfock, bt%ny))
-      call potential_mo(w, b, eri, la, bt%ny, 1.0_dp, density, g)
+      call potential_mo(w, b, eri, la, bt%ny, density, g)
       call w%cp%release()
       call w%steps%step_off(la, ST_G, tc)
 
@@ -1146,6 +1312,7 @@ contains
             call symmetrise(m, 1.0_dp, density(1, 1, k))
             call axpy(int(m2, int64), 2.0_dp, bt%gxd(1, 1, k), density(1, 1, k))
             call axpy(int(m2, int64), 2.0_dp, g(1, 1, k), density(1, 1, k))
+            if (w%kohn_sham) call axpy(int(m2, int64), 2.0_dp, bt%kd(1, 1, k), density(1, 1, k))
             ! `g` is spent too: dG/dY.
             call la%gemm("N", "N", m, m, m, 2.0_dp, bt%df(1, 1, k), m, w%d, m, 0.0_dp, g(1, 1, k), m)
             call stationarity_response(m, w%nocc, w%eps, bt%dd0(1, 1, k), density(1, 1, k), dgp, g(1, 1, k))

@@ -12,6 +12,11 @@ module trc_xc_hess
    !! VV10 is a second quadrature, over its own grid and the total density, whose f couples all
    !! pairs of points (trc_vv10_response).
    !!
+   !! A double hybrid's perturbative part (trc_rimp2_hess) contracts the potential's derivatives with a
+   !! relaxed density P. Those are the derivatives of the terms above along D + t P at t = 0
+   !! (`along_*`): the fields are linear in the density, so v and f become v1 = f y[P] and
+   !! f1 = f' y[P], and each y^(x) in turn that of P. Closed shells, LDA and GGA.
+   !!
    !! The quadrature weights and points are held fixed: this is the Hessian of the energy on a
    !! frozen grid, as pyscf's, and it differs from a difference of gradients that include the
    !! grid's response by the grid's own error.
@@ -28,7 +33,7 @@ module trc_xc_hess
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_xc_functional, only: trc_xc_functional_t, XC_FAMILY_MGGA
    use trc_xc_d2, only: xc_d2_block_scatter, xc_d2_collocate, xc_d2_column_scatter, xc_d2_edge_rows, &
-                        xc_d2_edge_scatter, xc_d2_fields, xc_d2_gather, xc_d2_kernel, xc_d2_moved_fields, &
+                        xc_d2_edge_scatter, xc_d2_fields, xc_d2_gather, xc_d2_kernel, xc_d2_kernel_along, xc_d2_moved_fields, &
                         xc_d2_moved_rows, xc_d2_moved_scatter, xc_d2_moved_store, xc_d2_pair_contract, &
                         xc_d2_potential_rows, xc_d2_respond, xc_d2_respond_blocks, xc_d2_same_atom, &
                         xc_d2_scatter_half, xc_d2_scatter_symmetric, TAB_ROWS, T_WORK, T_EL, T_SQ, T_PT, T_AN, &
@@ -53,6 +58,8 @@ module trc_xc_hess
       integer :: tile = TILE_DOUBLES
       real(dp), allocatable :: v(:, :), f(:, :)
       !! (nf, npts), (npk, npts), device-resident; f a placeholder if nonlocal.
+      real(dp), allocatable :: v1(:, :), f1(:, :)
+      !! Their derivatives along along_setup's density.
       integer, allocatable :: at_off(:), at(:), fn_off(:), fn(:)
       !! Batch b's atoms are at(at_off(b) + 1 : at_off(b + 1)); atom j of that list has the
       !! batch's functions fn(fn_off(j) + 1 : fn_off(j + 1)), counted from 0.
@@ -79,6 +86,11 @@ module trc_xc_hess
       procedure :: matrices => xc_hess_matrices
       procedure :: add => xc_hess_add
       procedure :: scratch_bytes => xc_hess_scratch_bytes
+      procedure :: along_bytes => xc_hess_along_bytes
+      procedure :: along_setup => xc_hess_along_setup
+      procedure :: along_skeleton => xc_hess_along_skeleton
+      procedure :: along_matrices => xc_hess_along_matrices
+      procedure :: along_add => xc_hess_along_add
       procedure :: release => xc_hess_release
    end type trc_xc_hess_t
 
@@ -177,6 +189,10 @@ contains
    subroutine part_release(p)
       type(part_t), intent(inout) :: p
       if (.not. allocated(p%v)) return
+      if (allocated(p%v1)) then
+         !$acc exit data delete(p%v1, p%f1)
+         deallocate (p%v1, p%f1)
+      end if
       call vv10_response_release(p%vv)
       !$acc exit data delete(p%at_off, p%at, p%fn_off, p%fn, p%ao_atom, p%v, p%f)
       deallocate (p%at_off, p%at, p%fn_off, p%fn, p%ao_atom, p%v, p%f)
@@ -412,13 +428,15 @@ contains
          if (this%part(i)%nonlocal) then
             call nonlocal_response(this%part(i), b, lp, n, d, g)
          else
-            call local_response(this%part(i), b, lp, n, d, g)
+            call local_response(this%part(i), this%part(i)%f, b, lp, n, d, g)
          end if
       end do
    end subroutine xc_hess_add
 
-   subroutine local_response(p, b, lp, n, d, g)
+   subroutine local_response(p, f, b, lp, n, d, g)
+      !! The potentials of dv = f y[d].
       type(part_t), intent(in) :: p
+      real(dp), intent(in) :: f(p%npk, p%xg%npts)
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: n
@@ -440,7 +458,7 @@ contains
                            .false., d, size(dloc), dloc)
          call half_transform(lp, ch, p%ncx, 4, ch%ao, nc, dloc, x)
          call xc_d2_fields(ch%np, ch%nb, ch%tab, p%nc, p%ns, n, p%ncx, .false., size(ch%ao), ch%ao, size(x), x, ch%np, y)
-         call xc_d2_respond(ch%np, ch%nb, ch%tab, p%nf, p%npk, p%xg%npts, p%f, n, y, dv)
+         call xc_d2_respond(ch%np, ch%nb, ch%tab, p%nf, p%npk, p%xg%npts, f, n, y, dv)
          call xc_d2_potential_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, 1, p%ns, n, p%ncx, 4, .false., size(ch%ao), ch%ao, &
                                    ch%np, dv, size(x), x)
          call products(lp, ch, ch%ao, [4, 1], x, [p%ncx, nc], [1.0_dp, 0.0_dp], dloc)
@@ -503,16 +521,17 @@ contains
       do i = 1, size(this%part)
          if (this%part(i)%ns == this%nspin) then
             do s = 1, this%nspin
-               call spin_skeleton(this%part(i), b, lp, s, 1, d(:, :, s), half)
+               call spin_skeleton(this%part(i), this%part(i)%v, b, lp, s, 1, d(:, :, s), half)
             end do
          else
-            call spin_skeleton(this%part(i), b, lp, 1, this%nspin, d, half)
+            call spin_skeleton(this%part(i), this%part(i)%v, b, lp, 1, this%nspin, d, half)
          end if
       end do
    end subroutine xc_hess_skeleton
 
-   subroutine spin_skeleton(p, b, lp, s, nds, d, half)
+   subroutine spin_skeleton(p, v, b, lp, s, nds, d, half)
       type(part_t), intent(in) :: p
+      real(dp), intent(in) :: v(p%nf, p%xg%npts)
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: s, nds
@@ -533,12 +552,12 @@ contains
          call xc_d2_gather(ch%nsq, ch%nb, ch%tab, size(p%xg%b_ao), p%xg%b_ao, b%nao, 1, 1, 1, nds, nds > 1, d, size(dloc), dloc)
          call half_transform(lp, ch, 4, 10, ch%ao, 1, dloc, xphi)
          call xc_d2_potential_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, 1, 1, p%ncx, 10, .true., size(ch%ao), ch%ao, &
-                                   p%xg%npts, p%v, size(z), z)
+                                   p%xg%npts, v, size(z), z)
          call half_transform(lp, ch, p%ncx, p%ncx, z, 1, dloc, xz)
          call xc_d2_same_atom(ch%nsh, ch%nb, ch%tab, p%nc, p%nf, s, p%ncx, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, &
-                              b%sh_c, b%sh_r, b%sh_at, p%xg%npts, p%xg%r, p%v, size(p%xg%b_sh), p%xg%b_sh, p%xg%b_shao, &
+                              b%sh_c, b%sh_r, b%sh_at, p%xg%npts, p%xg%r, v, size(p%xg%b_sh), p%xg%b_sh, p%xg%b_shao, &
                               size(xphi), xphi, size(xz), xz, b%natm, half)
-         call xc_d2_edge_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, p%ncx, size(ch%ao), ch%ao, p%xg%npts, p%v, size(pr), pr, zr)
+         call xc_d2_edge_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, p%ncx, size(ch%ao), ch%ao, p%xg%npts, v, size(pr), pr, zr)
          call products(lp, ch, pr, [p%ncx, 3], zr, [p%ncx, 3], [1.0_dp, 0.0_dp], w)
          call xc_d2_pair_contract(ch%na2, ch%nb, ch%tab, size(p%at), p%at, p%fn_off, size(p%fn), p%fn, size(dloc), dloc, &
                                   size(w), w, b%natm, half)
@@ -585,43 +604,21 @@ contains
       real(dp), intent(inout), contiguous :: fx(:, :, :, :)
       real(dp), intent(inout) :: half(3, b%natm, 3, b%natm)
       type(chunk_t) :: ch
-      real(dp), allocatable :: z(:), pr(:), zr(:), m(:), y(:), dv(:)
+      real(dp), allocatable :: y(:), dv(:)
       integer, allocatable :: list(:)
-      integer :: pos, k
+      integer :: pos
       list = batches_of(p, slot)
       !$acc enter data copyin(slot)
       pos = 0
       do while (pos < size(list))
          call chunk_open(ch, p, b, list, pos, 10, [max(4*p%ns, 7*p%ncx), 3, 6*p%nf])
-         allocate (z(p%ncx*ch%nel), pr(3*p%ncx*ch%nel), zr(3*p%ncx*ch%nel), m(3*ch%nsq))
-         !$acc enter data create(z, pr, zr, m)
-         call xc_d2_potential_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, 1, 1, p%ncx, 10, .true., size(ch%ao), ch%ao, &
-                                   p%xg%npts, p%v, size(z), z)
-         call xc_d2_edge_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, p%ncx, size(ch%ao), ch%ao, p%xg%npts, p%v, size(pr), pr, zr)
-         ! A centre moves against its functions' argument: the minus sign.
-         call products(lp, ch, pr, [p%ncx, 3], z, [p%ncx, 1], [-1.0_dp, 0.0_dp], m)
-         call products(lp, ch, zr, [p%ncx, 3], ch%ao, [10, 1], [-1.0_dp, 1.0_dp], m)
-         call xc_d2_edge_scatter(ch%nsq, ch%nb, ch%tab, size(p%xg%b_ao), p%xg%b_ao, b%nao, p%ao_atom, b%natm, slot, size(m), &
-                                 m, size(fx, 4), fx)
-         !$acc exit data delete(z, pr, zr, m)
-         deallocate (z, pr, zr, m)
+         call edge_potentials(p, p%v, b, lp, ch, slot, s, fx)
          if (.not. p%nonlocal) then
             allocate (y(3*p%nf*ch%nan), dv(3*p%nf*ch%nan))
             !$acc enter data create(y, dv)
             call moved_fields(p, b, lp, ch, d, y)
             call xc_d2_respond_blocks(ch%nan, ch%nb, ch%tab, p%nf, p%npk, p%xg%npts, p%f, size(y), y, dv)
-            if (s == 1) then
-               allocate (m(9*ch%na2))
-               !$acc enter data create(m)
-               do k = 1, ch%nb
-                  associate (nr => p%nf*ch%tab(T_NP, k), nat => 3*ch%tab(T_NAT, k), at => 3*p%nf*ch%tab(T_AN, k) + 1)
-                     call lp%gemm("T", "N", nat, nat, nr, 1.0_dp, y(at), nr, dv(at), nr, 0.0_dp, m(9*ch%tab(T_A2, k) + 1), nat)
-                  end associate
-               end do
-               call xc_d2_block_scatter(ch%na2, ch%nb, ch%tab, size(p%at), p%at, b%natm, slot, size(m), m, half)
-               !$acc exit data delete(m)
-               deallocate (m)
-            end if
+            if (s == 1) call moved_block(p, b, lp, ch, slot, y, dv, half)
             call moved_potentials(p, b, lp, ch, slot, s, dv, fx)
             !$acc exit data delete(y, dv)
             deallocate (y, dv)
@@ -630,6 +627,54 @@ contains
       end do
       !$acc exit data delete(slot)
    end subroutine displaced
+
+   subroutine edge_potentials(p, v, b, lp, ch, slot, s, fx)
+      !! The derivatives of the functions in v's potential matrix.
+      type(part_t), intent(in) :: p
+      real(dp), intent(in) :: v(p%nf, p%xg%npts)
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      type(chunk_t), intent(in) :: ch
+      integer, intent(in) :: slot(b%natm)
+      integer, intent(in) :: s
+      real(dp), intent(inout), contiguous :: fx(:, :, :, :)
+      real(dp), allocatable :: z(:), pr(:), zr(:), m(:)
+      allocate (z(p%ncx*ch%nel), pr(3*p%ncx*ch%nel), zr(3*p%ncx*ch%nel), m(3*ch%nsq))
+      !$acc enter data create(z, pr, zr, m)
+      call xc_d2_potential_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, 1, 1, p%ncx, 10, .true., size(ch%ao), ch%ao, &
+                                p%xg%npts, v, size(z), z)
+      call xc_d2_edge_rows(ch%nel, ch%nb, ch%tab, p%nc, p%nf, s, p%ncx, size(ch%ao), ch%ao, p%xg%npts, v, size(pr), pr, zr)
+      ! A centre moves against its functions' argument: the minus sign.
+      call products(lp, ch, pr, [p%ncx, 3], z, [p%ncx, 1], [-1.0_dp, 0.0_dp], m)
+      call products(lp, ch, zr, [p%ncx, 3], ch%ao, [10, 1], [-1.0_dp, 1.0_dp], m)
+      call xc_d2_edge_scatter(ch%nsq, ch%nb, ch%tab, size(p%xg%b_ao), p%xg%b_ao, b%nao, p%ao_atom, b%natm, slot, size(m), &
+                              m, size(fx, 4), fx)
+      !$acc exit data delete(z, pr, zr, m)
+      deallocate (z, pr, zr, m)
+   end subroutine edge_potentials
+
+   subroutine moved_block(p, b, lp, ch, slot, y, dv, half)
+      !! y^(x) . dv^(y), half of it.
+      type(part_t), intent(in) :: p
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      type(chunk_t), intent(in) :: ch
+      integer, intent(in) :: slot(b%natm)
+      real(dp), intent(in) :: y(3*p%nf*ch%nan), dv(3*p%nf*ch%nan)
+      real(dp), intent(inout) :: half(3, b%natm, 3, b%natm)
+      real(dp), allocatable :: m(:)
+      integer :: k
+      allocate (m(9*ch%na2))
+      !$acc enter data create(m)
+      do k = 1, ch%nb
+         associate (nr => p%nf*ch%tab(T_NP, k), nat => 3*ch%tab(T_NAT, k), at => 3*p%nf*ch%tab(T_AN, k) + 1)
+            call lp%gemm("T", "N", nat, nat, nr, 1.0_dp, y(at), nr, dv(at), nr, 0.0_dp, m(9*ch%tab(T_A2, k) + 1), nat)
+         end associate
+      end do
+      call xc_d2_block_scatter(ch%na2, ch%nb, ch%tab, size(p%at), p%at, b%natm, slot, size(m), m, half)
+      !$acc exit data delete(m)
+      deallocate (m)
+   end subroutine moved_block
 
    subroutine moved_fields(p, b, lp, ch, d, y)
       !! y^(x) of every atom of the chunk's batches.
@@ -787,6 +832,110 @@ contains
       end do
       !$acc exit data delete(own, atom_of, yg, dvg)
    end subroutine nonlocal_displaced
+
+   ! --- The derivatives along a second density ------------------------------------------------
+
+   pure real(dp) function xc_hess_along_bytes(this) result(bytes)
+      !! What the along_* passes take of the device at once, v1 and f1 included.
+      class(trc_xc_hess_t), intent(in) :: this
+      associate (p => this%part(1))
+         bytes = 8.0_dp*(3.0_dp*this%tile + real(2*p%nf + p%npk, dp)*p%xg%npts)
+      end associate
+   end function xc_hess_along_bytes
+
+   subroutine xc_hess_along_setup(this, b, lp, func, d, prel)
+      !! v1 and f1 along `prel` at the ground state's density `d`, for a closed-shell LDA or GGA.
+      class(trc_xc_hess_t), intent(inout) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      type(trc_xc_functional_t), intent(in) :: func
+      !! `setup`'s.
+      real(dp), intent(in), contiguous :: d(:, :, :), prel(:, :, :)
+      !! (nao, nao, 1), Cartesian, device-resident, symmetric.
+      real(dp), allocatable :: y(:, :), yp(:, :)
+      associate (p => this%part(1))
+         allocate (p%v1(p%nf, p%xg%npts), p%f1(p%npk, p%xg%npts), y(p%nf, p%xg%npts), yp(p%nf, p%xg%npts))
+         !$acc enter data create(p%v1, p%f1, y, yp)
+         call density_fields(p, b, lp, 1, 1, 1, d, y)
+         call density_fields(p, b, lp, 1, 1, 1, prel, yp)
+         call xc_d2_kernel_along(p%xg%npts, p%xg%w, func%nk, func%kid, func%coef, p%nc, p%npk, y, yp, p%f, p%v1, p%f1)
+         !$acc exit data delete(y, yp)
+      end associate
+   end subroutine xc_hess_along_setup
+
+   subroutine xc_hess_along_skeleton(this, b, lp, d, prel, half)
+      !! The derivative of `skeleton`, v1 . y^(xy)[D] + v . y^(xy)[P].
+      class(trc_xc_hess_t), intent(in) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      real(dp), intent(in), contiguous :: d(:, :, :), prel(:, :, :)
+      real(dp), intent(inout) :: half(3, b%natm, 3, b%natm)
+      call spin_skeleton(this%part(1), this%part(1)%v1, b, lp, 1, 1, d, half)
+      call spin_skeleton(this%part(1), this%part(1)%v, b, lp, 1, 1, prel, half)
+   end subroutine xc_hess_along_skeleton
+
+   subroutine xc_hess_along_matrices(this, b, lp, d, prel, slot, fx, half)
+      !! The derivative of `matrices`: v1's edge terms and the matrices of f1 y^(x)[D] + f y^(x)[P]
+      !! into fx, and y^(x)[D] . (f1 y^(y)[D] + 2 f y^(y)[P]) into half, whose transpose is added
+      !! later, so the 2 stands for both orders.
+      class(trc_xc_hess_t), intent(in) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      real(dp), intent(in), contiguous :: d(:, :, :), prel(:, :, :)
+      integer, intent(in) :: slot(b%natm)
+      !! Host.
+      real(dp), intent(inout), contiguous :: fx(:, :, :, :)
+      real(dp), intent(inout) :: half(3, b%natm, 3, b%natm)
+      type(chunk_t) :: ch
+      real(dp), allocatable :: y(:), dv(:), dvp(:)
+      integer, allocatable :: list(:)
+      integer :: pos
+      associate (p => this%part(1))
+         list = batches_of(p, slot)
+         !$acc enter data copyin(slot)
+         pos = 0
+         do while (pos < size(list))
+            call chunk_open(ch, p, b, list, pos, 10, [max(4, 7*p%ncx), 3, 9*p%nf])
+            call edge_potentials(p, p%v1, b, lp, ch, slot, 1, fx)
+            allocate (y(3*p%nf*ch%nan), dv(3*p%nf*ch%nan), dvp(3*p%nf*ch%nan))
+            !$acc enter data create(y, dv, dvp)
+            call moved_fields(p, b, lp, ch, prel, y)
+            call xc_d2_respond_blocks(ch%nan, ch%nb, ch%tab, p%nf, p%npk, p%xg%npts, p%f, size(y), y, dvp)
+            call moved_fields(p, b, lp, ch, d, y)
+            call xc_d2_respond_blocks(ch%nan, ch%nb, ch%tab, p%nf, p%npk, p%xg%npts, p%f1, size(y), y, dv)
+            call add(size(dv), dvp, dv)
+            call moved_potentials(p, b, lp, ch, slot, 1, dv, fx)
+            call add(size(dv), dvp, dv)
+            call moved_block(p, b, lp, ch, slot, y, dv, half)
+            !$acc exit data delete(y, dv, dvp)
+            deallocate (y, dv, dvp)
+            call chunk_close(ch)
+         end do
+         !$acc exit data delete(slot)
+      end associate
+   end subroutine xc_hess_along_matrices
+
+   subroutine xc_hess_along_add(this, b, lp, n, d, g)
+      !! The derivative of `add`: g += the potentials of f1 y[d].
+      class(trc_xc_hess_t), intent(in) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      integer, intent(in) :: n
+      real(dp), intent(in), contiguous :: d(:, :, :, :)
+      real(dp), intent(inout), contiguous :: g(:, :, :, :)
+      call local_response(this%part(1), this%part(1)%f1, b, lp, n, d, g)
+   end subroutine xc_hess_along_add
+
+   subroutine add(n, x, y)
+      !! y += x
+      integer, intent(in) :: n
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer :: i
+      do concurrent(i=1:n)
+         y(i) = y(i) + x(i)
+      end do
+   end subroutine add
 
    subroutine clear(m, n, a)
       !! One flat index: n is a few columns, and nvfortran 26.5 has skipped the last outer slice

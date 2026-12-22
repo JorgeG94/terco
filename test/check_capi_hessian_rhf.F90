@@ -186,7 +186,7 @@ contains
       integer(c_int) :: rc
       real(dp) :: href(9, 9)
       integer :: k
-      character(len=15), parameter :: WHAT(2) = [character(len=15) :: "a double hybrid", "RI-MP2 on --df"]
+      character(len=*), parameter :: WHAT(2) = [character(len=34) :: "a double hybrid without its RI-MP2", "RI-MP2 on --df"]
       do k = 1, size(WHAT)
          call setup(h, trim(merge("b2plyp", "      ", k == 1)), href, rc)
          if (rc == TRC_OK) rc = trc_set_hessian_method(h, 7_c_int)

@@ -1274,9 +1274,10 @@ module trc_c_interfaces
          !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
          !! differences of the analytic gradient, for everything that has one; or
          !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
-         !! functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
-         !! restricted Hartree-Fock reference with four-centre integrals. trc_set_df is covered for
-         !! Hartree-Fock and Kohn-Sham. One rank. Invalidates the last Hessian.
+         !! functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+         !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+         !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+         !! Hartree-Fock and Kohn-Sham without RI-MP2. One rank. Invalidates the last Hessian.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle

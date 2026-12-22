@@ -593,11 +593,13 @@ are split across ranks by surface point.
   `trc_cphf_fit.F90` the response's Fock builds. Exchange goes through the
   occupied orbitals; its half-transformed (basis, occupied, auxiliary) tensors
   stay on the host and cross to the device a block at a time. RI-MP2
-  over RHF adds its own part (`src/post_hf/rimp2/trc_rimp2_hess.F90`): the
+  adds its own part (`src/post_hf/rimp2/trc_rimp2_hess.F90`): the
   reference's CPHF solutions, one Z-vector and the amplitudes' derivatives, a
   few occupied orbitals at a time, with no second set of coupled-perturbed
-  solves. Double hybrids and every other method take a finite difference of the
-  gradient.
+  solves. Over a Kohn-Sham reference, as for a double hybrid, the functional's
+  terms are also differentiated along the relaxed density (`trc_xc_hess`'s
+  `along_*`), its third derivatives by a pointwise difference. Every other
+  method takes a finite difference of the gradient.
 - **RI-MP2 and double-hybrid gradients** (`src/post_hf/rimp2/trc_rimp2_grad.F90`)
   add the correlation's relaxed and energy-weighted densities, from a
   Z-vector solved against the reference's own orbital Hessian: CPHF for an

@@ -175,11 +175,11 @@ contains
       call check(error, rc == TRC_ERR_UNSUPPORTED, "RI-MP2 over UHF must be refused, status "//to_string(int(rc)))
       rc = trc_destroy(h)
       if (allocated(error)) return
-      call context(c, "b2plyp", 0, 1, h, rc)
+      call context(c, "tpss", 0, 1, h, rc)
       if (rc == TRC_OK) rc = trc_run_scf(h)
       if (rc == TRC_OK) rc = trc_run_rimp2(h)
       if (rc == TRC_OK) rc = trc_run_hessian(h)
-      call check(error, rc == TRC_ERR_UNSUPPORTED, "a double hybrid must be refused, status "//to_string(int(rc)))
+      call check(error, rc == TRC_ERR_UNSUPPORTED, "RI-MP2 over a meta-GGA must be refused, status "//to_string(int(rc)))
       rc = trc_destroy(h)
       if (allocated(error)) return
       ! A core with nothing left to correlate, through the Fortran entry

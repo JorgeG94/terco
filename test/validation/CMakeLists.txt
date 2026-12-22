@@ -2256,6 +2256,9 @@ target_link_libraries(check_hessian_rimp2 PRIVATE terco_c_interfaces test-drive:
 # The Kohn-Sham ones (gen_hessian_dft), one functional of each kind on terco's own grid.
 terco_add_check(check_hessian_dft check_hessian_dft.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_dft PRIVATE test-drive::test-drive)
+# A double hybrid's (gen_hessian_dh), on terco's own grid, and the C ABI.
+terco_add_check(check_hessian_dh_analytic check_hessian_dh_analytic.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_dh_analytic PRIVATE terco_c_interfaces test-drive::test-drive)
 # Over a density-fitted reference (gen_hessian_df), Hartree-Fock and Kohn-Sham.
 terco_add_check(check_hessian_df check_hessian_df.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_df PRIVATE terco_c_interfaces test-drive::test-drive)

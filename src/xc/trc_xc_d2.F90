@@ -26,7 +26,8 @@ module trc_xc_d2
    use trc_xc_functional_fxc, only: xc_eval_point_fxc_polar, XC_NX, XC_NF
    implicit none
    private
-   public :: xc_d2_collocate, xc_d2_gather, xc_d2_fields, xc_d2_kernel, xc_d2_respond, xc_d2_respond_blocks, xc_d2_potential_rows
+   public :: xc_d2_collocate, xc_d2_gather, xc_d2_fields, xc_d2_kernel, xc_d2_kernel_along, xc_d2_respond
+   public :: xc_d2_respond_blocks, xc_d2_potential_rows
    public :: xc_d2_scatter_symmetric, xc_d2_scatter_half
    public :: xc_d2_moved_fields, xc_d2_moved_store, xc_d2_moved_rows, xc_d2_moved_scatter, xc_d2_edge_rows, xc_d2_edge_scatter
    public :: xc_d2_block_scatter, xc_d2_column_scatter, xc_d2_pair_contract, xc_d2_same_atom
@@ -55,6 +56,12 @@ module trc_xc_d2
    !! d_k of second derivative m among the third ones.
    integer, parameter :: NF_SPIN = 5, NF_MAX = 2*NF_SPIN
    !! Fields of a point, of one spin and of two.
+   real(dp), parameter :: ALONG_STEP = 1.0e-3_dp
+   !! xc_d2_kernel_along's step, the largest relative change of the density or its gradient. The
+   !! four-point difference leaves a truncation in its fourth power and a round-off of about 1e-16
+   !! over it.
+   real(dp), parameter :: ALONG_RHO_MIN = 1.0e-32_dp, ALONG_TMAX = 1.0e30_dp
+   !! trc_xc's XC_KXC_RHO_MIN and XC_KXC_TMAX: densities that give zero, and a cap on the step.
 
 contains
 
@@ -339,6 +346,60 @@ contains
          end do
       end do
    end subroutine kernel_item
+
+   subroutine xc_d2_kernel_along(npts, w, nk, kid, coef, nc, npk, y, yp, f, v1, f1)
+      !! The derivatives of v and f along the fields yp of another density, closed shell, LDA or GGA:
+      !! v1 = f yp, and f1 = d f(y + t yp)/dt by differences, point by point: the functionals have no
+      !! third derivatives here.
+      integer, intent(in) :: npts, nk, nc, npk
+      integer, intent(in) :: kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      real(dp), intent(in) :: w(npts), y(nc, npts), yp(nc, npts), f(npk, npts)
+      real(dp), intent(inout) :: v1(nc, npts), f1(npk, npts)
+      integer :: g
+      do concurrent(g=1:npts)
+         call respond(nc, npk, f(1, g), yp(1, g), v1(1, g))
+         call along_item(w(g), nk, kid, coef, nc, npk, y(1, g), yp(1, g), f1(1, g))
+      end do
+   end subroutine xc_d2_kernel_along
+
+   pure subroutine along_item(w, nk, kid, coef, nc, npk, y, yp, f1)
+      !$acc routine seq
+      real(dp), intent(in) :: w
+      integer, intent(in) :: nk, nc, npk
+      integer, intent(in) :: kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS), y(nc), yp(nc)
+      real(dp), intent(inout) :: f1(npk)
+      real(dp) :: ys(NF_SPIN), vs(NF_SPIN), fs(NF_SPIN*(NF_SPIN + 1)/2)
+      real(dp) :: rel, t, at, weight
+      integer :: i, k
+      do i = 1, npk
+         f1(i) = 0.0_dp
+      end do
+      if (.not. y(1) > ALONG_RHO_MIN) return
+      ! Relative to the local density and gradient, so that the density stays positive.
+      rel = max(abs(yp(1))/y(1), sqrt(yp(2)**2 + yp(3)**2 + yp(4)**2)/ &
+                (sqrt(y(2)**2 + y(3)**2 + y(4)**2) + y(1)**(4.0_dp/3.0_dp)))
+      if (.not. rel > 0.0_dp) return
+      t = min(ALONG_STEP/rel, ALONG_TMAX)
+      ! (8 (f(t) - f(-t)) - (f(2t) - f(-2t)))/(12 t)
+      do k = -2, 2
+         if (k == 0) cycle
+         at = real(k, dp)
+         weight = 8.0_dp*at
+         if (abs(k) == 2) weight = -0.5_dp*at
+         do i = 1, nc
+            ys(i) = y(i) + at*t*yp(i)
+         end do
+         call kernel_item(w, nk, kid, coef, nc, 1, npk, ys, vs, fs)
+         do i = 1, npk
+            f1(i) = f1(i) + weight*fs(i)
+         end do
+      end do
+      do i = 1, npk
+         f1(i) = f1(i)/(12.0_dp*t)
+      end do
+   end subroutine along_item
 
    pure subroutine unpack(h, hs)
       !! The seven invariants' second derivatives as a matrix, from libxc's order.
