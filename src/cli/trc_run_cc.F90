@@ -149,7 +149,6 @@ contains
       ! trc_check_rccsd_gradient names the rest.
       if (r%grad .or. r%opt) then
          if (len(r%pcm) > 0) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a --pcm reference")
-         if (r%df) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a --df reference")
          if (r%cli%is_set("restart")) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a "// &
                                                       "--restart SCF")
          if (r%nranks > 1) call run_die(r, trim(asked)//": the RI-CCSD gradient runs on one rank only")

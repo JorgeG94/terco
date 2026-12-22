@@ -232,7 +232,8 @@ program trc_main
                        "an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be "// &
                        "combined with --rimp2, a functional or --hessian; --grad adds the analytic "// &
                        "RHF + RI-CCSD gradient of a closed shell (RI-CCSD(T) with --riccsd-t) and --opt optimises "// &
-                       "on it, on one rank, not with --pcm, --df or --restart)")
+                       "on it, on one rank, not with --pcm or --restart; a closed shell also runs on a --df "// &
+                       "reference, energy and gradient)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
    call r%cli%add_option("cc-tconv", "--riccsd amplitude convergence: the largest amplitude change (1e-6)")

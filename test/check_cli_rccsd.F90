@@ -34,9 +34,9 @@ module check_cli_rccsd_suite
    !!   - --silent prints the summary but not the iteration table;
    !!   - --riccsd --grad: the summary's and the JSON's gradient against pyscf's DF-RCCSD one (water distorted to C1,
    !!     cc-pVDZ, frozen core 1: test/pyscf_refs/ccsd_grad_water_ccpvdz_fc1.ref), by flags and by a TOML file's
-   !!     [driver] gradient; --riccsd-t --grad likewise against its DF-RCCSD(T) one (GRAD_T); a CCSD that does not
+   !!     [driver] gradient; --riccsd-t --grad likewise against its DF-RCCSD(T) one (GRAD_T), also with --df; a CCSD that does not
    !!     converge, or a (T) that fails, writes no gradient and says so;
-   !!   - each refusal: --rimp2, a functional, --hessian, --opt-freq, --grad and --opt with --pcm, --df or
+   !!   - each refusal: --rimp2, a functional, --hessian, --opt-freq, --grad and --opt with --pcm or
    !!     --restart (with --riccsd and --riccsd-t), an ECP (with --grad too), the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
    !!     reason on the error stream. (--uhf and an odd electron count run the open-shell RI-CCSD: check_cli_uccsd.)
@@ -74,6 +74,7 @@ module check_cli_rccsd_suite
                                                 ' --aux basis_sets/cc-pvdz-rifit.json --econv 1e-13 --gconv 1e-11'// &
                                                 ' --no-incremental --frozen 1'
    character(len=*), parameter :: GRAD_REF = "ccsd_grad_water_ccpvdz_fc1.ref"
+   character(len=*), parameter :: GRAD_REF_DF = "ccsd_grad_water_ccpvdz_df_fc1.ref"  !! the same on a --df RHF
    real(dp), parameter :: TOL_GRAD = 5.0e-10_dp  !! check_capi_rccsd_grad's
 
 contains
@@ -93,6 +94,7 @@ contains
                   new_unittest("--silent prints the summary and no iteration table", test_silent), &
                   new_unittest("--riccsd --grad matches pyscf, by flags and by TOML", test_gradient), &
                   new_unittest("--riccsd-t --grad matches pyscf, by flags and by TOML", test_gradient_triples), &
+                  new_unittest("--riccsd-t --df --grad matches pyscf, by flags and by TOML", test_gradient_df), &
                   new_unittest("combinations the method does not cover are refused", test_refusals), &
                   new_unittest("bad --cc-* values are refused", test_bad_values) &
                   ]
@@ -755,11 +757,8 @@ contains
       call refused(error, COMMON//' --riccsd --opt --uhf 2', 'r_opt_open', "--opt: the open-shell RI-CCSD")
       call refused(error, COMMON//' --riccsd --opt --pcm cpcm --eps 78.3553', 'r_opt_pcm', &
                    "--opt: the RI-CCSD gradient does not take a --pcm reference")
-      call refused(error, COMMON//' --riccsd --opt --df', 'r_opt_df', &
-                   "--opt: the RI-CCSD gradient does not take a --df reference")
       call refused(error, COMMON//' --riccsd --grad --pcm cpcm --eps 78.3553', 'r_grad_pcm', &
                    "does not take a --pcm reference")
-      call refused(error, COMMON//' --riccsd --grad --df', 'r_grad_df', "does not take a --df reference")
       call refused(error, COMMON//' --riccsd --grad --restart none.scf', 'r_grad_restart', "does not take a --restart SCF")
       call refused(error, ' hi.xyz -b def2-svp --riccsd', 'r_ecp', "effective core potential")
       call refused(error, ' hi.xyz -b def2-svp --riccsd --grad', 'r_ecp_grad', "effective core potential")
@@ -780,7 +779,6 @@ contains
       if (allocated(error)) return
       call refused(error, COMMON//' --riccsd-t --grad --pcm cpcm --eps 78.3553', 't_grad_pcm', &
                    "does not take a --pcm reference")
-      call refused(error, COMMON//' --riccsd-t --grad --df', 't_grad_df', "does not take a --df reference")
       call refused(error, COMMON//' --riccsd-t --grad --restart none.scf', 't_grad_restart', &
                    "does not take a --restart SCF")
       call refused(error, ' hi.xyz -b def2-svp --riccsd-t --grad', 't_ecp_grad', "effective core potential")
@@ -898,6 +896,32 @@ contains
       call check(error, has_text('grad_t_failed', "no gradient was computed, because the (T) failed"), &
                  "the skipped gradient is not announced")
    end subroutine test_gradient_triples
+
+   subroutine test_gradient_df(error)
+      !! The density-fitted SCF, with the default --jkfit: (T) by flags, RI-CCSD by a TOML file
+      type(error_type), allocatable, intent(out) :: error
+      type(ccsd_grad_ref_t) :: ref
+      logical :: ok
+
+      if (.not. supported()) return
+      call setup()
+      call read_ccsd_grad_ref(GRAD_REF_DF, ref)
+      call require_run(error, GRAD_COMMON//' --df --riccsd-t --grad --cc-econv 1e-13 --cc-tconv 1e-11', 'grad_df', ok)
+      if (.not. ok .or. allocated(error)) return
+      call gradient_matches(error, 'grad_df', ref, .true.)
+      if (allocated(error)) return
+      call write_toml(work_dir//'/case/grad_df_toml.toml', [character(len=80) :: &
+                      '[molecule]', 'geometry = "ccgrad_water.xyz"', &
+                      '[basis]', 'main = "basis_sets/cc-pvdz.json"', 'auxiliary = "basis_sets/cc-pvdz-rifit.json"', &
+                      '[scf]', 'density_fitted = true', 'energy_tol = 1e-13', 'commutator_tol = 1e-11', &
+                      '[correlation]', 'method = "ri-ccsd"', 'frozen_core = 1', &
+                      '[riccsd]', 'energy_tol = 1e-13', 'amplitude_tol = 1e-11', &
+                      '[driver]', 'gradient = true'])
+      call terco_file('grad_df_toml.toml', 'grad_df_toml', ok)
+      call check(error, ok, "the TOML --df gradient run failed")
+      if (allocated(error)) return
+      call gradient_matches(error, 'grad_df_toml', ref, .false.)
+   end subroutine test_gradient_df
 
    subroutine test_bad_values(error)
       type(error_type), allocatable, intent(out) :: error

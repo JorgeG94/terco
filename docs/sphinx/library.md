@@ -204,10 +204,13 @@ trc_run_gradient(h);
 trc_gradient(h, grad);
 ```
 
-It takes an exact-ERI RHF reference on one rank. `TRC_ERR_UNSUPPORTED`, with the
+It takes an RHF reference on one rank, exact-ERI or, since ABI 1.42, density-fitted
+(`trc_set_df`; the gradient is then of the fitted SCF's energy plus the
+correlation, and makes the SCF's fit again after the solver's memory is
+released). `TRC_ERR_UNSUPPORTED`, with the
 reason in `trc_message`: an open shell (the open-shell RI-CCSD(T) has no
 gradient), a Kohn-Sham reference, an
-effective core potential, PCM, a `trc_set_df` reference, an SCF taken from a file
+effective core potential, PCM, an SCF taken from a file
 (`trc_load_scf`), a basis above the derivative kernels' ceilings, ghost atoms, a
 frozen orbital degenerate with a correlated one, more than one rank, device
 memory that does not fit, or a run whose (T) failed after the RI-CCSD converged

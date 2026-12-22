@@ -33,7 +33,8 @@ module check_rccsd_grad_suite
    use trc_device_memory, only: device_memory_set_cap, device_memory_cap
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
-   use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_gradient
+   use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_gradient, rccsd_grad_correlation, &
+                             rccsd_grad_relaxation
    use trc_rccsd_triples, only: rccsd_triples_finish
    use rccsd_test_support, only: run_scf, read_xyz_bohr
    use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
@@ -77,6 +78,7 @@ contains
                    new_unittest("methane, degenerate orbitals: finite differences", test_methane), &
                    new_unittest("H2O2, two frozen orbitals: finite differences", test_peroxide), &
                    new_unittest("refusals", test_refusals), &
+                   new_unittest("the second stage without the first, or without the fit it needs", test_stages), &
                    new_unittest("(T), water: the pyscf gradients, frozen core 0 and 1", test_t_water), &
                    new_unittest("(T) off: the CCSD gradient is unchanged", test_t_off), &
                    new_unittest("(T), methane STO-3G and 6-31G, degenerate orbitals: symmetry and finite differences", &
@@ -468,6 +470,47 @@ contains
       call device_memory_set_cap(0_int64)
    end subroutine test_caller_cap
 
+   subroutine test_stages(error)
+      !! rccsd_grad_relaxation refuses a job without the first stage, one already used, and one declared fitted that
+      !! comes without its fit; the two stages with the CCSD state left alone are trc_rccsd_gradient
+      type(error_type), allocatable, intent(out) :: error
+
+      integer, parameter :: IC = 2
+      type(trc_rccsd_grad_t) :: job, whole
+
+      call ensure_case(IC, error)
+      if (allocated(error)) return
+      associate (f => fix(IC))
+         call tight(job)
+         call rccsd_grad_relaxation(f%bas, f%pl, job, la)
+         call check(error, .not. job%res%ok .and. index(job%res%message, "needs rccsd_grad_correlation first") > 0, &
+                    "a relaxation with nothing to relax: "//trim(job%res%message))
+         if (allocated(error)) return
+         call tight(job)
+         job%opts%fitted_reference = .true.
+         call rccsd_grad_correlation(f%bas, f%aux, f%pl, f%scf%cmo(:, :, 1), f%scf%eps(:, 1), f%cc, job, la)
+         call check(error, len_trim(job%res%message) == 0, "the first stage: "//trim(job%res%message))
+         if (allocated(error)) return
+         call rccsd_grad_relaxation(f%bas, f%pl, job, la)
+         call check(error, .not. job%res%ok .and. .not. allocated(job%grad) .and. &
+                    index(job%res%message, "needs its fit and its basis") > 0, &
+                    "a fitted reference without its fit: "//trim(job%res%message))
+         if (allocated(error)) return
+         call tight(job)
+         call rccsd_grad_correlation(f%bas, f%aux, f%pl, f%scf%cmo(:, :, 1), f%scf%eps(:, 1), f%cc, job, la)
+         call rccsd_grad_relaxation(f%bas, f%pl, job, la)
+         call check(error, job%res%ok, "the two stages: "//trim(job%res%message))
+         if (allocated(error)) return
+         call tight(whole)
+         call differentiate(f, whole)
+         call check(error, whole%res%ok .and. maxval(abs(whole%grad - job%grad)) < TOL_SAME, &
+                    "the two stages are not trc_rccsd_gradient")
+         if (allocated(error)) return
+         call rccsd_grad_relaxation(f%bas, f%pl, job, la)
+         call check(error, .not. job%res%ok .and. .not. allocated(job%grad), "a job relaxed twice")
+      end associate
+   end subroutine test_stages
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
 
@@ -494,7 +537,7 @@ contains
          call refused(error, f, job, "a DFT (Kohn-Sham) reference")
          if (allocated(error)) return
          job%opts%fitted_reference = .true.
-         call refused(error, f, job, "a density-fitted SCF reference")
+         call refused(error, f, job, "a density-fitted SCF reference needs its fit")
          if (allocated(error)) return
          job%opts%nbeta = 4
          call refused(error, f, job, "an open shell")

@@ -210,7 +210,7 @@ command line, in the input file and in the output, says RI-CCSD.
 
 | Flag | Meaning |
 |---|---|
-| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`; `--grad` adds the gradient of a closed shell (with `--riccsd-t`, the RI-CCSD(T) gradient) and `--opt` optimises on it, below |
+| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`; `--grad` adds the gradient of a closed shell (with `--riccsd-t`, the RI-CCSD(T) gradient) and `--opt` optimises on it, below; a closed shell also runs on a `--df` reference |
 | `--riccsd-t` | `--riccsd` followed by the perturbative triples (T): RI-CCSD(T) |
 | `--cc-econv` | `--riccsd` energy convergence: \|dE\| between iterations, Eh (1e-8) |
 | `--cc-tconv` | `--riccsd` amplitude convergence: the largest amplitude change (1e-6) |
@@ -250,9 +250,9 @@ failed and why, and the exit status is 1.
 `--riccsd --grad` prints the analytic nuclear gradient of E_RHF + E_RI-CCSD,
 and `--riccsd-t --grad` that of E_RHF + E_RI-CCSD(T), frozen core included (the
 JSON's `"gradient of"` says `scf energy + ri-ccsd correlation` or `scf energy +
-ri-ccsd(t) correlation`). Both need a closed shell, an exact-ERI RHF reference
+ri-ccsd(t) correlation`). Both need a closed shell
 and one rank (the open-shell RI-CCSD(T) has no gradient), and are refused before
-the SCF with `--uhf`, `--pcm`, `--df`,
+the SCF with `--uhf`, `--pcm`,
 `--restart` (a save file does not record whether J and K were fitted), more than
 one rank and a basis above the derivative kernels' ceilings. Ghost atoms, a
 frozen orbital degenerate with a correlated one and device memory that does not
@@ -278,7 +278,16 @@ refuses, by name, a plan that does not fit.
 terco ccgrad_water.xyz -b cc-pvdz --riccsd --grad --cc-tconv 1e-9
 terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --grad --cc-tconv 1e-9
 terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --opt
+terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --df --grad       # on a density-fitted SCF
 ```
+
+With `--df` the SCF's J and K are fitted (`--jkfit`, not `--aux`, which stays the
+correlation's own basis), and the energy, `--grad` and `--opt` are those of
+E_DF-RHF plus the correlation on its orbitals. The gradient is the exact
+derivative of that energy: its Z-vector and two-electron derivative use the same
+fit and no four-centre integral. The fit's memory is released before the RI-CCSD
+and the fit is made again for the gradient, after the RI-CCSD's memory is
+released. An open shell with `--df` is refused by the SCF.
 
 `--opt` with `--riccsd` or `--riccsd-t` optimises the geometry on that same
 energy and gradient: every step runs the SCF, the RI-CCSD (with its (T)) and the
@@ -290,7 +299,7 @@ RI-CCSD does not converge or whose (T) fails stops the run, after writing the
 last accepted geometry and the trajectory.
 
 `--riccsd` is refused, before the SCF, together with `--rimp2` (the MP2
-correlation energy is part of its own report), a functional (`-f`), `--grad` or `--opt` with an open shell (or with `--pcm`, `--df`, `--restart`, several ranks),
+correlation energy is part of its own report), a functional (`-f`), `--grad` or `--opt` with an open shell (or with `--pcm`, `--restart`, several ranks),
 `--hessian`, a molecule with an effective core potential and a
 frozen core (`--frozen`, or the default count by element) that leaves no correlated orbital. An
 open shell (`--uhf N`, or an odd electron count) is also refused before the SCF over several ranks, with a
