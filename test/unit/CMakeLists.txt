@@ -757,3 +757,7 @@ target_link_libraries(check_rccsd_triples_response PRIVATE test-drive::test-driv
 # (T) terms, and its memory plan, refusals and int32 guard. The host build runs the same kernels on the host.
 terco_add_check(check_rccsd_triples_reverse check_rccsd_triples_reverse.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive)
+# Distributed multipoles (src/scf/analysis/trc_dma.F90) at fixed orbitals against pyscf (pyscf_refs/dma.ref), with f
+# functions and six-fold ties, plus the sum rule, translation, rotation and the refusals. No SCF, any TERCO_LMAX.
+terco_add_check(check_dma check_dma.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_dma PRIVATE test-drive::test-drive)
