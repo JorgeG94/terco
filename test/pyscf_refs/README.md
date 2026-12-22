@@ -279,6 +279,8 @@ to 1.5e-12, so they hold the general tolerance.
 | (new, PCM) | `pcm_ints_water_631gs.ref`, `pcm_ints_water_ccpvtz.ref` (LMAX=3 build) | `check_pcm_ints.F90` |
 | (new, PCM) | `pcm_scf_main.ref`, `pcm_scf_f.ref` (LMAX=3 build) | `scf_pcm.F90` |
 | (new, CHELPG) | `chelpg.ref` (mqc's grid and fit, pyscf's SCF and `int1e_grids`; no terco binary needed) | `check_chelpg.F90` |
+| (new, moments) | `moments.ref` | `check_moments.F90` |
+| (new, localised orbitals) | `lmo_response_<molecule>_<basis>.ref` (metalquicha's MAKEFP potentials, not pyscf: `TERCO_MQC_EFP` names the directory of its `.efp` files) | `check_lmo_response.F90` |
 | (new, TDDFT basis sets) | `tddft_basis_<molecule>_<basis>_<functional>.ref` (TDA and RPA, no f bases: trc_tddft refuses them; pyscf Davidson checked against the dense roots) | `check_tddft_basis.F90` |
 
 Every `terco/*_vs_pyscf_ref`/`*_ref` ctest entry these scripts used to back

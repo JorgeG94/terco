@@ -28,6 +28,12 @@ target_link_libraries(check_linalg_mat PRIVATE test-drive::test-drive)
 # The imaginary-frequency response's nodes, dense solver, assembly and memory rule on small model matrices (check_imagfreq_dense.F90's header).
 terco_add_check(check_imagfreq_dense check_imagfreq_dense.F90)
 target_link_libraries(check_imagfreq_dense PRIVATE test-drive::test-drive)
+# The first and second moments behind its drives and the localisation, s to f, against pyscf (check_moments.F90's header).
+terco_add_check(check_moments check_moments.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_moments PRIVATE test-drive::test-drive)
+# Foster-Boys sweeps, orbital order, centroid shifts and memory rule on small model matrices (check_localize.F90's header).
+terco_add_check(check_localize check_localize.F90)
+target_link_libraries(check_localize PRIVATE test-drive::test-drive)
 # trc_contract's reorderings and pairwise contractions against plain loops (see check_contract.F90's header).
 terco_add_check(check_contract check_contract.F90)
 target_link_libraries(check_contract PRIVATE test-drive::test-drive)

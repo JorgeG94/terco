@@ -2734,6 +2734,31 @@ set_tests_properties(terco/check_imagfreq_formamide terco/check_imagfreq_formami
 set_tests_properties(terco/check_imagfreq_formamide_df PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
 
 #
+# Foster-Boys orbitals (src/scf/analysis/trc_localize.F90) and the polarizabilities distributed over them
+# (src/scf/response/trc_lmo_response.F90) against metalquicha's MAKEFP potentials (generate.py's lmo_response_* cases):
+# H2O2 without symmetry, planar formamide, and water in a general orientation, whose equivalent bonds and lone
+# pairs test the order. With a fit, and for benzene, whose single orbitals are not unique, only what must hold without
+# a reference. One executable; see check_lmo_response.F90's own header.
+#
+terco_add_check(check_lmo_response check_lmo_response.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS h2o2_c1.xyz basis_sets/6-31gs.json none lmo_response_h2o2_c1_6-31gs.ref)
+target_link_libraries(check_lmo_response PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_lmo_response_formamide
+         COMMAND check_lmo_response formamide.xyz basis_sets/6-31gs.json none lmo_response_formamide_6-31gs.ref)
+add_test(NAME terco/check_lmo_response_water
+         COMMAND check_lmo_response water_rot.xyz basis_sets/cc-pvdz.json none lmo_response_water_rot_cc-pvdz.ref)
+add_test(NAME terco/check_lmo_response_formamide_df
+         COMMAND check_lmo_response formamide.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json none)
+add_test(NAME terco/check_lmo_response_benzene
+         COMMAND check_lmo_response benzene.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json symmetric)
+set_tests_properties(terco/check_lmo_response_formamide terco/check_lmo_response_water
+                     terco/check_lmo_response_formamide_df terco/check_lmo_response_benzene
+                     PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+set_tests_properties(terco/check_lmo_response_formamide_df terco/check_lmo_response_benzene
+                     PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+#
 # The third functional derivative contracted with two densities
 # (trc_xc_kxc_rks_apply, src/xc/trc_xc.F90), LDA and GGA, against pyscf's
 # libxc eval_xc(deriv=3) (test/pyscf_refs/generate.py's gen_kxc, grid

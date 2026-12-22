@@ -35,7 +35,7 @@ module trc_imagfreq
    !! two is refused, since the response would not be the derivative of the energy it came from.
    !!
    !! Refused in `res%err`, before any work: unrestricted and Kohn-Sham references, a continuum solvent, an
-   !! unconverged SCF, spherical bases (a fragment potential is Cartesian by convention), functions above d (the
+   !! unconverged SCF, spherical bases (a fragment potential is Cartesian by convention), functions above f (the
    !! moments stop there), functions dropped for linear dependence, effective core potentials, a gap that is not
    !! positive, unusable frequencies, a fit that does not match, and a molecule over the memory limit. An unstable
    !! reference is an error too, found when its matrix is factorised. Single rank: under MPI every rank that calls
@@ -53,8 +53,8 @@ module trc_imagfreq
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_imagfreq_dense, only: imagfreq_dense_t, imagfreq_dense_bytes, ST_DRIVES, ST_FITTED, ST_CONTRACT, ST_ENGINE
-   use trc_integrals, only: trc_multipoles, integrals_multipole_lmax_refusal
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
+   use trc_moments, only: trc_moments_build, moments_lmax_refusal, N_FIRST_MOMENTS, N_SECOND_MOMENTS
    use trc_scf_df, only: df_jk_t
    use trc_scf_settings, only: trc_scf_options_t, trc_scf_result_t, scf_settings_eri_thresh_env
    use trc_tddft_df, only: df_excitation_t, df_request_t, DF_RESERVE
@@ -78,10 +78,6 @@ module trc_imagfreq
    integer(int64), parameter :: FALLBACK_RESIDENT_BYTES = 4000000000_int64
    !! When the free device memory is unknown (a host build): a 32 GB card less 4 GB for what the SCF and the
    !! integral engine keep resident. `memory_limit` overrides it.
-   integer, parameter :: N_MOMENTS = 9
-   !! Raw moments used: three dipoles, then xx yy zz xy xz yz.
-   integer, parameter :: MOMENT_SLOT(N_MOMENTS) = [1, 2, 3, 4, 8, 12, 5, 6, 9]
-   !! Their places in trc_multipoles' (nao, nao, 39).
 
    integer, parameter :: N_DRIVES = 8, N_SOLVED_QUAD = 5, N_QUAD = 6
    !! All drives, the quadrupoles among them, and the quadrupole components reported.
@@ -378,24 +374,19 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, b%nao)
       type(trc_imagfreq_result_t), intent(inout) :: res
-      real(dp), allocatable :: moments(:, :, :), ao(:, :, :), half(:, :, :), mo(:, :, :)
+      real(dp), allocatable :: ao(:, :, :), half(:, :, :), mo(:, :, :)
       type(trc_gemm_batch_t) :: gb
-      integer :: n, no, nv, k, nm
+      integer :: n, no, nv, nm
       integer(int64) :: n8
 
       n = b%nao
       n8 = n
       no = res%nocc
       nv = res%nvir
-      nm = merge(N_MOMENTS, 3, res%ndrive > 3)
-      allocate (moments(n, n, 39))
-      call trc_multipoles(b, pl, res%origin, moments)
+      nm = merge(N_SECOND_MOMENTS, N_FIRST_MOMENTS, res%ndrive > 3)
       allocate (ao(n, n, nm), half(n, nv, nm), mo(no, nv, nm))
-      do k = 1, nm
-         ao(:, :, k) = moments(:, :, MOMENT_SLOT(k))
-      end do
-      deallocate (moments)
-      !$acc enter data copyin(ao) create(half, mo)
+      !$acc enter data create(ao, half, mo)
+      call trc_moments_build(b, pl, res%origin, nm, ao)
       gb = trc_gemm_batch(n, nv, n, nm, lda=n, ldb=n, ldc=n, sa=n8*n8, sb=0_int64, sc=n8*nv)
       call la%gemm_batched(gb, ao, cmo(1, no + 1), half)
       gb = trc_gemm_batch(no, nv, n, nm, lda=n, ldb=n, ldc=no, sa=0_int64, sb=n8*nv, sc=int(no, int64)*nv, transa="T")
@@ -468,7 +459,7 @@ contains
       type(trc_scf_options_t), intent(in) :: sopts
       character(len=:), allocatable :: msg
 
-      msg = integrals_multipole_lmax_refusal(b)
+      msg = moments_lmax_refusal(b)
       if (len(msg) > 0) then
          msg = "trc_imagfreq: "//msg
       else if (scf%nspin /= 1) then

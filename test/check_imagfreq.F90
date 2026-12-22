@@ -362,9 +362,9 @@ contains
       call expect_refusal(error, res, "effective core")
       if (allocated(error)) return
       b = bas
-      b%sh_l(1) = 3
+      b%sh_l(1) = 4
       call trc_imagfreq_solve(b, la, scf, nocc, sopts, opts, res)
-      call expect_refusal(error, res, "stop at d")
+      call expect_refusal(error, res, "stop at f")
       if (allocated(error)) return
       s = sopts
       s%df = .true.
