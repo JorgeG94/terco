@@ -40,44 +40,70 @@
 !
 module trc_xc_functional
    use pic_types, only: dp
-   use trc_xc_b88, only: b88_exc_vxc_unpolar, b88_exc_vxc_polar, b88_vxc_fxc_unpolar
-   use trc_xc_b97_d, only: b97_d_exc_vxc_unpolar, b97_d_exc_vxc_polar, b97_d_vxc_fxc_unpolar
-   use trc_xc_bmk_c, only: bmk_c_exc_vxc_unpolar, bmk_c_exc_vxc_polar, bmk_c_vxc_fxc_unpolar
-   use trc_xc_lyp, only: lyp_exc_vxc_unpolar, lyp_exc_vxc_polar, lyp_vxc_fxc_unpolar
-   use trc_xc_mpw91_x, only: mpw91_x_exc_vxc_unpolar, mpw91_x_exc_vxc_polar, mpw91_x_vxc_fxc_unpolar
-   use trc_xc_n12_c, only: n12_c_exc_vxc_unpolar, n12_c_exc_vxc_polar, n12_c_vxc_fxc_unpolar
-   use trc_xc_n12_sx_c, only: n12_sx_c_exc_vxc_unpolar, n12_sx_c_exc_vxc_polar, n12_sx_c_vxc_fxc_unpolar
-   use trc_xc_optx_x, only: optx_x_exc_vxc_unpolar, optx_x_exc_vxc_polar, optx_x_vxc_fxc_unpolar
-   use trc_xc_p86_c, only: p86_c_exc_vxc_unpolar, p86_c_exc_vxc_polar, p86_c_vxc_fxc_unpolar
+   use trc_xc_b88, only: b88_exc_vxc_unpolar, b88_exc_vxc_polar, &
+      b88_vxc_fxc_unpolar, b88_vxc_fxc_polar
+   use trc_xc_b97_d, only: b97_d_exc_vxc_unpolar, b97_d_exc_vxc_polar, &
+      b97_d_vxc_fxc_unpolar, b97_d_vxc_fxc_polar
+   use trc_xc_bmk_c, only: bmk_c_exc_vxc_unpolar, bmk_c_exc_vxc_polar, &
+      bmk_c_vxc_fxc_unpolar, bmk_c_vxc_fxc_polar
+   use trc_xc_lyp, only: lyp_exc_vxc_unpolar, lyp_exc_vxc_polar, &
+      lyp_vxc_fxc_unpolar, lyp_vxc_fxc_polar
+   use trc_xc_mpw91_x, only: mpw91_x_exc_vxc_unpolar, mpw91_x_exc_vxc_polar, &
+      mpw91_x_vxc_fxc_unpolar, mpw91_x_vxc_fxc_polar
+   use trc_xc_n12_c, only: n12_c_exc_vxc_unpolar, n12_c_exc_vxc_polar, &
+      n12_c_vxc_fxc_unpolar, n12_c_vxc_fxc_polar
+   use trc_xc_n12_sx_c, only: n12_sx_c_exc_vxc_unpolar, n12_sx_c_exc_vxc_polar, &
+      n12_sx_c_vxc_fxc_unpolar, n12_sx_c_vxc_fxc_polar
+   use trc_xc_optx_x, only: optx_x_exc_vxc_unpolar, optx_x_exc_vxc_polar, &
+      optx_x_vxc_fxc_unpolar, optx_x_vxc_fxc_polar
+   use trc_xc_p86_c, only: p86_c_exc_vxc_unpolar, p86_c_exc_vxc_polar, &
+      p86_c_vxc_fxc_unpolar, p86_c_vxc_fxc_polar
    use trc_xc_p86vwn_ft_c, only: p86vwn_ft_c_exc_vxc_unpolar, p86vwn_ft_c_exc_vxc_polar, &
-      p86vwn_ft_c_vxc_fxc_unpolar
-   use trc_xc_pbe_c, only: pbe_c_exc_vxc_unpolar, pbe_c_exc_vxc_polar, pbe_c_vxc_fxc_unpolar
-   use trc_xc_pbe_sol_c, only: pbe_sol_c_exc_vxc_unpolar, pbe_sol_c_exc_vxc_polar, pbe_sol_c_vxc_fxc_unpolar
-   use trc_xc_pbe_x, only: pbe_x_exc_vxc_unpolar, pbe_x_exc_vxc_polar, pbe_x_vxc_fxc_unpolar
-   use trc_xc_pw86_x, only: pw86_x_exc_vxc_unpolar, pw86_x_exc_vxc_polar, pw86_x_vxc_fxc_unpolar
-   use trc_xc_pw91_c, only: pw91_c_exc_vxc_unpolar, pw91_c_exc_vxc_polar, pw91_c_vxc_fxc_unpolar
-   use trc_xc_pw91_lda, only: pw91_lda_exc_vxc_unpolar, pw91_lda_exc_vxc_polar, pw91_lda_vxc_fxc_unpolar
+      p86vwn_ft_c_vxc_fxc_unpolar, p86vwn_ft_c_vxc_fxc_polar
+   use trc_xc_pbe_c, only: pbe_c_exc_vxc_unpolar, pbe_c_exc_vxc_polar, &
+      pbe_c_vxc_fxc_unpolar, pbe_c_vxc_fxc_polar
+   use trc_xc_pbe_sol_c, only: pbe_sol_c_exc_vxc_unpolar, pbe_sol_c_exc_vxc_polar, &
+      pbe_sol_c_vxc_fxc_unpolar, pbe_sol_c_vxc_fxc_polar
+   use trc_xc_pbe_x, only: pbe_x_exc_vxc_unpolar, pbe_x_exc_vxc_polar, &
+      pbe_x_vxc_fxc_unpolar, pbe_x_vxc_fxc_polar
+   use trc_xc_pw86_x, only: pw86_x_exc_vxc_unpolar, pw86_x_exc_vxc_polar, &
+      pw86_x_vxc_fxc_unpolar, pw86_x_vxc_fxc_polar
+   use trc_xc_pw91_c, only: pw91_c_exc_vxc_unpolar, pw91_c_exc_vxc_polar, &
+      pw91_c_vxc_fxc_unpolar, pw91_c_vxc_fxc_polar
+   use trc_xc_pw91_lda, only: pw91_lda_exc_vxc_unpolar, pw91_lda_exc_vxc_polar, &
+      pw91_lda_vxc_fxc_unpolar, pw91_lda_vxc_fxc_polar
    use trc_xc_pw91_lda_mod, only: pw91_lda_mod_exc_vxc_unpolar, pw91_lda_mod_exc_vxc_polar, &
-      pw91_lda_mod_vxc_fxc_unpolar
+      pw91_lda_mod_vxc_fxc_unpolar, pw91_lda_mod_vxc_fxc_polar
    use trc_xc_pw91_lda_rpa, only: pw91_lda_rpa_exc_vxc_unpolar, pw91_lda_rpa_exc_vxc_polar, &
-      pw91_lda_rpa_vxc_fxc_unpolar
-   use trc_xc_pw91_x, only: pw91_x_exc_vxc_unpolar, pw91_x_exc_vxc_polar, pw91_x_vxc_fxc_unpolar
-   use trc_xc_pz81, only: pz81_exc_vxc_unpolar, pz81_exc_vxc_polar, pz81_vxc_fxc_unpolar
-   use trc_xc_pz81_mod, only: pz81_mod_exc_vxc_unpolar, pz81_mod_exc_vxc_polar, pz81_mod_vxc_fxc_unpolar
-   use trc_xc_rev_pbe_x, only: rev_pbe_x_exc_vxc_unpolar, rev_pbe_x_exc_vxc_polar, rev_pbe_x_vxc_fxc_unpolar
-   use trc_xc_rpbe_x, only: rpbe_x_exc_vxc_unpolar, rpbe_x_exc_vxc_polar, rpbe_x_vxc_fxc_unpolar
+      pw91_lda_rpa_vxc_fxc_unpolar, pw91_lda_rpa_vxc_fxc_polar
+   use trc_xc_pw91_x, only: pw91_x_exc_vxc_unpolar, pw91_x_exc_vxc_polar, &
+      pw91_x_vxc_fxc_unpolar, pw91_x_vxc_fxc_polar
+   use trc_xc_pz81, only: pz81_exc_vxc_unpolar, pz81_exc_vxc_polar, &
+      pz81_vxc_fxc_unpolar, pz81_vxc_fxc_polar
+   use trc_xc_pz81_mod, only: pz81_mod_exc_vxc_unpolar, pz81_mod_exc_vxc_polar, &
+      pz81_mod_vxc_fxc_unpolar, pz81_mod_vxc_fxc_polar
+   use trc_xc_rev_pbe_x, only: rev_pbe_x_exc_vxc_unpolar, rev_pbe_x_exc_vxc_polar, &
+      rev_pbe_x_vxc_fxc_unpolar, rev_pbe_x_vxc_fxc_polar
+   use trc_xc_rpbe_x, only: rpbe_x_exc_vxc_unpolar, rpbe_x_exc_vxc_polar, &
+      rpbe_x_vxc_fxc_unpolar, rpbe_x_vxc_fxc_polar
    use trc_xc_slater_exchange, only: slater_exchange_exc_vxc_unpolar, slater_exchange_exc_vxc_polar, &
-      slater_exchange_vxc_fxc_unpolar
+      slater_exchange_vxc_fxc_unpolar, slater_exchange_vxc_fxc_polar
    use trc_xc_sogga11_x_c, only: sogga11_x_c_exc_vxc_unpolar, sogga11_x_c_exc_vxc_polar, &
-      sogga11_x_c_vxc_fxc_unpolar
+      sogga11_x_c_vxc_fxc_unpolar, sogga11_x_c_vxc_fxc_polar
    use trc_xc_sogga11_x_x, only: sogga11_x_x_exc_vxc_unpolar, sogga11_x_x_exc_vxc_polar, &
-      sogga11_x_x_vxc_fxc_unpolar
-   use trc_xc_vwn, only: vwn_exc_vxc_unpolar, vwn_exc_vxc_polar, vwn_vxc_fxc_unpolar
-   use trc_xc_vwn_rpa, only: vwn_rpa_exc_vxc_unpolar, vwn_rpa_exc_vxc_polar, vwn_rpa_vxc_fxc_unpolar
-   use trc_xc_wb97_xc, only: wb97_xc_exc_vxc_unpolar, wb97_xc_exc_vxc_polar, wb97_xc_vxc_fxc_unpolar
-   use trc_xc_wb97x_d_xc, only: wb97x_d_xc_exc_vxc_unpolar, wb97x_d_xc_exc_vxc_polar, wb97x_d_xc_vxc_fxc_unpolar
-   use trc_xc_wb97x_v_xc, only: wb97x_v_xc_exc_vxc_unpolar, wb97x_v_xc_exc_vxc_polar, wb97x_v_xc_vxc_fxc_unpolar
-   use trc_xc_wb97x_xc, only: wb97x_xc_exc_vxc_unpolar, wb97x_xc_exc_vxc_polar, wb97x_xc_vxc_fxc_unpolar
+      sogga11_x_x_vxc_fxc_unpolar, sogga11_x_x_vxc_fxc_polar
+   use trc_xc_vwn, only: vwn_exc_vxc_unpolar, vwn_exc_vxc_polar, &
+      vwn_vxc_fxc_unpolar, vwn_vxc_fxc_polar
+   use trc_xc_vwn_rpa, only: vwn_rpa_exc_vxc_unpolar, vwn_rpa_exc_vxc_polar, &
+      vwn_rpa_vxc_fxc_unpolar, vwn_rpa_vxc_fxc_polar
+   use trc_xc_wb97_xc, only: wb97_xc_exc_vxc_unpolar, wb97_xc_exc_vxc_polar, &
+      wb97_xc_vxc_fxc_unpolar, wb97_xc_vxc_fxc_polar
+   use trc_xc_wb97x_d_xc, only: wb97x_d_xc_exc_vxc_unpolar, wb97x_d_xc_exc_vxc_polar, &
+      wb97x_d_xc_vxc_fxc_unpolar, wb97x_d_xc_vxc_fxc_polar
+   use trc_xc_wb97x_v_xc, only: wb97x_v_xc_exc_vxc_unpolar, wb97x_v_xc_exc_vxc_polar, &
+      wb97x_v_xc_vxc_fxc_unpolar, wb97x_v_xc_vxc_fxc_polar
+   use trc_xc_wb97x_xc, only: wb97x_xc_exc_vxc_unpolar, wb97x_xc_exc_vxc_polar, &
+      wb97x_xc_vxc_fxc_unpolar, wb97x_xc_vxc_fxc_polar
    use trc_xc_bc95_c, only: bc95_c_exc_vxc_unpolar, bc95_c_exc_vxc_polar
    use trc_xc_bmk_x, only: bmk_x_exc_vxc_unpolar, bmk_x_exc_vxc_polar
    use trc_xc_cf22d_c, only: cf22d_c_exc_vxc_unpolar, cf22d_c_exc_vxc_polar
@@ -130,7 +156,7 @@ module trc_xc_functional
    private
 
    public :: trc_xc_functional_t, xc_eval_point, xc_eval_point_polar, xc_functional_by_name
-   public :: xc_eval_point_fxc
+   public :: xc_eval_point_fxc, xc_eval_point_fxc_polar
    public :: xc_eval_point_mgga, xc_eval_point_mgga_polar
    public :: xc_is_double_hybrid
    public :: XC_FAMILY_LDA, XC_FAMILY_GGA, XC_FAMILY_MGGA, XC_MAX_KERNELS
@@ -616,6 +642,170 @@ contains
          vs_bb = vs_bb + coef(k)*sbb
       end do
    end subroutine xc_eval_point_polar
+
+   !
+   ! The spin-resolved second derivatives of the composed functional, plus the
+   ! three first derivatives in sigma, packed in libxc's order:
+   !   vsigma      aa, ab, bb
+   !   v2rho2      a a, a b, b b
+   !   v2rhosigma  a aa, a ab, a bb, b aa, b ab, b bb
+   !   v2sigma2    aa aa, aa ab, aa bb, ab ab, ab bb, bb bb
+   ! The triplet response of a closed shell needs these at equal spin densities.
+   ! An LDA kernel leaves every sigma derivative at zero.
+   !
+   pure subroutine xc_eval_point_fxc_polar(nk, kid, coef, rho_a, rho_b, s_aa, s_ab, s_bb, &
+            vsigma, v2rho2, v2rhosigma, v2sigma2)
+      !$acc routine seq
+      integer, parameter :: NPACK = 6
+      integer, intent(in) :: nk
+      integer, intent(in) :: kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: rho_a, rho_b, s_aa, s_ab, s_bb
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      real(dp), intent(out) :: vsigma(3), v2rho2(3), v2rhosigma(NPACK), v2sigma2(NPACK)
+      real(dp) :: vs(3), frr(3), frs(NPACK), fss(NPACK)
+      real(dp) :: va, vb
+      integer :: k
+
+      vsigma = 0.0_dp
+      v2rho2 = 0.0_dp
+      v2rhosigma = 0.0_dp
+      v2sigma2 = 0.0_dp
+      do k = 1, nk
+         vs = 0.0_dp
+         frr = 0.0_dp
+         frs = 0.0_dp
+         fss = 0.0_dp
+         select case (kid(k))
+         case (XC_K_B88)
+         call b88_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_B97_D)
+         call b97_d_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_BMK_C)
+         call bmk_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_LYP)
+         call lyp_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_MPW91_X)
+         call mpw91_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, &
+            vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_N12_C)
+         call n12_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_N12_SX_C)
+         call n12_sx_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, &
+            vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_OPTX_X)
+         call optx_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_P86_C)
+         call p86_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_P86VWN_FT_C)
+         call p86vwn_ft_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, &
+            s_bb, va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PBE_C)
+         call pbe_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PBE_SOL_C)
+         call pbe_sol_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, &
+            va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PBE_X)
+         call pbe_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PW86_X)
+         call pw86_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PW91_C)
+         call pw91_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PW91_LDA)
+         call pw91_lda_vxc_fxc_polar(rho_a, rho_b, va, vb, frr(1), &
+            frr(2), frr(3))
+         case (XC_K_PW91_LDA_MOD)
+         call pw91_lda_mod_vxc_fxc_polar(rho_a, rho_b, va, vb, &
+            frr(1), frr(2), frr(3))
+         case (XC_K_PW91_LDA_RPA)
+         call pw91_lda_rpa_vxc_fxc_polar(rho_a, rho_b, va, vb, &
+            frr(1), frr(2), frr(3))
+         case (XC_K_PW91_X)
+         call pw91_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_PZ81)
+         call pz81_vxc_fxc_polar(rho_a, rho_b, va, vb, frr(1), frr(2), frr(3))
+         case (XC_K_PZ81_MOD)
+         call pz81_mod_vxc_fxc_polar(rho_a, rho_b, va, vb, frr(1), &
+            frr(2), frr(3))
+         case (XC_K_REV_PBE_X)
+         call rev_pbe_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, &
+            va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_RPBE_X)
+         call rpbe_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, vb, &
+            vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_SLATER_EXCHANGE)
+         call slater_exchange_vxc_fxc_polar(rho_a, rho_b, va, vb, &
+            frr(1), frr(2), frr(3))
+         case (XC_K_SOGGA11_X_C)
+         call sogga11_x_c_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, &
+            s_bb, va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_SOGGA11_X_X)
+         call sogga11_x_x_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, &
+            s_bb, va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_VWN)
+         call vwn_vxc_fxc_polar(rho_a, rho_b, va, vb, frr(1), frr(2), frr(3))
+         case (XC_K_VWN_RPA)
+         call vwn_rpa_vxc_fxc_polar(rho_a, rho_b, va, vb, frr(1), frr(2), &
+            frr(3))
+         case (XC_K_WB97_XC)
+         call wb97_xc_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, &
+            vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_WB97X_D_XC)
+         call wb97x_d_xc_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, &
+            va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_WB97X_V_XC)
+         call wb97x_v_xc_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, &
+            va, vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), &
+            frs(4), frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case (XC_K_WB97X_XC)
+         call wb97x_xc_vxc_fxc_polar(rho_a, rho_b, s_aa, s_ab, s_bb, va, &
+            vb, vs(1), vs(2), vs(3), frr(1), frr(2), frr(3), frs(1), frs(2), frs(3), frs(4), &
+            frs(5), frs(6), fss(1), fss(2), fss(3), fss(4), fss(5), fss(6))
+         case default
+         vs = 0.0_dp
+         frr = 0.0_dp
+         frs = 0.0_dp
+         fss = 0.0_dp
+         end select
+         vsigma = vsigma + coef(k)*vs
+         v2rho2 = v2rho2 + coef(k)*frr
+         v2rhosigma = v2rhosigma + coef(k)*frs
+         v2sigma2 = v2sigma2 + coef(k)*fss
+      end do
+   end subroutine xc_eval_point_fxc_polar
 
    !
    ! Energy per particle and first derivatives of a composed meta-GGA at one

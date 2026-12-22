@@ -58,7 +58,6 @@ import xc_kernel_discovery  # noqa: E402
 
 INDENT = "   "
 LINE_WIDTH = 96
-USE_WIDTH = 112  # a `use` line that fits stays one line
 
 # --------------------------------------------------------------------------
 # terco-only entries, unchanged from the hand-written registry. `kernels`
@@ -442,19 +441,14 @@ def emit_fortran(entries: list[Entry], available_kernels: list[str]) -> str:
             # No second derivatives translated for a meta-GGA.
             lines.append(f"{INDENT}use trc_xc_{stem}, only: {stem}_exc_vxc_unpolar, {stem}_exc_vxc_polar")
             continue
-        one = (f"{INDENT}use trc_xc_{stem}, only: {stem}_exc_vxc_unpolar, {stem}_exc_vxc_polar, "
-               f"{stem}_vxc_fxc_unpolar")
-        if len(one) <= USE_WIDTH:
-            lines.append(one)
-        else:
-            lines.append(f"{INDENT}use trc_xc_{stem}, only: {stem}_exc_vxc_unpolar, {stem}_exc_vxc_polar, &")
-            lines.append(f"{INDENT}{INDENT}{stem}_vxc_fxc_unpolar")
+        lines.append(f"{INDENT}use trc_xc_{stem}, only: {stem}_exc_vxc_unpolar, {stem}_exc_vxc_polar, &")
+        lines.append(f"{INDENT}{INDENT}{stem}_vxc_fxc_unpolar, {stem}_vxc_fxc_polar")
     lines += [
         f"{INDENT}implicit none",
         f"{INDENT}private",
         "",
         f"{INDENT}public :: trc_xc_functional_t, xc_eval_point, xc_eval_point_polar, xc_functional_by_name",
-        f"{INDENT}public :: xc_eval_point_fxc",
+        f"{INDENT}public :: xc_eval_point_fxc, xc_eval_point_fxc_polar",
         f"{INDENT}public :: xc_eval_point_mgga, xc_eval_point_mgga_polar",
         f"{INDENT}public :: xc_is_double_hybrid",
         f"{INDENT}public :: XC_FAMILY_LDA, XC_FAMILY_GGA, XC_FAMILY_MGGA, XC_MAX_KERNELS",
@@ -642,6 +636,7 @@ def emit_fortran(entries: list[Entry], available_kernels: list[str]) -> str:
     lines.append(f"{INDENT}end subroutine xc_eval_point_polar")
     lines.append("")
 
+    lines.extend(emit_fxc_polar(semilocal, kid_name))
     lines.extend(emit_mgga_eval(mgga_dispatch, kid_name))
 
     # xc_functional_by_name
@@ -733,6 +728,65 @@ def emit_fortran(entries: list[Entry], available_kernels: list[str]) -> str:
 
 
 _FAMILY_CACHE: dict[str, str] = {}
+
+
+def emit_fxc_polar(semilocal: list[str], kid_name: dict[str, str]) -> list[str]:
+    """xc_eval_point_fxc_polar, the spin-resolved second derivatives.
+
+    The outputs are three packed arrays in libxc's order, not 18 scalars: the
+    routine only accumulates them, and its callers index them by spin block.
+    It calls the same `_vxc_fxc_polar` routines check_xc.F90 validates.
+    """
+    I = INDENT
+    rs = ["frs(1)", "frs(2)", "frs(3)", "frs(4)", "frs(5)", "frs(6)"]
+    ss = ["fss(1)", "fss(2)", "fss(3)", "fss(4)", "fss(5)", "fss(6)"]
+    lines = [
+        f"{I}!",
+        f"{I}! The spin-resolved second derivatives of the composed functional, plus the",
+        f"{I}! three first derivatives in sigma, packed in libxc's order:",
+        f"{I}!   vsigma      aa, ab, bb",
+        f"{I}!   v2rho2      a a, a b, b b",
+        f"{I}!   v2rhosigma  a aa, a ab, a bb, b aa, b ab, b bb",
+        f"{I}!   v2sigma2    aa aa, aa ab, aa bb, ab ab, ab bb, bb bb",
+        f"{I}! The triplet response of a closed shell needs these at equal spin densities.",
+        f"{I}! An LDA kernel leaves every sigma derivative at zero.",
+        f"{I}!",
+        f"{I}pure subroutine xc_eval_point_fxc_polar(nk, kid, coef, rho_a, rho_b, s_aa, s_ab, s_bb, &",
+        f"{I}{I}{I}{I}vsigma, v2rho2, v2rhosigma, v2sigma2)",
+        f"{I}{I}!$acc routine seq",
+    ]
+    lines.append(f"{I}{I}integer, parameter :: NPACK = 6")
+    lines.extend(_kid_decls(["rho_a", "rho_b", "s_aa", "s_ab", "s_bb"]))
+    lines += [
+        f"{I}{I}real(dp), intent(out) :: vsigma(3), v2rho2(3), v2rhosigma(NPACK), v2sigma2(NPACK)",
+        f"{I}{I}real(dp) :: vs(3), frr(3), frs(NPACK), fss(NPACK)",
+        f"{I}{I}real(dp) :: va, vb",
+        f"{I}{I}integer :: k",
+        "",
+    ]
+    lines.extend(_zero(2, ["vsigma", "v2rho2", "v2rhosigma", "v2sigma2"]))
+    lines.append(f"{I}{I}do k = 1, nk")
+    lines.extend(_zero(3, ["vs", "frr", "frs", "fss"]))
+    lines.append(f"{I}{I}{I}select case (kid(k))")
+    for stem in semilocal:
+        if _family_of(stem) == "gga":
+            args = ["rho_a", "rho_b", "s_aa", "s_ab", "s_bb", "va", "vb", "vs(1)", "vs(2)", "vs(3)",
+                    "frr(1)", "frr(2)", "frr(3)", *rs, *ss]
+        else:
+            args = ["rho_a", "rho_b", "va", "vb", "frr(1)", "frr(2)", "frr(3)"]
+        lines.extend(_case(kid_name[stem], f"call {stem}_vxc_fxc_polar({', '.join(args)})", wrapped=True))
+    lines.extend(_case_default(["vs", "frr", "frs", "fss"]))
+    lines += [
+        f"{I}{I}{I}end select",
+        f"{I}{I}{I}vsigma = vsigma + coef(k)*vs",
+        f"{I}{I}{I}v2rho2 = v2rho2 + coef(k)*frr",
+        f"{I}{I}{I}v2rhosigma = v2rhosigma + coef(k)*frs",
+        f"{I}{I}{I}v2sigma2 = v2sigma2 + coef(k)*fss",
+        f"{I}{I}end do",
+        f"{I}end subroutine xc_eval_point_fxc_polar",
+        "",
+    ]
+    return lines
 
 
 def emit_mgga_eval(dispatch: list[str], kid_name: dict[str, str]) -> list[str]:
