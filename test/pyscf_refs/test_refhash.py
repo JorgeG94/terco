@@ -88,6 +88,8 @@ class RestaleTests(unittest.TestCase):
                           "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp",
                           "hessian_rhf_water_6-31gs", "hessian_rhf_water_cc-pvdz",
                           "hessian_rhf_water_cc-pvtz", "hessian_rhf_water2_6-31gs",
+                          "hessian_rimp2_water_6-31gs", "hessian_rimp2_water_cc-pvdz",
+                          "hessian_rimp2_water_cc-pvtz",
                           "hessian_uhf_water_cation_6-31gs", "hessian_uhf_water_cation_cc-pvtz",
                           "hessian_uhf_water_triplet_cc-pvdz", "hessian_uhf_h2_cation_cc-pvdz",
                           "hessian_dft_water_svwn", "hessian_dft_water_pbe", "hessian_dft_water_b3lyp",

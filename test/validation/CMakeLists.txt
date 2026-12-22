@@ -2250,6 +2250,9 @@ target_link_libraries(check_hessian_rhf PRIVATE test-drive::test-drive)
 # The unrestricted one (gen_hessian_uhf), open shells and an empty beta channel.
 terco_add_check(check_hessian_uhf check_hessian_uhf.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_uhf PRIVATE test-drive::test-drive)
+# RHF + RI-MP2 (gen_hessian_rimp2), the Fortran entry and the C ABI.
+terco_add_check(check_hessian_rimp2 check_hessian_rimp2.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_rimp2 PRIVATE terco_c_interfaces test-drive::test-drive)
 # The Kohn-Sham ones (gen_hessian_dft), one functional of each kind on terco's own grid.
 terco_add_check(check_hessian_dft check_hessian_dft.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_dft PRIVATE test-drive::test-drive)

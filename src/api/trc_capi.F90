@@ -62,6 +62,7 @@ module trc_capi
                              trc_pair_eri_cache_t
    use trc_scf_grad, only: trc_scf_gradient, trc_scf_grad_sym_t, trc_scf_grad_reuse_t
    use trc_rimp2_grad, only: trc_rimp2_gradient, trc_rimp2_grad_t, rimp2_grad_reference_refusal
+   use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t
    use trc_pcm_grad, only: pcm_grad_scf_add
    use trc_scf_settings, only: scf_settings_spin_rule, scf_settings_eri_thresh_env, scf_settings_is_aufbau, ROTATION_SIZE
    use trc_scf_df, only: df_jk_t
@@ -5292,8 +5293,8 @@ contains
       !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
       !! differences of the analytic gradient, for everything that has one; or
       !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
-      !! functional but the double hybrids, restricted or unrestricted, with four-centre
-      !! integrals on one rank. Invalidates the last Hessian.
+      !! functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
+      !! restricted Hartree-Fock reference, with four-centre integrals on one rank. Invalidates the last Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5340,8 +5341,8 @@ contains
          why = "no term for a double hybrid's perturbative part"
       else if (cx%opts%frac_occ .or. .not. reference_is_aufbau(cx)) then
          why = "integer aufbau occupations only"
-      else if (cx%rimp2_ok) then
-         why = "no RI-MP2 term (run the SCF again to drop the RI-MP2 result)"
+      else if (cx%rimp2_ok .and. (len_trim(cx%opts%functional) > 0 .or. cx%res%nspin /= 1)) then
+         why = "RI-MP2 over a restricted Hartree-Fock reference only (run the SCF again to drop the RI-MP2 result)"
       else if (ccsd_energy_held(cx)) then
          why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
       else if (cx%tddft_ok) then
@@ -5376,13 +5377,15 @@ contains
       type(trc_hess_options_t) :: hopts
       type(trc_hess_result_t) :: hres
       type(trc_hess_orbitals_t) :: orbitals
+      type(trc_rimp2_hess_options_t) :: mp2_opts
+      type(trc_rimp2_hess_result_t) :: mp2_res
       type(trc_xc_functional_t) :: func
       type(error_t) :: err
       type(timer_type) :: wall
       real(dp), allocatable :: dguess(:, :, :)
       real(dp) :: conv_diis, commutator
       integer :: guess_kind, nmo
-      logical :: have_func, grids_held
+      logical :: have_func, grids_held, correlated
       cx%hess_ok = .false.
       if (symmetry_wanted(cx)) then
          if (.not. sym_lenient(cx)) then
@@ -5421,7 +5424,10 @@ contains
          cx%opts%conv_diis = min(conv_diis, HESSIAN_CONV_DIIS)
          cx%guess_kind = TRC_GUESS_GIVEN
          cx%dguess = cx%res%dmat
+         correlated = cx%rimp2_ok
          status = trc_run_scf(handle)
+         ! The SCF dropped the RI-MP2 result, which says whose Hessian this is.
+         if (status == TRC_OK .and. correlated) status = trc_run_rimp2(handle)
          cx%opts%conv_diis = conv_diis
          cx%guess_kind = guess_kind
          if (allocated(cx%dguess)) deallocate (cx%dguess)
@@ -5451,6 +5457,15 @@ contains
          if (cx%res%nspin == 2) then
             call trc_scf_hessian_uhf(cx%bb%b, cx%la, orbitals%nocc, cx%res%cmo(:, 1:nmo, :), cx%res%eps(1:nmo, :), &
                                      hopts, hres, err)
+         else if (cx%rimp2_ok) then
+            mp2_opts%eri_thresh = hopts%eri_thresh
+            mp2_opts%decontract = hopts%decontract
+            mp2_opts%verbose = hopts%verbose
+            mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)
+            orbitals%c = cx%res%cmo(:, 1:nmo, :)
+            orbitals%eps = cx%res%eps(1:nmo, :)
+            call trc_rimp2_hessian(cx%bb%b, cx%ab%b, cx%la, orbitals, mp2_opts, mp2_res, err)
+            if (.not. err%has_error()) call move_alloc(mp2_res%hess, hres%hess)
          else
             call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, &
                                      hres, err)

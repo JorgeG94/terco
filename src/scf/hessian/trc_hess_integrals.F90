@@ -33,6 +33,7 @@ module trc_hess_integrals
    private
    public :: hess_integrals_one_electron, hess_integrals_two_electron
    public :: hess_integrals_core_matrices, hess_integrals_fock_matrices
+   public :: hess_integrals_pair_classes, hess_integrals_pair_class
    public :: TRC_HESS_LMAX, HESS_THRESH_MARGIN, trc_hess_operator_t
 
    type :: trc_hess_operator_t
@@ -400,13 +401,14 @@ contains
       real(dp), intent(in) :: wmat(b%nao, b%nao), dmat(b%nao, b%nao)
       real(dp), intent(inout) :: hess(3, b%natm, 3, b%natm)
       integer, allocatable :: pairs(:, :), off(:, :)
-      integer :: la, lb
-      call pair_classes(b, pl, pairs, off)
+      integer :: la, lb, pair_class
+      call hess_integrals_pair_classes(b, pl, pairs, off)
       !$acc enter data copyin(pairs)
       do la = 0, TRC_HESS_LMAX
          do lb = 0, la
-            if (off(2, class_of(la, lb)) == 0) cycle
-            call hess1_d2_dispatch(la, lb, off(2, class_of(la, lb)), pairs(1, off(1, class_of(la, lb)) + 1), &
+            pair_class = hess_integrals_pair_class(la, lb)
+            if (off(2, pair_class) == 0) cycle
+            call hess1_d2_dispatch(la, lb, off(2, pair_class), pairs(1, off(1, pair_class) + 1), &
                                    b%nshell, b%nao, b%natm, b%maxnp, b%sh_np, b%sh_ao, b%sh_at, b%sh_e, b%sh_c, &
                                    b%sh_r, b%at_z, b%at_r, wmat, dmat, hess)
          end do
@@ -427,13 +429,14 @@ contains
       real(dp), intent(inout) :: fx(b%nao, b%nao, 3, ns), ds(b%nao, b%nao, 3)
       !! Device-resident.
       integer, allocatable :: pairs(:, :), off(:, :)
-      integer :: la, lb
-      call pair_classes(b, pl, pairs, off)
+      integer :: la, lb, pair_class
+      call hess_integrals_pair_classes(b, pl, pairs, off)
       !$acc enter data copyin(pairs, slot)
       do la = 0, TRC_HESS_LMAX
          do lb = 0, la
-            if (off(2, class_of(la, lb)) == 0) cycle
-            call hess1_fx_dispatch(la, lb, off(2, class_of(la, lb)), pairs(1, off(1, class_of(la, lb)) + 1), &
+            pair_class = hess_integrals_pair_class(la, lb)
+            if (off(2, pair_class) == 0) cycle
+            call hess1_fx_dispatch(la, lb, off(2, pair_class), pairs(1, off(1, pair_class) + 1), &
                                    b%nshell, b%nao, b%natm, b%maxnp, b%sh_np, b%sh_ao, b%sh_at, b%sh_e, b%sh_c, &
                                    b%sh_r, b%at_z, b%at_r, slot, ns, fx, ds)
          end do
@@ -441,12 +444,13 @@ contains
       !$acc exit data delete(pairs, slot)
    end subroutine hess_integrals_core_matrices
 
-   pure integer function class_of(la, lb) result(c)
+   pure integer function hess_integrals_pair_class(la, lb) result(c)
+      !! The class (la|lb), la >= lb, in hess_integrals_pair_classes' numbering.
       integer, intent(in) :: la, lb
       c = la*(la + 1)/2 + lb + 1
-   end function class_of
+   end function hess_integrals_pair_class
 
-   subroutine pair_classes(b, pl, pairs, off)
+   subroutine hess_integrals_pair_classes(b, pl, pairs, off)
       !! The pair list grouped by (la|lb), the higher-l shell first in each pair:
       !! pairs(1:2, off(1, c) + 1 : off(1, c) + off(2, c)) for class c.
       type(trc_basis_t), intent(in) :: b
@@ -458,13 +462,13 @@ contains
          "terco: trc_hess_integrals: a shell centre matches no atom coordinate exactly"
       ! The nuclear attraction kernels read the root tables too.
       call rys_select_tables_init()
-      ncls = class_of(TRC_HESS_LMAX, TRC_HESS_LMAX)
+      ncls = hess_integrals_pair_class(TRC_HESS_LMAX, TRC_HESS_LMAX)
       allocate (off(2, ncls), pairs(2, max(1, pl%npair)))
       off = 0
       do p = 1, pl%npair
          i = b%sh_l(pl%p_i(p))
          j = b%sh_l(pl%p_j(p))
-         c = class_of(max(i, j), min(i, j))
+         c = hess_integrals_pair_class(max(i, j), min(i, j))
          off(2, c) = off(2, c) + 1
       end do
       do c = 2, ncls
@@ -478,11 +482,11 @@ contains
             i = pl%p_j(p)
             j = pl%p_i(p)
          end if
-         c = class_of(b%sh_l(i), b%sh_l(j))
+         c = hess_integrals_pair_class(b%sh_l(i), b%sh_l(j))
          off(2, c) = off(2, c) + 1
          pairs(1, off(1, c) + off(2, c)) = i
          pairs(2, off(1, c) + off(2, c)) = j
       end do
-   end subroutine pair_classes
+   end subroutine hess_integrals_pair_classes
 
 end module trc_hess_integrals

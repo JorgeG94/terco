@@ -31,6 +31,9 @@ target_link_libraries(check_contract PRIVATE test-drive::test-drive)
 # The McMurchie-Davidson J engine against the Fock build's own J.
 terco_add_check(check_mdj check_mdj.F90 NEEDS_BASIS)
 target_link_libraries(check_mdj PRIVATE test-drive::test-drive)
+# The RI-MP2 Hessian's fitted derivative integrals against differences of trc_df_3c and trc_df_2c.
+terco_add_check(check_df_hess_integrals check_df_hess_integrals.F90 NEEDS_BASIS)
+target_link_libraries(check_df_hess_integrals PRIVATE test-drive::test-drive)
 # The same cases on the gather Hermite kernels. Only a TERCO_MDJ_GATHER_ALL
 # build has them beside the symmetric default, and TRC_MDJ_SYM_LMAX=-1 selects
 # them at run time (trc_mdj's sym_lmax_choice).

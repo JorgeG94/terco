@@ -64,6 +64,8 @@ module trc_scf_hess
    private
    public :: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, scf_hess_nuclear_repulsion
    public :: trc_scf_hessian_rhf, trc_scf_hessian_uhf, trc_scf_hessian_ks
+   public :: scf_hess_expand_orbitals, scf_hess_column_products
+   ! The two above serve the RI-MP2 Hessian too (trc_rimp2_hess).
 
    type :: trc_hess_options_t
       real(dp) :: eri_thresh = 1.0e-10_dp
@@ -83,6 +85,8 @@ module trc_scf_hess
       logical :: density_screen = .true.
       !! Screen the integrals of the CPHF matvecs and of G[D^x] by the densities.
       !! TRC_HESS_DENSITY_SCREEN=0 or 1 overrides it.
+      logical :: keep_response = .false.
+      !! Return the CPHF solutions in trc_hess_result_t%u.
       logical :: verbose = .false.
       !! Log the timing table, at PERFORMANCE.
    end type trc_hess_options_t
@@ -101,6 +105,9 @@ module trc_scf_hess
    type :: trc_hess_result_t
       real(dp), allocatable :: hess(:, :)
       !! (3 natm, 3 natm) Eh/Bohr^2, x, y, z of atom 1 first. Not allocated after an error.
+      real(dp), allocatable :: u(:, :)
+      !! With keep_response: (rotations, 3 natm) U_ai of dC_i = sum_a C_a U_ai + ..., alpha's
+      !! (nvirt, nocc) and then beta's.
       integer :: atom_batch = 0
       !! The atoms per batch used.
       integer :: max_iterations = 0
@@ -354,8 +361,8 @@ contains
          !$acc update self(half)
          allocate (resp(ndof, ndof))
          resp = 0.0_dp
-         if (job%nov > 0) call column_products(lp, job%nov, ndof, job%occ, job%cols%u, job%cols%v, resp)
-         call column_products(lp, job%noo, ndof, -job%occ, job%cols%s, job%cols%q, resp)
+         if (job%nov > 0) call scf_hess_column_products(lp, job%nov, ndof, job%occ, job%cols%u, job%cols%v, resp)
+         call scf_hess_column_products(lp, job%noo, ndof, -job%occ, job%cols%s, job%cols%q, resp)
          resp = resp + half
          resp = resp + transpose(resp)
          call scf_hess_nuclear_repulsion(b, resp)
@@ -363,6 +370,7 @@ contains
          ! A NaN is unordered: only "every element is finite" catches it.
          if (all(abs(resp) <= huge(1.0_dp))) then
             call move_alloc(resp, job%res%hess)
+            if (opts%keep_response) call move_alloc(job%cols%u, job%res%u)
          else
             call error%set(ERROR_GENERIC, "the analytic Hessian is not finite")
          end if
@@ -435,7 +443,7 @@ contains
          orb%c = cmo
          !$acc update device(orb%c)
       end if
-      call expand_orbitals(dec, b%nao, nw, nmo, orb%c, ch%cw)
+      call scf_hess_expand_orbitals(dec, b%nao, nw, nmo, orb%c, ch%cw)
       !$acc enter data copyin(ch%cw)
    end subroutine channel_setup
 
@@ -456,7 +464,7 @@ contains
       if (nocc > 0) call lp%gemm_mat(c(:, 1:nocc), c(:, 1:nocc), d, transb="T", alpha=alpha, beta=1.0_dp)
    end subroutine add_density
 
-   subroutine expand_orbitals(dec, nao, nw, nmo, c, cw)
+   subroutine scf_hess_expand_orbitals(dec, nao, nw, nmo, c, cw)
       !! The orbitals over the engine's working basis (trc_decontract's expansion, one side).
       !! Host: once, nmo columns.
       type(decon_t), intent(in) :: dec
@@ -476,7 +484,7 @@ contains
             end do
          end do
       end do
-   end subroutine expand_orbitals
+   end subroutine scf_hess_expand_orbitals
 
    subroutine skeleton(job, b, eri, lp, half)
       !! The second derivatives of the integrals at fixed D and W, half of them, into `half`.
@@ -920,7 +928,7 @@ contains
       !$acc exit data delete(t)
    end subroutine potential_to_mo
 
-   subroutine column_products(lp, m, ncol, alpha, a, b, p)
+   subroutine scf_hess_column_products(lp, m, ncol, alpha, a, b, p)
       !! p += alpha A^T B over host columns, on the device in square blocks of as many columns
       !! as its memory holds twice.
       type(trc_linalg_t), intent(inout) :: lp
@@ -950,7 +958,7 @@ contains
          end do
       end do
       !$acc exit data delete(ablk, bblk, pblk)
-   end subroutine column_products
+   end subroutine scf_hess_column_products
 
    subroutine scf_hess_nuclear_repulsion(b, h)
       !! The nuclear repulsion's second derivatives, added to h. Host.

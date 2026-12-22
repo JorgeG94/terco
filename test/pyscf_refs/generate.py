@@ -7679,6 +7679,66 @@ def gen_hessian_uhf(case, basname, atoms_ang, charge, spin, cart):
     w.write()
 
 
+def gen_hessian_rimp2(case, basname, auxname, atoms_ang, cart, nfrozen):
+    """check_hessian_rimp2.F90: the Hessian of pyscf's RHF + DF-MP2 energy at a
+    fixed geometry, in terco's own basis files. pyscf has no DF-MP2 gradient,
+    so it is a second difference of the energy, over the steps in STEPS and
+    extrapolated in h^2. Only the last natm - 1 atoms move: the first one's
+    rows follow from translation. EXTRAPOLATION is the largest change from
+    leaving the widest step out, an upper bound on what is left of the
+    truncation."""
+    STEPS = (0.02, 0.04, 0.08)
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    elements = {sym: zof[sym] for sym in symbols}
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    auxfile = TEST / "basis_sets" / f"{auxname}.json"
+    mol = gto.M(atom=atoms_ang, basis=bse_json_basis(basfile, elements), unit='Angstrom', cart=cart, verbose=0)
+    aux = bse_json_basis(auxfile, elements)
+    r0 = mol.atom_coords()
+    dm0 = None
+
+    def energy(shift):
+        moved = mol.set_geom_(r0 + np.concatenate([np.zeros(3), shift]).reshape(-1, 3), unit='Bohr', inplace=False)
+        mf, _ = converge_tight(lambda: scf.RHF(moved), dm0, f"hessian_rimp2 {case}", conv_tol=1.0e-13,
+                               conv_tol_grad=1.0e-9)
+        pt = mp.dfmp2.DFMP2(mf, frozen=nfrozen)
+        pt.with_df = df.DF(moved, auxbasis=aux)
+        pt.verbose = 0
+        pt.kernel()
+        return pt.e_tot, pt.e_corr, mf.make_rdm1()
+
+    n3 = 3 * mol.natm
+    nmove = n3 - 3
+    unit = np.eye(nmove)
+    e0, ecorr, dm0 = energy(np.zeros(nmove))
+    levels = []
+    for h in STEPS:
+        hess = np.zeros((nmove, nmove))
+        for i in range(nmove):
+            hess[i, i] = (energy(h * unit[i])[0] - 2.0 * e0 + energy(-h * unit[i])[0]) / h**2
+            for j in range(i):
+                hess[i, j] = sum(si * sj * energy(h * (si * unit[i] + sj * unit[j]))[0]
+                                 for si in (1, -1) for sj in (1, -1)) / (4.0 * h**2)
+                hess[j, i] = hess[i, j]
+        levels.append(hess)
+    first = [(4.0 * levels[k] - levels[k + 1]) / 3.0 for k in range(2)]
+    best = (16.0 * first[0] - first[1]) / 15.0
+    # The atoms' blocks sum to zero over either index.
+    move = np.vstack([-np.tile(np.eye(3), (1, mol.natm - 1)), np.eye(nmove)])
+    hess = move @ best @ move.T
+    w = RefWriter(f"hessian_rimp2_{case}.ref")
+    w.header("hessian_rimp2 " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_rimp2.F90"])
+    w.comment(f"STEPS {STEPS} Bohr, EXTRAPOLATION {np.abs(best - first[0]).max():.1e}")
+    w.int_("NAT", mol.natm)
+    w.int_("NFROZEN", nfrozen)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", r0.T)           # bohr, (3, natm)
+    w.real("E_CORR", ecorr)
+    w.matrix("HESS", hess)
+    w.write()
+
+
 def gen_hessian_dft(case):
     """check_hessian_dft.F90: pyscf's analytic RKS or UKS Hessian, in terco's
     basis file and on terco's grids, from the probe the binary writes. pyscf,
@@ -9337,6 +9397,18 @@ CASES = {
         "water2_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                                ("H", (-0.4200, -0.6300, -0.4800)), ("O", (1.1000, 2.2000, -1.5000)),
                                ("H", (1.9500, 2.5000, -1.1800)), ("H", (0.7300, 2.9800, -1.9400))], cart=True),
+    "hessian_rimp2_water_6-31gs": lambda: gen_hessian_rimp2(
+        "water_6-31gs", "6-31gs", "cc-pvdz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=True, nfrozen=0),
+    "hessian_rimp2_water_cc-pvdz": lambda: gen_hessian_rimp2(
+        "water_cc-pvdz", "cc-pvdz", "cc-pvtz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=False, nfrozen=1),
+    "hessian_rimp2_water_cc-pvtz": lambda: gen_hessian_rimp2(
+        "water_cc-pvtz", "cc-pvtz", "cc-pvtz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=False, nfrozen=1),
     "hessian_dft_water_svwn": lambda: gen_hessian_dft("water_svwn"),
     "hessian_dft_water_pbe": lambda: gen_hessian_dft("water_pbe"),
     "hessian_dft_water_b3lyp": lambda: gen_hessian_dft("water_b3lyp"),
