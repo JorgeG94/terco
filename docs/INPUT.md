@@ -316,6 +316,8 @@ optimize = true        # the first singlet excited state
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
+| `ir` | bool | `--ir` | infrared intensities; implies `hessian` |
+| `raman` | bool | `--raman` | Raman activities and depolarisation ratios; implies `ir` |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 
 `optimize` and `hessian` together are `--opt-freq`: optimise, then the Hessian

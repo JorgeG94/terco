@@ -485,3 +485,47 @@ Nothing here is a gradient, an open-shell or Kohn-Sham reference, a symmetry-ada
 calculation, a CC2 branch, or a level shift of the denominators (the
 intermediates leave the Fock diagonal out and the update subtracts the same diagonal, so
 a shift would have to enter both).
+
+## Infrared intensities and Raman activities
+
+In the double-harmonic approximation the infrared intensity of a normal mode Q is
+`N_A pi/(3 c^2) |d mu/dQ|^2` and its static Raman activity `45 a'^2 + 7 g'^2`, with a' the isotropic part and g' the
+anisotropy of d alpha/dQ; the depolarisation ratio (plane-polarised light, 90 degrees) is `3 g'^2/(45 a'^2 + 4 g'^2)`.
+Both derivatives come from field responses alone. No nuclear response is solved, so the cost beyond the Hessian does not
+grow with the number of atoms: three right-hand sides for the infrared, six more for the Raman.
+
+### The equations
+
+The energy in a static field F is stationary in the orbitals, so its nuclear gradient differentiates in F by letting the
+densities respond. With D the density, D^k its first response to the field component k (CPHF/CPKS), W^k that of the
+energy-weighted density, h, S and r the one-electron, overlap and dipole integrals, `[A,B]^x` the derivative two-electron
+integrals contracted with A and B (Coulomb minus the exact-exchange fraction), and x a nuclear coordinate:
+
+    d mu_k/dx     = -( Tr D^k h^x - Tr W^k S^x + [D^k,D]^x + Tr D r_k^x + d/dF_k E_xc^x ) + Z delta
+    d alpha_kl/dx = -( Tr D^kl h^x - Tr W^kl S^x + [D^kl,D]^x + [D^k,D^l]^x
+                       + Tr D^k r_l^x + Tr D^l r_k^x + d2/dF_k dF_l E_xc^x )
+
+D^kl is the second-order density. Its occupied-occupied and virtual-virtual blocks follow from products of the
+first-order ones; the virtual-occupied block solves the same response equations with a right-hand side of first-order
+quantities (for a functional with the third derivative of E_xc). This is the approach of D. Rappoport and F. Furche,
+J. Chem. Phys. 126, 201104 (2007), with the second-order response solved instead of eliminated.
+
+### The grid response
+
+For a functional the derivatives include the motion of the quadrature grid with the nuclei, so they are the derivatives
+of terco's own dipole and polarizability, and the translational sum rules (the dipole derivatives of all atoms add up to
+the charge, the polarizability derivatives to zero) hold to round-off. metalquicha uses the same convention. Programs
+that keep only the Pulay terms differ by about 2e-6 e in the dipole derivatives and 1e-5 bohr^2 in the polarizability
+derivatives of water on a level-3 grid; `grid_response = .false.` in `trc_field_deriv_options_t` gives those.
+
+### Validation
+
+`check_field_derivatives` compares with extrapolated finite differences of PySCF's dipole and polarizability for
+Hartree-Fock, SVWN, PBE and B3LYP; `check_cli_ir_raman` compares the intensities with PySCF's analytic normal modes and
+the activities with metalquicha's; `check_dipole_grad` holds the projection to closed forms. The frequencies come
+from the finite-difference Hessian.
+
+### Not in this implementation
+
+Open shells, density fitting, meta-GGA, range-separated and double-hybrid functionals, VV10, solvent models, ECPs and
+frequency-dependent (resonance) Raman are refused by name.
