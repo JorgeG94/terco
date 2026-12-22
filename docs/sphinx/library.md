@@ -164,7 +164,7 @@ are `trc_mo_coefficients` and `trc_mo_energies`. `trc_timing` lists the time per
 as they are, d as xx yy zz xy xz yz, f as xxx yyy zzz xxy xxz xyy yyz xzz yzz xyz. In terco's lexicographic order
 (`trc_cart_order`) these are the components 1 4 6 2 3 5 and 1 7 10 2 3 4 8 6 9 5 of the shell. The coefficients belong to
 the contractions the context holds. `trc_set_basis_json` drops from a general contraction (cc-pVXZ) what another shell
-spans already; `TRC_PRUNE_PRIMITIVES=0` in the environment keeps the file's (`--makefp` sets it). Bases handed over as
+spans already; `TRC_PRUNE_PRIMITIVES=0` in the environment keeps the file's (`--make-efp` sets it). Bases handed over as
 arrays are not touched.
 
 **Comparing two potentials.** Localised orbitals are defined up to order and sign: match them by centroid. An exponent near

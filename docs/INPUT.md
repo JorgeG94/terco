@@ -311,16 +311,16 @@ optimize = true        # the first singlet excited state
 
 ### `[makefp]`
 
-An effective fragment potential after a closed-shell Hartree-Fock SCF, exact or density-fitted, in a Cartesian basis
-(`[basis] cartesian = true` where the file is spherical).
+An effective fragment potential after a closed-shell Hartree-Fock SCF, exact or density-fitted. The basis is
+read as Cartesian and `commutator_tol` defaults to 1e-7.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `enabled` | bool | `--makefp` | compute the potential; any other key of the table needs it |
-| `dispersion` | string | `--makefp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
-| `vdw_scale` | float | `--makefp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
-| `screen_sweeps` | integer | `--makefp-screen-sweeps` | most sweeps of a screening fit (12) |
-| `memory` | float | `--makefp-memory` | device memory the response may use, GiB (what is free) |
+| `enabled` | bool | `--make-efp` | compute the potential; any other key of the table needs it |
+| `dispersion` | string | `--make-efp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
+| `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
+| `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
+| `memory` | float | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
 
 ### `[driver]`
 

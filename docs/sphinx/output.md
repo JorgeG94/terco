@@ -301,7 +301,7 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
-`--makefp` adds `"makefp"`, every number of the fragment potential in atomic units: the sizes, `"multipoles"` (`"labels"`,
+`--make-efp` adds `"makefp"`, every number of the fragment potential in atomic units: the sizes, `"multipoles"` (`"labels"`,
 `"atoms"`, `"points"`, `"masses"`, `"nuclear charges"`, `"electronic charges"`, `"dipoles"`, `"quadrupoles"`,
 `"octupoles"`), `"screening"` (`"screen2"`, `"screen"`, `"rms"`, `"converged"`), `"orbitals"` (`"centroids"`,
 `"coefficients"`, `"fock matrix"`, `"canonical coefficients"`, `"canonical energies"`) and `"polarizabilities"` (`"static"`,
