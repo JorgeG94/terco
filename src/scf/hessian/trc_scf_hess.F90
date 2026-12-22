@@ -1,7 +1,7 @@
 module trc_scf_hess
    !!
-   !! The analytic nuclear Hessian of a converged Hartree-Fock energy, restricted closed-shell or
-   !! unrestricted, with exact four-centre integrals. Pople, Krishnan, Schlegel and Binkley, Int. J. Quantum Chem.
+   !! The analytic nuclear Hessian of a converged Hartree-Fock or Kohn-Sham energy, restricted
+   !! closed-shell or unrestricted, with exact four-centre integrals. Pople, Krishnan, Schlegel and Binkley, Int. J. Quantum Chem.
    !! Symp. 13, 225 (1979); the working equations below are for real orbitals.
    !!
    !! With W the energy-weighted density, F^x the Fock matrix's derivative at fixed density,
@@ -31,6 +31,10 @@ module trc_scf_hess
    !!
    !! the closed-shell kernels on T and then, exchange only, on M.
    !!
+   !! Kohn-Sham: K is scaled by the functional's exact exchange, a range-separated one adds a pass
+   !! over erf(omega r12)/r12, and the functional adds its second derivatives to the skeleton, to
+   !! F^x and to G[D^x] (trc_xc_hess).
+   !!
    !! Work and memory. The perturbations are taken in batches of atoms. A batch holds its
    !! F^x (3 matrices per atom) on the device, transforms them, solves the CPHF equations for
    !! its columns and leaves U, B - r, S_oo and Q on the host: 2 nvirt nocc + 2 nocc^2 doubles
@@ -48,14 +52,18 @@ module trc_scf_hess
    use trc_device_memory, only: device_memory_free_bytes
    use trc_eri, only: trc_eri_t, trc_fock_options_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
-   use trc_hess_integrals, only: hess_integrals_one_electron, hess_integrals_two_electron, &
+   use trc_scf_context, only: trc_grid_cache_t
+   use trc_hess_integrals, only: trc_hess_operator_t, hess_integrals_one_electron, hess_integrals_two_electron, &
                                  hess_integrals_core_matrices, hess_integrals_fock_matrices, TRC_HESS_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_sph, only: sph_mo_to_cart
    use trc_step_table, only: step_table_t
+   use trc_xc_functional, only: trc_xc_functional_t, xc_is_double_hybrid
+   use trc_xc_hess, only: trc_xc_hess_t
    implicit none
    private
-   public :: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, trc_scf_hessian_uhf, scf_hess_nuclear_repulsion
+   public :: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, scf_hess_nuclear_repulsion
+   public :: trc_scf_hessian_rhf, trc_scf_hessian_uhf, trc_scf_hessian_ks
 
    type :: trc_hess_options_t
       real(dp) :: eri_thresh = 1.0e-10_dp
@@ -75,6 +83,17 @@ module trc_scf_hess
       logical :: verbose = .false.
       !! Log the timing table, at PERFORMANCE.
    end type trc_hess_options_t
+
+   type :: trc_hess_orbitals_t
+      !! The converged orbitals, on the host. One spin index: a closed shell. Two: unrestricted.
+      integer, allocatable :: nocc(:)
+      !! (spins) occupied orbitals, the lowest. One of two may be zero.
+      real(dp), allocatable :: c(:, :, :)
+      !! (basis functions, orbitals, spins) in the SCF's own space (spherical or Cartesian),
+      !! ascending energies. Fewer orbitals than functions when the SCF dropped linear dependencies.
+      real(dp), allocatable :: eps(:, :)
+      !! (orbitals, spins)
+   end type trc_hess_orbitals_t
 
    type :: trc_hess_result_t
       real(dp), allocatable :: hess(:, :)
@@ -100,7 +119,7 @@ module trc_scf_hess
    !! the Hessian's largest d class declares (about 20 kB), before device_memory_free_bytes was asked.
 
    integer, parameter :: STEP_SETUP = 1, STEP_D2_1E = 2, STEP_D2_2E = 3, STEP_FX_1E = 4, STEP_FX_2E = 5, &
-                         STEP_MO = 6, STEP_G = 7, STEP_CPHF = 8, STEP_ASSEMBLE = 9
+                         STEP_MO = 6, STEP_G = 7, STEP_CPHF = 8, STEP_ASSEMBLE = 9, STEP_D2_XC = 10, STEP_FX_XC = 11
 
    type :: column_store_t
       !! What every perturbation leaves on the host, one column each.
@@ -137,6 +156,12 @@ module trc_scf_hess
       !! Over the spins: occupied orbitals, rotations, occupied pairs.
       real(dp), allocatable :: dw(:, :), mw(:, :)
       !! The total and, unrestricted, the spin density over the working basis.
+      logical :: kohn_sham = .false.
+      !! `cp`'s kernel is the functional's trc_xc_hess_t.
+      real(dp), allocatable :: dc(:, :, :)
+      !! (nao, nao, nspin) the density over b's Cartesian functions, the total one of a closed shell.
+      type(trc_hess_operator_t), allocatable :: total(:), spin(:)
+      !! The two-electron passes over the total and over the spin density.
       type(trc_pairlist_t) :: pl
       integer :: nfock = 1
       !! Columns per Fock pass.
@@ -161,8 +186,12 @@ contains
       type(trc_hess_options_t), intent(in) :: opts
       type(trc_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
-      call hessian_driver(b, lp, [nocc], reshape(cmo, [size(cmo, 1), size(cmo, 2), 1]), &
-                          reshape(eps, [size(eps), 1]), opts, res, error)
+      type(trc_hess_orbitals_t) :: orbitals
+      type(trc_grid_cache_t) :: no_grids
+      orbitals%nocc = [nocc]
+      orbitals%c = reshape(cmo, [size(cmo, 1), size(cmo, 2), 1])
+      orbitals%eps = reshape(eps, [size(eps), 1])
+      call hessian_driver(b, lp, orbitals, trc_xc_functional_t(), no_grids, opts, res, error)
    end subroutine trc_scf_hessian_rhf
 
    subroutine trc_scf_hessian_uhf(b, lp, nocc, cmo, eps, opts, res, error)
@@ -177,15 +206,45 @@ contains
       type(trc_hess_options_t), intent(in) :: opts
       type(trc_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
-      call hessian_driver(b, lp, nocc, cmo, eps, opts, res, error)
+      type(trc_hess_orbitals_t) :: orbitals
+      type(trc_grid_cache_t) :: no_grids
+      allocate (orbitals%nocc, source=nocc)
+      allocate (orbitals%c, source=cmo)
+      allocate (orbitals%eps, source=eps)
+      call hessian_driver(b, lp, orbitals, trc_xc_functional_t(), no_grids, opts, res, error)
    end subroutine trc_scf_hessian_uhf
 
-   subroutine hessian_driver(b, lp, nocc, cmo, eps, opts, res, error)
-      !! One spin index: a closed shell. Two: unrestricted.
+   subroutine trc_scf_hessian_ks(b, lp, orbitals, func, grids, opts, res, error)
+      !! The Hessian of the RKS or UKS energy at converged orbitals, into res%hess. The grid's
+      !! points and weights are held fixed (trc_xc_hess).
       type(trc_basis_t), intent(inout) :: b
       type(trc_linalg_t), intent(inout) :: lp
-      integer, intent(in) :: nocc(:)
-      real(dp), intent(in) :: cmo(:, :, :), eps(:, :)
+      type(trc_hess_orbitals_t), intent(in) :: orbitals
+      type(trc_xc_functional_t), intent(in) :: func
+      !! Any but a double hybrid, whose perturbative part has no Hessian here.
+      type(trc_grid_cache_t), intent(in) :: grids
+      !! The SCF's, with its nonlocal grid for a functional with VV10.
+      type(trc_hess_options_t), intent(in) :: opts
+      type(trc_hess_result_t), intent(out) :: res
+      type(error_t), intent(out) :: error
+      if (func%nk < 1) then
+         call error%set(ERROR_VALIDATION, "the analytic Hessian: the functional is empty")
+      else if (xc_is_double_hybrid(func)) then
+         call error%set(ERROR_VALIDATION, "the analytic Hessian has no term for a double hybrid's perturbative part")
+      else if (.not. grids%grid_built .or. (func%nlc_b /= 0.0_dp .and. .not. grids%nlc_built)) then
+         call error%set(ERROR_VALIDATION, "the analytic Hessian needs the SCF's integration grids")
+      else
+         call hessian_driver(b, lp, orbitals, func, grids, opts, res, error)
+      end if
+   end subroutine trc_scf_hessian_ks
+
+   subroutine hessian_driver(b, lp, orbitals, func, grids, opts, res, error)
+      !! `func` without kernels: Hartree-Fock.
+      type(trc_basis_t), intent(inout) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      type(trc_hess_orbitals_t), intent(in) :: orbitals
+      type(trc_xc_functional_t), intent(in) :: func
+      type(trc_grid_cache_t), intent(in) :: grids
       type(trc_hess_options_t), intent(in) :: opts
       type(trc_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
@@ -197,9 +256,10 @@ contains
       integer :: ndof, a0, a1, s
 
       job%opts = opts
-      job%nspin = size(nocc)
+      job%nspin = size(orbitals%nocc)
       job%occ = 2.0_dp/job%nspin
-      job%nmo = size(eps, 1)
+      job%nmo = size(orbitals%eps, 1)
+      call choose_operators(job, func)
       if (maxval(b%sh_l) > TRC_HESS_LMAX) then
          call error%set(ERROR_VALIDATION, "the analytic Hessian has kernels up to l = "//to_string(TRC_HESS_LMAX)// &
                         " in this build; the basis has l = "//to_string(maxval(b%sh_l)))
@@ -209,17 +269,18 @@ contains
          call error%set(ERROR_VALIDATION, "the analytic Hessian: a shell centre matches no atom")
          return
       end if
-      if (maxval(nocc) < 1 .or. minval(nocc) < 0 .or. maxval(nocc) > job%nmo .or. size(cmo, 2) /= job%nmo .or. &
-          size(cmo, 1) /= merge(b%nao_sph, b%nao, b%spherical) .or. size(cmo, 3) /= job%nspin .or. &
-          size(eps, 2) /= job%nspin) then
+      if (maxval(orbitals%nocc) < 1 .or. minval(orbitals%nocc) < 0 .or. maxval(orbitals%nocc) > job%nmo .or. &
+          size(orbitals%c, 2) /= job%nmo .or. size(orbitals%c, 1) /= merge(b%nao_sph, b%nao, b%spherical) .or. &
+          size(orbitals%c, 3) /= job%nspin .or. size(orbitals%eps, 2) /= job%nspin) then
          call error%set(ERROR_VALIDATION, "the analytic Hessian: the orbitals do not fit the basis or the electrons")
          return
       end if
       ndof = 3*b%natm
 
       call job%steps%init("hessian", [character(len=20) :: "setup", "1e d2", "2e d2", "1e F^x, S^x", "2e F^x", &
-                                      "MO transform", "G[D^x]", "CPHF", "assembly"])
-      if (opts%verbose) call global_logger%info("  hessian: analytic "//trim(merge("RHF", "UHF", job%nspin == 1))//", "// &
+                                      "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x"])
+      if (opts%verbose) call global_logger%info("  hessian: analytic "// &
+                                                merge("R", "U", job%nspin == 1)//merge("HF", "KS", func%nk == 0)//", "// &
                                                 to_string(ndof)//" perturbations, "//to_string(b%nao)// &
                                                 " basis functions")
       call job%steps%step_on(lp, STEP_SETUP, tc)
@@ -232,27 +293,37 @@ contains
       ! The densities follow from the orbitals, so nothing else is converted.
       allocate (job%cp%orb(job%nspin), job%ch(job%nspin))
       do s = 1, job%nspin
-         job%ch(s)%nocc = nocc(s)
-         job%cp%orb(s)%nocc = nocc(s)
-         job%cp%orb(s)%nvirt = job%nmo - nocc(s)
+         job%ch(s)%nocc = orbitals%nocc(s)
+         job%cp%orb(s)%nocc = orbitals%nocc(s)
+         job%cp%orb(s)%nvirt = job%nmo - orbitals%nocc(s)
          job%ch(s)%sgn = merge(1.0_dp, -1.0_dp, s == 1)
          job%ch(s)%o0 = job%nocc
          job%ch(s)%ov0 = job%nov
          job%ch(s)%oo0 = job%noo
-         job%nocc = job%nocc + nocc(s)
-         job%nov = job%nov + job%cp%orb(s)%nvirt*nocc(s)
-         job%noo = job%noo + nocc(s)**2
-         call channel_setup(b, eri%dec, cmo(:, :, s), eps(:, s), job%cp%orb(s), job%ch(s))
+         job%nocc = job%nocc + job%ch(s)%nocc
+         job%nov = job%nov + job%cp%orb(s)%nvirt*job%ch(s)%nocc
+         job%noo = job%noo + job%ch(s)%nocc**2
+         call channel_setup(b, eri%dec, orbitals%c(:, :, s), orbitals%eps(:, s), job%cp%orb(s), job%ch(s))
       end do
-      allocate (job%dw(job%nw, job%nw), job%mw(job%nw, job%nw), half(ndof, ndof))
+      allocate (job%dw(job%nw, job%nw), job%mw(job%nw, job%nw), job%dc(b%nao, b%nao, job%nspin), half(ndof, ndof))
       half = 0.0_dp
-      !$acc enter data create(job%dw, job%mw) copyin(half)
+      !$acc enter data create(job%dw, job%mw, job%dc) copyin(half)
       call clear(size(job%dw, kind=int64), job%dw)
       call clear(size(job%mw, kind=int64), job%mw)
+      call clear(size(job%dc, kind=int64), job%dc)
       do s = 1, job%nspin
          call add_density(lp, job%nw, job%ch(s)%nocc, job%occ, job%ch(s)%cw, job%dw)
+         call add_density(lp, b%nao, job%ch(s)%nocc, job%occ, job%cp%orb(s)%c, job%dc(:, :, s))
          if (job%nspin == 2) call add_density(lp, job%nw, job%ch(s)%nocc, job%ch(s)%sgn, job%ch(s)%cw, job%mw)
       end do
+      if (func%nk > 0) then
+         job%kohn_sham = .true.
+         allocate (trc_xc_hess_t :: job%cp%kernel)
+         select type (xc => job%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%setup(b, lp, func, grids%xg, grids%xg_nlc, job%dc)
+         end select
+      end if
       call job%steps%step_off(lp, STEP_SETUP, tc)
 
       call skeleton(job, b, eri, lp, half)
@@ -266,7 +337,7 @@ contains
          a0 = 1
          do while (a0 <= b%natm .and. .not. error%has_error())
             a1 = min(b%natm, a0 + job%res%atom_batch - 1)
-            call perturb_batch(job, b, eri, lp, a0, a1, error)
+            call perturb_batch(job, b, eri, lp, a0, a1, half, error)
             a0 = a1 + 1
          end do
       end if
@@ -290,7 +361,13 @@ contains
          end if
       end if
 
-      !$acc exit data delete(job%dw, job%mw, half)
+      if (job%kohn_sham) then
+         select type (xc => job%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%release()
+         end select
+      end if
+      !$acc exit data delete(job%dw, job%mw, job%dc, half)
       do s = 1, job%nspin
          call channel_release(job%cp%orb(s), job%ch(s))
       end do
@@ -299,6 +376,30 @@ contains
       if (opts%verbose) call job%steps%report(sum(job%steps%t), 0, 1)
       res = job%res
    end subroutine hessian_driver
+
+   subroutine choose_operators(job, func)
+      !! The two-electron passes: Coulomb and exchange of the total density, the exchange of the
+      !! spin density, and the long-range exchange of both.
+      type(hess_job_t), intent(inout) :: job
+      type(trc_xc_functional_t), intent(in) :: func
+      real(dp) :: exx, exx_lr
+      exx = 1.0_dp
+      exx_lr = 0.0_dp
+      if (func%nk > 0) then
+         exx = func%exx
+         exx_lr = func%exx_lr
+      end if
+      job%cp%exchange%full = exx
+      job%cp%exchange%lr = exx_lr
+      job%cp%exchange%omega = func%omega
+      job%total = [trc_hess_operator_t(1.0_dp, exx, 0.0_dp)]
+      allocate (job%spin(0))
+      if (exx /= 0.0_dp .and. job%nspin == 2) job%spin = [trc_hess_operator_t(0.0_dp, exx, 0.0_dp)]
+      if (exx_lr /= 0.0_dp) then
+         job%total = [job%total, trc_hess_operator_t(0.0_dp, exx_lr, func%omega)]
+         if (job%nspin == 2) job%spin = [job%spin, trc_hess_operator_t(0.0_dp, exx_lr, func%omega)]
+      end if
+   end subroutine choose_operators
 
    subroutine channel_setup(b, dec, cmo, eps, orb, ch)
       !! A spin's orbitals over the Cartesian and the working functions, mapped.
@@ -378,6 +479,14 @@ contains
       real(dp), allocatable :: dc(:, :), w(:, :), ce(:, :)
       integer(int64) :: nkept
       integer :: i, o0, s
+      if (job%kohn_sham) then
+         call job%steps%step_on(lp, STEP_D2_XC, tc)
+         select type (xc => job%cp%kernel)
+         type is (trc_xc_hess_t)
+            call xc%skeleton(b, lp, job%dc, half)
+         end select
+         call job%steps%step_off(lp, STEP_D2_XC, tc)
+      end if
       call job%steps%step_on(lp, STEP_D2_1E, tc)
       allocate (dc(b%nao, b%nao), w(b%nao, b%nao), ce(b%nao, job%nocc))
       do s = 1, job%nspin
@@ -400,11 +509,14 @@ contains
       !$acc exit data delete(dc, w, ce)
       call job%steps%step_off(lp, STEP_D2_1E, tc)
       call job%steps%step_on(lp, STEP_D2_2E, tc)
-      call hess_integrals_two_electron(eri, job%dw, b%natm, half, job%res%nkept_d2, exchange_only=.false.)
-      if (job%nspin == 2) then
-         call hess_integrals_two_electron(eri, job%mw, b%natm, half, nkept, exchange_only=.true.)
+      do i = 1, size(job%total)
+         call hess_integrals_two_electron(eri, job%dw, b%natm, half, nkept, job%total(i))
          job%res%nkept_d2 = job%res%nkept_d2 + nkept
-      end if
+      end do
+      do i = 1, size(job%spin)
+         call hess_integrals_two_electron(eri, job%mw, b%natm, half, nkept, job%spin(i))
+         job%res%nkept_d2 = job%res%nkept_d2 + nkept
+      end do
       call job%steps%step_off(lp, STEP_D2_2E, tc)
    end subroutine skeleton
 
@@ -435,6 +547,12 @@ contains
       free = real(device_memory_free_bytes(), dp)
       if (free >= 0.0_dp) then
          free = MEMORY_SHARE*free - MEMORY_RESERVE
+         if (job%kohn_sham) then
+            select type (xc => job%cp%kernel)
+            type is (trc_xc_hess_t)
+               free = free - xc%scratch_bytes(nfock)
+            end select
+         end if
          sq = 8.0_dp*real(job%nw, dp)**2
          fock = merge(4.5_dp, 6.5_dp, job%nspin == 1)*sq
          ! Per perturbation, over the whole batch: F, S, B, U and r in the MO basis.
@@ -456,7 +574,7 @@ contains
       job%nfock = nfock
    end subroutine choose_batch
 
-   subroutine perturb_batch(job, b, eri, lp, a0, a1, error)
+   subroutine perturb_batch(job, b, eri, lp, a0, a1, half, error)
       !! Atoms a0..a1: their derivative integrals in the MO basis, the right-hand sides, the
       !! CPHF solutions, and the columns the assembly reads.
       type(hess_job_t), intent(inout) :: job
@@ -464,12 +582,15 @@ contains
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: lp
       integer, intent(in) :: a0, a1
+      real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
       type(error_t), intent(inout) :: error
 
       type(trc_cphf_options_t) :: copts
       type(trc_cphf_result_t) :: cres
       type(timer_type) :: tc
-      real(dp), allocatable :: fmo(:, :, :), smo(:, :, :), gxmo(:, :, :)
+      real(dp), allocatable :: fmo(:, :, :)
+      real(dp), allocatable :: smo(:, :, :)
+      real(dp), allocatable :: gxmo(:, :, :)
       !! (nmo, occupied, columns), alpha's occupied orbitals and then beta's.
       real(dp), allocatable :: bv(:, :), u(:, :), s_oo(:, :), q(:, :)
       !! The stacked columns (column_store_t).
@@ -480,7 +601,7 @@ contains
       k0 = 3*(a0 - 1)
       allocate (fmo(job%nmo, job%nocc, ncol), smo(job%nmo, job%nocc, ncol), source=0.0_dp)
       !$acc enter data copyin(fmo, smo)
-      call derivative_matrices(job, b, eri, lp, a0, a1, fmo, smo)
+      call derivative_matrices(job, b, eri, lp, [a0, a1], half, fmo, smo)
 
       call job%steps%step_on(lp, STEP_G, tc)
       allocate (gxmo(job%nmo, job%nocc, ncol))
@@ -526,31 +647,34 @@ contains
       !$acc exit data delete(bv)
    end subroutine perturb_batch
 
-   subroutine derivative_matrices(job, b, eri, lp, a0, a1, fmo, smo)
-      !! F^x and S^x of atoms a0..a1 at fixed density, all orbitals by occupied:
-      !! fmo, smo (nmo, nocc, 3 (a1-a0+1)), zero on entry.
+   subroutine derivative_matrices(job, b, eri, lp, atoms, half, fmo, smo)
+      !! F^x and S^x at fixed density of the atoms atoms(1)..atoms(2), all orbitals by
+      !! occupied, zero on entry; and the functional's term of the Hessian that shares its work,
+      !! into `half`.
       type(hess_job_t), intent(inout) :: job
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: lp
-      integer, intent(in) :: a0, a1
-      real(dp), intent(inout) :: fmo(job%nmo, job%nocc, 3*(a1 - a0 + 1)), smo(job%nmo, job%nocc, 3*(a1 - a0 + 1))
+      integer, intent(in) :: atoms(2)
+      real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
+      real(dp), intent(inout) :: fmo(job%nmo, job%nocc, 3*(atoms(2) - atoms(1) + 1))
+      real(dp), intent(inout) :: smo(job%nmo, job%nocc, 3*(atoms(2) - atoms(1) + 1))
       type(timer_type) :: tc
       real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :)
       integer :: slot(b%natm)
-      integer :: ns, a, nw, s
+      integer :: ns, a, nw, s, i
       integer(int64) :: nkept
       logical :: split
 
-      ns = a1 - a0 + 1
+      ns = atoms(2) - atoms(1) + 1
       nw = eri%nao_w
       ! The one-electron matrices are over b's functions, the two-electron ones over the
       ! engine's. The same functions unless the engine split a contraction; then one buffer
       ! and one transformation serve both.
       split = eri%dec%active
       slot = 0
-      do a = a0, a1
-         slot(a) = a - a0 + 1
+      do a = atoms(1), atoms(2)
+         slot(a) = a - atoms(1) + 1
       end do
 
       call job%steps%step_on(lp, STEP_FX_1E, tc)
@@ -562,10 +686,19 @@ contains
       call job%steps%step_off(lp, STEP_FX_1E, tc)
       call job%steps%step_on(lp, STEP_MO, tc)
       do s = 1, job%nspin
-         call overlap_to_mo(job%cp%orb(s), job%ch(s)%o0, b, lp, ds, a0, smo)
+         call overlap_to_mo(job%cp%orb(s), job%ch(s)%o0, b, lp, ds, atoms(1), smo)
       end do
       !$acc exit data delete(ds)
       deallocate (ds)
+      call job%steps%step_off(lp, STEP_MO, tc)
+      if (job%kohn_sham) then
+         ! What every spin shares goes with the core matrices.
+         call job%steps%step_on(lp, STEP_FX_XC, tc)
+         call functional_matrices(job, b, lp, slot, 0, fx, half)
+         if (job%nspin == 1) call functional_matrices(job, b, lp, slot, 1, fx, half)
+         call job%steps%step_off(lp, STEP_FX_XC, tc)
+      end if
+      call job%steps%step_on(lp, STEP_MO, tc)
       if (split) then
          do s = 1, job%nspin
             call fold_to_mo(lp, job%ch(s), 1.0_dp, job%cp%orb(s)%c, fx, fmo)
@@ -579,20 +712,24 @@ contains
       call job%steps%step_off(lp, STEP_MO, tc)
 
       call job%steps%step_on(lp, STEP_FX_2E, tc)
-      call hess_integrals_fock_matrices(eri, job%dw, b%natm, slot, ns, fx, nkept, exchange_only=.false.)
-      job%res%nkept_fx = job%res%nkept_fx + nkept
+      do i = 1, size(job%total)
+         call hess_integrals_fock_matrices(eri, job%dw, b%natm, slot, ns, fx, nkept, job%total(i))
+         job%res%nkept_fx = job%res%nkept_fx + nkept
+      end do
       call job%steps%step_off(lp, STEP_FX_2E, tc)
       call job%steps%step_on(lp, STEP_MO, tc)
       do s = 1, job%nspin
          call fold_to_mo(lp, job%ch(s), 1.0_dp, job%ch(s)%cw, fx, fmo)
       end do
       call job%steps%step_off(lp, STEP_MO, tc)
-      if (job%nspin == 2) then
+      if (size(job%spin) > 0) then
          ! The spin density's exchange, in the same buffer.
          call job%steps%step_on(lp, STEP_FX_2E, tc)
          call clear(size(fx, kind=int64), fx)
-         call hess_integrals_fock_matrices(eri, job%mw, b%natm, slot, ns, fx, nkept, exchange_only=.true.)
-         job%res%nkept_fx = job%res%nkept_fx + nkept
+         do i = 1, size(job%spin)
+            call hess_integrals_fock_matrices(eri, job%mw, b%natm, slot, ns, fx, nkept, job%spin(i))
+            job%res%nkept_fx = job%res%nkept_fx + nkept
+         end do
          call job%steps%step_off(lp, STEP_FX_2E, tc)
          call job%steps%step_on(lp, STEP_MO, tc)
          do s = 1, job%nspin
@@ -602,7 +739,37 @@ contains
       end if
       !$acc exit data delete(fx)
       deallocate (fx)
+      if (job%kohn_sham .and. job%nspin == 2) then
+         allocate (fx(b%nao, b%nao, 3, ns))
+         !$acc enter data create(fx)
+         do s = 1, job%nspin
+            call job%steps%step_on(lp, STEP_FX_XC, tc)
+            call clear(size(fx, kind=int64), fx)
+            call functional_matrices(job, b, lp, slot, s, fx, half)
+            call job%steps%step_off(lp, STEP_FX_XC, tc)
+            call job%steps%step_on(lp, STEP_MO, tc)
+            call fold_to_mo(lp, job%ch(s), 1.0_dp, job%cp%orb(s)%c, fx, fmo)
+            call job%steps%step_off(lp, STEP_MO, tc)
+         end do
+         !$acc exit data delete(fx)
+         deallocate (fx)
+      end if
    end subroutine derivative_matrices
+
+   subroutine functional_matrices(job, b, lp, slot, s, fx, half)
+      !! trc_xc_hess_t%matrices of the functional.
+      type(hess_job_t), intent(in) :: job
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      integer, intent(in) :: slot(b%natm)
+      integer, intent(in) :: s
+      real(dp), intent(inout) :: fx(b%nao, b%nao, 3, maxval(slot))
+      real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
+      select type (xc => job%cp%kernel)
+      type is (trc_xc_hess_t)
+         call xc%matrices(b, lp, job%dc, slot, s, fx, half)
+      end select
+   end subroutine functional_matrices
 
    subroutine fold_to_mo(lp, ch, alpha, c, m, fmo)
       !! fmo(:, i, k) += alpha C^T (M + M^T) C_i over one spin's occupied orbitals i, for each half

@@ -747,10 +747,9 @@ program trc_main
       end if
       ! What the library would refuse only after the SCF
       if (r%hess_method == "analytic") then
-         if (len(r%func) > 0 .or. r%rimp2 .or. r%df .or. r%nranks > 1 .or. &
-             r%cli%is_set("pcm") .or. r%cli%is_set("ecp")) then
-            call run_die(r, "--hessian-method analytic covers Hartree-Fock with four-centre integrals on "// &
-                         "one rank: no functional, --rimp2, --df, --pcm or --ecp; use --hessian-method fd")
+         if (r%rimp2 .or. r%df .or. r%nranks > 1 .or. r%cli%is_set("pcm") .or. r%cli%is_set("ecp")) then
+            call run_die(r, "--hessian-method analytic covers Hartree-Fock and Kohn-Sham with four-centre integrals "// &
+                         "on one rank: no double hybrid, --rimp2, --df, --pcm or --ecp; use --hessian-method fd")
          end if
       end if
       call r%cli%get("step", r%hess_step, r%err)

@@ -23,6 +23,8 @@ target_sources(
           trc_xc_grad_response.F90    # batched TDDFT XC gradient: Tr(P V_xc) + 1/2 f_xc T T, many roots
           trc_vv10.F90            # VV10 nonlocal correlation: E_nlc and its potential
           trc_vv10_grad.F90      # VV10's nuclear gradient, with grid response
+          trc_vv10_response.F90  # VV10's second functional derivative over the grid's pairs of points
+          trc_xc_d2.F90 # the grid launches of the exchange-correlation Hessian
 )
 
 # ifx's default -fp-model=fast reassociates and contracts the translated

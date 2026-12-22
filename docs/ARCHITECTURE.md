@@ -574,7 +574,8 @@ are split across ranks by surface point.
   front, and a closure that asks the atom most likely to admit a candidate
   before scanning the rest (measurements in `trc_dft_partition.F90`).
 - **The analytic Hessian** (`src/scf/hessian/`, `trc_set_hessian_method`) is
-  Hartree-Fock, RHF or UHF, with four-centre integrals. It contracts the second
+  Hartree-Fock or Kohn-Sham, restricted or unrestricted, with four-centre
+  integrals. It contracts the second
   derivatives straight into the 3N x 3N matrix, then takes the perturbations in
   batches of atoms: a batch's derivative Fock matrices are built in one pass,
   transformed on the device, and its CPHF equations solved together. Nothing of
@@ -582,7 +583,13 @@ are split across ranks by surface point.
   free device memory. The response term is written so that its error is second
   order in the CPHF residual (`trc_scf_hess.F90`), which lets the solver stop at
   1e-5. The unrestricted one runs the closed-shell kernels on the total density
-  and, exchange only, on the spin density. Every other method's Hessian is a finite difference of its gradient.
+  and, exchange only, on the spin density. A functional's part
+  (`trc_xc_hess.F90`, the grid launches in `src/xc/trc_xc_d2.F90`, VV10
+  in `trc_vv10_response.F90`) goes over the grid in chunks: the second
+  derivatives, the derivative potentials of a batch's atoms, and the kernel of
+  the coupled-perturbed equations. The grid is held fixed, so the matrix is
+  translationally invariant only as far as the grid is converged. Double hybrids
+  and every other method take a finite difference of the gradient.
 - **RI-MP2 and double-hybrid gradients** (`src/post_hf/rimp2/trc_rimp2_grad.F90`)
   add the correlation's relaxed and energy-weighted densities, from a
   Z-vector solved against the reference's own orbital Hessian: CPHF for an
