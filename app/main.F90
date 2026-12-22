@@ -330,8 +330,8 @@ program trc_main
                        "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
                        "validated), checked before any displacement runs; single rank only for now")
    call r%cli%add_option("hessian-method", "--hessian by fd (finite differences of the gradient, the default) or "// &
-                         "analytic (coupled-perturbed Hartree-Fock, RHF or UHF, with four-centre integrals only, "// &
-                         "one rank)", default="fd")
+                         "analytic (the coupled-perturbed equations: Hartree-Fock and every functional but the double "// &
+                         "hybrids, with four-centre integrals on one rank)", default="fd")
    call r%cli%add_option("step", "--hessian-method fd's displacement, Bohr (0.005)", default="0.005")
    call r%cli%add_option("temperature", "temperature for --hessian's thermochemistry, K (298.15)", &
                          default="298.15")
