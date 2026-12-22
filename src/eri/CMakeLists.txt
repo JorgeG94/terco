@@ -17,6 +17,7 @@ target_sources(
           trc_ecp_gbra.F90      # the ECP gradient's kernels for a g derivative bra
           trc_ecp.F90           # the scalar ECP one-electron matrix
           trc_mdj.F90        # the McMurchie-Davidson J engine (no quartets)
+          trc_giao.F90       # field and nuclear-moment integrals over gauge-including orbitals
           trc_mdg.F90        # MD exchange for the g classes above TERCO_RYS_G_LTOT
           trc_eri.F90        # the four-centre Fock builds
 )
