@@ -5832,6 +5832,154 @@ def gen_dma():
     w.write()
 
 
+def gen_esp_damping():
+    """test/check_esp_damping.F90's reference: the electrons' potential from
+    libcint's int1e_grids, and metalquicha's screening grid and fit
+    (mqc_czt_screening) written again in numpy, at one fixed density. Nothing
+    of terco's enters.
+
+    Water/6-31G*, turned out of every coordinate plane. The occupied orbitals
+    are committed, in terco's AO order (lexicographic components) and
+    normalisation: terco gives x^l unit norm for l >= 2 and pyscf's cart=True
+    gives it 4 pi/(2l + 1), so C_terco = C_pyscf*sqrt(4 pi/(2l + 1)).
+
+    The multipoles are metalquicha's own distributed multipoles for this
+    molecule and basis, literal below: the fit only needs a realistic set, and
+    both sides read the same one.
+
+    The grid has some thirty thousand points. What is committed is its point
+    count, its first and second moments, the sum and sum of squares of the
+    potential, and every STRIDE-th point with its potential.
+
+    metalquicha stops after 12 sweeps, converged or not, and here neither fit
+    is: RMS and ALPHA are those, CONV_RMS and CONV_ALPHA the same search run
+    until a sweep gains less than 1e-10 kcal/mol (20 and 48 sweeps)."""
+    bohr = 0.529177210903       # CODATA 2018, as terco
+    kcal = 627.5094740631       # CODATA 2018, as terco
+    radius = {"H": 1.20, "O": 1.40}   # Gavezzotti, Angstrom
+    stride = 211
+    path, basis = TEST / "water_rot.xyz", TEST / "basis_sets" / "6-31gs.json"
+    pairs = [(1, 0), (2, 0), (3, 0), (2, 1), (3, 1)]
+    # charge, X Y Z, XX YY ZZ XY XZ YZ of the electrons at O, H, H and the two midpoints
+    multipoles = np.array([
+        [-8.42594608274760, 0.12668166755448, 0.19748242458943, -0.32457187597323,
+         -4.03257257106455, -4.21548816804139, -4.30571594716828, -0.33533683751707, -0.16629944116868, -0.18335519175509],
+        [-0.35777532289741, -0.00170406366041, 0.00240509391825, -0.00115173762701,
+         -0.17852843487625, -0.17847217044648, -0.17838811522475, 0.00006979452198, -0.00002259779729, -0.00005396200902],
+        [-0.35777532289499, 0.00270382791371, -0.00084657426416, -0.00140976448578,
+         -0.17852217958920, -0.17847936390104, -0.17838717706331, 0.00007236292724, -0.00003079423894, -0.00004833602411],
+        [-0.42925163573174, 0.14059225266029, -0.27649940898307, 0.18012869414978,
+         -0.18266849033889, -0.18949471510749, -0.18200293909829, 0.00410886344077, -0.00544966681253, 0.00267038798754],
+        [-0.42925163572826, -0.29106434827786, 0.04193039164467, 0.20539678319307,
+         -0.19053240240405, -0.18045137957251, -0.18318236259837, 0.00087996182774, 0.00485458857818, -0.00440238670869],
+    ])
+
+    lines = path.read_text().splitlines()
+    atoms = [(ln.split()[0], tuple(float(x) / bohr for x in ln.split()[1:4])) for ln in lines[2:5]]
+    bas = bse_json_basis(basis, {"H": 1, "O": 8})
+    mol = gto.M(atom=atoms, unit="Bohr", basis=bas, cart=True, verbose=0)
+    mf, _ = converge_tight(lambda: scf.RHF(mol), None, "gen_esp_damping")
+    dm = np.asarray(mf.make_rdm1())
+    nocc = mol.nelectron // 2
+    coords = mol.atom_coords()
+    points = np.array([coords[i - 1] if j == 0 else 0.5 * (coords[i - 1] + coords[j - 1]) for i, j in pairs])
+    r_atom = [radius[a[0]] for a in atoms]
+    radii = np.array([r_atom[i - 1] if j == 0 else 0.5 * (r_atom[i - 1] + r_atom[j - 1]) for i, j in pairs]) / bohr
+
+    kept = []
+    for layer in range(25):
+        scale = 0.7 + 0.1 * layer
+        n = int((scale / 0.7) ** 2 * 110.0)
+        place = np.arange(1, n + 1) - 0.5
+        polar, azimuth = np.arccos(1 - 2 * place / n), np.pi * (1 + np.sqrt(5.0)) * place
+        unit = np.stack([np.cos(azimuth) * np.sin(polar), np.sin(azimuth) * np.sin(polar), np.cos(polar)], axis=1)
+        for i in range(len(points)):
+            x = points[i] + radii[i] * scale * unit
+            gap = np.linalg.norm(x[:, None, :] - points[None, :, :], axis=2) - radii[None, :] * scale
+            gap[:, i] = 1.0
+            # No point so close to a sphere that rounding decides it
+            assert np.abs(gap).min() > 1e-9
+            kept.append(x[(gap > 0).all(axis=1)])
+    grid = np.concatenate(kept)
+    v = np.concatenate([-np.einsum("gij,ij->g", mol.intor("int1e_grids", grids=grid[k:k + 500]), dm)
+                        for k in range(0, len(grid), 500)])
+
+    d = grid[:, None, :] - points[None, :, :]
+    r = np.linalg.norm(d, axis=2)
+    q = multipoles[:, 0]
+    tensor = np.zeros((len(points), 3, 3))
+    for c, (a, b) in enumerate([(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]):
+        tensor[:, a, b] = tensor[:, b, a] = multipoles[:, 4 + c]
+    base = (-v + (np.einsum("gka,ka->gk", d, multipoles[:, 1:4]) / r ** 3
+                  + 1.5 * np.einsum("gka,kab,gkb->gk", d, tensor, d) / r ** 5
+                  - 0.5 * np.einsum("kaa->k", tensor) / r ** 3).sum(axis=1))
+
+    def misfit(alpha, arg):
+        return kcal * np.sqrt(np.mean((base + (q / r * (1 - np.exp(-alpha * arg))).sum(axis=1)) ** 2))
+
+    def fit(arg, max_sweeps):
+        """mqc_czt_screening's fit_screening"""
+        alpha = np.array([4.0 if j else 2.0 for _, j in pairs])
+        best = misfit(alpha, arg)
+        for sweep in range(1, max_sweeps + 1):
+            before = best
+            for k in range(len(alpha)):
+                others = alpha.copy()
+                others[k] = 0.0
+                rest = base + (q / r * (1 - np.exp(-others * arg))).sum(axis=1)
+
+                def one(a, rest=rest, k=k):
+                    return kcal * np.sqrt(np.mean((rest + q[k] / r[:, k] * (1 - np.exp(-a * arg[:, k]))) ** 2))
+
+                low, high = 0.5, 10.0
+                for _ in range(30):
+                    mid, trial = low + 0.381966 * (high - low), high - 0.381966 * (high - low)
+                    if one(mid) < one(trial):
+                        high = trial
+                    else:
+                        low = mid
+                value = one(0.5 * (low + high))
+                if value < best:
+                    best, alpha[k] = value, 0.5 * (low + high)
+            if before - best < 1e-10:
+                break
+        return alpha, best, sweep
+
+    w = RefWriter("esp_damping.ref")
+    w.header("esp_damping", [path, basis])
+    w.str_("BASIS", "6-31gs")
+    w.int_("NATM", mol.natm)
+    w.vector("Z", mol.atom_charges())
+    w.matrix("R", coords.T)
+    w.int_("NAO", mol.nao)
+    w.int_("NOCC", nocc)
+    perm = terco_to_pyscf_perm(atoms, bas)
+    norm = np.concatenate([np.full((l + 1) * (l + 2) // 2, np.sqrt(4 * np.pi / (2 * l + 1)) if l > 1 else 1.0)
+                           for l in (mol.bas_angular(ib) for ib in range(mol.nbas))])
+    w.matrix("COCC", (mf.mo_coeff[:, :nocc] * norm[:, None])[perm])
+    w.int_("NCENTRE", len(points))
+    w.matrix("ATOMS", np.array(pairs, dtype=float).T)
+    w.matrix("MULTIPOLES", multipoles.T)
+    w.int_("NGRID", len(grid))
+    w.vector("GRID_SUM", np.concatenate([grid.sum(axis=0), (grid ** 2).sum(axis=0)]))
+    w.vector("V_SUM", [v.sum(), (v ** 2).sum()])
+    w.int_("STRIDE", stride)
+    sample = np.concatenate([grid[::stride], v[::stride, None]], axis=1)
+    w.int_("NSAMPLE", len(sample))
+    w.matrix("SAMPLE", sample.T)
+    for name, arg in (("EXP", r), ("GAUSS", r ** 2)):
+        for tag, max_sweeps in (("", 12), ("CONV_", 100)):
+            alpha, best, sweeps = fit(arg, max_sweeps)
+            assert tag == "" or sweeps < max_sweeps
+            print(f"  esp_damping {tag}{name:5s} rms {best:.10f} kcal/mol  sweeps {sweeps}  alpha",
+                  " ".join(f"{a:.7f}" for a in alpha))
+            w.int_(f"{tag}SWEEPS_{name}", sweeps)
+            w.real(f"{tag}RMS_{name}", best)
+            w.vector(f"{tag}ALPHA_{name}", alpha)
+    w.end()
+    w.write()
+
+
 def gen_rccsd_ints():
     """test/check_rccsd_ints.F90's pyscf side, pure pyscf: DF-RCCSD(T) with the
     RIFIT auxiliary set, spherical, on a water and on a C1 hydrogen peroxide
@@ -9590,6 +9738,7 @@ CASES = {
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
     "dma": gen_dma,
+    "esp_damping": gen_esp_damping,
     "rccsd_ints": gen_rccsd_ints,
     "uccsd_ints": gen_uccsd_ints,
     "ccsd_grad": gen_ccsd_grad,
