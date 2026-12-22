@@ -14,6 +14,7 @@ target_sources(
   ${main_lib}
   PRIVATE
           trc_xc_functional.F90   # compositions, and the per-point dispatch
+          trc_xc_functional_fxc.F90   # the second derivatives of a composition at a point
           trc_collocation.F90     # basis functions and gradients at a point
           trc_xc_batch.F90        # the grid, batched and screened
           trc_xc.F90              # the integrator: E_xc and V_xc

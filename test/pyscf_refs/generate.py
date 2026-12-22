@@ -6677,6 +6677,64 @@ def gen_xc_kernels():
     print(f"  wrote {out.relative_to(ROOT)}")
 
 
+def gen_xc_fxc():
+    """check_xc_fxc.F90: rho eps's first and second derivatives in
+    (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b), kernel by
+    kernel in the order of terco's kernel ids, from libxc. Off the kinks of
+    gen_xc_kernels (tau = tau_W, the wB97 switch), where second derivatives
+    differ by which side a point lands on."""
+    ids = re.findall(r"integer, parameter :: XC_K_(\w+) = (\d+)",
+                     (ROOT / "src" / "xc" / "trc_xc_functional_fxc.F90").read_text())
+    stems = [name.lower() for name, _ in sorted(ids, key=lambda t: int(t[1]))]
+    # gen_xc_kernels' own map, read out of its source: lifting it out of the
+    # function would change that function's hash, and so ask for a new
+    # reference_xc.dat, for a rename.
+    body = ast.parse(inspect.getsource(gen_xc_kernels)).body[0].body
+    kernels = next(ast.literal_eval(n.value) for n in body
+                   if isinstance(n, ast.Assign) and n.targets[0].id == "KERNELS")
+    c_tau = 0.3 * (6.0 * np.pi ** 2) ** (2.0 / 3.0)
+    pts = []
+    for rho, zeta, s_a, s_b, cos, alpha_a, alpha_b in (
+            (1e-3, 0.0, 0.1, 0.4, -0.8, 1.3, 0.2), (1e-3, 0.7, 5.0, 1.0, 0.6, 0.3, 3.0),
+            (0.05, 0.3, 1.0, 2.0, 0.0, 0.5, 0.9), (0.05, -0.5, 0.02, 8.0, 0.9, 4.0, 0.6),
+            (2.0, 0.1, 0.5, 0.2, 0.4, 0.8, 1.7), (2.0, -0.6, 3.0, 0.7, -0.3, 0.1, 0.4)):
+        r = 0.5 * rho * np.array([1.0 + zeta, 1.0 - zeta])
+        sig = np.array([s_a, s_b]) * r ** (8.0 / 3.0)
+        tau = sig / (8.0 * r) + np.array([alpha_a, alpha_b]) * c_tau * r ** (5.0 / 3.0)
+        pts.append((*r, sig[0], cos * np.sqrt(sig[0] * sig[1]), sig[1], *tau))
+    pts = np.array(pts)
+    n = len(pts)
+    rho = np.zeros((2, 6, n))
+    rho[0, 0], rho[1, 0], rho[0, 5], rho[1, 5] = pts[:, 0], pts[:, 1], pts[:, 5], pts[:, 6]
+    rho[0, 1] = np.sqrt(pts[:, 2])
+    rho[1, 1] = pts[:, 3] / rho[0, 1]
+    rho[1, 2] = np.sqrt(pts[:, 4] - rho[1, 1] ** 2)
+    w = RefWriter("xc_fxc.ref")
+    w.header("xc_fxc", [ROOT / "test" / "check_xc_fxc.F90", ROOT / "src" / "xc" / "trc_xc_functional_fxc.F90"])
+    w.int_("NKERNEL", len(stems))
+    w.int_("NPOINT", n)
+    w.matrix("X", pts.T)
+    for stem in stems:
+        name, family = kernels[stem][:2]
+        arg = {"lda": rho[:, 0], "gga": rho[:, :4], "mgga": rho}[family]
+        _, vxc, fxc, _ = libxc.eval_xc(name, arg, spin=1, deriv=2)
+        ref = np.zeros((n, 35))
+        ref[:, 0:2] = vxc[0]
+        ref[:, 7:10] = fxc[0]
+        if family != "lda":
+            ref[:, 2:5] = vxc[1]
+            ref[:, 10:16] = fxc[1]
+            ref[:, 20:26] = fxc[2]
+        if family == "mgga":
+            ref[:, 5:7] = vxc[3]
+            ref[:, 16:20] = fxc[6]
+            ref[:, 26:32] = fxc[9]
+            ref[:, 32:35] = fxc[4]
+        w.str_("KERNEL", stem)
+        w.matrix("D", ref.T)
+    w.write()
+
+
 # =========================================================================
 # The polarisable continuum (src/solvation/trc_pcm.F90 and the --pcm kernels).
 #
@@ -9122,6 +9180,7 @@ CASES = {
     "sph_corr": gen_sph_corr,
     "minao": gen_minao,
     "xc_kernels": gen_xc_kernels,
+    "xc_fxc": gen_xc_fxc,
     "pcm_cavity": gen_pcm_cavity,
     "ghost_water_dimer": gen_ghost_water_dimer,
     "sym_so_dims": gen_sym_so_dims,
