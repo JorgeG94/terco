@@ -174,7 +174,8 @@ contains
       end if
       allocate (this%bvo(nv, no, naux), this%bvv(int(nv, int64)**2*int(naux, int64)), this%boo(no, naux, no))
       allocate (this%wscr(nv, naux, no), this%mscr(no, naux, no))
-      allocate (cmo_d(n, no + nv), tens(n, n, ablk), half(nv, n*ablk))
+      ! `half` holds the occupied half-transform too, and a minimal basis has more occupied than virtual orbitals
+      allocate (cmo_d(n, no + nv), tens(n, n, ablk), half(max(nv, no), n*ablk))
       cmo_d = cmo(:, 1:no + nv)
       !$acc enter data create(this%bvo, this%bvv, this%boo, this%wscr, this%mscr)
       !$acc enter data copyin(cmo_d) create(tens, half)
