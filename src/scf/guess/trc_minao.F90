@@ -1,51 +1,29 @@
 module trc_minao
    !!
-   !! The minimal-ANO starting density, PySCF's `minao` guess.
+   !! The minimal-ANO starting density, PySCF's `minao` guess, built in a minimal atomic natural orbital basis and projected
+   !! into the calculation's own basis. Ported from metalquicha's mqc_czt_minao, with mqc_ -> trc_ renames.
    !!
-   !! Ported from metalquicha's mqc_czt_minao (and its own scf_context_project_density,
-   !! mqc_czt_projection), with mqc_ -> trc_ renames.
-   !!
-   !! A starting density built in a minimal atomic natural orbital basis and
-   !! projected into the calculation's own.
-   !!
-   !! Each atom contributes the leading ANO-RCC contractions for its occupied
-   !! shells, occupied with the spherically averaged ground-state configuration:
-   !! for each l, floor(n_l / 2(2l+1)) doubly occupied columns and then one open
-   !! column holding the remainder spread evenly over its 2l+1 components. That
-   !! diagonal density is carried into the target basis by `scf_context_project_density`:
+   !! Each atom contributes the leading ANO-RCC contractions for its occupied shells, occupied with the spherically
+   !! averaged ground-state configuration: for each l, floor(n_l / 2(2l+1)) doubly occupied columns, then one open column
+   !! holding the remainder spread evenly over its 2l+1 components. The diagonal density is carried into the target basis
+   !! by `scf_context_project_density`:
    !!
    !!     D_B = S_BB^+ S_BA D_A S_AB S_BB^+
    !!
-   !! with S_BB^+ = X X^T, X the pseudo-inverse `scf_context_orthogonalize`
-   !! builds from the target overlap's own UNIT-DIAGONAL normalisation
-   !! S_BB_n = D S_BB D (D = diag(1/sqrt(S_BB_ii))), near-null directions of
-   !! S_BB_n dropped rather than divided by -- the same object the SCF's own
-   !! orthogonaliser is. X is no longer symmetric past that normalisation
-   !! (`scf_context_orthogonalize`'s own header), but X X^T = D (S_BB_n)^+ D
-   !! still equals the pseudo-inverse of S_BB consistent with that dropping,
-   !! so the formula below is unchanged by it. This is PySCF's
-   !! `project_dm_nr2nr` with nothing dropped.
+   !! with S_BB^+ = X X^T, X the pseudo-inverse built by `scf_context_orthogonalize` from the unit-diagonal normalisation
+   !! of the target overlap. Near-null directions are dropped rather than divided by, so X X^T still equals the
+   !! pseudo-inverse consistent with that dropping. This is PySCF's `project_dm_nr2nr` with nothing dropped.
    !!
-   !! There is no free-atom SCF, so nothing to converge or cache, and the atoms
-   !! are neutral: the guess carries sum(Z) electrons whatever the molecule's
-   !! charge, and the first diagonalisation places the rest. PySCF does not
-   !! renormalise the electron count either.
+   !! There is no free-atom SCF to converge or cache, and the atoms are neutral: the guess carries sum(Z) electrons whatever
+   !! the molecule's charge, and the first diagonalisation places the rest. PySCF does not renormalise the count either.
    !!
-   !! The basis is `basis_sets/minao.json`, H-Kr, copied verbatim from
-   !! metalquicha's `basis_sets/minao/minao.json` (itself written by
-   !! `tools/minao/gen_minao_basis.py` from PySCF's `ano` data). Shipped as an
-   !! ordinary Basis Set Exchange JSON file -- `trc_basis_json` already reads
-   !! this schema and every other basis set here ships the same way -- rather
-   !! than as a generated Fortran table: it is basis data, not a kernel.
+   !! The basis is `basis_sets/minao.json` (H-Kr), copied verbatim from metalquicha's minao.json (generated from PySCF's
+   !! ano data). It ships as an ordinary Basis Set Exchange JSON file, as basis data rather than a generated Fortran table.
    !!
-   !! terco's own integral engine is Cartesian throughout; a spherical AO
-   !! space is a transform applied once at the boundary (`trc_sph`). This
-   !! module follows the same convention `trc_sap` does for its own one-
-   !! electron Hamiltonian: everything through the cross overlap is built
-   !! Cartesian, over a MERGED basis (the target's shells, then the minimal
-   !! one's, over the same atoms), and the one spherical transform -- if the
-   !! target basis is spherical -- is applied to that merged overlap in one
-   !! shot before slicing out the target-target and target-minimal blocks.
+   !! Cartesian throughout, as terco's integral engine is: everything through the cross overlap is built Cartesian over a
+   !! MERGED basis (the target's shells, then the minimal one's, on the same atoms), and the one spherical transform, if the
+   !! target is spherical, is applied to that merged overlap before slicing out the target-target and target-minimal blocks.
+   !! This is the convention trc_sap uses for its one-electron Hamiltonian.
    use pic_types, only: dp
    use pic_strings, only: to_string
    use trc_error, only: error_t, ERROR_VALIDATION

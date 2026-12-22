@@ -1,79 +1,52 @@
 !
-! The intermediates of the closed-shell RI-CCSD Lambda equations that are built once per solve, from the
-! converged amplitudes: what pyscf/cc/ccsd_lambda.py `make_intermediates` forms, without any o v^3 or v^4 array.
-! Chemists' notation, spatial orbitals, REAL orbitals, canonical (f_ov = 0); the integral blocks and the
-! amplitudes are those of trc_rccsd_ints and trc_rccsd_inter. The Lambda update itself is not here.
+! Intermediates of the closed-shell RI-CCSD Lambda equations, built once per solve from the
+! converged amplitudes. This is what pyscf's cc/ccsd_lambda.py `make_intermediates` forms, with no
+! o v^3 or v^4 array. Chemists' notation, spatial real orbitals, canonical (f_ov = 0). Integral
+! blocks and amplitudes come from trc_rccsd_ints and trc_rccsd_inter. The Lambda update itself is
+! not here.
 !
-! WHAT IS THE CCSD'S OWN. Four of pyscf's intermediates are terco's CCSD one-particle ones at the same
-! amplitudes, built here by `rccsd_inter_one_particle` into the caller's `inter` (which also holds tau):
+! One-particle part: v1 = inter%lvv, v2 = inter%loo and v4 = inter%fov come from
+! `rccsd_inter_one_particle`. They do NOT contain the orbital energies. pyscf's w1 and w2 add
+! them back, and its update subtracts them again. L(i,a,j,b) = 2 (ia|jb) - (ib|ja) is `scr%lov`.
 !
-!     v1(b,a) = inter%lvv(b,a)    v2(i,j) = inter%loo(i,j)    v4(j,b) = inter%fov(j,b)
+! Stored intermediates (`trc_rccsd_lambda_inter_t`, first index fastest), with theta = 2 t2 - t2^T
+! and tau = t2 + t1 t1:
+!   woooo(i,j,k,l)  pyscf's woooo, same index order as terco's CCSD Woooo.
+!   w_both = 2V + U and w_diff = V - U, where V and U are ring sums over ld. Both are
+!     built from (jb|kc) and t2, and their t1-dressed forms are wOV and wX.
+!   wovvo = 2 wOV + wX, and wovvo_x = wX (pyscf's wvOOv).
+!   woovo(i,j,k,c), pyscf's wvooo(c,j,i,k). The nine terms are listed at `build_woovo`.
+!   w3(j,b) = sum_kc w_both(k,c,j,b) t1(k,c) + v5(b,j) + sum_c v1(b,c) t1(j,c)
+!             - sum_k v2(k,j) t1(k,b) + (eps_v(b) - eps_o(j)) t1(j,b).
+!   It is built with the full w1 and w2, so it keeps the orbital energies that v1 and v2 lack.
 !
-! v1 and v2 therefore do NOT hold the orbital energies (pyscf's w1 and w2 are v1 + diag(eps_v) and
-! v2 + diag(eps_o); its update subtracts the diagonals again). L(i,a,j,b) = 2 (ia|jb) - (ib|ja) is the
-! caller's `scr%lov` and 2 (ij|ka) - (kj|ia) its `scr%lam(i,j,k,a)`.
+! The Lambda update consumes these as sum_kl woooo l2(k,l,a,b), sum_jkc woovo(i,j,k,c) l2(k,j,c,a)
+! and sum_jb l2(i,j,a,b) w3(j,b).
 !
-! WHAT IS STORED (`trc_rccsd_lambda_inter_t`), first index fastest, and the einsum of each. Names: theta(ijab) =
-! 2 t2(ijab) - t2(ijba), tau = t2 + t1 t1, (pq|rs) = sum_P b(pq,P) b(rs,P).
+! The o v^3 terms avoid any (ia|bc) block. Dressed three-index quantities are
+!   Mhat(j,k;P) = b_oo(jk,P) + sum_d b_ov(jd,P) t1(k,d)   and   Q(k,c;P) = n1(k,c;P) - sum_l Mhat(l,k;P) t1(l,c).
+! Then wOV = V + sum_P b_ov(jb,P) Q(kc,P), and wX is a similar expression in Mhat and b_vv. The
+! (kd|bc) theta term of w3 is contracted through the three-index product Z. woovo's
+! sum_bd (id|cb)[2 tau(jkdb) - tau(jkbd)] is done in blocks of the free virtual c, each a gemm
+! of the factors followed by a strided batch over c.
 !
-!   woooo(i,j,k,l)   = (ik|jl) + sum_c [(ik|jc) t1(l,c) + (jl|ic) t1(k,c)] + sum_cd (ic|jd) tau(klcd)
-!                      (pyscf's woooo; terco's CCSD Woooo with the same index order)
-!   Two ring combinations, from V(jbkc) = (jb|kc) + sum_ld [L(ld,jb) t2(klcd) - (ld|jb) t2(kldc)] and
-!   U(jbkc) = sum_ld (jd|lb) t2(kldc) - (jk|bc):
-!   w_both(j,b,k,c)  = 2 V + U
-!   w_diff(j,b,k,c)  = V - U
-!   and two t1-dressed ones, from
-!   wOV(jbkc) = V - sum_dl (jb|ld) t1(k,d) t1(l,c) - sum_l (jb|lk) t1(l,c) + sum_d (jb|cd) t1(k,d)
-!   wX(jbkc)  = U + sum_dl (jd|lb) t1(k,d) t1(l,c) + sum_l (lb|jk) t1(l,c) - sum_d (jd|cb) t1(k,d)
-!   wovvo(j,b,k,c)   = 2 wOV + wX        (pyscf's wvOOv + 2 wVOov)
-!   wovvo_x(j,b,k,c) = wX                (pyscf's wvOOv)
-!   woovo(i,j,k,c)   : pyscf's wvooo(c,j,i,k); the nine terms are listed at `build_woovo`
-!   w3(j,b)          = sum_kc w_both(kcjb) t1(k,c) + v5(b,j) + sum_c v1(b,c) t1(j,c) - sum_k v2(k,j) t1(k,b)
-!                      + (eps_v(b) - eps_o(j)) t1(j,b),
-!       v5(b,j) = sum_kc v4(k,c) t1(k,b) t1(j,c) - sum_klc lam(k,j,l,c) t2(klbc) + sum_kcd (kd|bc) theta(jkcd)
-!   (pyscf's w3(b,j): it is formed with the whole w1, w2, so w3 keeps the orbital energies v1, v2 lack).
+! Every other product is a `trc_contract` plan. All plans are built before any write, so their
+! scratch is known and checked up front.
 !
-! The consumer (the Lambda update) therefore writes, with l2(i,j,a,b):
-!   sum_kl woooo(i,j,k,l) l2(k,l,a,b)       sum_jkc woovo(i,j,k,c) l2(k,j,c,a)       sum_jb l2(i,j,a,b) w3(j,b)
+! Sizes (o occupied, v virtual, doubles): resident here o^4 + 4 o^2 v^2 + o^3 v + o v. During
+! `build` add the plan scratch, o^2 naux, o v naux, and o v^2 for the woovo batch, which is capped
+! by `options%woovo_batch` or by 512 MiB (TERCO_LAMBDA_WOOVO_CHUNK=<k> caps it, for testing). Refused
+! if not even one virtual fits. Measured on V100, adenine cc-pVDZ (o 25, v 130, naux 630): the
+! build takes 0.095 s and one CCSD iteration takes 0.183 s. The woovo blocks cost time as well as
+! memory: 0.095 s at blocks of 130 or 32 virtuals, 0.170 s at 4.
 !
-! HOW THE o v^3 TERMS ARE DONE. No (ia|bc) block exists. With the DRESSED three-index quantities
-!   Mhat(j,k;P) = b_oo(jk,P) + sum_d b_ov(jd,P) t1(k,d)
-!   Q(k,c;P)    = n1(k,c;P) - sum_l Mhat(l,k;P) t1(l,c)          (n1 of `rccsd_inter_lvv`)
-! the two dressed rings are
-!   wOV(jbkc) = V(jbkc) + sum_P b_ov(jb,P) Q(kc,P)
-!   wX(jbkc)  = [U(jbkc) + (jk|bc)] - sum_P Mhat(jk;P) b_vv(bc,P) + sum_lP Mhat(jk;P) b_ov(lb,P) t1(l,c)
-! The (kd|bc) theta term of w3 goes through Z(j,c;P) = sum_kd b_ov(kd,P) theta(j,k,c,d). The term of woovo,
-! sum_bd (id|cb) [2 tau(jkdb) - tau(jkbd)], is cut into blocks of the free virtual c: (id|bc) for the block's c is ONE
-! GEMM of the factors (o v^2 per c, as the Z packs of the CCSD ladder dressing) and a strided batch over c
-! contracts it with the packed tau.
+! Residency as in trc_rccsd_w: `build` writes the device copies and `pull` brings them back. Kernels
+! take explicit-shape dummies. `init` zeroes only the device copies, because the host copies are
+! unused until `pull` and writing them costs a page fault per 4 KiB page (0.23 s here).
 !
-! CONTRACTIONS. Every other product is a `trc_contract` plan. All plans are built before anything is written, so
-! the scratch they need is known and checked with the rest; `options%extra_work_limit` is theirs.
-!
-! SIZES (o active occupied, v virtual, doubles of 8 bytes, host and device):
-!   resident here    o^4 + 4 o^2 v^2 + o^3 v + o v
-!   caller's         tau and the one-particle intermediates (`inter`), and `scr` (3 o^2 v^2 + o^3 v + 3 o v naux)
-!   during `build`   the plans' scratch (`work_doubles`, a few o^2 v^2) + o^2 naux + o v naux + o^3 v + o^4
-!                    + o v^2 woovo_batch
-! `woovo_batch` is `options%woovo_batch`, else as many virtuals as 512 MiB, or half of what is free after the
-! rest if that is less, hold; the environment variable TERCO_LAMBDA_WOOVO_CHUNK=<k> caps it (TESTING: forces
-! the blocked path on a small molecule). Not even one virtual: refused with the sizes.
-!
-! MEASURED on one V100, adenine cc-pVDZ (no 25, nv 130, naux 630): 0.095 s and 460 GFLOP against 0.183 s for one
-! CCSD iteration of the same run; the ring 0.031 s, the woovo blocks 0.037 s, the rest of woovo 0.011 s, the other
-! steps 0.015 s together. Peak of this stage 1.4 GB (0.76 resident with `inter` and `scr`, 0.65 temporaries).
-! Small woovo blocks cost time, not memory alone: the whole build took 0.095 s at blocks of 130 or 32 virtuals,
-! 0.120 s at 8, 0.170 s at 4 and 0.109 s at 1.
-!
-! RESIDENCY. As in trc_rccsd_w: every array of the types exists on host and device, `build` writes the device
-! copies, `pull` brings them back; kernels take explicit-shape dummies and never name `x%name`. `build` reads
-! the device copies of the amplitudes. Unlike trc_rccsd_w, `init` zeroes the device copies only: the host copies
-! hold nothing until `pull`. Nothing in a solve reads them, and writing them is a page fault per 4 KiB page:
-! 0.23 s for these arrays on adenine cc-pVDZ (no 25, nv 130), more than twice the build itself.
-!
-! Failures are reported in `im%status`, and none stops. Arguments, plans and memory are checked before the first
-! write. A later failure (the one-particle scratch's status, or a plan or permutation refusing to run, which the
-! pre-built plans should not) leaves `inter` written, `im` partly written and `built` false. No MPI call.
+! Failures are reported in `im%status`, and nothing stops. Arguments, plans and memory are checked
+! before the first write. A later failure leaves `inter` written, `im` partly written and `built`
+! false. No MPI call is made.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_lambda_inter

@@ -1,26 +1,11 @@
 module trc_run
-   !! Everything `trc_main` (below) used to keep as internal (`contains`)
-   !! procedures, moved out to genuine module procedures that take the
-   !! run's state as an explicit argument (`run_t`) instead of reaching it
-   !! by host association.
+   !! Procedures formerly internal (`contains`) to `trc_main` are now module procedures that take
+   !! the run's state as an explicit `run_t` argument.
    !!
-   !! This is not a style preference: an internal procedure ANYWHERE in this
-   !! executable -- even one that is never called, and even one with no
-   !! state in common with the SCF call at all -- corrupts the two-electron
-   !! part of the Fock build the moment `trc_run_scf` runs collectively
-   !! (more than one rank, this build's NVHPC 26.5 + this OpenMPI/HPCX):
-   !! `conv` and `niter` still look fine, but the two-electron energy comes
-   !! back as exactly 0 and the total is wrong, deterministically, on every
-   !! rank alike. Measured by elimination: the program (or procedure) that
-   !! makes the collective call must have NO sibling internal procedure at
-   !! all -- not "none that touch the same state", none, full stop -- and a
-   !! genuine module procedure (this file's old `contains` turned into
-   !! `trc_run`'s) does not trip it. Reproduced down to an EMPTY, never
-   !! invoked `contains subroutine noop(); end subroutine` in the same
-   !! program; unaffected by optimisation level, by `-acc`/`-stdpar=gpu` on
-   !! the caller, by MPI transport (ob1 vs UCX), or by UCX's memtype cache.
-   !! Looks like an NVHPC/OpenMPI codegen interaction specific to this
-   !! toolchain; worth a closer look (and a vendor report) on its own.
+   !! This is required. Any internal procedure in this executable, even an unused one, corrupts the
+   !! two-electron Fock energy (it comes back exactly 0) when `trc_run_scf` runs on more than one rank
+   !! with NVHPC 26.5 and this OpenMPI/HPCX. Reproduced with an empty, never-called `contains`
+   !! procedure. The program that makes the collective call must have no sibling internal procedures.
    use, intrinsic :: iso_c_binding, only: c_ptr, c_int, c_double, c_char
    use, intrinsic :: iso_fortran_env, only: output_unit, error_unit
    use pic_types, only: dp
@@ -626,24 +611,16 @@ contains
    end subroutine run_die
 
    subroutine run_quit(r, code)
-      !! End the process with exit status `code`, printing nothing more.
-      !! `stop code, quiet=.true.` is the standard way to say this, but
-      !! nvfortran rejects it, and a plain `stop code` prints the code.
-      !!
-      !! More than one rank and a non-zero code: `abort_comm` rather than a
-      !! clean `pic_mpi_finalize`, because a caller of `die` cannot promise
-      !! every OTHER rank reached the same conclusion the same way -- and
-      !! `MPI_Abort` tears down the whole job either way, so there is
-      !! nothing to wait for. One rank keeps today's path exactly: no pic-mpi
-      !! call before it that was not already a no-op there.
-      !!
-      !! Only rank 0 calls `abort_comm`, after it flushes. Every caller
-      !! prints its reason on rank 0 alone, and when another rank aborted
-      !! first the launcher could kill rank 0 before its message was
-      !! forwarded (a refusal at np 3 exited 1 with no output in CI). The
-      !! other ranks sleep until rank 0's abort ends them, and abort on
-      !! their own after `ABORT_WAIT_S` seconds, so a path that some ranks
-      !! reach without rank 0 still ends rather than hangs.
+       !! End the process with exit status `code`, printing nothing more. `stop code, quiet=.true.` is
+       !! the standard form, but nvfortran rejects it and a plain `stop code` prints the code.
+       !!
+       !! With more than one rank and a nonzero code, use `abort_comm`, not a clean finalize: a caller
+       !! cannot guarantee that every other rank reached the same conclusion, and MPI_Abort ends the
+       !! whole job anyway. A single rank keeps the old path exactly.
+       !!
+       !! Only rank 0 calls `abort_comm`, after flushing. Each caller prints its reason on rank 0 alone.
+       !! The other ranks wait for rank 0's abort, and abort themselves after `ABORT_WAIT_S` seconds,
+       !! so a path that some ranks reach without rank 0 still ends.
       type(run_t), intent(in) :: r
       integer, intent(in) :: code
       integer, parameter :: ABORT_WAIT_S = 60
@@ -1009,21 +986,12 @@ contains
    end function run_int_option
 
    function run_to_lower_alloc(s) result(lower_s)
-      !! A non-elemental, allocatable-result ASCII lowercaser for every CLI
-      !! normalisation site in `trc_main` below (`--func`, `--guess`,
-      !! `--masses`, `--pcm`, the `--opt-*` string options, and the geometry
-      !! file-extension check). It replaces pic's `to_lower`
-      !! (`pic_ascii.f90`): nvfortran 26.5 and 26.9, host and GPU builds
-      !! alike, with `trc_main`'s real `-fast -O3` flags, miscompile
-      !! pic's `to_lower` -- `pure elemental`, automatic-length (not
-      !! allocatable) result -- at those call sites. The result comes back
-      !! with the right length but blank (all-space) content, so e.g.
-      !! `--func pbe` silently falls back to a plain SCF with no exchange-
-      !! correlation term. A non-elemental function with an allocatable
-      !! result, called the same way, is unaffected; see
-      !! `.claude/context/gpu-pitfalls.md` for the trap. `trc_main` has no
-      !! internal procedures (see this module's header comment), so this
-      !! lives here instead.
+      !! ASCII lowercaser for every CLI normalisation site in `trc_main` (`--func`, `--guess`, `--masses`,
+      !! `--pcm`, the `--opt-*` string options, and the geometry file extension check). It replaces pic's
+      !! `to_lower`, which nvfortran 26.5 and 26.9 miscompile at these call sites with `-fast -O3`: the
+      !! result has the right length but blank content, so `--func pbe` silently falls back to plain SCF.
+      !! A non-elemental function with an allocatable result is not affected (see
+      !! `.claude/context/gpu-pitfalls.md`). This lives here because `trc_main` has no internal procedures.
       character(len=*), intent(in) :: s
       character(len=:), allocatable :: lower_s
       integer :: i, c

@@ -1,110 +1,30 @@
 module trc_rimp2_grad
    !!
-   !! The analytic RI-MP2 nuclear gradient over a closed-shell RHF reference.
+   !! Analytic RI-MP2 nuclear gradient, closed-shell RHF (or KS, double hybrid).
+   !! Stocks, Palethorpe and Barca, JCTC 2024, 20, 2505, section 3, ported from
+   !! metalquicha in exact-operator mode. `imat` is the transpose of the paper's
+   !! L', L''. Exact ERI by default; `dfjk` present gives the density-fitted
+   !! reference (SCF's J/K fit over `jkaux`, so only 3c/2c integrals are needed).
    !!
-   !! Two references, E = E_RHF + E_RI-MP2 in both:
+   !! trc_rimp2_relax (post_hf) forms amplitudes, doo/dvv, the Lagrangian and the
+   !! fitted 3c/2c terms. This module does the Z-vector, the relaxed densities and
+   !! the assembly. The RI-CCSD gradient calls the same routines via w%dm1mo and
+   !! w%imat.
    !!
-   !!   EXACT ERI (the default): what `terco --rimp2` computes -- the auxiliary
-   !!     basis fits the correlation, not the SCF, so the Z-vector's operator,
-   !!     the two reference potentials and the separable two-electron
-   !!     derivative below are the exact four-centre ones;
-   !!   DENSITY FITTED (`dfjk`/`jkaux` present, `terco --df --rimp2`): the SCF
-   !!     fitted its own J and K, so every one of those three moves to the fit
-   !!     the SCF converged with (`dfjk`, over the jkfit basis `jkaux`): the
-   !!     Z-vector is solved against the fitted orbital Hessian in the MO
-   !!     basis (trc_cphf_solve_rhf_fitted over df_rotation_t), the two
-   !!     potentials of the relaxed density are projections through the same
-   !!     MO blocks (trc_scf_df_response), and the
-   !!     two-electron derivative is
-   !!     trc_scf_grad_df's scf_grad_df_bilinear -- three- and two-centre, no
-   !!     four-centre integral anywhere. metalquicha's `fitted_reference`.
+   !! Assembly, with P = C dm1mo C^T and G = J - K/2:
+   !!   dE = dE_nuc + sum h^x (D_HF + P) - sum S^x W + 1/2 d[Tr D G(D)] + d[Tr P G(D)]
+   !!        + 4 Gamma . (mu nu|P)^x - 2 gamma . (P|Q)^x
+   !!   W  = W_HF + C (zeta o dm1mo) C^T + 2 P_o G(P) P_o - sym(C imat C^T)
+   !! with zeta_pq = (e_p + e_q)/2, except e_i on occupied-virtual blocks.
    !!
-   !! Stocks, Palethorpe and
-   !! Barca, J. Chem. Theory Comput. 2024, 20, 2505, section 3, ported from
-   !! metalquicha (backends/cenzontle/correlation/mqc_czt_ri_mp2_gradient.f90
-   !! with `fit_response = .false.`, its exact-operator mode, and the numpy
-   !! prototype tools/cpu_validation/ri_mp2_gradient.py whose conventions it
-   !! follows: `imat` is the transpose of the paper's L', L''; the response
-   !! operator is the conventional 2 C_v^T (J - K/2)[D] C_o, half the paper's
-   !! A_pqrs).
+   !! Kohn-Sham double hybrid (`opts%func`): E = E_KS[D] + c E_RI-MP2, c =
+   !! `opts%pt2_scale`. The response operator is G(X) = J - (a_x/2) K + f_xc, the
+   !! XC gradient joins the derivative, d/dR Tr(P V_xc[D]) is added, and c scales
+   !! every correlation quantity where it is formed.
    !!
-   !! WHAT IS WHERE
-   !!   trc_rimp2_relax (post_hf)  amplitudes, the unrelaxed doo/dvv, the
-   !!                              Lagrangian L', L'' from (pq|P), and the
-   !!                              fitted 3c/2c derivative terms;
-   !!   this module                the occupied-frozen block, the Z-vector
-   !!                              (trc_cphf's solver, exact operator,
-   !!                              density_screen = .false. throughout), the
-   !!                              relaxed and energy-weighted densities, and
-   !!                              the assembly.
-   !!
-   !! The Z-vector, relaxed_densities and the separable two-electron derivative
-   !! see the correlation only through w%dm1mo and w%imat, so the RI-CCSD
-   !! gradient (src/post_hf/ccsd/trc_rccsd_grad.F90) fills those two from its
-   !! own densities and calls the same routines.
-   !!
-   !! DEVICE MEMORY. With the exact operator the Z-vector step asks, before it
-   !! maps anything, whether the largest set of arrays of the stages from there
-   !! on fits (stage_bytes), and refuses with a message when it does not;
-   !! trc_rimp2_gradient asks the same just before the correlation stage, so it
-   !! refuses without running that stage (no energy is reported). The fitted
-   !! reference's blocks, a KS reference's XC work and trc_rimp2_relax's
-   !! own arrays are not counted.
-   !!
-   !! THE ASSEMBLY (MO quantities over every orbital, AO in the Cartesian space
-   !! the kernels run in; C_cart = T C_sph for a spherical basis, exact):
-   !!
-   !!   P   = C dm1mo C^T, the relaxed correlation density (dm1mo: doo + doo^T,
-   !!         dvv + dvv^T, the occupied-frozen block imat/(e_p - e_i), and the
-   !!         Z-vector in the virtual-occupied blocks)
-   !!   dE  = dE_nuc + sum h^x (D_HF + P)                  (trc_1e_gradient)
-   !!         - sum S^x W                                  (same call, W below)
-   !!         + 1/2 d[Tr D G(D)] + d[Tr P G(D)]            (integrals only)
-   !!         + 4 Gamma . (mu nu|P)^x - 2 gamma . (P|Q)^x  (trc_rimp2_relax)
-   !!   W   = W_HF + C (zeta o dm1mo) C^T + 2 P_o G(P) P_o - sym(C imat C^T)
-   !!
-   !! with zeta_pq = (e_p + e_q)/2 except e_i on the occupied-virtual blocks,
-   !! P_o = C_o C_o^T and G = J - K/2. Exact reference: the four-centre term
-   !! comes from eri%gradient, whose single-density convention is
-   !! d[Tr X G(X)]/dR, so the bilinear 1/2 Q(D) + B(D, P) is
-   !! 1/2 [Q(D + P) - Q(P)], two passes. Fitted reference: it is
-   !! d[Tr (D/2 + P) G_fit(D)] directly, one bilinear pass.
-   !!
-   !! A KOHN-SHAM REFERENCE: THE DOUBLE HYBRID (`opts%func` named). E =
-   !! E_KS[D] + c E_RI-MP2, the RI-MP2 on the converged KS orbitals and c the
-   !! functional's PT2 fraction (`opts%pt2_scale`; one for a plain KS + RI-MP2).
-   !! The KS energy is variational and the PT2 term is not, so the assembly is
-   !! the one above with the reference's operator swapped and one term added
-   !! (metalquicha's czt_ri_mp2_gradient with `xc` present, whose four
-   !! consequences are these):
-   !!
-   !!   1. every response is the KS one: G(X) = J[X] - (a_x/2) K[X] + f_xc[X],
-   !!      a_x the functional's exact exchange -- the Z-vector's operator
-   !!      (trc_cpks_solve_rks exact, trc_cpks_fitted_t over a --df fit), its
-   !!      right-hand side and the 2 P_o G(P) P_o of W;
-   !!   2. the two-electron derivative is the hybrid's, K at a_x, and the
-   !!      reference's own XC gradient at D joins it (trc_xc_grad, grid
-   !!      response included: the SCF's grid moved with the atoms);
-   !!   3. d/dR Tr(P V_xc[D]) at fixed P and D appears (trc_xc_grad_potential):
-   !!      P meets the derivative of the reference operator, and a KS operator
-   !!      contains V_xc[D];
-   !!   4. c scales every correlation quantity once, where they are made
-   !!      (doo, dvv and the Lagrangian, and the fitted 3c/2c terms): the
-   !!      Z-vector is linear in its right-hand side, so P, the correlation's
-   !!      share of W and everything downstream carry c from there.
-   !!
-   !! W_HF becomes the KS orbitals' own 2 sum_i e_i c_i c_i^T, unchanged in
-   !! form. The grid is the SCF's (dft_grid_build at `opts%grid_level`, the
-   !! same points the converged energy used), built here; the XC parts run in
-   !! the Cartesian AO space, as all of terco's XC does.
-   !!
-   !! SCOPE. Restricted, one rank, every orbital the SCF kept (no functions
-   !! dropped by canonical orthogonalisation: `cmo` must be square and full
-   !! rank), Cartesian or spherical orbital and auxiliary bases, frozen core.
-   !! A KS reference: LDA or GGA, global hybrid or pure (trc_cpks's
-   !! cpks_refuse_reason refuses meta-GGA, range separation and VV10). The
-   !! caller refuses the rest (trc_capi.F90's gradient_capability_check: an
-   !! unrestricted reference, PCM, a spin-component-scaled double hybrid).
+   !! Device memory is checked before any stage maps data (stage_bytes), so a
+   !! refusal reports no energy. Scope: restricted, one rank, full-rank orbitals,
+   !! frozen core. KS references must be LDA/GGA, global or pure hybrid.
    !!
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
@@ -587,18 +507,13 @@ contains
    end subroutine unrelaxed_density
 
    subroutine rimp2_grad_z_vector(b, la, job, w, eri, dfjk)
-      !! Solve (e_a - e_i) z_ai + [A z]_ai = -X_ai for the virtual-occupied
-      !! block of the relaxed density, X = 2 C_v^T G[P_unrelaxed] C_o +
-      !! imat(i, a)^T - imat(a, i) (mqc's right-hand side), and add z (and
-      !! z^T) into w%dm1mo. G and A are the reference's own: the exact RHF
-      !! operator with `eri` (trc_cphf_solve_rhf, density_screen off), the
-      !! fitted one with `dfjk` (trc_cphf_solve_rhf_fitted over its MO
-      !! blocks, df_rotation_t). A KS reference's are its KS operator:
-      !! trc_cpks_solve_rks exact, trc_cpks_fitted_t fitted (the same MO
-      !! blocks at K scale a_x, plus the XC kernel on the grid). Sets
-      !! job%res%message on non-convergence, and with `eri` when this and the
-      !! later stages do not fit in the free device memory (the module header).
-      !! Either way nothing of `w` is then left mapped.
+      !! Solves (e_a - e_i) z_ai + [A z]_ai = -X_ai for the virtual-occupied
+      !! block of the relaxed density, with X = 2 C_v^T G[P] C_o + imat^T - imat
+      !! (mqc's right-hand side), and adds z and z^T into w%dm1mo. G and A are the
+      !! reference's own operator: exact RHF or fitted (trc_cphf_solve_rhf[_fitted]),
+      !! or the KS operator (trc_cpks_solve_rks, trc_cpks_fitted_t). Sets
+      !! job%res%message on non-convergence or insufficient device memory. Either
+      !! way nothing of `w` is left mapped.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_rimp2_grad_t), intent(inout) :: job

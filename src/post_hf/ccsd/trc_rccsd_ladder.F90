@@ -1,106 +1,57 @@
 !
-! The particle-particle ladder of the t2 equation of a closed-shell RI-CCSD(T)
-! calculation, in its three forms, and the t1 dressing that goes with it.
+! Particle-particle ladder of the closed-shell RI-CCSD(T) t2 equation, in three
+! forms, and the t1 dressing that goes with it. Ported from mqc_czt_rcc.f90.
+! Chemists' notation, spatial and real orbitals.
 !
-! Ported from the same author's mqc_czt_rcc.f90 (ladder_accumulate,
-! ri_ladder_pair, ri_ladder_direct, ladder_t1_dressing, the fitted branch of
-! particle_ladder). Chemists' notation, spatial orbitals, REAL orbitals; the
-! integral blocks, tau and the amplitudes are those of trc_rccsd_ints and
-! trc_rccsd_inter.
+! WHAT IS COMPUTED. With the fitted (ac|bd) = sum_P b_vv(a,c;P) b_vv(b,d;P):
 !
-! WHAT IS COMPUTED. With the fitted (ac|bd) = sum_P b_vv(a,c; P) b_vv(b,d; P)
-! (b_vv(ab,P) has a fastest), mqc's ladder and its dressing add to the new t2,
-! before any symmetrisation and before the denominators, exactly
+!   ladder    L(i,j,a,b) = sum_cd (ac|bd) tau(i,j,c,d)
+!   dressing  D(i,j,a,b) = - sum_cd [ sum_k ovvv(k,d,a,c) t1(k,b)
+!                                   + sum_k ovvv(k,c,b,d) t1(k,a) ] tau(i,j,c,d)
 !
-!   ladder    L(i,j,a,b)  = sum_cd (ac|bd) tau(i,j,c,d)           einsum 'ijcd,acbd->ijab'
-!   dressing  D(i,j,a,b)  = - sum_cd [ sum_k ovvv(k,d,a,c) t1(k,b)
-!                                    + sum_k ovvv(k,c,b,d) t1(k,a) ] tau(i,j,c,d)
-!   total     L + D       = sum_cd Wvvvv(a,b,c,d) tau(i,j,c,d)    einsum 'abcd,ijcd->ijab'
+! L + D = sum_cd Wvvvv(a,b,c,d) tau(i,j,c,d) is the pyscf update_amps term, added to
+! the new t2 before symmetrisation and denominators. pyscf's _add_vvvv is L alone,
+! so the test compares L with the `ladder` probe, and L + D, D with the probes
+! `ladder_w` and `dressing`. L, D and L + D satisfy R(i,j,a,b) = R(j,i,b,a) when tau does.
 !
-! with Wvvvv(a,b,c,d) = (ac|bd) - sum_k ovvv(k,d,a,c) t1(k,b) - sum_k ovvv(k,c,b,d) t1(k,a)
-! (pyscf/cc/rintermediates.py cc_Wvvvv: einsum('kdac,kb->abcd', ovvv, -t1) and
-! einsum('kcbd,ka->abcd', ovvv, t1) added to eris.vvvv.transpose(0,2,1,3)).
-! So L + D is the `t2new += lib.einsum('abcd,ijcd->ijab', Wvvvv, tau)` line of
-! pyscf/cc/rccsd.py update_amps: no factor, no symmetrisation. PySCF's
-! `mycc._add_vvvv(t1, t2, eris)` (ccsd.py _add_vvvv_full, einsum
-! 'ijcd,acbd->ijab' on tau = t2 + t1 t1) is only L, the UNDRESSED ladder: the
-! ovvv terms are applied elsewhere in pyscf's update_amps. The test therefore
-! compares L with the `ladder` probe, and L + D, D with two further probes
-! (`ladder_w`, `dressing`) that generate.py writes from cc_Wvvvv.
+! LAYOUT. `trc_rccsd_ladder_t%h`, (i,j,a,b) with i fastest. `rccsd_ladder_pp` overwrites
+! it with L, `rccsd_ladder_dressing` adds D, and `rccsd_ladder_build` does both.
 !
-! SYMMETRY. L, D and L + D satisfy R(i,j,a,b) = R(j,i,b,a) when tau does
-! (tau(j,i,d,c) = tau(i,j,c,d), true for t2 = MP2 and every converged t2): for L
-! swap the roles of c and d and use (bd|ac) = (ac|bd); the two terms of D are
-! mapped into each other by the same swap.
+! THE THREE FORMS (o = active occupied, v = virtual, P = auxiliary functions; MACs are
+! multiply-adds). None holds (ab|cd) whole.
 !
-! LAYOUT. Results are in mqc's (i,j,a,b) layout, first index fastest, in
-! `trc_rccsd_ladder_t%h`. `rccsd_ladder_pp` OVERWRITES it with L,
-! `rccsd_ladder_dressing` ADDS D to it (so on a freshly initialised, zeroed
-! type it gives D alone), `rccsd_ladder_build` is the two in that order.
+!   ASSEMBLED  builds W(a,b,cd) = (ac|bd) in batches of compound columns cd = c + v(d-1),
+!              one strided batched GEMM per run sharing d, then one GEMM per batch for L.
+!              MACs naux v^4 + o^2 v^4; scratch v^2 per batch column.
+!   DIRECT     sums over P with G_P(a,c) = b_vv(a,c;P): L += sum_P G_P tau G_P^T, as three
+!              GEMM steps per batch of np auxiliary functions.
+!              MACs 2 naux o^2 v^3; scratch taut + 2 o^2 v^2 np.
+!   HALF       uses W(a,b,c,d) = W(b,a,d,c) to build only the c >= d columns, with weight
+!              1/2 on c = d. With tau(i,j,d,c) = tau(j,i,c,d), one contraction gives
+!              L(i,j,a,b) = N(i,j,a,b) + N(j,i,b,a) (general tau needs a second one).
+!              Passes over d share a memory budget (`d_batch`, 2.5 GiB by default: the
+!              GEMMs need n = v d_batch in the thousands). Each later pass takes as many
+!              d as the shrinking C allows (`half_pass_size`). MACs naux v^4 / 2 +
+!              o^2 v^4 / 2 for symmetric tau.
+!   DRESSED    a half-form build on bt(a,c;P) = b_vv(a,c;P) - sum_k t1(k,a) b_ov(k,c;P), then
+!              L + D = [half form on bt] - sum_kl t1(k,a) t1(l,b) Y(k,l,i,j), Y = ovov . tau.
+!              This avoids the O(o^3 v^3) dressing GEMMs (see below).
+!   CHOICE. AUTO uses direct when v > 2 naux o^2 / (naux + o^2) (MAC count,
+!   `rccsd_ladder_prefers_direct`). Otherwise it takes the half form when it fits
+!   (`rccsd_ladder_auto_form`), else the assembled one, and drops direct when its work
+!   arrays exceed half the free device memory. `options%form` forces any form.
+!   Measured on GH200 (water pentamer, cc-pVTZ, no = 20, nv = 265, naux = 705): one
+!   undressed ladder takes 0.336 s assembled and 0.150 s half form at d_batch 16.
+!   On A100 80 GB (water cluster, o = 24, v = 660, naux = 1452), the assembled form
+!   ran at 57.97 s per CCSD iteration; the half form, forced on four ranks, ran at 6.55 s.
+!   The direct threshold has not been re-measured against the half form.
 !
-! THE THREE FORMS (o = active occupied, v = virtual, P = auxiliary functions; MACs
-! are multiply-adds, flops are twice that). None ever holds (ab|cd) whole:
+!   DRESSING (`rccsd_ladder_dressing`, and the assembled and direct builds) is O(o^3 v^3):
+!     D1(ij,a,b) = - sum_k Z1(k,a; ij) t1(k,b),  Z1(k,a; ij) = sum_cd ovvv(k,d,a,c) tau(i,j,c,d)
+!     D2(ij,a,b) = - sum_k Z2(k,b; ij) t1(k,a),  Z2(k,b; ij) = sum_cd ovvv(k,c,b,d) tau(i,j,c,d)
+!   Virtuals are processed in batches of `virtual_batch` to bound the pack of ovvv.
 !
-!   ASSEMBLED  for a batch of nb compound columns cd = c + v (d-1)
-!                W(a,b,cd) = (ac|bd) = sum_P b_vv(a,c;P) b_vv(b,d;P)
-!              is one strided batched GEMM per run of columns that share d
-!              (m = n = v, k = naux, the c-th A item is the rows (c-1)v+1..c v of
-!              b_vv, B is the rows of d for every item): the raw (ab|cd) = one GEMM
-!              of b_vv against b_vv would give (ab|cd), not the (ac|bd) the ladder
-!              needs, and re-sorting it would cost a pass over v^2 nb. Then
-!                L(ij; ab) += tau(ij; cd-batch) . W(ab; cd-batch)^T
-!              is ONE GEMM per batch (m = o^2, n = v^2, k = nb; tau and the
-!              result are the matrices their memory already is).
-!                MACs  naux v^4 + o^2 v^4     scratch  v^2 cd_batch
-!              The default cd_batch is the largest the memory budget allows.
-!   DIRECT     for each auxiliary function P: G_P(a,c) = b_vv(a,c;P),
-!                L(ij; ab) += sum_P G_P tau_ij G_P^T,     tau_ij(c,d) = tau(i,j,c,d)
-!              restructured for the GPU as three steps per batch of np auxiliary
-!              functions instead of o^2 np small products:
-!                1. taut(c, d ij) = tau(i,j,c,d) (once per call);
-!                   Y(a, d ij; P) = sum_c G_P(a,c) taut(c, d ij): ONE strided
-!                   batched GEMM over P with B shared (m = v, n = v o^2, k = v);
-!                2. a permutation pack Y2(ij, a, d, P) = Y(a, d ij; P);
-!                3. L(ij a; b) += sum_{d,P} Y2(ij a; d P) b_vv(b, d; P)
-!                   -- ONE GEMM (m = o^2 v, n = v, k = v np), because b_vv's
-!                   columns P..P+np-1 ARE the matrix (v; d P) with ld v.
-!                MACs  2 naux o^2 v^3          scratch  taut + 2 o^2 v^2 np
-!              (the pack moves o^2 v^2 np doubles twice per batch).
-!   HALF       W(a,b,c,d) = (ac|bd) = W(b,a,d,c), so the c < d half of the sum is the
-!              c > d half with (a,b) and the tau indices swapped. With w_cd = 1 for
-!              c > d and 1/2 for c = d,
-!                N(ij,ab)  = sum_{c>=d} w_cd W(a,b,c,d) tau(i,j,c,d)
-!                N'(ij,ab) = sum_{c>=d} w_cd W(a,b,c,d) tau(i,j,d,c)
-!                L(i,j,a,b) = N(i,j,a,b) + N'(i,j,b,a)              for any tau,
-!              and when tau(i,j,d,c) = tau(j,i,c,d), N'(i,j,b,a) = N(j,i,b,a):
-!                L(i,j,a,b) = N(i,j,a,b) + N(j,i,b,a)               one contraction.
-!              Only the c >= d columns of W are built. Per pass of d = d0..d0+nd-1:
-!                1. C((a,c'),(b,d')) = sum_P b_vv((a,c),P) b_vv((b,d),P), c = d0..v:
-!                   ONE GEMM (m = v (v-d0+1), n = v nd, k = naux), both operands
-!                   row ranges of b_vv read in place (lda = ldb = v^2). The rows
-!                   d0 <= c < d are computed and dropped (6.6 % of the build at
-!                   v 265, d_batch 8);
-!                2. one kernel re-sorts the c >= d columns, weight folded in, to
-!                   W2((a,b), col), and one gathers taus(ij, col) of tau;
-!                3. N(ij; ab) += taus(ij; col) W2(ab; col)^T, ONE GEMM (m = o^2,
-!                   n = v^2, k = ncol = the pass's c >= d columns, ~v nd).
-!              After the last pass one kernel forms L from N (and N'). The
-!              one-contraction path is taken only when the caller says tau has the
-!              symmetry (`tau_symmetric`, default false); it gathers the symmetrised
-!              (tau(i,j,c,d) + tau(j,i,d,c))/2, so for any tau it is the ladder of
-!              that symmetrised tau. The general path gathers tau(i,j,d,c) as well
-!              and runs a second contraction into N'. N accumulates in `taut`, which
-!              the undressed ladder does not otherwise use (general path: N in the
-!              result, N' in `taut`).
-!                MACs  naux v^4 / 2 + o^2 v^4 / 2 (symmetric tau; general tau o^2 v^4)
-!                scratch  v^3 nd (C) + v^2 ncol (W2) + 2 o^2 ncol (the tau gathers),
-!                         ncol = nd v - nd (nd-1)/2 at d_batch; 299 MB per d at v 265
-!              The first pass takes d_batch values of d; each later pass, having fewer
-!              c rows, takes as many d as the same C and W2 hold (`half_pass_size`),
-!              so the contraction's k stays near v d_batch instead of shrinking
-!              through the tail (fewer, larger GEMMs; more dropped rows in the tail).
-!              d_batch comes from its own default budget, 2.5 GiB, because the GEMMs
-!              need n = v d_batch in the thousands (measurements at DEFAULT_HALF_BUDGET).
+!   HALF FORM, TILES. A pass of one whole d can be too big:
 !              C and W2 are v^3 d_batch each at v 1002 (16 GB for the one d), so a pass is also cut in TILES of
 !              c_tile rows c: for c0 = d0, d0 + c_tile, ... the tile c = c0..c1 repeats steps 1-3 on its rows with
 !              the d <= c1 of the pass (the other d have no column in it), into the same N. The columns (c,d) of
@@ -145,15 +96,7 @@
 !              `half_plan` bounds them. No array of o^2 v^2 elements is written: `taut`, `lad%h` and the packed stage are not
 !              touched by the owned form. THE PANEL SOURCE: `rccsd_ladder_owned_panel` takes tau(:,:,:,c0:c1) as its only
 !              tau argument; `rccsd_ladder_owned` is the loop of tiles over the whole tau, the one place the source is chosen.
-!   DRESSED BUILD (`rccsd_ladder_build` with the half form). With the dressed factor
-!                bt(a,c;P) = b_vv(a,c;P) - sum_k t1(k,a) b_ov(k,c;P)
-!              sum_P bt(a,c;P) bt(b,d;P) = Wvvvv(a,b,c,d) + sum_kl t1(k,a) t1(l,b) ovov(k,c,l,d)
-!              (the fitted (kc|bd) = ovvv(k,c,b,d) and (kc|ld) = ovov(k,c,l,d) of the
-!              same factors), and this Wt keeps Wt(a,b,c,d) = Wt(b,a,d,c), the one
-!              symmetry the half form uses (bt itself is not symmetric in (a,c)). So
-!                L + D = [the half form on bt] - sum_kl t1(k,a) t1(l,b) Y(k,l,i,j),
-!                Y(k,l,i,j) = sum_cd ovov(k,c,l,d) tau(i,j,c,d)
-!              and the dressing's 2 o^3 v^3 MACs are not spent. bt is never formed whole: the passes take their two
+!   DRESSED BUILD, ROWS. bt is never formed whole: the passes take their two
 !              operands in BLOCKS and TILES of rows, each a copy of the rows of b_vv (rows (a,c) of one c, a fastest)
 !              dressed on arrival (`fill_rows`): `btd` holds the rows d of a block of `d_block` virtuals of the rank's
 !              d range, `ctile` the rows c of a tile of `c_tile` rows, from the block's first d to v (where one tile holds the
@@ -169,148 +112,52 @@
 !              bit). Untiled and in one block
 !              (the default plan) the passes are the old whole-bt passes and, for a d range from 1, the numbers the old ones, bit
 !              for bit on a host build; a share (d_lo > 1) dresses a part of the rows by the batched GEMM, which rounds a
-!              last bit differently. Y is ONE GEMM (o^2, o^2, v^2) against ovov packed once by `init` as
-!              ((k,l);(c,d)), then G(ij,k; b) = Y t1 (o^3, v, o) and X(ij; a,b) =
-!              G_b t1 (o^2, v, o, batched over b), subtracted by one kernel (the
-!              symmetric path subtracts the X of the symmetrised tau, matching its passes).
+!              last bit differently.
 !                MACs  o v naux per dressed row + o^4 v^2 + o^4 v + o^3 v^2 on top of the passes. Untiled and in one block the
 !                      dressed rows are the v - d_lo + 1 of the tile (v from d_lo = 1: the old o v^2 naux); tiled, each block
 !                      dresses its own rows d and the rows c of all its tiles, v - b0 + 1 of them
 !                scratch  ctile v c_tile naux and, tiled only, btd v d_block naux (each at most 2^31 - 1 elements),
 !                         ovov pack o^2 v^2,
 !                         Y o^4, G o^3 v. The old v^2 naux array bt (or its in-place form, `bt_in_place`, retired) is gone.
-!              `rccsd_ladder_pp` (L) and `rccsd_ladder_dressing` (D) keep their own
-!              routes; the other forms build L + D as pp then dressing.
-!   The choice is mqc's between direct and the rest: on counted MACs, (naux + o^2) v^4
-!   against 2 naux o^2 v^3 (`rccsd_ladder_prefers_direct`, unchanged), so direct wins
-!   when v > 2 naux o^2 / (naux + o^2), about 2 o^2 for naux >> o^2. Otherwise AUTO
-!   takes the half form when it fits, else the assembled one (`rccsd_ladder_auto_form`). It fits when one d of it
-!   (16 v^3 + 16 o^2 v bytes) is within the half form's budget; with the default budget (not the caller's), also when
-!   the half form's whole working set (`work_bytes`, d_batch 1 unless the caller asks for more; 14.3 GB at
-!   o 24, v 660, naux 1452) is at most DIRECT_FREE_FRACTION of the free device
-!   memory, d_batch then being 1. The default budget only sizes d_batch (the GEMMs need n = v d_batch in the
-!   thousands, above) and is no reason to refuse the half form on a large device. Measured on one A100 80 GB, water
-!   cluster o = 24 active, v = 660, naux = 1452, 14 CCSD iterations, the same energies to all digits: with the
-!   2.5 GiB budget one d (4.6 GB) did not fit, AUTO took the assembled form and the ladder took
-!   716.6 s (10.77 PFLOP, 15.03 TFLOP/s), its dressing 51.1 s (784 TFLOP), 816.7 s in all, 57.97 s per iteration.
-!   On four A100 (several ranks force the half form) rank 0 ran the half form in 46.1 s (801 TFLOP, 17.37 TFLOP/s)
-!   for 14.8% of the ladder, so about 5.4 PFLOP in all, half the assembled count, and its dressing 0.50 s
-!   (4.65 TFLOP): 6.55 s per iteration, with 4.6 GB per d on each device.
-!   The direct threshold was not re-measured against the half form, and `rccsd_ladder_prefers_direct` still compares
-!   direct with the assembled MAC count while the half form (half the MACs) is the alternative: a follow-up.
-!   AUTO also leaves the direct form when the direct form's work
-!   arrays (2 o^2 v^2 per auxiliary function of a pass, one at least) are more than half
-!   the free device memory: 14.3 GB against 5.0 at (H2O)6 aug-cc-pVQZ (o = 24, v = 1002). It then chooses again
-!   between the other two (`no_direct`): the half form if its whole working set is within the same half of the
-!   free memory, else the assembled one.
-!   `options%form` forces any of the three.
 !
-!   The dressing (`rccsd_ladder_dressing`, and the build of the assembled and direct forms) is O(o^3 v^3):
-!     Z1(k,a; ij) = sum_cd ovvv(k,d,a,c) tau(i,j,c,d)     D1(ij,a,b) = - sum_k Z1(k,a; ij) t1(k,b)
-!     Z2(k,b; ij) = sum_cd ovvv(k,c,b,d) tau(i,j,c,d)     D2(ij,a,b) = - sum_k Z2(k,b; ij) t1(k,a)
-!   Per virtual a (b) the pack pk(k; cd) = ovvv(k,d,a,c) (ovvv(k,c,b,d)) is
-!   o v^2, then Z = pk . taut (m = o, n = o^2, k = v^2) and cmat(ij; b) =
-!   Z^T t1 (m = o^2, n = v, k = o); `virtual_batch` virtuals go in one strided
-!   batched GEMM each (B shared), and a scatter kernel subtracts cmat. No (ia|bc)
-!   block exists (trc_rccsd_ints): the packs of a batch are ONE GEMM of the factors,
-!   pk(k,x,y,w) = sum_P b_ov((k,x),P) b_vv((y,w),P) = (kx|wy) (m = o v, n = v nvb,
-!   k = naux; the rows (y,w) of b_vv for the batch's w are contiguous because w is
-!   its slow index). Half 2 reads it as (kc|bd) at (k,c,d,b), half 1 as (kd|ac) at
-!   (k,d,c,a): the pair comes in the order (d,c), so half 1 contracts it with tau
-!   packed as taut(x,y,ij) = tau(i,j,y,x), exact for any tau. A pack for all
-!   virtuals at once would be an o v^3 array, which is why it is chunked.
-!                MACs  2 o^3 v^3 + 2 o^3 v^2 + 2 o v^3 naux   (both halves)
-!                scratch  taut + (o v^2 + o^3 + o^2 v) virtual_batch
-!   Flops are twice the MACs: `rccsd_ladder_flops` for the undressed form that ran (its counter, `rccsd_ladder_macs`,
-!   matches the GEMMs the assembled and direct forms call for any batch plan; `ls%flops_pp` tallies the calls to show
-!   it) and `rccsd_ladder_dressing_flops` for the dressing, whose MACs `rccsd_ladder_macs` does not include. The half
-!   form's tally exceeds its `rccsd_ladder_flops` by the rows its passes compute and drop, which depend on the batch
-!   plan (the step table reports the tally); its dressed build tallies bt and the Y correction as the dressing.
+!   FLOPS. Flops are twice the MACs. `rccsd_ladder_flops` counts the undressed ladder,
+!   `rccsd_ladder_dressing_flops` the dressing. The half form's tally also includes the
+!   rows its passes compute and drop.
+! DETERMINISM. Batches are visited in ascending order and each GEMM accumulates with
+! beta = 1, so the device order of every sum is fixed. Host BLAS threading and changes
+! of batch size change round-off only (about 2e-17 against the assembled form).
 !
-! NUMBERS for no = 25, nv = 130, naux = 630 (default budget 512 MiB):
-!     assembled   717 GFLOP (build 360 + contraction 357),  wbatch 3970 columns = 537 MB
-!     direct     3460 GFLOP (4.8 x the assembled; the selector picks assembled),  np = 3: 2 * 254 MB
-!     dressing    138 GFLOP (19 % of the assembled), virtual_batch 129 = 537 MB
-!     taut        84.5 MB, the result 84.5 MB.
-! MEASURED on GH200 (H100), water pentamer cc-pVTZ / cc-pVTZ-RIFIT, no = 20, nv = 265,
-! naux = 705, one undressed ladder per CCSD iteration (synchronised timers, GPU otherwise idle):
-!     assembled   0.336 s (10.9 TFLOP, 32 TFLOP/s)
-!     half        0.150 s at d_batch 16, symmetric tau: build 0.080 s (46 TFLOP/s), re-sort and
-!                 gather 0.014 s, contraction 0.056 s (35 TFLOP/s); 0.161 s at d_batch 8, 0.240 s at 1
-!     (fixed passes of d_batch d; the adaptive passes of `half_pass_size` took 0.152 s at d_batch 8,
-!     contraction 0.056 s, and 0.153 s at 14, contraction 0.054 s = 36 TFLOP/s against 35 fixed)
-!     the ladder stage of the 14-iteration CCSD, ladder + dressing:
-!     5.30 s assembled; 2.71 s half (pp + dressing, 0.043 s per iteration of it); 2.12 to 2.13 s
-!     half dressed build (bt 0.6 ms and the Y correction 0.9 ms per iteration); energies unchanged
-!     to the printed 1e-12.
+! RESIDENCY. Every array of these types is on the host and the device (`enter data` in
+! `init`, `exit data` in `release`). `pull` and `push` move the result. Each component
+! is mapped on its own, and kernels receive arrays only as explicit-shape dummies,
+! never as `x%name` inside a `do concurrent` body (an illegal address under mem:separate
+! that the host build hides).
 !
-! DETERMINISM. The batches are visited in ascending order and each GEMM
-! accumulates into the result with beta = 1, the scatter kernels write each
-! element once: on the device the order of every sum is fixed. On the host a
-! threaded BLAS regroups the sums inside a GEMM, which changes round-off only
-! (assembled against direct: 1.7e-17 on one thread, 2.1e-17 on four). Changing a
-! batch size regroups the sums over cd (assembled), over (d,P) (direct) or over the
-! c >= d columns (half) inside the GEMM: round-off only. The half form sums the two
-! halves (c > d and c < d) in a different order from the other forms, also round-off
-! only (3e-17 against the assembled one in the test), and its symmetric path gives a
-! result with R(i,j,a,b) = R(j,i,b,a) exactly in the ladder part.
+! STALE SCRATCH. The scratch records `ints%stamp`. Every routine refuses after the
+! integrals were rebuilt, so `init` must be called again.
 !
-! RESIDENCY. Every array of the types here exists on the host AND on the device
-! (`enter data` in `init`, `exit data` in `release`, on the same `x%name`
-! expression). The device copy is the one the kernels write; `pull` brings the
-! result back, `push` sends the host copy up. Each component is mapped on its own
-! and the parent type is never mapped, so a kernel gets an array only as an
-! explicit-shape dummy of a `kernel_*` routine and never names `x%name` in a
-! `do concurrent` body (an illegal address under mem:separate that the host build
-! hides). The host copies of the scratch are never read.
+! ANY TENSOR. `rccsd_ladder_tensor` runs the same routines on a caller's t(i,j,c,d) in
+! place of tau. Without `amps` it gives sum_cd (ac|bd) t; with `amps` it gives the
+! dressed Wvvvv contraction. The CCSD Lambda equations use the first on l2. Setting
+! `tau_symmetric` is valid only for t with t(j,i,d,c) = t(i,j,c,d) (true for l2) and only
+! for the half form, which the routine enforces.
 !
-! STALE SCRATCH. The scratch holds no integral-derived data, but its sizes and
-! batch plan are those of one `ints%build`: it records `ints%stamp` and every
-! routine refuses (message in `ls%status`, nothing written) after the integrals
-! were rebuilt. Re-`init` it.
-!
-! ANY TENSOR. `rccsd_ladder_tensor` runs the same routines on a caller's t(i,j,c,d) in place of tau:
-!     R(i,j,a,b) = sum_cd (ac|bd) t(i,j,c,d)         without `amps`
-!     R(i,j,a,b) = sum_cd Wvvvv(a,b,c,d) t(i,j,c,d)  with `amps`, whose t1 makes the dressing
-! The CCSD Lambda equations need the first on l2 (undressed b_vv); by (ac|bd) = (ca|db) it is also
-! sum_ab l2(i,j,a,b) (ac|bd) read at (i,j,c,d). Without `tau_symmetric` every form, dressed or not, is exact for
-! ANY t. With it, the half form's one-contraction path and the dressed correction that goes with it contract
-! (t(i,j,c,d) + t(j,i,d,c))/2: right for a t with t(j,i,d,c) = t(i,j,c,d), which l2 has. The assembled and direct
-! forms have no such path, and this routine refuses the flag there (unlike `rccsd_ladder_pp`, which ignores it):
-! AUTO picks the form by size and budget, so ignoring it would make the result of a t without the symmetry depend
-! on the system and the memory. A caller of a symmetric t passes tau_symmetric = (ls%form == RCCSD_LADDER_HALF).
-!
-! TRANSPOSED DRESSING. `rccsd_ladder_transposed` runs the three forms on the factor
+! TRANSPOSED DRESSING. `rccsd_ladder_transposed` runs the three forms on
 !     bT(a,c;P) = b_vv(a,c;P) - sum_k b_ov(k,a;P) t1(k,c),
-! which is bt(c,a;P) of the dressed build: sum_P bT(a,c;P) bT(b,d;P) is the dressed build's Wt read as (cd|ab), what
-! contracts a tensor's LOWER pair. It is not Wvvvv of anything and has no t1 t1 correction; it keeps the one symmetry
-! the half form needs, (a,c) <-> (b,d), so all three forms and the one-contraction path apply. The CCSD Lambda
-! equations use it on l2: with l2(j,i,b,a) = l2(i,j,a,b), t2 likewise and tau = t2 + t1 t1,
-!     1/2 sum_cd (ac|bd) l2(ij;cd) + 1/2 sum_kl (ka|lb) [l2 tau](ij;kl) - sum_kc (kb|ac) sum_d l2(ij;cd) t1(k,d)
-!   = 1/2 R(i,j,a,b) + 1/2 sum_kl (ka|lb) [l2 t2](ij;kl),      [l2 x](ij;kl) = sum_cd l2(ij;cd) x(kl;cd),
-! after the symmetrisation (i,j,a,b) + (j,i,b,a), which the equations apply to it. The last term on the left,
-! 2 o^3 v^3 + 2 o v^3 naux flops with an o v^2 slab per c, is then never formed.
-! One V100, adenine cc-pVDZ (no 25, nv 130, naux 630), half form, symmetric: 0.068 s, against 0.071 s for the dressed
-! CCSD ladder of the same tensor.
+! which contracts a tensor's lower pair. The CCSD Lambda equations use it on l2.
+!
 ! The factor is formed whole in `ls%bt` (`rccsd_ladder_reserve_bt`: v^2 naux doubles, which no plan holds, so a caller that
 ! sizes a plan for it sets `options%bt_held`: the plan then sees the free memory less `bt`). The assembled and direct forms
 ! contract with `bt` as they do with b_vv; the half form gathers tiles from it (`fill_rows`), or, where the plan is untiled and
 ! `bt_held` (`ls%ctile_free`: no `ctile` is allocated), reads its rows in place, the tile being `bt` itself.
 !
-! SHARES (over the ranks of a run, trc_rccsd_driver RANKS). The half form's passes run over d = ls%d_lo..ls%d_hi
-! (`init` sets 1..nv; an empty range, d_hi < d_lo, runs no pass), and the ladder is linear in that range: N, N' and the
-! symmetrising or transposing kernel that finishes the passes (h = N + N^T) are linear in N, so the partial arrays of the
-! ranks add to the whole one, and the t1 t1 correction, which uses only tau and t1, is subtracted once, from the sum.
-! `rccsd_ladder_partial` is the bt and the passes of one rank's range (the symmetrising kernel included, before any sum, so
-! a one-rank run, which has no sum, keeps its bits), `rccsd_ladder_correct` the correction;
-! `rccsd_ladder_build` of the half form is the two in a row on the whole range. A pass never straddles two ranges: a
-! range is cut into passes by `half_pass_size` from its own first d and each pass is capped at its last. Only the half
-! form can be shared (`ready` refuses another form with a range other than 1..nv). Sums regrouped by a range boundary
-! differ from the one-range sums by round-off, like a change of d_batch (TOL_BATCH in the check).
-! Failures are reported in `ls%status` (a routine whose arguments differ in
-! (no, nv, naux), are not built, or hold arrays of other sizes sets it and
-! returns without writing anything); none stops. A block of more than 2^31-1
-! elements is refused by `init`, not wrapped.
+! SHARES. Over the ranks of a run, the half form's d-passes run over d = ls%d_lo..ls%d_hi.
+! The ladder is linear in that range, so the partial arrays of the ranks add to the
+! whole. The t1 t1 correction is subtracted once, from the sum (`rccsd_ladder_partial`
+! and `rccsd_ladder_correct`). Only the half form can be shared.
+!
+! Failures are reported in `ls%status` and nothing is written. A block of more than
+! 2^31-1 elements is refused by `init`.
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_ladder

@@ -1,217 +1,94 @@
 !
-! The exchange-correlation contribution to the nuclear gradient, LDA, GGA
-! and meta-GGA, restricted and unrestricted. Added into an existing `grad(3,natm)`,
-! the same convention trc_1e_gradient and scf_grad_nuclear_repulsion use
-! (trc_scf_grad.F90).
+! The exchange-correlation contribution to the nuclear gradient for LDA, GGA and
+! meta-GGA, restricted and unrestricted. It is added into `grad(3,natm)`, the same
+! convention as trc_1e_gradient and scf_grad_nuclear_repulsion (trc_scf_grad.F90).
 !
-! THE FORMULA. For every atom A, the only thing that moves is the basis
-! functions centred on it (the grid and its Becke weights are held fixed
-! -- see GRID RESPONSE below), so differentiating
-!
-!     E_xc = sum_g w_g f(rho_g, sigma_g)
-!
-! with rho_g = sum_uv D_uv chi_u(g) chi_v(g) and sigma_g = |grad rho_g|^2
-! gives, restricted,
+! Pulay term. Only the basis functions centred on atom A move (the grid and its
+! Becke weights are held fixed here; see GRID RESPONSE). For restricted densities:
 !
 !     dE_xc/dR_{A,k} = -2 sum_{u in A} sum_v D_uv sum_g w_g
-!                      [ vrho_g dchi_u/dx_k(g) chi_v(g)
-!                        + 2 vsigma_g ( chi_v(g) (grad_rho_g . H_u(g))_k
-!                                       + dchi_u/dx_k(g) (grad_rho_g . grad_chi_v(g)) ) ]
+!                      [ vrho_g dchi_u/dx_k chi_v
+!                        + 2 vsigma_g ( chi_v (grad_rho_g . H_u)_k
+!                                       + dchi_u/dx_k (grad_rho_g . grad_chi_v) ) ]
 !
-! where H_u is chi_u's Hessian. LDA is the same formula with vsigma = 0 (a
-! pure-LDA kernel composition already returns vsigma = 0 from
-! xc_eval_point, so nothing here is skipped for correctness -- only for
-! cost: LDA never collocates a Hessian). Unrestricted replaces the single
-! vrho/vsigma pair with the five spin-resolved derivatives
-! (va, vb, v_aa, v_ab, v_bb) and a density matrix per channel; see
-! xc_grad_term for the channel-by-channel expansion. Checked,
-! term for term, against metalquicha's independently-validated
-! accumulate_channel/accumulate_gga_channel (mqc_czt_gradient.f90).
+! H_u is the Hessian of chi_u. LDA is the same formula with vsigma = 0. The kernel
+! already returns vsigma = 0, so LDA only skips the Hessian, for cost. Unrestricted
+! uses the spin-resolved derivatives (va, vb, v_aa, v_ab, v_bb) and one density
+! matrix per channel, checked term for term against metalquicha's
+! accumulate_channel and accumulate_gga_channel (mqc_czt_gradient.f90).
 !
-! META-GGA. The functional also reads the kinetic-energy density of each
-! spin, tau_s = 1/2 sum_uv D^s_uv grad chi_u . grad chi_v (trc_xc.F90's
-! convention: D the total density for RKS, the spin's own for UKS), and
-! moving atom A moves tau through grad chi_u, u on A:
+! Meta-GGA. Each spin's kinetic-energy density is tau_s = 1/2 sum_uv D^s_uv
+! grad chi_u . grad chi_v (D is the total density for RKS, the spin's own for UKS,
+! as in trc_xc.F90). Moving atom A moves tau through grad chi_u:
 !
 !     dtau_s/dR_{A,k} = - sum_{u in A} sum_v D^s_uv (H_u . grad chi_v)_k
 !
-! (the 1/2 cancels against the bra/ket pair, D being symmetric). So the
-! bracket of THE FORMULA gains, per spin,
+! so the bracket above gains, per spin, + 1/2 vtau_s (H_u . Y^s_u)_k with
+! Y^s_j(g,u) = sum_v D^s_uv dchi_v/dx_j(g). Y and H are already formed by the
+! meta-GGA energy and GGA paths, so no further chi derivatives are needed.
 !
-!     + 1/2 vtau_s (H_u . Y^s_u)_k,     Y^s_j(g,u) = sum_v D^s_uv dchi_v/dx_j(g)
+! Grid response, on by default (`grid_response`, default .true.). The quadrature
+! grid moves with the nuclei, so E_xc = sum_g w_g rho_g eps_g depends on every
+! nuclear position through three channels: (1) the basis functions (the Pulay term
+! above); (2) the point r_g = R_owner(g) + Delta_g, which travels rigidly with the
+! atom whose atomic grid produced it; (3) the Becke weight w_g = qw_g P_g({R_A}),
+! which depends on all R_A and on r_g. Channels (2) and (3) split into three pieces:
 !
-! inside the same -2 sum_{u in A} sum_g w_g -- the term metalquicha's
-! accumulate_mgga_channel adds (mqc_czt_gradient.f90, restricted there;
-! ported here and carried to each spin of an unrestricted density, which
-! the energy path already treats channel by channel). Y = (d chi/dx) D is
-! the three GEMMs per spin the meta-GGA energy already forms
-! (trc_xc.F90's THE PIPELINE PER CHUNK); H is the Hessian a GGA already
-! collocates, so nothing beyond second derivatives of chi is needed.
-! The tau term enters the three channels below exactly as the sigma term
-! does: (1) is the formula above; (2), point motion, is the SAME force
-! density summed over every local function onto the point's owner
-! (2 sum_u 1/2 vtau (H_u . Y_u) = vtau dtau/dr_g); (3), the partition
-! weight, needs only the energy density rho*eps, now evaluated with tau.
+!   A. Point motion at fixed weight, for g owned by B:
 !
-! GRID RESPONSE -- IMPLEMENTED, ON BY DEFAULT (`grid_response`, default
-! .true.; .false. recovers the Pulay-only gradient above, e.g. to match
-! pyscf's own `grid_response=False` default -- check_xc_grad_vs_pyscf.F90).
+!          dE_xc/dR_{B,k} += sum_{g: owner(g)=B} w_g [ vrho_g drho_g/dx_k
+!                             + vsigma_g dsigma_g/dx_k ],   dsigma_g/dx_k = 2 (H_rho(g) . grad_rho_g)_k
 !
-! The quadrature grid moves with the nuclei exactly as the basis does, and
-! terco's own E_xc = sum_g w_g rho_g eps_g is a function of EVERY nuclear
-! position through THREE channels, not one:
+!      The same force density as the Pulay term, but summed over every local function
+!      of the batch and landed on the point's owner (`xg%atom`), with the opposite sign.
+!      It needs R D for GGA and runs in its own kernel (xc_grad_pointmotion), one thread
+!      per point, after the Pulay contraction.
 !
-!   (1) the basis functions chi_u(r - R_u) centred on each atom -- THE
-!       FORMULA above, the Pulay term;
-!   (2) the grid point r_g = R_{owner(g)} + Delta_g, a FIXED offset from
-!       whichever atom's atomic grid produced it, so it travels rigidly
-!       with that atom;
-!   (3) the Becke partition weight w_g = qw_g * P_g({R_A}), which depends
-!       on every nuclear position through the confocal coordinates
-!       mu_AB = (|r_g-R_A| - |r_g-R_B|)/R_AB (trc_dft_partition.F90) --
-!       and, through r_g itself, on channel (2) as well.
-!
-! Channel (1) is unchanged by this round. Channels (2) and (3) are the
-! "grid response", and they split into three pieces once the chain rule is
-! carried through properly (not two, which is the trap: forgetting that
-! w_g ALSO depends on the point's own position, through (3), double-counts
-! nothing but drops a term -- see POINT C below):
-!
-!   A. POINT MOTION OF rho/eps. d(rho_g eps_g)/dR_B, at FIXED weight, for
-!      g owned by B: the chain rule through r_g's dependence on R_B gives
-!      + the SAME per-(point, function) force density the Pulay term
-!      sums over points (xc_grad_term), but summed over EVERY local
-!      function of the batch
-!      (not just the ones on one atom) and landing on the POINT's owner
-!      (not the function's), with the OPPOSITE sign:
-!
-!          dE_xc/dR_{B,k} += sum_{g: owner(g)=B} w_g [ vrho_g (drho_g/dx_k)
-!                             + vsigma_g (dsigma_g/dx_k) ]
-!
-!      dsigma_g/dx_k = 2 (H_rho(g) . grad_rho_g)_k needs the density
-!      HESSIAN at the point, which trc_xc_grad already collocates
-!      (`hchi`) for the Pulay term's own vsigma piece. Its vsigma part
-!      needs R D, R_u = grad rho . grad chi_u contracted with the density
-!      the way X = chi D is chi's, which is a GEMM over the whole batch, so
-!      the point-motion sum runs in its own kernel (xc_grad_pointmotion)
-!      after it, one thread per point, keyed by `xg%atom` (the point's
-!      owner), not `ao_atom`.
-!
-!   B. PARTITION WEIGHT, explicit nuclear dependence, AT FIXED r_g.
-!      `trc_dft_partition.F90`'s `dft_partition_becke_derivatives` (already in
-!      the tree, written for this and unused until this branch) returns
-!      exactly dP_g/dR_A for every (atom, point) pair, carrying the VALUE
-!      and the DERIVATIVE through the Becke product together rather than
-!      as a logarithmic derivative (that routine's own header: a cutoff
-!      factor legitimately underflows to zero far from the molecule, where
-!      a log-derivative would divide by it). Multiplying by the quadrature
-!      weight alone (`qw`, NOT `w` -- the partition's own factor must not
-!      be double-counted) and by the point's energy density:
+!   B. Partition weight at fixed r_g. `dft_partition_becke_derivatives`
+!      (trc_dft_partition.F90) returns dP_g/dR_A for every (atom, point) pair. It
+!      carries value and derivative through the Becke product together, not as a
+!      log-derivative, since a cutoff factor can underflow to zero far from the
+!      molecule. Use the bare quadrature weight `qw` (not `w`, to avoid double
+!      counting the partition factor), for every atom A:
 !
 !          dE_xc/dR_{A,k} += sum_g qw_g (rho_g eps_g) dP_g/dR_{A,k}
 !
-!      for EVERY atom A, not only g's owner -- a distant atom's weight
-!      still responds to a point it does not own.
+!   C. Motion of the point itself. P_g depends only on differences r_g - R_i, so
+!      grad_{r_g} P_g = - sum_A dP_g/dR_A. Since r_g moves with its owner:
 !
-!   C. PARTITION WEIGHT, motion of THE POINT ITSELF. P_g is a function of
-!      inter-particle differences only (every `atom_r(i)` in
-!      `partition_point` is |r_g - R_i|, and `shift`/`inv_distance` depend
-!      only on the R_A themselves), so translating r_g AND every R_A by
-!      the same vector leaves P_g unchanged:
+!          dE_xc/dR_{B,k} -= sum_{g: owner(g)=B} qw_g (rho_g eps_g) sum_A dP_g/dR_{A,k}
 !
-!          grad_{r_g} P_g + sum_A dP_g/dR_A = 0
-!          =>  grad_{r_g} P_g = - sum_A dP_g/dR_A
+!      B and C are computed together by dft_partition_becke_grad_contract on the
+!      device, one point per thread, with no (3, natm, npts) array. Omitting C is a
+!      silent error: on water it leaves a ~1 Hartree/Bohr residual instead of ~1e-7.
+!      metalquicha's mqc_czt_gradient.f90 derives the same split.
 !
-!      and since r_g only moves with its OWNER, this contributes
+! Partition scheme: Becke with three iterations and Treutler size adjustment
+! (`trc_dft_grid.F90` defaults). These are pyscf's own defaults, term for term: the
+! size adjustment a_ij and cutoff g + a_ij(1-g^2) map onto terco's shift(i,j) and
+! nu = mu + shift(i,j)(1-mu^2). check_xc_grad_vs_pyscf's _gridresp_ cases test this.
 !
-!          dE_xc/dR_{B,k} -= sum_{g: owner(g)=B} qw_g (rho_g eps_g)
-!                             sum_A dP_g/dR_{A,k}
+! Validation (test/check_xc_grad_fd.F90, test/check_xc_grad_vs_pyscf.F90; exact
+! numbers are in those tests' output):
+!   - Central finite differences with the grid rebuilt at each displaced geometry.
+!     Pulay only is ~1e-6 and shrinks with grid level, a quadrature artefact. With
+!     grid response on, all six water and NH2 cases fall to ~1-2e-7 at levels 3 and 5 alike.
+!   - Translational invariance: ~1e-13 to 1e-14 with grid response on, 1e-5 to 1e-7 off.
+!   - Against pyscf's grid_response=True at the same orbitals (pyscf run on its own
+!     Grids(mol) at the same level, since its grid cannot take terco's point list):
+!     RKS water ~5e-13, UKS NH2/PBE ~2.5e-11.
 !
-!      i.e. the negative of B's own sum, landed entirely on the point's
-!      owner, for FREE out of the same dP/dR B already computes -- no new
-!      derivative. trc_dft_partition's dft_partition_becke_grad_contract does
-!      B and C together, on the device, one point per thread, with no
-!      (3, natm, npts) array: it takes qw_g rho_g eps_g per point and adds
-!      straight into a (3, natm) gradient. This is the piece a
-!      two-term ("basis moves, grid moves") account of the gradient misses
-!      silently: on water it is the difference between a ~1e-7-level
-!      residual and a ~1 Hartree/Bohr one (metalquicha's own
-!      mqc_czt_gradient.f90%xc_gradient derives and measures the identical
-!      split; B and C below are a direct, GPU-first port of its algebra,
-!      not an independent re-derivation).
+! grid_response=.false. remains for callers matching a reference that omits the
+! term (pyscf's default), or for isolating the Pulay term.
 !
-! WHOSE BECKE PARTITION. Before porting B/C, checked against
-! `trc_dft_partition.F90` itself, not assumed: terco's grid defaults to
-! PARTITION_BECKE (three iterations of Becke's p(x)=x(3-x^2)/2) with
-! ADJUST_TREUTLER (size adjustment on sqrt(Bragg radius), clamped to
-! +-0.5) -- `trc_dft_grid.F90`'s own `used_scheme`/`used_adjust` defaults.
-! This is EXACTLY pyscf's own default (`pyscf/dft/gen_grid.py`:
-! `atomic_radii=radi.BRAGG_RADII`, `radii_adjust=radi.treutler_atomic_radii_adjust`,
-! `becke_scheme=original_becke`, `radi_method=radi.treutler`,
-! `prune=nwchem_prune`, `level=3`), term for term: pyscf's size-adjustment
-! `a[i,j] = 0.25*(rad[j]/rad[i] - rad[i]/rad[j])` (`radi.py`'s
-! `treutler_atomic_radii_adjust`) is terco's `shift(i,j)` in
-! `size_adjustment` by direct substitution, and pyscf's cutoff
-! `g + a[i,j]*(1-g**2)` is terco's `nu = mu + shift(i,j)*(1-mu*mu)`. That
-! both codes land on IDENTICAL defaults is not a coincidence this header
-! assumes -- check_xc_grad_vs_pyscf's `_gridresp_` cases below measure the
-! consequence directly.
+! Batching, as in the energy path (trc_xc.F90's xc_drive): tiles are padded to
+! (XC_NP_PAD, XC_NL_PAD) and grouped by shape, so each run is one strided-batched
+! GEMM, and the workspace is allocated once at the largest chunk. The Pulay term
+! needs only X = chi D and, for GGA, R D (xc_grad_drive). Measured, def2-SVP PBE on
+! a V100, w20: 1.5 s -> 0.18 s, excluding the grid build and partition response.
 !
-! VALIDATION, measured (test/check_xc_grad_fd.F90 and
-! test/check_xc_grad_vs_pyscf.F90's `_gridresp_` cases; exact numbers in
-! those tests' own output, not duplicated here to rot):
-!
-!   - FD, grid MOVING with the atoms (check_xc_grad_fd.F90: a central
-!     difference of terco's own reconverged KS-DFT energy, grid rebuilt at
-!     every displaced geometry). OFF (Pulay only) reproduces the OLD
-!     numbers unchanged (water/SVWN ~8e-6 at level 3 / ~7e-7 at level 5,
-!     water/PBE ~7e-6 / ~1e-6, NH2/PBE unrestricted ~4e-6 / ~9e-7) --
-!     shrinking with the grid, the signature of a quadrature artefact. ON
-!     collapses every one of those six cases to ~1-2e-7, THE SAME NUMBER
-!     at level 3 AND level 5: the grid-LEVEL dependence is gone, which is
-!     what "the physical gradient" means here -- what remains is the FD
-!     stencil's own floor (H=1e-3 central difference against a
-!     reconverged SCF energy), not a residual quadrature artefact.
-!   - Translational invariance (sum over atoms): OFF is NOT required to
-!     vanish and measured does not (~1e-5 to ~1e-7, shrinking with the
-!     grid, the same artefact as above). ON is ~1e-13 to ~1e-14 on every
-!     case -- six to seven orders of magnitude tighter, and flat across
-!     grid levels.
-!   - Against pyscf's OWN `grid_response=True` (`grad.RKS`/`grad.UKS`,
-!     `get_vxc_full_response`/`grids_response_cc`), at terco's own
-!     converged orbitals: pyscf's grid cannot be forced to terco's literal
-!     point LIST (its `grids_response_cc` walks `grids.atom_grids`, built
-!     only by `Grids.build()`, not by overriding `coords`/`weights` after
-!     the fact -- test/pyscf_refs/generate.py's `gen_xc_grad` docstring),
-!     so this builds a plain pyscf `Grids(mol)` at the SAME level instead
-!     and lets it run ITS OWN defaults -- which the WHOSE BECKE PARTITION
-!     paragraph above establishes are terco's defaults, term for term.
-!     worst|terco - pyscf|, RKS water/SVWN and water/PBE: ~5-6e-13 --
-!     essentially the two codes' shared double-precision floor. UKS
-!     NH2/PBE (the cross-spin Q2/rmatx terms, and the only genuinely
-!     open-shell case here): ~2.5e-11 -- still far below any grid or SCF
-!     artefact, with more floating-point operations per point to
-!     accumulate it over. Two independently written implementations of
-!     the same physics agreeing this closely is a stronger check than
-!     either FD comparison alone.
-!
-! Omitting the term (`grid_response=.false.`) stays available for a
-! caller matching a reference that itself omits it (pyscf's own default),
-! or isolating the Pulay term the way check_xc_grad_fixedgrid_fd.F90 does.
-!
-! BATCHING -- the energy path's (trc_xc.F90's xc_drive): tiles padded to
-! (XC_NP_PAD, XC_NL_PAD) multiples, stored by padded shape so each run of
-! equal shape is one strided-batched GEMM, every kernel one launch over a
-! chunk of batches, and the workspace allocated once, at the largest
-! chunk. The Pulay contraction needs only X = chi D and, for a GGA, R D
-! (xc_grad_drive's own header): the (3 nloc x nloc) GEMMs the per-batch
-! version formed, and their tiles, are gone. Measured, def2-SVP PBE on a
-! V100: w20 1.5 s -> 0.18 s for everything but the grid build and the
-! partition response; see the commit that made the change for the rest.
-!
-! CARTESIAN ONLY. XC is Cartesian throughout terco (the SCF folds to
-! spherical); `b` and `dens` here are exactly what trc_scf_grad.F90 hands
-! in, with no spherical folding of its own.
+! Cartesian only: `b` and `dens` are exactly what trc_scf_grad.F90 passes in, with
+! no spherical folding.
 #include "inc/trc_dc_index.inc"
 
 module trc_xc_grad
@@ -488,32 +365,12 @@ contains
       integer, allocatable :: at_elem(:)
       real(dp), allocatable :: grad_extra(:, :), pcoef(:)
 
-      ! --- what reaches this routine -------------------------------------
-      !
-      ! LDA, GGA and meta-GGA (this module's header, META-GGA). A double
-      ! hybrid's semilocal part is an ordinary composition here too; its
-      ! RI-MP2 correlation gradient is refused upstream
-      ! (trc_capi.F90's gradient_capability_check), not by this routine.
-      ! VV10's nonlocal correlation gradient is trc_vv10_grad%vv10_grad_add's
-      ! job, called by trc_scf_gradient next to this routine rather than
-      ! from inside it. `func%nlc_b`/`nlc_c` play NO role in this routine at
-      ! all -- they gate the SEPARATE nonlocal double-sum, not the semilocal
-      ! `kid`/`coef` kernel list this routine reads, so a VV10 functional
-      ! (wB97X-V, or the meta-GGA wB97M-V) reaches this point and gets
-      ! exactly its correct semilocal gradient term, same as any other.
-      !
-      ! RANGE-SEPARATED HYBRIDS (func%omega/exx_lr /= 0, wb97x and
-      ! friends) are NOT refused: `func%kid`/`func%coef` (read by
-      ! xc_grad_drive below) are the functional's SEMILOCAL kernels
-      ! only -- exactly the same field an ordinary GGA hybrid (b3lyp)
-      ! uses -- entirely separate from `exx`/`exx_lr`/`omega`,
-      ! which only ever reach eri%gradient/eri%fock_resident's exact- and
-      ! long-range-exchange passes (trc_scf_grad.F90, trc_scf_fock.F90).
-      ! So what this routine computes for an RSH functional IS its
-      ! correct semilocal exchange-correlation gradient term; the
-      ! erf(omega r)/r long-range exchange term is trc_scf_grad.F90's own
-      ! job (its own header, RANGE-SEPARATED HYBRIDS), added next to this
-      ! one rather than inside it.
+      ! Scope. This routine handles the semilocal part only: LDA, GGA and
+      ! meta-GGA, including double hybrids and range-separated hybrids, whose
+      ! exact-exchange and erf(omega r)/r terms live in trc_scf_grad.F90. The
+      ! RI-MP2 gradient is refused upstream (trc_capi.F90). VV10's nonlocal
+      ! gradient is trc_vv10_grad%vv10_grad_add, called by trc_scf_gradient.
+      ! `func%nlc_b`/`nlc_c` are not read here.
       !
       if (func%family /= XC_FAMILY_LDA .and. func%family /= XC_FAMILY_GGA .and. &
           func%family /= XC_FAMILY_MGGA) then
@@ -564,27 +421,14 @@ contains
 
    subroutine xc_grad_drive(b, lp, func, density, xg, grad, timing, points)
       !!
-      !! Every surviving batch, in chunks, the energy path's way (trc_xc.F90's
-      !! xc_drive): each batch's tiles are padded to (XC_NP_PAD, XC_NL_PAD)
-      !! multiples and stored in order of padded shape, so each run of equal
-      !! shape is ONE strided-batched GEMM, and every kernel is one launch over
-      !! the whole chunk. The workspace is sized once, for the largest chunk.
+      !! Batches are processed in chunks, as in the energy path (trc_xc.F90's
+      !! xc_drive): tiles are padded and grouped by shape so each run is one
+      !! strided-batched GEMM, and the workspace is sized once for the largest chunk.
       !!
-      !! THE FORCE WITHOUT THE BIG GEMMS. The Pulay term contracts, for every
-      !! local function mu and direction k,
-      !!
-      !!     F_k(mu) = sum_nu D(mu,nu) sum_g [P_k(g,mu) chi_nu(g) + Q_k(g,mu) R_nu(g)]
-      !!             = sum_g [P_k(g,mu) X(g,mu) + Q_k(g,mu) RD(g,mu)]
-      !!
-      !! with X = chi D and RD = R D (D symmetric), so the (3 nloc x nloc)
-      !! GEMMs pall^T chi and q^T R and their D-contraction collapse to a
-      !! per-(point, function) product summed over the points. RD is the GEMM
-      !! the point-motion term already needed; X is the one the density needs.
-      !! P and Q are rebuilt from per-point coefficients (w, v_rho, v_sigma,
-      !! grad rho) instead of being stored as tiles three columns per function.
-      !! The point-motion term is the SAME per-(point, function) product summed
-      !! over the functions instead, landing on the point's owner with the
-      !! opposite sign -- this module's header, GRID RESPONSE, piece A.
+      !! The Pulay term is F_k(mu) = sum_g [P_k(g,mu) X(g,mu) + Q_k(g,mu) RD(g,mu)],
+      !! with X = chi D and RD = R D (D symmetric). This avoids the (3 nloc x nloc)
+      !! GEMMs: P and Q are rebuilt per point from w, v_rho, v_sigma and grad rho.
+      !! The point-motion term is the same product summed over functions instead.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: lp
@@ -1532,19 +1376,11 @@ contains
 
    pure subroutine xc_grad_term(nspin, is_gga, is_mgga, pcv, gx, hx, x, rm, rx, y, e)
       !!
-      !! The force density of one (point, function) pair, e_k = sum_s
-      !! [P_sk X_s + Q1_sk RD_s + Q2_sk RDx_s], P and Q rebuilt from the point's
-      !! coefficients exactly as the per-point tiles used to hold them:
-      !!
-      !!   restricted   P_k = w (v_rho dchi_k + 2 v_sigma (grad rho . H)_k)
-      !!                Q1_k = w 2 v_sigma dchi_k
-      !!   unrestricted P_ak = w (v_a dchi_k + 2 v_aa (grad rho_a . H)_k + v_ab (grad rho_b . H)_k)
-      !!                Q1_ak = w 2 v_aa dchi_k,  Q2_ak = w v_ab dchi_k   (b likewise)
-      !!
-      !! with H packed xx, xy, xz, yy, yz, zz; an LDA keeps only the v_rho piece.
-      !! A meta-GGA adds, per spin, the tau term of this module's header,
-      !!
-      !!   w 1/2 vtau_s (H . Y_s)_k,   Y_s = (d chi/dx_j) D_s at this element.
+      !! Force density of one (point, function) pair: e_k = sum_s [P_sk X_s +
+      !! Q1_sk RD_s + Q2_sk RDx_s]. For restricted densities P_k = w (v_rho dchi_k +
+      !! 2 v_sigma (grad rho . H)_k) and Q1_k = w 2 v_sigma dchi_k. Unrestricted
+      !! densities add the v_ab cross terms. H is packed xx, xy, xz, yy, yz, zz.
+      !! A meta-GGA adds, per spin, w 1/2 vtau_s (H . Y_s)_k.
       !!
       !$acc routine seq
       integer, intent(in) :: nspin
@@ -1607,30 +1443,18 @@ contains
 
    subroutine xc_grad_forces(work, b, xg, gresp, grad)
       !!
-      !! The forces of one chunk: Pulay onto each function's atom and, with
-      !! `gresp`, point motion onto each point's owner. The same two sums of
-      !! xc_grad_term's force density, laid out for the device or the host.
+      !! Forces of one chunk: Pulay onto each function's atom and, with `gresp`,
+      !! point motion onto each point's owner.
       !!
-      !! DEVICE. The Pulay sum is one thread per (function, lane): the
-      !! XC_GRAD_LANES threads of a function walk its tile column, contiguous,
-      !! point fastest, at a stride of XC_GRAD_LANES points, so adjacent
-      !! threads read adjacent points and every load coalesces. One thread per
-      !! function put adjacent threads a padded column (npp) apart: w60/def2-SVP
-      !! PBE on a V100, 470 ms -> 39 ms over the gradient's 36 launches, 16 and
-      !! 64 lanes a little slower than 32. A second kernel sums each
-      !! function's lanes and scatters, atomic: functions of different batches
-      !! share atoms. The point-motion sum stays one thread per point
-      !! (xc_grad_pointmotion), whose adjacent threads read adjacent points.
+      !! DEVICE. The Pulay sum uses XC_GRAD_LANES threads per function, walking the
+      !! tile column point-fastest so adjacent threads read adjacent points and loads
+      !! coalesce. One thread per function was 470 ms -> 39 ms on w60/def2-SVP PBE
+      !! (V100). A second kernel sums the lanes and scatters atomically, since
+      !! functions of different batches share atoms.
       !!
-      !! HOST. One iteration per stored batch walks each function's column once
-      !! and adds every (point, function) density into both sums, the
-      !! function's (Pulay) and the point's (point motion), so the density is
-      !! formed once and from contiguous loads. The device's point-motion form,
-      !! a point at a time across its functions a padded column apart, is what
-      !! made the host's force step 3.8 s at w20/def2-SVP PBE (0.5 s now).
-      !! Iterations write disjoint slices of fp, qp and eb (a batch's own
-      !! functions and points), so only the scatter onto atoms is a plain loop,
-      !! as xc_scatter's is. Every sum runs in the device's one-lane order.
+      !! HOST. One pass per batch forms each (point, function) density once and adds
+      !! it into both sums. The per-point device layout made this step 3.8 s at
+      !! w20/def2-SVP PBE; now 0.5 s. Every sum runs in the device's lane order.
       !!
       type(xc_grad_work_t), intent(inout) :: work
       !! The current chunk, its X (xt), RD (rd, rdx) and point
@@ -2157,29 +1981,14 @@ contains
 
    subroutine xc_grad_drive_channels(b, lp, xg, density, coef, gresp, grad, timing)
       !!
-      !! The force of ncol "columns" in ONE sweep of the grid: the sum, over each
-      !! column's three channels, of the nuclear derivative at fixed AO matrices
-      !! of  sum_g w_g [ a dRHO + b . dGRAD ]  (a, b given per point), where
-      !! dRHO and dGRAD are what a nuclear displacement does to rho_s and
-      !! grad rho_s of the channel's density slot s. This is xc_grad_drive's
-      !! external-potential mode (restricted GGA, where `vsigma` is 1/2 and
-      !! `grho` the vector coefficient b) with the channel as the unit, so the
-      !! chunk's collocation, Hessians and gathers are done once for every
-      !! column; only X = chi D_s (one GEMM per slot), R_c = b_c . grad chi and
-      !! RD_c = R_c D_s (one per channel) and the force sums are per column.
+      !! Forces of ncol columns in one sweep of the grid: the nuclear derivative of
+      !! sum_g w_g [a dRHO + b . dGRAD] at fixed AO matrices, summed over each
+      !! column's three channels. Each channel is one density slot. Collocation and
+      !! gathers are shared by all columns; only the GEMMs and force sums are per
+      !! column. Pulay forces go to each function's atom, and with `gresp` the point
+      !! motion goes to each point's owner. The partition response is the caller's.
       !!
-      !! Channel c = 3 (I - 1) + kind belongs to column I: kind 1 reads slot 1
-      !! (the reference density), kind 2 slot 1 + I, kind 3 slot 1 + ncol + I.
-      !! Forces, as xc_grad_drive: Pulay -2 sum e onto the function's atom,
-      !! and with `gresp` the point motion +2 sum e onto the point's owner,
-      !! with e_k = w [ (a dchi_k + (b . H)_k) X + dchi_k RD ] per (point,
-      !! function) pair. The partition's own response is the caller's.
-      !!
-      !! `coef%tcap`: the most doubles one tile of a chunk (chi, say) may hold; a
-      !! chunk of batches is closed when the next batch would exceed it.
-      !! `coef%active` is the batch screen.
-      !! Scratch is (11 + 8 ncol) tiles, (1 + 2 ncol) pair tiles and
-      !! 3 ncol rows of the Pulay partials per function.
+      !! `coef%tcap` caps the doubles in one chunk tile; `coef%active` is the batch screen.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: lp

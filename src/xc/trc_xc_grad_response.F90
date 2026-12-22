@@ -1,91 +1,45 @@
 module trc_xc_grad_response
    !!
-   !! The exchange-correlation part of the excited-state (TDDFT) nuclear
-   !! gradient, for many roots in one sweep of the grid: for each column I,
-   !! the nuclear derivative at FIXED AO matrices of
+   !! The XC part of the excited-state (TDDFT) nuclear gradient, for many roots in one grid sweep.
+   !! For each column I, it is the nuclear derivative at fixed AO matrices of
    !!
    !!     G_I = Tr(P_I V_xc[D]) + 1/2 E_xc''[T_I, T_I]
    !!
-   !! with D the reference density, P_I a relaxed or difference density, T_I
-   !! a transition density, and, restricted, f(rho, sigma) the functional of
-   !! the TOTAL density rho:
+   !! with D the reference density, P_I a relaxed or difference density, and T_I a transition
+   !! density. Restricted, f(rho, sigma) is the functional of the total density:
    !!
    !!     Tr(P V_xc[D]) = sum_g w_g [ f_rho rho_P + 2 f_sigma grad rho . grad rho_P ]
-   !!     E_xc''[T, T]  = sum_g w_g [ f_rr rho_T^2 + 2 f_rs rho_T sigma'
-   !!                                 + f_ss sigma'^2 + 2 f_s |grad rho_T|^2 ],
-   !!                     sigma' = 2 grad rho . grad rho_T,
+   !!     E_xc''[T, T]  = sum_g w_g [ f_rr rho_T^2 + 2 f_rs rho_T sigma' + f_ss sigma'^2
+   !!                                 + 2 f_s |grad rho_T|^2 ],  sigma' = 2 grad rho . grad rho_T
    !!
-   !! rho_X = sum_uv sym(X)_uv chi_u chi_v. E'' is the quantity
-   !! trc_xc_fxc_rks contracts: 1/2 E''[T, T] = 1/2 Tr(T trc_xc_fxc_rks[T]).
-   !! The TDDFT gradient of Furche and Ahlrichs (J. Chem. Phys. 117, 7433
-   !! (2002)) needs exactly these two pieces; the CALLER owns the spin factor,
-   !! which is quadratic in T: pass the T for which Tr(T f_xc[T]) is the
-   !! response energy the same solve used (the T its trc_xc_fxc_rks_apply_many
-   !! call was given). Only the symmetric part of P and T matters (V_xc and f_xc
-   !! are symmetric operators); both are symmetrised here.
+   !! The caller owns the spin factor. Pass the same T that trc_xc_fxc_rks_apply_many was given
+   !! (the Furche and Ahlrichs TDDFT gradient, J. Chem. Phys. 117, 7433 (2002)). Only the
+   !! symmetric parts of P and T matter, so both are symmetrised.
    !!
-   !! WHAT MOVES. The same as xc_grad_potential_add and trc_xc_grad: the basis
-   !! functions (Pulay), with `options%grid_response` the grid points with
-   !! their owner and the Becke weights (trc_xc_grad's header, GRID RESPONSE),
-   !! the grid's own response being the integrand times dP/dR. The matrices
-   !! D, P_I and T_I do not move. Collected by which density's basis
-   !! derivative multiplies what, per column (a drho + b . d grad rho, with
-   !! kernels at D):
+   !! Moving parts: the basis functions (Pulay), and the grid points with their owners and Becke
+   !! weights (trc_xc_grad's GRID RESPONSE). The matrices D, P_I and T_I do not move. The
+   !! coefficients on each density's basis derivative are in the code, and the T coefficients are
+   !! the T-derivative of Psi, that is, f_xc[T]. With T = 0 a column is exactly xc_grad_potential_add.
    !!
-   !!   on P:  a = f_rho,                        b = 2 f_sigma grad rho
-   !!   on T:  a = f_rr rho_T + f_rs sigma',     b = 2 (f_rs rho_T + f_ss sigma') grad rho
-   !!                                                + 2 f_s grad rho_T
-   !!   on D:  the P term's  a = f_rr rho_P + 2 f_rs grad rho . grad rho_P,
-   !!                        b = 2 f_rs rho_P grad rho + 4 f_ss (grad rho . grad rho_P) grad rho
-   !!                            + 2 f_s grad rho_P
-   !!          plus the T term's k_xc part: the derivative of
-   !!          Psi = 1/2 (a_T rho_T + b_T . grad rho_T) with respect to rho and
-   !!          grad rho at fixed T, by central difference of the analytic f_xc
-   !!          (trc_xc_kxc_rks_apply's step rule; trc_xc_grad_coef_rks).
+   !! One sweep: the force sweep collocates chi, grad chi and the Hessian once per chunk of batches
+   !! for every column. The coefficient sweep is one more pass without Hessians. The Becke
+   !! derivatives are recomputed per column.
    !!
-   !! The T channel's coefficients are the T-derivative of Psi, which is f_xc[T]
-   !! itself, and the P and D ones those of xc_grad_potential_add, so with T = 0
-   !! a column is exactly xc_grad_potential_add's.
+   !! Screening: none by default, because the operator being differentiated is unscreened.
+   !! options%screen_tol > 0 applies the density screen on D. options%gradient%rho_tol is not read.
+   !! On water/6-31G* (SVWN, check_xc_grad_response), a 1e-12 screen changes a column by 1e-14, and
+   !! a 1e-1 screen by 2e-2.
    !!
-   !! ONE SWEEP. The force sweep (xc_grad_drive_channels) collocates chi, its
-   !! gradient and Hessian once per chunk of batches for every column in the
-   !! sweep, and forms X = chi D_s per density slot, R and RD per channel; the
-   !! coefficient sweep (trc_xc_grad_coef_rks) is one more pass, without
-   !! Hessians. The partition's response is one dft_partition_becke_grad_contract
-   !! per column (the Becke derivatives are recomputed for each).
+   !! Scratch: with npts points, nao orbitals and nc columns, the device holds about
+   !! 13 npts nc (coefficients), nao^2 (1 + 2 nc) (density slots), (11 + 8 nc) T (chi, grad chi,
+   !! Hessian and per-channel products for one chunk), (1 + 2 nc) Pr (pair tiles), and
+   !! 3 nmu 32 nc (Pulay partials). `budget` (default 32 XC_GRAD_TILE_CAP, in doubles) bounds that.
+   !! The plan takes the most columns per sweep for which the budget holds, shrinking the tile
+   !! before the column count. More columns run in further sweeps. A budget too small for one
+   !! column is exceeded with a warning from the plan, never silently.
    !!
-   !! SCREENING. None by default. trc_xc_fxc_rks and trc_xc_kxc_rks_apply, which
-   !! define the T term and drive the response solve, are unscreened, and the
-   !! gradient differentiates the same operator, so every batch carrying
-   !! points and functions is kept. `options%screen_tol` > 0 applies
-   !! trc_xc_grad's density screen on D at that threshold instead (as
-   !! xc_grad_potential_add does at 1e-12); `options%gradient%rho_tol` is NOT read. Measured on water/6-31G*
-   !! (test/check_xc_grad_response.F90, SVWN): a 1e-12
-   !! screen changes a column by 1e-14, a 1e-4 screen by about 1e-10, and a
-   !! 1e-1 screen by 2e-2, which the test asserts it can tell apart.
-   !!
-   !! SCRATCH. With npts points, nao orbitals and nc columns in a sweep, the
-   !! device holds, in doubles:
-   !!   13 npts nc            coefficients and energies (trc_xc_grad_coef_t)
-   !!   nao^2 (1 + 2 nc)      the symmetrised density slots
-   !!   (11 + 8 nc) T         chi, grad chi, Hessian, X per slot, R and RD per
-   !!                         channel, T the largest chunk's tile
-   !!   (1 + 2 nc) Pr         the gathered pair tiles, Pr the largest chunk's
-   !!                         sum of nlp^2
-   !!   3 nmu 32 nc           the Pulay partials (nmu the largest chunk's
-   !!                         functions; 32 lanes on the device, 1 on the host)
-   !! `budget` (doubles; default 32 XC_GRAD_TILE_CAP) bounds that sum:
-   !! trc_xc_grad_response_plan takes the most columns per sweep for which a
-   !! tile cap of at least one batch brings the sum under it, shrinking the
-   !! tile cap (more chunks of batches per sweep) before the column count.
-   !! More columns than fit are processed in further sweeps. A budget too
-   !! small for even one column at one batch per chunk is exceeded, with a
-   !! warning from the plan (pic_logger), never silently. The plan counts
-   !! every batch as kept, so it is an upper bound.
-   !!
-   !! LDA and GGA, restricted, Cartesian AO. The refusals are
-   !! trc_xc_response_refuse_reason's. Validated by test/check_xc_grad_response.F90.
-   !!
+   !! LDA and GGA, restricted, Cartesian AO only. Refusals are trc_xc_response_refuse_reason's.
+   !! Validated by test/check_xc_grad_response.F90.
    use pic_types, only: dp, int64
    use trc_basis_types, only: trc_basis_t
    use trc_xc_batch, only: trc_xc_grid_t
@@ -239,20 +193,14 @@ contains
 
    subroutine trc_xc_grad_response_many(b, lp, func, xg, dmat, columns, grad, options)
       !!
-      !! grad(:, :, I) += d/dR [ Tr(P_I V_xc[D]) + 1/2 E_xc''[T_I, T_I] ],
-      !! I = 1..ncol, D, P_I, T_I held fixed (this module's header has the
-      !! terms, what moves, the screening and the scratch).
+      !! grad(:, :, I) += d/dR [ Tr(P_I V_xc[D]) + 1/2 E_xc''[T_I, T_I] ] for I = 1..ncol, with D,
+      !! P_I and T_I fixed. The module header has the terms and the scratch.
       !!
-      !! `dmat` (nao, nao) is the reference density and `columns`
-      !! (nao, nao, 2, ncol) the columns' P (slice 1) and T (slice 2), all HOST
-      !! arrays in the Cartesian AO space; P and T are symmetrised on entry.
-      !! `xg` is the reference's grid, device-resident and built with its atoms
-      !! and quadrature weights (`build_from_grid`); `grad` (3, natm, ncol) is
-      !! device-resident (as xc_grad_potential_add's) and ADDED into.
-      !! `options` holds the settings and, on return, `err`
-      !! (trc_xc_response_refuse_reason, and `grad` is then untouched) and
-      !! `nsweep`, the grid sweeps made (columns are split by the budget,
-      !! trc_xc_grad_response_plan).
+      !! dmat (nao, nao) is the reference density. columns (nao, nao, 2, ncol) holds P (slice 1)
+      !! and T (slice 2), both on the host in Cartesian AO space and symmetrised on entry. xg is the
+      !! device-resident reference grid. grad (3, natm, ncol) is device-resident and added into.
+      !! On return, options%err is set (grad is then untouched on a refusal), and nsweep counts the
+      !! grid sweeps made.
       !!
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: lp

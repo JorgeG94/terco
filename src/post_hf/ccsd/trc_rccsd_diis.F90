@@ -1,98 +1,45 @@
 !
-! Pulay's DIIS on the coupled-cluster amplitudes, and the size of an amplitude step,
-! on the device.
+! Pulay DIIS on the coupled-cluster amplitudes, and the size of an amplitude step, on the device.
 !
-! The history holds, for up to `size` iterations, the NEW amplitude vector that
-! `update` produced and the ERROR vector, the step it took: e = new - old, over
-! the concatenated (t1, t2). That is the choice of mqc (mqc_czt_rcc `pack_step`),
-! of PySCF (lib.diis on the differences of successive vectors) and of the spin-orbital
-! path of mqc: the step vanishes exactly at convergence. The B matrix is the table
-! of dot products <e_i, e_j>, one new row and column per push, through the
-! linear-algebra handle's dot (cuBLAS on the device) in a fixed order. The
-! constrained system
+! The history holds, for up to `size` iterations, the NEW amplitudes and the ERROR vector
+! e = new - old over the concatenated (t1, t2). This matches mqc and PySCF, and the step
+! vanishes at convergence. The B matrix holds the dot products <e_i, e_j> (cuBLAS, fixed order).
+! The constrained system [B -1; -1^T 0] [c; l] = [0; -1] (sum c = 1) is solved on the host by
+! Gaussian elimination with partial pivoting, after scaling B to O(1) as in mqc's
+! diis_coefficients. `rccsd_diis_solve` is public, so the open-shell amplitudes share it.
 !
-!     [ B  -1 ] [c]   [ 0]
-!     [-1^T 0 ] [l] = [-1]          sum_i c_i = 1,   x = sum_i c_i vec_i
+! Breakdown: if B is not finite or a pivot falls below the floor (parallel error vectors, as a
+! converged or stagnated iteration produces), `next` restarts the history, counts it in
+! `restarts`, and returns the plain new amplitudes. A non-finite step is not pushed (`finite`
+! is .false.), and the stored history is unchanged.
 !
-! is solved on the host, assembled oldest entry first and scaled to O(1) as in mqc's
-! `diis_coefficients` (an unscaled B of 1e-16 against the -1 border makes the weights
-! noise), by Gaussian elimination with partial pivoting and the same pivot floor.
-! trc_scf_diis has a `solve_diis` that does the same, but it is private to the
-! SCF's own module. This module's solver is public (`rccsd_diis_solve`): the open-shell
-! amplitudes (trc_uccsd_diis) use the same system on their own history.
+! Packed history (`init(..., packed=.true.)`): amplitudes satisfy t2(i,j,a,b) = t2(j,i,b,a)
+! to round-off, so with p = (i,a), q = (j,b) only p >= q is stored. A vector is then t1 plus
+! n_ov(n_ov+1)/2 values of t2, instead of n_ov^2. Off-diagonal error entries carry sqrt(2),
+! so the packed dot equals the full dot and the weights match the full history. Packing is
+! used only when the driver says the amplitudes are pair-symmetric (`tau_symmetric`). The
+! default is the full history.
 !
-! BREAKDOWN. A B matrix that is not finite, or whose elimination meets a pivot below
-! the floor (two error vectors that are numerically parallel, which is what a
-! converged or stagnated iteration produces), is never used: `next` RESTARTS the
-! history (the entry just pushed is dropped too, the next push starts a new one),
-! counts it in `restarts`, says so in `status`, and hands back the plain new
-! amplitudes. A step that is itself not finite (a NaN or an infinity anywhere in the
-! update) is not pushed: `push` sets `finite` to .false. and `status`, and the stored
-! vectors, the overlap matrix and the count are unchanged. The bad step was measured in
-! an error slot (the oldest entry's when the ring is full), and the next finite push
-! overwrites that slot.
+! Step norms: `step_max` is the largest |e_p| and `step_norm2` the 2-norm, both over the full
+! vector, taken from the old and new amplitudes. PySCF's conv_tol_normt is on the packed
+! lower triangle of t_new - t_old, so normt <= step_norm2 <= sqrt(2) normt. `step_max` is
+! computed as a maximum over fixed partials, so it does not depend on the thread count.
+! Interleaved partials were 6x faster than contiguous ones (0.14 vs 0.83 ms per push at o 20,
+! v 265, GH200).
 !
-! PACKED HISTORY (`init(..., packed=.true.)`). The solver's amplitudes have t2(i,j,a,b) = t2(j,i,b,a): the MP2
-! start has it, the update keeps it to round-off and a DIIS combination is linear. With p = (i,a) and q = (j,b)
-! (n_ov = o v values each) t2 is then a symmetric matrix T(p,q), and the history keeps only p >= q, column by
-! column: a stored vector is the t1 block, then n_ov (n_ov + 1)/2 elements of t2, np = o v + n_ov (n_ov + 1)/2
-! in all instead of n = o v + n_ov^2. The amplitude vector holds (T(p,q) + T(q,p))/2 off the diagonal and
-! T(p,p) on it; the extrapolation combines the packed vectors (a GEMM for t1, one kernel for t2) and writes
-! both (p,q) and (q,p) of the result, which is therefore exactly pair-symmetric (the iterates move at
-! round-off only). The error vector holds the symmetrised step with its off-diagonal elements multiplied by
-! sqrt(2), so that the plain dot of two packed errors is the full dot of the two symmetric steps
-! (sum_pq e f = sum_p e_pp f_pp + 2 sum_{p>q} e_pq f_pq): B, hence the weights, are the full history's to
-! round-off, through the same dot on vectors half as long. Packing is the caller's decision and is valid only
-! for pair-symmetric amplitudes: the driver asks for it exactly when its ladder is told the amplitudes have
-! the symmetry (`tau_symmetric`), so a run started from amplitudes of the caller's that lack it keeps the
-! full history. The default is the full history, unchanged.
+! Memory (o active occupied, v virtual, 8 bytes per double, per host and device): 2 np doubles
+! for the packed history (2 n for full), plus the partials. At o 40, v 530, size 8, 10 waters,
+! cc-pVTZ: packed 28.8 GB, full 57.5 GB.
 !
-! THE STEP. Every push, with or without a history, reports in `step_max` the
-! largest |e_p| and in `step_norm2` the Euclidean norm ||e||_2, both over the FULL vector also when the
-! history is packed (the scaled packed dot is ||e||_2 of a symmetric step; the maximum is taken from the old
-! and new amplitudes themselves, not from the averaged and scaled half). PySCF's
-! conv_tol_normt (default 1e-5) is on the norm of t1 and the PACKED lower triangle of t2 (each off-diagonal pair
-! once) of t_new - t_old, before the extrapolation, so `step_norm2`, which counts every pair of the full t2, is not
-! PySCF's number: normt <= step_norm2 <= sqrt(2) normt (trc_rccsd_driver, CONVERGENCE). `step_max` is the
-! stricter-per-element quantity the driver tests (max |e_p| <= ||e||_2 <= sqrt(n) max |e_p|).
-! `step_max` is the maximum of npart = ceil(n_full/CHUNK) fixed partials, partial p over
-! the elements p, p + npart, p + 2 npart, ..., one thread each, then of the partials on the host: a maximum is
-! exact in any order, so it does not depend on the thread count. Interleaved, neighbouring threads read
-! neighbouring elements: with a contiguous run of 4096 elements a thread, the partials of a push took 0.83 ms
-! at o 20, v 265 (GH200), interleaved over 512 0.14 ms.
+! Host history (`init(..., host=.true.)`): vectors and errors live on the host, and a slot is
+! on the device only while in use. At o 40, v 530, size 8 packed this is at most 5.4 GB on the
+! device. The extrapolation is one host GEMV, copied up and unpacked on the device. A version
+! that dotted on the host cost 0.8 s per iteration at (H2O)9 cc-pVTZ, against 0.02 s on the
+! device history. Host buffers are zeroed in `init` and page-locked (`device_memory_pin`):
+! unpinned copies of a 2.3 GB column stalled for over an hour at (H2O)6 aug-cc-pVQZ on GH200.
+! If registration fails the buffers stay pageable, with a warning.
 !
-! MEMORY, o = active occupied, v = virtual, 8 bytes a double, host and device each: 2 np size doubles of
-! history packed (2 n size full; the vectors and the errors) and npart partials. With size <= 1 there is no
-! history of vectors and one error slot. At o 40, v 530, size 8 (10 waters, cc-pVTZ): packed 28.8 GB, full
-! 57.5 GB.
-!
-! RESIDENCY. The history exists on the host AND on the device (`enter data` in
-! `init`, `exit data` in `release`, on the same `this%name` expression); the device
-! copy is the one used, the host mirror is never read.
-!
-! HOST HISTORY (`init(..., host=.true.)`). `vec` and `err` live on the host, and a column (one slot) is on the
-! device only while it is used (`enter data` on the section), instead of 2 n size doubles resident: at o 40,
-! v 530, size 8 packed, at most three vectors (5.4 GB) on the device instead of 28.8 GB. A push maps the next
-! slot's two columns, computes the step and the packed new amplitudes into them with the same kernels, copies them
-! down and unmaps them; the new row of B is computed on the device, each older error column copied up in turn and
-! dotted with cuBLAS. The extrapolation is one host GEMV over the contiguous columns into `comb`, copied up and
-! unpacked by the same kernel with one vector of weight 1 (exact). No host-side copy of a vector and no host dot:
-! on GH200 those run on one thread (14-20 GB/s) while the link moves 125-300 GB/s, and a version that copied into
-! the ring and dotted on the host cost 0.8 s an iteration at (H2O)9
-! cc-pVTZ against 0.02 for the device history. `step_max` and `step_norm2` are computed on the device as before,
-! so they are bitwise those of the device history; B and the weights differ from it at round-off (cuBLAS dots on
-! the same vectors, but an extrapolation summed by the host BLAS). The host buffers are zeroed in `init`: a copy
-! into host memory never written runs at a fraction of the link's speed on GH200. A kernel gets an array only as
-! an explicit-shape dummy of a `kernel_*` routine. The extrapolation writes straight into
-! the device copy of the amplitudes the caller hands in; the coefficients go up through a
-! small mapped array.
-!
-! PINNED. After zeroing, `init` page-locks `err`, `vec` and `comb` (`device_memory_pin`; `release` unpins). Zeroing
-! alone did not keep the copies fast in a real run: at (H2O)6 aug-cc-pVQZ (o 24, v 1002, 39 GB of ring) on GH200,
-! NVHPC 26.11, the first push's copy down of one 2.3 GB column spun inside libcuda for over an hour (no page faults,
-! no system time), rewriting the slot just before the copy did not help, and a standalone push of this module at the
-! same size took 0.04 s right after `init` but 293 s after a 150 s pause. A page-locked buffer is copied by DMA,
-! without the pageable path. If registration fails the ring stays pageable, with a warning.
+! Residency: the history is entered on the device in `init` and exited in `release`.
 !
 ! A STORED vector is addressed with default integers: its length (np packed, n full, or a SEGMENT's) above 2^31-1 is
 ! refused by `init` (status). The whole packed vector, which only the pack, unpack and scatter of the distributed history

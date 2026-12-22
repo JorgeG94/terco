@@ -1,39 +1,24 @@
 module trc_scf_gdm
-   !! Numerical core of geometric direct minimisation (GDM) for the SCF.
+   !! Numerical core of geometric direct minimisation (GDM) for the SCF. GDM (Van Voorhis and
+   !! Head-Gordon, Mol. Phys. 100, 1713 (2002)) minimises the energy over occupied-virtual
+   !! rotations, C <- C exp(kappa), along a quasi-Newton direction, accepting a step only if the
+   !! energy goes down. This module holds the parts that use no SCF, basis or device code, so they
+   !! can be tested against dense linear algebra:
    !!
-   !! GDM (Van Voorhis and Head-Gordon, Mol. Phys. 100, 1713 (2002)) minimises
-   !! the SCF energy directly over the occupied-virtual orbital rotations:
-   !! C <- C exp(kappa), with kappa chosen along a quasi-Newton direction and
-   !! a step accepted only if the energy went down. This module holds the
-   !! pieces of that which involve no SCF, basis or device code, so they can be
-   !! tested against dense linear algebra on their own:
+   !! - trc_scf_gdm_history_t: limited-memory BFGS (Nocedal, Math. Comp. 35, 773 (1980)), whose
+   !!   two-loop recursion applies the inverse Hessian without forming it;
+   !! - scf_gdm_preconditioner_build: the diagonal initial inverse Hessian from orbital energies;
+   !! - scf_gdm_step_judge: the accept-on-decrease rule and its step-scale back-off;
+   !! - scf_gdm_step_limit: the cap on the largest rotation;
+   !! - scf_gdm_is_descent: the downhill check.
    !!
-   !! - `trc_scf_gdm_history_t`: a limited-memory BFGS history (Nocedal, Math.
-   !!   Comp. 35, 773 (1980)) whose two-loop recursion applies the inverse
-   !!   Hessian to the gradient without ever forming it;
-   !! - `scf_gdm_preconditioner_build`: the diagonal initial inverse Hessian
-   !!   from the orbital energies (the preconditioner);
-   !! - `scf_gdm_step_judge`: the accept-only-on-energy-decrease rule and the
-   !!   step scale it backs off with;
-   !! - `scf_gdm_step_limit`: the factor that caps the largest rotation;
-   !! - `scf_gdm_is_descent`: the check that a direction goes downhill.
+   !! Misuse (wrong length, uninitialised history, bad parameter) goes to err as ERROR_VALIDATION.
+   !! A pair that fails the curvature test is not an error: it returns accepted = .false. with err
+   !! untouched. Procedures leave their outputs untouched on misuse.
    !!
-   !! MISUSE. A wrong vector length, an uninitialised history or a bad
-   !! parameter is a programming error, reported through the `err` argument
-   !! (`trc_error`, code `ERROR_VALIDATION`) and never confused with the
-   !! ordinary outcomes (a pair that fails the curvature test comes back as
-   !! `accepted = .false.` with `err` untouched). Each such procedure leaves
-   !! its outputs untouched on misuse, and the caller clears `err` first.
-   !!
-   !! VECTOR LAYOUT. A rotation vector of one spin block has length nocc*nvir
-   !! and element (a, i) at position (i-1)*nvir + a: the virtual index `a`
-   !! runs fastest, the occupied index `i` slowest. `scf_gdm_preconditioner_build`
-   !! produces the preconditioner in that order and the SCF step must pack its
-   !! gradient and rotation amplitudes the same way. An unrestricted run
-   !! concatenates the alpha block and then the beta block into one vector.
-   !!
-   !! Everything here is host-side and uses plain arrays; the vectors are at
-   !! most a few million doubles, so there is no device residency to manage.
+   !! Vector layout: one spin block has length nocc*nvir, with element (a, i) at (i-1)*nvir + a.
+   !! The virtual index a is fastest. The SCF must pack its gradient and rotations the same way.
+   !! Unrestricted runs concatenate the alpha and beta blocks. Everything is host-side.
    use pic_types, only: dp
    use pic_blas_interfaces, only: pic_dot
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -201,19 +186,10 @@ contains
    end subroutine scf_gdm_history_push
 
    subroutine scf_gdm_history_direction(self, g, h0_inv, d, err)
-      !! d = -H g, with H the L-BFGS inverse Hessian built from the stored
-      !! pairs and the DIAGONAL initial inverse Hessian `h0_inv`.
-      !!
-      !! This is the two-loop recursion of Nocedal (1980). The first loop walks
-      !! the pairs newest to oldest, stripping from q = g the part of the
-      !! gradient each pair explains; the diagonal then plays the role of the
-      !! Hessian that is not covered by any pair; the second loop walks oldest
-      !! to newest and puts the pair corrections back. Cost is O(m n), no
-      !! matrix is formed. The diagonal is the preconditioner (about the
-      !! inverse of the orbital-energy gap) and already carries the scale of
-      !! the problem, so there is deliberately no Shanno gamma = s.y/y.y
-      !! rescaling on top of it. With no pairs stored it returns the
-      !! preconditioned steepest-descent direction -h0_inv*g.
+      !! d = -H g, with H the L-BFGS inverse Hessian built from the stored pairs and the diagonal
+      !! initial inverse Hessian h0_inv. This is the two-loop recursion (Nocedal 1980), O(m n) with no
+      !! matrix formed. The diagonal already carries the problem scale, so there is deliberately no
+      !! Shanno gamma rescaling on top of it. With no stored pairs it returns -h0_inv*g.
       class(trc_scf_gdm_history_t), intent(in) :: self
       real(dp), intent(in) :: g(:)
          !! Gradient, length n.
@@ -247,23 +223,13 @@ contains
    end subroutine scf_gdm_history_direction
 
    pure subroutine scf_gdm_preconditioner_build(e_occ, e_vir, hessian_factor, hessian_floor, h0_inv, err)
-      !! Diagonal initial inverse Hessian for one spin block.
+      !! Diagonal initial inverse Hessian for one spin block. The second derivative with respect to
+      !! the rotation kappa_ai is estimated as hessian_factor*(e_a - e_i), where hessian_factor is 4
+      !! for restricted closed shells and 2 per spin when unrestricted. The estimate is floored at
+      !! hessian_floor, so a tiny or negative gap (near-degenerate orbitals) cannot make a step
+      !! enormous or flip its sign. A non-positive factor or floor, or a wrong h0_inv length, sets err.
       !!
-      !! To leading order the second derivative of the energy with respect to
-      !! the rotation kappa_ai is the Hessian estimate
-      !! hessian_factor*(e_a - e_i), where `hessian_factor` is the factor
-      !! between dE/dkappa_ai and F_ai (4 for a restricted closed shell, 2 per
-      !! spin when unrestricted). Its inverse is the natural scale of a step
-      !! in that coordinate. The ESTIMATE hessian_factor*gap (not the bare
-      !! orbital-energy gap) is floored at `hessian_floor`, so a tiny or
-      !! negative gap (a near-degenerate or level-crossing orbital pair)
-      !! cannot make a step enormous or flip its sign; the floor is in units
-      !! of the Hessian estimate. A non-positive factor or floor, or an
-      !! `h0_inv` whose length is not nocc*nvir, is a programming error
-      !! reported in `err` (`h0_inv` untouched).
-      !!
-      !! Index convention: h0_inv((i-1)*nvir + a) belongs to the rotation of
-      !! occupied i into virtual a; `a` is the fast index, `i` the slow one.
+      !! Index: h0_inv((i-1)*nvir + a) belongs to the rotation of occupied i into virtual a.
       real(dp), intent(in) :: e_occ(:)
          !! Occupied diagonal Fock elements, length nocc.
       real(dp), intent(in) :: e_vir(:)
@@ -291,19 +257,12 @@ contains
    end subroutine scf_gdm_preconditioner_build
 
    pure subroutine scf_gdm_step_judge(energy_last, energy_trial, slack, step_scale, accepted, broken)
-      !! Accept-only-on-decrease rule and the step-scale back-off.
-      !!
-      !! The trial is accepted when it is finite and no higher than the last
-      !! accepted energy plus `slack` (the noise floor of the energy, so a
-      !! converged step that changes E by rounding is not thrown away). On
-      !! acceptance the scale doubles back toward 1; on rejection it halves,
-      !! and once it would fall below `scf_gdm_scale_min` (on the 11th
-      !! consecutive rejection from 1) the routine sets `broken` so the caller
-      !! stops retrying instead of shrinking a step forever. On breakdown
-      !! `step_scale` is returned as 1 so a restart does not break down again
-      !! after one rejection: the caller must go back to the last accepted
-      !! point, reset the history and build a fresh direction. A NaN or Inf
-      !! trial energy is always a rejection.
+      !! Accept-on-decrease rule and step-scale back-off. A trial is accepted if its energy is
+      !! finite and no higher than the last accepted energy plus slack (the energy noise floor). On
+      !! acceptance the scale doubles toward 1. On rejection it halves. Once it falls below
+      !! scf_gdm_scale_min, broken is set so the caller stops rather than shrinking forever. On
+      !! breakdown step_scale returns 1, and the caller must return to the last accepted point, reset
+      !! the history and build a fresh direction. A NaN or Inf energy is always a rejection.
       real(dp), intent(in) :: energy_last
          !! Last accepted energy.
       real(dp), intent(in) :: energy_trial

@@ -544,7 +544,8 @@ ifx compiler bug and is to be removed, macro and call sites, once ifx is fixed (
 `--riccsd-t` in `app/`. The gradient (`trc_rccsd_grad`, over `trc_rccsd_lambda`,
 `trc_rccsd_density` and `trc_rccsd_grad_fitted`) is reached through
 `trc_run_gradient` and `--riccsd --grad`; with (T) (`--riccsd-t --grad`) it first
-runs the reverse pass of `trc_rccsd_triples_reverse`.
+runs the reverse pass of `trc_rccsd_triples_reverse`. `--opt` with either (`trc_opt_set_rccsd` in
+`libterco_opt`) reruns the RI-CCSD and this gradient at every step.
 
 ## 10. Polarisable continuum
 

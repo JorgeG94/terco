@@ -1,46 +1,16 @@
 !
-! The particle-particle ladders of an open-shell (UHF reference) RI-CCSD amplitude update, on the T1-dressed
-! factors. Three of them, none of which ever holds (ab|cd), the dressed b_vv or anything else with three or
-! four virtual indices whole:
+! Particle-particle ladders of open-shell RI-CCSD on T1-dressed factors, never
+! holding (ab|cd) or any dressed b_vv with three or four virtual indices whole:
+!   same spin  L(i,j,a,b) = sum_{c<d} [(ac|bd)~ - (ad|bc)~] t2(i,j,c,d)
+!   mixed      L(i,J,a,B) = sum_cD (ac|BD)~ t2ab(i,J,c,D)
+! with (ac|bd)~ = sum_P B~(a,c,P) B~(b,d,P), B~ dressed per spin (trc_uccsd_dress).
 !
-!     same spin (alpha, and beta by the same code)   L(i,j,a,b) = 1/2 sum_cd <ab||cd>~ t2(i,j,c,d)
-!                                                               = sum_{c<d} [(ac|bd)~ - (ad|bc)~] t2(i,j,c,d)
-!     mixed                                          L(i,J,a,B) = sum_cD (ac|BD)~ t2ab(i,J,c,D)
-!
-! with (ac|bd)~ = sum_P B~(a,c,P) B~(b,d,P) and B~(a,c,P) = b_vv(a,c,P) - sum_k t(k,a) b_ov(k,c,P) (each spin
-! its own; trc_uccsd_dress). The dressed integrals have no (ac) <-> (ca) symmetry, but the pair symmetry
-! (ac|bd)~ = (bd|ac)~ holds, which is all the same-spin form uses.
-!
-! BLOCKS. The virtual range of the contracted index is cut into chunks of `nch` (the last may be shorter). For a
-! block of a row chunk c0..c0+nc-1 and a column chunk d0..d0+nd-1:
-!   1. each chunk's dressed factor, store(a,c',P) = B~(a,c0+c'-1,P), is a copy of its b_vv columns and ONE strided
-!      batched GEMM over P (m = v, n = nc, k = o): never more than a chunk of B~ exists;
-!   2. C((a,c'),(b,d')) = sum_P B~(a,c,P) B~(b,d,P): ONE GEMM (m = v nc, n = v' nd, k = naux);
-!   3. one kernel re-sorts C into W, one gathers the amplitudes of the block's (c,d) columns into taus;
-!   4. ONE GEMM accumulates taus W^T into the result.
-! SAME SPIN: only the blocks with the row chunk at or before the column chunk are visited (c < d), and inside the
-! diagonal block only c' < d'; W holds only a < b rows, W(ab,cd) = C(a,c,b,d) - C(b,c,a,d) (both elements of one
-! block, since (ad|bc)~ = C((b,c),(a,d))), and taus only i < j rows. The result is accumulated PACKED, in a buffer
-! of npo npv doubles (npo = o(o-1)/2, npv = v(v-1)/2) the caller lends, and added at the end to z(i,j,a,b) at
-! i < j, a < b only: the update antisymmetrises z once for all its terms (trc_uccsd_update), which turns that one
-! element into the four of the orbit. The contraction is m = npo, n = npv, k = the block's (c < d) columns: a
-! quarter of the full one, and the build is v^4 naux / 2 over all blocks.
-! MIXED: every block (row chunks of alpha c, column chunks of beta D), W((a,B),(c',D')) = C(a,c',B,D') and the
-! contraction accumulates straight into z_ab(iJ; aB) (m = oa ob, n = va vb, k = nc nd).
-! A row chunk is dressed again for every column chunk it meets: v nc o naux MACs against the v nc v nd naux of the
-! block's C, a fraction o / (v nd) of it.
-!
-! MEMORY (vmax = max(va, vb), omax = max(oa, ob), P the auxiliary functions; 8 bytes a double, host and device):
-! the two dressed chunks 2 vmax nch P, C and W 2 vmax^2 nch^2, taus omax^2 nch^2. `nch` is the largest that fits
-! `budget` unless `chunk` asks for one. With no budget given it is DEFAULT_BUDGET, capped at FREE_FRACTION of the
-! free device memory at `init`: near the memory limit a smaller chunk runs (the same energy to round-off) where the
-! full default would be refused. The same-spin result is the caller's buffer.
-!
-! DETERMINISM. Blocks are visited in a fixed order and every GEMM accumulates with beta = 1; a chunk size regroups
-! the sums inside the GEMMs (round-off only), checked by check_uccsd_run.
-!
-! RESIDENCY. The scratch exists on the host AND on the device (`enter data` in `init`, `exit data` in `release`); the
-! device copy is the one used. A kernel gets an array only as an explicit-shape dummy of a `kernel_*` routine.
+! The contracted virtuals are cut into chunks of `nch`. Each chunk pair gives
+! one batched GEMM for the dressed factors, one GEMM for C, a re-sort into W and
+! one GEMM into the result. Same spin visits only c <= d blocks and accumulates
+! a packed result, which trc_uccsd_update antisymmetrises. Memory is capped by
+! the free device memory at `init`; a smaller chunk gives the same energy to
+! round-off.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_ladder

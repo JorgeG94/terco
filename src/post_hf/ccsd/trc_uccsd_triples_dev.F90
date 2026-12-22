@@ -1,140 +1,32 @@
 !
-! The perturbative triples (T) of open-shell (UHF reference) RI-CCSD(T) on the DEVICE, driven by occupied triples:
-! the same quantity as `uccsd_triples_reference` (trc_uccsd_triples, pyscf's uccsd_t_slow written out), in four spin
-! cases, each a sum over occupied triples of GEMMs over the virtual space and one energy kernel per tile of triples.
-! The sibling of trc_rccsd_triples_ijk (the closed-shell routine), whose slice cache, tiles and energy reduction it
-! follows; the algebra is the spin-orbital one, so the code is new.
+! Perturbative triples (T) of open-shell RI-CCSD(T) on the device, driven by occupied triples. It computes the quantity of
+! uccsd_triples_reference (pyscf's uccsd_t_slow) in four spin cases. Each case sums GEMMs over the virtual space per
+! occupied triple and runs one energy kernel per tile of triples. It follows the closed-shell trc_rccsd_triples_ijk; the
+! algebra is spin-orbital. Lower case alpha, upper case beta. In a mixed case the spin holding two occupied orbitals is the
+! pair spin p (i < j); the other is the single spin s (K). f_ov terms vanish for canonical orbitals and are left out.
 !
-! NOTATION. Lower case alpha, upper case beta, as trc_uccsd_ints. In a MIXED case the spin holding two of the three
-! occupied orbitals is the PAIR spin p (i < j, virtuals a, b), the other the SINGLE spin s (K, virtual C): aab has
-! pair alpha, abb pair beta. t2pp is the pair spin's same-spin amplitude and
+! ENERGY (checked against uccsd_t_slow on random tensors). With X = W + V and the antisymmetrisers A_o, A_v:
+!     E_same  = 1/4 sum (A_o A_v X)(A_o A_v W) / D,    E_mixed = 1/4 sum ((1-P_ij)(1-P_ab) X)((1-P_ij)(1-P_ab) W) / D,
+! D = e_i + e_j + e_k - e_a - e_b - e_c. The occupied part is applied by GEMMs, the virtual part by the energy kernel.
 !
-!     t2m(o,K,a,C) = t2ab(o,K,a,C)     (aab)        t2m(o,K,a,C) = t2ab(K,o,C,a)     (abb)
+! TILES. Products of a triple go into a tile, and the energy kernels run once per full tile. Triples are placed as runs of
+! consecutive k at one (i,j); each term with a fixed left operand along the run is one GEMM with its two terms concatenated
+! along the contraction (k = 2 (nv + no)). WHY: cuBLAS DGEMM rates depend on shape. Measured (TFLOP/s, aspirin cc-pVDZ,
+! frozen core, nv 175, no 34): 175 x 30625 x 209 gave 19.8, tall 30625 x 175 x 209 gave 24.5, tall and wide
+! 30625 x 1750 x 209 gave 29.4. aaa GEMMs went from 2.02 s at 19.9 TFLOP/s to 1.20 s at 33.6, aab from 8.81 s to 5.89 s (nsys).
 !
-! CANONICAL ORBITALS. The f_ov terms of pyscf's V vanish (f_ov = 0 for canonical UHF orbitals, as trc_uccsd_inter
-! and the restricted (T) assume): they are left out.
+! SLICES. Nothing with three virtual indices is stored whole. Integral slices are built from the factors when first needed,
+! one GEMM against b_vv, and cached under a byte budget (`slice_bytes`). If every slice fits, each is built once; otherwise
+! the occupied orbitals are cut into blocks and visited block by block.
 !
-! THE ENERGY (an exact rewrite of uccsd_t_slow.kernel, derived below and checked against it on random tensors and
-! against the host reference). pyscf writes E = 1/4 [sum P6(W+V) r6(W) / D] for a same-spin case and
-! E = 1/4 [sum (W+V) (1 + P_jk,bc)(1 - P_jk) W / D] for a mixed one, every index running freely. P6 is the sum over the
-! six simultaneous permutations of the occupied and virtual triples; it is self-adjoint and D is invariant under it,
-! so P6 r6 W = A_o A_v W with A the unnormalised antisymmetriser of three indices (six terms with signs), and
-! (1 + P_jk,bc)(1 - P_jk) = (1 - P_jk)(1 - P_bc). Both antisymmetrisers are self-adjoint and idempotent up to their
-! order, so with X = W + V
+! ENERGY KERNEL. Two a per step with one division: x1/d1 + x2/d2 = (x1 d2 + x2 d1)/(d1 d2). The FP64 division was 40% of the
+! item (aspirin mixed tile: 1.54 ms with one division per a, 0.88 ms with none; aab energy 1.38 s -> 0.89 s). Per-triple
+! energies are stored at (i,j,k) and summed in a fixed order, so the result does not depend on tile size or cache.
 !
-!     E_same  = 1/4 sum_{i<j<k} sum_{a<b<c} (A_o A_v X)(A_o A_v W) / D
-!     E_mixed = 1/4 sum_{i<j} sum_K sum_{a<b} sum_C ((1 - P_ij)(1 - P_ab) X)((1 - P_ij)(1 - P_ab) W) / D
-!
-! with D = e_i + e_j + e_k - e_a - e_b - e_c (the spins of each index). The occupied antisymmetriser is applied by the
-! GEMMs, the virtual one by the energy kernel: per occupied triple an array Wt = A_o W (A_o = 1 - P_ij for a mixed
-! case) over all virtuals, then Wa = A_v Wt and Va = A_v A_o V in the item. A term of Wt may be replaced by minus its
-! virtual transpose (A_v P_ab = -A_v), which is how each product below lands in one storage frame.
-!
-! SAME SPIN (aaa, bbb; `same_spin_case`). With A_pq(a, K') = [t2(p,q,a,e) - t2(q,p,a,e) | -((pa|qm) - (qa|pm))] for p < q
-! (nv x (nv + no), packed once for every pair as X_pq = A_pq^T, (nv + no) x nv) and the slice of orbital r,
-! B_r((c,b), K') = [(rc|be) | t2(m,r,b,c)] (nv^2 x (nv + no)):
-!
-!     Qt((c,b),a) = B_k X_ij - B_j X_ik + B_i X_jk,          Wt(a,b,c) = Qt(c,b,a)
-!     Wa = Wt(abc) - Wt(acb) - Wt(bac) + Wt(bca) + Wt(cab) - Wt(cba)
-!     Va = 2 sum_{p in i,j,k} sum_{x in a,b,c} s_p s_x t1(p,x) [(qy|rz) - (qz|ry)]
-!
-! (q,r) and (y,z) the other two of each triple in order, s = +, -, + by position. The particle half of A_o W pairs the
-! two arrangements of (p,q) sharing a third orbital (so t2's (i,j) antisymmetry is not assumed), the hole half keeps
-! all six; (rc|be) = (rc|eb) uses the symmetry of the fitted b_vv, as the restricted slice does. Qt is the transpose of
-! the product Q(a,(c,b)) = A_ij B_k^T - ..., written with the slices as the tall operand (TILES); the energy item reads
-! Wt(x,y,z) at the storage position (x,z,y), which is Wt(y,z,x), a cyclic (even) permutation that A_v does not see.
-!
-! MIXED (aab, abb; `mixed_case`), three groups for the triple (i < j, K) that sum to Q(a,b,C):
-!
-!   G1  Q((a,b),C) += A1_i B1_jK - A1_j B1_iK      A1_o((a,b),K') = [(oa|be) | t2pp(o,m,a,b)]        (nvp^2 x (nvp+nop))
-!                                                   B1_oK(K',C)    = [2 t2m(o,K,e,C) ; -(om|KC)]     ((nvp+nop) x nvs)
-!   G2  Q(a,(b,C)) += A2_ij B2_K                    A2_ij(a,K')    = [t2pp(i,j,a,e) - t2pp(j,i,a,e) | 2((im|ja) - (jm|ia))]
-!                                                   B2_K(K',(b,C)) = [(eb|KC) ; t2m(m,K,b,C)]        ((nvp+nop) x nvp nvs)
-!   G3  Q(a,(b,C)) += A3_jK B3_i^T - A3_iK B3_j^T  A3_oK(a,K')    = [-2 t2m(o,K,a,E) | 2 (KM|oa)]   (nvp x (nvs+nos))
-!                                                   B3_o((b,C),K') = [(ob|CE) | t2m(o,M,b,C)]        (nvp nvs x (nvs+nos))
-!
-! Each group is computed with its tall operand on the left (TILES), and that puts them in two frames: G1 in
-! q1((a,b),C) as written, G2 and G3 transposed into q2((b,C),a) = B2_K^T A2_ij^T + B3_i A3_jK^T - B3_j A3_iK^T (B2_K is
-! stored as its transpose, ((b,C),K'), and A2_ij as A2_ij^T). No single frame holds all three as tall products: G1
-! needs a and b together in its rows, G2 and G3 b and C. So Q(a,b,C) = q1(a,b,C) + q2(b,C,a) and
-!
-!     Wa = Q(a,b,C) - Q(b,a,C)
-!     Va = 2 [(ia|jb) - (ib|ja)] t1s(K,C) + 2 [t1p(i,a) (jb|KC) - t1p(j,a) (ib|KC) - t1p(i,b) (ja|KC) + t1p(j,b) (ia|KC)]
-!
-! G1 gathers pyscf's terms (kc|eb) t2ab and t2aa (KC|jm) (the first written as minus its a,b transpose), G2 the
-! t2aa (KC|eb) and t2ab (jb|im) terms, G3 the t2ab (jb|EC) and t2ab (jb|KM) ones. abb is aab with the spins exchanged:
-! the same routine with the pair and single arguments swapped, t2ab and (ia|JB) read transposed.
-!
-! SLICES. Nothing with three virtual indices is stored whole. The integral columns of B_r (same spin), A1_o and B3_o
-! (mixed, held together in one PAIR slot per pair-spin orbital) and B2_K (one SINGLE slot per single-spin orbital) are
-! built from the factors when first needed: one kernel gathers the strided rows b_ov(o,x;P) into bo(x,P), then ONE GEMM
-! of bo against b_vv writes them (2 nv^3 naux flops; B2_K goes through a temporary nvp^2 nvs block, which one kernel
-! transposes beside the t2 columns, ((b,C),K')). Kernels append the t2 columns. The slots form a cache under an explicit
-! byte budget (`slice_bytes`, or 80% of the free device memory less the rest of the plan and never closer than 2 GiB to
-! all of it). When every slice fits, each is built once. Otherwise the occupied orbitals are cut into blocks and the
-! triples are visited block by block (block triples IB <= JB <= KB, same spin; block pairs IB <= JB of the pair spin
-! times single-spin blocks KB, mixed): each block has its own run of slots (direct mapped), so the slices a block
-! combination reads are all present while it runs and a slice is rebuilt only when its block's slots held another. Same
-! spin: 3 blocks of nb = S/3 slices. Mixed: 2 blocks of pair slots, one block of single slots.
-!
-! TILES. The products of a triple go straight into the tile (Qt, nv^3 per triple same-spin; q1 and q2, 2 nvp^2 nvs
-! mixed); the energy kernels run once per full tile. The triples are placed as RUNS of consecutive k (K) at one (i,j),
-! cut at the end of the block KB or where the tile is full, and a tile takes runs until it is full, so every tile but
-! the last of a case is full (tested). Per run, everything whose left operand is fixed along the run is ONE GEMM with
-! the two terms concatenated along the contraction (k = 2 (nv + no)) and n = nv (nvs) times the run:
-!
-!   same spin  Qt = [B_i | B_j] [X_jk ; -X_ik]                  (nv^2, nv run, 2 (nv + no))
-!   mixed      q1 = [A1_i | A1_j] [B1_jK ; -B1_iK]             (nvp^2, nvs run, 2 (nvp + nop))
-!              q2 = [B3_i | B3_j] [A3_jK^T ; -A3_iK^T]         (nvp nvs, nvp run, 2 (nvs + nos))
-!
-! and the term whose left operand changes along the run is one strided batch over it (the slots of consecutive k are
-! consecutive): + B_k X_ij same spin, + B2_K^T A2_ij^T into q2 mixed ((nv^2 or nvp nvs, nv or nvp, nv + no) each).
-! The left operands [B_i | B_j], [A1_i | A1_j] and [B3_i | B3_j] are copies of the slots (each half copied when its
-! orbital changes, so about once per pair); a kernel writes the run's right operand (2 (nv + no) x nv run).
-! WHY: cuBLAS DGEMM rates on the GH200 depend on the shape, and the contraction length nv + no is short. Measured
-! (TFLOP/s, no 34, nv 175, aspirin): 175 x 30625 x 209 (the short-m product of the first version, A_ij B_k^T, one call
-! per term) 19.8; tall 30625 x 175 x 209 24.5, batched 26.7-27.0; tall and wide 30625 x 1750 x 209 29.4, x 4200 33.2;
-! with k = 418 36.7 at n = 1750 and 875 alike; k = 627 35-42; short-m with k = 627 only 25. So the products are tall,
-! the terms that share a left operand share the contraction, and only the varying-left term is a batch. aspirin
-! cc-pVDZ, frozen core (no 34, nv 175 both spins, naux 840): aaa GEMMs 2.02 s at 19.9 TFLOP/s became 1.20 s at 33.6,
-! aab 8.81 s at 24.3 became 5.89 s at 36.3 (the k = 418 GEMMs at 40, the batches at 27; nsys).
-! `budget_bytes` (0: 2 GiB, raised to one triple) or `tile_triples` (tests) sets the capacity; one triple costs
-! `uccsd_triples_dev_triple_bytes` of the budget (8 nv^3, or 16 nvp^2 nvs for the two mixed frames).
-!
-! ENERGY. Per tile the V blocks are gathered compactly (same spin: the three nv^2 matrices (qy|rz) - (qz|ry) and the
-! three t1 rows; mixed: (ia|jb) - (ib|ja), (ix|KC), (jx|KC) and the t1 rows), then a `do concurrent` over the flattened
-! (b, c, triple) or (b, C, triple) index loops over a < b and returns a row sum; two more `do concurrent` add the rows
-! of each triple in index order. The loop over a takes two a per step and one division for both:
-!
-!     x1/d1 + x2/d2 = (x1 d2 + x2 d1)/(d1 d2)
-!
-! The FP64 division was 40% of the item (aspirin, a mixed tile of 24 triples: 1.54 ms with one division per a, 0.92
-! per pair, 0.85 per four, 0.88 with none; aab energy 1.38 s -> 0.89 s). Blocking the item over 4x4 (a,b) blocks, to
-! read whole 32-byte sectors of q1 and q2, bought 5% for 30% more registers: not kept. The per-triple energies come to
-! the host, are stored at the triple's position (i,j,k) and summed in that fixed order whatever the blocks and tiles
-! were. No atomics: the result does not depend on the tile size or the cache (tested).
-!
-! DEVICE MEMORY (bytes; each case maps its own arrays and frees them before the next, so the peak is the largest case):
-!   same spin  8 [P nv (nv+no) + S nv^2 (nv+no) + 2 nv^2 (nv+no) + 2 R (nv+no) nv + nv naux
-!                 + T (nv^3 + 4 nv^2 + 4 nv + 1)] + 12 T                                       R = min(T, no-2)
-!   mixed      8 [(nvp+nop) nvs nop nos + nvp (nvs+nos) nop nos + Pp nvp (nvp+nop) + Sp (nvp^2 (nvp+nop)
-!                 + nvp nvs (nvs+nos)) + Ss (nvp+nop) nvp nvs + nvp^2 nvs + max(nvp,nvs) naux
-!                 + 2 (nvp^2 (nvp+nop) + nvp nvs (nvs+nos)) + 2 R ((nvp+nop) nvs + (nvs+nos) nvp)
-!                 + T (2 nvp^2 nvs + nvp^2 + 3 nvp nvs + 2 nvp + 2 nvs + 1)] + 12 T            R = min(T, nos)
-! P = no (no-1)/2 pairs, S the slices cached (3..no; mixed Sp 2..nop pair slots, Ss 1..nos single slots), T the triples
-! of a tile, R the longest run; the 2 (..) terms are the fused products' left operands (two slots' worth) and the 2 R
-! (..) terms their right operands. The slice cache is sized from what the rest leaves (SLICES). Each case checks its
-! total with `device_memory_fits` before it allocates and refuses (a status) when it does not fit. The amplitudes and
-! the dense blocks of trc_uccsd_ints are the caller's and already mapped.
-!
-! ZERO-SIZE CASES. aaa needs three active alpha occupied orbitals, bbb three beta, aab two alpha (and one beta), abb
-! two beta: a case short of them contributes exactly zero, allocates nothing and launches nothing.
-!
-! RESIDENCY. `ints` and `amps` must be current on the device (as `ints%build` and `amps%push` leave them). Every array
-! the routine maps (`enter data create`) is deleted before it returns, on every path.
-!
-! INDEX RANGES. Flat kernel indices and array positions are 64-bit; GEMM dimensions are 32-bit, nv^2 (nv + no) and the
-! like are checked before the plan is made.
+! Each case maps its own arrays, frees them before the next, and checks its total with device_memory_fits before allocating.
+! ZERO-SIZE CASES (fewer active occupied orbitals of one spin) contribute zero and launch nothing.
+! RESIDENCY: ints and amps must be current on the device; every array mapped is deleted before return, on every path.
+! INDEX RANGES: flat indices are 64-bit; GEMM dimensions are 32-bit and checked before the plan is made.
 #include "inc/trc_dc_index.inc"
 
 module trc_uccsd_triples_dev

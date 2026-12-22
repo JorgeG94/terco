@@ -123,6 +123,7 @@ contains
       real(dp) :: gib
       logical :: any_option
       integer :: nalpha, nbeta, nfz
+      character(len=6) :: asked   !! the option that needs the gradient, for the refusals
 
       r%cc_triples = r%cli%is_set("riccsd-t")
       r%cc = r%cli%is_set("riccsd") .or. r%cc_triples
@@ -141,10 +142,13 @@ contains
                                           "energy of the same reference is part of the --riccsd report")
       if (len(r%func) > 0) call run_die(r, "--riccsd needs a Hartree-Fock reference; --func "//r%func// &
                                     " is a Kohn-Sham one (a double hybrid has its own MP2 part)")
-      if (r%hessian .or. r%opt) call run_die(r, "--riccsd cannot be combined with --hessian or --opt: only the "// &
-                                             "gradient (--grad) is wired for it, and only on a closed shell")
-      if (r%grad .and. r%uhf /= 0) call run_die(r, "--grad: the open-shell RI-CCSD (--uhf "//to_string(r%uhf)// &
-                                                ") has no analytic gradient; only a closed shell has")
+      if (r%hessian) call run_die(r, "--riccsd cannot be combined with --hessian or --opt-freq: the RI-CCSD Hessian "// &
+                                  "is not implemented (--grad and --opt are, on a closed shell)")
+      asked = merge("--opt ", "--grad", r%opt)
+      if ((r%grad .or. r%opt) .and. r%uhf /= 0) then
+         call run_die(r, trim(asked)//": the open-shell RI-CCSD (--uhf "//to_string(r%uhf)// &
+                      ") has no analytic gradient; only a closed shell has")
+      end if
       if (r%ecp_core > 0) call run_die(r, "--riccsd does not support an effective core potential")
       ! r%uhf unpaired electrons, all alpha (the SCF's own rule): a closed shell has nalpha = nbeta = nelec/2
       nalpha = (r%nelec + r%uhf)/2
@@ -179,11 +183,12 @@ contains
       end if
       ! What the closed-shell RI-CCSD and RI-CCSD(T) gradients do not take, before the SCF;
       ! trc_check_rccsd_gradient names the rest.
-      if (r%grad) then
-         if (len(r%pcm) > 0) call run_die(r, "--grad: the RI-CCSD gradient does not take a --pcm reference")
-         if (r%df) call run_die(r, "--grad: the RI-CCSD gradient does not take a --df reference")
-         if (r%cli%is_set("restart")) call run_die(r, "--grad: the RI-CCSD gradient does not take a --restart SCF")
-         if (r%nranks > 1) call run_die(r, "--grad: the RI-CCSD gradient runs on one rank only")
+      if (r%grad .or. r%opt) then
+         if (len(r%pcm) > 0) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a --pcm reference")
+         if (r%df) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a --df reference")
+         if (r%cli%is_set("restart")) call run_die(r, trim(asked)//": the RI-CCSD gradient does not take a "// &
+                                                      "--restart SCF")
+         if (r%nranks > 1) call run_die(r, trim(asked)//": the RI-CCSD gradient runs on one rank only")
       end if
       if (len(r%pcm) > 0 .and. r%rank0) then
          call global_logger%warning("--riccsd over a --pcm reference: the correlation is computed on the orbitals of "// &

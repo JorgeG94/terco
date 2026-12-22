@@ -8,37 +8,23 @@
 #include "inc/trc_dc_index.inc"
 
 module trc_hirshfeld
-   !! Each point of space is shared between the atoms in proportion to how
-   !! much density each would put there on its own:
-   !!
-   !!     w_A(r) = rho_A^0(|r - R_A|) / sum_B rho_B^0(|r - R_B|)
-   !!     q_A    = Z_A - integral w_A(r) rho(r) dr
-   !!
-   !! (Hirshfeld, Theor. Chim. Acta 44, 129 (1977)). The weights depend on
-   !! the geometry and the elements only, never on the density being
-   !! divided.
-   !!
-   !! **The free atoms are one fixed recipe, whatever the molecule ran.**
-   !! Each element is the spherically averaged, spin-polarised atom of
-   !! mqc's `mqc_czt_spherical_atom`, solved with wB97X in def2-TZVP on a
-   !! grid fine enough to agree with PySCF's own 200x1202 to 2e-11 hartree
-   !! (see mqc_czt_hirshfeld.f90's own header). terco does not solve this
-   !! atom itself: `trc_hirshfeld_data` loads the already-converged radial
-   !! density from test/basis_sets/hirshfeld_proatoms.json, generated
-   !! offline by scripts/gen_hirshfeld_proatoms.py. A charge is therefore a
-   !! property of the molecular density alone and does not move with the
-   !! molecule's basis or method.
-   !!
-   !! The populations are renormalised to the density's exact electron
-   !! count, Tr(D S): the grid misses a little of a diffuse density, and
-   !! the charges then still sum to the molecular charge.
-   !!
-   !! An effective core potential is refused at the C API boundary
-   !! (trc_capi.F90's state_hirshfeld_charges), before this module is ever
-   !! reached: the free-atom reference below is all-electron, at the
-   !! atom's bare Z, and would not match a valence-only ECP basis's
-   !! electron-count budget. A ghost atom (zero nuclear charge) carries no
-   !! free atom and takes no share, exactly as mqc's.
+    !! Each point of space is shared between atoms in proportion to the density each atom would
+    !! put there on its own (Hirshfeld, Theor. Chim. Acta 44, 129 (1977)):
+    !!     w_A(r) = rho_A^0(|r - R_A|) / sum_B rho_B^0(|r - R_B|),   q_A = Z_A - integral w_A(r) rho(r) dr
+    !! The weights depend only on geometry and elements, never on the density being divided.
+    !!
+    !! **The free atoms are one fixed recipe, whatever the molecule ran.** Each is the spherically
+    !! averaged, spin-polarised atom of mqc's `mqc_czt_spherical_atom` (wB97X, def2-TZVP). terco does
+    !! not solve these atoms. `trc_hirshfeld_data` loads the converged radial densities from
+    !! test/basis_sets/hirshfeld_proatoms.json, generated offline by scripts/gen_hirshfeld_proatoms.py.
+    !! A charge is therefore a property of the molecular density alone, independent of basis or method.
+    !!
+    !! Populations are renormalised to the exact electron count Tr(D S), because the grid misses a
+    !! little of a diffuse density, so the charges still sum to the molecular charge.
+    !!
+    !! ECPs are refused at the C API (trc_capi.F90's state_hirshfeld_charges): the free-atom
+    !! reference is all-electron at the bare Z and would not match a valence-only electron budget.
+    !! A ghost atom (zero nuclear charge) has no free atom and takes no share.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger
    use pic_strings, only: to_string

@@ -37,8 +37,8 @@
 ! genetic global search (trc_dlfind_bridge.F90's own header lists what each
 ! one is for) -- none of those have a setter here yet, only what was asked
 ! for: task, algorithm, coordinates, step/tolerance limits, the initial
-! Hessian source, frozen atoms and the RI-MP2/double-hybrid correlation at
-! every step (trc_opt_set_rimp2). trc_opt_run always takes the
+! Hessian source, frozen atoms and the correlated energy of every step
+! (trc_opt_set_rimp2, trc_opt_set_rccsd). trc_opt_run always takes the
 ! single-state path (never --opt-neb/--opt-connect); terco's own CLI still
 ! reaches the rest directly through trc_opt_options_t/trc_dlfind_optimize
 ! (app/main.F90), which is why those fields stay on that type rather than
@@ -86,7 +86,7 @@ module trc_opt_capi
    public :: trc_opt_set_target, trc_opt_set_algorithm, trc_opt_set_coords, trc_opt_set_saddle_method
    public :: trc_opt_set_max_steps, trc_opt_set_gtol, trc_opt_set_max_step
    public :: trc_opt_set_hessian_source, trc_opt_set_guess, trc_opt_set_frozen_atoms, trc_opt_set_rimp2, trc_opt_set_tddft, &
-             trc_opt_set_tddft_strict
+             trc_opt_set_tddft_strict, trc_opt_set_rccsd
    public :: trc_opt_result_create, trc_opt_result_destroy
    public :: trc_opt_result_converged, trc_opt_result_failed, trc_opt_result_steps
    public :: trc_opt_result_energy_evaluations, trc_opt_result_energy, trc_opt_result_state_changes, &
@@ -348,6 +348,29 @@ contains
       ob%opts%rimp2 = enable /= 0_c_int
       status = TRC_OK
    end function trc_opt_set_rimp2
+
+   function trc_opt_set_rccsd(handle, enable) result(status) bind(c, name="trc_opt_set_rccsd")
+      !! Non-zero: run trc_run_rccsd after every SCF of the optimisation, so each step's energy and
+      !! gradient are those of E_RHF + E_RI-CCSD, or RI-CCSD(T) when trc_set_rccsd on the context asked
+      !! for the triples (its frozen core and trc_set_rccsd_convergence apply too). Needs the auxiliary
+      !! basis on the context (trc_set_aux_*). trc_opt_run checks the setup with
+      !! trc_check_rccsd_gradient before the first SCF and returns its refusal instead of starting: a
+      !! closed-shell, exact-ERI RHF reference without ECP or PCM, on one rank. Also refused there, with
+      !! TRC_ERR_UNSUPPORTED: together with trc_opt_set_rimp2 or trc_opt_set_tddft, and a P-RFO saddle
+      !! search or a Newton-Raphson step with terco's own Hessian (trc_opt_set_hessian_source, the
+      !! default), which RI-CCSD does not have: choose the DL-FIND Hessian source. An RI-CCSD that does
+      !! not converge at some step fails that evaluation (see this module's header: DL-FIND's
+      !! `error stop`). Zero (the default): the SCF energy and gradient.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: enable
+      integer(c_int) :: status
+      type(trc_opt_options_box), pointer :: ob
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, ob)
+      ob%opts%rccsd = enable /= 0_c_int
+      status = TRC_OK
+   end function trc_opt_set_rccsd
 
    function trc_opt_set_tddft(handle, enable, gap_warn) result(status) bind(c, name="trc_opt_set_tddft")
       !! Non-zero: optimise the geometry of the excited state the context follows (the target root of
@@ -664,7 +687,8 @@ contains
       !! trc_opt_set_rimp2, a setup the RI-MP2 gradient refuses (an
       !! unrestricted reference, PCM, no auxiliary basis, ...) is refused
       !! BEFORE the first SCF, with trc_check_rimp2_gradient's own status
-      !! (TRC_ERR_UNSUPPORTED or TRC_ERR_STATE) and message -- but see
+      !! (TRC_ERR_UNSUPPORTED or TRC_ERR_STATE) and message, and likewise
+      !! with trc_opt_set_rccsd and trc_check_rccsd_gradient -- but see
       !! this module's own header: DL-FIND's `error stop` can still end the
       !! calling PROCESS before this function ever returns at all.
       type(c_ptr), value :: handle

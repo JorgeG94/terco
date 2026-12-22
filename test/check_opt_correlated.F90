@@ -1,10 +1,11 @@
 module check_opt_correlated_suite
    !!
    !! --opt with a correlated method, through the C ABI only (terco.h for the
-   !! context, terco_opt.h for the optimisation): RI-MP2 over RHF, and the
-   !! double hybrid B2PLYP (E_KS + c_os E_os + c_ss E_ss). trc_opt_set_rimp2
-   !! makes every step rerun trc_run_rimp2 after its SCF, so the energy DL-FIND
-   !! sees is trc_energy's correlated total and the gradient its derivative.
+   !! context, terco_opt.h for the optimisation): RI-MP2 over RHF, the
+   !! double hybrid B2PLYP (E_KS + c_os E_os + c_ss E_ss), RI-CCSD and
+   !! RI-CCSD(T). trc_opt_set_rimp2 (trc_opt_set_rccsd) makes every step rerun
+   !! trc_run_rimp2 (trc_run_rccsd) after its SCF, so the energy DL-FIND sees is
+   !! trc_energy's correlated total and the gradient its derivative.
    !! Before it, the CLI refused both outright, and a step's energy could only
    !! ever have been the SCF's -- 0.065 Eh (c E_PT2) above the B2PLYP total here,
    !! paired with a correlated gradient.
@@ -20,7 +21,11 @@ module check_opt_correlated_suite
    !! The single points share nothing with the optimisation (a new handle, a
    !! SAD guess), so agreement to 1e-9 says the optimiser's energies are the
    !! correlated totals at those geometries. trc_energy's totals are anchored
-   !! to pyscf by test/scf_dh.F90 and the RI-MP2 energy checks.
+   !! to pyscf by test/scf_dh.F90 and the RI-MP2 energy checks, the RI-CCSD and
+   !! RI-CCSD(T) energies and gradients by check_capi_rccsd and
+   !! check_capi_rccsd_grad.
+   !!
+   !! What the RI-CCSD gradient cannot do is refused before the first SCF.
    !!
    !! A test-drive suite.
    !!
@@ -32,9 +37,12 @@ module check_opt_correlated_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
                                trc_set_method, trc_set_convergence, trc_set_rimp2, trc_run_scf, trc_run_rimp2, &
                                trc_run_gradient, trc_gradient, trc_energy, trc_message, trc_set_pcm, &
-                               trc_iterations, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE
+                               trc_iterations, trc_set_rccsd, trc_set_rccsd_convergence, trc_run_rccsd, &
+                               TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE
    use trc_opt_c_interfaces, only: trc_opt_options_create, trc_opt_options_destroy, trc_opt_set_gtol, &
-                                   trc_opt_set_rimp2, trc_opt_result_create, trc_opt_result_destroy, trc_opt_run, &
+                                   trc_opt_set_rimp2, trc_opt_set_rccsd, trc_opt_set_algorithm, &
+                                   trc_opt_set_hessian_source, TRC_OPT_ALG_NR, TRC_OPT_HESS_TERCO, &
+                                   trc_opt_result_create, trc_opt_result_destroy, trc_opt_run, &
                                    trc_opt_result_converged, trc_opt_result_energy, trc_opt_result_gradient_max, &
                                    trc_opt_result_geometry, trc_opt_result_trajectory_count, &
                                    trc_opt_result_trajectory, trc_opt_result_message
@@ -48,6 +56,9 @@ module check_opt_correlated_suite
    real(dp), parameter :: ENERGY_TOL = 1.0e-9_dp
    !! Measured: see the "diff" lines each case prints (worst 3.3e-13, gfortran
    !! 15 host build) -- the SCFs converge to 1e-12 Eh / 1e-9 commutator.
+   integer, parameter :: RIMP2 = 1, RICCSD = 2, RICCSD_T = 3
+   !! The correlation each step runs: trc_run_rimp2 (a double hybrid's too), or
+   !! trc_run_rccsd without or with (T).
 
 contains
 
@@ -60,19 +71,52 @@ contains
                                test_refuses_unrestricted), &
                   new_unittest("trc_opt_run refuses a double hybrid over PCM before its first step", &
                                test_refuses_pcm), &
-                  new_unittest("trc_opt_run refuses a correlated run with no auxiliary basis", test_refuses_no_aux) &
+                  new_unittest("trc_opt_run refuses a correlated run with no auxiliary basis", test_refuses_no_aux), &
+                  new_unittest("--opt RI-CCSD/def2-SVP: the RHF + RI-CCSD total at every step", test_ccsd), &
+                  new_unittest("--opt RI-CCSD(T)/def2-SVP: the RHF + RI-CCSD(T) total at every step", test_ccsd_t), &
+                  new_unittest("trc_opt_run refuses what the RI-CCSD gradient does not take before its first step", &
+                               test_refuses_ccsd) &
                   ]
    end subroutine collect_opt_correlated
 
    subroutine test_dh(error)
       type(error_type), allocatable, intent(out) :: error
-      call run_case(error, "b2plyp")
+      call run_case(error, "b2plyp", RIMP2)
    end subroutine test_dh
 
    subroutine test_rimp2(error)
       type(error_type), allocatable, intent(out) :: error
-      call run_case(error, "")
+      call run_case(error, "", RIMP2)
    end subroutine test_rimp2
+
+   subroutine test_ccsd(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, "", RICCSD)
+   end subroutine test_ccsd
+
+   subroutine test_ccsd_t(error)
+      type(error_type), allocatable, intent(out) :: error
+      call run_case(error, "", RICCSD_T)
+   end subroutine test_ccsd_t
+
+   subroutine test_refuses_ccsd(error)
+      type(error_type), allocatable, intent(out) :: error
+      call expect_refused(error, "", 1, 2, .false., .true., TRC_ERR_UNSUPPORTED, "an open shell", RICCSD)
+      if (allocated(error)) return
+      call expect_refused(error, "", 0, 1, .true., .true., TRC_ERR_UNSUPPORTED, "no PCM response", RICCSD_T)
+      if (allocated(error)) return
+      call expect_refused(error, "", 0, 1, .false., .false., TRC_ERR_STATE, "no auxiliary basis was set", RICCSD)
+      if (allocated(error)) return
+      call expect_refused(error, "", 0, 1, .false., .true., TRC_ERR_UNSUPPORTED, "frozen core must leave", RICCSD, &
+                          nfrozen=5)
+      if (allocated(error)) return
+      call expect_refused(error, "", 0, 1, .false., .true., TRC_ERR_UNSUPPORTED, "cannot be combined", RICCSD, &
+                          with_rimp2=.true.)
+      if (allocated(error)) return
+      ! terco's own Hessian has no RI-CCSD: DL-FIND would silently use its own differences
+      call expect_refused(error, "", 0, 1, .false., .true., TRC_ERR_UNSUPPORTED, "terco's own Hessian", RICCSD_T, &
+                          newton=.true.)
+   end subroutine test_refuses_ccsd
 
    subroutine test_refuses_unrestricted(error)
       !! The water cation, a doublet: UHF + RI-MP2 has an energy but no
@@ -93,8 +137,9 @@ contains
       call expect_refused(error, "", 0, 1, .false., .false., TRC_ERR_STATE, "no auxiliary basis was set")
    end subroutine test_refuses_no_aux
 
-   subroutine expect_refused(error, functional, charge, multiplicity, pcm, aux, expected_status, expected)
-      !! trc_opt_run with trc_opt_set_rimp2 on a setup the RI-MP2 gradient
+   subroutine expect_refused(error, functional, charge, multiplicity, pcm, aux, expected_status, expected, method, nfrozen, &
+                             with_rimp2, newton)
+      !! trc_opt_run on a setup the gradient of `method` (RIMP2 when absent)
       !! refuses: it must RETURN (DL-FIND's `error stop` on the first step
       !! would end this test program instead), with the refusal's status
       !! and message, and without having run a single SCF.
@@ -103,6 +148,10 @@ contains
       integer, intent(in) :: charge, multiplicity
       logical, intent(in) :: pcm, aux
       integer(c_int), intent(in) :: expected_status
+      integer, intent(in), optional :: method, nfrozen
+      logical, intent(in), optional :: with_rimp2  !! trc_opt_set_rimp2 on top of `method`
+      logical, intent(in), optional :: newton      !! Newton-Raphson steps from terco's own Hessian
+      integer :: correlation
       type(c_ptr) :: h, opts, res
       integer :: natm
       integer, allocatable :: z(:)
@@ -110,11 +159,18 @@ contains
       integer(c_int) :: rc, st, niter
       character(kind=c_char) :: msg(1024)
       character(len=:), allocatable :: text
+      correlation = RIMP2
+      if (present(method)) correlation = method
       call read_xyz("water.xyz", natm, z, r)
-      call water_context(error, h, functional, r, charge, multiplicity, pcm, aux)
+      call water_context(error, h, functional, r, correlation, charge, multiplicity, pcm, aux, nfrozen)
       if (allocated(error)) return
       rc = trc_opt_options_create(opts)
-      if (rc == TRC_OK) rc = trc_opt_set_rimp2(opts, 1_c_int)
+      if (rc == TRC_OK) rc = set_correlation(opts, correlation)
+      if (rc == TRC_OK .and. present(with_rimp2)) rc = trc_opt_set_rimp2(opts, merge(1_c_int, 0_c_int, with_rimp2))
+      if (rc == TRC_OK .and. present(newton)) then
+         if (newton) rc = trc_opt_set_algorithm(opts, TRC_OPT_ALG_NR)
+         if (newton .and. rc == TRC_OK) rc = trc_opt_set_hessian_source(opts, TRC_OPT_HESS_TERCO)
+      end if
       if (rc == TRC_OK) rc = trc_opt_result_create(res)
       call check(error, rc == TRC_OK, "trc_opt options/result setup failed")
       if (allocated(error)) return
@@ -133,19 +189,35 @@ contains
                  more="status "//real_text(real(rc, dp))//": "//text)
    end subroutine expect_refused
 
-   subroutine water_context(error, h, functional, xyz, charge, multiplicity, pcm, aux)
+   function set_correlation(opts, method) result(rc)
+      !! The optimiser option that runs `method` at every step
+      type(c_ptr), intent(in) :: opts
+      integer, intent(in) :: method
+      integer(c_int) :: rc
+      if (method == RIMP2) then
+         rc = trc_opt_set_rimp2(opts, 1_c_int)
+      else
+         rc = trc_opt_set_rccsd(opts, 1_c_int)
+      end if
+   end function set_correlation
+
+   subroutine water_context(error, h, functional, xyz, method, charge, multiplicity, pcm, aux, nfrozen)
       type(error_type), allocatable, intent(out) :: error
       type(c_ptr), intent(out) :: h
       character(len=*), intent(in) :: functional
       real(dp), intent(in) :: xyz(3, 3)
+      integer, intent(in) :: method
       integer, intent(in), optional :: charge, multiplicity
       logical, intent(in), optional :: pcm, aux
-      integer(c_int) :: rc, chg, mult
+      integer, intent(in), optional :: nfrozen  !! 1 when absent
+      integer(c_int) :: rc, chg, mult, nfz
       logical :: with_pcm, with_aux
       chg = 0_c_int
       mult = 1_c_int
       if (present(charge)) chg = int(charge, c_int)
       if (present(multiplicity)) mult = int(multiplicity, c_int)
+      nfz = 1_c_int
+      if (present(nfrozen)) nfz = int(nfrozen, c_int)
       with_pcm = .false.
       if (present(pcm)) with_pcm = pcm
       with_aux = .true.
@@ -159,14 +231,20 @@ contains
                                                          0.0_c_double)
       if (rc == TRC_OK) rc = trc_set_method(h, functional//c_null_char, 3_c_int)
       if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-12_c_double, 1.0e-9_c_double, 200_c_int, 8_c_int)
-      if (rc == TRC_OK) rc = trc_set_rimp2(h, 1_c_int, 0_c_int)
+      if (method == RIMP2) then
+         if (rc == TRC_OK) rc = trc_set_rimp2(h, nfz, 0_c_int)
+      else
+         if (rc == TRC_OK) rc = trc_set_rccsd(h, merge(1_c_int, 0_c_int, method == RICCSD_T), nfz, 0_c_int)
+         if (rc == TRC_OK) rc = trc_set_rccsd_convergence(h, 1.0e-12_c_double, 1.0e-9_c_double, 200_c_int, 0_c_int)
+      end if
       call check(error, rc == TRC_OK, "context setup failed: "//message_of(h))
    end subroutine water_context
 
-   subroutine single_point(error, functional, xyz, energy, gmax)
-      !! A fresh handle's SCF + RI-MP2 total and max |gradient| at `xyz`.
+   subroutine single_point(error, functional, method, xyz, energy, gmax)
+      !! A fresh handle's SCF + correlation total and max |gradient| at `xyz`.
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional
+      integer, intent(in) :: method
       real(dp), intent(in) :: xyz(3, 3)
       real(dp), intent(out) :: energy, gmax
       type(c_ptr) :: h
@@ -174,10 +252,16 @@ contains
       real(c_double) :: e, gbuf(9)
       energy = 0.0_dp
       gmax = huge(1.0_dp)
-      call water_context(error, h, functional, xyz)
+      call water_context(error, h, functional, xyz, method)
       if (allocated(error)) return
       rc = trc_run_scf(h)
-      if (rc == TRC_OK) rc = trc_run_rimp2(h)
+      if (rc == TRC_OK) then
+         if (method == RIMP2) then
+            rc = trc_run_rimp2(h)
+         else
+            rc = trc_run_rccsd(h)
+         end if
+      end if
       if (rc == TRC_OK) rc = trc_run_gradient(h)
       if (rc == TRC_OK) rc = trc_gradient(h, gbuf)
       if (rc == TRC_OK) rc = trc_energy(h, e)
@@ -189,9 +273,10 @@ contains
       rc = trc_destroy(h)
    end subroutine single_point
 
-   subroutine run_case(error, functional)
+   subroutine run_case(error, functional, method)
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional
+      integer, intent(in) :: method
       type(c_ptr) :: h, opts, res
       integer :: natm
       integer, allocatable :: z(:)
@@ -204,11 +289,11 @@ contains
 
       call read_xyz("water.xyz", natm, z, r)
       x0 = r
-      call water_context(error, h, functional, x0)
+      call water_context(error, h, functional, x0, method)
       if (allocated(error)) return
       rc = trc_opt_options_create(opts)
       if (rc == TRC_OK) rc = trc_opt_set_gtol(opts, real(GTOL, c_double))
-      if (rc == TRC_OK) rc = trc_opt_set_rimp2(opts, 1_c_int)
+      if (rc == TRC_OK) rc = set_correlation(opts, method)
       if (rc == TRC_OK) rc = trc_opt_result_create(res)
       call check(error, rc == TRC_OK, "trc_opt options/result setup failed")
       if (allocated(error)) return
@@ -242,7 +327,7 @@ contains
       call check(error, maxval(abs(traj_xyz(1:9) - reshape(real(x0, c_double), [9]))) <= 1.0e-12_c_double, &
                  "the trajectory's first frame is not the start geometry")
       if (allocated(error)) return
-      call single_point(error, functional, x0, e_start, g_start)
+      call single_point(error, functional, method, x0, e_start, g_start)
       if (allocated(error)) return
       write (output_unit, "(a,es22.14,a,es22.14,a,es10.3,a,es10.3)") "  start: optimiser ", traj_e(1), &
          "  single point ", e_start, "  diff ", abs(traj_e(1) - e_start), "  max|g| ", g_start
@@ -251,7 +336,7 @@ contains
                  ", single point "//real_text(e_start))
       if (allocated(error)) return
 
-      call single_point(error, functional, xfinal, e_final, g_final)
+      call single_point(error, functional, method, xfinal, e_final, g_final)
       if (allocated(error)) return
       write (output_unit, "(a,es22.14,a,es22.14,a,es10.3,a,es10.3)") "  final: optimiser ", e_opt, &
          "  single point ", e_final, "  diff ", abs(e_opt - e_final), "  max|g| ", g_final

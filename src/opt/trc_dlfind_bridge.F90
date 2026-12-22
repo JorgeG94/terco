@@ -1,206 +1,42 @@
 !
-! terco's side of DL-FIND: fills libdlfind's `spec`/parameter block, turns
-! its seven callbacks into calls on a terco context handle (trc_set_geometry
-! / trc_run_scf / trc_run_gradient / trc_run_hessian / trc_hessian), and
-! turns the result back into a trc_opt_result_t. The seven-callback
-! contract, the `spec` layout and its traps below come from reading
-! libdlfind's own api.f90, dlf_parameter_module.f90, dl-find.f90 and
-! dlf_task.f90 directly; each one is explained inline where it applies
-! rather than pointed at elsewhere.
+! terco's side of DL-FIND: it fills libdlfind's spec/parameter block, maps the
+! seven DL-FIND callbacks onto a terco context handle, and turns the result into
+! a trc_opt_result_t. The callback contract is taken from libdlfind's own sources.
 !
-! THIS MODULE IS NEVER COMPILED INTO libterco. It lives in src/opt/ and is
-! built into its OWN shared library, libterco_opt (src/opt/CMakeLists.txt,
-! TERCO_ENABLE_DLFIND=ON only), which is what keeps DL-FIND's
-! LGPL-3.0-or-later licence and its `error stop` on a failure (dlf_error,
-! below) out of libterco itself -- see cmake/modules/Findlibdlfind.cmake and
-! the root CMakeLists.txt's TERCO_ENABLE_DLFIND option. libterco_opt links
-! libterco (for trc_capi, below) and libdlfind; terco's own CLI (app/
-! main.F90) and any other caller of trc_opt_capi.F90's C ABI (include/
-! terco_opt.h) share this exact module -- ONE optimiser driver, not a copy
-! each. With TERCO_ENABLE_DLFIND=OFF this file is not built at all;
-! src/cli/trc_dlfind_stub.F90 (compiled directly into terco_cli)
-! is the ONLY implementation of this module's public interface in that
-! build, and it is what lets terco_cli refuse --opt with a message instead
-! of failing to link.
+! Never compiled into libterco. It is built as libterco_opt (TERCO_ENABLE_DLFIND=ON)
+! so that DL-FIND's LGPL-3.0-or-later licence and its error stop (dlf_error) stay
+! out of libterco. terco's CLI and the C ABI in include/terco_opt.h share this one
+! driver. With the option off, src/cli/trc_dlfind_stub.F90 supplies the interface.
 !
-! ONE OPTIMIZATION AT A TIME. DL-FIND's callbacks are plain function
-! pointers with no user-data argument (api_dl_find takes them as
-! type(c_funptr), nothing else), so the system being optimized has to live
-! in module `save` state where the callbacks can reach it: the context
-! handle, counters and latest result below, all reset at the start of each
-! run so nothing from a previous optimisation in the same process leaks
-! into the next one. `active` is the guard against two running at once.
+! One optimisation at a time: DL-FIND callbacks take no user-data argument, so the
+! system lives in module save state, reset at the start of each run. `active` guards
+! against overlapping runs.
 !
-! CONVERGENCE AUTHORITY. This bridge reports its own
-! verdict -- the max Cartesian gradient component of the LAST accepted
-! step against `opts%gtol` -- not DL-FIND's internal one. DL-FIND tests
-! five criteria (max/RMS gradient, max/RMS step, energy change) and, in
-! HDLC/DLC, tests the INTERNAL-coordinate gradient, which is not the
-! number this CLI prints or writes to --json either way; reading it back
-! out reliably across coordinate systems would need reaching into
-! dlf_global state this bridge does not otherwise touch. The Cartesian
-! max-gradient check is also what `--opt-gtol` documents it means.
+! Convergence is judged here, not by DL-FIND: the max Cartesian gradient component
+! of the last accepted step against opts%gtol, as --opt-gtol documents. DL-FIND's
+! internal test uses internal-coordinate gradients that are not reported.
 !
-! ACCEPTED-STEP BOOKKEEPING, per icoord/iopt family (consider_step and
-! cb_put_coords below implement these three rules, not a single generic
-! one):
-!   - Single-state (sd/cg/cg-auto/lbfgs/damped/nr/P-RFO/dimer): one
-!     dlf_put_coords(switch=1) per DL-FIND cycle, accepted or not
-!     (accept_rule's own comment) -- "a step" here means a CYCLE.
-!   - NEB: no single accepted step at all -- dlf_put_coords(switch=1)
-!     fires once per IMAGE per cycle (cb_get_gradient's own `iimage`),
-!     so counting it the single-state way would count every image
-!     evaluation as its own step. trc_dlfind_optimize counts an
-!     n_steps/n_traj frame once per PATH CYCLE instead (the NEB branch
-!     in cb_put_coords, keyed off `last_image`, every image's own latest
-!     geometry overwritten in place -- the last one standing once
-!     api_dl_find returns IS the converged path).
-!   - Global (stochastic/genetic, iopt 51/52): population-based, so
-!     every dlf_put_coords(switch=1) IS accepted (accept_rule stays
-!     ACCEPT_ALWAYS); but the ENERGY/COORDS it reports belong to a
-!     candidate dlf_parallel_opt.f90 evaluated in an EARLIER cycle, not
-!     the gradient this bridge's own `last_gmax` holds (the single most
-!     recently evaluated candidate, almost never the same one) --
-!     measured directly: check_opt_global.F90 reported "NOT converged"
-!     from the stale gradient while DL-FIND's own dlf_stoch_endcycle had
-!     already judged the ACTUAL reported point converged. consider_step
-!     recovers the right one from a small ring buffer keyed by energy
-!     (push_global_eval/lookup_global_eval, below) -- exact, since
-!     dlf_parallel_opt.f90 carries an energy through its own arrays
-!     unchanged, never recomputing it.
+! Step counting: single-state minimisers and saddle searches count one step per
+! dlf_put_coords(switch=1) cycle. NEB counts one frame per path cycle, keyed off the
+! last image. Global searches (iopt 51/52) take energy and coordinates from a small
+! ring buffer of candidate evaluations, because the last gradient evaluated is
+! usually not the reported point.
 !
-! WHAT THIS BRIDGE EXPOSES (see app/main.F90's --opt-* options for the CLI
-! names) and what it does NOT, with the reason. The single-state
-! minimisers, P-RFO/dimer saddle search and `connect` came first; NEB,
-! frozen atoms and internal-coordinate constraints below are later
-! additions on top of that.
-!   - exposed: every single-state minimiser (sd, cg-auto, cg, lbfgs,
-!     damped, nr) and P-RFO, both as a minimiser and for a saddle search;
-!     all five icoord families (cartesian, hdlc, hdlc-tc, dlc, dlc-tc);
-!     the dimer method for a saddle with no Hessian; the `connect` task
-!     (1011: TS then both downhill minima); the external-Hessian callback
-!     (cb_get_hessian, via trc_run_hessian/trc_hessian) and DL-FIND's own
-!     Hessian update/zero-mode/soft-mode/trust/line-search/L-BFGS-memory
-!     controls.
-!     --- NEB, frozen atoms, constraints and global search ---
-!     * NEB and climbing-image NEB (icoord 100-199: 10X free endpoints, 11X
-!       endpoints moving perpendicular to the path tangent -- DL-FIND's own
-!       default, 12X frozen endpoints; X = the icoord base, so every
-!       --opt-coords family NEB offers works for NEB too), with a second
-!       geometry (--opt-neb) as DL-FIND's own coords2/nframe=1 product
-!       endpoint, --opt-neb-images (nimage, resolved by THIS bridge before
-!       api_dl_find runs, not left to DL-FIND's own post-hoc default, so
-!       the per-image arrays below can be sized first), --opt-neb-spring
-!       (nebk) and --opt-neb-climb (there is no separate on/off switch in
-!       DL-FIND's own interface for the climbing image; this bridge forces
-!       neb_climb_test to 0.0 -- practically unreachable -- when not asked
-!       for, and leaves DL-FIND's own default, 3.0, otherwise). A converged
-!       NEB path (trc_opt_result_t%neb_image_energy/neb_image_coords, both
-!       endpoints included) and its highest-energy image
-!       (neb_climb_image -- with --opt-neb-climb this IS the refined
-!       climbing image, so it is also this run's own TS estimate) are
-!       always reported, climbing or not.
-!     * A warm-start density PER IMAGE (cb_get_gradient's own `iimage`,
-!       1-based, one call per image per cycle plus DL-FIND's own scratch
-!       slot n_images_dlf once climbing starts): the shared trc context is
-!       reused across every image in turn, so by the time an image comes
-!       round again `context` holds a DIFFERENT image's converged state --
-!       reading "the context's last density" (the single-state warm start)
-!       would warm-start from the wrong image. test/standalone/bench_opt_neb_warmstart.F90
-!       measures this on the HCN<->HNC NEB check below: per-image warm
-!       start against a single shared density across every image
-!       (trc_opt_options_t%neb_shared_density, bench-only).
-!       --opt-guess projected is accepted but has no well-defined per-image
-!       meaning (it reads the context's own last-converged ORBITALS, one
-!       slot, not one per image) and is silently treated as density for
-!       --opt-neb, with a one-time warning.
-!     * Frozen atoms (--opt-frozen, 1-based, ranges like 1-3,7): spec(i) =
-!       -1, already the exact mechanism the part-1 bridge's residue block
-!       carries (no bridge code changed at all -- only app/main.F90's own
-!       validation, which refuses it together with pure DLC/DLC-TC,
-!       dlf_coords.f90's own `minval(spec)<0` check, confirmed by reading
-!       it directly).
-!     * Internal-coordinate constraints (--opt-constrain, repeatable via a
-!       ';'-separated list -- pic_cli's own options are single-valued):
-!       bond/angle/torsion/cartesian/bond-difference, DL-FIND's own icons
-!       block (type in slot 1, atom indices in slots 2-5 -- verified by
-!       reading dlf_hdlc_constraint.f90%assign_cons directly; a CARTESIAN
-!       entry is expanded into three icons rows, one per component).
-!       HDLC/DLC only (app/main.F90 refuses Cartesian coordinates, and
-!       CARTESIAN-type constraints under DLC/DLC-TC, matching
-!       dlf_hdlc_interface.f90's own hdlc%internal=(icoord>=3) check).
-!       There is NO target-value slot: dlf_hdlc_interface.f90's own caller
-!       of assign_cons hardcodes vconstr=0.0 and mconstr=1, so the
-!       constrained value is always whatever the START geometry has --
-!       not a choice this bridge makes, the only thing DL-FIND's public
-!       interface can do.
-!     * Global optimisation, iopt 51/52 (dlf_parallel_opt.f90):
-!       --opt-algorithm stochastic/genetic, with --opt-seed and the
-!       --opt-global-* population/cycle/radius/mutation parameters
-!       dlf_parallel_opt.f90 reads (trc_opt_options_t%po_*, dispatched in
-!       cb_get_params below). Confirmed single-task-safe by reading
-!       dlf_parallel_opt.f90 directly ("call this subroutine even if
-!       glob%ntasks == 1", iimage fixed at 1 -- no MPI task farm needed).
-!       UNTIL cmake/modules/Findlibdlfind.cmake's pin moved past upstream
-!       4167998, every one of dlf_parallel_opt.f90's own three calls to
-!       dlf_get_gradient was missing the `kiter` argument that api.f90's
-!       own dlf_get_gradient subroutine requires (every OTHER call site
-!       in libdlfind, including dl-find.f90's own main loop, passes all
-!       seven) -- Positional Fortran argument binding one argument short
-!       shifted every later dummy by one slot, so `status` was never
-!       written and the real status was read from whatever memory
-!       followed the actual argument list, segfaulting before the first
-!       energy evaluation on every attempt, independent of molecule,
-!       basis or population settings. The pin's own terco-patches branch
-!       fixes it (86ca316). The same commit also lets DLF_PO_SEED, an
-!       integer environment variable this module sets (trc_app%app_set_env,
-!       trc_dlfind_optimize below) right before api_dl_find runs, replace
-!       dlf_parallel_opt.f90's own wall-clock reseed on every call -- with
-!       no such variable in the environment DL-FIND's behaviour is
-!       unchanged (clock-seeded, as before the patch).
-!     * --opt-connect with --opt-saddle-method prfo: used to be refused
-!       outright (a bad array copy at dlf_formstep.f90:2362, confirmed
-!       with a debug (-fcheck=all) build -- glob%xcoords2 is allocated
-!       only when the caller supplies a second geometry, which a connect
-!       run never does, so task 1011's own `xcoords2(:,:,1)=tsmode_r`
-!       wrote through an unallocated array; the dimer method was
-!       unaffected because dlf_dimer allocates xcoords2 for its own
-!       direction first). The pin's terco-patches branch fixes this too
-!       (3c27977: allocates xcoords2 and sets tcoords2 before task 1011
-!       needs them, the same way dlf_dimer already did for the dimer
-!       path). test/check_opt_connect.F90 runs connect with both methods.
-!   - NOT exposed, and why:
-!       * imultistate (conical intersections, Lagrange-Newton, iopt 40) --
-!         needs excited-state gradients/couplings terco has no reference
-!         for; cb_get_multistate_gradients always declines (status 1).
-!       * imicroiter (microiterative QM/MM) -- needs a second, cheaper MM
-!         engine terco does not have.
-!       * qTS/instanton (iopt 11/12/13, icoord 190) -- investigated
-!         directly (dlf_qts.f90, dl-find.f90's icoord==190 special
-!         cases): needs a FULL Hessian at every image up front (even the
-!         cheapest hessian_mode, `qts%vhessian(varperimage,varperimage,
-!         nimage)`), typically 10-40 images, so 10-40 of terco's own FD
-!         Hessians (6*natm+1 SCF+gradient evaluations each) before the
-!         first qTS step -- not a clean fit for an FD-Hessian-only engine,
-!         left out.
-!       * ntasks > 1 (parallel multi-image tasks -- NEB runs single-task
-!         here, confirmed safe for that), dump/restart checkpointing, the
-!         `distort` override for `connect` (DL-FIND's own default of 0.1
-!         is used), a second coordinate set (nvar2; only meaningful for
-!         NEB/dimer endpoints, and the dimer method here uses DL-FIND's own
-!         random/internal initial direction, not a supplied one) -- no CLI
-!         need for them yet; dimer's own
-!         maxrot/tolrot (rotation count/tolerance) are left at DL-FIND's
-!         defaults for the same reason (not asked for, and the dimer
-!         rotation cost is already dominated by the gradient callback,
-!         not the rotation count); a caller-supplied constraint TARGET
-!         value -- not reachable through DL-FIND's own public interface at
-!         all (see above).
+! Exposed: sd, cg, cg-auto, lbfgs, damped, nr, P-RFO (minimum or saddle), dimer,
+! connect (task 1011), all five icoord families, external Hessians, NEB and CI-NEB
+! (icoord 100-199), frozen atoms (spec = -1), HDLC/DLC constraints, and global search.
+! NEB uses a warm-start density per image: the shared context holds whichever image
+! ran last, so reading its density would start from the wrong state (measured on
+! HCN<->HNC against one shared density, test/standalone/bench_opt_neb_warmstart.F90).
+! Needs the libdlfind pin with terco patches (86ca316 fixes a missing kiter argument
+! in dlf_parallel_opt.f90; 3c27977 allocates xcoords2 for connect with prfo).
 !
-! Compiled only with TERCO_ENABLE_DLFIND (src/opt/CMakeLists.txt defines it on
-! terco_opt). fpm compiles everything under src/ and cannot skip this
-! directory; without the macro (fpm's default, no DL-FIND) this file is
-! empty and src/cli/trc_dlfind_stub.F90 provides the module instead.
+! Not exposed: imultistate (needs excited-state gradients), imicroiter (needs an MM
+! engine), qTS/instanton (needs a full Hessian per image, 10-40 FD Hessians up front),
+! ntasks > 1, restart/dump, a second coordinate set, constraint target values (DL-FIND
+! fixes them to the start geometry), and the dimer rotation tuning.
+!
+! Compiled only with TERCO_ENABLE_DLFIND, which src/opt/CMakeLists.txt sets on terco_opt.
 #ifdef TERCO_ENABLE_DLFIND
 module trc_dlfind_bridge
    use, intrinsic :: iso_c_binding, only: c_int, c_double, c_char, c_ptr, c_funptr, c_funloc, c_loc, &
@@ -213,6 +49,7 @@ module trc_dlfind_bridge
                        trc_energy, trc_converged, trc_iterations, trc_nspin, trc_nao, &
                        trc_set_guess, trc_density, trc_message, trc_run_hessian, trc_hessian, &
                        trc_run_rimp2, trc_check_rimp2_gradient, trc_check_gradient_upfront, trc_symmetry_requested, &
+                       trc_run_rccsd, trc_check_rccsd_gradient, &
                        trc_run_tddft, trc_check_tddft, trc_tddft_energy, trc_tddft_nroots, trc_tddft_energies, &
                        trc_tddft_character, trc_tddft_target_root, &
                        trc_symmetry_suppress_default, TRC_OK, TRC_ERR_NOCONV, TRC_ERR_UNSUPPORTED, TRC_GUESS_GIVEN, &
@@ -383,6 +220,12 @@ module trc_dlfind_bridge
          !! runs through scf_at_geometry, so NEB images and cb_get_hessian's
          !! trc_run_hessian (which reruns RI-MP2 at each displacement when
          !! the context holds a result) are covered too.
+      logical :: rccsd = .false.
+         !! Run trc_run_rccsd after every converged SCF (--riccsd, --riccsd-t, trc_opt_set_rccsd):
+         !! the energy DL-FIND sees is then trc_energy's E_RHF + E_RI-CCSD, or RI-CCSD(T) when
+         !! trc_set_rccsd asked for the triples, and the gradient trc_run_gradient's derivative of
+         !! it. An RI-CCSD that does not converge, or a (T) that fails, fails the evaluation:
+         !! trc_energy would otherwise be the SCF's, or the RI-CCSD's without its (T).
       logical :: tddft = .false.
          !! Run trc_run_tddft after every converged SCF (--tddft, trc_opt_set_tddft): the
          !! energy DL-FIND sees is then trc_tddft_energy's, E_SCF + omega of the root
@@ -502,20 +345,12 @@ module trc_dlfind_bridge
       real(dp), allocatable :: traj_energy(:)
       real(dp), allocatable :: traj_coords(:, :, :)   !! (3, natm, n_traj), Bohr -- ACCEPTED steps only
       integer :: total_scf_iterations = 0
-         !! Sum of trc_iterations over EVERY evaluation, rejected trials
-         !! included (cb_get_gradient's own `st = trc_iterations` runs for
-         !! each one) -- the single number the warm-start measurement
-         !! (--opt-guess density vs projected vs the mqc baseline,
-         !! trc_opt_options_t's own TRC_OPT_GUESS_NONE) compares, since a
-         !! rejected trial's SCF iterations are real work too.
-      ! --opt-connect (task 1011): the transition state cb_put_coords's
-      ! switch 3 reported, and the two downhill minima switches 4/5
-      ! reported -- ALL THREE in addition to final_energy/final_coords
-      ! above, which for a connect run stay the transition structure
-      ! (the primary object of the search; the minima are confirmation).
-      ! Each carries its OWN convergence verdict and gradient, snapshotted
-      ! when that sub-search's own final point arrived -- never the other
-      ! two sub-searches' (see cb_put_coords).
+         !! Sum of trc_iterations over every evaluation, rejected trials included. This is the
+         !! figure the warm-start comparison uses (--opt-guess density, projected, and none).
+      ! --opt-connect (task 1011): the transition state (switch 3) and both downhill minima
+      ! (switches 4/5) are reported in addition to final_energy/final_coords, which stay the
+      ! transition structure. Each carries its own convergence verdict and gradient, snapshotted
+      ! when its sub-search ends.
       logical :: have_ts = .false.
       real(dp) :: ts_energy = 0.0_dp
       real(dp) :: ts_gmax = 0.0_dp, ts_grms = 0.0_dp
@@ -625,23 +460,14 @@ module trc_dlfind_bridge
       !! and what the CLI's convergence verdict is tested against, never
       !! last_gmax/last_grms above.
    integer, save :: accept_rule = ACCEPT_ALWAYS
-      !! This run's own replica of DL-FIND's default `iline` rule
-      !! (dlf_default_set's inline table in dl-find.f90, reproduced in
-      !! cb_get_params below): ACCEPT_ENERGY for L-BFGS on a non-dimer
-      !! coordinate system (DL-FIND's iline=1, test_acceptance's energy
-      !! comparison); ACCEPT_ALWAYS for P-RFO, NR, damped or the dimer
-      !! method (iline=0 -- these never reject a trial at this level; a
-      !! trust radius internal to dlf_formstep governs the step instead,
-      !! which test_acceptance/test_acceptance_g never run for them) AND,
-      !! approximated the same way for lack of access to DL-FIND's own
-      !! internal-coordinate step/gradient history, for sd/cg/cg-auto
-      !! (iline=2, test_acceptance_g's gradient-projection rule -- this
-      !! bridge cannot replicate it from a Cartesian gradient alone, so it
-      !! never rejects a trial for these either; not a regression, since
-      !! no earlier version of this bridge modelled rejection for them).
-      !! A connect run's downhill phases force ACCEPT_ENERGY regardless
-      !! (dlf_task.f90's task==1011 case sets iopt=3/iline=1 for both
-      !! unconditionally, no matter what the TS search itself used).
+      !! Replicates DL-FIND's default iline rule (dlf_default_set in dl-find.f90, mirrored in
+      !! cb_get_params):
+      !!   ACCEPT_ENERGY for L-BFGS on non-dimer coordinates (iline=1, energy comparison).
+      !!   ACCEPT_ALWAYS for P-RFO, NR, damped and dimer (iline=0; the trust radius in
+      !!     dlf_formstep governs them) and for sd/cg/cg-auto (iline=2). The last is approximate:
+      !!     its gradient-projection rule needs DL-FIND's internal-coordinate history, which a
+      !!     Cartesian gradient alone cannot reproduce.
+      !! connect's downhill phases always use ACCEPT_ENERGY (dlf_task.f90, task 1011).
    integer, parameter :: GLOBAL_EVAL_HIST = 4096
       !! Ring buffer capacity for the energy -> gradient lookup below --
       !! generous for --opt-global-pop-size * --opt-global-maxcycle
@@ -650,22 +476,12 @@ module trc_dlfind_bridge
    real(dp), save :: global_eval_gmax(GLOBAL_EVAL_HIST) = 0.0_dp
    real(dp), save :: global_eval_grms(GLOBAL_EVAL_HIST) = 0.0_dp
    integer, save :: global_eval_count = 0, global_eval_next = 1
-      !! --opt-algorithm stochastic/genetic only (cb_get_gradient's own
-      !! guard, below). dlf_parallel_opt.f90 reports its best/saved
-      !! candidate through dlf_put_coords with an ENERGY and COORDS it
-      !! already has from an EARLIER cb_get_gradient call, not a fresh
-      !! one -- by the time that report fires, this bridge's own
-      !! last_gmax/last_grms (the single most recent evaluation) almost
-      !! always belong to a LATER, different population member, not the
-      !! one being reported. Measured: check_opt_global.F90's own
-      !! gtol=1e-4 run reported "NOT converged" at max|g|=9.5e-4 from
-      !! the stale last-evaluated candidate, while DL-FIND's own
-      !! dlf_stoch_endcycle (read directly) had ALREADY judged the
-      !! ACTUAL best candidate converged by its own po_tolerance_g test
-      !! before ever calling dlf_put_coords. A ring buffer keyed by
-      !! ENERGY (carried through dlf_parallel_opt.f90's own arrays bit
-      !! for bit, never recomputed) recovers the RIGHT gradient --
-      !! push_global_eval/lookup_global_eval below.
+      !! --opt-algorithm stochastic/genetic only. dlf_parallel_opt.f90 reports its best candidate
+      !! with an energy and coordinates from an EARLIER evaluation, so last_gmax usually belongs to
+      !! a different population member. Measured: check_opt_global.F90 reported "NOT converged"
+      !! from the stale gradient while DL-FIND had already judged the reported candidate converged.
+      !! A ring buffer keyed by energy, carried through unchanged, recovers the right gradient
+      !! (push_global_eval/lookup_global_eval below).
    character(len=*), parameter :: TRC_OPT_STEP_HEADER = &
       "      step              E(total)             dE        max|g|        rms|g|  SCF it    t (s)"
       !! consider_step's own step-table header (printed once, mqc's own
@@ -822,17 +638,11 @@ contains
       else
          n_images_dlf = 1
       end if
-      ! image_densities starts at size 1 and is grown the first time a
-      ! density is actually persisted (scf_at_geometry, below): trc_nspin
-      ! refuses (TRC_ERR_STATE) until the FIRST SCF on this context has
-      ! run (cx%scf_ok), which is always still false here -- no SCF has
-      ! run yet when --opt starts -- so querying nao*nao*nspin up front
-      ! and trusting it silently kept every per-image density at its
-      ! size-1 zero placeholder (never matching, never persisted), which
-      ! fed trc_set_guess a zero density every time and forced a SAD
-      ! retry on nearly every evaluation. Measured by elimination,
-      ! comparing bench_opt_neb_warmstart.F90's own two runs: fixed here
-      ! rather than ever querying the context before it has a result.
+      ! image_densities starts at size 1 and grows when a density is first persisted (scf_at_geometry).
+      ! trc_nspin refuses until an SCF has run on this context, and none has at --opt start.
+      ! Sizing the buffers from nao*nao*nspin up front left every per-image density as a zero
+      ! placeholder, which forced a SAD guess on nearly every evaluation. Found by comparing two
+      ! bench_opt_neb_warmstart.F90 runs. Never query the context before it has a result.
       call reset_image_state(n, n_images_dlf, 1)
 
       neb_n_via = 0
@@ -909,9 +719,38 @@ contains
          end block
       end if
 
-      if (.not. res%failed .and. opts%tddft .and. opts%hessian_source == TRC_OPT_HESS_TERCO .and. &
-          ((opts%target_kind == TRC_OPT_TARGET_SADDLE .and. opts%saddle_method == TRC_OPT_SADDLE_PRFO) .or. &
-           opts%algorithm == TRC_OPT_ALG_NR)) then
+      if (.not. res%failed .and. opts%rccsd .and. (opts%rimp2 .or. opts%tddft)) then
+         ! The later run drops the earlier one's result (trc_run_rccsd), so which energy a step would
+         ! have depends on the call order here, not on what the caller asked for.
+         res%failed = .true.
+         res%refusal_status = int(TRC_ERR_UNSUPPORTED)
+         res%message = "geometry optimisation refused before its first step: RI-CCSD cannot be combined with "// &
+                       "RI-MP2 or an excited state (choose one energy to optimise)"
+      end if
+      if (.not. res%failed .and. opts%rccsd .and. wants_terco_hessian(opts)) then
+         ! As for the excited state below: trc_run_hessian refuses after an RI-CCSD.
+         res%failed = .true.
+         res%refusal_status = int(TRC_ERR_UNSUPPORTED)
+         res%message = "geometry optimisation refused before its first step: an RI-CCSD optimisation cannot take "// &
+                       "terco's own Hessian (hessian source terco) for a P-RFO saddle search or a Newton-"// &
+                       "Raphson step; use the DL-FIND Hessian source (--opt-init-hessian dlfind)"
+      end if
+      if (.not. res%failed .and. opts%rccsd) then
+         ! As for RI-MP2 above: a refusal at the first evaluation would be DL-FIND's `error stop`.
+         block
+            integer(c_int) :: st
+            character(kind=c_char) :: message_buffer(MSG_LEN)
+            st = trc_check_rccsd_gradient(handle)
+            if (st /= TRC_OK) then
+               res%failed = .true.
+               res%refusal_status = int(st)
+               st = trc_message(handle, message_buffer, int(size(message_buffer), c_int))
+               res%message = "geometry optimisation refused before its first step: "// &
+                             opt_io_f_string(message_buffer)
+            end if
+         end block
+      end if
+      if (.not. res%failed .and. opts%tddft .and. wants_terco_hessian(opts)) then
          ! terco's own finite-difference Hessian needs the gradient of the energy it differences, and the
          ! excited-state gradient has no Hessian (trc_run_hessian refuses after trc_run_tddft): cb_get_hessian would
          ! decline at every point and DL-FIND would quietly use its own finite differences instead.
@@ -939,31 +778,13 @@ contains
       end if
 
       if (.not. res%failed) then
-         ! --opt-seed: the pinned libdlfind's own dlf_parallel_opt.f90
-         ! reads DLF_PO_SEED from THIS process's environment (the
-         ! terco-patches branch's 86ca316) in place of its wall-clock
-         ! reseed, on every call -- the only path a caller outside
-         ! libdlfind has to a reproducible global search. Set right
-         ! before api_dl_find, not in cb_get_params: dlf_default_init/
-         ! dlf_default_set run before the first callback, but the
-         ! environment is read inside dlf_parallel_opt.f90 itself, at
-         ! the FIRST seeding call, which only --opt-algorithm stochastic/
-         ! genetic ever reaches, so setting it unconditionally here is
-         ! harmless for every other algorithm too.
-         !
-         ! The SAME seed also reseeds the Fortran intrinsic generator:
-         ! dlf_dimer.f90's own initial-direction guess is
-         ! random_number(glob%xcoords2) with no random_seed call of its
-         ! own (confirmed by reading it), so it draws from whatever state
-         ! the intrinsic generator is already in. libdlfind and this
-         ! bridge share one runtime (built by the same compiler, one
-         ! process), so seeding it HERE, right before api_dl_find and
-         ! after every earlier random_number call this run could have
-         ! made, is the only way to put the dimer method's own direction
-         ! under --opt-seed too -- there is no "supplied initial
-         ! direction" in DL-FIND's public interface (this module's own
-         ! header). Harmless for every method that never calls
-         ! random_number.
+         ! --opt-seed: libdlfind's dlf_parallel_opt.f90 reads DLF_PO_SEED from this process's
+         ! environment (terco-patches 86ca316) in place of its wall-clock reseed. This is the only
+         ! reproducible route for a global search. It is set right before api_dl_find, since the
+         ! environment is read at the first seeding call. The same seed also reseeds the Fortran
+         ! intrinsic generator, which dlf_dimer uses (random_number, no seed of its own) for its
+         ! initial direction, so the dimer direction is reproducible too. Harmless for methods
+         ! that never call random_number.
          if (opts%seed /= huge(0)) then
             call opt_io_set_env("DLF_PO_SEED", to_string(opts%seed))
             block
@@ -1203,18 +1024,10 @@ contains
             res%neb_scf_iterations_per_image(k) = neb_scf_iters(k)
          end do
          res%neb_climb_image = maxloc(res%neb_image_energy, dim=1)
-         ! Once climbing actually spawns, DL-FIND freezes the regular
-         ! image nearest it (its own cb_get_gradient's iimage argument
-         ! stops being called for that index) and instead keeps
-         ! refining a SEPARATE point at the scratch slot n_images_dlf
-         ! (cb_get_gradient's own docstring: "plus once more at image
-         ! n_images_dlf ... once climbing starts") -- excluded from
-         ! the loop above on purpose, since it is not part of the
-         ! nimage-1 chain. Report THAT refined point as the climbing
-         ! image once it has been evaluated at all: the frozen
-         ! regular snapshot is measured (--opt-neb-via smoke test,
-         ! HCN->HNC) to sit ~5e-7 Eh / several mBohr short of the
-         ! saddle that the scratch slot actually converges to.
+         ! Once climbing starts, DL-FIND freezes the regular image nearest the saddle and keeps
+         ! refining a separate point at the scratch slot n_images_dlf. That point is excluded from
+         ! the loop above and is reported as the climbing image. The frozen regular snapshot sits
+         ! several mBohr (~5e-7 Eh) short of the saddle the scratch slot converges to (HCN->HNC).
          have_cimg = cur_opts%neb_climb .and. neb_scf_iters(n_images_dlf) > 0
          if (have_cimg) then
             res%neb_image_energy(res%neb_climb_image) = neb_last_energy(n_images_dlf)
@@ -1236,45 +1049,15 @@ contains
          res%final_energy = res%neb_image_energy(res%neb_climb_image)
          res%final_coords = res%neb_image_coords(:, :, res%neb_climb_image)
          block
-            ! A chain image's RAW gradient never goes to zero even once
-            ! converged: every interior image keeps a component ALONG
-            ! the path (the spring force balances it, not the QC
-            ! gradient), so judging convergence on neb_last_gmax
-            ! directly reports "NOT converged" by construction, every
-            ! time, independent of how well the path has actually
-            ! settled (measured: check_opt_neb.F90's own climbing run,
-            ! raw max|g| ~4.8e-2 at a chain DL-FIND itself had already
-            ! frozen). This mirrors dlf_neb_improved_tangent_neb's own
-            ! fper (dlf_neb.f90): project out the along-path component
-            ! before taking the max, using a central-difference tangent
-            ! over the FINAL converged chain (res%neb_image_coords,
-            ! climbing override already applied above) -- not a plain
-            ! central difference (measured too crude: residual
-            ! perpendicular components 2-5e-3 on images a plain
-            ! difference called "frozen", against DL-FIND's own
-            ! fper ~1e-4 there), but dlf_neb_improved_tangent_neb's
-            ! OWN energy-ordered Tau+/Tau-/blend rule (dlf_neb.f90,
-            ! read directly): path(k2)=coords(k2+1)-coords(k2) (ONE-
-            ! SIDED, forward difference); an image strictly between
-            ! its neighbours in energy takes the one-sided tangent
-            ! pointing the way energy increases (Tau+ going uphill,
-            ! Tau- going downhill); a local extremum (image energy
-            ! higher OR lower than both neighbours) blends path(k2)
-            ! and path(k2-1), weighted by the SMALLER/LARGER of the
-            ! two neighbouring energy gaps (emin/emax), matching the
-            ! higher-energy neighbour's own path more. Not DL-FIND's
-            ! own climbing-image tangent specifically (a distance-
-            ! weighted blend of its two nearest REGULAR images' own
-            ! tau, which this reuses via the regular k2==climb_image
-            ! case instead -- close enough once the path has settled,
-            ! not chased further here).
-            !
-            ! Frozen endpoints never move at all, so they are excluded
-            ! outright (as before). Free endpoints (TRC_OPT_NEB_FREE)
-            ! move by the FULL, unprojected gradient in DL-FIND's own
-            ! dlf_neb.f90 (icoord's own "0: free" mode), so their raw
-            ! gmax/grms, not a perpendicular one, is the right
-            ! criterion for them.
+            ! A chain image's raw gradient never goes to zero: the spring force balances the
+            ! component along the path, so judging convergence on neb_last_gmax always reports
+            ! "NOT converged". Interior images are judged on the gradient perpendicular to the
+            ! path, using the energy-ordered tangent of dlf_neb_improved_tangent_neb (dlf_neb.f90).
+            ! The tangent is one-sided, pointing toward the higher-energy neighbour, and blended at
+            ! a local extremum. A plain central difference was measured too crude (residual
+            ! perpendicular components 2-5e-3, against DL-FIND's own ~1e-4). Frozen endpoints never
+            ! move and are excluded. Free endpoints move by the full gradient, so their raw
+            ! gmax/grms is the right criterion.
             integer :: lo, hi, k2
             real(dp) :: tnorm, emin, emax
             real(dp) :: tvec(3, n), gperp(3, n)
@@ -1431,24 +1214,13 @@ contains
    end subroutine build_icons
 
    subroutine check_neb_initial_path(n, znuc_in, start, via, product_, nimage, failed, message)
-      !! A cheap, APPROXIMATE replay of dlf_neb.f90's own linear-transit
-      !! initial-path construction (dlf_neb_definepath, read directly):
-      !! every known point (the start, any --opt-neb-via frames, the
-      !! product) is placed at an image slot proportional to its
-      !! cumulative Euclidean distance along the chain, and the gaps are
-      !! filled by linear interpolation between consecutive known points.
-      !! Not a bit-exact replica (DL-FIND can additionally re-map/drop a
-      !! known point when several land on the same slot, which this never
-      !! needs for the handful of points --opt-neb-via realistically
-      !! supplies), but it reproduces the ONE failure mode that matters:
-      !! two atoms landing on top of each other in an INTERPOLATED image.
-      !! Two COLLINEAR endpoints with no via point (HCN<->HNC: the bridging
-      !! H slides straight through C and N) is exactly this -- the
-      !! resulting image's overlap matrix is singular, which used to run
-      !! into LAPACK's own eigensolver and `error stop` there (src/core/
-      !! trc_linalg.F90, src/scf/trc_scf_context.F90%sym_orthog -- a clean
-      !! error either way now, but naming the image and the atoms here, up
-      !! front, is far more useful than a diagonalisation info code).
+      !! A cheap approximation of dlf_neb.f90's linear-transit initial path. Each known point
+      !! (start, --opt-neb-via frames, product) goes to an image slot by cumulative distance, and
+      !! the gaps are filled by linear interpolation. It is not bit-exact, but it reproduces the
+      !! failure that matters: two atoms landing on top of each other in an interpolated image.
+      !! Collinear endpoints with no via point (HCN<->HNC, the bridging H passes through C and N)
+      !! make the overlap matrix singular. That used to end in an opaque LAPACK error; naming
+      !! the image and its atoms here is far more useful.
       integer, intent(in) :: n
       integer, intent(in) :: znuc_in(n)
       real(dp), intent(in) :: start(3, n)
@@ -1721,19 +1493,11 @@ contains
          inithessian = DLF_INITHESS_TWO_POINT   ! never consulted by a Hessian-free algorithm
       end if
 
-      ! --opt-zero-modes' own auto default: ANY Cartesian search that
-      ! follows a Hessian eigenvector -- P-RFO (minimum or saddle), NR, or
-      ! the dimer method -- chases the LOWEST-curvature direction and,
-      ! left with translation/rotation still mixed in among the true
-      ! vibrational modes, chases one of those instead. Measured for
-      ! Cartesian P-RFO on HCN<->HNC: 60 steps with no convergence vs 13
-      ! with nzero=6; separately measured for NR-as-a-minimiser on water,
-      ! which does not reach --opt-gtol in 100 steps at
-      ! nzero=0 but does with the same default; the dimer method's own
-      ! rotation step is exposed to the same failure. Internal
-      ! coordinates already remove translation/rotation, so they keep
-      ! DL-FIND's own already-resolved default (0) unless the CLI gave
-      ! one.
+      ! --opt-zero-modes defaults to 6 Cartesian zero modes for Cartesian P-RFO, NR and dimer
+      ! searches. Without them these follow a translation or rotation and do not converge
+      ! (measured on HCN<->HNC: 60 steps with no convergence, against 13 with nzero=6).
+      ! Internal coordinates already remove translation and rotation, so they keep DL-FIND's
+      ! default of 0 unless the CLI gives a value.
       if (cur_opts%zero_modes >= 0) then
          nzero = int(cur_opts%zero_modes, c_int)
       else if ((iopt == TRC_OPT_ALG_PRFO .or. iopt == TRC_OPT_ALG_NR .or. is_dimer) .and. &
@@ -1836,28 +1600,15 @@ contains
    end subroutine cb_get_params
 
    subroutine scf_at_geometry(xyz, image, niter, ok, why)
+      !! Converges the SCF at `xyz`, warm-started from the previous accepted point, for both the
+      !! gradient and the Hessian callbacks. It leaves step and trajectory bookkeeping alone:
+      !! that belongs to the gradient callback, since only an accepted gradient's iteration count
+      !! goes into total_scf_iterations.
       !!
-      !! Converge the SCF at `xyz`, warm-started from the previous accepted
-      !! point if there is one, same contract for every caller that needs a
-      !! converged SCF on `context` at a given geometry (cb_get_gradient AND
-      !! cb_get_hessian -- factored out so the warm-start logic exists once).
-      !! Does NOT touch module `save` step/trajectory bookkeeping (last_niter,
-      !! n_steps, ...): that stays the gradient callback's own job, since only
-      !! an ACCEPTED gradient evaluation's iteration count is what
-      !! cb_put_coords later adds into total_scf_iterations.
-      !!
-      !! `image` is the DL-FIND image this geometry belongs to (always 1
-      !! outside --opt-neb). For --opt-neb (and not opts%neb_shared_density,
-      !! the benchmark-only override), the warm-start density/orbital-count
-      !! bookkeeping below is kept ONE SLOT PER IMAGE
-      !! (have_prev_scf_img/cached_nspin_img/image_densities), because the
-      !! shared trc context is reused across every image in turn: by the
-      !! time this image comes round again, `context` holds whatever image ran
-      !! most recently, not this one's own last converged state. The
-      !! scalar have_prev_scf/cached_nspin pair below is what every other
-      !! caller (the single-state path, and --opt-neb with
-      !! neb_shared_density for the warm-start measurement) still uses --
-      !! exactly today's pre-NEB behaviour.
+      !! `image` is the DL-FIND image (always 1 outside --opt-neb). For NEB the warm-start density
+      !! is kept one slot per image, because the shared context holds whichever image ran last.
+      !! The scalar pair below serves every other caller, and --opt-neb with the benchmark-only
+      !! neb_shared_density override.
       real(dp), intent(in) :: xyz(3, natm)
       integer, intent(in) :: image
       integer, intent(out) :: niter
@@ -1970,6 +1721,18 @@ contains
                character(kind=c_char) :: message_buffer(MSG_LEN)
                st = trc_message(context, message_buffer, int(size(message_buffer), c_int))
                why = "trc_run_rimp2: "//opt_io_f_string(message_buffer)
+            end block
+            return
+         end if
+      end if
+      if (cur_opts%rccsd) then
+         ! Anything but TRC_OK fails the step, TRC_ERR_NOCONV included (trc_opt_options_t%rccsd).
+         st = trc_run_rccsd(context)
+         if (st /= TRC_OK) then
+            block
+               character(kind=c_char) :: message_buffer(MSG_LEN)
+               st = trc_message(context, message_buffer, int(size(message_buffer), c_int))
+               why = "trc_run_rccsd: "//opt_io_f_string(message_buffer)
             end block
             return
          end if
@@ -2257,18 +2020,10 @@ contains
    end subroutine cb_get_gradient
 
    subroutine fail_eval(nvar, energy, gradient, status, why)
-      !! One place to mark an evaluation failed and hand DL-FIND a zero
-      !! energy/gradient and status = 1 -- DL-FIND's own contract for a
-      !! failed evaluation. There is no recovery inside DL-FIND for this:
-      !! dl-find.f90's own EANDG block turns a non-zero status straight
-      !! into `dlf_fail("Energy evaluation failed")`, which api.f90's
-      !! `dlf_error` ends with `error stop` -- api_dl_find NEVER returns on
-      !! this path, so trc_dlfind_optimize's own post-call reporting
-      !! (res%failed, its message) never runs either. Whatever a finished
-      !! run writes to disk (app/main.F90's write_opt_xyz/write_traj_xyz/
-      !! add_optimization) has to be written from HERE instead, before
-      !! `status = 1` is handed back, while there still is somewhere to
-      !! write it.
+      !! Marks an evaluation as failed: zero energy and gradient, status = 1. DL-FIND has no
+      !! recovery path here. Its dlf_fail ends in `error stop`, so api_dl_find never returns
+      !! and trc_dlfind_optimize's own reporting never runs. Any output a finished run writes
+      !! to disk must therefore be written from here, before status is returned.
       integer(c_int), intent(in), value :: nvar
       real(c_double), intent(out) :: energy
       real(c_double), intent(out) :: gradient(nvar)
@@ -2319,6 +2074,17 @@ contains
       end if
    end subroutine write_failure_outputs
 
+   pure function wants_terco_hessian(opts) result(wants)
+      !! Whether this run would ask cb_get_hessian for terco's own Hessian: a P-RFO saddle search or a
+      !! Newton-Raphson step with the terco source. Where trc_run_hessian refuses the method,
+      !! cb_get_hessian could only decline, and DL-FIND would quietly use its own differences instead.
+      type(trc_opt_options_t), intent(in) :: opts
+      logical :: wants
+      wants = opts%hessian_source == TRC_OPT_HESS_TERCO .and. &
+              ((opts%target_kind == TRC_OPT_TARGET_SADDLE .and. opts%saddle_method == TRC_OPT_SADDLE_PRFO) .or. &
+               opts%algorithm == TRC_OPT_ALG_NR)
+   end function wants_terco_hessian
+
    pure function opt_str_set(s) result(set)
       !! Whether an optional trc_opt_options_t path field was actually
       !! given a value -- unallocated (a caller that never set it, e.g.
@@ -2342,30 +2108,14 @@ contains
    end function opt_str_or_blank
 
    subroutine cb_put_coords(nvar, switch, energy, coords, iam) bind(c)
-      !! DL-FIND reporting the geometry it just evaluated.
-      !!   switch 1: an ordinary evaluation -- called for EVERY one,
-      !!     accepted or not (dl-find.f90 calls it right after
-      !!     cb_get_gradient, before test_acceptance/test_acceptance_g
-      !!     decides), so whether THIS one is accepted is decided below,
-      !!     replicating DL-FIND's own rule for the algorithm in use
-      !!     (accept_rule's own comment) -- everything from n_steps down
-      !!     is touched only when it is.
-      !!   switch 3: the transition structure -- a SEPARATE, redundant
-      !!     report of the point the last switch-1 call already recorded
-      !!     (dlf_formstep.f90's set_tsmode, called once a saddle search
-      !!     converges), so it only snapshots ts_*/ts_gmax/ts_grms from
-      !!     that already-accepted state; it never counts as a new step.
-      !!     For a `connect` run, the two downhill minimisations that
-      !!     follow reset the per-phase acceptance state here, because
-      !!     DL-FIND itself resets its own trust radius/oldenergy
-      !!     (`toldenergy`) at the start of each one (dlf_task.f90's
-      !!     task==1011 case) and unconditionally forces iopt=3/iline=1
-      !!     (energy-based acceptance) for both, regardless of what the TS
-      !!     search itself used.
-      !!   switch 4/5: `connect`'s two downhill minima -- likewise a
-      !!     redundant report of each sub-optimisation's own last
-      !!     switch-1 point, snapshotted the same way switch 3 is; switch
-      !!     5 needs no further phase reset since the run ends after it.
+      !! Records the geometry DL-FIND has just evaluated.
+      !!   switch 1: an ordinary evaluation, called for EVERY one, accepted or not. Acceptance
+      !!     is decided below, following DL-FIND's rule for the algorithm in use; n_steps and
+      !!     the rest are updated only when the step is accepted.
+      !!   switch 3: the transition structure, a redundant report of the last switch-1 point.
+      !!     It snapshots ts_* and never counts as a step.
+      !!   switch 4/5: connect's two downhill minima. Each resets the acceptance state, because
+      !!     DL-FIND resets its trust radius and energy reference for each task 1011 phase.
       integer(c_int), intent(in), value :: nvar
       integer(c_int), intent(in), value :: switch
       real(c_double), intent(in), value :: energy
@@ -2587,23 +2337,10 @@ contains
    end subroutine lookup_global_eval
 
    subroutine cb_get_hessian(nvar, coords, hessian, status) bind(c)
-      !! Second derivatives for P-RFO/NR. When --opt-init-hessian is
-      !! "terco" (TRC_OPT_HESS_TERCO), converges the SCF at `coords` (the
-      !! same warm-start logic cb_get_gradient uses) and calls terco's own
-      !! trc_run_hessian/trc_hessian -- a Cartesian finite-difference
-      !! Hessian of terco's OWN analytic gradient, 6*natm+1 SCF+gradient
-      !! evaluations, warm-started internally from the SCF this call just
-      !! converged (trc_run_hessian's own docstring: "restores the
-      !! context" to that reference state once done, so cb_get_gradient's
-      !! warm start for the NEXT step is unaffected).
-      !!
-      !! A non-zero status is a SUPPORTED decline either way:
-      !! --opt-init-hessian dlfind never calls trc_run_hessian at all
-      !! (inithessian is set to 2 in cb_get_params instead); a convergence
-      !! failure at this geometry declines too, so DL-FIND falls back to
-      !! its own two-point FD of the gradients it is already requesting
-      !! rather than stopping the whole optimisation over a Hessian it
-      !! can live without.
+      !! Second derivatives for P-RFO/NR. With --opt-init-hessian terco, the SCF is converged
+      !! at `coords` and terco's own finite-difference Hessian (6*natm+1 gradient evaluations)
+      !! is built. A non-zero status is a supported decline: DL-FIND then falls back to its own
+      !! two-point differences of the gradients it already requests.
       integer(c_int), intent(in), value :: nvar
       real(c_double), intent(in) :: coords(nvar)
       real(c_double), intent(out) :: hessian(nvar, nvar)

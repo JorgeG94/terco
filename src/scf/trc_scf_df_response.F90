@@ -1,64 +1,33 @@
 !
-! The density-fitted reference potential projected on the occupied
-! orbitals, G[X] C_occ, for any symmetric X -- what a response over a --df
-! RHF reference needs, and all it needs.
+! The density-fitted reference potential projected on the occupied orbitals, G[X] C_occ, for any
+! symmetric X. A response over a --df RHF reference needs only C_v^T G C_o or C_o^T G C_o, never
+! the full n x n G[X] = J[X] - K[X]/2.
 !
-! A coupled-perturbed solve, a Z-vector's right-hand side and the
-! occupied-occupied potential of a relaxed density never use the full
-! n x n G[X] = J[X] - K[X]/2: they read only C_v^T G C_o or C_o^T G C_o.
-! With B = T L^-T (df_jk_t's own fitted tensor) and b^P = B^P C_o, built
-! once,
+! With B = T L^-T (dfjk's fitted tensor) and b^P = B^P C_o (built once):
+!     K[X] C_o = sum_P B^P X b^P,      J[X] C_o = sum_P b^P (B^P . X).
+! One application is W = X b (all P at once), then W' = -W/2 + C_o t^T with t_P = B^P . X, and
+! G[X] C_o = sum_P B^P W'^P. Cost is 4 n^2 nocc naux flops, against the 4 n^2 rank(X) naux plus
+! an n^3 eigenproblem that a general density needs in dfjk's build. A trial density has rank 2 nocc.
+! b and W are stored (n, naux, nocc) with the occupied index last.
 !
-!     K[X] C_o = sum_P B^P X b^P            J[X] C_o = sum_P b^P (B^P . X)
+! Orbital rotation, X = Y C_o^T + C_o Y^T (CPHF trial, Y = C_v U): apply_rotation never forms X.
+! X b^P = Y (C_o^T b^P) + C_o (Y^T b^P), so W costs 6 n nocc^2 naux flops instead of 2 n^2 nocc naux,
+! and t_P = 2 sum_i (Y^T b^P)_ii needs no pass over B.
 !
-! so one application is the GEMM W = X b (every P at once), an elementwise
-! W' = -W/2 + C_o t^T (t_P = B^P . X, the J part riding in the same
-! contraction), and G[X] C_o = sum_P B^P W'^P, one GEMM per block of
-! unpacked B -- 4 n^2 nocc naux flops, against the 4 n^2 rank(X) naux plus
-! an n^3 eigenproblem df_jk_t%build spends on a general density (its K
-! needs a factor X = Y Y^T, and a trial density's rank is 2 nocc, a relaxed
-! density's n). gly10/cc-pVDZ, def2-universal-jkfit, V100: see
-! trc_rimp2_grad.F90's own measurements.
+! Unpacked B: every application reads all of B. Blocks that fit in device memory after setup (half
+! a gigabyte kept back) are unpacked once and kept, so iterative solves pay the unpack only once.
 !
-! b and W are stored (n, naux, nocc), the occupied index LAST, so W = X b
-! is one GEMM whose output already has the (nu, P) rows the second
-! contraction reads contiguously for any block of P. Memory: two
-! (n nocc naux) tensors plus one block of unpacked B. Exact: no screening,
-! no eigenvalue cut.
+! Kohn-Sham reference: a hybrid's fitted SCF builds G = J - (a_x/2) K, so both types carry k_scale
+! (one for Hartree-Fock) and scale every K term by it. The XC kernel is not fitted and is added on
+! the grid by trc_cpks.
 !
-! AN ORBITAL ROTATION, X = Y C_o^T + C_o Y^T (a CPHF trial density, Y =
-! C_v U): `apply_rotation` never forms X. X b^P = Y (C_o^T b^P) + C_o
-! (Y^T b^P), and C_o^T b^P is fixed, so W is three (n or nocc) x nocc x
-! (nocc naux) GEMMs -- 6 n nocc^2 naux flops instead of 2 n^2 nocc naux --
-! and t_P = 2 sum_i (Y^T b^P)_ii needs no pass over the packed B at all.
-!
-! UNPACKED B. Every application reads all of B once, unpacked block by
-! block; the blocks that fit in the device memory left after setup (half
-! a gigabyte kept back) are unpacked once, at setup, and kept, so an
-! iterative solve pays the unpack only for the rest.
-!
-! A KOHN-SHAM REFERENCE. A hybrid's fitted SCF builds G = J - (a_x/2) K,
-! a_x its exact-exchange fraction, so both types carry `k_scale` (one, the
-! Hartree-Fock default, everywhere above) and scale every K term by it.
-! The exchange-correlation kernel is not fitted and not here: trc_cpks adds
-! it on the grid.
-!
-! THE ORBITAL HESSIAN IN THE MO BASIS: df_rotation_t, what the fitted
-! CPHF solve applies. [A' U]_ai = 2 [C_v^T G[D_U] C_o]_ai for
-! D_U = C_v U C_o^T + C_o U^T C_v^T is, with the fitted MO blocks
-! B^Q_ab, B^Q_ai and B^Q_ij built once (one pass over the unpacked B),
-!
-!     2 sum_Q B^Q_ai t_Q - sum_Q (B^Q_vv U B^Q_oo + B^Q_vo U^T B^Q_vo)_ai,
-!     t_Q = 2 sum_bj B^Q_bj U_bj
-!
-! two GEMVs and four GEMMs per application, 2 nocc naux (nvir^2 + 3 nocc
-! nvir) flops, no AO quantity and no unpacking at all: against the AO
-! route's 2 n^2 nocc naux pass over B (n the Cartesian AO count, 1.3 nvir
-! at cc-pVDZ) this is about half the work and all of it GEMM-shaped. It
-! needs B^Q_vv, nvir^2 naux doubles (9.9 GB at gly10/cc-pVDZ with
-! def2-universal-jkfit), so setup measures the free device memory and
-! falls back to df_response_t's apply_rotation when the MO blocks do not
-! fit.
+! MO-basis orbital Hessian, df_rotation_t (what the fitted CPHF applies): [A' U]_ai =
+! 2 [C_v^T G[D_U] C_o]_ai, with the fitted MO blocks B^Q_ab, B^Q_ai and B^Q_ij built once:
+!     2 sum_Q B^Q_ai t_Q - sum_Q (B^Q_vv U B^Q_oo + B^Q_vo U^T B^Q_vo)_ai,  t_Q = 2 sum_bj B^Q_bj U_bj.
+! Per application: two GEMVs and four GEMMs, 2 nocc naux (nvir^2 + 3 nocc nvir) flops, no AO work.
+! That is about half the AO route's work. It needs B^Q_vv (nvir^2 naux doubles, 9.9 GB at
+! gly10/cc-pVDZ with def2-universal-jkfit), so setup checks free device memory and falls back to
+! df_response_t's apply_rotation when the blocks do not fit.
 #include "inc/trc_dc_index.inc"
 
 module trc_scf_df_response

@@ -36,7 +36,7 @@ module check_cli_rccsd_suite
    !!     cc-pVDZ, frozen core 1: test/pyscf_refs/ccsd_grad_water_ccpvdz_fc1.ref), by flags and by a TOML file's
    !!     [driver] gradient; --riccsd-t --grad likewise against its DF-RCCSD(T) one (GRAD_T); a CCSD that does not
    !!     converge, or a (T) that fails, writes no gradient and says so;
-   !!   - each refusal: --rimp2, a functional, --hessian, --opt, --grad with --pcm, --df or
+   !!   - each refusal: --rimp2, a functional, --hessian, --opt-freq, --grad and --opt with --pcm, --df or
    !!     --restart (with --riccsd and --riccsd-t), an ECP (with --grad too), the --cc-* options without
    !!     --riccsd, a bad --cc-ladder, --cc-triples-budget without (T), bad values: a non-zero exit status and the
    !!     reason on the error stream. (--uhf and an odd electron count run the open-shell RI-CCSD: check_cli_uccsd.)
@@ -872,8 +872,13 @@ contains
       call setup()
       call refused(error, COMMON//' --riccsd --rimp2', 'r_rimp2', "cannot be combined")
       call refused(error, COMMON//' --riccsd -f pbe', 'r_func', "Hartree-Fock reference")
-      call refused(error, COMMON//' --riccsd --hessian', 'r_hessian', "cannot be combined with --hessian or --opt")
-      call refused(error, COMMON//' --riccsd --opt', 'r_opt', "cannot be combined with --hessian or --opt")
+      call refused(error, COMMON//' --riccsd --hessian', 'r_hessian', "cannot be combined with --hessian or --opt-freq")
+      call refused(error, COMMON//' --riccsd --opt-freq', 'r_opt_freq', "cannot be combined with --hessian or --opt-freq")
+      call refused(error, COMMON//' --riccsd --opt --uhf 2', 'r_opt_open', "--opt: the open-shell RI-CCSD")
+      call refused(error, COMMON//' --riccsd --opt --pcm cpcm --eps 78.3553', 'r_opt_pcm', &
+                   "--opt: the RI-CCSD gradient does not take a --pcm reference")
+      call refused(error, COMMON//' --riccsd --opt --df', 'r_opt_df', &
+                   "--opt: the RI-CCSD gradient does not take a --df reference")
       call refused(error, COMMON//' --riccsd --grad --pcm cpcm --eps 78.3553', 'r_grad_pcm', &
                    "does not take a --pcm reference")
       call refused(error, COMMON//' --riccsd --grad --df', 'r_grad_df', "does not take a --df reference")
@@ -902,8 +907,7 @@ contains
                    "does not take a --restart SCF")
       call refused(error, ' hi.xyz -b def2-svp --riccsd-t --grad', 't_ecp_grad', "effective core potential")
       call refused(error, COMMON//' --riccsd-t --grad -f pbe', 't_grad_func', "Hartree-Fock reference")
-      call refused(error, COMMON//' --riccsd-t --grad --opt', 't_grad_opt', "only the gradient (--grad) is wired")
-      call refused(error, COMMON//' --riccsd-t --grad --hessian', 't_grad_hess', "only the gradient (--grad) is wired")
+      call refused(error, COMMON//' --riccsd-t --grad --hessian', 't_grad_hess', "Hessian is not implemented")
       call refused(error, COMMON//' --riccsd-t --grad --uhf 2', 't_grad_open', "has no analytic gradient")
    end subroutine gradient_refusals_triples
 

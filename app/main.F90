@@ -230,9 +230,9 @@ program trc_main
    call r%cli%add_flag("riccsd", "RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed "// &
                        "shell on RHF, whose ladder and (T) are shared over MPI ranks, or an open shell (--uhf N or "// &
                        "an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be "// &
-                       "combined with --rimp2, a functional or --hessian/--opt; --grad adds the analytic "// &
-                       "RHF + RI-CCSD gradient of a closed shell (RI-CCSD(T) with --riccsd-t), on one rank, "// &
-                       "not with --pcm, --df or --restart)")
+                       "combined with --rimp2, a functional or --hessian; --grad adds the analytic "// &
+                       "RHF + RI-CCSD gradient of a closed shell (RI-CCSD(T) with --riccsd-t) and --opt optimises "// &
+                       "on it, on one rank, not with --pcm, --df or --restart)")
    call r%cli%add_flag("riccsd-t", "--riccsd followed by the perturbative triples (T): RI-CCSD(T)")
    call r%cli%add_option("cc-econv", "--riccsd energy convergence: |dE| between iterations, Eh (1e-8)")
    call r%cli%add_option("cc-tconv", "--riccsd amplitude convergence: the largest amplitude change (1e-6)")
@@ -366,7 +366,8 @@ program trc_main
                        "Opt Freq); shorthand for giving both, and --opt-*/--hessian options still apply")
    call r%cli%add_flag("opt", "optimise the geometry with DL-FIND (needs a TERCO_ENABLE_DLFIND=ON build; "// &
                        "refused otherwise). Warm-starts the SCF between steps; with --rimp2 or a double "// &
-                       "hybrid every step reruns the RI-MP2, so it optimises the correlated total "// &
+                       "hybrid every step reruns the RI-MP2, and with --riccsd or --riccsd-t the RI-CCSD or "// &
+                       "RI-CCSD(T), so it optimises the correlated total "// &
                        "(refused where --grad is). Writes <geometry>_opt.xyz "// &
                        "and <geometry>_traj.xyz into the CURRENT WORKING DIRECTORY (named from the input "// &
                        "geometry's own base name), and an 'optimization' block to --json. "// &
@@ -1160,6 +1161,12 @@ program trc_main
          call run_die(r, "--opt with --tddft: terco's own FD Hessian (--opt-init-hessian terco) has no excited-state "// &
                   "gradient to difference; pass --opt-init-hessian dlfind for a P-RFO or NR search")
       end if
+      if (r%cc .and. r%opt_hessian_source_kind == TRC_OPT_HESS_TERCO .and. &
+          ((r%opt_target_kind == TRC_OPT_TARGET_SADDLE .and. r%opt_saddle_method_kind == TRC_OPT_SADDLE_PRFO) .or. &
+           r%opt_algorithm_kind == TRC_OPT_ALG_NR)) then
+         call run_die(r, "--opt with --riccsd: terco's own FD Hessian (--opt-init-hessian terco) is not implemented "// &
+                  "for RI-CCSD; pass --opt-init-hessian dlfind for a P-RFO or NR search")
+      end if
       if (len(r%pcm) > 0 .and. r%opt_hessian_source_kind == TRC_OPT_HESS_TERCO .and. &
           ((r%opt_target_kind == TRC_OPT_TARGET_SADDLE .and. r%opt_saddle_method_kind == TRC_OPT_SADDLE_PRFO) .or. &
            r%opt_algorithm_kind == TRC_OPT_ALG_NR)) then
@@ -1499,7 +1506,7 @@ program trc_main
       if (r%rimp2) call run_api(r, trc_set_rimp2(r%h, int(nfrozen, c_int), int(aux_block, c_int)))
       if (r%cc) call run_cc_configure(r, nfrozen, aux_block)
       ! Before any SCF: the references and basis ceilings the RI-CCSD gradient does not take are known now.
-      if (r%cc .and. r%grad) call run_api(r, trc_check_rccsd_gradient(r%h))
+      if (r%cc .and. (r%grad .or. r%opt)) call run_api(r, trc_check_rccsd_gradient(r%h))
    end if
    if (r%tddft) then
       call run_tddft_configure(r)
@@ -1543,6 +1550,8 @@ program trc_main
       ! --rimp2 or a double hybrid (r%rimp2 covers both): every step's
       ! energy and gradient are the correlated total's, not the SCF's.
       opt_opts%rimp2 = r%rimp2
+      ! --riccsd, --riccsd-t: likewise, with the settings run_cc_configure gave the handle.
+      opt_opts%rccsd = r%cc
       ! --tddft: every step's energy and gradient are those of the root --tddft-root.
       opt_opts%tddft = r%tddft
       opt_opts%tddft_gap_warn = r%tddft_gap_warn

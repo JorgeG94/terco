@@ -19,21 +19,13 @@ module trc_decontract
    !! Exponents at or below this are diffuse. GPU4PySCF's `diffuse_cutoff`.
 
    logical, parameter :: DECON_DIFFUSE_DEFAULT = .false.
-   !! SPLIT DIFFUSE PRIMITIVES OUT OF SEGMENTED SHELLS -- OFF BY DEFAULT.
+   !! SPLIT DIFFUSE PRIMITIVES OUT OF SEGMENTED SHELLS: OFF BY DEFAULT.
    !!
-   !! GPU4PySCF moves every primitive at or below the cutoff out of a
-   !! contracted shell into a shell of its own, so the tight remainder
-   !! screens on its own bound. In pyscf's own data for H, C, N, O and Si
-   !! (what trc_basis_json's pruning turns the BSE files into) the only
-   !! contracted shells holding a primitive at or below 0.3 are Si's 6-31G*
-   !! sp; at 0.5 H's cc-pVDZ and def2-SVPD s join them; at 0.1 nothing
-   !! does. It loses wherever it acts (V100, RHF, 1e-11, full builds, mean
-   !! of builds 2-10): msn/6-31G* 3.76 -> 4.32 s at 0.3; gly20/cc-pVDZ
-   !! 1.31 -> 1.41, gly20/def2-SVPD 8.82 -> 9.48, water40/aug-cc-pVDZ
-   !! 25.8 -> 29.7 s at 0.5. Every class with an s shell grows by 8-11%
-   !! (nsys, gly20/cc-pVDZ): more shells, each split one carrying a
-   !! screening amplitude of 2 (`build_maps`), so its pairs are judged four
-   !! times tighter, and the transform of D and G every build.
+   !! GPU4PySCF moves every primitive at or below the cutoff into a shell of its own. It
+   !! loses wherever it acts (V100, RHF, 1e-11): msn/6-31G* 3.76 -> 4.32 s at cutoff 0.3,
+   !! water40/aug-cc-pVDZ 25.8 -> 29.7 s at 0.5. Every class with an s shell grows by 8 to
+   !! 11%, because each split shell carries a screening amplitude of 2 and its pairs are
+   !! judged four times tighter.
 
    real(dp), parameter :: DECON_WHOLE_UNEVEN_MAX = 128.0_dp
    !! A general contraction is kept whole only if no column's coefficient
@@ -46,46 +38,25 @@ module trc_decontract
    !! transition-metal s and p.
 
    real(dp), parameter :: DECON_SHELL_COST_DEFAULT = 2.0_dp
-   !! THE PRICE OF ONE MORE SHELL, IN PRIMITIVES, FOR THE GENERAL-CONTRACTION
-   !! SPLIT. A general contraction is split only when
+   !! The price of one more shell, for the general-contraction split. A general contraction
+   !! is split only when sum over the new shells of (nprim + shell_cost) is smaller than the
+   !! same sum over the contracted shells. Every shell costs pair and quartet bookkeeping and
+   !! a Schwarz bound carrying the transform's amplitude (`build_maps`, up to 12 on cc-pVDZ
+   !! oxygen). At cost 2 the 8-primitive, 2-column s of C, N and O stays whole. A group too
+   !! uneven to keep (DECON_WHOLE_UNEVEN_MAX) splits regardless, and `md_coulomb` splits every
+   !! group. The split keeps only the primitives no other column uses (PLAN_SEGMENT).
    !!
-   !!   sum over the shells it becomes of (nprim + shell_cost)
+   !! What a shell kept whole guarantees (`screen_whole`, on by default): two screens act on
+   !! primitives, and for them the guarantee holds by construction (`decontract_whole_screen`).
+   !! The shell-pair Schwarz test instead carries the amplitude the split's primitives would
+   !! have had (`whole_amplitude`). That is measured, not proved. Converged RHF at 1e-11 kept
+   !! whole is as accurate as all split (see the commit that set DECON_WHOLE_UNEVEN_MAX);
+   !! check_decontract_policy covers the loose case that fails without `screen_whole`.
    !!
-   !! is smaller than the same sum over the contracted shells: the split
-   !! removes the primitives the columns repeat and adds shells, and every
-   !! shell costs pair and quartet bookkeeping and a Schwarz bound carrying
-   !! the transform's amplitude (`build_maps`, up to 12 on cc-pVDZ oxygen),
-   !! whatever its primitive count. At 2 the 8-primitive, 2-column s of C,
-   !! N and O (16 + 2c against 8 + 8c) stays whole. A group too uneven to
-   !! keep (DECON_WHOLE_UNEVEN_MAX) splits whatever the price, and
-   !! `md_coulomb` splits every group. 0 splits every general contraction.
-   !! That is not quite what this module did before the price existed: a
-   !! group with exactly one multi-primitive column then kept that whole
-   !! column, shared primitives included, where PLAN_SEGMENT keeps only the
-   !! primitives no other column uses.
-   !!
-   !! WHAT A SHELL KEPT WHOLE GUARANTEES (`screen_whole`, on by default).
-   !! Three screens act. Two of them act on primitives, and for those the
-   !! guarantee is by construction (`decontract_whole_screen`): the pair
-   !! prune and the kernels' primitive-quartet cut drop nothing the split
-   !! would have kept. The third is the shell-pair Schwarz test. There the
-   !! bound carries the amplitude the split's primitives would have
-   !! (`whole_amplitude`). That matches the two screens' strictness but is
-   !! not a proof, so the claim there is measured, not derived. Converged
-   !! RHF at 1e-11, against the same system at 1e-14, kept whole is as
-   !! accurate as all split: see the commit that set DECON_WHOLE_UNEVEN_MAX
-   !! for the table (water, glycine, silica, P/S/Cl and Fe/Zn systems), and
-   !! check_decontract_policy for the loose-threshold case that fails
-   !! without `screen_whole`.
-   !! Measured against 0, which is main before the price (V100, RHF,
-   !! 1e-11, full builds, mean of builds 2-10, s per build): gly20/cc-pVDZ
-   !! 1.945 -> 1.484, aug-cc-pVDZ 27.67 -> 19.24; water40/cc-pVDZ 0.990 ->
-   !! 0.849, aug-cc-pVDZ 36.38 -> 27.08; NA-040/cc-pVDZ 2.101 -> 1.764,
-   !! aug-cc-pVDZ 48.48 -> 34.63; w172/cc-pVDZ 16.83 -> 11.37; the silica
-   !! fragment and slice, cc-pVDZ, 9.66 -> 7.67 and 6.85 -> 5.56. Without
-   !! the primitive-level screen (`decontract_whole_screen`) these were
-   !! 1.370, 18.71, 0.788, 26.58, 1.586, 33.49, 10.78, 7.47 and 5.64, at
-   !! accuracy that depended on the policy.
+   !! Against the old policy (0), V100, RHF, 1e-11, seconds per build: gly20/cc-pVDZ 1.945 ->
+   !! 1.484, water40/aug-cc-pVDZ 36.38 -> 27.08, w172/cc-pVDZ 16.83 -> 11.37. Without the
+   !! primitive-level screen the same cases were 1.370 to 33.49 s, at accuracy that depended on
+   !! the policy.
 
    type :: trc_decontract_options_t
       !! How the working basis is split. TRC_DECON_CUTOFF, TRC_DECON_DIFFUSE
@@ -273,20 +244,13 @@ contains
                     b%natm, b%at_z, b%at_r, maxnp_p, at_elem=b%at_elem)
 
       !
-      ! BUILD IT TWICE, TO CANCEL THE CONSTRUCTOR'S OWN SCALING.
-      !
-      ! `basis_build` multiplies every coefficient it is given by
-      ! common_fac_sp(l), so a shell handed back its own coefficients comes
-      ! out that factor too large and alpha has to be that factor too small.
-      ! Correct, but 1/common_fac_sp is 3.5 for s, and a quartet of four such
-      ! shells scales the screening error by 3.5^4 = 158: water/cc-pVDZ came
-      ! out 1.2 mHa from the reference with every integral individually right.
-      !
-      ! So learn the factor from the basis just built -- rather than hard
-      ! coding a constant that lives in another module and could change --
-      ! divide it out, and build again. Now the split shells carry exactly
-      ! the coefficients the contracted ones did, every alpha is at most one,
-      ! and screening in the primitive basis means what it says.
+      ! BUILD IT TWICE, TO CANCEL THE CONSTRUCTOR'S OWN SCALING. `basis_build` multiplies each
+      ! coefficient by common_fac_sp(l), so a shell handed back its own coefficients comes out
+      ! that factor too large. 1/common_fac_sp is 3.5 for s, and four such shells scale the
+      ! screening error by 3.5^4 = 158 (water/cc-pVDZ came out 1.2 mHa off with every integral
+      ! individually right). So learn the factor from the basis just built, divide it out, and
+      ! build again. The split shells then carry the contracted ones' coefficients and every
+      ! alpha is at most one.
       !
       fl = 1.0_dp
       do i = 1, bld%nsh_p
@@ -435,22 +399,14 @@ contains
    end function any_group_splits
 
    integer function group_plan(b, grp, g, opts) result(plan)
-      !! Choose whether a group stays whole, becomes segments, or becomes
-      !! primitive shells.
-      !!
-      !! A group of one shell is a segmented shell. It is split only when
-      !! `opts%diffuse` asks for it and it has a diffuse primitive among several:
-      !! the compact primitives stay one segment (PLAN_SEGMENT), the diffuse
-      !! ones go out on their own, GPU4PySCF's rule for `nctr == 1`.
-      !!
-      !! A general contraction -- more than one shell sharing exponents -- takes
-      !! GPU4PySCF's `_optimize_contraction` rule: if exactly one column holds
-      !! more than one compact primitive, that column keeps the primitives no
-      !! other column uses as a segment and the rest become shared shells of one
-      !! (PLAN_SEGMENT); otherwise every primitive does (PLAN_PRIMITIVES). That
-      !! rule only says how to split. Whether to is the price in
-      !! DECON_SHELL_COST_DEFAULT: the split happens only if it is cheaper than
-      !! the contracted shells by that measure.
+      !! Choose whether a group stays whole, becomes segments, or becomes primitive shells.
+      !! A single shell is a segmented shell, split only when `opts%diffuse` asks and it has a
+      !! diffuse primitive: compact primitives stay one segment (PLAN_SEGMENT), diffuse ones go
+      !! out alone. A general contraction follows GPU4PySCF's `_optimize_contraction`: if
+      !! exactly one column holds several compact primitives, it keeps the primitives no other
+      !! column uses as a segment and the rest become shared shells (PLAN_SEGMENT); otherwise
+      !! every primitive does (PLAN_PRIMITIVES). That rule says how to split, and
+      !! DECON_SHELL_COST_DEFAULT decides whether to.
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: g
       integer, intent(in) :: grp(:)
@@ -542,32 +498,16 @@ contains
    end function primitive_cbig
 
    subroutine decontract_whole_screen(wb, camp, uneven)
-      !! Set primitive coefficients and a cutoff scale so primitive-level
-      !! screening of a general contraction kept whole is at least as strict as
-      !! it would be after splitting.
-      !!
-      !! Two screens act on primitives, not shells, and neither reads `amp`:
-      !! the pair prune in hgp_build_pairs, which judges a primitive pair by
-      !! `camp`, and the kernels' primitive-quartet cut, which judges it by the
-      !! pair's own coefficient product against `pcut`. Split, a primitive's
-      !! shell carries cbig, the largest coefficient any column gives it. Kept
-      !! whole, it carries its column's own coefficient, which can be far
-      !! smaller, so both screens drop more.
-      !!
-      !! Over the working basis `wb` (what the integrals are evaluated in), for
-      !! every group of more than one shell -- which after decontract_basis is
-      !! exactly a general contraction kept whole, the split ones sharing no
-      !! exponent any more:
-      !!
-      !! - `camp(k, mu)` is cbig_k, so the prune keeps exactly the primitive
-      !!   pairs the split would;
-      !! - `uneven` is the largest cbig_k/|c_k,mu| (group_unevenness). The
-      !!   kernels' cut tests a product of four coefficients, so the caller
-      !!   multiplies `pcut` by uneven**(-4): every primitive quartet the whole
-      !!   shells drop then has a cbig product at or below the split's own cut,
-      !!   which the split would have dropped too.
-      !!
-      !! Everything else gets camp = sh_c and uneven = 1, the old screen.
+      !! Set primitive coefficients and a cutoff scale so that primitive-level screening of a
+      !! general contraction kept whole is at least as strict as after splitting. Split, a
+      !! primitive's shell carries cbig, the largest coefficient any column gives it; kept
+      !! whole it carries its own column's coefficient, which can be far smaller, so both
+      !! primitive screens would drop more. Over the working basis, for each group of more than
+      !! one shell: `camp(k, mu)` is cbig_k, so the prune keeps the same primitive pairs as
+      !! the split; `uneven` is the largest cbig_k/|c_k,mu| (group_unevenness), and the caller
+      !! multiplies `pcut` by uneven**(-4) so every primitive quartet the whole shells drop
+      !! has a cbig product at or below the split's own cut. Everything else gets camp = sh_c
+      !! and uneven = 1.
       type(trc_basis_t), intent(in) :: wb
       real(dp), intent(out) :: camp(:, :)
       !! (wb%maxnp, wb%nshell)
@@ -652,28 +592,19 @@ contains
 
    real(dp) function whole_amplitude(b, mem, nmem, mu) result(a)
    !!
-   !! THE SCREEN OF A GENERAL CONTRACTION KEPT WHOLE.
+   !! THE SCREEN OF A GENERAL CONTRACTION KEPT WHOLE. Split, each primitive becomes a shell
+   !! scaled by the largest coefficient any column gives it, and its Schwarz bound is
+   !! multiplied by amp_p = sum over the columns it feeds of a_nu (`build_maps`). That is
+   !! what makes `thresh` bound the contracted error, and it screens far tighter than the
+   !! contracted shell's own bound (amp is 7 to 12 on cc-pVDZ oxygen s).
    !!
-   !! Split, every primitive p of the group becomes a shell of one scaled by
-   !! the largest coefficient any column gives it, and its Schwarz bound is
-   !! multiplied by amp_p, the sum over the columns nu it feeds of
-   !! a_nu = sum_q |c_q,nu| / max_mu |c_q,mu| (`build_maps`). That is what
-   !! makes `thresh` bound the error of the contracted matrix there, and it
-   !! screens far tighter than the contracted shells do by their own bound:
-   !! amp is 7 to 12 on cc-pVDZ oxygen's s, and water10/cc-pVDZ at 1e-11
-   !! lands 4.1e-10 Eh from the 1e-14 energy split against 1.0e-09 whole.
-   !!
-   !! So that the split policy changes the cost and not the accuracy, a
-   !! column kept whole carries the largest amplitude any of its primitives
-   !! would have had split, A_mu = max over p in mu of amp_p, and its pairs
-   !! are judged by Q_mu Q_nu A_mu A_nu. That is not a proof that it drops
-   !! no more than the split: the contracted bound and the primitive ones
-   !! bound different sums. It matches the two screens' strictness, and it
-   !! only ever tightens the screen. The two primitive-level screens are
-   !! matched by construction instead (`decontract_whole_screen`). Measured
-   !! (V100, RHF, 1e-11, converged) after hgp_build_pairs' sort was fixed:
-   !! the silica slice with Si's p kept whole is 1.2e-08 Eh from the 1e-14
-   !! energy with none of the three, 3.9e-09 with them, 4.4e-09 all split.
+   !! So the split policy changes cost and not accuracy, a column kept whole carries the
+   !! largest amplitude its primitives would have had split, A_mu = max_p amp_p, and its
+   !! pairs are judged by Q_mu Q_nu A_mu A_nu. This is not a proof (the contracted and
+   !! primitive bounds sum different things), but it matches the screens' strictness and
+   !! only ever tightens them. Measured (V100, RHF, 1e-11): the silica slice with Si's p
+   !! kept whole is 1.2e-08 Eh from the 1e-14 energy with none of the three screens, 3.9e-09
+   !! with them, 4.4e-09 all split.
    !!
       type(trc_basis_t), intent(in) :: b
       integer, intent(in) :: nmem, mu
@@ -953,40 +884,16 @@ contains
          end do
       end do
       !
-      ! THE SCREENING AMPLITUDE.
-      !
-      ! A primitive quartet's contribution to the matrix the CALLER sees is
-      ! not the primitive integral, it is that integral folded back:
-      !
-      !   dG_uv = c_pu c_qv (pq|rs) Dp_rs
-      !
-      ! and one contracted quartet (uv|ls) is the sum of every primitive
-      ! quartet its four shells can form. If each of those is dropped at
-      ! `thresh`, the contracted quartet is wrong by
-      !
-      !   a_u a_v a_l a_s thresh,   a_u = sum_p |c_pu|
-      !
-      ! -- the COLUMN SUMS of |C|, not its largest entry. max|C| is 1 here,
-      ! which is why the per-quartet bound looks safe and is not: on
-      ! cc-pVDZ water max a_u is 7.03, so 7.03^4 = 2400 dropped primitive
-      ! quartets' worth of error lands in one contracted quartet. Measured:
-      ! E_RHF 1.04e-05 off the pyscf reference, against 4.2e-10 for the
-      ! unsplit basis, and the whole of it in the kernel's exact Schwarz
-      ! test. Tightening that test by 1e-4 by hand recovered 7e-13.
-      !
-      ! So the bound a pair is judged by carries the amplitude of both its
-      ! shells, and `thresh` means in this basis what it means in the
-      ! caller's. Per shell rather than one global factor, because the
-      ! shells that need it are the general-contraction s and p -- every d
-      ! in cc-pVDZ is a single primitive with a_u = 1 and must not be
-      ! screened any harder than before.
-      !
-      ! SUMMED over the contracted shells a primitive feeds, not maxed.
-      ! The max bounds the error in any ONE element of G; a general
-      ! contraction points the same primitive at two or three contracted
-      ! functions, one dropped pair damages all of them, and an energy
-      ! adds those errors up. The max left water at 3.1e-09 -- the right
-      ! shape, an order short; the sum lands where the unsplit basis does.
+      ! THE SCREENING AMPLITUDE. A primitive quartet's contribution to the matrix the caller
+      ! sees is the primitive integral folded back, dG_uv = c_pu c_qv (pq|rs) Dp_rs. A
+      ! contracted quartet is the sum of every primitive quartet its shells form, so if each
+      ! is dropped at `thresh` the error is a_u a_v a_l a_s thresh, with a_u = sum_p |c_pu|
+      ! (column sums, not max|C|). On cc-pVDZ water a_u reaches 7.03, so the per-quartet bound
+      ! looks safe and is not: E_RHF was 1.04e-05 off the reference, against 4.2e-10 unsplit.
+      ! The bound each pair is judged by therefore carries the amplitude of both its shells,
+      ! per shell (only general-contraction s and p need it; cc-pVDZ d is one primitive with
+      ! a_u = 1). The amplitudes are summed over the contracted shells a primitive feeds, not
+      ! maxed: an energy adds up errors from every function a primitive touches.
       !
       allocate (m%amp(pb%nshell))
       m%amp = 0.0_dp

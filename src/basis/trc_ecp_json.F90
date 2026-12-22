@@ -1,28 +1,21 @@
 module trc_ecp_json
    !!
-   !! An effective core potential from a MolSSI Basis Set Exchange JSON file --
-   !! the same file trc_basis_json.F90 reads `electron_shells` from, its
-   !! `ecp_potentials`/`ecp_electrons` blocks instead.
+   !! An effective core potential from a MolSSI Basis Set Exchange JSON file,
+   !! read from the `ecp_potentials`/`ecp_electrons` blocks (the same file
+   !! trc_basis_json.F90 reads `electron_shells` from). The row layout is the
+   !! libcint/PySCF-style flat form of trc_ecp_types.F90, so the integral
+   !! driver's grouping applies unchanged.
    !!
-   !! Ported from metalquicha's mqc_json_ecp_reader (mqc_ecp's shape, not its
-   !! row layout: this module packs libcint/PySCF-style flat rows -- see
-   !! trc_ecp_types.F90 -- so the integral driver's grouping ports unchanged).
+   !! The local channel is the one with the highest l, not the first listed:
+   !! BSE lists Iodine's def2-SVP local (l=3) entry first, but nothing
+   !! guarantees that order for every element, so this always scans for the
+   !! maximum.
    !!
-   !! THE LOCAL CHANNEL IS THE ONE WITH THE HIGHEST l, not the one listed first
-   !! -- BSE lists Iodine's def2-SVP potential with its l=3 (local) entry FIRST
-   !! and the projected l=0,1,2 entries after, but nothing says every element's
-   !! file is written that way, so this always scans and picks the maximum.
-   !!
-   !! A CHANNEL WHOSE PRIMITIVES MIX r-POWERS IS SPLIT INTO ONE ROW PER POWER.
-   !! `ecp_rad_part` (trc_ecp_radial.F90) applies a row's `ecp_rpow` to every one
-   !! of the row's primitives; a channel built from primitives of r^0 and r^2
-   !! packed into a single row would apply r^0 (or whichever power the first
-   !! primitive happened to carry) to all of them. def2's own ECPs here are
-   !! uniform per channel (checked: every primitive of every def2-svp.json
-   !! channel carries r_exponents = 2), so this split is dead code on today's
-   !! test data and exists for tabulations that are not. An element with no
-   !! `ecp_potentials` is not an error: it comes back with no rows for that
-   !! atom, same as metalquicha's `has_ecp = .false.`.
+   !! A channel whose primitives mix r-powers is split into one row per power,
+   !! because `ecp_rad_part` applies a row's `ecp_rpow` to all its primitives.
+   !! def2's ECPs are uniform per channel today, so the split is inert on the
+   !! test data. An element with no `ecp_potentials` is not an error: it gets
+   !! no rows for that atom (metalquicha's `has_ecp = .false.`).
    !!
    use pic_types, only: dp
    use pic_strings, only: to_string

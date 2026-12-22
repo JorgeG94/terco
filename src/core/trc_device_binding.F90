@@ -21,18 +21,15 @@ contains
    function trc_bind_device(rank) result(dev)
       !!
       !! One device per rank: rank r takes device r modulo the number of
-      !! devices. `rank` must be the caller's rank WITHIN ITS NODE, not
-      !! necessarily its rank in the whole communicator: a communicator is not
-      !! guaranteed to be node-ordered (a DDI compute communicator or a
-      !! fragment's sub-communicator need not be), so a caller whose
-      !! communicator might span more than one node should split it by shared
-      !! memory first (pic-mpi's comm_t%split(), MPI_COMM_TYPE_SHARED
-      !! underneath) and pass the rank in THAT communicator. trc_capi's
-      !! trc_build_comm does exactly this for every fcomm-taking C entry.
-      !! Call it right after MPI is up and BEFORE any basis, pair list
-      !! or grid goes to the device -- those land on whichever device is current
-      !! at the time. Under a host build there is nothing to bind. Returns the
-      !! device chosen, -1 on a host build.
+      !! devices. `rank` must be the caller's rank WITHIN ITS NODE. A
+      !! communicator is not guaranteed to be node-ordered, so a caller whose
+      !! communicator may span nodes should first split it by shared memory
+      !! (pic-mpi's comm_t%split(), MPI_COMM_TYPE_SHARED) and pass the rank in
+      !! that communicator. trc_capi's trc_build_comm does this for every
+      !! fcomm-taking C entry.
+      !! Call it right after MPI is up and BEFORE any basis, pair list or grid
+      !! goes to the device, since those land on whichever device is current.
+      !! Returns the device chosen, or -1 on a host build (nothing to bind).
       !!
 #ifdef TRC_DEVICE
 #ifdef TERCO_HIP
@@ -61,16 +58,13 @@ contains
    function trc_bind_device_env() result(dev)
       !!
       !! trc_bind_device from the node-local rank the launcher exports, for use
-      !! BEFORE MPI_Init. A GPU-aware MPI records the current device when it
-      !! starts. Cray MPICH's GTL then warns "process is not using the same
-      !! device it did during gtl_init" and disables CUDA IPC between the
-      !! node's ranks when the process switches devices after MPI_Init, which
-      !! is what binding from a split communicator does. Returns -1 and binds
-      !! nothing when no launcher variable is set or on a host build. Once MPI
-      !! is up the caller still binds from the split communicator as before.
-      !! That call is a no-op when it picks the same device. If it picks a
-      !! different one (a variable inherited from an outer launcher, say),
-      !! it rebinds, so the result is never wrong, only slower to communicate.
+      !! BEFORE MPI_Init. A GPU-aware MPI records the current device at startup,
+      !! and Cray MPICH's GTL disables CUDA IPC between a node's ranks if the
+      !! process switches devices after MPI_Init. Returns -1 and binds nothing
+      !! when no launcher variable is set or on a host build. After MPI is up
+      !! the caller still binds from the split communicator. If that picks a
+      !! different device than this early bind did, it rebinds: the result is
+      !! never wrong, only slower to communicate.
       !!
       integer :: dev, lr
       dev = -1

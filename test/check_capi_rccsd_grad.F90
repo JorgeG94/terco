@@ -335,6 +335,10 @@ contains
       rc = trc_set_df(h, 1_c_int)
       call expect(error, "--df", trc_check_rccsd_gradient(h), TRC_ERR_UNSUPPORTED, h, "density-fitted")
       rc = trc_set_df(h, 0_c_int)
+      rc = trc_set_rccsd(h, int(triples, c_int), 5_c_int, 0_c_int)
+      call expect(error, "every occupied orbital frozen", trc_check_rccsd_gradient(h), TRC_ERR_UNSUPPORTED, h, &
+                  "frozen core")
+      rc = trc_set_rccsd(h, int(triples, c_int), 0_c_int, 0_c_int)
       rc = trc_set_symmetry(h, "c1"//c_null_char, 0.0_c_double)
       call check(error, trc_check_rccsd_gradient(h) == TRC_OK, "C1 with everything undone: "//message(h))
       if (allocated(error)) return

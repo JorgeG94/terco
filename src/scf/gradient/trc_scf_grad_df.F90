@@ -1,80 +1,34 @@
 !
-! The two-electron part of the density-fitted (`--df`) RHF/RKS nuclear
-! gradient: fitted J and fitted K, both through the same auxiliary basis and
-! the same metric Cholesky factor the DF-SCF (trc_scf_df.F90) converged with.
+! Two-electron part of the density-fitted (`--df`) RHF/RKS nuclear gradient: fitted J and K
+! through the same auxiliary basis and metric Cholesky factor the DF-SCF converged with.
 !
-! THE ENERGY. With M = (P|Q) = L L^T, t_P = sum_mn D_mn (mn|P) and, for the
-! occupied orbitals C (D = occ_s C C^T, occ_s = 2), h^{ij}_P = sum_mn C_mi
-! (mn|P) C_nj, the fitted two-electron energy terco converges is
+! Notation: M = (P|Q) = L L^T, t_P = sum_mn D_mn (mn|P), h^{ij}_P = sum_mn C_mi (mn|P) C_nj,
+! occ_s = 2. The energy converged is E_2 = (j/2) t^T M^-1 t - (k/4) occ_s^2 sum_ij h M^-1 h,
+! with j = 1 and k the exact-exchange fraction (func%exx for hybrids).
 !
-!     E_2 = (j/2) t^T M^-1 t  -  (k/4) occ_s^2 sum_ij h^{ij} M^-1 h^{ij}
-!
-! (j = 1, k the exact-exchange fraction: 1 for HF, func%exx for a hybrid,
-! the same G = j J - (k/2) K split trc_scf_df's build uses).
-!
-! THE GRADIENT. Stationary in C (the SCF converged), so only the integrals
-! move. With c = M^-1 t and X^{ij} = M^-1 h^{ij} -- one triangular solve
-! each against the RETAINED L (df_jk_t%chol), since df_jk_t already
-! holds B = T L^-T, whose contractions are L^-1 t and L^-1 h:
-!
-!     dE_2/dR = sum_(mn P) Y^P_mn d(mn|P)/dR + sum_(P Q) Z_PQ d(P|Q)/dR
-!
+! Gradient (C stationary, so only integrals move). With c = M^-1 t and X^{ij} = M^-1 h^{ij}:
+!     dE_2/dR = sum_(mn P) Y^P_mn d(mn|P)/dR + sum_(PQ) Z_PQ d(P|Q)/dR
 !     Y^P_mn = j c_P D_mn - (k/2) occ_s^2 [C X^P C^T]_mn
 !     Z_PQ   = -(j/2) c_P c_Q + (k/4) occ_s^2 sum_ij X^{ij}_P X^{ij}_Q
+! The coefficients go in exactly as written: scripts/gen_df_grad.py sets the derivatives with
+! respect to each centre. The K sign was checked against finite differences.
 !
-! Both coefficient tensors multiply derivatives taken with respect to the
-! nuclear centres (scripts/gen_df_grad.py computes d/dA and d/dB and sets dC
-! from translational invariance), so no sign convention of any integral
-! library enters: Y and Z go in exactly as written. Verified numerically
-! against finite differences before this was written (the K 2c term's sign
-! in particular, which a library's nabla-on-the-electron convention flips).
+! Work order: (1) c from one GEMV and a triangular solve; (2) K only (skipped for pure
+! functionals): H = C^T B C kept for j <= i, then X = H L^-1; (3) Z from outer products and
+! X^T X, then the two-centre derivative kernels; (4) three-centre kernels on a pair plan built
+! once, with Y formed from c and D (J) plus Y_K one auxiliary block at a time (K).
 !
-! THE ORDER OF WORK
-!   1. c: one GEMV on packed B (t' = B^T w D, the energy's own J step) and
-!      one triangular solve, L^T c = t'.
-!   2. K only (k /= 0; a pure functional skips the K work outright, not
-!      by scaling by zero): H(ij, P) = C^T B_P C one auxiliary block at a
-!      time (unpack, then one GEMM and one strided batch), kept only for
-!      j <= i (X^{ij} = X^{ji}; the off-diagonal rows scaled by sqrt 2),
-!      then X = H L^-1, one triangular solve over every kept row at once.
-!   3. Z: an outer product plus, for K, X^T X over the kept rows, its lower
-!      triangle only, one column panel per GEMM. Then the two-centre
-!      derivative kernels (trc_df_grad_kernels' df_grad_2c_driver).
-!   4. The three-centre derivative kernels, on the pair plan built once
-!      (df_grad_3c_plan) and Y = j c_P D_mn + Y_K, whose J part the kernels
-!      form themselves from c and D (df_grad_3c_driver). J only: one pass
-!      over the whole auxiliary basis, no Y tensor. With K: Y_K one
-!      auxiliary block at a time from the kept rows of X (unpacked to the
-!      full X^P with one chunk; as M with Y_K = M + M^T with several), one
-!      strided batch and one GEMM, and the kernels on that block's own
-!      auxiliary subset.
+! Memory: X is nocc^2 naux doubles. If it does not fit beside everything else
+! (choose_grad_blocks), steps 2-4 run per chunk of occupied orbitals, which is exact because K
+! is a sum over i. A system too large for one orbital per chunk stops with the sizes.
 !
-! MEMORY. X is nocc^2 naux doubles. When the device cannot hold it next to
-! everything else (choose_grad_blocks), steps 2-4 run once per CHUNK of
-! occupied orbitals i -- K is a sum over i, so each chunk's rows of X give
-! its own share of Z and of Y exactly -- and the three-centre kernels run
-! once per chunk. A system too large for even one orbital per chunk stops
-! with the sizes, not at a failed allocation.
+! Spherical bases: the derivative kernels and B run over Cartesian functions, so only the
+! coefficient tensors change space. Occupied orbitals are folded to Cartesian once
+! (sph_mo_to_cart), and the auxiliary index is fitted in naux = aux%nao_sph functions and
+! expanded to Cartesian for the kernels (sph_cols_sph_to_cart and its block form).
 !
-! SPHERICAL BASES. The generated derivative kernels, and df_jk_t's B, run
-! over Cartesian orbital functions; a spherical function is a fixed linear
-! combination of them, so only the coefficient tensors change space and the
-! kernels stay Cartesian:
-!   * orbital basis: the occupied orbitals are folded once, C_cart = T C_sph
-!     (trc_sph's sph_mo_to_cart); `density` arrives Cartesian already
-!     (trc_scf_gradient folds D with sph_sph_to_cart).
-!   * auxiliary basis (aux%spherical): the fit's index runs over naux =
-!     aux%nao_sph functions, the kernels over aux%nao >= naux Cartesian ones.
-!     Steps 1-3 run over the fitted index unchanged; c and Z are expanded to
-!     the Cartesian index once (sph_cols_sph_to_cart, twice around a
-!     transpose for Z), and X is expanded one derivative block at a time
-!     (sph_cols_sph_to_cart_block) as it is turned into Y. The blocks of the
-!     K step are cut in fitted functions (they index B's columns), those of
-!     the derivative step in Cartesian ones (they index the kernels').
-!
-! DEVICE RESIDENCY. Every argument array (cmo, dens, grad) and both bases
-! and the pair list must already be device-resident, as must `dfjk`'s own
-! B and L (they are, from its setup). Everything else is this routine's own.
+! Device residency: cmo, dens, grad, both bases, the pair list and dfjk's own B and L must
+! already be on the device. Everything else is local to this routine.
 #include "inc/trc_dc_index.inc"
 
 module trc_scf_grad_df
@@ -487,45 +441,26 @@ contains
    end subroutine scf_grad_df_two_electron
 
    subroutine scf_grad_df_bilinear(b, aux, pl, dfjk, lp, cocc, xmat, job)
-      !! job%grad += d/dR Tr(X G_fit[D]) through the integrals only, D =
-      !! 2 C C^T the closed-shell reference density of the occupied orbitals
-      !! `cocc` and X ANY symmetric matrix, G_fit = J_fit - K_fit/2 the --df
-      !! SCF's own fitted operator (`dfjk`'s retained B and Cholesky factor,
-      !! over `aux`). X = D/2 is the --df SCF's own two-electron gradient
-      !! (scf_grad_df_two_electron, J and K at scale one); the RI-MP2
-      !! gradient over a --df reference passes X = D/2 + P, P its relaxed
-      !! correlation density, for the reference term and the reference's
-      !! cross term with P together (trc_rimp2_grad.F90).
+      !! job%grad += d/dR Tr(X G_fit[D]) through the integrals only, for D = 2 C C^T of the
+      !! occupied orbitals `cocc` and ANY symmetric X. G_fit = J_fit - K_fit/2 is the --df SCF's
+      !! own fitted operator (dfjk's retained B and Cholesky factor). X = D/2 gives the --df
+      !! SCF's two-electron gradient (J and K at scale one). The RI-MP2 gradient over a --df
+      !! reference passes X = D/2 + P (P the relaxed correlation density), via trc_rimp2_grad.
       !!
-      !! With t^Y_P = sum Y_mn (mn|P), c^Y = M^-1 t^Y, h^P = (. l|P) C and
-      !! c^P = sum_Q M^-1_PQ h^Q (n x nocc each):
-      !!
-      !!   Tr(X J[D]) = t^X M^-1 t^D       Tr(X K[D]) = 2 sum_PQ M^-1_PQ <h^P, X h^Q>
-      !!
-      !! so, differentiating the integrals and nothing else,
-      !!
-      !!   Y^P_mn = c^D_P X_mn + c^X_P D_mn - 2 [X c^P C^T]_mn (one-sided)
+      !! With t^Y_P = sum Y_mn (mn|P), c^Y = M^-1 t^Y and c^P = M^-1 h^P (h^P = (.|P) C), the
+      !! traces are Tr(X J[D]) = t^X M^-1 t^D and Tr(X K[D]) = 2 sum_PQ M^-1_PQ <h^P, X h^Q>.
+      !! Differentiating the integrals only:
+      !!   Y^P_mn = c^D_P X_mn + c^X_P D_mn - 2 [X c^P C^T]_mn
       !!   Z_PQ   = -(c^X_P c^D_Q + c^D_P c^X_Q)/2 + <c^P, X c^Q>
+      !! contracted with d(mn|P)/dR and d(P|Q)/dR by the generated kernels. In Cholesky form,
+      !! with B = T L^-T and b = B C, the solves are triangular with L.
       !!
-      !! contracted with d(mn|P)/dR and d(P|Q)/dR by the generated kernels
-      !! (their J part carries c^D X; M^P = c^X_P D/2 - X c^P C^T is the
-      !! one-sided rest, Y = M + M^T). In the fitted (Cholesky) form, with
-      !! B = T L^-T and b = B C: c^D = L^-T (B^T d), X c = (X b) L^-1 over the
-      !! auxiliary index, and <c^P, X c^Q> = L^-T (b^T X c).
-      !!
-      !! Like scf_grad_df_two_electron this takes a SPHERICAL orbital or
-      !! auxiliary basis, but `cocc` and `xmat` are in the Cartesian AO space the
-      !! fit and the kernels share (C_cart = T C_sph for a spherical orbital
-      !! basis; T X T^T), and the auxiliary index of c^D, c^X, X c^P and Z is
-      !! expanded onto the Cartesian auxiliary functions (trc_sph), X c^P one
-      !! derivative block at a time. J at scale one, K at `job%k_scale` (one
-      !! by default): with a_x = k_scale every K term of Y and Z above is
-      !! a_x times its Hartree-Fock value, which scaling X c by a_x does once
-      !! for both.
-      !! `cocc` and `xmat` are host arrays; `b`, `aux` and `pl` device-
-      !! resident. Memory: two (n nocc naux) tensors, taken from `job%buffer`
-      !! when that is allocated, device-mapped and large enough (its own
-      !! comment), else allocated here.
+      !! Like scf_grad_df_two_electron this accepts a SPHERICAL orbital or auxiliary basis:
+      !! `cocc` and `xmat` are Cartesian (C_cart = T C_sph; X -> T X T^T), and the auxiliary
+      !! index is expanded to Cartesian functions, X c^P one derivative block at a time. K is
+      !! scaled by `job%k_scale` (one by default). `cocc` and `xmat` are host arrays; `b`, `aux`
+      !! and `pl` are device-resident. Two (n nocc naux) work tensors come from `job%buffer` when
+      !! it is allocated, device-mapped and large enough, else they are allocated here.
       type(trc_basis_t),    intent(in)    :: b
       type(trc_basis_t),    intent(in)    :: aux
       type(trc_pairlist_t), intent(in)    :: pl
@@ -887,37 +822,21 @@ contains
    end subroutine unpack_v_block
 
    subroutine choose_grad_blocks(n, naux, naux_c, nocc, sph_aux, ablk, ablk_c, nci)
-      !! The gradient's two block sizes, from the device's free memory AFTER
-      !! everything resident is allocated (B, L, Z, C_occ, the caller's own
-      !! arrays), half a gigabyte kept back for the libraries:
+      !! Block sizes, from the device's free memory after all resident arrays are allocated
+      !! (half a gigabyte kept back for the libraries):
+      !!   ablk   auxiliary functions per block, up to naux/4 (a dense n x n slab, an
+      !!          (nocc x n) half-transform and an (nocc x nocc) block of H or V);
+      !!   ablk_c the same for the derivative step, in Cartesian functions (up to naux_c/4);
+      !!   nci    occupied orbitals per chunk of X.
+      !! When packed X fits beside a block of at least MIN_BLOCK functions (the usual case), X
+      !! is reserved first and the blocks get the rest. A full pass of the three-centre kernels
+      !! per block matters: w40/cc-pVDZ on a V100 took 0.45 s of kernels with the old even
+      !! split (25 blocks), 0.35 s with this rule (~15 blocks), 0.18 s in one pass. Otherwise
+      !! blocks take half of the free memory and X is chunked in the rest.
       !!
-      !!   ablk  auxiliary functions per block, up to naux/4: each costs a
-      !!         dense n x n slab, an (nocc x n) half-transform and an
-      !!         (nocc x nocc) block of H or V;
-      !!   ablk_c the same for the derivative step's blocks, which are cut in
-      !!         the kernels' Cartesian functions: up to naux_c/4, so a
-      !!         spherical auxiliary set takes as many passes of the
-      !!         three-centre kernels as the Cartesian one (naux_c = naux
-      !!         when it is Cartesian, and ablk_c = ablk);
-      !!   nci   occupied orbitals per chunk of X (the packed rows j <= i of
-      !!         the chunk's i, at most nci nocc naux doubles).
-      !!
-      !! When all of packed X (nocc(nocc+1)/2 naux doubles) fits next to a
-      !! block of at least MIN_BLOCK functions -- the usual case -- X is
-      !! reserved first and the blocks get everything else: every block is
-      !! a full pass of the three-centre kernels over all the pairs, and a
-      !! small one starves the GPU (w40/cc-pVDZ on a V100: the old even
-      !! split of the free memory gave 25 blocks and 0.45 s of kernels, this
-      !! rule ~15 blocks and 0.35 s, one pass over everything 0.18 s).
-      !! Otherwise, the old split: blocks within half of what is free, X
-      !! chunked in the rest.
-      !!
-      !! `nocc` = 0 (no exchange: no X at all) budgets the slab alone. A
-      !! system for which not even one auxiliary function and one occupied
-      !! orbital fit stops here, with the sizes, rather than at an
-      !! allocation. TERCO_DFG_OCC_CHUNK=<k> caps nci at k (TESTING: forces
-      !! the chunked path on a small molecule). The host build has no
-      !! device to budget: naux/4 and every orbital, unless capped.
+      !! nocc = 0 (no exchange) budgets the slab alone. If not even one function and one orbital
+      !! fit, the routine stops with the sizes. TERCO_DFG_OCC_CHUNK=<k> caps nci (testing only,
+      !! forces the chunked path). The host build has no device to budget.
       integer, intent(in) :: n, naux, naux_c, nocc
       logical, intent(in) :: sph_aux
       !! A spherical auxiliary basis: each derivative block also holds its

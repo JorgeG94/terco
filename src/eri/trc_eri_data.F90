@@ -1,21 +1,11 @@
 module trc_eri_data
    !!
-   !! The data the four-centre launchers share.
+   !! Containers shared by the four-centre launchers: the shell pairs, the bin-interleaved
+   !! pair copy, and one launch over the bins. They group the launchers' arguments.
    !!
-   !! Three containers, no procedures: the shells and their primitive pairs
-   !! (hgp_build_pairs fills the pairs), the bin-interleaved copy of those pairs
-   !! (bins_build_pair_quartets), and one launch over the bins (what to build and
-   !! what came back). They exist so the launchers -- binkernel_fock_bins,
-   !! grad_bins, the Schwarz bounds -- take a handful of objects instead of forty
-   !! arrays.
-   !!
-   !! NONE OF THESE IS EVER MAPPED WHOLE. Their arrays go to the device one by
-   !! one (`enter data copyin(pairs%p, ...)` in trc_eri), and a launcher hands
-   !! them to its kernels as explicit-shape actual arguments, so a `do concurrent`
-   !! body never reads a derived-type component. Growing a type that IS mapped
-   !! whole has crashed nvfortran before (see trc_bins' bins_build_pair_quartets);
-   !! that is why these are separate types rather than more fields of
-   !! `pair_bins_t`.
+   !! None of these types is ever mapped whole. Each array goes to the device on its own,
+   !! and kernels receive explicit-shape arguments, never a derived-type component.
+   !! Mapping a whole type has crashed nvfortran before (see trc_bins).
    !!
    use pic_types, only: dp, int64
    implicit none

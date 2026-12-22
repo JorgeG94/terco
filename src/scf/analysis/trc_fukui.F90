@@ -1,26 +1,19 @@
 module trc_fukui
    !!
-   !! Hirshfeld-condensed Fukui indices, by finite difference in the electron
-   !! count. Ported from metalquicha's mqc_czt_fukui, mqc_ -> trc_ renamed: the
-   !! arithmetic below is finish_indices/check_sum_rule verbatim. mqc's own
-   !! three-SCF orchestration (fukui_indices) has no counterpart here -- that
-   !! belongs with the context box that runs the SCFs, trc_capi.F90's
-   !! trc_fukui_hirshfeld, which calls trc_hirshfeld_populations at each of the
-   !! three states and then this module to turn the three charge sets into
-   !! indices.
+   !! Hirshfeld-condensed Fukui indices, by finite difference in the electron count. Ported
+   !! from metalquicha's mqc_czt_fukui (renamed trc_); the arithmetic is unchanged. The SCF
+   !! orchestration (three SCFs) lives in trc_capi.F90's trc_fukui_hirshfeld, which calls
+   !! `trc_hirshfeld_populations` at each state and then this module.
    !!
-   !! The Fukui function is the derivative of the density with respect to
-   !! the number of electrons at fixed nuclei. Condensed onto atoms:
+   !! The Fukui function is the derivative of the density with respect to the electron count at
+   !! fixed nuclei, condensed onto atoms:
    !!
    !!     f_A+ = q_A(N) - q_A(N+1)      f_A- = q_A(N-1) - q_A(N)
    !!
-   !! `f_A+` is where the molecule accepts charge (a nucleophile attacks
-   !! there), `f_A-` where it gives charge up (an electrophile attacks
-   !! there), and `f0 = (f+ + f-)/2` is the radical average. All three come
-   !! from Hirshfeld charges of the SAME partition (`trc_hirshfeld_populations`,
-   !! fixed by geometry and element alone) at three electron counts, so an
-   !! index is the stockholder share of a density DIFFERENCE rather than a
-   !! difference of two independent partitions.
+   !! f_A+ is where the molecule accepts charge (nucleophilic attack), f_A- where it gives charge
+   !! up (electrophilic attack), and f0 = (f+ + f-)/2 the radical average. All three use the SAME
+   !! Hirshfeld partition (fixed by geometry and elements) at three electron counts, so an index
+   !! is the stockholder share of a density difference, not a difference of two partitions.
    use pic_types, only: dp
    use trc_error, only: error_t, ERROR_VALIDATION
    use pic_strings, only: to_string

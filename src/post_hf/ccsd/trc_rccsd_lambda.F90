@@ -1,45 +1,37 @@
 !
-! The closed-shell, density-fitted CCSD Lambda solver: from a converged RI-CCSD run (trc_rccsd_driver's state) to
-! (l1, l2), in pyscf's convention (trc_rccsd_lambda_update, CONVENTION). The densities, the orbital relaxation,
-! the gradient and (T) are not here.
+! The closed-shell, density-fitted CCSD Lambda solver: from a converged RI-CCSD run
+! (trc_rccsd_driver's state) to (l1, l2), in pyscf's convention (trc_rccsd_lambda_update).
+! Densities, orbital relaxation, gradient and (T) are elsewhere.
 !
-! ALGORITHM, as pyscf/cc/ccsd_lambda.py `kernel`:
-!     build the intermediates once                    trc_rccsd_lambda_inter
-!     l <- (t1, t2)
-!     l' = update(l)                                  trc_rccsd_lambda_update
-!     l <- DIIS(history of l', l' - l)                trc_rccsd_diis, packed: l2 is pair-symmetric
-! until BOTH
+! Algorithm, as pyscf/cc/ccsd_lambda.py `kernel`: build the intermediates once
+! (trc_rccsd_lambda_inter); then iterate l' = update(l) (trc_rccsd_lambda_update) with DIIS
+! extrapolation (trc_rccsd_diis; l2 is pair-symmetric and packed). Stop when BOTH
 !     max |l' - l| < conv_amplitude    (default 1e-6, over l1 and l2)
 !     ||l' - l||_2 < conv_norm         (default 1e-5, over l1 and the FULL l2)
-! of the step before the extrapolation. PySCF tests the norm alone, over l1 and the packed half of l2, with
-! tolerance 1e-5; the norm here counts every off-diagonal pair twice, so it is the stricter of the two. A step
-! that is not finite stops the run as not converged.
+! hold for the step before extrapolation. PySCF tests only the norm, over the packed half
+! of l2; the norm here counts off-diagonal pairs twice, so it is the stricter. A non-finite
+! step stops the run as not converged.
 !
-! With a SOURCE (the optional `source` argument: what the (T) correction adds to the equations, l1_source and l2_source of
-! trc_rccsd_triples_response) every update l' is followed by l' <- l' + source, before the DIIS: the fixed point is then
-! the solution of the equations with the source, which the (T) gradient needs. The source has the shapes of l, its l2
-! pair-symmetric. Without it nothing changes, bit for bit.
+! With a SOURCE (optional; what the (T) correction adds to the equations), every update is
+! followed by l' <- l' + source before DIIS. The fixed point is then the solution with the
+! source, which the (T) gradient needs. Without it nothing changes, bit for bit.
 !
-! MEMORY. Everything is on the device except, when it does not fit, the DIIS history: after the update's arrays
-! exist, a history above DIIS_FREE_FRACTION of the free device memory goes to the host (trc_rccsd_diis, HOST
-! HISTORY). Whatever then does not fit is refused with the sizes, before the iterations. The CCSD's integrals and
-! amplitudes stay resident (the solver reads them). Besides those, a solve of (no, nv, naux) = (25, 130, 630)
-! held 5.0 GB (sampled, before the two o^2 v^2 arrays the update no longer holds, 0.17 GB there), 2.6 GB of it
-! the half ladder's work arrays at their default budget (`options%ladder%budget_bytes`). From the array sizes,
-! integrals and amplitudes included: about 10 GB at (20, 265, 705) and 35 GB at (30, 400, 1100), of which the
-! DIIS history is 9 GB; neither was run. The update frees the one-particle scratch's lq once the intermediates
-! are built and lends the ladder w3 for its taut (trc_rccsd_lambda_update, SIZES): 2 o^2 v^2 less than the
-! 19 of them the solve would otherwise hold. A forced assembled or direct ladder's v^2 naux factor (about
-! 1.4 GB at (v 400, naux 1100)) is allocated by the update's `init`, before the history is sized.
+! MEMORY. Everything is on the device, except that a DIIS history above
+! DIIS_FREE_FRACTION of the free device memory goes to the host (trc_rccsd_diis, HOST
+! HISTORY). What still does not fit is refused with the sizes before iterating. Integrals and
+! amplitudes stay resident. A solve at (no, nv, naux) = (25, 130, 630) held 5.0 GB, of which
+! 2.6 GB were the half-ladder work arrays at their default budget. The update frees the
+! one-particle scratch once the intermediates exist. Estimates: about 10 GB at (20, 265, 705),
+! 35 GB at (30, 400, 1100); neither was run.
 !
-! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (25, 130, 630), nvfortran 26.9: 0.140 s an iteration
-! against 0.183 s for a CCSD iteration of the same run, 11 iterations; the intermediates 0.097 s. With the DIIS
-! history forced onto the host an iteration took 0.216 s.
+! MEASURED on one V100, adenine cc-pVDZ / cc-pVDZ-RIFIT (25, 130, 630), nvfortran 26.9:
+! 0.140 s an iteration against 0.183 s for a CCSD iteration of the same run. With the DIIS
+! history forced onto the host, 0.216 s.
 !
-! REFUSALS (a message in `result%message`, nothing left allocated): a CCSD that was refused or did not converge, or
-! released; one run over several ranks (this solver is one rank and does not cut its ladder); amplitudes whose t2
-! is not pair-symmetric; options out of range; too little memory. An ECP, an open shell and an empty virtual
-! space are refused by the CCSD itself. No MPI call.
+! REFUSALS (a message in `result%message`, nothing left allocated): a CCSD that was refused
+! or did not converge; several ranks (this solver is one rank); amplitudes that are not
+! pair-symmetric; options out of range; too little memory. An ECP, an open shell or an
+! empty virtual space are refused by the CCSD itself. No MPI call.
 module trc_rccsd_lambda
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type

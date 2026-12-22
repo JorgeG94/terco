@@ -1,70 +1,49 @@
 module trc_rccsd_triples
    !!
-   !! The perturbative triples correction (T) of closed-shell RI-CCSD(T): the HOST reference implementation.
+   !! Perturbative triples (T) of closed-shell RI-CCSD(T), host reference implementation. Ported
+   !! verbatim from metalquicha's `triples_correction` (formula as in JCP 94, 442 (1991), and in
+   !! PySCF's cc/ccsd_t_slow.py). It is the oracle the device versions are checked against, so
+   !! keep its loop structure; do not restructure it for the GPU here.
    !!
-   !! JCP 94, 442 (1991) (Rendell, Lee, Komornicki), as PySCF's cc/ccsd_t_slow.py writes it, ported verbatim from the
-   !! metalquicha `triples_correction` and its helpers. It is the oracle the device version is checked against, so it
-   !! keeps the source's loop structure on purpose: do not restructure it for the GPU here.
+   !! For each virtual triple a >= b >= c (weight 1/6 if all three coincide, 1/2 if two do, folded
+   !! into the denominator) and each of the six permutations p of (a,b,c), it forms
+   !!   W_p(i,j,k) = sum_f (i a_p|f b_p) t2(k,j,c_p,f) - sum_m (i a_p|j m) t2(m,k,b_p,c_p)
+   !!   V_p(i,j,k) = (i a_p|j b_p) t1(k,c_p)
+   !!   Z_p = [4 X(i,j,k) + X(k,i,j) + X(j,k,i) - 2 X(k,j,i) - 2 X(i,k,j) - 2 X(j,i,k)] / D3,
+   !!         with X = W_p + V_p / 2 and D3 = e_i + e_j + e_k - e_a - e_b - e_c,
+   !!   E(T) = 2 sum_{abc} sum_p sum_ijk Z_p(i,j,k) [sum_q W_WMAP(p,q)(perm_q(i,j,k))].
+   !! The loops restrict a >= b >= c over all (i,j,k), which sums every distinct virtual triple once.
+   !! (The paper's Eq. (1) restriction is wrong.)
    !!
-   !! WHAT IT COMPUTES. With the converged (or any fixed) amplitudes t1(i,a), t2(i,j,a,b), the integral blocks of
-   !! `trc_rccsd_ints` and canonical orbital energies, for each virtual triple a >= b >= c (weight 1/6 when all three
-   !! coincide, 1/2 when two do, 1 otherwise, folded into the denominator) and each of the six permutations p of (a,b,c):
+   !! Deviations: the two `!$omp parallel do` repacks (t2 into tt, ooov into oop) run serially, so
+   !! the first-touch NUMA placement the source relied on is lost. The values are identical.
    !!
-   !!     W_p(i,j,k) = sum_f (i a_p|f b_p) t2(k,j,c_p,f)  -  sum_m (i a_p|j m) t2(m,k,b_p,c_p)    ((a_p,b_p,c_p) = perm_p(a,b,c))
-   !!     V_p(i,j,k) = (i a_p|j b_p) t1(k,c_p)                 (the disconnected term; the t2 f_ov term vanishes: canonical)
-   !!     Z_p = [4 X(i,j,k) + X(k,i,j) + X(j,k,i) - 2 X(k,j,i) - 2 X(i,k,j) - 2 X(j,i,k)] / D3,   X = W_p + V_p / 2,
-   !!     D3 = e_i + e_j + e_k - e_a - e_b - e_c                                                          (`triples_r3`)
-   !!     E(T) = 2 sum_{abc} sum_p sum_ijk Z_p(i,j,k) [ sum_q W_WMAP(p,q)(perm_q(i,j,k)) ]
+   !! Index identities let the blocks be read directly, so no transposed ovvv copy is made:
+   !!   vvov(a,b,i,f) = ovvv(i,a,f,b),   vooo(a,i,j,m) = ooov(j,m,i,a),   vvoo(a,b,i,j) = ovov(i,a,j,b).
    !!
-   !! the two-electron integrals being the fitted ones of `ints`. PySCF's `ccsd_t_slow.kernel` is the same sum with
-   !! the loops written out. The paper's Eq. (1) restriction is wrong; the loops here restrict a >= b >= c over all
-   !! (i,j,k), which is the form that sums every distinct virtual triple once.
+   !! Cost: the particle half of W is about 2 no^3 nv^4 flops, the hole half O(no^4 nv^3). No t3 is
+   !! held. Memory: ovvv (no nv^3), the repacked t2 (nv, no^2 nv) and the repacked ooov (no^3, nv),
+   !! all shared. Per thread, for c batch cb, about 6 no^3 cb doubles for W plus Z, X and gemm operands.
    !!
-   !! DEVIATIONS FROM THE SOURCE. The two `!$omp parallel do` repacks (the t2 repack into tt and the ooov repack into
-   !! oop) run serially here, so the first-touch placement of those arrays across sockets, which the source relied on, is
-   !! lost; the values are identical.
+   !! Host only. `rccsd_triples_finish` picks this reference when there is no device, and otherwise
+   !! the device routine chosen by `opts%device_routine` (occupied-driven by default). This reads
+   !! `ints` and `amps` in host memory and never touches device data, so the host copies must be
+   !! current (after `trc_rccsd_solve`'s `amps%pull` and `ints%build`). Nothing here is a
+   !! `do concurrent`, so it runs unchanged on the host.
    !!
-   !! THREE INDEX IDENTITIES let the blocks be read straight out of the ones held, so no transposed copy of ovvv
-   !! (the largest block; built for the call from the factors by `ints%fill_ovvv`, since `ints` no longer holds it) is made:
+   !! Ranks: with `opts%has_comm` and several ranks, `rccsd_triples_finish` runs the occupied-driven
+   !! device routine with `device%parts` = the rank count. Each triple's energy sits at its canonical
+   !! position, zero on other ranks, and the vectors are MPI_SUM-reduced, which is exact because each
+   !! entry has one nonzero term. E(T) is then summed in canonical order on every rank. Refusals are
+   !! agreed across ranks before any collective, so no rank waits in a call another has left.
    !!
-   !!     vvov(a,b,i,f) = ovvv(i,a,f,b)     vooo(a,i,j,m) = ooov(j,m,i,a)     vvoo(a,b,i,j) = ovov(i,a,j,b)
+   !! With the virtual-tiled routine (`device_routine` = _VTILE) the tiles of virtuals are dealt to the ranks instead: the
+   !! ranks agree on the tile width and group (the minimum over the ranks) and the (triple, tile) energies are summed
+   !! (`finish_ranks_vtile`; trc_rccsd_triples_vtile, RANKS).
    !!
-   !! COST AND MEMORY. The particle half of W is O(no^3 nv^4) flops (about 2 no^3 nv^4 in all), the hole half O(no^4 nv^3).
-   !! No t3 is ever held. Shared arrays: ovvv (no nv^3), tt (nv, no^2 nv) the repacked t2 and oop (no^3, nv) the repacked ooov. Per
-   !! thread, with cb the c batch (capped at nv for the allocation): W 6 no^3 cb, Z 6 no^3, X and D3 2 no^3, the gemm
-   !! operands 2 no^3 cb + no nv + nv cb no, all doubles. For no = 25, nv = 130 and cb = 32 that is 85 MB + 16 MB shared
-   !! and about 34 MB per thread.
-   !!
-   !! HOST ONLY (this routine). `rccsd_triples_finish` runs a device version in a device build (`opts%use_device` defaults
-   !! to true there, false in a host build) and this reference otherwise: `opts%device_routine` picks the one driven by
-   !! occupied triples (trc_rccsd_triples_ijk, the default) or the one driven by virtual triples (trc_rccsd_triples_dev).
-   !! The reference reads `ints%b_ov`, `ints%b_vv`, `ints%ooov`, `ints%ovov`, `ints%eps_o`,
-   !! `ints%eps_v` and `amps%t1`, `amps%t2` as they are in host memory, and never touches device data: the host copies must
-   !! be current. They are after `trc_rccsd_solve` (`amps%pull`), and after `ints%build`; a caller that rewrote one of them
-   !! on the device must `update self` first. Nothing here is a `do concurrent`, so under the GPU build it runs on the host
-   !! unchanged. The device version needs the opposite: the device copies current.
-   !!
-   !! RANKS. `rccsd_triples_finish` with `opts%has_comm` and more than one rank in `opts%comm` (one rank per device) is
-   !! collective. With the virtual-tiled routine (`device_routine` = _VTILE) the tiles of virtuals are dealt to the ranks
-   !! instead, the ranks agree on the tile width and group (the minimum over the ranks) and the (triple, tile) energies are
-   !! summed (`finish_ranks_vtile`; trc_rccsd_triples_vtile, RANKS); the rest of this paragraph is the ijk routine's.
-   !! Every rank holds the same integrals and amplitudes (trc_rccsd_driver shares the amplitudes), runs the
-   !! occupied-driven device routine with `device%parts` = the number of ranks and `device%part` = its rank (the caller sets
-   !! neither), and keeps the energy of every triple at its canonical position, zero for the triples of other ranks.
-   !! The vectors are summed over the ranks (MPI_SUM; each entry has one non-zero term, so the sum is exact whatever the
-   !! order) and E(T) is the sum of the reduced vector in canonical order, on every rank: the same bits everywhere, and
-   !! the one-rank value to the rounding of the per-triple sums. Failure is agreed, never inferred: every refusal of
-   !! `rccsd_triples_finish` (a refused, non-finite or unconverged state, a caller-set work share, a routine without a
-   !! work share: the virtual-triple routine and the host reference) is folded into the FIRST agreement, which every rank
-   !! reaches (rccsd_mpi_agree_text: MIN of the refusing rank index, then that rank's message to all). If any rank
-   !! refuses, all do, with the message of the lowest-numbered refusing rank. The run itself ends in a second agreement
-   !! (a rank whose routine failed) before the vector reduction, so no rank returns early while another waits in a
-   !! collective call. With `verbose`, rank 0 logs one line per rank: its triples and its seconds.
-   !!
-   !! THREADS. The loop over the pairs (a,b) is an OpenMP loop, each thread with its own W and scratch. The energy of
-   !! each pair is stored in `e_pair` and summed in pair order afterwards, so the result does not depend on the thread
-   !! count or the schedule. The BLAS is the host BLAS through pic_gemm (the host path of trc_linalg_t, which has no
-   !! entry for host operands in the GPU build), called from the threads.
+   !! Threads: the (a,b) pair loop is an OpenMP loop with per-thread W and scratch. Each pair's energy
+   !! goes to `e_pair` and is summed in pair order, so the result is independent of thread count and
+   !! schedule. BLAS is the host `pic_gemm`, called from the threads.
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
@@ -1649,26 +1628,15 @@ contains
    end subroutine triples_pack_ovvv
 
    subroutine triples_correction(ints, t1, t2, ovvv, c_batch, e_triples, pair_energies)
-      !! The (T) correction, batched over the innermost virtual
-      !!
-      !! The outer loop runs a >= b >= c and weights the denominator to recover
-      !! the terms it skipped -- six-fold when all three coincide, two-fold when
-      !! exactly two do.
-      !!
-      !! The c loop is not innermost. The particle half of W dominates the
-      !! triples at O(n_occ^3 n_vir^4), but per (a,b,c) it is only n_occ n_vir by
-      !! n_occ^2 -- too small a product to be worth a call, and called n_vir^3
-      !! times. Batching the whole c range of a given (a,b) into one product
-      !! fixes the shape without changing the arithmetic. The six permutations
-      !! split two ways by where c appears:
-      !!
-      !!   p = 1,3      c is the third index, so the integral half is fixed and
-      !!                the amplitude half stacks   -> (n_occ x n_vir) (n_vir x n_occ^2 nc)
-      !!   p = 2,4,5,6  c is in the pair, so the amplitude half is fixed and the
-      !!                integral half stacks        -> (nc n_occ x n_vir) (n_vir x n_occ^2)
-      !!
-      !! Everything downstream -- the denominators, r3, and the thirty-six-term
-      !! sum -- is unchanged and still runs one (a,b,c) at a time.
+       !! The (T) correction, batched over the innermost virtual index.
+       !!
+       !! The outer loop runs a >= b >= c with the denominator weighted to recover skipped terms
+       !! (six-fold if all three coincide, two-fold if two do). The c loop is innermost but batched:
+       !! the particle half of W is O(n_occ^3 n_vir^4), yet per (a,b,c) it is too small a product to
+       !! call n_vir^3 times. Batching the whole c range of (a,b) into one product does not change
+       !! the arithmetic. Permutations with c as the third index (p = 1,3) stack the amplitude half;
+       !! those with c in the pair (p = 2,4,5,6) stack the integral half. The denominators, r3 and the
+       !! 36-term sum still run one (a,b,c) at a time.
       type(trc_rccsd_ints_t), intent(in) :: ints
       real(dp), intent(in) :: t1(:, :)
       ! Explicit shape, so a (m,k) block of it can be handed to the hole-half

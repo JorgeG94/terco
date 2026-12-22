@@ -1,68 +1,28 @@
 module trc_rccsd_driver
    !!
-   !! The closed-shell RI-CCSD driver: integrals, MP2 start, amplitude update with DIIS,
-   !! convergence, and the converged amplitudes kept for the (T) step.
+   !! The closed-shell RI-CCSD driver: integrals, MP2 start, amplitude update with DIIS, convergence, and the converged
+   !! amplitudes kept for the (T) step.
    !!
-   !! ALGORITHM, per iteration (mqc's `run_czt_rccsd`, with PySCF's convergence test):
+   !! Per iteration (mqc's run_czt_rccsd, with PySCF's convergence test): (t1', t2') = update(t1, t2) from the SAME input
+   !! amplitudes; the step e = t' - t; (t1, t2) <- DIIS over the history of t' and e (or t' itself while the history is
+   !! short); E = E_corr of the result. The start is t1 = 0, t2 = MP2, or state%amps when state%use_start is set.
    !!
-   !!     (t1', t2') = update(t1, t2)              trc_rccsd_update, from the SAME input amplitudes
-   !!     e = t' - t                               the step; its size is measured on the device
-   !!     (t1, t2) <- DIIS(history of t', e)       or t' itself while the history is short (trc_rccsd_diis)
-   !!     E = E_corr(t1, t2)                       of the amplitudes the NEXT iteration starts from
+   !! CONVERGENCE: CONVERGED when BOTH |E_k - E_{k-1}| < conv_energy (1e-8) and max |t' - t| < conv_amplitude (1e-6).
+   !! mqc tests the energy alone; the amplitude test is a deliberate addition. PySCF tests conv_tol 1e-7 on the energy and
+   !! normt = ||step||_2 over t1 and the packed lower triangle of t2 (1e-5). step_norm2 here counts the full t2, so it is not
+   !! PySCF's number, and the two tests are not nested. A NaN or infinite step or energy stops the run as not converged.
+   !! The T1 diagnostic is PySCF's sqrt(||t1||_F^2 / (2 no)).
    !!
-   !! the start is t1 = 0, t2 = MP2 (E_MP2 is its energy), or the amplitudes the caller left in
-   !! `state%amps` when `state%use_start` is set. DIIS starts pushing at iteration `diis_start` (default 1, as mqc)
-   !! with the history length `diis_size` (default 8; 0 or 1 switches it off).
+   !! THE HANDLE. trc_rccsd_solve leaves in `state` what the (T) step needs: state%ints and state%amps. The caller owns them
+   !! and calls state%release(). A refused run leaves ints empty (status says why); a run not converged leaves both in place.
+   !! trc_rccsd_run is the same run for callers that want only the numbers.
    !!
-   !! CONVERGENCE. The run stops as CONVERGED when BOTH
+   !! TIMING. Each stage is a step of a step_table_t, timed on the device (la%sync() before reading the clock, since cuBLAS
+   !! returns early) and summed into result%seconds.
    !!
-   !!     |E_k - E_{k-1}| < conv_energy      (default 1e-8; E_0 is the energy of the starting amplitudes, as PySCF's e_prev)
-   !!     max |t' - t| < conv_amplitude      (default 1e-6; the largest element of the step over t1 and t2)
-   !!
-   !! hold. mqc tests the energy alone, and only from the second iteration; the amplitude criterion is a deliberate
-   !! addition. PySCF tests both, with conv_tol 1e-7 and conv_tol_normt 1e-5. Its normt is
-   !! ||vector(t1', t2') - vector(t1, t2)||_2 where the vector is t1 followed by the PACKED lower triangle of t2 as an
-   !! (o v x o v) matrix: each off-diagonal pair (i,a),(j,b) once, no sqrt(2), N' = o v + o v (o v + 1)/2 elements. The
-   !! `result%step_norm2` here is the norm over the FULL t2 (a pair-symmetric step counts every off-diagonal pair
-   !! twice), so normt <= step_norm2 <= sqrt(2) normt: it is NOT PySCF's number, and comparing it to 1e-5 is not PySCF's
-   !! test. Nor are the two tests nested: PySCF's normt < 1e-5 forces max|e| < 1e-5 only, while the default here
-   !! (max|e| < 1e-6) allows normt up to sqrt(N') 1e-6, which exceeds 1e-5 once N' > 100 (every case of interest). It is
-   !! the stricter test per element and can be the looser one in the 2-norm, by up to sqrt(N')/10; the energy test (1e-8
-   !! against PySCF's 1e-7) is the tighter of the two.
-   !! A step or an energy that is NaN or infinite stops the run as NOT converged with a message, whatever
-   !! the comparisons would say; the test is written so a NaN can never satisfy it.
-   !!
-   !! THE T1 DIAGNOSTIC is PySCF's `get_t1_diagnostic`: sqrt(||t1||_F^2 / (2 no)), no the number of correlated
-   !! occupied orbitals (2 no correlated electrons), of the converged (or last) t1.
-   !!
-   !! THE HANDLE. `trc_rccsd_solve` leaves in `state` what the (T) step needs without recomputing: `state%ints` (the
-   !! fitted blocks, on the host and the device, stamp unchanged) and `state%amps` (t1, t2 on both, the last iterate,
-   !! the converged one when `state%result%converged`). The caller owns them and calls `state%release()`. A refused
-   !! run leaves `state%ints` empty (its `status` says why) and, unless `use_start` supplied them, `state%amps` too; a run that
-   !! was not converged leaves both in place. The update
-   !! object, the DIIS history and the second set of amplitudes are private to the run and always released before it
-   !! returns, on every path. `trc_rccsd_run` is the same run for a caller that only wants the numbers: it releases
-   !! everything.
-   !!
-   !! TIMING. Each stage is a step of a `step_table_t` the run owns (trc_rccsd_steps names them), timed on the device
-   !! (`la%sync()` before the clock is read, since cuBLAS returns before its kernels end) with an NVTX range, and
-   !! carrying the flops of its GEMMs where it has any. The times are summed over the iterations into `result%seconds`
-   !! (the ladder and its dressing, and the T1 and T2 equations with the rings, each in one entry as before); `verbose`
-   !! prints one line per iteration, then the step table of RI-MP2's shape and the mean time of an iteration, through
-   !! global_logger.
-   !!
-   !! The arguments are those of `trc_rimp2_run` except that the doubly occupied count is `opts%nocc` (more than eight
-   !! dummies is a rule of this tree) and the options carry what trc_rccsd_ints refuses on: an ECP, an open shell
-   !! (`nbeta`). Frozen core: the caller passes the number (`opts%nfrozen`); the count-by-element helper lives in the API
-   !! layer, which this one may not use.
-   !!
-   !! RANKS. With `opts%has_comm` and more than one rank in `opts%comm` (one rank per device, none shared), the run is
-   !! collective: every rank calls it with the same arguments, and no MPI call is made otherwise.
-   !!   - ORBITALS. In the CLI and the C API the SCF is collective (rank 0 diagonalises and broadcasts `cmo` and `eps`), so
-   !!     every rank already holds the same orbitals. The run still broadcasts rank 0's `cmo` and `eps` first (one nmo^2
-   !!     message) as a GUARD for a caller that hands ranks different ones: SCFs run separately on each rank agree to the
-   !!     threshold but can differ in the sign of a column, and rank 0's amplitudes in another rank's integrals gave a (T)
-   !!     share wrong by 5e-5 Eh on water.
+   !! RANKS. With opts%has_comm and more than one rank, the run is collective: every rank calls it with the same arguments.
+   !!   - ORBITALS: rank 0 broadcasts cmo and eps as a guard. Separately run SCFs can differ in the sign of a column, and
+   !!     rank 0's amplitudes in another rank's integrals gave a (T) share wrong by 5e-5 Eh on water.
    !!   - INTEGRALS. The whole route builds every block on EVERY rank (replicated). On the slab route a rank builds b_ov, b_oo,
    !!     (vv|P) and only its own columns of ovov, oovv and ooov (`ints%own_cols`: o^2 v ncol each, o^3 ncol); the (T) step of
    !!     trc_rccsd_triples distributes the (T) work.
@@ -147,19 +107,9 @@ module trc_rccsd_driver
    !!     ranks), not run on rank 0 alone. Energies
    !!     agree with a one-rank run to round-off, not bitwise (the ladder is summed in another order, and the ladder is
    !!     added to t2 after the rings in every run, one rank included); the iteration count is the same.
-   !!   - FAILURE is agreed, never inferred. A rank that could not build its blocks, or set up its part of the update (or
-   !!     got an explicit form that cannot be cut), sets a flag; one agreement (rccsd_mpi_agree_text) after the integrals and
-   !!     one after the setup make every rank refused with the message of the lowest-numbered refusing rank, blocks
-   !!     released, and nothing further is collective, before any rank enters a loop that waits for another. A failure
-   !!     inside an iteration is agreed at step 3 above.
-   !!   - OUTCOME. After the loop one broadcast carries rank 0's whole `state%result` (scalars, timings and message) as a
-   !!     packet of doubles, then t1 and t2 through the host (trc_rccsd_mpi) into every rank's host arrays, which each rank
-   !!     copies to its device as `amps%init` mapped them (the followers' copies were one iteration stale): afterwards
-   !!     every rank holds the same result and the same amplitudes, converged or not. Each rank's ladder seconds are
-   !!     gathered then (`state%rank_seconds`). `verbose` output comes from rank 0 only: the step table (it labels itself
-   !!     "rank 0's share of N", with the three rows of the distributed ladder), one line per rank with its range, ladder
-   !!     seconds, counted work and rate, and one line for the job (the work of all ranks over the wall seconds, and per
-   !!     GPU; trc_rccsd_report).
+   !!   - FAILURE is agreed, never inferred: every rank reports the message of the lowest-numbered refusing rank.
+   !!     A failure inside an iteration is agreed at step 3 above.
+   !!   - OUTCOME: rank 0's state%result is broadcast, and t1 and t2 are copied to every rank, so all ranks end identical.
    use pic_types, only: dp, int32, int64
    use pic_timer, only: timer_type
    use trc_step_table, only: step_table_t

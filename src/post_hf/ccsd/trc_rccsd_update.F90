@@ -1,70 +1,21 @@
 !
-! The amplitude update of a closed-shell RI-CCSD(T) calculation: one function of
-! the amplitudes, (t1', t2') = update(t1, t2), for canonical RHF orbitals.
+! Amplitude update of closed-shell RI-CCSD(T): (t1', t2') = update(t1, t2) for
+! canonical RHF orbitals (Hirata et al., JCP 120, 2581 (2004), Eqs. 35-36, as in
+! pyscf update_amps, non-CC2 branch). `step` builds all intermediates from `amps`
+! and writes `newamps`, which must not alias `amps` (never checked).
 !
-! Hirata, Podeszwa, Tobita and Bartlett, JCP 120, 2581 (2004), Eqs. (35) and (36),
-! as pyscf/cc/rccsd.py `update_amps` writes them (the non-CC2 branch), ported from
-! the same author's mqc_czt_rcc.f90 (`rccsd_iteration`, `add_symmetrised`,
-! `scatter_ring`). Chemists' notation, spatial orbitals, REAL orbitals; the
-! integral blocks, tau, the one- and two-particle intermediates and the ladder are
-! those of trc_rccsd_ints, _inter, _w and _ladder, which this module drives.
+! Canonical orbitals: f_ov = 0 and the Fock diagonal enters only the denominators.
+! A level shift would have to enter both the intermediates and the denominators.
 !
-! CANONICAL ORBITALS, f_ov = 0, the Fock diagonal is e_p. PySCF adds the bare
-! diag(e) to Foo, Fvv, Loo, Lvv and subtracts it straight back out of the same
-! arrays before using them; the intermediates here never carry it (trc_rccsd_inter),
-! so the subtraction is already done. The denominators are the same diagonal, so a
-! level shift would have to enter both.
+! Buffers borrow scratch from the modules `step` drives, and two o^2 v^2 arrays
+! are lent from W's scratch with move_alloc, handed back on every path (9.3 GB
+! saved at o = 24, v = 1002). Only sm1, sm2 and lamp (o^3 v each) are owned here.
 !
-! ALL INTERMEDIATES FROM THE SAME INPUT. `step` builds tau, the one-particle
-! intermediates, the W and the ladder from `amps`, and only then forms the new
-! amplitudes, into the SEPARATE arrays `newamps`. Nothing it computes reads
-! `newamps`, and `amps` is never written.
+! Residency: host and device copies exist; the kernels write the device copy, so
+! pull `newamps` to read it. Stale packs: `step` refuses after `ints%build` has
+! run again, so re-`init` first.
 !
-! THE T1 EQUATION (Eq. 35; i,k,l occupied, a,c,d virtual; Foo, Fvv, Fov are
-! the cc_F* of the inter module). Each line: PySCF einsum, then how it is computed.
-!
-!   'ac,ic->ia'  Fvv t1          t1n(i,a) +=  sum_c Fvv(a,c) t1(i,c)
-!   '-ki,ka->ia' Foo t1          t1n(i,a) -=  sum_k Foo(k,i) t1(k,a)
-!   '2 kc,kica->ia' - 'kc,ikca->ia' + 'kc,ic,ka->ia'          (fov = 0, so no -2 kc,ka,ic term)
-!                                t1n(i,a) +=  sum_kc Fov(k,c) [2 t2(k,i,c,a) - t2(i,k,c,a) + t1(i,c) t1(k,a)]
-!   '2 kcai,kc->ia' - 'kiac,kc->ia'
-!                                t1n(i,a) +=  sum_kc [2 ovov(k,c,i,a) - oovv(k,i,a,c)] t1(k,c)
-!     the four lines above are ONE kernel, one thread per (i,a), o v items of o v MACs
-!   '2 kdac,ikcd->ia' - 'kcad,ikcd->ia' (+ the same pair with t2 -> t1 t1, together tau)
-!                                t1n(i,a) +=  sum_kcd [2 (kd|ac) - (kc|ad)] tau(i,k,c,d)
-!     no (ia|bc) block exists: with y(i,c,k,d) = 2 tau(i,k,c,d) - tau(i,k,d,c) the sum is sum_kcd (kd|ac) y(i,c,k,d),
-!     so Y((i,c),P) = y((i,c),(k,d)) b_ov((k,d),P) is ONE GEMM (m = o v, n = naux, K = o v) and
-!     t1n(i,a) += sum_(c,P) Y(i,(c,P)) b_vv(a,(c,P)) ONE more (m = o, n = v, K = v naux), both operands read in place
-!   '-2 lcki,klac->ia' + 'kcli,klac->ia' (+ the same pair with t1 t1, together tau)
-!                                t1n(i,a) -=  sum_klc lam(k,i,l,c) tau(k,l,a,c),  lam = 2 ooov(k,i,l,c) - ooov(l,i,k,c)
-!     one GEMM, m = o, n = v, K = o^2 v, from the packs lamp(k,l,c; i) and taur(k,l,c; a)
-!   t1n(i,a) /= e_i - e_a
-!
-! THE T2 EQUATION (Eq. 36), in mqc's order of accumulation into t2n:
-!
-!   'ovov.transpose(0,2,1,3)'    t2n(i,j,a,b)  = ovov(i,a,j,b)                                     kernel
-!   A: term = tmp2 . t1, t2n += term + term.T      tmp2(a,b,i,c) = (ia|cb) - sum_k oovv(k,i,b,c) t1(k,a)
-!        term(i,j,a,b) = sum_c (ia|cb) t1(j,c) - sum_k t1(k,a) [sum_c oovv(k,i,b,c) t1(j,c)]
-!        'abic,jc->ijab': R(i,a,j,b) = sum_c (ia|cb) t1(j,c) = sum_P b_ov(ia,P) N1(jb,P) is ONE GEMM (m = n = o v,
-!        K = naux; N1 = t1 b_vv from trc_rccsd_inter's Lvv, `scr%n1`) and a permutation; the oovv half is
-!        U(k,i,j,b) = sum_c oovv(k,i,b,c) t1(j,c), a batch over b (m = o^2, n = o, K = v), then
-!        term(ij;a,b) -= U_b(k;ij)^T t1(k;a), a batch over b (m = o^2, n = v, K = o). The regrouping of
-!        mqc's tmp2 (an o v^3 array) changes the order of the sums, not the sums
-!   B: term = tmp2b . t1, t2n -= term + term.T     tmp2b(a,k,i,j) = sum_c ovov(k,c,i,a) t1(j,c) + ooov(j,k,i,a)
-!        'kcai,jc->akij' + 'ovoo.transpose(1,3,0,2)', then 'akij,kb->ijab'.
-!        Y(k,j,i,a) = sum_c ovov(k,c,i,a) t1(j,c) is a batch over (i,a) (m = n = o, K = v), packed with
-!        ooov into x(k,i,j,a) = tmp2b(a,k,i,j), and term(ij a; b) = x(k; ija)^T t1(k;b) is ONE GEMM
-!        (m = o^2 v, n = v, K = o)
-!   'klij,klab->ijab'            t2n(ij;ab) += Woooo(kl;ij)^T tau(kl;ab)              ONE GEMM (m = o^2, n = v^2, K = o^2)
-!   'abcd,ijcd->ijab'            t2n += lad%h        the ladder and its t1 dressing (cc_Wvvvv . tau), unsymmetrised,
-!                                coefficient +1; trc_rccsd_ladder's GEMMs. ADDED LAST, after the rings and just before
-!                                the denominators (mqc adds it after Woooo): over ranks the ladder arrives from the other
-!                                ranks and everything above is computed while it does; one rank takes the same order, so
-!                                there is one code path. The sum of the terms is regrouped: round-off, nothing else
-!   'ac,ijcb->ijab'              term(ij,a,b) = sum_c Lvv(a,c) t2(ij,c,b); t2n += term + term.T
-!                                a batch over b, m = o^2, n = v, K = v
-!   '-ki,kjab->ijab'             term(i;jab) = sum_k Loo(k,i) t2(k;jab); t2n -= term + term.T
-!                                ONE GEMM (m = o, n = o v^2, K = o)
+! T2 RING TERMS:
 !   the three ring terms, regrouped into TWO GEMMs m = n = K = o v (O(o^3 v^3)); the PySCF lines are
 !        '2 akic,kjcb->ijab' - 'akci,kjcb->ijab' - 'akic,kjbc->ijab' - 'bkci,kjac->ijab'
 !        and with D(a,k,i,c) = 2 Wvoov(a,k,i,c) - Wvovo(a,k,c,i) (what `rccsd_w_wring` forms; Wvoov never exists) they are
@@ -74,35 +25,6 @@
 !        x(a,i,k,c): D is stored as it is (the buffer of Wvoov), x3 = Wvovo(a,k,c,i) is packed. Each product is scattered to
 !        (i,j,a,b) and added symmetrised in ONE kernel (the scatter and the symmetrisation of mqc fused: no intermediate
 !        array; the Z product's one kernel reads Z at both positions)
-!   t2n(i,j,a,b) /= e_i + e_j - e_a - e_b
-! with `tmp + tmp.T` meaning tmp(i,j,a,b) + tmp(j,i,b,a) (`term` in the code, `tmp` in PySCF and mqc), the one
-! symmetrisation of every PySCF line, written once in `kernel_add_sym`.
-!
-! Every O(N^5) and O(N^6) contraction above is a GEMM; the kernels that are not (the T1 small terms, the
-! packs and scatters, the denominators) are O(o^2 v^2) per call except the T1 small kernel, whose o^2 v^2 MACs are
-! the cost of one (kc) sum per element.
-!
-! BUFFERS. Nothing the size of o^2 v^2 is allocated here: `step` borrows the scratch of the modules it drives,
-! each free once the module that owns it has returned. o = active occupied, v = virtual; 8 bytes a double, host and
-! device each; "owner" is the type that allocates and releases it.
-!
-!   ws%b1  o^2 v^2   owner trc_rccsd_wscratch_t (W's b1). Free after rccsd_w_build_d. Here: the ycomb pack of the T1
-!                    (ia|bc) term, then R(i,a,j,b) of term A, then the x pack of the rings. Written before it is read.
-!   scr%n1p o v naux owner trc_rccsd_scratch_t. Per-call scratch of Lvv. Here: Y of the T1 (ia|bc) term. (The slab route:
-!                    max(o ncol naux, f1 of the ring rows), `rccsd_w_slab_scratch_sizes`.)
-!   scr%n1  o v naux owner trc_rccsd_scratch_t. N1 of these amplitudes, written by Lvv: read by term A. (The slab route:
-!                    max(o ncol naux, o^2 ncol^2), which is also p2 and w3 of the ring rows.)
-!   ws%b2  o^2 v^2   owner trc_rccsd_wscratch_t (W's b2). Free after rccsd_w_build_d. Here: taur of the T1 ooov term,
-!                    then the y pack of the rings.
-!   ws%r   o^2 v^2   owner trc_rccsd_wscratch_t (W's r). Free after rccsd_w_build_d. Here: the ring GEMM result R.
-!   scr%pack1 o^2 v^2 owner trc_rccsd_scratch_t. Per-call scratch of Foo/Fvv, free after rccsd_inter_one_particle.
-!                    Here: `term` of the symmetrised terms.
-!   sm1      o^3 v   owner this type (the whole form; o^3 ncol in the slab form, where sm2 is not used). U (term A) then Y (term B).
-!   lamp     o^3 v   owner this type, built once by `init`: lam(k,i,l,c) as lamp(k,l,c,i); stamped like the packs of
-!                    the modules above. (A follower over ranks lends it around its partial sums and rebuilds it from ooov
-!                    each time: PARTIAL SUMS, FOLLOWER MEMORY.)
-!   lad%h    o^2 v^2 owner trc_rccsd_ladder_t. The ladder, read once by `kernel_add_ladder`.
-! so this module adds 3 o^3 v doubles. The ladder's own work arrays (`ls`) are not used after rccsd_ladder_build.
 !
 ! LENT BUFFERS. What each rank keeps of the two o^2 v^2 arrays scr%lq (read by Fvv alone) and ls%taut (the ladder's per-call
 ! scratch):
@@ -124,26 +46,9 @@
 !   lends nothing either: its pack1, lq, n1p and lamp are its own, and its ladder scratch is the owned one (`whole` false;
 !   SLAB ROUTE).
 !
-! RESIDENCY. Every array this module allocates exists on the host AND on the device (`enter data` in `init`,
-! `exit data` in `release`, on the same `this%name` expression). The device copy is the one the kernels write: `step`
-! leaves `newamps` on the device (pull it to read the host copy). A kernel gets an array only as an explicit-shape
-! dummy argument of a `kernel_*` routine and no `x%name` appears in a `do concurrent` body.
-!
-! STALE PACKS. `init` records `ints%stamp`; `step` refuses (status, nothing written) after `ints%build` ran again,
-! as the modules it drives do for their own packs. Re-`init`.
-!
-! RANKS. With `set_share` the ladder is cut over the ranks of a communicator (trc_rccsd_driver, RANKS has the whole
-! scheme): the first rank's `step` does tau, the one-particle intermediates and W (its part of the sums that every rank
-! shares: PARTIAL SUMS below), its share of the ladder with the
-! t1 t1 correction (linear, so it need not wait for the sum), the T1 equation, every T2 term but the ladder and the
-! rings, and only then ONE agreement on failure and the partial ladders of the other ranks (added into `lad%h` on the
-! device), after which it adds the ladder and applies the denominators. A rank that is not the first calls `follow` for
-! the same iteration: tau of the amplitudes it was sent, its share, the same agreement, then its partial ladder to the
-! first rank; it is initialised as a follower, without W and the packs of the T1 and T2 equations. A refusal on any
-! rank before the transfers is agreed (`agreed_stop` on all of them, the reason from the lowest-numbered rank in
-! `status`); no rank is left waiting. The iterations run on every rank (`step` on the first, `follow` on the others,
-! inside the same loop of the driver): there is no control word. Without `set_share` the type behaves
-! like a one-rank run and makes no MPI call.
+! RANKS. With `set_share` the ladder is cut over the ranks (see trc_rccsd_driver).
+! A refusal on any rank is agreed before the transfers. The iterations run on every rank (`step` on the first, `follow` on the
+! others, inside the same loop of the driver). Without `set_share` the type behaves like a one-rank run and makes no MPI call.
 !
 ! PARTIAL SUMS (over ranks). Every rank holds the whole t1 and t2
 ! and sums some terms over its OWN virtuals d, the two blocks of trc_rccsd_layout (`slab`), then the ranks add the sums:
@@ -250,7 +155,6 @@
 ! owned plan's: cbuf and W2 hold v nb values per column (c,d) of a pass, not v^2, so c_tile d_batch is v/nb times the d-range
 ! form's within the same half budget (`rccsd_ladder_owned_plan`). `rccsd_mpi fail` (2j, 2k) asserts that what a rank holds is
 ! the ledger, item by item, and that a cap one byte below it refuses.
-! `newamps` must not be `amps` (no check can see an alias; the result would be wrong).
 #include "inc/trc_dc_index.inc"
 
 module trc_rccsd_update

@@ -210,7 +210,7 @@ command line, in the input file and in the output, says RI-CCSD.
 
 | Flag | Meaning |
 |---|---|
-| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`/`--opt`; `--grad` adds the gradient of a closed shell (with `--riccsd-t`, the RI-CCSD(T) gradient), below |
+| `--riccsd` | RI-CCSD correlation energy after the SCF (Hartree-Fock, no ECP): a closed shell on RHF, whose ladder and (T) are shared over several ranks, or an open shell (`--uhf N` or an odd electron count) on UHF, on one rank; also reports the RI-MP2 correlation; cannot be combined with `--rimp2`, a functional or `--hessian`; `--grad` adds the gradient of a closed shell (with `--riccsd-t`, the RI-CCSD(T) gradient) and `--opt` optimises on it, below |
 | `--riccsd-t` | `--riccsd` followed by the perturbative triples (T): RI-CCSD(T) |
 | `--cc-econv` | `--riccsd` energy convergence: \|dE\| between iterations, Eh (1e-8) |
 | `--cc-tconv` | `--riccsd` amplitude convergence: the largest amplitude change (1e-6) |
@@ -280,11 +280,21 @@ refuses, by name, a plan that does not fit.
 ```sh
 terco ccgrad_water.xyz -b cc-pvdz --riccsd --grad --cc-tconv 1e-9
 terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --grad --cc-tconv 1e-9
+terco ccgrad_water.xyz -b cc-pvdz --riccsd-t --opt
 ```
 
+`--opt` with `--riccsd` or `--riccsd-t` optimises the geometry on that same
+energy and gradient: every step runs the SCF, the RI-CCSD (with its (T)) and the
+gradient. It needs what `--grad` needs, checked before the first SCF. A P-RFO
+saddle search or `--opt-algorithm nr` also needs `--opt-init-hessian dlfind`,
+because terco's own finite-difference Hessian is not implemented for RI-CCSD
+(`--hessian` and `--opt-freq` are refused for the same reason). A step whose
+RI-CCSD does not converge or whose (T) fails stops the run, after writing the
+last accepted geometry and the trajectory.
+
 `--riccsd` is refused, before the SCF, together with `--rimp2` (the MP2
-correlation energy is part of its own report), a functional (`-f`), `--grad` with an open shell (or with `--riccsd-t`, `--pcm`, `--df`, `--restart`, several ranks),
-`--hessian`, `--opt`, a molecule with an effective core potential and a
+correlation energy is part of its own report), a functional (`-f`), `--grad` or `--opt` with an open shell (or with `--pcm`, `--df`, `--restart`, several ranks),
+`--hessian`, a molecule with an effective core potential and a
 frozen core (`--frozen`, or the default count by element) that leaves no correlated orbital. An
 open shell (`--uhf N`, or an odd electron count) is also refused before the SCF over several ranks, with a
 frozen core larger than the beta spin's occupied count, and when one spin would keep no active occupied

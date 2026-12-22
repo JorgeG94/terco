@@ -1,22 +1,17 @@
 module trc_run_input
    !! The TOML input file (docs/INPUT.md): `terco run.toml [flags]`.
    !!
-   !! A file is turned into the command-line arguments it stands for and
-   !! parsed by the same `cli_t` as a command line, so every check `main`
-   !! makes on a flag applies to its key unchanged; there is no second
-   !! validation path to drift. The arguments from the file come first and the real
-   !! command line after them, and `cli_t` keeps the last value of an option,
-   !! which is what makes flags override the file.
+   !! A file becomes the command-line arguments it stands for, parsed by the same `cli_t` as a
+   !! command line, so every check `main` makes applies to its keys unchanged. The file's arguments
+   !! come first and the real command line after, and `cli_t` keeps the last value of an option,
+   !! so flags override the file.
    !!
-   !! `RUN_INPUT_KEYS` is the whole format: one row per key, naming its flag
-   !! and how its value becomes the argument of that flag. docs/INPUT.md is its
-   !! documentation; keep the two in step.
+   !! `RUN_INPUT_KEYS` is the whole format: one row per key, naming its flag and how its value
+   !! becomes that flag's argument. docs/INPUT.md documents it; keep the two in step.
    !!
-   !! The `"input"` block of `--json` is written from the PARSED command line
-   !! (`run_input_echo`), not from the file: it shows what the run used,
-   !! overrides and declared defaults included. A key whose flag has no
-   !! declared default and was not given (the charge, the guess, ...) is left
-   !! out, because its value is decided later from the system.
+   !! The `"input"` block of `--json` is written from the parsed command line (`run_input_echo`),
+   !! not from the file, so it shows what the run used. Keys with no declared default that were not
+   !! given are left out, since their value is decided later from the system.
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use pic_ascii, only: to_lower

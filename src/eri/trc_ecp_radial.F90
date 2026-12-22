@@ -3,40 +3,17 @@ module trc_ecp_radial
    !! Radial parts of the effective-core-potential integrals.
    !!
    !! Ported from libfint's src/cint_ecp_rad.f90 (Apache-2.0, from PySCF's
-   !! pyscf/lib/gto/nr_ecp.c), with two deliberate departures from a literal
-   !! port, both load-bearing for running this as a `do concurrent` item
-   !! (src/eri/trc_ecp.F90) rather than a per-call allocation:
+   !! pyscf/lib/gto/nr_ecp.c), with two departures that suit a `do concurrent` item:
    !!
-   !!   * NO GENERAL CONTRACTIONS. `trc_basis_t` never holds one (every BSE
-   !!     coefficient column becomes its own shell at basis-build time --
-   !!     trc_basis_json.F90's own header), so the nc/ic loops PySCF's C and
-   !!     libfint's port carry are dead weight here and are simply not written.
-   !!     `ecp_radial_type2_facs_rad` below accumulates straight into its output
-   !!     instead of through an intermediate per-primitive buffer the way
-   !!     libfint's (which DOES support nc>1) has to.
+   !!   * No general contractions. trc_basis_t never holds one (each coefficient column
+   !!     is its own shell), so the nc/ic loops are not written.
+   !!   * The radial part is evaluated on the whole finest grid (ECP_NRS points) once per
+   !!     (ECP atom, channel). Each shell pair's adaptive level loop in trc_ecp.F90 then
+   !!     slices the same cached array. The early-truncation scan is dropped. The
+   !!     truncated tail is below 1e-50, so the result is unchanged at double precision.
    !!
-   !!   * `ecp_radial_rad_part` ALWAYS evaluates the WHOLE finest grid (ECP_NRS
-   !!     points, `trc_ecp_quadrature`'s own ceiling), not a per-level strided
-   !!     subset with an early truncation scan. It is a deterministic,
-   !!     per-point sum of a handful of Gaussians -- no part of it is adaptive
-   !!     -- so evaluating it once per (ECP atom, channel) and letting every
-   !!     shell pair's own adaptive level loop (in trc_ecp.F90) slice a strided
-   !!     view of the SAME cached array is exactly libfint's result, just not
-   !!     recomputed per shell pair. The early-truncation scan libfint's C
-   !!     keeps for speed (skip multiplying by Bessel values once U(r) is
-   !!     already <1e-50) is dropped: omitting it changes nothing past the
-   !!     double-precision tolerance this module is validated to (the dropped
-   !!     tail is already <1e-50 relative), and it would not apply across this
-   !!     one-grid-fits-every-pair cache the way it did per shell pair anyway.
-   !!
-   !! The adaptive LEVEL loop itself -- the actual accuracy control, genuinely
-   !! shell-pair dependent -- is not here: it lives in the item routines
-   !! (trc_ecp.F90) that call `ecp_radial_type1_rad_part_levels`/
-   !! `ecp_radial_type2_lab_levels`, each computing every level's cumulative
-   !! value in one call (`trc_ecp.F90`'s own `pick_converged_level` then picks
-   !! the level the original's per-level loop would have stopped at), exactly
-   !! the SAME arithmetic PySCF's C runs once per level, just not laid out the
-   !! same way in memory -- see this module's own header for why.
+   !! The adaptive level loop, which controls accuracy, lives in trc_ecp.F90. It calls
+   !! the `_levels` routines here, which return every level's cumulative value at once.
    !!
    use pic_types, only: dp
    use trc_ecp_quadrature, only: ECP_NRS, ECP_EXPCUTOFF, ECP_CUTOFF, ECP_LMAX, &
@@ -167,26 +144,12 @@ contains
    end subroutine ecp_radial_type1_static_facs
 
    pure subroutine ecp_radial_type1_rad_part_levels(rad_levels, ld, lmax, k, aij, ur, rs, ws)
-      !! Radial integrals for the type-1 (local) term, one primitive pair,
-      !! ALL levels at once: `rad_levels(:, lvl)` is the cumulative value
-      !! through level `ECP_LEVEL0+lvl` (lvl=0..ECP_NLEVEL-1), exactly what
-      !! the sequential halving loop this replaces would have held in
-      !! `rad_all` after processing that level -- see trc_ecp.F90's own
-      !! header for why a `do concurrent` item cannot hold the
-      !! ECP_NRS-sized intermediates (`rur`/`bval`) the original per-level
-      !! call built, and reads this instead of calling once per level: the
-      !! grid loop here is FUSED with the angular-momentum ladder (no
-      !! per-point array, `rn**lab` built incrementally per point, same
-      !! trick ecp_radial_type2_facs_rad's caller already uses for its own
-      !! r^lab ladder) so nothing here scales with ECP_NRS except the loop
-      !! trip count.
-      !!
-      !! The parity stride is not an optimisation: terms where (lab+i) is
-      !! odd integrate to zero over the sphere, so stepping by two skips
-      !! exactly what the angular factor would multiply by nothing.
-      !! `ld` >= (lmax+1)^2 is the caller's own leading dimension, as in
-      !! `ecp_radial_type2_lab_levels`; lmax = li + lj <=
-      !! ECP_BRA_LMAX + ECP_ORB_LMAX.
+      !! Type-1 (local) radial integrals for one primitive pair, all levels at once:
+      !! `rad_levels(:, lvl)` is the cumulative value through level ECP_LEVEL0+lvl, as the
+      !! sequential halving loop would have left it. The grid loop is fused with the
+      !! angular ladder, so nothing scales with ECP_NRS except the trip count. The
+      !! parity stride skips the odd (lab+i) terms, which integrate to zero over the
+      !! sphere. `ld` >= (lmax+1)^2 is the caller's leading dimension.
       !$acc routine seq
       integer, intent(in) :: ld, lmax
       real(dp), intent(in) :: k, aij
@@ -246,29 +209,12 @@ contains
    end subroutine ecp_radial_type1_rad_part_levels
 
    pure subroutine ecp_radial_type2_lab_levels(rad_levels, ld, lab, lilc1, ljlc1, ur, ws, rs, radi, radj)
-      !! Radial integrals for the type-2 (projected) term, one lambda
-      !! value `lab` (0..li+lj), ALL levels at once -- the same
-      !! cumulative-snapshot trick as `ecp_radial_type1_rad_part_levels`
-      !! above, for the SAME reason: trc_ecp.F90's item cannot hold an
-      !! ECP_NRS-sized `ur_level`/`rpow` per level (the original,
-      !! per-level call built both). `radi`/`radj` are READ here, not
-      !! built: they are `trc_ecp.F90`'s own global per-(shell, channel)
-      !! cache, filled once per geometry by `ecp_radial_type2_facs_rad` on
-      !! the whole grid, so nothing here scales with ECP_NRS except the
-      !! loop trip count, and `lilc1`/`ljlc1` passed in MUST be the same
-      !! values the cache was filled with (same shell, same channel) -- a
-      !! flat 1-D array indexed by a value shared between writer and
-      !! reader, not a declared leading dimension, so there is no
-      !! maxnp-style stride trap there. `rad_levels` itself DOES have a
-      !! declared leading dimension, `ld` -- the caller's own fixed
-      !! ceiling, not lilc1*ljlc1 -- so a caller whose own local array is
-      !! sized to its OWN module's larger constant can pass it un-sliced:
-      !! slicing it to (0:lilc1*ljlc1-1, :) first would hand this routine a
-      !! NON-contiguous section (every "column" strided by the caller's
-      !! bigger ld, not by lilc1*ljlc1), which Fortran would then have to
-      !! repack through a copy-in/copy-out temporary sized by a RUNTIME
-      !! value -- exactly the automatic-array-in-`routine seq` trap this
-      !! whole file exists to avoid.
+      !! Type-2 (projected) radial integrals for one lambda value `lab`, all levels at
+      !! once, as in ecp_radial_type1_rad_part_levels. `radi`/`radj` are read from the
+      !! per-geometry cache that ecp_radial_type2_facs_rad fills, so `lilc1`/`ljlc1` must
+      !! match the values the cache was built with. `rad_levels` is passed with the
+      !! caller's leading dimension `ld`, not sliced: a sliced section would be
+      !! non-contiguous and force a runtime-sized copy-in/copy-out in a `routine seq`.
       !$acc routine seq
       integer, intent(in) :: ld, lab, lilc1, ljlc1
       real(dp), intent(in) :: ur(0:ECP_NRS - 1), ws(0:ECP_NRS - 1), rs(0:ECP_NRS - 1)

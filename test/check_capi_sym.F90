@@ -1235,7 +1235,7 @@ contains
       if (allocated(error)) return
       rc = trc_energy(hd, ed)
       rc = trc_energy(ho, eo)
-      print '(a,a,es10.2)', '  '//label//': |E(on) - E(off)| ', abs(ed - eo)
+      print '(a,es10.2)', '  '//label//': |E(on) - E(off)| ', abs(ed - eo)
       call check(error, abs(ed - eo) < 1.0e-11_dp, label//': energy differs from symmetry off: '// &
                  to_string(abs(ed - eo), 'es10.2'))
       if (allocated(error)) return

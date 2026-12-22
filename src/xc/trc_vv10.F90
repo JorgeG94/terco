@@ -1,120 +1,38 @@
 !
-! VV10 (Vydrov & Van Voorhis 2010) nonlocal correlation: an energy and a
-! potential matrix, added onto whatever the semilocal functional already
-! put there. wB97X-V uses it with b = 6.0, C = 0.01 (confirmed against
-! pyscf's `dft.libxc.nlc_coeff('WB97X_V')`); this module reads b and C from
-! the functional (`nlc_b`, `nlc_c`) rather than hardcoding them, so a caller
-! is free to run plain VV10 (b = 5.9, C = 0.0093) with the same code.
+! VV10 (Vydrov & Van Voorhis 2010) nonlocal correlation: an energy and a potential matrix added
+! onto the semilocal functional's. wB97X-V uses b = 6.0, C = 0.01 (matches pyscf's
+! nlc_coeff('WB97X_V')). b and C are read from the functional (nlc_b, nlc_c), not hardcoded.
 !
-! THE FORMULAS, matched term for term against pyscf's `numint._vv10nlc`
-! (the only place the kernel is written down outside the original paper):
+! Formulas as in pyscf's numint._vv10nlc, for every pair of points i and j, with R2 = |r_i - r_j|^2:
+!     Kvv = 1.5 b pi (9 pi)^(-1/6),  Beta = (3/b^2)^0.75 / 32,  Pi43 = 4 pi / 3
+!     W0 = sqrt(C (sigma/rho^2)^2 + Pi43 rho),  K = Kvv rho^(1/6)
+!     g = R2 W0_i + K_i,  gp = R2 W0_j + K_j,  gt = g + gp
+!     F_i = -1.5 sum_j w_j rho_j / (g gp gt),  U_i = sum_j w_j rho_j (1/g + 1/gt) / (g gp gt)
+!     W_i = sum_j w_j rho_j (1/g + 1/gt) R2 / (g gp gt)
+!     eps_i = Beta + 0.5 F_i,  vrho_i = Beta + F_i + 1.5 (U_i dK/dR_i + W_i dW0/dR_i)
+!     vsigma_i = 1.5 W_i dW0/dG_i,  E = sum_i w_i rho_i eps_i
+! Points with rho below VV10_RHO_TOL (1e-8) are skipped both as i and as j.
 !
-!     Pi43 = 4 pi / 3
-!     Kvv  = 1.5 b pi (9 pi)^(-1/6)
-!     Beta = (3 / b^2)^0.75 / 32
+! The potential is contracted as in trc_xc's semilocal pipeline. VV10 depends on the total
+! density only (UKS), so its single nao x nao matrix is added unchanged to both spin Fock matrices.
 !
-!     W0(rho, sigma) = sqrt(C (sigma/rho^2)^2 + Pi43 rho)
-!     K(rho)         = Kvv rho^(1/6)
+! Scaling: pass 2 is O(N_grid^2) with no cutoff, because the kernel has no compact support.
+! It is a capability, not a fast path, so run it on a coarse grid. Passes 1 and 3 are
+! O(N_grid n_loc^2), the same cost as the semilocal pipeline.
 !
-! and, for every pair of points i (the one being evaluated) and j (summed
-! over), with R2 = |r_i - r_j|^2,
+! Device residency follows trc_xc_rks/trc_xc_uks: bas and grid must already be on the device.
+! dmat is copyin, vmat is copy, and every intermediate is created and deleted within the call.
 !
-!     g  = R2 W0(rho_i, sigma_i) + K(rho_i)
-!     gp = R2 W0(rho_j, sigma_j) + K(rho_j)
-!     gt = g + gp
-!     F_i  = -1.5 sum_j w_j rho_j / (g gp gt)
-!     U_i  =      sum_j w_j rho_j (1/g + 1/gt) / (g gp gt)
-!     W_i  =      sum_j w_j rho_j (1/g + 1/gt) R2 / (g gp gt)
+! Pass 3 race: points scatter into shared (u, v) entries. The loop is do concurrent with an
+! OpenACC atomic update only under TRC_DEVICE. The host build uses a plain do, because ifx
+! reorders the unsynchronised update and gets the matrix wrong (the energy stays exact).
 !
-!     eps_i   = Beta + 0.5 F_i
-!     vrho_i  = Beta + F_i + 1.5 (U_i dK/dR_i + W_i dW0/dR_i)
-!     vsigma_i = 1.5 W_i dW0/dG_i
-!
-!     E_nlc = sum_i w_i rho_i eps_i
-!
-! A point with rho below `VV10_RHO_TOL` (1e-8, pyscf's own `thresh` in
-! `_vv10nlc`) contributes nothing, neither as an i nor as a j -- dropped
-! from the outer loop (its own eps/vrho/vsigma left zero) and skipped in
-! every inner sum that would otherwise divide by its vanishing rho.
-!
-! The potential is then contracted exactly as trc_xc.F90's semilocal
-! pipeline contracts vrho/vsigma into V_xc (same Z_u, same chi^T Z + its
-! transpose): for singlet rho with sigma = |grad rho|^2,
-!
-!     Z_u = w (vrho/2 chi_u + 2 vsigma grad rho . grad chi_u)
-!     V_uv = sum_g (chi_u(g) Z_v(g) + chi_v(g) Z_u(g))
-!
-! UKS CONVENTION (checked against pyscf's uks.py `get_veff`): VV10 is a
-! functional of the TOTAL density rho_a + rho_b alone, and its potential
-! -- a single nao x nao matrix -- is added UNCHANGED to both the alpha and
-! beta Fock matrices (`vxc += vnlc` broadcasts the one matrix onto both
-! spin channels there; `trc_vv10_uks` does the same).
-!
-! SCALING. Pass 2 below is the textbook O(N_grid^2) double sum over point
-! pairs the paper itself is O(N^2) in -- no spatial cutoff, no screening,
-! because VV10's kernel has no compact support the way a Coulomb operator's
-! Schwarz bound has. This module is a capability, not a performance path:
-! correct on a modest grid, and the caller chooses how coarse a grid VV10
-! itself runs on (pyscf and this module both default to "coarser than the
-! semilocal grid" for exactly that reason). Pass 1 and pass 3 are each
-! O(N_grid x n_loc^2) -- the collocation-and-contraction cost the semilocal
-! pipeline also pays -- so for any grid worth running VV10 on at all, pass
-! 2 dominates total time by orders of magnitude.
-!
-! DEVICE RESIDENCY, matching trc_xc_rks/trc_xc_uks exactly: `bas` and
-! `grid` are assumed ALREADY on the device (`bas%to_device()`,
-! `grid%to_device()`, called by whoever built them -- this module reads
-! their flat arrays without a single `copyin` of its own, the same
-! assumption xc_drive makes of `b`/`xg`). `dmat` (either spin layout) is
-! `copyin` on entry (a no-op refcount bump if already resident); `vmat`
-! is `copy` -- present or not, the accumulation inside this
-! call sees the value the caller already put there and the result comes
-! back out whichever way it went in. Every other array (rho, grad rho,
-! sigma, vrho, vsigma, the per-point energy) is local to this call: `enter
-! data create`d here and deleted before returning.
-!
-! PASS 3's RACE. Two points scatter into the same (u, v) when they share a
-! batch's local basis or lie in different batches whose local lists
-! overlap -- exactly trc_xc's kernel-4 situation, and the same fix: the
-! outer loop over points is `do concurrent` with an OpenACC atomic update
-! only under `TRC_DEVICE`; a plain sequential `do` otherwise, because `do
-! concurrent`'s concurrency promise is not one every host compiler honours
-! under a shared, non-atomic update (ifx reorders it and gets the matrix
-! wrong while the energy, summed independently, stays exact). Passes 1 and
-! 2 write only to the index they own (rho(g), grad rho(g); vrho(i),
-! vsigma(i)) and need no such split.
-!
-! MULTI-GPU. With a communicator, pass 2's outer points are split into one
-! CONTIGUOUS range [i0, i1] per rank -- npts/nranks points each, the first
-! npts mod nranks ranks getting one extra -- not round-robin: every point
-! at or above VV10_RHO_TOL costs the same O(npass) inner sum (one below it
-! returns immediately -- vv10_kernel_body's own `if (ri < VV10_RHO_TOL)
-! return` -- so its cost is O(1), not O(npass)), so a contiguous range is
-! already load-balanced WHEN the above-tolerance points are themselves
-! roughly uniform across the grid's point ordering -- measured true on
-! compact systems (water, water clusters); a sparse or strongly elongated
-! one could concentrate them into one contiguous range and leave another
-! mostly O(1) early returns, which this split alone would not rebalance.
-! Either way it keeps every GPU warp either entirely inside a
-! rank's range or entirely outside it, which round-robin (mod(i-1,
-! nranks)) does not -- round-robin interleaves an owned and a skipped
-! point into the SAME warp throughout, so the warp's time is always the
-! owned thread's time no matter how many ranks split the work, measured
-! as no speedup at all between 1 and 2 ranks. A rank leaves its
-! vrho(i)/vsigma(i)/eg(i) at the 0.0_dp vv10_kernel_body already sets
-! before the range check, for every i outside its own [i0, i1], and one
-! allreduce(MPI_SUM) afterward -- a single buffer packing all three
-! arrays, as trc_xc.F90's sum_ranks does for vxc -- reconstructs the full
-! arrays on every rank: each point was computed by exactly one rank and
-! left 0.0_dp by every other, so SUM is exact, not an approximation. Passes
-! 1 and 3 stay REPLICATED on every rank rather than split too -- they are
-! the O(N) cost the SCALING section above says pass 2 dominates "by orders
-! of magnitude", so redistributing them would buy nothing worth the extra
-! communication, and running them identically from the identical
-! (replicated) density is what lets pass 3's scatter into `vmat` come out
-! identical on every rank with no reduction of its own. No comm given
-! (i0 = 1, i1 = npts) makes every point everyone's, unchanged from the
-! no-MPI path.
+! MPI: pass 2's points are split into contiguous ranges [i0, i1] per rank, not round-robin.
+! Round-robin puts owned and skipped points in the same GPU warp, and measured no speedup from
+! 1 to 2 ranks. Each rank fills its own range, and one allreduce(SUM) rebuilds the arrays,
+! which is exact because each point is written by exactly one rank. Passes 1 and 3 are
+! replicated on every rank, since they are cheap next to pass 2. With no communicator
+! (i0 = 1, i1 = npts) nothing changes.
 #include "inc/trc_dc_index.inc"
 
 module trc_vv10
@@ -293,26 +211,12 @@ contains
       call vv10_density_tile(bas, grid, dmat, cap, la, rho, grho, sigma)
 
       !
-      ! GATHER before the O(N^2) pass: every quantity the inner sum needs
-      ! from point j -- w0p(j), K(j), rho(j)*w(j), and r(j) itself -- is a
-      ! function of j ALONE, yet the unguarded double loop recomputed a
-      ! sqrt and a 1/6 power of it once per (i, j) PAIR, N times more often
-      ! than the N values that exist. Below, one O(N) pass (`vv10_gather`)
-      ! filters the points below VV10_RHO_TOL (the same ones the inner sum
-      ! always `cycle`d past) and writes the survivors' precomputed
-      ! quantities into contiguous, struct-of-arrays storage -- r split
-      ! into gx/gy/gz rather than the strided r(3, npts) -- in ascending
-      ! original order. Ascending order is what makes this bit-identical:
-      ! the inner sum over j only ever adds terms in that order (skipping
-      ! the ones below tolerance exactly as before), and inserting or
-      ! removing a step that adds literally 0.0_dp -- which is what a
-      ! below-tolerance j always contributed -- changes nothing at any
-      ! position in a floating-point sum.
-      !
-      ! The filter itself runs on the host -- it is inherently sequential
-      ! (building a compacted index list) and O(N), nothing a device launch
-      ! would help -- so the density this call just built on the device is
-      ! brought back first.
+      ! Gather before the O(N^2) pass. What the inner sum needs from point j (w0p(j), K(j),
+      ! rho(j)*w(j), r(j)) depends on j alone, so vv10_gather computes it once per point, not once
+      ! per pair. Survivors are kept in ascending order in struct-of-arrays form (gx/gy/gz).
+      ! Skipping below-tolerance points and adding exact zeros leaves a floating-point sum
+      ! unchanged, so the result is bit-identical. The filter is sequential and O(N), so it runs
+      ! on the host, and the density is brought back first.
       !$acc update self(rho)
       allocate (gidx(max(npts, 1)))
       npass = 0
@@ -338,17 +242,9 @@ contains
       deallocate (gidx, gx, gy, gz, gkp, gw0p, grpw)
 
       !
-      ! The reduction runs with no `!$acc data` construct open at all --
-      ! the region that carried `vrho`/`vsigma`/`eg`/`grho` on the device
-      ! for passes 1-2 is closed here first, the same thing trc_xc.F90's
-      ! `sum_ranks` call site does (its `!$acc end data` closes xc_drive's
-      ! chunk loop before `sum_ranks` is ever reached), and pass 3 reopens
-      ! its own, narrower region below. A `block` placed inside the open
-      ! region instead was rejected by nvfortran outright ("Unimplemented
-      ! feature: BLOCK construct in the scope of a parallel directive"),
-      ! which is why this is split out rather than folded into the data
-      ! region above.
-      !
+      ! The reduction runs with no data region open. The region holding vrho/vsigma/eg/grho for
+      ! passes 1-2 is closed first, as trc_xc.F90 does before sum_ranks. Pass 3 opens its own,
+      ! narrower region. A block inside the open region was rejected by nvfortran.
       !$acc update self(vrho, vsigma, eg, grho)
       !$acc end data
 
@@ -379,15 +275,11 @@ contains
 
    subroutine vv10_density_tile(bas, grid, dmat, cap, lp, rho, grho, sigma)
       !!
-      !! Pass 1, TILED: rho(g) and grad rho(g) for every point, through the
-      !! same cached-batch-tile + GEMM shape trc_xc.F90's semilocal pipeline
-      !! uses (its own header: "Batched Dense D", Stocks and Barca JCTC 2025).
-      !! Per chunk of batches: collocate chi/gchi ONCE per (local shell, point)
-      !! -- not once per (shell PAIR, point), which is what the plain nested
-      !! loop over local shells cost before this -- gather the density block
-      !! D_b, GEMM X_b = chi_b D_b, then one thread per point reads its row of
-      !! chi/gchi/X to form rho and grad rho. No atomics: every point writes
-      !! only its own index, same as the loop form it replaces.
+      !! Pass 1, tiled: rho(g) and grad rho(g) for every point, using the cached batch-tile and GEMM
+      !! shape of trc_xc.F90's semilocal pipeline (Stocks and Barca, JCTC 2025). Per chunk of batches,
+      !! chi and gchi are collocated once per (shell, point), the density block D_b is gathered, and
+      !! X_b = chi_b D_b is a GEMM. Each point reads its own row. Each point writes only its own
+      !! index, so there are no atomics.
       !!
       type(trc_basis_t), intent(in) :: bas
       type(trc_xc_grid_t), intent(in) :: grid
@@ -707,30 +599,14 @@ contains
    subroutine vv10_kernel(npts, r, w, rho, sigma, c, kvv, beta, npass, gx, gy, gz, gkp, gw0p, grpw, &
                           i0, i1, vrho, vsigma, eg)
       !!
-      !! Pass 2: the O(N^2) double sum -- one launch, the outer point i calling
-      !! vv10_kernel_body once each. The O(N) reduction over j that builds
-      !! vrho(i)/vsigma(i)/eg(i) is entirely inside that one call, owned by
-      !! iteration i alone -- nothing here can legally alias across i, so this
-      !! is as race-free as pass 1, and `do concurrent` promises the compiler
-      !! nothing a plain `do` does not already guarantee.
+      !! Pass 2: the O(N^2) double sum, one launch with outer point i calling vv10_kernel_body
+      !! once per i. The O(N) reduction over j is owned by iteration i alone, so it is race-free.
       !!
-      !! GPU form: `do concurrent`, same as pass 1 and pass 3's GPU form.
-      !!
-      !! CPU form: a plain sequential `do`, same split as pass 3 but for a
-      !! different reason, found by bisection rather than read off the standard.
-      !! ifx (2026.0, Release, the CI host build) makes vrho(i)/vsigma(i)/eg(i)
-      !! come out exactly 0 -- not noisy, not NaN, silently dropped -- but ONLY
-      !! when the value assigned to one of them is built from vv10_kernel_body's
-      !! own `do j` reduction (fsum/usum/wsum) AND the call sits inside a `do
-      !! concurrent`. The same call through a plain `do` is correct to pyscf's
-      !! precision; an output that does not depend on that reduction (a
-      !! constant, or a bare dummy argument) survives `do concurrent` fine; and
-      !! the loop itself still runs either way (its local accumulators compute
-      !! correctly, they just never reach the caller's array through `do
-      !! concurrent`). That is a mis-optimisation of ifx's inlined-reduction
-      !! code path for this one pattern, not a standards question -- gfortran
-      !! and nvfortran both compute pass 2 correctly through `do concurrent`
-      !! already, which is why only the CPU form changes here.
+      !! GPU form: do concurrent. CPU form: a plain do. ifx 2026.0 (Release, the CI host build)
+      !! returns vrho(i)/vsigma(i)/eg(i) as exactly 0 when the value comes from the j reduction
+      !! inside do concurrent. The same call in a plain do is correct, and gfortran and nvfortran
+      !! are correct under do concurrent too. This is a bisected ifx mis-optimisation, so only the
+      !! CPU path differs.
       !!
       integer, intent(in) :: npts, npass, i0, i1
       real(dp), intent(in) :: r(3, npts), w(npts), rho(npts), sigma(npts)

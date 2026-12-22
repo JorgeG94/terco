@@ -1,55 +1,40 @@
 module trc_rccsd_triples_response
    !!
-   !! The (T) response of closed-shell RI-CCSD(T): the HOST REFERENCE of the reverse-mode derivative of the occupied-driven
-   !! (T) energy (trc_rccsd_triples_ijk), in plain loops and host BLAS, for small systems.
+   !! The (T) response of closed-shell RI-CCSD(T): the host reference for the reverse-mode
+   !! derivative of the occupied-driven (T) energy (trc_rccsd_triples_ijk), in plain loops
+   !! and host BLAS, for small systems. It is one pass over the occupied triples i >= j >= k.
    !!
-   !! From the converged (or any fixed) t1(i,a), t2(i,j,a,b), the three-index factors b_oo, b_ov, b_vv of
-   !! `trc_rccsd_ints_t` and the canonical orbital energies, one pass over the occupied triples i >= j >= k returns
+   !! Outputs: e_t (E(T)); t1bar, t2bar (dE(T)/dt1, dE(T)/dt2); b_oo_bar, b_ov_bar, b_vv_bar
+   !! (dE(T)/db of the three-index factors); l1_source, l2_source (what the CCSD Lambda
+   !! equations receive from (T), in pyscf's normalisation); g3_* and gamma_oo, gamma_vv (the
+   !! (T) density, full oo and vv blocks). Arrays use the integral layouts, b_oo(ij,P),
+   !! b_ov(ia,P), b_vv(ab,P), with the first orbital fastest.
    !!
-   !!     e_t                          E(T), the same number as `rccsd_triples_reference`
-   !!     t1bar, t2bar                 dE(T)/dt1, dE(T)/dt2 (t2bar symmetric under (ia) <-> (jb))
-   !!     b_oo_bar, b_ov_bar, b_vv_bar dE(T)/db of the three-index factors (the oo and vv ones symmetric in the pair)
-   !!     l1_source, l2_source         what the CCSD Lambda equations receive from (T), in pyscf's normalisation
-   !!     g3_oo, g3_ov, g3_vv          the (T) increment of g3(pq,P), the density contracted with the factors
-   !!     gamma_oo, gamma_vv           the (T) one-particle density, the FULL oo and vv blocks, off-diagonals included
+   !! The energy as differentiated: for an occupied triple, with m its distinct permutations
+   !! (6 or 3) and c = m/3,
    !!
-   !! with the arrays in the layouts of the integrals: b_oo(ij,P), b_ov(ia,P), b_vv(ab,P), the first orbital fastest.
-   !!
-   !! THE ENERGY AS IT IS DIFFERENTIATED. For an occupied triple (i,j,k), i >= j >= k, not all equal, with m the number
-   !! of its distinct permutations (6, 3), c = m/3:
-   !!
-   !!     A'_o(x,y,K) = [ (o x|f y) | t2(m,o,y,x) ]    K = f (1..nv), then K = nv + m;  built from b_ov, b_vv per orbital
-   !!     B'_{o2 o3}(K,w) = [ t2(o3,o2,w,f) ; -(o2 m|o3 w) ]
-   !!     U1(p,q,r) = A'_i(p,q,:) B'_jk(:,r) + A'_j(q,p,:) B'_ik(:,r)
-   !!     U2(p,q,r) = A'_i(p,q,:) B'_kj(:,r) + A'_k(q,p,:) B'_ij(:,r)
-   !!     U3(p,q,r) = A'_j(p,q,:) B'_ki(:,r) + A'_k(q,p,:) B'_ji(:,r)
-   !!     W(abc) = U1(a,b,c) + U2(a,c,b) + U3(b,c,a),   V(abc) = (ia|jb) t1(kc) + (ia|kc) t1(jb) + (jb|kc) t1(ia)
-   !!     D = e_i + e_j + e_k - e_a - e_b - e_c,   R f(abc) = 4 f(abc) + f(bca) + f(cab) - 2 f(cba) - 2 f(acb) - 2 f(bac)
+   !!     W(abc) = U1(a,b,c) + U2(a,c,b) + U3(b,c,a),   V(abc) = (ia|jb) t1(kc) + ...
+   !!     D = e_i + e_j + e_k - e_a - e_b - e_c
+   !!     R f(abc) = 4 f(abc) + f(bca) + f(cab) - 2 f(cba) - 2 f(acb) - 2 f(bac)
    !!     E(T) = sum_triples c sum_abc (W + V) R(W) / D
    !!
-   !! R is self-adjoint and commutes with D, so dE/dW = c R(2W + V)/D and dE/dV = c R(W)/D. Each product of U is
-   !! reversed with two GEMMs (the adjoints of A' and of B'). The A' adjoint of an orbital is contracted at once with
-   !! the factors and dropped (b_ov_bar, b_vv_bar, and its t2 columns into t2bar), so nothing of shape (o,v,v,v) is ever
-   !! held: this reference rebuilds the (at most three) slices of every triple instead of caching them, and its largest
-   !! arrays are the per-triple 3 v^3 frames, B' (o^2 v (v+o)) and the o^2 v^2 and o^3 v blocks of ovov and ooov.
-   !! These two are rebuilt from the factors, so the adjoints are the derivatives with respect to the factors; the
-   !! integral blocks a caller holds besides the factors are not read.
+   !! R is self-adjoint and commutes with D, so dE/dW = c R(2W + V)/D and dE/dV = c R(W)/D.
+   !! Each product of U is reversed with two GEMMs (the adjoints of A' and B'). The A'
+   !! adjoint is contracted with the factors at once, so no (o,v,v,v) array is held; the
+   !! largest arrays are the per-triple 3 v^3 frames and the o^2 v^2 blocks. The adjoints
+   !! are derivatives with respect to the factors, so integral blocks beyond the factors are
+   !! not read.
    !!
-   !! THE OFF-DIAGONAL DENSITY. E(T) with the denominator written through the full Fock blocks is invariant to rotations
-   !! of the active occupied and of the virtual orbitals, so the pair element follows from the adjoints already held:
+   !! Off-diagonal density: E(T) is invariant to rotations within the active occupied and
+   !! within the virtual orbitals, so the pair element follows from the adjoints already
+   !! held: A_occ(p,q) = t1bar(p,:).t1(q,:) + 2 t2bar.t2 + 2 b_oo_bar.b_oo + b_ov_bar.b_ov,
+   !! and gamma(p,q) = [A(p,q) - A(q,p)] / (2 (e_p - e_q)). This is inaccurate at a small gap,
+   !! so a pair with a gap below `direct_threshold` (or every pair, with `all_direct`, the
+   !! check mode) uses the numerator form instead, gamma_ab = sum (W+V)/D R(W)/D. The two agree
+   !! wherever both apply. `direct_threshold` must be at least RCCSD_TRIPLES_RESPONSE_MIN_GAP,
+   !! since a degenerate pair of a converged SCF is split by only 1e-16 to 1e-15.
    !!
-   !!     A_occ(p,q) = t1bar(p,:).t1(q,:) + 2 t2bar(p,...).t2(q,...) + 2 b_oo_bar(p,..).b_oo(q,..) + b_ov_bar(p,..).b_ov(q,..)
-   !!     gamma(p,q) = [A(p,q) - A(q,p)] / (2 (e_p - e_q))                   (and the same over the virtual index)
-   !!
-   !! which is undefined at a gap of zero and inaccurate at a small one. A pair whose gap is below
-   !! `direct_threshold` (or every pair, with `all_direct`: the check mode) takes its element from the numerator form
-   !! gamma_ab = sum (W+V)/D(a..) R(W)/D(b..) instead: for virtual pairs three dot products of length v^2 per triple, for
-   !! occupied pairs a second pass over the triples (p,l,m) and (q,l,m), l >= m. The two forms agree wherever both apply.
-   !! `direct_threshold` is at least `RCCSD_TRIPLES_RESPONSE_MIN_GAP`, so that no pair is divided by a gap of round-off
-   !! size: a degenerate pair of a converged SCF is split by 1e-16 to 1e-15.
-   !!
-   !! Not here: the device pass, the slice cache, tiles, ranks, the Lambda equations and the gradient driver.
-   !! HOST ONLY: nothing is a `do concurrent`, the BLAS is the host BLAS through pic_gemm.
+   !! HOST ONLY: nothing here is a `do concurrent`; the BLAS is the host BLAS through pic_gemm.
    use pic_types, only: dp, int_index
    use pic_blas_interfaces, only: pic_gemm
    use pic_sorting, only: sort_index

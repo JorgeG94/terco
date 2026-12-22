@@ -2,38 +2,29 @@ module trc_mdg
    !!
    !! McMurchie-Davidson exchange (and Coulomb), per class, in do concurrent.
    !!
-   !! For the g classes above TERCO_RYS_G_LTOT (the only ones scripts/gen_md_k.py
-   !! generates), binkernel_fock_bins skips the class and this pass adds it into the same
-   !! folded matrix. The per-window algebra is the generator's: E matrices, R per
-   !! primitive quartet, S = PQ Hk^T without storing PQ, the integral rows and
-   !! their digestion. What lives here is the ORDER OF THE WORK.
+   !! Used for the g classes above TERCO_RYS_G_LTOT, which binkernel_fock_bins skips; this
+   !! pass adds them into the same folded matrix. The per-window algebra (E matrices, R per
+   !! primitive quartet, S = PQ Hk^T without storing PQ, digestion) comes from the generator
+   !! in scripts/gen_md_k.py. This module owns the ORDER of the work.
    !!
-   !! GROUPS. The shell pairs of the MD J object are grouped by (l_a, l_b) type and
-   !! primitive count, so every window of a group pair has one shape, and each
-   !! group is sorted by its Schwarz bound, largest first.
+   !! Groups: MD J shell pairs are grouped by (l_a, l_b) and primitive count, so every window
+   !! of a group pair has one shape, and each group is sorted by Schwarz bound, largest first.
    !!
-   !! STAIRCASE. A bra block of up to MDG_BLOCK sorted pairs, with largest bound
-   !! Q_1, can only meet ket pairs with 4 Q_1 Q_cd max|D| > thresh: a PREFIX of
-   !! the sorted ket list, found by bisection. A block with an empty prefix ends
-   !! the bra loop, since every later block is smaller still: the early exit of
-   !! Ufimtsev and Martinez's exchange, here at the granularity of a window. Inside
-   !! a window the HGP kernels' per-quartet screen still skips what the coarse
-   !! cut lets through.
+   !! Staircase: a bra block of sorted pairs with largest bound Q_1 can only meet ket pairs
+   !! with 4 Q_1 Q_cd max|D| > thresh, which is a prefix of the sorted ket list (bisection).
+   !! An empty prefix ends the bra loop, since later blocks are smaller still: the early exit
+   !! of Ufimtsev and Martinez's exchange, at window granularity. Within a window the HGP
+   !! kernels' per-quartet screen still applies.
    !!
-   !! The binkernel_fock_bins segments this replaces are split by Schwarz decade and by
-   !! primitive count, and the first prototype ran one window per segment: 1462
-   !! windows per Fock build on w20 cc-pVTZ, each far too small to fill the GPU
-   !! (nsys, V100).
+   !! One window per Schwarz decade and primitive count gave 1462 windows per Fock build on
+   !! w20 cc-pVTZ, too small to fill a V100 (nsys); the sorted staircase replaces that.
    !!
-   !! REFERENCES (inspiration; the formulation and code here are terco's own)
+   !! REFERENCES (the formulation and code are terco's own)
    !!   L. E. McMurchie, E. R. Davidson, J. Comput. Phys. 26, 218 (1978).
-   !!   I. S. Ufimtsev, T. J. Martinez, J. Chem. Theory Comput. 4, 222 (2008);
-   !!     5, 1004 (2009).
+   !!   I. S. Ufimtsev, T. J. Martinez, J. Chem. Theory Comput. 4, 222 (2008); 5, 1004 (2009).
    !!   E. Palethorpe, G. M. J. Barca, J. Chem. Theory Comput. 21, 9388 (2025).
-   !!   E. Palethorpe, R. Stocks, G. M. J. Barca, ChemRxiv (2026),
-   !!     doi:10.26434/chemrxiv.15004739/v2.
-   !!   A. Asadchev, E. F. Valeev, J. Phys. Chem. A 127, 10889 (2023);
-   !!     J. Chem. Phys. 160, 244109 (2024).
+   !!   E. Palethorpe, R. Stocks, G. M. J. Barca, ChemRxiv (2026), doi:10.26434/chemrxiv.15004739/v2.
+   !!   A. Asadchev, E. F. Valeev, J. Phys. Chem. A 127, 10889 (2023); J. Chem. Phys. 160, 244109 (2024).
    !!
    use pic_types, only: dp, int64, int_index
    use pic_logger, only: global_logger

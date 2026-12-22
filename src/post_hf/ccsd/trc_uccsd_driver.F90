@@ -1,61 +1,48 @@
 module trc_uccsd_driver
    !!
-   !! The open-shell (UHF reference) RI-CCSD driver: from the fitted integrals of trc_uccsd_ints, the MP2 start,
-   !! the amplitude update with DIIS, convergence, and the converged amplitudes kept for the (T) step.
+   !! The open-shell (UHF reference) RI-CCSD driver: from the fitted integrals of trc_uccsd_ints,
+   !! the MP2 start, the DIIS amplitude update, convergence, and the converged amplitudes kept for
+   !! the (T) step. Per iteration (as trc_rccsd_driver, on the five spin blocks):
    !!
-   !! ALGORITHM, per iteration (trc_rccsd_driver's, on the five spin blocks):
+   !!     (t1', t2') = update(t1, t2)        from the same input amplitudes
+   !!     e = t' - t                         the step, measured on the device
+   !!     (t1, t2) <- DIIS(history of t', e)  or t' itself while the history is short
+   !!     E = E_corr(t1, t2)
    !!
-   !!     (t1', t2') = update(t1, t2)              trc_uccsd_update, from the SAME input amplitudes
-   !!     e = t' - t                               the step; its size is measured on the device
-   !!     (t1, t2) <- DIIS(history of t', e)       or t' itself while the history is short (trc_uccsd_diis)
-   !!     E = E_corr(t1, t2)                       of the amplitudes the NEXT iteration starts from
+   !! The start is t1 = 0, t2 = MP2 (pyscf's init_amps), or state%amps when state%use_start is set.
+   !! DIIS starts at diis_start (default 1) with history diis_size (default 8; 0 or 1 disables it).
    !!
-   !! The start is t1 = 0, t2 = MP2 (pyscf's UCCSD init_amps; E_MP2 is its energy), or the amplitudes the caller left
-   !! in `state%amps` when `state%use_start` is set. DIIS starts pushing at iteration `diis_start` (default 1) with the
-   !! history length `diis_size` (default 8; 0 or 1 switches it off).
+   !! Converged when |E_k - E_{k-1}| < conv_energy (1e-8) and max|t' - t| < conv_amplitude (1e-6,
+   !! over all five blocks). A NaN or infinite step or energy stops the run as not converged, and the
+   !! test is written so a NaN can never satisfy it. Reaching max_iterations is also not converged.
    !!
-   !! CONVERGENCE, as trc_rccsd_driver: CONVERGED when both |E_k - E_{k-1}| < conv_energy (default 1e-8) and
-   !! max |t' - t| < conv_amplitude (default 1e-6, the largest element of the step over all five blocks, full). A
-   !! step or an energy that is NaN or infinite stops the run as NOT converged with a message; the test is written
-   !! so that a NaN can never satisfy it. Hitting `max_iterations` is not converged, with a message.
+   !! T1 diagnostic: sqrt((||t1a||^2 + ||t1b||^2) / (2 (noa + nob))). For a closed shell this is the
+   !! restricted value. pyscf's UCCSD has no such diagnostic, so this is our own choice.
    !!
-   !! THE T1 DIAGNOSTIC is sqrt((||t1a||^2 + ||t1b||^2) / (2 (noa + nob))): for a closed shell (t1a = t1b, noa = nob
-   !! = no) it is the restricted one, sqrt(||t1||^2 / (2 no)). pyscf's UCCSD has no get_t1_diagnostic; this is a
-   !! choice, stated.
+   !! Handle: trc_uccsd_solve reads the integrals (device-resident, owned by the caller) and leaves
+   !! the last iterate in state%amps, which is the converged one when state%result%converged. The
+   !! (T) step reads it. The caller calls state%release(). A refused run leaves state%amps empty
+   !! unless use_start supplied them. The update, DIIS history and second amplitude set are freed
+   !! on every path.
    !!
-   !! THE HANDLE. `trc_uccsd_solve` takes integrals the caller built and owns (they are only read, on the device) and
-   !! leaves in `state%amps` the last iterate (t1a, t1b, t2aa, t2ab, t2bb on the host and the device; the converged
-   !! one when `state%result%converged`), which the (T) step reads. The caller calls `state%release()`. A refused run
-   !! leaves `state%amps` empty unless `use_start` supplied them. The update, the DIIS history and the second set of
-   !! amplitudes are private to the run and released before it returns, on every path.
+   !! Peak device memory, in doubles, beyond the integrals (oa, va, ob, vb per spin; P = naux;
+   !! N2 = oa^2 va^2 + ob^2 vb^2 + oa ob va vb, one amplitude set):
+   !!     2 (oa va + ob vb + N2)                     amplitudes, old and new
+   !!   + 4 nbig + 2 max(oa, ob)^4                   the update's buffers (trc_uccsd_update)
+   !!   + (2 o^2 + 5 o v) P summed over spins, + 2 o P max(o, v)    the dressing (trc_uccsd_dress)
+   !!   + ladder blocks at chunk nch (trc_uccsd_ladder)
+   !!   + (2 size + 1) n_diis                       the DIIS history, n_diis ~ amplitude count
+   !!   + 2 (oa va + 2 ob vb)                       the energy's partial sums
+   !! The ladder chunk defaults to the largest under its budget, capped at half the free device
+   !! memory. Nothing with three or four virtual indices is held. Each part is checked with
+   !! device_memory_fits before allocation. Too little memory is a refusal (result%refused), not an
+   !! abort. device_free_cap is the test hook.
    !!
-   !! PEAK DEVICE MEMORY of a run, in doubles (o, v per spin: oa = noa, va = nva, ob = nob, vb = nvb; P = naux;
-   !! N2 = oa^2 va^2 + ob^2 vb^2 + oa ob va vb, the doubles of one amplitude set), beyond the integrals:
+   !! Timing: each stage is a step of state%steps, timed on the device. verbose prints one line
+   !! per iteration and the step table.
    !!
-   !!     2 (oa va + ob vb + N2)                                       the amplitudes and the new ones (full)
-   !!   + 4 nbig + 2 max(oa, ob)^4                                     the update's lent buffers (trc_uccsd_update)
-   !!       nbig = max((oa va)^2, (ob vb)^2, (oa vb)^2, (ob va)^2, oa ob va vb, oa^3 va, ob^3 vb, oa^2 ob vb, ob^2 oa va)
-   !!   + sum over the spins (2 o^2 + 5 o v) P + 2 o P max(o, v)      the dressing (trc_uccsd_dress), roughly
-   !!   + 2 vmax nch P + 2 vmax^2 nch^2 + omax^2 nch^2                 the ladder's blocks at chunk nch (trc_uccsd_ladder)
-   !!   + (2 size + 1) n_diis                                          the DIIS history (trc_uccsd_diis),
-   !!       n_diis = oa va + ob vb + oa(oa-1)/2 va(va-1)/2 + ob(ob-1)/2 vb(vb-1)/2 + oa ob va vb (same spin packed);
-   !!       2 n_diis when the history is on the host (`diis_host`, or when (2 size + 1) n_diis passes
-   !!       RCCSD_DIIS_FREE_FRACTION of the free device memory at that point, as in trc_rccsd_driver)
-   !!   + 2 (oa va + 2 ob vb)                                          the energy's partial sums (trc_uccsd_inter)
-   !!
-   !! The ladder's chunk, when not asked for, is the largest under its default budget capped at half the free device
-   !! memory (trc_uccsd_ladder). Nothing with three or four virtual indices is held (the ladder dresses b_vv a chunk
-   !! at a time). Each part is checked with `device_memory_fits` before it is allocated, in this order; too little
-   !! memory is a refusal with a message (`result%refused`), never an abort. `device_free_cap` is the test hook (trc_device_memory).
-   !!
-   !! TIMING. Each stage is a step of `state%steps` (trc_uccsd_update names them), timed on the device; `verbose`
-   !! prints one line per iteration, the step table and the mean time of an iteration through global_logger.
-   !!
-   !! FEWER THAN TWO CORRELATED ELECTRONS (`ints%uncorrelated()`): the run is converged at once, every energy 0,
-   !! no iteration and no array, with one log line saying why (the H atom; Li or Na with a frozen core).
-   !!
-   !! One rank: no MPI call is made.
-   !!
+   !! Fewer than two correlated electrons (ints%uncorrelated()): converged at once, all energies 0,
+   !! no iteration, with a log line (the H atom, or Li and Na with a frozen core). One rank: no MPI.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_logger, only: global_logger
