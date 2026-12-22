@@ -336,6 +336,10 @@ program trc_main
    call r%cli%add_option("make-efp-screen-sweeps", "most sweeps of a screening fit of --make-efp (12); more change the "// &
                          "exponents")
    call r%cli%add_option("make-efp-memory", "device memory the response of --make-efp may use, GiB (default: what is free)")
+   call r%cli%add_option("make-efp-solver", "how --make-efp solves the response: auto (dense if it fits in memory, else "// &
+                         "iterative; the default), dense or iterative")
+   call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
+   call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
                          "separated by commas. The geometry has the fragments one after another, each with the atoms of "// &
                          "one potential in its order and its rigid geometry")

@@ -10,7 +10,8 @@ target_sources(
           trc_tddft_grad.F90          # TDA/CIS excited-state nuclear gradients for several roots: Z-vector, one gradient_pairs sweep, XC response
           trc_tddft_rpa_grad.F90      # the same for the full RPA (TDHF / Casida TDDFT): X + Y and X - Y in the Z-vector and the derivative pairs
           trc_imagfreq_dense.F90      # dense A+B and A-B, exact or fitted, and one Cholesky solve per imaginary frequency
-          trc_imagfreq.F90            # static and imaginary-frequency dipole/quadrupole polarizabilities of an RHF reference: the entry, its refusals and the memory limit
+          trc_imagfreq_iterative.F90  # the same systems without the matrices: one shared space for every drive and frequency
+          trc_imagfreq.F90            # static and imaginary-frequency dipole/quadrupole polarizabilities of an RHF reference: the entry, its refusals, the memory limit and the choice of solver
           trc_lmo_response.F90        # the same polarizabilities distributed over localised orbitals, at their centroids
           trc_makefp.F90              # every number of an effective fragment potential: localisation, multipoles, response and screening in one call, sharing their device data
           trc_tddft_run.F90           # the entry the C ABI and CLI call: energies and one root's gradient from a converged SCF, grid response on by default

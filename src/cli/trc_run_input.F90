@@ -67,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 131
+   integer, parameter :: NKEYS = 134
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -138,6 +138,9 @@ module trc_run_input
       run_input_key_t("makefp", "vdw_scale", "make-efp-vdw-scale", KIND_FLOAT), &
       run_input_key_t("makefp", "screen_sweeps", "make-efp-screen-sweeps", KIND_INT), &
       run_input_key_t("makefp", "memory", "make-efp-memory", KIND_FLOAT), &
+      run_input_key_t("makefp", "solver", "make-efp-solver", KIND_STRING), &
+      run_input_key_t("makefp", "tolerance", "make-efp-tolerance", KIND_FLOAT), &
+      run_input_key_t("makefp", "max_iterations", "make-efp-iterations", KIND_INT), &
       run_input_key_t("makefp", "file", "make-efp-file", KIND_PATH), &
       run_input_key_t("efp", "potentials", "efp", KIND_PATH_LIST), &
       run_input_key_t("efp", "fit", "efp-fit", KIND_BOOL), &

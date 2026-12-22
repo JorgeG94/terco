@@ -322,6 +322,9 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
 | `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
 | `memory` | float | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
+| `solver` | string | `--make-efp-solver` | `auto` (the default: dense if it fits in that memory, else iterative), `dense` or `iterative` |
+| `tolerance` | float | `--make-efp-tolerance` | relative residual the iterative response stops at (1e-7) |
+| `max_iterations` | integer | `--make-efp-iterations` | iterations after which the iterative response is an error (60) |
 
 ### `[efp]`
 
