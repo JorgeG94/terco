@@ -273,6 +273,7 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
+| `makefp` | the effective fragment potential |
 | `hessian` | the Hessian and the vibrational analysis |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
@@ -300,6 +301,13 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+`--makefp` adds `"makefp"`, every number of the fragment potential in atomic units: the sizes, `"multipoles"` (`"labels"`,
+`"atoms"`, `"points"`, `"masses"`, `"nuclear charges"`, `"electronic charges"`, `"dipoles"`, `"quadrupoles"`,
+`"octupoles"`), `"screening"` (`"screen2"`, `"screen"`, `"rms"`, `"converged"`), `"orbitals"` (`"centroids"`,
+`"coefficients"`, `"fock matrix"`, `"canonical coefficients"`, `"canonical energies"`) and `"polarizabilities"` (`"static"`,
+`"imaginary frequencies"`, `"weights"`, `"dynamic"`, `"dipole quadrupole"`, `"quadrupole quadrupole"`). The arrays are flat,
+the first index fastest, in the shapes and component orders {doc}`library` gives for the `trc_makefp_*` calls;
+coefficients have terco's component order and normalisation and belong to the basis as its file has it.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

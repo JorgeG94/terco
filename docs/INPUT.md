@@ -309,6 +309,19 @@ approximation = "tda"
 optimize = true        # the first singlet excited state
 ```
 
+### `[makefp]`
+
+An effective fragment potential after a closed-shell Hartree-Fock SCF, exact or density-fitted, in a Cartesian basis
+(`[basis] cartesian = true` where the file is spherical).
+
+| Key | Type | Flag | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `--makefp` | compute the potential; any other key of the table needs it |
+| `dispersion` | string | `--makefp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
+| `vdw_scale` | float | `--makefp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
+| `screen_sweeps` | integer | `--makefp-screen-sweeps` | most sweeps of a screening fit (12) |
+| `memory` | float | `--makefp-memory` | device memory the response may use, GiB (what is free) |
+
 ### `[driver]`
 
 | Key | Type | Flag | Meaning |
