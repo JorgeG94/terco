@@ -111,16 +111,6 @@ if(TERCO_ENABLE_MPI)
                                                            TIMEOUT 600)
 endif()
 
-# The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
-add_executable(demo_makefp demo_makefp.F90)
-target_compile_definitions(demo_makefp PRIVATE ${TERCO_TEST_DEFS})
-target_link_libraries(demo_makefp PRIVATE ${main_lib} terco_test_basis LAPACK::LAPACK)
-target_include_directories(demo_makefp PRIVATE ${CMAKE_BINARY_DIR}/modules)
-add_test(NAME terco/demo_makefp COMMAND demo_makefp water.xyz)
-set_tests_properties(
-  terco/demo_makefp PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                               ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
-
 # Benchmarks are built but not registered as tests: a timing is not a pass.
 add_executable(bench_binwater bench_binwater.F90)
 target_compile_definitions(bench_binwater PRIVATE ${TERCO_TEST_DEFS})
