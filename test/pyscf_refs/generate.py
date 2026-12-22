@@ -6713,7 +6713,9 @@ def gen_xc_fxc():
     rho[1, 1] = pts[:, 3] / rho[0, 1]
     rho[1, 2] = np.sqrt(pts[:, 4] - rho[1, 1] ** 2)
     w = RefWriter("xc_fxc.ref")
-    w.header("xc_fxc", [ROOT / "test" / "check_xc_fxc.F90", ROOT / "src" / "xc" / "trc_xc_functional_fxc.F90"])
+    # Not the module the ids come from: CI's OpenMP job rewrites src/ before it
+    # hashes, and check_xc_fxc itself fails if the kernels no longer match.
+    w.header("xc_fxc", [ROOT / "test" / "check_xc_fxc.F90"])
     w.int_("NKERNEL", len(stems))
     w.int_("NPOINT", n)
     w.matrix("X", pts.T)
