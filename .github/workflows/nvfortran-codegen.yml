@@ -7,7 +7,7 @@ name: nvfortran codegen
 # at a sweep of path lengths. No GPU needed; it is slow, so it runs only when
 # the generated kernels can have changed, nightly, and by hand.
 
-# PAUSED: only lint.yml runs by itself for now. Revert the commit that added this
+# PAUSED to avoid compiling: only lint and session-links run by themselves for now. Revert the pull request that added this
 # line to restore the triggers.
 on:
   workflow_dispatch:

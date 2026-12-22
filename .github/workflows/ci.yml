@@ -15,7 +15,7 @@ name: ci
 # The GPU build is left to a developer with a card, and to the checks in
 # `test/` that report their own tolerances.
 
-# PAUSED: only lint.yml runs by itself for now. Revert the commit that added this
+# PAUSED to avoid compiling: only lint and session-links run by themselves for now. Revert the pull request that added this
 # line to restore the triggers.
 on:
   workflow_dispatch:
