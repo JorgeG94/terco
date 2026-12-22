@@ -69,19 +69,20 @@ module trc_imagfreq_iterative
 
    public :: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t
    public :: imagfreq_iterative_bytes, imagfreq_iterative_min_space, imagfreq_iterative_space
-   public :: ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED
+   public :: exact_products, fitted_products, gram_matrix
+   public :: ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED, ST_ITERATIVE_CORRECT
 
    integer, parameter :: ST_ITERATIVE_DRIVES = 1, ST_ITERATIVE_ENGINE = 2, ST_ITERATIVE_FITTED = 3, ST_JK = 4, ST_K = 5, &
                          ST_TRANSFORM = 6, ST_PROJECT = 7, ST_SMALL = 8, ST_RESIDUAL = 9, ST_ORTHO = 10, &
-                         ST_ITERATIVE_CONTRACT = 11, N_STEPS = 11
+                         ST_ITERATIVE_CONTRACT = 11, ST_ITERATIVE_CORRECT = 12, N_STEPS = 12
    !! The rows of `imagfreq_iterative_t%tbl`; `trc_imagfreq` fills the public ones, except that the fitted products are
-   !! added here too.
+   !! added here too and the last is `trc_imagfreq_corrected`'s.
    character(len=24), parameter :: STEP_NAMES(N_STEPS) = [character(len=24) :: "drives (moments)", &
                                                           "integral engine setup", "fitted blocks, products", &
                                                           "J and K builds (A+B)", "K builds (A-B)", &
                                                           "AO/MO transforms", "project the operator", &
                                                           "subspace solve (host)", "residuals", "orthonormalise", &
-                                                          "contract tensors"]
+                                                          "contract tensors", "correct the fit"]
 
    real(dp), parameter :: KEEP_OWN = 0.25_dp, KEEP_SHARED = 0.1_dp
    !! New directions are the principal axes of the preconditioned residuals; those shorter than this fraction of
@@ -992,29 +993,39 @@ contains
       class(imagfreq_iterative_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: la
       type(df_excitation_t), intent(inout) :: dfx
-      real(dp), allocatable :: jx(:, :), k1(:, :), k2(:, :)
-      type(timer_type) :: tc
       type(trc_progress_t) :: progress
-      integer :: nb, first, last, k
+      integer :: first, last, k
 
       if (.not. this%dims%shared) error stop "trc_imagfreq_iterative: the fitted products are made for a shared space"
-      nb = min(this%opts%batch, this%nnew)
-      allocate (jx(this%nov, nb), k1(this%nov, nb), k2(this%nov, nb))
-      !$acc enter data create(jx, k1, k2)
       call progress%start("  imagfreq:   vectors applied", this%nnew, this%opts%verbose)
-      do first = this%m(1) + 1, this%m(1) + this%nnew, nb
-         last = min(first + nb - 1, this%m(1) + this%nnew)
-         k = last - first + 1
-         call this%tbl%step_on(la, ST_ITERATIVE_FITTED, tc)
-         call dfx%apply(la, k, this%v(1, first), jx, k1, k2, .true.)
-         call combine_fitted(this%nov, k, jx, k1, k2, this%ap(1, first), this%am(1, first))
-         call add_diagonal(this%nov, k, this%de, this%v(1, first), this%ap(1, first))
-         call add_diagonal(this%nov, k, this%de, this%v(1, first), this%am(1, first))
-         call this%tbl%step_off(la, ST_ITERATIVE_FITTED, tc)
-         call progress%update(last - this%m(1))
+      last = this%m(1) + this%nnew
+      do first = this%m(1) + 1, last, this%opts%batch
+         k = min(this%opts%batch, last - first + 1)
+         call fitted_products(this, la, dfx, k, this%v(1, first), this%ap(1, first), this%am(1, first))
+         call progress%update(first + k - 1 - this%m(1))
       end do
-      !$acc exit data delete(jx, k1, k2)
    end subroutine iterative_apply_fitted
+
+   subroutine fitted_products(this, la, dfx, k, x, yp, ym)
+      !! yp := (A+B) x and ym := (A-B) x of k vectors, at most as many as `dfx` was set up for, over its fit
+      class(imagfreq_iterative_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: la
+      type(df_excitation_t), intent(inout) :: dfx
+      integer, intent(in) :: k
+      real(dp), intent(in) :: x(this%nov, k)
+      real(dp), intent(inout) :: yp(this%nov, k), ym(this%nov, k)
+      real(dp), allocatable :: jx(:, :), k1(:, :), k2(:, :)
+      type(timer_type) :: tc
+      allocate (jx(this%nov, k), k1(this%nov, k), k2(this%nov, k))
+      !$acc enter data create(jx, k1, k2)
+      call this%tbl%step_on(la, ST_ITERATIVE_FITTED, tc)
+      call dfx%apply(la, k, x, jx, k1, k2, .true.)
+      call combine_fitted(this%nov, k, jx, k1, k2, yp, ym)
+      call add_diagonal(this%nov, k, this%de, x, yp)
+      call add_diagonal(this%nov, k, this%de, x, ym)
+      call this%tbl%step_off(la, ST_ITERATIVE_FITTED, tc)
+      !$acc exit data delete(jx, k1, k2)
+   end subroutine fitted_products
 
    ! ------------------------------------------------------------------ kernels, one launch each
 

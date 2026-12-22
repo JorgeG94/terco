@@ -12,7 +12,8 @@ module check_imagfreq_suite
    !!  6. with a fit: chunks of auxiliary functions, resident, rebuilt and mixed, equal the unblocked matrices;
    !!  7. the iterative solver against the dense one: at two tolerances, in a space so small that it restarts, over a
    !!     fit whose blocks are rebuilt, at its memory limit, with the SCF's integral engine, which it must hand back
-   !!     as it came; what it must report instead of an answer;
+   !!     as it came; through the small fit that exact products correct, which must give the exact answer and leave the
+   !!     verdict to the plain solver when it gives up; what it must report instead of an answer;
    !!  8. the refusals, by the words that name them, and the memory limit at the exact byte, where the automatic
    !!     choice changes solver.
    !! Mode "unstable" instead runs singlet O2 with (pi*_x)^2 occupied: its real RHF solution lies above the complex
@@ -34,7 +35,7 @@ module check_imagfreq_suite
    use trc_tddft_df, only: tddft_df_set_blocks
    use trc_df_kernels, only: DF_LMAX_AUX
    use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, trc_imagfreq_memory_bytes, &
-                           trc_imagfreq_iterative_bytes, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+                           trc_imagfreq_iterative_bytes, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE, TRC_SMALL_FIT_ON
    use trc_test_basis, only: read_xyz
    use trc_basis_json, only: trc_basis_from_json
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_vector, ref_read_matrix, ref_read_matrix3
@@ -84,6 +85,7 @@ contains
                   new_unittest("iterative with restarts", test_restarts), &
                   new_unittest("iterative over fit chunks", test_iterative_chunks), &
                   new_unittest("iterative with the SCF's engine", test_iterative_lent), &
+                  new_unittest("iterative through the small fit", test_small_fit), &
                   new_unittest("iterative failures and memory", test_iterative_limits), &
                   new_unittest("refusals and memory limit", test_refusals) &
                   ]
@@ -427,6 +429,59 @@ contains
       call compare_amplitudes(error, res, base, TOL_ITER, "iterative, the SCF's engine")
    end subroutine test_iterative_lent
 
+   subroutine test_small_fit(error)
+      !! One s and one p function per atom stand in for the integrals, wrong by several percent: only the corrections
+      !! make the answer the dense solver's. With the SCF's engine, whose threshold must come back; static only; and out
+      !! of rounds, where the plain solver takes over and reports.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_imagfreq_options_t) :: opts
+      type(trc_imagfreq_result_t) :: res, dense
+      type(trc_scf_result_t) :: own
+      type(trc_pair_eri_cache_t) :: cache
+      real(dp) :: after
+      if (sopts%df) return
+      opts%origin = origin
+      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%small_fit = TRC_SMALL_FIT_ON
+      call solve(opts, res)
+      call compare_amplitudes(error, res, base, TOL_ITER, "small fit")
+      if (allocated(error)) return
+      call check(error, res%fit_rounds > 0 .and. res%residual <= opts%tolerance .and. &
+                 min(res%applications, res%applications_minus) > 0, "the small fit was used and corrected")
+      if (allocated(error)) return
+      opts%tolerance = 1.0e-10_dp
+      call solve(opts, res)
+      call compare_amplitudes(error, res, base, 1.0e-3_dp*TOL_ITER, "small fit, tolerance 1e-10")
+      if (allocated(error)) return
+      call check(error, res%fit_rounds > 0, "the small fit was used at tolerance 1e-10")
+      if (allocated(error)) return
+
+      opts%tolerance = 1.0e-7_dp
+      call trc_scf_run(bas, nocc, nocc, sopts, own, la=la, pair_eri_cache=cache)
+      call trc_imagfreq_solve(bas, la, scf, nocc, sopts, opts, res, pair_eri_cache=cache)
+      after = cache%eri%thresh
+      call cache%release()
+      call check(error, res%engine_reused .and. res%fit_rounds > 0 .and. after == sopts%eri_thresh, &
+                 "the SCF's engine is used and its threshold put back")
+      if (allocated(error)) return
+      call compare_amplitudes(error, res, base, TOL_ITER, "small fit, the SCF's engine")
+      if (allocated(error)) return
+
+      allocate (opts%freq(0))
+      opts%solver = TRC_IMAGFREQ_DENSE
+      call solve(opts, dense)
+      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      call solve(opts, res)
+      call compare_amplitudes(error, res, dense, TOL_ITER, "small fit, static only")
+      if (allocated(error)) return
+      call check(error, res%fit_rounds > 0 .and. res%applications_minus == 0, "static: A-B is not needed")
+      if (allocated(error)) return
+
+      opts%max_iteration = 2
+      call solve(opts, res)
+      call expect_refusal(error, res, "the iterative response did not converge in 2 iterations")
+   end subroutine test_small_fit
+
    subroutine test_iterative_limits(error)
       !! What the iterative solver must not return as an answer, and the memory it starts at
       type(error_type), allocatable, intent(out) :: error
@@ -570,6 +625,11 @@ contains
       opts%solver = TRC_IMAGFREQ_ITERATIVE
       call solve(opts, res)
       call global_logger%info("imagfreq unstable reference, iterative: "//res%err%get_message())
+      call expect_refusal(error, res, "A-B is not positive definite")
+      if (allocated(error)) return
+      ! The fit may or may not see the instability; the plain solver's word is what comes back.
+      opts%small_fit = TRC_SMALL_FIT_ON
+      call solve(opts, res)
       call expect_refusal(error, res, "A-B is not positive definite")
    end subroutine test_unstable
 
