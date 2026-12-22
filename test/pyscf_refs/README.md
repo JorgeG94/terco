@@ -282,6 +282,7 @@ to 1.5e-12, so they hold the general tolerance.
 | (new, moments) | `moments.ref` | `check_moments.F90` |
 | (new, localised orbitals) | `lmo_response_<molecule>_<basis>.ref` (metalquicha's MAKEFP potentials, not pyscf: `TERCO_MQC_EFP` names the directory of its `.efp` files) | `check_lmo_response.F90` |
 | (new, distributed multipoles) | `dma.ref` (metalquicha's point rule over an uncontracted pyscf molecule, `int1e_r/rr/rrr`; no terco binary needed) | `check_dma.F90` |
+| (new, damping exponents) | `esp_damping.ref` (mqc's grid and fit in numpy, mqc's multipoles, pyscf's SCF and `int1e_grids`; no terco binary needed) | `check_esp_damping.F90` |
 | (new, TDDFT basis sets) | `tddft_basis_<molecule>_<basis>_<functional>.ref` (TDA and RPA, no f bases: trc_tddft refuses them; pyscf Davidson checked against the dense roots) | `check_tddft_basis.F90` |
 
 Every `terco/*_vs_pyscf_ref`/`*_ref` ctest entry these scripts used to back

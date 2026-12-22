@@ -770,3 +770,8 @@ target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive
 # functions and six-fold ties, plus the sum rule, translation, rotation and the refusals. No SCF, any TERCO_LMAX.
 terco_add_check(check_dma check_dma.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_dma PRIVATE test-drive::test-drive)
+# The electrostatic damping fit of a fragment potential (src/scf/analysis/trc_esp_damping.F90) at fixed orbitals and
+# multipoles against libcint and numpy (pyscf_refs/esp_damping.ref): grid, potential, both fits; the routes against each
+# other, and the refusals. No SCF.
+terco_add_check(check_esp_damping check_esp_damping.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_esp_damping PRIVATE test-drive::test-drive)
