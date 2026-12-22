@@ -32,7 +32,7 @@ contains
 
       call parse_options(r, options)
       options%timings = .not. r%cli%is_set("silent")
-      call split(r, files)
+      call split_file_names(r, files)
       allocate (potentials(size(files)))
       do k = 1, size(files)
          call trc_efp_read_file(trim(files(k)), potentials(k), error)
@@ -82,8 +82,10 @@ contains
       end if
    end subroutine parse_options
 
-   subroutine split(r, files)
-      !! The file names between the commas
+   subroutine split_file_names(r, files)
+      !! The file names between the commas.
+      !! Not `split`: nvfortran sees pic_tokenizer's here, through pic_cli and in spite of its `only`, and refuses a second
+      !! declaration.
       type(run_t), intent(inout) :: r
       character(len=:), allocatable, intent(out) :: files(:)
       character(len=:), allocatable :: list
@@ -104,7 +106,7 @@ contains
          first = first + comma
          if (len_trim(files(k)) == 0) call run_die(r, N_POTENTIALS//" has an empty file name in '"//list//"'")
       end do
-   end subroutine split
+   end subroutine split_file_names
 
    subroutine report(files, type_of, energy, best_fit)
       character(len=*), intent(in) :: files(:)
