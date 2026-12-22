@@ -124,7 +124,7 @@ module trc_rccsd_triples_vtile
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_rccsd_ints, only: trc_rccsd_ints_t
    use trc_rccsd_vvtile, only: rccsd_vvtile_gather, rccsd_vvtile_pblock, rccsd_vvtile_pblock_cols
-   use trc_rccsd_vvstore, only: rccsd_vvstore_gather, rccsd_vvstore_pblock
+   use trc_rccsd_vvstore, only: rccsd_vvstore_gather, rccsd_vvstore_pblock, rccsd_vvstore_place
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_dev, only: trc_rccsd_triples_dev_options_t
    implicit none
@@ -1150,7 +1150,7 @@ contains
       call global_logger%info(trim(line))
       if (ts%streamed) then
          if (ints%vv_store%is_open()) then
-            source = "the node's shared window"
+            source = rccsd_vvstore_place(ints%vv_store)
          else if (ints%vv_mapped) then
             source = "the private host array (the mapped device array stays unread)"
          else

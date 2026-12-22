@@ -1040,7 +1040,7 @@ contains
       call refused(error, COMMON//' --riccsd --cc-vv-stream on --cc-ladder direct', 'b_stream2', "needs the half ladder form")
       call refused(error, COMMON//' --cc-vv-stream on', 'b_stream3', "need --riccsd")
       call refused(error, COMMON//' --riccsd --cc-vv-shared maybe', 'b_shared', &
-                   "--cc-vv-shared ([riccsd] vv_shared) must be on, off or auto")
+                   "--cc-vv-shared ([riccsd] vv_shared) must be on, off, split or auto")
       call refused(error, COMMON//' --cc-vv-shared on', 'b_shared2', "need --riccsd")
       call refused(error, COMMON//' --riccsd --cc-vv-shared on --cc-vv-stream off', 'b_shared3', "needs the (vv|P) stream on")
 

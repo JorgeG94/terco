@@ -12,6 +12,10 @@ module rccsd_vvstore_cases
    !!   reuse       open, use and close twice in one process, with other sizes; close twice; close on a store never opened
    !!   size        the element count and the index limit are 64-bit arithmetic: sizes whose product is above 2^31-1 are
    !!               only checked as numbers, nothing of that size is allocated
+   !!   split       the rows divided over the nodes (the real ones, and ranks given as nodes by the test hook, so that one
+   !!               machine tests it): the nodes' rows tile 1..nv, a node's window holds its own only, and after `expose`
+   !!               every reader (gather, columns, runs, pblock, copy_out, ovvv) returns on every rank what the whole array holds,
+   !!               over ranges that lie in one node, across several and at their borders
    !!   node size   the largest node size of the run is the one the stores report
    !!
    !! A collective-MPI program: no internal procedures (NVHPC 26.5 + HPC-X). The cases are module procedures.
@@ -19,7 +23,10 @@ module rccsd_vvstore_cases
    use pic_mpi_lib, only: comm_t, allreduce, MPI_MAX, MPI_MIN
    use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, &
                                 rccsd_vvstore_node_size, rccsd_vvstore_elements, rccsd_vvstore_dims_ok, &
-                                rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_host_available
+                                rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_host_available, &
+                                rccsd_vvstore_columns, rccsd_vvstore_runs, rccsd_vvstore_pblock, rccsd_vvstore_copy_out, &
+                                rccsd_vvstore_ovvv, rccsd_vvstore_expose, rccsd_vvstore_post, rccsd_vvstore_land, &
+                                rccsd_vvstore_any, rccsd_vvstore_split_rows
    implicit none
    private
    public :: run_all
@@ -168,6 +175,122 @@ contains
       call report(comm, "close twice is harmless", .not. store%is_open(), nbad)
    end subroutine one_size
 
+   subroutine split_case(comm, nv, naux, color, nbad)
+      !! A split store over the nodes of `comm` (`color` -1) or over the ranks of one colour as nodes: the window's size, then
+      !! every reader against the pattern the ranks wrote, each node its own rows
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: nv, naux, color
+      integer(int32), intent(inout) :: nbad
+
+      integer, parameter :: NOV = 3
+      real(dp), parameter :: OUTSIDE = -77.0_dp  !! what a reader must leave alone
+      type(trc_rccsd_vvstore_t) :: store
+      real(dp), allocatable :: whole(:, :), got(:, :), b_ov(:, :), ovvv(:, :), want(:, :), tile(:, :)
+      integer :: runs(3, 2), c, a, p, c1, n, w, bc, ia
+      integer(int32) :: rows(1)
+      logical :: good, mine
+
+      call rccsd_vvstore_open(store, comm, nv, naux, split=.true., node_color=color)
+      n = store%nodes()
+      mine = comm%rank() >= 0 .and. store%node_rank() == 0
+      rows(1) = merge(int(store%last_row() - store%first_row() + 1, int32), 0_int32, mine)
+      good = store%node_bytes() == 8_int64*nv*naux*(store%last_row() - store%first_row() + 1)
+      call allreduce(comm, rows)
+      call report(comm, "split: the rows of the nodes add up to nv and a window holds its node's rows only", &
+                  good .and. int(rows(1)) == nv .and. (store%is_split() .eqv. n > 1), nbad)
+      if (color >= 0 .and. comm%size() > 1) call report(comm, "split: the test hook makes several nodes", n > 1, nbad)
+      call report(comm, "split: the last block ends at nv", rccsd_vvstore_split_rows(nv, n, n + 1) == nv + 1 .and. &
+                  rccsd_vvstore_split_rows(nv, n, 1) == 1, nbad)
+      allocate (whole(nv*nv, naux), got(nv*nv, naux), tile(nv, naux))
+      do p = 1, naux
+         do a = 1, nv*nv
+            whole(a, p) = pattern(a, p, 3)
+         end do
+      end do
+      do c = store%first_row(), store%last_row()
+         if (mod(c, store%node_size()) /= store%node_rank()) cycle
+         tile = whole(1 + nv*(c - 1):nv*c, :)
+         call rccsd_vvstore_scatter(store, 1, c, 1, naux, tile)
+      end do
+      call rccsd_vvstore_sync(store)
+      call rccsd_vvstore_expose(store)
+      ! every range of rows
+      good = .true.
+      do c = 1, nv
+         do c1 = c, nv
+            w = c1 - c + 1
+            got = OUTSIDE
+            call rccsd_vvstore_gather(store, w, c, got)
+            good = good .and. packed_same(nv*w, naux, got, whole(1 + nv*(c - 1):nv*c1, :))
+         end do
+      end do
+      call report(comm, "split: gather of every range of rows is the array's", good, nbad)
+      ! the same in two halves, a gather of other rows between them
+      good = .true.
+      do c = 1, nv
+         w = min(nv - c + 1, 4)
+         got = OUTSIDE
+         call rccsd_vvstore_post(store, w, c, got)
+         call rccsd_vvstore_gather(store, 1, nv - c + 1, tile)
+         call rccsd_vvstore_land(store, w, c, got)
+         if (.not. store%is_split()) cycle
+         good = good .and. packed_same(nv*w, naux, got, whole(1 + nv*(c - 1):nv*(c + w - 1), :)) .and. &
+                all(tile == whole(1 + nv*(nv - c):nv*(nv - c + 1), :))
+      end do
+      call report(comm, "split: a tile posted and landed is the gathered one", good, nbad)
+      ! some columns of some rows, the others left alone
+      deallocate (tile)
+      w = max(1, nv - 2)
+      allocate (tile(nv*w, naux), source=OUTSIDE)
+      call rccsd_vvstore_columns(store, w, min(2, nv), 2, naux - 1, tile)
+      good = all(tile(:, 2:naux - 1) == whole(1 + nv:nv*(w + 1), 2:naux - 1)) .and. all(tile(:, 1) == OUTSIDE) .and. &
+             all(tile(:, naux) == OUTSIDE)
+      call report(comm, "split: columns writes its columns only, with the array's numbers", good, nbad)
+      deallocate (tile)
+      ! two runs: the last virtual after the first two, in a (nv 4) array whose last block of rows no run fills
+      runs(:, 1) = [1, 2, 1]
+      runs(:, 2) = [nv, 1, 0]
+      allocate (tile(nv*4, naux), source=OUTSIDE)
+      call rccsd_vvstore_runs(store, 2, runs, 4, tile)
+      good = all(tile(1:nv, :) == whole(1 + nv*(nv - 1):nv*nv, :)) .and. all(tile(nv + 1:3*nv, :) == whole(1:2*nv, :)) .and. &
+             all(tile(3*nv + 1:, :) == OUTSIDE)
+      call report(comm, "split: runs puts each run at its columns", good, nbad)
+      got = OUTSIDE
+      call rccsd_vvstore_pblock(store, 2, 3, got(:, 1:2))
+      call report(comm, "split: pblock is the array's columns", all(got(:, 1:2) == whole(:, 2:3)), nbad)
+      call rccsd_vvstore_copy_out(store, got)
+      call report(comm, "split: copy_out is the whole array", all(got == whole), nbad)
+      allocate (b_ov(NOV, naux), ovvv(NOV, nv*nv), want(NOV, nv*nv))
+      do p = 1, naux
+         do ia = 1, NOV
+            b_ov(ia, p) = pattern(ia, p, 4)
+         end do
+      end do
+      want = 0.0_dp
+      do p = 1, naux
+         do bc = 1, nv*nv
+            want(:, bc) = want(:, bc) + b_ov(:, p)*whole(bc, p)
+         end do
+      end do
+      call rccsd_vvstore_ovvv(store, NOV, b_ov, ovvv)
+      call report(comm, "split: ovvv is the contraction with the whole array", maxval(abs(ovvv - want)) <= 1.0e-12_dp, nbad)
+      ! a refusal on one rank is known to all before a close that waits for all
+      good = rccsd_vvstore_any(store, comm%rank() == comm%size() - 1)
+      call report(comm, "split: one rank's flag is every rank's", good .or. .not. store%is_split(), nbad)
+      call report(comm, "split: no flag is no flag", .not. rccsd_vvstore_any(store, .false.), nbad)
+      call rccsd_vvstore_close(store)
+      call report(comm, "split: closed", .not. store%is_open() .and. .not. store%is_split() .and. store%nodes() == 1, nbad)
+   end subroutine split_case
+
+   pure function packed_same(m, n, a, b) result(same)
+      !! The first m*n numbers of `a` in memory order are `b`
+      integer, intent(in) :: m, n
+      real(dp), intent(in) :: a(m, n), b(m, n)
+      logical :: same
+
+      same = all(a == b)
+   end function packed_same
+
    subroutine run_all(comm, nbad)
       !! Every case; `nbad` is the largest failure count over the ranks
       type(comm_t), intent(in) :: comm
@@ -208,6 +331,11 @@ contains
       call report(comm, "the largest node size is the size of a store's node on some rank and at most the run's", &
                   biggest >= again%node_size() .and. biggest <= comm%size(), nbad)
       call rccsd_vvstore_close(again)
+      ! split over the real nodes, over ranks as nodes, over two uneven groups of ranks, and with fewer rows than nodes may be
+      call split_case(comm, 11, 7, -1, nbad)
+      call split_case(comm, 11, 7, comm%rank(), nbad)
+      call split_case(comm, 9, 5, merge(1, 0, comm%rank() == 0), nbad)
+      call split_case(comm, 3, 5, comm%rank(), nbad)
       call allreduce(comm, nbad, op=MPI_MAX)
    end subroutine run_all
 

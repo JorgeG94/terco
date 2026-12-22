@@ -845,6 +845,16 @@ contains
       end do
       call rccsd_stream_parse("a very long word indeed", mode, ok)
       call check(error, .not. ok, "a word longer than any valid one is refused")
+      if (allocated(error)) return
+      ! split is a word of the shared copy alone
+      call rccsd_stream_parse("split", mode, ok)
+      call check(error, .not. ok .and. mode == 0, "split is not a word of the stream")
+      if (allocated(error)) return
+      call rccsd_stream_parse(" Split", mode, ok, split_word=.true.)
+      call check(error, ok .and. mode == 2, "split is mode 2 where it is a word")
+      if (allocated(error)) return
+      call rccsd_stream_parse("on", mode, ok, split_word=.true.)
+      call check(error, ok .and. mode == 1, "and on is still on there")
    end subroutine test_words
 
    subroutine test_auto_run(error)
@@ -1223,9 +1233,9 @@ contains
                  trim(state%result%message)//"'")
       call state%release()
       if (allocated(error)) return
-      call run_ccsd(1, .true., 0, 1, state, shared=2)
+      call run_ccsd(1, .true., 0, 1, state, shared=3)
       call check(error, state%result%refused .and. index(state%result%message, "vv_shared") > 0 .and. state%result%no == 0, &
-                 "opts%vv_shared 2 is refused: '"//trim(state%result%message)//"'")
+                 "opts%vv_shared 3 is refused: '"//trim(state%result%message)//"'")
       call state%release()
       if (allocated(error)) return
       ! off, and auto on one rank, keep the private copy
@@ -1272,6 +1282,10 @@ contains
       call rccsd_stream_describe_store(.true., 67000000000_int64, 4, line)
       call check(error, index(line, "shared") > 0 .and. index(line, "67.000 GB") > 0 .and. index(line, "4 ranks") > 0 .and. &
                  index(line, "node rank 0 owns") > 0, "the shared line names the size, the ranks and the owner: "//trim(line))
+      if (allocated(error)) return
+      call rccsd_stream_describe_store(.true., 67000000000_int64, 4, line, nodes=4, node_bytes=16750000000_int64)
+      call check(error, index(line, "split") > 0 .and. index(line, "4 nodes") > 0 .and. index(line, "16.750 GB") > 0, &
+                 "the line of a split store has the nodes and this node's bytes: "//trim(line))
       if (allocated(error)) return
       call rccsd_stream_describe_store(.false., 67000000000_int64, 4, line)
       call check(error, index(line, "private") > 0 .and. index(line, "67.000 GB") > 0 .and. index(line, "each rank") > 0, &

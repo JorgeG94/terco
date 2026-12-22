@@ -43,15 +43,18 @@ module trc_rccsd_stream
       !! the hosts hold what a whole device copy of (vv|P) costs them: a private host copy per rank of the node, and the node's
       !! window as well where one is open while they are made (agreed over the run, `shared_decide` of the driver)
       logical :: shared = .false.      !! the host copy of (vv|P) is the node's one window (`shared_decide` of the driver)
+      logical :: split = .false.       !! with `shared`: each node's window holds only its part of the rows
    end type trc_rccsd_stream_t
 
 contains
 
-   pure subroutine rccsd_stream_parse(word, mode, ok)
+   pure subroutine rccsd_stream_parse(word, mode, ok, split_word)
       !! `word` as a mode: on (1), off (-1) or auto (0); `ok` false for anything else. Case is ignored, blanks around it too.
+      !! With `split_word` true the word split is one more mode (2).
       character(len=*), intent(in) :: word
       integer, intent(out) :: mode
       logical, intent(out) :: ok
+      logical, intent(in), optional :: split_word
 
       character(len=8) :: low
       integer :: i, c
@@ -72,6 +75,11 @@ contains
          mode = -1
       case ("auto")
          mode = 0
+      case ("split")
+         mode = 2
+         ok = .false.
+         if (present(split_word)) ok = split_word
+         if (.not. ok) mode = 0
       case default
          ok = .false.
       end select
@@ -87,11 +95,12 @@ contains
    end subroutine rccsd_stream_from_env
 
    subroutine rccsd_stream_shared_from_env(mode, message)
-      !! As `rccsd_stream_from_env` for TERCO_RCCSD_VV_SHARED, the mode of the one host copy of (vv|P) per node
+      !! As `rccsd_stream_from_env` for TERCO_RCCSD_VV_SHARED, the mode of the one host copy of (vv|P) per node, which has one
+      !! more word: split (2), the copy divided over the nodes
       integer, intent(out) :: mode
       character(len=*), intent(out) :: message
 
-      call read_mode_env(RCCSD_SHARED_ENV, mode, message)
+      call read_mode_env(RCCSD_SHARED_ENV, mode, message, split_word=.true.)
    end subroutine rccsd_stream_shared_from_env
 
    subroutine rccsd_stream_tstore_from_env(mode, message)
@@ -103,32 +112,38 @@ contains
       call read_mode_env(RCCSD_TSTORE_ENV, mode, message)
    end subroutine rccsd_stream_tstore_from_env
 
-   subroutine read_mode_env(name, mode, message)
+   subroutine read_mode_env(name, mode, message, split_word)
       !! The mode the environment variable `name` asks for: on (1), off (-1) or auto (0, also when it is unset or empty);
       !! `message` is blank, or says why the value is none of them
       character(len=*), intent(in) :: name
       integer, intent(out) :: mode
       character(len=*), intent(out) :: message
+      logical, intent(in), optional :: split_word  !! the variable also takes the word split (2)
 
       character(len=64) :: value
+      character(len=24) :: words
       integer :: n, st
-      logical :: ok
+      logical :: ok, two
 
       mode = 0
       message = ""
       value = ""
+      two = .false.
+      if (present(split_word)) two = split_word
+      words = "on, off or auto"
+      if (two) words = "on, off, split or auto"
       call get_environment_variable(name, value, n, st)
       ! st -1: the value is longer than the buffer and was cut: never read it as a shorter word
       if (st == -1 .or. n > len(value)) then
-         message = name//" is longer than any value it takes: it must be on, off or auto"
+         message = name//" is longer than any value it takes: it must be "//trim(words)
          return
       end if
       if (st /= 0 .or. n < 1) return
       if (len_trim(value) == 0) return
-      call rccsd_stream_parse(value(1:n), mode, ok)
+      call rccsd_stream_parse(value(1:n), mode, ok, split_word)
       if (.not. ok) then
          mode = 0
-         message = name//" is '"//trim(adjustl(value))//"': it must be on, off or auto"
+         message = name//" is '"//trim(adjustl(value))//"': it must be "//trim(words)
       end if
    end subroutine read_mode_env
 
@@ -201,17 +216,28 @@ contains
       end if
    end subroutine rccsd_stream_describe
 
-   subroutine rccsd_stream_describe_store(shared, bytes, node_size, text)
+   subroutine rccsd_stream_describe_store(shared, bytes, node_size, text, nodes, node_bytes)
       !! The one log line of where the host (vv|P) lives, into the fixed-length `text`: one window per node, owned by its
-      !! first rank and mapped by all `node_size` of them, or a private copy on the host of every rank
+      !! first rank and mapped by all `node_size` of them, or a private copy on the host of every rank. `nodes` above 1: the
+      !! store is split over them and this node's window holds `node_bytes`
       logical, intent(in) :: shared
       integer(int64), intent(in) :: bytes
       integer, intent(in) :: node_size
       character(len=*), intent(out) :: text
+      integer, intent(in), optional :: nodes
+      integer(int64), intent(in), optional :: node_bytes
 
       character(len=16) :: gb
 
       gb = to_string(real(bytes, dp)/1.0e9_dp, "f0.3")
+      if (present(nodes) .and. present(node_bytes)) then
+         if (shared .and. nodes > 1) then
+            text = "  rccsd: (vv|P) split: "//trim(gb)//" GB over "//trim(to_string(nodes))//" nodes, "// &
+                   trim(to_string(real(node_bytes, dp)/1.0e9_dp, "f0.3"))//" GB in the window of this one ("// &
+                   trim(to_string(node_size))//" ranks), the other rows by MPI_Get"
+            return
+         end if
+      end if
       if (shared) then
          text = "  rccsd: (vv|P) shared: "//trim(gb)//" GB in one MPI shared-memory window per node, mapped by the "// &
                 trim(to_string(node_size))//" ranks of this node (node rank 0 owns it)"

@@ -30,7 +30,8 @@ module check_rccsd_diis_suite
    use trc_linalg, only: trc_linalg_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use pic_types, only: int64
-   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len, &
+                             rccsd_diis_placement, RCCSD_DIIS_DEVICE, RCCSD_DIIS_LARGE, RCCSD_DIIS_CROWDS
    use trc_rccsd_layout, only: trc_rccsd_layout_t
    implicit none
    private
@@ -48,7 +49,8 @@ contains
                    new_unittest("the packed length is 64-bit", test_packed_len), &
                    new_unittest("segments of k ranks equal the whole-vector history", test_segments), &
                    new_unittest("segments with the history on the host ring", test_segments_host), &
-                   new_unittest("segments restart together with the whole history", test_segments_restart)]
+                   new_unittest("segments restart together with the whole history", test_segments_restart), &
+                   new_unittest("the history leaves room for what is made after it", test_placement)]
    end subroutine collect_rccsd_diis
 
    subroutine make_amps(amps, seed)
@@ -499,6 +501,23 @@ contains
       if (.not. allocated(error)) call check(error, dmax == 0.0_dp, "the extrapolated t2 is not pair symmetric: "// &
                                              to_string(dmax, "es9.2"))
    end subroutine run_packed
+
+   subroutine test_placement(error)
+      !! The uracil dimer at aug-cc-pVQZ on 16 GPUs of 80 GB: a history of 19.9 GB is 61% of the free 32.6 GB, and the 17.6 GB
+      !! of slab arrays made after it did not fit in what it left
+      type(error_type), allocatable, intent(out) :: error
+      integer(int64), parameter :: NEED = 19883000000_int64, LATER = 17561000000_int64, FREE = 32611000000_int64
+
+      call check(error, rccsd_diis_placement(NEED, LATER, FREE), RCCSD_DIIS_CROWDS, "the slab arrays do not fit beside it")
+      if (allocated(error)) return
+      call check(error, rccsd_diis_placement(NEED, 0_int64, FREE), RCCSD_DIIS_DEVICE, "nothing after it: on the device")
+      if (allocated(error)) return
+      call check(error, rccsd_diis_placement(NEED, FREE - NEED, FREE), RCCSD_DIIS_DEVICE, "an exact fit is a fit")
+      if (allocated(error)) return
+      call check(error, rccsd_diis_placement(NEED, 0_int64, NEED + 1), RCCSD_DIIS_LARGE, "above the fraction by itself")
+      if (allocated(error)) return
+      call check(error, rccsd_diis_placement(NEED, LATER, 0_int64), RCCSD_DIIS_DEVICE, "free memory unknown (a host build)")
+   end subroutine test_placement
 
 end module check_rccsd_diis_suite
 

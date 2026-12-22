@@ -249,7 +249,9 @@ program trc_main
                          "a closed-shell option: an open shell refuses on")
    call r%cli%add_option("cc-vv-shared", "whether --riccsd keeps ONE host copy of the streamed (vv|P) per node, in an MPI "// &
                          "shared-memory window the ranks of the node map, instead of a private copy per rank: auto (when "// &
-                         "the stream is on and some node has more than one rank), on (needs the stream on) or off; the "// &
+                         "the stream is on and some node has more than one rank), on (needs the stream on), split (as on, the "// &
+                         "rows divided over the nodes, each reading the others' part with MPI_Get; auto splits where a whole "// &
+                         "copy is more than a quarter of a node's available memory) or off; the "// &
                          "energy does not depend on it (auto); a closed-shell option: an open shell refuses on")
    call r%cli%add_option("cc-gather", "whether a --riccsd solve over several ranks that took the slab route gathers its "// &
                          "converged t2 onto the ranks: auto (when the memory of every node holds it) or off (the solve ends "// &

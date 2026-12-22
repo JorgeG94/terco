@@ -93,7 +93,8 @@ module trc_rccsd_ints
    use trc_rccsd_vvtile, only: rccsd_vvtile_scatter, rccsd_vvtile_gather, rccsd_vvtile_rows, rccsd_vvtile_runs
    use trc_rccsd_vvstore, only: trc_rccsd_vvstore_t, rccsd_vvstore_open, rccsd_vvstore_sync, rccsd_vvstore_close, &
                                 rccsd_vvstore_gather, rccsd_vvstore_scatter, rccsd_vvstore_runs, rccsd_vvstore_copy_out, &
-                                rccsd_vvstore_ovvv, rccsd_vvstore_elements, rccsd_vvstore_dims_ok, rccsd_vvstore_host_available
+                                rccsd_vvstore_ovvv, rccsd_vvstore_elements, rccsd_vvstore_dims_ok, rccsd_vvstore_host_available, &
+                                rccsd_vvstore_expose, rccsd_vvstore_any
    use trc_rccsd_mpi, only: rccsd_mpi_agree_text, rccsd_mpi_min_ints, RCCSD_MPI_TEXT_LEN
    use pic_mpi_lib, only: comm_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
@@ -118,6 +119,7 @@ module trc_rccsd_ints
       integer :: np = 0, p0 = 0             !! functions in the block, its first column
       integer :: nct = 0, nxvv = 0          !! rows c per tile, size of the staging array
       integer :: deal_rank = 0, deal_size = 1  !! this rank's place among the ranks dealing the (block, tile) pairs
+      integer :: c_first = 0, c_last = 0    !! the virtuals c whose rows those ranks make (1 to nv unless the store is split)
    end type vv_block_t
 
    integer(int64), save :: ledger_live = 0_int64, ledger_peak = 0_int64
@@ -140,6 +142,10 @@ module trc_rccsd_ints
       !! with `vv_stream`: the host (vv|P) is the ONE copy of the node, in the shared-memory window of `ints%vv_store`, and
       !! `ints%b_vv` is not allocated (see STREAMED BUILD, SHARED). The build is then COLLECTIVE over `comm`: every rank of it
       !! calls it together, with the same sizes
+      logical :: vv_split = .false.
+      !! with `vv_shared`: the rows of the window are divided over the nodes of `comm`, where there are several
+      !! (trc_rccsd_vvstore, SPLIT OVER THE NODES)
+      integer :: node_color = -1             !! TEST HOOK: at 0 or above, ranks of one colour are taken for a node
       type(comm_t) :: comm                   !! the run's communicator, read when `vv_shared`
       logical :: own_cols = .false.
       !! the SLAB ROUTE: `ovov` and `oovv` are built and held only as the columns of the last virtual index `own` names (see
@@ -810,6 +816,24 @@ contains
       end do
    end subroutine tile_oovv
 
+   function tile_has_own(ints, nrow, c0) result(has)
+      !! Whether `tile_oovv` does anything with the tile c0..c0+nrow-1: always for a whole oovv, with `own_cols` when one of
+      !! the rank's own virtuals is in it. A tile without one is not read from the store nor sent to the device
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer, intent(in) :: nrow, c0
+      logical :: has
+
+      integer :: k, nrun
+      integer :: vfirst(2), vcount(2), col0(2)
+
+      has = .not. ints%own_cols
+      if (has) return
+      call ints%own%merged(nrun, vfirst, vcount, col0)
+      do k = 1, nrun
+         has = has .or. max(vfirst(k), c0) <= min(vfirst(k) + vcount(k), c0 + nrow) - 1
+      end do
+   end function tile_has_own
+
    subroutine agree_dealing(comm, vals, text)
       !! Collective over `comm`. Blank `text` when every entry of `vals` is the same number on every rank, else the first entry
       !! that is not, by name, with its smallest and largest value: the same text on every rank.
@@ -948,7 +972,7 @@ contains
       if (shared) then
          ! the node's one host copy: collective (the node split, the window, the zero of its owner, one sync). Every rank
          ! got here together, past the agreement above
-         call rccsd_vvstore_open(ints%vv_store, opts%comm, nv, naux)
+         call rccsd_vvstore_open(ints%vv_store, opts%comm, nv, naux, split=opts%vv_split, node_color=opts%node_color)
       else
          allocate (ints%b_vv(nv*nv, naux))
          ints%b_vv = 0.0_dp
@@ -1034,10 +1058,12 @@ contains
          ! a run in one block of auxiliary functions is shared too. A private build is the one rank that does all of them.
          bflops = 0_int64
          if (stream) then
-            aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv), 0, 1)
+            aux_part = vv_block_t(no, nao, nact, np, p0, nct, size(xvv), 0, 1, 1, nv)
             if (shared) then
                aux_part%deal_rank = ints%vv_store%node_rank()
                aux_part%deal_size = ints%vv_store%node_size()
+               aux_part%c_first = ints%vv_store%first_row()
+               aux_part%c_last = ints%vv_store%last_row()
             end if
             call stage_vv_block(ints, la, half, cact, xvv, aux_part, ipair, bflops)
          else
@@ -1104,10 +1130,11 @@ contains
             ! The solve is dealt over the ranks of the node by tile (row independent: each tile is gathered from the window,
             ! solved on this rank's device and scattered back, rows no other rank touches), published, and then every rank
             ! streams ALL the solved tiles once for its own oovv. The tile height and the BLAS are the private build's, so
-            ! the window holds the same bits as the private array would
+            ! the window holds the same bits as the private array would. A split store has each node solve its own rows,
+            ! in tiles that start at the node's first row: the BLAS may round those differently (2.9e-14 measured)
             itile = 0
-            do c0 = 1, nv, nct
-               nrow = min(nct, nv - c0 + 1)
+            do c0 = ints%vv_store%first_row(), ints%vv_store%last_row(), nct
+               nrow = min(nct, ints%vv_store%last_row() - c0 + 1)
                if (mod(itile, ints%vv_store%node_size()) == ints%vv_store%node_rank()) then
                   call rccsd_vvstore_gather(ints%vv_store, nrow, c0, vtile)
                   call la%sync()
@@ -1121,8 +1148,11 @@ contains
                itile = itile + 1
             end do
             call rccsd_vvstore_sync(ints%vv_store)
+            ! the last write is done: from here the readers may ask for the rows of the other nodes (collective over the run)
+            call rccsd_vvstore_expose(ints%vv_store)
             do c0 = 1, nv, nct
                nrow = min(nct, nv - c0 + 1)
+               if (.not. tile_has_own(ints, nrow, c0)) cycle
                call rccsd_vvstore_gather(ints%vv_store, nrow, c0, vtile)
                call la%sync()
                !$acc update device(vtile(1:nv*nrow*naux))
@@ -1468,7 +1498,8 @@ contains
       !! nothing is copied and the window stays open (`text` says how many bytes against how many, the same on every rank of
       !! the node; the caller agrees it over the run and refuses). An unreadable MemAvailable lets the copy go on, with a warning
       !! from node rank 0. On success `vv_mapped` is false and `vv_why` says the copy is not mapped yet. COLLECTIVE over the
-      !! node while the window is open, a no-op when it is not (blank `text`): every rank of the node calls it.
+      !! node while the window is open, a no-op when it is not (blank `text`): every rank of the node calls it. A split store
+      !! makes it collective over the run, and a refusal of one node everyone's.
       class(trc_rccsd_ints_t), intent(inout) :: ints
       character(len=*), intent(out), optional :: text
       integer(int64), intent(in), optional :: host_avail_cap
@@ -1502,6 +1533,14 @@ contains
             if (allocated(ints%b_vv)) deallocate (ints%b_vv)
             failed = .true.
             why = "the host could not allocate a private copy of (vv|P) ("//to_string(copy)//" bytes); the window stays open"
+         end if
+      end if
+      if (ints%vv_store%is_split()) then
+         ! the close below waits for every rank of the run: one that cannot copy keeps the store open on all of them
+         if (rccsd_vvstore_any(ints%vv_store, failed) .and. .not. failed) then
+            failed = .true.
+            why = "another node could not hold the private copies of (vv|P): the windows stay open"
+            if (allocated(ints%b_vv)) deallocate (ints%b_vv)
          end if
       end if
       if (failed) then
@@ -1589,10 +1628,10 @@ contains
       integer :: c0, nrow, nv
 
       nv = ints%nv
-      do c0 = 1, nv, aux_part%nct
+      do c0 = aux_part%c_first, aux_part%c_last, aux_part%nct
          ipair = ipair + 1
          if (mod(ipair - 1, aux_part%deal_size) /= aux_part%deal_rank) cycle
-         nrow = min(aux_part%nct, nv - c0 + 1)
+         nrow = min(aux_part%nct, aux_part%c_last - c0 + 1)
          shape = trc_gemm_batch(nv, nrow, aux_part%nao, aux_part%np, lda=aux_part%nact, ldb=aux_part%nao, ldc=nv, &
                                 sa=int(aux_part%nact, int64)*aux_part%nao, sb=0_int64, sc=int(nv, int64)*nrow)
          call la%gemm_batched(shape, half(aux_part%no + 1, 1, 1), cact(1, aux_part%no + c0), xvv)

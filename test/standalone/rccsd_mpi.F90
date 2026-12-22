@@ -75,6 +75,7 @@ module rccsd_mpi_cases
    use trc_error, only: error_t
    use trc_linalg, only: trc_linalg_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
+   use trc_rccsd_vvstore, only: rccsd_vvstore_gather
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_state_t, trc_rccsd_solve
    use trc_rccsd_ladder, only: RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_HALF, trc_rccsd_ladder_options_t
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap, TILE_FREE_FRACTION
@@ -110,7 +111,8 @@ module rccsd_mpi_cases
                        trc_check_rccsd_gradient, trc_message, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE
    implicit none
    private
-   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case, capi_gradient_case
+   public :: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case, split_run_case, &
+             capi_gradient_case
 
    ! Mirrors of constants defined in the single-rank checks (test programs cannot share them without a module of their
    ! own): TOL_CORR, TOL_T, TOL_TOTAL are check_capi_rccsd's; TOL_TRIPLES is check_rccsd_triples' TOL_IJK_TILE.
@@ -119,6 +121,9 @@ module rccsd_mpi_cases
    real(dp), parameter :: TOL_TOTAL = 3.0e-11_dp  !! the CCSD(T) total against pyscf
    real(dp), parameter :: TOL_MP2_ONE_RANK = 1.0e-12_dp   !! E_MP2 over the ranks against one rank (header)
    real(dp), parameter :: TOL_ONE_RANK_E = 1.0e-14_dp    !! E_CCSD over the ranks against one rank; measured 1.7e-16 (header)
+   real(dp), parameter :: TOL_SPLIT_ROWS = 1.0e-12_dp
+      !! the solved (vv|P) of a split store against the private one: check_rccsd_vv_stream's TOL_BUILD, a solve cut in other
+      !! rows; measured 4.7e-16 on a host build and 2.9e-14 on a device
    real(dp), parameter :: TOL_ONE_RANK_AMP = 1.0e-14_dp  !! the largest amplitude difference; measured 4.2e-17 (header)
    real(dp), parameter :: TOL_TRIPLES_ONE_RANK = 1.0e-14_dp  !! E(T) over the ranks against one rank; measured 3.5e-18
    real(dp), parameter :: TOL_TRIPLES_START_PER_CONV = 0.3_dp
@@ -2068,6 +2073,124 @@ contains
       call bas%release()
    end subroutine host_fit_case
 
+   subroutine split_run_case(comm, im, ok)
+      !! (vv|P) split over the nodes (`vv_shared` 2), each rank taken for a node by the test hook, then two groups of ranks, so
+      !! that one machine reads rows of "other nodes" with MPI_Get. Against the PRIVATE streamed run at the same tiles: the
+      !! solved rows, the energy, the iterations and the amplitudes (not the same bits, not even on a host build: a node solves
+      !! its own rows in one call, and the host BLAS blocks a solve by its row count; measured 2.9e-14 at most in the rows
+      !! and 2.8e-17 in the amplitudes), with the window kept through the run although (vv|P) fits on the device, no private
+      !! copy, and the vtile, vblock and ijk (T) from it (`shared_triples_case`). Without a slab form (DIIS length 1) it is refused on every rank, and so it is
+      !! before the build when a node cannot hold its part. AUTO splits when the host is told small.
+      type(comm_t), intent(in) :: comm
+      integer, intent(in) :: im
+      logical, intent(inout) :: ok
+
+      type(trc_basis_t) :: bas, aux
+      type(trc_pairlist_t) :: pl
+      type(trc_scf_result_t) :: res
+      type(trc_linalg_t) :: la
+      type(trc_rccsd_state_t) :: priv, state
+      type(trc_rccsd_options_t) :: opts
+      integer, allocatable :: zint(:)
+      integer :: nocc, nranks, k
+      integer(int64) :: vvp
+      logical :: supported, good
+      real(dp) :: gap, gap_vv
+      real(dp), allocatable :: rows(:, :)
+
+      nranks = comm%size()
+      if (nranks < 2) return
+      call load_molecule(im, bas, aux, pl, zint, nocc, supported)
+      if (.not. supported) return
+      call scf_over_comm(comm, bas, nocc, res)
+      call la%init(2)
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      opts%vv_stream = 1
+      do k = 1, 2
+         ! the default tile, then tiles of 3 rows and blocks of 30 functions: several of each on every node
+         opts%ladder%c_tile = merge(0, 3, k == 1)
+         opts%aux_block = merge(0, 30, k == 1)
+         opts%vv_node_color = merge(comm%rank(), min(comm%rank(), 1), k == 1)
+         opts%vv_shared = -1
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, priv)
+         opts%vv_shared = 2
+         call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+         good = all_ranks(comm, priv%result%converged .and. state%result%converged .and. state%result%vv_split .and. &
+                          state%result%vv_shared .and. state%result%vv_unmapped .and. .not. priv%result%vv_split .and. &
+                          state%ints%vv_store%is_split() .and. .not. allocated(state%ints%b_vv) .and. &
+                          state%result%iterations == priv%result%iterations .and. &
+                          abs(state%result%e_ccsd - priv%result%e_ccsd) <= TOL_ONE_RANK_E)
+         if (comm%rank() == 0) print "(a,i0,a,l1)", "rccsd_mpi: split ", k, ": the rows over the nodes through the run, no "// &
+            "private copy, the private stream's energy: ", good
+         ok = ok .and. good
+         call state%amps%pull()
+         call priv%amps%pull()
+         gap = max(maxval(abs(state%amps%t1 - priv%amps%t1)), maxval(abs(state%amps%t2 - priv%amps%t2)))
+         allocate (rows(state%ints%nv*state%ints%nv, state%ints%naux))
+         call rccsd_vvstore_gather(state%ints%vv_store, state%ints%nv, 1, rows)
+         gap_vv = maxval(abs(rows - priv%ints%b_vv))
+         deallocate (rows)
+         if (comm%rank() == 0) print "(a,i0,2(a,es9.2))", "rccsd_mpi: split ", k, ": largest difference, amplitudes ", gap, &
+            ", solved (vv|P) ", gap_vv
+         good = all_ranks(comm, gap <= TOL_ONE_RANK_AMP .and. gap_vv <= TOL_SPLIT_ROWS)
+         if (comm%rank() == 0) print "(a,i0,a,l1)", "rccsd_mpi: split ", k, ": the private stream's amplitudes and rows: ", good
+         ok = ok .and. good
+         call shared_triples_case(comm, state, priv, ok)
+         call priv%release()
+         call state%release()
+      end do
+      opts%ladder%c_tile = 0
+      opts%aux_block = 0
+      opts%vv_node_color = comm%rank()
+      ! no slab form: nothing on the device to read the whole array, refused after the build with every window closed
+      opts%diis_size = 1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = all_ranks(comm, state%result%refused .and. .not. state%ints%vv_store%is_open()) .and. &
+             has_text(comm, state%result%message, "slab form")
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: split without a slab form (DIIS 1): refused on every rank: ", good
+      ok = ok .and. good
+      call state%release()
+      call converged_options(comm, nocc, MOL_NFROZEN(im), opts)
+      opts%vv_stream = 1
+      opts%vv_node_color = comm%rank()
+      ! the last node alone has no room for its part
+      opts%vv_shared = 2
+      if (comm%rank() == nranks - 1) opts%host_avail_cap = 1000_int64
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = all_ranks(comm, state%result%refused .and. state%ints%stamp == 0) .and. &
+             has_text(comm, state%result%message, "does not fit their host memory")
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: split, one node without room for its part: refused on every rank: ", good
+      ok = ok .and. good
+      call state%release()
+      ! auto over nodes of one rank each, the device too small for (vv|P): private rows where the hosts have ample room, split
+      ! where a whole copy is above a quarter of a host. These systems' (vv|P) is far below the 256 MiB margin, so the second
+      ! host cannot hold even its part and the refusal of the split is what says that auto chose it
+      opts%host_avail_cap = 0_int64
+      opts%vv_shared = -1
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, priv)
+      vvp = 8_int64*int(priv%ints%nv, int64)**2*int(priv%ints%naux, int64)
+      opts%vv_shared = 0
+      opts%vv_free_cap = vvp/2
+      opts%host_avail_cap = 64_int64*(vvp + HOST_MARGIN_BYTES)
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = all_ranks(comm, state%result%converged .and. .not. state%result%vv_split .and. &
+                       abs(state%result%e_ccsd - priv%result%e_ccsd) <= TOL_ONE_RANK_E)
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: auto over nodes with ample host memory: not split: ", good
+      ok = ok .and. good
+      call state%release()
+      opts%host_avail_cap = 2_int64*vvp
+      call trc_rccsd_solve(bas, aux, pl, res%cmo(:, :, 1), res%eps(:, 1), opts, la, state)
+      good = all_ranks(comm, state%result%refused) .and. has_text(comm, state%result%message, "split over")
+      if (comm%rank() == 0) print "(a,l1)", "rccsd_mpi: auto over nodes with little host memory: chooses the split: ", good
+      ok = ok .and. good
+      call state%release()
+      call priv%release()
+      call la%release()
+      call pl%release()
+      call aux%release()
+      call bas%release()
+   end subroutine split_run_case
+
    subroutine shared_triples_case(comm, state, plain, ok)
       !! A (vv|P) that is still in the node's window (a shared run that did not fit on the device): the device (T) copies it out
       !! after a check of the host memory, agreed over the ranks. A node that is told it has 1000 bytes refuses on every rank,
@@ -2872,27 +2995,33 @@ program rccsd_mpi
    use pic_mpi_lib, only: comm_t, comm_world, pic_mpi_init, pic_mpi_finalize
    use trc_api, only: trc_bind_device
    use rccsd_test_support, only: NMOL
-   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case, capi_gradient_case
+   use rccsd_mpi_cases, only: success_case, failure_cases, skew_start_case, prefix_case, diis_case, tiny_case, shared_case, split_run_case, &
+             capi_gradient_case
    implicit none
 
    type(comm_t) :: comm
    integer :: dev, im
-   logical :: ok, fail_mode
+   logical :: ok, fail_mode, split_mode
    character(len=16) :: arg
 
    call pic_mpi_init()
    comm = comm_world()
    dev = trc_bind_device(comm%rank())
    fail_mode = .false.
+   split_mode = .false.
    if (command_argument_count() >= 1) then
       call get_command_argument(1, arg)
       fail_mode = trim(arg) == "fail"
+      split_mode = trim(arg) == "split"
    end if
    ok = .true.
    if (fail_mode) then
       call failure_cases(comm, 1, ok)
       call capi_gradient_case(comm, 0, ok)
       call capi_gradient_case(comm, 1, ok)
+   else if (split_mode) then
+      ! (vv|P) over the nodes alone: the quick way to run it by hand over real nodes
+      call split_run_case(comm, 1, ok)
    else
       do im = 1, NMOL
          call success_case(comm, im, ok)
@@ -2901,6 +3030,7 @@ program rccsd_mpi
       call prefix_case(comm, 1, ok)
       call diis_case(comm, 1, ok)
       call shared_case(comm, 1, ok)
+      call split_run_case(comm, 1, ok)
       call tiny_case(comm, ok)
    end if
    if (comm%rank() == 0) print "(a)", merge("rccsd_mpi: PASS", "rccsd_mpi: FAIL", ok)

@@ -84,7 +84,10 @@ module trc_rccsd_diis
 
    public :: trc_rccsd_diis_t, SQRT2
    public :: rccsd_diis_history_bytes, rccsd_diis_pack, rccsd_diis_pack_err, rccsd_diis_unpack, rccsd_diis_packed_len
-   public :: rccsd_diis_pair_position, rccsd_diis_solve
+   public :: rccsd_diis_pair_position, rccsd_diis_solve, rccsd_diis_placement
+   integer, parameter, public :: RCCSD_DIIS_DEVICE = 0  !! `rccsd_diis_placement`: the history goes to the device
+   integer, parameter, public :: RCCSD_DIIS_LARGE = 1   !! to the host: above RCCSD_DIIS_FREE_FRACTION of the free memory
+   integer, parameter, public :: RCCSD_DIIS_CROWDS = 2  !! to the host: it fits, but not beside what is allocated after it
 
    real(dp), parameter, public :: RCCSD_DIIS_FREE_FRACTION = 0.7_dp
    !! a driver keeps the DIIS history on the device when it takes at most this share of the free device memory at its
@@ -137,6 +140,21 @@ module trc_rccsd_diis
    end type trc_rccsd_diis_t
 
 contains
+
+   pure function rccsd_diis_placement(need, later, free) result(place)
+      !! Where a history of `need` bytes goes when `free` bytes are free on the device and `later` bytes are allocated there
+      !! after it: RCCSD_DIIS_DEVICE, _LARGE or _CROWDS. `free` 0 or less (not known, a host build): the device
+      integer(int64), intent(in) :: need, later, free
+      integer :: place
+
+      place = RCCSD_DIIS_DEVICE
+      if (free <= 0 .or. need <= 0) return
+      if (real(need, dp) > RCCSD_DIIS_FREE_FRACTION*real(free, dp)) then
+         place = RCCSD_DIIS_LARGE
+      else if (need + later > free) then
+         place = RCCSD_DIIS_CROWDS
+      end if
+   end function rccsd_diis_placement
 
    pure function rccsd_diis_history_bytes(no, nv, size, packed, seg_len) result(bytes)
       !! Device bytes of the history kept on the device (`init` without `host`): 2 n size doubles, n the stored

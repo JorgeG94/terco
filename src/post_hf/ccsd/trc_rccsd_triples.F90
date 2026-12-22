@@ -58,7 +58,7 @@ module trc_rccsd_triples
                                 rccsd_t2store_fill_from_whole, rccsd_t2store_fill_from_blocks, rccsd_t2store_pair_gap, &
                                 rccsd_t2store_get_panel, rccsd_t2store_sync, rccsd_t2store_node_bytes
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
-   use trc_rccsd_vvstore, only: rccsd_vvstore_elements
+   use trc_rccsd_vvstore, only: rccsd_vvstore_place
    use trc_rccsd_stream, only: rccsd_stream_from_env, rccsd_stream_decide, trc_rccsd_stream_t, rccsd_stream_tstore_from_env, &
                                RCCSD_TSTORE_ENV
    use trc_rccsd_inter, only: trc_rccsd_amps_t
@@ -537,7 +537,7 @@ contains
       hooks%avail_cap = opts%host_avail_cap
       if (opts%comm%rank() == 0) then
          bytes = rccsd_t2store_node_bytes(no, nv)
-         if (state%ints%vv_store%is_open()) bytes = bytes + 8_int64*rccsd_vvstore_elements(nv, state%ints%naux)
+         bytes = bytes + state%ints%vv_store%node_bytes()
          call global_logger%info("  rccsd (T): the shared-memory windows of this node will hold "// &
                                  to_string(real(bytes, dp)/2.0_dp**30, "f9.3")//" GiB (amplitudes t2 "// &
                                  to_string(real(rccsd_t2store_node_bytes(no, nv), dp)/2.0_dp**30, "f9.3")// &
@@ -887,7 +887,7 @@ contains
       type(trc_rccsd_triples_dev_options_t) :: dev
       type(error_t) :: mine
       character(len=MSG_LEN) :: reason
-      character(len=40) :: source
+      character(len=48) :: source
       real(dp), allocatable :: tiles(:, :), buffer(:), share(:), load(:), sent(:)
       type(trc_rccsd_triples_vtile_stats_t) :: stats
       integer, allocatable :: owner(:)
@@ -960,7 +960,7 @@ contains
          end if
          if (stats%streamed) then
             source = "the private host array"
-            if (state%ints%vv_store%is_open()) source = "the node's shared window"
+            if (state%ints%vv_store%is_open()) source = rccsd_vvstore_place(state%ints%vv_store)
             call global_logger%info("    (vv|P) streamed from the host ("//trim(source)// &
                                     ") on every rank: "//to_string(sum(sent(1:nranks))/1.0e6_dp, "f0.1")//" MB sent in all, "// &
                                     "gather and update device "//to_string(maxval(sent(nranks + 1:2*nranks)), "f0.3")// &

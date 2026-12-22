@@ -143,7 +143,8 @@ module trc_rccsd_driver
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t
    use trc_rccsd_update, only: trc_rccsd_update_t, rccsd_update_tile_cap
    use trc_rccsd_ladder, only: RCCSD_VV_HOST, RCCSD_LADDER_ASSEMBLED, RCCSD_LADDER_DIRECT, RCCSD_LADDER_HALF, RCCSD_LADDER_AUTO
-   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes, DIIS_FREE_FRACTION => RCCSD_DIIS_FREE_FRACTION
+   use trc_rccsd_diis, only: trc_rccsd_diis_t, rccsd_diis_history_bytes, rccsd_diis_placement, RCCSD_DIIS_LARGE, &
+                             RCCSD_DIIS_CROWDS, DIIS_FREE_FRACTION => RCCSD_DIIS_FREE_FRACTION
    implicit none
    private
 
@@ -224,8 +225,13 @@ module trc_rccsd_driver
       !! 0 auto, 1 on, -1 off: the host copy of the streamed (vv|P) is ONE array per node, in an MPI shared-memory window the
       !! ranks of the node map (trc_rccsd_vvstore), instead of a private copy on every rank. Auto shares it when the stream is on,
       !! the run is over several ranks and some node has more than one of them. On needs the stream on and a communicator
-      !! (`has_comm`; one rank with the window is the single-process test path). The first rank's mode is the run's. The
+      !! (`has_comm`; one rank with the window is the single-process test path). 2, split: the window's rows are divided over
+      !! the nodes, each node holding its part and reading the others' with MPI_Get, and the window stays for the iterations
+      !! even where (vv|P) would fit on the devices; one node: as on. Auto splits a window it opens, over several nodes, when
+      !! a whole one is more than SPLIT_HOST_FRACTION of some node's available memory. The first rank's mode is the run's. The
       !! environment variable TERCO_RCCSD_VV_SHARED stands in for 0
+      integer :: vv_node_color = -1
+      !! TEST HOOK: at 0 or above, ranks of one colour are taken for a node by the shared (vv|P) store and its decision
       type(trc_rccsd_stream_t) :: stream
       !! SET BY THE RUN, not by the caller: what `vv_stream` and the environment decided, and who (read by the log line)
       logical :: verbose = .false.        !! one line per iteration and the timing table (rank 0 only)
@@ -259,6 +265,7 @@ module trc_rccsd_driver
       logical :: vv_streamed = .false.   !! the ladder took its tiles of (vv|P) from the host (trc_rccsd_stream)
       logical :: vv_stream_on = .false.   !! the stream was decided on (on one rank, auto, the ladder may read the mapped array)
       logical :: vv_shared = .false.     !! the host (vv|P) was the node's shared window during the build and the iterations
+      logical :: vv_split = .false.      !! that window held only the node's part of the rows (`vv_shared` is true as well)
       logical :: vv_unmapped = .false.   !! (vv|P) was not on the device during the iterations: the slab form read its rows
       real(dp) :: e_mp2 = 0.0_dp         !! the MP2 correlation energy of the reference
       real(dp) :: e_ccsd = 0.0_dp
@@ -322,7 +329,10 @@ module trc_rccsd_driver
    !! the integers the first rank sends before the loop: distributed DIIS (0 or 1), its length, its first iteration, tau's
    !! pair symmetry, whether to iterate, the iteration limit
 
-   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 16
+   real(dp), parameter :: SPLIT_HOST_FRACTION = 0.25_dp
+   !! auto divides the (vv|P) window over the nodes when a whole copy is more than this part of some node's available memory: the
+   !! (T) opens a second window of 8 o^2 v^2 bytes beside it, and the slabs and the page cache need room too
+   integer, parameter :: PK_NREAL = 8, PK_NFLAG = 17
    integer, parameter :: PK_SECONDS = PK_NREAL                      !! offset of the RCCSD_NTIME seconds in the result packet
    integer, parameter :: PK_FLAGS = PK_SECONDS + RCCSD_NTIME        !! offset of the PK_NFLAG counts and flags
    integer, parameter :: PK_TEXT = PK_FLAGS + PK_NFLAG              !! offset of the message, one code per character
@@ -518,6 +528,7 @@ contains
       call la%sync()
       state%result%vv_stream_on = local%stream%on .and. .not. state%result%refused
       state%result%vv_shared = local%stream%shared .and. .not. state%result%refused
+      state%result%vv_split = local%stream%split .and. .not. state%result%refused
       ! A shared (vv|P) stays in its window: the copy a device (T) needs is made by `rccsd_triples_finish`, after a check of
       ! the host memory, and the window is closed by `release` (every caller of this routine releases on every rank).
       ! the (T) reads (vv|P) on the device: back on it, if it fits (no collective call: a rank without the memory has its
@@ -579,8 +590,8 @@ contains
          call refuse(res, trim(text))
          return
       end if
-      if (opts%vv_shared < -1 .or. opts%vv_shared > 1) then
-         call refuse(res, "opts%vv_shared must be 0 (auto), 1 (on) or -1 (off)")
+      if (opts%vv_shared < -1 .or. opts%vv_shared > 2) then
+         call refuse(res, "opts%vv_shared must be 0 (auto), 1 (on), 2 (split over the nodes) or -1 (off)")
          return
       end if
       call rccsd_stream_shared_from_env(shared_env, text)
@@ -630,6 +641,11 @@ contains
       !!                                  copies it out and maps it BEFORE the setups and closes the window (the run is then the
       !!                                  private one); otherwise the window stays for the iterations, the slab form reads it,
       !!                                  and without the slab form the run is refused (vv_settle)
+      !!   mode split, stream on          several nodes: as on, but the rows are divided over the nodes and the window always stays
+      !!                                  for the iterations (the slab form reads it); refused before the build when some node
+      !!                                  cannot hold its part. One node: as on
+      !!   auto, over several nodes       a window auto would open is split when a whole one is more than SPLIT_HOST_FRACTION of
+      !!                                  some node's MemAvailable, whether or not a node has more than one rank
       !! The device fit is measured twice: here before the build (what decides the window) and in `stream_place` after it, where
       !! the build's own integral blocks are on the device (a window is kept, not copied out, when it no longer fits).
       !! The host test counts (vv|P) only, with a 256 MiB margin: the amplitude store's window of the (T) (33 GiB a node for the
@@ -644,13 +660,18 @@ contains
       character(len=MESSAGE_LEN) :: text
       integer :: mode, env_mode
       integer :: words(2)
-      integer(int32) :: fit(4)
+      integer, parameter :: NFIT = 6  !! the yes/no answers the ranks agree on
+      integer(int32) :: fit(NFIT)
       integer(int64) :: free, avail, need_private, need_window
-      integer :: nsize, most
-      logical :: explicit, host_private
+      integer :: nsize, most, nnode
+      logical :: explicit, host_private, roomy, part_fits
 
       opts%stream%shared = .false.
+      opts%stream%split = .false.
       opts%stream%host_fits = .true.
+      nnode = 1
+      roomy = .true.
+      part_fits = .true.
       host_private = .true.
       most = 1
       mode = opts%vv_shared
@@ -675,15 +696,19 @@ contains
             ! copies: the uracil dimer at aug-cc-pVQZ (67.3 GB of (vv|P)) was killed by the OOM killer on 251 GB nodes. So the
             ! hosts are asked as well, here before the build, agreed as the worst node (an unreadable MemAvailable counts as
             ! room, as in `unshare`).
-            call rccsd_vvstore_node_memory(opts%comm, avail, nsize)
+            call rccsd_vvstore_node_memory(opts%comm, avail, nsize, nnode, opts%vv_node_color)
             if (opts%host_avail_cap > 0) avail = opts%host_avail_cap
             need_private = int(nsize, int64)*opts%stream%vvp_bytes + HOST_MARGIN_BYTES
             need_window = need_private + opts%stream%vvp_bytes
             fit(2) = merge(1_int32, 0_int32, avail < 0 .or. need_private <= avail)
             fit(3) = merge(1_int32, 0_int32, avail < 0 .or. need_window <= avail)
             fit(4) = -int(nsize, int32)
+            fit(5) = merge(1_int32, 0_int32, avail < 0 .or. real(opts%stream%vvp_bytes, dp) <= SPLIT_HOST_FRACTION*real(avail, dp))
+            fit(6) = merge(1_int32, 0_int32, avail < 0 .or. opts%stream%vvp_bytes/nnode + HOST_MARGIN_BYTES <= avail)
             call rccsd_mpi_min_ints(opts%comm, fit)
             most = -int(fit(4))
+            roomy = fit(5) == 1
+            part_fits = fit(6) == 1
          end if
          opts%stream%fits = fit(1) == 1
          host_private = fit(2) == 1
@@ -719,12 +744,24 @@ contains
             return
          end if
          opts%stream%shared = .true.
+         if (mode == 2 .and. nnode > 1) then
+            opts%stream%split = .true.
+            opts%stream%fits = .false.
+            if (.not. part_fits) call refuse_part(opts%stream%vvp_bytes, nnode, res)
+         end if
          return
       end if
       if (.not. multi) return
       ! auto: one window per node where a node holds several ranks and either (vv|P) does not fit on some device (the slab form
       ! reads its rows from the host) or the private host copies do not fit some node
       if (opts%stream%fits .and. host_private) return
+      if (nnode > 1 .and. .not. roomy) then
+         opts%stream%shared = .true.
+         opts%stream%split = .true.
+         opts%stream%fits = .false.
+         if (.not. part_fits) call refuse_part(opts%stream%vvp_bytes, nnode, res)
+         return
+      end if
       opts%stream%shared = most > 1
       if (.not. opts%stream%shared .and. .not. host_private) then
          call refuse(res, "the private host copies of (vv|P) do not fit and no node holds several ranks to share one: "// &
@@ -732,6 +769,17 @@ contains
                      " bytes is more than some node has available (MemAvailable)")
       end if
    end subroutine shared_decide
+
+   subroutine refuse_part(bytes, nnode, res)
+      !! The refusal of a split (vv|P) of which some node cannot hold its part
+      integer(int64), intent(in) :: bytes  !! 8 v^2 naux
+      integer, intent(in) :: nnode
+      type(trc_rccsd_result_t), intent(inout) :: res
+
+      call refuse(res, "(vv|P) split over "//to_string(nnode)//" nodes does not fit their host memory: "// &
+                  to_string(bytes/nnode)//" bytes per node plus a margin of "//to_string(HOST_MARGIN_BYTES)// &
+                  " bytes is more than some node has available (MemAvailable); add nodes")
+   end subroutine refuse_part
 
    subroutine stream_place(opts, state, multi)
       !! After a streamed build, before any setup sizes anything. Two branches, the same on every rank:
@@ -760,6 +808,13 @@ contains
          ! the device fit agreed before the build did not count what the build left on the device (its integral blocks,
          ! 13 GB per rank for the uracil dimer at aug-cc-pVQZ, where 67.3 GB of (vv|P) then failed to map after 75.6 GB had
          ! been free): measured again now, as the private branch below does
+         if (opts%stream%split) then
+            if (opts%verbose) then
+               call global_logger%info("  rccsd: (vv|P) stays split over the nodes: the setups are sized without it and the "// &
+                                       "run needs the slab form")
+            end if
+            return
+         end if
          free = device_memory_free_bytes()
          if (opts%vv_free_cap > 0) free = opts%vv_free_cap
          fit(1) = merge(1_int32, 0_int32, free <= 0 .or. 8_int64*state%ints%vv_elements() <= free)
@@ -941,7 +996,8 @@ contains
                                                   merge(1.0_dp, 0.0_dp, res%vv_unmapped), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_stream_on), &
                                                   merge(1.0_dp, 0.0_dp, res%vv_shared), &
-                                                  merge(1.0_dp, 0.0_dp, res%slabs_only)]
+                                                  merge(1.0_dp, 0.0_dp, res%slabs_only), &
+                                                  merge(1.0_dp, 0.0_dp, res%vv_split)]
       do i = 1, MESSAGE_LEN
          packet(PK_TEXT + i) = real(iachar(res%message(i:i)), dp)
       end do
@@ -981,6 +1037,7 @@ contains
       res%vv_stream_on = f(14) > 0.5_dp
       res%vv_shared = f(15) > 0.5_dp
       res%slabs_only = f(16) > 0.5_dp
+      res%vv_split = f(17) > 0.5_dp
       do i = 1, MESSAGE_LEN
          res%message(i:i) = achar(nint(packet(PK_TEXT + i)))
       end do
@@ -1101,13 +1158,15 @@ contains
       bopts%vv_stream = opts%stream%on
       bopts%vv_tile = opts%ladder%c_tile
       bopts%vv_shared = opts%stream%shared
+      bopts%vv_split = opts%stream%split
+      bopts%node_color = opts%vv_node_color
       if (opts%has_comm) bopts%comm = opts%comm
       if (state%slab_route) call own_columns(b, opts, bopts, state%result)
       if (state%result%refused) return
       if (opts%verbose .and. opts%stream%shared) then
          write (line, "(a,f0.3,a)") "  rccsd: opening the shared (vv|P) window of ", &
             1.0e-9_dp*bytes_vv(b, aux, opts%nocc), &
-            " GB per node"
+            trim(merge(" GB, split over the nodes", " GB per node             ", opts%stream%split))
          call global_logger%info(trim(line))
       end if
       call state%ints%build(b, aux, pl, cmo, eps, la, bopts)
@@ -1122,7 +1181,8 @@ contains
       if (opts%verbose) call log_header(state%result, opts)
       if (opts%verbose .and. opts%stream%on) then
          call rccsd_stream_describe_store(opts%stream%shared, 8_int64*state%ints%nv*state%ints%nv*state%ints%naux, &
-                                          state%ints%vv_store%node_size(), line)
+                                          state%ints%vv_store%node_size(), line, state%ints%vv_store%nodes(), &
+                                          state%ints%vv_store%node_bytes())
          call global_logger%info(trim(line))
       end if
    end subroutine build_integrals
@@ -1187,6 +1247,9 @@ contains
             call global_logger%info("  rccsd: the slab form reads its rows of (vv|P): the whole array is off the device "// &
                                     "during the iterations")
          end if
+      else if (opts%stream%split) then
+         call refuse(state%result, "(vv|P) is split over the nodes (--cc-vv-shared) and the slab form that reads it there is "// &
+                     "not available: "//why)
       else if (state%ints%vv_store%is_open()) then
          ! the window is open only where (vv|P) does not fit on the device (`stream_place` closes it where it does), and the
          ! readers of the whole array have nowhere to read it
@@ -1366,26 +1429,36 @@ contains
       end if
    end subroutine stages_setup
 
-   function diis_on_host(opts, need) result(host)
+   function diis_on_host(opts, need, later) result(host)
       !! The history goes to the host when asked, or when `need` bytes do not fit in DIIS_FREE_FRACTION of the free device
-      !! memory (with a warning)
+      !! memory, or do not leave the `later` bytes that are allocated after it (with a warning)
       type(trc_rccsd_options_t), intent(in) :: opts
       integer(int64), intent(in) :: need
+      integer(int64), intent(in) :: later
       logical :: host
 
       integer(int64) :: free
 
-      free = device_memory_free_bytes()
       host = opts%diis_host
-      if (.not. host .and. free > 0 .and. need > 0) then
-         if (real(need, dp) > DIIS_FREE_FRACTION*real(free, dp)) then
-            host = .true.
-            call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
-                                       " GB) does not fit in "//to_string(nint(100*DIIS_FREE_FRACTION))// &
-                                       "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
-                                       " GB): kept on the host, about 2% slower an iteration")
-         end if
-      end if
+      if (host) return
+      free = device_memory_free_bytes()
+      select case (rccsd_diis_placement(need, later, free))
+      case (RCCSD_DIIS_LARGE)
+         host = .true.
+         call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
+                                    " GB) does not fit in "//to_string(nint(100*DIIS_FREE_FRACTION))// &
+                                    "% of the free device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
+                                    " GB): kept on the host, about 2% slower an iteration")
+      case (RCCSD_DIIS_CROWDS)
+         host = .true.
+         call global_logger%warning("trc_rccsd: the DIIS history ("//to_string(real(need, dp)/1.0e9_dp, "f0.1")// &
+                                    " GB) and the slab arrays made after it ("// &
+                                    to_string(real(later, dp)/1.0e9_dp, "f0.1")//" GB) do not both fit in the free "// &
+                                    "device memory ("//to_string(real(free, dp)/1.0e9_dp, "f0.1")// &
+                                    " GB): the history is kept on the host, about 2% slower an iteration")
+      case default
+         host = .false.
+      end select
    end function diis_on_host
 
    subroutine diis_setup(opts, state, work, no, nv)
@@ -1399,7 +1472,7 @@ contains
 
       logical :: diis_host
 
-      diis_host = diis_on_host(opts, rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric))
+      diis_host = diis_on_host(opts, rccsd_diis_history_bytes(no, nv, opts%diis_size, work%upd%tau_symmetric), 0_int64)
       call work%diis%init(no, nv, opts%diis_size, packed=work%upd%tau_symmetric, host=diis_host)
       if (work%diis%status%has_error()) call refuse(state%result, work%diis%status%get_message())
    end subroutine diis_setup
@@ -1445,7 +1518,7 @@ contains
       logical, intent(out) :: failed
 
       logical :: ok, diis_host
-      integer(int64) :: need
+      integer(int64) :: need, later
       integer :: no, nv
 
       failed = .false.
@@ -1460,7 +1533,11 @@ contains
       else
          ! the history, and the two staged segments that are on the device either way
          need = rccsd_diis_history_bytes(no, nv, dsize, .true., work%dd%seg_len) + 16_int64*work%dd%seg_len
-         diis_host = diis_on_host(opts, need)
+         ! what `slab_setup` allocates next: the slab form's arrays, the rank's own t2 and the exchange buffers (these are less
+         ! than a slab). The uracil dimer at aug-cc-pVQZ on 16 GPUs was refused there, 17.6 GB asked and 12.7 GB free, after a
+         ! history of 19.9 GB had passed the test of the fraction alone
+         later = work%upd%slab_bytes(state%ints) + 16_int64*work%upd%layout%slab_elems(opts%comm%rank())
+         diis_host = diis_on_host(opts, need, later)
          call work%diis%init(no, nv, dsize, packed=.true., host=diis_host, seg_len=work%dd%seg_len)
          if (work%diis%status%has_error()) then
             failed = .true.

@@ -415,7 +415,7 @@ module trc_capi
       integer :: cc_max_iterations = 0, cc_diis_size = 0
       integer :: cc_ladder = 0, cc_triples_routine = 0
       integer :: cc_vv_stream = 0   !! trc_set_rccsd_vv_stream: 0 auto, 1 on, -1 off
-      integer :: cc_vv_shared = 0   !! trc_set_rccsd_vv_shared: 0 auto, 1 on, -1 off
+      integer :: cc_vv_shared = 0   !! trc_set_rccsd_vv_shared: 0 auto, 1 on, 2 split, -1 off
       integer :: cc_gather = 0      !! trc_set_rccsd_gather: 0 auto, -1 off
       real(dp) :: cc_triples_mib = 0.0_dp
       logical :: ccsd_ok = .false.
@@ -3633,7 +3633,9 @@ contains
    function trc_set_rccsd_vv_shared(handle, mode) result(status)
       !! Whether the host copy of the streamed RI-CCSD (vv|P) is ONE array per node, in an MPI shared-memory window the ranks
       !! of the node map, instead of a private copy on every rank: 0 auto (shared when the stream is on and some node of the
-      !! run has more than one rank), 1 on (needs the stream on and a communicator), -1 off. The energy does not change; the
+      !! run has more than one rank), 1 on (needs the stream on and a communicator), 2 split (as on, with the rows divided over
+      !! the nodes of the run, each reading the others' part with MPI_Get; auto does it where a whole copy is more than a
+      !! quarter of a node's available memory), -1 off. The energy does not change; the
       !! host memory of a node drops from one copy per rank to one. The environment variable TERCO_RCCSD_VV_SHARED stands in
       !! for 0. Clears a stored RI-CCSD result.
       !! NOT a C entry point, as `trc_set_rccsd_vv_stream`: only Fortran callers (the CLI) reach it.
@@ -3645,8 +3647,8 @@ contains
       if (.not. c_associated(handle)) return
       call c_f_pointer(handle, cx)
       status = TRC_ERR_BADARG
-      if (mode < -1 .or. mode > 1) then
-         call refuse(cx, "trc_set_rccsd_vv_shared: mode must be -1 (off), 0 (auto) or 1 (on)")
+      if (mode < -1 .or. mode > 2) then
+         call refuse(cx, "trc_set_rccsd_vv_shared: mode must be -1 (off), 0 (auto), 1 (on) or 2 (split over the nodes)")
          return
       end if
       cx%cc_vv_shared = int(mode)
@@ -6759,7 +6761,7 @@ contains
       end if
       ! The streamed and the node-shared (vv|P) are the closed-shell solver's: the open-shell one keeps no (vv|P) block
       ! for them to stream. Off (-1) and auto (0) are what it does anyway; only on (1) is refused.
-      if (cx%cc_vv_stream == 1 .or. cx%cc_vv_shared == 1) then
+      if (cx%cc_vv_stream == 1 .or. cx%cc_vv_shared > 0) then
          cx%message = "trc_run_rccsd: the streamed and the node-shared "// &
                       "(vv|P) (trc_set_rccsd_vv_stream, trc_set_rccsd_vv_shared: Fortran-only, not in the C ABI) are "// &
                       "closed-shell options; an unrestricted reference builds its own integrals: leave them "// &

@@ -175,7 +175,7 @@ module trc_rccsd_update
                                rccsd_ladder_partial, rccsd_ladder_correct, RCCSD_LADDER_HALF, &
                                rccsd_ladder_y_part, rccsd_ladder_owned_prepare, rccsd_ladder_owned, &
                                rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free, &
-                               rccsd_ladder_owned_visiting
+                               rccsd_ladder_owned_visiting, rccsd_ladder_owned_settle
    use trc_rccsd_layout, only: trc_rccsd_layout_t, trc_rccsd_dslab_t, rccsd_layout_dslab_full, trc_rccsd_dims_t, &
                             trc_rccsd_split_t, rccsd_layout_ring_holder, rccsd_layout_min_slab_ranks
    use trc_rccsd_slab, only: trc_rccsd_slab_work_t, rccsd_slab_integral_terms, rccsd_slab_dressed_terms, &
@@ -286,6 +286,7 @@ module trc_rccsd_update
       !! never have it and read the whole b_vv
    contains
       procedure :: slab_enable => update_slab_enable
+      procedure :: slab_bytes => update_slab_bytes
       procedure :: slab_commit => update_slab_commit
       procedure :: gather_t2 => update_gather_t2
       procedure :: set_ranges => update_set_ranges
@@ -581,6 +582,32 @@ contains
       this%ls%d_hi = hi(this%comm%rank() + 1)
    end subroutine update_set_ranges
 
+   function update_slab_bytes(this, ints) result(bytes)
+      !! The device bytes of the arrays `slab_enable` makes, as the ledger counts them, without the exchange buffers of `ex%init`:
+      !! what whoever allocates before it (the DIIS history) must leave free. After `set_share`
+      class(trc_rccsd_update_t), intent(in) :: this
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      integer(int64) :: bytes
+
+      integer(int64) :: widest, n1len, n1plen, no3
+      integer :: r
+
+      widest = 1_int64
+      do r = 0, this%comm%size() - 1
+         widest = max(widest, this%layout%slab_elems(r))
+      end do
+      no3 = int(this%no, int64)**3
+      bytes = this%layout%slab_elems(this%comm%rank()) + 2_int64*widest
+      call rccsd_w_slab_scratch_sizes(this%no, this%nv, ints%naux, this%slab%ncol, n1len, n1plen)
+      if (this%follower_init) then
+         bytes = bytes + no3*this%nv + n1len + ints%naux + no3*this%slab%ncol
+      else
+         bytes = bytes + n1len + n1plen
+      end if
+      if (this%slab%ncol > 0) bytes = bytes + 2_int64*this%nv*this%slab%ncol*ints%naux
+      bytes = 8_int64*bytes
+   end function update_slab_bytes
+
    subroutine update_slab_enable(this, ints, ok)
       !! The slab form of the new t2 (module header, SLABS), after `set_share`: the layout of the exchanges (the transpose), the
       !! exchange buffers, the one slab `t2s`, a follower's lam, n1, u and sm1, the first rank's n1 and n1p (sized for the ring
@@ -596,7 +623,7 @@ contains
 
       integer :: no, nv, nb, stat
       logical :: okx
-      integer(int64) :: need, n1len, n1plen
+      integer(int64) :: n1len, n1plen
 
       ok = .false.
       call this%status%clear()
@@ -622,17 +649,10 @@ contains
       ! between `init`'s ledger check and here the rank may have allocated what the ledger does not count): the arrays of this
       ! routine, as the ledger counts them, against the memory free NOW. The exchange buffers made by `ex%init` above have
       ! their own check.
-      need = int(no, int64)*no*nv*nb + 2_int64*max(this%ex%max_slab, 1_int64)
       call rccsd_w_slab_scratch_sizes(no, nv, ints%naux, this%slab%ncol, n1len, n1plen)
-      if (this%follower_init) then
-         need = need + int(no, int64)*no*no*nv + n1len + ints%naux + int(no, int64)*no*no*this%slab%ncol
-      else
-         need = need + n1len + n1plen
-      end if
-      if (this%slab%ncol > 0) need = need + 2_int64*nv*this%slab%ncol*ints%naux
       if (.not. device_memory_fits(this%status, "trc_rccsd_update: the slab form's arrays (the new t2 slab, visiting slabs, "// &
                                    "rows and their work arrays; o "//to_string(no)//", v "//to_string(nv)//", "// &
-                                   to_string(this%slab%ncol)//" columns)", 8_int64*need)) return
+                                   to_string(this%slab%ncol)//" columns)", this%slab_bytes(ints))) return
       allocate (this%t2s(no, no, nv, nb), stat=stat)
       if (stat /= 0) then
          call this%status%set(ERROR_VALIDATION, "trc_rccsd_update: the new t2 slab could not be allocated")
@@ -1405,6 +1425,8 @@ contains
          sh = this%ex%lay%dslab(rccsd_layout_ring_holder(rank, nranks, step + 1))
          if (ok) call ring_consume(this, ints, amps, la, stab, sh, this%vis(1, cur), ok)
       end do
+      ! on every way out of the loop: no tile of (vv|P) may be on its way when the scratch is freed or the store closed
+      call rccsd_ladder_owned_settle(ints, this%ls, last=.true.)
       if (mine) then
          call move_alloc(this%ring_wk%w3, this%scr%n1)
          call move_alloc(this%ring_wk%w1, this%scr%pack1)

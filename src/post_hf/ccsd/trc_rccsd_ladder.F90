@@ -164,7 +164,7 @@ module trc_rccsd_ladder
    use pic_types, only: dp, int32, int64
    use trc_rccsd_ints, only: trc_rccsd_ints_t, rccsd_ints_cols
    use trc_rccsd_vvtile, only: rccsd_vvtile_columns
-   use trc_rccsd_vvstore, only: rccsd_vvstore_columns
+   use trc_rccsd_vvstore, only: rccsd_vvstore_columns, rccsd_vvstore_post, rccsd_vvstore_land
    use trc_rccsd_inter, only: trc_rccsd_amps_t, trc_rccsd_inter_t
    use trc_rccsd_layout, only: trc_rccsd_dslab_t
    use trc_rccsd_steps, only: RCCSD_ST_LADDER, RCCSD_ST_DRESSING, rccsd_steps_gemm_flops, rccsd_steps_open, rccsd_steps_close
@@ -224,7 +224,7 @@ module trc_rccsd_ladder
    public :: rccsd_ladder_dressing_macs, rccsd_ladder_dressing_flops
    public :: rccsd_ladder_owned_plan, rccsd_ladder_owned_sizes, RCCSD_OWNED_NSIZE, RCCSD_OWNED_NAMES
    public :: trc_rccsd_ownpanel_t, rccsd_ladder_owned_prepare, rccsd_ladder_owned_panel, rccsd_ladder_owned
-   public :: rccsd_ladder_owned_visiting
+   public :: rccsd_ladder_owned_visiting, rccsd_ladder_owned_settle
    public :: rccsd_ladder_owned_correct, rccsd_ladder_owned_alloc, rccsd_ladder_owned_free
 
    type :: trc_rccsd_ladder_options_t
@@ -334,6 +334,12 @@ module trc_rccsd_ladder
       real(dp), allocatable :: taus(:)    !! o^2 ncol, tau gathered on the same columns (half only)
       real(dp), allocatable :: taus2(:)   !! o^2 ncol, tau(i,j,d,c) on the same columns, general tau (half only)
       real(dp), allocatable :: ctile(:)   !! v c_tile naux, rows c of the t1-dressed factor bt(a,c;P), the tile's (half only)
+      integer, allocatable :: follows(:, :)
+      !! (2, nv), owned form on a split (vv|P): first row and rows of the tile that came after the tile starting at a row in the
+      !! last iteration (0: none known). The order is the ring's, the same in every iteration, so `fill_rows` asks for that
+      !! tile's far rows ahead of time
+      integer :: tile_now = 0          !! first row of the tile last filled in this iteration (0: none yet)
+      integer :: ahead(2) = 0          !! the tile (first row, rows) whose far rows are on their way into the host `ctile`
       real(dp), allocatable :: btd(:)     !! v d_block naux, rows d of bt, the block's (half only)
       logical :: ctile_free = .false.      !! the half plan is untiled and `options%bt_held`: no `ctile`, `fac` is the tile
       integer(int64) :: host_tile_bytes = 0   !! bytes of (vv|P) tiles `fill_rows` copied from the host in the last undressed ladder
@@ -1195,6 +1201,9 @@ contains
       this%owned_ncol = -1
       this%ctile_free = .false.
       this%host_tile_bytes = 0_int64
+      if (allocated(this%follows)) deallocate (this%follows)
+      this%tile_now = 0
+      this%ahead = 0
       this%d_lo = 1
       this%d_hi = 0
       this%bytes = 0
@@ -2035,6 +2044,7 @@ contains
       !! gather from this array (whole, on the device) instead of b_vv: the transposed dressed factor
 
       integer :: nv, naux, p0, p1, np, which, row0, nrow
+      logical :: ahead
 
       which = rows%which
       row0 = rows%row0
@@ -2049,11 +2059,15 @@ contains
          end if
       else if (ls%vv_source == RCCSD_VV_HOST) then
          ls%host_tile_bytes = ls%host_tile_bytes + 8_int64*nv*nrow*naux
+         ahead = .false.
+         if (which == TILE_C) call take_ahead(ints, ls, row0, nrow, ahead)
          np = int(max(1_int64, ladder_send_elements/(int(nv, int64)*nrow)))
          do p0 = 1, naux, np
             p1 = min(p0 + np - 1, naux)
             if (which == TILE_C) then
-               if (ints%vv_store%is_open()) then
+               if (ahead) then
+                  continue  ! the host tile is complete (`take_ahead`)
+               else if (ints%vv_store%is_open()) then
                   call rccsd_vvstore_columns(ints%vv_store, nrow, row0, p0, p1, ls%ctile)
                else
                   call rccsd_vvtile_columns(nv, nrow, row0, naux, p0, p1, ints%b_vv, ls%ctile)
@@ -2070,12 +2084,60 @@ contains
                !$acc update device(ls%btd(1 + nv*nrow*(p0 - 1):nv*nrow*p1))
             end if
          end do
+         if (which == TILE_C) call ask_ahead(ints, ls, row0, nrow)
       else if (which == TILE_C) then
          call kernel_gather_rows(nv, nrow, row0, naux, ints%b_vv, ls%ctile)
       else
          call kernel_gather_rows(nv, nrow, row0, naux, ints%b_vv, ls%btd)
       end if
    end subroutine fill_rows
+
+   subroutine take_ahead(ints, ls, row0, nrow, ready)
+      !! Before the tile row0..row0+nrow-1 is read: ends what `ask_ahead` started. `ready`: that was this very tile, and the
+      !! host `ctile` now holds it whole. Another tile is let land and overwritten. Also records what follows what
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      integer, intent(in) :: row0, nrow
+      logical, intent(out) :: ready
+
+      ready = .false.
+      if (ls%owned_ncol < 0 .or. .not. ints%vv_store%is_split()) return
+      ready = ls%ahead(1) == row0 .and. ls%ahead(2) == nrow
+      call rccsd_ladder_owned_settle(ints, ls)
+      if (.not. allocated(ls%follows)) allocate (ls%follows(2, ints%nv), source=0)
+      if (ls%tile_now > 0) ls%follows(:, ls%tile_now) = [row0, nrow]
+   end subroutine take_ahead
+
+   subroutine ask_ahead(ints, ls, row0, nrow)
+      !! After the tile row0..row0+nrow-1 is on the device: the host `ctile` is free until the next fill, so the rows of the next
+      !! tile that other nodes hold are asked for into it, and travel while the device works on this one. Only where the host
+      !! array is a mirror: in a host build `ctile` is the array the GEMMs are reading.
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      integer, intent(in) :: row0, nrow
+
+      if (ls%owned_ncol < 0 .or. .not. ints%vv_store%is_split() .or. nrow < 1) return
+      ls%tile_now = row0
+#ifdef TRC_DEVICE
+      if (ls%follows(1, row0) < 1) return
+      ls%ahead = ls%follows(:, row0)
+      call rccsd_vvstore_post(ints%vv_store, ls%ahead(2), ls%ahead(1), ls%ctile)
+#endif
+   end subroutine ask_ahead
+
+   subroutine rccsd_ladder_owned_settle(ints, ls, last)
+      !! Lets the tile on its way into the host `ctile` land, if there is one: the array may not be freed, nor the store closed,
+      !! before. `last` true: the iteration's panels are over, and the next tile follows none. Not collective
+      type(trc_rccsd_ints_t), intent(in) :: ints
+      type(trc_rccsd_lscratch_t), intent(inout) :: ls
+      logical, intent(in), optional :: last
+
+      if (ls%ahead(1) > 0) call rccsd_vvstore_land(ints%vv_store, ls%ahead(2), ls%ahead(1), ls%ctile)
+      ls%ahead = 0
+      if (present(last)) then
+         if (last) ls%tile_now = 0
+      end if
+   end subroutine rccsd_ladder_owned_settle
 
    subroutine dress_rows(ints, ls, la, rows, t1, stab, clock)
       !! bt = b_vv - t1^T b_ov on the rows `fill_rows` put in the buffer, counted in `ls%flops_dressing`: buf(a + v (r-1), P)

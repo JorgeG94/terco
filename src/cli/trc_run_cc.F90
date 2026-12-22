@@ -58,11 +58,12 @@ contains
       end if
    end function ladder_code
 
-   pure integer function vv_stream_code(word) result(code)
+   pure integer function vv_stream_code(word, split_word) result(code)
       !! The `--cc-vv-stream` (and `--cc-vv-shared`, `--cc-gather`) word as `trc_set_rccsd_vv_stream`'s mode (1 on, -1 off,
       !! 0 auto), -2 for anything else, in any case; `--cc-gather` has no on, its caller refuses 1. Fixed-size local and
-      !! an integer result, for the reason given at `ladder_code`.
+      !! an integer result, for the reason given at `ladder_code`. `split_word` true: split is a word too (2, `--cc-vv-shared`).
       character(len=*), intent(in) :: word
+      logical, intent(in), optional :: split_word
       character(len=16) :: low
       integer :: i, c
 
@@ -73,6 +74,9 @@ contains
          c = iachar(low(i:i))
          if (c >= iachar("A") .and. c <= iachar("Z")) low(i:i) = achar(c + 32)
       end do
+      if (present(split_word)) then
+         if (split_word .and. low == "split") code = 2
+      end if
       if (low == "auto") then
          code = 0
       else if (low == "on") then
@@ -241,9 +245,9 @@ contains
       if (r%cli%is_set("cc-vv-shared")) then
          call r%cli%get("cc-vv-shared", sval, r%err)
          call run_check(r, N_SHARED)
-         r%cc_vv_shared = vv_stream_code(sval)
-         if (r%cc_vv_shared < -1) call run_die(r, N_SHARED//" must be on, off or auto, got '"//trim(sval)//"'")
-         if (r%uhf /= 0 .and. r%cc_vv_shared == 1) call run_die(r, N_SHARED//" on is a closed-shell option; an "// &
+         r%cc_vv_shared = vv_stream_code(sval, split_word=.true.)
+         if (r%cc_vv_shared < -1) call run_die(r, N_SHARED//" must be on, off, split or auto, got '"//trim(sval)//"'")
+         if (r%uhf /= 0 .and. r%cc_vv_shared > 0) call run_die(r, N_SHARED//" on is a closed-shell option; an "// &
                                                               "open shell (--uhf "//to_string(r%uhf)//") builds its own "// &
                                                               "integrals: use auto or off")
       end if
