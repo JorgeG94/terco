@@ -279,7 +279,8 @@ contains
          call move_alloc(multipoles%dipole, centres%dipole)
          call move_alloc(multipoles%quadrupole, centres%quadrupole)
          call trc_damping_parameters(b, density, centres, damping, pot%err, &
-                                     trc_damping_options_t(vdw_scale=opts%vdw_scale, max_sweeps=opts%screen_sweeps), &
+                                     trc_damping_options_t(vdw_scale=opts%vdw_scale, max_sweeps=opts%screen_sweeps, &
+                                                           show_progress=opts%verbose), &
                                      pairs=pairs)
          call stage_off(la, pot, ST_SCREENING, clock)
       end block stages

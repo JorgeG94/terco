@@ -98,6 +98,9 @@ module trc_imagfreq
       integer :: host_max_pairs = 0
       !! Run the matrix algebra in host LAPACK when nocc nvir is at most this; 0 keeps all of it on the device.
       !! Provisional: the crossover has not been measured on a GPU. Results agree to round-off either way.
+      integer :: coulomb_chunk = 0
+      !! Densities per launch of the exact Coulomb builds; 0 takes the integral engine's rule. The results do not
+      !! depend on it beyond round-off.
       logical :: keep_on_device = .false.
       !! Leave `h` and `s` on the device for whoever contracts them next; the caller then calls the result's
       !! `release_device`. Without effect when the algebra ran on the host.
@@ -252,6 +255,8 @@ contains
          call tfit%stop()
       end if
       call dense%setup(no, nv, no*nv <= opts%host_max_pairs)
+      dense%show_progress = opts%verbose
+      dense%coulomb_chunk = opts%coulomb_chunk
       if (sopts%df) call dense%tbl%add_time(ST_FITTED, tfit%get_elapsed_time())
       if (opts%verbose) then
          call global_logger%info("  imagfreq: dense response, "//to_string(no)//" occupied x "//to_string(nv)// &

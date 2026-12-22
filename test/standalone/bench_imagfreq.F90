@@ -6,12 +6,13 @@ program bench_imagfreq
    !! polarizability, the trace of the static quadrupole block, the isotropic C6 of the molecule with itself, the spread
    !! of the localised orbitals and the C6 their shares add up to, which misses the cores' part.
    !!
-   !! Usage: bench_imagfreq molecule.xyz basis.json [aux.json|none] [repeats] [host_max_pairs]
+   !! Usage: bench_imagfreq molecule.xyz basis.json [aux.json|none] [repeats] [host_max_pairs] [coulomb_chunk]
    !!
    !! aux.json: a density-fitted SCF and response over that auxiliary basis; none (the default): exact integrals.
    !! repeats: 5 by default. host_max_pairs: the option of that name of the response and of the
    !! distribution, 0 (the default) keeps the matrix algebra on the device; a value of at least nocc*nvir runs it in
    !! host LAPACK and BLAS, so the two can be timed against each other.
+   !! coulomb_chunk: densities per launch of the exact Coulomb builds, 0 (the default) for the engine's rule.
    !! Bases are loaded Cartesian. The binary is in the build tree's test/standalone.
    use pic_types, only: dp
    use pic_strings, only: to_string
@@ -51,7 +52,8 @@ program bench_imagfreq
    type(timer_type) :: tm
 
    if (command_argument_count() < 2) then
-      call global_logger%error("usage: bench_imagfreq molecule.xyz basis.json [aux.json|none] [repeats] [host_max_pairs]")
+      call global_logger%error("usage: bench_imagfreq molecule.xyz basis.json [aux.json|none] [repeats] [host_max_pairs] "// &
+                               "[coulomb_chunk]")
       error stop 2
    end if
    call get_command_argument(1, xyz_path)
@@ -68,6 +70,10 @@ program bench_imagfreq
    if (command_argument_count() >= 5) then
       call get_command_argument(5, arg)
       read (arg, *) host_max
+   end if
+   if (command_argument_count() >= 6) then
+      call get_command_argument(6, arg)
+      read (arg, *) opts%coulomb_chunk
    end if
 
    dev = trc_bind_device(0)
