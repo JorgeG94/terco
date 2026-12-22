@@ -96,7 +96,7 @@ class RestaleTests(unittest.TestCase):
                           "hessian_dft_water_r2scan", "hessian_dft_water_m062x", "hessian_dft_water_wb97x-v",
                           "hessian_dft_water_wb97m-v", "hessian_dft_cation_svwn", "hessian_dft_cation_tpss",
                           "hessian_dft_cation_wb97x", "hessian_dft_triplet_pbe", "hessian_dft_h2p_tpss",
-                          "hessian_dft_h3_wb97x-v"})
+                          "hessian_dft_h3_wb97x-v", "hessian_dft_cation_m062x"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',

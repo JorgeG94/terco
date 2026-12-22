@@ -2256,6 +2256,13 @@ target_link_libraries(check_hessian_rimp2 PRIVATE terco_c_interfaces test-drive:
 # The Kohn-Sham ones (gen_hessian_dft), one functional of each kind on terco's own grid.
 terco_add_check(check_hessian_dft check_hessian_dft.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_dft PRIVATE test-drive::test-drive)
+# The analytic Hessians' memory planning, under a cap on the free memory the
+# device reports (the host has none), against the same Hessian without it.
+terco_add_check(check_hessian_limits check_hessian_limits.F90 NEEDS_BASIS)
+target_link_libraries(check_hessian_limits PRIVATE test-drive::test-drive)
+# glibc fills what it allocates with a pattern (doubles of 32.5): an array read
+# before it is written changes the numbers here as it can on a device.
+set_property(TEST terco/check_hessian_limits APPEND PROPERTY ENVIRONMENT "MALLOC_PERTURB_=191")
 add_executable(check_capi_hessian_rhf ${TERCO_TEST_SOURCE_DIR}/check_capi_hessian_rhf.F90)
 target_compile_definitions(check_capi_hessian_rhf PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(check_capi_hessian_rhf PRIVATE ${main_lib} terco_c_interfaces terco_pyscf_ref_io

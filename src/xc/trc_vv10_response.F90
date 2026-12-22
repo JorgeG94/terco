@@ -15,7 +15,7 @@ module trc_vv10_response
    !! to VV10_COLUMNS responses: O(points^2), with no cutoff, as the energy's own pass.
    !! Points with a density below VV10_RHO_TOL are left out, as there.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use trc_constants, only: PI
    use trc_vv10, only: VV10_RHO_TOL, PI43
    implicit none
@@ -99,11 +99,13 @@ contains
    end subroutine vv10_response_respond
 
    subroutine clear(m, n, a)
+      !! One flat index: n is a few columns, and nvfortran 26.5 has skipped the last outer slice
+      !! of a two-index loop with a small outer extent.
       integer, intent(in) :: m, n
-      real(dp), intent(inout) :: a(m, n)
-      integer :: i, j
-      do concurrent(j=1:n, i=1:m)
-         a(i, j) = 0.0_dp
+      real(dp), intent(inout) :: a(int(m, int64)*n)
+      integer(int64) :: i
+      do concurrent(i=1:int(m, int64)*n)
+         a(i) = 0.0_dp
       end do
    end subroutine clear
 
@@ -163,9 +165,17 @@ contains
       real(dp), intent(inout) :: p(P_ROWS, np), v(4, npts)
       integer :: i
       call clear(4, npts, v)
+      ! A plain do on the host, here and in `pairs`: ifx 2026.0 returns what a body's own reduction
+      ! gives as exactly 0 under do concurrent (trc_vv10's vv10_kernel).
+#ifdef TRC_DEVICE
       do concurrent(i=1:np)
          call ground_item(TRC_DC_INDEX(i), np, beta, pj, p(1, i), v(1, at(i)))
       end do
+#else
+      do i = 1, np
+         call ground_item(i, np, beta, pj, p(1, i), v(1, at(i)))
+      end do
+#endif
    end subroutine ground
 
    pure subroutine ground_item(i, np, beta, pj, p, v)
@@ -243,9 +253,15 @@ contains
       real(dp), intent(in) :: pj(J_ROWS, np), p(P_ROWS, np), y(4, npts, n), s(3, VV10_COLUMNS, np)
       real(dp), intent(inout) :: dv(4, npts, n)
       integer :: i
+#ifdef TRC_DEVICE
       do concurrent(i=1:np)
          call pairs_item(TRC_DC_INDEX(i), np, at, npts, pj, p, n, y, s, dv)
       end do
+#else
+      do i = 1, np
+         call pairs_item(i, np, at, npts, pj, p, n, y, s, dv)
+      end do
+#endif
    end subroutine pairs
 
    pure subroutine pairs_item(i, np, at, npts, pj, p, n, y, s, dv)
