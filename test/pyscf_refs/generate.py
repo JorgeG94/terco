@@ -4584,6 +4584,70 @@ def gen_moments():
     ref.write()
 
 
+def _efp_numbers(line):
+    return [float(x) for x in re.findall(r'-?\d*\.\d+(?:E[+-]\d+)?', line)]
+
+
+def _efp_section(lines, title):
+    """The lines of one section of a potential file, between its title and STOP"""
+    at = next(k for k, line in enumerate(lines) if line.strip() == title) + 1
+    end = next(k for k in range(at, len(lines)) if lines[k].strip() == "STOP")
+    return lines[at:end]
+
+
+def _efp_points(lines, title, mark="CT"):
+    """The points and the values under each, of one section with a line per point that starts with `mark`"""
+    where, values = [], []
+    for line in _efp_section(lines, title):
+        if line.startswith(mark):
+            where.append(_efp_numbers(line)[:3])
+            values.append([])
+        else:
+            values[-1] += _efp_numbers(line)
+    return np.array(where), np.array(values)
+
+
+def _efp_cartesian(nine):
+    """xx yy zz yx zx zy xy xz yz, the measuring index first, as a matrix"""
+    a = np.zeros((3, 3))
+    for value, row, column in zip(nine, (0, 1, 2, 1, 2, 2, 0, 0, 1), (0, 1, 2, 0, 0, 1, 1, 2, 2)):
+        a[row, column] = value
+    return a
+
+
+def _efp_tensors(ref, lines):
+    """What a potential file says of its localised orbitals, into `ref` (gen_lmo_response's docstring)"""
+    centroid, static = _efp_points(lines, "POLARIZABLE POINTS")
+    n = len(centroid)
+    _, dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")
+    _, dipquad = _efp_points(lines, "DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")
+    _, quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")
+    at = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS") + 1
+    packed = []
+    while lines[at].strip() != "LMO CENTROIDS":
+        packed += _efp_numbers(lines[at])
+        at += 1
+    fock = np.zeros((n, n))
+    fock[np.tril_indices(n)] = packed
+    fock = fock + np.tril(fock, -1).T
+
+    slots = [1, 6, 12]
+    dyn = np.array([_efp_cartesian(v).ravel(order="F") for v in dynamic]).reshape(12, n, 9)
+    # Three groups of indices as the file runs through them: (a, c, b) of the dipole a and the pair (b, c), and
+    # (a, b, c, d), the last fastest.
+    dq = np.array([v.reshape(3, 3, 3).transpose(0, 2, 1).ravel(order="F") for v in dipquad]).reshape(12, n, 27)
+    qq = np.array([v.reshape(3, 3, 3, 3).ravel(order="F") for v in quadquad]).reshape(12, n, 81)
+    pick = [k - 1 for k in slots]
+    ref.int_("NLMO", n)
+    ref.vector("SLOTS", slots)
+    ref.matrix("CENTROID", centroid.T)
+    ref.matrix("FOCK", fock)
+    ref.matrix3("STATIC", np.moveaxis([_efp_cartesian(v) for v in static], 0, 2))
+    ref.matrix3("DYNAMIC", dyn.transpose(2, 1, 0))
+    ref.matrix3("DIPQUAD", dq[pick].transpose(2, 1, 0))
+    ref.matrix3("QUADQUAD", qq[pick].transpose(2, 1, 0))
+
+
 def gen_lmo_response(molname, basname):
     """check_lmo_response.F90: per localised orbital, metalquicha's MAKEFP potential. No pyscf: the numbers are
     those of the file <molname>.efp in the directory TERCO_MQC_EFP names, which metalquicha wrote for an RHF deck
@@ -4597,62 +4661,84 @@ def gen_lmo_response(molname, basname):
         print("  TERCO_MQC_EFP is not set: no metalquicha potentials to read, the committed reference stays")
         return
     lines = (Path(directory) / (molname + ".efp")).read_text().splitlines()
-
-    def numbers(line):
-        return [float(x) for x in re.findall(r'-?\d*\.\d+', line)]
-
-    def points(title):
-        """The points and the values under each, of one section"""
-        at = next(k for k, line in enumerate(lines) if line.strip() == title) + 1
-        where, values = [], []
-        while lines[at].strip() != "STOP":
-            if lines[at].startswith("CT"):
-                where.append(numbers(lines[at])[:3])
-                values.append([])
-            else:
-                values[-1] += numbers(lines[at])
-            at += 1
-        return np.array(where), np.array(values)
-
-    def cartesian(nine):
-        """xx yy zz yx zx zy xy xz yz, the measuring index first, as a matrix"""
-        a = np.zeros((3, 3))
-        for value, row, column in zip(nine, (0, 1, 2, 1, 2, 2, 0, 0, 1), (0, 1, 2, 0, 0, 1, 1, 2, 2)):
-            a[row, column] = value
-        return a
-
-    centroid, static = points("POLARIZABLE POINTS")
-    n = len(centroid)
-    _, dynamic = points("DYNAMIC POLARIZABLE POINTS")
-    _, dipquad = points("DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")
-    _, quadquad = points("LMOQQPOL DYNAMIC POLARIZABLE POINTS")
-    at = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS") + 1
-    packed = []
-    while lines[at].strip() != "LMO CENTROIDS":
-        packed += numbers(lines[at])
-        at += 1
-    fock = np.zeros((n, n))
-    fock[np.tril_indices(n)] = packed
-    fock = fock + np.tril(fock, -1).T
-
-    slots = [1, 6, 12]
-    dyn = np.array([cartesian(v).ravel(order="F") for v in dynamic]).reshape(12, n, 9)
-    # Three groups of indices as the file runs through them: (a, c, b) of the dipole a and the pair (b, c), and
-    # (a, b, c, d), the last fastest.
-    dq = np.array([v.reshape(3, 3, 3).transpose(0, 2, 1).ravel(order="F") for v in dipquad]).reshape(12, n, 27)
-    qq = np.array([v.reshape(3, 3, 3, 3).ravel(order="F") for v in quadquad]).reshape(12, n, 81)
-    pick = [k - 1 for k in slots]
     ref = RefWriter(f"lmo_response_{molname}_{basname}.ref")
     ref.header(f"lmo_response {molname}/{basname}", [TEST / "basis_sets" / (basname + ".json"), TEST / (molname + ".xyz")])
     ref.comment("numbers: metalquicha's MAKEFP potential, not pyscf's")
-    ref.int_("NLMO", n)
-    ref.vector("SLOTS", slots)
-    ref.matrix("CENTROID", centroid.T)
-    ref.matrix("FOCK", fock)
-    ref.matrix3("STATIC", np.moveaxis([cartesian(v) for v in static], 0, 2))
-    ref.matrix3("DYNAMIC", dyn.transpose(2, 1, 0))
-    ref.matrix3("DIPQUAD", dq[pick].transpose(2, 1, 0))
-    ref.matrix3("QUADQUAD", qq[pick].transpose(2, 1, 0))
+    _efp_tensors(ref, lines)
+    ref.end()
+    ref.write()
+
+
+def gen_makefp(molname, basname, reference):
+    """check_makefp.F90 and the C ABI's and CLI's checks: metalquicha's whole MAKEFP potential, `reference` exact or
+    df (def2-universal-jkfit). No pyscf: the numbers are those of <molname>_<basname>_<reference>.efp, and the energy
+    of the .log beside it, in the directory TERCO_MQC_EFP names; decks as for gen_lmo_response, with efp
+    dynamic_tolerance 1e-11, and for df scf density_fitting and that aux_basis. The file prints nine or ten
+    decimals, eight in the orbitals. Written after gen_lmo_response's tensors: POINT (3, k), MASS, CHARGE (nuclear),
+    ELECTRONIC, DIPOLE (3, k), QUADRUPOLE (6, k), OCTUPOLE (10, k), SCREEN2, SCREEN, ORBITALS (nao, n) and CANONICAL
+    (nao, nao) in the file's own (GAMESS's) order and scale of the basis functions, and EPS, the occupied energies."""
+    directory = os.environ.get("TERCO_MQC_EFP")
+    if not directory:
+        print("  TERCO_MQC_EFP is not set: no metalquicha potentials to read, the committed reference stays")
+        return
+    name = f"{molname}_{basname}_{reference}"
+    lines = (Path(directory) / (name + ".efp")).read_text().splitlines()
+    log = (Path(directory) / (name + ".log")).read_text()
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    if not basfile.exists():
+        basfile = ROOT / "basis_sets" / (basname + ".json")
+    inputs = [basfile, TEST / (molname + ".xyz")]
+    if reference == "df":
+        inputs.append(TEST / "basis_sets" / "def2-universal-jkfit.json")
+
+    def table(title):
+        """A section with one record per point, its label dropped and `>` continuing a line"""
+        text = "\n".join(_efp_section(lines, title)).replace(">\n", " ")
+        return np.array([_efp_numbers(record.split(None, 1)[1]) for record in text.splitlines()])
+
+    def orbitals(title):
+        """Coefficients (nao, n): a two-digit orbital, a three-digit line, then five numbers of 15 columns"""
+        rows = {}
+        for line in _efp_section(lines, title):
+            rows.setdefault(int(line[:2]), []).extend(
+                float(line[k:k + 15]) for k in range(5, len(line.rstrip()), 15))
+        return np.array([rows[k] for k in sorted(rows)]).T
+
+    def heading(start):
+        return next(line.strip() for line in lines if line.strip().startswith(start))
+
+    fock = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS")
+    wavefunction = lines[:fock] + [" STOP"] + lines[fock:]   # this section has no STOP of its own
+    where = table("COORDINATES (BOHR)")
+    monopoles = table("MONOPOLES")
+    lines, plain = wavefunction, lines
+    lmos = orbitals(heading("PROJECTION WAVEFUNCTION"))
+    lines = plain
+    ctvec = next(k for k, line in enumerate(lines) if line.strip().startswith("CTVEC"))
+    ctfok = next(k for k, line in enumerate(lines) if line.strip() == "CTFOK")
+    lines = lines[:ctfok] + [" STOP"] + lines[ctfok:]
+    canonical = orbitals(lines[ctvec].strip())
+    eps = _efp_numbers(" ".join(_efp_section(lines, "CTFOK")))
+    screens = [[_efp_numbers(line)[1] for line in _efp_section(lines, heading(title))]
+               for title in ("SCREEN2 ", "SCREEN  ")]
+
+    ref = RefWriter(f"makefp_{name}.ref")
+    ref.header(f"makefp {name}", inputs)
+    ref.comment("numbers: metalquicha's MAKEFP potential, not pyscf's")
+    ref.real("E_SCF", re.search(r"RHF energy\s+(-\d+\.\d+)", log).group(1))
+    _efp_tensors(ref, lines)
+    ref.matrix("POINT", where[:, :3].T)
+    ref.vector("MASS", where[:, 3])
+    ref.vector("CHARGE", monopoles[:, 1])
+    ref.vector("ELECTRONIC", monopoles[:, 0])
+    ref.matrix("DIPOLE", table("DIPOLES").T)
+    ref.matrix("QUADRUPOLE", table("QUADRUPOLES").T)
+    ref.matrix("OCTUPOLE", table("OCTUPOLES").T)
+    ref.vector("SCREEN2", screens[0])
+    ref.vector("SCREEN", screens[1])
+    ref.matrix("ORBITALS", lmos)
+    ref.matrix("CANONICAL", canonical)
+    ref.vector("EPS", eps)
     ref.end()
     ref.write()
 
@@ -9500,6 +9586,12 @@ CASES = {
     "lmo_response_h2o2": lambda: gen_lmo_response("h2o2_c1", "6-31gs"),
     "lmo_response_formamide": lambda: gen_lmo_response("formamide", "6-31gs"),
     "lmo_response_water": lambda: gen_lmo_response("water_rot", "cc-pvdz"),
+    "makefp_formamide_exact": lambda: gen_makefp("formamide", "6-31gs", "exact"),
+    "makefp_formamide_df": lambda: gen_makefp("formamide", "6-31gs", "df"),
+    "makefp_water_exact": lambda: gen_makefp("water_rot", "cc-pvdz", "exact"),
+    "makefp_water_df": lambda: gen_makefp("water_rot", "cc-pvdz", "df"),
+    "makefp_water_f_exact": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "exact"),
+    "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),

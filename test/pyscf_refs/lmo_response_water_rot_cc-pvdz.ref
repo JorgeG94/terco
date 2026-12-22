@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["lmo_response_water"] -> gen_lmo_response
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: db2cb6352641ef8bfe0009732a51236a0aef2bdc80c35dcc7eebb473fa0425fa
+# hash: fc3e17e16e79b241b903732567300c918f80920bd3f0bc98025a2ae7180f7ce5
 # files: test/basis_sets/cc-pvdz.json test/water_rot.xyz
 # numbers: metalquicha's MAKEFP potential, not pyscf's
 NLMO 4
