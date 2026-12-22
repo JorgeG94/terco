@@ -663,18 +663,21 @@ contains
          sq = 8.0_dp*real(job%nw, dp)**2
          fock = merge(4.5_dp, 6.5_dp, job%nspin == 1)*sq
          if (job%fitted) then
-            ! The fitted pass keeps its own block of B out of the same free memory.
             fock = 2.0_dp*sq + job%cp%fit%column_bytes(job%nocc)
-            free = 0.5_dp*free
          end if
          ! Per perturbation, over the whole batch: F, S, B, U and r in the MO basis.
          mo = 5.0_dp*8.0_dp*real(job%nmo, dp)*real(job%nocc, dp)
-         fixed = 3.0_dp*8.0_dp*real(nao, dp)*real(nao + job%nmo, dp)
          do while (nfock > 1 .and. fock*nfock + 3.0_dp*mo > 0.5_dp*free)
             nfock = nfock - 1
          end do
-         if (job%fitted) fixed = max(fixed, job%df%block_bytes())
-         na = int(min((free - fixed)/(3.0_dp*(sq + mo)), (free - fock*nfock)/(3.0_dp*mo), real(natm, dp)))
+         do
+            fixed = 3.0_dp*8.0_dp*real(nao, dp)*real(nao + job%nmo, dp)
+            if (job%fitted) fixed = max(fixed, job%df%block_bytes())
+            na = int(min((free - fixed)/(3.0_dp*(sq + mo)), (free - fock*nfock)/(3.0_dp*mo), real(natm, dp)))
+            ! The fitted pass sized its blocks before it knew what an atom takes beside them.
+            if (na >= 1 .or. .not. job%fitted) exit
+            if (.not. job%df%shrink()) exit
+         end do
          if (na < 1 .and. asked < 1) then
             call error%set(ERROR_VALIDATION, "the analytic Hessian needs room for one atom's derivative Fock matrices, "// &
                            to_string(nint((3.0_dp*(sq + mo) + fixed + taken)/1.0e6_dp/SCF_HESS_MEMORY_SHARE))// &

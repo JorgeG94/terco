@@ -4,6 +4,7 @@ module check_hessian_limits_suite
    !! same molecule: batches planned from a small device memory (`device_memory_set_cap`; the host
    !! reports none, so nothing else in CI runs the planner), the refusal below the reserve, and the
    !! CPHF's density screen of two spins at a threshold where its trial densities are rescaled.
+   !! Over a density fit: blocks shrunk until an atom fits beside them.
    !! RI-MP2: waters far apart, where the pair list drops shell pairs, and what it refuses.
    !!
    use pic_types, only: dp, int64
@@ -11,13 +12,16 @@ module check_hessian_limits_suite
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_api, only: trc_basis_t, trc_bind_device
    use trc_basis_json, only: trc_basis_from_json
+   use trc_basis_types, only: trc_pairlist_t
    use trc_device_memory, only: device_memory_set_cap
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
    use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t
-   use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
-   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_hess_orbitals_t, trc_scf_hessian_rhf, &
-                           trc_scf_hessian_uhf, SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
+   use trc_scf_df, only: df_jk_t
+   use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run, trc_grid_cache_t
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_hess_orbitals_t, trc_hess_fitted_t, &
+                           trc_scf_hessian_rhf, trc_scf_hessian_uhf, trc_scf_hessian_fitted, &
+                           SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
    implicit none
    private
    public :: collect_hessian_limits
@@ -32,6 +36,7 @@ contains
                   new_unittest("RHF: batches planned from a small device memory", test_rhf_planned), &
                   new_unittest("RHF: a device without room is refused", test_rhf_refused), &
                   new_unittest("UHF: the density screen at a loose threshold", test_uhf_screen), &
+                  new_unittest("RHF over a density fit: blocks shrunk to fit", test_fitted_planned), &
                   new_unittest("RI-MP2: waters far apart, screened vs tighter", test_rimp2_separated), &
                   new_unittest("RI-MP2: no room, or orbitals missing, is refused", test_rimp2_refused) &
                   ]
@@ -120,6 +125,62 @@ contains
       call same(error, screened, plain, 1.0e-7_dp)
       call b%release()
    end subroutine test_uhf_screen
+
+   subroutine test_fitted_planned(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: b, aux
+      type(trc_pairlist_t) :: pl
+      type(df_jk_t) :: dfjk
+      type(trc_linalg_t) :: la
+      type(trc_grid_cache_t) :: grids
+      type(trc_scf_options_t) :: so
+      type(trc_scf_result_t) :: scf
+      type(trc_hess_options_t) :: o
+      type(trc_hess_fitted_t) :: reference
+      type(trc_hess_result_t) :: whole, planned
+      type(error_t) :: err
+      real(dp) :: n, nmo, nocc, bytes
+      call waters(1, 0.0_dp, "6-31gs", b)
+      call waters(1, 0.0_dp, "def2-svp-rifit", aux)
+      call la%init(b%nao)
+      call pl%build(b, THRESH)
+      call pl%to_device()
+      call dfjk%setup(b, aux, pl, la, err, nocc_hint=5)
+      if (err%has_error()) error stop "check_hessian_limits: the density fit failed"
+      so%df = .true.
+      so%conv_energy = 1.0e-12_dp
+      so%conv_diis = 1.0e-10_dp
+      so%eri_thresh = THRESH
+      call trc_scf_run(b, 5, 5, so, scf, la=la, scf_dfjk=dfjk, grid_cache=grids)
+      reference%nocc = [5]
+      reference%c = scf%cmo
+      reference%eps = scf%eps
+      reference%aux = aux
+      o%eri_thresh = THRESH
+      o%conv_residual = 1.0e-8_dp
+      call trc_scf_hessian_fitted(b, la, dfjk, reference, grids, o, whole, err)
+      call check(error,.not. err%has_error(), "without a cap: "//err%get_message())
+      if (allocated(error)) return
+      ! One atom and a half beside a block of 15 auxiliary functions (trc_df_hess's block_sizes);
+      ! the whole basis in one block, which the free memory allows, is six times that.
+      n = b%nao
+      nmo = size(scf%eps, 1)
+      nocc = 5.0_dp
+      bytes = 8.0_dp*(15.0_dp*(13.0_dp*n**2 + 8.0_dp*n*nocc + 4.0_dp*nocc**2) + 3.0_dp*1.5_dp*(n**2 + 5.0_dp*nmo*nocc))
+      call device_memory_set_cap(int((bytes + SCF_HESS_MEMORY_RESERVE)/SCF_HESS_MEMORY_SHARE, int64))
+      call trc_scf_hessian_fitted(b, la, dfjk, reference, grids, o, planned, err)
+      call device_memory_set_cap(0_int64)
+      call check(error,.not. err%has_error(), "under the cap: "//err%get_message())
+      if (allocated(error)) return
+      call check(error, planned%atom_batch, 1, "the atoms the cap leaves room for")
+      if (allocated(error)) return
+      call same(error, whole, planned, 1.0e-10_dp)
+      call dfjk%release()
+      call pl%release()
+      call la%release()
+      call aux%release()
+      call b%release()
+   end subroutine test_fitted_planned
 
    subroutine test_rimp2_separated(error)
       !! Two waters 8 Angstrom apart: at 1e-10 the pair list drops every pair between them.

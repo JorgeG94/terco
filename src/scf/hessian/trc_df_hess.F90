@@ -31,8 +31,8 @@ module trc_df_hess
    !!   2 sum_(mu on X, nu on Y) [S(mu, nu) sum_jQ it(mu, j, Q) it(nu, j, Q) + sum_Q V(mu, nu, Q) V(nu, mu, Q)]
    !!
    !! and the auxiliary-centre ones are products of naux^2 matrices. The whole is of the fourth order:
-   !! some tens of exchange builds of the SCF. Without exchange (k = 0) nothing
-   !! beyond the integrals exceeds the third order.
+   !! some tens of exchange builds of the SCF. Without exchange (k = 0) what is left of it is
+   !! J^X's last sum, one GEMM of the fit with the batch's perturbations (coulomb_response).
    !!
    !! MEMORY. The device holds the SCF's fit, a few naux^2 and n^2 matrices, and one block: of
    !! auxiliary functions (n^2 each) or of occupied orbitals (n naux each). The (n, nocc, naux)
@@ -135,6 +135,7 @@ module trc_df_hess
       procedure :: skeleton => df_hess_skeleton
       procedure :: matrices => df_hess_matrices
       procedure :: block_bytes => df_hess_block_bytes
+      procedure :: shrink => df_hess_shrink
       procedure :: release => df_hess_release
    end type trc_df_hess_t
 
@@ -173,6 +174,7 @@ contains
       class(trc_df_hess_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_basis_t), intent(in) :: aux
+      !! Read on the host alone.
       type(trc_cphf_fit_t), intent(in) :: fit
       !! Borrowed from the SCF, its `k_scale` set.
       type(trc_linalg_t), intent(inout) :: lp
@@ -184,6 +186,7 @@ contains
       integer :: x
       call this%steps%init("df hessian", STEP_NAME)
       call this%steps%step_on(lp, ST_SETUP, tc)
+      ! The caller's basis is a host copy whose on_device says otherwise: only this one is mapped.
       call aux%subset(1, aux%nshell, this%aux)
       call this%aux%to_device()
       this%k = fit%k_scale
@@ -205,13 +208,13 @@ contains
       if (aux%spherical) then
          allocate (djc(this%nxc, this%nxc, 3))
          !$acc enter data create(djc)
-         call df_hess_integrals_2c_first(aux, djc)
+         call df_hess_integrals_2c_first(this%aux, djc)
          do x = 1, 3
-            call sph_metric_cart_to_sph(aux, lp, djc(1, 1, x), this%dj(1, 1, x))
+            call sph_metric_cart_to_sph(this%aux, lp, djc(1, 1, x), this%dj(1, 1, x))
          end do
          !$acc exit data delete(djc)
       else
-         call df_hess_integrals_2c_first(aux, this%dj)
+         call df_hess_integrals_2c_first(this%aux, this%dj)
       end if
 
       allocate (dpk(this%npack))
@@ -295,6 +298,21 @@ contains
       this%nocc_block = max(1, int(min(real(this%no, dp), budget/per_occ)))
       if (this%occ_block > 0) this%nocc_block = min(this%no, this%occ_block)
    end subroutine choose_blocks
+
+   logical function df_hess_shrink(this) result(smaller)
+      !! Halves the blocks that were not asked for by size; false when nothing is left to halve.
+      class(trc_df_hess_t), intent(inout) :: this
+      smaller = .false.
+      ! block_bytes counts a whole shell, up to 15 functions, however small the block.
+      if (this%aux_block <= 0 .and. this%nblk > 15) then
+         this%nblk = max(15, this%nblk/2)
+         smaller = .true.
+      end if
+      if (this%occ_block <= 0 .and. this%nocc_block > 1) then
+         this%nocc_block = this%nocc_block/2
+         smaller = .true.
+      end if
+   end function df_hess_shrink
 
    pure real(dp) function df_hess_block_bytes(this) result(bytes)
       !! Device memory `matrices` needs beside its result.
@@ -625,12 +643,12 @@ contains
       type(trc_cphf_fit_t), intent(in) :: fit
       type(atom_gram_t), intent(inout) :: gram
       real(dp), allocatable :: it(:, :, :, :), cc(:, :, :), coo(:, :, :), foo(:, :, :, :), w(:, :, :, :), s(:, :)
-      real(dp), allocatable :: minv(:, :), mdj(:, :, :), dmd(:, :), pq(:, :)
+      real(dp), allocatable :: minv(:, :), mdj(:, :, :), dmd(:, :), pq(:, :), coo2(:, :)
       integer :: j0, nj, x, y
       associate (n => this%n, no => this%no, nx => this%nx, nb => this%nocc_block)
-         allocate (minv(nx, nx), mdj(nx, nx, 3), dmd(nx, nx), pq(nx, nx))
+         allocate (minv(nx, nx), mdj(nx, nx, 3), dmd(nx, nx), pq(nx, nx), coo2(nx, nx))
          allocate (it(n, nb, nx, 3), cc(n, nb, nx), coo(no, nb, nx), foo(no, nb, nx, 3), w(n, n, 3, 3), s(n, n))
-         !$acc enter data create(minv, mdj, dmd, pq, it, cc, coo, foo, w, s)
+         !$acc enter data create(minv, mdj, dmd, pq, coo2, it, cc, coo, foo, w, s)
          call identity(nx, minv)
          call lp%trsm("L", "L", "N", nx, nx, 1.0_dp, fit%chol, nx, minv, nx)
          call lp%trsm("L", "L", "T", nx, nx, 1.0_dp, fit%chol, nx, minv, nx)
@@ -638,6 +656,7 @@ contains
             call lp%gemm("N", "T", nx, nx, nx, 1.0_dp, minv, nx, this%dj(1, 1, y), nx, 0.0_dp, mdj(1, 1, y), nx)
          end do
          call clear(size(w, kind=int64), w)
+         call clear(size(coo2, kind=int64), coo2)
          do j0 = 0, no - 1, nb
             nj = min(nb, no - j0)
             call load_rows(n, no, nx, j0, nj, this%cc, cc)
@@ -651,14 +670,8 @@ contains
                call store_rows(n, no, nx, j0, nj, it(1, 1, 1, x), this%dac(1, 1, 1, x))
             end do
 
-            ! Both on auxiliary centres.
-            call lp%gemm("T", "N", nx, nx, no*nj, 1.0_dp, coo, no*nj, coo, no*nj, 0.0_dp, pq, nx)
-            do y = 1, 3
-               do x = 1, y
-                  call lp%gemm("N", "N", nx, nx, nx, 1.0_dp, this%dj(1, 1, x), nx, mdj(1, 1, y), nx, 0.0_dp, dmd, nx)
-                  call add_atom_products(this, gram, this%ax, this%ax, 1, dmd, pq, atom_term_t(1.0_dp, x, y, x /= y))
-               end do
-            end do
+            ! Both on auxiliary centres, the metric's derivative twice: summed over the blocks.
+            call lp%gemm("T", "N", nx, nx, no*nj, 1.0_dp, coo, no*nj, coo, no*nj, 1.0_dp, coo2, nx)
             do x = 1, 3
                call lp%gemm("T", "N", nx, nx, no*nj, 1.0_dp, foo(1, 1, 1, x), no*nj, coo, no*nj, 0.0_dp, pq, nx)
                do y = 1, 3
@@ -692,13 +705,19 @@ contains
             call lp%gemm("N", "N", n, nj*nx, no, 1.0_dp, this%c, n, coo, no, 0.0_dp, cc, n)
             call mixed_metric_products(this, lp, nj, it, cc, pq, gram)
          end do
+         do y = 1, 3
+            do x = 1, y
+               call lp%gemm("N", "N", nx, nx, nx, 1.0_dp, this%dj(1, 1, x), nx, mdj(1, 1, y), nx, 0.0_dp, dmd, nx)
+               call add_atom_products(this, gram, this%ax, this%ax, 1, dmd, coo2, atom_term_t(1.0_dp, x, y, x /= y))
+            end do
+         end do
          call lp%gemm("N", "T", n, n, no, 1.0_dp, this%c, n, this%c, n, 0.0_dp, s, n)
          do y = 1, 3
             do x = 1, y
                call add_atom_products(this, gram, this%ao, this%ao, 1, s, w(1, 1, x, y), atom_term_t(2.0_dp, x, y, x /= y))
             end do
          end do
-         !$acc exit data delete(minv, mdj, dmd, pq, it, cc, coo, foo, w, s)
+         !$acc exit data delete(minv, mdj, dmd, pq, coo2, it, cc, coo, foo, w, s)
       end associate
    end subroutine products_by_occupied
 
@@ -812,7 +831,7 @@ contains
       !! Device-resident.
       type(aux_block_t) :: block
       type(timer_type) :: tc
-      real(dp), allocatable :: da(:, :, :, :), jpk(:)
+      real(dp), allocatable :: da(:, :, :, :)
       integer :: s0, a, x, na
       s0 = 1
       do while (s0 <= this%aux%nshell)
@@ -842,8 +861,6 @@ contains
       end if
 
       call this%steps%step_on(lp, ST_FXJ, tc)
-      allocate (jpk(this%npack))
-      !$acc enter data create(jpk)
       do a = 1, this%natm
          if (slot(a) == 0) cycle
          na = this%ao%off(a + 1) - this%ao%off(a)
@@ -851,14 +868,45 @@ contains
             call add_rows(this%n, na, this%ao%list(this%ao%off(a) + 1), 1.0_dp, this%j1(1, 1, x), fx(1, 1, x, slot(a)))
             if (this%k /= 0.0_dp) call add_rows(this%n, na, this%ao%list(this%ao%off(a) + 1), -this%k, this%g1(1, 1, x), &
                                                 fx(1, 1, x, slot(a)))
-            call lp%gemv("N", this%npack, this%nx, 1.0_dp, fit%bpk, this%npack, this%ut(1, 3*(a - 1) + x), &
-                         0.0_dp, jpk)
-            call add_packed(this%n, this%npack, 0.5_dp, jpk, fx(1, 1, x, slot(a)))
          end do
       end do
-      !$acc exit data delete(jpk)
+      call coulomb_response(this, lp, fit, slot, fx)
       call this%steps%step_off(lp, ST_FXJ, tc)
    end subroutine df_hess_matrices
+
+   subroutine coulomb_response(this, lp, fit, slot, fx)
+      !! Half of sum_P c^P (U^X.D)_P = B ut. B is read once for as many perturbations as fit where
+      !! the integral block was, not once for each.
+      class(trc_df_hess_t), intent(in) :: this
+      type(trc_linalg_t), intent(in) :: lp
+      type(trc_cphf_fit_t), intent(in) :: fit
+      integer, intent(in) :: slot(this%natm)
+      real(dp), intent(inout) :: fx(this%n, this%n, 3, maxval(slot))
+      real(dp), allocatable :: jpk(:, :), ut(:, :)
+      integer, allocatable :: cols(:)
+      integer :: ncol, nk, k0, a, x
+      ncol = 3*maxval(slot)
+      if (ncol == 0) return
+      allocate (cols(ncol))
+      do a = 1, this%natm
+         if (slot(a) == 0) cycle
+         do x = 1, 3
+            cols(3*(slot(a) - 1) + x) = 3*(a - 1) + x
+         end do
+      end do
+      ! block_sizes counts ten (n, n) an auxiliary function: twenty of these columns.
+      nk = min(ncol, 10*this%nblk)
+      allocate (jpk(this%npack, nk), ut(this%nx, ncol))
+      !$acc enter data copyin(cols) create(jpk, ut)
+      call gather_columns(this%nx, ncol, cols, this%ut, ut)
+      do k0 = 0, ncol - 1, nk
+         a = min(nk, ncol - k0)
+         call lp%gemm("N", "N", this%npack, a, this%nx, 1.0_dp, fit%bpk, this%npack, ut(1, k0 + 1), this%nx, 0.0_dp, &
+                      jpk, this%npack)
+         call add_packed(this%n, this%npack, a, 0.5_dp, jpk, fx(1, 1, mod(k0, 3) + 1, k0/3 + 1))
+      end do
+      !$acc exit data delete(cols, jpk, ut)
+   end subroutine coulomb_response
 
    subroutine coulomb_centres(this, lp, block, slot, da, fx)
       !! -sum_(P on X) d_P da(:, :, P)
@@ -1071,19 +1119,23 @@ contains
       end do
    end subroutine pack_doubled
 
-   subroutine add_packed(n, npack, alpha, xpk, x)
-      !! x += alpha times a symmetric matrix stored packed.
-      integer, intent(in) :: n, npack
+   subroutine add_packed(n, npack, nd, alpha, xpk, x)
+      !! x += alpha times symmetric matrices stored packed.
+      integer, intent(in) :: n, npack, nd
       real(dp), intent(in) :: alpha
-      real(dp), intent(in) :: xpk(npack)
-      real(dp), intent(inout) :: x(n, n)
-      integer :: t, mu, nu, hi, lo
-      do concurrent(t=0:n*n - 1) local(mu, nu, hi, lo)
-         nu = t/n + 1
-         mu = t - (nu - 1)*n + 1
+      real(dp), intent(in) :: xpk(npack, nd)
+      real(dp), intent(inout) :: x(n, n, nd)
+      integer(int64) :: t, n2
+      integer :: r, k, mu, nu, hi, lo
+      n2 = int(n, int64)**2
+      do concurrent(t=0:n2*nd - 1) local(r, k, mu, nu, hi, lo)
+         k = int(t/n2) + 1
+         r = int(t - (k - 1)*n2)
+         nu = r/n + 1
+         mu = r - (nu - 1)*n + 1
          hi = max(mu, nu)
          lo = min(mu, nu)
-         x(mu, nu) = x(mu, nu) + alpha*xpk(hi*(hi - 1)/2 + lo)
+         x(mu, nu, k) = x(mu, nu, k) + alpha*xpk(hi*(hi - 1)/2 + lo, k)
       end do
    end subroutine add_packed
 
