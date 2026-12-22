@@ -932,6 +932,44 @@ int trc_run_polarizability(trc_handle_t handle);
 int trc_polarizability(trc_handle_t handle, double* alpha);
 
 /**
+ * Whether trc_run_spin_coupling will be refused for this context's current settings, before any SCF runs:
+ * TRC_OK, or TRC_ERR_UNSUPPORTED with the message the run would give -- an unrestricted reference, --df, a
+ * continuum solvent, an effective core potential, a meta-GGA, range-separated, VV10 or double-hybrid
+ * functional, more than one rank, an RI-MP2 or RI-CCSD result held. TRC_ERR_STATE before the molecule and
+ * the basis. (ABI 1.42.)
+ */
+int trc_check_spin_coupling(trc_handle_t handle);
+
+/**
+ * The indirect nuclear spin-spin coupling constants at the converged closed-shell SCF, the FERMI-CONTACT TERM
+ * ONLY (no spin-dipole, no spin-orbit terms), for HF or an LDA/GGA/global-hybrid functional: one triplet
+ * coupled-perturbed solve per nucleus (see trc_spin_coupling.F90). Read the result with
+ * trc_spin_coupling_matrices and trc_spin_coupling_isotopes. The basis must describe the density at the
+ * nucleus: a standard valence basis does not converge a contact coupling.
+ *
+ * TRC_ERR_STATE with no converged SCF; TRC_ERR_UNSUPPORTED for the trc_check_spin_coupling list, a
+ * non-aufbau reference, functions dropped by canonical orthogonalisation, or non-lenient symmetry;
+ * TRC_ERR_NOCONV if a response fails, which for a triplet-unstable reference (common for Hartree-Fock) the
+ * message says. (ABI 1.42.)
+ */
+int trc_run_spin_coupling(trc_handle_t handle);
+
+/**
+ * The couplings trc_run_spin_coupling computed, each natm*natm, symmetric with a zero diagonal, in terco's
+ * atom order: `j_hz` J in hertz between the isotopes trc_spin_coupling_isotopes names (zero for an element
+ * without one), `k_reduced` the reduced coupling in 10^19 T^2/J, which belongs to no isotope.
+ * TRC_ERR_STATE without a result. (ABI 1.42.)
+ */
+int trc_spin_coupling_matrices(trc_handle_t handle, double* j_hz, double* k_reduced);
+
+/**
+ * The isotope trc_run_spin_coupling assumed for each atom (natm entries each): its mass number and its
+ * nuclear g factor, both 0 for a ghost or an element beyond Cl, whose couplings exist in reduced form only.
+ * TRC_ERR_STATE without a result. (ABI 1.42.)
+ */
+int trc_spin_coupling_isotopes(trc_handle_t handle, int* mass, double* g_factor);
+
+/**
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
  * in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
  * Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;

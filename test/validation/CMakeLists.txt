@@ -928,6 +928,11 @@ if(TERCO_BUILD_APP)
   endforeach()
   unset(_cli_tddft_probe)
 
+  # --spin-spin-coupling through the CLI and its TOML key: metalquicha's JSON keys and the refusals before the SCF.
+  terco_add_check(check_cli_spin_coupling check_cli_spin_coupling.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_spin_coupling_probe.json)
+  target_link_libraries(check_cli_spin_coupling PRIVATE test-drive::test-drive)
+
   # trc_main's own CLI-string lowercasing (--func, --guess, ...) --
   # see check_cli_lowercase.F90's own header for the nvfortran miscompile
   # this guards against.
@@ -2698,6 +2703,33 @@ foreach(_c "water cart svwn" "water cart pbe" "water cart b3lyp" "formaldehyde s
   set_tests_properties(terco/check_tddft_triplet_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                        ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
                        SKIP_REGULAR_EXPRESSION "SKIP")
+endforeach()
+
+# Fermi-contact spin-spin couplings: the reduced couplings against pyscf's formula and dense triplet response, and
+# (extras) metalquicha's pinned water values, the units, the refusals and the C ABI. See check_spin_coupling.F90's
+# own header.
+terco_add_check(check_spin_coupling check_spin_coupling.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/6-31gs.json water cart hf ${TERCO_TEST_BINARY_DIR}/spin_coupling_water_cart_hf.bin)
+target_link_libraries(check_spin_coupling PRIVATE test-drive::test-drive terco_c_interfaces)
+foreach(_c "water cart svwn" "water cart pbe" "formaldehyde sph hf" "formaldehyde sph b3lyp" "water cart hf extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _space)
+  list(GET _c 2 _f)
+  string(REPLACE ";" "_" _t "${_c}")
+  set(_bas basis_sets/6-31gs.json)
+  if(_space STREQUAL "sph")
+    set(_bas basis_sets/cc-pvdz.json)
+  endif()
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+  endif()
+  add_test(NAME terco/check_spin_coupling_${_t}
+           COMMAND check_spin_coupling ${_mol}.xyz ${_bas} ${_mol} ${_space} ${_f}
+                   ${TERCO_TEST_BINARY_DIR}/spin_coupling_${_t}.bin ${_mode})
+  set_tests_properties(terco/check_spin_coupling_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 endforeach()
 
 #

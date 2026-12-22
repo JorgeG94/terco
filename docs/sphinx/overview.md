@@ -67,6 +67,8 @@ rely exclusively on do concurrent to do the parallelization of the quartets.
   gradient of a chosen singlet root, so excited-state geometry optimisation works;
   RHF or RKS with an LDA, GGA or global-hybrid functional, validated against
   pyscf's tdscf ({doc}`cli`).
+- **Spin-spin couplings**: the Fermi-contact term of the nuclear coupling constants,
+  closed-shell HF, LDA, GGA and global hybrids ({doc}`cli`).
 - **Solvation**: C-PCM and IEF-PCM SCF energies, RKS and UKS, any
   functional, CPU and GPU.
 - **Analytic gradients**: HF/UHF and KS-DFT (LDA/GGA/meta-GGA/hybrid/

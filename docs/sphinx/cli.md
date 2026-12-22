@@ -104,6 +104,7 @@ terco water.xyz -b def2-svp -f pbe0 --df --grad   # the DF gradient follows the 
 | `--grad` | analytic nuclear gradient after the SCF |
 | `--grad-grid-response`, `--no-grad-grid-response` | Kohn-Sham `--grad` with the grid response (the default: the exact derivative of terco's own energy, whose grid moves with the nuclei) or without it (Pulay terms only, pyscf's default; about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; a warning for the RI-MP2/double-hybrid gradient (it always differentiates the grid) and the TDDFT gradient (`--[no-]tddft-grid-response`); with `--opt` or `--hessian` the Pulay-only gradient is not the derivative of the energy, so leave it on there (warned). Giving both is refused |
 | `--polarizability` | static dipole polarizability (CPHF, or CPKS for a restricted `--func`) at the converged SCF, written to `--json` under `"polarizability"` (the 3x3 tensor and its isotropic value, a.u.). Refused at input with a spherical basis (add `--cart`), `--rimp2` or a double hybrid, `--riccsd`, `--df`, `--pcm`, a named `--symmetry` group, an unrestricted functional or more than one rank |
+| `--spin-spin-coupling` | indirect nuclear spin-spin coupling constants at the converged closed-shell SCF, **the Fermi-contact term only**, printed in Hz and written to `--json` as `"spin_spin_coupling"` (see [below](#spin-spin-couplings)) |
 | `--hessian` | finite-difference Cartesian Hessian, then harmonic frequencies and RRHO thermochemistry |
 | `--step` | `--hessian`'s displacement, Bohr (0.005) |
 | `--temperature`, `--pressure`, `--symmetry-number`, `--masses` | `--hessian`'s thermochemistry inputs |
@@ -174,6 +175,33 @@ terco water.xyz -b 6-31gs -f pbe --tddft --tddft-spin both               # singl
 terco water.xyz -b 6-31g -f pbe --tddft --tddft-root 2 --grad            # gradient of root 2
 terco h2co.xyz -b 6-31g --tddft --tddft-root 1 --opt                     # S1 geometry (CIS)
 ```
+
+## Spin-spin couplings
+
+```sh
+terco water.xyz -b 6-31gs -f b3lyp --spin-spin-coupling --json water.json
+```
+
+`--spin-spin-coupling` (TOML: `[driver] spin_spin_coupling = true`) computes the
+coupling constant J between every pair of nuclei: one triplet coupled-perturbed solve per
+nucleus over the converged closed-shell SCF, for Hartree-Fock and LDA, GGA and
+global-hybrid functionals with exact integrals. Of Ramsey's four contributions it has
+**the Fermi-contact term only**: most of a coupling that involves hydrogen, but the
+missing spin-dipole and spin-orbit terms matter with fluorine or a multiple bond between
+heavy atoms. An open shell, `--df`, `--pcm`, a correlated method, an ECP, a meta-GGA, a
+range-separated hybrid, VV10, a named `--symmetry` group and more than one rank are
+refused before the SCF.
+
+- Use a functional. Hartree-Fock overestimates couplings badly and is often
+  triplet-unstable, in which case the response has no solution and the run stops with
+  that reason.
+- The contact term reads the orbitals at the nucleus, where a standard contracted basis
+  is at its worst. Use a basis made for couplings (pcJ-n, or s functions uncontracted
+  with tight ones added); with a valence basis read the numbers as a pattern, not as
+  widths.
+- J in hertz belongs to a pair of isotopes: the ones an NMR experiment observes (1H, 13C,
+  15N, 17O, 19F, ... through Cl), named in the output. The reduced coupling K, in
+  10^19 T^2/J, belongs to none and is given for every element.
 
 ## Fukui / charge analysis
 

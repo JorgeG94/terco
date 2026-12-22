@@ -273,6 +273,7 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
+| `spin_spin_coupling` | the Fermi-contact spin-spin couplings |
 | `hessian` | the Hessian and the vibrational analysis |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
@@ -300,6 +301,10 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+`--spin-spin-coupling` adds `"spin_spin_coupling"`: `"terms"` (`["fermi_contact"]`, the only
+one computed), `"atoms"` (each with its `"atom"` index, `"element"`, `"isotope"` and
+`"g_factor"`; an empty isotope beyond Cl), and the symmetric matrices `"j_hz"` (Hz, for
+those isotopes) and `"reduced_1e19_T2_per_J"`, a row per atom.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

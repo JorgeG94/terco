@@ -1,0 +1,14 @@
+# terco pyscf reference v1
+# case: spin_coupling formaldehyde/cc-pvdz/sph/hf (Fermi contact, reduced, a.u.)
+# generator: test/pyscf_refs/generate.py CASES["spin_coupling_formaldehyde_sph_hf"] -> gen_spin_coupling
+# pyscf: 2.14.0
+# hash-scheme: case-ast-v1
+# hash: dad398bd058fde4af4befe7252bcffcf0c599800ff0bfff60990ef4572afb87f
+# files: test/check_spin_coupling.F90 test/basis_sets/cc-pvdz.json test/formaldehyde.xyz
+E_SCF -1.13876434229888716e+02
+K_AU 4 4
+0.00000000000000000e+00 2.65711124538959722e-07 6.12433731472583895e-08 6.12433731472526058e-08 2.65711124538959722e-07 0.00000000000000000e+00
+-2.00124568963671047e-08 -2.00124568963654437e-08 6.12433731472583895e-08 -2.00124568963671047e-08 0.00000000000000000e+00 8.27524486033524409e-10
+6.12433731472526058e-08 -2.00124568963654437e-08 8.27524486033524409e-10 0.00000000000000000e+00
+GRAD_NORM 4.38953663359693436e-11
+END

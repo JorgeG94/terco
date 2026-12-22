@@ -62,6 +62,7 @@ program trc_main
                        run_check_neb_endpoint, run_write_neb_path_xyz, &
                        run_read_xyz_frames, run_to_lower_alloc, run_frontier, run_parse_charges, &
                        run_cc_parse, run_cc_configure, run_cc_execute, &
+                       run_coupling_parse, run_coupling_check, run_coupling_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
    use trc_dlfind_bridge, only: trc_dlfind_available, trc_opt_options_t, trc_opt_result_t, trc_dlfind_optimize, &
@@ -319,6 +320,9 @@ program trc_main
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
                        "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
+   call r%cli%add_flag("spin-spin-coupling", "indirect nuclear spin-spin coupling constants at the converged closed-shell "// &
+                       "SCF, the Fermi-contact term only (HF, LDA, GGA, global hybrids; exact integrals), printed in Hz "// &
+                       "and written to --json under 'spin_spin_coupling'")
    call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
                        "derivative of terco's own energy, whose grid moves with the nuclei")
    call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
@@ -729,6 +733,7 @@ program trc_main
    r%df = r%cli%is_set("df")
    r%grad = r%cli%is_set("grad")
    r%polar = r%cli%is_set("polarizability")
+   r%coupling = r%cli%is_set("spin-spin-coupling")
    if (r%cli%is_set("grad-grid-response") .and. r%cli%is_set("no-grad-grid-response")) then
       call run_die(r, "--grad-grid-response and --no-grad-grid-response contradict each other")
    end if
@@ -849,6 +854,8 @@ program trc_main
       r%sym_fallback = run_symmetry_unsupported(r)
       if (len(r%sym_fallback) > 0) r%sym_wanted = .false.
    end if
+
+   call run_coupling_parse(r)
 
    ! --polarizability: what trc_run_polarizability would refuse, said before the SCF rather than after it. The library's
    ! own refusals stay as the backstop (an aufbau-violating reference, a Cartesian-only basis: checked below, once the
@@ -1490,6 +1497,9 @@ program trc_main
       call run_api(r, trc_check_tddft(r%h, merge(1_c_int, 0_c_int, r%grad .or. r%opt)))
    end if
 
+   ! As --tddft's check: an unrestricted spin state, --df, a core potential and the functional are known now.
+   call run_coupling_check(r)
+
    r%stage = merge("optimization", "scf         ", r%opt)
    if (r%opt) then
       allocate (opt_residues(r%natm))
@@ -1782,6 +1792,7 @@ program trc_main
       r%polar_ran = .true.
       deallocate (alphabuf)
    end if
+   if (r%coupling .and. r%conv /= 0) call run_coupling_execute(r)
    r%stage = "hessian"
    if (r%hessian .and. r%conv /= 0) then
       ! trc_run_hessian's own refusals (--pcm, an RI-MP2/double-hybrid

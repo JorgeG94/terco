@@ -485,3 +485,37 @@ Nothing here is a gradient, an open-shell or Kohn-Sham reference, a symmetry-ada
 calculation, a CC2 branch, or a level shift of the denominators (the
 intermediates leave the Fock diagonal out and the update subtracts the same diagonal, so
 a shift would have to enter both).
+
+## Triplet response of a closed shell
+
+An operator that acts on the two spins with opposite signs leaves the total density
+alone. Relative to the singlet, the orbital Hessian of a closed-shell reference loses its
+Coulomb term, keeps the exact exchange, and takes the spin-difference kernel. With
+$c_x$ the exact-exchange fraction, for real orbitals:
+
+$$
+(A+B)^T_{ai,bj} = \delta_{ab}\delta_{ij}(\varepsilon_a-\varepsilon_i)
+  - c_x\,[(ab|ij) + (aj|ib)] + 4\,(ai|f^T|bj), \qquad
+f^T = \tfrac12\,(f_{\alpha\alpha} - f_{\alpha\beta})
+$$
+
+while $A-B$ is the singlet's. $f^T$ is built from the functionals' spin-resolved second
+derivatives at $\rho_\alpha=\rho_\beta=\rho/2$; a gradient-corrected functional also
+contributes through $v_{\sigma_{\alpha\alpha}} - \tfrac12 v_{\sigma_{\alpha\beta}}$. The
+excitation energies (`--tddft-spin triplet`) and the couplings below use the same
+kernel. A negative eigenvalue of $(A+B)^T$ means that an unrestricted determinant lies
+below the closed shell: both report it by name instead of returning a number.
+
+## Spin-spin couplings: the Fermi-contact term
+
+The contact field of nucleus $A$ reads the orbitals at the nucleus,
+
+$$
+h^A_{ai} = \frac{4\pi}{3}\,\phi_a(\mathbf R_A)\,\phi_i(\mathbf R_A), \qquad
+K_{AB} = 4\alpha^4 \sum_{ai} h^A_{ai}\,U^B_{ai}, \qquad (A+B)^T U^B = -h^B ,
+$$
+
+one right-hand side per nucleus. Several share each pass over the integrals and the grid, solved by the conjugate-gradient
+solver of the polarizability. In hertz, $J_{AB} = K_{AB}\,\mu_N^2\,g_A g_B/h$. Ramsey's
+paramagnetic and diamagnetic spin-orbit terms and the spin-dipole term are not
+implemented.

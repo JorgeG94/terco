@@ -113,6 +113,8 @@ module trc_capi
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
                             trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid, &
                             TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
+   use trc_spin_coupling, only: trc_spin_coupling_options_t, trc_spin_coupling_result_t, trc_spin_coupling_run, &
+                                trc_spin_coupling_refusal
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_constants, only: BOHR_TO_ANGSTROM, HARTREE_TO_EV, HARTREE_TO_KCALMOL, AMU_TO_ME, KB_SI, NA_SI
@@ -189,6 +191,7 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_check_spin_coupling, trc_run_spin_coupling, trc_spin_coupling_matrices, trc_spin_coupling_isotopes
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -252,7 +255,8 @@ module trc_capi
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
    !! 1.42: triplet excitation energies: trc_set_tddft takes `singlet` 0 (triplets, refused before) and 2 (both
-   !!       manifolds); new trc_tddft_spins.
+   !!       manifolds); new trc_tddft_spins. Fermi-contact spin-spin couplings: new trc_check_spin_coupling,
+   !!       trc_run_spin_coupling, trc_spin_coupling_matrices and trc_spin_coupling_isotopes.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -449,6 +453,9 @@ module trc_capi
       ! CPKS (RKS). Cleared by invalidate_runs, same as grad_ok.
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: polar_ok = .false.
+      ! trc_run_spin_coupling's own result. Cleared with polar_ok.
+      type(trc_spin_coupling_result_t) :: coupling
+      logical :: coupling_ok = .false.
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -1866,6 +1873,7 @@ contains
       cx%tddft_ok = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%coupling_ok = .false.
       cx%hess_ok = .false.
       cx%rimp2_timed = .false.
       call cx%kgrid%release()
@@ -5765,6 +5773,161 @@ contains
       status = TRC_OK
    end function trc_polarizability
 
+   function spin_coupling_context_refusal(cx) result(refusal)
+      !! What the spin-spin couplings refuse, from the settings and the results held.
+      type(context_box), intent(in) :: cx
+      character(len=:), allocatable :: refusal
+      integer :: nelec, nalpha, nbeta, nspin
+      integer :: nocc(2)
+      refusal = trim(trc_spin_coupling_refusal(cx%opts))
+      if (len(refusal) > 0) return
+      nelec = nint(sum(cx%at_z)) - cx%charge
+      nalpha = (nelec + cx%multiplicity - 1)/2
+      nbeta = nelec - nalpha
+      call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
+      if (nspin /= 1) then
+         refusal = "trc_spin_coupling: only a closed-shell restricted reference is implemented (UHF/UKS is refused)"
+      else if (cx%ecp%has_ecp) then
+         refusal = "trc_spin_coupling: an effective core potential is refused: the density at its nucleus is not the "// &
+                   "all-electron one"
+      else if (cx%rimp2_ok) then
+         refusal = "trc_spin_coupling: RI-MP2/double-hybrid couplings are not implemented"
+      else if (ccsd_energy_held(cx)) then
+         refusal = "trc_spin_coupling: "//ccsd_method_name(cx)//" couplings are not implemented"
+      else if (cx%fcomm /= -1) then
+         refusal = "trc_spin_coupling: the response path is not rank-split; run it on a single rank"
+      end if
+   end function spin_coupling_context_refusal
+
+   function trc_check_spin_coupling(handle) result(status) bind(c, name="trc_check_spin_coupling")
+      !! Whether trc_run_spin_coupling will be refused for this context's current settings, before any SCF runs:
+      !! TRC_OK, or TRC_ERR_UNSUPPORTED with the message the run would give -- an unrestricted reference, --df, a
+      !! continuum solvent, an effective core potential, a meta-GGA, range-separated, VV10 or double-hybrid
+      !! functional, more than one rank, an RI-MP2 or RI-CCSD result held. TRC_ERR_STATE before the molecule and
+      !! the basis. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=:), allocatable :: refusal
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. (cx%have_mol .and. cx%have_basis)) then
+         cx%message = "trc_check_spin_coupling: set the molecule and the basis first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = spin_coupling_context_refusal(cx)
+      if (len(refusal) > 0) then
+         cx%message = refusal
+         return
+      end if
+      status = TRC_OK
+   end function trc_check_spin_coupling
+
+   function trc_run_spin_coupling(handle) result(status) bind(c, name="trc_run_spin_coupling")
+      !! The indirect nuclear spin-spin coupling constants at the converged closed-shell SCF, the FERMI-CONTACT TERM
+      !! ONLY (no spin-dipole, no spin-orbit terms), for HF or an LDA/GGA/global-hybrid functional: one triplet
+      !! coupled-perturbed solve per nucleus (see trc_spin_coupling.F90). Read the result with
+      !! trc_spin_coupling_matrices and trc_spin_coupling_isotopes. The basis must describe the density at the
+      !! nucleus: a standard valence basis does not converge a contact coupling.
+      !!
+      !! TRC_ERR_STATE with no converged SCF; TRC_ERR_UNSUPPORTED for the trc_check_spin_coupling list, a
+      !! non-aufbau reference, functions dropped by canonical orthogonalisation, or non-lenient symmetry;
+      !! TRC_ERR_NOCONV if a response fails, which for a triplet-unstable reference (common for Hartree-Fock) the
+      !! message says. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_spin_coupling_options_t) :: opts
+      character(len=:), allocatable :: refusal
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      if (symmetry_wanted(cx)) then
+         if (sym_lenient(cx)) then
+            call sym_to_c1(handle, cx, "spin-spin couplings", .true.)
+         else
+            cx%message = "trc_run_spin_coupling: symmetry is not supported with the response yet; use symmetry = off"
+            status = TRC_ERR_UNSUPPORTED
+            return
+         end if
+      end if
+      cx%coupling_ok = .false.
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_spin_coupling: run a converged SCF first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = spin_coupling_context_refusal(cx)
+      if (len(refusal) == 0 .and. .not. reference_is_aufbau(cx)) then
+         refusal = "trc_spin_coupling: the response needs an aufbau reference (this SCF holds a non-aufbau occupation)"
+      end if
+      if (len(refusal) > 0) then
+         cx%message = refusal
+         return
+      end if
+      opts%verbose = cx%opts%verbose
+      ! The response builds its own engine (as trc_run_polarizability does), so the SCF's would only sit beside it.
+      call cx%peri%release()
+      if (tddft_grid_reusable(cx)) then
+         call trc_spin_coupling_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%coupling, cx%kgrid)
+      else
+         call trc_spin_coupling_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%coupling)
+      end if
+      if (.not. cx%coupling%converged) then
+         cx%message = cx%coupling%err%get_message()
+         status = tddft_failure_status(cx%coupling%err)
+         return
+      end if
+      cx%coupling_ok = .true.
+      status = TRC_OK
+   end function trc_run_spin_coupling
+
+   function trc_spin_coupling_matrices(handle, j_hz, k_reduced) result(status) bind(c, name="trc_spin_coupling_matrices")
+      !! The couplings trc_run_spin_coupling computed, each natm*natm, symmetric with a zero diagonal, in terco's
+      !! atom order: `j_hz` J in hertz between the isotopes trc_spin_coupling_isotopes names (zero for an element
+      !! without one), `k_reduced` the reduced coupling in 10^19 T^2/J, which belongs to no isotope.
+      !! TRC_ERR_STATE without a result. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: j_hz(*), k_reduced(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n2
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%coupling_ok) return
+      n2 = size(cx%coupling%j_hz)
+      j_hz(1:n2) = real(reshape(cx%coupling%j_hz, [n2]), c_double)
+      k_reduced(1:n2) = real(reshape(cx%coupling%k_reduced, [n2]), c_double)
+      status = TRC_OK
+   end function trc_spin_coupling_matrices
+
+   function trc_spin_coupling_isotopes(handle, mass, g_factor) result(status) bind(c, name="trc_spin_coupling_isotopes")
+      !! The isotope trc_run_spin_coupling assumed for each atom (natm entries each): its mass number and its
+      !! nuclear g factor, both 0 for a ghost or an element beyond Cl, whose couplings exist in reduced form only.
+      !! TRC_ERR_STATE without a result. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: mass(*)
+      real(c_double), intent(out) :: g_factor(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%coupling_ok) return
+      n = size(cx%coupling%mass)
+      mass(1:n) = int(cx%coupling%mass, c_int)
+      g_factor(1:n) = real(cx%coupling%g, c_double)
+      status = TRC_OK
+   end function trc_spin_coupling_isotopes
+
    function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) result(status) &
       bind(c, name="trc_set_tddft")
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -7436,6 +7599,7 @@ contains
       cx%rimp2_timed = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%coupling_ok = .false.
       ! A loaded result has no grid of its own -- any grid `trc_run_scf`
       ! kept on this handle belongs to a DIFFERENT (possibly stale) run,
       ! so `trc_run_gradient` must rebuild (this function's own header,

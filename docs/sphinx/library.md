@@ -121,6 +121,26 @@ and `trc_run_hessian` refuses; `trc_energy` stays the ground state's. A later
 `trc_run_scf` drops the roots and the gradient is the SCF's again.
 A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` follows the context's target root through `trc_opt_set_tddft(opts, enable, gap_warn)` (`gap_warn` finite, zero or more; zero switches the gap warning off). `trc_opt_set_tddft_strict(opts, strict)` turns a change of the followed root's dominant orbital pair into a failed evaluation, which is DL-FIND's `error stop` path (the run writes what it can first); without it `trc_opt_result_state_changes` and `trc_opt_result_gap_warnings` count the warnings after the run. A P-RFO or Newton-Raphson search with terco's own Hessian source is refused with `TRC_ERR_UNSUPPORTED`.
 
+## Spin-spin couplings through the C ABI
+
+After a converged closed-shell `trc_run_scf`, `trc_run_spin_coupling` computes the
+Fermi-contact coupling of every pair of nuclei (no spin-dipole or spin-orbit term; ABI
+1.42). `trc_check_spin_coupling` answers before any SCF whether it will be refused.
+
+```c
+double j_hz[NATM * NATM], k[NATM * NATM], g[NATM];
+int mass[NATM];
+if (trc_check_spin_coupling(h) != TRC_OK) { /* trc_message says why */ }
+trc_run_scf(h);
+trc_run_spin_coupling(h);                 /* TRC_ERR_NOCONV: a triplet-unstable reference, named */
+trc_spin_coupling_matrices(h, j_hz, k);   /* Hz; 10^19 T^2/J; symmetric, zero diagonal */
+trc_spin_coupling_isotopes(h, mass, g);   /* the isotopes j_hz belongs to; 0 beyond Cl */
+```
+
+From Fortran, `trc_spin_coupling_run` (module `trc_spin_coupling`) takes the converged
+`trc_scf_result_t`; [Theory](theory.md#spin-spin-couplings-the-fermi-contact-term) has the
+equations.
+
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28

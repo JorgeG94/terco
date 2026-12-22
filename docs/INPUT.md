@@ -319,6 +319,7 @@ optimize = true        # the first singlet excited state
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
+| `spin_spin_coupling` | bool | `--spin-spin-coupling` | indirect nuclear spin-spin coupling constants, the Fermi-contact term only (closed-shell HF, LDA, GGA and global hybrids; exact integrals), printed in Hz and written to `--json` as `"spin_spin_coupling"`; refused before the SCF for an open shell, `density_fitted`, PCM, a correlated method, an ECP, a named symmetry group or more than one rank |
 | `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 

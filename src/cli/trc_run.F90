@@ -21,7 +21,8 @@ module trc_run
                        trc_geometry, trc_symmetry_report_frame, trc_nelec_grid, trc_scf_history_size, trc_scf_history, &
                        trc_scf_events, TRC_SCF_NEVENTS, trc_diagnostics, TRC_NDIAGNOSTICS, TRC_ERR_BADARG, &
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
-   use trc_app, only: app_f_string
+   use pic_strings, only: to_string
+   use trc_app, only: app_f_string, app_element_symbol
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
                             RUN_CODE_INVALID_STATE, RUN_CODE_SCF_NOT_CONVERGED, RUN_CODE_LIBRARY_ERROR
    use trc_thermo, only: trc_thermo_result_t
@@ -39,6 +40,7 @@ module trc_run
              run_check_neb_endpoint, run_write_neb_path_xyz
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
+   public :: run_coupling_parse, run_coupling_check, run_coupling_execute, run_isotope_label
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
@@ -179,6 +181,13 @@ module trc_run
       ! --polarizability: the static dipole polarizability tensor, a.u. (CPHF, or CPKS with a functional)
       logical :: polar = .false.
       logical :: polar_ran = .false.
+      ! --spin-spin-coupling: the Fermi-contact couplings (trc_run_coupling.F90), in the input's atom order.
+      logical :: coupling = .false.
+      logical :: coupling_ran = .false.
+      real(dp), allocatable :: j_hz(:, :), k_reduced(:, :)
+      integer, allocatable :: isotope(:)
+      !! mass numbers, 0 for an element without one in the table
+      real(dp), allocatable :: g_factor(:)
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
@@ -549,6 +558,24 @@ module trc_run
          type(run_t), intent(inout) :: r
       end subroutine run_cc_execute
 
+      module subroutine run_coupling_parse(r)
+         !! --spin-spin-coupling, refusing before the SCF what the options alone rule out (trc_run_coupling.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_parse
+
+      module subroutine run_coupling_check(r)
+         !! what the library refuses once the basis is loaded, still before the SCF
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_check
+
+      module subroutine run_coupling_execute(r)
+         !! trc_run_spin_coupling and its matrices, into r%j_hz and r%k_reduced, and their report
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_execute
+
       module subroutine run_tddft_parse(r)
          !! --tddft and the --tddft-* options into r%tddft*, refusing what the method does not cover (trc_run_excited.F90)
          implicit none
@@ -806,6 +833,15 @@ contains
       end do
    end subroutine run_frontier
 
+   function run_isotope_label(r, ia) result(label)
+      !! The isotope --spin-spin-coupling assumed for an atom, as "13C"; empty for an element without one.
+      type(run_t), intent(in) :: r
+      integer, intent(in) :: ia
+      character(len=:), allocatable :: label
+      label = ""
+      if (r%isotope(ia) > 0) label = to_string(r%isotope(ia))//trim(app_element_symbol(r%z(ia)))
+   end function run_isotope_label
+
    function run_symmetry_unsupported(r) result(why)
       !! What this run asks for that a symmetric SCF does not support yet (the
       !! option's name), or an empty string. An explicit --symmetry refuses it
@@ -824,6 +860,8 @@ contains
          why = "--riccsd / --riccsd-t"
       else if (r%tddft) then
          why = "--tddft"
+      else if (r%coupling) then
+         why = "--spin-spin-coupling"
       else if (r%df) then
          why = "--df"
       else if (len(r%pcm) > 0) then

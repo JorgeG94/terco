@@ -2,7 +2,7 @@ submodule (trc_run) trc_run_json
    !! The `--json` summary writer of the `terco` command (bodies of `trc_run`).
    use json_module, only: json_core, json_value
    use pic_strings, only: to_string
-   use trc_app, only: BOHR_PER_ANGSTROM
+   use trc_app, only: BOHR_PER_ANGSTROM, app_element_symbol
    use trc_constants, only: HARTREE_TO_EV
    use, intrinsic :: iso_c_binding, only: c_null_char
    use trc_capi, only: trc_timing, trc_timing_count, TRC_OK, TRC_TIMING_NAME_MAX
@@ -99,6 +99,7 @@ contains
          call json%add(root, "spin multiplicity", r%spin_multiplicity)
       end if
       if (r%polar_ran) call add_polarizability(json, root, r)
+      if (r%coupling_ran) call add_spin_coupling(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)
@@ -291,6 +292,41 @@ contains
       call json%add(root, pobj)
    end subroutine add_polarizability
 
+   subroutine add_spin_coupling(json, root, r)
+      !! The indirect spin-spin couplings, with metalquicha's keys: the terms computed (the Fermi contact only), the
+      !! isotope and g factor of every atom, and the two symmetric matrices, atoms in input order.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: cobj, list, item
+      integer :: i
+      call json%create_object(cobj, "spin_spin_coupling")
+      call json%create_array(list, "terms")
+      call json%add(list, "", "fermi_contact")
+      call json%add(cobj, list)
+      call json%create_array(list, "atoms")
+      do i = 1, r%natm
+         call json%create_object(item, "")
+         call json%add(item, "atom", i)
+         call json%add(item, "element", trim(app_element_symbol(r%z(i))))
+         call json%add(item, "isotope", run_isotope_label(r, i))
+         call json%add(item, "g_factor", r%g_factor(i))
+         call json%add(list, item)
+      end do
+      call json%add(cobj, list)
+      call json%create_array(list, "j_hz")
+      do i = 1, r%natm
+         call json%add(list, "", r%j_hz(:, i))
+      end do
+      call json%add(cobj, list)
+      call json%create_array(list, "reduced_1e19_T2_per_J")
+      do i = 1, r%natm
+         call json%add(list, "", r%k_reduced(:, i))
+      end do
+      call json%add(cobj, list)
+      call json%add(root, cobj)
+   end subroutine add_spin_coupling
+
    subroutine add_ccsd(json, root, r)
       !! RI-CCSD(T): the correlation energies, and the totals only when the CCSD converged, so a script that reads a
       !! total cannot take the last iterate of a failed run for an energy ("ri-ccsd converged" says which it was).
@@ -336,10 +372,11 @@ contains
       call json%add(root, "ri-ccsd triples aab", real(r%cc_e_t_spin(3), dp))
       call json%add(root, "ri-ccsd triples abb", real(r%cc_e_t_spin(4), dp))
    end subroutine add_ccsd_open
+
    subroutine add_tddft(json, root, r)
       !! TDDFT/TDHF: the roots' excitation energies (Eh and eV), oscillator strengths, ||Y||^2 (zero for the TDA),
-      !! transition dipoles, multiplicities (1 or 3) and dominant orbital pairs, and the target root's total energy, the one --grad and --opt
-      !! differentiate, and `candidates open`, the Ritz pairs the missed-root check left
+      !! transition dipoles, multiplicities (1 or 3) and dominant orbital pairs, and the target root's total energy,
+      !! the one --grad and --opt differentiate, and `candidates open`, the Ritz pairs the missed-root check left
       !! open (0 when none). Arrays are per root, in ascending energy; the root numbers count from 1.
       type(json_core), intent(inout) :: json
       type(json_value), pointer, intent(in) :: root

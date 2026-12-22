@@ -4645,6 +4645,84 @@ def gen_tddft_triplet(molname, space, funcname):
     (TEST / probe_rel).unlink()
 
 
+def gen_spin_coupling(molname, space, funcname):
+    """check_spin_coupling.F90: the Fermi-contact reduced coupling of every pair of nuclei, atomic units, by the
+    formula of pyscf.prop.ssc's make_fc (that module is a separate package and is not needed here): the contact
+    integrals h^A_ai = (4 pi/3) phi_a(R_A) phi_i(R_A) from the AO values at the nuclei, the triplet orbital Hessian
+    built column by column from pyscf's own response function (gen_response(singlet=False)) on terco's grid, and
+    K_AB = -4 alpha^4 h^A H^-1 h^B (K is the second derivative of the energy), a dense solve. pyscf.prop.ssc's own numbers for one water molecule, pinned by
+    metalquicha, are check_spin_coupling's extras. Written: E_SCF, K_AU (natm, natm), zero diagonal."""
+    ALPHA = 7.2973525693e-3
+    PYSCF = {"hf": None, "svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    basname = "6-31gs" if space == "cart" else "cc-pvdz"
+    xyzname = molname + ".xyz"
+    probe_rel = f"spin_coupling_{molname}_{space}_{funcname}_probe.bin"
+    run_bin("check_spin_coupling", [xyzname, f"basis_sets/{basname}.json", molname, space, funcname,
+                                    str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    natm, no = r.i8(), r.i8()
+    tags = tuple(r.str_(16) for _ in range(3))
+    e_t = r.f8(1)[0]
+    k_t = r.mat(natm, natm).copy()
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, space, funcname):
+        raise RuntimeError(f"gen_spin_coupling {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                spin=0, verbose=0)
+    if (mol.natm, mol.nelectron // 2) != (natm, no):
+        raise RuntimeError(f"gen_spin_coupling {probe_rel}: molecule mismatch")
+    label = f"spin_coupling {molname}/{basname}/{space}/{funcname}"
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.RHF(mol)
+        m = dft.RKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8):
+        try:
+            mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+            break
+        except ConvergenceError:
+            if conv_tol_grad == 1.0e-8:
+                raise
+    occ = mf.mo_occ > 0
+    co, cv = mf.mo_coeff[:, occ], mf.mo_coeff[:, ~occ]
+    nv = cv.shape[1]
+    ao = mol.eval_gto("GTOval", mol.atom_coords())
+    h = 4.0 * np.pi / 3.0 * np.einsum("ga,gi->gai", ao @ cv, ao @ co)
+    vresp = mf.gen_response(singlet=False, hermi=1)
+    dm = 2.0 * np.einsum("pa,qi->aipq", cv, co).reshape(nv * no, mol.nao_nr(), mol.nao_nr())
+    v = vresp(dm + dm.transpose(0, 2, 1))
+    hess = np.einsum("pa,npq,qi->nai", cv, v, co, optimize=True).reshape(nv * no, nv * no)
+    hess += np.diag((mf.mo_energy[~occ][:, None] - mf.mo_energy[occ][None, :]).ravel())
+    if np.abs(hess - hess.T).max() > 1.0e-8 or np.linalg.eigvalsh(hess)[0] <= 0.0:
+        raise ConvergenceError(f"{label}: the triplet Hessian is not symmetric positive")
+    hv = h.reshape(natm, -1)
+    k = -4.0 * ALPHA ** 4 * hv @ np.linalg.solve(hess, hv.T)
+    k = 0.5 * (k + k.T)
+    np.fill_diagonal(k, 0.0)
+    w = RefWriter(f"spin_coupling_{molname}_{space}_{funcname}.ref")
+    w.header(f"{label} (Fermi contact, reduced, a.u.)", [TEST / "check_spin_coupling.F90", basfile, TEST / xyzname])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("K_AU", k)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t - mf.e_tot):.2e}  max|dK|/max|K| {np.abs(k_t - k).max() / np.abs(k).max():.2e}")
+    (TEST / probe_rel).unlink()
+
+
 def gen_tddft_s1_min():
     """The first singlet excited state (TDA / CIS, RHF/STO-3G) of formaldehyde at the geometry
     test/formaldehyde_s1.xyz, which terco's S1 geometry optimisation converges to
@@ -9128,6 +9206,11 @@ CASES = {
     "tddft_triplet_water_cart_b3lyp": lambda: gen_tddft_triplet("water", "cart", "b3lyp"),
     "tddft_triplet_formaldehyde_sph_hf": lambda: gen_tddft_triplet("formaldehyde", "sph", "hf"),
     "tddft_triplet_formaldehyde_sph_b3lyp": lambda: gen_tddft_triplet("formaldehyde", "sph", "b3lyp"),
+    "spin_coupling_water_cart_hf": lambda: gen_spin_coupling("water", "cart", "hf"),
+    "spin_coupling_water_cart_svwn": lambda: gen_spin_coupling("water", "cart", "svwn"),
+    "spin_coupling_water_cart_pbe": lambda: gen_spin_coupling("water", "cart", "pbe"),
+    "spin_coupling_formaldehyde_sph_hf": lambda: gen_spin_coupling("formaldehyde", "sph", "hf"),
+    "spin_coupling_formaldehyde_sph_b3lyp": lambda: gen_spin_coupling("formaldehyde", "sph", "b3lyp"),
     "kxc": gen_kxc,
     "rimp2_uhf": gen_rimp2_uhf,
     "scf_df": gen_scf_df,
