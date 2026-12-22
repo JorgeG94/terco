@@ -2,18 +2,19 @@
 #include "inc/trc_dc_index.inc"
 module trc_nmr
    !!
-   !! The NMR shielding tensor of every nucleus for a closed-shell Hartree-Fock reference, with
-   !! gauge-including atomic orbitals, so the result does not depend on where the molecule sits.
+   !! The NMR shielding tensor of every nucleus for a closed-shell Hartree-Fock or Kohn-Sham
+   !! (LDA, GGA and their global hybrids) reference, with gauge-including atomic orbitals, so
+   !! the result does not depend on where the molecule sits.
    !!
    !! sigma_xy (x the field, y the nuclear moment) is the mixed second derivative of the energy:
    !! a diamagnetic part, the ground-state density contracted with the moment integrals, and a
    !! paramagnetic one, the density's first-order response to the field contracted with
    !! (r - C) x grad / |r - C|^3. The equations are metalquicha's mqc_czt_nmr, which are
-   !! pyscf.prop.nmr.rhf's; the integrals and their signs are in trc_giao and trc_giao_k.
+   !! pyscf.prop.nmr's; the integrals and their signs are in trc_giao, trc_giao_k and trc_xc_giao.
    !!
    !! With G = (1/2)(R_i - R_j) x r on the first pair,
    !!
-   !!    h1 = -(1/2) <i|(r - R_j) x grad|j> + G(T + V + J - (c/2) K)_antisymmetrized,  s1 = G(S),
+   !!    h1 = -(1/2) <i|(r - R_j) x grad|j> + G(T + V + J - (c/2) K + V_xc),  s1 = G(S),
    !!
    !! and the first-order orbitals U^x solve, for the virtual block,
    !!
@@ -50,6 +51,11 @@ module trc_nmr
    use trc_decontract, only: trc_decontract_options_t, decontract_options_for_exchange, decontract_expand, &
                              decontract_fold
    use trc_scf_settings, only: trc_scf_options_t, trc_scf_result_t, scf_settings_eri_thresh_env
+   use trc_xc, only: trc_xc_response_refuse_reason
+   use trc_xc_batch, only: trc_xc_grid_t
+   use trc_xc_functional, only: trc_xc_functional_t, xc_functional_by_name
+   use trc_xc_giao, only: trc_xc_giao_rks
+   use trc_dft_grid, only: dft_grid_t, dft_grid_build, dft_grid_options_t
    use trc_sph, only: sph_mo_to_cart, sph_sph_to_cart
    implicit none
    private
@@ -110,6 +116,7 @@ contains
       type(trc_scf_result_t), intent(in), optional :: scf
       type(trc_scf_options_t), intent(in) :: sopts
       character(len=256) :: msg
+      type(trc_xc_functional_t) :: func
       integer :: n
 
       msg = ""
@@ -119,10 +126,17 @@ contains
          msg = "nmr: density fitting (--df) is not implemented; the shielding needs exact integrals"
       else if (len_trim(sopts%pcm_model) > 0) then
          msg = "nmr: a continuum solvent (PCM) is not implemented"
-      else if (len_trim(sopts%functional) > 0) then
-         msg = "nmr: density functionals are not implemented"
       else if (maxval(b%sh_l) > GIAO_LMAX) then
          msg = "nmr: the basis has shells of l = "//to_string(maxval(b%sh_l))//", the integrals stop at d"
+      end if
+      if (len_trim(msg) == 0 .and. len_trim(sopts%functional) > 0) then
+         if (.not. xc_functional_by_name(trim(sopts%functional), func)) then
+            msg = "nmr: unknown functional '"//trim(sopts%functional)//"'"
+         else if (func%pt2_cos /= 0.0_dp .or. func%pt2_css /= 0.0_dp) then
+            msg = "nmr: double hybrids ('"//trim(func%name)//"') are not implemented"
+         else
+            msg = trc_xc_response_refuse_reason(func, "nmr")
+         end if
       end if
       if (len_trim(msg) > 0 .or. .not. present(scf)) return
       n = merge(b%nao_sph, b%nao, b%spherical)
@@ -153,6 +167,8 @@ contains
       character(len=256) :: msg
       real(dp), allocatable :: c(:, :), d(:, :), h1(:, :, :), s1(:, :, :), dm(:, :, :)
       type(magnetic_operator_t) :: op
+      type(trc_xc_functional_t) :: func
+      logical :: found
       integer :: ia, x
 
       msg = trc_nmr_refusal(b, scf, sopts)
@@ -164,6 +180,10 @@ contains
       op%decontract = sopts%decontract
       op%nocc = nocc
       op%eps = scf%eps(:, 1)
+      if (len_trim(sopts%functional) > 0) then
+         found = xc_functional_by_name(trim(sopts%functional), func)
+         op%cx = func%exx
+      end if
       call cartesian_reference(b, scf, c, d)
       call pl%build(b, op%thresh)
       call pl%to_device()
@@ -174,15 +194,18 @@ contains
 
       call clock%start()
       call first_order_fock(b, pl, op%thresh, op%decontract, op%cx, d, h1, s1)
+      if (len_trim(sopts%functional) > 0) then
+         call potential_part(b, scf, sopts, func, d, h1, la, err)
+      end if
       call stage_time(opts%verbose, "field-derivative Fock matrix", clock)
 
       call clock%start()
       op%cocc = c(:, 1:nocc)
       op%cvir = c(:, nocc + 1:)
       !$acc enter data copyin(op%cocc, op%cvir)
-      call response_density(b, op, la, h1, s1, opts, dm, res)
+      if (.not. err%has_error()) call response_density(b, op, la, h1, s1, opts, dm, res)
       !$acc exit data delete(op%cocc, op%cvir)
-      if (.not. res%converged) call err%set(ERROR_GENERIC, trim(res%message))
+      if (.not. res%converged .and. .not. err%has_error()) call err%set(ERROR_GENERIC, trim(res%message))
       call stage_time(opts%verbose, "orbital response ("//to_string(res%iterations)//" passes)", clock)
 
       if (res%converged) then
@@ -308,6 +331,33 @@ contains
       if (cx == 0.0_dp) return
       call giao_k_exchange(b, eri%bins, eri%pairs, thresh, d, d, -0.5_dp*cx, h)
    end subroutine two_electron_part
+
+   subroutine potential_part(b, scf, sopts, func, d, h1, la, err)
+      !! h1 += G(V_xc) on the SCF's own grid, rebuilt from the settings for a result read back
+      !! from a file, which carries none. d and h1 are on the device.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_scf_result_t), intent(in) :: scf
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_xc_functional_t), intent(in) :: func
+      real(dp), intent(in) :: d(b%nao, b%nao)
+      real(dp), intent(inout) :: h1(b%nao, b%nao, 3)
+      type(trc_linalg_t), intent(inout) :: la
+      type(error_t), intent(inout) :: err
+      type(trc_xc_grid_t) :: xg
+      type(dft_grid_t) :: grid
+      type(dft_grid_options_t) :: gopts
+      if (allocated(scf%grid_w)) then
+         call xg%build(size(scf%grid_w), scf%grid_r, scf%grid_w, b, max_pts=sopts%grid_max_pts)
+      else
+         gopts%angular_rotation = sopts%grid_rotation
+         call dft_grid_build(b%at_r, b%at_elem, grid, err, level=sopts%grid_level, options=gopts)
+         if (err%has_error()) return
+         call xg%build_from_grid(grid, b, max_pts=sopts%grid_max_pts)
+      end if
+      call xg%to_device()
+      call trc_xc_giao_rks(b, xg, func, d, 1.0_dp, h1, la)
+      call xg%release()
+   end subroutine potential_part
 
    ! ---- the response ----------------------------------------------------------
 

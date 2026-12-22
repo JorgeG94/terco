@@ -44,6 +44,7 @@ module trc_xc
    public :: trc_xc_rks, trc_xc_uks, trc_xc_fxc_rks, trc_xc_rho, XC_RHO_TOL
    public :: trc_xc_options_t, trc_xc_options, trc_xc_result_t
    public :: XC_NP_PAD, XC_NL_PAD, xc_sort_by_shape
+   public :: XC_BUDGET, xc_screen, xc_zero, xc_collocate, xc_gather, xc_resp_scatter_many
    public :: trc_xc_kernel_points_rks, trc_xc_kernel_points_t
    public :: trc_xc_fxc_cache_t, trc_xc_fxc_rks_apply, trc_xc_fxc_rks_apply_many, trc_xc_fxc_vec_chunk, trc_xc_fxc_vec_bytes
    public :: trc_xc_fxc_rks_apply_many_lent
