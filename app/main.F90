@@ -64,6 +64,7 @@ program trc_main
                        run_cc_parse, run_cc_configure, run_cc_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
                        run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, &
+                       run_makefp_write, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
    use trc_dlfind_bridge, only: trc_dlfind_available, trc_opt_options_t, trc_opt_result_t, trc_dlfind_optimize, &
                                 TRC_OPT_COORDS_CARTESIAN, TRC_OPT_COORDS_HDLC, TRC_OPT_COORDS_HDLC_TC, &
@@ -325,8 +326,10 @@ program trc_main
    call r%cli%add_flag("make-efp", "every number of an effective fragment potential (GAMESS MAKEFP) from the converged "// &
                        "closed-shell Hartree-Fock SCF, exact or --df: distributed "// &
                        "multipoles, screening exponents, localised orbitals, static and imaginary-frequency "// &
-                       "polarizabilities. Implies --cart, and --gconv defaults to 1e-7. Two summary "// &
-                       "tables are printed and all of it goes to --json under 'makefp'")
+                       "polarizabilities. Implies --cart, and --gconv defaults to 1e-7. The potential is "// &
+                       "written to <geometry>.efp in the current directory, and to --json under 'makefp'")
+   call r%cli%add_option("make-efp-file", "the potential file of --make-efp (default <geometry>.efp in the current "// &
+                         "directory, which replaces only a file terco wrote)")
    call r%cli%add_option("make-efp-dispersion", "the dynamic tensors of --make-efp: all (dipole-dipole, dipole-quadrupole "// &
                          "and quadrupole-quadrupole; the default) or dipole")
    call r%cli%add_option("make-efp-vdw-scale", "innermost layer of --make-efp's screening grid in van der Waals radii (0.7)")
@@ -1806,6 +1809,7 @@ program trc_main
       ! Before --polarizability, which releases the SCF's integral engine this one reuses.
       r%stage = "makefp"
       call run_makefp_execute(r)
+      if (r%rank0) call run_makefp_write(r)
    end if
    if (r%polar .and. r%conv /= 0) then
       ! The setups it refuses are refused at input (above); what is left comes back through `api`, like --grad's (a

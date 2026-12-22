@@ -43,6 +43,7 @@ add_executable(
   trc_run_cc.F90
   trc_run_excited.F90
   trc_run_fragment.F90
+  trc_run_efp_file.F90
   trc_run_input.F90
   ${_dlfind_bridge_src})
 set_target_properties(

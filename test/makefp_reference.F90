@@ -21,7 +21,7 @@ module makefp_reference
                            ref_read_matrix3
    implicit none
    private
-   public :: makefp_fields_t, compare_makefp, components_to_unit, largest_difference
+   public :: makefp_fields_t, compare_makefp, components_to_unit, largest_difference, gamess_order
 
    type :: makefp_fields_t
       integer :: npoint = 0, nlmo = 0, nocc = 0, nao = 0, nfreq = 0

@@ -317,6 +317,7 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `--make-efp` | compute the potential; any other key of the table needs it |
+| `file` | string | `--make-efp-file` | the potential file (`<geometry>.efp` in the current directory) |
 | `dispersion` | string | `--make-efp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
 | `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
 | `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
