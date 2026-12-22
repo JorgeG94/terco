@@ -747,9 +747,9 @@ program trc_main
       end if
       ! What the library would refuse only after the SCF
       if (r%hess_method == "analytic") then
-         if ((r%rimp2 .and. r%df) .or. r%nranks > 1 .or. r%cli%is_set("pcm") .or. r%cli%is_set("ecp")) then
+         if ((r%rimp2 .and. r%df) .or. r%nranks > 1 .or. r%cli%is_set("pcm")) then
             call run_die(r, "--hessian-method analytic covers Hartree-Fock, Kohn-Sham, RI-MP2 and double hybrids, on "// &
-                         "one rank: no --df with the last two, no --pcm or --ecp; use "// &
+                         "one rank: no --df with the last two, no --pcm; use "// &
                          "--hessian-method fd")
          end if
       end if

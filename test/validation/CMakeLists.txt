@@ -2262,6 +2262,14 @@ target_link_libraries(check_hessian_dh_analytic PRIVATE terco_c_interfaces test-
 # Over a density-fitted reference (gen_hessian_df), Hartree-Fock and Kohn-Sham.
 terco_add_check(check_hessian_df check_hessian_df.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_df PRIVATE terco_c_interfaces test-drive::test-drive)
+# Over an effective core potential (gen_hessian_ecp): its integrals and whole
+# Hessians, and, through the C ABI, the methods that share them.
+terco_add_check(check_hessian_ecp check_hessian_ecp.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_ecp PRIVATE terco_c_interfaces test-drive::test-drive)
+add_test(NAME terco/check_hessian_ecp_capi COMMAND check_hessian_ecp capi)
+set_tests_properties(terco/check_hessian_ecp_capi PROPERTIES
+  WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
 # The analytic Hessians' memory planning, under a cap on the free memory the
 # device reports (the host has none), against the same Hessian without it.
 terco_add_check(check_hessian_limits check_hessian_limits.F90 NEEDS_BASIS)
