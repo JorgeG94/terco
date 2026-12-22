@@ -381,6 +381,12 @@ target_sources(
           generated/rys/trc_rys_table10.F90
           generated/rys/trc_rys_table11.F90)
 
+# The field-derivative exchange kernels of a GIAO shielding (scripts/gen_giao.py),
+# s to d whatever TERCO_LMAX is and in either Cartesian order: always the
+# committed ones.
+file(GLOB _giao_sources CONFIGURE_DEPENDS "${PROJECT_SOURCE_DIR}/src/generated/giao/*.F90")
+target_sources(${main_lib} PRIVATE ${_giao_sources})
+
 # Every class with at least one d shell, plus (pp|pp) and (pp|ps) as the
 # light end of the HGP/Rys comparison. Seven heavy d classes take their
 # chunked Rys kernel by default (gen_rys.py's FOCK_RYS_DEFAULT, measured);
