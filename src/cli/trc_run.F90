@@ -40,6 +40,7 @@ module trc_run
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
+   public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
@@ -76,6 +77,19 @@ module trc_run
    character(len=*), parameter, public :: BUILD_COMPILER = TERCO_BUILD_COMPILER
    character(len=*), parameter, public :: BUILD_COMPILER_VERSION = TERCO_BUILD_COMPILER_VERSION
    character(len=*), parameter, public :: BUILD_TYPE = TERCO_BUILD_TYPE
+
+   type :: run_makefp_t
+      !! The potential `--makefp` read back from the library: the arrays of the trc_makefp_* getters, flat, in their order
+      integer :: npoint = 0, nlmo = 0, ncore = 0, nocc = 0, nao = 0, nfreq = 0
+      real(c_double), allocatable :: points(:), mass(:), nuclear(:)
+      integer(c_int), allocatable :: atoms(:)
+      real(c_double), allocatable :: electronic(:), dipole(:), quadrupole(:), octupole(:)
+      real(c_double), allocatable :: screen2(:), screen(:)
+      real(c_double) :: rms(2) = 0.0_c_double
+      logical :: fit_converged(2) = .false.
+      real(c_double), allocatable :: centroid(:), orbitals(:), fock(:), canonical(:), canonical_energy(:)
+      real(c_double), allocatable :: frequency(:), weight(:), static_pol(:), dynamic_pol(:), dipquad(:), quadquad(:)
+   end type run_makefp_t
 
    type :: run_t
       !! Every setting and result `trc_main`'s procedures need, passed
@@ -178,10 +192,18 @@ module trc_run
       logical :: polar = .false.
       logical :: polar_ran = .false.
       real(dp) :: alpha(3, 3) = 0.0_dp
+      ! --makefp (trc_run_fragment.F90): a zero setting is the library's default
+      logical :: makefp = .false.
+      logical :: makefp_quadrupole = .true.    !! --makefp-dispersion all; false for dipole
+      real(dp) :: makefp_vdw = 0.0_dp          !! --makefp-vdw-scale
+      integer :: makefp_sweeps = 0             !! --makefp-screen-sweeps
+      real(dp) :: makefp_memory = 0.0_dp       !! --makefp-memory, GiB
+      logical :: makefp_ran = .false.
+      type(run_makefp_t) :: fp
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
          !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
-         !! polarizability, hessian, optimization, analysis or output.
+         !! polarizability, makefp, hessian, optimization, analysis or output.
       logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
@@ -572,6 +594,41 @@ module trc_run
          type(run_t), intent(in) :: r
       end subroutine run_tddft_summary
 
+      module subroutine run_makefp_parse(r)
+         !! --makefp and the --makefp-* options into r%makefp*, refusing what the method does not cover
+         !! (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_parse
+
+      module subroutine run_makefp_configure(r)
+         !! trc_set_makefp (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_configure
+
+      module subroutine run_makefp_execute(r)
+         !! trc_run_makefp and every array it leaves, into r%fp (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_execute
+
+      module subroutine run_makefp_summary(r)
+         !! The potential's expansion points and localised orbitals as two tables (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_summary
+
+      module subroutine run_makefp_json(json, root, r)
+         !! Every number of the potential into the "makefp" object of --json (trc_run_fragment.F90): flat arrays, first
+         !! index fastest, as the C interface returns them
+         use json_module, only: json_core, json_value
+         implicit none
+         type(json_core), intent(inout) :: json
+         type(json_value), pointer, intent(in) :: root
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_json
+
       module function method(r) result(m)
          implicit none
          type(run_t), intent(in) :: r
@@ -823,6 +880,8 @@ contains
          why = "--riccsd / --riccsd-t"
       else if (r%tddft) then
          why = "--tddft"
+      else if (r%makefp) then
+         why = "--makefp"
       else if (r%df) then
          why = "--df"
       else if (len(r%pcm) > 0) then
