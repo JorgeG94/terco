@@ -107,6 +107,8 @@ module trc_capi
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
+   use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal, MAKEFP_N_STAGE, &
+                         MAKEFP_STAGES
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
    use trc_cpks, only: trc_scf_polarizability_rks
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
@@ -187,6 +189,9 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_set_makefp, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
+             trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
+             trc_makefp_quadrupole_tensors
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -246,9 +251,10 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.42: effective fragment potential data (trc_set_makefp, trc_check_makefp, trc_run_makefp, trc_makefp_*).
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -445,6 +451,10 @@ module trc_capi
       ! CPKS (RKS). Cleared by invalidate_runs, same as grad_ok.
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: polar_ok = .false.
+      ! trc_run_makefp's settings and the last potential, host arrays only.
+      type(trc_makefp_options_t) :: fp_opts
+      type(trc_makefp_t) :: fp
+      logical :: fp_ok = .false.
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -1862,6 +1872,7 @@ contains
       cx%tddft_ok = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%fp_ok = .false.
       cx%hess_ok = .false.
       cx%rimp2_timed = .false.
       call cx%kgrid%release()
@@ -3719,6 +3730,7 @@ contains
       cx%scf_loaded = .false.
       call drop_ccsd_amplitudes(cx)
       cx%tddft_ok = .false.
+      cx%fp_ok = .false.
       cx%rimp2_timed = .false.   ! trc_timing must not report the previous run's rimp2.*
       cx%grad_ok = .false.
       cx%sym_active = .false.
@@ -5761,6 +5773,344 @@ contains
       status = TRC_OK
    end function trc_polarizability
 
+   function trc_set_makefp(handle, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib) result(status) &
+      bind(c, name="trc_set_makefp")
+      !! What trc_run_makefp computes (ABI 1.42). A context that never calls this has the defaults, which are
+      !! GAMESS's and metalquicha's: `ncore` -1, the core orbitals that get no localised orbital, counted by element;
+      !! `quadrupole` 1, the dipole-quadrupole and quadrupole-quadrupole tensors beside the dipole ones; `vdw_scale` 0.7,
+      !! the innermost layer of the screening grid in van der Waals radii; `screen_sweeps` 12, the most sweeps of a
+      !! screening fit (more change the exponents). `memory_mib` 0 lets the response use the free device memory, a
+      !! positive value caps it. A zero `vdw_scale` or `screen_sweeps` is the default; a negative one is TRC_ERR_BADARG.
+      !! Drops a stored potential.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: ncore, quadrupole, screen_sweeps
+      real(c_double), value :: vdw_scale, memory_mib
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_makefp_options_t) :: defaults
+      real(dp), parameter :: MIB = 1048576.0_dp
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (ncore < -1 .or. screen_sweeps < 0 .or. &
+          .not. (vdw_scale >= 0.0_c_double .and. vdw_scale <= 100.0_c_double) .or. &
+          .not. (memory_mib >= 0.0_c_double .and. memory_mib <= 1.0e9_c_double)) then
+         cx%message = "trc_set_makefp: ncore must be -1 or more, screen_sweeps not negative, vdw_scale between 0 and "// &
+                      "100 and memory_mib between 0 and 1e9"
+         return
+      end if
+      cx%fp_opts%ncore = int(ncore)
+      cx%fp_opts%quadrupole = quadrupole /= 0_c_int
+      cx%fp_opts%vdw_scale = merge(real(vdw_scale, dp), defaults%vdw_scale, vdw_scale > 0.0_c_double)
+      cx%fp_opts%screen_sweeps = merge(int(screen_sweeps), defaults%screen_sweeps, screen_sweeps > 0)
+      cx%fp_opts%memory_limit = int(real(memory_mib, dp)*MIB, int64)
+      if (memory_mib > 0.0_c_double) cx%fp_opts%memory_limit = max(1_int64, cx%fp_opts%memory_limit)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp
+
+   function trc_check_makefp(handle) result(status) bind(c, name="trc_check_makefp")
+      !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
+      !! TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
+      !! run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or
+      !! above the build's TERCO_LMAX), an effective core potential, a ghost atom, an element above krypton, no valence
+      !! orbital left, a response over the memory limit, a named symmetry group, more than one rank. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=:), allocatable :: refusal
+      integer :: nelec, nalpha
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. (cx%have_mol .and. cx%have_basis)) then
+         cx%message = "trc_check_makefp: set the molecule and the basis first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      if (symmetry_wanted(cx) .and. .not. sym_lenient(cx)) then
+         cx%message = "trc_makefp: symmetry is not supported with a fragment potential; use symmetry = off"
+         return
+      end if
+      if (cx%fcomm /= -1) then
+         cx%message = "trc_makefp: the response path is not rank-split; run it on a single rank"
+         return
+      end if
+      nelec = nint(sum(cx%at_z)) - cx%charge
+      nalpha = (nelec + cx%multiplicity - 1)/2
+      refusal = trc_makefp_refusal(cx%bb%b, cx%opts, nalpha, nelec - nalpha, cx%fp_opts)
+      if (len(refusal) > 0) then
+         cx%message = refusal
+         return
+      end if
+      status = TRC_OK
+   end function trc_check_makefp
+
+   function trc_run_makefp(handle) result(status) bind(c, name="trc_run_makefp")
+      !! Every number of an effective fragment potential (GAMESS MAKEFP) of the converged closed-shell Hartree-Fock SCF
+      !! this context holds, exact or density-fitted (trc_set_df): distributed multipoles, screening exponents,
+      !! localised orbitals and their static and imaginary-frequency polarizabilities. No file is written. Settings:
+      !! trc_set_makefp. Results: trc_makefp_dimensions, then trc_makefp_points, _multipoles, _screening, _orbitals,
+      !! _polarizabilities and _quadrupole_tensors. The charge-transfer data are the SCF's own: trc_mo_coefficients and
+      !! trc_mo_energies. Stage times: trc_timing, "makefp.*". The SCF's integral engine is reused while the context
+      !! still holds it. A later trc_run_scf or a changed setting drops the potential. (ABI 1.42.)
+      !!
+      !! Refused: TRC_ERR_STATE with no converged SCF or a dropped density fit; TRC_ERR_UNSUPPORTED for the
+      !! trc_check_makefp list, a non-aufbau reference and functions dropped for linear dependence. TRC_ERR_NOCONV when
+      !! the localisation does not converge or the reference is not a minimum.
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      cx%fp_ok = .false.
+      if (symmetry_wanted(cx)) then
+         if (sym_lenient(cx)) call sym_to_c1(handle, cx, "a fragment potential", .true.)
+      end if
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_makefp: run a converged SCF first"
+         return
+      end if
+      if (cx%opts%df .and. .not. cx%df_fit_ok) then
+         cx%message = "trc_run_makefp: the density fit of the SCF is gone; run the SCF again"
+         return
+      end if
+      status = trc_check_makefp(handle)
+      if (status /= TRC_OK) return
+      if (.not. reference_is_aufbau(cx)) then
+         cx%message = "trc_run_makefp: the response needs an aufbau reference (this SCF holds a non-aufbau occupation)"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      cx%fp_opts%verbose = cx%opts%verbose
+      if (cx%opts%df) then
+         call trc_makefp_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%fp_opts, cx%fp, dfjk=cx%dfjk)
+      else
+         call trc_makefp_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%fp_opts, cx%fp, pair_eri_cache=cx%peri)
+      end if
+      if (.not. cx%fp%converged) then
+         cx%message = "trc_run_makefp: "//cx%fp%err%get_message()
+         status = tddft_failure_status(cx%fp%err)
+         return
+      end if
+      cx%fp_ok = .true.
+      status = TRC_OK
+   end function trc_run_makefp
+
+   function trc_makefp_dimensions(handle, npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole) result(status) &
+      bind(c, name="trc_makefp_dimensions")
+      !! The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all
+      !! doubly occupied orbitals (nocc = ncore + nlmo), basis functions, imaginary frequencies, and whether the
+      !! quadrupole tensors were made (1) or not (0). TRC_ERR_STATE without a potential. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      npoint = 0
+      nlmo = 0
+      ncore = 0
+      nocc = 0
+      nao = 0
+      nfreq = 0
+      quadrupole = 0
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fp_ok) return
+      npoint = int(cx%fp%npoint, c_int)
+      nlmo = int(cx%fp%nlmo, c_int)
+      ncore = int(cx%fp%ncore, c_int)
+      nocc = int(cx%fp%nocc, c_int)
+      nao = int(cx%fp%nao, c_int)
+      nfreq = int(cx%fp%nfreq, c_int)
+      if (allocated(cx%fp%quadquad)) quadrupole = 1
+      status = TRC_OK
+   end function trc_makefp_dimensions
+
+   function trc_makefp_points(handle, npoint, points, atoms, mass, nuclear) result(status) &
+      bind(c, name="trc_makefp_points")
+      !! The expansion points, the atoms in input order and then the midpoints of the bonds: `points` (3, npoint) in
+      !! Bohr; `atoms` (2, npoint), 1-based, (i, 0) for atom i and (i, j) with i > j for the midpoint of atoms i and j;
+      !! `mass` (npoint) in amu and `nuclear` (npoint) the nuclear charge, both zero at a midpoint. `npoint` is what the
+      !! caller's arrays hold: fewer than trc_makefp_dimensions says is TRC_ERR_BADARG, and nothing is written. The
+      !! same holds for every size argument of the getters below. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: points(*), mass(*), nuclear(*)
+      integer(c_int), intent(out) :: atoms(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_points", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      points(1:3*n) = real(reshape(cx%fp%points, [3*n]), c_double)
+      atoms(1:2*n) = int(reshape(cx%fp%atoms, [2*n]), c_int)
+      mass(1:n) = real(cx%fp%mass, c_double)
+      nuclear(1:n) = real(cx%fp%nuclear, c_double)
+   end function trc_makefp_points
+
+   function trc_makefp_multipoles(handle, npoint, electronic, dipole, quadrupole, octupole) result(status) &
+      bind(c, name="trc_makefp_multipoles")
+      !! The electrons' multipoles at the expansion points, atomic units, positions from the point, raw (not
+      !! traceless), with the electron's sign: `electronic` (npoint) is minus the electrons there; `dipole` (3, npoint)
+      !! x y z; `quadrupole` (6, npoint) xx yy zz xy xz yz; `octupole` (10, npoint) xxx yyy zzz xxy xxz xyy yyz xzz yzz
+      !! xyz. The nuclear charges are trc_makefp_points's. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: electronic(*), dipole(*), quadrupole(*), octupole(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_multipoles", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      electronic(1:n) = real(cx%fp%electronic, c_double)
+      dipole(1:3*n) = real(reshape(cx%fp%dipole, [3*n]), c_double)
+      quadrupole(1:6*n) = real(reshape(cx%fp%quadrupole, [6*n]), c_double)
+      octupole(1:10*n) = real(reshape(cx%fp%octupole, [10*n]), c_double)
+   end function trc_makefp_multipoles
+
+   function trc_makefp_screening(handle, npoint, screen2, screen, rms, converged) result(status) &
+      bind(c, name="trc_makefp_screening")
+      !! The charge-penetration exponents at the expansion points: `screen2` (npoint) of 1 - exp(-a r), 1/Bohr, and
+      !! `screen` (npoint) of 1 - exp(-a r^2), 1/Bohr^2 (a potential file's SCREEN2 and SCREEN, whose first column is 1).
+      !! `rms` (2) are the two fits' misfits in kcal/mol per unit charge and `converged` (2) whether each stopped before
+      !! its last allowed sweep, screen2's first; not converged is the usual case and no error. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: screen2(*), screen(*), rms(*)
+      integer(c_int), intent(out) :: converged(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_screening", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      screen2(1:n) = real(cx%fp%screen2, c_double)
+      screen(1:n) = real(cx%fp%screen, c_double)
+      rms(1:2) = real(cx%fp%screen_rms, c_double)
+      converged(1:2) = merge(1_c_int, 0_c_int, cx%fp%screen_converged)
+   end function trc_makefp_screening
+
+   function trc_makefp_orbitals(handle, nao, nlmo, centroid, coefficients, fock) result(status) &
+      bind(c, name="trc_makefp_orbitals")
+      !! The localised valence orbitals, in ascending order of their Fock matrix element: `centroid` (3, nlmo) in Bohr;
+      !! `coefficients` (nao, nlmo), AO index first; `fock` (nlmo, nlmo), hartree. The coefficients follow
+      !! trc_cart_order and trc_set_ao_norm exactly as trc_mo_coefficients does: with TRC_AO_NORM_UNIT they are those of
+      !! a GAMESS file but for the order of the components within a shell. The largest coefficient of each orbital is
+      !! positive. They belong to the basis this context holds: trc_set_basis_json drops from a general contraction
+      !! (cc-pVXZ) what another shell spans, so its coefficients are not the file's unless TRC_PRUNE_PRIMITIVES=0 is
+      !! in the environment; the other trc_set_basis_* entries keep what they are given. (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nao, nlmo
+      real(c_double), intent(out) :: centroid(*), coefficients(*), fock(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      real(dp), allocatable :: c(:, :), nrm(:)
+      integer :: n, m
+      call makefp_sizes(handle, "trc_makefp_orbitals", cx, status, nao=nao, nlmo=nlmo)
+      if (status /= TRC_OK) return
+      n = cx%fp%nao
+      m = cx%fp%nlmo
+      c = cx%fp%orbitals
+      if (cx%bb%ao_norm_kind == TRC_AO_NORM_UNIT) then
+         allocate (nrm(n))
+         call ao_norm_vector(cx%bb%b%nshell, cx%bb%b%sh_l, cx%bb%b%sh_ao, n, cx%bb%ao_norm_kind, nrm)
+         call ao_norm_scale_contra_row(nrm, c)
+      end if
+      centroid(1:3*m) = real(reshape(cx%fp%centroid, [3*m]), c_double)
+      coefficients(1:n*m) = real(reshape(c, [n*m]), c_double)
+      fock(1:m*m) = real(reshape(cx%fp%fock, [m*m]), c_double)
+   end function trc_makefp_orbitals
+
+   function trc_makefp_polarizabilities(handle, nlmo, nfreq, frequency, weight, static_pol, dynamic_pol) result(status) &
+      bind(c, name="trc_makefp_polarizabilities")
+      !! The dipole polarizabilities per localised orbital, Bohr^3: `static_pol` (3, 3, nlmo) and `dynamic_pol`
+      !! (3, 3, nlmo, nfreq) at the imaginary frequencies `frequency` (nfreq), hartree, ascending, with the weights
+      !! `weight` (nfreq) of the integral over them. Column-major; the measuring operator's index is the first, the
+      !! field's the second (a single orbital's tensor is not symmetric). (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nlmo, nfreq
+      real(c_double), intent(out) :: frequency(*), weight(*), static_pol(*), dynamic_pol(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: m, f
+      call makefp_sizes(handle, "trc_makefp_polarizabilities", cx, status, nlmo=nlmo, nfreq=nfreq)
+      if (status /= TRC_OK) return
+      m = cx%fp%nlmo
+      f = cx%fp%nfreq
+      frequency(1:f) = real(cx%fp%freq, c_double)
+      weight(1:f) = real(cx%fp%weight, c_double)
+      static_pol(1:9*m) = real(reshape(cx%fp%static_pol, [9*m]), c_double)
+      dynamic_pol(1:9*m*f) = real(reshape(cx%fp%dynamic_pol, [9*m*f]), c_double)
+   end function trc_makefp_polarizabilities
+
+   function trc_makefp_quadrupole_tensors(handle, nlmo, nfreq, dipquad, quadquad) result(status) &
+      bind(c, name="trc_makefp_quadrupole_tensors")
+      !! The higher dispersion tensors per localised orbital and imaginary frequency, about the orbital's centroid,
+      !! column-major. `dipquad` (3, 3, 3, nlmo, nfreq), Bohr^4: element (a, b, c) is the traceless quadrupole (b, c) that
+      !! a dipole field a induces. `quadquad` (3, 3, 3, 3, nlmo, nfreq), Bohr^5: (a, b) induced by the field gradient
+      !! (c, d), with the factor 1/3 of a potential file. TRC_ERR_STATE when trc_set_makefp switched them off.
+      !! (ABI 1.42.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nlmo, nfreq
+      real(c_double), intent(out) :: dipquad(*), quadquad(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: nt
+      call makefp_sizes(handle, "trc_makefp_quadrupole_tensors", cx, status, nlmo=nlmo, nfreq=nfreq)
+      if (status /= TRC_OK) return
+      if (.not. allocated(cx%fp%quadquad)) then
+         cx%message = "trc_makefp_quadrupole_tensors: trc_set_makefp switched the quadrupole tensors off"
+         status = TRC_ERR_STATE
+         return
+      end if
+      nt = cx%fp%nlmo*cx%fp%nfreq
+      dipquad(1:27*nt) = real(reshape(cx%fp%dipquad, [27*nt]), c_double)
+      quadquad(1:81*nt) = real(reshape(cx%fp%quadquad, [81*nt]), c_double)
+   end function trc_makefp_quadrupole_tensors
+
+   subroutine makefp_sizes(handle, who, cx, status, npoint, nao, nlmo, nfreq)
+      !! What every trc_makefp_* getter checks first: the handle, a potential, and the sizes the caller gave
+      type(c_ptr), intent(in) :: handle
+      character(len=*), intent(in) :: who
+      type(context_box), pointer, intent(out) :: cx
+      integer(c_int), intent(out) :: status
+      integer(c_int), intent(in), optional :: npoint, nao, nlmo, nfreq
+      nullify (cx)
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fp_ok) then
+         cx%message = who//": there is no fragment potential (trc_run_makefp)"
+         return
+      end if
+      status = TRC_OK
+      if (present(npoint)) call check("expansion points", npoint, cx%fp%npoint)
+      if (present(nao)) call check("basis functions", nao, cx%fp%nao)
+      if (present(nlmo)) call check("localised orbitals", nlmo, cx%fp%nlmo)
+      if (present(nfreq)) call check("imaginary frequencies", nfreq, cx%fp%nfreq)
+
+   contains
+
+      subroutine check(what, given, needed)
+         character(len=*), intent(in) :: what
+         integer(c_int), intent(in) :: given
+         integer, intent(in) :: needed
+         if (status /= TRC_OK .or. int(given) >= needed) return
+         status = TRC_ERR_BADARG
+         cx%message = who//": the arrays hold "//to_string(int(given))//" "//what//", the potential has "//to_string(needed)
+      end subroutine check
+
+   end subroutine makefp_sizes
+
    function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) result(status) &
       bind(c, name="trc_set_tddft")
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -7402,6 +7752,7 @@ contains
       cx%rimp2_timed = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%fp_ok = .false.
       ! A loaded result has no grid of its own -- any grid `trc_run_scf`
       ! kept on this handle belongs to a DIFFERENT (possibly stale) run,
       ! so `trc_run_gradient` must rebuild (this function's own header,
@@ -9128,7 +9479,7 @@ contains
       !! "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
       !! with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
       !! with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
-      !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+      !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*, makefp.*). TRC_ERR_STATE before
       !! any SCF. Timers stop after a synchronous device call or an explicit device wait.
       type(c_ptr), value :: handle
       integer(c_int), value :: index, name_len
@@ -9230,6 +9581,12 @@ contains
          call add_timing("tddft.total", sum(cx%td%td%step_t))
          do k = 1, size(cx%td%td%step_t)
             call add_timing("tddft.step."//trim(timing_key(cx%td%td%step_names(k))), cx%td%td%step_t(k))
+         end do
+      end if
+      if (cx%fp_ok) then
+         call add_timing("makefp.total", cx%fp%seconds)
+         do k = 1, MAKEFP_N_STAGE
+            call add_timing("makefp.stage."//trim(timing_key(MAKEFP_STAGES(k))), cx%fp%stage_seconds(k))
          end do
       end if
       if (cx%rimp2_ok .and. cx%rimp2_timed) then

@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter :: TRC_ABI_MINOR = 42
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1330,6 +1330,164 @@ module trc_c_interfaces
          real(c_double), intent(out) :: alpha(*)
       end function trc_polarizability
 
+      integer(c_int) function trc_set_makefp(handle, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib) bind(c) result(res)
+         !! What trc_run_makefp computes (ABI 1.42). A context that never calls this has the defaults, which are
+         !! GAMESS's and metalquicha's: `ncore` -1, the core orbitals that get no localised orbital, counted by element;
+         !! `quadrupole` 1, the dipole-quadrupole and quadrupole-quadrupole tensors beside the dipole ones; `vdw_scale` 0.7,
+         !! the innermost layer of the screening grid in van der Waals radii; `screen_sweeps` 12, the most sweeps of a
+         !! screening fit (more change the exponents). `memory_mib` 0 lets the response use the free device memory, a
+         !! positive value caps it. A zero `vdw_scale` or `screen_sweeps` is the default; a negative one is TRC_ERR_BADARG.
+         !! Drops a stored potential.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: ncore
+         integer(c_int), value :: quadrupole
+         real(c_double), value :: vdw_scale
+         integer(c_int), value :: screen_sweeps
+         real(c_double), value :: memory_mib
+      end function trc_set_makefp
+
+      integer(c_int) function trc_check_makefp(handle) bind(c) result(res)
+         !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
+         !! TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
+         !! run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or
+         !! above the build's TERCO_LMAX), an effective core potential, a ghost atom, an element above krypton, no valence
+         !! orbital left, a response over the memory limit, a named symmetry group, more than one rank. (ABI 1.42.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+      end function trc_check_makefp
+
+      integer(c_int) function trc_run_makefp(handle) bind(c) result(res)
+         !! Every number of an effective fragment potential (GAMESS MAKEFP) of the converged closed-shell Hartree-Fock SCF
+         !! this context holds, exact or density-fitted (trc_set_df): distributed multipoles, screening exponents,
+         !! localised orbitals and their static and imaginary-frequency polarizabilities. No file is written. Settings:
+         !! trc_set_makefp. Results: trc_makefp_dimensions, then trc_makefp_points, _multipoles, _screening, _orbitals,
+         !! _polarizabilities and _quadrupole_tensors. The charge-transfer data are the SCF's own: trc_mo_coefficients and
+         !! trc_mo_energies. Stage times: trc_timing, "makefp.*". The SCF's integral engine is reused while the context
+         !! still holds it. A later trc_run_scf or a changed setting drops the potential. (ABI 1.42.)
+         !!
+         !! Refused: TRC_ERR_STATE with no converged SCF or a dropped density fit; TRC_ERR_UNSUPPORTED for the
+         !! trc_check_makefp list, a non-aufbau reference and functions dropped for linear dependence. TRC_ERR_NOCONV when
+         !! the localisation does not converge or the reference is not a minimum.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+      end function trc_run_makefp
+
+      integer(c_int) function trc_makefp_dimensions(handle, npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole) bind(c) result(res)
+         !! The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all
+         !! doubly occupied orbitals (nocc = ncore + nlmo), basis functions, imaginary frequencies, and whether the
+         !! quadrupole tensors were made (1) or not (0). TRC_ERR_STATE without a potential. (ABI 1.42.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), intent(out) :: npoint
+         integer(c_int), intent(out) :: nlmo
+         integer(c_int), intent(out) :: ncore
+         integer(c_int), intent(out) :: nocc
+         integer(c_int), intent(out) :: nao
+         integer(c_int), intent(out) :: nfreq
+         integer(c_int), intent(out) :: quadrupole
+      end function trc_makefp_dimensions
+
+      integer(c_int) function trc_makefp_points(handle, npoint, points, atoms, mass, nuclear) bind(c) result(res)
+         !! The expansion points, the atoms in input order and then the midpoints of the bonds: `points` (3, npoint) in
+         !! Bohr; `atoms` (2, npoint), 1-based, (i, 0) for atom i and (i, j) with i > j for the midpoint of atoms i and j;
+         !! `mass` (npoint) in amu and `nuclear` (npoint) the nuclear charge, both zero at a midpoint. `npoint` is what the
+         !! caller's arrays hold: fewer than trc_makefp_dimensions says is TRC_ERR_BADARG, and nothing is written. The
+         !! same holds for every size argument of the getters below. (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: npoint
+         real(c_double), intent(out) :: points(*)
+         integer(c_int), intent(out) :: atoms(*)
+         real(c_double), intent(out) :: mass(*)
+         real(c_double), intent(out) :: nuclear(*)
+      end function trc_makefp_points
+
+      integer(c_int) function trc_makefp_multipoles(handle, npoint, electronic, dipole, quadrupole, octupole) bind(c) result(res)
+         !! The electrons' multipoles at the expansion points, atomic units, positions from the point, raw (not
+         !! traceless), with the electron's sign: `electronic` (npoint) is minus the electrons there; `dipole` (3, npoint)
+         !! x y z; `quadrupole` (6, npoint) xx yy zz xy xz yz; `octupole` (10, npoint) xxx yyy zzz xxy xxz xyy yyz xzz yzz
+         !! xyz. The nuclear charges are trc_makefp_points's. (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: npoint
+         real(c_double), intent(out) :: electronic(*)
+         real(c_double), intent(out) :: dipole(*)
+         real(c_double), intent(out) :: quadrupole(*)
+         real(c_double), intent(out) :: octupole(*)
+      end function trc_makefp_multipoles
+
+      integer(c_int) function trc_makefp_screening(handle, npoint, screen2, screen, rms, converged) bind(c) result(res)
+         !! The charge-penetration exponents at the expansion points: `screen2` (npoint) of 1 - exp(-a r), 1/Bohr, and
+         !! `screen` (npoint) of 1 - exp(-a r^2), 1/Bohr^2 (a potential file's SCREEN2 and SCREEN, whose first column is 1).
+         !! `rms` (2) are the two fits' misfits in kcal/mol per unit charge and `converged` (2) whether each stopped before
+         !! its last allowed sweep, screen2's first; not converged is the usual case and no error. (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: npoint
+         real(c_double), intent(out) :: screen2(*)
+         real(c_double), intent(out) :: screen(*)
+         real(c_double), intent(out) :: rms(*)
+         integer(c_int), intent(out) :: converged(*)
+      end function trc_makefp_screening
+
+      integer(c_int) function trc_makefp_orbitals(handle, nao, nlmo, centroid, coefficients, fock) bind(c) result(res)
+         !! The localised valence orbitals, in ascending order of their Fock matrix element: `centroid` (3, nlmo) in Bohr;
+         !! `coefficients` (nao, nlmo), AO index first; `fock` (nlmo, nlmo), hartree. The coefficients follow
+         !! trc_cart_order and trc_set_ao_norm exactly as trc_mo_coefficients does: with TRC_AO_NORM_UNIT they are those of
+         !! a GAMESS file but for the order of the components within a shell. The largest coefficient of each orbital is
+         !! positive. They belong to the basis this context holds: trc_set_basis_json drops from a general contraction
+         !! (cc-pVXZ) what another shell spans, so its coefficients are not the file's unless TRC_PRUNE_PRIMITIVES=0 is
+         !! in the environment; the other trc_set_basis_* entries keep what they are given. (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: nao
+         integer(c_int), value :: nlmo
+         real(c_double), intent(out) :: centroid(*)
+         real(c_double), intent(out) :: coefficients(*)
+         real(c_double), intent(out) :: fock(*)
+      end function trc_makefp_orbitals
+
+      integer(c_int) function trc_makefp_polarizabilities(handle, nlmo, nfreq, frequency, weight, static_pol, dynamic_pol &
+                                                          ) bind(c) result(res)
+         !! The dipole polarizabilities per localised orbital, Bohr^3: `static_pol` (3, 3, nlmo) and `dynamic_pol`
+         !! (3, 3, nlmo, nfreq) at the imaginary frequencies `frequency` (nfreq), hartree, ascending, with the weights
+         !! `weight` (nfreq) of the integral over them. Column-major; the measuring operator's index is the first, the
+         !! field's the second (a single orbital's tensor is not symmetric). (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: nlmo
+         integer(c_int), value :: nfreq
+         real(c_double), intent(out) :: frequency(*)
+         real(c_double), intent(out) :: weight(*)
+         real(c_double), intent(out) :: static_pol(*)
+         real(c_double), intent(out) :: dynamic_pol(*)
+      end function trc_makefp_polarizabilities
+
+      integer(c_int) function trc_makefp_quadrupole_tensors(handle, nlmo, nfreq, dipquad, quadquad) bind(c) result(res)
+         !! The higher dispersion tensors per localised orbital and imaginary frequency, about the orbital's centroid,
+         !! column-major. `dipquad` (3, 3, 3, nlmo, nfreq), Bohr^4: element (a, b, c) is the traceless quadrupole (b, c) that
+         !! a dipole field a induces. `quadquad` (3, 3, 3, 3, nlmo, nfreq), Bohr^5: (a, b) induced by the field gradient
+         !! (c, d), with the factor 1/3 of a potential file. TRC_ERR_STATE when trc_set_makefp switched them off.
+         !! (ABI 1.42.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: nlmo
+         integer(c_int), value :: nfreq
+         real(c_double), intent(out) :: dipquad(*)
+         real(c_double), intent(out) :: quadquad(*)
+      end function trc_makefp_quadrupole_tensors
+
       integer(c_int) function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) bind(c) result(res)
          !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
          !! in the Tamm-Dancoff approximation when `tda` is non-zero (CIS for
@@ -2322,7 +2480,7 @@ module trc_c_interfaces
          !! "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
          !! with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
          !! with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
-         !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+         !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*, makefp.*). TRC_ERR_STATE before
          !! any SCF. Timers stop after a synchronous device call or an explicit device wait.
          import :: c_char, c_double, c_int, c_ptr
          implicit none
