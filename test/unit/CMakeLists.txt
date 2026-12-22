@@ -40,6 +40,10 @@ if(TERCO_MDJ_GATHER_ALL)
     terco/check_mdj_gather PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_MDJ_SYM_LMAX=-1")
 endif()
+# The magnetic-field derivative integrals over gauge-including orbitals (trc_giao, trc_giao_k), element by element
+# against libcint's (pyscf_refs/giao_ints.ref).
+terco_add_check(check_giao_ints check_giao_ints.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_giao_ints PRIVATE test-drive::test-drive)
 # The exchange-only bin launch's density screens: J blocks do not keep a
 # quartet when jfac = 0, and the exchange tiles (trc_bin_tiles) prune the
 # plan without dropping a quartet the kernels would keep.

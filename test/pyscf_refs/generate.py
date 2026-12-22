@@ -3563,6 +3563,185 @@ def gen_cpks():
         _gen_cpks_one(probe, f"cpks_{molname}_{basname}_{funcname}.ref", xyzname, molname, basname, funcname)
 
 
+def _giao_moments(mol, dm, dm10):
+    """The nuclear-moment integrals contracted with the density (the
+    diamagnetic shielding) and with a first-order one of each field direction
+    (the paramagnetic), each (natm, field, moment), atomic units before the
+    squared fine-structure constant: pyscf.prop.nmr.rhf's dia and para."""
+    dia, para = [], []
+    for k in range(mol.natm):
+        with mol.with_rinv_orig(mol.atom_coord(k)):
+            a = np.einsum('kij,ij->k', mol.intor('int1e_giao_a11part', 9), dm).reshape(3, 3)
+            dia.append(a - np.eye(3)*np.trace(a)
+                       + np.einsum('kij,ij->k', mol.intor('int1e_a01gp', 9), dm).reshape(3, 3))
+            para.append(2*np.einsum('xji,yij->xy', dm10, mol.intor('int1e_prinvxp', 3)))
+    return np.array(dia), np.array(para)
+
+
+def _giao_jk(mol, dm):
+    """libcint's int2e_ig1 contracted with a symmetric density: J' and K',
+    each (3, nao, nao), the field direction first."""
+    from pyscf.scf import _vhf
+    return _vhf.direct_mapdm(mol._add_suffix('int2e_ig1'), 'a4ij', ('lk->s1ij', 'jk->s1il'), dm, 3,
+                             mol._atm, mol._bas, mol._env)
+
+
+def gen_giao_ints():
+    """check_giao_ints.F90: the field-derivative integrals of trc_giao and
+    trc_giao_k, element by element. libcint's igovlp, igkin, ignuc and ig1
+    are minus terco's, which differentiates the pair's factor on the bra.
+    Nothing here comes from terco: the file carries the basis as libcint's
+    tables and two random densities."""
+    mol = gto.M(
+        atom=[["O", (0.3, 0.1, -0.2)], ["H1", (0.2, 0.9, 0.5)], ["H2", (-0.6, -0.2, 0.9)]],
+        cart=True, verbose=0, basis={
+            "O": [[0, [1.1, .4], [.3, .7]], [2, [0.8, .6], [.35, .5]]],
+            "H1": [[1, [0.6, 1.]], [2, [.5, 1.]]],
+            "H2": [[0, [0.7, 1.0]], [1, [0.9, 1.0]]]})
+    n = mol.nao
+    rng = np.random.default_rng(3)
+    d = rng.normal(size=(n, n))
+    d = d + d.T
+    dfield = rng.normal(size=(3, n, n))
+    vj, vk = _giao_jk(mol, d)
+    dia, para = _giao_moments(mol, d, dfield)
+
+    w = RefWriter("giao_ints.ref")
+    w.header("giao_ints", [TEST / "check_giao_ints.F90"])
+    w.int_("NATM", mol.natm)
+    w.int_("NBAS", mol.nbas)
+    w.int_("NENV", mol._env.size)
+    w.int_("NAO", n)
+    w.vector("ATM", mol._atm.ravel())
+    w.vector("BAS", mol._bas.ravel())
+    w.vector("ENV", mol._env)
+    w.matrix("D", d)
+    w.matrix3("DFIELD", dfield.transpose(1, 2, 0))
+    for tag, a in (("ANGULAR", mol.intor('int1e_giao_irjxp', 3)), ("OVERLAP", -mol.intor('int1e_igovlp', 3)),
+                   ("KINETIC", -mol.intor('int1e_igkin', 3)), ("NUCLEAR", -mol.intor('int1e_ignuc', 3)),
+                   ("COULOMB", -vj), ("EXCHANGE", vk.transpose(0, 2, 1) - vk), ("DIA", dia), ("PARA", para)):
+        w.matrix3(tag, a.transpose(1, 2, 0))
+    w.end()
+    w.write()
+
+
+def _vxc_giao(mf):
+    """pyscf.prop.nmr.rks's get_vxc_giao (LDA and GGA) over the grid `mf`
+    holds, in one pass: the potential's matrix differentiated through the
+    gauge factors, (3, nao, nao), antisymmetric."""
+    mol, ni, w = mf.mol, mf._numint, mf.grids.weights
+    ao = ni.eval_ao(mol, mf.grids.coords, deriv=1)
+    kind = ni._xc_type(mf.xc)
+    rho = ni.eval_rho(mol, ao if kind == 'GGA' else ao[0], mf.make_rdm1(), xctype=kind)
+    v = ni.eval_xc(mf.xc, rho, 0, deriv=1)[1]
+    ig = mol.eval_gto('GTOval_ig', mf.grids.coords)
+    if kind == 'LDA':
+        m = np.einsum('pi,p,xpj->xij', ao[0], w*v[0], ig, optimize=True)
+    else:
+        wv = np.vstack([w*v[0], 2*w*v[1]*rho[1:]])
+        m = np.einsum('pi,xpj->xij', np.einsum('npi,np->pi', ao, wv), ig, optimize=True)
+        ipig = mol.eval_gto('GTOval_ipig', mf.grids.coords).reshape(3, 3, w.size, -1)
+        m += np.einsum('pi,np,nxpj->xij', ao[0], wv[1:], ipig, optimize=True)
+    return m - m.transpose(0, 2, 1)
+
+
+def _nmr_shielding(mf, hyb, vxc_giao):
+    """The GIAO shielding's diamagnetic and paramagnetic parts in ppm,
+    (natm, field, moment): pyscf.prop.nmr.rhf's equations, with the response
+    solved as one dense linear system instead of iteratively, so that it
+    carries no convergence threshold. `vxc_giao` is None for Hartree-Fock."""
+    from pyscf import ao2mo
+    mol, c, e = mf.mol, mf.mo_coeff, mf.mo_energy
+    nocc = mol.nelectron//2
+    nv = c.shape[1] - nocc
+    o, v = c[:, :nocc], c[:, nocc:]
+    dm = mf.make_rdm1()
+    vj, vk = _giao_jk(mol, dm)
+    h1 = -0.5*mol.intor('int1e_giao_irjxp', 3) - vj + 0.5*hyb*(vk - vk.transpose(0, 2, 1))
+    h1 -= mol.intor_asymmetric('int1e_ignuc', 3) + mol.intor('int1e_igkin', 3)
+    if vxc_giao is not None:
+        h1 -= vxc_giao
+    s1 = -mol.intor_asymmetric('int1e_igovlp', 3)
+    h_mo = np.einsum('pa,xpq,qi->xai', c, h1, o)
+    s_mo = np.einsum('pa,xpq,qi->xai', c, s1, o)
+    u = np.zeros_like(h_mo)
+    u[:, :nocc] = -0.5*s_mo[:, :nocc]
+    b = -(h_mo[:, nocc:] - s_mo[:, nocc:]*e[:nocc])
+    gap = e[nocc:, None] - e[:nocc]
+    if hyb:
+        m = 2*np.einsum('pa,xai,qi->xpq', c, u, o)
+        k = mf.get_k(mol, m, hermi=0) - mf.get_k(mol, m.transpose(0, 2, 1), hermi=0)
+        b += 0.5*hyb*np.einsum('pa,xpq,qi->xai', v, k, o)
+        vvoo = ao2mo.kernel(mol, (v, v, o, o), compact=False).reshape(nv, nv, nocc, nocc)
+        vovo = ao2mo.kernel(mol, (v, o, v, o), compact=False).reshape(nv, nocc, nv, nocc)
+        a = np.diag(gap.ravel()) - hyb*(vvoo.transpose(0, 2, 1, 3)
+                                        - vovo.transpose(0, 3, 2, 1)).reshape(nv*nocc, -1)
+        u[:, nocc:] = np.linalg.solve(a, b.reshape(3, -1).T).T.reshape(b.shape)
+    else:
+        u[:, nocc:] = b/gap
+    dia, para = _giao_moments(mol, dm, 2*np.einsum('pa,xai,qi->xpq', c, u, o))
+    ppm = 7.2973525693e-3**2*1.0e6
+    return ppm*dia, ppm*para
+
+
+def _gen_nmr_one(molname, basname, funcname, cart):
+    """One check_nmr.F90 case. The density functionals use terco's own
+    converged grid, from the probe the check writes, as _gen_cpks_one."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    tag = f"{molname}_{basname}_{funcname}"
+    probe = TEST / f"nmr_{tag}_probe.bin"
+    r = BinReader(probe)
+    natm = r.i8()
+    sigma = r.f8(9*natm).reshape(3, 3, natm, order='F')
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy() if npts else None
+    wts = r.f8(npts) if npts else None
+    r.close()
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+    mol = gto.M(atom=atoms, basis=bas, cart=cart, unit='Angstrom', verbose=0)
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.RHF(mol)
+        m = dft.RKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    mf, grad_norm = converge_tight(make_mf, None, f"nmr {tag}", conv_tol=1.0e-13)
+    if funcname == "hf":
+        dia, para = _nmr_shielding(mf, 1.0, None)
+    else:
+        dia, para = _nmr_shielding(mf, mf._numint.hybrid_coeff(mf.xc), _vxc_giao(mf))
+    dia, para = dia.transpose(1, 2, 0), para.transpose(1, 2, 0)
+    w = RefWriter(f"nmr_{tag}.ref")
+    w.header(f"nmr {tag}", [TEST / "check_nmr.F90", TEST / "basis_sets" / (basname + ".json"), TEST / (molname + ".xyz")])
+    w.int_("NATM", natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix3("DIA", dia)
+    w.matrix3("PARA", para)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {tag}: |d(sigma)|max {np.abs(sigma - dia - para).max():.2e} ppm")
+    probe.unlink()
+
+
+def gen_nmr():
+    """check_nmr.F90 and check_capi_nmr.F90: GIAO nuclear magnetic shieldings
+    of closed-shell Hartree-Fock, LDA, GGA and a global hybrid."""
+    run_bin("check_nmr", ["probe"])
+    for molname, basname, funcname, cart in (
+            ("water", "6-31gs", "hf", True), ("water", "6-31gs", "svwn", True), ("water", "6-31gs", "pbe", True),
+            ("water", "6-31gs", "b3lyp", True), ("formaldehyde", "cc-pvdz", "hf", False),
+            ("formaldehyde", "cc-pvdz", "pbe", False)):
+        _gen_nmr_one(molname, basname, funcname, cart)
+
+
 def _gen_fxc_apply_many_one(probe_relname, ref_relname, xyzname, molname, basname, funcname):
     """One check_fxc_apply_many.F90 case: pyscf's dft.numint.nr_rks_fxc,
     f_xc[dm1] at the reference density dm0, on terco's OWN grid (the
@@ -9430,6 +9609,8 @@ CASES = {
     "soscf": gen_soscf,
     "mom_excited": gen_mom_excited,
     "cpks": gen_cpks,
+    "giao_ints": gen_giao_ints,
+    "nmr": gen_nmr,
     "fxc_apply_many": gen_fxc_apply_many,
     "tddft": gen_tddft,
     "rpa": gen_rpa,

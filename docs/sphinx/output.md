@@ -274,6 +274,7 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
 | `spin_spin_coupling` | the Fermi-contact spin-spin couplings |
+| `nmr` | the nuclear magnetic shieldings |
 | `hessian` | the Hessian and the vibrational analysis |
 | `ir-raman` | the IR intensities and Raman activities |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
@@ -312,6 +313,12 @@ scripts read either program's file: `"n_modes"`, `"frequencies_cm1"` (negative f
 `"ir_intensities_km_mol"`, and with `--raman` also `"raman_activities_A4_amu"`, `"raman_depolarization_ratios"` (0 for
 a mode with no activity) and the `"polarizability_bohr3"` tensor. Every array has one entry per mode, in the order of
 `"frequencies"`.
+
+`--nmr` adds `"nmr_shielding"`: `"units"` (`"ppm"`), `"gauge"` (`"giao"`) and `"atoms"`, one object per atom with
+`"atom"` (from 1), `"element"`, `"isotropic"`, `"anisotropy"` (s3 - (s1 + s2)/2 of the symmetrized tensor, s3 the
+principal value furthest from the isotropic one) and the 3x3 `"tensor"`, `"diamagnetic"` and `"paramagnetic"`, whose rows
+are the direction of the field and columns that of the nuclear moment. The tensor is not symmetric. Only the total is
+independent of the origin (0, 0, 0) its two parts are split at.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

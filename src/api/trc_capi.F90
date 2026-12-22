@@ -109,6 +109,7 @@ module trc_capi
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
    use trc_cpks, only: trc_scf_polarizability_rks
+   use trc_nmr, only: trc_nmr_options_t, trc_nmr_result_t, trc_nmr_run, trc_nmr_refusal
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
                             trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid, &
@@ -195,6 +196,7 @@ module trc_capi
    public :: trc_run_polarizability, trc_polarizability
    public :: trc_check_spin_coupling, trc_run_spin_coupling, trc_spin_coupling_matrices, trc_spin_coupling_isotopes
    public :: trc_check_field_derivatives, trc_run_field_derivatives, trc_dipole_derivatives, trc_polarizability_derivatives
+   public :: trc_check_nmr, trc_run_nmr, trc_nmr_shieldings
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -257,9 +259,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 44
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 45
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.45: GIAO nuclear magnetic shieldings of a closed-shell SCF: trc_check_nmr, trc_run_nmr,
+   !!       trc_nmr_shieldings.
    !! 1.44: trc_run_field_derivatives, trc_check_field_derivatives, trc_dipole_derivatives and
    !!       trc_polarizability_derivatives: d(dipole)/dR and d(polarizability)/dR for IR intensities
    !!       and Raman activities.
@@ -472,6 +476,10 @@ module trc_capi
       ! cleared where polar_ok is, and by a new SCF.
       type(trc_field_deriv_result_t) :: fd
       logical :: fd_ok = .false.
+      ! trc_run_nmr's own result, one shielding tensor per atom, ppm.
+      ! Cleared wherever polar_ok is.
+      type(trc_nmr_result_t) :: nmr
+      logical :: nmr_ok = .false.
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -1891,6 +1899,7 @@ contains
       cx%polar_ok = .false.
       cx%coupling_ok = .false.
       cx%fd_ok = .false.
+      cx%nmr_ok = .false.
       cx%hess_ok = .false.
       cx%rimp2_timed = .false.
       call cx%kgrid%release()
@@ -6097,6 +6106,152 @@ contains
       status = TRC_OK
    end function trc_polarizability_derivatives
 
+   function nmr_context_refusal(cx) result(refusal)
+      !! What an NMR call refuses about the context's settings, whether or not an SCF is held.
+      type(context_box), intent(in) :: cx
+      character(len=:), allocatable :: refusal
+      integer :: nelec, nalpha, nbeta, nspin
+      integer :: nocc(2)
+      refusal = trim(trc_nmr_refusal(cx%bb%b, sopts=cx%opts))
+      if (len(refusal) > 0) return
+      nelec = nint(sum(cx%at_z)) - cx%charge
+      nalpha = (nelec + cx%multiplicity - 1)/2
+      nbeta = nelec - nalpha
+      call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
+      if (nspin /= 1) then
+         refusal = "nmr: needs a closed-shell restricted reference (an open shell is not implemented)"
+      else if (cx%ecp%has_ecp) then
+         refusal = "nmr: effective core potentials are not implemented (no gauge term of U_ECP)"
+      else if (cx%fcomm /= -1) then
+         refusal = "nmr: the response path is not rank-split; run it on a single rank"
+      end if
+   end function nmr_context_refusal
+
+   function trc_check_nmr(handle) result(status) bind(c, name="trc_check_nmr")
+      !! Whether trc_run_nmr will be refused for this context's current settings, answered before
+      !! any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run would give.
+      !! Refused: an open shell, --df, PCM, an effective core potential, shells above d, a
+      !! meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank. (ABI 1.45.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=:), allocatable :: refusal
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. (cx%have_mol .and. cx%have_basis)) then
+         cx%message = "trc_check_nmr: set the molecule and the basis first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = nmr_context_refusal(cx)
+      if (len(refusal) > 0) then
+         cx%message = refusal
+         return
+      end if
+      status = TRC_OK
+   end function trc_check_nmr
+
+   function trc_run_nmr(handle) result(status) bind(c, name="trc_run_nmr")
+      !! Nuclear magnetic shielding tensors of every atom at the converged closed-shell SCF, with
+      !! gauge-including atomic orbitals: Hartree-Fock, LDA, GGA and global hybrids, exact
+      !! integrals, s, p and d shells, Cartesian or spherical. Read them with trc_nmr_shieldings.
+      !!
+      !! Refused (TRC_ERR_UNSUPPORTED) for the trc_check_nmr list, a non-aufbau reference, held
+      !! RI-MP2 or RI-CCSD results, dropped linear dependencies, or non-lenient symmetry.
+      !! TRC_ERR_STATE with no converged SCF; TRC_ERR_NOCONV if the response does not converge.
+      !! A ghost atom has a shielding too. (ABI 1.45.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_nmr_options_t) :: nopts
+      type(error_t) :: nerr
+      character(len=:), allocatable :: refusal
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      if (symmetry_wanted(cx)) then
+         if (sym_lenient(cx)) then
+            call sym_to_c1(handle, cx, "NMR", .true.)
+         else
+            cx%message = "trc_run_nmr: symmetry is not supported with NMR shieldings; use symmetry = off"
+            status = TRC_ERR_UNSUPPORTED
+            return
+         end if
+      end if
+      cx%nmr_ok = .false.
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_nmr: run a converged SCF first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = nmr_context_refusal(cx)
+      if (len(refusal) == 0) then
+         if (.not. reference_is_aufbau(cx)) then
+            refusal = "nmr: the response needs an aufbau reference (this SCF holds a non-aufbau occupation)"
+         else if (cx%rimp2_ok) then
+            refusal = "nmr: RI-MP2/double-hybrid shieldings are not implemented"
+         else if (ccsd_energy_held(cx)) then
+            refusal = "nmr: "//ccsd_method_name(cx)//" shieldings are not implemented"
+         end if
+      end if
+      if (len(refusal) > 0) then
+         cx%message = "trc_run_nmr: "//refusal
+         return
+      end if
+      nopts%verbose = cx%opts%verbose
+      ! The response builds its own engine, so the SCF's would only sit beside it.
+      call cx%peri%release()
+      call trc_nmr_run(cx%bb%b, cx%res, cx%nalpha, cx%opts, cx%la, nopts, cx%nmr, nerr)
+      if (nerr%has_error()) then
+         cx%message = "trc_run_nmr: "//nerr%get_message()
+         status = merge(TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV, nerr%get_code() == ERROR_VALIDATION)
+         return
+      end if
+      cx%nmr_ok = .true.
+      status = TRC_OK
+   end function trc_run_nmr
+
+   function trc_nmr_shieldings(handle, natm, sigma, diamagnetic, paramagnetic, isotropic, anisotropy) &
+      result(status) bind(c, name="trc_nmr_shieldings")
+      !! The shieldings trc_run_nmr computed, ppm, in the atom order they were given. `natm` is the
+      !! atoms the arrays hold; fewer than the molecule's is TRC_ERR_BADARG. The tensors are
+      !! sigma[atom][moment][field] in C, sigma(field, moment, atom) in Fortran, not symmetric.
+      !! The diamagnetic and paramagnetic parts sum to it; only the sum is independent of the
+      !! gauge origin (0, 0, 0) they are split at. The anisotropy is s3 - (s1 + s2)/2 of the
+      !! symmetrized tensor, s3 the principal value furthest from the isotropic one.
+      !! TRC_ERR_STATE without a stored result. (ABI 1.45.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: natm
+      real(c_double), intent(out) :: sigma(*), diamagnetic(*), paramagnetic(*), isotropic(*), anisotropy(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%nmr_ok) then
+         cx%message = "trc_nmr_shieldings: no shieldings are held; call trc_run_nmr first"
+         return
+      end if
+      n = size(cx%nmr%isotropic)
+      if (natm < n) then
+         cx%message = "trc_nmr_shieldings: the arrays hold "//to_string(int(natm))//" atoms, the molecule has "// &
+                      to_string(n)
+         status = TRC_ERR_BADARG
+         return
+      end if
+      sigma(1:9*n) = real(reshape(cx%nmr%sigma, [9*n]), c_double)
+      diamagnetic(1:9*n) = real(reshape(cx%nmr%dia, [9*n]), c_double)
+      paramagnetic(1:9*n) = real(reshape(cx%nmr%para, [9*n]), c_double)
+      isotropic(1:n) = real(cx%nmr%isotropic, c_double)
+      anisotropy(1:n) = real(cx%nmr%anisotropy, c_double)
+      status = TRC_OK
+   end function trc_nmr_shieldings
+
    function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) result(status) &
       bind(c, name="trc_set_tddft")
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -7842,6 +7997,7 @@ contains
       cx%polar_ok = .false.
       cx%coupling_ok = .false.
       cx%fd_ok = .false.
+      cx%nmr_ok = .false.
       ! A loaded result has no grid of its own -- any grid `trc_run_scf`
       ! kept on this handle belongs to a DIFFERENT (possibly stale) run,
       ! so `trc_run_gradient` must rebuild (this function's own header,

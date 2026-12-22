@@ -49,6 +49,7 @@ blocks instead of calling anything. It looks like a mistake and is the opposite.
 | `gen_df.py` | two- and three-centre Coulomb, one module per class (`--split`, the only mode) | `trc_df_2c`, `trc_df_3c` |
 | `gen_df_grad.py` | the two- and three-centre Coulomb nuclear derivatives, contracted with a coefficient block, Rys for every class, one module per class | the `--df` gradient (`trc_scf_grad_df`) |
 | `gen_schwarz.py` | the Rys-quadrature diagonal Schwarz kernel, one module, no `TERCO_LMAX` dependence (`select case` over the 11 inlined Rys root counts, runtime loops otherwise; it reaches h pairs) | `trc_screen`'s `schwarz_bounds_rys` |
+| `gen_giao.py` | the exchange kernels of the magnetic-field derivative over gauge-including orbitals: 36 classes to d, one thin module each around `src/inc/trc_giao_k_body.inc`, and their dispatcher; no `TERCO_LMAX` or Cartesian-order dependence | `trc_giao_k` |
 
 `gen_df.py` reuses `gen_vrr.py`'s four-centre recurrence with `eta = gamma`,
 `Q = C` and `K_cd = 1` — a three-centre integral is a four-centre one with a

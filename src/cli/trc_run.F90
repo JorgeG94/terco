@@ -42,6 +42,7 @@ module trc_run
    public :: run_cc_parse, run_cc_configure, run_cc_execute
    public :: run_coupling_parse, run_coupling_check, run_coupling_execute, run_isotope_label
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
+   public :: run_nmr_parse, run_nmr_execute, run_nmr_summary
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
@@ -192,10 +193,15 @@ module trc_run
       !! mass numbers, 0 for an element without one in the table
       real(dp), allocatable :: g_factor(:)
       real(dp) :: alpha(3, 3) = 0.0_dp
+      ! --nmr (trc_run_shielding.F90): the GIAO shielding tensors, ppm, (field, moment, atom), and their invariants.
+      logical :: nmr = .false.
+      logical :: nmr_ran = .false.
+      real(dp), allocatable :: nmr_sigma(:, :, :), nmr_dia(:, :, :), nmr_para(:, :, :)
+      real(dp), allocatable :: nmr_isotropic(:), nmr_anisotropy(:)
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
          !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
-         !! polarizability, hessian, ir-raman, optimization, analysis or output.
+         !! polarizability, nmr, hessian, ir-raman, optimization, analysis or output.
       logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
@@ -607,6 +613,24 @@ module trc_run
          type(run_t), intent(in) :: r
       end subroutine run_tddft_summary
 
+      module subroutine run_nmr_parse(r)
+         !! --nmr, refused at input for what the options alone already rule out (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_nmr_parse
+
+      module subroutine run_nmr_execute(r)
+         !! trc_run_nmr and the tensors it leaves, into r%nmr_* (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_nmr_execute
+
+      module subroutine run_nmr_summary(r)
+         !! The table of isotropic shieldings and anisotropies (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_nmr_summary
+
       module function method(r) result(m)
          implicit none
          type(run_t), intent(in) :: r
@@ -869,6 +893,8 @@ contains
          why = "--tddft"
       else if (r%coupling) then
          why = "--spin-spin-coupling"
+      else if (r%nmr) then
+         why = "--nmr"
       else if (r%df) then
          why = "--df"
       else if (len(r%pcm) > 0) then

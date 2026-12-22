@@ -149,6 +149,17 @@ From Fortran, `trc_spin_coupling_run` (module `trc_spin_coupling`) takes the con
 `trc_scf_result_t`; [Theory](theory.md#spin-spin-couplings-the-fermi-contact-term) has the
 equations.
 
+## Nuclear magnetic shieldings through the C ABI
+
+GIAO shielding tensors of a closed-shell Hartree-Fock, LDA, GGA or global-hybrid SCF (ABI 1.45). The Fortran entry is
+`trc_nmr_run` (module `trc_nmr`).
+
+| Call | What it does |
+|---|---|
+| `trc_check_nmr(h)` | whether the run would be refused for the settings alone (an open shell, `--df`, PCM, an ECP, f shells, a meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank), before any SCF |
+| `trc_run_nmr(h)` | the shieldings of every atom, after `trc_run_scf` |
+| `trc_nmr_shieldings(h, natm, sigma, diamagnetic, paramagnetic, isotropic, anisotropy)` | the result in ppm: three arrays of 9 `natm`, in C `sigma[9*atom + 3*moment + field]`, and two of `natm` |
+
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28

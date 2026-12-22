@@ -185,6 +185,41 @@ projected guess, RI-MP2, RI-CCSD, CPHF/CPKS, the Hessian, Fukui indices, restart
 geometry optimiser and more than one MPI rank. `on`/`auto` runs these in C1;
 a named group refuses them.
 
+## Nuclear magnetic shieldings
+
+`--nmr` computes, for a closed-shell reference, the tensor
+
+$$\sigma^A_{xy} = \frac{\partial^2 E}{\partial B_x\,\partial m^A_y}$$
+
+in ppm, a diamagnetic part (the ground-state density with the integrals second order in the field and the moment) and a
+paramagnetic one (the density's response to the field with the moment's integrals), over gauge-including atomic
+orbitals. An integral over a pair of functions is differentiated through the factor
+$G = \tfrac12 (R_i - R_j)\times r$, so the total does not depend on where the molecule sits. The equations are those of
+`pyscf.prop.nmr`.
+
+The first-order Fock matrix is
+
+$$h^x = -\tfrac12 L^x + G(T + V + J - \tfrac{c}{2} K + V_{xc}),$$
+
+with $c$ the fraction of exact exchange and $L$ the angular momentum about the ket's centre. The density's response to
+the field is imaginary, hence antisymmetric: it has no Coulomb and no $V_{xc}$ response, only exchange. The
+occupied-occupied block $-\tfrac12 s^x$ and its exchange image belong to the right-hand side. The three field directions
+share each integral pass, without a density screen. A functional without exact exchange needs no iteration: the response
+is one division by the orbital gaps.
+
+$G(J)$ is the Coulomb potential of the ground-state density contracted with raised shell pairs. $G(K)$ has kernels of
+its own (`scripts/gen_giao.py`). $G(V_{xc})$ takes the pair's factor out of the quadrature: with
+$g = 2 v_\sigma \nabla\rho$,
+
+$$G(V_{xc})^x_{ij} = \tfrac12 \epsilon_{xab} (R_i - R_j)_a \int (v_\rho r_b + g_b)\,\chi_i\chi_j
+ + r_b\, g\cdot\nabla(\chi_i\chi_j),$$
+
+three ordinary exchange-correlation matrices built together. The nuclear-moment integrals are contracted with the
+density as they are formed, so nothing of size (functions squared times atoms) is stored.
+
+Not implemented: open shells, density fitting, meta-GGAs, range separation, VV10, double hybrids, effective core
+potentials, a continuum solvent, f functions and more than one device.
+
 ## RI-CCSD and RI-CCSD(T)
 
 The closed-shell density-fitted coupled-cluster implementation

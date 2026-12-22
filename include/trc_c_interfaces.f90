@@ -38,7 +38,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 44
+   integer(c_int), parameter :: TRC_ABI_MINOR = 45
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1433,6 +1433,50 @@ module trc_c_interfaces
          type(c_ptr), value :: handle
          real(c_double), intent(out) :: dalpha(*)
       end function trc_polarizability_derivatives
+
+      integer(c_int) function trc_check_nmr(handle) bind(c) result(res)
+         !! Whether trc_run_nmr will be refused for this context's current settings, answered before
+         !! any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run would give.
+         !! Refused: an open shell, --df, PCM, an effective core potential, shells above d, a
+         !! meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank. (ABI 1.45.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+      end function trc_check_nmr
+
+      integer(c_int) function trc_run_nmr(handle) bind(c) result(res)
+         !! Nuclear magnetic shielding tensors of every atom at the converged closed-shell SCF, with
+         !! gauge-including atomic orbitals: Hartree-Fock, LDA, GGA and global hybrids, exact
+         !! integrals, s, p and d shells, Cartesian or spherical. Read them with trc_nmr_shieldings.
+         !!
+         !! Refused (TRC_ERR_UNSUPPORTED) for the trc_check_nmr list, a non-aufbau reference, held
+         !! RI-MP2 or RI-CCSD results, dropped linear dependencies, or non-lenient symmetry.
+         !! TRC_ERR_STATE with no converged SCF; TRC_ERR_NOCONV if the response does not converge.
+         !! A ghost atom has a shielding too. (ABI 1.45.)
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+      end function trc_run_nmr
+
+      integer(c_int) function trc_nmr_shieldings(handle, natm, sigma, diamagnetic, paramagnetic, isotropic, anisotropy &
+                                                 ) bind(c) result(res)
+         !! The shieldings trc_run_nmr computed, ppm, in the atom order they were given. `natm` is the
+         !! atoms the arrays hold; fewer than the molecule's is TRC_ERR_BADARG. The tensors are
+         !! sigma[atom][moment][field] in C, sigma(field, moment, atom) in Fortran, not symmetric.
+         !! The diamagnetic and paramagnetic parts sum to it; only the sum is independent of the
+         !! gauge origin (0, 0, 0) they are split at. The anisotropy is s3 - (s1 + s2)/2 of the
+         !! symmetrized tensor, s3 the principal value furthest from the isotropic one.
+         !! TRC_ERR_STATE without a stored result. (ABI 1.45.)
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: natm
+         real(c_double), intent(out) :: sigma(*)
+         real(c_double), intent(out) :: diamagnetic(*)
+         real(c_double), intent(out) :: paramagnetic(*)
+         real(c_double), intent(out) :: isotropic(*)
+         real(c_double), intent(out) :: anisotropy(*)
+      end function trc_nmr_shieldings
 
       integer(c_int) function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) bind(c) result(res)
          !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
