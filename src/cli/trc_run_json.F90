@@ -375,7 +375,8 @@ contains
 
    subroutine add_tddft(json, root, r)
       !! TDDFT/TDHF: the roots' excitation energies (Eh and eV), oscillator strengths, ||Y||^2 (zero for the TDA),
-      !! transition dipoles, multiplicities (1 or 3) and dominant orbital pairs, and the target root's total energy,
+      !! transition dipoles, multiplicities (1 or 3; an open shell's roots have none) and dominant orbital pairs, and
+      !! the target root's total energy,
       !! the one --grad and --opt differentiate, and `candidates open`, the Ritz pairs the missed-root check left
       !! open (0 when none). Arrays are per root, in ascending energy; the root numbers count from 1.
       type(json_core), intent(inout) :: json
@@ -393,11 +394,16 @@ contains
       if (len(r%func) > 0) call json%add(obj, "grid response", r%tddft_grid_response)
       call json%add(obj, "excitation energies", r%tddft_omega)
       call json%add(obj, "excitation energies ev", r%tddft_omega*HARTREE_TO_EV)
-      call json%add(obj, "multiplicities", r%tddft_spins)
+      if (all(r%tddft_spins > 0)) call json%add(obj, "multiplicities", r%tddft_spins)
+      if (allocated(r%tddft_spin_square)) call json%add(obj, "spin squares", r%tddft_spin_square)
       call json%add(obj, "oscillator strengths", r%tddft_osc)
       call json%add(obj, "y norms", r%tddft_ynorm)
       call json%add(obj, "dominant hole", r%tddft_hole)
       call json%add(obj, "dominant particle", r%tddft_particle)
+      if (any(r%tddft_hole_spin > 0)) then
+         call json%add(obj, "dominant hole spin", r%tddft_hole_spin)
+         call json%add(obj, "dominant particle spin", r%tddft_particle_spin)
+      end if
       call json%add(obj, "dominant weight", r%tddft_weight)
       call json%create_array(rows, "transition dipoles")
       do k = 1, r%tddft_n
@@ -420,23 +426,49 @@ contains
       ground = real(r%tddft_etot, dp) - r%tddft_omega(r%tddft_root)
       call json%create_object(obj, "excited_states")
       call json%add(obj, "n_states", r%tddft_n)
-      call json%add(obj, "method", merge("tda", "rpa", r%tddft_tda))
-      call json%add(obj, "spin", r%tddft_spin)
+      if (allocated(r%tddft_spin_square)) then
+         call json%add(obj, "method", "sf-tda")
+         call json%add(obj, "spin", "spin-flip")
+      else
+         call json%add(obj, "method", merge("tda", "rpa", r%tddft_tda))
+         call json%add(obj, "spin", r%tddft_spin)
+      end if
       call json%create_array(states, "states")
       do k = 1, r%tddft_n
          call json%create_object(entry, "")
          call json%add(entry, "state", k)
-         call json%add(entry, "spin", merge("triplet", "singlet", r%tddft_spins(k) == 3))
+         call json%add(entry, "spin", state_spin(r%tddft_spins(k)))
          call json%add(entry, "excitation_energy_hartree", r%tddft_omega(k))
          call json%add(entry, "excitation_energy_ev", r%tddft_omega(k)*HARTREE_TO_EV)
          call json%add(entry, "total_energy_hartree", ground + r%tddft_omega(k))
-         call json%add(entry, "oscillator_strength", r%tddft_osc(k))
-         call json%add(entry, "transition_dipole", r%tddft_dipole(:, k))
+         if (allocated(r%tddft_spin_square)) then
+            ! No dipole transition reaches a spin-flipped state, so metalquicha writes neither.
+            call json%add(entry, "spin_square", r%tddft_spin_square(k))
+         else
+            call json%add(entry, "oscillator_strength", r%tddft_osc(k))
+            call json%add(entry, "transition_dipole", r%tddft_dipole(:, k))
+         end if
          call json%add(states, entry)
       end do
       call json%add(obj, states)
       call json%add(root, obj)
    end subroutine add_excited_states
+
+   pure function state_spin(code) result(word)
+      !! metalquicha's word for a root's spin, from trc_tddft_spins' code.
+      integer, intent(in) :: code
+      character(len=:), allocatable :: word
+      select case (code)
+      case (3)
+         word = "triplet"
+      case (-1)
+         word = "unrestricted"
+      case (-2)
+         word = "spin-flip"
+      case default
+         word = "singlet"
+      end select
+   end function state_spin
 
    subroutine add_build(json, root)
       !! What this binary was built as, so a benchmark can tell a device

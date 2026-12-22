@@ -142,13 +142,16 @@ module trc_run
       real(dp) :: tddft_gap_warn = 0.005_dp   !! --opt warns when the followed root is this close (Eh) to another; 0 never
       logical :: tddft_strict = .false.        !! --tddft-strict-root: --opt fails when the followed root's dominant pair changes
       logical :: tddft_ran = .false.
-      character(len=:), allocatable :: tddft_spin   !! --tddft-spin: "singlet" (the default), "triplet" or "both"
-      integer, allocatable :: tddft_spins(:)    !! (tddft_n) each root's multiplicity, 1 or 3
+      character(len=:), allocatable :: tddft_spin
+      !! --tddft-spin: "singlet" (the default), "triplet", "both" or "flip"; "unrestricted" for an open shell's default
+      integer, allocatable :: tddft_spins(:)    !! (tddft_n) each root's multiplicity, 1 or 3; -1 unrestricted, -2 spin flip
       integer :: tddft_n = 0                    !! roots solved (twice --tddft-roots with --tddft-spin both)
       integer :: tddft_open = 0                 !! candidate Ritz pairs the missed-root check left open (0: window closed)
       real(dp), allocatable :: tddft_omega(:), tddft_osc(:), tddft_ynorm(:), tddft_weight(:)   !! (tddft_n)
       real(dp), allocatable :: tddft_dipole(:, :)   !! (3, tddft_n)
       integer, allocatable :: tddft_hole(:), tddft_particle(:)   !! dominant orbital pair, from the HOMO / the LUMO
+      integer, allocatable :: tddft_hole_spin(:), tddft_particle_spin(:)   !! its spins: 1 alpha, 2 beta, 0 closed shell
+      real(dp), allocatable :: tddft_spin_square(:)   !! (tddft_n) <S^2>, spin flip only
       real(c_double) :: tddft_etot = 0.0_c_double   !! E_SCF + omega of the target root
       logical :: dh = .false.   !! --func names a double hybrid: rimp2 runs even without --rimp2
       logical :: vv10 = .false.  !! --func has VV10 nonlocal correlation, on its own --nlc-grid

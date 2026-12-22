@@ -28,7 +28,12 @@ module trc_tddft_run
    !! labelled in `res%spin`. A triplet-unstable reference is an error that says so. Their gradients
    !! do not exist (refused).
    !!
-   !! Refused in `res%err`, before any work (trc_tddft_run_refusal): UHF/UKS,
+   !! Open shells: give the beta count of an unrestricted SCF in `opts%nbeta`. The default `spin` then means its
+   !! spin-conserving roots, labelled TDDFT_SPIN_UNRESTRICTED (trc_tddft_open), and TDDFT_SPIN_FLIP the collinear
+   !! spin-flip TDA with `res%spin_square`. No gradients, and no density-fitted
+   !! reference (the SCF itself fits closed shells only).
+   !!
+   !! Refused in `res%err`, before any work (trc_tddft_run_refusal): fractional occupations,
    !! meta-GGAs, range-separated and double hybrids, VV10, references with linearly
    !! dependent functions dropped (`scf%n_lindep > 0`, untested), f bases, roots outside
    !! 1..nroots, continuum solvents, and the gradient of a density-fitted reference.
@@ -60,7 +65,8 @@ module trc_tddft_run
    use trc_sph, only: sph_mo_to_cart, sph_sph_to_cart
    use trc_tddft, only: trc_tddft_options_t, trc_tddft_result_t, trc_tddft_reference_t, trc_tddft_solve_rks, &
                         trc_tddft_solve_rks_fitted, trc_tddft_refuse_reason, &
-                        TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
+                        TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_UNRESTRICTED, TDDFT_SPIN_FLIP
+   use trc_tddft_open, only: trc_tddft_open_reference_t, trc_tddft_solve_uks, trc_tddft_solve_flip
    use trc_tddft_grad, only: trc_tddft_grad_options_t, trc_tddft_gradient_rks
    use trc_tddft_rpa_grad, only: trc_tddft_rpa_gradient_rks
    implicit none
@@ -71,7 +77,7 @@ module trc_tddft_run
    public :: trc_tddft_run_pair_label
    ! What trc_spin_coupling starts from too: the pair list, the engine, the grid and the folded reference of an SCF.
    public :: tddft_run_state_t, tddft_run_state_build, tddft_run_state_release
-   public :: TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
+   public :: TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_UNRESTRICTED, TDDFT_SPIN_FLIP
 
    real(dp), parameter :: SCREEN_NEAR_DEGENERATE = 1.0e-6_dp
    !! Roots closer than this (hartree) have no unique gradient.
@@ -84,7 +90,11 @@ module trc_tddft_run
       !! True: Tamm-Dancoff (CIS for Hartree-Fock). False: the full RPA.
       integer :: spin = TDDFT_SPIN_SINGLET
       !! TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET or TDDFT_SPIN_BOTH: two solves on one reference, merged by
-      !! energy into 2*nroots roots (`res%spin`). Gradients take the singlet alone.
+      !! energy into 2*nroots roots (`res%spin`). Gradients take the singlet alone. With an unrestricted reference
+      !! the default means TDDFT_SPIN_UNRESTRICTED; TDDFT_SPIN_FLIP is the spin-flip TDA.
+      integer :: nbeta = -1
+      !! Occupied beta orbitals of an unrestricted SCF, the solve's `nocc` then being the alpha ones; -1 for a
+      !! restricted one.
       integer :: target_root = 1
       !! The root `trc_tddft_run_gradient` differentiates, 1-based, at most `nroots`.
       real(dp) :: conv_tol = 1.0e-8_dp
@@ -132,7 +142,11 @@ module trc_tddft_run
       real(dp), allocatable :: omega(:)
       !! (nroots) excitation energies, hartree.
       integer, allocatable :: spin(:)
-      !! (nroots) TDDFT_SPIN_SINGLET or TDDFT_SPIN_TRIPLET, each root's manifold.
+      !! (nroots) TDDFT_SPIN_SINGLET, _TRIPLET, _UNRESTRICTED or _FLIP, each root's manifold.
+      real(dp), allocatable :: spin_square(:)
+      !! (nroots) <S^2> of the spin-flip roots; not allocated for the others.
+      integer, allocatable :: hole_spin(:), particle_spin(:)
+      !! (nroots) the spin of the dominant pair's orbitals, 1 alpha and 2 beta; 0 for a closed shell.
       real(dp), allocatable :: osc(:)
       !! (nroots) oscillator strengths; zero for a triplet, by spin.
       real(dp), allocatable :: ynorm(:)
@@ -143,7 +157,8 @@ module trc_tddft_run
       !! (nroots) the dominant orbital pair of each root: the occupied orbital
       !! counted down from the HOMO (1 = HOMO) and the virtual counted up from
       !! the LUMO (1 = LUMO). Orbital phases and the order of a degenerate
-      !! pair do not enter, so it is comparable between geometries.
+      !! pair do not enter, so it is comparable between geometries. Of an unrestricted reference, each is
+      !! counted from the HOMO or LUMO of its own spin.
       real(dp), allocatable :: weight(:)
       !! (nroots) the share of that pair, (X^2 - Y^2) of the pair over the sum.
       real(dp), allocatable :: grad(:, :)
@@ -168,6 +183,13 @@ module trc_tddft_run
       type(dft_grid_t) :: grid
       type(trc_xc_functional_t) :: func
       type(trc_tddft_reference_t) :: ref
+      type(trc_tddft_open_reference_t) :: open_ref
+      !! The reference of an unrestricted SCF; `ref` is then unset.
+      logical :: open_shell = .false.
+      integer :: nbeta = -1
+      !! Set before `tddft_run_state_build` for an unrestricted SCF (trc_tddft_run_options_t's).
+      logical :: want_engine = .true., want_grid = .true.
+      !! Cleared before `tddft_run_state_build` by a solve that evaluates no two-electron integral, or no f_xc.
       logical :: dft = .false.
       logical :: own_grid = .false.
       !! `xg` belongs to this state (to release); false when the cache's grid is used instead.
@@ -180,7 +202,7 @@ module trc_tddft_run
 
 contains
 
-   function trc_tddft_run_refusal(sopts, opts, b, gradient) result(msg)
+   function trc_tddft_run_refusal(sopts, opts, b, gradient, nspin) result(msg)
       !! Why this run cannot happen, or an empty string: the solver's own
       !! reasons (functional, spin), an unrestricted reference, an f basis,
       !! an out-of-range root, and with `gradient` the excited-state gradient of
@@ -190,15 +212,46 @@ contains
       type(trc_tddft_run_options_t), intent(in) :: opts
       type(trc_basis_t), intent(in), optional :: b
       logical, intent(in), optional :: gradient
+      integer, intent(in), optional :: nspin
+      !! The reference's spin count, when the caller knows it: 2 for an unrestricted one.
       character(len=256) :: msg
       type(trc_tddft_options_t) :: probe
       type(trc_xc_functional_t) :: func
-      logical :: found
+      logical :: found, open_shell, want_gradient
 
-      probe%nroots = opts%nroots
-      if (opts%spin /= TDDFT_SPIN_BOTH) probe%spin = opts%spin
-      probe%missed_root_iterations = opts%missed_root_iterations
       msg = ""
+      open_shell = opts%spin == TDDFT_SPIN_UNRESTRICTED .or. opts%spin == TDDFT_SPIN_FLIP
+      if (present(nspin)) then
+         if (nspin == 2 .and. (opts%spin == TDDFT_SPIN_TRIPLET .or. opts%spin == TDDFT_SPIN_BOTH)) then
+            msg = "trc_tddft: singlets and triplets belong to a closed-shell restricted reference; an unrestricted one "// &
+                  "has roots without a multiplicity (leave the spin at its default) or spin-flip ones"
+         else if (nspin == 1 .and. opts%spin == TDDFT_SPIN_FLIP) then
+            msg = "trc_tddft: spin flip needs a high-spin unrestricted reference (UHF/UKS), not a closed-shell one"
+         else if (nspin == 1 .and. open_shell) then
+            msg = "trc_tddft: unrestricted roots need an unrestricted reference (UHF/UKS), not a closed-shell one"
+         end if
+         open_shell = nspin == 2
+      end if
+      want_gradient = .false.
+      if (present(gradient)) want_gradient = gradient
+      if (len_trim(msg) > 0) then
+         return
+      end if
+      if (sopts%frac_occ) then
+         msg = "trc_tddft: fractional occupations have no response here"
+      else if (open_shell .and. want_gradient) then
+         msg = "trc_tddft: excited-state gradients exist for closed-shell singlets only; an unrestricted or spin-flip "// &
+               "run gives energies"
+      else if (open_shell .and. sopts%df) then
+         msg = "trc_tddft: the excited states of an open shell are not implemented over a density-fitted (--df) "// &
+               "reference, which exists for closed shells only"
+      end if
+      if (len_trim(msg) > 0) return
+      probe%nroots = opts%nroots
+      probe%tda = opts%tda
+      probe%spin = run_spin(opts, open_shell)
+      if (probe%spin == TDDFT_SPIN_BOTH) probe%spin = TDDFT_SPIN_SINGLET
+      probe%missed_root_iterations = opts%missed_root_iterations
       if (len_trim(sopts%functional) > 0) then
          found = xc_functional_by_name(trim(sopts%functional), func)
          if (.not. found) then
@@ -235,15 +288,36 @@ contains
       end if
    end function trc_tddft_run_refusal
 
-   pure function trc_tddft_run_pair_label(hole, particle) result(text)
-      !! "HOMO-1 -> LUMO+2": an orbital pair counted from the frontier orbitals (1 = HOMO, 1 = LUMO).
+   pure integer function run_spin(opts, open_shell) result(spin)
+      !! The manifold a solve computes: the default, singlets, means the spin-conserving roots of an open shell.
+      type(trc_tddft_run_options_t), intent(in) :: opts
+      logical, intent(in) :: open_shell
+      spin = opts%spin
+      if (open_shell .and. spin == TDDFT_SPIN_SINGLET) spin = TDDFT_SPIN_UNRESTRICTED
+   end function run_spin
+
+   pure function trc_tddft_run_pair_label(hole, particle, hole_spin, particle_spin) result(text)
+      !! "HOMO-1 -> LUMO+2": an orbital pair counted from the frontier orbitals (1 = HOMO, 1 = LUMO); with the
+      !! spins (1 alpha, 2 beta) of an unrestricted reference "HOMO-1 a -> LUMO+2 b".
       integer, intent(in) :: hole, particle
+      integer, intent(in), optional :: hole_spin, particle_spin
       character(len=:), allocatable :: text
       text = "HOMO"
       if (hole > 1) text = text//"-"//to_string(hole - 1)
+      if (present(hole_spin)) text = text//spin_suffix(hole_spin)
       text = text//" -> LUMO"
       if (particle > 1) text = text//"+"//to_string(particle - 1)
+      if (present(particle_spin)) text = text//spin_suffix(particle_spin)
    end function trc_tddft_run_pair_label
+
+   pure function spin_suffix(spin) result(text)
+      !! " a", " b", or nothing for a closed shell's 0.
+      integer, intent(in) :: spin
+      character(len=:), allocatable :: text
+      text = ""
+      if (spin == 1) text = " a"
+      if (spin == 2) text = " b"
+   end function spin_suffix
 
    pure function trc_tddft_run_gap_note(omega, root, window) result(near)
       !! The nearest root of the set to `root` closer than `window` hartree
@@ -267,21 +341,28 @@ contains
       end do
    end function trc_tddft_run_gap_note
 
-   function run_reference_refusal(b, scf, reason) result(msg)
+   function run_reference_refusal(b, scf, reason, nbeta) result(msg)
       !! `reason` if set, else why `scf` is not a reference this run can take: unrestricted, orbitals
       !! not square in the SCF's own space (nao_sph for a spherical basis, nao for a Cartesian one), or
       !! functions dropped for linear dependence (nmo < n; untested here, so refused).
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
       character(len=256), intent(in) :: reason
+      integer, intent(in), optional :: nbeta
+      !! The beta count the caller gave with an unrestricted SCF.
       character(len=256) :: msg
       integer :: nsp
+      logical :: open_shell
 
       msg = reason
       if (len_trim(msg) > 0) return
       nsp = merge(b%nao_sph, b%nao, b%spherical)
-      if (scf%nspin /= 1) then
-         msg = "trc_tddft: needs a restricted reference (an unrestricted SCF is not implemented)"
+      open_shell = .false.
+      if (present(nbeta)) open_shell = nbeta >= 0
+      if (scf%nspin /= 1 .and. .not. open_shell) then
+         msg = "trc_tddft: needs a restricted reference, or the number of beta electrons of an unrestricted one (nbeta)"
+      else if (scf%nspin == 1 .and. open_shell) then
+         msg = "trc_tddft: a number of beta electrons (nbeta) goes with an unrestricted SCF; this one is restricted"
       else if (scf%n_lindep /= 0) then
          msg = "trc_tddft: the reference dropped "//to_string(scf%n_lindep)//" functions for linear dependence, "// &
                "which is not implemented"
@@ -291,24 +372,26 @@ contains
       end if
    end function run_reference_refusal
 
-   subroutine run_cartesian_orbitals(b, scf, ccart, dcart)
-      !! The reference's orbitals and total density as Cartesian AO matrices: `scf`'s own for a Cartesian
+   subroutine run_cartesian_orbitals(b, scf, s, ccart, dcart)
+      !! The reference's orbitals and density of spin `s` (1, and the total density, for a closed shell) as Cartesian
+      !! AO matrices: `scf`'s own for a Cartesian
       !! basis, C_cart = T C_sph (nao, nao_sph) and T D T^T for a spherical one (module header). The
       !! fold runs on the device and comes back to the host, where the reference is stored.
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: s
       real(dp), allocatable, intent(out) :: ccart(:, :), dcart(:, :)
       real(dp), allocatable :: csph(:, :), dsph(:, :)
       integer :: ns
 
       if (.not. b%spherical) then
-         ccart = scf%cmo(:, :, 1)
-         dcart = scf%dmat(:, :, 1)
+         ccart = scf%cmo(:, :, s)
+         dcart = scf%dmat(:, :, s)
          return
       end if
       ns = b%nao_sph
-      csph = scf%cmo(:, :, 1)
-      dsph = scf%dmat(:, :, 1)
+      csph = scf%cmo(:, :, s)
+      dsph = scf%dmat(:, :, s)
       allocate (ccart(b%nao, ns), dcart(b%nao, b%nao))
       !$acc enter data copyin(csph, dsph) create(ccart, dcart)
       call sph_mo_to_cart(b, ns, csph, ccart)
@@ -317,8 +400,42 @@ contains
       !$acc exit data delete(csph, dsph, ccart, dcart)
    end subroutine run_cartesian_orbitals
 
+   subroutine run_set_reference(b, scf, nocc, nbeta, state)
+      !! The solver's reference from `scf`: the closed shell's, or with `nbeta` >= 0 the unrestricted one.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_scf_result_t), intent(in) :: scf
+      integer, intent(in) :: nocc, nbeta
+      type(tddft_run_state_t), intent(inout) :: state
+      real(dp), allocatable :: ccart(:, :), dcart(:, :), cmo(:, :, :), dmat(:, :, :)
+      integer :: s, nmo
+
+      state%open_shell = nbeta >= 0
+      call run_cartesian_orbitals(b, scf, 1, ccart, dcart)
+      nmo = size(ccart, 2)
+      if (.not. state%open_shell) then
+         if (state%dft) then
+            call state%ref%set(nocc, ccart, scf%eps(1:nmo, 1), dcart, state%func)
+         else
+            call state%ref%set(nocc, ccart, scf%eps(1:nmo, 1), dcart)
+         end if
+         return
+      end if
+      allocate (cmo(size(ccart, 1), nmo, 2), dmat(size(dcart, 1), size(dcart, 2), 2))
+      do s = 1, 2
+         if (s == 2) call run_cartesian_orbitals(b, scf, 2, ccart, dcart)
+         cmo(:, :, s) = ccart
+         dmat(:, :, s) = dcart
+      end do
+      if (state%dft) then
+         call state%open_ref%set([nocc, nbeta], cmo, scf%eps(1:nmo, 1:2), dmat, state%func)
+      else
+         call state%open_ref%set([nocc, nbeta], cmo, scf%eps(1:nmo, 1:2), dmat)
+      end if
+   end subroutine run_set_reference
+
    subroutine tddft_run_state_build(b, scf, nocc, sopts, grid_response, state, err, cache)
-      !! The pair list, the engine, the grid and the reference of `scf`.
+      !! The pair list, the engine, the grid and the reference of `scf`; `state%nbeta` >= 0 is the beta count of an
+      !! unrestricted one, `nocc` then being the alpha count.
       type(trc_basis_t), intent(in) :: b
       type(trc_scf_result_t), intent(in) :: scf
       integer, intent(in) :: nocc
@@ -330,7 +447,6 @@ contains
       type(trc_decontract_options_t) :: policy
       type(dft_grid_options_t) :: gopts
       real(dp) :: thresh
-      real(dp), allocatable :: ccart(:, :), dcart(:, :)
       logical :: found, use_cache
       integer :: npoint
 
@@ -345,19 +461,16 @@ contains
          end if
          policy = decontract_options_for_exchange(sopts%decontract, state%func%exx, state%func%exx_lr)
       end if
-      call run_cartesian_orbitals(b, scf, ccart, dcart)
+      call run_set_reference(b, scf, nocc, state%nbeta, state)
       call state%pl%build(b, thresh)
       call state%pl%to_device()
       ! A fitted reference never touches the four-centre engine.
-      if (.not. sopts%df) then
+      if (.not. sopts%df .and. state%want_engine) then
          call state%eri%build(b, thresh, decontract=policy)
          state%eri_built = .true.
       end if
       state%built = .true.
-      if (.not. state%dft) then
-         call state%ref%set(nocc, ccart, scf%eps(1:size(ccart, 2), 1), dcart)
-         return
-      end if
+      if (.not. (state%dft .and. state%want_grid)) return
       npoint = 0
       if (allocated(scf%grid_w)) npoint = size(scf%grid_w)
       use_cache = .false.
@@ -385,7 +498,6 @@ contains
          call state%xg%to_device()
          state%own_grid = .true.
       end if
-      call state%ref%set(nocc, ccart, scf%eps(1:size(ccart, 2), 1), dcart, state%func)
    end subroutine tddft_run_state_build
 
    subroutine tddft_run_state_release(state)
@@ -407,7 +519,13 @@ contains
       type(trc_tddft_result_t), intent(out) :: td
       type(trc_grid_cache_t), intent(inout), optional :: cache
       type(df_jk_t), intent(inout), optional :: dfjk
-      if (present(dfjk) .and. state%from_cache) then
+      if (topts%spin == TDDFT_SPIN_FLIP) then
+         call trc_tddft_solve_flip(b, state%pl, state%eri, la, state%open_ref, topts, td)
+      else if (state%open_shell .and. state%from_cache) then
+         call trc_tddft_solve_uks(b, state%pl, state%eri, la, state%open_ref, topts, td, cache%xg)
+      else if (state%open_shell) then
+         call trc_tddft_solve_uks(b, state%pl, state%eri, la, state%open_ref, topts, td, state%xg)
+      else if (present(dfjk) .and. state%from_cache) then
          call trc_tddft_solve_rks_fitted(b, state%pl, la, state%ref, topts, td, dfjk, cache%xg)
       else if (present(dfjk)) then
          call trc_tddft_solve_rks_fitted(b, state%pl, la, state%ref, topts, td, dfjk, state%xg)
@@ -442,8 +560,56 @@ contains
       end if
    end subroutine gradient_on_state
 
+   subroutine append_open_roots(td, nocc, nmo, res)
+      !! The roots of an unrestricted or spin-flip solve into the empty `res`; `nocc` the alpha and beta counts, `nmo`
+      !! the orbitals of either spin.
+      type(trc_tddft_result_t), intent(in) :: td
+      integer, intent(in) :: nocc(2)
+      integer, intent(in) :: nmo
+      type(trc_tddft_run_result_t), intent(inout) :: res
+      real(dp), allocatable :: share(:, :)
+      integer :: best(2)
+      integer :: k, nr, pair, s
+
+      nr = size(td%omega)
+      res%omega = td%omega
+      res%osc = td%osc
+      res%tdip = td%tdip
+      allocate (res%spin(nr), source=td%spin)
+      allocate (res%ynorm(nr), res%hole(nr), res%particle(nr), res%weight(nr), res%hole_spin(nr), res%particle_spin(nr))
+      allocate (share(size(td%xamp, 1), size(td%xamp, 2)))
+      if (allocated(td%spin_square)) res%spin_square = td%spin_square
+      do k = 1, nr
+         res%ynorm(k) = sum(td%yamp(:, :, k)**2)
+         share = td%xamp(:, :, k)**2 - td%yamp(:, :, k)**2
+         best = maxloc(abs(share))
+         res%weight(k) = share(best(1), best(2))/sum(share)
+         if (td%spin == TDDFT_SPIN_FLIP) then
+            res%hole(k) = nocc(1) - best(1) + 1
+            res%particle(k) = best(2)
+            res%hole_spin(k) = 1
+            res%particle_spin(k) = 2
+         else
+            ! One column: the alpha pairs, then the beta ones, the occupied orbital fastest.
+            pair = best(1)
+            s = 1
+            if (pair > nocc(1)*(nmo - nocc(1))) then
+               pair = pair - nocc(1)*(nmo - nocc(1))
+               s = 2
+            end if
+            res%hole(k) = nocc(s) - mod(pair - 1, nocc(s))
+            res%particle(k) = (pair - 1)/nocc(s) + 1
+            res%hole_spin(k) = s
+            res%particle_spin(k) = s
+         end if
+      end do
+      res%nroots = nr
+      res%iterations = td%iterations
+      res%nwindow_open = td%nwindow_open
+   end subroutine append_open_roots
+
    subroutine append_roots(td, nocc, res)
-      !! The roots of one solve into `res`, in ascending order with those already there (a tie keeps
+      !! The roots of one closed-shell solve into `res`, in ascending order with those already there (a tie keeps
       !! the earlier solve's first): energies, strengths, ||Y||^2, and the dominant orbital pair with its share.
       type(trc_tddft_result_t), intent(in) :: td
       integer, intent(in) :: nocc
@@ -497,6 +663,8 @@ contains
          end if
       end do
       res%nroots = n0 + nr
+      if (allocated(res%hole_spin)) deallocate (res%hole_spin, res%particle_spin)
+      allocate (res%hole_spin(res%nroots), res%particle_spin(res%nroots), source=0)
       res%iterations = res%iterations + td%iterations
       res%nwindow_open = res%nwindow_open + td%nwindow_open
 
@@ -526,12 +694,14 @@ contains
       if (allocated(res%grad)) deallocate (res%grad)
       res%nwindow_open = 0
       if (allocated(res%omega)) deallocate (res%omega, res%spin, res%osc, res%tdip, res%ynorm, res%hole, &
-                                            res%particle, res%weight)
+                                            res%particle, res%weight, res%hole_spin, res%particle_spin)
+      if (allocated(res%spin_square)) deallocate (res%spin_square)
    end subroutine result_reset
 
    subroutine trc_tddft_run_solve(b, la, scf, nocc, sopts, opts, res, cache)
       !!
-      !! The lowest `opts%nroots` roots (`opts%spin`: singlets, triplets or both) of the converged restricted SCF
+      !! The lowest `opts%nroots` roots (`opts%spin`: singlets, triplets or both; module header for an unrestricted
+      !! SCF, whose occupied counts are `nocc` alpha and `opts%nbeta` beta) of the converged restricted SCF
       !! `scf` (orbitals in the SCF's own space: Cartesian, or spherical when `b%spherical`; `nocc` doubly occupied,
       !! `sopts` the settings the SCF ran with): `res%omega`, `res%osc`,
       !! `res%ynorm`, `res%tdip` and the dominant pairs. A refusal or a failed
@@ -609,8 +779,12 @@ contains
 
       call result_reset(res)
       res%tda = req%opts%tda
-      reason = trc_tddft_run_refusal(req%sopts, req%opts, b)
-      reason = run_reference_refusal(b, scf, reason)
+      if (req%opts%nbeta >= 0) then
+         reason = trc_tddft_run_refusal(req%sopts, req%opts, b, nspin=2)
+      else
+         reason = trc_tddft_run_refusal(req%sopts, req%opts, b, nspin=1)
+      end if
+      reason = run_reference_refusal(b, scf, reason, req%opts%nbeta)
       if (len_trim(reason) == 0) then
          if (req%sopts%df .and. .not. present(dfjk)) then
             reason = "trc_tddft: a density-fitted (--df) reference is solved by trc_tddft_run_solve_fitted, over the "// &
@@ -631,6 +805,13 @@ contains
          call res%err%set(ERROR_VALIDATION, trim(reason))
          return
       end if
+      topts%spin = run_spin(req%opts, req%opts%nbeta >= 0)
+      if (topts%spin == TDDFT_SPIN_FLIP) then
+         ! Exact exchange is the only coupling, so no grid, and without it nothing at all is evaluated.
+         state%want_grid = .false.
+         state%want_engine = coupled_by_exchange(req%sopts%functional)
+      end if
+      state%nbeta = req%opts%nbeta
       call tddft_run_state_build(b, scf, req%nocc, req%sopts, .false., state, res%err, cache)
       if (res%err%has_error()) then
          call tddft_run_state_release(state)
@@ -643,7 +824,7 @@ contains
       topts%missed_root_iterations = req%opts%missed_root_iterations
       topts%density_screen = req%opts%density_screen
       topts%verbose = req%opts%verbose
-      if (req%opts%spin /= TDDFT_SPIN_BOTH) topts%spin = req%opts%spin
+      if (topts%spin == TDDFT_SPIN_BOTH) topts%spin = TDDFT_SPIN_SINGLET
       call solve_on_state(b, la, state, topts, res%td, cache, dfjk)
       if (res%td%converged .and. req%opts%spin == TDDFT_SPIN_BOTH) then
          topts%spin = TDDFT_SPIN_TRIPLET
@@ -657,10 +838,24 @@ contains
          return
       end if
       res%e_scf = scf%energy
-      call append_roots(res%td, req%nocc, res)
+      if (req%opts%nbeta >= 0) then
+         call append_open_roots(res%td, [req%nocc, req%opts%nbeta], size(scf%cmo, 2), res)
+      else
+         call append_roots(res%td, req%nocc, res)
+      end if
       if (req%opts%spin == TDDFT_SPIN_BOTH) call append_roots(triplets, req%nocc, res)
       res%converged = .true.
    end subroutine run_solve
+
+   function coupled_by_exchange(functional) result(coupled)
+      !! Whether the reference has exact exchange: Hartree-Fock (no name) or a hybrid.
+      character(len=*), intent(in) :: functional
+      logical :: coupled
+      type(trc_xc_functional_t) :: func
+      coupled = .true.
+      if (len_trim(functional) == 0) return
+      if (xc_functional_by_name(trim(functional), func)) coupled = func%exx /= 0.0_dp
+   end function coupled_by_exchange
 
    subroutine single_root(td, k, one)
       !! The solver result of root k alone (amplitudes and energy), so the

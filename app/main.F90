@@ -259,10 +259,10 @@ program trc_main
                          "a budget below one triple of the routine that runs is warned of before the iterations; "// &
                          "no effect on the reference routine")
    call r%cli%add_flag("tddft", "excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
-                       "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
+                       "--tddft-roots states after the SCF (RHF/RKS and UHF/UKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &
                        "--tddft-root, with --opt its geometry optimisation (not yet over --df, whose energies "// &
-                       "are the response of the fitted energy). Refused with triplets, UHF/UKS, "// &
+                       "are the response of the fitted energy). --df and the gradient are for closed shells. Refused with "// &
                        "meta-GGAs, range-separated hybrids, VV10, double hybrids, an f basis, --pcm, --rimp2, "// &
                        "--riccsd, --hessian and more than one rank")
    call r%cli%add_option("tddft-roots", "number of roots wanted (3), of each spin with --tddft-spin both")
@@ -270,7 +270,9 @@ program trc_main
                          "--tddft-roots (give one more to watch the next root's gap while optimising)")
    call r%cli%add_option("tddft-approx", "tda (Tamm-Dancoff; CIS for Hartree-Fock; the default) or rpa (TDHF / "// &
                          "Casida, which also reports ||Y||^2)")
-   call r%cli%add_option("tddft-spin", "singlet (the default), triplet, or both; --grad and --opt take singlet only")
+   call r%cli%add_option("tddft-spin", "singlet (the default), triplet, both, or flip (spin-flip TDA from a high-spin "// &
+                         "--uhf reference, best with BHHLYP); an open shell's own roots need no option; --grad and "// &
+                         "--opt take singlet only")
    call r%cli%add_option("tddft-tol", "Davidson residual norm of the excitation energies (1e-8)")
    call r%cli%add_option("tddft-iterations", "most Davidson iterations (50)")
    call r%cli%add_option("tddft-missed-root-iterations", "iterations after the probe in which candidate Ritz pairs "// &
@@ -1493,7 +1495,7 @@ program trc_main
    end if
    if (r%tddft) then
       call run_tddft_configure(r)
-      ! Before any SCF: an f basis, an unrestricted spin state and the gradient's own limits are known now.
+      ! Before any SCF: an f basis, a spin the reference does not have and the gradient's own limits are known now.
       call run_api(r, trc_check_tddft(r%h, merge(1_c_int, 0_c_int, r%grad .or. r%opt)))
    end if
 

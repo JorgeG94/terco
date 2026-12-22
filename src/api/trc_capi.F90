@@ -112,7 +112,7 @@ module trc_capi
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
                             trc_tddft_run_solve_fitted, trc_tddft_run_gradient, trc_tddft_run_refusal, &
                             trc_tddft_run_request_t, trc_tddft_run_solve_fitted_grid, &
-                            TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH
+                            TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_FLIP
    use trc_spin_coupling, only: trc_spin_coupling_options_t, trc_spin_coupling_result_t, trc_spin_coupling_run, &
                                 trc_spin_coupling_refusal
    use trc_xc_batch, only: trc_xc_grid_t
@@ -177,7 +177,7 @@ module trc_capi
    public :: trc_set_tddft, trc_set_tddft_convergence, trc_set_tddft_missed_root_iterations, &
              trc_set_tddft_density_screen, trc_run_tddft, trc_check_tddft
    public :: trc_tddft_nroots, trc_tddft_energies, trc_tddft_character, trc_tddft_energy, trc_tddft_target_root, &
-             trc_tddft_spins, &
+             trc_tddft_spins, trc_tddft_spin_squares, trc_tddft_character_spins, &
              trc_tddft_window_open
    !! Fortran only (no bind(c), not in terco.h): the geometry optimiser's
    !! own up-front gradient check.
@@ -246,14 +246,20 @@ module trc_capi
                                                       "term yet (the ground-state gradient has one)"
    !! What trc_run_gradient says for an excited-state gradient over an ECP: the
    !! root's density has no U_ECP contraction yet.
+   character(len=*), parameter :: TDDFT_OPEN_ECP_REFUSAL = "the excited states of an open shell are not implemented "// &
+                                                           "with effective core potentials"
+   !! What TDDFT says for an unrestricted reference over an ECP, which nothing has validated.
    integer(c_int), parameter, public :: TRC_SCF_NEVENTS = 10
    !! trc_scf_events: the length of its `events` array.
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 43
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.43: excitation energies of an unrestricted reference (trc_run_tddft refused it before) and the collinear
+   !!       spin-flip TDA (trc_set_tddft with `singlet` -2, which meant 1 before); new trc_tddft_spin_squares and
+   !!       trc_tddft_character_spins; trc_tddft_spins returns -1 and -2 for these roots.
    !! 1.42: triplet excitation energies: trc_set_tddft takes `singlet` 0 (triplets, refused before) and 2 (both
    !!       manifolds); new trc_tddft_spins. Fermi-contact spin-spin couplings: new trc_check_spin_coupling,
    !!       trc_run_spin_coupling, trc_spin_coupling_matrices and trc_spin_coupling_isotopes.
@@ -5935,8 +5941,11 @@ contains
       !! Hartree-Fock) and the full RPA (TDHF, Casida) when it is zero;
       !! `singlet` is 1 for singlets, 0 for triplets and 2 for both manifolds
       !! (`nroots` of each, merged by energy: 2 nroots roots, whose spins
-      !! trc_tddft_spins gives), and any other non-zero value means 1; there is
-      !! no gradient unless it is 1 (0 and 2 since ABI 1.42). `target_root` is the root, 1-based and at most
+      !! trc_tddft_spins gives), and any other non-zero value but -2 means 1; there is
+      !! no gradient unless it is 1 (0 and 2 since ABI 1.42). An unrestricted
+      !! reference has neither singlets nor triplets: 1 gives its roots, 0 and 2
+      !! are refused, and -2 is the collinear spin-flip TDA, alpha to beta, from
+      !! a high-spin reference (ABI 1.43; needs `tda`). `target_root` is the root, 1-based and at most
       !! `nroots`, whose gradient trc_run_gradient returns and whose total
       !! energy trc_tddft_energy reports; `grid_response` (non-zero, the
       !! default of a context that never calls this) differentiates the
@@ -5967,6 +5976,8 @@ contains
          cx%td_opts%spin = TDDFT_SPIN_TRIPLET
       case (2_c_int)
          cx%td_opts%spin = TDDFT_SPIN_BOTH
+      case (-2_c_int)
+         cx%td_opts%spin = TDDFT_SPIN_FLIP
       case default
          cx%td_opts%spin = TDDFT_SPIN_SINGLET
       end select
@@ -6106,8 +6117,10 @@ contains
       !! trc_run_gradient after it) will be refused for this context's CURRENT
       !! settings, answered from the settings alone, before any SCF runs:
       !! TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run
-      !! would give -- an unrestricted reference, a meta-GGA,
+      !! would give -- a meta-GGA,
       !! range-separated, VV10 or double-hybrid functional, an f basis,
+      !! an unrestricted reference with --df, a core potential,
+      !! singlets and triplets or `gradient`, spin flip without one,
       !! a continuum solvent, more than one rank, an RI-MP2 or RI-CCSD
       !! result held, and with `gradient` a triplet or a --df reference (the excited-state gradient over a
       !! fit is not implemented yet; the energies are, ABI 1.36). A geometry optimiser asks this
@@ -6131,17 +6144,20 @@ contains
          return
       end if
       status = TRC_ERR_UNSUPPORTED
-      reason = trc_tddft_run_refusal(cx%opts, cx%td_opts, cx%bb%b, gradient=gradient /= 0_c_int)
-      if (len_trim(reason) > 0) then
-         cx%message = trim(reason)
-         return
-      end if
       nelec = nint(sum(cx%at_z)) - cx%charge
       nalpha = (nelec + cx%multiplicity - 1)/2
       nbeta = nelec - nalpha
       call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
-      if (nspin /= 1) then
-         cx%message = "trc_tddft: only a closed-shell restricted reference is implemented (UHF/UKS is refused)"
+      reason = trc_tddft_run_refusal(cx%opts, cx%td_opts, cx%bb%b, gradient=gradient /= 0_c_int, nspin=nspin)
+      if (len_trim(reason) == 0 .and. nspin == 2) then
+         if (cx%ecp%has_ecp) then
+            reason = "trc_tddft: "//TDDFT_OPEN_ECP_REFUSAL
+         else if (cx%td_opts%spin == TDDFT_SPIN_FLIP .and. nalpha <= nbeta) then
+            reason = "trc_tddft: spin flip needs a high-spin reference, more alpha than beta electrons"
+         end if
+      end if
+      if (len_trim(reason) > 0) then
+         cx%message = trim(reason)
          return
       end if
       if (cx%fcomm /= -1) then
@@ -6161,13 +6177,13 @@ contains
 
    function trc_run_tddft(handle) result(status) bind(c, name="trc_run_tddft")
       !! Excitation energies, oscillator strengths and (RPA) de-excitation weights of the lowest
-      !! trc_set_tddft roots, at the converged closed-shell SCF. TDA or full RPA, for HF or an
+      !! trc_set_tddft roots, at the converged SCF, closed-shell or unrestricted. TDA or full RPA, for HF or an
       !! LDA/GGA/global-hybrid functional (see trc_tddft_run.F90). Builds its own pair list and ERI
       !! engine at the context's screening threshold, and reuses the SCF's grid for Kohn-Sham when
       !! kept. Results are read by trc_tddft_nroots, trc_tddft_energies, trc_tddft_character and
       !! trc_tddft_energy. --df references are solved over the fit the SCF converged with (ABI 1.36).
       !!
-      !! Afterwards trc_run_gradient gives the gradient of the target root (grid response included
+      !! Afterwards, for a closed shell, trc_run_gradient gives the gradient of the target root (grid response included
       !! unless turned off). A later trc_run_scf drops the result. trc_run_hessian refuses.
       !!
       !! Refused: TRC_ERR_STATE with no converged SCF or a dropped --df fit; TRC_ERR_UNSUPPORTED
@@ -6209,7 +6225,9 @@ contains
          cx%message = refusal
          return
       end if
-      reason = trc_tddft_run_refusal(cx%opts, cx%td_opts, cx%bb%b)
+      cx%td_opts%nbeta = merge(cx%nbeta, -1, cx%res%nspin == 2)
+      reason = trc_tddft_run_refusal(cx%opts, cx%td_opts, cx%bb%b, nspin=cx%res%nspin)
+      if (len_trim(reason) == 0 .and. cx%res%nspin == 2 .and. cx%ecp%has_ecp) reason = TDDFT_OPEN_ECP_REFUSAL
       if (len_trim(reason) > 0) then
          cx%message = "trc_run_tddft: "//trim(reason)
          return
@@ -6349,9 +6367,10 @@ contains
 
    function trc_tddft_spins(handle, n, spin) result(status) bind(c, name="trc_tddft_spins")
       !! The spin multiplicity of each root of the last trc_run_tddft, in the order of trc_tddft_energies: 1 for
-      !! a singlet, 3 for a triplet (one entry per triplet, not per component). `spin` holds trc_tddft_nroots
-      !! values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG (nothing is
-      !! written). (ABI 1.42.)
+      !! a singlet, 3 for a triplet (one entry per triplet, not per component), and codes for the roots without
+      !! one: -1 for those of an unrestricted reference, -2 for spin-flip ones (trc_tddft_spin_squares). `spin`
+      !! holds trc_tddft_nroots values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG
+      !! (nothing is written). (ABI 1.42.)
       type(c_ptr), value :: handle
       integer(c_int), value :: n
       integer(c_int), intent(out) :: spin(*)
@@ -6372,6 +6391,65 @@ contains
       spin(1:nr) = int(cx%td%spin, c_int)
       status = TRC_OK
    end function trc_tddft_spins
+
+   function trc_tddft_spin_squares(handle, n, spin_square) result(status) bind(c, name="trc_tddft_spin_squares")
+      !! <S^2> of each spin-flip root of the last trc_run_tddft, in the order of trc_tddft_energies. `spin_square`
+      !! holds trc_tddft_nroots values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG.
+      !! TRC_ERR_UNSUPPORTED for roots of any other kind, whose <S^2> is not computed. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: n
+      real(c_double), intent(out) :: spin_square(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: nr
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%tddft_ok) return
+      if (.not. allocated(cx%td%spin_square)) then
+         status = TRC_ERR_UNSUPPORTED
+         cx%message = "trc_tddft_spin_squares: <S^2> is computed for spin-flip roots only"
+         return
+      end if
+      nr = cx%td%nroots
+      if (n < nr) then
+         status = TRC_ERR_BADARG
+         cx%message = "trc_tddft_spin_squares: the array holds "//to_string(int(n))//" roots, "//to_string(nr)// &
+                      " were solved"
+         return
+      end if
+      spin_square(1:nr) = real(cx%td%spin_square, c_double)
+      status = TRC_OK
+   end function trc_tddft_spin_squares
+
+   function trc_tddft_character_spins(handle, n, hole_spin, particle_spin) result(status) &
+      bind(c, name="trc_tddft_character_spins")
+      !! The spins of the orbital pairs trc_tddft_character gives: 1 alpha, 2 beta, and 0 for a closed shell. Of an
+      !! unrestricted reference `hole` and `particle` count from the frontier orbitals of these spins. `n` as there.
+      !! (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: n
+      integer(c_int), intent(out) :: hole_spin(*), particle_spin(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: nr
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%tddft_ok) return
+      nr = cx%td%nroots
+      if (n < nr) then
+         status = TRC_ERR_BADARG
+         cx%message = "trc_tddft_character_spins: the arrays hold "//to_string(int(n))//" roots, "//to_string(nr)// &
+                      " were solved"
+         return
+      end if
+      hole_spin(1:nr) = int(cx%td%hole_spin, c_int)
+      particle_spin(1:nr) = int(cx%td%particle_spin, c_int)
+      status = TRC_OK
+   end function trc_tddft_character_spins
 
    function trc_tddft_character(handle, n, hole, particle, weight) result(status) bind(c, name="trc_tddft_character")
       !! The dominant orbital pair of each root of the last trc_run_tddft:

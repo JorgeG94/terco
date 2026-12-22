@@ -68,7 +68,10 @@ module trc_tddft
    !! of the fitted energy. The MO blocks stay on the device and are blocked over the
    !! auxiliary index (`trc_tddft_df.F90`). The XC kernel is not fitted.
    !!
-   !! Not supported: UHF/UKS, meta-GGA, VV10, range-separated and double
+   !! Open shells: trc_tddft_open extends the operator to an unrestricted reference and to collinear spin flip; the
+   !! solver here serves them too (`TDDFT_SPIN_UNRESTRICTED`, `TDDFT_SPIN_FLIP`).
+   !!
+   !! Not supported here: meta-GGA, VV10, range-separated and double
    !! hybrids (`trc_tddft_refuse_reason` names each refusal), and bases with f
    !! functions (the transition dipole integrals stop at d). Refusals happen before
    !! any work, because a TDDFT result without oscillator strengths is a surprise.
@@ -101,12 +104,19 @@ module trc_tddft
    public :: trc_tddft_solve_rks, trc_tddft_solve_rks_fitted, trc_tddft_refuse_reason, tddft_set_pass_cap
    public :: tddft_window, tddft_window_t, tddft_space_t
    !! Public for the unit test of the window rule (a synthetic Ritz set).
+   public :: tddft_solve_core, tddft_fail, tddft_zero_matrix, tddft_max_block, tddft_add_diag, tddft_add_diag_rpa
+   public :: tddft_split_density
+   !! What the open-shell operators of trc_tddft_open share.
 
    integer, parameter, public :: TDDFT_SPIN_SINGLET = 1
    !! `spin` of the options, the operator and the results: the manifold's multiplicity.
    integer, parameter, public :: TDDFT_SPIN_TRIPLET = 3
    integer, parameter, public :: TDDFT_SPIN_BOTH = 13
    !! Both manifolds of a closed shell: two solves, which `trc_tddft_run` makes and merges. No operator has it.
+   integer, parameter, public :: TDDFT_SPIN_UNRESTRICTED = -1
+   !! Spin-conserving roots of an unrestricted reference: no multiplicity, the reference is not a spin eigenfunction.
+   integer, parameter, public :: TDDFT_SPIN_FLIP = -2
+   !! Collinear spin flip, alpha to beta, from a high-spin unrestricted reference (TDA only).
 
    real(dp), parameter :: OSC_PREFACTOR = 2.0_dp/3.0_dp
    !! The 2/3 of the oscillator strength f = (2/3) w |mu|^2, atomic units.
@@ -116,6 +126,13 @@ module trc_tddft
    real(dp), parameter :: TIE_TOL = 1.0e-4_dp
    !! Orbital-energy differences closer than this (hartree) count as tied
    !! when the guesses are cut.
+   real(dp), parameter :: ZERO_MODE = 1.0e-3_dp
+   !! An unrestricted RPA root of |w^2| below this squared (hartree) is not an excitation but the rotation of an open
+   !! shell inside a degenerate level (the pi hole of OH), which costs nothing; it is dropped and logged. The TDA
+   !! keeps such a root at a small positive energy.
+   real(dp), parameter :: SIGNED_RESOLVED = 0.1_dp
+   !! `tddft_window`'s bound on the residual of a Ritz pair worth judging, hartree, when the roots have no sign (spin
+   !! flip): half the root's energy, the bound otherwise, has no meaning there.
    real(dp), parameter :: PRECOND_FLOOR = 1.0e-4_dp
    !! The preconditioner's denominator (d - w) is kept at least this far from
    !! zero, sign preserved.
@@ -248,6 +265,10 @@ module trc_tddft
       !! (sqrt(2) sum_ia (X + Y)_ia <i|r|a>); zero for a triplet.
       real(dp), allocatable :: osc(:)
       !! (nroots) oscillator strengths (2/3) w |mu|^2.
+      integer :: nzero_modes = 0
+      !! Zero modes of a degenerate open shell the unrestricted RPA dropped (`ZERO_MODE`).
+      real(dp), allocatable :: spin_square(:)
+      !! (nroots) <S^2> of each spin-flip root; not allocated for any other manifold.
       character(len=24), allocatable :: step_names(:)
       !! The density-fitted route's step table rows (`df_excitation_t%tbl`: MO blocks, J, K1, K2, f_xc, host work),
       !! read back when the solve ends; not allocated for a four-centre solve.
@@ -307,6 +328,10 @@ module trc_tddft
       !! `tddft_window`).
       integer :: ncollapse = 0
       !! Collapses onto the Ritz vectors so far.
+      logical :: signed = .false.
+      !! The roots may be negative (spin flip): see SIGNED_RESOLVED.
+      integer :: nzero = 0
+      !! Zero modes (ZERO_MODE) the last RPA subspace held; its pairs are the last nzero columns.
       real(dp), allocatable :: vs(:, :), avs(:, :), tp(:, :), dgn(:)
       real(dp), allocatable :: ams(:, :)
       !! (nov, mmax) (A-B) times vs, the RPA's second product; avs then holds (A+B) vs.
@@ -360,6 +385,9 @@ module trc_tddft
       integer :: nvec_max = 16
       !! Most trial vectors one application will be given (`tddft_max_block`, set by the solver before `setup`): it
       !! sizes what the fitted route leaves free on the device for them.
+      logical :: signed = .false.
+      !! The roots are differences from a reference that need not be the lowest state (spin flip): a negative one is a
+      !! result, not an instability.
       logical :: rpa = .false.
       !! The operator is applied through `apply_rpa` (set by the solver before `setup`).
       logical :: fitted = .false.
@@ -397,21 +425,29 @@ contains
       type(trc_xc_functional_t), intent(in), optional :: func
       integer, intent(in), optional :: nspin, lmax
       character(len=256) :: msg
+      logical :: open_shell
       msg = ""
       if (present(lmax)) then
-         if (lmax > MULT_LMAX) then
+         if (lmax > MULT_LMAX .and. opts%spin /= TDDFT_SPIN_FLIP) then
             msg = "trc_tddft: the basis has l = "//to_string(lmax)//" shells and the transition dipole needs "// &
                   "multipole integrals, which stop at l = "//to_string(MULT_LMAX)//" at every TERCO_LMAX (MULT_LMAX)"
             return
          end if
       end if
+      open_shell = opts%spin == TDDFT_SPIN_UNRESTRICTED .or. opts%spin == TDDFT_SPIN_FLIP
       if (present(nspin)) then
-         if (nspin /= 1) then
-            msg = "trc_tddft: only a closed-shell restricted reference is implemented (UHF/UKS is refused)"
+         if (nspin /= 1 .and. .not. open_shell) then
+            msg = "trc_tddft: singlet and triplet roots need a closed-shell restricted reference (UHF/UKS is refused)"
+            return
+         end if
+         if (nspin /= 2 .and. open_shell) then
+            msg = "trc_tddft: unrestricted and spin-flip roots need an unrestricted reference"
             return
          end if
       end if
-      if (opts%spin /= TDDFT_SPIN_SINGLET .and. opts%spin /= TDDFT_SPIN_TRIPLET) then
+      if (opts%spin == TDDFT_SPIN_FLIP .and. .not. opts%tda) then
+         msg = "trc_tddft: spin flip is implemented in the Tamm-Dancoff approximation only"
+      else if (opts%spin /= TDDFT_SPIN_SINGLET .and. opts%spin /= TDDFT_SPIN_TRIPLET .and. .not. open_shell) then
          msg = "trc_tddft: the solver takes one manifold, singlet or triplet (spin code "//to_string(opts%spin)// &
                " is refused; trc_tddft_run solves both)"
       else if (opts%nroots < 1) then
@@ -1091,7 +1127,7 @@ contains
    subroutine tddft_op_dipoles(this, b, pl, la, nvec, x, tdip)
       !! tdip(:, k) = sqrt(2) sum_ia x(i, a, k) <i|r|a>, the singlet transition
       !! dipole of an excitation with unit-norm amplitudes, origin at zero
-      !! (immaterial: <i|a> = 0). x host (nocc, nvir, nvec). Zero, by spin, for a triplet operator.
+      !! (immaterial: <i|a> = 0). x host (nocc, nvir, nvec). Zero, by spin, for a triplet or spin-flip operator.
       class(trc_tddft_op_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: pl
@@ -1103,7 +1139,7 @@ contains
       integer :: n, c, k
 
       if (.not. this%ready) error stop "trc_tddft: operator used before setup"
-      if (this%spin == TDDFT_SPIN_TRIPLET) then
+      if (this%spin == TDDFT_SPIN_TRIPLET .or. this%spin == TDDFT_SPIN_FLIP) then
          tdip = 0.0_dp
          return
       end if
@@ -1309,12 +1345,15 @@ contains
       logical, intent(in) :: track
       type(tddft_window_t), intent(inout) :: win
       integer :: k, n
+      real(dp) :: resolved
       win%nact = sp%nt
       win%act = .false.
       win%act(1:sp%nt) = .true.
       win%nopen = 0
       do k = sp%nt + 1, nkc
-         if (.not. (theta(k) - rnorm(k) < theta(nr) .and. rnorm(k) < 0.5_dp*theta(k) .and. rnorm(k) >= buffer_tol)) cycle
+         resolved = 0.5_dp*theta(k)
+         if (sp%signed) resolved = SIGNED_RESOLVED
+         if (.not. (theta(k) - rnorm(k) < theta(nr) .and. rnorm(k) < resolved .and. rnorm(k) >= buffer_tol)) cycle
          win%nopen = win%nopen + 1
          if (track .and. win%nact < sp%nkcap) then
             win%act(k) = .true.
@@ -1414,7 +1453,7 @@ contains
       !! or the product is not positive definite or LAPACK fails. Only the
       !! subspace is tested: instability along a direction V has not reached is
       !! not detected.
-      type(tddft_space_t), intent(in) :: sp
+      type(tddft_space_t), intent(inout) :: sp
       integer, intent(in) :: spin
       !! The manifold, for the message: A+B holds the Coulomb term and the kernel, so its instability is the
       !! manifold's own; A-B is exchange alone, the same for both spins.
@@ -1426,6 +1465,7 @@ contains
       integer(default_int) :: linfo
       m = sp%m
       err = ""
+      sp%nzero = 0
       allocate (sam(m), work(m, m))
       call pic_gemm(sp%vs(:, 1:m), sp%avs(:, 1:m), ap(1:m, 1:m), "T", "N", 1.0_dp, 0.0_dp)
       call pic_gemm(sp%vs(:, 1:m), sp%ams(:, 1:m), am(1:m, 1:m), "T", "N", 1.0_dp, 0.0_dp)
@@ -1462,8 +1502,24 @@ contains
       call pic_syev(zc(1:m, 1:m), w2(1:m), "V", "U", linfo)
       if (linfo /= 0 .or. .not. all(ieee_is_finite(w2(1:m)))) then
          err = "trc_tddft: the subspace eigenproblem broke down (NaN or LAPACK failure)"
-      else if (.not. (w2(1) > 0.0_dp) .and. spin == TDDFT_SPIN_TRIPLET) then
+         return
+      end if
+      if (spin == TDDFT_SPIN_UNRESTRICTED .and. w2(1) > -ZERO_MODE**2) then
+         ! The zero modes go behind the excitations, where the lowest-root selection never reaches them.
+         sp%nzero = count(w2(1:m) < ZERO_MODE**2)
+         if (sp%nzero > 0) then
+            sam = w2(1:m)
+            w2(1:m) = cshift(sam, sp%nzero)
+            work = zc(1:m, 1:m)
+            zc(1:m, 1:m) = cshift(work, sp%nzero, dim=2)
+         end if
+         return
+      end if
+      if (.not. (w2(1) > 0.0_dp) .and. spin == TDDFT_SPIN_TRIPLET) then
          err = tddft_triplet_unstable("a triplet RPA root has w^2 = "//to_string(w2(1), "es10.2")//" Eh^2")
+      else if (spin == TDDFT_SPIN_UNRESTRICTED) then
+         err = "trc_tddft: the unrestricted reference is unstable: an RPA root has w^2 = "//to_string(w2(1), "es10.2")// &
+               " Eh^2 (A+B is not positive definite), so a lower unrestricted solution exists; converge that one"
       else if (.not. (w2(1) > 0.0_dp)) then
          err = "trc_tddft: a non-positive RPA root w^2 ("//to_string(w2(1), "es10.2")//" Eh^2): A+B is not " &
                //"positive definite in the Davidson subspace, the reference may be unstable"
@@ -1482,7 +1538,7 @@ contains
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
-      type(trc_tddft_op_t), intent(inout) :: op
+      class(trc_tddft_op_t), intent(inout) :: op
       type(trc_xc_grid_t), intent(in), optional :: xg
       type(trc_tddft_options_t), intent(in) :: opts
       type(tddft_space_t), intent(inout) :: sp
@@ -1553,7 +1609,13 @@ contains
          ! Ritz vectors p = V u, m = V v (p.m = 1), the products on them and the
          ! residuals r1 = (A+B)p - w m, r2 = (A-B)m - w p of the lowest nt.
          ! The lowest nt, or all of them once the probe has run (`tddft_window`).
-         nkc = merge(m, nt, probed)
+         nkc = m - sp%nzero
+         if (nkc < nt) then
+            call tddft_fail(res, ERROR_GENERIC, "trc_tddft: "//to_string(sp%nzero)//" zero mode(s) of a degenerate "// &
+                            "open shell leave fewer excitations than were asked for (nroots = "//to_string(nr)//")")
+            exit
+         end if
+         if (.not. probed) nkc = nt
          om(1:nkc) = sqrt(w2(1:nkc))
          call pic_gemm(am(1:m, 1:m), zc(1:m, 1:nkc), uc(1:m, 1:nkc), "N", "N", 1.0_dp, 0.0_dp)
          do k = 1, nkc
@@ -1656,6 +1718,11 @@ contains
       if (op%fitted .and. have_th) call op%dfx%tbl%add_time(ST_DF_HOST, th%get_elapsed_time())
       if (done) then
          call tddft_report_window(res, win%nopen)
+         res%nzero_modes = sp%nzero
+         if (sp%nzero > 0) then
+            call global_logger%info("trc_tddft: "//to_string(sp%nzero)//" zero mode(s) dropped (|w^2| below 1e-6 Eh^2): "// &
+                                    "the open shell rotates inside a degenerate level, which is not an excitation")
+         end if
          res%space = sp%m
          res%ncollapse = sp%ncollapse
          allocate (res%omega(nr), res%xamp(nocc, nvir, nr), res%yamp(nocc, nvir, nr), res%resid(nr))
@@ -1784,7 +1851,7 @@ contains
       type(trc_pairlist_t), intent(in) :: pl
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
-      type(trc_tddft_op_t), intent(inout) :: op
+      class(trc_tddft_op_t), intent(inout) :: op
       type(trc_tddft_options_t), intent(in) :: opts
       type(trc_tddft_result_t), intent(inout) :: res
       type(trc_xc_grid_t), intent(in), optional :: xg
@@ -1818,6 +1885,7 @@ contains
       call tddft_subspace_sizes(opts, nov, nt, sp%mmax, sp%nguess, sp%nkcap)
       buffer_threshold = max(BUFFER_TOL, 100.0_dp*opts%conv_tol)
       sp%nt = nt
+      sp%signed = op%signed
 
       allocate (sp%vs(nov, sp%mmax), sp%avs(nov, sp%mmax), hsub(sp%mmax, sp%mmax), csub(sp%mmax, sp%mmax), wsub(sp%mmax))
       ! Room for every Ritz vector of the subspace once the probe has run (see
@@ -2025,7 +2093,10 @@ contains
          if (wsub(1) <= 0.0_dp .and. op%spin == TDDFT_SPIN_TRIPLET) then
             call tddft_fail(res, ERROR_GENERIC, tddft_triplet_unstable("its lowest triplet root is "// &
                                                                        to_string(wsub(1), "es10.2")//" Eh"))
-         else if (wsub(1) <= 0.0_dp) then
+         else if (wsub(1) <= 0.0_dp .and. op%spin == TDDFT_SPIN_UNRESTRICTED) then
+            call tddft_fail(res, ERROR_GENERIC, "trc_tddft: the unrestricted reference is unstable: its lowest root is "// &
+                            to_string(wsub(1), "es10.2")//" Eh, so a lower unrestricted solution exists; converge that one")
+         else if (wsub(1) <= 0.0_dp .and. .not. op%signed) then
             call tddft_fail(res, ERROR_GENERIC, "trc_tddft: a non-positive excitation energy ("// &
                             to_string(wsub(1), "es10.2")//" Eh): the reference may be unstable (or a triplet-like " &
                             //"instability)")

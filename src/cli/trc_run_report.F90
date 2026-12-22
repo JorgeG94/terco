@@ -50,9 +50,9 @@ contains
       end if
       call global_logger%info("   method           : "//method(r))
       if (r%tddft) then
-         call global_logger%info("   excited states   : singlet "//merge("TDA", "RPA", r%tddft_tda)//", "// &
+         call global_logger%info("   excited states   : "//r%tddft_spin//" "//merge("TDA", "RPA", r%tddft_tda)//", "// &
                                  to_string(r%tddft_nroots)//" roots, root "//to_string(r%tddft_root)// &
-                                 " for the gradient"//merge("; grid response off", "                   ", &
+                                 " for the total energy"//merge("; grid response off", "                   ", &
                                  len(r%func) > 0 .and. .not. r%tddft_grid_response))
       end if
       if (r%sym_lenient .and. len(r%sym_fallback) > 0) then
