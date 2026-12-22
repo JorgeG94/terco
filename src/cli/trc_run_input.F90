@@ -22,7 +22,7 @@ module trc_run_input
    implicit none
    private
 
-   public :: run_input_is_toml, run_input_args, run_input_echo
+   public :: run_input_is_toml, run_input_args, run_input_echo, run_input_first_outside
 
    integer, parameter :: KIND_STRING = 1
       !! A string, passed through.
@@ -53,6 +53,8 @@ module trc_run_input
       !! something the code decides (`symmetry_skeleton` and its size rule).
       !! The `--json` echo leaves it out when neither flag was given, so
       !! writing the echo back as a TOML file keeps that third state.
+   integer, parameter :: KIND_PATH_LIST = 12
+      !! An array of file paths, each relative to the directory of the TOML file, joined with commas (`--efp`).
 
    type :: run_input_key_t
       !! One key of the format.
@@ -65,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 127
+   integer, parameter :: NKEYS = 130
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -137,6 +139,9 @@ module trc_run_input
       run_input_key_t("makefp", "screen_sweeps", "make-efp-screen-sweeps", KIND_INT), &
       run_input_key_t("makefp", "memory", "make-efp-memory", KIND_FLOAT), &
       run_input_key_t("makefp", "file", "make-efp-file", KIND_PATH), &
+      run_input_key_t("efp", "potentials", "efp", KIND_PATH_LIST), &
+      run_input_key_t("efp", "damping", "efp-damping", KIND_FLOAT), &
+      run_input_key_t("efp", "memory", "efp-memory", KIND_FLOAT), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &
       run_input_key_t("driver", "hessian", "hessian", KIND_BOOL), &
@@ -204,10 +209,10 @@ module trc_run_input
       character(len=:), allocatable :: message
    end type input_state_t
 
-   integer, parameter :: NSECTIONS = 18
+   integer, parameter :: NSECTIONS = 19
    character(len=16), parameter :: SECTIONS(NSECTIONS) = [character(len=16) :: &
       "molecule", "basis", "scf", "scf.convergence", "dft", "solvation", "correlation", "riccsd", &
-      "tddft", "makefp", "driver", &
+      "tddft", "makefp", "efp", "driver", &
       "analysis", "hessian", "thermo", "opt", "opt.neb", "opt.global", "output"]
 
    character(len=*), parameter :: REAL_FORMAT = "es24.16e3"
@@ -395,7 +400,7 @@ contains
          else
             call push(state, "--no-"//trim(spec%flag))
          end if
-      case (KIND_INT_LIST, KIND_STRING_LIST)
+      case (KIND_INT_LIST, KIND_STRING_LIST, KIND_PATH_LIST)
          call get_value(table, key%key, array, requested=.false., stat=stat)
          if (.not. associated(array)) then
             state%message = context%report("'"//key%key//"' must be an array", key%origin)
@@ -416,8 +421,9 @@ contains
                   state%message = context%report("'"//key%key//"' must be an array of strings", key%origin)
                   return
                end if
+               if (spec%kind == KIND_PATH_LIST) sval = resolve(dir, sval)
             end if
-            if (j > 1) joined = joined//merge(",", ";", spec%kind == KIND_INT_LIST)
+            if (j > 1) joined = joined//merge(";", ",", spec%kind == KIND_STRING_LIST)
             joined = joined//sval
          end do
          if (len(joined) > 0) call push(state, flag//"="//joined)
@@ -495,12 +501,39 @@ contains
          case (KIND_INT_LIST)
             call add_int_list(json, section, trim(spec%key), sval)
          case (KIND_STRING_LIST)
-            call add_string_list(json, section, trim(spec%key), sval)
+            call add_string_list(json, section, trim(spec%key), sval, ";")
+         case (KIND_PATH_LIST)
+            call add_string_list(json, section, trim(spec%key), sval, ",")
          case default
             call json%add(section, trim(spec%key), sval)
          end select
       end do
    end subroutine run_input_echo
+
+   function run_input_first_outside(cli, sections) result(flag)
+      !! The first option given, with its dashes, whose table is not among `sections`, or an empty string: for a run that
+      !! takes only a few options. The geometry does not count.
+      type(cli_t), intent(in) :: cli
+      character(len=*), intent(in) :: sections(:)
+      character(len=:), allocatable :: flag
+      type(run_input_key_t) :: spec
+      integer :: i
+      flag = ""
+      do i = 1, NKEYS
+         spec = RUN_INPUT_KEYS(i)
+         if (len_trim(spec%flag) == 0 .or. any(sections == spec%section)) cycle
+         if (cli%is_set(trim(spec%flag))) then
+            flag = "--"//trim(spec%flag)
+         else if (cli%is_set("no-"//trim(spec%flag))) then
+            flag = "--no-"//trim(spec%flag)
+         else if (spec%kind == KIND_METHOD .and. cli%is_set("riccsd")) then
+            flag = "--riccsd"
+         else if (spec%kind == KIND_METHOD .and. cli%is_set("riccsd-t")) then
+            flag = "--riccsd-t"
+         end if
+         if (len(flag) > 0) return
+      end do
+   end function run_input_first_outside
 
    function method_name(cli, rimp2_flag) result(name)
       !! The `[correlation] method` the parsed command line stands for.
@@ -579,18 +612,19 @@ contains
       call json%add(section, key, atoms)
    end subroutine add_int_list
 
-   subroutine add_string_list(json, section, key, text)
-      !! The `--opt-constrain` string "a;b" as ["a", "b"].
+   subroutine add_string_list(json, section, key, text, separator)
+      !! The string "a;b" of `--opt-constrain`, or "a,b" of `--efp`, as ["a", "b"].
       type(json_core), intent(inout) :: json
       type(json_value), pointer, intent(inout) :: section
       character(len=*), intent(in) :: key, text
+      character(len=1), intent(in) :: separator
       type(json_value), pointer :: array
       integer :: start, semi
 
       call json%create_array(array, key)
       start = 1
       do while (start <= len(text))
-         semi = index(text(start:), ";")
+         semi = index(text(start:), separator)
          if (semi == 0) then
             call json%add(array, "", trim(adjustl(text(start:))))
             exit

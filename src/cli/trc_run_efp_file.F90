@@ -9,13 +9,11 @@ submodule (trc_run) trc_run_efp_file
    !!  - the slots of the tensors, whose off-diagonal order is the transpose of what GAMESS's labels suggest.
    !! Primitives whose coefficient is zero are not listed.
    use pic_strings, only: to_string
-   use trc_ao_norm, only: TRC_AO_NORM_UNIT, ao_norm_vector
    use trc_app, only: app_element_symbol
    use trc_capi, only: trc_context_basis, trc_basis_shell_count, trc_basis_shell_max_primitives, trc_basis_shell_info, &
                        trc_basis_shell_primitives
-   use trc_cart, only: cart_ncart_of
-   use trc_cart_perm, only: cart_perm_powers
    use trc_constants, only: PI
+   use trc_efp_potential, only: efp_potential_ao_order
    use trc_localize, only: localize_core_orbitals
    implicit none
 
@@ -357,7 +355,7 @@ contains
       real(dp), allocatable :: norm(:), packed(:)
       integer :: i, j, at
 
-      call gamess_components(fp%nao, shells, order, norm)
+      call efp_potential_ao_order(shells%n, int(shells%l), fp%nao, order, norm)
       write (u, "(a,2i7)") " PROJECTION WAVEFUNCTION", fp%nlmo, fp%nao
       call write_vectors(u, fp%nao, fp%nlmo, fp%orbitals, order, norm)
 
@@ -385,42 +383,6 @@ contains
       call write_values(u, real(fp%canonical_energy(:fp%nocc), dp), "(f16.10)")
       write (u, "(a)") " STOP"
    end subroutine write_orbitals
-
-   subroutine gamess_components(nao, shells, order, norm)
-      !! `order(i)` is the function of this build that a GAMESS file lists as its i-th, and `norm` (in this build's order)
-      !! the factor that takes its coefficient to a component normalised by itself
-      integer, intent(in) :: nao
-      type(shells_t), intent(in) :: shells
-      integer, allocatable, intent(out) :: order(:)
-      real(dp), allocatable, intent(out) :: norm(:)
-      integer, parameter :: N_COMPONENTS = 20   ! of s, p, d and f together
-      integer, parameter :: POWERS(3, N_COMPONENTS) = reshape([ &
-                                                    0, 0, 0, &
-                                                    1, 0, 0, 0, 1, 0, 0, 0, 1, &
-                                                    2, 0, 0, 0, 2, 0, 0, 0, 2, 1, 1, 0, 1, 0, 1, 0, 1, 1, &
-                                                    3, 0, 0, 0, 3, 0, 0, 0, 3, 2, 1, 0, 2, 0, 1, 1, 2, 0, 0, 2, 1, &
-                                                    1, 0, 2, 0, 1, 2, 1, 1, 1], [3, N_COMPONENTS])
-      integer, parameter :: FIRST(0:3) = [0, 1, 4, 10]
-      integer, allocatable :: l(:), offset(:)
-      real(dp), allocatable :: scale(:)
-      integer :: s, i, ic, base, px, py, pz
-
-      l = int(shells%l)
-      allocate (order(nao), offset(shells%n), scale(nao))
-      base = 0
-      do s = 1, shells%n
-         offset(s) = base + 1
-         do i = 1, cart_ncart_of(l(s))
-            do ic = 0, cart_ncart_of(l(s)) - 1
-               call cart_perm_powers(l(s), ic, px, py, pz)
-               if (all(POWERS(:, FIRST(l(s)) + i) == [px, py, pz])) order(base + i) = base + ic + 1
-            end do
-         end do
-         base = base + cart_ncart_of(l(s))
-      end do
-      call ao_norm_vector(shells%n, l, offset, nao, TRC_AO_NORM_UNIT, scale)
-      norm = 1.0_dp/scale
-   end subroutine gamess_components
 
    subroutine write_vectors(u, nao, n, vectors, order, norm)
       !! Five coefficients a line behind the orbital's index, which has two columns and wraps at a hundred as a $VEC group's

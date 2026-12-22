@@ -1,0 +1,17 @@
+# terco pyscf reference v1
+# case: efp_energy water_ammonia
+# generator: test/pyscf_refs/generate.py CASES["efp_energy_mixed"] -> gen_efp_energy
+# pyscf: 2.15.1
+# hash-scheme: case-ast-v1
+# hash: bb403690f58546f50657d9a8a61f92cd339b7ddf0b5021e2ac48aa710e5c2fb4
+# files: test/efp/water_ammonia.xyz test/efp/ammonia.efp test/efp/water.efp
+# numbers: metalquicha's EFP2 terms, not pyscf's; the damped polarization is gen_efp_energy's own
+ELECTROSTATICS 6.74449953599999975e-03
+POLARIZATION -9.31058220000000004e-04
+REPULSION -8.44034053000000022e-04
+DISPERSION -2.15607517000000011e-03
+TRANSFER -2.70382770000000014e-04
+TOTAL 2.54294932300000009e-03
+DAMPING 1.00000000000000006e-01
+POLARIZATION_DAMPED -4.00316978995440495e-04
+END

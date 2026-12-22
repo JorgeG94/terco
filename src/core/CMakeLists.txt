@@ -16,6 +16,7 @@ target_sources(
           trc_device_memory.F90 # does an allocation fit on the device now: the free-memory query and the refusal text
           trc_constants.F90  # the single source of truth for math/CODATA constants and atomic masses
           trc_cart_perm.F90  # AO-index permutation, lexicographic <-> this build's order
+          trc_casimir.F90    # imaginary frequencies and weights of a Casimir-Polder integral
           trc_ao_norm.F90    # AO-index normalisation, this build's <-> GAMESS's per-component convention
           trc_sph.F90        # the spherical (pure) AO space: block-sparse Cartesian <-> spherical transforms
           trc_acc_shim.F90   # see the file: this one is not optional

@@ -18,7 +18,8 @@ module check_imagfreq_dense_suite
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_constants, only: PI
    use trc_error, only: error_t
-   use trc_imagfreq, only: trc_imagfreq_nodes, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
+   use trc_casimir, only: casimir_nodes
+   use trc_imagfreq, only: trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
    use trc_imagfreq_dense, only: imagfreq_dense_t
    use trc_linalg, only: trc_linalg_t
    implicit none
@@ -48,7 +49,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       real(dp) :: v(12), w(12), t(12), wt(12), exact
       integer :: k
-      call trc_imagfreq_nodes(12, v, w)
+      call casimir_nodes(12, v, w)
       call check(error, all(v(2:12) > v(1:11)) .and. v(1) > 0.0_dp, "nodes ascend from above zero")
       if (allocated(error)) return
       t = (v - 0.3_dp)/(v + 0.3_dp)
