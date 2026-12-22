@@ -1360,6 +1360,12 @@ target_link_libraries(check_hirshfeld PRIVATE test-drive::test-drive)
 terco_add_check(check_chelpg check_chelpg.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_chelpg PRIVATE test-drive::test-drive terco_c_interfaces)
 
+# Electrostatic damping exponents (trc_esp_damping) after terco's own SCF:
+# metalquicha's own fit for methanol, GAMESS's for water, and the pair screen
+# of the potential -- see the file's own header.
+terco_add_check(check_esp_damping_scf check_esp_damping_scf.F90 NEEDS_BASIS)
+target_link_libraries(check_esp_damping_scf PRIVATE test-drive::test-drive)
+
 # Hirshfeld-condensed Fukui indices (trc_capi's trc_fukui_hirshfeld) against
 # metalquicha's own fukui_indices at its own test_fukui case, and the
 # CHELPG-condensed variant (trc_fukui_scheme) against pyscf

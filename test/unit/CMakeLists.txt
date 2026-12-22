@@ -757,3 +757,8 @@ target_link_libraries(check_rccsd_triples_response PRIVATE test-drive::test-driv
 # (T) terms, and its memory plan, refusals and int32 guard. The host build runs the same kernels on the host.
 terco_add_check(check_rccsd_triples_reverse check_rccsd_triples_reverse.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive)
+# The electrostatic damping fit of a fragment potential (src/scf/analysis/trc_esp_damping.F90) at fixed orbitals and
+# multipoles against libcint and numpy (pyscf_refs/esp_damping.ref): grid, potential, both fits; the routes against each
+# other, and the refusals. No SCF.
+terco_add_check(check_esp_damping check_esp_damping.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_esp_damping PRIVATE test-drive::test-drive)

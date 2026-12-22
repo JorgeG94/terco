@@ -153,6 +153,12 @@ target_link_libraries(bench_sph PRIVATE ${main_lib} terco_test_basis)
 add_executable(bench_grad_1e bench_grad_1e.F90)
 target_compile_definitions(bench_grad_1e PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(bench_grad_1e PRIVATE ${main_lib} terco_test_basis)
+# The electrostatic damping fit's own time, step by step and route by route --
+# see bench_esp_damping.F90's own header. Not a pass/fail, like its siblings.
+add_executable(bench_esp_damping bench_esp_damping.F90)
+target_compile_definitions(bench_esp_damping PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(bench_esp_damping PRIVATE ${main_lib} terco_test_basis)
+target_include_directories(bench_esp_damping PRIVATE ${CMAKE_BINARY_DIR}/modules)
 # Warm-start iteration counts, density vs orbital-projection -- see
 # bench_warmstart.F90's own header. Not a pass/fail, like its siblings.
 add_executable(bench_warmstart bench_warmstart.F90)
