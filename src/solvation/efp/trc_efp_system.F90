@@ -15,7 +15,9 @@ module trc_efp_system
    !!
    !! **Memory.** For each fragment 8 (28 points + 472 orbitals + nao (localised + canonical orbitals)) bytes, 74 kB for a
    !! water with 83 functions, of which 58 kB are the orbital coefficients.
-   use pic_types, only: dp, int64
+   use pic_types, only: dp, default_int, int64
+   use pic_lapack_interfaces, only: pic_syev
+   use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
    use pic_strings, only: to_string
    use pic_format, only: to_string_fixed
    use trc_cart, only: cart_ncart_of
@@ -57,6 +59,9 @@ module trc_efp_system
    real(dp), parameter :: PLACEMENT_TOLERANCE = 1.0e-3_dp
       !! Bohr, root mean square. A fragment is rigid: a larger misfit is another geometry, or atoms in another order.
 
+   real(dp), parameter :: FIT_TOLERANCE = 0.5_dp
+      !! The same for a best fit. Thermal distortions of a small molecule are a few tenths; another conformer is more.
+
    type :: trc_efp_system_t
       integer :: n_fragments = 0, n_types = 0
       integer :: n_points = 0
@@ -71,6 +76,7 @@ module trc_efp_system
          !! True where every fragment has the data
       real(dp) :: worst_misfit = 0.0_dp
          !! Largest rms distance of a fragment's atoms from its potential's, Bohr
+      real(dp) :: mean_misfit = 0.0_dp
       logical :: mapped = .false.
       integer, allocatable :: fragment(:, :)
          !! (N_FR, n_fragments)
@@ -122,13 +128,15 @@ contains
       this%n_fragments = 0
    end subroutine efp_system_release
 
-   subroutine efp_system_superpose(own, placed, rotation, shift, misfit, error)
-      !! The rigid motion placed = rotation own + shift, from the frame of three atoms, and the rms distance it leaves
+   subroutine efp_system_superpose(own, placed, best_fit, rotation, shift, misfit, error)
+      !! The rigid motion placed = rotation own + shift and the rms distance it leaves
       !!
-      !! Not a least-squares fit: the fragment is rigid, so the frames fix the motion and the misfit tests the rigidity. The
-      !! three are the first atom, the one farthest from it, and the one farthest from the line through those two.
+      !! With `best_fit` the motion of least rms distance, every atom counting the same. Without, the motion that takes the
+      !! frame of three atoms over: a rigid fragment fixes it, and the misfit tests the rigidity. The three are the
+      !! first atom, the one farthest from it, and the one farthest from the line through those two.
       real(dp), intent(in) :: own(:, :), placed(:, :)
          !! (3, atoms), Bohr
+      logical, intent(in) :: best_fit
       real(dp), intent(out) :: misfit
       real(dp), intent(out) :: rotation(3, 3), shift(3)
       type(error_t), intent(inout) :: error
@@ -169,15 +177,64 @@ contains
                         "its orbitals and polarizabilities depend on one")
          return
       end if
-      frame_own = frame(own(:, 1), own(:, second), own(:, third))
-      frame_placed = frame(placed(:, 1), placed(:, second), placed(:, third))
-      rotation = matmul(frame_placed, transpose(frame_own))
+      if (best_fit) then
+         rotation = least_squares_rotation(own, placed)
+      else
+         frame_own = frame(own(:, 1), own(:, second), own(:, third))
+         frame_placed = frame(placed(:, 1), placed(:, second), placed(:, third))
+         rotation = matmul(frame_placed, transpose(frame_own))
+      end if
       shift = sum(placed, dim=2)/real(n, dp) - matmul(rotation, sum(own, dim=2)/real(n, dp))
       do k = 1, n
          misfit = misfit + sum((matmul(rotation, own(:, k)) + shift - placed(:, k))**2)
       end do
       misfit = sqrt(misfit/real(n, dp))
    end subroutine efp_system_superpose
+
+   function least_squares_rotation(own, placed) result(rotation)
+      !! Horn, J. Opt. Soc. Am. A 4, 629 (1987): the quaternion is the eigenvector of the largest eigenvalue of a 4 x 4
+      !! matrix made of the correlation of the two centred sets. Always a proper rotation, for a planar fragment too, and
+      !! never a mirror image. A failed diagonalisation gives NaN, which the misfit test refuses.
+      real(dp), intent(in) :: own(:, :), placed(:, :)
+      real(dp) :: rotation(3, 3)
+      integer, parameter :: N_QUATERNION = 4
+      real(dp) :: q0, q1, q2, q3
+      real(dp) :: s(3, 3), a(3), b(3), m(N_QUATERNION, N_QUATERNION), level(N_QUATERNION)
+      integer(default_int) :: info
+      integer :: k, j
+
+      a = sum(own, dim=2)/real(size(own, 2), dp)
+      b = sum(placed, dim=2)/real(size(own, 2), dp)
+      s = 0.0_dp
+      do k = 1, size(own, 2)
+         do j = 1, 3
+            s(:, j) = s(:, j) + (own(:, k) - a)*(placed(j, k) - b(j))
+         end do
+      end do
+      m(:, 1) = [s(1, 1) + s(2, 2) + s(3, 3), s(2, 3) - s(3, 2), s(3, 1) - s(1, 3), s(1, 2) - s(2, 1)]
+      m(:, 2) = [m(2, 1), s(1, 1) - s(2, 2) - s(3, 3), s(1, 2) + s(2, 1), s(3, 1) + s(1, 3)]
+      m(:, 3) = [m(3, 1), m(3, 2), s(2, 2) - s(1, 1) - s(3, 3), s(2, 3) + s(3, 2)]
+      m(:, 4) = [m(4, 1), m(4, 2), m(4, 3), s(3, 3) - s(1, 1) - s(2, 2)]
+      call pic_syev(m, level, jobz="V", uplo="U", info=info)
+      if (info /= 0) m = ieee_value(1.0_dp, ieee_quiet_nan)
+      q0 = m(1, N_QUATERNION)
+      q1 = m(2, N_QUATERNION)
+      q2 = m(3, N_QUATERNION)
+      q3 = m(4, N_QUATERNION)
+      rotation(:, 1) = [q0*q0 + q1*q1 - q2*q2 - q3*q3, 2.0_dp*(q1*q2 + q0*q3), 2.0_dp*(q1*q3 - q0*q2)]
+      rotation(:, 2) = [2.0_dp*(q1*q2 - q0*q3), q0*q0 - q1*q1 + q2*q2 - q3*q3, 2.0_dp*(q2*q3 + q0*q1)]
+      rotation(:, 3) = [2.0_dp*(q1*q3 + q0*q2), 2.0_dp*(q2*q3 - q0*q1), q0*q0 - q1*q1 - q2*q2 + q3*q3]
+   end function least_squares_rotation
+
+   pure function misfit_hint(fit) result(text)
+      logical, intent(in) :: fit
+      character(len=:), allocatable :: text
+      if (fit) then
+         text = "another conformer or a mirror image needs its own potential, and the atoms must be in the potential's order"
+      else
+         text = "a fragment is rigid, and its atoms must be in the potential's order; --efp-fit (best_fit) accepts distorted ones"
+      end if
+   end function misfit_hint
 
    pure function frame(a, b, c) result(t)
       !! Right-handed: along b - a, then c - a without that part, then their product. Coincident points give zeros or NaN,
@@ -192,49 +249,60 @@ contains
       t(3, 3) = t(1, 1)*t(2, 2) - t(2, 1)*t(1, 2)
    end function frame
 
-   subroutine trc_efp_system_build(potentials, type_of, coordinates, system, error)
+   subroutine trc_efp_system_build(potentials, type_of, coordinates, system, error, best_fit)
       !! Place the fragments. Fragment f is `potentials(type_of(f))`, and `coordinates` has the atoms of all fragments, one
-      !! after another, each in its potential's order.
+      !! after another, each in its potential's order. The nuclei
+      !! of the system are the potentials' own, moved, not `coordinates`.
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       integer, intent(in) :: type_of(:)
       real(dp), intent(in) :: coordinates(:, :)
          !! (3, atoms of all fragments), Bohr
       type(trc_efp_system_t), intent(out) :: system
       type(error_t), intent(inout) :: error
+      logical, intent(in), optional :: best_fit
+         !! See `efp_system_superpose`; false by default
 
       type(packed_t) :: packed
       real(dp), allocatable :: motion(:, :), turn(:, :, :, :)
-      real(dp) :: misfit
+      real(dp) :: misfit, tolerance
       real(dp) :: rotation(3, 3), shift(3)
       integer(int64) :: n_orbital, bytes
-      integer :: f, t, at
+      integer :: f, t, at, k
+      logical :: fit
 
       if (error%has_error()) return
       call check_input(potentials, type_of, coordinates, error)
       if (error%has_error()) return
+      fit = .false.
+      if (present(best_fit)) fit = best_fit
+      tolerance = merge(FIT_TOLERANCE, PLACEMENT_TOLERANCE, fit)
       system%n_fragments = size(type_of)
       system%n_types = size(potentials)
       call pack_potentials(potentials, packed, system)
 
       allocate (system%fragment(N_FR, system%n_fragments), system%orbital_at(2, system%n_fragments))
       allocate (motion(N_MOTION, system%n_fragments), turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, system%n_fragments))
+      allocate (system%centre(3, size(coordinates, 2)))
       at = 0
       n_orbital = 0
       do f = 1, system%n_fragments
          t = type_of(f)
          associate (p => potentials(t), row => system%fragment(:, f))
-            call efp_system_superpose(p%points(:, :p%n_atoms), coordinates(:, at + 1:at + p%n_atoms), rotation, shift, &
-                                      misfit, error)
+            call efp_system_superpose(p%points(:, :p%n_atoms), coordinates(:, at + 1:at + p%n_atoms), fit, rotation, &
+                                      shift, misfit, error)
             if (error%has_error()) return
             ! True for a NaN as well
-            if (.not. misfit <= PLACEMENT_TOLERANCE) then
+            if (.not. misfit <= tolerance) then
                call error%set(ERROR_VALIDATION, "fragment placement: fragment "//to_string(f)//" is "// &
                               to_string_fixed(misfit, 5)//" Bohr rms from the geometry of potential '"//p%name// &
-                              "' (at most "//to_string_fixed(PLACEMENT_TOLERANCE, 5)//"): a fragment is rigid, and its "// &
-                              "atoms must be in the potential's order")
+                              "' (at most "//to_string_fixed(tolerance, 5)//"): "//misfit_hint(fit))
                return
             end if
             system%worst_misfit = max(system%worst_misfit, misfit)
+            system%mean_misfit = system%mean_misfit + misfit/real(system%n_fragments, dp)
+            do k = 1, p%n_atoms
+               system%centre(:, at + k) = matmul(rotation, p%points(:, k)) + shift
+            end do
             motion(:, f) = [rotation, shift]
             call cartesian_turns(rotation, turn(:, :, :, f))
             row(FR_TYPE) = t
@@ -263,11 +331,10 @@ contains
       allocate (system%points(N_PT, system%n_points), system%point_owner(system%n_points))
       allocate (system%lmo(N_OP, system%n_lmo), system%lmo_owner(system%n_lmo))
       allocate (system%dynamic(N_DY, CASIMIR_N, system%n_lmo), system%orbitals(max(1_int64, n_orbital)))
-      system%centre = coordinates(:, :at)
       call place(system, packed, motion, turn)
    end subroutine trc_efp_system_build
 
-   subroutine efp_system_assign(potentials, element, coordinates, type_of, error)
+   subroutine efp_system_assign(potentials, element, coordinates, type_of, error, best_fit)
       !! Cut a list of atoms into fragments. The next fragment is the potential whose elements the next atoms have, in its
       !! order; of several, the one with the most atoms, and among those the one whose geometry fits best.
       type(trc_efp_potential_t), intent(in) :: potentials(:)
@@ -276,10 +343,15 @@ contains
          !! (3, atoms), Bohr
       integer, allocatable, intent(out) :: type_of(:)
       type(error_t), intent(inout) :: error
+      logical, intent(in), optional :: best_fit
+         !! See `efp_system_superpose`; false by default
       real(dp) :: misfit, best_misfit
       real(dp) :: rotation(3, 3), shift(3)
       integer :: at, t, n, best, best_n, n_fragments
+      logical :: fit
 
+      fit = .false.
+      if (present(best_fit)) fit = best_fit
       allocate (type_of(size(element)))
       n_fragments = 0
       at = 0
@@ -291,8 +363,8 @@ contains
             n = potentials(t)%n_atoms
             if (n < max(1, best_n) .or. at + n > size(element)) cycle
             if (any(element(at + 1:at + n) /= potentials(t)%element)) cycle
-            call efp_system_superpose(potentials(t)%points(:, :n), coordinates(:, at + 1:at + n), rotation, shift, misfit, &
-                                      error)
+            call efp_system_superpose(potentials(t)%points(:, :n), coordinates(:, at + 1:at + n), fit, rotation, shift, &
+                                      misfit, error)
             if (error%has_error()) return
             if (n == best_n .and. .not. misfit < best_misfit) cycle
             best = t

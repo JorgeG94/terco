@@ -38,12 +38,12 @@ contains
          call trc_efp_read_file(trim(files(k)), potentials(k), error)
          if (error%has_error()) call run_die(r, error%get_message())
       end do
-      call efp_system_assign(potentials, r%z, xyz, type_of, error)
+      call efp_system_assign(potentials, r%z, xyz, type_of, error, options%best_fit)
       if (error%has_error()) call run_die(r, error%get_message())
       r%stage = "efp"
       call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
       if (error%has_error()) call run_die(r, error%get_message())
-      call report(files, type_of, energy)
+      call report(files, type_of, energy, options%best_fit)
       if (len(r%json) > 0) call run_write_efp_json(r, energy, files, type_of)
       call run_quit(r, 0)
    end subroutine run_efp
@@ -65,6 +65,7 @@ contains
                       RUN_CODE_UNSUPPORTED)
       end if
       if (r%nranks > 1) call run_die(r, "--efp: the energy is not rank-split; run it on a single rank", RUN_CODE_UNSUPPORTED)
+      options%best_fit = r%cli%is_set("efp-fit")
       if (r%cli%is_set("efp-damping")) then
          call r%cli%get("efp-damping", options%induction%damping, r%err)
          call run_check(r, N_DAMPING)
@@ -105,10 +106,11 @@ contains
       end do
    end subroutine split
 
-   subroutine report(files, type_of, energy)
+   subroutine report(files, type_of, energy, best_fit)
       character(len=*), intent(in) :: files(:)
       integer, intent(in) :: type_of(:)
       type(trc_efp_energy_t), intent(in) :: energy
+      logical, intent(in) :: best_fit
       character(len=*), parameter :: RULE = "   "//repeat("-", 62)
       character(len=:), allocatable :: missing
       character(len=100) :: buffer
@@ -121,6 +123,10 @@ contains
       end do
       write (buffer, "(a,es9.2,a)") "     largest misfit of a geometry onto its potential", energy%worst_misfit, " Bohr rms"
       call global_logger%info(trim(buffer))
+      if (best_fit) then
+         write (buffer, "(a,es9.2,a)") "     placed by best fit (--efp-fit), mean misfit    ", energy%mean_misfit, " Bohr rms"
+         call global_logger%info(trim(buffer))
+      end if
       call global_logger%info(RULE)
       call global_logger%info("   EFP2 interaction energy               Hartree         kcal/mol")
       call global_logger%info(RULE)

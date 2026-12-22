@@ -8,7 +8,8 @@ module check_efp_energy_suite
    !!  3. the same system turned as a whole, and computed in blocks of one or a few pairs, gives the same terms;
    !!  4. the damped polarisation against a dense solve;
    !!  5. terms whose data a potential lacks are left out and reported;
-   !!  6. a single fragment, and what is refused.
+   !!  6. a single fragment, and what is refused;
+   !!  7. a best fit of distorted fragments gives the energy of the undistorted ones.
    !! test/efp/water.efp is `terco --make-efp` of water in 6-31G*, at the geometry of metalquicha's test_mqc_czt_efp_energy;
    !! ammonia.efp the same of ammonia in 6-31G with a d (0.8) and an f (1.0) shell on nitrogen. Run from test/.
    !!
@@ -45,6 +46,7 @@ contains
                   new_unittest("EFP2 damped polarization matches a dense solve", test_damped), &
                   new_unittest("EFP2 terms without data are left out", test_missing), &
                   new_unittest("EFP2 energy of one fragment is zero", test_single), &
+                  new_unittest("EFP2 best fit of distorted fragments", test_best_fit), &
                   new_unittest("EFP2 refusals", test_refusals) &
                   ]
    end subroutine collect_efp_energy
@@ -224,6 +226,44 @@ contains
       call check(error,.not. err%has_error() .and. maxval(abs(terms(energy))) < tiny(1.0_dp), "one fragment")
    end subroutine test_single
 
+   subroutine test_best_fit(error)
+      !! Two atoms of a fragment moved by the same length towards each other: no force and no torque on the fragment, so its
+      !! best fit is where it was, and every energy is the reference's. Three atoms' frames would turn it.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_efp_potential_t), allocatable :: potentials(:)
+      type(trc_efp_energy_options_t) :: options
+      type(trc_efp_energy_t) :: energy
+      type(error_t) :: err
+      integer, allocatable :: type_of(:)
+      real(dp), allocatable :: r(:, :)
+      real(dp), parameter :: MOVE = 0.1_dp
+      real(dp) :: along(3)
+      integer :: f, first, last
+      call load(error, MIXED, potentials, type_of, r)
+      if (allocated(error)) return
+      first = 1
+      do f = 1, size(type_of)
+         last = first + potentials(type_of(f))%n_atoms - 1
+         along = r(:, last) - r(:, first)
+         along = MOVE*along/norm2(along)
+         r(:, first) = r(:, first) + along
+         r(:, last) = r(:, last) - along
+         first = last + 1
+      end do
+      call trc_efp_energy_compute(potentials, type_of, r, energy, err)
+      call check(error, err%has_error(), "distorted fragments must be refused without the best fit")
+      call err%clear()
+      options%best_fit = .true.
+      call trc_efp_energy_compute(potentials, type_of, r, energy, err, options)
+      if (.not. allocated(error)) call check(error,.not. err%has_error(), err%get_message())
+      if (.not. allocated(error)) call against_reference(error, MIXED, energy)
+      ! Two of a water's three atoms are off by MOVE; ammonia has four.
+      if (.not. allocated(error)) call check(error, energy%worst_misfit, MOVE*sqrt(2.0_dp/3.0_dp), thr=1.0e-8_dp, &
+                                             message="largest misfit")
+      if (.not. allocated(error)) call check(error, energy%mean_misfit, MOVE*(4.0_dp*sqrt(2.0_dp/3.0_dp) + 2.0_dp*sqrt(0.5_dp)) &
+                                             /6.0_dp, thr=1.0e-8_dp, message="mean misfit")
+   end subroutine test_best_fit
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       type(trc_efp_potential_t), allocatable :: potentials(:)
@@ -246,6 +286,14 @@ contains
       bent(:, 4:6) = r(:, 1:3)
       call trc_efp_energy_compute(potentials, type_of, bent, energy, err)
       call said(err, "induced dipoles did not converge", "two fragments in one place")
+
+      ! A hydrogen on the other side of its oxygen, three times as far out
+      bent = r
+      bent(:, 5) = r(:, 4) - 2.0_dp*(r(:, 5) - r(:, 4))
+      options%best_fit = .true.
+      call trc_efp_energy_compute(potentials, type_of, bent, energy, err, options)
+      call said(err, "another conformer", "a geometry too far for a best fit")
+      options%best_fit = .false.
 
       options%memory_bytes = 1000_int64
       call trc_efp_energy_compute(potentials, type_of, r, energy, err, options)

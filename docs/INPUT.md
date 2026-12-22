@@ -331,6 +331,7 @@ table can be given beside it.
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
+| `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
 | `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none) |
 | `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
 

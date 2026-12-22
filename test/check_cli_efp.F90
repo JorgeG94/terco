@@ -6,7 +6,8 @@ module check_cli_efp_suite
    !!     (pyscf_refs/efp_energy_water_ammonia.ref);
    !!  2. the same from a TOML file with an [efp] table, whose paths are relative to the file, and its damping;
    !!  3. `--make-efp` and then `--efp` on the file it wrote: metalquicha's water dimer from nothing but a geometry;
-   !!  4. what is refused, with the reason.
+   !!  4. `--efp-fit` on a distorted fragment, which is refused without it;
+   !!  5. what is refused, with the reason.
    !! Arguments: the terco executable and a scratch path for its --json output. Run from test/.
    !!
    use pic_types, only: dp
@@ -36,6 +37,7 @@ contains
                   new_unittest("CLI --efp: every term matches metalquicha", test_mixed), &
                   new_unittest("CLI [efp] table of a TOML file", test_toml), &
                   new_unittest("CLI --make-efp, then --efp on its file", test_chain), &
+                  new_unittest("CLI --efp-fit accepts a distorted fragment", test_fit), &
                   new_unittest("CLI --efp refusals", test_refusals) &
                   ]
    end subroutine collect_cli_efp
@@ -126,6 +128,29 @@ contains
       call json%destroy()
    end subroutine test_chain
 
+   subroutine test_fit(error)
+      !! One hydrogen of the dimer 0.03 Angstrom off: refused as a rigid fragment, placed with --efp-fit
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      real(dp) :: misfit
+      logical :: found, fitted
+      character(len=:), allocatable :: file
+      integer :: rc
+      file = trim(probe)//".bent.xyz"
+      call execute_command_line("sed 4s/0.7725/0.8025/ efp/water_dimer.xyz > "//file//" && ! "//trim(cli_exe)//" "//file// &
+                                " --efp efp/water.efp > "//file//".out 2>&1 && grep -q 'fragment is rigid' "//file//".out", &
+                                exitstat=rc)
+      call check(error, rc == 0, "a distorted fragment must be refused without --efp-fit (see "//file//".out)")
+      if (allocated(error)) return
+      call run_cli(error, file//" --efp efp/water.efp --efp-fit", ".fit.json", json)
+      if (allocated(error)) return
+      call json%get("efp.placed by best fit", fitted, found)
+      call check(error, found .and. fitted, "the JSON does not say that the potentials were fitted")
+      call json%get("efp.placement misfit", misfit, found)
+      call json%destroy()
+      if (.not. allocated(error)) call check(error, found .and. misfit > 1.0e-3_dp .and. misfit < 0.05_dp, "placement misfit")
+   end subroutine test_fit
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       call refused(MIXED//" --basis sto-3g", "--basis has no meaning here")
@@ -134,6 +159,7 @@ contains
       call refused(MIXED//" --efp-damping 3", "must be between 0 (none) and 2")
       call refused(MIXED//" --efp-memory 1e-6", "device memory")
       call refused("efp/water_dimer.xyz --efp-damping 0.6", "need --efp")
+      call refused("efp/water_dimer.xyz --efp-fit", "need --efp")
       call refused("efp/water_dimer.xyz --efp efp/water.efp,", "empty file name")
       call refused("efp/water_dimer.xyz --efp efp/none.efp", "efp/none.efp")
       call refused("efp/water_dimer.xyz --efp efp/ammonia.efp", "atoms from number 1 on")

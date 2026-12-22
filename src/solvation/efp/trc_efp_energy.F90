@@ -39,6 +39,9 @@ module trc_efp_energy
       real(dp) :: overlap_cut = 1.0e-6_dp
          !! A fragment pair whose orbitals cannot overlap by more has no exchange repulsion, charge transfer or damping. The
          !! energy left out is of second order in it: under 1e-12 a pair, water in cc-pVDZ and 6-311++G(3df,3pd).
+      logical :: best_fit = .false.
+         !! Put each potential where it fits a distorted fragment best, instead of refusing one that is not its potential's
+         !! geometry. The energy is that of the placed potentials.
       integer(int64) :: memory_bytes = 0_int64
          !! Device memory for one block of close pairs; zero takes a share of what is free
       logical :: timings = .true.
@@ -64,6 +67,7 @@ module trc_efp_energy
          !! Blocks the close pairs were computed in
       real(dp) :: worst_misfit = 0.0_dp
          !! Bohr rms, the worst fit of a potential's atoms onto a fragment's
+      real(dp) :: mean_misfit = 0.0_dp
    end type trc_efp_energy_t
 
    integer, parameter :: ST_PLACE = 1, ST_ELECTRO = 2, ST_FIELD = 3, ST_INDUCTION = 4, ST_DISPERSION = 5, ST_CLOSE = 6, &
@@ -78,7 +82,8 @@ contains
 
    subroutine trc_efp_energy_compute(potentials, type_of, coordinates, energy, error, options)
       !! Fragment f is `potentials(type_of(f))`; `coordinates`, (3, atoms) in Bohr, has the atoms of the fragments one after
-      !! another. Each fragment must be its potential's own geometry, moved rigidly.
+      !! another. Each fragment must be its potential's own geometry, moved rigidly, unless
+      !! `options%best_fit`.
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       integer, intent(in) :: type_of(:)
       real(dp), intent(in) :: coordinates(:, :)
@@ -99,10 +104,11 @@ contains
       call steps%init("efp", STEP_NAMES)
       call lp%init(1)
       call steps%step_on(lp, ST_PLACE, clock)
-      call trc_efp_system_build(potentials, type_of, coordinates, system, error)
+      call trc_efp_system_build(potentials, type_of, coordinates, system, error, opts%best_fit)
       call steps%step_off(lp, ST_PLACE, clock)
       if (.not. error%has_error()) then
          energy%worst_misfit = system%worst_misfit
+         energy%mean_misfit = system%mean_misfit
          energy%has_penetration = system%has_screen
          energy%has_polarization = system%has_static
          energy%has_repulsion = system%has_overlap
