@@ -193,7 +193,7 @@ contains
       !$acc routine seq
       integer,  intent(in) :: ax, ay, az, bx, by, bz
       real(dp), intent(in) :: e(0:TMAX, 0:IMAX, 0:IMAX, 3), pot(NPOT)
-      integer :: t, u, v
+      integer :: t, u, v, h
       real(dp) :: su, sv
       s = 0.0_dp
       do t = 0, ax + bx
@@ -201,7 +201,10 @@ contains
          do u = 0, ay + by
             sv = 0.0_dp
             do v = 0, az + bz
-               sv = sv + e(v, az, bz, 3)*pot(hid(t, u, v))
+               ! The index goes through h: with the call inside the subscript, nvfortran 26.9 at -O2 and above
+               ! reads the potential at a wild address (error 717 on a V100; the host and -O1 are right).
+               h = hid(t, u, v)
+               sv = sv + e(v, az, bz, 3)*pot(h)
             end do
             su = su + e(u, ay, by, 2)*sv
          end do

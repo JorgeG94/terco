@@ -27,8 +27,17 @@ contains
       else if (r%mult /= 1) then
          why = "open-shell shieldings are not implemented"
       end if
-      if (len(why) > 0) call run_die(r, "--nmr: "//why, RUN_CODE_UNSUPPORTED)
+      if (len(why) > 0) call die_nmr(r, why)
    end subroutine run_nmr_parse
+
+   subroutine die_nmr(r, why)
+      !! End the run with the reason `run_nmr_parse` refuses it for. In a routine of its own because nvfortran 26.9
+      !! passed a wrong length for a message joined in that routine's call to `run_die`, and printed "terco: -"
+      !! (trc_run_cc's `die_options_alone` has the same defect).
+      type(run_t), intent(in) :: r
+      character(len=*), intent(in) :: why
+      call run_die(r, "--nmr: "//why, RUN_CODE_UNSUPPORTED)
+   end subroutine die_nmr
 
    module subroutine run_nmr_execute(r)
       type(run_t), intent(inout) :: r
