@@ -101,7 +101,9 @@ class RestaleTests(unittest.TestCase):
                           "hessian_dft_h3_wb97x-v", "hessian_dft_cation_m062x",
                           "hessian_df_6-31gs_hf", "hessian_df_cc-pvdz_hf", "hessian_df_6-31gs_pbe",
                           "hessian_df_cc-pvdz_pbe", "hessian_df_cc-pvdz_b3lyp", "hessian_df_6-31gs_r2scan",
-                          "hessian_df_cc-pvdz_m062x"})
+                          "hessian_df_cc-pvdz_m062x",
+                          "hessian_ecp_hi_def2-svp", "hessian_ecp_teh2_def2-svp", "hessian_ecp_hi_dimer_def2-svp",
+                          "hessian_ecp_hi_cation_def2-svp", "hessian_ecp_hi_def2-tzvp"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',
