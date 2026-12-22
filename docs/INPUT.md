@@ -220,7 +220,8 @@ method = "ri-ccsd(t)"      # frozen core counted by element, cc-pvdz-rifit
 
 ### `[tddft]`
 
-Singlet or triplet excitation energies of a closed-shell RHF or RKS reference, and with
+Singlet or triplet excitation energies of a closed-shell RHF or RKS reference, those of an open shell
+(`[molecule] unpaired`), spin-flip states, and with
 `[driver] gradient` or `optimize` the gradient or the geometry optimisation of
 one singlet excited state.
 
@@ -230,7 +231,7 @@ one singlet excited state.
 | `roots` | integer | `--tddft-roots` | lowest roots wanted (3), of each spin with `spin = "both"` |
 | `target_root` | integer | `--tddft-root` | the root `--grad` and `--opt` follow, counted from 1 (1); at most `roots` |
 | `approximation` | string | `--tddft-approx` | `tda` (Tamm-Dancoff; CIS for Hartree-Fock; the default) or `rpa` (TDHF / Casida, which also reports \|\|Y\|\|^2) |
-| `spin` | string | `--tddft-spin` | `singlet` (the default), `triplet`, or `both` (two solves on one reference, the roots merged by energy). `triplet` and `both` give energies only. A triplet solve of a reference that is unstable against spin polarisation is an error that says so |
+| `spin` | string | `--tddft-spin` | `singlet` (the default), `triplet`, `both` (two solves on one reference, the roots merged by energy) or `flip` (spin-flip TDA from a high-spin `unpaired` reference, with <S^2> per root; best with a hybrid of much exact exchange such as BHHLYP). An open shell's own roots have no multiplicity and need no value; `singlet`, `triplet` and `both` are refused for one. All but `singlet` give energies only. A triplet solve of a reference that is unstable against spin polarisation is an error that says so |
 | `energy_tol` | float | `--tddft-tol` | the Davidson residual norm of the excitation energies (1e-8) |
 | `max_iterations` | integer | `--tddft-iterations` | most Davidson iterations (50) |
 | `missed_root_iterations` | integer | `--tddft-missed-root-iterations` | iterations after the probe in which candidate Ritz pairs beyond the buffer are still iterated, the guard against a missed root (0, the default: none is iterated, fewer matvecs, and the candidates are reported open by the window warning, which names this option; 24 was the previous default, is what `--grad` and `--opt` use unless this is given (they follow a root by index), and recovers a root the guesses miss, e.g. the third root of formaldehyde 6-31+G Hartree-Fock, 0.353367 Eh at 0 against 0.348172 at 24 for the TDA, at about twice the wall time on 40 waters PBE0: 233 s against 108 s); negative is refused |
@@ -251,7 +252,8 @@ object with the same quantities as arrays, in ascending energy
 excitation energy. `"candidates open"` is the number of candidate Ritz pairs the
 missed-root check left open (0 when none; open candidates do not by themselves
 mean a root is missing, see `missed_root_iterations`). `"multiplicities"` is 1 or 3 per root (a triplet's
-oscillator strength is zero by spin). An `"excited_states"` object repeats the roots one object per state
+oscillator strength is zero by spin); an open shell has `"dominant hole spin"` and `"dominant particle spin"`
+(1 alpha, 2 beta) instead, and a spin-flip run `"spin squares"`, <S^2> per root. An `"excited_states"` object repeats the roots one object per state
 under the keys of the program metalquicha (`"states"`: `"spin"`, `"excitation_energy_hartree"`,
 `"excitation_energy_ev"`, `"total_energy_hartree"`, `"oscillator_strength"`, `"transition_dipole"`),
 whose plotting scripts then read a terco run. `--grad` is then the gradient of that energy
@@ -284,8 +286,8 @@ returns 0.348172. For comparison, the Davidson solver of PySCF 2.14.0 returns
 0.353367 there and reports it converged, and GPU4PySCF 1.8.1 returns 0.348172
 for the TDA but misses the third RPA root (0.338715).
 
-A closed-shell reference only: refused, before the SCF and with the reason,
-are a gradient or optimisation of a triplet, `[molecule] unpaired`, meta-GGA, range-separated and double-hybrid
+Refused, before the SCF and with the reason,
+are a gradient or optimisation of a triplet or an open shell, `[molecule] unpaired` with `--df` or a core potential, meta-GGA, range-separated and double-hybrid
 functionals and VV10, an f basis, `[scf] density_fitted` with a gradient or an
 optimisation (the excitation energies over a fit are implemented, the excited-state
 gradient is not yet), `[solvation]`, `[correlation]`, `[driver]

@@ -124,11 +124,11 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 
 | Flag | Meaning |
 |---|---|
-| `--tddft` | excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
+| `--tddft` | excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (RHF/RKS, and UHF/UKS with `--uhf`; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |
 | `--tddft-approx` | `tda` (the default; CIS for Hartree-Fock) or `rpa` (TDHF / Casida) |
-| `--tddft-spin` | `singlet` (the default), `triplet`, or `both`: `--tddft-roots` of each, merged by energy. Energies only for the last two |
+| `--tddft-spin` | `singlet` (the default), `triplet`, `both`: `--tddft-roots` of each, merged by energy, or `flip`: spin-flip TDA from a `--uhf` high-spin reference. Energies only for the last three. The roots of an open shell need no value |
 | `--tddft-tol`, `--tddft-iterations` | Davidson residual norm (1e-8) and iteration limit (50) |
 | `--tddft-missed-root-iterations` | iterations after the probe that still iterate candidate Ritz pairs, the missed-root guard (0, the default: none is iterated and they are reported open, naming this option; 24 recovers a root the guesses miss, at about twice the wall time on 40 waters; `--grad` and `--opt`, which follow a root by index, use 24 unless this is given) |
 | `--tddft-cpks-tol` | residual norm of the gradient's Z-vector (1e-9) |
@@ -164,14 +164,33 @@ against spin polarisation (stretched bonds, diradicals; common for Hartree-Fock)
 the triplet solve stops and says that the reference is triplet-unstable:
 converge an unrestricted reference instead.
 
-Refused before the SCF, with the reason: `--grad` or `--opt` of a triplet, an open shell, meta-GGAs,
+With `--uhf` the roots are the spin-conserving ones of the unrestricted
+reference. Alpha and beta excitations mix, so a root has no multiplicity (the
+spin column says `unrestricted`) and its dominant pair names the spins. The RPA
+of a degenerate open shell such as OH has a root at zero, the rotation of the
+hole inside the level; it is dropped and the log says so. An unstable reference
+stops the solve by name.
+
+`--tddft-spin flip` starts from the high-spin state (a triplet, `--uhf 2`) and
+turns one alpha electron into a beta one, which reaches the low-spin states a
+single determinant describes badly: open-shell singlets, diradicals, bond
+breaking. Energies are relative to the high-spin reference and can be negative.
+<S^2> is printed for every root, 0 for a singlet and 2 for the triplet's own
+M = 0 component; values in between are spin-contaminated. The kernel is
+collinear, so only exact exchange couples the excitations. Use a hybrid with
+much of it (BHHLYP, 50%); for a pure functional the roots are orbital-energy
+differences, with a warning.
+
+Refused before the SCF, with the reason: `--grad` or `--opt` of a triplet or an open shell, meta-GGAs,
 range-separated hybrids, VV10, double hybrids, an f basis,
 `--df` with `--grad` or `--opt` (the energies over a fit are implemented, the gradient
-is not yet), `--pcm`, `--rimp2`, `--riccsd`, `--hessian` and more than one rank.
+is not yet) or with an open shell, core potentials with an open shell, `--pcm`, `--rimp2`, `--riccsd`, `--hessian` and more than one rank.
 
 ```sh
 terco water.xyz -b 6-31gs -f pbe --tddft --tddft-roots 4                 # energies
 terco water.xyz -b 6-31gs -f pbe --tddft --tddft-spin both               # singlets and triplets
+terco oh.xyz -b cc-pvdz --uhf 1 --tddft --tddft-approx rpa               # open shell
+terco ch2.xyz -b cc-pvdz -f bhhlyp --uhf 2 --tddft --tddft-spin flip     # spin flip from the triplet
 terco water.xyz -b 6-31g -f pbe --tddft --tddft-root 2 --grad            # gradient of root 2
 terco h2co.xyz -b 6-31g --tddft --tddft-root 1 --opt                     # S1 geometry (CIS)
 ```

@@ -506,6 +506,36 @@ excitation energies (`--tddft-spin triplet`) and the couplings below use the sam
 kernel. A negative eigenvalue of $(A+B)^T$ means that an unrestricted determinant lies
 below the closed shell: both report it by name instead of returning a number.
 
+## Open shells and spin flip
+
+For an unrestricted reference the alpha and beta excitations are solved together,
+
+$$
+(A \pm B)_{ai\sigma,bj\tau} = \delta\,(\varepsilon_{a\sigma}-\varepsilon_{i\sigma})
+  + [(ai|bj) + (ai|f^{\sigma\tau}|bj)]\,(1 \pm 1)
+  - c_x\,\delta_{\sigma\tau}\,[(ab|ij) \pm (aj|ib)],
+$$
+
+normalised to $\sum_\sigma \sum_{ai} (X_{ai\sigma}^2 - Y_{ai\sigma}^2) = 1$, which is why the
+transition dipole has no $\sqrt2$. For the closed shell run this way the roots are the singlets and triplets in one list.
+A partly filled degenerate level can be rotated at no cost, so the RPA has a root
+$\omega = 0$ that is not an excitation; it is left out.
+
+Collinear spin flip takes an alpha occupied orbital to a beta virtual one. Neither the Coulomb
+term nor a collinear kernel can change a spin, so
+
+$$
+A_{ai,bj} = \delta_{ab}\delta_{ij}(\varepsilon_a^\beta-\varepsilon_i^\alpha) - c_x\,(ij|ab),
+$$
+
+and without exact exchange the roots are orbital differences. With $O = C_\alpha^T S C_\beta$ and
+$M = (n_\alpha - n_\beta)/2 - 1$,
+
+$$
+\langle S^2\rangle = M(M+1) + \Big(\sum_{ia} O_{ia}X_{ia}\Big)^2 + \|X O_{vv}^T\|^2
+  + \|O_{oo}^T X\|^2 + \|O_{vo}\|^2 .
+$$
+
 ## Spin-spin couplings: the Fermi-contact term
 
 The contact field of nucleus $A$ reads the orbitals at the nucleus,
