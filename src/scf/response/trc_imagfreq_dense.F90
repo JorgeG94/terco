@@ -43,6 +43,7 @@ module trc_imagfreq_dense
    use trc_basis_types, only: trc_basis_t
    use trc_eri, only: trc_eri_t, trc_fock_options_t, eri_lent_chunk_size
    use trc_error, only: error_t, ERROR_GENERIC
+   use trc_progress, only: trc_progress_t
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use trc_step_table, only: step_table_t
    use trc_tddft_df, only: df_excitation_t
@@ -80,6 +81,10 @@ module trc_imagfreq_dense
       !! (nov, nov) coul and exch while building, the reduced matrix and its factor while solving.
       real(dp) :: residual = 0.0_dp
       !! The largest relative residual of the last `solve`.
+      integer :: coulomb_chunk = 0
+      !! Densities per launch of `build_exact`; 0 takes `eri_lent_chunk_size`'s rule.
+      logical :: show_progress = .false.
+      !! Log how far the Coulomb builds and the frequencies are while they run (trc_progress).
       type(step_table_t) :: tbl
    contains
       procedure :: setup => dense_setup
@@ -153,7 +158,8 @@ contains
       type(trc_gemm_batch_t) :: gb
       type(timer_type) :: tc
       type(trc_fock_options_t) :: fopts
-      integer :: n, no, nv, nov, npair, nb, i, j, a, t, first, last, nd
+      type(trc_progress_t) :: progress
+      integer :: n, no, nv, nov, npair, nb, i, j, a, t, first, last, nd, many_chunk
       integer(int64) :: n8, nv8
 
       n = b%nao
@@ -180,10 +186,16 @@ contains
          end do
       end do
       nb = eri_lent_chunk_size(eri%nao_w, npair)
+      many_chunk = eri%many_chunk
+      if (this%coulomb_chunk > 0) then
+         nb = min(this%coulomb_chunk, npair)
+         eri%many_chunk = nb
+      end if
       fopts%k_scale = 0.0_dp
       fopts%density_screen = .false.
       allocate (density(n, n, nb), gao(n, n, nb), half(n, nv, nb), vv(nv, nv, nb))
       !$acc enter data copyin(orb_p, orb_q) create(density, gao, half, vv)
+      call progress%start("  imagfreq:   coulomb builds", npair, this%show_progress)
       first = 1
       do while (first <= npair)
          ! A batch holds occupied-virtual or occupied-occupied pairs, not both: their transforms differ.
@@ -208,8 +220,10 @@ contains
             call this%tbl%add_flop(ST_TRANSFORM, 2_int64*n8*nv8*nv8*nd)
          end if
          call this%tbl%step_off(la, ST_TRANSFORM, tc)
+         call progress%update(last)
          first = last + 1
       end do
+      eri%many_chunk = many_chunk
       !$acc exit data delete(orb_p, orb_q, density, gao, half, vv)
       deallocate (orb_p, orb_q, density, gao, half, vv)
    end subroutine dense_build_exact
@@ -259,6 +273,7 @@ contains
       type(timer_type) :: tc
       type(route_t) :: route
       real(dp) :: rel, gnorm
+      type(trc_progress_t) :: progress
       integer :: n, k, f, info
       integer(int64) :: n8
 
@@ -292,6 +307,7 @@ contains
       end if
       call this%tbl%step_off(la, ST_REDUCE, tc)
 
+      call progress%start("  imagfreq:   frequencies", nfreq + 1, this%show_progress)
       do f = 0, nfreq
          if (err%has_error()) exit
          call this%tbl%step_on(la, ST_FACTOR, tc)
@@ -335,6 +351,7 @@ contains
             end if
             if (gnorm > 0.0_dp) this%residual = max(this%residual, rel/gnorm)
          end do
+         call progress%update(f + 1)
       end do
 
       call this%tbl%step_on(la, ST_MOVE, tc)

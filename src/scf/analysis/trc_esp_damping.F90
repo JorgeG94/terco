@@ -63,6 +63,7 @@ module trc_esp_damping
    use trc_device_memory, only: device_memory_fits, device_memory_free_bytes
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_integrals, only: trc_pcm_potential, PCM_LMAX, PCM_PAIR_CHUNK
+   use trc_progress, only: trc_progress_t
    use trc_step_table, only: step_table_t
    implicit none
    private
@@ -183,6 +184,8 @@ module trc_esp_damping
          !! metalquicha's 12. More change the numbers: see the module's header.
       integer :: block_points = 0
          !! Grid points per potential launch; 0 sizes the block from `BLOCK_ITEMS` and the free device memory
+      logical :: show_progress = .false.
+         !! Log how far a long fit is while it runs (trc_progress)
    end type trc_damping_options_t
 
    type :: trc_damping_fit_t
@@ -212,6 +215,7 @@ module trc_esp_damping
       integer :: levels = 1
       integer :: max_sweeps = DEFAULT_SWEEPS
       logical :: on_device = .false.
+      logical :: show_progress = .false.
    end type fit_plan_t
 
 contains
@@ -884,6 +888,7 @@ contains
 
       plan%on_device = fits_on_device(opts, npt)
       plan%max_sweeps = opts%max_sweeps
+      plan%show_progress = opts%show_progress
       plan%levels = opts%probe_levels
       if (plan%levels == 0) plan%levels = merge(DEVICE_LEVELS, 1, plan%on_device)
       n = size(centres%points, 2)
@@ -963,6 +968,7 @@ contains
       real(dp) :: best, before, low, high, mid, trial
       integer :: chunk, n_chunk, k, kind, level, n, n_level, n_probe, node, step, sweep
       logical :: on_device
+      type(trc_progress_t) :: progress
 
       if (error%has_error()) return
       kind = plan%kind
@@ -980,6 +986,9 @@ contains
 
       call sum_centres(on_device, kind, n, points, electronic, alpha, npt, grid, base, total)
       call sum_squares(on_device, chunk, n_chunk, npt, total, slots, best)
+      ! Of all the sweeps allowed: a fit that converges stops before it gets there.
+      call progress%start("  "//PREFIX//":   "//trim(merge("exponential", "Gaussian   ", kind == DAMP_EXPONENTIAL))// &
+                          " fit, centre", n*plan%max_sweeps, plan%show_progress)
       sweeps: do sweep = 1, plan%max_sweeps
          fit%sweeps = sweep
          if (sweep > 1) then
@@ -1021,6 +1030,7 @@ contains
                alpha(k) = 0.5_dp*(low + high)
                call join_centre(on_device, alpha(k), npt, rest, monopole, argument, total)
             end if
+            call progress%update((sweep - 1)*n + k)
          end do over_centres
          if (before - best < SWEEP_TOL) then
             fit%converged = .true.
