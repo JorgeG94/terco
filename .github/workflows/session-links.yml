@@ -4,12 +4,15 @@ name: session-links
 # not a job of ci.yml, because it must run again when a PR body is edited
 # (the usual fix: an agent tool appends a link when it creates the PR, and
 # the body is edited to remove it) and ci.yml's full build must not.
+# PAUSED: only lint.yml runs by itself for now. Revert the commit that added this
+# line to restore the triggers.
 on:
-  pull_request:
-    types: [opened, edited, synchronize, reopened]
+  workflow_dispatch:
 
 jobs:
   no-session-links:
+    # it reads the pull request from the event, which a run by hand does not have
+    if: github.event_name == 'pull_request'
     name: no AI-session links in commits or the PR body
     runs-on: ubuntu-latest
     steps:

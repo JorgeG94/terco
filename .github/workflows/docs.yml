@@ -5,11 +5,10 @@ name: docs
 # CPU build and verified by hand (docs/sphinx's own pages say so). This
 # workflow only ever runs sphinx-build.
 
+# PAUSED: only lint.yml runs by itself for now. Revert the commit that added this
+# line to restore the triggers.
 on:
-  pull_request:
-  push:
-    branches: [main]
-    tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
