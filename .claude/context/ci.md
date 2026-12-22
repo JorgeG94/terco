@@ -1,6 +1,9 @@
 # CI jobs and how to reproduce them
 
-`.github/workflows/ci.yml` runs these on every PR. None has a GPU: every
+**Paused for now:** only `fortitude lint` (`lint.yml`) and the session-link check run on a
+PR. The rest starts by hand (`workflow_dispatch`), so run what you touched locally before pushing.
+
+When not paused, `.github/workflows/ci.yml` runs these on every PR. None has a GPU: every
 job builds for the host, where `do concurrent` is a serial loop and OpenACC
 directives are inert.
 
