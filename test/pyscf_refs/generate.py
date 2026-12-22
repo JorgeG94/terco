@@ -5702,6 +5702,134 @@ def gen_chelpg():
     w.write()
 
 
+def gen_dma():
+    """test/check_dma.F90's pyscf side: Stone's distributed multipoles, charge
+    to octupole at atoms and bond midpoints, by metalquicha's rule
+    (mqc_czt_dma) but from libcint's integrals over an UNCONTRACTED molecule:
+    the density goes to the primitive basis, every primitive shell pair to
+    the point(s) nearest its product centre, and int1e_r/rr/rrr are taken
+    about each point in turn. Nothing of terco's enters.
+
+    The occupied orbitals are committed, not the density (nao x nocc numbers
+    instead of nao^2), in terco's AO order (lexicographic components) and
+    normalisation. terco gives x^l unit norm for l >= 2 and pyscf's cart=True
+    gives it 4 pi/(2l + 1), so C_terco = C_pyscf*sqrt(4 pi/(2l + 1)); s and p
+    agree. The Fortran side therefore needs no SCF.
+
+    Cases: water turned out of every coordinate plane (no component vanishes
+    by symmetry) in 6-31G* and in cc-pVTZ (f on oxygen), and an exactly
+    hexagonal benzene, whose opposite carbons put product centres on the ring
+    centre, equally far from six midpoints: shares of 1/6, 1/3 and 1/2.
+
+    TOTAL_i is the contracted molecule's own moments about TOTAL_ORIGIN, the
+    sum rule's right-hand side. All moments are the electrons' alone, negative."""
+    bohr = 0.529177210903  # CODATA 2018, as terco
+    emsley = {"H": 0.32, "C": 0.77, "O": 0.73}  # mqc_atomic_radii, Angstrom
+    tie = 1.0e-6                                 # Bohr^2, mqc_czt_dma's TIE_TOLERANCE
+    # x y z | xx yy zz xy xz yz | xxx yyy zzz xxy xxz xyy yyz xzz yzz xyz in libcint's full tensors
+    quad = [0, 4, 8, 1, 2, 5]
+    octu = [0, 13, 26, 1, 2, 4, 14, 8, 17, 5]
+    origin = np.array([0.7, -1.1, 0.4])
+    water = [("O", (0.054486086163, 0.006956650444, 0.084485894601)),
+             ("H", (-0.644659645693, 0.602673068135, -0.191853863565)),
+             ("H", (0.138790927235, -0.667261150268, -0.592544029482))]
+    hexagon = [(np.cos(np.pi * k / 3), np.sin(np.pi * k / 3), 0.0) for k in range(6)]
+    benzene = ([("C", tuple(1.395 * x for x in h)) for h in hexagon]
+               + [("H", tuple(2.482 * x for x in h)) for h in hexagon])
+    cases = [("water_6-31gs", water, "6-31gs"),
+             ("water_cc-pvtz", water, "cc-pvtz"),
+             ("benzene_sto-3g", benzene, "sto-3g")]
+
+    def moments(mol, dm, point):
+        """The 20 moment integrals' traces with dm about `point`, a (20, nbas, nbas) array over shell pairs."""
+        with mol.with_common_orig(point):
+            ints = [mol.intor("int1e_ovlp")[None], mol.intor("int1e_r"),
+                    mol.intor("int1e_rr")[quad], mol.intor("int1e_rrr")[octu]]
+        per_ao = np.concatenate(ints) * dm
+        edges = mol.ao_loc_nr()[:-1]
+        return np.add.reduceat(np.add.reduceat(per_ao, edges, axis=1), edges, axis=2)
+
+    w = RefWriter("dma.ref")
+    w.header("dma", [TEST / "basis_sets" / (c[2] + ".json") for c in cases])
+    w.int_("NCASE", len(cases))
+    w.vector("TOTAL_ORIGIN", origin)
+    for ic, (name, atoms_angstrom, basname) in enumerate(cases, start=1):
+        atoms = [(sym, tuple(float(x) / bohr for x in r)) for sym, r in atoms_angstrom]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+        mol = gto.M(atom=atoms, unit="Bohr", basis=bas, cart=True, verbose=0)
+        mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, f"gen_dma {name}")
+        nocc = mol.nelectron // 2
+        dm = np.asarray(mf.make_rdm1())
+        coords = mol.atom_coords()
+
+        points = list(coords)
+        for i in range(1, mol.natm):
+            for j in range(i):
+                reach = emsley[atoms[i][0]] + emsley[atoms[j][0]]
+                if np.linalg.norm(coords[i] - coords[j]) * bohr <= reach:
+                    points.append(0.5 * (coords[i] + coords[j]))
+        points = np.array(points)
+
+        # One shell per primitive. to_uncontracted_cartesian_basis would pick its own normalisation bookkeeping;
+        # the ratio of libcint's stored coefficients is the map whatever the two normalisations are.
+        prim_bas = {}
+        prim_of = []        # (contracted shell, atom, l, coefficient, exponent)
+        for ib in range(mol.nbas):
+            l = mol.bas_angular(ib)
+            for e, c in zip(mol.bas_exp(ib), mol._libcint_ctr_coeff(ib)[:, 0]):
+                prim_of.append((ib, mol.bas_atom(ib), l, c, e))
+        labelled = [(f"{sym}{k}", r) for k, (sym, r) in enumerate(atoms)]
+        for ib, ia, l, c, e in prim_of:
+            prim_bas.setdefault(labelled[ia][0], []).append([l, [e, 1.0]])
+        pmol = gto.M(atom=labelled, unit="Bohr", basis=prim_bas, cart=True, verbose=0)
+        assert pmol.nbas == len(prim_of)
+        t = np.zeros((pmol.nao, mol.nao))
+        for ip, (ib, ia, l, c, e) in enumerate(prim_of):
+            assert (pmol.bas_atom(ip), pmol.bas_angular(ip)) == (ia, l) and abs(pmol.bas_exp(ip)[0] - e) < 1e-12 * e
+            scale = c / pmol._libcint_ctr_coeff(ip)[0, 0]
+            for m in range((l + 1) * (l + 2) // 2):
+                t[pmol.ao_loc_nr()[ip] + m, mol.ao_loc_nr()[ib] + m] = scale
+        dprim = t @ dm @ t.T
+
+        expo = np.array([p[4] for p in prim_of])
+        centre = coords[[p[1] for p in prim_of]]
+        ec = expo[:, None] * centre
+        product = (ec[:, None, :] + ec[None, :, :]) / (expo[:, None] + expo[None, :])[:, :, None]
+        d2 = ((product[:, :, None, :] - points[None, None, :, :]) ** 2).sum(axis=3)
+        owns = (d2 - d2.min(axis=2, keepdims=True)) <= tie
+        # The tolerance must not decide anything by accident: no distance near it.
+        excess = (d2 - d2.min(axis=2, keepdims=True)).ravel()
+        assert not ((excess > 1e-9) & (excess < 1e-4)).any(), f"gen_dma {name}: a near tie"
+        count = owns.sum(axis=2)
+        site = np.array([-(moments(pmol, dprim, points[k]) * (owns[:, :, k] / count)).sum(axis=(1, 2))
+                         for k in range(len(points))]).T
+        total = -moments(mol, dm, origin).sum(axis=(1, 2))
+        assert abs(site[0].sum() + mol.nelectron) < 1e-10
+
+        perm = terco_to_pyscf_perm(atoms, bas)
+        norm = np.concatenate([np.full((l + 1) * (l + 2) // 2, np.sqrt(4 * np.pi / (2 * l + 1)) if l > 1 else 1.0)
+                               for l in (mol.bas_angular(ib) for ib in range(mol.nbas))])
+        cocc = (mf.mo_coeff[:, :nocc] * norm[:, None])[perm]
+        shares = ", ".join(f"{n} pairs over {k}" for k, n in zip(*np.unique(count, return_counts=True)))
+        print(f"  dma {name:16s} E {mf.e_tot:.10f}  nao {mol.nao}  nprim {pmol.nbas}  {shares}")
+        w.comment(f"{name}: primitive shell pairs by number of tied points: {shares}")
+        w.str_(f"NAME_{ic}", name)
+        w.str_(f"BASIS_{ic}", basname)
+        w.int_(f"NATM_{ic}", mol.natm)
+        w.vector(f"Z_{ic}", mol.atom_charges())
+        w.matrix(f"R_{ic}", coords.T)
+        w.int_(f"NAO_{ic}", mol.nao)
+        w.int_(f"NOCC_{ic}", nocc)
+        w.matrix(f"COCC_{ic}", cocc)
+        w.int_(f"NPTS_{ic}", len(points))
+        w.matrix(f"POINTS_{ic}", points.T)
+        w.matrix(f"SITE_{ic}", site)
+        w.vector(f"TOTAL_{ic}", total)
+    w.end()
+    w.write()
+
+
 def gen_rccsd_ints():
     """test/check_rccsd_ints.F90's pyscf side, pure pyscf: DF-RCCSD(T) with the
     RIFIT auxiliary set, spherical, on a water and on a C1 hydrogen peroxide
@@ -9015,6 +9143,7 @@ CASES = {
     "scf_props": gen_scf_props,
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
+    "dma": gen_dma,
     "rccsd_ints": gen_rccsd_ints,
     "uccsd_ints": gen_uccsd_ints,
     "ccsd_grad": gen_ccsd_grad,
