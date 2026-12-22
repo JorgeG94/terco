@@ -1360,6 +1360,12 @@ target_link_libraries(check_hirshfeld PRIVATE test-drive::test-drive)
 terco_add_check(check_chelpg check_chelpg.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_chelpg PRIVATE test-drive::test-drive terco_c_interfaces)
 
+# Distributed multipoles (trc_dma) after terco's own SCF: against GAMESS's
+# MAKEFP for water and HCN, and the sum rule after a spherical SCF -- see the
+# file's own header. The pyscf reference, f functions and ties: check_dma.
+terco_add_check(check_dma_scf check_dma_scf.F90)
+target_link_libraries(check_dma_scf PRIVATE test-drive::test-drive)
+
 # Hirshfeld-condensed Fukui indices (trc_capi's trc_fukui_hirshfeld) against
 # metalquicha's own fukui_indices at its own test_fukui case, and the
 # CHELPG-condensed variant (trc_fukui_scheme) against pyscf
