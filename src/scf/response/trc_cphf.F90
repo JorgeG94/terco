@@ -53,7 +53,7 @@ module trc_cphf
    public :: trc_cphf_solve_rhf, trc_cphf_solve_uhf, trc_cphf_solve_channels, trc_cphf_solve_rhf_fitted
    public :: trc_cphf_orbitals_t, trc_cphf_exchange_t, trc_cphf_kernel_t, trc_cphf_problem_t
    public :: trc_scf_polarizability_rhf, trc_scf_polarizability_uhf, trc_scf_polarizability
-   public :: cphf_refuse_polarizability
+   public :: cphf_refuse_polarizability, cphf_screen_scale
    ! Shared with trc_cpks (the CPKS extension of this solver): the same CG
    ! loop, the same elementwise `do concurrent` helpers -- see this
    ! module's header on why they are split out as explicit-shape-dummy
@@ -113,7 +113,7 @@ module trc_cphf
       !! Screen the integrals of `build` by the densities as well. In trc_cphf_solve_channels the
       !! search directions shrink as the solve converges, so later passes skip more, and what they
       !! skip is an absolute error of the integral threshold's size in the residual: harmless while
-      !! far below conv_residual, divergence otherwise (screen_scale). Gly10/STO-3G at 1e-12:
+      !! far below conv_residual, divergence otherwise (cphf_screen_scale). Gly10/STO-3G at 1e-12:
       !! 43% fewer quartets over the solve and the same 10 iterations.
       integer :: nao = 0, nb = 0, nspin = 0
       real(dp), allocatable :: d(:, :, :, :), g(:, :, :, :)
@@ -121,10 +121,14 @@ module trc_cphf
       real(dp), allocatable :: glr(:, :, :)
       !! The long-range pass's result, one nao^2 otherwise.
       real(dp), allocatable :: work(:)
+      real(dp), allocatable :: half(:, :), dt(:, :)
+      !! `rotation_density`'s and `apply`'s.
    contains
       procedure :: init => potential_init
       !! The buffers of `build`.
       procedure :: build => potential_build
+      procedure :: rotation_density => potential_rotation_density
+      procedure :: apply => potential_apply
       procedure :: release => potential_release
    end type trc_cphf_problem_t
 
@@ -633,23 +637,18 @@ contains
       !! max_batch is not read: cp%nb is the batch.
       type(trc_cphf_result_t), intent(out) :: res
 
-      real(dp), allocatable :: half(:, :), d_ut(:, :), diagonal(:, :)
+      real(dp), allocatable :: diagonal(:, :)
       real(dp), allocatable :: scale(:)
-      !! What each active column's trial density is divided by (screen_scale), one without the
+      !! What each active column's trial density is divided by (cphf_screen_scale), one without the
       !! density screen.
       type(trc_cphf_cg_t) :: cg
-      integer :: ov0(2)
-      integer :: nao, ncomp, c0, nc, nov, i, a, s, n
-      real(dp) :: occ
+      integer :: ncomp, c0, nc, nov, i, a, s, n
 
-      nao = cp%nao
       ncomp = size(bvec, 2)
       nov = 0
       do s = 1, size(cp%orb)
-         ov0(s) = nov
          nov = nov + cp%orb(s)%nvirt*cp%orb(s)%nocc
       end do
-      occ = 2.0_dp/size(cp%orb)
       allocate (res%iterations(ncomp))
       res%iterations = 0
       res%converged = .true.
@@ -657,8 +656,7 @@ contains
       if (opts%keep_residual) allocate (res%residual(nov, 1, ncomp))
       if (nov == 0) return
 
-      allocate (half(nao, maxval(cp%orb%nocc)), d_ut(nao, nao), diagonal(nov, 1), scale(cp%nb))
-      !$acc enter data create(half, d_ut)
+      allocate (diagonal(nov, 1), scale(cp%nb))
       n = 0
       do s = 1, size(cp%orb)
          do i = 1, cp%orb(s)%nocc
@@ -687,52 +685,20 @@ contains
       end do
 
       call cg%release()
-      !$acc exit data delete(half, d_ut)
 
    contains
 
       subroutine matvec()
-         !! A p for every active column: the trial densities, their potentials, and each spin's
-         !! occupied-virtual block. The spins go by their first element: a partial section of
-         !! a component may be copied.
-         integer :: k, kk, sp, no, nv
+         !! A p for every active column.
+         integer :: k, kk
          scale = 1.0_dp
          if (cp%density_screen .and. .not. allocated(cp%fit)) then
             do k = 1, cg%na
-               scale(k) = screen_scale(sqrt(lp%dot_2d(cg%p(:, :, cg%act(k)), cg%p(:, :, cg%act(k)))), &
-                                       eri%thresh, opts%conv_residual)
+               scale(k) = cphf_screen_scale(sqrt(lp%dot_2d(cg%p(:, :, cg%act(k)), cg%p(:, :, cg%act(k)))), &
+                                            eri%thresh, opts%conv_residual)
             end do
          end if
-         do sp = 1, size(cp%orb)
-            no = cp%orb(sp)%nocc
-            nv = cp%orb(sp)%nvirt
-            do k = 1, cg%na
-               if (no*nv == 0) then
-                  call cphf_zero_matrix(nao, nao, cp%d(:, :, k, sp))
-                  cycle
-               end if
-               kk = cg%act(k)
-               call lp%gemm("N", "N", nao, no, nv, occ/scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, &
-                            cg%p(ov0(sp) + 1, 1, kk), nv, 0.0_dp, half, nao)
-               if (allocated(cp%fit)) call cphf_copy_matrix(nao, no, half, cp%fit%y(:, :, k))
-               call lp%gemm("N", "T", nao, nao, no, 1.0_dp, half, nao, cp%orb(sp)%c, nao, 0.0_dp, cp%d(:, :, k, sp), nao)
-               call lp%transpose(nao, nao, cp%d(:, :, k, sp), nao, d_ut, nao)
-               call cphf_axpy_matrix(nao, nao, 1.0_dp, d_ut, cp%d(:, :, k, sp))
-            end do
-         end do
-         call cp%build(b, eri, lp, cg%na)
-         do sp = 1, size(cp%orb)
-            no = cp%orb(sp)%nocc
-            nv = cp%orb(sp)%nvirt
-            if (no*nv == 0) cycle
-            do k = 1, cg%na
-               kk = cg%act(k)
-               call lp%gemm("N", "N", nao, no, nao, 1.0_dp, cp%g(:, :, k, sp), nao, cp%orb(sp)%c, nao, 0.0_dp, half, nao)
-               if (allocated(cp%fit)) call cphf_axpy_matrix(nao, no, 1.0_dp, cp%fit%kc(:, :, k), half)
-               call lp%gemm("T", "N", nv, no, nao, scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, half, nao, 0.0_dp, &
-                            cg%ap(ov0(sp) + 1, 1, kk), nv)
-            end do
-         end do
+         call cp%apply(b, eri, lp, cg%act(1:cg%na), scale, nov, cg%p, cg%ap)
          do k = 1, cg%na
             kk = cg%act(k)
             call cphf_add_diag(nov, 1, cg%diagv, cg%p(:, :, kk), cg%ap(:, :, kk))
@@ -741,7 +707,7 @@ contains
 
    end subroutine trc_cphf_solve_channels
 
-   pure real(dp) function screen_scale(pnorm, thresh, tol) result(scale)
+   pure real(dp) function cphf_screen_scale(pnorm, thresh, tol) result(scale)
       !! The divisor of a search direction of norm `pnorm` before a density-screened build. One, the
       !! direction at its own size, while the integral threshold is at most SCREEN_MARGIN*tol. A
       !! looser threshold divides by less, down to the norm itself, which makes the screen's error
@@ -752,7 +718,7 @@ contains
       scale = 1.0_dp
       if (thresh > SCREEN_MARGIN*tol) scale = min(1.0_dp, max(pnorm, SCREEN_MARGIN*tol/thresh))
       if (.not. (scale > 0.0_dp)) scale = 1.0_dp
-   end function screen_scale
+   end function cphf_screen_scale
 
    subroutine potential_init(this, eri, nao, nb)
       class(trc_cphf_problem_t), intent(inout) :: this
@@ -764,6 +730,7 @@ contains
       this%nb = nb
       this%nspin = nspin
       allocate (this%d(nao, nao, nb, nspin), this%g(nao, nao, nb, nspin))
+      allocate (this%half(nao, max(1, maxval(this%orb%nocc))), this%dt(nao, nao))
       if (allocated(this%fit)) then
          allocate (this%work(1))
          call this%fit%init(this%orb(1)%nocc, nb)
@@ -775,16 +742,85 @@ contains
       else
          allocate (this%glr(1, 1, 1))
       end if
-      !$acc enter data create(this%d, this%g, this%glr, this%work)
+      !$acc enter data create(this%d, this%g, this%glr, this%work, this%half, this%dt)
    end subroutine potential_init
 
    subroutine potential_release(this)
       class(trc_cphf_problem_t), intent(inout) :: this
       if (.not. allocated(this%d)) return
-      !$acc exit data delete(this%d, this%g, this%glr, this%work)
-      deallocate (this%d, this%g, this%glr, this%work)
+      !$acc exit data delete(this%d, this%g, this%glr, this%work, this%half, this%dt)
+      deallocate (this%d, this%g, this%glr, this%work, this%half, this%dt)
       if (allocated(this%fit)) call this%fit%release()
    end subroutine potential_release
+
+   subroutine potential_rotation_density(this, lp, s, alpha, x, beta, d)
+      !! d := beta d + alpha (C_vir x C_occ^T + transpose), one spin's density of its rotations x. Leaves
+      !! alpha C_vir x in `half`.
+      class(trc_cphf_problem_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: lp
+      integer, intent(in) :: s
+      real(dp), intent(in) :: alpha, beta
+      real(dp), intent(in) :: x(*)
+      real(dp), intent(inout) :: d(this%nao, this%nao)
+      integer :: n, no, nv
+      n = this%nao
+      no = this%orb(s)%nocc
+      nv = this%orb(s)%nvirt
+      if (no*nv == 0) then
+         if (beta == 0.0_dp) call cphf_zero_matrix(n, n, d)
+         return
+      end if
+      call lp%gemm("N", "N", n, no, nv, alpha, this%orb(s)%c(:, no + 1:no + nv), n, x, nv, 0.0_dp, this%half, n)
+      if (beta == 0.0_dp) then
+         call lp%gemm("N", "T", n, n, no, 1.0_dp, this%half, n, this%orb(s)%c, n, 0.0_dp, this%dt, n)
+         call lp%transpose(n, n, this%dt, n, d, n)
+         call cphf_axpy_matrix(n, n, 1.0_dp, this%dt, d)
+      else
+         call lp%gemm("N", "T", n, n, no, 1.0_dp, this%half, n, this%orb(s)%c, n, beta, d, n)
+         call lp%gemm("N", "T", n, n, no, 1.0_dp, this%orb(s)%c, n, this%half, n, 1.0_dp, d, n)
+      end if
+   end subroutine potential_rotation_density
+
+   subroutine potential_apply(this, b, eri, lp, cols, scale, nov, x, ax)
+      !! The two-electron part of A x for the columns `cols` of x, at most `nb`, into the same columns of ax: the
+      !! trial densities, their potentials, and each spin's occupied-virtual block.
+      class(trc_cphf_problem_t), intent(inout) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_eri_t), intent(inout) :: eri
+      type(trc_linalg_t), intent(inout) :: lp
+      integer, intent(in) :: cols(:)
+      real(dp), intent(in) :: scale(:)
+      !! What each trial density is divided by for the pass, and its potential multiplied by after it.
+      integer, intent(in) :: nov
+      real(dp), intent(in) :: x(nov, *)
+      real(dp), intent(inout) :: ax(nov, *)
+      !! Each column stacks the spins' (nvirt, nocc) rotations. Device-resident.
+      integer :: s, k, no, nv, n, ov0
+      n = this%nao
+      ov0 = 0
+      do s = 1, this%nspin
+         do k = 1, size(cols)
+            call this%rotation_density(lp, s, 2.0_dp/(this%nspin*scale(k)), x(ov0 + 1, cols(k)), 0.0_dp, this%d(:, :, k, s))
+            if (allocated(this%fit)) call cphf_copy_matrix(n, this%orb(s)%nocc, this%half, this%fit%y(:, :, k))
+         end do
+         ov0 = ov0 + this%orb(s)%nocc*this%orb(s)%nvirt
+      end do
+      call this%build(b, eri, lp, size(cols))
+      ov0 = 0
+      do s = 1, this%nspin
+         no = this%orb(s)%nocc
+         nv = this%orb(s)%nvirt
+         if (no*nv == 0) cycle
+         do k = 1, size(cols)
+            call lp%gemm("N", "N", n, no, n, 1.0_dp, this%g(:, :, k, s), n, this%orb(s)%c, n, 0.0_dp, this%half, n)
+            if (allocated(this%fit)) call cphf_axpy_matrix(n, no, 1.0_dp, this%fit%kc(:, :, k), this%half)
+            call lp%gemm("T", "N", nv, no, n, scale(k), this%orb(s)%c(:, no + 1:no + nv), n, this%half, n, 0.0_dp, &
+                         ax(ov0 + 1, cols(k)), nv)
+         end do
+         ov0 = ov0 + no*nv
+      end do
+      call lp%sync()
+   end subroutine potential_apply
 
    subroutine potential_build(this, b, eri, lp, n)
       !! g from the first n densities of d, unscreened by them (this module's header) unless
