@@ -692,6 +692,23 @@ file(GLOB _hess_sources "${_hess_dir}/*.F90")
 list(LENGTH _hess_sources _nhess)
 message(STATUS "terco: ${_nhess} Hessian kernel modules in ${_hess_dir}")
 target_sources(${main_lib} PRIVATE ${_hess_sources})
+# The RI-MP2 Hessian's three- and two-centre kernels (scripts/gen_df_hess.py),
+# at the density-fitting ceilings, the orbital one no higher than the
+# four-centre kernels': the Hessian needs both, over the same shell pairs.
+set(_df_hess_lmax ${TERCO_LMAX})
+if(NOT "${TERCO_DF_LMAX}" STREQUAL "" AND TERCO_DF_LMAX LESS TERCO_LMAX)
+  set(_df_hess_lmax ${TERCO_DF_LMAX})
+endif()
+set(_df_hess_dir "${CMAKE_BINARY_DIR}/generated_df_hess")
+set(_df_hess_stage "${CMAKE_BINARY_DIR}/stage/generated_df_hess")
+macro(_terco_gen_df_hess)
+  terco_gen("gen_df_hess.py" ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/gen_df_hess.py
+            --lmax ${_df_hess_lmax} --lmax-aux ${TERCO_DF_LMAX_AUX} ${_order_flag} -o ${_df_hess_stage})
+endmacro()
+terco_generate("RI-MP2 Hessian kernels" _terco_gen_df_hess "${_df_hess_stage}" "${_df_hess_dir}" ON ON
+               ${_s}/gen_df_hess.py ${_s}/gen_hess.py)
+file(GLOB _df_hess_sources "${_df_hess_dir}/*.F90")
+target_sources(${main_lib} PRIVATE ${_df_hess_sources})
 
 # --- McMurchie-Davidson J engine ----------------------------------------------
 #

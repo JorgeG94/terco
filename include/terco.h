@@ -885,8 +885,8 @@ int trc_hessian_step(trc_handle_t handle, double* step);
  * How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
  * differences of the analytic gradient, for everything that has one; or
  * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
- * functional but the double hybrids, restricted or unrestricted, with four-centre
- * integrals on one rank. Invalidates the last Hessian.
+ * functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
+ * restricted Hartree-Fock reference, with four-centre integrals on one rank. Invalidates the last Hessian.
  */
 int trc_set_hessian_method(trc_handle_t handle, int method);
 

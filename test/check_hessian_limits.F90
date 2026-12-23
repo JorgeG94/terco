@@ -4,6 +4,7 @@ module check_hessian_limits_suite
    !! same molecule: batches planned from a small device memory (`device_memory_set_cap`; the host
    !! reports none, so nothing else in CI runs the planner), the refusal below the reserve, and the
    !! CPHF's density screen of two spins at a threshold where its trial densities are rescaled.
+   !! RI-MP2: waters far apart, where the pair list drops shell pairs, and what it refuses.
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -13,9 +14,10 @@ module check_hessian_limits_suite
    use trc_device_memory, only: device_memory_set_cap
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
+   use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
-   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, trc_scf_hessian_uhf, &
-                           SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_hess_orbitals_t, trc_scf_hessian_rhf, &
+                           trc_scf_hessian_uhf, SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
    implicit none
    private
    public :: collect_hessian_limits
@@ -29,7 +31,9 @@ contains
       testsuite = [ &
                   new_unittest("RHF: batches planned from a small device memory", test_rhf_planned), &
                   new_unittest("RHF: a device without room is refused", test_rhf_refused), &
-                  new_unittest("UHF: the density screen at a loose threshold", test_uhf_screen) &
+                  new_unittest("UHF: the density screen at a loose threshold", test_uhf_screen), &
+                  new_unittest("RI-MP2: waters far apart, screened vs tighter", test_rimp2_separated), &
+                  new_unittest("RI-MP2: no room, or orbitals missing, is refused", test_rimp2_refused) &
                   ]
    end subroutine collect_hessian_limits
 
@@ -117,6 +121,47 @@ contains
       call b%release()
    end subroutine test_uhf_screen
 
+   subroutine test_rimp2_separated(error)
+      !! Two waters 8 Angstrom apart: at 1e-10 the pair list drops every pair between them.
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: b, aux
+      type(trc_scf_result_t) :: scf
+      type(trc_rimp2_hess_result_t) :: loose, tight
+      type(error_t) :: err
+      call waters(2, 8.0_dp, "6-31gs", b)
+      call waters(2, 8.0_dp, "cc-pvdz-rifit", aux)
+      call converge(b, scf)
+      call rimp2_hessian(b, aux, scf, 1.0e-10_dp, 0, loose, err)
+      if (.not. err%has_error()) call rimp2_hessian(b, aux, scf, 1.0e-14_dp, 0, tight, err)
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call check(error, all(abs(loose%hess - tight%hess) < 1.0e-7_dp), "the screened Hessian is off by "// &
+                 to_string(maxval(abs(loose%hess - tight%hess)), "es10.2"))
+      call aux%release()
+      call b%release()
+   end subroutine test_rimp2_separated
+
+   subroutine test_rimp2_refused(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_basis_t) :: b, aux
+      type(trc_scf_result_t) :: scf
+      type(trc_rimp2_hess_result_t) :: res
+      type(error_t) :: err, fewer
+      call waters(1, 0.0_dp, "sto-3g", b)
+      call waters(1, 0.0_dp, "cc-pvdz-rifit", aux)
+      call converge(b, scf)
+      call device_memory_set_cap(1000_int64)
+      call rimp2_hessian(b, aux, scf, THRESH, 0, res, err)
+      call device_memory_set_cap(0_int64)
+      ! The reference's own planner would refuse this cap too: the amplitudes' message must come first.
+      call check(error, index(err%get_message(), "amplitudes") > 0, "not refused for its amplitudes: "//err%get_message())
+      if (allocated(error)) return
+      call rimp2_hessian(b, aux, scf, THRESH, 1, res, fewer)
+      call check(error, index(fewer%get_message(), "every basis function") > 0, "a missing orbital was accepted")
+      call aux%release()
+      call b%release()
+   end subroutine test_rimp2_refused
+
    subroutine same(error, a, c, tol)
       type(error_type), allocatable, intent(out) :: error
       type(trc_hess_result_t), intent(in) :: a, c
@@ -181,6 +226,28 @@ contains
       call trc_scf_hessian_rhf(b, la, nint(sum(b%at_z))/2, scf%cmo(:, 1:n, 1), scf%eps(1:n, 1), o, res, err)
       call la%release()
    end subroutine rhf_hessian
+
+   subroutine rimp2_hessian(b, aux, scf, thresh_eri, dropped, res, err)
+      type(trc_basis_t), intent(inout) :: b, aux
+      type(trc_scf_result_t), intent(in) :: scf
+      real(dp), intent(in) :: thresh_eri
+      integer, intent(in) :: dropped
+      !! Orbitals to leave out, from the top.
+      type(trc_rimp2_hess_result_t), intent(out) :: res
+      type(error_t), intent(out) :: err
+      type(trc_linalg_t) :: la
+      type(trc_rimp2_hess_options_t) :: o
+      type(trc_hess_orbitals_t) :: orbitals
+      integer :: n
+      o%eri_thresh = thresh_eri
+      n = size(scf%eps, 1) - scf%n_lindep - dropped
+      orbitals%nocc = [nint(sum(b%at_z))/2]
+      orbitals%c = scf%cmo(:, 1:n, :)
+      orbitals%eps = scf%eps(1:n, :)
+      call la%init(b%nao)
+      call trc_rimp2_hessian(b, aux, la, orbitals, o, res, err)
+      call la%release()
+   end subroutine rimp2_hessian
 
 end module check_hessian_limits_suite
 

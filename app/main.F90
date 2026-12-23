@@ -330,8 +330,8 @@ program trc_main
                        "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
                        "validated), checked before any displacement runs; single rank only for now")
    call r%cli%add_option("hessian-method", "--hessian by fd (finite differences of the gradient, the default) or "// &
-                         "analytic (the coupled-perturbed equations: Hartree-Fock and every functional but the double "// &
-                         "hybrids, with four-centre integrals on one rank)", default="fd")
+                         "analytic (the coupled-perturbed equations: Hartree-Fock, Kohn-Sham, or --rimp2 over "// &
+                         "RHF; no double hybrid; four-centre integrals, one rank)", default="fd")
    call r%cli%add_option("step", "--hessian-method fd's displacement, Bohr (0.005)", default="0.005")
    call r%cli%add_option("temperature", "temperature for --hessian's thermochemistry, K (298.15)", &
                          default="298.15")
@@ -747,9 +747,10 @@ program trc_main
       end if
       ! What the library would refuse only after the SCF
       if (r%hess_method == "analytic") then
-         if (r%rimp2 .or. r%df .or. r%nranks > 1 .or. r%cli%is_set("pcm") .or. r%cli%is_set("ecp")) then
-            call run_die(r, "--hessian-method analytic covers Hartree-Fock and Kohn-Sham with four-centre integrals "// &
-                         "on one rank: no double hybrid, --rimp2, --df, --pcm or --ecp; use --hessian-method fd")
+         if ((r%rimp2 .and. len(r%func) > 0) .or. r%df .or. r%nranks > 1 .or. r%cli%is_set("pcm") .or. r%cli%is_set("ecp")) then
+            call run_die(r, "--hessian-method analytic covers Hartree-Fock, Kohn-Sham and RI-MP2 over RHF, with "// &
+                         "four-centre integrals on one rank: no double hybrid, --df, --pcm or --ecp; use "// &
+                         "--hessian-method fd")
          end if
       end if
       call r%cli%get("step", r%hess_step, r%err)

@@ -588,8 +588,12 @@ are split across ranks by surface point.
   in `trc_vv10_response.F90`) goes over the grid in chunks: the second
   derivatives, the derivative potentials of a batch's atoms, and the kernel of
   the coupled-perturbed equations. The grid is held fixed, so the matrix is
-  translationally invariant only as far as the grid is converged. Double hybrids
-  and every other method take a finite difference of the gradient.
+  translationally invariant only as far as the grid is converged. RI-MP2
+  over RHF adds its own part (`src/post_hf/rimp2/trc_rimp2_hess.F90`): the
+  reference's CPHF solutions, one Z-vector and the amplitudes' derivatives, a
+  few occupied orbitals at a time, with no second set of coupled-perturbed
+  solves. Double hybrids and every other method take a finite difference of the
+  gradient.
 - **RI-MP2 and double-hybrid gradients** (`src/post_hf/rimp2/trc_rimp2_grad.F90`)
   add the correlation's relaxed and energy-weighted densities, from a
   Z-vector solved against the reference's own orbital Hessian: CPHF for an

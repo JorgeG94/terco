@@ -89,6 +89,7 @@ echo "fpm_generate: MD J/K kernels"
 
 echo "fpm_generate: analytic Hessian kernels"
 "${py}" scripts/gen_hess.py --lmax ${lmax} -o "${stage}" > /dev/null
+"${py}" scripts/gen_df_hess.py --lmax ${lmax} --lmax-aux 4 -o "${stage}" > /dev/null
 
 # Swap in only once everything generated, so a failure never leaves a
 # half-written set behind for fpm to pick up.
