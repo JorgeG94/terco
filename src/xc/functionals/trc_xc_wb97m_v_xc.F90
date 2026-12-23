@@ -24,10 +24,11 @@ module trc_xc_wb97m_v_xc
    !! tau_s = tau/2, then reduces: vrho = (vrho_a + vrho_b)/2, vsigma = (vsigma_aa + vsigma_ab +
    !! vsigma_bb)/4, vtau = (vtau_a + vtau_b)/2.
    !!
-   !! Only exc and exc_vxc exist, as for every translated meta-GGA. There is no fxc, so
-   !! coupled-perturbed solves must refuse this functional.
+   !! As for every translated meta-GGA, exc, exc_vxc and vxc_fxc_polar exist. The last is not the
+   !! derivative of the code above it but of the formulas: the energy is five terms P(rho) g(t, s2),
+   !! two exchange, two same-spin and one opposite-spin, and product_second does each of them.
    use pic_types, only: dp
-   use trc_xc_pw91_lda_mod, only: pw91_lda_mod_exc_vxc_polar
+   use trc_xc_pw91_lda_mod, only: pw91_lda_mod_exc_vxc_polar, pw91_lda_mod_vxc_fxc_polar
    use trc_xc_util, only: m_cbrt_3, m_cbrt_4, m_cbrt_one_ov_pi, m_pi, xc_cbrt, xc_erf
    implicit none
    private
@@ -36,6 +37,10 @@ module trc_xc_wb97m_v_xc
    public :: wb97m_v_xc_exc_vxc_unpolar
    public :: wb97m_v_xc_exc_polar
    public :: wb97m_v_xc_exc_vxc_polar
+   public :: wb97m_v_xc_vxc_fxc_polar
+
+   integer, parameter :: NV = 6
+   !! The variables of the second derivatives: rho_a, rho_b, sigma_aa, sigma_bb, tau_a, tau_b.
 
    ! Inputs are floored as libxc does (work_mgga_inc.c, read to match its thresholds): rho at
    ! dens_threshold (1e-13), tau at tau_threshold (1e-20), sigma at dens_threshold^(4/3) squared.
@@ -401,5 +406,237 @@ contains
       de_dsigma = e_css*dg_du*du_dsigma
       de_dtau = e_css*dg_dw*dw_dtau
    end subroutine css_term
+
+   pure subroutine wb97m_v_xc_vxc_fxc_polar(rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, &
+      tau_a, tau_b, vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, vtau_b, &
+      v2rho2_aa, v2rho2_ab, v2rho2_bb, &
+      v2rhosigma_a_aa, v2rhosigma_a_ab, v2rhosigma_a_bb, &
+      v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb, &
+      v2rhotau_a_a, v2rhotau_a_b, v2rhotau_b_a, v2rhotau_b_b, &
+      v2sigma2_aa_aa, v2sigma2_aa_ab, v2sigma2_aa_bb, v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb, &
+      v2sigmatau_aa_a, v2sigmatau_aa_b, v2sigmatau_ab_a, v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, &
+      v2tau2_aa, v2tau2_ab, v2tau2_bb)
+      !! First and second derivatives of rho eps. sigma_ab is not read, and its derivatives are zero.
+      !$acc routine seq
+      real(dp), intent(in) :: rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b
+      real(dp), intent(out) :: vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, vtau_b
+      real(dp), intent(out) :: v2rho2_aa, v2rho2_ab, v2rho2_bb
+      real(dp), intent(out) :: v2rhosigma_a_aa, v2rhosigma_a_ab, v2rhosigma_a_bb
+      real(dp), intent(out) :: v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb
+      real(dp), intent(out) :: v2rhotau_a_a, v2rhotau_a_b, v2rhotau_b_a, v2rhotau_b_b
+      real(dp), intent(out) :: v2sigma2_aa_aa, v2sigma2_aa_ab, v2sigma2_aa_bb
+      real(dp), intent(out) :: v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb
+      real(dp), intent(out) :: v2sigmatau_aa_a, v2sigmatau_aa_b, v2sigmatau_ab_a, v2sigmatau_ab_b
+      real(dp), intent(out) :: v2sigmatau_bb_a, v2sigmatau_bb_b
+      real(dp), intent(out) :: v2tau2_aa, v2tau2_ab, v2tau2_bb
+      real(dp) :: v(NV), h(NV, NV)
+      v = 0.0_dp
+      h = 0.0_dp
+      ! The thresholds of wb97m_v_xc_exc_vxc_polar.
+      if (rho_a + rho_b > dens_tol) then
+         call wb97m_v_second(max(rho_a, floor_rho), max(rho_b, floor_rho), max(sigma_aa, floor_sigma), &
+            max(sigma_bb, floor_sigma), max(tau_a, floor_tau), max(tau_b, floor_tau), v, h)
+      end if
+      vrho_a = v(1)
+      vrho_b = v(2)
+      vsigma_aa = v(3)
+      vsigma_ab = 0.0_dp
+      vsigma_bb = v(4)
+      vtau_a = v(5)
+      vtau_b = v(6)
+      v2rho2_aa = h(1, 1)
+      v2rho2_ab = h(1, 2)
+      v2rho2_bb = h(2, 2)
+      v2rhosigma_a_aa = h(1, 3)
+      v2rhosigma_a_ab = 0.0_dp
+      v2rhosigma_a_bb = h(1, 4)
+      v2rhosigma_b_aa = h(2, 3)
+      v2rhosigma_b_ab = 0.0_dp
+      v2rhosigma_b_bb = h(2, 4)
+      v2rhotau_a_a = h(1, 5)
+      v2rhotau_a_b = h(1, 6)
+      v2rhotau_b_a = h(2, 5)
+      v2rhotau_b_b = h(2, 6)
+      v2sigma2_aa_aa = h(3, 3)
+      v2sigma2_aa_ab = 0.0_dp
+      v2sigma2_aa_bb = h(3, 4)
+      v2sigma2_ab_ab = 0.0_dp
+      v2sigma2_ab_bb = 0.0_dp
+      v2sigma2_bb_bb = h(4, 4)
+      v2sigmatau_aa_a = h(3, 5)
+      v2sigmatau_aa_b = h(3, 6)
+      v2sigmatau_ab_a = 0.0_dp
+      v2sigmatau_ab_b = 0.0_dp
+      v2sigmatau_bb_a = h(4, 5)
+      v2sigmatau_bb_b = h(4, 6)
+      v2tau2_aa = h(5, 5)
+      v2tau2_ab = h(5, 6)
+      v2tau2_bb = h(6, 6)
+   end subroutine wb97m_v_xc_vxc_fxc_polar
+
+   pure subroutine wb97m_v_second(rho_a, rho_b, sigma_aa, sigma_bb, tau_a, tau_b, v, h)
+      !! v and h: the gradient and the Hessian of the energy density in the NV variables.
+      !$acc routine seq
+      real(dp), intent(in) :: rho_a, rho_b, sigma_aa, sigma_bb, tau_a, tau_b
+      real(dp), intent(inout) :: v(NV), h(NV, NV)
+      real(dp) :: rho(2), sigma(2), tau(2)
+      real(dp) :: t(2), t1(NV, 2), t2(NV, NV, 2), s(2), s1(NV, 2), s2(NV, NV, 2)
+      real(dp) :: tav1(NV), tav2(NV, NV), sav1(NV), sav2(NV, NV), p1(NV), p2(NV, NV), pos1(NV), pos2(NV, NV)
+      real(dp) :: tav, sav, p, pos
+      real(dp) :: eps, va, vb, faa, fab, fbb, fx, fx1, fx2, a, e, e1, e2
+      real(dp) :: vs, vo, fs, r13
+      integer :: k, i, j
+      rho(1) = rho_a
+      rho(2) = rho_b
+      sigma(1) = sigma_aa
+      sigma(2) = sigma_bb
+      tau(1) = tau_a
+      tau(2) = tau_b
+      t1 = 0.0_dp
+      t2 = 0.0_dp
+      s1 = 0.0_dp
+      s2 = 0.0_dp
+      pos1 = 0.0_dp
+      pos2 = 0.0_dp
+      call pw91_lda_mod_exc_vxc_polar(rho(1), rho(2), eps, va, vb)
+      call pw91_lda_mod_vxc_fxc_polar(rho(1), rho(2), va, vb, faa, fab, fbb)
+      pos = (rho(1) + rho(2))*eps
+      pos1(1) = va
+      pos1(2) = vb
+      pos2(1, 1) = faa
+      pos2(1, 2) = fab
+      pos2(2, 1) = fab
+      pos2(2, 2) = fbb
+      do k = 1, 2
+         ! t = c rho^(5/3)/tau and s2 = sigma rho^(-8/3) of spin k.
+         i = 2 + k
+         j = 4 + k
+         r13 = xc_cbrt(rho(k))
+         t(k) = c_tau_ueg*rho(k)*r13*r13/tau(k)
+         t1(k, k) = (5.0_dp/3.0_dp)*t(k)/rho(k)
+         t1(j, k) = -t(k)/tau(k)
+         t2(k, k, k) = (2.0_dp/3.0_dp)*t1(k, k)/rho(k)
+         t2(k, j, k) = -t1(k, k)/tau(k)
+         t2(j, k, k) = t2(k, j, k)
+         t2(j, j, k) = -2.0_dp*t1(j, k)/tau(k)
+         s1(i, k) = 1.0_dp/(rho(k)*r13)**2
+         s(k) = sigma(k)*s1(i, k)
+         s1(k, k) = -(8.0_dp/3.0_dp)*s(k)/rho(k)
+         s2(k, k, k) = -(11.0_dp/3.0_dp)*s1(k, k)/rho(k)
+         s2(k, i, k) = -(8.0_dp/3.0_dp)*s1(i, k)/rho(k)
+         s2(i, k, k) = s2(k, i, k)
+         ! Exchange: P = e_x^UEG F_x(a), a = omega/k_F ~ rho^(-1/3).
+         a = omega_sr/xc_cbrt(6.0_dp*m_pi*m_pi*rho(k))
+         call sr_attenuation(a, fx, fx1)
+         fx2 = sr_attenuation_second(a)
+         e = -c_ueg*rho(k)*r13
+         e1 = (4.0_dp/3.0_dp)*e/rho(k)
+         e2 = (1.0_dp/3.0_dp)*e1/rho(k)
+         p1 = 0.0_dp
+         p2 = 0.0_dp
+         p = e*fx
+         p1(k) = e1*fx - e*fx1*a/(3.0_dp*rho(k))
+         p2(k, k) = e2*fx - 2.0_dp*e1*fx1*a/(3.0_dp*rho(k)) &
+                    + e*(fx2*a*a + 4.0_dp*fx1*a)/(9.0_dp*rho(k)**2)
+         call product_second(1, gamma_x, p, p1, p2, t(k), t1(:, k), t2(:, :, k), s(k), s1(:, k), s2(:, :, k), v, h)
+         ! Same-spin correlation: P = the PW92 energy of this spin alone.
+         if (k == 1) then
+            call pw91_lda_mod_exc_vxc_polar(rho(k), 0.0_dp, eps, vs, vo)
+            call pw91_lda_mod_vxc_fxc_polar(rho(k), 0.0_dp, vs, vo, fs, fab, fbb)
+         else
+            call pw91_lda_mod_exc_vxc_polar(0.0_dp, rho(k), eps, vo, vs)
+            call pw91_lda_mod_vxc_fxc_polar(0.0_dp, rho(k), vo, vs, fbb, fab, fs)
+         end if
+         p = rho(k)*eps
+         p1(k) = vs
+         p2(k, k) = fs
+         call product_second(2, gamma_css, p, p1, p2, t(k), t1(:, k), t2(:, :, k), s(k), s1(:, k), s2(:, :, k), v, h)
+         pos = pos - p
+         pos1(k) = pos1(k) - vs
+         pos2(k, k) = pos2(k, k) - fs
+      end do
+      ! Opposite-spin correlation, on the averages of t and s2.
+      tav = 0.5_dp*(t(1) + t(2))
+      sav = 0.5_dp*(s(1) + s(2))
+      do i = 1, NV
+         tav1(i) = 0.5_dp*(t1(i, 1) + t1(i, 2))
+         sav1(i) = 0.5_dp*(s1(i, 1) + s1(i, 2))
+         do j = 1, NV
+            tav2(j, i) = 0.5_dp*(t2(j, i, 1) + t2(j, i, 2))
+            sav2(j, i) = 0.5_dp*(s2(j, i, 1) + s2(j, i, 2))
+         end do
+      end do
+      call product_second(3, gamma_cos, pos, pos1, pos2, tav, tav1, tav2, sav, sav1, sav2, v, h)
+   end subroutine wb97m_v_second
+
+   pure subroutine product_second(term, gamma, p, p1, p2, t, t1, t2, s, s1, s2, v, h)
+      !! Adds the gradient and the Hessian of p g(w(t), u(s)) from those of p, t and s, with
+      !! w = (t - 1)/(t + 1), u = gamma s/(1 + gamma s) and g the power series of `term`:
+      !! 1 exchange, 2 same-spin, 3 opposite-spin.
+      !$acc routine seq
+      integer, intent(in) :: term
+      real(dp), intent(in) :: gamma, p, t, s
+      real(dp), intent(in) :: p1(NV), p2(NV, NV), t1(NV), t2(NV, NV), s1(NV), s2(NV, NV)
+      real(dp), intent(inout) :: v(NV), h(NV, NV)
+      real(dp) :: w, w1, w2, u, u1, u2, g, gw, gu, gww, gwu, guu, gt, gs, gtt, gts, gss, gi, gj
+      integer :: i, j
+      w = (t - 1.0_dp)/(t + 1.0_dp)
+      w1 = 2.0_dp/(t + 1.0_dp)**2
+      w2 = -2.0_dp*w1/(t + 1.0_dp)
+      u = gamma*s/(1.0_dp + gamma*s)
+      u1 = gamma/(1.0_dp + gamma*s)**2
+      u2 = -2.0_dp*gamma*u1/(1.0_dp + gamma*s)
+      if (term == 1) then
+         g = c_x00 + c_x10*w + c_x01*u
+         gw = c_x10
+         gu = c_x01
+         gww = 0.0_dp
+         gwu = 0.0_dp
+         guu = 0.0_dp
+      else if (term == 2) then
+         g = c_css00 + c_css10*w + c_css20*w**2 + c_css43*w**4*u**3 + c_css04*u**4
+         gw = c_css10 + 2.0_dp*c_css20*w + 4.0_dp*c_css43*w**3*u**3
+         gu = 3.0_dp*c_css43*w**4*u**2 + 4.0_dp*c_css04*u**3
+         gww = 2.0_dp*c_css20 + 12.0_dp*c_css43*w**2*u**3
+         gwu = 12.0_dp*c_css43*w**3*u**2
+         guu = 6.0_dp*c_css43*w**4*u + 12.0_dp*c_css04*u**2
+      else
+         g = c_cos00 + c_cos10*w + c_cos20*w**2 + c_cos60*w**6 + (c_cos21*w**2 + c_cos61*w**6)*u
+         gw = c_cos10 + 2.0_dp*c_cos20*w + 6.0_dp*c_cos60*w**5 + (2.0_dp*c_cos21*w + 6.0_dp*c_cos61*w**5)*u
+         gu = c_cos21*w**2 + c_cos61*w**6
+         gww = 2.0_dp*c_cos20 + 30.0_dp*c_cos60*w**4 + (2.0_dp*c_cos21 + 30.0_dp*c_cos61*w**4)*u
+         gwu = 2.0_dp*c_cos21*w + 6.0_dp*c_cos61*w**5
+         guu = 0.0_dp
+      end if
+      gt = gw*w1
+      gs = gu*u1
+      gtt = gww*w1*w1 + gw*w2
+      gts = gwu*w1*u1
+      gss = guu*u1*u1 + gu*u2
+      do j = 1, NV
+         gj = gt*t1(j) + gs*s1(j)
+         v(j) = v(j) + p1(j)*g + p*gj
+         do i = 1, NV
+            gi = gt*t1(i) + gs*s1(i)
+            h(i, j) = h(i, j) + p2(i, j)*g + p1(i)*gj + p1(j)*gi &
+                      + p*(gtt*t1(i)*t1(j) + gts*(t1(i)*s1(j) + s1(i)*t1(j)) + gss*s1(i)*s1(j) &
+                           + gt*t2(i, j) + gs*s2(i, j))
+         end do
+      end do
+   end subroutine product_second
+
+   pure real(dp) function sr_attenuation_second(a) result(d2)
+      !! F_x''(a), the derivative of sr_attenuation's dfx_da, switched to the series where it is.
+      !$acc routine seq
+      real(dp), intent(in) :: a
+      real(dp) :: x2
+      if (a > 4.0_dp) then
+         x2 = 1.0_dp/(a*a)
+         d2 = x2*x2*(2.0_dp/3.0_dp + x2*(-1.0_dp/3.0_dp + x2*(1.0_dp/10.0_dp + x2*(-1.0_dp/45.0_dp + &
+              x2*(1.0_dp/252.0_dp + x2*(-1.0_dp/1680.0_dp + x2/12960.0_dp))))))
+      else
+         d2 = (4.0_dp - 8.0_dp*a*a) + (4.0_dp + 8.0_dp*a*a)*exp(-1.0_dp/(a*a))
+      end if
+   end function sr_attenuation_second
 
 end module trc_xc_wb97m_v_xc

@@ -81,14 +81,14 @@ rc = trc_fock(heri, hbas, d, g, 1.0d0, 1.0d0, 1, 0.0d0)   ! last: omega, 0 = Cou
 
 ## TDDFT excitation energies and excited-state gradients through the C ABI
 
-Closed-shell singlet and (since ABI 1.42) triplet TDA/CIS and RPA (TDHF, Casida)
+Closed-shell singlet and (since ABI 1.44) triplet TDA/CIS and RPA (TDHF, Casida)
 excitation energies, and the gradient of one singlet root, are in the C ABI since version 1.30, on the converged
 reference of the handle (Cartesian or spherical basis, the latter
 since ABI 1.35, over a `--df` fit since ABI 1.36, energies only; LDA, GGA and global-hybrid functionals). The Fortran entry is `trc_tddft_run_solve` and
 `trc_tddft_run_gradient` (module `trc_tddft_run`); over a `--df` reference it is
 `trc_tddft_run_solve_fitted`, which takes the `df_jk_t` the SCF converged with.
 
-Since ABI 1.43 an unrestricted reference (multiplicity above 1) gives its spin-conserving
+Since ABI 1.45 an unrestricted reference (multiplicity above 1) gives its spin-conserving
 roots with the same calls, and `singlet = -2` the collinear spin-flip TDA with
 `trc_tddft_spin_squares`; energies only, no `--df`. In Fortran set `opts%nbeta`
 to the beta electron count; `opts%spin = TDDFT_SPIN_FLIP` asks for spin flip and
@@ -96,16 +96,16 @@ to the beta electron count; `opts%spin = TDDFT_SPIN_FLIP` asks for spin flip and
 
 | Call | What it does |
 |---|---|
-| `trc_set_tddft(h, nroots, tda, singlet, target_root, grid_response)` | the roots wanted, TDA (non-zero) or RPA, `singlet` (1; 0 for triplets and 2 for `nroots` of each spin merged by energy, both energies only and since ABI 1.42; -2 for spin flip, ABI 1.43), the root, from 1, that the gradient and `trc_tddft_energy` follow, and the grid response of a Kohn-Sham gradient (non-zero: the exact derivative; zero: Pulay only, as pyscf) |
+| `trc_set_tddft(h, nroots, tda, singlet, target_root, grid_response)` | the roots wanted, TDA (non-zero) or RPA, `singlet` (1; 0 for triplets and 2 for `nroots` of each spin merged by energy, both energies only and since ABI 1.44; -2 for spin flip, ABI 1.43), the root, from 1, that the gradient and `trc_tddft_energy` follow, and the grid response of a Kohn-Sham gradient (non-zero: the exact derivative; zero: Pulay only, as pyscf) |
 | `trc_set_tddft_convergence(h, conv_tol, max_iteration, cpks_tol, cpks_max_iteration, roots_per_sweep)` | the solver and Z-vector settings; each 0 resets that setting to its default (1e-8, 50, 1e-9, 100, 2) |
 | `trc_set_tddft_missed_root_iterations(h, n)` | the iterations after the probe in which candidate Ritz pairs beyond the buffer are still iterated (0, the default since ABI 1.33, 24 before: none is iterated, so fewer matvecs, and the candidates are reported open (`trc_tddft_window_open`); 24 recovers a root the guesses miss, and is what to set before differentiating a followed root with `trc_run_gradient` or `trc_opt_set_tddft` (the CLI does for `--grad`/`--opt`); negative is `TRC_ERR_BADARG`; ABI 1.31) |
 | `trc_set_tddft_density_screen(h, on)` | whether the excited-state matvec screens its integrals by the trial densities (non-zero, the default) or not (zero: the same roots to the integral threshold, a slower run, logged as a warning; the gradient's Z-vector never screens this way; ABI 1.32) |
 | `trc_check_tddft(h, gradient)` | whether the run would be refused for the settings alone (meta-GGA, range-separated, VV10 or double-hybrid functional, an f basis, PCM, an open shell with `--df` or a core potential, spin flip without a high-spin reference, or with `gradient` a triplet, an open shell or a `--df` reference), before any SCF |
 | `trc_run_tddft(h)` | the roots, after `trc_run_scf` |
 | `trc_tddft_nroots(h, &n)`, `trc_tddft_energies(h, n, omega, f, ynorm, dipole)`, `trc_tddft_character(h, n, hole, particle, weight)` (`n` the roots the arrays hold; fewer than solved is `TRC_ERR_BADARG`), `trc_tddft_target_root(h, &root, &nroots)` | the roots: energies in Eh, oscillator strengths, \|\|Y\|\|^2, transition dipoles, and each root's dominant orbital pair (from the HOMO and the LUMO) |
-| `trc_tddft_spins(h, n, spin)` | each root's multiplicity, 1 or 3 (ABI 1.42); -1 for an open shell's roots and -2 for spin-flip ones (ABI 1.43) |
-| `trc_tddft_spin_squares(h, n, s2)` | <S^2> of each spin-flip root; `TRC_ERR_UNSUPPORTED` for the others (ABI 1.43) |
-| `trc_tddft_character_spins(h, n, hole_spin, particle_spin)` | the spins of the dominant pair: 1 alpha, 2 beta, 0 for a closed shell (ABI 1.43) |
+| `trc_tddft_spins(h, n, spin)` | each root's multiplicity, 1 or 3 (ABI 1.44); -1 for an open shell's roots and -2 for spin-flip ones (ABI 1.43) |
+| `trc_tddft_spin_squares(h, n, s2)` | <S^2> of each spin-flip root; `TRC_ERR_UNSUPPORTED` for the others (ABI 1.45) |
+| `trc_tddft_character_spins(h, n, hole_spin, particle_spin)` | the spins of the dominant pair: 1 alpha, 2 beta, 0 for a closed shell (ABI 1.45) |
 | `trc_tddft_window_open(h, &n)` | the candidate Ritz pairs the missed-root check of the last run left open (0: none; they do not by themselves mean a root is missing; `TRC_ERR_STATE` without a stored result; ABI 1.33) |
 | `trc_tddft_energy(h, &e)` | E_SCF + omega of the target root |
 
@@ -347,4 +347,5 @@ trc_diagnostics(h, diag);
 | `trc_scf_events(h, events)` | 1.37 | `TRC_SCF_NEVENTS` (10) integers: incremental Fock builds, GDM steps, rejected GDM trials, GDM's off-aufbau virtuals at the end, GDM declined at the handover for MOM, the level-shift stall guard dropped the shift, the iteration the second-order phase took over after (0 never), the most orbitals MOM held above aufbau, functions dropped as linearly dependent, the symmetric run declined to C1. After `trc_load_scf` all are 0 but the linear-dependence count |
 | `trc_diagnostics(h, values)` | 1.37 | `TRC_NDIAGNOSTICS` (8) integers, 0 where the run had no such thing: Kohn-Sham grid points, VV10 grid points, the skeleton symmetric build was used, atoms inequivalent under the group, RI-MP2/RI-CCSD auxiliary functions, density-fitting J/K auxiliary functions, Fock builds of the main loop, an effective core potential is attached |
 | `trc_nelec_grid(h, &nelec)` | 1.37 | the electron count the Kohn-Sham grid integrated the converged density to (within the quadrature error of the molecule's count; 0 for Hartree-Fock); a loaded result reports the count stored in the file |
+| `trc_set_hessian_method(h, method)`, `trc_hessian_method(h, &method)` | 1.42 | what `trc_run_hessian` computes: `TRC_HESSIAN_FD` (0, the default), differences of the gradient, or `TRC_HESSIAN_ANALYTIC` (1), Hartree-Fock and every functional, with four-centre or, for a closed shell, density-fitted integrals (`trc_set_df`), and the double hybrids and RI-MP2 over a closed-shell reference with four-centre integrals, all of them with or without an effective core potential, on one rank and the integration grid held fixed; anything else is `TRC_ERR_UNSUPPORTED`. The analytic one continues an SCF whose commutator is above 1e-7 (the default `conv_diis` allows 1e-5), which replaces its energy, orbitals and density and drops the stored gradient |
 | `trc_set_gradient_grid_response(h, flag)` | 1.37 | whether the Kohn-Sham ground-state gradient (`trc_run_gradient`, and the Hessian from it) differentiates the grid: non-zero, the default, is the exact derivative of terco's energy; zero gives the Pulay terms only, pyscf's default (about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; the RI-MP2 and TDDFT gradients keep their own settings. Drops the stored gradient |

@@ -26,12 +26,12 @@ program trc_main
                        trc_energy_parts, trc_converged, trc_iterations, trc_rimp2_energy, &
                        trc_set_pcm, trc_pcm_energy, trc_save_scf, trc_load_scf, &
                        trc_run_gradient, trc_gradient, trc_set_gradient_grid_response, trc_run_polarizability, trc_polarizability, &
-                       trc_set_geometry, trc_set_hessian_step, trc_run_hessian, &
+                       trc_set_geometry, trc_set_hessian_step, trc_set_hessian_method, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
                        trc_check_rccsd_gradient, &
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
-                       TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO
+                       TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO, TRC_HESSIAN_FD, TRC_HESSIAN_ANALYTIC
    use trc_api, only: trc_bind_device, trc_bind_device_env
    use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
                                 xc_is_double_hybrid
@@ -335,7 +335,10 @@ program trc_main
                        "displacement, so it is the correlated total's Hessian (refused where --grad "// &
                        "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
                        "validated), checked before any displacement runs; single rank only for now")
-   call r%cli%add_option("step", "--hessian's displacement, Bohr (0.005)", default="0.005")
+   call r%cli%add_option("hessian-method", "--hessian by fd (finite differences of the gradient, the default) or "// &
+                         "analytic (the coupled-perturbed equations: Hartree-Fock, Kohn-Sham, and --rimp2 or a "// &
+                         "double hybrid over a closed shell without --df; one rank)", default="fd")
+   call r%cli%add_option("step", "--hessian-method fd's displacement, Bohr (0.005)", default="0.005")
    call r%cli%add_option("temperature", "temperature for --hessian's thermochemistry, K (298.15)", &
                          default="298.15")
    call r%cli%add_option("pressure", "pressure for --hessian's thermochemistry, atm (1.0)", default="1.0")
@@ -743,6 +746,20 @@ program trc_main
    r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq")
    cart = r%cli%is_set("cart")
    if (r%hessian) then
+      call r%cli%get("hessian-method", sval, r%err)
+      call run_check(r, "--hessian-method")
+      r%hess_method = run_to_lower_alloc(trim(sval))
+      if (r%hess_method /= "fd" .and. r%hess_method /= "analytic") then
+         call run_die(r, "--hessian-method must be fd or analytic, got '"//r%hess_method//"'")
+      end if
+      ! What the library would refuse only after the SCF
+      if (r%hess_method == "analytic") then
+         if ((r%rimp2 .and. r%df) .or. r%nranks > 1 .or. r%cli%is_set("pcm")) then
+            call run_die(r, "--hessian-method analytic covers Hartree-Fock, Kohn-Sham, RI-MP2 and double hybrids, on "// &
+                         "one rank: no --df with the last two, no --pcm; use "// &
+                         "--hessian-method fd")
+         end if
+      end if
       call r%cli%get("step", r%hess_step, r%err)
       call run_check(r, "--step")
       if (r%hess_step <= 0.0_dp) call run_die(r, "--step must be positive, got "//to_string(r%hess_step))
@@ -1804,12 +1821,14 @@ program trc_main
       ! before any displacement, so a refused run costs nothing beyond
       ! the SCF this CLI already ran for --grad/the energy anyway.
       call run_api(r, trc_set_hessian_step(r%h, real(r%hess_step, c_double)))
+      call run_api(r, trc_set_hessian_method(r%h, merge(TRC_HESSIAN_ANALYTIC, TRC_HESSIAN_FD, r%hess_method == "analytic")))
       ! Quiet for the 2*3*natm displaced SCFs only -- the reference SCF
       ! trc_run_hessian itself requires (this context's own, already run
       ! above at base_verbose, or at loop_verbose if --opt-freq's own
       ! reconvergence SCF is what left it converged) is never re-run here.
       ! Restored before `st` reaches `api`, which may die.
-      call run_api(r, trc_set_verbose(r%h, loop_verbose))
+      ! The analytic one runs at most one more SCF and stays as talkative as the first.
+      if (r%hess_method == "fd") call run_api(r, trc_set_verbose(r%h, loop_verbose))
       st = trc_run_hessian(r%h)
       call run_api(r, trc_set_verbose(r%h, base_verbose))
       call run_api(r, st)

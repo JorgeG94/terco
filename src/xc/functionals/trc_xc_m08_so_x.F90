@@ -22,14 +22,15 @@
 !
 ! A meta-GGA also takes the kinetic-energy density tau = 1/2 sum_i
 ! |grad psi_i|^2 (the total in the unpolarised routines, one per spin in
-! the polarised ones) and returns vtau = d(rho eps)/d tau. Only `exc` and
-! `exc_vxc` are translated, and the Laplacian argument ExchCXX carries
-! (unused by this kernel) is dropped; see tools/exchcxx_to_fortran.py.
+! the polarised ones) and returns vtau = d(rho eps)/d tau. Of the second
+! derivatives only `vxc_fxc_polar` is translated, and the Laplacian argument
+! ExchCXX carries (unused by this kernel) is dropped; see
+! tools/exchcxx_to_fortran.py.
 !
 module trc_xc_m08_so_x
    use pic_types, only: dp
    use trc_xc_util, only: enforce_fermi_hole_curvature, enforce_polar_sigma_constraints, &
-      m_cbrt_2, m_cbrt_3, m_cbrt_6, m_cbrt_pi, m_cbrt_pi_sq, xc_cbrt
+      m_cbrt_2, m_cbrt_3, m_cbrt_6, m_cbrt_pi, m_cbrt_pi_sq, m_pi_sq, xc_cbrt
    implicit none
    private
 
@@ -37,6 +38,7 @@ module trc_xc_m08_so_x
    public :: m08_so_x_exc_vxc_unpolar
    public :: m08_so_x_exc_polar
    public :: m08_so_x_exc_vxc_polar
+   public :: m08_so_x_vxc_fxc_polar
 
    real(dp), parameter :: dens_tol = 1e-15_dp
    real(dp), parameter :: zeta_tol = 1e-15_dp
@@ -155,6 +157,80 @@ contains
             vsigma_bb, vtau_a, vtau_b)
       end if
    end subroutine m08_so_x_exc_vxc_polar
+
+   pure subroutine m08_so_x_vxc_fxc_polar(rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, &
+      tau_b, vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, vtau_b, v2rho2_aa, &
+      v2rho2_ab, v2rho2_bb, v2rhosigma_a_aa, v2rhosigma_a_ab, v2rhosigma_a_bb, &
+      v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb, v2rhotau_a_a, v2rhotau_a_b, &
+      v2rhotau_b_a, v2rhotau_b_b, v2sigma2_aa_aa, v2sigma2_aa_ab, v2sigma2_aa_bb, &
+      v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb, v2sigmatau_aa_a, v2sigmatau_aa_b, &
+      v2sigmatau_ab_a, v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, v2tau2_aa, &
+      v2tau2_ab, v2tau2_bb)
+      !$acc routine seq
+      real(dp), intent(in) :: rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b
+      real(dp), intent(out) :: vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, &
+         vtau_b, v2rho2_aa, v2rho2_ab, v2rho2_bb, v2rhosigma_a_aa, v2rhosigma_a_ab, &
+         v2rhosigma_a_bb, v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb, v2rhotau_a_a, &
+         v2rhotau_a_b, v2rhotau_b_a, v2rhotau_b_b, v2sigma2_aa_aa, v2sigma2_aa_ab, &
+         v2sigma2_aa_bb, v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb, v2sigmatau_aa_a, &
+         v2sigmatau_aa_b, v2sigmatau_ab_a, v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, &
+         v2tau2_aa, v2tau2_ab, v2tau2_bb
+      real(dp) :: rho_a_c, rho_b_c, sigma_aa_c, sigma_ab_c, sigma_bb_c, tau_a_c, tau_b_c
+      vrho_a = 0.0_dp
+      vrho_b = 0.0_dp
+      vsigma_aa = 0.0_dp
+      vsigma_ab = 0.0_dp
+      vsigma_bb = 0.0_dp
+      vtau_a = 0.0_dp
+      vtau_b = 0.0_dp
+      v2rho2_aa = 0.0_dp
+      v2rho2_ab = 0.0_dp
+      v2rho2_bb = 0.0_dp
+      v2rhosigma_a_aa = 0.0_dp
+      v2rhosigma_a_ab = 0.0_dp
+      v2rhosigma_a_bb = 0.0_dp
+      v2rhosigma_b_aa = 0.0_dp
+      v2rhosigma_b_ab = 0.0_dp
+      v2rhosigma_b_bb = 0.0_dp
+      v2rhotau_a_a = 0.0_dp
+      v2rhotau_a_b = 0.0_dp
+      v2rhotau_b_a = 0.0_dp
+      v2rhotau_b_b = 0.0_dp
+      v2sigma2_aa_aa = 0.0_dp
+      v2sigma2_aa_ab = 0.0_dp
+      v2sigma2_aa_bb = 0.0_dp
+      v2sigma2_ab_ab = 0.0_dp
+      v2sigma2_ab_bb = 0.0_dp
+      v2sigma2_bb_bb = 0.0_dp
+      v2sigmatau_aa_a = 0.0_dp
+      v2sigmatau_aa_b = 0.0_dp
+      v2sigmatau_ab_a = 0.0_dp
+      v2sigmatau_ab_b = 0.0_dp
+      v2sigmatau_bb_a = 0.0_dp
+      v2sigmatau_bb_b = 0.0_dp
+      v2tau2_aa = 0.0_dp
+      v2tau2_ab = 0.0_dp
+      v2tau2_bb = 0.0_dp
+      if (rho_a + rho_b > dens_tol) then
+         rho_a_c = max(rho_a, dens_tol)
+         rho_b_c = max(rho_b, dens_tol)
+         sigma_aa_c = max(sigma_aa, sigma_tol*sigma_tol)
+         sigma_bb_c = max(sigma_bb, sigma_tol*sigma_tol)
+         tau_a_c = max(tau_a, tau_tol)
+         tau_b_c = max(tau_b, tau_tol)
+         sigma_aa_c = enforce_fermi_hole_curvature(sigma_aa_c, rho_a_c, tau_a_c)
+         sigma_bb_c = enforce_fermi_hole_curvature(sigma_bb_c, rho_b_c, tau_b_c)
+         sigma_ab_c = enforce_polar_sigma_constraints(sigma_aa_c, sigma_ab, sigma_bb_c)
+         call m08_so_x_vxc_fxc_polar_impl(rho_a_c, rho_b_c, sigma_aa_c, sigma_ab_c, &
+            sigma_bb_c, tau_a_c, tau_b_c, vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, &
+            vtau_a, vtau_b, v2rho2_aa, v2rho2_ab, v2rho2_bb, v2rhosigma_a_aa, &
+            v2rhosigma_a_ab, v2rhosigma_a_bb, v2rhosigma_b_aa, v2rhosigma_b_ab, &
+            v2rhosigma_b_bb, v2rhotau_a_a, v2rhotau_a_b, v2rhotau_b_a, v2rhotau_b_b, &
+            v2sigma2_aa_aa, v2sigma2_aa_ab, v2sigma2_aa_bb, v2sigma2_ab_ab, v2sigma2_ab_bb, &
+            v2sigma2_bb_bb, v2sigmatau_aa_a, v2sigmatau_aa_b, v2sigmatau_ab_a, &
+            v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, v2tau2_aa, v2tau2_ab, v2tau2_bb)
+      end if
+   end subroutine m08_so_x_vxc_fxc_polar
 
    pure subroutine m08_so_x_exc_unpolar_impl(rho, sigma, tau, eps)
       !$acc routine seq
@@ -1346,5 +1422,1243 @@ contains
       vtau_a = t7 * t805
       vtau_b = t7 * t915
    end subroutine m08_so_x_exc_vxc_polar_impl
+
+   pure subroutine m08_so_x_vxc_fxc_polar_impl(rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, &
+      tau_a, tau_b, vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, vtau_b, &
+      v2rho2_aa, v2rho2_ab, v2rho2_bb, v2rhosigma_a_aa, v2rhosigma_a_ab, v2rhosigma_a_bb, &
+      v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb, v2rhotau_a_a, v2rhotau_a_b, &
+      v2rhotau_b_a, v2rhotau_b_b, v2sigma2_aa_aa, v2sigma2_aa_ab, v2sigma2_aa_bb, &
+      v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb, v2sigmatau_aa_a, v2sigmatau_aa_b, &
+      v2sigmatau_ab_a, v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, v2tau2_aa, &
+      v2tau2_ab, v2tau2_bb)
+      !$acc routine seq
+      real(dp), intent(in) :: rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b
+      real(dp), intent(out) :: vrho_a, vrho_b, vsigma_aa, vsigma_ab, vsigma_bb, vtau_a, &
+         vtau_b, v2rho2_aa, v2rho2_ab, v2rho2_bb, v2rhosigma_a_aa, v2rhosigma_a_ab, &
+         v2rhosigma_a_bb, v2rhosigma_b_aa, v2rhosigma_b_ab, v2rhosigma_b_bb, v2rhotau_a_a, &
+         v2rhotau_a_b, v2rhotau_b_a, v2rhotau_b_b, v2sigma2_aa_aa, v2sigma2_aa_ab, &
+         v2sigma2_aa_bb, v2sigma2_ab_ab, v2sigma2_ab_bb, v2sigma2_bb_bb, v2sigmatau_aa_a, &
+         v2sigmatau_aa_b, v2sigmatau_ab_a, v2sigmatau_ab_b, v2sigmatau_bb_a, v2sigmatau_bb_b, &
+         v2tau2_aa, v2tau2_ab, v2tau2_bb
+      logical :: t2, t11, t15, t21, t167, t172
+      real(dp) :: t3, t4, t29, t30, t31, t6, t32, t33
+      real(dp) :: t34, t47, t48, t49, t51, t60, t66, t72
+      real(dp) :: t78, t84, t90, t96, t102, t108, t114, t126
+      real(dp) :: t127, t130, t133, t136, t139, t142, t145, t148
+      real(dp) :: t151, t154, t157, t957, t1149, t7, t8, t12
+      real(dp) :: t16, t17, t19, t20, t22, t23, t24, t26
+      real(dp) :: t27, t28, t35, t36, t37, t39, t41, t43
+      real(dp) :: t46, t53, t54, t55, t56, t57, t58, t61
+      real(dp) :: t62, t63, t64, t67, t68, t69, t70, t73
+      real(dp) :: t74, t75, t76, t79, t80, t81, t82, t85
+      real(dp) :: t86, t87, t88, t91, t92, t93, t94, t97
+      real(dp) :: t98, t99, t100, t103, t104, t106, t109, t110
+      real(dp) :: t112, t115, t116, t118, t120, t123, t125, t128
+      real(dp) :: t131, t134, t137, t140, t143, t146, t149, t152
+      real(dp) :: t155, t158, t160, t162, t166, t168, t170, t171
+      real(dp) :: t173, t175, t176, t177, t178, t179, t181, t183
+      real(dp) :: t185, t188, t190, t191, t192, t193, t194, t195
+      real(dp) :: t197, t198, t199, t200, t202, t203, t204, t205
+      real(dp) :: t207, t208, t209, t210, t212, t213, t214, t215
+      real(dp) :: t217, t218, t219, t220, t222, t223, t224, t225
+      real(dp) :: t227, t228, t229, t230, t232, t233, t235, t237
+      real(dp) :: t238, t240, t242, t243, t245, t247, t250, t252
+      real(dp) :: t253, t255, t257, t259, t261, t263, t265, t267
+      real(dp) :: t269, t271, t273, t275, t277, t281, t282, t283
+      real(dp) :: t284, t286, t289, t290, t294, t295, t296, t299
+      real(dp) :: t300, t302, t303, t304, t306, t307, t311, t312
+      real(dp) :: t315, t316, t319, t322, t323, t326, t329, t330
+      real(dp) :: t333, t336, t337, t340, t343, t344, t347, t350
+      real(dp) :: t351, t352, t355, t358, t359, t362, t365, t366
+      real(dp) :: t369, t372, t373, t376, t379, t380, t383, t387
+      real(dp) :: t388, t389, t392, t393, t395, t396, t397, t400
+      real(dp) :: t405, t410, t415, t420, t425, t428, t431, t436
+      real(dp) :: t441, t446, t451, t456, t457, t459, t464, t465
+      real(dp) :: t467, t470, t471, t475, t478, t480, t484, t487
+      real(dp) :: t488, t493, t495, t498, t499, t503, t505, t506
+      real(dp) :: t507, t509, t510, t514, t515, t518, t519, t522
+      real(dp) :: t525, t526, t529, t532, t533, t536, t539, t540
+      real(dp) :: t543, t546, t547, t550, t553, t554, t555, t558
+      real(dp) :: t561, t562, t565, t568, t569, t572, t575, t576
+      real(dp) :: t579, t582, t583, t586, t590, t591, t592, t595
+      real(dp) :: t596, t598, t599, t600, t603, t608, t613, t618
+      real(dp) :: t623, t628, t631, t634, t639, t644, t649, t654
+      real(dp) :: t659, t660, t662, t667, t670, t674, t678, t682
+      real(dp) :: t683, t687, t691, t695, t698, t702, t707, t712
+      real(dp) :: t717, t722, t723, t728, t733, t738, t743, t748
+      real(dp) :: t751, t752, t775, t798, t799, t801, t805, t808
+      real(dp) :: t812, t817, t822, t827, t832, t833, t838, t843
+      real(dp) :: t848, t853, t858, t861, t862, t885, t908, t909
+      real(dp) :: t911, t915, t918, t919, t920, t923, t924, t925
+      real(dp) :: t928, t932, t933, t937, t939, t945, t946, t949
+      real(dp) :: t951, t955, t958, t959, t960, t961, t963, t964
+      real(dp) :: t969, t970, t977, t978, t979, t981, t982, t985
+      real(dp) :: t988, t991, t992, t995, t996, t997, t1003, t1004
+      real(dp) :: t1005, t1008, t1009, t1010, t1013, t1014, t1017, t1018
+      real(dp) :: t1021, t1026, t1027, t1030, t1031, t1036, t1037, t1040
+      real(dp) :: t1047, t1052, t1053, t1058, t1059, t1062, t1067, t1068
+      real(dp) :: t1071, t1073, t1080, t1087, t1090, t1095, t1100, t1103
+      real(dp) :: t1106, t1109, t1114, t1119, t1124, t1129, t1136, t1141
+      real(dp) :: t1143, t1145, t1146, t1150, t1151, t1152, t1155, t1160
+      real(dp) :: t1163, t1168, t1181, t1188, t1189, t1218, t1240, t1247
+      real(dp) :: t1248, t1255, t1264, t1271, t1278, t1281, t1283, t1285
+      real(dp) :: t1290, t1291, t1292, t1293, t1296, t1299, t1303, t1304
+      real(dp) :: t1308, t1310, t1312, t1315, t1317, t1333, t1335, t1357
+      real(dp) :: t1359, t1366, t1374, t1379, t1383, t1384, t1390, t1391
+      real(dp) :: t1396, t1400, t1401, t1412, t1413, t1414, t1415, t1416
+      real(dp) :: t1418, t1419, t1424, t1425, t1432, t1435, t1436, t1437
+      real(dp) :: t1439, t1440, t1443, t1446, t1449, t1454, t1457, t1458
+      real(dp) :: t1461, t1462, t1463, t1468, t1469, t1472, t1477, t1480
+      real(dp) :: t1485, t1490, t1495, t1500, t1505, t1508, t1513, t1515
+      real(dp) :: t1522, t1523, t1527, t1528, t1529, t1532, t1533, t1536
+      real(dp) :: t1541, t1542, t1545, t1550, t1551, t1554, t1557, t1560
+      real(dp) :: t1561, t1564, t1569, t1570, t1573, t1578, t1579, t1586
+      real(dp) :: t1593, t1596, t1598, t1600, t1601, t1604, t1605, t1606
+      real(dp) :: t1609, t1614, t1617, t1622, t1629, t1636, t1643, t1644
+      real(dp) :: t1651, t1662, t1675, t1703, t1716, t1723, t1730, t1735
+      real(dp) :: t1737, t1739, t1744, t1752, t1753, t1755, t1760, t1769
+      real(dp) :: t1770, t1771, t1777, t1782, t1789, t1802, t1804, t1809
+      real(dp) :: t1818, t1819, t1820, t1826, t1831, t1838, t1842, t1845
+      real(dp) :: t1850, t1855, t1858, t1863, t1871, t1876, t1877, t1884
+      real(dp) :: t1889, t1894, t1900, t1901, t1904, t1905, t1908, t1909
+      real(dp) :: t1912, t1913, t1916, t1917, t1920, t1922, t1923, t1926
+      real(dp) :: t1927, t1932, t1933, t1940, t1941, t1948, t1949, t1956
+      real(dp) :: t1957, t1960, t1965, t1966, t1977, t1978, t1993, t1995
+      real(dp) :: t1997, t2005, t2008, t2029, t2058, t2086, t2115, t2117
+      real(dp) :: t2119, t2124, t2131, t2151, t2152, t2153, t2156, t2157
+      real(dp) :: t2164, t2165, t2168, t2169, t2174, t2175, t2184, t2185
+      real(dp) :: t2188, t2189, t2190, t2197, t2198, t2205, t2206, t2209
+      real(dp) :: t2210, t2217, t2218, t2227, t2237, t2240, t2245, t2250
+      real(dp) :: t2255, t2258, t2261, t2264, t2269, t2274, t2281, t2286
+      real(dp) :: t2291, t2294, t2295, t2298, t2300, t2302, t2332, t2361
+      real(dp) :: t2389, t2414, t2417, t2420, t2422, t2424, t2429, t2431
+      real(dp) :: t2435, t2439, t2443, t2444, t2448, t2452, t2456, t2463
+      real(dp) :: t2467, t2474, t2478, t2480, t2481, t2484, t2487, t2490
+      real(dp) :: t2493, t2496, t2499, t2502, t2505, t2522, t2533, t2538
+      real(dp) :: t2559, t2560, t2594, t2629, t2630, t2632, t2636, t2638
+      real(dp) :: t2639, t2642, t2645, t2648, t2651, t2654, t2657, t2660
+      real(dp) :: t2663, t2672, t2677, t2682, t2717, t2718, t2752, t2787
+      real(dp) :: t2788, t2790, t2794
+      t3 = m_cbrt_3
+      t4 = m_cbrt_pi
+      t29 = m_cbrt_6
+      t30 = m_pi_sq
+      t31 = m_cbrt_pi_sq
+      t6 = t3 / t4
+      t32 = t31 * t31
+      t33 = 0.1e1_dp / t32
+      t34 = t29 * t33
+      t47 = a_0
+      t48 = a_1
+      t49 = t29 * t29
+      t51 = 0.3e1_dp / 0.1e2_dp * t49 * t32
+      t60 = a_2
+      t66 = a_3
+      t72 = a_4
+      t78 = a_5
+      t84 = a_6
+      t90 = a_7
+      t96 = a_8
+      t102 = a_9
+      t108 = a_10
+      t114 = a_11
+      t126 = b_0
+      t127 = b_1
+      t130 = b_2
+      t133 = b_3
+      t136 = b_4
+      t139 = b_5
+      t142 = b_6
+      t145 = b_7
+      t148 = b_8
+      t151 = b_9
+      t154 = b_10
+      t157 = b_11
+      t957 = 0.1e1_dp / t31 / t30
+      t1149 = t49 * t957
+      t2 = rho_a <= dens_tol
+      t7 = rho_a + rho_b
+      t8 = 0.1e1_dp / t7
+      t11 = 0.2e1_dp * rho_a * t8 <= zeta_tol
+      t12 = zeta_tol - 0.1e1_dp
+      t15 = 0.2e1_dp * rho_b * t8 <= zeta_tol
+      t16 = -t12
+      t17 = rho_a - rho_b
+      t19 = merge(t12, merge(t16, t17 * t8, t15), t11)
+      t20 = 0.1e1_dp + t19
+      t21 = t20 <= zeta_tol
+      t22 = xc_cbrt(zeta_tol)
+      t23 = t22 * zeta_tol
+      t24 = xc_cbrt(t20)
+      t26 = merge(t23, t24 * t20, t21)
+      t27 = xc_cbrt(t7)
+      t28 = t26 * t27
+      t35 = rho_a * rho_a
+      t36 = xc_cbrt(rho_a)
+      t37 = t36 * t36
+      t39 = 0.1e1_dp / t37 / t35
+      t41 = t34 * sigma_aa * t39
+      t43 = 0.804e0_dp + 0.914625e-2_dp * t41
+      t46 = 0.1804e1_dp - 0.646416e0_dp / t43
+      t53 = 0.1e1_dp / t37 / rho_a
+      t54 = tau_a * t53
+      t55 = t51 - t54
+      t56 = t48 * t55
+      t57 = t51 + t54
+      t58 = 0.1e1_dp / t57
+      t61 = t55 * t55
+      t62 = t60 * t61
+      t63 = t57 * t57
+      t64 = 0.1e1_dp / t63
+      t67 = t61 * t55
+      t68 = t66 * t67
+      t69 = t63 * t57
+      t70 = 0.1e1_dp / t69
+      t73 = t61 * t61
+      t74 = t72 * t73
+      t75 = t63 * t63
+      t76 = 0.1e1_dp / t75
+      t79 = t73 * t55
+      t80 = t78 * t79
+      t81 = t75 * t57
+      t82 = 0.1e1_dp / t81
+      t85 = t73 * t61
+      t86 = t84 * t85
+      t87 = t75 * t63
+      t88 = 0.1e1_dp / t87
+      t91 = t73 * t67
+      t92 = t90 * t91
+      t93 = t75 * t69
+      t94 = 0.1e1_dp / t93
+      t97 = t73 * t73
+      t98 = t96 * t97
+      t99 = t75 * t75
+      t100 = 0.1e1_dp / t99
+      t103 = t97 * t55
+      t104 = t102 * t103
+      t106 = 0.1e1_dp / t99 / t57
+      t109 = t97 * t61
+      t110 = t108 * t109
+      t112 = 0.1e1_dp / t99 / t63
+      t115 = t97 * t67
+      t116 = t114 * t115
+      t118 = 0.1e1_dp / t99 / t69
+      t120 = t100 * t98 + t104 * t106 + t110 * t112 + t116 * t118 + t56 * t58 + t62 * t64 + &
+         t68 * t70 + t74 * t76 + t80 * t82 + t86 * t88 + t92 * t94 + t47
+      t123 = exp(-0.93189002206715572255e-2_dp * t41)
+      t125 = 0.1552e1_dp - 0.552e0_dp * t123
+      t128 = t127 * t55
+      t131 = t130 * t61
+      t134 = t133 * t67
+      t137 = t136 * t73
+      t140 = t139 * t79
+      t143 = t142 * t85
+      t146 = t145 * t91
+      t149 = t148 * t97
+      t152 = t151 * t103
+      t155 = t154 * t109
+      t158 = t157 * t115
+      t160 = t100 * t149 + t106 * t152 + t112 * t155 + t118 * t158 + t128 * t58 + t131 * t64 &
+         + t134 * t70 + t137 * t76 + t140 * t82 + t143 * t88 + t146 * t94 + t126
+      t162 = t120 * t46 + t125 * t160
+      t166 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t162, t2)
+      t167 = rho_b <= dens_tol
+      t168 = -t17
+      t170 = merge(t12, merge(t16, t168 * t8, t11), t15)
+      t171 = 0.1e1_dp + t170
+      t172 = t171 <= zeta_tol
+      t173 = xc_cbrt(t171)
+      t175 = merge(t23, t173 * t171, t172)
+      t176 = t175 * t27
+      t177 = rho_b * rho_b
+      t178 = xc_cbrt(rho_b)
+      t179 = t178 * t178
+      t181 = 0.1e1_dp / t179 / t177
+      t183 = t34 * sigma_bb * t181
+      t185 = 0.804e0_dp + 0.914625e-2_dp * t183
+      t188 = 0.1804e1_dp - 0.646416e0_dp / t185
+      t190 = 0.1e1_dp / t179 / rho_b
+      t191 = tau_b * t190
+      t192 = t51 - t191
+      t193 = t48 * t192
+      t194 = t51 + t191
+      t195 = 0.1e1_dp / t194
+      t197 = t192 * t192
+      t198 = t60 * t197
+      t199 = t194 * t194
+      t200 = 0.1e1_dp / t199
+      t202 = t197 * t192
+      t203 = t66 * t202
+      t204 = t199 * t194
+      t205 = 0.1e1_dp / t204
+      t207 = t197 * t197
+      t208 = t72 * t207
+      t209 = t199 * t199
+      t210 = 0.1e1_dp / t209
+      t212 = t207 * t192
+      t213 = t78 * t212
+      t214 = t209 * t194
+      t215 = 0.1e1_dp / t214
+      t217 = t207 * t197
+      t218 = t84 * t217
+      t219 = t209 * t199
+      t220 = 0.1e1_dp / t219
+      t222 = t207 * t202
+      t223 = t90 * t222
+      t224 = t209 * t204
+      t225 = 0.1e1_dp / t224
+      t227 = t207 * t207
+      t228 = t96 * t227
+      t229 = t209 * t209
+      t230 = 0.1e1_dp / t229
+      t232 = t227 * t192
+      t233 = t102 * t232
+      t235 = 0.1e1_dp / t229 / t194
+      t237 = t227 * t197
+      t238 = t108 * t237
+      t240 = 0.1e1_dp / t229 / t199
+      t242 = t227 * t202
+      t243 = t114 * t242
+      t245 = 0.1e1_dp / t229 / t204
+      t247 = t193 * t195 + t198 * t200 + t203 * t205 + t208 * t210 + t213 * t215 + t218 * &
+         t220 + t223 * t225 + t228 * t230 + t233 * t235 + t238 * t240 + t243 * t245 + t47
+      t250 = exp(-0.93189002206715572255e-2_dp * t183)
+      t252 = 0.1552e1_dp - 0.552e0_dp * t250
+      t253 = t127 * t192
+      t255 = t130 * t197
+      t257 = t133 * t202
+      t259 = t136 * t207
+      t261 = t139 * t212
+      t263 = t142 * t217
+      t265 = t145 * t222
+      t267 = t148 * t227
+      t269 = t151 * t232
+      t271 = t154 * t237
+      t273 = t157 * t242
+      t275 = t195 * t253 + t200 * t255 + t205 * t257 + t210 * t259 + t215 * t261 + t220 * &
+         t263 + t225 * t265 + t230 * t267 + t235 * t269 + t240 * t271 + t245 * t273 + t126
+      t277 = t188 * t247 + t252 * t275
+      t281 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t277, t167)
+      t282 = t7 * t7
+      t283 = 0.1e1_dp / t282
+      t284 = t17 * t283
+      t286 = merge(0.0_dp, merge(0.0_dp, t8 - t284, t15), t11)
+      t289 = merge(0.0_dp, 0.4e1_dp / 0.3e1_dp * t24 * t286, t21)
+      t290 = t289 * t27
+      t294 = t27 * t27
+      t295 = 0.1e1_dp / t294
+      t296 = t26 * t295
+      t299 = t6 * t296 * t162 / 0.8e1_dp
+      t300 = t43 * t43
+      t302 = 0.1e1_dp / t300 * t29
+      t303 = t302 * t33
+      t304 = t35 * rho_a
+      t306 = 0.1e1_dp / t37 / t304
+      t307 = sigma_aa * t306
+      t311 = t48 * tau_a
+      t312 = t39 * t58
+      t315 = t64 * tau_a
+      t316 = t315 * t39
+      t319 = t60 * t55
+      t322 = t70 * tau_a
+      t323 = t322 * t39
+      t326 = t66 * t61
+      t329 = t76 * tau_a
+      t330 = t329 * t39
+      t333 = t72 * t67
+      t336 = t82 * tau_a
+      t337 = t336 * t39
+      t340 = t78 * t73
+      t343 = t88 * tau_a
+      t344 = t343 * t39
+      t347 = t84 * t79
+      t350 = 0.5e1_dp / 0.3e1_dp * t311 * t312 + 0.5e1_dp / 0.3e1_dp * t56 * t316 + 0.1e2_dp &
+         / 0.3e1_dp * t319 * t316 + 0.1e2_dp / 0.3e1_dp * t62 * t323 + 0.5e1_dp * t326 * t323 &
+         + 0.5e1_dp * t68 * t330 + 0.2e2_dp / 0.3e1_dp * t333 * t330 + 0.2e2_dp / 0.3e1_dp * &
+         t74 * t337 + 0.25e2_dp / 0.3e1_dp * t340 * t337 + 0.25e2_dp / 0.3e1_dp * t80 * t344 &
+         + 0.1e2_dp * t347 * t344
+      t351 = t94 * tau_a
+      t352 = t351 * t39
+      t355 = t90 * t85
+      t358 = t100 * tau_a
+      t359 = t358 * t39
+      t362 = t96 * t91
+      t365 = t106 * tau_a
+      t366 = t365 * t39
+      t369 = t102 * t97
+      t372 = t112 * tau_a
+      t373 = t372 * t39
+      t376 = t108 * t103
+      t379 = t118 * tau_a
+      t380 = t379 * t39
+      t383 = t114 * t109
+      t387 = 0.1e1_dp / t99 / t75
+      t388 = t387 * tau_a
+      t389 = t388 * t39
+      t392 = 0.1e2_dp * t86 * t352 + 0.35e2_dp / 0.3e1_dp * t355 * t352 + 0.35e2_dp / &
+         0.3e1_dp * t92 * t359 + 0.4e2_dp / 0.3e1_dp * t362 * t359 + 0.4e2_dp / 0.3e1_dp * &
+         t98 * t366 + 0.15e2_dp * t369 * t366 + 0.15e2_dp * t104 * t373 + 0.5e2_dp / 0.3e1_dp &
+         * t376 * t373 + 0.5e2_dp / 0.3e1_dp * t110 * t380 + 0.55e2_dp / 0.3e1_dp * t383 * &
+         t380 + 0.55e2_dp / 0.3e1_dp * t116 * t389
+      t393 = t350 + t392
+      t395 = t34 * sigma_aa
+      t396 = t306 * t123
+      t397 = t396 * t160
+      t400 = t127 * tau_a
+      t405 = t130 * t55
+      t410 = t133 * t61
+      t415 = t136 * t67
+      t420 = t139 * t73
+      t425 = t142 * t79
+      t428 = 0.5e1_dp / 0.3e1_dp * t400 * t312 + 0.5e1_dp / 0.3e1_dp * t128 * t316 + 0.1e2_dp &
+         / 0.3e1_dp * t405 * t316 + 0.1e2_dp / 0.3e1_dp * t131 * t323 + 0.5e1_dp * t410 * &
+         t323 + 0.5e1_dp * t134 * t330 + 0.2e2_dp / 0.3e1_dp * t415 * t330 + 0.2e2_dp / &
+         0.3e1_dp * t137 * t337 + 0.25e2_dp / 0.3e1_dp * t420 * t337 + 0.25e2_dp / 0.3e1_dp * &
+         t140 * t344 + 0.1e2_dp * t425 * t344
+      t431 = t145 * t85
+      t436 = t148 * t91
+      t441 = t151 * t97
+      t446 = t154 * t103
+      t451 = t157 * t109
+      t456 = 0.1e2_dp * t143 * t352 + 0.35e2_dp / 0.3e1_dp * t431 * t352 + 0.35e2_dp / &
+         0.3e1_dp * t146 * t359 + 0.4e2_dp / 0.3e1_dp * t436 * t359 + 0.4e2_dp / 0.3e1_dp * &
+         t149 * t366 + 0.15e2_dp * t441 * t366 + 0.15e2_dp * t152 * t373 + 0.5e2_dp / &
+         0.3e1_dp * t446 * t373 + 0.5e2_dp / 0.3e1_dp * t155 * t380 + 0.55e2_dp / 0.3e1_dp * &
+         t451 * t380 + 0.55e2_dp / 0.3e1_dp * t158 * t389
+      t457 = t428 + t456
+      t459 = -0.1576608624e-1_dp * t303 * t307 * t120 + t46 * t393 - &
+         0.13717421124828532236e-1_dp * t395 * t397 + t125 * t457
+      t464 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t290 * t162 - t299 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t28 * t459, t2)
+      t465 = t168 * t283
+      t467 = merge(0.0_dp, merge(0.0_dp, -t8 - t465, t11), t15)
+      t470 = merge(0.0_dp, 0.4e1_dp / 0.3e1_dp * t173 * t467, t172)
+      t471 = t470 * t27
+      t475 = t175 * t295
+      t478 = t6 * t475 * t277 / 0.8e1_dp
+      t480 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t471 * t277 - t478, t167)
+      t484 = merge(0.0_dp, merge(0.0_dp, -t8 - t284, t15), t11)
+      t487 = merge(0.0_dp, 0.4e1_dp / 0.3e1_dp * t24 * t484, t21)
+      t488 = t487 * t27
+      t493 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t488 * t162 - t299, t2)
+      t495 = merge(0.0_dp, merge(0.0_dp, t8 - t465, t11), t15)
+      t498 = merge(0.0_dp, 0.4e1_dp / 0.3e1_dp * t173 * t495, t172)
+      t499 = t498 * t27
+      t503 = t185 * t185
+      t505 = 0.1e1_dp / t503 * t29
+      t506 = t505 * t33
+      t507 = t177 * rho_b
+      t509 = 0.1e1_dp / t179 / t507
+      t510 = sigma_bb * t509
+      t514 = t48 * tau_b
+      t515 = t181 * t195
+      t518 = t200 * tau_b
+      t519 = t518 * t181
+      t522 = t60 * t192
+      t525 = t205 * tau_b
+      t526 = t525 * t181
+      t529 = t66 * t197
+      t532 = t210 * tau_b
+      t533 = t532 * t181
+      t536 = t72 * t202
+      t539 = t215 * tau_b
+      t540 = t539 * t181
+      t543 = t78 * t207
+      t546 = t220 * tau_b
+      t547 = t546 * t181
+      t550 = t84 * t212
+      t553 = 0.5e1_dp / 0.3e1_dp * t514 * t515 + 0.5e1_dp / 0.3e1_dp * t193 * t519 + 0.1e2_dp &
+         / 0.3e1_dp * t522 * t519 + 0.1e2_dp / 0.3e1_dp * t198 * t526 + 0.5e1_dp * t529 * &
+         t526 + 0.5e1_dp * t203 * t533 + 0.2e2_dp / 0.3e1_dp * t536 * t533 + 0.2e2_dp / &
+         0.3e1_dp * t208 * t540 + 0.25e2_dp / 0.3e1_dp * t543 * t540 + 0.25e2_dp / 0.3e1_dp * &
+         t213 * t547 + 0.1e2_dp * t550 * t547
+      t554 = t225 * tau_b
+      t555 = t554 * t181
+      t558 = t90 * t217
+      t561 = t230 * tau_b
+      t562 = t561 * t181
+      t565 = t96 * t222
+      t568 = t235 * tau_b
+      t569 = t568 * t181
+      t572 = t102 * t227
+      t575 = t240 * tau_b
+      t576 = t575 * t181
+      t579 = t108 * t232
+      t582 = t245 * tau_b
+      t583 = t582 * t181
+      t586 = t114 * t237
+      t590 = 0.1e1_dp / t229 / t209
+      t591 = t590 * tau_b
+      t592 = t591 * t181
+      t595 = 0.1e2_dp * t218 * t555 + 0.35e2_dp / 0.3e1_dp * t558 * t555 + 0.35e2_dp / &
+         0.3e1_dp * t223 * t562 + 0.4e2_dp / 0.3e1_dp * t565 * t562 + 0.4e2_dp / 0.3e1_dp * &
+         t228 * t569 + 0.15e2_dp * t572 * t569 + 0.15e2_dp * t233 * t576 + 0.5e2_dp / &
+         0.3e1_dp * t579 * t576 + 0.5e2_dp / 0.3e1_dp * t238 * t583 + 0.55e2_dp / 0.3e1_dp * &
+         t586 * t583 + 0.55e2_dp / 0.3e1_dp * t243 * t592
+      t596 = t553 + t595
+      t598 = t34 * sigma_bb
+      t599 = t509 * t250
+      t600 = t599 * t275
+      t603 = t127 * tau_b
+      t608 = t130 * t192
+      t613 = t133 * t197
+      t618 = t136 * t202
+      t623 = t139 * t207
+      t628 = t142 * t212
+      t631 = 0.5e1_dp / 0.3e1_dp * t603 * t515 + 0.5e1_dp / 0.3e1_dp * t253 * t519 + 0.1e2_dp &
+         / 0.3e1_dp * t608 * t519 + 0.1e2_dp / 0.3e1_dp * t255 * t526 + 0.5e1_dp * t613 * &
+         t526 + 0.5e1_dp * t257 * t533 + 0.2e2_dp / 0.3e1_dp * t618 * t533 + 0.2e2_dp / &
+         0.3e1_dp * t259 * t540 + 0.25e2_dp / 0.3e1_dp * t623 * t540 + 0.25e2_dp / 0.3e1_dp * &
+         t261 * t547 + 0.1e2_dp * t628 * t547
+      t634 = t145 * t217
+      t639 = t148 * t222
+      t644 = t151 * t227
+      t649 = t154 * t232
+      t654 = t157 * t237
+      t659 = 0.1e2_dp * t263 * t555 + 0.35e2_dp / 0.3e1_dp * t634 * t555 + 0.35e2_dp / &
+         0.3e1_dp * t265 * t562 + 0.4e2_dp / 0.3e1_dp * t639 * t562 + 0.4e2_dp / 0.3e1_dp * &
+         t267 * t569 + 0.15e2_dp * t644 * t569 + 0.15e2_dp * t269 * t576 + 0.5e2_dp / &
+         0.3e1_dp * t649 * t576 + 0.5e2_dp / 0.3e1_dp * t271 * t583 + 0.55e2_dp / 0.3e1_dp * &
+         t654 * t583 + 0.55e2_dp / 0.3e1_dp * t273 * t592
+      t660 = t631 + t659
+      t662 = -0.1576608624e-1_dp * t506 * t510 * t247 + t188 * t596 - &
+         0.13717421124828532236e-1_dp * t598 * t600 + t252 * t660
+      t667 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t499 * t277 - t478 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t176 * t662, t167)
+      t670 = t33 * t39
+      t674 = t39 * t123
+      t678 = 0.591228234e-2_dp * t302 * t670 * t120 + 0.51440329218106995885e-2_dp * t34 * &
+         t674 * t160
+      t682 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t678, t2)
+      t683 = t33 * t181
+      t687 = t181 * t250
+      t691 = 0.591228234e-2_dp * t505 * t683 * t247 + 0.51440329218106995885e-2_dp * t34 * &
+         t687 * t275
+      t695 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t691, t167)
+      t698 = t64 * t53
+      t702 = t70 * t53
+      t707 = t76 * t53
+      t712 = t82 * t53
+      t717 = t88 * t53
+      t722 = -t48 * t53 * t58 - 0.2e1_dp * t319 * t698 - 0.3e1_dp * t326 * t702 - 0.4e1_dp * &
+         t333 * t707 - 0.5e1_dp * t340 * t712 - 0.6e1_dp * t347 * t717 - t56 * t698 - &
+         0.2e1_dp * t62 * t702 - 0.3e1_dp * t68 * t707 - 0.4e1_dp * t712 * t74 - 0.5e1_dp * &
+         t717 * t80
+      t723 = t94 * t53
+      t728 = t100 * t53
+      t733 = t106 * t53
+      t738 = t112 * t53
+      t743 = t118 * t53
+      t748 = t387 * t53
+      t751 = -0.9e1_dp * t104 * t738 - 0.1e2_dp * t110 * t743 - 0.11e2_dp * t116 * t748 - &
+         0.7e1_dp * t355 * t723 - 0.8e1_dp * t362 * t728 - 0.9e1_dp * t369 * t733 - 0.1e2_dp &
+         * t376 * t738 - 0.11e2_dp * t383 * t743 - 0.6e1_dp * t723 * t86 - 0.7e1_dp * t728 * &
+         t92 - 0.8e1_dp * t733 * t98
+      t752 = t722 + t751
+      t775 = -t127 * t53 * t58 - t128 * t698 - 0.2e1_dp * t131 * t702 - 0.3e1_dp * t134 * &
+         t707 - 0.4e1_dp * t137 * t712 - 0.5e1_dp * t140 * t717 - 0.2e1_dp * t405 * t698 - &
+         0.3e1_dp * t410 * t702 - 0.4e1_dp * t415 * t707 - 0.5e1_dp * t420 * t712 - 0.6e1_dp &
+         * t425 * t717
+      t798 = -0.6e1_dp * t143 * t723 - 0.7e1_dp * t146 * t728 - 0.8e1_dp * t149 * t733 - &
+         0.9e1_dp * t152 * t738 - 0.1e2_dp * t155 * t743 - 0.11e2_dp * t158 * t748 - 0.7e1_dp &
+         * t431 * t723 - 0.8e1_dp * t436 * t728 - 0.9e1_dp * t441 * t733 - 0.1e2_dp * t446 * &
+         t738 - 0.11e2_dp * t451 * t743
+      t799 = t775 + t798
+      t801 = t125 * t799 + t46 * t752
+      t805 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t801, t2)
+      t808 = t200 * t190
+      t812 = t205 * t190
+      t817 = t210 * t190
+      t822 = t215 * t190
+      t827 = t220 * t190
+      t832 = -t190 * t195 * t48 - t193 * t808 - 0.2e1_dp * t198 * t812 - 0.3e1_dp * t203 * &
+         t817 - 0.4e1_dp * t208 * t822 - 0.5e1_dp * t213 * t827 - 0.2e1_dp * t522 * t808 - &
+         0.3e1_dp * t529 * t812 - 0.4e1_dp * t536 * t817 - 0.5e1_dp * t543 * t822 - 0.6e1_dp &
+         * t550 * t827
+      t833 = t225 * t190
+      t838 = t230 * t190
+      t843 = t235 * t190
+      t848 = t240 * t190
+      t853 = t245 * t190
+      t858 = t590 * t190
+      t861 = -0.6e1_dp * t218 * t833 - 0.7e1_dp * t223 * t838 - 0.8e1_dp * t228 * t843 - &
+         0.9e1_dp * t233 * t848 - 0.1e2_dp * t238 * t853 - 0.11e2_dp * t243 * t858 - 0.7e1_dp &
+         * t558 * t833 - 0.8e1_dp * t565 * t838 - 0.9e1_dp * t572 * t843 - 0.1e2_dp * t579 * &
+         t848 - 0.11e2_dp * t586 * t853
+      t862 = t832 + t861
+      t885 = -t127 * t190 * t195 - t253 * t808 - 0.2e1_dp * t255 * t812 - 0.3e1_dp * t257 * &
+         t817 - 0.4e1_dp * t259 * t822 - 0.5e1_dp * t261 * t827 - 0.2e1_dp * t608 * t808 - &
+         0.3e1_dp * t613 * t812 - 0.4e1_dp * t618 * t817 - 0.5e1_dp * t623 * t822 - 0.6e1_dp &
+         * t628 * t827
+      t908 = -0.6e1_dp * t263 * t833 - 0.7e1_dp * t265 * t838 - 0.8e1_dp * t267 * t843 - &
+         0.9e1_dp * t269 * t848 - 0.1e2_dp * t271 * t853 - 0.11e2_dp * t273 * t858 - 0.7e1_dp &
+         * t634 * t833 - 0.8e1_dp * t639 * t838 - 0.9e1_dp * t644 * t843 - 0.1e2_dp * t649 * &
+         t848 - 0.11e2_dp * t654 * t853
+      t909 = t885 + t908
+      t911 = t188 * t862 + t252 * t909
+      t915 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t911, t167)
+      t918 = t24 * t24
+      t919 = 0.1e1_dp / t918
+      t920 = t286 * t286
+      t923 = t282 * t7
+      t924 = 0.1e1_dp / t923
+      t925 = t17 * t924
+      t928 = merge(0.0_dp, merge(0.0_dp, -0.2e1_dp * t283 + 0.2e1_dp * t925, t15), t11)
+      t932 = merge(0.0_dp, 0.4e1_dp / 0.9e1_dp * t919 * t920 + 0.4e1_dp / 0.3e1_dp * t24 * &
+         t928, t21)
+      t933 = t932 * t27
+      t937 = t289 * t295
+      t939 = t6 * t937 * t162
+      t945 = 0.1e1_dp / t294 / t7
+      t946 = t26 * t945
+      t949 = t6 * t946 * t162 / 0.12e2_dp
+      t951 = t6 * t296 * t459
+      t955 = 0.1e1_dp / t300 / t43 * t49
+      t958 = t955 * t957
+      t959 = sigma_aa * sigma_aa
+      t960 = t35 * t35
+      t961 = t960 * t304
+      t963 = 0.1e1_dp / t36 / t961
+      t964 = t959 * t963
+      t969 = 0.1e1_dp / t37 / t960
+      t970 = sigma_aa * t969
+      t977 = tau_a * tau_a
+      t978 = t60 * t977
+      t979 = t960 * rho_a
+      t981 = 0.1e1_dp / t36 / t979
+      t982 = t981 * t64
+      t985 = t48 * t977
+      t988 = t306 * t58
+      t991 = t387 * t977
+      t992 = t991 * t981
+      t995 = t114 * t103
+      t996 = t118 * t977
+      t997 = t996 * t981
+      t1003 = 0.1e1_dp / t99 / t81
+      t1004 = t1003 * t977
+      t1005 = t1004 * t981
+      t1008 = t84 * t73
+      t1009 = t88 * t977
+      t1010 = t1009 * t981
+      t1013 = t94 * t977
+      t1014 = t1013 * t981
+      t1017 = t100 * t977
+      t1018 = t1017 * t981
+      t1021 = t90 * t79
+      t1026 = t106 * t977
+      t1027 = t1026 * t981
+      t1030 = 0.5e2_dp / 0.9e1_dp * t978 * t982 + 0.5e2_dp / 0.9e1_dp * t985 * t982 - &
+         0.4e2_dp / 0.9e1_dp * t311 * t988 + 0.275e4_dp / 0.9e1_dp * t110 * t992 + 0.275e4_dp &
+         / 0.9e1_dp * t995 * t997 + 0.605e4_dp / 0.9e1_dp * t383 * t992 + 0.11e4_dp / &
+         0.3e1_dp * t116 * t1005 + 0.25e3_dp / 0.3e1_dp * t1008 * t1010 + 0.2e3_dp * t347 * &
+         t1014 + 0.35e3_dp / 0.3e1_dp * t86 * t1018 + 0.35e3_dp / 0.3e1_dp * t1021 * t1014 + &
+         0.245e4_dp / 0.9e1_dp * t355 * t1018 + 0.14e4_dp / 0.9e1_dp * t92 * t1027
+      t1031 = t96 * t85
+      t1036 = t112 * t977
+      t1037 = t1036 * t981
+      t1040 = t102 * t91
+      t1047 = t108 * t97
+      t1052 = t70 * t977
+      t1053 = t1052 * t981
+      t1058 = t76 * t977
+      t1059 = t1058 * t981
+      t1062 = t66 * t55
+      t1067 = t82 * t977
+      t1068 = t1067 * t981
+      t1071 = 0.14e4_dp / 0.9e1_dp * t1031 * t1018 + 0.32e4_dp / 0.9e1_dp * t362 * t1027 + &
+         0.2e3_dp * t98 * t1037 + 0.2e3_dp * t1040 * t1027 + 0.45e3_dp * t369 * t1037 + &
+         0.25e3_dp * t104 * t997 + 0.25e3_dp * t1047 * t1037 + 0.5e4_dp / 0.9e1_dp * t376 * &
+         t997 + 0.5e2_dp / 0.9e1_dp * t56 * t1053 + 0.2e3_dp / 0.9e1_dp * t319 * t1053 + &
+         0.5e2_dp / 0.3e1_dp * t62 * t1059 + 0.5e2_dp / 0.3e1_dp * t1062 * t1053 + 0.5e2_dp * &
+         t326 * t1059 + 0.1e3_dp / 0.3e1_dp * t68 * t1068
+      t1073 = t72 * t61
+      t1080 = t78 * t67
+      t1087 = t365 * t306
+      t1090 = t372 * t306
+      t1095 = t379 * t306
+      t1100 = t388 * t306
+      t1103 = t322 * t306
+      t1106 = 0.1e3_dp / 0.3e1_dp * t1073 * t1059 + 0.8e3_dp / 0.9e1_dp * t333 * t1068 + &
+         0.5e3_dp / 0.9e1_dp * t74 * t1010 + 0.5e3_dp / 0.9e1_dp * t1080 * t1068 + 0.125e4_dp &
+         / 0.9e1_dp * t340 * t1010 + 0.25e3_dp / 0.3e1_dp * t80 * t1014 - 0.4e2_dp * t369 * &
+         t1087 - 0.4e2_dp * t104 * t1090 - 0.4e3_dp / 0.9e1_dp * t376 * t1090 - 0.4e3_dp / &
+         0.9e1_dp * t110 * t1095 - 0.44e3_dp / 0.9e1_dp * t383 * t1095 - 0.44e3_dp / 0.9e1_dp &
+         * t116 * t1100 - 0.8e2_dp / 0.9e1_dp * t62 * t1103
+      t1109 = t329 * t306
+      t1114 = t336 * t306
+      t1119 = t343 * t306
+      t1124 = t351 * t306
+      t1129 = t358 * t306
+      t1136 = t315 * t306
+      t1141 = -0.4e2_dp / 0.3e1_dp * t326 * t1103 - 0.4e2_dp / 0.3e1_dp * t68 * t1109 - &
+         0.16e3_dp / 0.9e1_dp * t333 * t1109 - 0.16e3_dp / 0.9e1_dp * t74 * t1114 - 0.2e3_dp &
+         / 0.9e1_dp * t340 * t1114 - 0.2e3_dp / 0.9e1_dp * t80 * t1119 - 0.8e2_dp / 0.3e1_dp &
+         * t347 * t1119 - 0.8e2_dp / 0.3e1_dp * t86 * t1124 - 0.28e3_dp / 0.9e1_dp * t355 * &
+         t1124 - 0.28e3_dp / 0.9e1_dp * t92 * t1129 - 0.32e3_dp / 0.9e1_dp * t362 * t1129 - &
+         0.32e3_dp / 0.9e1_dp * t98 * t1087 - 0.4e2_dp / 0.9e1_dp * t56 * t1136 - 0.8e2_dp / &
+         0.9e1_dp * t319 * t1136
+      t1143 = t1030 + t1071 + t1106 + t1141
+      t1145 = t969 * t123
+      t1146 = t1145 * t160
+      t1150 = t1149 * t959
+      t1151 = t963 * t123
+      t1152 = t1151 * t160
+      t1155 = t396 * t457
+      t1160 = t127 * t977
+      t1163 = t130 * t977
+      t1168 = t148 * t85
+      t1181 = t133 * t55
+      t1188 = -0.4e2_dp / 0.9e1_dp * t400 * t988 + 0.5e2_dp / 0.9e1_dp * t1160 * t982 + &
+         0.5e2_dp / 0.9e1_dp * t1163 * t982 + 0.14e4_dp / 0.9e1_dp * t146 * t1027 + 0.14e4_dp &
+         / 0.9e1_dp * t1168 * t1018 + 0.32e4_dp / 0.9e1_dp * t436 * t1027 + 0.2e3_dp * t149 * &
+         t1037 + 0.5e2_dp / 0.9e1_dp * t128 * t1053 + 0.2e3_dp / 0.9e1_dp * t405 * t1053 + &
+         0.5e2_dp / 0.3e1_dp * t131 * t1059 + 0.5e2_dp / 0.3e1_dp * t1181 * t1053 + 0.5e2_dp &
+         * t410 * t1059 + 0.1e3_dp / 0.3e1_dp * t134 * t1068
+      t1189 = t136 * t61
+      t1218 = 0.1e3_dp / 0.3e1_dp * t1189 * t1059 + 0.8e3_dp / 0.9e1_dp * t415 * t1068 + &
+         0.245e4_dp / 0.9e1_dp * t431 * t1018 - 0.8e2_dp / 0.3e1_dp * t143 * t1124 - &
+         0.28e3_dp / 0.9e1_dp * t431 * t1124 - 0.28e3_dp / 0.9e1_dp * t146 * t1129 - &
+         0.32e3_dp / 0.9e1_dp * t436 * t1129 - 0.32e3_dp / 0.9e1_dp * t149 * t1087 - 0.4e2_dp &
+         * t441 * t1087 - 0.4e2_dp * t152 * t1090 - 0.4e3_dp / 0.9e1_dp * t446 * t1090 - &
+         0.4e3_dp / 0.9e1_dp * t155 * t1095 - 0.44e3_dp / 0.9e1_dp * t451 * t1095 - 0.44e3_dp &
+         / 0.9e1_dp * t158 * t1100
+      t1240 = t151 * t91
+      t1247 = -0.4e2_dp / 0.9e1_dp * t128 * t1136 - 0.8e2_dp / 0.9e1_dp * t405 * t1136 - &
+         0.8e2_dp / 0.9e1_dp * t131 * t1103 - 0.4e2_dp / 0.3e1_dp * t410 * t1103 - 0.4e2_dp / &
+         0.3e1_dp * t134 * t1109 - 0.16e3_dp / 0.9e1_dp * t415 * t1109 - 0.16e3_dp / 0.9e1_dp &
+         * t137 * t1114 - 0.2e3_dp / 0.9e1_dp * t420 * t1114 - 0.2e3_dp / 0.9e1_dp * t140 * &
+         t1119 - 0.8e2_dp / 0.3e1_dp * t425 * t1119 + 0.2e3_dp * t1240 * t1027 + 0.45e3_dp * &
+         t441 * t1037 + 0.25e3_dp * t152 * t997
+      t1248 = t154 * t97
+      t1255 = t157 * t103
+      t1264 = t139 * t67
+      t1271 = t142 * t73
+      t1278 = t145 * t79
+      t1281 = 0.25e3_dp * t1248 * t1037 + 0.5e4_dp / 0.9e1_dp * t446 * t997 + 0.275e4_dp / &
+         0.9e1_dp * t155 * t992 + 0.275e4_dp / 0.9e1_dp * t1255 * t997 + 0.605e4_dp / &
+         0.9e1_dp * t451 * t992 + 0.11e4_dp / 0.3e1_dp * t158 * t1005 + 0.5e3_dp / 0.9e1_dp * &
+         t137 * t1010 + 0.5e3_dp / 0.9e1_dp * t1264 * t1068 + 0.125e4_dp / 0.9e1_dp * t420 * &
+         t1010 + 0.25e3_dp / 0.3e1_dp * t140 * t1014 + 0.25e3_dp / 0.3e1_dp * t1271 * t1010 + &
+         0.2e3_dp * t425 * t1014 + 0.35e3_dp / 0.3e1_dp * t143 * t1018 + 0.35e3_dp / 0.3e1_dp &
+         * t1278 * t1014
+      t1283 = t1188 + t1218 + t1247 + t1281
+      t1285 = -0.7690696867872e-3_dp * t958 * t964 * t120 + 0.5780898288e-1_dp * t303 * t970 &
+         * t120 - 0.3153217248e-1_dp * t303 * t307 * t393 + t46 * t1143 + &
+         0.50297210791037951532e-1_dp * t395 * t1146 - 0.34088340999255810611e-3_dp * t1150 * &
+         t1152 - 0.27434842249657064472e-1_dp * t395 * t1155 + t125 * t1283
+      t1290 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t933 * t162 - t939 / 0.4e1_dp - &
+         0.3e1_dp / 0.4e1_dp * t6 * t290 * t459 + t949 - t951 / 0.4e1_dp - 0.3e1_dp / &
+         0.8e1_dp * t6 * t28 * t1285, t2)
+      t1291 = t173 * t173
+      t1292 = 0.1e1_dp / t1291
+      t1293 = t467 * t467
+      t1296 = t168 * t924
+      t1299 = merge(0.0_dp, merge(0.0_dp, 0.2e1_dp * t283 + 0.2e1_dp * t1296, t11), t15)
+      t1303 = merge(0.0_dp, 0.4e1_dp / 0.9e1_dp * t1292 * t1293 + 0.4e1_dp / 0.3e1_dp * t173 &
+         * t1299, t172)
+      t1304 = t1303 * t27
+      t1308 = t470 * t295
+      t1310 = t6 * t1308 * t277
+      t1312 = t175 * t945
+      t1315 = t6 * t1312 * t277 / 0.12e2_dp
+      t1317 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t1304 * t277 - t1310 / 0.4e1_dp + &
+         t1315, t167)
+      t1333 = t487 * t295
+      t1335 = t6 * t1333 * t162
+      t1357 = t498 * t295
+      t1359 = t6 * t1357 * t277
+      t1366 = t6 * t475 * t662
+      t1374 = t484 * t484
+      t1379 = merge(0.0_dp, merge(0.0_dp, 0.2e1_dp * t283 + 0.2e1_dp * t925, t15), t11)
+      t1383 = merge(0.0_dp, 0.4e1_dp / 0.9e1_dp * t919 * t1374 + 0.4e1_dp / 0.3e1_dp * t24 * &
+         t1379, t21)
+      t1384 = t1383 * t27
+      t1390 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t1384 * t162 - t1335 / 0.4e1_dp + &
+         t949, t2)
+      t1391 = t495 * t495
+      t1396 = merge(0.0_dp, merge(0.0_dp, -0.2e1_dp * t283 + 0.2e1_dp * t1296, t11), t15)
+      t1400 = merge(0.0_dp, 0.4e1_dp / 0.9e1_dp * t1292 * t1391 + 0.4e1_dp / 0.3e1_dp * t173 &
+         * t1396, t172)
+      t1401 = t1400 * t27
+      t1412 = 0.1e1_dp / t503 / t185 * t49
+      t1413 = t1412 * t957
+      t1414 = sigma_bb * sigma_bb
+      t1415 = t177 * t177
+      t1416 = t1415 * t507
+      t1418 = 0.1e1_dp / t178 / t1416
+      t1419 = t1414 * t1418
+      t1424 = 0.1e1_dp / t179 / t1415
+      t1425 = sigma_bb * t1424
+      t1432 = t509 * t195
+      t1435 = tau_b * tau_b
+      t1436 = t48 * t1435
+      t1437 = t1415 * rho_b
+      t1439 = 0.1e1_dp / t178 / t1437
+      t1440 = t1439 * t200
+      t1443 = t60 * t1435
+      t1446 = t532 * t509
+      t1449 = t539 * t509
+      t1454 = t546 * t509
+      t1457 = t215 * t1435
+      t1458 = t1457 * t1439
+      t1461 = t72 * t197
+      t1462 = t210 * t1435
+      t1463 = t1462 * t1439
+      t1468 = t220 * t1435
+      t1469 = t1468 * t1439
+      t1472 = t78 * t202
+      t1477 = -0.4e2_dp / 0.9e1_dp * t514 * t1432 + 0.5e2_dp / 0.9e1_dp * t1436 * t1440 + &
+         0.5e2_dp / 0.9e1_dp * t1443 * t1440 - 0.16e3_dp / 0.9e1_dp * t536 * t1446 - &
+         0.16e3_dp / 0.9e1_dp * t208 * t1449 - 0.2e3_dp / 0.9e1_dp * t543 * t1449 - 0.2e3_dp &
+         / 0.9e1_dp * t213 * t1454 + 0.1e3_dp / 0.3e1_dp * t203 * t1458 + 0.1e3_dp / 0.3e1_dp &
+         * t1461 * t1463 + 0.8e3_dp / 0.9e1_dp * t536 * t1458 + 0.5e3_dp / 0.9e1_dp * t208 * &
+         t1469 + 0.5e3_dp / 0.9e1_dp * t1472 * t1458 + 0.125e4_dp / 0.9e1_dp * t543 * t1469
+      t1480 = t554 * t509
+      t1485 = t561 * t509
+      t1490 = t568 * t509
+      t1495 = t575 * t509
+      t1500 = t582 * t509
+      t1505 = t591 * t509
+      t1508 = t518 * t509
+      t1513 = -0.8e2_dp / 0.3e1_dp * t550 * t1454 - 0.8e2_dp / 0.3e1_dp * t218 * t1480 - &
+         0.28e3_dp / 0.9e1_dp * t558 * t1480 - 0.28e3_dp / 0.9e1_dp * t223 * t1485 - &
+         0.32e3_dp / 0.9e1_dp * t565 * t1485 - 0.32e3_dp / 0.9e1_dp * t228 * t1490 - 0.4e2_dp &
+         * t572 * t1490 - 0.4e2_dp * t233 * t1495 - 0.4e3_dp / 0.9e1_dp * t579 * t1495 - &
+         0.4e3_dp / 0.9e1_dp * t238 * t1500 - 0.44e3_dp / 0.9e1_dp * t586 * t1500 - 0.44e3_dp &
+         / 0.9e1_dp * t243 * t1505 - 0.4e2_dp / 0.9e1_dp * t193 * t1508 - 0.8e2_dp / 0.9e1_dp &
+         * t522 * t1508
+      t1515 = t525 * t509
+      t1522 = t590 * t1435
+      t1523 = t1522 * t1439
+      t1527 = 0.1e1_dp / t229 / t214
+      t1528 = t1527 * t1435
+      t1529 = t1528 * t1439
+      t1532 = t225 * t1435
+      t1533 = t1532 * t1439
+      t1536 = t84 * t207
+      t1541 = t230 * t1435
+      t1542 = t1541 * t1439
+      t1545 = t90 * t212
+      t1550 = t235 * t1435
+      t1551 = t1550 * t1439
+      t1554 = t96 * t217
+      t1557 = -0.8e2_dp / 0.9e1_dp * t198 * t1515 - 0.4e2_dp / 0.3e1_dp * t529 * t1515 - &
+         0.4e2_dp / 0.3e1_dp * t203 * t1446 + 0.605e4_dp / 0.9e1_dp * t586 * t1523 + &
+         0.11e4_dp / 0.3e1_dp * t243 * t1529 + 0.25e3_dp / 0.3e1_dp * t213 * t1533 + &
+         0.25e3_dp / 0.3e1_dp * t1536 * t1469 + 0.2e3_dp * t550 * t1533 + 0.35e3_dp / &
+         0.3e1_dp * t218 * t1542 + 0.35e3_dp / 0.3e1_dp * t1545 * t1533 + 0.245e4_dp / &
+         0.9e1_dp * t558 * t1542 + 0.14e4_dp / 0.9e1_dp * t223 * t1551 + 0.14e4_dp / 0.9e1_dp &
+         * t1554 * t1542
+      t1560 = t240 * t1435
+      t1561 = t1560 * t1439
+      t1564 = t102 * t222
+      t1569 = t245 * t1435
+      t1570 = t1569 * t1439
+      t1573 = t108 * t227
+      t1578 = t205 * t1435
+      t1579 = t1578 * t1439
+      t1586 = t66 * t192
+      t1593 = t114 * t232
+      t1596 = 0.32e4_dp / 0.9e1_dp * t565 * t1551 + 0.2e3_dp * t228 * t1561 + 0.2e3_dp * &
+         t1564 * t1551 + 0.45e3_dp * t572 * t1561 + 0.25e3_dp * t233 * t1570 + 0.25e3_dp * &
+         t1573 * t1561 + 0.5e4_dp / 0.9e1_dp * t579 * t1570 + 0.5e2_dp / 0.9e1_dp * t193 * &
+         t1579 + 0.2e3_dp / 0.9e1_dp * t522 * t1579 + 0.5e2_dp / 0.3e1_dp * t198 * t1463 + &
+         0.5e2_dp / 0.3e1_dp * t1586 * t1579 + 0.5e2_dp * t529 * t1463 + 0.275e4_dp / &
+         0.9e1_dp * t238 * t1523 + 0.275e4_dp / 0.9e1_dp * t1593 * t1570
+      t1598 = t1477 + t1513 + t1557 + t1596
+      t1600 = t1424 * t250
+      t1601 = t1600 * t275
+      t1604 = t1149 * t1414
+      t1605 = t1418 * t250
+      t1606 = t1605 * t275
+      t1609 = t599 * t660
+      t1614 = t127 * t1435
+      t1617 = t130 * t1435
+      t1622 = t136 * t197
+      t1629 = t139 * t202
+      t1636 = t142 * t207
+      t1643 = -0.4e2_dp / 0.9e1_dp * t603 * t1432 + 0.5e2_dp / 0.9e1_dp * t1614 * t1440 + &
+         0.5e2_dp / 0.9e1_dp * t1617 * t1440 + 0.11e4_dp / 0.3e1_dp * t273 * t1529 + 0.1e3_dp &
+         / 0.3e1_dp * t1622 * t1463 + 0.8e3_dp / 0.9e1_dp * t618 * t1458 + 0.5e3_dp / &
+         0.9e1_dp * t259 * t1469 + 0.5e3_dp / 0.9e1_dp * t1629 * t1458 + 0.125e4_dp / &
+         0.9e1_dp * t623 * t1469 + 0.25e3_dp / 0.3e1_dp * t261 * t1533 + 0.25e3_dp / 0.3e1_dp &
+         * t1636 * t1469 + 0.2e3_dp * t628 * t1533 + 0.35e3_dp / 0.3e1_dp * t263 * t1542
+      t1644 = t145 * t212
+      t1651 = t148 * t217
+      t1662 = t133 * t192
+      t1675 = 0.35e3_dp / 0.3e1_dp * t1644 * t1533 + 0.245e4_dp / 0.9e1_dp * t634 * t1542 + &
+         0.14e4_dp / 0.9e1_dp * t265 * t1551 + 0.14e4_dp / 0.9e1_dp * t1651 * t1542 + &
+         0.32e4_dp / 0.9e1_dp * t639 * t1551 + 0.5e2_dp / 0.9e1_dp * t253 * t1579 + 0.2e3_dp &
+         / 0.9e1_dp * t608 * t1579 + 0.5e2_dp / 0.3e1_dp * t255 * t1463 + 0.5e2_dp / 0.3e1_dp &
+         * t1662 * t1579 + 0.5e2_dp * t613 * t1463 + 0.1e3_dp / 0.3e1_dp * t257 * t1458 - &
+         0.4e3_dp / 0.9e1_dp * t649 * t1495 - 0.4e3_dp / 0.9e1_dp * t271 * t1500 - 0.44e3_dp &
+         / 0.9e1_dp * t654 * t1500
+      t1703 = -0.44e3_dp / 0.9e1_dp * t273 * t1505 - 0.4e2_dp / 0.3e1_dp * t257 * t1446 - &
+         0.16e3_dp / 0.9e1_dp * t618 * t1446 - 0.16e3_dp / 0.9e1_dp * t259 * t1449 - 0.2e3_dp &
+         / 0.9e1_dp * t623 * t1449 - 0.2e3_dp / 0.9e1_dp * t261 * t1454 - 0.8e2_dp / 0.3e1_dp &
+         * t628 * t1454 - 0.8e2_dp / 0.3e1_dp * t263 * t1480 - 0.28e3_dp / 0.9e1_dp * t634 * &
+         t1480 - 0.28e3_dp / 0.9e1_dp * t265 * t1485 - 0.32e3_dp / 0.9e1_dp * t639 * t1485 - &
+         0.32e3_dp / 0.9e1_dp * t267 * t1490 - 0.4e2_dp * t644 * t1490
+      t1716 = t151 * t222
+      t1723 = t154 * t227
+      t1730 = t157 * t232
+      t1735 = -0.4e2_dp * t269 * t1495 - 0.4e2_dp / 0.9e1_dp * t253 * t1508 - 0.8e2_dp / &
+         0.9e1_dp * t608 * t1508 - 0.8e2_dp / 0.9e1_dp * t255 * t1515 - 0.4e2_dp / 0.3e1_dp * &
+         t613 * t1515 + 0.2e3_dp * t267 * t1561 + 0.2e3_dp * t1716 * t1551 + 0.45e3_dp * t644 &
+         * t1561 + 0.25e3_dp * t269 * t1570 + 0.25e3_dp * t1723 * t1561 + 0.5e4_dp / 0.9e1_dp &
+         * t649 * t1570 + 0.275e4_dp / 0.9e1_dp * t271 * t1523 + 0.275e4_dp / 0.9e1_dp * &
+         t1730 * t1570 + 0.605e4_dp / 0.9e1_dp * t654 * t1523
+      t1737 = t1643 + t1675 + t1703 + t1735
+      t1739 = -0.7690696867872e-3_dp * t1413 * t1419 * t247 + 0.5780898288e-1_dp * t506 * &
+         t1425 * t247 - 0.3153217248e-1_dp * t506 * t510 * t596 + t188 * t1598 + &
+         0.50297210791037951532e-1_dp * t598 * t1601 - 0.34088340999255810611e-3_dp * t1604 * &
+         t1606 - 0.27434842249657064472e-1_dp * t598 * t1609 + t252 * t1737
+      t1744 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t1401 * t277 - t1359 / 0.4e1_dp - &
+         0.3e1_dp / 0.4e1_dp * t6 * t499 * t662 + t1315 - t1366 / 0.4e1_dp - 0.3e1_dp / &
+         0.8e1_dp * t6 * t176 * t1739, t167)
+      t1752 = t6 * t296 * t678 / 0.8e1_dp
+      t1753 = t960 * t35
+      t1755 = 0.1e1_dp / t36 / t1753
+      t1760 = t33 * t306
+      t1769 = t1149 * t1755
+      t1770 = sigma_aa * t123
+      t1771 = t1770 * t160
+      t1777 = 0.2884011325452e-3_dp * t958 * t1755 * t120 * sigma_aa - 0.1576608624e-1_dp * &
+         t302 * t1760 * t120 + 0.591228234e-2_dp * t302 * t670 * t393 - &
+         0.13717421124828532236e-1_dp * t34 * t397 + 0.12783127874720928979e-3_dp * t1769 * &
+         t1771 + 0.51440329218106995885e-2_dp * t34 * t674 * t457
+      t1782 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t290 * t678 - t1752 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t28 * t1777, t2)
+      t1789 = t6 * t475 * t691 / 0.8e1_dp
+      t1802 = t1415 * t177
+      t1804 = 0.1e1_dp / t178 / t1802
+      t1809 = t33 * t509
+      t1818 = t1149 * t1804
+      t1819 = sigma_bb * t250
+      t1820 = t1819 * t275
+      t1826 = 0.2884011325452e-3_dp * t1413 * t1804 * t247 * sigma_bb - 0.1576608624e-1_dp * &
+         t505 * t1809 * t247 + 0.591228234e-2_dp * t505 * t683 * t596 - &
+         0.13717421124828532236e-1_dp * t34 * t600 + 0.12783127874720928979e-3_dp * t1818 * &
+         t1820 + 0.51440329218106995885e-2_dp * t34 * t687 * t660
+      t1831 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t499 * t691 - t1789 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t176 * t1826, t167)
+      t1838 = t6 * t296 * t801 / 0.8e1_dp
+      t1842 = t106 * t39
+      t1845 = t112 * t39
+      t1850 = t118 * t39
+      t1855 = t387 * t39
+      t1858 = t82 * t39
+      t1863 = t88 * t39
+      t1871 = t94 * t39
+      t1876 = 0.15e2_dp * t369 * t1842 + 0.15e2_dp * t104 * t1845 + 0.5e2_dp / 0.3e1_dp * &
+         t376 * t1845 + 0.5e2_dp / 0.3e1_dp * t110 * t1850 + 0.55e2_dp / 0.3e1_dp * t383 * &
+         t1850 + 0.55e2_dp / 0.3e1_dp * t116 * t1855 + 0.2e2_dp / 0.3e1_dp * t74 * t1858 + &
+         0.25e2_dp / 0.3e1_dp * t340 * t1858 + 0.25e2_dp / 0.3e1_dp * t80 * t1863 + 0.1e2_dp &
+         * t347 * t1863 + 0.5e1_dp / 0.3e1_dp * t48 * t39 * t58 + 0.1e2_dp * t86 * t1871 + &
+         0.35e2_dp / 0.3e1_dp * t355 * t1871
+      t1877 = t100 * t39
+      t1884 = t64 * t39
+      t1889 = t70 * t39
+      t1894 = t76 * t39
+      t1900 = 0.1e1_dp / t36 / t960
+      t1901 = t48 * t1900
+      t1904 = t60 * tau_a
+      t1905 = t1900 * t64
+      t1908 = t82 * t1900
+      t1909 = t1908 * tau_a
+      t1912 = t118 * t1900
+      t1913 = t1912 * tau_a
+      t1916 = t387 * t1900
+      t1917 = t1916 * tau_a
+      t1920 = 0.35e2_dp / 0.3e1_dp * t92 * t1877 + 0.4e2_dp / 0.3e1_dp * t362 * t1877 + &
+         0.4e2_dp / 0.3e1_dp * t98 * t1842 + 0.5e1_dp / 0.3e1_dp * t56 * t1884 + 0.1e2_dp / &
+         0.3e1_dp * t319 * t1884 + 0.1e2_dp / 0.3e1_dp * t62 * t1889 + 0.5e1_dp * t326 * &
+         t1889 + 0.5e1_dp * t68 * t1894 + 0.2e2_dp / 0.3e1_dp * t333 * t1894 - 0.1e2_dp / &
+         0.3e1_dp * t1901 * t315 - 0.1e2_dp / 0.3e1_dp * t1904 * t1905 - 0.2e2_dp * t68 * &
+         t1909 - 0.55e3_dp / 0.3e1_dp * t995 * t1913 - 0.121e4_dp / 0.3e1_dp * t383 * t1917
+      t1922 = t1003 * t1900
+      t1923 = t1922 * tau_a
+      t1926 = t76 * t1900
+      t1927 = t1926 * tau_a
+      t1932 = t88 * t1900
+      t1933 = t1932 * tau_a
+      t1940 = t94 * t1900
+      t1941 = t1940 * tau_a
+      t1948 = t100 * t1900
+      t1949 = t1948 * tau_a
+      t1956 = t106 * t1900
+      t1957 = t1956 * tau_a
+      t1960 = -0.22e3_dp * t116 * t1923 - 0.2e2_dp * t1073 * t1927 - 0.16e3_dp / 0.3e1_dp * &
+         t333 * t1909 - 0.1e3_dp / 0.3e1_dp * t74 * t1933 - 0.1e3_dp / 0.3e1_dp * t1080 * &
+         t1909 - 0.25e3_dp / 0.3e1_dp * t340 * t1933 - 0.5e2_dp * t80 * t1941 - 0.5e2_dp * &
+         t1008 * t1933 - 0.12e3_dp * t347 * t1941 - 0.7e2_dp * t86 * t1949 - 0.7e2_dp * t1021 &
+         * t1941 - 0.49e3_dp / 0.3e1_dp * t355 * t1949 - 0.28e3_dp / 0.3e1_dp * t92 * t1957
+      t1965 = t70 * t1900
+      t1966 = t1965 * tau_a
+      t1977 = t112 * t1900
+      t1978 = t1977 * tau_a
+      t1993 = -0.28e3_dp / 0.3e1_dp * t1031 * t1949 - 0.64e3_dp / 0.3e1_dp * t362 * t1957 - &
+         0.1e2_dp / 0.3e1_dp * t56 * t1966 - 0.4e2_dp / 0.3e1_dp * t319 * t1966 - 0.1e2_dp * &
+         t62 * t1927 - 0.1e2_dp * t1062 * t1966 - 0.3e2_dp * t326 * t1927 - 0.12e3_dp * t98 * &
+         t1978 - 0.12e3_dp * t1040 * t1957 - 0.27e3_dp * t369 * t1978 - 0.15e3_dp * t104 * &
+         t1913 - 0.15e3_dp * t1047 * t1978 - 0.1e4_dp / 0.3e1_dp * t376 * t1913 - 0.55e3_dp / &
+         0.3e1_dp * t110 * t1917
+      t1995 = t1876 + t1920 + t1960 + t1993
+      t1997 = t396 * t799
+      t2005 = t127 * t1900
+      t2008 = t130 * tau_a
+      t2029 = 0.5e1_dp / 0.3e1_dp * t127 * t39 * t58 + 0.1e2_dp / 0.3e1_dp * t131 * t1889 - &
+         0.1e2_dp / 0.3e1_dp * t2005 * t315 - 0.1e2_dp / 0.3e1_dp * t2008 * t1905 + 0.35e2_dp &
+         / 0.3e1_dp * t146 * t1877 + 0.4e2_dp / 0.3e1_dp * t436 * t1877 + 0.4e2_dp / 0.3e1_dp &
+         * t149 * t1842 + 0.15e2_dp * t441 * t1842 + 0.15e2_dp * t152 * t1845 + 0.5e2_dp / &
+         0.3e1_dp * t446 * t1845 + 0.5e2_dp / 0.3e1_dp * t155 * t1850 + 0.55e2_dp / 0.3e1_dp &
+         * t451 * t1850 + 0.55e2_dp / 0.3e1_dp * t158 * t1855
+      t2058 = 0.5e1_dp * t410 * t1889 + 0.5e1_dp * t134 * t1894 + 0.2e2_dp / 0.3e1_dp * t415 &
+         * t1894 + 0.2e2_dp / 0.3e1_dp * t137 * t1858 + 0.25e2_dp / 0.3e1_dp * t420 * t1858 + &
+         0.25e2_dp / 0.3e1_dp * t140 * t1863 + 0.1e2_dp * t425 * t1863 + 0.1e2_dp * t143 * &
+         t1871 + 0.35e2_dp / 0.3e1_dp * t431 * t1871 + 0.5e1_dp / 0.3e1_dp * t128 * t1884 + &
+         0.1e2_dp / 0.3e1_dp * t405 * t1884 - 0.22e3_dp * t158 * t1923 - 0.1e2_dp * t131 * &
+         t1927 - 0.1e2_dp * t1181 * t1966
+      t2086 = -0.3e2_dp * t410 * t1927 - 0.2e2_dp * t134 * t1909 - 0.2e2_dp * t1189 * t1927 - &
+         0.16e3_dp / 0.3e1_dp * t415 * t1909 - 0.1e3_dp / 0.3e1_dp * t137 * t1933 - 0.1e3_dp &
+         / 0.3e1_dp * t1264 * t1909 - 0.25e3_dp / 0.3e1_dp * t420 * t1933 - 0.5e2_dp * t140 * &
+         t1941 - 0.5e2_dp * t1271 * t1933 - 0.12e3_dp * t425 * t1941 - 0.7e2_dp * t143 * &
+         t1949 - 0.7e2_dp * t1278 * t1941 - 0.49e3_dp / 0.3e1_dp * t431 * t1949
+      t2115 = -0.1e2_dp / 0.3e1_dp * t128 * t1966 - 0.4e2_dp / 0.3e1_dp * t405 * t1966 - &
+         0.28e3_dp / 0.3e1_dp * t146 * t1957 - 0.28e3_dp / 0.3e1_dp * t1168 * t1949 - &
+         0.64e3_dp / 0.3e1_dp * t436 * t1957 - 0.12e3_dp * t149 * t1978 - 0.12e3_dp * t1240 * &
+         t1957 - 0.27e3_dp * t441 * t1978 - 0.15e3_dp * t152 * t1913 - 0.15e3_dp * t1248 * &
+         t1978 - 0.1e4_dp / 0.3e1_dp * t446 * t1913 - 0.55e3_dp / 0.3e1_dp * t155 * t1917 - &
+         0.55e3_dp / 0.3e1_dp * t1255 * t1913 - 0.121e4_dp / 0.3e1_dp * t451 * t1917
+      t2117 = t2029 + t2058 + t2086 + t2115
+      t2119 = -0.1576608624e-1_dp * t303 * t307 * t752 + t46 * t1995 - &
+         0.13717421124828532236e-1_dp * t395 * t1997 + t125 * t2117
+      t2124 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t290 * t801 - t1838 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t28 * t2119, t2)
+      t2131 = t6 * t475 * t911 / 0.8e1_dp
+      t2151 = 0.1e1_dp / t178 / t1415
+      t2152 = t225 * t2151
+      t2153 = t2152 * tau_b
+      t2156 = t230 * t2151
+      t2157 = t2156 * tau_b
+      t2164 = t235 * t2151
+      t2165 = t2164 * tau_b
+      t2168 = t205 * t2151
+      t2169 = t2168 * tau_b
+      t2174 = t210 * t2151
+      t2175 = t2174 * tau_b
+      t2184 = t240 * t2151
+      t2185 = t2184 * tau_b
+      t2188 = 0.5e1_dp / 0.3e1_dp * t48 * t181 * t195 - 0.12e3_dp * t550 * t2153 - 0.7e2_dp * &
+         t218 * t2157 - 0.7e2_dp * t1545 * t2153 - 0.49e3_dp / 0.3e1_dp * t558 * t2157 - &
+         0.28e3_dp / 0.3e1_dp * t223 * t2165 - 0.1e2_dp / 0.3e1_dp * t193 * t2169 - 0.4e2_dp &
+         / 0.3e1_dp * t522 * t2169 - 0.1e2_dp * t198 * t2175 - 0.1e2_dp * t1586 * t2169 - &
+         0.3e2_dp * t529 * t2175 - 0.12e3_dp * t1564 * t2165 - 0.27e3_dp * t572 * t2185
+      t2189 = t245 * t2151
+      t2190 = t2189 * tau_b
+      t2197 = t590 * t2151
+      t2198 = t2197 * tau_b
+      t2205 = t1527 * t2151
+      t2206 = t2205 * tau_b
+      t2209 = t215 * t2151
+      t2210 = t2209 * tau_b
+      t2217 = t220 * t2151
+      t2218 = t2217 * tau_b
+      t2227 = -0.15e3_dp * t233 * t2190 - 0.15e3_dp * t1573 * t2185 - 0.1e4_dp / 0.3e1_dp * &
+         t579 * t2190 - 0.55e3_dp / 0.3e1_dp * t238 * t2198 - 0.55e3_dp / 0.3e1_dp * t1593 * &
+         t2190 - 0.121e4_dp / 0.3e1_dp * t586 * t2198 - 0.22e3_dp * t243 * t2206 - 0.2e2_dp * &
+         t203 * t2210 - 0.2e2_dp * t1461 * t2175 - 0.16e3_dp / 0.3e1_dp * t536 * t2210 - &
+         0.1e3_dp / 0.3e1_dp * t208 * t2218 - 0.1e3_dp / 0.3e1_dp * t1472 * t2210 - 0.25e3_dp &
+         / 0.3e1_dp * t543 * t2218 - 0.5e2_dp * t213 * t2153
+      t2237 = t230 * t181
+      t2240 = t235 * t181
+      t2245 = t240 * t181
+      t2250 = t245 * t181
+      t2255 = t590 * t181
+      t2258 = t210 * t181
+      t2261 = -0.5e2_dp * t1536 * t2218 - 0.28e3_dp / 0.3e1_dp * t1554 * t2157 - 0.64e3_dp / &
+         0.3e1_dp * t565 * t2165 - 0.12e3_dp * t228 * t2185 + 0.4e2_dp / 0.3e1_dp * t565 * &
+         t2237 + 0.4e2_dp / 0.3e1_dp * t228 * t2240 + 0.15e2_dp * t572 * t2240 + 0.15e2_dp * &
+         t233 * t2245 + 0.5e2_dp / 0.3e1_dp * t579 * t2245 + 0.5e2_dp / 0.3e1_dp * t238 * &
+         t2250 + 0.55e2_dp / 0.3e1_dp * t586 * t2250 + 0.55e2_dp / 0.3e1_dp * t243 * t2255 + &
+         0.5e1_dp * t203 * t2258
+      t2264 = t215 * t181
+      t2269 = t220 * t181
+      t2274 = t225 * t181
+      t2281 = t200 * t181
+      t2286 = t205 * t181
+      t2291 = t48 * t2151
+      t2294 = t60 * tau_b
+      t2295 = t2151 * t200
+      t2298 = 0.2e2_dp / 0.3e1_dp * t536 * t2258 + 0.2e2_dp / 0.3e1_dp * t208 * t2264 + &
+         0.25e2_dp / 0.3e1_dp * t543 * t2264 + 0.25e2_dp / 0.3e1_dp * t213 * t2269 + 0.1e2_dp &
+         * t550 * t2269 + 0.1e2_dp * t218 * t2274 + 0.35e2_dp / 0.3e1_dp * t558 * t2274 + &
+         0.35e2_dp / 0.3e1_dp * t223 * t2237 + 0.5e1_dp / 0.3e1_dp * t193 * t2281 + 0.1e2_dp &
+         / 0.3e1_dp * t522 * t2281 + 0.1e2_dp / 0.3e1_dp * t198 * t2286 + 0.5e1_dp * t529 * &
+         t2286 - 0.1e2_dp / 0.3e1_dp * t2291 * t518 - 0.1e2_dp / 0.3e1_dp * t2294 * t2295
+      t2300 = t2188 + t2227 + t2261 + t2298
+      t2302 = t599 * t909
+      t2332 = 0.5e1_dp / 0.3e1_dp * t127 * t181 * t195 - 0.1e2_dp * t255 * t2175 - 0.1e2_dp * &
+         t1662 * t2169 - 0.3e2_dp * t613 * t2175 - 0.2e2_dp * t257 * t2210 - 0.2e2_dp * t1622 &
+         * t2175 - 0.16e3_dp / 0.3e1_dp * t618 * t2210 - 0.1e3_dp / 0.3e1_dp * t259 * t2218 - &
+         0.1e3_dp / 0.3e1_dp * t1629 * t2210 - 0.25e3_dp / 0.3e1_dp * t623 * t2218 - 0.5e2_dp &
+         * t261 * t2153 - 0.5e2_dp * t1636 * t2218 - 0.12e3_dp * t628 * t2153
+      t2361 = -0.1e2_dp / 0.3e1_dp * t253 * t2169 - 0.12e3_dp * t267 * t2185 - 0.12e3_dp * &
+         t1716 * t2165 - 0.27e3_dp * t644 * t2185 - 0.15e3_dp * t269 * t2190 - 0.15e3_dp * &
+         t1723 * t2185 - 0.1e4_dp / 0.3e1_dp * t649 * t2190 - 0.55e3_dp / 0.3e1_dp * t271 * &
+         t2198 - 0.55e3_dp / 0.3e1_dp * t1730 * t2190 - 0.4e2_dp / 0.3e1_dp * t608 * t2169 - &
+         0.121e4_dp / 0.3e1_dp * t654 * t2198 - 0.22e3_dp * t273 * t2206 - 0.7e2_dp * t263 * &
+         t2157 - 0.7e2_dp * t1644 * t2153
+      t2389 = -0.49e3_dp / 0.3e1_dp * t634 * t2157 - 0.28e3_dp / 0.3e1_dp * t265 * t2165 - &
+         0.28e3_dp / 0.3e1_dp * t1651 * t2157 - 0.64e3_dp / 0.3e1_dp * t639 * t2165 + &
+         0.55e2_dp / 0.3e1_dp * t273 * t2255 + 0.35e2_dp / 0.3e1_dp * t634 * t2274 + &
+         0.35e2_dp / 0.3e1_dp * t265 * t2237 + 0.4e2_dp / 0.3e1_dp * t639 * t2237 + 0.4e2_dp &
+         / 0.3e1_dp * t267 * t2240 + 0.15e2_dp * t644 * t2240 + 0.15e2_dp * t269 * t2245 + &
+         0.5e2_dp / 0.3e1_dp * t649 * t2245 + 0.5e2_dp / 0.3e1_dp * t271 * t2250
+      t2414 = t127 * t2151
+      t2417 = t130 * tau_b
+      t2420 = 0.55e2_dp / 0.3e1_dp * t654 * t2250 + 0.1e2_dp / 0.3e1_dp * t608 * t2281 + &
+         0.1e2_dp / 0.3e1_dp * t255 * t2286 + 0.5e1_dp * t613 * t2286 + 0.5e1_dp * t257 * &
+         t2258 + 0.2e2_dp / 0.3e1_dp * t618 * t2258 + 0.2e2_dp / 0.3e1_dp * t259 * t2264 + &
+         0.25e2_dp / 0.3e1_dp * t623 * t2264 + 0.25e2_dp / 0.3e1_dp * t261 * t2269 + 0.1e2_dp &
+         * t628 * t2269 + 0.1e2_dp * t263 * t2274 + 0.5e1_dp / 0.3e1_dp * t253 * t2281 - &
+         0.1e2_dp / 0.3e1_dp * t2414 * t518 - 0.1e2_dp / 0.3e1_dp * t2417 * t2295
+      t2422 = t2332 + t2361 + t2389 + t2420
+      t2424 = -0.1576608624e-1_dp * t506 * t510 * t862 + t188 * t2300 - &
+         0.13717421124828532236e-1_dp * t598 * t2302 + t252 * t2422
+      t2429 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t499 * t911 - t2131 - 0.3e1_dp / &
+         0.8e1_dp * t6 * t176 * t2424, t167)
+      t2431 = t957 * t981
+      t2435 = t981 * t123
+      t2439 = -0.10815042470445e-3_dp * t955 * t2431 * t120 - 0.4793672953020348367e-4_dp * &
+         t1149 * t2435 * t160
+      t2443 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t2439, t2)
+      t2444 = t957 * t1439
+      t2448 = t1439 * t250
+      t2452 = -0.10815042470445e-3_dp * t1412 * t2444 * t247 - 0.4793672953020348367e-4_dp * &
+         t1149 * t2448 * t275
+      t2456 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t2452, t167)
+      t2463 = 0.591228234e-2_dp * t302 * t670 * t752 + 0.51440329218106995885e-2_dp * t34 * &
+         t674 * t799
+      t2467 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t2463, t2)
+      t2474 = 0.591228234e-2_dp * t505 * t683 * t862 + 0.51440329218106995885e-2_dp * t34 * &
+         t687 * t909
+      t2478 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t2474, t167)
+      t2480 = 0.1e1_dp / t36 / t304
+      t2481 = t100 * t2480
+      t2484 = t106 * t2480
+      t2487 = t112 * t2480
+      t2490 = t118 * t2480
+      t2493 = t70 * t2480
+      t2496 = t76 * t2480
+      t2499 = t82 * t2480
+      t2502 = t88 * t2480
+      t2505 = t94 * t2480
+      t2522 = 0.3e2_dp * t1008 * t2502 + 0.42e2_dp * t1021 * t2505 + 0.56e2_dp * t1031 * &
+         t2481 + 0.72e2_dp * t1040 * t2484 + 0.9e2_dp * t1047 * t2487 + 0.6e1_dp * t1062 * &
+         t2493 + 0.12e2_dp * t1073 * t2496 + 0.2e2_dp * t1080 * t2499 + 0.98e2_dp * t2481 * &
+         t355 + 0.42e2_dp * t2481 * t86 + 0.56e2_dp * t2484 * t92 + 0.11e3_dp * t2490 * t995 &
+         + 0.5e2_dp * t2502 * t340 + 0.2e2_dp * t2502 * t74 + 0.72e2_dp * t2505 * t347 + &
+         0.3e2_dp * t2505 * t80
+      t2533 = t387 * t2480
+      t2538 = t1003 * t2480
+      t2559 = 0.2e1_dp * t2480 * t48 * t64 + 0.2e1_dp * t2480 * t60 * t64 + 0.9e2_dp * t104 * &
+         t2490 + 0.11e3_dp * t110 * t2533 + 0.132e3_dp * t116 * t2538 + 0.128e3_dp * t2484 * &
+         t362 + 0.162e3_dp * t2487 * t369 + 0.72e2_dp * t2487 * t98 + 0.2e3_dp * t2490 * t376 &
+         + 0.8e1_dp * t2493 * t319 + 0.2e1_dp * t2493 * t56 + 0.18e2_dp * t2496 * t326 + &
+         0.6e1_dp * t2496 * t62 + 0.32e2_dp * t2499 * t333 + 0.12e2_dp * t2499 * t68 + &
+         0.242e3_dp * t2533 * t383
+      t2560 = t2522 + t2559
+      t2594 = 0.56e2_dp * t1168 * t2481 + 0.6e1_dp * t1181 * t2493 + 0.12e2_dp * t1189 * &
+         t2496 + 0.72e2_dp * t1240 * t2484 + 0.9e2_dp * t1248 * t2487 + 0.11e3_dp * t1255 * &
+         t2490 + 0.2e2_dp * t1264 * t2499 + 0.3e2_dp * t1271 * t2502 + 0.42e2_dp * t1278 * &
+         t2505 + 0.2e1_dp * t128 * t2493 + 0.9e2_dp * t152 * t2490 + 0.11e3_dp * t155 * t2533 &
+         + 0.132e3_dp * t158 * t2538 + 0.162e3_dp * t2487 * t441 + 0.2e3_dp * t2490 * t446 + &
+         0.242e3_dp * t2533 * t451
+      t2629 = 0.2e1_dp * t127 * t2480 * t64 + 0.2e1_dp * t130 * t2480 * t64 + 0.6e1_dp * t131 &
+         * t2496 + 0.12e2_dp * t134 * t2499 + 0.2e2_dp * t137 * t2502 + 0.3e2_dp * t140 * &
+         t2505 + 0.42e2_dp * t143 * t2481 + 0.56e2_dp * t146 * t2484 + 0.72e2_dp * t149 * &
+         t2487 + 0.98e2_dp * t2481 * t431 + 0.128e3_dp * t2484 * t436 + 0.8e1_dp * t2493 * &
+         t405 + 0.18e2_dp * t2496 * t410 + 0.32e2_dp * t2499 * t415 + 0.5e2_dp * t2502 * t420 &
+         + 0.72e2_dp * t2505 * t425
+      t2630 = t2594 + t2629
+      t2632 = t125 * t2630 + t2560 * t46
+      t2636 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t28 * t2632, t2)
+      t2638 = 0.1e1_dp / t178 / t507
+      t2639 = t230 * t2638
+      t2642 = t235 * t2638
+      t2645 = t240 * t2638
+      t2648 = t245 * t2638
+      t2651 = t205 * t2638
+      t2654 = t210 * t2638
+      t2657 = t215 * t2638
+      t2660 = t220 * t2638
+      t2663 = t225 * t2638
+      t2672 = t590 * t2638
+      t2677 = t1527 * t2638
+      t2682 = 0.12e2_dp * t1461 * t2654 + 0.2e2_dp * t1472 * t2657 + 0.3e2_dp * t1536 * t2660 &
+         + 0.42e2_dp * t1545 * t2663 + 0.56e2_dp * t1554 * t2639 + 0.72e2_dp * t1564 * t2642 &
+         + 0.9e2_dp * t1573 * t2645 + 0.6e1_dp * t1586 * t2651 + 0.11e3_dp * t1593 * t2648 + &
+         0.2e1_dp * t193 * t2651 + 0.9e2_dp * t233 * t2648 + 0.11e3_dp * t238 * t2672 + &
+         0.132e3_dp * t243 * t2677 + 0.162e3_dp * t2645 * t572 + 0.2e3_dp * t2648 * t579 + &
+         0.242e3_dp * t2672 * t586
+      t2717 = 0.2e1_dp * t200 * t2638 * t48 + 0.2e1_dp * t200 * t2638 * t60 + 0.6e1_dp * t198 &
+         * t2654 + 0.12e2_dp * t203 * t2657 + 0.2e2_dp * t208 * t2660 + 0.3e2_dp * t213 * &
+         t2663 + 0.42e2_dp * t218 * t2639 + 0.56e2_dp * t223 * t2642 + 0.72e2_dp * t228 * &
+         t2645 + 0.98e2_dp * t2639 * t558 + 0.128e3_dp * t2642 * t565 + 0.8e1_dp * t2651 * &
+         t522 + 0.18e2_dp * t2654 * t529 + 0.32e2_dp * t2657 * t536 + 0.5e2_dp * t2660 * t543 &
+         + 0.72e2_dp * t2663 * t550
+      t2718 = t2682 + t2717
+      t2752 = 0.12e2_dp * t1622 * t2654 + 0.2e2_dp * t1629 * t2657 + 0.3e2_dp * t1636 * t2660 &
+         + 0.42e2_dp * t1644 * t2663 + 0.56e2_dp * t1651 * t2639 + 0.6e1_dp * t1662 * t2651 + &
+         0.72e2_dp * t1716 * t2642 + 0.9e2_dp * t1723 * t2645 + 0.11e3_dp * t1730 * t2648 + &
+         0.42e2_dp * t263 * t2639 + 0.98e2_dp * t2639 * t634 + 0.56e2_dp * t2642 * t265 + &
+         0.128e3_dp * t2642 * t639 + 0.72e2_dp * t2645 * t267 + 0.162e3_dp * t2645 * t644 + &
+         0.72e2_dp * t2663 * t628
+      t2787 = 0.2e1_dp * t127 * t200 * t2638 + 0.2e1_dp * t130 * t200 * t2638 + 0.2e1_dp * &
+         t253 * t2651 + 0.6e1_dp * t255 * t2654 + 0.12e2_dp * t257 * t2657 + 0.2e2_dp * t259 &
+         * t2660 + 0.3e2_dp * t261 * t2663 + 0.9e2_dp * t2648 * t269 + 0.2e3_dp * t2648 * &
+         t649 + 0.8e1_dp * t2651 * t608 + 0.18e2_dp * t2654 * t613 + 0.32e2_dp * t2657 * t618 &
+         + 0.5e2_dp * t2660 * t623 + 0.11e3_dp * t2672 * t271 + 0.242e3_dp * t2672 * t654 + &
+         0.132e3_dp * t2677 * t273
+      t2788 = t2752 + t2787
+      t2790 = t188 * t2718 + t252 * t2788
+      t2794 = merge(0.0_dp, -0.3e1_dp / 0.8e1_dp * t6 * t176 * t2790, t167)
+      vrho_a = t166 + t281 + t7 * (t464 + t480)
+      vrho_b = t166 + t281 + t7 * (t493 + t667)
+      vsigma_aa = t7 * t682
+      vsigma_ab = 0.e0_dp
+      vsigma_bb = t7 * t695
+      vtau_a = t7 * t805
+      vtau_b = t7 * t915
+      v2rho2_aa = 0.2e1_dp * t464 + 0.2e1_dp * t480 + t7 * (t1290 + t1317)
+      v2rho2_bb = 0.2e1_dp * t493 + 0.2e1_dp * t667 + t7 * (t1390 + t1744)
+      v2rhosigma_a_aa = t1782 * t7 + t682
+      v2rhosigma_b_bb = t1831 * t7 + t695
+      v2rhotau_a_a = t2124 * t7 + t805
+      v2rhotau_b_b = t2429 * t7 + t915
+      v2sigma2_aa_aa = t7 * t2443
+      v2sigma2_bb_bb = t7 * t2456
+      v2sigmatau_aa_a = t7 * t2467
+      v2sigmatau_bb_b = t7 * t2478
+      v2tau2_aa = t7 * t2636
+      v2tau2_bb = t7 * t2794
+      v2rho2_ab = 0.0_dp
+      v2rhosigma_a_ab = 0.0_dp
+      v2rhosigma_a_bb = 0.0_dp
+      v2rhosigma_b_aa = 0.0_dp
+      v2rhosigma_b_ab = 0.0_dp
+      v2rhotau_a_b = 0.0_dp
+      v2rhotau_b_a = 0.0_dp
+      v2sigma2_aa_ab = 0.0_dp
+      v2sigma2_aa_bb = 0.0_dp
+      v2sigma2_ab_ab = 0.0_dp
+      v2sigma2_ab_bb = 0.0_dp
+      v2sigmatau_aa_b = 0.0_dp
+      v2sigmatau_ab_a = 0.0_dp
+      v2sigmatau_ab_b = 0.0_dp
+      v2sigmatau_bb_a = 0.0_dp
+      v2tau2_ab = 0.0_dp
+   end subroutine m08_so_x_vxc_fxc_polar_impl
 
 end module trc_xc_m08_so_x

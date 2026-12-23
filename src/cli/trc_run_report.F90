@@ -557,7 +557,10 @@ contains
       call global_logger%info("   ----------------------------------------------------------")
       block
          character(len=1024) :: logline
-         write (logline, "(a,f0.4,a,a,a,i0,a,i0)") "   step ", r%hess_step, " Bohr   masses: ", r%masses_kind, &
+         character(len=32) :: how
+         how = "analytic"
+         if (r%hess_method == "fd") write (how, "(a,f0.4,a)") "step ", r%hess_step, " Bohr"
+         write (logline, "(a,a,a,a,a,i0,a,i0)") "   ", trim(how), "   masses: ", r%masses_kind, &
             "   symmetry number: ", r%sym_number, " (not determined automatically)   mult: ", r%mult
          call global_logger%info(trim(logline))
       end block

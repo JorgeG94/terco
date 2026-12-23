@@ -739,7 +739,7 @@ contains
    subroutine add_hessian(json, root, r)
       !!
       !! --hessian's JSON: three blocks, as asked for -- "hessian" (the
-      !! matrix itself and the step it was built at), "frequencies"
+      !! matrix itself, its method and, for finite differences, the step), "frequencies"
       !! (trc_vibrational_analysis's own per-mode output) and
       !! "thermochemistry" (trc_thermo_result_t, trc_thermo.F90's own
       !! fields, nothing recomputed here). Row/column k = 3*(atom-1)+
@@ -754,7 +754,8 @@ contains
       ndof = 3*r%natm
 
       call json%create_object(hobj, "hessian")
-      call json%add(hobj, "step_bohr", r%hess_step)
+      call json%add(hobj, "method", r%hess_method)
+      if (r%hess_method == "fd") call json%add(hobj, "step_bohr", r%hess_step)
       call json%create_array(hrows, "matrix")
       do ia = 1, ndof
          call json%add(hrows, "", r%hess(ia, :))

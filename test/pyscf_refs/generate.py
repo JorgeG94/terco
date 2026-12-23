@@ -36,8 +36,11 @@ the convergence-refusal rule, how to regenerate one case). Short version:
 """
 from __future__ import annotations
 
+import ast
+import inspect
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -6959,6 +6962,66 @@ def gen_xc_kernels():
     print(f"  wrote {out.relative_to(ROOT)}")
 
 
+def gen_xc_fxc():
+    """check_xc_fxc.F90: rho eps's first and second derivatives in
+    (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b), kernel by
+    kernel in the order of terco's kernel ids, from libxc. Off the kinks of
+    gen_xc_kernels (tau = tau_W, the wB97 switch), where second derivatives
+    differ by which side a point lands on."""
+    ids = re.findall(r"integer, parameter :: XC_K_(\w+) = (\d+)",
+                     (ROOT / "src" / "xc" / "trc_xc_functional_fxc.F90").read_text())
+    stems = [name.lower() for name, _ in sorted(ids, key=lambda t: int(t[1]))]
+    # gen_xc_kernels' own map, read out of its source: lifting it out of the
+    # function would change that function's hash, and so ask for a new
+    # reference_xc.dat, for a rename.
+    body = ast.parse(inspect.getsource(gen_xc_kernels)).body[0].body
+    kernels = next(ast.literal_eval(n.value) for n in body
+                   if isinstance(n, ast.Assign) and n.targets[0].id == "KERNELS")
+    c_tau = 0.3 * (6.0 * np.pi ** 2) ** (2.0 / 3.0)
+    pts = []
+    for rho, zeta, s_a, s_b, cos, alpha_a, alpha_b in (
+            (1e-3, 0.0, 0.1, 0.4, -0.8, 1.3, 0.2), (1e-3, 0.7, 5.0, 1.0, 0.6, 0.3, 3.0),
+            (0.05, 0.3, 1.0, 2.0, 0.0, 0.5, 0.9), (0.05, -0.5, 0.02, 8.0, 0.9, 4.0, 0.6),
+            (2.0, 0.1, 0.5, 0.2, 0.4, 0.8, 1.7), (2.0, -0.6, 3.0, 0.7, -0.3, 0.1, 0.4)):
+        r = 0.5 * rho * np.array([1.0 + zeta, 1.0 - zeta])
+        sig = np.array([s_a, s_b]) * r ** (8.0 / 3.0)
+        tau = sig / (8.0 * r) + np.array([alpha_a, alpha_b]) * c_tau * r ** (5.0 / 3.0)
+        pts.append((*r, sig[0], cos * np.sqrt(sig[0] * sig[1]), sig[1], *tau))
+    pts = np.array(pts)
+    n = len(pts)
+    rho = np.zeros((2, 6, n))
+    rho[0, 0], rho[1, 0], rho[0, 5], rho[1, 5] = pts[:, 0], pts[:, 1], pts[:, 5], pts[:, 6]
+    rho[0, 1] = np.sqrt(pts[:, 2])
+    rho[1, 1] = pts[:, 3] / rho[0, 1]
+    rho[1, 2] = np.sqrt(pts[:, 4] - rho[1, 1] ** 2)
+    w = RefWriter("xc_fxc.ref")
+    # Not the module the ids come from: CI's OpenMP job rewrites src/ before it
+    # hashes, and check_xc_fxc itself fails if the kernels no longer match.
+    w.header("xc_fxc", [ROOT / "test" / "check_xc_fxc.F90"])
+    w.int_("NKERNEL", len(stems))
+    w.int_("NPOINT", n)
+    w.matrix("X", pts.T)
+    for stem in stems:
+        name, family = kernels[stem][:2]
+        arg = {"lda": rho[:, 0], "gga": rho[:, :4], "mgga": rho}[family]
+        _, vxc, fxc, _ = libxc.eval_xc(name, arg, spin=1, deriv=2)
+        ref = np.zeros((n, 35))
+        ref[:, 0:2] = vxc[0]
+        ref[:, 7:10] = fxc[0]
+        if family != "lda":
+            ref[:, 2:5] = vxc[1]
+            ref[:, 10:16] = fxc[1]
+            ref[:, 20:26] = fxc[2]
+        if family == "mgga":
+            ref[:, 5:7] = vxc[3]
+            ref[:, 16:20] = fxc[6]
+            ref[:, 26:32] = fxc[9]
+            ref[:, 32:35] = fxc[4]
+        w.str_("KERNEL", stem)
+        w.matrix("D", ref.T)
+    w.write()
+
+
 # =========================================================================
 # The polarisable continuum (src/solvation/trc_pcm.F90 and the --pcm kernels).
 #
@@ -7828,6 +7891,390 @@ def gen_opt_ts(case, atoms_ang, mass_z, charge=0, mult=1, gtol=1.0e-8, maxiter=6
     w.write()
     print(f"  opt_ts {case}: E_final={e_final:.12f} gmax={gmax:.3e} iters={it + 1} "
           f"n_imaginary={n_imaginary} lowest_freq={freq_cm1.min():.4f} cm-1")
+
+
+def gen_hessian_rhf(case, basname, atoms_ang, cart):
+    """check_hessian_rhf.F90: pyscf's analytic RHF Hessian at a fixed
+    geometry, in terco's own basis file. The geometries are tilted off every
+    axis, so that no block of the Hessian is zero by symmetry and a swapped
+    pair of Cartesian components cannot cancel."""
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    basis_arg = bse_json_basis(basfile, {sym: zof[sym] for sym in symbols})
+    mol = gto.M(atom=atoms_ang, basis=basis_arg, unit='Angstrom', cart=cart, verbose=0)
+    mf, gnorm = converge_tight(lambda: scf.RHF(mol), None, f"hessian_rhf {case}",
+                                conv_tol=1.0e-13, conv_tol_grad=1.0e-11)
+    # 1e-8 by default. Below 1e-9 the Krylov solver only adds noise.
+    hobj = mf.Hessian()
+    mf.conv_tol_cpscf = 1.0e-9
+    n3 = 3 * mol.natm
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    w = RefWriter(f"hessian_rhf_{case}.ref")
+    w.header("hessian_rhf " + case, [basfile, ROOT / "test" / "check_hessian_rhf.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
+def gen_hessian_uhf(case, basname, atoms_ang, charge, spin, cart):
+    """check_hessian_uhf.F90: pyscf's analytic UHF Hessian at a fixed
+    geometry, in terco's own basis file. pyscf has none for an empty spin
+    channel (H2+): there it is the five-point difference of its analytic
+    gradient, good to about 1e-9."""
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    basis_arg = bse_json_basis(basfile, {sym: zof[sym] for sym in symbols})
+    mol = gto.M(atom=atoms_ang, basis=basis_arg, unit='Angstrom', cart=cart, charge=charge, spin=spin, verbose=0)
+    n3 = 3 * mol.natm
+
+    def converged(m):
+        return converge_tight(lambda: scf.UHF(m), None, f"hessian_uhf {case}",
+                              conv_tol=1.0e-13, conv_tol_grad=1.0e-10)
+    mf, gnorm = converged(mol)
+    if mol.nelec[1] > 0:
+        hobj = mf.Hessian()
+        mf.conv_tol_cpscf = 1.0e-9
+        hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    else:
+        step = 0.01
+        hess = np.zeros((n3, n3))
+        for k in range(n3):
+            for mult, weight in ((-2, 1.0), (-1, -8.0), (1, 8.0), (2, -1.0)):
+                r = mol.atom_coords()
+                r[k // 3, k % 3] += mult * step
+                moved = mol.set_geom_(r, unit='Bohr', inplace=False)
+                hess[k] += weight * converged(moved)[0].nuc_grad_method().kernel().ravel() / (12.0 * step)
+    w = RefWriter(f"hessian_uhf_{case}.ref")
+    w.header("hessian_uhf " + case, [basfile, ROOT / "test" / "check_hessian_uhf.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)
+    w.int_("NALPHA", mol.nelec[0])
+    w.int_("NBETA", mol.nelec[1])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
+def gen_hessian_ecp(case, geometry, basfile, charge, spin, cart):
+    """check_hessian_ecp.F90: pyscf's analytic RHF or UHF Hessian over an ECP
+    at one of gen_ecp_grad's geometries, basis and ECP from the same BSE JSON."""
+    z, r0 = _ECP_GRAD_GEOMETRY[geometry]
+    labels = [f"{_SYMBOL_ECP_GRAD[x]}{i + 1}" for i, x in enumerate(z)]
+    elements = dict(zip(labels, z))
+    mol = gto.M(atom=[(lab, tuple(c)) for lab, c in zip(labels, r0)], basis=bse_json_basis(basfile, elements),
+                ecp=bse_json_ecp(basfile, elements), unit='Bohr', cart=cart, charge=charge, spin=spin, verbose=0)
+    mf, gnorm = converge_tight(lambda: scf.UHF(mol) if spin else scf.RHF(mol), None, f"hessian_ecp {case}",
+                               conv_tol=1.0e-13, conv_tol_grad=1.0e-10)
+    n3 = 3 * mol.natm
+    hobj = mf.Hessian()
+    mf.conv_tol_cpscf = 1.0e-9
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    w = RefWriter(f"hessian_ecp_{case}.ref")
+    w.header("hessian_ecp " + case, [basfile, ROOT / "test" / "check_hessian_ecp.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}, asymmetry {abs(hess - hess.T).max():.1e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array(z, dtype=np.float64))
+    w.matrix("COORDS", np.array(r0).T)           # bohr, (3, natm)
+    w.int_("NALPHA", mol.nelec[0])
+    w.int_("NBETA", mol.nelec[1])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
+def gen_hessian_rimp2(case, basname, auxname, atoms_ang, cart, nfrozen):
+    """check_hessian_rimp2.F90: the Hessian of pyscf's RHF + DF-MP2 energy at a
+    fixed geometry, in terco's own basis files. pyscf has no DF-MP2 gradient,
+    so it is a second difference of the energy, over the steps in STEPS and
+    extrapolated in h^2. Only the last natm - 1 atoms move: the first one's
+    rows follow from translation. EXTRAPOLATION is the largest change from
+    leaving the widest step out, an upper bound on what is left of the
+    truncation."""
+    STEPS = (0.02, 0.04, 0.08)
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    elements = {sym: zof[sym] for sym in symbols}
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    auxfile = TEST / "basis_sets" / f"{auxname}.json"
+    mol = gto.M(atom=atoms_ang, basis=bse_json_basis(basfile, elements), unit='Angstrom', cart=cart, verbose=0)
+    aux = bse_json_basis(auxfile, elements)
+    r0 = mol.atom_coords()
+    dm0 = None
+
+    def energy(shift):
+        moved = mol.set_geom_(r0 + np.concatenate([np.zeros(3), shift]).reshape(-1, 3), unit='Bohr', inplace=False)
+        mf, _ = converge_tight(lambda: scf.RHF(moved), dm0, f"hessian_rimp2 {case}", conv_tol=1.0e-13,
+                               conv_tol_grad=1.0e-9)
+        pt = mp.dfmp2.DFMP2(mf, frozen=nfrozen)
+        pt.with_df = df.DF(moved, auxbasis=aux)
+        pt.verbose = 0
+        pt.kernel()
+        return pt.e_tot, pt.e_corr, mf.make_rdm1()
+
+    n3 = 3 * mol.natm
+    nmove = n3 - 3
+    unit = np.eye(nmove)
+    e0, ecorr, dm0 = energy(np.zeros(nmove))
+    levels = []
+    for h in STEPS:
+        hess = np.zeros((nmove, nmove))
+        for i in range(nmove):
+            hess[i, i] = (energy(h * unit[i])[0] - 2.0 * e0 + energy(-h * unit[i])[0]) / h**2
+            for j in range(i):
+                hess[i, j] = sum(si * sj * energy(h * (si * unit[i] + sj * unit[j]))[0]
+                                 for si in (1, -1) for sj in (1, -1)) / (4.0 * h**2)
+                hess[j, i] = hess[i, j]
+        levels.append(hess)
+    first = [(4.0 * levels[k] - levels[k + 1]) / 3.0 for k in range(2)]
+    best = (16.0 * first[0] - first[1]) / 15.0
+    # The atoms' blocks sum to zero over either index.
+    move = np.vstack([-np.tile(np.eye(3), (1, mol.natm - 1)), np.eye(nmove)])
+    hess = move @ best @ move.T
+    w = RefWriter(f"hessian_rimp2_{case}.ref")
+    w.header("hessian_rimp2 " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_rimp2.F90"])
+    w.comment(f"STEPS {STEPS} Bohr, EXTRAPOLATION {np.abs(best - first[0]).max():.1e}")
+    w.int_("NAT", mol.natm)
+    w.int_("NFROZEN", nfrozen)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", r0.T)           # bohr, (3, natm)
+    w.real("E_CORR", ecorr)
+    w.matrix("HESS", hess)
+    w.write()
+
+
+def gen_hessian_dh(case):
+    """check_hessian_dh_analytic.F90: E_KS + c E_RI-MP2 in terco's basis files
+    and on terco's grid, its points and weights fixed. The Kohn-Sham part is
+    pyscf's analytic Hessian, which holds the grid too; the RI-MP2 energy over
+    the Kohn-Sham orbitals has no derivatives in pyscf, so its part is second
+    differences, extrapolated from three steps. An eighth of them
+    for the oxygen, whose core leaves the fixed grid's shells: at the hydrogens'
+    steps its diagonal is still 4e-5 off after the extrapolation, and at an
+    eighth the energies' noise leaves it a few 1e-7."""
+    STEPS = (0.01, 0.02, 0.04)
+    functional = case.split("_")[0]
+    # Any other functional: E_KS + E_RI-MP2, as --rimp2 over it.
+    xc_string, c_pt2, _ = DH_HYB.get(functional, (functional, 1.0, 1.0))
+    run_bin("check_hessian_dh_analytic", ["probe", case])
+    dump = TEST / f"hessian_dh_probe_{case}.bin"
+    r = BinReader(dump)
+    natm, nfrozen, sph = r.i8(), r.i8(), r.i8()
+    zint = np.atleast_1d(r.i8(natm))
+    r0 = r.f8(3 * natm).reshape(3, natm, order='F').T
+    npts = r.i8()
+    points, weights = np.ascontiguousarray(r.f8(3 * npts).reshape(3, npts, order='F').T), r.f8(npts)
+    e_t, ecorr_t = r.f8(2)
+    h_t = r.f8(9 * natm**2).reshape(3 * natm, 3 * natm)
+    r.close()
+    symbols = [_SYMBOL[int(z)] for z in zint]
+    elements = {_SYMBOL[int(z)]: int(z) for z in zint}
+    basfile = TEST / "basis_sets" / ("cc-pvdz.json" if sph else "6-31gs.json")
+    auxfile = TEST / "basis_sets" / ("cc-pvtz-rifit.json" if sph else "cc-pvdz-rifit.json")
+    basis, aux = bse_json_basis(basfile, elements), bse_json_basis(auxfile, elements)
+    n3 = 3 * natm
+
+    def reference(x, dm=None):
+        m = gto.M(atom=list(zip(symbols, r0 + x.reshape(natm, 3))), basis=basis, unit='Bohr', cart=not sph, verbose=0)
+
+        def make_mf():
+            mf = dft.RKS(m)
+            mf.xc = xc_string
+            mf.small_rho_cutoff = 0
+            mf.conv_check = False
+            mf.grids.coords, mf.grids.weights, mf.grids.non0tab = points, weights, None
+            return mf
+        mf, _ = converge_tight(make_mf, dm, f"hessian_dh {case}", conv_tol=1.0e-13, conv_tol_grad=2.0e-11)
+        return mf
+
+    mf0 = reference(np.zeros(n3))
+    dm0 = mf0.make_rdm1()
+    hobj = mf0.Hessian()
+    mf0.conv_tol_cpscf = 1.0e-9
+    hess_ks = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+
+    def correlation(x):
+        mf = reference(x, dm0)
+        pt = mp.dfmp2.DFMP2(mf, frozen=nfrozen)
+        pt.with_df = df.DF(mf.mol, auxbasis=aux)
+        pt.verbose = 0
+        pt.kernel()
+        return pt.e_corr
+
+    scale = np.repeat(np.where(zint > 1, 0.125, 1.0), 3)
+    unit = np.diag(scale)
+    e0 = correlation(np.zeros(n3))
+    levels = []
+    for h in STEPS:
+        hess = np.zeros((n3, n3))
+        for i in range(n3):
+            hess[i, i] = (correlation(h * unit[i]) - 2.0 * e0 + correlation(-h * unit[i])) / h**2
+            for j in range(i):
+                hess[i, j] = sum(si * sj * correlation(h * (si * unit[i] + sj * unit[j]))
+                                 for si in (1, -1) for sj in (1, -1)) / (4.0 * h**2)
+                hess[j, i] = hess[i, j]
+        levels.append(hess / np.outer(scale, scale))
+    first = [(4.0 * levels[k] - levels[k + 1]) / 3.0 for k in range(2)]
+    best = (16.0 * first[0] - first[1]) / 15.0
+    hess = hess_ks + c_pt2 * best
+    print(f"  {case:20s} |dE_SCF| {abs(e_t - mf0.e_tot):.1e}  |dE_corr| {abs(ecorr_t - e0):.1e}  "
+          f"|dH| {np.abs(h_t - hess).max():.1e}")
+    w = RefWriter(f"hessian_dh_{case}.ref")
+    w.header("hessian_dh " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_dh_analytic.F90"])
+    w.comment(f"STEPS {STEPS} Bohr, EXTRAPOLATION {c_pt2 * np.abs(best - first[0]).max():.1e}")
+    w.real("E_SCF", mf0.e_tot)
+    w.real("E_CORR", e0)
+    w.matrix("HESS", hess)
+    w.write()
+    dump.unlink()
+
+
+def gen_hessian_dft(case):
+    """check_hessian_dft.F90: pyscf's analytic RKS or UKS Hessian, in terco's
+    basis file and on terco's grids, from the probe the binary writes. pyscf,
+    too, holds the grid's points and weights fixed, except in VV10's derivative
+    potential, where a flag inside the function says otherwise: that function
+    is compiled again with the flag off. pyscf has no Hessian for an empty spin
+    channel (H2+) or UKS with VV10 (H3): there it is the nine-point difference
+    of its gradient, which omits the grid's response, on the undisplaced grid.
+    Hydrogen only: an oxygen's core moved off a frozen grid needs steps too
+    small for 1e-8."""
+    PYSCF_XC = {'svwn': 'LDA_X,LDA_C_VWN', 'pbe': 'PBE', 'b3lyp': 'HYB_GGA_XC_B3LYP', 'r2scan': 'R2SCAN',
+                'm062x': 'M062X', 'tpss': 'TPSS', 'wb97x': 'HYB_GGA_XC_WB97X', 'wb97x-v': 'wb97x-v',
+                'wb97m-v': 'wb97m-v'}
+    functional = case.split("_")[1]
+    run_bin("check_hessian_dft", ["probe", case])
+    dump = TEST / f"hessian_dft_probe_{case}.bin"
+    r = BinReader(dump)
+    natm, na, nb, sph = r.i8(), r.i8(), r.i8(), r.i8()
+    zint = np.atleast_1d(r.i8(natm))
+    rr = r.f8(3 * natm).reshape(3, natm, order='F').T
+    grids = []
+    for _ in range(2):
+        npts = r.i8()
+        grids.append((r.f8(3 * npts).reshape(3, npts, order='F').T, r.f8(npts)) if npts else None)
+    e_t = r.f8(1)[0]
+    h_t = r.f8(9 * natm**2).reshape(3 * natm, 3 * natm)
+    r.close()
+    basfile = TEST / "basis_sets" / ("cc-pvdz.json" if sph else "6-31gs.json")
+    basis_arg = bse_json_basis(basfile, {_SYMBOL[int(z)]: int(z) for z in zint})
+    mol = gto.M(atom=[(_SYMBOL[int(z)], tuple(x)) for z, x in zip(zint, rr)], basis=basis_arg, unit='Bohr',
+                cart=not sph, charge=int(sum(zint)) - na - nb, spin=na - nb, verbose=0)
+    n3 = 3 * natm
+
+    def converged(m):
+        def make_mf():
+            mf = dft.RKS(m) if na == nb else dft.UKS(m)
+            mf.xc = PYSCF_XC[functional]
+            mf.small_rho_cutoff = 0
+            mf.conv_check = False  # the extra cycle can lift |g| above the tolerance just met
+            for own, grid in zip((mf.grids, mf.nlcgrids), grids):
+                if grid is not None:
+                    own.coords = np.ascontiguousarray(grid[0])
+                    own.weights = grid[1]
+                    own.non0tab = None
+            return mf
+        # The Hessian's error is linear in |g|: at 1.7e-10 the M06-2X cation's oxygen block is off by 1.6e-8.
+        return converge_tight(make_mf, None, f"hessian_dft {case}", conv_tol=1.0e-13, conv_tol_grad=2.0e-11)
+    mf, gnorm = converged(mol)
+    from pyscf.hessian import rks as rks_hess
+    if grids[1] is not None and na == nb and rks_hess._get_vnlc_deriv1.__code__.co_filename != "<string>":
+        source = inspect.getsource(rks_hess._get_vnlc_deriv1)
+        assert source.count("    grid_response = True\n") == 1
+        exec(source.replace("    grid_response = True\n", "    grid_response = False\n"), rks_hess.__dict__)
+    if nb > 0 and (grids[1] is None or na == nb):
+        hobj = mf.Hessian()
+        mf.conv_tol_cpscf = 1.0e-9
+        hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    else:
+        step = 0.005
+        hess = np.zeros((n3, n3))
+        for k in range(n3):
+            for mult, weight in ((1, 4 / 5), (2, -1 / 5), (3, 4 / 105), (4, -1 / 280)):
+                for sign in (1, -1):
+                    x = mol.atom_coords()
+                    x[k // 3, k % 3] += sign * mult * step
+                    moved = mol.set_geom_(x, unit='Bohr', inplace=False)
+                    hess[k] += sign * weight * converged(moved)[0].nuc_grad_method().kernel().ravel() / step
+    w = RefWriter(f"hessian_dft_{case}.ref")
+    w.header("hessian_dft " + case, [basfile, ROOT / "test" / "check_hessian_dft.F90"])
+    w.comment(f"{len(grids[0][1])} grid points, GRAD_NORM {gnorm:.3e}, asymmetry {abs(hess - hess.T).max():.1e}")
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+    print(f"  hessian_dft {case}: E(terco) - E(pyscf) {e_t - mf.e_tot:.2e}, H {abs(h_t - 0.5 * (hess + hess.T)).max():.2e}, "
+          f"asymmetry {abs(hess - hess.T).max():.1e}")
+    dump.unlink()
+
+
+def gen_hessian_df(case):
+    """check_hessian_df.F90: pyscf's analytic density-fitted RHF or RKS Hessian
+    (Cartesian in def2-svp-rifit with the 6-31G* cases, whose metric stays
+    above pyscf's linear-dependence cut, else spherical in
+    def2-universal-jkfit; the auxiliary basis' response complete, which is
+    pyscf's default) in terco's
+    atom and x, y, z order; a functional on terco's own grid at fixed points
+    and weights, which `check_hessian_df probe CASE` dumps. CASE is
+    BASIS_FUNCTIONAL."""
+    basis, functional = case.split("_", 1)
+    cart = basis == "6-31gs"
+    run_bin("check_hessian_df", ["probe", case])
+    dump = TEST / f"hessian_df_probe_{case}.bin"
+    r = BinReader(dump)
+    coords = r.f8(9).reshape(3, 3, order='F').T
+    npts = r.i8()
+    if npts:
+        points = np.ascontiguousarray(r.f8(3 * npts).reshape(3, npts, order='F').T)
+        weights = r.f8(npts)
+    e_t = r.f8(1)[0]
+    h_t = r.f8(81).reshape(9, 9)
+    r.close()
+    basfile = TEST / "basis_sets" / f"{basis}.json"
+    auxfile = TEST / "basis_sets" / ("def2-svp-rifit.json" if cart else "def2-universal-jkfit.json")
+    elements = {'O': 8, 'H': 1}
+    mol = gto.M(atom=list(zip("OHH", map(tuple, coords))), basis=bse_json_basis(basfile, elements), unit='Bohr',
+                cart=cart, verbose=0)
+    auxbasis = bse_json_basis(auxfile, elements)
+
+    def make_mf():
+        if functional == "hf":
+            return scf.RHF(mol).density_fit(auxbasis=auxbasis)
+        mf = dft.RKS(mol)
+        mf.xc = {'pbe': 'PBE', 'b3lyp': 'HYB_GGA_XC_B3LYP', 'r2scan': 'R2SCAN', 'm062x': 'M062X'}[functional]
+        mf.small_rho_cutoff = 0
+        mf.grids.coords = points
+        mf.grids.weights = weights
+        mf.grids.non0tab = None
+        return mf.density_fit(auxbasis=auxbasis)
+    # The first tolerance DIIS's last step ends below, as gen_hessian_dft.
+    for tol in (2.0e-10, 3.0e-10, 5.0e-10, 1.0e-9):
+        try:
+            mf, gnorm = converge_tight(make_mf, None, f"hessian_df {case}", conv_tol=1.0e-13, conv_tol_grad=tol)
+            break
+        except ConvergenceError as err:
+            refused = err
+    else:
+        raise refused
+    hobj = mf.Hessian()
+    assert hobj.auxbasis_response == 2
+    mf.conv_tol_cpscf = 1.0e-9
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(9, 9)
+    w = RefWriter(f"hessian_df_{case}.ref")
+    w.header("hessian_df " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_df.F90"])
+    w.comment(f"{npts} grid points, GRAD_NORM {gnorm:.3e}, asymmetry {abs(hess - hess.T).max():.1e}")
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+    print(f"  hessian_df {case}: E(terco) - E(pyscf) {e_t - mf.e_tot:.2e}, H {abs(h_t - 0.5 * (hess + hess.T)).max():.2e}, "
+          f"asymmetry {abs(hess - hess.T).max():.1e}")
+    dump.unlink()
 
 
 def gen_vib_thermo(case, atoms_ang, mass_z, sigma, mult=1, temperature=298.15, pressure=101325.0):
@@ -9353,6 +9800,7 @@ CASES = {
     "sph_corr": gen_sph_corr,
     "minao": gen_minao,
     "xc_kernels": gen_xc_kernels,
+    "xc_fxc": gen_xc_fxc,
     "pcm_cavity": gen_pcm_cavity,
     "ghost_water_dimer": gen_ghost_water_dimer,
     "sym_so_dims": gen_sym_so_dims,
@@ -9410,6 +9858,76 @@ CASES = {
          ("C", (-0.048836927914860, 0.000171974332794, 0.002721376658496)),
          ("N", (-0.011216583188155, 0.002265299995869, 1.197236031527656))],
         [1, 6, 7]),
+    "hessian_rhf_water_6-31gs": lambda: gen_hessian_rhf(
+        "water_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=True),
+    "hessian_rhf_water_cc-pvdz": lambda: gen_hessian_rhf(
+        "water_cc-pvdz", "cc-pvdz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=False),
+    "hessian_rhf_water_cc-pvtz": lambda: gen_hessian_rhf(
+        "water_cc-pvtz", "cc-pvtz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=False),
+    "hessian_rhf_water2_6-31gs": lambda: gen_hessian_rhf(
+        "water2_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                               ("H", (-0.4200, -0.6300, -0.4800)), ("O", (1.1000, 2.2000, -1.5000)),
+                               ("H", (1.9500, 2.5000, -1.1800)), ("H", (0.7300, 2.9800, -1.9400))], cart=True),
+    "hessian_ecp_hi_def2-svp": lambda: gen_hessian_ecp(
+        "hi_def2-svp", "hi", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=False),
+    "hessian_ecp_teh2_def2-svp": lambda: gen_hessian_ecp(
+        "teh2_def2-svp", "teh2", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=True),
+    "hessian_ecp_hi_dimer_def2-svp": lambda: gen_hessian_ecp(
+        "hi_dimer_def2-svp", "hi_dimer", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=False),
+    "hessian_ecp_hi_cation_def2-svp": lambda: gen_hessian_ecp(
+        "hi_cation_def2-svp", "hi", TEST / "basis_sets" / "def2-svp.json", charge=1, spin=1, cart=False),
+    "hessian_ecp_hi_def2-tzvp": lambda: gen_hessian_ecp(
+        "hi_def2-tzvp", "hi", ROOT / "basis_sets" / "def2-tzvp.json", charge=0, spin=0, cart=False),
+    "hessian_rimp2_water_6-31gs": lambda: gen_hessian_rimp2(
+        "water_6-31gs", "6-31gs", "cc-pvdz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=True, nfrozen=0),
+    "hessian_rimp2_water_cc-pvdz": lambda: gen_hessian_rimp2(
+        "water_cc-pvdz", "cc-pvdz", "cc-pvtz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=False, nfrozen=1),
+    "hessian_rimp2_water_cc-pvtz": lambda: gen_hessian_rimp2(
+        "water_cc-pvtz", "cc-pvtz", "cc-pvtz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                                                  ("H", (-0.4200, -0.6300, -0.4800))],
+        cart=False, nfrozen=1),
+    "hessian_dh_b2plyp_6-31gs": lambda: gen_hessian_dh("b2plyp_6-31gs"),
+    "hessian_dh_mpw2plyp_cc-pvdz": lambda: gen_hessian_dh("mpw2plyp_cc-pvdz"),
+    "hessian_dh_pbe_6-31gs": lambda: gen_hessian_dh("pbe_6-31gs"),
+    "hessian_dft_water_svwn": lambda: gen_hessian_dft("water_svwn"),
+    "hessian_dft_water_pbe": lambda: gen_hessian_dft("water_pbe"),
+    "hessian_dft_water_b3lyp": lambda: gen_hessian_dft("water_b3lyp"),
+    "hessian_dft_water_r2scan": lambda: gen_hessian_dft("water_r2scan"),
+    "hessian_dft_water_m062x": lambda: gen_hessian_dft("water_m062x"),
+    "hessian_dft_water_wb97x-v": lambda: gen_hessian_dft("water_wb97x-v"),
+    "hessian_dft_water_wb97m-v": lambda: gen_hessian_dft("water_wb97m-v"),
+    "hessian_dft_cation_svwn": lambda: gen_hessian_dft("cation_svwn"),
+    "hessian_dft_triplet_pbe": lambda: gen_hessian_dft("triplet_pbe"),
+    "hessian_dft_cation_tpss": lambda: gen_hessian_dft("cation_tpss"),
+    "hessian_dft_cation_m062x": lambda: gen_hessian_dft("cation_m062x"),
+    "hessian_dft_cation_wb97x": lambda: gen_hessian_dft("cation_wb97x"),
+    "hessian_dft_h3_wb97x-v": lambda: gen_hessian_dft("h3_wb97x-v"),
+    "hessian_dft_h2p_tpss": lambda: gen_hessian_dft("h2p_tpss"),
+    "hessian_df_6-31gs_hf": lambda: gen_hessian_df("6-31gs_hf"),
+    "hessian_df_cc-pvdz_hf": lambda: gen_hessian_df("cc-pvdz_hf"),
+    "hessian_df_6-31gs_pbe": lambda: gen_hessian_df("6-31gs_pbe"),
+    "hessian_df_cc-pvdz_pbe": lambda: gen_hessian_df("cc-pvdz_pbe"),
+    "hessian_df_cc-pvdz_b3lyp": lambda: gen_hessian_df("cc-pvdz_b3lyp"),
+    "hessian_df_6-31gs_r2scan": lambda: gen_hessian_df("6-31gs_r2scan"),
+    "hessian_df_cc-pvdz_m062x": lambda: gen_hessian_df("cc-pvdz_m062x"),
+    "hessian_uhf_water_cation_6-31gs": lambda: gen_hessian_uhf(
+        "water_cation_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=1, spin=1, cart=True),
+    "hessian_uhf_water_triplet_cc-pvdz": lambda: gen_hessian_uhf(
+        "water_triplet_cc-pvdz", "cc-pvdz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=0, spin=2, cart=False),
+    "hessian_uhf_water_cation_cc-pvtz": lambda: gen_hessian_uhf(
+        "water_cation_cc-pvtz", "cc-pvtz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                   ("H", (-0.4200, -0.6300, -0.4800))], charge=1, spin=1, cart=False),
+    "hessian_uhf_h2_cation_cc-pvdz": lambda: gen_hessian_uhf(
+        "h2_cation_cc-pvdz", "cc-pvdz", [("H", (0.1000, 0.2000, -0.5000)), ("H", (-0.2000, 0.3000, 0.6000))], charge=1, spin=1, cart=False),
     "vib_thermo_water": lambda: gen_vib_thermo(
         "water",
         [("O", (0.00000000000000, 0.00000000009155, 0.10077199490609)),
