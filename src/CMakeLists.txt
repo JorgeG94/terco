@@ -675,6 +675,24 @@ terco_generate(
   ${_s}/gen_rys_grad.py ${_s}/rys_inline.py ${_s}/gen_rys_dispatch.py
   ${_s}/gen_rys_grad_dispatch.py ${_s}/cartorder.py)
 
+# --- Analytic Hessian ---------------------------------------------------------
+#
+# Second derivatives and derivative Fock matrices (scripts/gen_hess.py), one
+# module per canonical class: the launch plan forms no other. Loops of constant
+# extent, not unrolled text, so a file is a few hundred lines at any l. Stops
+# at f like the gradient.
+set(_hess_dir "${CMAKE_BINARY_DIR}/generated_hess")
+set(_hess_stage "${CMAKE_BINARY_DIR}/stage/generated_hess")
+macro(_terco_gen_hess)
+  terco_gen("gen_hess.py" ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/gen_hess.py
+            --lmax ${TERCO_LMAX} ${_order_flag} -o ${_hess_stage})
+endmacro()
+terco_generate("Hessian kernels" _terco_gen_hess "${_hess_stage}" "${_hess_dir}" ON ON ${_s}/gen_hess.py)
+file(GLOB _hess_sources "${_hess_dir}/*.F90")
+list(LENGTH _hess_sources _nhess)
+message(STATUS "terco: ${_nhess} Hessian kernel modules in ${_hess_dir}")
+target_sources(${main_lib} PRIVATE ${_hess_sources})
+
 # --- McMurchie-Davidson J engine ----------------------------------------------
 #
 # Generated into the build tree at every TERCO_LMAX, like the Rys kernels:

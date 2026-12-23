@@ -62,6 +62,8 @@ module trc_cphf
       !! [A U] + B drops below this, for every right-hand side.
       integer :: max_iteration = 100
       logical :: verbose = .false.
+      logical :: keep_residual = .false.
+      !! Return the residuals in trc_cphf_result_t%residual (trc_cphf_solve_rhf only).
       integer :: max_batch = 8
       !! Right-hand sides whose matvecs share one pass over the integrals
       !! (RHF and RKS exact solves). The scratch is that many Fock-sized
@@ -112,6 +114,10 @@ module trc_cphf
       logical :: converged = .true.
       integer, allocatable :: iterations(:)   !! CG iterations, one per right-hand side
       character(len=256) :: message = ""
+      real(dp), allocatable :: residual(:, :, :)
+      !! (nvirt, nocc, right-hand sides) on the host, with keep_residual: the -B - A U each
+      !! column stopped at, which a property linear in U needs to remove its first-order
+      !! error (trc_scf_hess).
    end type trc_cphf_result_t
 
 contains
@@ -162,6 +168,7 @@ contains
       res%iterations = 0
       res%converged = .true.
       res%message = ""
+      if (opts%keep_residual) allocate (res%residual(nvirt, nocc, ncomp))
 
       c0 = 1
       do while (c0 <= ncomp)
@@ -172,6 +179,10 @@ contains
             call cg%advance(lp, ncomp, u)
          end do
          call cg%report(res, "cphf", opts%verbose)
+         if (opts%keep_residual) then
+            !$acc update self(cg%r)
+            res%residual(:, :, c0:c0 + nc - 1) = cg%r(:, :, 1:nc)
+         end if
          c0 = c0 + nc
       end do
 

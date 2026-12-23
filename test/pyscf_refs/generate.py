@@ -7548,6 +7548,34 @@ def gen_opt_ts(case, atoms_ang, mass_z, charge=0, mult=1, gtol=1.0e-8, maxiter=6
           f"n_imaginary={n_imaginary} lowest_freq={freq_cm1.min():.4f} cm-1")
 
 
+def gen_hessian_rhf(case, basname, atoms_ang, cart):
+    """check_hessian_rhf.F90: pyscf's analytic RHF Hessian at a fixed
+    geometry, in terco's own basis file. The geometries are tilted off every
+    axis, so that no block of the Hessian is zero by symmetry and a swapped
+    pair of Cartesian components cannot cancel."""
+    zof = {"O": 8, "H": 1}
+    symbols = [a[0] for a in atoms_ang]
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    basis_arg = bse_json_basis(basfile, {sym: zof[sym] for sym in symbols})
+    mol = gto.M(atom=atoms_ang, basis=basis_arg, unit='Angstrom', cart=cart, verbose=0)
+    mf, gnorm = converge_tight(lambda: scf.RHF(mol), None, f"hessian_rhf {case}",
+                                conv_tol=1.0e-13, conv_tol_grad=1.0e-11)
+    # pyscf solves its CPHF equations to 1e-9 by default, which shows here
+    hobj = mf.Hessian()
+    hobj.conv_tol = 1.0e-12
+    n3 = 3 * mol.natm
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    w = RefWriter(f"hessian_rhf_{case}.ref")
+    w.header("hessian_rhf " + case, [basfile, ROOT / "test" / "check_hessian_rhf.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array([zof[sym] for sym in symbols], dtype=np.float64))
+    w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
 def gen_vib_thermo(case, atoms_ang, mass_z, sigma, mult=1, temperature=298.15, pressure=101325.0):
     """RHF/STO-3G: pyscf's own analytic Hessian, harmonic_analysis (with
     exclude_trans/exclude_rot, imaginary_freq=False so an unstable mode
@@ -9109,6 +9137,19 @@ CASES = {
          ("C", (-0.048836927914860, 0.000171974332794, 0.002721376658496)),
          ("N", (-0.011216583188155, 0.002265299995869, 1.197236031527656))],
         [1, 6, 7]),
+    "hessian_rhf_water_6-31gs": lambda: gen_hessian_rhf(
+        "water_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=True),
+    "hessian_rhf_water_cc-pvdz": lambda: gen_hessian_rhf(
+        "water_cc-pvdz", "cc-pvdz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=False),
+    "hessian_rhf_water_cc-pvtz": lambda: gen_hessian_rhf(
+        "water_cc-pvtz", "cc-pvtz", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                             ("H", (-0.4200, -0.6300, -0.4800))], cart=False),
+    "hessian_rhf_water2_6-31gs": lambda: gen_hessian_rhf(
+        "water2_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                               ("H", (-0.4200, -0.6300, -0.4800)), ("O", (1.1000, 2.2000, -1.5000)),
+                               ("H", (1.9500, 2.5000, -1.1800)), ("H", (0.7300, 2.9800, -1.9400))], cart=True),
     "vib_thermo_water": lambda: gen_vib_thermo(
         "water",
         [("O", (0.00000000000000, 0.00000000009155, 0.10077199490609)),

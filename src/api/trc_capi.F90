@@ -78,6 +78,8 @@ module trc_capi
                                 XC_AVAILABLE_FUNCTIONALS, XC_FAMILY_MGGA
    use trc_tables, only: TRC_ERI_LMAX => LMAX
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf
+   use trc_hess_integrals, only: TRC_HESS_LMAX
    use pic_mpi_lib, only: comm_t, comm_from_handle, bcast
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
@@ -168,6 +170,7 @@ module trc_capi
              trc_symmetry_detected, trc_symmetry_residual, trc_symmetry_frame, trc_symmetry_nirrep, &
              trc_symmetry_irrep_name, trc_symmetry_irrep_dim, trc_mo_irreps, &
              trc_geometry
+   public :: trc_set_hessian_method, trc_hessian_method
    public :: trc_set_hessian_step, trc_hessian_step, trc_run_hessian, trc_hessian, trc_check_rimp2_gradient
    public :: trc_check_rccsd_gradient
    public :: trc_check_gradient_upfront
@@ -218,6 +221,8 @@ module trc_capi
    !! needs the same iteration count as the plain density warm start at every step size.
    !!
    !! Values 0-3 are unchanged, so existing callers keep working.
+   ! What trc_run_hessian computes (trc_set_hessian_method).
+   integer(c_int), parameter, public :: TRC_HESSIAN_FD = 0, TRC_HESSIAN_ANALYTIC = 1
    ! AO normalisation kinds, re-exported from trc_ao_norm (renamed on import so this c_int
    ! redeclaration does not clash). See "AO NORMALISATION" above.
    integer(c_int), parameter, public :: TRC_AO_NORM_SHELL = ao_norm_shell_
@@ -246,9 +251,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 41
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.42: analytic RHF Hessian: new trc_set_hessian_method and trc_hessian_method. The default
+   !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -482,6 +489,7 @@ module trc_capi
       ! as `grad_ok`: a Hessian at a geometry/density this context no
       ! longer holds is not a Hessian of anything.
       real(dp) :: hess_step = 0.005_dp
+      integer(c_int) :: hess_method = TRC_HESSIAN_FD
       real(dp), allocatable :: hess(:, :)
       logical :: hess_ok = .false.
       ! SYMMETRY (trc_sym_run). `sym_req` is what trc_set_symmetry/
@@ -5279,7 +5287,167 @@ contains
       status = TRC_OK
    end function trc_hessian_step
 
+   function trc_set_hessian_method(handle, method) result(status) bind(c, name="trc_set_hessian_method")
+      !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+      !! differences of the analytic gradient, for everything that has one; or
+      !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for closed-shell
+      !! Hartree-Fock with four-centre integrals on one rank. Invalidates the last Hessian.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: method
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (method /= TRC_HESSIAN_FD .and. method /= TRC_HESSIAN_ANALYTIC) then
+         call refuse(cx, "trc_set_hessian_method: 0 (finite differences) or 1 (analytic), got "//to_string(int(method)))
+         return
+      end if
+      cx%hess_method = method
+      cx%hess_ok = .false.
+      status = TRC_OK
+   end function trc_set_hessian_method
+
+   function trc_hessian_method(handle, method) result(status) bind(c, name="trc_hessian_method")
+      !! The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: method
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      method = TRC_HESSIAN_FD
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      method = cx%hess_method
+      status = TRC_OK
+   end function trc_hessian_method
+
+   function hessian_analytic_refusal(cx) result(why)
+      !! What the analytic Hessian (trc_scf_hess) does not cover, or an empty string.
+      type(context_box), intent(in) :: cx
+      character(len=:), allocatable :: why
+      why = ""
+      if (len_trim(cx%opts%functional) > 0) then
+         why = "Hartree-Fock only, and a functional is set"
+      else if (cx%res%nspin /= 1 .or. cx%nalpha /= cx%nbeta) then
+         why = "a restricted closed shell only"
+      else if (cx%opts%frac_occ .or. .not. reference_is_aufbau(cx)) then
+         why = "integer aufbau occupations only"
+      else if (cx%rimp2_ok) then
+         why = "no RI-MP2 term (run the SCF again to drop the RI-MP2 result)"
+      else if (ccsd_energy_held(cx)) then
+         why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
+      else if (cx%tddft_ok) then
+         why = "no excited states (run the SCF again to drop the TDDFT result)"
+      else if (cx%opts%df) then
+         why = "four-centre integrals only, and density fitting is on"
+      else if (len_trim(cx%opts%pcm_model) > 0) then
+         why = "no PCM term"
+      else if (cx%ecp%has_ecp) then
+         why = "no effective-core-potential term"
+      else if (cx%fcomm /= -1) then
+         why = "one rank only"
+      else if (any(cx%bb%b%sh_at(1:cx%bb%b%nshell) == 0)) then
+         why = "every shell must sit on an atom"
+      else if (maxval(cx%bb%b%sh_l) > TRC_HESS_LMAX) then
+         why = "this build has kernels up to l = "//to_string(TRC_HESS_LMAX)//", and the basis has l = "// &
+               to_string(maxval(cx%bb%b%sh_l))
+      end if
+      if (len(why) > 0) why = "the analytic Hessian covers less than the finite-difference one: "//why
+   end function hessian_analytic_refusal
+
+   subroutine hessian_analytic(handle, cx, status)
+      !! trc_run_hessian under TRC_HESSIAN_ANALYTIC. The Hessian's error is linear in what is
+      !! left of the commutator FDS - SDF, so an SCF that stopped above HESSIAN_CONV_DIIS is
+      !! first continued from its own density; the context then holds the tighter result.
+      type(c_ptr), intent(in) :: handle
+      type(context_box), intent(inout) :: cx
+      integer(c_int), intent(out) :: status
+      real(dp), parameter :: HESSIAN_CONV_DIIS = 1.0e-7_dp
+      character(len=:), allocatable :: refusal
+      type(trc_hess_options_t) :: hopts
+      type(trc_hess_result_t) :: hres
+      type(error_t) :: err
+      type(timer_type) :: wall
+      real(dp), allocatable :: dguess(:, :, :)
+      real(dp) :: conv_diis, commutator
+      integer :: guess_kind, nmo
+      cx%hess_ok = .false.
+      if (symmetry_wanted(cx)) then
+         if (.not. sym_lenient(cx)) then
+            cx%message = "trc_run_hessian: symmetry is not supported with the analytic Hessian yet; use symmetry = off"
+            status = TRC_ERR_UNSUPPORTED
+            return
+         end if
+         call sym_to_c1(handle, cx, "the analytic Hessian", .true.)
+      end if
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_hessian: run a converged SCF first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = hessian_analytic_refusal(cx)
+      if (len(refusal) > 0) then
+         cx%message = "trc_run_hessian: "//refusal
+         return
+      end if
+
+      ! A result read from a file has no history: its commutator is unknown.
+      commutator = huge(1.0_dp)
+      if (cx%res%n_history > 0) commutator = cx%res%hist_commutator(cx%res%n_history)
+      if (.not. commutator <= HESSIAN_CONV_DIIS) then
+         call global_logger%info("trc_run_hessian: continuing the SCF to |FDS-SDF| "// &
+                                 to_string(HESSIAN_CONV_DIIS, "es7.1")//" for the analytic Hessian")
+         conv_diis = cx%opts%conv_diis
+         guess_kind = cx%guess_kind
+         if (allocated(cx%dguess)) call move_alloc(cx%dguess, dguess)
+         cx%opts%conv_diis = min(conv_diis, HESSIAN_CONV_DIIS)
+         cx%guess_kind = TRC_GUESS_GIVEN
+         cx%dguess = cx%res%dmat
+         status = trc_run_scf(handle)
+         cx%opts%conv_diis = conv_diis
+         cx%guess_kind = guess_kind
+         if (allocated(cx%dguess)) deallocate (cx%dguess)
+         if (allocated(dguess)) call move_alloc(dguess, cx%dguess)
+         if (status /= TRC_OK) then
+            cx%message = "trc_run_hessian: the SCF did not reach the convergence the analytic Hessian needs: "// &
+                         trim(cx%message)
+            return
+         end if
+      end if
+
+      call wall%start()
+      ! The SCF's own engine would sit on the device beside the Hessian's; a gradient rebuilds it.
+      call cx%peri%release()
+      nmo = size(cx%res%eps, 1) - cx%res%n_lindep
+      hopts%verbose = cx%opts%verbose
+      hopts%eri_thresh = cx%opts%eri_thresh
+      hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
+      call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, hres, err)
+      if (err%has_error()) then
+         cx%message = "trc_run_hessian: "//err%get_message()
+         ! Not covered, or no room on the device; otherwise a CPHF that did not converge.
+         status = merge(TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV, err%get_code() == ERROR_VALIDATION)
+         return
+      end if
+      call move_alloc(hres%hess, cx%hess)
+      cx%hess_ok = .true.
+      call global_logger%info("trc_run_hessian: total time "//to_string(real(wall%get_elapsed_time(), dp), "f0.3")//" s")
+      status = TRC_OK
+   end subroutine hessian_analytic
+
    function trc_run_hessian(handle) result(status) bind(c, name="trc_run_hessian")
+      !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+      !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (closed-shell Hartree-Fock,
+      !! one rank; what it does not cover is TRC_ERR_UNSUPPORTED, never a silent fallback;
+      !! so is a device without room for it, and a CPHF that stops short is TRC_ERR_NOCONV). An SCF
+      !! that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+      !! from its own density: that replaces the energy, orbitals and density and drops the stored
+      !! gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+      !! The rest of this comment is about the default, TRC_HESSIAN_FD.
+      !!
       !! Finite-difference Cartesian Hessian from the analytic gradient, central differences at
       !! trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
       !!
@@ -5340,6 +5508,10 @@ contains
       status = TRC_ERR_NULL
       if (.not. c_associated(handle)) return
       call c_f_pointer(handle, cx)
+      if (cx%hess_method == TRC_HESSIAN_ANALYTIC) then
+         call hessian_analytic(handle, cx, status)
+         return
+      end if
       if (symmetry_wanted(cx)) then
          if (sym_lenient(cx)) then
             call sym_to_c1(handle, cx, "the finite-difference Hessian", .true.)
