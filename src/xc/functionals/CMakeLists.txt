@@ -1,5 +1,5 @@
 # Translated ExchCXX functional kernels and the hand-written wB97M-V kernel.
-# Meta-GGA kernels expose exc and exc_vxc only.
+# Meta-GGA kernels expose exc, exc_vxc and vxc_fxc_polar only.
 target_sources(
   ${main_lib}
   PRIVATE

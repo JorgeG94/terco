@@ -315,7 +315,7 @@ optimize = true        # the first singlet excited state
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
-| `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
+| `hessian` | bool | `--hessian` | Hessian (`[hessian] method`), frequencies, thermochemistry |
 | `ir` | bool | `--ir` | infrared intensities; implies `hessian` |
 | `raman` | bool | `--raman` | Raman activities and depolarisation ratios; implies `ir` |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
@@ -345,7 +345,8 @@ With RI-CCSD or RI-CCSD(T) `optimize` likewise reruns the method at every step;
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `step` | float | `--step` | displacement, Bohr (0.005) |
+| `method` | string | `--hessian-method` | `fd` (the default), finite differences of the gradient, or `analytic`, the coupled-perturbed equations: Hartree-Fock, every functional but the double hybrids, and RI-MP2 over a restricted Hartree-Fock reference, on one rank, with or without an effective core potential. Hartree-Fock and the functionals take density fitting (`--df`) too, RI-MP2 does not |
+| `step` | float | `--step` | the finite-difference displacement, Bohr (0.005) |
 
 ### `[thermo]`
 

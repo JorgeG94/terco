@@ -17,6 +17,11 @@ target_sources(
           trc_ecp_gbra.F90      # the ECP gradient's kernels for a g derivative bra
           trc_ecp.F90           # the scalar ECP one-electron matrix
           trc_dipole_grad.F90  # nuclear derivatives of the dipole integrals
+          trc_ecp_hess_types.F90  # the ECP Hessian's data
+          trc_ecp_hess_f.F90    # its kernels, by block size: f and below,
+          trc_ecp_hess_g.F90    # a g bra,
+          trc_ecp_hess_h.F90    # an h bra or a g ket
+          trc_ecp_hess.F90      # the ECP's terms of the analytic Hessian
           trc_mdj.F90        # the McMurchie-Davidson J engine (no quartets)
           trc_mdg.F90        # MD exchange for the g classes above TERCO_RYS_G_LTOT
           trc_eri.F90        # the four-centre Fock builds

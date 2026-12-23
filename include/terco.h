@@ -35,13 +35,15 @@ typedef void* trc_handle_t;
 #define TRC_GUESS_SAP 5
 #define TRC_GUESS_PROJECTED 6
 #define TRC_GUESS_MINAO 7
+#define TRC_HESSIAN_FD 0
+#define TRC_HESSIAN_ANALYTIC 1
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 46
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -880,6 +882,35 @@ int trc_set_hessian_step(trc_handle_t handle, double step);
 int trc_hessian_step(trc_handle_t handle, double* step);
 
 /**
+ * How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+ * differences of the analytic gradient, for everything that has one; or
+ * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
+ * functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+ * four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+ * exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+ * Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+ * functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+ * Hessian.
+ */
+int trc_set_hessian_method(trc_handle_t handle, int method);
+
+/**
+ * The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+ */
+int trc_hessian_method(trc_handle_t handle, int* method);
+
+/**
+ * The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+ * TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
+ * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+ * for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
+ * integration grid is held fixed, as in most programs: the frequencies differ from the
+ * finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+ * that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+ * from its own density: that replaces the energy, orbitals and density and drops the stored
+ * gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+ * The rest of this comment is about the default, TRC_HESSIAN_FD.
+ *
  * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
  * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
  *
@@ -936,7 +967,7 @@ int trc_polarizability(trc_handle_t handle, double* alpha);
  * answered before any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the reason in trc_message --
  * an unrestricted reference, --df, PCM, an ECP, a meta-GGA, range-separated, VV10 or
  * double-hybrid functional, functions above the dipole or gradient integrals' ceiling, several
- * ranks. TRC_ERR_STATE before the molecule and basis are set. (ABI 1.42.)
+ * ranks. TRC_ERR_STATE before the molecule and basis are set. (ABI 1.46.)
  */
 int trc_check_field_derivatives(trc_handle_t handle, int raman);
 
@@ -955,21 +986,21 @@ int trc_check_field_derivatives(trc_handle_t handle, int raman);
  * TRC_ERR_STATE without a converged SCF; TRC_ERR_UNSUPPORTED for what
  * trc_check_field_derivatives lists, a non-aufbau reference, functions dropped for linear
  * dependence, or an RI-MP2, RI-CCSD or TDDFT result held; TRC_ERR_NOCONV when a response solve
- * fails. (ABI 1.42.)
+ * fails. (ABI 1.46.)
  */
 int trc_run_field_derivatives(trc_handle_t handle, int raman);
 
 /**
  * d mu_k / d x_j from trc_run_field_derivatives, atomic units (e): 9 natm doubles, the dipole
  * component k running fastest, then x, y, z of atom 1, of atom 2, ... TRC_ERR_STATE without a
- * result. (ABI 1.42.)
+ * result. (ABI 1.46.)
  */
 int trc_dipole_derivatives(trc_handle_t handle, double* dmu);
 
 /**
  * d alpha / d x_j from trc_run_field_derivatives with `raman` set, bohr^2: 18 natm doubles, the
  * components xx, yy, zz, xy, xz, yz running fastest, then x, y, z of atom 1, of atom 2, ...
- * TRC_ERR_STATE without a Raman result. (ABI 1.42.)
+ * TRC_ERR_STATE without a Raman result. (ABI 1.46.)
  */
 int trc_polarizability_derivatives(trc_handle_t handle, double* dalpha);
 
