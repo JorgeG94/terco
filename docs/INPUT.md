@@ -328,8 +328,8 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 
 ### `[efp]`
 
-The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry` and the `[output]`
-table can be given beside it.
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry`, the `[output]`
+table and `[driver] gradient` can be given beside it; the last adds the gradient of moving and turning each fragment.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|

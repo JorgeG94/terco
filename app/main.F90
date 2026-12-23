@@ -342,7 +342,8 @@ program trc_main
    call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
                          "separated by commas. The geometry has the fragments one after another, each with the atoms of "// &
-                         "one potential in its order and its rigid geometry")
+                         "one potential in its order and its rigid geometry. With --grad, also the gradient of moving "// &
+                         "and turning each fragment")
    call r%cli%add_flag("efp-fit", "place each potential of --efp where it fits a distorted fragment best, instead of "// &
                        "refusing a geometry that is not its own (up to 0.5 Bohr rms)")
    call r%cli%add_option("efp-damping", "damping of --efp's induction field, 1/Bohr^2: the a of "// &

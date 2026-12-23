@@ -4,6 +4,8 @@ submodule (trc_run) trc_run_json
    use pic_strings, only: to_string
    use trc_app, only: BOHR_PER_ANGSTROM
    use trc_constants, only: HARTREE_TO_EV
+   use trc_efp_gradient, only: EFP_GRAD_ELECTROSTATICS, EFP_GRAD_POLARIZATION, EFP_GRAD_REPULSION, EFP_GRAD_DISPERSION, &
+                               EFP_GRAD_TRANSFER
    use, intrinsic :: iso_c_binding, only: c_null_char
    use trc_capi, only: trc_timing, trc_timing_count, TRC_OK, TRC_TIMING_NAME_MAX
    use trc_run_input, only: run_input_echo
@@ -115,9 +117,10 @@ contains
       call json%destroy(root)
    end subroutine run_write_json
 
-   module subroutine run_write_efp_json(r, energy, potentials, type_of)
+   module subroutine run_write_efp_json(r, energy, gradient, potentials, type_of)
       type(run_t), intent(in) :: r
       type(trc_efp_energy_t), intent(in) :: energy
+      type(trc_efp_gradient_t), intent(in) :: gradient
       character(len=*), intent(in) :: potentials(:)
       integer, intent(in) :: type_of(:)
       type(json_core) :: json
@@ -158,6 +161,7 @@ contains
       call json%add(obj, "charge penetration", energy%has_penetration)
       call json%add(obj, "induction iterations", energy%induction_iterations)
       call json%add(obj, "close pairs", energy%close_pairs)
+      if (allocated(gradient%shift)) call add_efp_gradient(json, obj, energy, gradient)
       call json%add(root, obj)
       call add_build(json, root)
       call json%create_object(timings, "timings")
@@ -170,6 +174,56 @@ contains
       end if
       call json%destroy(root)
    end subroutine run_write_efp_json
+
+   subroutine add_efp_gradient(json, efp, energy, gradient)
+      !! "gradient": the total and every term computed, one [x, y, z] for each fragment
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: efp
+      type(trc_efp_energy_t), intent(in) :: energy
+      type(trc_efp_gradient_t), intent(in) :: gradient
+      type(json_value), pointer :: obj, terms
+
+      call json%create_object(obj, "gradient")
+      call add_rows(obj, "origin", gradient%origin)
+      call add_rows(obj, "shift", sum(gradient%shift, dim=2))
+      call add_rows(obj, "turn", sum(gradient%turn, dim=2))
+      call json%create_object(terms, "terms")
+      call add_term("electrostatic", EFP_GRAD_ELECTROSTATICS, .true.)
+      call add_term("polarization", EFP_GRAD_POLARIZATION, energy%has_polarization)
+      call add_term("exchange-repulsion", EFP_GRAD_REPULSION, energy%has_repulsion)
+      call add_term("dispersion", EFP_GRAD_DISPERSION, energy%has_e6)
+      call add_term("charge-transfer", EFP_GRAD_TRANSFER, energy%has_transfer)
+      call json%add(obj, terms)
+      call json%add(efp, obj)
+
+   contains
+
+      subroutine add_term(name, k, computed)
+         character(len=*), intent(in) :: name
+         integer, intent(in) :: k
+         logical, intent(in) :: computed
+         type(json_value), pointer :: term
+         if (.not. computed) return
+         call json%create_object(term, name)
+         call add_rows(term, "shift", gradient%shift(:, k, :))
+         call add_rows(term, "turn", gradient%turn(:, k, :))
+         call json%add(terms, term)
+      end subroutine add_term
+
+      subroutine add_rows(parent, name, rows)
+         type(json_value), pointer, intent(in) :: parent
+         character(len=*), intent(in) :: name
+         real(dp), intent(in) :: rows(:, :)
+         type(json_value), pointer :: list
+         integer :: f
+         call json%create_array(list, name)
+         do f = 1, size(rows, 2)
+            call json%add(list, "", rows(:, f))
+         end do
+         call json%add(parent, list)
+      end subroutine add_rows
+
+   end subroutine add_efp_gradient
 
    function run_status(r) result(status)
       !! "ok" for a run that did what it was asked, "not converged" for one whose SCF, RI-CCSD or optimisation did

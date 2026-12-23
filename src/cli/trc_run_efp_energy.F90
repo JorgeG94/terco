@@ -1,10 +1,11 @@
 submodule (trc_run) trc_run_efp_energy
-   !! The CLI side of the interaction energy of effective fragments (`--efp`, `--efp-*`): the options, the potentials, the
-   !! call into the library and the report (bodies of `trc_run`).
+   !! The CLI side of the interaction energy of effective fragments (`--efp`, `--efp-*`) and its gradient (`--grad`): the
+   !! options, the potentials, the calls into the library and the report (bodies of `trc_run`).
    use pic_strings, only: to_string
    use pic_types, only: int64
    use trc_constants, only: HARTREE_TO_KCALMOL
    use trc_efp_energy, only: trc_efp_energy_options_t, trc_efp_energy_compute
+   use trc_efp_gradient, only: trc_efp_gradient_compute
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: efp_system_assign
@@ -25,6 +26,7 @@ contains
       type(trc_efp_potential_t), allocatable :: potentials(:)
       type(trc_efp_energy_options_t) :: options
       type(trc_efp_energy_t) :: energy
+      type(trc_efp_gradient_t) :: gradient
       type(mass_error_t) :: error
       character(len=:), allocatable :: files(:)
       integer, allocatable :: type_of(:)
@@ -43,8 +45,13 @@ contains
       r%stage = "efp"
       call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
       if (error%has_error()) call run_die(r, error%get_message())
+      if (r%cli%is_set("grad")) then
+         call trc_efp_gradient_compute(potentials, type_of, xyz, gradient, error, options)
+         if (error%has_error()) call run_die(r, error%get_message())
+      end if
       call report(files, type_of, energy, options%best_fit)
-      if (len(r%json) > 0) call run_write_efp_json(r, energy, files, type_of)
+      if (allocated(gradient%shift)) call report_gradient(gradient)
+      if (len(r%json) > 0) call run_write_efp_json(r, energy, gradient, files, type_of)
       call run_quit(r, 0)
    end subroutine run_efp
 
@@ -58,7 +65,7 @@ contains
       if (.not. r%cli%is_set("efp")) then
          call run_die(r, "the --efp-* options (the [efp] table) need --efp ([efp] potentials)")
       end if
-      other = run_input_first_outside(r%cli, [character(len=16) :: "efp", "output"])
+      other = run_input_first_outside(r%cli, [character(len=16) :: "efp", "output"], also="grad")
       if (r%cli%is_set("save-scf")) other = "--save-scf"
       if (len(other) > 0) then
          call run_die(r, "--efp: "//other//" has no meaning here: the energy comes from the potentials alone, without an SCF", &
@@ -178,5 +185,26 @@ contains
       end subroutine note
 
    end subroutine report
+
+   subroutine report_gradient(gradient)
+      !! The total for each fragment; the terms are in the --json file
+      type(trc_efp_gradient_t), intent(in) :: gradient
+      character(len=*), parameter :: RULE = "   "//repeat("-", 100)
+      character(len=120) :: buffer
+      integer :: f
+
+      call global_logger%info("")
+      call global_logger%info("   gradient of the interaction energy: moving each rigid fragment, and turning it about the "// &
+                              "mean of its nuclei")
+      call global_logger%info(RULE)
+      write (buffer, "(3x,a10,a45,a45)") "fragment", "dE/dx, dE/dy, dE/dz (Hartree/Bohr)", "about x, y, z (Hartree/radian)"
+      call global_logger%info(trim(buffer))
+      call global_logger%info(RULE)
+      do f = 1, size(gradient%shift, 3)
+         write (buffer, "(3x,i10,6f15.9)") f, sum(gradient%shift(:, :, f), dim=2), sum(gradient%turn(:, :, f), dim=2)
+         call global_logger%info(trim(buffer))
+      end do
+      call global_logger%info(RULE)
+   end subroutine report_gradient
 
 end submodule trc_run_efp_energy

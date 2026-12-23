@@ -7,7 +7,9 @@ module check_cli_efp_suite
    !!  2. the same from a TOML file with an [efp] table, whose paths are relative to the file, and its damping;
    !!  3. `--make-efp` and then `--efp` on the file it wrote: metalquicha's water dimer from nothing but a geometry;
    !!  4. `--efp-fit` on a distorted fragment, which is refused without it;
-   !!  5. what is refused, with the reason.
+   !!  5. `--grad`: the shift of a fragment against differences of the energies of moved geometries, the balance of the
+   !!     turns, the terms against the total, and the same from [driver] gradient;
+   !!  6. what is refused, with the reason.
    !! Arguments: the terco executable and a scratch path for its --json output. Run from test/.
    !!
    use pic_types, only: dp
@@ -38,6 +40,7 @@ contains
                   new_unittest("CLI [efp] table of a TOML file", test_toml), &
                   new_unittest("CLI --make-efp, then --efp on its file", test_chain), &
                   new_unittest("CLI --efp-fit accepts a distorted fragment", test_fit), &
+                  new_unittest("CLI --efp --grad", test_gradient), &
                   new_unittest("CLI --efp refusals", test_refusals) &
                   ]
    end subroutine collect_cli_efp
@@ -151,10 +154,88 @@ contains
       if (.not. allocated(error)) call check(error, found .and. misfit > 1.0e-3_dp .and. misfit < 0.05_dp, "placement misfit")
    end subroutine test_fit
 
+   subroutine test_gradient(error)
+      type(error_type), allocatable, intent(out) :: error
+      character(len=18), parameter :: PART(5) = [character(len=18) :: "electrostatic", "polarization", "exchange-repulsion", &
+                                                 "dispersion", "charge-transfer"]
+      real(dp), parameter :: STEP = 1.0e-3_dp, BOHR = 0.529177210903_dp
+         !! Angstrom
+      type(json_file) :: json
+      character(len=:), allocatable :: file
+      real(dp) :: shift(3, 2), turn(3, 2), origin(3, 2), terms(3, 2), again(3, 2), e(2), arm(3)
+      integer :: k, m, rc
+      logical :: found
+
+      call run_cli(error, "efp/water_dimer.xyz --efp efp/water.efp --grad", ".grad.json", json)
+      if (allocated(error)) return
+      call rows("efp.gradient.shift", shift)
+      call rows("efp.gradient.turn", turn)
+      call rows("efp.gradient.origin", origin)
+      terms = 0.0_dp
+      do k = 1, size(PART)
+         call rows("efp.gradient.terms."//trim(PART(k))//".shift", again)
+         terms = terms + again
+      end do
+      call json%destroy()
+      if (allocated(error)) return
+      call check(error, maxval(abs(terms - shift)) < 1.0e-14_dp, "the terms do not add up to the shift")
+      if (allocated(error)) return
+      arm = origin(:, 1) - origin(:, 2)
+      call check(error, maxval(abs(turn(:, 1) + turn(:, 2) + [arm(2)*shift(3, 1) - arm(3)*shift(2, 1), &
+                                                              arm(3)*shift(1, 1) - arm(1)*shift(3, 1), &
+                                                              arm(1)*shift(2, 1) - arm(2)*shift(1, 1)])) < 1.0e-12_dp .and. &
+                 maxval(abs(turn)) > 1.0e-4_dp, "the turns of the two fragments do not balance")
+
+      ! The second water, atoms on lines 6 to 8, moved along each axis
+      file = trim(probe)//".moved.xyz"
+      do k = 1, 3
+         do m = 1, 2
+            if (allocated(error)) return
+            call execute_command_line("awk 'NR > 5 {$"//to_string(k + 1)//" = sprintf(""%.12f"", $"//to_string(k + 1)//" + "// &
+                                      to_string((2*m - 3)*STEP, "f7.4")//")} {print}' efp/water_dimer.xyz > "//file, exitstat=rc)
+            call run_cli(error, file//" --efp efp/water.efp", ".moved.json", json)
+            if (allocated(error)) return
+            call json%get("efp.interaction energy", e(m), found)
+            call json%destroy()
+         end do
+         call check(error, shift(k, 2), (e(2) - e(1))*BOHR/(2.0_dp*STEP), thr=1.0e-7_dp, message="shift from differences")
+      end do
+      if (allocated(error)) return
+
+      file = trim(probe)//".grad.toml"
+      call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\n[driver]\n"// &
+                                "gradient = true\n' $PWD/efp/water_dimer.xyz $PWD/efp/water.efp > "//file, exitstat=rc)
+      call run_cli(error, file, ".grad.toml.json", json)
+      if (allocated(error)) return
+      call rows("efp.gradient.shift", again)
+      call json%destroy()
+      if (.not. allocated(error)) call check(error, maxval(abs(again - shift)) < 1.0e-12_dp, "from the TOML file")
+
+   contains
+
+      subroutine rows(key, values)
+         character(*), intent(in) :: key
+         real(dp), intent(out) :: values(3, 2)
+         real(dp), allocatable :: row(:)
+         logical :: there
+         integer :: f
+         values = 0.0_dp
+         do f = 1, 2
+            if (allocated(error)) return
+            call json%get(key//"("//to_string(f)//")", row, there)
+            if (there) there = size(row) == 3
+            call check(error, there, "the JSON has no "//key)
+            if (there) values(:, f) = row
+         end do
+      end subroutine rows
+
+   end subroutine test_gradient
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       call refused(MIXED//" --basis sto-3g", "--basis has no meaning here")
       call refused(MIXED//" --riccsd", "--riccsd has no meaning here")
+      call refused(MIXED//" --hessian --grad", "--hessian has no meaning here")
       call refused(MIXED//" --make-efp", "--make-efp has no meaning here")
       call refused(MIXED//" --efp-damping 3", "must be between 0 (none) and 2")
       call refused(MIXED//" --efp-memory 1e-6", "device memory")
