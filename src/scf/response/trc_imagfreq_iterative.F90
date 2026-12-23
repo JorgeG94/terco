@@ -69,7 +69,7 @@ module trc_imagfreq_iterative
 
    public :: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t
    public :: imagfreq_iterative_bytes, imagfreq_iterative_min_space, imagfreq_iterative_space
-   public :: exact_products, fitted_products, gram_matrix
+   public :: imagfreq_iterative_exact, imagfreq_iterative_fitted, imagfreq_iterative_gram
    public :: ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED, ST_ITERATIVE_CORRECT
 
    integer, parameter :: ST_ITERATIVE_DRIVES = 1, ST_ITERATIVE_ENGINE = 2, ST_ITERATIVE_FITTED = 3, ST_JK = 4, ST_K = 5, &
@@ -638,7 +638,7 @@ contains
       real(dp), allocatable :: gram(:, :)
       integer :: k
       allocate (gram(this%ncorr, this%ncorr))
-      call gram_matrix(la, this%nov, this%ncorr, this%c, gram)
+      call imagfreq_iterative_gram(la, this%nov, this%ncorr, this%c, gram)
       call this%tbl%add_flop(ST_RESIDUAL, 2_int64*this%nov*this%ncorr**2)
       do k = 1, this%ncorr
          norm(k) = sqrt(gram(k, k))
@@ -767,7 +767,7 @@ contains
       integer :: j
       k = 0
       allocate (gram(ncol, ncol), level(ncol))
-      call gram_matrix(la, this%nov, ncol, c, gram)
+      call imagfreq_iterative_gram(la, this%nov, ncol, c, gram)
       call this%tbl%add_flop(ST_ORTHO, 2_int64*this%nov*ncol**2)
       if (.not. all(ieee_is_finite(gram))) then
          call err%set(ERROR_GENERIC, "trc_imagfreq: the iterative response broke down: a residual is not finite")
@@ -926,18 +926,20 @@ contains
       call progress%start("  imagfreq:   vectors applied", this%nnew, this%opts%verbose)
       do first = 1, this%fresh(1), this%opts%batch
          k = min(this%opts%batch, this%fresh(1) - first + 1)
-         call exact_products(this, b, eri, la, cmo, .true., k, this%v(1, this%m(1) + first), this%ap(1, this%m(1) + first))
+         call imagfreq_iterative_exact(this, b, eri, la, cmo, .true., k, this%v(1, this%m(1) + first), &
+                                        this%ap(1, this%m(1) + first))
          call progress%update(first + k - 1)
       end do
       do first = 1, this%fresh(2), this%opts%batch
          k = min(this%opts%batch, this%fresh(2) - first + 1)
-         call exact_products(this, b, eri, la, cmo, .false., k, this%u(1, this%m(2) + first), this%am(1, this%m(2) + first))
+         call imagfreq_iterative_exact(this, b, eri, la, cmo, .false., k, this%u(1, this%m(2) + first), &
+                                        this%am(1, this%m(2) + first))
          call progress%update(this%fresh(1) + first + k - 1)
       end do
       eri%many_chunk = many_chunk
    end subroutine iterative_apply_exact
 
-   subroutine exact_products(this, b, eri, la, cmo, plus, k, x, y)
+   subroutine imagfreq_iterative_exact(this, b, eri, la, cmo, plus, k, x, y)
       !! y := (A+B) x (`plus`) or (A-B) x of k vectors, one launch per integral class. With T = C_occ x C_vir^T, A+B is a
       !! J and K build (4 J - 2 K, the engine's scales 4 and 4) of its symmetric half and A-B a K build of its
       !! antisymmetric one: trc_tddft's products, with everything on the device. The density screen is off: the
@@ -986,7 +988,7 @@ contains
       call this%tbl%step_off(la, ST_TRANSFORM, tc)
       call this%tbl%add_flop(ST_TRANSFORM, 4_int64*no*n*(nv + n)*k)
       !$acc exit data delete(half, t, d)
-   end subroutine exact_products
+   end subroutine imagfreq_iterative_exact
 
    subroutine iterative_apply_fitted(this, la, dfx)
       !! The same products from the fitted blocks `dfx`, set up with exchange and K2 for the same orbitals.
@@ -1001,12 +1003,12 @@ contains
       last = this%m(1) + this%nnew
       do first = this%m(1) + 1, last, this%opts%batch
          k = min(this%opts%batch, last - first + 1)
-         call fitted_products(this, la, dfx, k, this%v(1, first), this%ap(1, first), this%am(1, first))
+         call imagfreq_iterative_fitted(this, la, dfx, k, this%v(1, first), this%ap(1, first), this%am(1, first))
          call progress%update(first + k - 1 - this%m(1))
       end do
    end subroutine iterative_apply_fitted
 
-   subroutine fitted_products(this, la, dfx, k, x, yp, ym)
+   subroutine imagfreq_iterative_fitted(this, la, dfx, k, x, yp, ym)
       !! yp := (A+B) x and ym := (A-B) x of k vectors, at most as many as `dfx` was set up for, over its fit
       class(imagfreq_iterative_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: la
@@ -1025,11 +1027,11 @@ contains
       call add_diagonal(this%nov, k, this%de, x, ym)
       call this%tbl%step_off(la, ST_ITERATIVE_FITTED, tc)
       !$acc exit data delete(jx, k1, k2)
-   end subroutine fitted_products
+   end subroutine imagfreq_iterative_fitted
 
    ! ------------------------------------------------------------------ kernels, one launch each
 
-   subroutine gram_matrix(la, n, k, x, gram)
+   subroutine imagfreq_iterative_gram(la, n, k, x, gram)
       !! gram := x^T x of the device-resident x, on the host
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: n, k
@@ -1038,7 +1040,7 @@ contains
       !$acc enter data create(gram)
       call la%gemm("T", "N", k, k, n, 1.0_dp, x, n, x, n, 0.0_dp, gram, k)
       !$acc exit data copyout(gram)
-   end subroutine gram_matrix
+   end subroutine imagfreq_iterative_gram
 
    subroutine start_residuals(n, nd, nsys, ncorr, g, c)
       !! c := g in the first `nsys` columns, drives cycling fastest, and 0 in the rest: the residuals of zero vectors

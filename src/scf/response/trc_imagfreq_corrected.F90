@@ -4,7 +4,7 @@ module trc_imagfreq_corrected
    !! a very small fit. The answer is that of the four-centre operators A+B and A-B, not the fit's.
    !!
    !! A is either operator and M a cheap stand-in for it: the fitted one over one s and one p function per atom
-   !! (`small_fit_basis`), plus a correction of low rank,
+   !! (`imagfreq_corrected_fit_basis`), plus a correction of low rank,
    !!
    !!     M = M_fit + W P^T + P W^T,   P^T P = 1,   w = r - p (p^T r)/2,   r = (A - M_before) p,
    !!
@@ -42,13 +42,14 @@ module trc_imagfreq_corrected
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_GENERIC
    use trc_imagfreq_iterative, only: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t, &
-                                     exact_products, fitted_products, gram_matrix, ST_ITERATIVE_CORRECT
+                                     imagfreq_iterative_exact, imagfreq_iterative_fitted, imagfreq_iterative_gram, &
+                                     ST_ITERATIVE_CORRECT
    use trc_linalg, only: trc_linalg_t
    use trc_tddft_df, only: df_excitation_t
    implicit none
    private
 
-   public :: imagfreq_corrected_t, small_fit_basis, imagfreq_corrected_bytes
+   public :: imagfreq_corrected_t, imagfreq_corrected_fit_basis, imagfreq_corrected_bytes
 
    integer, parameter, public :: DIRECTIONS_PER_ROUND = 16
    !! Vectors each exact operator is applied to per round.
@@ -118,7 +119,7 @@ contains
       bytes = 32_int64*dims%nocc*dims%nvir*direction_count(dims)
    end function imagfreq_corrected_bytes
 
-   subroutine small_fit_basis(b, aux, err)
+   subroutine imagfreq_corrected_fit_basis(b, aux, err)
       !! One s and one p function on every atom of `b`, exponents from its covalent radius (`THETA_S`, `THETA_P`); on the
       !! device. `err` for an element without a radius. The functions' lengths are left as they come: a fit does not
       !! depend on them.
@@ -142,7 +143,7 @@ contains
       end do
       call aux%build(2*b%natm, l, np, e, c, r, b%natm, b%at_z, b%at_r, 1, at_elem=b%at_elem)
       call aux%to_device()
-   end subroutine small_fit_basis
+   end subroutine imagfreq_corrected_fit_basis
 
    subroutine corrected_setup(this, dims, opts, launch)
       !! Allocate and map. `dims` must ask for the shared space; `launch` vectors go into one exact launch.
@@ -265,7 +266,7 @@ contains
       real(dp), intent(in) :: x(this%it%nov, k)
       real(dp), intent(inout) :: yp(this%it%nov, k), ym(this%it%nov, k)
       type(timer_type) :: tc
-      call fitted_products(this%it, la, dfx, k, x, yp, ym)
+      call imagfreq_iterative_fitted(this%it, la, dfx, k, x, yp, ym)
       call this%it%tbl%step_on(la, ST_ITERATIVE_CORRECT, tc)
       call add_correction(la, this%it%nov, this%plus%k, this%plus%p, this%plus%w, k, x, yp)
       call add_correction(la, this%it%nov, this%minus%k, this%minus%p, this%minus%w, k, x, ym)
@@ -305,7 +306,7 @@ contains
       integer :: first, now
       do first = 1, k, this%launch
          now = min(this%launch, k - first + 1)
-         call exact_products(this%it, b, eri, la, cmo, plus, now, x(1, first), y(1, first))
+         call imagfreq_iterative_exact(this%it, b, eri, la, cmo, plus, now, x(1, first), y(1, first))
       end do
       if (plus) then
          this%applications = this%applications + k
@@ -413,7 +414,7 @@ contains
          call la%sync()
          !$acc exit data delete(t)
       end if
-      call gram_matrix(la, n, ncol, this%it%c, gram)
+      call imagfreq_iterative_gram(la, n, ncol, this%it%c, gram)
       gram = 0.5_dp*(gram + transpose(gram))
    end subroutine outside
 
@@ -495,7 +496,7 @@ contains
          else
             call subtract(n, k, ym, corr%w(1, new))
          end if
-         call gram_matrix(la, n, k, corr%w(1, new), h)
+         call imagfreq_iterative_gram(la, n, k, corr%w(1, new), h)
          do j = 1, k
             corr%reach = max(corr%reach, sqrt(h(j, j)))
          end do
@@ -557,7 +558,7 @@ contains
          !$acc exit data delete(t)
       end if
       allocate (gram(k, k), level(k), q(k, k))
-      call gram_matrix(la, n, k, x, gram)
+      call imagfreq_iterative_gram(la, n, k, x, gram)
       gram = 0.5_dp*(gram + transpose(gram))
       call pic_syev(gram, level, jobz="V", uplo="U", info=info)
       if (info /= 0 .or. .not. level(1) > LOST) then
@@ -620,7 +621,7 @@ contains
       else
          call subtract(n, PROBES, ym, z)
       end if
-      call gram_matrix(la, n, PROBES, z, h)
+      call imagfreq_iterative_gram(la, n, PROBES, z, h)
       !$acc exit data delete(s, x, yp, ym, z)
       found = 0.0_dp
       do j = 1, PROBES

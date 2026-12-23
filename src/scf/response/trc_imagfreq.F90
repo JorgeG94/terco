@@ -56,7 +56,7 @@ module trc_imagfreq
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_imagfreq_dense, only: imagfreq_dense_t, imagfreq_dense_bytes, ST_DRIVES, ST_FITTED, ST_CONTRACT, ST_ENGINE
-   use trc_imagfreq_corrected, only: imagfreq_corrected_t, imagfreq_corrected_bytes, small_fit_basis
+   use trc_imagfreq_corrected, only: imagfreq_corrected_t, imagfreq_corrected_bytes, imagfreq_corrected_fit_basis
    use trc_imagfreq_iterative, only: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t, &
                                      imagfreq_iterative_bytes, imagfreq_iterative_min_space, imagfreq_iterative_space, &
                                      ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED
@@ -532,7 +532,7 @@ contains
       logical :: reused
 
       solved = .false.
-      call small_fit_basis(b, aux, err)
+      call imagfreq_corrected_fit_basis(b, aux, err)
       if (err%has_error()) return
       dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1), shared=.true.)
       limit = device_budget(opts)/2 - small_fit_bytes(dims, b%nao, b%natm)
