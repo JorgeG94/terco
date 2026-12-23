@@ -858,7 +858,7 @@ module trc_pcm_kernels
    use trc_boys, only: BOYS_MMAX, boys_table, BOYS_NCHEB, BOYS_NGRID, BOYS_TMAX, BOYS_DT, BOYS_DTINV
    implicit none
    private
-   public :: pcm_dispatch, pcm_potential_driver, pcm_fock_driver, PCM_LMAX
+   public :: pcm_dispatch, pcm_potential_driver, pcm_fock_driver, pcm_matrix_driver, PCM_LMAX
 
    integer, parameter :: PCM_LMAX = {L}
    integer, parameter :: ONE_E_RADIX = __RADIX__

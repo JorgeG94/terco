@@ -1048,7 +1048,8 @@ POINT_DECLS = """      integer,  intent(in) :: nshell, nao, natm, maxnp, npt
       real(dp), intent(in) :: pt_r(3, npt), pt_e(npt)
 """
 
-POINT_LOCALS = """      integer :: ip, jp, k0, x, y, i, j, k, ia, jb, m, jrt, p, q, iat(3)
+POINT_LOCALS = """      integer :: ii, jj, first, last
+      integer :: ip, jp, k0, x, y, i, j, k, ia, jb, m, jrt, p, q, iat(3)
       integer :: ea(3), eb(3)
       real(dp) :: al, be, zeta, theta, ab(3), ra(3), rb(3), rp(3), pc(3), rab2, kab, pref, wt, w, a2, b2
       real(dp) :: g(0:@NN@, 0:@LBP2@, 3)
@@ -1065,28 +1066,41 @@ POINT_DENSITY = """      ! Off the diagonal the pair stands for both orders.
 """
 
 
+POINT_RUN = 16
+# Surface points per work item. A pair walking the whole surface left the device idle: 460 items for benzene/cc-pVDZ's
+# (s|s) class on a V100, which runs tens of thousands of threads.
+
+
+POINT_SETUP = f"""      ! The runs of a pair are neighbours: a warp shares its class and contraction.
+      m = (npt + {POINT_RUN - 1})/{POINT_RUN}
+      k = (t - 1)/m
+      ii = idx(1, k + 1); jj = idx(2, k + 1)
+      first = (t - 1 - m*k)*{POINT_RUN} + 1
+      last = min(npt, first + {POINT_RUN - 1})
+""" + ONE_SETUP
+
+
 def point_kernel(kind: str, extra: str, comment: str, decls: str, item: str) -> str:
-    """A launch over the pairs of a class and its item."""
-    call = POINT_ARGS.replace("n, idx, ", "", 1)
+    """A launch over (pair of a class, run of points), one flat index, and its item."""
     return (f"""
    subroutine hessp_@TAG@_{kind}(""" + POINT_ARGS + f""", {extra})
 {comment}      integer,  intent(in) :: n, idx(2, n)
-""" + POINT_DECLS + decls + f"""      integer :: k
-      do concurrent(k=1:n)
-         call hessp_@TAG@_{kind}_item(idx(1, k), idx(2, k), {call}, &
+""" + POINT_DECLS + decls + f"""      integer :: t
+      do concurrent(t=1:n*((npt + {POINT_RUN - 1})/{POINT_RUN}))
+         call hessp_@TAG@_{kind}_item(TRC_DC_INDEX(t), {POINT_ARGS}, &
                                   {extra})
       end do
    end subroutine hessp_@TAG@_{kind}
 
-   pure subroutine hessp_@TAG@_{kind}_item(ii, jj, {call}, &
+   pure subroutine hessp_@TAG@_{kind}_item(t, {POINT_ARGS}, &
                                        {extra})
       !$acc routine seq
-      integer,  intent(in) :: ii, jj
+      integer,  intent(in) :: t, n, idx(2, n)
 """ + POINT_DECLS + decls + POINT_LOCALS + item + f"""   end subroutine hessp_@TAG@_{kind}_item
 """)
 
 
-# The points of an atom are consecutive, so an item gathers an atom's before it writes.
+# The points of an atom are consecutive, so an item gathers its part of an atom's before it writes.
 POINT_D2 = point_kernel("d2", "pt_q, dmat, hess", """      !! Second derivatives of -sum_k pt_q(k) Tr D <erf(pt_e(k) r_k)/r_k>, each point moving with its atom
       !! pt_at(k), whose points are consecutive. H = hess + hess^T.
 """, """      real(dp), intent(in) :: pt_q(npt), dmat(nao, nao)
@@ -1094,11 +1108,11 @@ POINT_D2 = point_kernel("d2", "pt_q, dmat, hess", """      !! Second derivatives
 """, """      real(dp) :: db(@NFA@, @NB@), ru(@NR2@), rw(@NR2@)
       real(dp) :: e(9, 9), gv, ri, rj
       real(dp) :: f(0:@LA@, 0:@LB@, 6, 3)
-""" + ONE_SETUP + POINT_DENSITY + """      e = 0.0_dp
-      do k0 = 1, npt
+""" + POINT_SETUP + POINT_DENSITY + """      e = 0.0_dp
+      do k0 = first, last
          if (pt_at(k0) /= iat(1) .or. pt_at(k0) /= iat(2)) then
 """ + surface(D2_PRIM, "@NR2@", "pt_q(k0)*") + """         end if
-         if (k0 < npt) then
+         if (k0 < last) then
             if (pt_at(k0 + 1) == pt_at(k0)) cycle
          end if
 """ + D2_SCATTER.replace("iat(3) = ic", "iat(3) = pt_at(k0)") + """         e = 0.0_dp
@@ -1106,31 +1120,37 @@ POINT_D2 = point_kernel("d2", "pt_q, dmat, hess", """      !! Second derivatives
 """)
 
 POINT_FX = point_kernel("fx", "pt_q, slot, ns, fx", """      !! First derivatives of the matrix -sum_k pt_q(k) <erf(pt_e(k) r_k)/r_k> at fixed charges, as hess1's fx:
-      !! F^x = fx + fx^T of the atoms with slot(atom) > 0, a pair owning its block of every matrix.
+      !! F^x = fx + fx^T of the atoms with slot(atom) > 0.
 """, """      real(dp), intent(in) :: pt_q(npt)
       integer,  intent(in) :: slot(natm), ns
       real(dp), intent(inout) :: fx(nao, nao, 3, ns)
 """, """      real(dp) :: va(@NFA@, @NB@, 3, 2), vc(@NFA@, @NB@, 3, 2)
       real(dp) :: ru(@NR1@), rw(@NR1@), sf(3), v0, v1, v2
       integer :: isl(3), mu, nu
-""" + ONE_SETUP + """      wt = merge(0.5_dp, 1.0_dp, ii == jj)
+""" + POINT_SETUP + """      wt = merge(0.5_dp, 1.0_dp, ii == jj)
       isl(1) = slot(sh_at(ii)); isl(2) = slot(sh_at(jj))
       va = 0.0_dp; vc = 0.0_dp
-      do k0 = 1, npt
+      do k0 = first, last
          isl(3) = slot(pt_at(k0))
          if (isl(1) > 0 .or. isl(2) > 0 .or. isl(3) > 0) then
 """ + surface(FX_PRIM, "@NR1@", "pt_q(k0)*") + """         end if
-         if (k0 < npt) then
+         if (k0 < last) then
             if (pt_at(k0 + 1) == pt_at(k0)) cycle
          end if
-""" + FX_SCATTER + """         vc = 0.0_dp
+""" + FX_SCATTER.replace("                     fx(", "                     !$acc atomic update\n                     fx(") + """         vc = 0.0_dp
       end do
       do x = 1, 3
          do jb = 1, @NB@
             do ia = 1, @NFA@
                mu = sh_ao(ii) + ia - 1; nu = sh_ao(jj) + jb - 1
-               if (isl(1) > 0) fx(mu, nu, x, isl(1)) = fx(mu, nu, x, isl(1)) + wt*va(ia, jb, x, 1)
-               if (isl(2) > 0) fx(mu, nu, x, isl(2)) = fx(mu, nu, x, isl(2)) + wt*va(ia, jb, x, 2)
+               if (isl(1) > 0) then
+                  !$acc atomic update
+                  fx(mu, nu, x, isl(1)) = fx(mu, nu, x, isl(1)) + wt*va(ia, jb, x, 1)
+               end if
+               if (isl(2) > 0) then
+                  !$acc atomic update
+                  fx(mu, nu, x, isl(2)) = fx(mu, nu, x, isl(2)) + wt*va(ia, jb, x, 2)
+               end if
             end do
          end do
       end do
@@ -1140,7 +1160,7 @@ POINT_DV = point_kernel("dv", "dmat, dv", """      !! dv(k, x, atom) += d/dR_x(a
 """, """      real(dp), intent(in) :: dmat(nao, nao)
       real(dp), intent(inout) :: dv(npt, 3, natm)
 """, """      real(dp) :: db(@NFA@, @NB@), vc(3, 2), ru(@NR1@), rw(@NR1@), sf(3), gv
-""" + ONE_SETUP + POINT_DENSITY + """      do k0 = 1, npt
+""" + POINT_SETUP + POINT_DENSITY + """      do k0 = first, last
          if (pt_at(k0) == iat(1) .and. pt_at(k0) == iat(2)) cycle   ! one centre: no force
          vc = 0.0_dp
 """ + surface(FX_PRIM, "@NR1@", "").replace("v0 = g(ea(1), eb(1), 1); v1 = g(ea(2), eb(2), 2); v2 = g(ea(3), eb(3), 3)",

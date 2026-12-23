@@ -465,9 +465,7 @@ contains
          end select
       end if
       call job%steps%step_off(lp, STEP_SETUP, tc)
-      if (allocated(job%opts%continuum%model)) then
-         if (len(job%opts%continuum%model) > 0) allocate (trc_hess_pcm_t :: job%cp%solvent)
-      end if
+      if (len_trim(job%opts%continuum%model) > 0) allocate (trc_hess_pcm_t :: job%cp%solvent)
       if (allocated(job%cp%solvent)) then
          call job%steps%step_on(lp, STEP_PCM, tc)
          select type (solvent => job%cp%solvent)
@@ -1026,7 +1024,7 @@ contains
          call job%steps%step_on(lp, STEP_PCM, tc)
          select type (solvent => job%cp%solvent)
          type is (trc_hess_pcm_t)
-            call solvent%matrices(b, slot, ns, fx)
+            call solvent%matrices(b, lp, slot, ns, fx)
          end select
          call job%steps%step_off(lp, STEP_PCM, tc)
       end if

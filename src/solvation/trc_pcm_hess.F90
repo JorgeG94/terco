@@ -86,7 +86,7 @@ contains
       real(dp), allocatable :: ax(:, :), rx(:, :), bx(:, :), qx(:, :), lamx(:, :), work(:, :)
       real(dp) :: c, f, sii
       logical :: ief
-      integer :: n, n3, i, k
+      integer :: ik, n, n3, i, k
 
       n = this%surface%n_points
       n3 = 3*natm
@@ -129,7 +129,9 @@ contains
          call first_item(TRC_DC_INDEX(i), n, natm, this%surface%coords, this%surface%normals, this%surface%zeta, &
                          this%surface%parent, q, m, u, lam, sqx, smx, dux, dlx)
       end do
-      do concurrent(k=1:n3, i=1:n) local(sii)
+      do concurrent(ik=1:n*n3) local(i, k, sii)
+         k = (ik - 1)/n + 1
+         i = ik - (k - 1)*n
          sii = this%surface%zeta(i)*sqrt(2.0_dp/PI)/this%surface%switch_f(i)
          sqx(i, k) = sqx(i, k) - sii*q(i)*lx(i, k)
          smx(i, k) = smx(i, k) - sii*m(i)*lx(i, k)
@@ -137,7 +139,9 @@ contains
 
       allocate (ax(n, n3), rx(n, n3), bx(n, n3), qx(n, n3), lamx(n, n3), work(n, n3))
       !$acc enter data create(ax, rx, bx, qx, lamx, work)
-      do concurrent(k=1:n3, i=1:n)
+      do concurrent(ik=1:n*n3) local(i, k)
+         k = (ik - 1)/n + 1
+         i = ik - (k - 1)*n
          rx(i, k) = c*this%surface%area(i)*(dlx(i, k) + w(i)*lx(i, k))
          ax(i, k) = c*dux(i, k) - sqx(i, k)
          work(i, k) = u(i)*lx(i, k) + this%surface%area(i)*sqx(i, k)
@@ -148,7 +152,9 @@ contains
          call la%gemm_mat(dmat, work, ax, alpha=c, beta=1.0_dp)
          call la%gemm_mat(smat, rx, bx, alpha=-1.0_dp, beta=1.0_dp)
       end if
-      do concurrent(k=1:n3, i=1:n)
+      do concurrent(ik=1:n*n3) local(i, k)
+         k = (ik - 1)/n + 1
+         i = ik - (k - 1)*n
          qx(i, k) = ax(i, k) - merge(0.0_dp, f*dv(i, k), ief)
          lamx(i, k) = dv(i, k) - bx(i, k)
       end do
@@ -156,7 +162,9 @@ contains
       call la%getrs("N", n, n3, this%kmat, n, this%ipiv, qx, n)
       call la%getrs("T", n, n3, this%kmat, n, this%ipiv, lamx, n)
       if (ief) call la%gemm_mat(this%rmat, lamx, dq, transa="T")
-      do concurrent(k=1:n3, i=1:n)
+      do concurrent(ik=1:n*n3) local(i, k)
+         k = (ik - 1)/n + 1
+         i = ik - (k - 1)*n
          dq(i, k) = 0.5_dp*(qx(i, k) + rx(i, k) + dq(i, k) - merge(0.0_dp, f*lamx(i, k), ief))
       end do
 
@@ -170,7 +178,9 @@ contains
          wll(i) = 0.5_dp*(c*w(i)*u(i) - m(i)*sii*q(i))
          wl(i) = 0.5_dp*(c*w(i)*u(i) + m(i)*sii*q(i))
       end do
-      do concurrent(k=1:n3, i=1:n)
+      do concurrent(ik=1:n*n3) local(i, k)
+         k = (ik - 1)/n + 1
+         i = ik - (k - 1)*n
          work(i, k) = wll(i)*lx(i, k) + c*u(i)*dlx(i, k)
       end do
       call la%gemm_mat(work, lx, half, transa="T", alpha=0.5_dp, beta=1.0_dp)

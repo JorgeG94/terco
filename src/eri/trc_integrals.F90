@@ -27,12 +27,12 @@ module trc_integrals
    use trc_1e_grad_kernels, only: one_e_grad_driver, ONE_E_GRAD_LMAX
    use trc_mult_kernels, only: mult_driver, mult_dipole_driver, TRC_NMULT, MULT_LMAX
    use trc_df_kernels, only: df_2c_driver, df_3c_driver, DF_LMAX, DF_LMAX_AUX
-   use trc_pcm_kernels, only: pcm_potential_driver, pcm_fock_driver, PCM_LMAX
+   use trc_pcm_kernels, only: pcm_potential_driver, pcm_fock_driver, pcm_matrix_driver, PCM_LMAX
    use trc_pcm_grad_kernels, only: pcm_grad_driver, PCM_GRAD_LMAX
    implicit none
    private
    public :: trc_1e, trc_1e_gradient, trc_multipoles, trc_dipole_trace, trc_df_2c, trc_df_3c
-   public :: trc_pcm_potential, trc_pcm_fock, PCM_LMAX
+   public :: trc_pcm_potential, trc_pcm_fock, trc_pcm_matrix, PCM_LMAX
    public :: trc_pcm_gradient, PCM_GRAD_LMAX
    public :: TRC_NMULT, MULT_LMAX, integrals_multipole_lmax_refusal
 
@@ -248,6 +248,22 @@ contains
                            p%p_i, p%p_j, p%pp_off, p%pp_n, p%pp_z, p%pp_k, p%pp_p, p%pp_a, &
                            npts, pts, zeta, q, vmat)
    end subroutine trc_pcm_fock
+
+   subroutine trc_pcm_matrix(b, p, surface_r, zeta, off, k0, x)
+      !! The integrals themselves at the points k0 + 1, k0 + 2, ... of `x`'s columns: a column holds the pair list's
+      !! blocks one after another, pair ij's after off(ij) functions, the bra function fastest.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: p
+      real(dp), intent(in), contiguous :: surface_r(:, :), zeta(:)
+      integer, intent(in) :: off(p%npair)
+      integer, intent(in) :: k0
+      real(dp), intent(inout), contiguous :: x(:, :)
+      if (maxval(b%sh_l) > PCM_LMAX) error stop &
+         "terco: trc_pcm_matrix: basis above PCM_LMAX (gen_1e.py --pcm --lmax)"
+      call pcm_matrix_driver(b%nshell, b%sh_l, b%sh_r, p%npair, p%npp, &
+                             p%p_i, p%p_j, p%pp_off, p%pp_n, p%pp_z, p%pp_k, p%pp_p, p%pp_a, &
+                             size(zeta), surface_r, zeta, off, size(x, 1), k0, size(x, 2), x)
+   end subroutine trc_pcm_matrix
 
    subroutine trc_pcm_gradient(b, p, pts, zeta, ptatm, q, dmat, grad)
       !!

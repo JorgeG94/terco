@@ -258,7 +258,7 @@ module trc_capi
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
    !! 1.43: trc_run_gradient accepts an RI-MP2 or double-hybrid result over a PCM reference, and
-   !!       trc_run_hessian (finite differences) any PCM reference.
+   !!       trc_run_hessian any PCM reference, by finite differences or (TRC_HESSIAN_ANALYTIC) analytically.
    !! 1.42: analytic HF and Kohn-Sham Hessian: new trc_set_hessian_method and trc_hessian_method. The default
    !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
@@ -5301,8 +5301,8 @@ contains
       !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
       !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
       !! Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
-      !! functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
-      !! Hessian.
+      !! functions up to f, over f ones with projected channels up to f; a PCM for all of these (ABI 1.43).
+      !! One rank. Invalidates the last Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5361,8 +5361,6 @@ contains
          why = "no excited states (run the SCF again to drop the TDDFT result)"
       else if (cx%opts%df .and. cx%rimp2_ok) then
          why = "RI-MP2 over a reference with four-centre integrals only, and density fitting is on"
-      else if (len_trim(cx%opts%pcm_model) > 0 .and. cx%rimp2_ok) then
-         why = "RI-MP2 without a PCM"
       else if (len(trc_ecp_hess_refusal(cx%bb%b, cx%ecp)) > 0) then
          why = trc_ecp_hess_refusal(cx%bb%b, cx%ecp)
       else if (cx%fcomm /= -1) then
@@ -5483,6 +5481,7 @@ contains
       else if (cx%rimp2_ok) then
          mp2_opts%eri_thresh = hopts%eri_thresh
          mp2_opts%ecp = cx%ecp
+         mp2_opts%continuum = hopts%continuum
          mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
          mp2_opts%verbose = hopts%verbose
          mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)
