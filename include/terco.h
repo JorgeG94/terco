@@ -888,7 +888,9 @@ int trc_hessian_step(trc_handle_t handle, double* step);
  * functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
  * four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
  * exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
- * Hartree-Fock and Kohn-Sham without RI-MP2. One rank. Invalidates the last Hessian.
+ * Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+ * functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+ * Hessian.
  */
 int trc_set_hessian_method(trc_handle_t handle, int method);
 

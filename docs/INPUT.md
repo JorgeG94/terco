@@ -343,7 +343,7 @@ With RI-CCSD or RI-CCSD(T) `optimize` likewise reruns the method at every step;
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `method` | string | `--hessian-method` | `fd` (the default), finite differences of the gradient, or `analytic`, the coupled-perturbed equations: Hartree-Fock, every functional but the double hybrids, and RI-MP2 over a restricted Hartree-Fock reference, on one rank. Hartree-Fock and the functionals take density fitting (`--df`) too, RI-MP2 does not |
+| `method` | string | `--hessian-method` | `fd` (the default), finite differences of the gradient, or `analytic`, the coupled-perturbed equations: Hartree-Fock, every functional but the double hybrids, and RI-MP2 over a restricted Hartree-Fock reference, on one rank, with or without an effective core potential. Hartree-Fock and the functionals take density fitting (`--df`) too, RI-MP2 does not |
 | `step` | float | `--step` | the finite-difference displacement, Bohr (0.005) |
 
 ### `[thermo]`

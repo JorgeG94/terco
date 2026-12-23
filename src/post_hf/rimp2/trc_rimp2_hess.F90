@@ -69,6 +69,8 @@ module trc_rimp2_hess
    use trc_device_memory, only: device_memory_free_bytes, device_memory_fits
    use trc_df_hess_integrals, only: df_hess_integrals_3c_first, df_hess_integrals_3c_second, &
                                     df_hess_integrals_2c_first, df_hess_integrals_2c_second, DFH_LMAX, DFH_LMAX_AUX
+   use trc_ecp_hess, only: trc_ecp_hess_skeleton, trc_ecp_hess_matrices, trc_ecp_hess_bytes
+   use trc_ecp_types, only: trc_ecp_t
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
    use trc_hess_integrals, only: trc_hess_operator_t, hess_integrals_one_electron, hess_integrals_two_electron, &
@@ -93,6 +95,8 @@ module trc_rimp2_hess
       !! The SCF's integral threshold, of the pair list the fitted integrals run over too.
       type(trc_decontract_options_t) :: decontract
       !! The SCF's split policy for general contractions.
+      type(trc_ecp_t) :: ecp
+      !! The effective core potential in the SCF's core Hamiltonian, if any.
       integer :: nfrozen = 0
       !! Core orbitals left out of the correlation, the lowest.
       real(dp) :: conv_residual = 1.0e-8_dp
@@ -180,6 +184,7 @@ module trc_rimp2_hess
       !! What its passes take of the device.
       real(dp), allocatable :: dks(:, :, :), prel(:, :, :)
       !! (n, n, 1), Kohn-Sham: the reference's density and P = C D C^T.
+      type(trc_ecp_t) :: ecp
       type(step_table_t) :: steps
    end type work_t
 
@@ -241,6 +246,7 @@ contains
       if (.not. fits_device(w, error)) return
       ref_opts%eri_thresh = opts%eri_thresh
       ref_opts%decontract = opts%decontract
+      ref_opts%ecp = opts%ecp
       ref_opts%conv_residual = opts%conv_residual
       ref_opts%keep_response = .true.
       ref_opts%verbose = opts%verbose
@@ -260,7 +266,7 @@ contains
       call setup(w, b, aux, la, eri, orbitals, opts)
       if (func%nk > 0) call kohn_sham_setup(w, b, la, func, grids)
       w%uvo = reshape(ref%u, [w%nv, w%nocc, w%ndof])
-      call choose_sizes(w, eri, opts, error)
+      call choose_sizes(w, b, eri, opts, error)
       if (.not. error%has_error()) then
          call amplitudes(w, b, aux, la, res%e_corr)
          allocate (half(w%ndof, w%ndof), source=0.0_dp)
@@ -269,8 +275,9 @@ contains
          call relaxation(w, b, eri, la, opts, error)
          if (.not. error%has_error()) then
             if (w%kohn_sham) call relaxed_kernel(w, b, la, func)
-            call reference_skeleton(w, b, eri, la, half)
-         else
+            call reference_skeleton(w, b, eri, la, half, error)
+         end if
+         if (error%has_error()) then
             !$acc exit data delete(half)
          end if
       end if
@@ -282,9 +289,12 @@ contains
                                                    to_string(w%ng)//" occupied orbitals per group, "// &
                                                    to_string(w%nblk)//" auxiliary functions per block")
          do a0 = 0, w%natm - 1, w%na
-            call perturb_batch(w, b, aux, eri, la, a0, min(w%na, w%natm - a0), half)
+            call perturb_batch(w, b, aux, eri, la, a0, half, error)
+            if (error%has_error()) exit
          end do
          !$acc exit data copyout(half)
+      end if
+      if (.not. error%has_error()) then
          call assemble(w, la, half, corr, res%asymmetry)
          corr = opts%scale*corr
          res%asymmetry = abs(opts%scale)*res%asymmetry
@@ -366,6 +376,7 @@ contains
       w%m = size(orbitals%eps, 1)
       w%nocc = orbitals%nocc(1)
       w%nf = opts%nfrozen
+      w%ecp = opts%ecp
       w%no = w%nocc - w%nf
       w%nv = w%m - w%nocc
       w%nov = w%no*w%nv
@@ -514,11 +525,12 @@ contains
       call eri%release()
    end subroutine teardown
 
-   subroutine choose_sizes(w, eri, opts, error)
+   subroutine choose_sizes(w, b, eri, opts, error)
       !! The batches from the free device memory: what stays resident (t, c, Gamma and one more
       !! tensor of their shape), the group's three amplitude
       !! buffers, the auxiliary block, and what is left in atoms.
       type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(in) :: eri
       type(trc_rimp2_hess_options_t), intent(in) :: opts
       type(error_t), intent(inout) :: error
@@ -544,7 +556,7 @@ contains
       if (free < 0.0_dp) then
          free = max(HOST_BUDGET, 2.0_dp*(resident + per_atom + per_group + 32.0_dp*per_aux))
       else
-         free = MEMORY_SHARE*free
+         free = MEMORY_SHARE*free - real(trc_ecp_hess_bytes(b, w%ecp, 2), dp)
       end if
       free = max(0.0_dp, free - resident)
       w%ng = max(1, min(GROUP_MAX, w%no, int(0.25_dp*free/per_group)))
@@ -842,7 +854,7 @@ contains
       !$acc exit data delete(half)
    end subroutine ao_density
 
-   subroutine reference_skeleton(w, b, eri, la, half)
+   subroutine reference_skeleton(w, b, eri, la, half, error)
       !! P.h^XY + W.S^XY + Tr P G^XY[D_HF], half of it, into `half`; P and W the AO forms of D and W.
       !! Kohn-Sham: and E_xc^XY's derivative along P, but for what the atoms' passes add.
       !! The kernels take one density, E2(X) = 1/2 Tr X G^XY[X]. The bilinear form is
@@ -852,6 +864,7 @@ contains
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
+      type(error_t), intent(inout) :: error
       type(timer_type) :: tc
       real(dp), allocatable :: p(:, :), wao(:, :), dhf(:, :), dpm(:, :), part(:, :)
       integer(int64) :: nkept
@@ -863,8 +876,10 @@ contains
       call ao_density(la, w%n, w%m, w%c, w%wmo, wao)
       call scale(int(w%n, int64)**2, -1.0_dp, wao)     ! the kernels' overlap term is -W.S
       call hess_integrals_one_electron(b, w%pl, wao, p, half)
+      call trc_ecp_hess_skeleton(b, w%ecp, p, half, error)
       !$acc exit data delete(p, wao)
       deallocate (p, wao)
+      if (error%has_error()) return
       if (w%kohn_sham) then
          select type (xc => w%cp%kernel)
          type is (trc_xc_hess_t)
@@ -886,23 +901,28 @@ contains
       call w%steps%step_off(la, ST_D2_REF, tc)
    end subroutine reference_skeleton
 
-   subroutine perturb_batch(w, b, aux, eri, la, a0, na, half)
-      !! The perturbations of atoms a0 + 1 .. a0 + na: every response, and the columns the assembly
+   subroutine perturb_batch(w, b, aux, eri, la, a0, half, error)
+      !! The perturbations of the batch of atoms after a0: every response, and the columns the assembly
       !! reads.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b, aux
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
-      integer, intent(in) :: a0, na
+      integer, intent(in) :: a0
       real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
+      type(error_t), intent(inout) :: error
       type(batch_t) :: bt
       integer :: ny
-      ny = 3*na
+      ny = 3*min(w%na, w%natm - a0)
       bt%a0 = a0
       bt%ny = ny
       allocate (bt%f(w%m, w%m, ny), bt%s(w%m, w%m, ny), bt%gxd(w%m, w%m, ny))
       !$acc enter data create(bt%f, bt%s, bt%gxd)
-      call derivative_matrices(w, b, eri, la, bt, half)
+      call derivative_matrices(w, b, eri, la, bt, half, error)
+      if (error%has_error()) then
+         !$acc exit data delete(bt%f, bt%s, bt%gxd)
+         return
+      end if
 
       allocate (bt%u(w%m, w%m, ny), bt%cy(w%n, w%m, ny), bt%df(w%m, w%m, ny), bt%dd0(w%m, w%m, ny))
       !$acc enter data create(bt%u, bt%cy, bt%df, bt%dd0)
@@ -932,7 +952,7 @@ contains
       end if
    end subroutine perturb_batch
 
-   subroutine derivative_matrices(w, b, eri, la, bt, half)
+   subroutine derivative_matrices(w, b, eri, la, bt, half, error)
       !! F^Y = h^Y + G^Y[D_HF], S^Y and G^Y[P], C^T M C over all orbitals. Kohn-Sham: with V_xc^Y and
       !! its derivative along P, and the rest of E_xc^XY's into `half`.
       type(work_t), intent(inout) :: w
@@ -941,6 +961,7 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       type(batch_t), intent(inout) :: bt
       real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
+      type(error_t), intent(inout) :: error
       type(timer_type) :: tc
       real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :), density(:, :), row(:, :), spent(:, :)
       integer :: slot(w%natm)
@@ -958,6 +979,11 @@ contains
       ! ds too: the kernels write it only for the pairs in the list.
       call rimp2_relax_zero_vector(size(ds, kind=int64), ds)
       call hess_integrals_core_matrices(b, w%pl, slot, na, fx, ds)
+      call trc_ecp_hess_matrices(b, w%ecp, slot, na, fx, error)
+      if (error%has_error()) then
+         !$acc exit data delete(fx, ds, row)
+         return
+      end if
       if (w%kohn_sham) then
          ! The reference's own Hessian has what this adds to its second derivatives.
          allocate (spent(3*w%natm, 3*w%natm))

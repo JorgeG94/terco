@@ -90,6 +90,8 @@ module trc_ecp
    private
    public :: trc_ecp_matrix, trc_ecp_matrix_cart, trc_ecp_screen_stats_t
    public :: trc_ecp_deriv_cart, trc_ecp_gradient, trc_ecp_gradient_refusal
+   public :: trc_ecp_check_rows, trc_ecp_channels_begin, trc_ecp_channels_end, trc_ecp_shell_bounds, ECP_SCREEN_THRESH
+   ! The last line serves the Hessian (trc_ecp_hess) too.
 
    type :: trc_ecp_screen_stats_t
       !! What the 3-centre screen did, for a test. `worst_ratio` and
@@ -232,7 +234,7 @@ contains
       mcart = 0.0_dp
 
       if (ecp%has_ecp) then
-         call ecp_check_rows("trc_ecp_matrix", b%natm, ecp, error)
+         call trc_ecp_check_rows("trc_ecp_matrix", b%natm, ecp, error)
          if (error%has_error()) return
          call ecp_matrix_cart(b, ecp, mcart, error, do_screen, present(stats), st, nsplit)
          if (error%has_error()) return
@@ -240,7 +242,7 @@ contains
       if (present(stats)) stats = st
    end subroutine trc_ecp_matrix_cart
 
-   subroutine ecp_check_rows(caller, natm, ecp, error)
+   subroutine trc_ecp_check_rows(caller, natm, ecp, error)
       !! A malformed or foreign ECP file must fail here, not read past the
       !! K1b caches (sized to ECP_LMAX) or the atom coordinates the rows name.
       !! `caller` starts the message.
@@ -273,7 +275,7 @@ contains
          call error%set(ERROR_VALIDATION, caller//": an ECP channel has l outside "// &
                         "-1 (local) .. "//to_string(ECP_LMAX)//", this port's ECP_LMAX")
       end if
-   end subroutine ecp_check_rows
+   end subroutine trc_ecp_check_rows
 
    subroutine trc_ecp_deriv_cart(b, ecp, ia, d, error)
       !!
@@ -484,7 +486,7 @@ contains
       if (.not. ecp%has_ecp .or. ecp%nrow == 0 .or. b%nshell == 0) return
       ! Checked before anything indexes by atom: a foreign ECP, or a shell on
       ! no atom (a probe function), would write outside `grad` below.
-      call ecp_check_rows("trc_ecp_gradient", b%natm, ecp, error)
+      call trc_ecp_check_rows("trc_ecp_gradient", b%natm, ecp, error)
       if (error%has_error()) return
       if (any(b%sh_at(1:b%nshell) < 1) .or. any(b%sh_at(1:b%nshell) > b%natm)) then
          call error%set(ERROR_VALIDATION, "trc_ecp_gradient: every shell must sit on an atom of the molecule")
@@ -617,42 +619,21 @@ contains
       type(trc_ecp_grad_tasks_t) :: tk
       real(dp), allocatable :: sval(:, :)
       integer :: atoms(2)
-      integer :: ns, ngroup, maxnp, natm, i, g, t, nfail
+      integer :: i, nfail
       integer(int64) :: bytes
 
-      call build_groups(ecp, ch%grp_atom, ch%grp_l, ch%grp_row0, ch%grp_row1, ch%ngroup)
+      call trc_ecp_channels_begin(ecp, ch)
       if (ch%ngroup == 0) return
-      call build_atom_list(ch%grp_atom, ch%ngroup, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1, ch%natm_ecp)
-      ns = db%nshell
-      ngroup = ch%ngroup
-      maxnp = db%maxnp
-      natm = db%natm
-
-      call ecp_quadrature_gauss_chebyshev(ch%rs, ch%ws, ECP_NRS)
-      allocate (ch%ur(0:ECP_NRS - 1, ngroup), sval(ns, ngroup))
-      !$acc enter data copyin(ch, ch%rs, ch%ws) create(ch%ur)
-      call ecp_potential_cache(ecp, ngroup, ch%grp_row0, ch%grp_row1, ch%rs, ch%ur)
-      !$acc enter data copyin(ch%grp_atom, ch%grp_l, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1) &
-      !$acc            copyin(db, db%l, db%np, db%e, db%c, db%r, db%at_r, db%parent, db%coef, db%ket_ao) &
+      allocate (sval(db%nshell, ch%ngroup))
+      !$acc enter data copyin(db, db%l, db%np, db%e, db%c, db%r, db%at_r, db%parent, db%coef, db%ket_ao) &
       !$acc            copyin(density)
-
       sval = 0.0_dp
-      if (do_screen) then
-         !$acc enter data create(sval)
-         do concurrent(t=1:ns*ngroup) local(i, g)
-            g = (t - 1)/ns + 1
-            i = t - (g - 1)*ns
-            call ecp_screen_item(TRC_DC_INDEX(i), TRC_DC_INDEX(g), ns, db%l, db%np, maxnp, db%e, db%c, &
-                                 db%r, natm, db%at_r, ngroup, ch%grp_atom, ch%rs, ch%ws, ch%ur(:, g), sval(i, g))
-         end do
-         !$acc update self(sval)
-         !$acc exit data delete(sval)
-      end if
+      if (do_screen) call trc_ecp_shell_bounds(db, ch, sval)
 
       call ecp_grad_task_list(db, ch, sval, do_screen, tk, error)
 
       if (.not. error%has_error()) then
-         st%ntask = int(ns - db%nreal, int64)*int(db%nreal, int64)*int(ch%natm_ecp, int64)
+         st%ntask = int(db%nshell - db%nreal, int64)*int(db%nreal, int64)*int(ch%natm_ecp, int64)
          st%nkept = tk%ntask
          st%nkept_g = tk%ng
          do i = 1, ch%natm_ecp
@@ -675,9 +656,9 @@ contains
          end if
       end if
 
-      !$acc exit data delete(ch%grp_atom, ch%grp_l, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1, density) &
-      !$acc           delete(db%l, db%np, db%e, db%c, db%r, db%at_r, db%parent, db%coef, db%ket_ao, db) &
-      !$acc           delete(ch%rs, ch%ws, ch%ur, ch)
+      !$acc exit data delete(density) &
+      !$acc           delete(db%l, db%np, db%e, db%c, db%r, db%at_r, db%parent, db%coef, db%ket_ao, db)
+      call trc_ecp_channels_end(ch)
       if (error%has_error()) return
 
       bytes = sum(int(tk%ncol, int64))*BRA_COL_BYTES + sum(int(tk%ncol_g, int64))*ECP_GBRA_COL_BYTES
@@ -690,6 +671,50 @@ contains
                                     " gradient tasks kept the finest level")
       end if
    end subroutine ecp_gradient_run
+
+   subroutine trc_ecp_channels_begin(ecp, ch)
+      !! The ECP's channels, its atoms and each channel's U(r) (K1), mapped. Nothing is mapped for an
+      !! ECP without rows (`ch%ngroup` 0), which needs no `trc_ecp_channels_end`.
+      type(trc_ecp_t), intent(in) :: ecp
+      type(trc_ecp_channels_t), intent(out) :: ch
+      call build_groups(ecp, ch%grp_atom, ch%grp_l, ch%grp_row0, ch%grp_row1, ch%ngroup)
+      if (ch%ngroup == 0) return
+      call build_atom_list(ch%grp_atom, ch%ngroup, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1, ch%natm_ecp)
+      call ecp_quadrature_gauss_chebyshev(ch%rs, ch%ws, ECP_NRS)
+      allocate (ch%ur(0:ECP_NRS - 1, ch%ngroup))
+      !$acc enter data copyin(ch, ch%rs, ch%ws) create(ch%ur)
+      call ecp_potential_cache(ecp, ch%ngroup, ch%grp_row0, ch%grp_row1, ch%rs, ch%ur)
+      !$acc enter data copyin(ch%grp_atom, ch%grp_l, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1)
+   end subroutine trc_ecp_channels_begin
+
+   subroutine trc_ecp_channels_end(ch)
+      type(trc_ecp_channels_t), intent(inout) :: ch
+      !$acc exit data delete(ch%grp_atom, ch%grp_l, ch%atm_ecp, ch%atm_grp0, ch%atm_grp1) &
+      !$acc           delete(ch%rs, ch%ws, ch%ur, ch)
+      ch%ngroup = 0
+   end subroutine trc_ecp_channels_end
+
+   subroutine trc_ecp_shell_bounds(db, ch, sval)
+      !! The screen's q(shell, channel group) (this file's header) of every shell of `db`, on the
+      !! host. `db`'s shell arrays and `ch` are mapped.
+      type(trc_ecp_deriv_basis_t), intent(in) :: db
+      type(trc_ecp_channels_t), intent(in) :: ch
+      real(dp), intent(out) :: sval(db%nshell, ch%ngroup)
+      integer :: ns, ngroup, maxnp, natm, i, g, t
+      ns = db%nshell
+      ngroup = ch%ngroup
+      maxnp = db%maxnp
+      natm = db%natm
+      !$acc enter data create(sval)
+      do concurrent(t=1:ns*ngroup) local(i, g)
+         g = (t - 1)/ns + 1
+         i = t - (g - 1)*ns
+         call ecp_screen_item(TRC_DC_INDEX(i), TRC_DC_INDEX(g), ns, db%l, db%np, maxnp, db%e, db%c, &
+                              db%r, natm, db%at_r, ngroup, ch%grp_atom, ch%rs, ch%ws, ch%ur(:, g), sval(i, g))
+      end do
+      !$acc update self(sval)
+      !$acc exit data delete(sval)
+   end subroutine trc_ecp_shell_bounds
 
    subroutine ecp_grad_task_list(db, ch, sval, do_screen, tk, error)
       !! The kept tasks, the f-bra ones before the g-bra ones, each ECP atom by

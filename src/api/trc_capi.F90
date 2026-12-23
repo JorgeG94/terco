@@ -70,6 +70,7 @@ module trc_capi
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_ecp_types, only: trc_ecp_t, trc_ecp_without_atoms
    use trc_ecp, only: trc_ecp_gradient_refusal
+   use trc_ecp_hess, only: trc_ecp_hess_refusal
    use trc_ecp_json, only: trc_ecp_from_json
    use trc_sad, only: trc_sad_build, trc_sadq_build
    use trc_sap, only: trc_sap_build
@@ -5296,7 +5297,9 @@ contains
       !! functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
       !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
       !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
-      !! Hartree-Fock and Kohn-Sham without RI-MP2. One rank. Invalidates the last Hessian.
+      !! Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+      !! functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+      !! Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5357,8 +5360,8 @@ contains
          why = "RI-MP2 over a reference with four-centre integrals only, and density fitting is on"
       else if (len_trim(cx%opts%pcm_model) > 0) then
          why = "no PCM term"
-      else if (cx%ecp%has_ecp) then
-         why = "no effective-core-potential term"
+      else if (len(trc_ecp_hess_refusal(cx%bb%b, cx%ecp)) > 0) then
+         why = trc_ecp_hess_refusal(cx%bb%b, cx%ecp)
       else if (cx%fcomm /= -1) then
          why = "one rank only"
       else if (any(cx%bb%b%sh_at(1:cx%bb%b%nshell) == 0)) then
@@ -5452,6 +5455,7 @@ contains
       nmo = size(cx%res%eps, 1) - cx%res%n_lindep
       hopts%verbose = cx%opts%verbose
       hopts%eri_thresh = cx%opts%eri_thresh
+      hopts%ecp = cx%ecp
       orbitals%nocc = [cx%nalpha]
       if (cx%res%nspin == 2) orbitals%nocc = [cx%nalpha, cx%nbeta]
       if (cx%opts%df) then
@@ -5468,6 +5472,7 @@ contains
          call trc_scf_hessian_fitted(cx%bb%b, cx%la, cx%dfjk, fitted, cx%kgrid, hopts, hres, err)
       else if (cx%rimp2_ok) then
          mp2_opts%eri_thresh = hopts%eri_thresh
+         mp2_opts%ecp = cx%ecp
          mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
          mp2_opts%verbose = hopts%verbose
          mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)

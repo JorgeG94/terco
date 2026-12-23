@@ -7681,6 +7681,33 @@ def gen_hessian_uhf(case, basname, atoms_ang, charge, spin, cart):
     w.write()
 
 
+def gen_hessian_ecp(case, geometry, basfile, charge, spin, cart):
+    """check_hessian_ecp.F90: pyscf's analytic RHF or UHF Hessian over an ECP
+    at one of gen_ecp_grad's geometries, basis and ECP from the same BSE JSON."""
+    z, r0 = _ECP_GRAD_GEOMETRY[geometry]
+    labels = [f"{_SYMBOL_ECP_GRAD[x]}{i + 1}" for i, x in enumerate(z)]
+    elements = dict(zip(labels, z))
+    mol = gto.M(atom=[(lab, tuple(c)) for lab, c in zip(labels, r0)], basis=bse_json_basis(basfile, elements),
+                ecp=bse_json_ecp(basfile, elements), unit='Bohr', cart=cart, charge=charge, spin=spin, verbose=0)
+    mf, gnorm = converge_tight(lambda: scf.UHF(mol) if spin else scf.RHF(mol), None, f"hessian_ecp {case}",
+                               conv_tol=1.0e-13, conv_tol_grad=1.0e-10)
+    n3 = 3 * mol.natm
+    hobj = mf.Hessian()
+    mf.conv_tol_cpscf = 1.0e-9
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+    w = RefWriter(f"hessian_ecp_{case}.ref")
+    w.header("hessian_ecp " + case, [basfile, ROOT / "test" / "check_hessian_ecp.F90"])
+    w.comment(f"GRAD_NORM {gnorm:.3e}, asymmetry {abs(hess - hess.T).max():.1e}")
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array(z, dtype=np.float64))
+    w.matrix("COORDS", np.array(r0).T)           # bohr, (3, natm)
+    w.int_("NALPHA", mol.nelec[0])
+    w.int_("NBETA", mol.nelec[1])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+
+
 def gen_hessian_rimp2(case, basname, auxname, atoms_ang, cart, nfrozen):
     """check_hessian_rimp2.F90: the Hessian of pyscf's RHF + DF-MP2 energy at a
     fixed geometry, in terco's own basis files. pyscf has no DF-MP2 gradient,
@@ -9543,6 +9570,16 @@ CASES = {
         "water2_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                                ("H", (-0.4200, -0.6300, -0.4800)), ("O", (1.1000, 2.2000, -1.5000)),
                                ("H", (1.9500, 2.5000, -1.1800)), ("H", (0.7300, 2.9800, -1.9400))], cart=True),
+    "hessian_ecp_hi_def2-svp": lambda: gen_hessian_ecp(
+        "hi_def2-svp", "hi", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=False),
+    "hessian_ecp_teh2_def2-svp": lambda: gen_hessian_ecp(
+        "teh2_def2-svp", "teh2", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=True),
+    "hessian_ecp_hi_dimer_def2-svp": lambda: gen_hessian_ecp(
+        "hi_dimer_def2-svp", "hi_dimer", TEST / "basis_sets" / "def2-svp.json", charge=0, spin=0, cart=False),
+    "hessian_ecp_hi_cation_def2-svp": lambda: gen_hessian_ecp(
+        "hi_cation_def2-svp", "hi", TEST / "basis_sets" / "def2-svp.json", charge=1, spin=1, cart=False),
+    "hessian_ecp_hi_def2-tzvp": lambda: gen_hessian_ecp(
+        "hi_def2-tzvp", "hi", ROOT / "basis_sets" / "def2-tzvp.json", charge=0, spin=0, cart=False),
     "hessian_rimp2_water_6-31gs": lambda: gen_hessian_rimp2(
         "water_6-31gs", "6-31gs", "cc-pvdz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                                                   ("H", (-0.4200, -0.6300, -0.4800))],

@@ -65,6 +65,8 @@ module trc_scf_hess
    use trc_decontract, only: trc_decontract_options_t, decon_t
    use trc_df_hess, only: trc_df_hess_t, trc_df_hess_refusal
    use trc_device_memory, only: device_memory_free_bytes
+   use trc_ecp_hess, only: trc_ecp_hess_skeleton, trc_ecp_hess_matrices, trc_ecp_hess_refusal, trc_ecp_hess_bytes
+   use trc_ecp_types, only: trc_ecp_t
    use trc_eri, only: trc_eri_t, trc_fock_options_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
    use trc_scf_context, only: trc_grid_cache_t
@@ -89,6 +91,8 @@ module trc_scf_hess
       !! The SCF's integral threshold.
       type(trc_decontract_options_t) :: decontract
       !! The SCF's split policy for general contractions.
+      type(trc_ecp_t) :: ecp
+      !! The effective core potential in the SCF's core Hamiltonian, if any.
       real(dp) :: conv_residual = 1.0e-5_dp
       !! The CPHF residual norm each perturbation is solved to; the Hessian's error is
       !! quadratic in it (module header).
@@ -173,7 +177,8 @@ module trc_scf_hess
    !! the Hessian's largest d class declares (about 20 kB), before device_memory_free_bytes was asked.
 
    integer, parameter :: STEP_SETUP = 1, STEP_D2_1E = 2, STEP_D2_2E = 3, STEP_FX_1E = 4, STEP_FX_2E = 5, &
-                         STEP_MO = 6, STEP_G = 7, STEP_CPHF = 8, STEP_ASSEMBLE = 9, STEP_D2_XC = 10, STEP_FX_XC = 11
+                         STEP_MO = 6, STEP_G = 7, STEP_CPHF = 8, STEP_ASSEMBLE = 9, STEP_D2_XC = 10, STEP_FX_XC = 11, &
+                         STEP_ECP = 12
 
    type :: column_store_t
       !! What every perturbation leaves on the host, one column each.
@@ -223,6 +228,8 @@ module trc_scf_hess
       type(trc_pairlist_t) :: pl
       integer :: nfock = 1
       !! Columns per Fock pass.
+      integer :: atoms(2) = 0
+      !! The first and last atom of the batch at hand.
       type(trc_hess_options_t) :: opts
       type(trc_hess_result_t) :: res
       type(column_store_t) :: cols
@@ -368,6 +375,7 @@ contains
       type(trc_eri_t) :: eri
       type(timer_type) :: tc
       real(dp), allocatable :: half(:, :), resp(:, :)
+      character(len=:), allocatable :: ecp_refusal
       character(len=8) :: screen
       integer :: ndof, a0, a1, s
 
@@ -393,10 +401,15 @@ contains
          call error%set(ERROR_VALIDATION, "the analytic Hessian: the orbitals do not fit the basis or the electrons")
          return
       end if
+      ecp_refusal = trc_ecp_hess_refusal(b, job%opts%ecp)
+      if (len(ecp_refusal) > 0) then
+         call error%set(ERROR_VALIDATION, "the analytic Hessian: "//ecp_refusal)
+         return
+      end if
       ndof = 3*b%natm
 
       call job%steps%init("hessian", [character(len=20) :: "setup", "1e d2", "2e d2", "1e F^x, S^x", "2e F^x", &
-                                      "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x"])
+                                      "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x", "ecp"])
       if (job%opts%verbose) call global_logger%info("  hessian: analytic "// &
                                                 merge("R", "U", job%nspin == 1)//merge("HF", "KS", func%nk == 0)//", "// &
                                                 to_string(ndof)//" perturbations, "//to_string(b%nao)// &
@@ -456,9 +469,9 @@ contains
          end associate
       end if
 
-      if (.not. error%has_error()) call skeleton(job, b, eri, lp, half)
+      if (.not. error%has_error()) call skeleton(job, b, eri, lp, half, error)
 
-      if (.not. error%has_error()) call choose_batch(job, b%natm, b%nao, error)
+      if (.not. error%has_error()) call choose_batch(job, b, error)
       if (.not. error%has_error()) then
          if (job%opts%verbose) call global_logger%info("  hessian: "//to_string(job%res%atom_batch)//" atoms per batch, "// &
                                                    to_string(job%nfock)//" densities per Fock pass")
@@ -611,13 +624,14 @@ contains
       end do
    end subroutine scf_hess_expand_orbitals
 
-   subroutine skeleton(job, b, eri, lp, half)
+   subroutine skeleton(job, b, eri, lp, half, error)
       !! The second derivatives of the integrals at fixed D and W, half of them, into `half`.
       type(hess_job_t), intent(inout) :: job
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: lp
       real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
+      type(error_t), intent(inout) :: error
       type(timer_type) :: tc
       real(dp), allocatable :: dc(:, :), w(:, :), ce(:, :)
       integer(int64) :: nkept
@@ -649,8 +663,14 @@ contains
          end associate
       end do
       call hess_integrals_one_electron(b, job%pl, w, dc, half)
-      !$acc exit data delete(dc, w, ce)
       call job%steps%step_off(lp, STEP_D2_1E, tc)
+      if (job%opts%ecp%has_ecp) then
+         call job%steps%step_on(lp, STEP_ECP, tc)
+         call trc_ecp_hess_skeleton(b, job%opts%ecp, dc, half, error)
+         call job%steps%step_off(lp, STEP_ECP, tc)
+      end if
+      !$acc exit data delete(dc, w, ce)
+      if (error%has_error()) return
       call job%steps%step_on(lp, STEP_D2_2E, tc)
       if (job%fitted) call job%df%skeleton(b, job%pl, lp, job%cp%fit, half)
       do i = 1, size(job%total)
@@ -664,17 +684,19 @@ contains
       call job%steps%step_off(lp, STEP_D2_2E, tc)
    end subroutine skeleton
 
-   subroutine choose_batch(job, natm, nao, error)
+   subroutine choose_batch(job, b, error)
       !! Atoms per batch and densities per Fock pass, from the free device memory. The two
       !! phases of a batch do not overlap: F^x (3 nw^2 an atom) is released before the CPHF
       !! solve allocates its Fock scratch (about 4.5 nw^2 a column, 6.5 with two spins).
       type(hess_job_t), intent(inout) :: job
-      integer, intent(in) :: natm, nao
+      type(trc_basis_t), intent(in) :: b
       type(error_t), intent(inout) :: error
       real(dp) :: free, sq, mo, fixed, fock, taken
       !! `taken`: what the batches may not have.
       character(len=16) :: value
-      integer :: stat, len_value, asked, na, nfock
+      integer :: stat, len_value, asked, na, nfock, natm, nao
+      natm = b%natm
+      nao = b%nao
       nfock = min(CPHF_BATCH_MAX, 3*natm)
       if (job%opts%cphf_batch > 0) nfock = min(job%opts%cphf_batch, 3*natm)
       asked = job%opts%atom_batch
@@ -691,7 +713,7 @@ contains
       na = natm
       free = real(device_memory_free_bytes(), dp)
       if (free >= 0.0_dp) then
-         taken = SCF_HESS_MEMORY_RESERVE
+         taken = SCF_HESS_MEMORY_RESERVE + real(trc_ecp_hess_bytes(b, job%opts%ecp, 1), dp)
          if (job%kohn_sham) then
             select type (xc => job%cp%kernel)
             type is (trc_xc_hess_t)
@@ -752,7 +774,12 @@ contains
       w%ncol = ncol
       allocate (w%fmo(job%nmo, job%nocc, ncol), smo(job%nmo, job%nocc, ncol), source=0.0_dp)
       !$acc enter data copyin(w%fmo, smo)
-      call derivative_matrices(job, b, eri, lp, [a0, a1], half, w%fmo, smo)
+      job%atoms = [a0, a1]
+      call derivative_matrices(job, b, eri, lp, half, w%fmo, smo, error)
+      if (error%has_error()) then
+         !$acc exit data delete(w%fmo, smo)
+         return
+      end if
 
       call job%steps%step_on(lp, STEP_G, tc)
       allocate (w%s_oo(job%noo, ncol), w%q(job%noo, ncol))
@@ -918,18 +945,18 @@ contains
       call error%set(ERROR_GENERIC, "the analytic Hessian: "//trim(cres%message)//hint)
    end subroutine response_error
 
-   subroutine derivative_matrices(job, b, eri, lp, atoms, half, fmo, smo)
-      !! F^x and S^x at fixed density of the atoms atoms(1)..atoms(2), all orbitals by
+   subroutine derivative_matrices(job, b, eri, lp, half, fmo, smo, error)
+      !! F^x and S^x at fixed density of the batch's atoms, all orbitals by
       !! occupied, zero on entry; and the functional's term of the Hessian that shares its work,
       !! into `half`.
       type(hess_job_t), intent(inout) :: job
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: lp
-      integer, intent(in) :: atoms(2)
       real(dp), intent(inout) :: half(3*b%natm, 3*b%natm)
-      real(dp), intent(inout) :: fmo(job%nmo, job%nocc, 3*(atoms(2) - atoms(1) + 1))
-      real(dp), intent(inout) :: smo(job%nmo, job%nocc, 3*(atoms(2) - atoms(1) + 1))
+      real(dp), intent(inout) :: fmo(job%nmo, job%nocc, 3*(job%atoms(2) - job%atoms(1) + 1))
+      real(dp), intent(inout) :: smo(job%nmo, job%nocc, 3*(job%atoms(2) - job%atoms(1) + 1))
+      type(error_t), intent(inout) :: error
       type(timer_type) :: tc
       real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :)
       integer :: slot(b%natm)
@@ -937,15 +964,15 @@ contains
       integer(int64) :: nkept
       logical :: split
 
-      ns = atoms(2) - atoms(1) + 1
+      ns = job%atoms(2) - job%atoms(1) + 1
       nw = job%nw
       ! The one-electron matrices are over b's functions, the two-electron ones over the
       ! engine's. The same functions unless the engine split a contraction; then one buffer
       ! and one transformation serve both.
       split = eri%dec%active
       slot = 0
-      do a = atoms(1), atoms(2)
-         slot(a) = a - atoms(1) + 1
+      do a = job%atoms(1), job%atoms(2)
+         slot(a) = a - job%atoms(1) + 1
       end do
 
       call job%steps%step_on(lp, STEP_FX_1E, tc)
@@ -955,9 +982,18 @@ contains
       call clear(size(ds, kind=int64), ds)
       call hess_integrals_core_matrices(b, job%pl, slot, ns, fx, ds)
       call job%steps%step_off(lp, STEP_FX_1E, tc)
+      if (job%opts%ecp%has_ecp) then
+         call job%steps%step_on(lp, STEP_ECP, tc)
+         call trc_ecp_hess_matrices(b, job%opts%ecp, slot, ns, fx, error)
+         call job%steps%step_off(lp, STEP_ECP, tc)
+         if (error%has_error()) then
+            !$acc exit data delete(fx, ds)
+            return
+         end if
+      end if
       call job%steps%step_on(lp, STEP_MO, tc)
       do s = 1, job%nspin
-         call overlap_to_mo(job%cp%orb(s), job%ch(s)%o0, b, lp, ds, atoms(1), smo)
+         call overlap_to_mo(job%cp%orb(s), job%ch(s)%o0, b, lp, ds, job%atoms(1), smo)
       end do
       !$acc exit data delete(ds)
       deallocate (ds)
