@@ -1,10 +1,11 @@
 program bench_efp
-   !! Wall time of the EFP2 interaction energy (trc_efp_energy_compute) of a cube of fragments, stage by stage.
+   !! Wall time of the EFP2 interaction energy (trc_efp_energy_compute) of a cube of fragments and of its gradient
+   !! (trc_efp_gradient_compute), stage by stage.
    !!
    !! Usage: bench_efp repeats n spacing potential.efp [potential.efp ...]
    !!
    !! n**3 fragments sit on a cubic lattice, `spacing` Angstrom apart, each turned differently but the same in every run;
-   !! the potentials take turns. The energy is computed `repeats` times after one round that is not counted, and the best
+   !! the potentials take turns. Each is computed `repeats` times after one round that is not counted, and the best
    !! and mean time are printed. The step table of every round comes from the library. The terms of the last round are
    !! numbers to compare between builds. Water at 3.1 Angstrom has the density of the liquid.
    use pic_types, only: dp
@@ -12,6 +13,7 @@ program bench_efp
    use pic_timer, only: timer_type
    use trc_api, only: trc_bind_device
    use trc_efp_energy, only: trc_efp_energy_t, trc_efp_energy_compute
+   use trc_efp_gradient, only: trc_efp_gradient_t, trc_efp_gradient_compute, N_EFP_GRAD
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_error, only: error_t
@@ -21,6 +23,7 @@ program bench_efp
    integer, parameter :: FIRST_FILE = 4
    type(trc_efp_potential_t), allocatable :: potentials(:)
    type(trc_efp_energy_t) :: energy
+   type(trc_efp_gradient_t) :: gradient
    type(error_t) :: error
    type(timer_type) :: clock
    character(len=1024) :: arg
@@ -75,6 +78,28 @@ program bench_efp
    call global_logger%info(trim(line))
    write (line, "(a,5f20.12)") "bench_efp: terms ", energy%electrostatics, energy%polarization, energy%exchange_repulsion, &
       energy%dispersion, energy%charge_transfer
+   call global_logger%info(trim(line))
+
+   best = huge(1.0_dp)
+   total = 0.0_dp
+   do k = 0, repeats
+      call clock%start()
+      call trc_efp_gradient_compute(potentials, type_of, r, gradient, error)
+      call clock%stop()
+      if (error%has_error()) call stop_with(error%get_message())
+      wall = clock%get_elapsed_time()
+      if (k == 0) cycle
+      best = min(best, wall)
+      total = total + wall
+   end do
+   write (line, "(a,i0,a,f10.4,a,f10.4,a)") "bench_efp: ", n**3, " fragments, gradient best ", best, " s, mean ", &
+      total/repeats, " s"
+   call global_logger%info(trim(line))
+   write (line, "(a,5f20.12)") "bench_efp: rms shift ", [(norm2(gradient%shift(:, k, :))/sqrt(real(3*n**3, dp)), &
+                                                          k=1, N_EFP_GRAD)]
+   call global_logger%info(trim(line))
+   write (line, "(a,5f20.12)") "bench_efp: rms turn  ", [(norm2(gradient%turn(:, k, :))/sqrt(real(3*n**3, dp)), &
+                                                          k=1, N_EFP_GRAD)]
    call global_logger%info(trim(line))
 
 contains

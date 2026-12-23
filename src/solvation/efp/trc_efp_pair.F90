@@ -32,6 +32,7 @@ module trc_efp_pair
    public :: efp_pair_overlap_terms
    public :: efp_pair_transfer
    public :: E_REPULSION, E_DISP6, E_DISP7, E_DISP8, N_TERM
+   public :: LOG_MIN_OVERLAP, DAMPING_MIN_OVERLAP
 
    ! What `efp_pair_overlap_terms` adds up
    integer, parameter :: E_REPULSION = 1, E_DISP6 = 2, E_DISP7 = 3, E_DISP8 = 4, N_TERM = 4
