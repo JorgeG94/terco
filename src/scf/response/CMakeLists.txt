@@ -1,7 +1,9 @@
 target_sources(
   ${main_lib}
   PRIVATE
+          trc_cphf_fit.F90            # the fitted (--df) response potential of several densities at once
           trc_cphf.F90                # coupled-perturbed HF: the orbital-response solve and the static polarizability
+          trc_cphf_shared.F90         # the coupled-perturbed equations of many right-hand sides in one space of trial vectors
           trc_cpks.F90                # coupled-perturbed KS: trc_cphf plus the XC kernel response, RKS LDA/GGA
           trc_tddft_df.F90            # the fitted (--df) products J, (ij|ab), (ib|ja) of the TDA/RPA matvec: MO blocks over the auxiliary index, batched GEMMs, rebuilt when they do not fit
           trc_tddft.F90               # TDA/CIS (fock_split_many) and full-RPA (fock_nosym_many) singlet and triplet excitation energies, block Davidson over folded Fock builds + fxc_apply_many

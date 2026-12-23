@@ -32,8 +32,9 @@ module trc_xc
    use trc_basis_types, only: trc_basis_t
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_xc_functional, only: trc_xc_functional_t, xc_eval_point, xc_eval_point_polar, &
-      xc_eval_point_fxc, xc_eval_point_fxc_polar, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, &
+      xc_eval_point_fxc, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, &
       XC_FAMILY_MGGA
+   use trc_xc_functional_fxc, only: xc_eval_point_fxc_polar, XC_NX, XC_NF
    use trc_collocation, only: collocation_shell, NCART_MAX
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use pic_timer, only: timer_type
@@ -1851,7 +1852,6 @@ contains
       !!     vsigma     -> (f_aa - f_ab/2)/2   (first derivatives in sigma)
       !! and `coefp` takes those in the singlet's columns.
       !$acc routine seq
-      integer, parameter :: NPACK = 6
       integer, intent(in) :: gg, npts, nbatch, nk
       integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
       integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
@@ -1862,7 +1862,7 @@ contains
 
       integer :: ib, nloc, ld, off, u, i
       real(dp) :: x, sigma, rho
-      real(dp) :: vs(3), frr(3), frs(NPACK), fss(NPACK)
+      real(dp) :: xs(XC_NX), v(XC_NX), f(XC_NF)
       real(dp) :: grho(3)
 
       ib = batch_of(gg)
@@ -1880,15 +1880,18 @@ contains
          grho(3) = grho(3) + 2.0_dp*x*gchi(i, 3)
       end do
       sigma = grho(1)**2 + grho(2)**2 + grho(3)**2
-      call xc_eval_point_fxc_polar(nk, kid, coef, 0.5_dp*rho, 0.5_dp*rho, 0.25_dp*sigma, 0.25_dp*sigma, 0.25_dp*sigma, &
-                                   vs, frr, frs, fss)
+      ! x = (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b); meta-GGAs are refused before this.
+      xs(1:2) = 0.5_dp*rho
+      xs(3:5) = 0.25_dp*sigma
+      xs(6:7) = 0.0_dp
+      call xc_eval_point_fxc_polar(nk, kid, coef, xs, v, f)
       coefp(gg, 1) = grho(1)
       coefp(gg, 2) = grho(2)
       coefp(gg, 3) = grho(3)
-      coefp(gg, 4) = 0.5_dp*vs(1) - 0.25_dp*vs(2)
-      coefp(gg, 5) = 0.5_dp*(frr(1) - frr(2))
-      coefp(gg, 6) = 0.25_dp*(frs(1) - frs(3))
-      coefp(gg, XC_FXC_NCOEF) = 0.125_dp*(fss(1) - fss(3))
+      coefp(gg, 4) = 0.5_dp*v(3) - 0.25_dp*v(4)
+      coefp(gg, 5) = 0.5_dp*(f(1) - f(2))
+      coefp(gg, 6) = 0.25_dp*(f(4) - f(6))
+      coefp(gg, XC_FXC_NCOEF) = 0.125_dp*(f(14) - f(16))
    end subroutine xc_fxc_setup_point_body_triplet
 
    subroutine xc_fxc_setup_points_triplet(np, p0, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &

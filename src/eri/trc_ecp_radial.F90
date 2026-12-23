@@ -18,7 +18,7 @@ module trc_ecp_radial
    use pic_types, only: dp
    use trc_ecp_quadrature, only: ECP_NRS, ECP_EXPCUTOFF, ECP_CUTOFF, ECP_LMAX, &
                                  ECP_LEVEL0, ECP_LEVEL_MAX, ecp_quadrature_sph_ine
-   use trc_ecp_angular, only: ECP_ORB_LMAX, ECP_BRA_LMAX, ecp_cache_3dfac, CART_POW_Y, CART_POW_Z
+   use trc_ecp_angular, only: ECP_ORB_LMAX, ECP_BRA2_LMAX, ecp_cache_3dfac, CART_POW_Y, CART_POW_Z
    implicit none
    private
 
@@ -85,7 +85,7 @@ contains
 
       integer :: lilc1, ip, i, j, flat_index
       real(dp) :: ka, ar2, t1, r2, rr
-      real(dp) :: bess(0:ECP_BRA_LMAX + ECP_LMAX)
+      real(dp) :: bess(0:ECP_BRA2_LMAX + ECP_LMAX)
 
       lilc1 = li + lc + 1
       facs(0:nrs*lilc1 - 1) = 0.0_dp
@@ -109,13 +109,13 @@ contains
 
    pure subroutine ecp_radial_type1_static_facs(facs, li, ri)
       !! Centre-shift factors for the type-1 term, one block per Cartesian
-      !! component of a shell of angular momentum `li` (<= ECP_BRA_LMAX).
+      !! component of a shell of angular momentum `li` (<= ECP_BRA2_LMAX).
       !$acc routine seq
       integer, intent(in) :: li
       real(dp), intent(in) :: ri(3)
       real(dp), intent(out) :: facs(0:((li + 1)*(li + 2)/2)*(li + 1)**3 - 1)
 
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       integer :: d1, d2, d3, mi, i, j, k, px, py, pz, ox, oy, oz
 
       d1 = li + 1
@@ -158,7 +158,7 @@ contains
 
       integer :: lmax1, lab, i, n, lvl, level, nrs0, start, step, nrs
       real(dp) :: kaij, fac, temporary, rn, wtscale, rur0, rpow_n
-      real(dp) :: bess(0:ECP_BRA_LMAX + ECP_ORB_LMAX)
+      real(dp) :: bess(0:ECP_BRA2_LMAX + ECP_ORB_LMAX)
 
       lmax1 = lmax + 1
       kaij = k/(2.0_dp*aij)

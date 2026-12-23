@@ -35,13 +35,15 @@ typedef void* trc_handle_t;
 #define TRC_GUESS_SAP 5
 #define TRC_GUESS_PROJECTED 6
 #define TRC_GUESS_MINAO 7
+#define TRC_HESSIAN_FD 0
+#define TRC_HESSIAN_ANALYTIC 1
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 44
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -880,6 +882,35 @@ int trc_set_hessian_step(trc_handle_t handle, double step);
 int trc_hessian_step(trc_handle_t handle, double* step);
 
 /**
+ * How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+ * differences of the analytic gradient, for everything that has one; or
+ * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
+ * functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+ * four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+ * exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+ * Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+ * functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+ * Hessian.
+ */
+int trc_set_hessian_method(trc_handle_t handle, int method);
+
+/**
+ * The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+ */
+int trc_hessian_method(trc_handle_t handle, int* method);
+
+/**
+ * The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+ * TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
+ * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+ * for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
+ * integration grid is held fixed, as in most programs: the frequencies differ from the
+ * finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+ * that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+ * from its own density: that replaces the energy, orbitals and density and drops the stored
+ * gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+ * The rest of this comment is about the default, TRC_HESSIAN_FD.
+ *
  * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
  * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
  *
@@ -936,7 +967,7 @@ int trc_polarizability(trc_handle_t handle, double* alpha);
  * TRC_OK, or TRC_ERR_UNSUPPORTED with the message the run would give -- an unrestricted reference, --df, a
  * continuum solvent, an effective core potential, a meta-GGA, range-separated, VV10 or double-hybrid
  * functional, more than one rank, an RI-MP2 or RI-CCSD result held. TRC_ERR_STATE before the molecule and
- * the basis. (ABI 1.42.)
+ * the basis. (ABI 1.44.)
  */
 int trc_check_spin_coupling(trc_handle_t handle);
 
@@ -950,7 +981,7 @@ int trc_check_spin_coupling(trc_handle_t handle);
  * TRC_ERR_STATE with no converged SCF; TRC_ERR_UNSUPPORTED for the trc_check_spin_coupling list, a
  * non-aufbau reference, functions dropped by canonical orthogonalisation, or non-lenient symmetry;
  * TRC_ERR_NOCONV if a response fails, which for a triplet-unstable reference (common for Hartree-Fock) the
- * message says. (ABI 1.42.)
+ * message says. (ABI 1.44.)
  */
 int trc_run_spin_coupling(trc_handle_t handle);
 
@@ -958,14 +989,14 @@ int trc_run_spin_coupling(trc_handle_t handle);
  * The couplings trc_run_spin_coupling computed, each natm*natm, symmetric with a zero diagonal, in terco's
  * atom order: `j_hz` J in hertz between the isotopes trc_spin_coupling_isotopes names (zero for an element
  * without one), `k_reduced` the reduced coupling in 10^19 T^2/J, which belongs to no isotope.
- * TRC_ERR_STATE without a result. (ABI 1.42.)
+ * TRC_ERR_STATE without a result. (ABI 1.44.)
  */
 int trc_spin_coupling_matrices(trc_handle_t handle, double* j_hz, double* k_reduced);
 
 /**
  * The isotope trc_run_spin_coupling assumed for each atom (natm entries each): its mass number and its
  * nuclear g factor, both 0 for a ghost or an element beyond Cl, whose couplings exist in reduced form only.
- * TRC_ERR_STATE without a result. (ABI 1.42.)
+ * TRC_ERR_STATE without a result. (ABI 1.44.)
  */
 int trc_spin_coupling_isotopes(trc_handle_t handle, int* mass, double* g_factor);
 
@@ -976,7 +1007,7 @@ int trc_spin_coupling_isotopes(trc_handle_t handle, int* mass, double* g_factor)
  * `singlet` is 1 for singlets, 0 for triplets and 2 for both manifolds
  * (`nroots` of each, merged by energy: 2 nroots roots, whose spins
  * trc_tddft_spins gives), and any other non-zero value means 1; there is
- * no gradient unless it is 1 (0 and 2 since ABI 1.42). `target_root` is the root, 1-based and at most
+ * no gradient unless it is 1 (0 and 2 since ABI 1.44). `target_root` is the root, 1-based and at most
  * `nroots`, whose gradient trc_run_gradient returns and whose total
  * energy trc_tddft_energy reports; `grid_response` (non-zero, the
  * default of a context that never calls this) differentiates the
@@ -1088,7 +1119,7 @@ int trc_tddft_energies(trc_handle_t handle, int n, double* omega, double* oscill
  * The spin multiplicity of each root of the last trc_run_tddft, in the order of trc_tddft_energies: 1 for
  * a singlet, 3 for a triplet (one entry per triplet, not per component). `spin` holds trc_tddft_nroots
  * values; `n` is the number the caller's array holds, and fewer is TRC_ERR_BADARG (nothing is
- * written). (ABI 1.42.)
+ * written). (ABI 1.44.)
  */
 int trc_tddft_spins(trc_handle_t handle, int n, int* spin);
 

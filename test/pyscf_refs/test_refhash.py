@@ -92,7 +92,25 @@ class RestaleTests(unittest.TestCase):
                           "tddft_triplet_formaldehyde_sph_hf", "tddft_triplet_formaldehyde_sph_b3lyp",
                           "spin_coupling_water_cart_hf", "spin_coupling_water_cart_svwn",
                           "spin_coupling_water_cart_pbe", "spin_coupling_formaldehyde_sph_hf",
-                          "spin_coupling_formaldehyde_sph_b3lyp"})
+                          "spin_coupling_formaldehyde_sph_b3lyp",
+                          "hessian_rhf_water_6-31gs", "hessian_rhf_water_cc-pvdz",
+                          "hessian_rhf_water_cc-pvtz", "hessian_rhf_water2_6-31gs",
+                          "hessian_rimp2_water_6-31gs", "hessian_rimp2_water_cc-pvdz",
+                          "hessian_rimp2_water_cc-pvtz",
+                          "hessian_uhf_water_cation_6-31gs", "hessian_uhf_water_cation_cc-pvtz",
+                          "hessian_uhf_water_triplet_cc-pvdz", "hessian_uhf_h2_cation_cc-pvdz",
+                          "hessian_dh_b2plyp_6-31gs", "hessian_dh_mpw2plyp_cc-pvdz",
+                          "hessian_dh_pbe_6-31gs",
+                          "hessian_dft_water_svwn", "hessian_dft_water_pbe", "hessian_dft_water_b3lyp",
+                          "hessian_dft_water_r2scan", "hessian_dft_water_m062x", "hessian_dft_water_wb97x-v",
+                          "hessian_dft_water_wb97m-v", "hessian_dft_cation_svwn", "hessian_dft_cation_tpss",
+                          "hessian_dft_cation_wb97x", "hessian_dft_triplet_pbe", "hessian_dft_h2p_tpss",
+                          "hessian_dft_h3_wb97x-v", "hessian_dft_cation_m062x",
+                          "hessian_df_6-31gs_hf", "hessian_df_cc-pvdz_hf", "hessian_df_6-31gs_pbe",
+                          "hessian_df_cc-pvdz_pbe", "hessian_df_cc-pvdz_b3lyp", "hessian_df_6-31gs_r2scan",
+                          "hessian_df_cc-pvdz_m062x",
+                          "hessian_ecp_hi_def2-svp", "hessian_ecp_teh2_def2-svp", "hessian_ecp_hi_dimer_def2-svp",
+                          "hessian_ecp_hi_cation_def2-svp", "hessian_ecp_hi_def2-tzvp"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',

@@ -5,7 +5,7 @@
 # The CMake build generates the Rys kernels (energy and gradient, one module
 # per class, plus a pair-table module per class and width the gradient run
 # writes beside its own file, and the dispatchers) and the MD J/K engine's kernels
-# (scripts/gen_md_j.py, gen_md_j_grad.py, gen_md_k.py) into the build tree at configure time.
+# (scripts/gen_md_j.py, gen_md_j_grad.py, gen_md_k.py) and the analytic Hessian's (scripts/gen_hess.py) into the build tree at configure time.
 # fpm cannot run a generator, so this script does the same generation into
 # src/generated/fpm/, which fpm then compiles along with everything else
 # under src/. Run it once before `fpm build`, and again after changing
@@ -86,6 +86,10 @@ echo "fpm_generate: MD J/K kernels"
 "${py}" scripts/gen_md_j.py --lmax ${lmax} -o "${stage}" > /dev/null
 "${py}" scripts/gen_md_j_grad.py --lmax ${lmax} -o "${stage}" > /dev/null
 "${py}" scripts/gen_md_k.py --lmax ${lmax} --classes= -o "${stage}" > /dev/null
+
+echo "fpm_generate: analytic Hessian kernels"
+"${py}" scripts/gen_hess.py --lmax ${lmax} -o "${stage}" > /dev/null
+"${py}" scripts/gen_df_hess.py --lmax ${lmax} --lmax-aux 4 -o "${stage}" > /dev/null
 
 # Swap in only once everything generated, so a failure never leaves a
 # half-written set behind for fpm to pick up.
