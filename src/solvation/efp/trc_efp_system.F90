@@ -347,6 +347,7 @@ contains
          !! See `efp_system_superpose`; false by default
       real(dp) :: misfit, best_misfit
       real(dp) :: rotation(3, 3), shift(3)
+      integer, allocatable :: found(:)
       integer :: at, t, n, best, best_n, n_fragments
       logical :: fit
 
@@ -380,7 +381,9 @@ contains
          type_of(n_fragments) = best
          at = at + best_n
       end do
-      type_of = type_of(:n_fragments)
+      ! Through a second array: nvfortran 26.9 gets some forms of `a = a(section)` wrong.
+      found = type_of(:n_fragments)
+      call move_alloc(found, type_of)
    end subroutine efp_system_assign
 
    subroutine check_input(potentials, type_of, coordinates, error)
