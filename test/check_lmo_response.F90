@@ -72,16 +72,18 @@ contains
 
    subroutine collect_lmo_response(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
-      testsuite = [ &
-                  new_unittest("orbitals and cores add up to the molecule", test_sums), &
-                  new_unittest("orthonormal orbitals, centroids, Fock matrix", test_orbitals), &
-                  new_unittest("host route, batches and memory limit", test_routes), &
-                  new_unittest("refusals and the sweep limit", test_refusals) &
-                  ]
-      if (trim(ref_arg) == "symmetric") return
-      testsuite = [testsuite, new_unittest("molecule turned and moved", test_turned)]
-      if (trim(ref_arg) == "none") return
-      testsuite = [testsuite, new_unittest("vs metalquicha's potential", test_anchor)]
+      integer :: n
+      n = 6
+      if (trim(ref_arg) == "none") n = 5
+      if (trim(ref_arg) == "symmetric") n = 4
+      ! One by one: nvfortran 26.9 crashes on `testsuite = [testsuite, new_unittest(...)]`.
+      allocate (testsuite(n))
+      testsuite(1) = new_unittest("orbitals and cores add up to the molecule", test_sums)
+      testsuite(2) = new_unittest("orthonormal orbitals, centroids, Fock matrix", test_orbitals)
+      testsuite(3) = new_unittest("host route, batches and memory limit", test_routes)
+      testsuite(4) = new_unittest("refusals and the sweep limit", test_refusals)
+      if (n >= 5) testsuite(5) = new_unittest("molecule turned and moved", test_turned)
+      if (n >= 6) testsuite(6) = new_unittest("vs metalquicha's potential", test_anchor)
    end subroutine collect_lmo_response
 
    function lmo_response_setup() result(skip)
