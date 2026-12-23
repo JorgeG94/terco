@@ -14,6 +14,7 @@ module check_capi_hessian_rhf_suite
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_force_cartesian, &
                                trc_set_method, trc_set_convergence, trc_run_scf, trc_run_hessian, &
                                trc_hessian, trc_set_hessian_method, trc_hessian_method, trc_set_df, trc_set_jkfit_json, &
+                               trc_set_aux_json, trc_run_rimp2, &
                                trc_set_nlc_grid, trc_save_scf, trc_load_scf, &
                                TRC_OK, TRC_ERR_BADARG, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_HESSIAN_FD, &
                                TRC_HESSIAN_ANALYTIC
@@ -185,7 +186,7 @@ contains
       integer(c_int) :: rc
       real(dp) :: href(9, 9)
       integer :: k
-      character(len=15), parameter :: WHAT(2) = [character(len=15) :: "a double hybrid", "--df"]
+      character(len=15), parameter :: WHAT(2) = [character(len=15) :: "a double hybrid", "RI-MP2 on --df"]
       do k = 1, size(WHAT)
          call setup(h, trim(merge("b2plyp", "      ", k == 1)), href, rc)
          if (rc == TRC_OK) rc = trc_set_hessian_method(h, 7_c_int)
@@ -195,9 +196,11 @@ contains
             if (k == 2) then
                rc = trc_set_jkfit_json(h, "basis_sets/def2-universal-jkfit.json"//c_null_char)
                if (rc == TRC_OK) rc = trc_set_df(h, 1_c_int)
+               if (rc == TRC_OK) rc = trc_set_aux_json(h, "basis_sets/def2-svp-rifit.json"//c_null_char)
             end if
             if (rc == TRC_OK) rc = trc_run_scf(h)
-            call check(error, rc == TRC_OK, trim(WHAT(k))//": the SCF")
+            if (rc == TRC_OK .and. k == 2) rc = trc_run_rimp2(h)
+            call check(error, rc == TRC_OK, trim(WHAT(k))//": the energy")
          end if
          if (.not. allocated(error)) then
             rc = trc_run_hessian(h)

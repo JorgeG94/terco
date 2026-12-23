@@ -886,7 +886,8 @@ int trc_hessian_step(trc_handle_t handle, double* step);
  * differences of the analytic gradient, for everything that has one; or
  * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
  * functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
- * restricted Hartree-Fock reference, with four-centre integrals on one rank. Invalidates the last Hessian.
+ * restricted Hartree-Fock reference with four-centre integrals. trc_set_df is covered for
+ * Hartree-Fock and Kohn-Sham. One rank. Invalidates the last Hessian.
  */
 int trc_set_hessian_method(trc_handle_t handle, int method);
 

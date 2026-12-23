@@ -1,6 +1,7 @@
 module trc_df_hess_integrals
    !!
-   !! The integral launches of the analytic RI-MP2 Hessian over the generated kernels
+   !! The integral launches of the fitted terms of an analytic Hessian, density-fitted J and K
+   !! (trc_df_hess) or RI-MP2 (trc_rimp2_hess), over the generated kernels
    !! (scripts/gen_df_hess.py). For (mu nu|P) and for (P|Q), two jobs each:
    !!
    !!   the first derivatives as a tensor (df_hess_integrals_3c_first, _2c_first), and

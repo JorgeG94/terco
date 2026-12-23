@@ -7819,6 +7819,69 @@ def gen_hessian_dft(case):
     dump.unlink()
 
 
+def gen_hessian_df(case):
+    """check_hessian_df.F90: pyscf's analytic density-fitted RHF or RKS Hessian
+    (Cartesian in def2-svp-rifit with the 6-31G* cases, whose metric stays
+    above pyscf's linear-dependence cut, else spherical in
+    def2-universal-jkfit; the auxiliary basis' response complete, which is
+    pyscf's default) in terco's
+    atom and x, y, z order; a functional on terco's own grid at fixed points
+    and weights, which `check_hessian_df probe CASE` dumps. CASE is
+    BASIS_FUNCTIONAL."""
+    basis, functional = case.split("_", 1)
+    cart = basis == "6-31gs"
+    run_bin("check_hessian_df", ["probe", case])
+    dump = TEST / f"hessian_df_probe_{case}.bin"
+    r = BinReader(dump)
+    coords = r.f8(9).reshape(3, 3, order='F').T
+    npts = r.i8()
+    if npts:
+        points = np.ascontiguousarray(r.f8(3 * npts).reshape(3, npts, order='F').T)
+        weights = r.f8(npts)
+    e_t = r.f8(1)[0]
+    h_t = r.f8(81).reshape(9, 9)
+    r.close()
+    basfile = TEST / "basis_sets" / f"{basis}.json"
+    auxfile = TEST / "basis_sets" / ("def2-svp-rifit.json" if cart else "def2-universal-jkfit.json")
+    elements = {'O': 8, 'H': 1}
+    mol = gto.M(atom=list(zip("OHH", map(tuple, coords))), basis=bse_json_basis(basfile, elements), unit='Bohr',
+                cart=cart, verbose=0)
+    auxbasis = bse_json_basis(auxfile, elements)
+
+    def make_mf():
+        if functional == "hf":
+            return scf.RHF(mol).density_fit(auxbasis=auxbasis)
+        mf = dft.RKS(mol)
+        mf.xc = {'pbe': 'PBE', 'b3lyp': 'HYB_GGA_XC_B3LYP', 'r2scan': 'R2SCAN', 'm062x': 'M062X'}[functional]
+        mf.small_rho_cutoff = 0
+        mf.grids.coords = points
+        mf.grids.weights = weights
+        mf.grids.non0tab = None
+        return mf.density_fit(auxbasis=auxbasis)
+    # The first tolerance DIIS's last step ends below, as gen_hessian_dft.
+    for tol in (2.0e-10, 3.0e-10, 5.0e-10, 1.0e-9):
+        try:
+            mf, gnorm = converge_tight(make_mf, None, f"hessian_df {case}", conv_tol=1.0e-13, conv_tol_grad=tol)
+            break
+        except ConvergenceError as err:
+            refused = err
+    else:
+        raise refused
+    hobj = mf.Hessian()
+    assert hobj.auxbasis_response == 2
+    mf.conv_tol_cpscf = 1.0e-9
+    hess = hobj.kernel().transpose(0, 2, 1, 3).reshape(9, 9)
+    w = RefWriter(f"hessian_df_{case}.ref")
+    w.header("hessian_df " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_df.F90"])
+    w.comment(f"{npts} grid points, GRAD_NORM {gnorm:.3e}, asymmetry {abs(hess - hess.T).max():.1e}")
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("HESS", 0.5 * (hess + hess.T))
+    w.write()
+    print(f"  hessian_df {case}: E(terco) - E(pyscf) {e_t - mf.e_tot:.2e}, H {abs(h_t - 0.5 * (hess + hess.T)).max():.2e}, "
+          f"asymmetry {abs(hess - hess.T).max():.1e}")
+    dump.unlink()
+
+
 def gen_vib_thermo(case, atoms_ang, mass_z, sigma, mult=1, temperature=298.15, pressure=101325.0):
     """RHF/STO-3G: pyscf's own analytic Hessian, harmonic_analysis (with
     exclude_trans/exclude_rot, imaginary_freq=False so an unstable mode
@@ -9420,6 +9483,13 @@ CASES = {
     "hessian_dft_cation_wb97x": lambda: gen_hessian_dft("cation_wb97x"),
     "hessian_dft_h3_wb97x-v": lambda: gen_hessian_dft("h3_wb97x-v"),
     "hessian_dft_h2p_tpss": lambda: gen_hessian_dft("h2p_tpss"),
+    "hessian_df_6-31gs_hf": lambda: gen_hessian_df("6-31gs_hf"),
+    "hessian_df_cc-pvdz_hf": lambda: gen_hessian_df("cc-pvdz_hf"),
+    "hessian_df_6-31gs_pbe": lambda: gen_hessian_df("6-31gs_pbe"),
+    "hessian_df_cc-pvdz_pbe": lambda: gen_hessian_df("cc-pvdz_pbe"),
+    "hessian_df_cc-pvdz_b3lyp": lambda: gen_hessian_df("cc-pvdz_b3lyp"),
+    "hessian_df_6-31gs_r2scan": lambda: gen_hessian_df("6-31gs_r2scan"),
+    "hessian_df_cc-pvdz_m062x": lambda: gen_hessian_df("cc-pvdz_m062x"),
     "hessian_uhf_water_cation_6-31gs": lambda: gen_hessian_uhf(
         "water_cation_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                    ("H", (-0.4200, -0.6300, -0.4800))], charge=1, spin=1, cart=True),

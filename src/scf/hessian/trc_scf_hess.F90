@@ -1,8 +1,9 @@
 module trc_scf_hess
    !!
    !! The analytic nuclear Hessian of a converged Hartree-Fock or Kohn-Sham energy, restricted
-   !! closed-shell or unrestricted, with exact four-centre integrals. Pople, Krishnan, Schlegel and Binkley, Int. J. Quantum Chem.
-   !! Symp. 13, 225 (1979); the working equations below are for real orbitals.
+   !! closed-shell or unrestricted, with exact four-centre integrals or, for a closed shell, with density-fitted ones.
+   !! Pople, Krishnan, Schlegel and Binkley, Int. J. Quantum Chem. Symp. 13, 225 (1979); the working equations below are for
+   !! real orbitals.
    !!
    !! With W the energy-weighted density, F^x the Fock matrix's derivative at fixed density,
    !! and G[X] = J[X] - K[X]/2:
@@ -35,6 +36,9 @@ module trc_scf_hess
    !! over erf(omega r12)/r12, and the functional adds its second derivatives to the skeleton, to
    !! F^x and to G[D^x] (trc_xc_hess).
    !!
+   !! Density-fitted: the two-electron skeleton and F^x come from trc_df_hess, G[X] from trc_cphf_fit. The
+   !! rest is the same.
+   !!
    !! Work and memory. The perturbations are taken in batches of atoms. A batch holds its
    !! F^x (3 matrices per atom) on the device, transforms them, solves the CPHF equations for
    !! its columns and leaves U, B - r, S_oo and Q on the host: 2 nvirt nocc + 2 nocc^2 doubles
@@ -46,9 +50,11 @@ module trc_scf_hess
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
+   use trc_cphf_fit, only: trc_cphf_fit_t
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_cphf_solve_channels, &
                        trc_cphf_orbitals_t, trc_cphf_problem_t
    use trc_decontract, only: trc_decontract_options_t, decon_t
+   use trc_df_hess, only: trc_df_hess_t, trc_df_hess_refusal
    use trc_device_memory, only: device_memory_free_bytes
    use trc_eri, only: trc_eri_t, trc_fock_options_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
@@ -57,14 +63,15 @@ module trc_scf_hess
                                  hess_integrals_core_matrices, hess_integrals_fock_matrices, TRC_HESS_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_sph, only: sph_mo_to_cart
+   use trc_scf_df, only: df_jk_t
    use trc_step_table, only: step_table_t
    use trc_xc_functional, only: trc_xc_functional_t, xc_is_double_hybrid
    use trc_xc_hess, only: trc_xc_hess_t
    implicit none
    private
    public :: SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
-   public :: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, scf_hess_nuclear_repulsion
-   public :: trc_scf_hessian_rhf, trc_scf_hessian_uhf, trc_scf_hessian_ks
+   public :: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_fitted_t, trc_hess_result_t, scf_hess_nuclear_repulsion
+   public :: trc_scf_hessian_rhf, trc_scf_hessian_uhf, trc_scf_hessian_ks, trc_scf_hessian_fitted
    public :: scf_hess_expand_orbitals, scf_hess_column_products
    ! The two above serve the RI-MP2 Hessian too (trc_rimp2_hess).
 
@@ -90,6 +97,9 @@ module trc_scf_hess
       !! Return the CPHF solutions in trc_hess_result_t%u.
       logical :: verbose = .false.
       !! Log the timing table, at PERFORMANCE.
+      integer :: df_aux_block = 0, df_occ_block = 0
+      !! Over a density-fitted reference, the auxiliary functions and the occupied orbitals on the
+      !! device at a time. 0: from its free memory.
    end type trc_hess_options_t
 
    type :: trc_hess_orbitals_t
@@ -102,6 +112,14 @@ module trc_scf_hess
       real(dp), allocatable :: eps(:, :)
       !! (orbitals, spins)
    end type trc_hess_orbitals_t
+
+   type, extends(trc_hess_orbitals_t) :: trc_hess_fitted_t
+      !! A closed-shell reference with density-fitted integrals (--df).
+      type(trc_xc_functional_t) :: func
+      !! Without kernels: Hartree-Fock.
+      type(trc_basis_t) :: aux
+      !! The fitting basis, on the orbital basis' atoms.
+   end type trc_hess_fitted_t
 
    type :: trc_hess_result_t
       real(dp), allocatable :: hess(:, :)
@@ -172,7 +190,11 @@ module trc_scf_hess
       real(dp), allocatable :: dc(:, :, :)
       !! (nao, nao, nspin) the density over b's Cartesian functions, the total one of a closed shell.
       type(trc_hess_operator_t), allocatable :: total(:), spin(:)
-      !! The two-electron passes over the total and over the spin density.
+      !! The four-centre passes over the total and over the spin density.
+      logical :: fitted = .false.
+      type(trc_basis_t) :: aux
+      type(trc_df_hess_t) :: df
+      !! The fitted two-electron terms, in place of those passes.
       type(trc_pairlist_t) :: pl
       integer :: nfock = 1
       !! Columns per Fock pass.
@@ -199,10 +221,12 @@ contains
       type(error_t), intent(out) :: error
       type(trc_hess_orbitals_t) :: orbitals
       type(trc_grid_cache_t) :: no_grids
+      type(hess_job_t) :: job
+      job%opts = opts
       orbitals%nocc = [nocc]
       orbitals%c = reshape(cmo, [size(cmo, 1), size(cmo, 2), 1])
       orbitals%eps = reshape(eps, [size(eps), 1])
-      call hessian_driver(b, lp, orbitals, trc_xc_functional_t(), no_grids, opts, res, error)
+      call hessian_driver(b, lp, job, orbitals, trc_xc_functional_t(), no_grids, res, error)
    end subroutine trc_scf_hessian_rhf
 
    subroutine trc_scf_hessian_uhf(b, lp, nocc, cmo, eps, opts, res, error)
@@ -219,10 +243,12 @@ contains
       type(error_t), intent(out) :: error
       type(trc_hess_orbitals_t) :: orbitals
       type(trc_grid_cache_t) :: no_grids
+      type(hess_job_t) :: job
+      job%opts = opts
       allocate (orbitals%nocc, source=nocc)
       allocate (orbitals%c, source=cmo)
       allocate (orbitals%eps, source=eps)
-      call hessian_driver(b, lp, orbitals, trc_xc_functional_t(), no_grids, opts, res, error)
+      call hessian_driver(b, lp, job, orbitals, trc_xc_functional_t(), no_grids, res, error)
    end subroutine trc_scf_hessian_uhf
 
    subroutine trc_scf_hessian_ks(b, lp, orbitals, func, grids, opts, res, error)
@@ -238,6 +264,8 @@ contains
       type(trc_hess_options_t), intent(in) :: opts
       type(trc_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
+      type(hess_job_t) :: job
+      job%opts = opts
       if (func%nk < 1) then
          call error%set(ERROR_VALIDATION, "the analytic Hessian: the functional is empty")
       else if (xc_is_double_hybrid(func)) then
@@ -245,29 +273,65 @@ contains
       else if (.not. grids%grid_built .or. (func%nlc_b /= 0.0_dp .and. .not. grids%nlc_built)) then
          call error%set(ERROR_VALIDATION, "the analytic Hessian needs the SCF's integration grids")
       else
-         call hessian_driver(b, lp, orbitals, func, grids, opts, res, error)
+         call hessian_driver(b, lp, job, orbitals, func, grids, res, error)
       end if
    end subroutine trc_scf_hessian_ks
 
-   subroutine hessian_driver(b, lp, orbitals, func, grids, opts, res, error)
-      !! `func` without kernels: Hartree-Fock.
+   subroutine trc_scf_hessian_fitted(b, lp, dfjk, reference, grids, opts, res, error)
+      !! The Hessian of a density-fitted RHF or RKS energy at converged orbitals, into res%hess.
       type(trc_basis_t), intent(inout) :: b
       type(trc_linalg_t), intent(inout) :: lp
-      type(trc_hess_orbitals_t), intent(in) :: orbitals
-      type(trc_xc_functional_t), intent(in) :: func
+      type(df_jk_t), intent(inout) :: dfjk
+      !! The SCF's fit. Its tensors are borrowed for the call.
+      type(trc_hess_fitted_t), intent(in) :: reference
       type(trc_grid_cache_t), intent(in) :: grids
+      !! The SCF's, as trc_scf_hessian_ks'. Not read for Hartree-Fock.
       type(trc_hess_options_t), intent(in) :: opts
       type(trc_hess_result_t), intent(out) :: res
       type(error_t), intent(out) :: error
-
+      character(len=:), allocatable :: why
       type(hess_job_t) :: job
+      why = trc_df_hess_refusal(b, reference%aux, dfjk)
+      if (size(reference%nocc) /= 1 .or. reference%func%exx_lr /= 0.0_dp) then
+         why = "a closed shell without long-range exchange only, as the fitted SCF"
+      else if (xc_is_double_hybrid(reference%func)) then
+         why = "no term for a double hybrid's perturbative part"
+      else if (reference%func%nk > 0 .and. .not. grids%grid_built) then
+         why = "it needs the SCF's integration grids"
+      else if (reference%func%nlc_b /= 0.0_dp .and. .not. grids%nlc_built) then
+         why = "it needs the SCF's integration grids"
+      end if
+      if (len(why) > 0) then
+         call error%set(ERROR_VALIDATION, "the analytic Hessian over a density fit: "//why)
+         return
+      end if
+      job%opts = opts
+      job%fitted = .true.
+      job%aux = reference%aux
+      allocate (job%cp%fit)
+      call job%cp%fit%borrow(dfjk)
+      call hessian_driver(b, lp, job, reference%trc_hess_orbitals_t, reference%func, grids, res, error)
+      call job%cp%fit%give_back(dfjk)
+   end subroutine trc_scf_hessian_fitted
+
+   subroutine hessian_driver(b, lp, job, orbitals, func, grids, res, error)
+      !! `func` without kernels: Hartree-Fock.
+      type(trc_basis_t), intent(inout) :: b
+      type(trc_linalg_t), intent(inout) :: lp
+      type(hess_job_t), intent(inout) :: job
+      !! New but for `opts` and, over a density fit, `fitted`, `aux` and the borrowed cp%fit.
+      type(trc_hess_orbitals_t), intent(in) :: orbitals
+      type(trc_xc_functional_t), intent(in) :: func
+      type(trc_grid_cache_t), intent(in) :: grids
+      type(trc_hess_result_t), intent(out) :: res
+      type(error_t), intent(out) :: error
+
       type(trc_eri_t) :: eri
       type(timer_type) :: tc
       real(dp), allocatable :: half(:, :), resp(:, :)
       character(len=8) :: screen
       integer :: ndof, a0, a1, s
 
-      job%opts = opts
       call get_environment_variable("TRC_HESS_DENSITY_SCREEN", screen)
       if (screen == "0" .or. screen == "1") job%opts%density_screen = screen == "1"
       job%cp%density_screen = job%opts%density_screen
@@ -294,16 +358,19 @@ contains
 
       call job%steps%init("hessian", [character(len=20) :: "setup", "1e d2", "2e d2", "1e F^x, S^x", "2e F^x", &
                                       "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x"])
-      if (opts%verbose) call global_logger%info("  hessian: analytic "// &
+      if (job%opts%verbose) call global_logger%info("  hessian: analytic "// &
                                                 merge("R", "U", job%nspin == 1)//merge("HF", "KS", func%nk == 0)//", "// &
                                                 to_string(ndof)//" perturbations, "//to_string(b%nao)// &
                                                 " basis functions")
       call job%steps%step_on(lp, STEP_SETUP, tc)
       call b%to_device()
-      call job%pl%build(b, opts%eri_thresh)
+      call job%pl%build(b, job%opts%eri_thresh)
       call job%pl%to_device()
-      call eri%build(b, opts%eri_thresh, decontract=opts%decontract)
-      job%nw = eri%nao_w
+      job%nw = b%nao
+      if (.not. job%fitted) then
+         call eri%build(b, job%opts%eri_thresh, decontract=job%opts%decontract)
+         job%nw = eri%nao_w
+      end if
 
       ! The densities follow from the orbitals, so nothing else is converted.
       allocate (job%cp%orb(job%nspin), job%ch(job%nspin))
@@ -340,12 +407,21 @@ contains
          end select
       end if
       call job%steps%step_off(lp, STEP_SETUP, tc)
+      if (job%fitted) then
+         job%cp%fit%k_scale = job%cp%exchange%full
+         job%cp%fit%aux_block = job%opts%df_aux_block
+         job%df%aux_block = job%opts%df_aux_block
+         job%df%occ_block = job%opts%df_occ_block
+         associate (nocc => job%ch(1)%nocc)
+            call job%df%setup(b, job%aux, job%cp%fit, lp, job%cp%orb(1)%c(:, 1:nocc), error)
+         end associate
+      end if
 
-      call skeleton(job, b, eri, lp, half)
+      if (.not. error%has_error()) call skeleton(job, b, eri, lp, half)
 
-      call choose_batch(job, b%natm, b%nao, error)
+      if (.not. error%has_error()) call choose_batch(job, b%natm, b%nao, error)
       if (.not. error%has_error()) then
-         if (opts%verbose) call global_logger%info("  hessian: "//to_string(job%res%atom_batch)//" atoms per batch, "// &
+         if (job%opts%verbose) call global_logger%info("  hessian: "//to_string(job%res%atom_batch)//" atoms per batch, "// &
                                                    to_string(job%nfock)//" densities per Fock pass")
          allocate (job%cols%u(job%nov, ndof), job%cols%v(job%nov, ndof))
          allocate (job%cols%s(job%noo, ndof), job%cols%q(job%noo, ndof))
@@ -371,7 +447,7 @@ contains
          ! A NaN is unordered: only "every element is finite" catches it.
          if (all(abs(resp) <= huge(1.0_dp))) then
             call move_alloc(resp, job%res%hess)
-            if (opts%keep_response) call move_alloc(job%cols%u, job%res%u)
+            if (job%opts%keep_response) call move_alloc(job%cols%u, job%res%u)
          else
             call error%set(ERROR_GENERIC, "the analytic Hessian is not finite")
          end if
@@ -388,11 +464,16 @@ contains
          call channel_release(job%cp%orb(s), job%ch(s))
       end do
       call job%pl%release()
-      call eri%release()
-      if (opts%verbose) call global_logger%performance("  hessian: at most "//to_string(job%res%max_iterations)// &
+      if (job%fitted) then
+         call job%df%release()
+      else
+         call eri%release()
+      end if
+      if (job%opts%verbose) call global_logger%performance("  hessian: at most "//to_string(job%res%max_iterations)// &
                                                 " CPHF iterations, density screen "// &
-                                                trim(merge("on ", "off", job%opts%density_screen)))
-      if (opts%verbose) call job%steps%report(sum(job%steps%t), 0, 1)
+                                                trim(merge("on ", "off", job%opts%density_screen .and. .not. job%fitted)))
+      if (job%opts%verbose) call job%steps%report(sum(job%steps%t), 0, 1)
+      if (job%opts%verbose .and. job%fitted) call job%df%steps%report(sum(job%df%steps%t), 0, 1)
       res = job%res
    end subroutine hessian_driver
 
@@ -411,8 +492,12 @@ contains
       job%cp%exchange%full = exx
       job%cp%exchange%lr = exx_lr
       job%cp%exchange%omega = func%omega
-      job%total = [trc_hess_operator_t(1.0_dp, exx, 0.0_dp)]
       allocate (job%spin(0))
+      if (job%fitted) then
+         allocate (job%total(0))
+         return
+      end if
+      job%total = [trc_hess_operator_t(1.0_dp, exx, 0.0_dp)]
       if (exx /= 0.0_dp .and. job%nspin == 2) job%spin = [trc_hess_operator_t(0.0_dp, exx, 0.0_dp)]
       if (exx_lr /= 0.0_dp) then
          job%total = [job%total, trc_hess_operator_t(0.0_dp, exx_lr, func%omega)]
@@ -528,6 +613,7 @@ contains
       !$acc exit data delete(dc, w, ce)
       call job%steps%step_off(lp, STEP_D2_1E, tc)
       call job%steps%step_on(lp, STEP_D2_2E, tc)
+      if (job%fitted) call job%df%skeleton(b, job%pl, lp, job%cp%fit, half)
       do i = 1, size(job%total)
          call hess_integrals_two_electron(eri, job%dw, b%natm, half, nkept, job%total(i))
          job%res%nkept_d2 = job%res%nkept_d2 + nkept
@@ -576,13 +662,22 @@ contains
          free = SCF_HESS_MEMORY_SHARE*free - taken
          sq = 8.0_dp*real(job%nw, dp)**2
          fock = merge(4.5_dp, 6.5_dp, job%nspin == 1)*sq
+         if (job%fitted) then
+            fock = 2.0_dp*sq + job%cp%fit%column_bytes(job%nocc)
+         end if
          ! Per perturbation, over the whole batch: F, S, B, U and r in the MO basis.
          mo = 5.0_dp*8.0_dp*real(job%nmo, dp)*real(job%nocc, dp)
-         fixed = 3.0_dp*8.0_dp*real(nao, dp)*real(nao + job%nmo, dp)
          do while (nfock > 1 .and. fock*nfock + 3.0_dp*mo > 0.5_dp*free)
             nfock = nfock - 1
          end do
-         na = int(min((free - fixed)/(3.0_dp*(sq + mo)), (free - fock*nfock)/(3.0_dp*mo), real(natm, dp)))
+         do
+            fixed = 3.0_dp*8.0_dp*real(nao, dp)*real(nao + job%nmo, dp)
+            if (job%fitted) fixed = max(fixed, job%df%block_bytes())
+            na = int(min((free - fixed)/(3.0_dp*(sq + mo)), (free - fock*nfock)/(3.0_dp*mo), real(natm, dp)))
+            ! The fitted pass sized its blocks before it knew what an atom takes beside them.
+            if (na >= 1 .or. .not. job%fitted) exit
+            if (.not. job%df%shrink()) exit
+         end do
          if (na < 1 .and. asked < 1) then
             call error%set(ERROR_VALIDATION, "the analytic Hessian needs room for one atom's derivative Fock matrices, "// &
                            to_string(nint((3.0_dp*(sq + mo) + fixed + taken)/1.0e6_dp/SCF_HESS_MEMORY_SHARE))// &
@@ -688,7 +783,7 @@ contains
       logical :: split
 
       ns = atoms(2) - atoms(1) + 1
-      nw = eri%nao_w
+      nw = job%nw
       ! The one-electron matrices are over b's functions, the two-electron ones over the
       ! engine's. The same functions unless the engine split a contraction; then one buffer
       ! and one transformation serve both.
@@ -733,6 +828,7 @@ contains
       call job%steps%step_off(lp, STEP_MO, tc)
 
       call job%steps%step_on(lp, STEP_FX_2E, tc)
+      if (job%fitted) call job%df%matrices(b, job%pl, lp, job%cp%fit, slot, fx)
       do i = 1, size(job%total)
          call hess_integrals_fock_matrices(eri, job%dw, b%natm, slot, ns, fx, nkept, job%total(i))
          job%res%nkept_fx = job%res%nkept_fx + nkept
@@ -879,12 +975,15 @@ contains
          do s = 1, job%nspin
             do k = 1, n
                call overlap_density(job%cp%orb(s), job%ch(s)%o0, lp, job%occ, smo(:, :, k0 + k), job%cp%d(:, :, k, s))
+               if (job%fitted) call overlap_factor(job%cp%orb(s), lp, job%occ, smo(:, :, k0 + k), job%cp%fit%y(:, :, k))
             end do
          end do
          call job%cp%build(b, eri, lp, n)
          do s = 1, job%nspin
             do k = 1, n
                call potential_to_mo(job%cp%orb(s), job%ch(s)%o0, lp, job%cp%g(:, :, k, s), gmo(:, :, k0 + k))
+               if (job%fitted) call lp%gemm_mat(job%cp%orb(s)%c, job%cp%fit%kc(:, :, k), gmo(:, :, k0 + k), transa="T", &
+                                                beta=1.0_dp)
             end do
          end do
       end do
@@ -912,6 +1011,21 @@ contains
       call lp%gemm_mat(t, orb%c(:, 1:nocc), d, transb="T", alpha=-occ)
       !$acc exit data delete(t, soo)
    end subroutine overlap_density
+
+   subroutine overlap_factor(orb, lp, occ, smo, y)
+      !! y = -(occ/2) C_o S_oo, half of overlap_density's d = y C_o^T + C_o y^T, for a closed shell.
+      type(trc_cphf_orbitals_t), intent(in) :: orb
+      type(trc_linalg_t), intent(inout) :: lp
+      real(dp), intent(in) :: occ
+      real(dp), intent(in), contiguous :: smo(:, :)
+      real(dp), intent(inout), contiguous :: y(:, :)
+      real(dp), allocatable :: soo(:, :)
+      allocate (soo(orb%nocc, orb%nocc))
+      !$acc enter data create(soo)
+      call occupied_block(size(smo, 1), orb%nocc, smo, soo)
+      call lp%gemm_mat(orb%c(:, 1:orb%nocc), soo, y, alpha=-0.5_dp*occ)
+      !$acc exit data delete(soo)
+   end subroutine overlap_factor
 
    subroutine potential_to_mo(orb, o0, lp, g, gmo)
       !! One spin's C^T g C_occ into its columns of `gmo`, those after o0.

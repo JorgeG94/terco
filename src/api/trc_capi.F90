@@ -80,7 +80,7 @@ module trc_capi
    use trc_tables, only: TRC_ERI_LMAX => LMAX
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_scf_hess, only: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, trc_scf_hessian_rhf, &
-                           trc_scf_hessian_uhf, trc_scf_hessian_ks
+                           trc_scf_hessian_uhf, trc_scf_hessian_ks, trc_scf_hessian_fitted, trc_hess_fitted_t
    use trc_hess_integrals, only: TRC_HESS_LMAX
    use pic_mpi_lib, only: comm_t, comm_from_handle, bcast
    use pic_logger, only: global_logger
@@ -5294,7 +5294,8 @@ contains
       !! differences of the analytic gradient, for everything that has one; or
       !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
       !! functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
-      !! restricted Hartree-Fock reference, with four-centre integrals on one rank. Invalidates the last Hessian.
+      !! restricted Hartree-Fock reference with four-centre integrals. trc_set_df is covered for
+      !! Hartree-Fock and Kohn-Sham. One rank. Invalidates the last Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5350,8 +5351,8 @@ contains
          why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
       else if (cx%tddft_ok) then
          why = "no excited states (run the SCF again to drop the TDDFT result)"
-      else if (cx%opts%df) then
-         why = "four-centre integrals only, and density fitting is on"
+      else if (cx%opts%df .and. cx%rimp2_ok) then
+         why = "RI-MP2 over a reference with four-centre integrals only, and density fitting is on"
       else if (len_trim(cx%opts%pcm_model) > 0) then
          why = "no PCM term"
       else if (cx%ecp%has_ecp) then
@@ -5380,6 +5381,7 @@ contains
       type(trc_hess_options_t) :: hopts
       type(trc_hess_result_t) :: hres
       type(trc_hess_orbitals_t) :: orbitals
+      type(trc_hess_fitted_t) :: fitted
       type(trc_rimp2_hess_options_t) :: mp2_opts
       type(trc_rimp2_hess_result_t) :: mp2_res
       type(trc_xc_functional_t) :: func
@@ -5450,7 +5452,19 @@ contains
       hopts%eri_thresh = cx%opts%eri_thresh
       orbitals%nocc = [cx%nalpha]
       if (cx%res%nspin == 2) orbitals%nocc = [cx%nalpha, cx%nbeta]
-      if (have_func) then
+      if (cx%opts%df) then
+         if (.not. cx%df_fit_ok) then
+            cx%message = "trc_run_hessian: the analytic Hessian of a --df result needs the density fit the SCF ran with"
+            status = TRC_ERR_STATE
+            return
+         end if
+         fitted%nocc = orbitals%nocc
+         fitted%c = cx%res%cmo(:, 1:nmo, :)
+         fitted%eps = cx%res%eps(1:nmo, :)
+         fitted%aux = cx%jb%b
+         if (have_func) fitted%func = func
+         call trc_scf_hessian_fitted(cx%bb%b, cx%la, cx%dfjk, fitted, cx%kgrid, hopts, hres, err)
+      else if (have_func) then
          hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, func%exx, func%exx_lr)
          orbitals%c = cx%res%cmo(:, 1:nmo, :)
          orbitals%eps = cx%res%eps(1:nmo, :)

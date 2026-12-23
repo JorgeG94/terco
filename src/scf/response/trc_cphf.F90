@@ -43,6 +43,7 @@ module trc_cphf
    use trc_eri, only: trc_eri_t, trc_fock_options_t, TRC_J_ENGINE_AUTO, TRC_J_ENGINE_BINS
    use trc_linalg, only: trc_linalg_t
    use trc_scf_settings, only: trc_scf_result_t
+   use trc_cphf_fit, only: trc_cphf_fit_t
    use trc_scf_df, only: df_jk_t
    use trc_scf_df_response, only: df_rotation_t
    implicit none
@@ -104,6 +105,10 @@ module trc_cphf
       type(trc_cphf_exchange_t) :: exchange
       class(trc_cphf_kernel_t), allocatable :: kernel
       !! A functional's part, if any.
+      type(trc_cphf_fit_t), allocatable :: fit
+      !! Fitted integrals, borrowed from the SCF, its `k_scale` set: a closed shell without long-range
+      !! exchange. `build` then reads the densities from fit%y too, d = y C_o^T + C_o y^T, and the
+      !! exchange comes back as fit%kc, to add to g C_o.
       logical :: density_screen = .false.
       !! Screen the integrals of `build` by the densities as well. In trc_cphf_solve_channels the
       !! search directions shrink as the solve converges, so later passes skip more, and what they
@@ -692,7 +697,7 @@ contains
          !! a component may be copied.
          integer :: k, kk, sp, no, nv
          scale = 1.0_dp
-         if (cp%density_screen) then
+         if (cp%density_screen .and. .not. allocated(cp%fit)) then
             do k = 1, cg%na
                scale(k) = screen_scale(sqrt(lp%dot_2d(cg%p(:, :, cg%act(k)), cg%p(:, :, cg%act(k)))), &
                                        eri%thresh, opts%conv_residual)
@@ -709,6 +714,7 @@ contains
                kk = cg%act(k)
                call lp%gemm("N", "N", nao, no, nv, occ/scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, &
                             cg%p(ov0(sp) + 1, 1, kk), nv, 0.0_dp, half, nao)
+               if (allocated(cp%fit)) call cphf_copy_matrix(nao, no, half, cp%fit%y(:, :, k))
                call lp%gemm("N", "T", nao, nao, no, 1.0_dp, half, nao, cp%orb(sp)%c, nao, 0.0_dp, cp%d(:, :, k, sp), nao)
                call lp%transpose(nao, nao, cp%d(:, :, k, sp), nao, d_ut, nao)
                call cphf_axpy_matrix(nao, nao, 1.0_dp, d_ut, cp%d(:, :, k, sp))
@@ -722,6 +728,7 @@ contains
             do k = 1, cg%na
                kk = cg%act(k)
                call lp%gemm("N", "N", nao, no, nao, 1.0_dp, cp%g(:, :, k, sp), nao, cp%orb(sp)%c, nao, 0.0_dp, half, nao)
+               if (allocated(cp%fit)) call cphf_axpy_matrix(nao, no, 1.0_dp, cp%fit%kc(:, :, k), half)
                call lp%gemm("T", "N", nv, no, nao, scale(k), cp%orb(sp)%c(:, no + 1:no + nv), nao, half, nao, 0.0_dp, &
                             cg%ap(ov0(sp) + 1, 1, kk), nv)
             end do
@@ -756,7 +763,13 @@ contains
       this%nao = nao
       this%nb = nb
       this%nspin = nspin
-      allocate (this%d(nao, nao, nb, nspin), this%g(nao, nao, nb, nspin), this%work(eri%fock_work_size(nb)))
+      allocate (this%d(nao, nao, nb, nspin), this%g(nao, nao, nb, nspin))
+      if (allocated(this%fit)) then
+         allocate (this%work(1))
+         call this%fit%init(this%orb(1)%nocc, nb)
+      else
+         allocate (this%work(eri%fock_work_size(nb)))
+      end if
       if (this%exchange%lr /= 0.0_dp) then
          allocate (this%glr(nao, nao, nb))
       else
@@ -770,6 +783,7 @@ contains
       if (.not. allocated(this%d)) return
       !$acc exit data delete(this%d, this%g, this%glr, this%work)
       deallocate (this%d, this%g, this%glr, this%work)
+      if (allocated(this%fit)) call this%fit%release()
    end subroutine potential_release
 
    subroutine potential_build(this, b, eri, lp, n)
@@ -786,7 +800,11 @@ contains
             call cphf_sum_difference(this%nao, 1.0_dp, this%d(:, :, k, 1), this%d(:, :, k, 2))
          end do
       end if
-      call exchange_pass(this, b, eri, n, 1, 1.0_dp)
+      if (allocated(this%fit)) then
+         call this%fit%build(lp, this%orb(1)%c, n, this%d, this%g)
+      else
+         call exchange_pass(this, b, eri, n, 1, 1.0_dp)
+      end if
       if (this%nspin == 2) then
          call exchange_pass(this, b, eri, n, 2, 0.0_dp)
          do k = 1, n

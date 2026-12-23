@@ -1275,7 +1275,8 @@ module trc_c_interfaces
          !! differences of the analytic gradient, for everything that has one; or
          !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
          !! functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
-         !! restricted Hartree-Fock reference, with four-centre integrals on one rank. Invalidates the last Hessian.
+         !! restricted Hartree-Fock reference with four-centre integrals. trc_set_df is covered for
+         !! Hartree-Fock and Kohn-Sham. One rank. Invalidates the last Hessian.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
