@@ -59,6 +59,8 @@ module trc_hess_integrals
       !! The second derivatives into the Hessian; else the derivative Fock matrices.
       integer :: natm = 0, ns = 1, nf = 1
       !! Atoms, atoms with a matrix, and the matrices' order.
+      real(dp) :: jfac = 1.0_dp, kfac = 1.0_dp
+      !! F = jfac J[D] - kfac K[D]/2.
       real(dp) :: thresh = 0.0_dp, pcut = 0.0_dp
       !! The quartet screen and the primitive cut.
       integer, allocatable :: slot(:)
@@ -70,27 +72,29 @@ module trc_hess_integrals
 
 contains
 
-   subroutine hess_integrals_two_electron(eri, dmat, natm, hess, nkept)
+   subroutine hess_integrals_two_electron(eri, dmat, natm, hess, nkept, exchange_only)
       !! The two-electron second derivatives at fixed density of
-      !! 1/2 Tr D (J[D] - K[D]/2), half of them (H = hess + hess^T), added to `hess`.
+      !! 1/2 Tr D (J[D] - K[D]/2), or of -1/4 Tr D K[D] with exchange_only, half of them (H = hess + hess^T), added to `hess`.
       type(trc_eri_t), intent(inout) :: eri
       real(dp), intent(in) :: dmat(eri%nao_w, eri%nao_w)
-      !! The total density in the engine's working basis, device-resident.
+      !! The density in the engine's working basis, device-resident.
       integer, intent(in) :: natm
       real(dp), intent(inout) :: hess(3, natm, 3, natm)
       !! Device-resident.
       integer(int64), intent(out) :: nkept
+      logical, intent(in) :: exchange_only
       type(quartet_job_t) :: job
       real(dp) :: unused(1, 1, 3, 1)
       job%second = .true.
       job%natm = natm
+      if (exchange_only) job%jfac = 0.0_dp
       allocate (job%slot(natm), source=1)
       call walk_quartets(eri, dmat, job, hess, unused, nkept)
    end subroutine hess_integrals_two_electron
 
-   subroutine hess_integrals_fock_matrices(eri, dmat, natm, slot, ns, fx, nkept)
+   subroutine hess_integrals_fock_matrices(eri, dmat, natm, slot, ns, fx, nkept, exchange_only)
       !! The derivative two-electron Fock matrices at fixed density, F^x = J^x[D] - K^x[D]/2,
-      !! half of each (F^x = fx + fx^T), added to `fx` for the atoms with slot(atom) = 1..ns.
+      !! or -K^x[D]/2 with exchange_only, half of each (F^x = fx + fx^T), added to `fx` for the atoms with slot(atom) = 1..ns.
       type(trc_eri_t), intent(inout) :: eri
       real(dp), intent(in) :: dmat(eri%nao_w, eri%nao_w)
       integer, intent(in) :: natm, ns
@@ -99,9 +103,11 @@ contains
       real(dp), intent(inout) :: fx(eri%nao_w, eri%nao_w, 3, ns)
       !! Device-resident, in the engine's working basis.
       integer(int64), intent(out) :: nkept
+      logical, intent(in) :: exchange_only
       type(quartet_job_t) :: job
       real(dp) :: unused(3, 1, 3, 1)
       job%natm = natm
+      if (exchange_only) job%jfac = 0.0_dp
       job%ns = ns
       job%nf = eri%nao_w
       allocate (job%slot, source=slot)
@@ -196,7 +202,7 @@ contains
       if (job%second) then
          call hess2_d2_dispatch(key, list%n, list%seg, list%iab, list%icd, plan%nseg, plan%sOA, plan%sOB, &
                                 plan%sPA, plan%sPB, plan%sSA, plan%sSB, plan%sD, &
-                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, 1.0_dp, 1.0_dp, &
+                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, &
                                 eri%pairs%nbas, eri%nao_w, eri%pairs%ao_off, eri%pairs%sh_at, job%natm, &
                                 eri%quartets%nqp, eri%quartets%z, eri%quartets%c, eri%quartets%a, &
                                 eri%quartets%px, eri%quartets%py, eri%quartets%pz, &
@@ -205,7 +211,7 @@ contains
       else
          call hess2_fx_dispatch(key, list%n, list%seg, list%iab, list%icd, plan%nseg, plan%sOA, plan%sOB, &
                                 plan%sPA, plan%sPB, plan%sSA, plan%sSB, plan%sD, &
-                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, 1.0_dp, 1.0_dp, &
+                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, &
                                 eri%pairs%nbas, eri%nao_w, eri%pairs%ao_off, eri%pairs%sh_at, job%natm, &
                                 eri%quartets%nqp, eri%quartets%z, eri%quartets%c, eri%quartets%a, &
                                 eri%quartets%px, eri%quartets%py, eri%quartets%pz, &
@@ -243,7 +249,7 @@ contains
       ctr(1) = 0_int64
       !$acc enter data copyin(ctr)
       call screen_launch(lo, hi, w0, w1, plan%nseg, plan%sOff, plan%sA, plan%sOA, plan%sOB, plan%sD, &
-                         eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, eri%bins%sp_q, job%thresh, eri%dsh, &
+                         eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, eri%bins%sp_q, job%thresh, job%jfac, eri%dsh, &
                          eri%pairs%nbas, eri%pairs%sh_at, job%natm, job%slot, &
                          list%nmax, list%seg, list%iab, list%icd, ctr)
       !$acc update host(ctr)
@@ -251,7 +257,7 @@ contains
       list%n = ctr(1)
    end subroutine screen_window
 
-   subroutine screen_launch(lo, hi, w0, w1, nseg, sOff, sA, sOA, sOB, sD, npair, sp_i, sp_j, sp_q, thresh, dsh, &
+   subroutine screen_launch(lo, hi, w0, w1, nseg, sOff, sA, sOA, sOB, sD, npair, sp_i, sp_j, sp_q, thresh, jfac, dsh, &
                             nbas, sh_at, natm, slot, nmax, out_seg, out_iab, out_icd, ctr)
       integer, intent(in) :: lo, hi, nseg, npair, nbas, natm, nmax
       integer(int64), intent(in) :: w0, w1
@@ -260,19 +266,19 @@ contains
       logical, intent(in) :: sD(nseg)
       integer, intent(in) :: sp_i(npair), sp_j(npair), sh_at(nbas), slot(natm)
       real(dp), intent(in) :: sp_q(npair), dsh(nbas, nbas)
-      real(dp), intent(in) :: thresh
+      real(dp), intent(in) :: thresh, jfac
       integer, intent(inout) :: out_seg(nmax), out_iab(nmax), out_icd(nmax)
       integer(int64), intent(inout) :: ctr(1)
       integer(int64) :: nchunks, c
       nchunks = (w1 - w0 + RUNLEN)/RUNLEN
       do concurrent(c=1:nchunks)
          call screen_chunk(w0 + (c - 1)*RUNLEN, min(w1, w0 + c*RUNLEN - 1), lo, hi, nseg, sOff, sA, sOA, sOB, sD, &
-                           npair, sp_i, sp_j, sp_q, thresh, dsh, nbas, sh_at, natm, slot, &
+                           npair, sp_i, sp_j, sp_q, thresh, jfac, dsh, nbas, sh_at, natm, slot, &
                            nmax, out_seg, out_iab, out_icd, ctr)
       end do
    end subroutine screen_launch
 
-   pure subroutine screen_chunk(g0, g1, lo, hi, nseg, sOff, sA, sOA, sOB, sD, npair, sp_i, sp_j, sp_q, thresh, dsh, &
+   pure subroutine screen_chunk(g0, g1, lo, hi, nseg, sOff, sA, sOA, sOB, sD, npair, sp_i, sp_j, sp_q, thresh, jfac, dsh, &
                                 nbas, sh_at, natm, slot, nmax, out_seg, out_iab, out_icd, ctr)
       !! The gradient's screen (rysgi*_screen_chunk in gen_rys_grad.py, whose decode this is),
       !! plus: a quartet with no atom in the batch is dropped.
@@ -284,7 +290,7 @@ contains
       logical, intent(in) :: sD(nseg)
       integer, intent(in) :: sp_i(npair), sp_j(npair), sh_at(nbas), slot(natm)
       real(dp), intent(in) :: sp_q(npair), dsh(nbas, nbas)
-      real(dp), intent(in) :: thresh
+      real(dp), intent(in) :: thresh, jfac
       integer, intent(inout) :: out_seg(nmax), out_iab(nmax), out_icd(nmax)
       integer(int64), intent(inout) :: ctr(1)
       integer :: p, q, mid, seg, iab, icd, si, sj, sk, sl, ia, ja, ka, la, nlocal, j
@@ -328,7 +334,7 @@ contains
          sj = sp_j(sOA(seg) + iab)
          sk = sp_i(sOB(seg) + icd)
          sl = sp_j(sOB(seg) + icd)
-         dmax = max(4.0_dp*dsh(si, sj), 4.0_dp*dsh(sk, sl), dsh(si, sk), dsh(si, sl), dsh(sj, sk), dsh(sj, sl))
+         dmax = max(4.0_dp*jfac*dsh(si, sj), 4.0_dp*jfac*dsh(sk, sl), dsh(si, sk), dsh(si, sl), dsh(sj, sk), dsh(sj, sl))
          if (qcut*dmax <= thresh) cycle
          ia = sh_at(si)
          ja = sh_at(sj)

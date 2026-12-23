@@ -1273,8 +1273,8 @@ module trc_c_interfaces
       integer(c_int) function trc_set_hessian_method(handle, method) bind(c) result(res)
          !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
          !! differences of the analytic gradient, for everything that has one; or
-         !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for closed-shell
-         !! Hartree-Fock with four-centre integrals on one rank. Invalidates the last Hessian.
+         !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for RHF and UHF
+         !! with four-centre integrals on one rank. Invalidates the last Hessian.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
@@ -1291,7 +1291,7 @@ module trc_c_interfaces
 
       integer(c_int) function trc_run_hessian(handle) bind(c) result(res)
          !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
-         !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (closed-shell Hartree-Fock,
+         !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (RHF or UHF,
          !! one rank; what it does not cover is TRC_ERR_UNSUPPORTED, never a silent fallback;
          !! so is a device without room for it, and a CPHF that stops short is TRC_ERR_NOCONV). An SCF
          !! that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
