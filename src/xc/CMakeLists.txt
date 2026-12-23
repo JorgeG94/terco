@@ -14,6 +14,7 @@ target_sources(
   ${main_lib}
   PRIVATE
           trc_xc_functional.F90   # compositions, and the per-point dispatch
+          trc_xc_functional_fxc.F90   # the second derivatives of a composition at a point
           trc_collocation.F90     # basis functions and gradients at a point
           trc_xc_batch.F90        # the grid, batched and screened
           trc_xc.F90              # the integrator: E_xc and V_xc
@@ -23,6 +24,8 @@ target_sources(
           trc_xc_giao.F90         # the potential's magnetic-field derivative over gauge-including orbitals, LDA/GGA
           trc_vv10.F90            # VV10 nonlocal correlation: E_nlc and its potential
           trc_vv10_grad.F90      # VV10's nuclear gradient, with grid response
+          trc_vv10_response.F90  # VV10's second functional derivative over the grid's pairs of points
+          trc_xc_d2.F90 # the grid launches of the exchange-correlation Hessian
 )
 
 # ifx's default -fp-model=fast reassociates and contracts the translated
@@ -42,6 +45,7 @@ target_sources(
 # UNCHANGED tolerances; gfortran and nvfortran need nothing extra because
 # neither reassociates by default.
 if(CMAKE_Fortran_COMPILER_ID STREQUAL "IntelLLVM" OR CMAKE_Fortran_COMPILER_ID STREQUAL "Intel")
+  # The meta-GGAs are on it for the same form, not for a measured failure.
   set_source_files_properties(
     functionals/trc_xc_slater_exchange.F90
     functionals/trc_xc_vwn.F90
@@ -83,6 +87,54 @@ if(CMAKE_Fortran_COMPILER_ID STREQUAL "IntelLLVM" OR CMAKE_Fortran_COMPILER_ID S
     functionals/trc_xc_lrcwpbeh_hjs_pbe_x.F90
     functionals/trc_xc_wb97x_d_xc.F90
     functionals/trc_xc_wb97x_d3_xc.F90
+    functionals/trc_xc_bc95_c.F90
+    functionals/trc_xc_bmk_x.F90
+    functionals/trc_xc_cf22d_c.F90
+    functionals/trc_xc_cf22d_x.F90
+    functionals/trc_xc_m05_2x_c.F90
+    functionals/trc_xc_m05_2x_x.F90
+    functionals/trc_xc_m05_c.F90
+    functionals/trc_xc_m05_x.F90
+    functionals/trc_xc_m06_2x_c.F90
+    functionals/trc_xc_m06_2x_x.F90
+    functionals/trc_xc_m06_c.F90
+    functionals/trc_xc_m06_hf_c.F90
+    functionals/trc_xc_m06_hf_x.F90
+    functionals/trc_xc_m06_l_c.F90
+    functionals/trc_xc_m06_l_x.F90
+    functionals/trc_xc_m06_sx_c.F90
+    functionals/trc_xc_m06_sx_x.F90
+    functionals/trc_xc_m06_x.F90
+    functionals/trc_xc_m08_hx_c.F90
+    functionals/trc_xc_m08_hx_x.F90
+    functionals/trc_xc_m08_so_c.F90
+    functionals/trc_xc_m08_so_x.F90
+    functionals/trc_xc_m11_c.F90
+    functionals/trc_xc_m11_x.F90
+    functionals/trc_xc_mbeef_x.F90
+    functionals/trc_xc_mn12_l_c.F90
+    functionals/trc_xc_mn12_l_x.F90
+    functionals/trc_xc_mn12_sx_c.F90
+    functionals/trc_xc_mn12_sx_x.F90
+    functionals/trc_xc_mn15_c.F90
+    functionals/trc_xc_mn15_l_c.F90
+    functionals/trc_xc_mn15_l_x.F90
+    functionals/trc_xc_mn15_x.F90
+    functionals/trc_xc_pkzb_c.F90
+    functionals/trc_xc_pkzb_x.F90
+    functionals/trc_xc_r2scan_c.F90
+    functionals/trc_xc_r2scan_x.F90
+    functionals/trc_xc_rev_m06_l_c.F90
+    functionals/trc_xc_rev_m06_l_x.F90
+    functionals/trc_xc_revtpss_c.F90
+    functionals/trc_xc_revtpss_x.F90
+    functionals/trc_xc_rscan_c.F90
+    functionals/trc_xc_rscan_x.F90
+    functionals/trc_xc_scan_c.F90
+    functionals/trc_xc_scan_x.F90
+    functionals/trc_xc_tpss_c.F90
+    functionals/trc_xc_tpss_x.F90
+    functionals/trc_xc_wb97m_v_xc.F90
     DIRECTORY ${PROJECT_SOURCE_DIR}
     PROPERTIES COMPILE_OPTIONS "-fp-model=precise")
 endif()

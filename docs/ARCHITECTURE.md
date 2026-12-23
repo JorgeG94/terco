@@ -573,6 +573,37 @@ are split across ranks by surface point.
   atoms first in every cell product, the rows whose cell counts at the
   front, and a closure that asks the atom most likely to admit a candidate
   before scanning the rest (measurements in `trc_dft_partition.F90`).
+- **The analytic Hessian** (`src/scf/hessian/`, `trc_set_hessian_method`) is
+  Hartree-Fock or Kohn-Sham, restricted or unrestricted, with four-centre
+  integrals or, for a closed shell, density-fitted ones. It contracts the second
+  derivatives straight into the 3N x 3N matrix, then takes the perturbations in
+  batches of atoms: a batch's derivative Fock matrices are built in one pass,
+  transformed on the device, and its CPHF equations solved in one space of trial
+  vectors (`trc_cphf_shared.F90`), or by conjugate gradients where the device
+  memory cannot hold one. With four-centre integrals the iterations run at a
+  looser integral threshold, and the residual they are accepted by is formed at
+  the SCF's. Nothing of
+  size nao^2 per perturbation outlives its batch, and the batch follows from the
+  free device memory. The response term is written so that its error is second
+  order in the CPHF residual (`trc_scf_hess.F90`), which lets the solver stop at
+  1e-5. The unrestricted one runs the closed-shell kernels on the total density
+  and, exchange only, on the spin density. A functional's part
+  (`trc_xc_hess.F90`, the grid launches in `src/xc/trc_xc_d2.F90`, VV10
+  in `trc_vv10_response.F90`) goes over the grid in chunks: the second
+  derivatives, the derivative potentials of a batch's atoms, and the kernel of
+  the coupled-perturbed equations. The grid is held fixed, so the matrix is
+  translationally invariant only as far as the grid is converged. Over a
+  density-fitted reference `trc_df_hess.F90` replaces the four-centre passes and
+  `trc_cphf_fit.F90` the response's Fock builds. Exchange goes through the
+  occupied orbitals; its half-transformed (basis, occupied, auxiliary) tensors
+  stay on the host and cross to the device a block at a time. RI-MP2
+  adds its own part (`src/post_hf/rimp2/trc_rimp2_hess.F90`): the
+  reference's CPHF solutions, one Z-vector and the amplitudes' derivatives, a
+  few occupied orbitals at a time, with no second set of coupled-perturbed
+  solves. Over a Kohn-Sham reference, as for a double hybrid, the functional's
+  terms are also differentiated along the relaxed density (`trc_xc_hess`'s
+  `along_*`), its third derivatives by a pointwise difference. Every other
+  method takes a finite difference of the gradient.
 - **RI-MP2 and double-hybrid gradients** (`src/post_hf/rimp2/trc_rimp2_grad.F90`)
   add the correlation's relaxed and energy-weighted densities, from a
   Z-vector solved against the reference's own orbital Hessian: CPHF for an

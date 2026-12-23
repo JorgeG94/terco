@@ -35,13 +35,15 @@ typedef void* trc_handle_t;
 #define TRC_GUESS_SAP 5
 #define TRC_GUESS_PROJECTED 6
 #define TRC_GUESS_MINAO 7
+#define TRC_HESSIAN_FD 0
+#define TRC_HESSIAN_ANALYTIC 1
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 47
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -880,6 +882,35 @@ int trc_set_hessian_step(trc_handle_t handle, double step);
 int trc_hessian_step(trc_handle_t handle, double* step);
 
 /**
+ * How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+ * differences of the analytic gradient, for everything that has one; or
+ * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
+ * functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+ * four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+ * exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+ * Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+ * functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+ * Hessian.
+ */
+int trc_set_hessian_method(trc_handle_t handle, int method);
+
+/**
+ * The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+ */
+int trc_hessian_method(trc_handle_t handle, int* method);
+
+/**
+ * The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+ * TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
+ * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+ * for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
+ * integration grid is held fixed, as in most programs: the frequencies differ from the
+ * finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+ * that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+ * from its own density: that replaces the energy, orbitals and density and drops the stored
+ * gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+ * The rest of this comment is about the default, TRC_HESSIAN_FD.
+ *
  * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
  * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
  *
@@ -935,7 +966,7 @@ int trc_polarizability(trc_handle_t handle, double* alpha);
  * Whether trc_run_nmr will be refused for this context's current settings, answered before
  * any SCF: TRC_OK, or TRC_ERR_UNSUPPORTED with the message (trc_message) the run would give.
  * Refused: an open shell, --df, PCM, an effective core potential, shells above d, a
- * meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank. (ABI 1.42.)
+ * meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank. (ABI 1.47.)
  */
 int trc_check_nmr(trc_handle_t handle);
 
@@ -947,7 +978,7 @@ int trc_check_nmr(trc_handle_t handle);
  * Refused (TRC_ERR_UNSUPPORTED) for the trc_check_nmr list, a non-aufbau reference, held
  * RI-MP2 or RI-CCSD results, dropped linear dependencies, or non-lenient symmetry.
  * TRC_ERR_STATE with no converged SCF; TRC_ERR_NOCONV if the response does not converge.
- * A ghost atom has a shielding too. (ABI 1.42.)
+ * A ghost atom has a shielding too. (ABI 1.47.)
  */
 int trc_run_nmr(trc_handle_t handle);
 
@@ -958,7 +989,7 @@ int trc_run_nmr(trc_handle_t handle);
  * The diamagnetic and paramagnetic parts sum to it; only the sum is independent of the
  * gauge origin (0, 0, 0) they are split at. The anisotropy is s3 - (s1 + s2)/2 of the
  * symmetrized tensor, s3 the principal value furthest from the isotropic one.
- * TRC_ERR_STATE without a stored result. (ABI 1.42.)
+ * TRC_ERR_STATE without a stored result. (ABI 1.47.)
  */
 int trc_nmr_shieldings(trc_handle_t handle, int natm, double* sigma, double* diamagnetic, double* paramagnetic, double* isotropic, double* anisotropy);
 

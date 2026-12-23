@@ -24,7 +24,7 @@ Fortran API, a `bind(c)` ABI and a `terco` CLI. See `README.md`.
 | `src/core/` | kinds glue, Boys, Cartesian/spherical tables, linalg, errors, MPI device binding |
 | `src/basis/`, `src/grid/` | basis JSON reader, decontraction; DFT grids and Becke/Stratmann partitions |
 | `src/eri/` | screening, shell-pair bins, HGP/Rys drivers, the McMurchie–Davidson J and exchange engines (`trc_mdj`, `trc_mdg`), Fock and gradient launchers |
-| `src/scf/` | SCF driver, settings, state, Fock build, DIIS, DF-JK, SOSCF, restart; subdirectories `guess/` (SAD, SAP, minao, JSON), `gradient/`, `response/` (CPHF, CPKS), `analysis/` (Hirshfeld, CHELPG, Fukui) and `vibration/` (harmonic analysis, thermochemistry) |
+| `src/scf/` | SCF driver, settings, state, Fock build, DIIS, DF-JK, SOSCF, restart; subdirectories `guess/` (SAD, SAP, minao, JSON), `gradient/`, `response/` (CPHF, CPKS), `hessian/` (analytic HF and KS), `analysis/` (Hirshfeld, CHELPG, Fukui) and `vibration/` (harmonic analysis, thermochemistry) |
 | `src/xc/`, `src/post_hf/`, `src/solvation/` | XC integration and functionals, VV10; RI-MP2, RI-CCSD(T); PCM |
 | `src/api/` | `trc_api` (Fortran) and `trc_capi` (C ABI); `include/` holds the C interfaces |
 | `src/opt/` | the geometry optimiser (DL-FIND via libdlfind), built as `libterco_opt` only with `-DTERCO_ENABLE_DLFIND=ON`; its own C ABI is `include/terco_opt.h` |
@@ -77,7 +77,7 @@ before any non-trivial change. The rules that most often break builds:
   a test pass.
 - libcint's `common_fac_sp` normalisation is applied exactly once, in basis
   construction. Å→Bohr is CODATA 2018 (0.529177210903).
-- CPHF, CPKS, Z-vector: `density_screen=.false.`; only unit-norm TDDFT screens.
+- CPHF, CPKS, Z-vector: `density_screen=.false.`; only unit-norm TDDFT and `trc_scf_hess` screen.
 - Iterative solvers report non-convergence on a breakdown or NaN; never let
   a NaN fall through a `resid >= tol` loop test as "converged".
 

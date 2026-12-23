@@ -15,6 +15,7 @@ target_sources(
 add_subdirectory(convergence)
 add_subdirectory(gradient)
 add_subdirectory(response)
+add_subdirectory(hessian)
 add_subdirectory(vibration)
 add_subdirectory(guess)
 add_subdirectory(analysis)

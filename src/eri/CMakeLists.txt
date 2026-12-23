@@ -16,6 +16,11 @@ target_sources(
           trc_ecp_grad_types.F90  # the ECP gradient's data
           trc_ecp_gbra.F90      # the ECP gradient's kernels for a g derivative bra
           trc_ecp.F90           # the scalar ECP one-electron matrix
+          trc_ecp_hess_types.F90  # the ECP Hessian's data
+          trc_ecp_hess_f.F90    # its kernels, by block size: f and below,
+          trc_ecp_hess_g.F90    # a g bra,
+          trc_ecp_hess_h.F90    # an h bra or a g ket
+          trc_ecp_hess.F90      # the ECP's terms of the analytic Hessian
           trc_mdj.F90        # the McMurchie-Davidson J engine (no quartets)
           trc_giao.F90       # field and nuclear-moment integrals over gauge-including orbitals
           trc_giao_k.F90     # the exchange matrix differentiated through the gauge factor
