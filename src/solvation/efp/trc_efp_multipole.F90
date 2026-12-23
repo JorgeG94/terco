@@ -35,6 +35,8 @@ module trc_efp_multipole
       real(dp) :: tolerance = 1.0e-12_dp
          !! e Bohr, on the norm of the last change of all dipoles
       integer :: max_iterations = 200
+      logical :: transposed = .false.
+         !! Solve with the transposed polarisabilities: the second set of dipoles the gradient needs, not an energy
    end type efp_induction_t
 
    real(dp), parameter :: CLOSE_EXPONENTS = 1.0e-5_dp
@@ -319,7 +321,15 @@ contains
 
       real(dp), allocatable :: total(:, :), change(:, :)
       real(dp) :: norm
-      integer :: tile, n, n_task
+      integer :: tile, n, n_task, row, column
+
+      ! The strides of a tensor's element (c, k) in `lmo`
+      row = 1
+      column = 3
+      if (settings%transposed) then
+         row = 3
+         column = 1
+      end if
 
       n = system%n_lmo
       tile = efp_multipole_tile(n, n)
@@ -332,7 +342,8 @@ contains
       iterations = 0
       do while (iterations < settings%max_iterations)
          iterations = iterations + 1
-         call induction_sweep(n_task, tile, settings%damping, n, system%lmo, system%lmo_owner, field, dipole, total, change)
+         call induction_sweep(n_task, tile, settings%damping, n, system%lmo, system%lmo_owner, field, row, column, &
+                              dipole, total, change)
          norm = sqrt(lp%dot(3*n, change, change))
          if (norm < settings%tolerance) exit
          ! A NaN too: no further sweep can mend it.
@@ -358,9 +369,9 @@ contains
       end do
    end subroutine zero_vector
 
-   subroutine induction_sweep(n_task, tile, damping, n, lmo, owner, field, dipole, total, change)
+   subroutine induction_sweep(n_task, tile, damping, n, lmo, owner, field, row, column, dipole, total, change)
       !! The field of all dipoles, then every dipole from its field
-      integer, intent(in) :: n_task, tile, n
+      integer, intent(in) :: n_task, tile, n, row, column
       real(dp), intent(in) :: damping
       real(dp), intent(in) :: lmo(N_OP, n), field(3*n)
       integer, intent(in) :: owner(n)
@@ -373,7 +384,7 @@ contains
          call dipole_field_item(TRC_DC_INDEX(t), tile, damping, n, lmo, owner, dipole, total)
       end do
       do concurrent(t=1:n)
-         call dipole_update_item(TRC_DC_INDEX(t), n, lmo, total, dipole, change)
+         call dipole_update_item(TRC_DC_INDEX(t), n, row, column, lmo, total, dipole, change)
       end do
    end subroutine induction_sweep
 
@@ -414,16 +425,17 @@ contains
       end do
    end subroutine dipole_field_item
 
-   pure subroutine dipole_update_item(i, n, lmo, total, dipole, change)
+   pure subroutine dipole_update_item(i, n, row, column, lmo, total, dipole, change)
       !! mu = alpha F. The tensor of a localised orbital is not symmetric; its columns are the field's components.
       !$acc routine seq
-      integer, intent(in) :: i, n
+      integer, intent(in) :: i, n, row, column
       real(dp), intent(in) :: lmo(N_OP, n), total(3, n)
       real(dp), intent(inout) :: dipole(3, n), change(3, n)
       real(dp) :: new
-      integer :: c
+      integer :: c, at
       do c = 1, 3
-         new = lmo(OP_POL - 1 + c, i)*total(1, i) + lmo(OP_POL + 2 + c, i)*total(2, i) + lmo(OP_POL + 5 + c, i)*total(3, i)
+         at = OP_POL + (c - 1)*row
+         new = lmo(at, i)*total(1, i) + lmo(at + column, i)*total(2, i) + lmo(at + 2*column, i)*total(3, i)
          change(c, i) = new - dipole(c, i)
          dipole(c, i) = new
       end do
