@@ -268,7 +268,8 @@ contains
          end if
          call fit_both(centres, npt, grid, attraction, opts, damping, table, error)
       end if
-      !$acc exit data delete(grid, attraction)
+      call map_delete(npt, grid)
+      !$acc exit data delete(attraction)
       if (error%has_error()) return
       call finish(table, whole, damping, steps)
    end subroutine trc_damping_parameters
@@ -297,7 +298,7 @@ contains
       call build_grid(elements, centres, opts%vdw_scale, grid, table, error)
       if (error%has_error()) return
       !$acc update self(grid)
-      !$acc exit data delete(grid)
+      call map_delete(size(grid, 2), grid)
    end subroutine trc_damping_grid
 
    subroutine trc_damping_potential(b, density, grid, potential, error, options)
@@ -634,12 +635,28 @@ contains
       else
          allocate (grid(3, npt))
          !$acc update device(offset)
-         !$acc enter data create(grid)
+         call map_create(npt, grid)
          call fill_kernel(n_mask, n, points, radii, scales, n_unit, unit_at, n_units, unit, mask, offset, npt, grid)
       end if
       !$acc exit data delete(points, radii, scales, n_unit, unit_at, unit, mask, offset)
       call step_off(table, ST_GRID, clock)
    end subroutine build_grid
+
+   subroutine map_create(npt, grid)
+      !! `grid`'s device copy, not filled, and no descriptor: one made for `build_grid`'s allocatable dummy stays behind when
+      !! the caller deletes the array under its own name, and a later call at another stack depth stops on it
+      !! ("partially present", nvfortran 26.9).
+      integer, intent(in) :: npt
+      real(dp), intent(inout) :: grid(3, npt)
+      !$acc enter data create(grid)
+   end subroutine map_create
+
+   subroutine map_delete(npt, grid)
+      !! Removes the device copy `map_create` made
+      integer, intent(in) :: npt
+      real(dp), intent(inout) :: grid(3, npt)
+      !$acc exit data delete(grid)
+   end subroutine map_delete
 
    subroutine unit_sphere_kernel(n_units, n_unit, unit_at, unit)
       !! Every layer's Fibonacci sphere, one after the other
