@@ -4,9 +4,10 @@ module check_efp_gradient_suite
    !!  1. every term of every fragment's shift and turn against finite differences of trc_efp_energy, extrapolated from two
    !!     steps: two waters, and four waters and two ammonias in arbitrary orientations;
    !!  2. the same with the damped induction field;
-   !!  3. a shift and a turn of the whole system change nothing. Run from test/.
+   !!  3. a shift and a turn of the whole system change nothing;
+   !!  4. the close pairs in several blocks, and without the pairs `overlap_cut` leaves out, give the same. Run from test/.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use pic_logger, only: global_logger
    use testdrive, only: new_unittest, unittest_type, error_type, check
@@ -24,7 +25,7 @@ module check_efp_gradient_suite
    real(dp), parameter :: STEP = 4.0e-3_dp
       !! Bohr and radian; the second step is half of it
    real(dp), parameter :: TOL = 1.0e-10_dp
-      !! Hartree/Bohr and Hartree/radian. gfortran 15 on x86-64: 1.3e-13
+      !! Hartree/Bohr and Hartree/radian. gfortran 15 on x86-64 and a V100: 6.8e-12, the dispersion's E7
    character(len=14), parameter :: TERM(5) = [character(len=14) :: "electrostatics", "polarization", "repulsion", &
                                               "dispersion", "transfer"]
 
@@ -36,7 +37,8 @@ contains
                   new_unittest("EFP2 gradient of the water dimer matches finite differences", test_dimer), &
                   new_unittest("EFP2 gradient of turned water and ammonia matches finite differences", test_mixed), &
                   new_unittest("EFP2 gradient with a damped induction field matches finite differences", test_damped), &
-                  new_unittest("EFP2 gradient of moving the whole system is zero", test_whole) &
+                  new_unittest("EFP2 gradient of moving the whole system is zero", test_whole), &
+                  new_unittest("EFP2 gradient in blocks and with the pair cut-off is the same", test_blocks) &
                   ]
    end subroutine collect_efp_gradient
 
@@ -189,6 +191,60 @@ contains
          if (allocated(error)) return
       end do
    end subroutine test_whole
+
+   subroutine test_blocks(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_efp_potential_t), allocatable :: potentials(:)
+      type(trc_efp_gradient_t) :: whole, blocked, cut
+      type(trc_efp_energy_options_t) :: options
+      type(error_t) :: err
+      integer, allocatable :: type_of(:)
+      real(dp), allocatable :: r(:, :)
+      real(dp) :: difference
+      call load("water_ammonia", potentials, type_of, r, err)
+      ! Far enough apart for the cut-off to leave pairs out
+      r = 1.6_dp*r
+      call spread_out(potentials, type_of, r)
+      options%overlap_cut = 0.0_dp
+      call trc_efp_gradient_compute(potentials, type_of, r, whole, err, options)
+      options%memory_bytes = 600000_int64
+      call trc_efp_gradient_compute(potentials, type_of, r, blocked, err, options)
+      call trc_efp_gradient_compute(potentials, type_of, r, cut, err)
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call check(error, whole%blocks == 1 .and. blocked%blocks > 1 .and. cut%close_pairs > 0 .and. &
+                 cut%close_pairs < whole%close_pairs, "blocks "//to_string(whole%blocks)//", "//to_string(blocked%blocks)// &
+                 "; close pairs "//to_string(whole%close_pairs)//", "//to_string(cut%close_pairs))
+      if (allocated(error)) return
+      difference = max(maxval(abs(blocked%shift - whole%shift)), maxval(abs(blocked%turn - whole%turn)))
+      call global_logger%info("efp gradient: "//to_string(blocked%blocks)//" blocks for one differ by "// &
+                              to_string(difference, "es9.2"))
+      call check(error, difference < 1.0e-13_dp, "in blocks: differs by "//to_string(difference, "es10.2"))
+      if (allocated(error)) return
+      difference = max(maxval(abs(cut%shift - whole%shift)), maxval(abs(cut%turn - whole%turn)))
+      call global_logger%info("efp gradient: "//to_string(cut%close_pairs)//" of "//to_string(whole%close_pairs)// &
+                              " pairs differ by "//to_string(difference, "es9.2"))
+      call check(error, difference < 1.0e-10_dp, "with the cut-off: differs by "//to_string(difference, "es10.2"))
+   end subroutine test_blocks
+
+   subroutine spread_out(potentials, type_of, r)
+      !! Put the potentials' own geometries at the fragments' first atoms
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(inout) :: r(:, :)
+      real(dp) :: at(3)
+      integer :: f, k, first
+      first = 0
+      do f = 1, size(type_of)
+         associate (p => potentials(type_of(f)))
+            at = r(:, first + 1)
+            do k = 1, p%n_atoms
+               r(:, first + k) = at + p%points(:, k) - p%points(:, 1)
+            end do
+            first = first + p%n_atoms
+         end associate
+      end do
+   end subroutine spread_out
 
 end module check_efp_gradient_suite
 

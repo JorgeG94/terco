@@ -16,13 +16,14 @@ module trc_efp_energy
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
    use trc_device_memory, only: device_memory_free_bytes
-   use trc_efp_integrals, only: efp_pair_block_t, efp_integrals_close_pairs, efp_integrals_pair_words, WANT_LMO, &
-                                WANT_TRANSFER, WANT_SELF
+   use trc_efp_integrals, only: efp_pair_block_t, efp_integrals_close_pairs, efp_integrals_pair_words, &
+                                efp_integrals_own_pairs, WANT_LMO, WANT_TRANSFER, WANT_SELF
    use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_field, efp_multipole_induction, &
                                 efp_induction_t
    use trc_efp_pair, only: efp_pair_dispersion, efp_pair_overlap_terms, efp_pair_transfer, E_REPULSION, E_DISP6, E_DISP7, &
                            E_DISP8, N_TERM
    use trc_efp_potential, only: trc_efp_potential_t
+   use trc_efp_slopes, only: efp_slopes_pair_words
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
@@ -32,6 +33,7 @@ module trc_efp_energy
 
    public :: trc_efp_energy_t, trc_efp_energy_options_t
    public :: trc_efp_energy_compute
+   public :: efp_energy_choose_block
 
    type :: trc_efp_energy_options_t
       type(efp_induction_t) :: induction
@@ -202,7 +204,7 @@ contains
       last = 0
       do while (last < size(pairs, 2) .and. .not. error%has_error())
          first = last + 1
-         call choose_block(system, pairs, want, opts%memory_bytes, first, last, error)
+         call efp_energy_choose_block(system, pairs, want, .false., opts%memory_bytes, first, last, error)
          if (error%has_error()) exit
          energy%blocks = energy%blocks + 1
          call steps%step_on(lp, ST_PLAN, clock)
@@ -250,37 +252,25 @@ contains
    end subroutine orbital_matrices
 
    subroutine own_kinetic(system, lp, steps, own, own_group, error)
-      !! The kinetic energy between a potential's own orbitals, which no placement changes: from the first fragment of each
-      !! potential paired with itself
+      !! The kinetic energy between a potential's own orbitals
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
       type(step_table_t), intent(inout) :: steps
       type(efp_pair_block_t), intent(inout) :: own
       integer, allocatable, intent(out) :: own_group(:)
       type(error_t), intent(inout) :: error
-      integer, allocatable :: pairs(:, :), first_of(:)
-      integer :: f, t, n
-
-      allocate (first_of(system%n_types), own_group(system%n_types), source=0)
-      do f = system%n_fragments, 1, -1
-         first_of(system%fragment(FR_TYPE, f)) = f
-      end do
-      allocate (pairs(2, count(first_of > 0)))
-      n = 0
-      do t = 1, system%n_types
-         if (first_of(t) == 0) cycle
-         n = n + 1
-         pairs(:, n) = first_of(t)
-         own_group(t) = n
-      end do
+      integer, allocatable :: pairs(:, :)
+      call efp_integrals_own_pairs(system, pairs, own_group)
       call own%plan(system, pairs, WANT_SELF, error)
       if (.not. error%has_error()) call orbital_matrices(system, lp, steps, own)
    end subroutine own_kinetic
 
-   subroutine choose_block(system, pairs, want, limit, first, last, error)
+   subroutine efp_energy_choose_block(system, pairs, want, gradient, limit, first, last, error)
       !! The pairs `first` to `last` that fit the memory. A block needs one pair at least.
       type(trc_efp_system_t), intent(in) :: system
       integer, intent(in) :: want
+      logical, intent(in) :: gradient
+         !! Make room for the weights of the gradient too
       integer, intent(in) :: pairs(:, :)
       integer(int64), intent(in) :: limit
       integer, intent(in) :: first
@@ -294,6 +284,7 @@ contains
          !! In one block at most: the launches have fewer tasks than it has elements, and their index is a default integer
       integer(int64) :: room, words, n
       integer :: k
+      logical :: alike
 
       room = limit
       if (room <= 0) then
@@ -305,10 +296,11 @@ contains
       last = first - 1
       n = 0
       do k = first, size(pairs, 2)
-         if (k == first) then
+         alike = k > first
+         if (alike) alike = all(system%fragment(FR_TYPE, pairs(:, k)) == system%fragment(FR_TYPE, pairs(:, k - 1)))
+         if (.not. alike) then
             n = efp_integrals_pair_words(system, pairs(:, k), want)
-         else if (any(system%fragment(FR_TYPE, pairs(:, k)) /= system%fragment(FR_TYPE, pairs(:, k - 1)))) then
-            n = efp_integrals_pair_words(system, pairs(:, k), want)
+            if (gradient) n = n + efp_slopes_pair_words(system, pairs(:, k), want)
          end if
          words = words + n
          if (8*words > room .or. (words > ELEMENTS .and. k > first)) exit
@@ -319,6 +311,6 @@ contains
                         to_string(8*n/1048576 + 1)//" MiB of device memory, and "//to_string(room/1048576)// &
                         " MiB are allowed: use smaller fragments or projection bases")
       end if
-   end subroutine choose_block
+   end subroutine efp_energy_choose_block
 
 end module trc_efp_energy
