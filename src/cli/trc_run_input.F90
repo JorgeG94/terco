@@ -141,6 +141,7 @@ module trc_run_input
       run_input_key_t("makefp", "solver", "make-efp-solver", KIND_STRING), &
       run_input_key_t("makefp", "tolerance", "make-efp-tolerance", KIND_FLOAT), &
       run_input_key_t("makefp", "max_iterations", "make-efp-iterations", KIND_INT), &
+      run_input_key_t("makefp", "multipoles", "make-efp-multipoles", KIND_STRING), &
       run_input_key_t("makefp", "file", "make-efp-file", KIND_PATH), &
       run_input_key_t("efp", "potentials", "efp", KIND_PATH_LIST), &
       run_input_key_t("efp", "fit", "efp-fit", KIND_BOOL), &

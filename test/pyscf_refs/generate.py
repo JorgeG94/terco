@@ -6003,6 +6003,141 @@ def gen_dma():
     w.write()
 
 
+def gen_dma_split():
+    """test/check_dma.F90's pyscf side: the split distributed multipoles (trc_dma_grid.F90) from its header's
+    definition. Every primitive pair with exponent sum z gives the share f = exp(-ln 2 (z/s)^4) of its density to a grid
+    and the rest to the nearest point(s). The nearest-point part comes from libcint's integrals, as gen_dma's; the grid
+    part from pyscf's orbitals, radial meshes and Lebedev spheres and a Becke partition written here. Nothing of terco's
+    enters.
+
+    SITE_i uses the grid trc_dma_grid documents (50 Treutler-Ahlrichs shells with carbon's scale, 194 points, on every
+    expansion point) and its correction of the molecular sums, so it must be met to round-off. FINE_i is the same
+    partition on 120 x 974 points without a correction, which is what that grid approximates. TOTAL_i: as gen_dma's.
+
+    Cases: water out of every coordinate plane, in d-aug-cc-pVDZ at the switch terco uses and in cc-pVTZ at one large
+    enough to bring the f functions to the grid. The orbitals are committed, not the density, in terco's order and normalisation (gen_dma)."""
+    from pyscf.dft import LebedevGrid
+    bohr = 0.529177210903  # CODATA 2018, as terco
+    quad = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+    octu = [(0, 0, 0), (1, 1, 1), (2, 2, 2), (0, 0, 1), (0, 0, 2), (0, 1, 1), (1, 1, 2), (0, 2, 2), (1, 2, 2), (0, 1, 2)]
+    origin = np.array([0.7, -1.1, 0.4])
+    water = [("O", (0.054486086163, 0.006956650444, 0.084485894601)),
+             ("H", (-0.644659645693, 0.602673068135, -0.191853863565)),
+             ("H", (0.138790927235, -0.667261150268, -0.592544029482))]
+    cases = [("water_d-aug-cc-pvdz", water, "d-aug-cc-pvdz", 0.35), ("water_cc-pvtz", water, "cc-pvtz", 3.0)]
+
+    def powers(x):
+        """(20, n): the monomials of charge, dipole, quadrupole and octupole"""
+        return np.array([np.ones(len(x))] + [x[:, a] for a in range(3)] + [x[:, a] * x[:, b] for a, b in quad]
+                        + [x[:, a] * x[:, b] * x[:, c] for a, b, c in octu])
+
+    def moments(mol, weight, point):
+        """The 20 moment integrals about `point` traced with `weight` over functions"""
+        with mol.with_common_orig(point):
+            ints = np.concatenate([mol.intor("int1e_ovlp")[None], mol.intor("int1e_r"),
+                                   mol.intor("int1e_rr")[[3 * a + b for a, b in quad]],
+                                   mol.intor("int1e_rrr")[[9 * a + 3 * b + c for a, b, c in octu]]])
+        return np.einsum("xij,ij->x", ints, weight)
+
+    def moved(m, d):
+        """Moments about a point at d, taken about the origin instead"""
+        q, mu = m[0], m[1:4]
+        s = np.zeros((3, 3))
+        for v, (a, b) in zip(m[4:10], quad):
+            s[a, b] = s[b, a] = v
+        second = [s[a, b] + d[a] * mu[b] + d[b] * mu[a] + d[a] * d[b] * q for a, b in quad]
+        third = [v + d[a] * s[b, c] + d[b] * s[a, c] + d[c] * s[a, b] + d[a] * d[b] * mu[c] + d[a] * d[c] * mu[b]
+                 + d[b] * d[c] * mu[a] + d[a] * d[b] * d[c] * q for v, (a, b, c) in zip(m[10:], octu)]
+        return np.concatenate([[q], mu + q * d, second, third])
+
+    def on_grid(pmol, dm, points, size, n_radial, n_angular):
+        """(20, points) moments of the density `dm` times each point's cell"""
+        r, dr = dft.radi.treutler_ahlrichs(n_radial, 6)
+        sphere = LebedevGrid.MakeAngularGrid(n_angular)
+        x = (r[:, None, None] * sphere[None, :, :3]).reshape(-1, 3)
+        w = (4 * np.pi * (r * r * dr)[:, None] * sphere[None, :, 3]).ravel()
+        n = len(points)
+        out = np.zeros((20, n))
+        for own in range(n):
+            y = x + points[own]
+            d = np.linalg.norm(y[:, None] - points, axis=2)
+            cell = np.ones_like(d)
+            for i in range(n):
+                for j in range(n):
+                    if i == j:
+                        continue
+                    mu = (d[:, i] - d[:, j]) / np.linalg.norm(points[i] - points[j])
+                    u = (size[i] - size[j]) / (size[i] + size[j])
+                    mu = mu + np.clip(u / (u * u - 1.0), -0.5, 0.5) * (1.0 - mu * mu)
+                    cell[:, i] *= 0.5 * (1.0 - (1.5 * mu - 0.5 * mu ** 3))
+            total = cell.sum(axis=1)
+            share = np.divide(cell[:, own], total, out=np.zeros(len(x)), where=total > 0.0)
+            ao = pmol.eval_gto("GTOval_cart", y)
+            out[:, own] = powers(x) @ (w * share * np.einsum("gi,gi->g", ao @ dm, ao))
+        return out
+
+    w = RefWriter("dma_split.ref")
+    w.header("dma_split", [TEST / "basis_sets" / (c[2] + ".json") for c in cases])
+    w.int_("NCASE", len(cases))
+    w.vector("TOTAL_ORIGIN", origin)
+    for ic, (name, atoms_angstrom, basname, switch) in enumerate(cases, start=1):
+        atoms = [(sym, tuple(float(x) / bohr for x in r)) for sym, r in atoms_angstrom]
+        bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), {sym: gto.charge(sym) for sym, _ in atoms})
+        mol = gto.M(atom=atoms, unit="Bohr", basis=bas, cart=True, verbose=0)
+        mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, f"gen_dma_split {name}")
+        nocc = mol.nelectron // 2
+        dm = np.asarray(mf.make_rdm1())
+        coords = mol.atom_coords()
+        points = np.array(list(coords) + [0.5 * (coords[1] + coords[0]), 0.5 * (coords[2] + coords[0])])
+        size = np.array([0.65, 0.325, 0.325, 0.65, 0.65])
+
+        pmol, contraction = mol.decontract_basis(aggregate=True)
+        dprim = contraction @ dm @ contraction.T
+        of = np.repeat(np.arange(pmol.nbas), np.diff(pmol.ao_loc_nr()))
+        expo = np.array([pmol.bas_exp(i)[0] for i in range(pmol.nbas)])[of]
+        centre = np.array([pmol.bas_coord(i) for i in range(pmol.nbas)])[of]
+        zeta = expo[:, None] + expo[None, :]
+        diffuse = np.exp(-np.log(2.0) * (zeta / switch) ** 4)
+        product = (expo[:, None, None] * centre[:, None] + expo[None, :, None] * centre[None]) / zeta[..., None]
+        d2 = ((product[:, :, None] - points) ** 2).sum(axis=3)
+        owns = d2 - d2.min(axis=2, keepdims=True) <= 1.0e-6
+        near = np.array([moments(pmol, dprim * (1.0 - diffuse) * owns[:, :, k] / owns.sum(axis=2), points[k])
+                         for k in range(len(points))]).T
+
+        middle = points.mean(axis=0)
+        exact = moments(pmol, dprim * diffuse, middle)
+        grid = on_grid(pmol, dprim * diffuse, points, size, 50, 194)
+        for block in (slice(0, 1), slice(1, 4), slice(4, 10), slice(10, 20)):
+            found = sum(moved(grid[:, k], points[k] - middle) for k in range(len(points)))
+            grid[block] += ((exact - found)[block] / len(points))[:, None]
+        fine = on_grid(pmol, dprim * diffuse, points, size, 120, 974)
+        total = -moments(mol, dm, origin)
+        check = -sum(moved((near + grid)[:, k], points[k] - origin) for k in range(len(points)))
+        assert abs(check - total).max() < 1e-9, f"gen_dma_split {name}: the sums are off by {abs(check - total).max()}"
+
+        perm = terco_to_pyscf_perm(atoms, bas)
+        norm = np.concatenate([np.full((l + 1) * (l + 2) // 2, np.sqrt(4 * np.pi / (2 * l + 1)) if l > 1 else 1.0)
+                               for l in (mol.bas_angular(ib) for ib in range(mol.nbas))])
+        print(f"  dma_split {name:18s} E {mf.e_tot:.10f}  on the grid {exact[0]:.4f} electrons, "
+              f"grid error {abs(grid - fine).max():.1e}")
+        w.str_(f"NAME_{ic}", name)
+        w.str_(f"BASIS_{ic}", basname)
+        w.real(f"SWITCH_{ic}", switch)
+        w.int_(f"NATM_{ic}", mol.natm)
+        w.vector(f"Z_{ic}", mol.atom_charges())
+        w.matrix(f"R_{ic}", coords.T)
+        w.int_(f"NAO_{ic}", mol.nao)
+        w.int_(f"NOCC_{ic}", nocc)
+        w.matrix(f"COCC_{ic}", (mf.mo_coeff[:, :nocc] * norm[:, None])[perm])
+        w.int_(f"NPTS_{ic}", len(points))
+        w.matrix(f"POINTS_{ic}", points.T)
+        w.matrix(f"SITE_{ic}", -(near + grid))
+        w.matrix(f"FINE_{ic}", -(near + fine))
+        w.vector(f"TOTAL_{ic}", total)
+    w.end()
+    w.write()
+
+
 def gen_esp_damping():
     """test/check_esp_damping.F90's reference: the electrons' potential from
     libcint's int1e_grids, and metalquicha's screening grid and fit
@@ -9909,6 +10044,7 @@ CASES = {
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
     "dma": gen_dma,
+    "dma_split": gen_dma_split,
     "esp_damping": gen_esp_damping,
     "rccsd_ints": gen_rccsd_ints,
     "uccsd_ints": gen_uccsd_ints,

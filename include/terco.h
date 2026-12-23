@@ -983,6 +983,15 @@ int trc_set_makefp(trc_handle_t handle, int ncore, int quadrupole, double vdw_sc
 int trc_set_makefp_response(trc_handle_t handle, int solver, double tolerance, int max_iteration);
 
 /**
+ * Where the distributed multipoles of trc_run_makefp come from (ABI 1.42). `diffuse_switch` 0 (the default) gives
+ * every pair of primitives to the expansion point nearest its centre, as GAMESS does; use it only without diffuse
+ * functions. A positive value, in 1/Bohr^2, moves the pairs whose exponents add up to less than about that to a grid
+ * divided between the points, which is stable with diffuse functions: 0.35 is the tested value. TRC_ERR_BADARG for a
+ * negative one or one above 100. Drops a stored potential.
+ */
+int trc_set_makefp_multipoles(trc_handle_t handle, double diffuse_switch);
+
+/**
  * Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
  * TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
  * run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or

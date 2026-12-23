@@ -338,6 +338,9 @@ program trc_main
    call r%cli%add_option("make-efp-memory", "device memory the response of --make-efp may use, GiB (default: what is free)")
    call r%cli%add_option("make-efp-solver", "how --make-efp solves the response: auto (dense if it fits in memory, else "// &
                          "iterative; the default), dense or iterative")
+   call r%cli%add_option("make-efp-multipoles", "which expansion point --make-efp gives the density to: nearest (each "// &
+                         "primitive pair to the nearest, as GAMESS; the default) or split (diffuse pairs through a grid; "// &
+                         "use it with diffuse functions)")
    call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
    call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &

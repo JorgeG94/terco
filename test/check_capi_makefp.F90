@@ -26,7 +26,8 @@ module check_capi_makefp_suite
                                trc_set_convergence, trc_set_force_cartesian, trc_set_jkfit_json, trc_set_df, &
                                trc_set_ao_norm, trc_set_symmetry, trc_run_scf, trc_run_polarizability, trc_energy, &
                                trc_message, trc_mo_coefficients, trc_mo_energies, trc_timing, trc_timing_count, &
-                               trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, &
+                               trc_set_makefp, trc_set_makefp_response, trc_set_makefp_multipoles, &
+                               trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, &
                                trc_makefp_points, trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, &
                                trc_makefp_polarizabilities, trc_makefp_quadrupole_tensors, TRC_TIMING_NAME_MAX, &
                                TRC_AO_NORM_UNIT, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_BADARG, TRC_ERR_STATE, &
@@ -289,6 +290,19 @@ contains
          call check(error, rc == TRC_OK .and. n == 5 .and. ncore == 0 .and. quadrupole == 1, "no core orbital left out")
       end if
       if (.not. allocated(error)) then
+         rc = trc_set_makefp_multipoles(handle, 0.35_c_double)
+         call check(error, rc == TRC_OK .and. &
+                    trc_makefp_dimensions(handle, k, n, ncore, nocc, nao, nf, quadrupole) == TRC_ERR_STATE, &
+                    "a new diffuse switch drops the potential")
+         rc = trc_run_makefp(handle)
+      end if
+      if (.not. allocated(error)) call check(error, rc == TRC_OK, "split multipoles: "//message_of(handle))
+      if (.not. allocated(error)) call read_potential(error, handle, second)
+      if (.not. allocated(error)) then
+         call check(error, largest_difference(first%electronic, second%electronic) > 1.0e-3_dp .and. &
+                    abs(sum(second%electronic) + 10.0_dp) < 1.0e-9_dp, "split multipoles: other charges, the same sum")
+      end if
+      if (.not. allocated(error)) then
          rc = trc_run_scf(handle)
          call check(error, trc_makefp_dimensions(handle, k, n, ncore, nocc, nao, nf, quadrupole) == TRC_ERR_STATE, &
                     "a new SCF drops the potential")
@@ -350,6 +364,10 @@ contains
                     .and. trc_set_makefp_response(handle, 0_c_int, 1.0_c_double, 0_c_int) == TRC_ERR_BADARG &
                     .and. trc_set_makefp_response(handle, 0_c_int, 0.0_c_double, -1_c_int) == TRC_ERR_BADARG, &
                     "response settings out of range")
+      end if
+      if (.not. allocated(error)) then
+         call check(error, trc_set_makefp_multipoles(handle, -0.35_c_double) == TRC_ERR_BADARG &
+                    .and. trc_set_makefp_multipoles(handle, 101.0_c_double) == TRC_ERR_BADARG, "diffuse switch out of range")
       end if
       rc = trc_destroy(handle)
 

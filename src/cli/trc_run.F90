@@ -204,6 +204,7 @@ module trc_run
       integer :: makefp_solver = 0             !! --make-efp-solver, trc_set_makefp_response's numbers
       real(dp) :: makefp_tolerance = 0.0_dp    !! --make-efp-tolerance
       integer :: makefp_iterations = 0         !! --make-efp-iterations
+      real(dp) :: makefp_diffuse_switch = 0.0_dp  !! --make-efp-multipoles: 0 for nearest
       character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
       logical :: makefp_ran = .false.
       type(run_makefp_t) :: fp

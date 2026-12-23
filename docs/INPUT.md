@@ -325,6 +325,7 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | `solver` | string | `--make-efp-solver` | `auto` (the default: dense if it fits in that memory, else iterative), `dense` or `iterative` |
 | `tolerance` | float | `--make-efp-tolerance` | relative residual the iterative response stops at (1e-7) |
 | `max_iterations` | integer | `--make-efp-iterations` | iterations after which the iterative response is an error (60) |
+| `multipoles` | string | `--make-efp-multipoles` | `nearest` (the default) or `split`, for a basis with diffuse functions |
 
 ### `[efp]`
 

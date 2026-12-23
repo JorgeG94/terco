@@ -149,6 +149,7 @@ polarizabilities. The methods and the conventions are metalquicha's. No file is 
 |---|---|
 | `trc_set_makefp(h, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib)` | the settings; -1, 1, 0, 0, 0 are the defaults: cores counted by element, all dispersion tensors, 0.7, 12, the free device memory |
 | `trc_set_makefp_response(h, solver, tolerance, max_iteration)` | how the response is solved: 0 dense if it fits in that memory, else iterative (the default), 1 dense, 2 iterative; the iterative solver's relative residual (0 is 1e-7) and most iterations (0 is 60) |
+| `trc_set_makefp_multipoles(h, diffuse_switch)` | 0 (the default) gives each pair of primitives to its nearest expansion point, as GAMESS; a positive value in 1/Bohr^2 sends the pairs with a smaller exponent sum through a divided grid, needed with diffuse functions (0.35) |
 | `trc_check_makefp(h)` | whether the run would be refused, before any SCF: an open shell, a functional, PCM, a spherical basis, shells above f, an ECP, a ghost atom, an element above krypton, a named symmetry group, more than one rank, too little memory |
 | `trc_run_makefp(h)` | the potential, after `trc_run_scf` |
 | `trc_makefp_dimensions(h, &npoint, &nlmo, &ncore, &nocc, &nao, &nfreq, &quadrupole)` | the sizes of the arrays below |
