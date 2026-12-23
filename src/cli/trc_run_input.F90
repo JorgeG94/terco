@@ -514,18 +514,19 @@ contains
       end do
    end subroutine run_input_echo
 
-   function run_input_first_outside(cli, sections) result(flag)
+   function run_input_first_outside(cli, sections, also) result(flag)
       !! The first option given, with its dashes, whose table is not among `sections`, or an empty string: for a run that
-      !! takes only a few options. The geometry does not count.
+      !! takes only a few options. The geometry does not count, nor does the option `also`, given without dashes.
       type(cli_t), intent(in) :: cli
       character(len=*), intent(in) :: sections(:)
+      character(len=*), intent(in) :: also
       character(len=:), allocatable :: flag
       type(run_input_key_t) :: spec
       integer :: i
       flag = ""
       do i = 1, NKEYS
          spec = RUN_INPUT_KEYS(i)
-         if (len_trim(spec%flag) == 0 .or. any(sections == spec%section)) cycle
+         if (len_trim(spec%flag) == 0 .or. any(sections == spec%section) .or. spec%flag == also) cycle
          if (cli%is_set(trim(spec%flag))) then
             flag = "--"//trim(spec%flag)
          else if (cli%is_set("no-"//trim(spec%flag))) then

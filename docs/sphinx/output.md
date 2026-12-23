@@ -319,6 +319,12 @@ worst rms distance of a fragment's atoms from its potential's, Bohr), `"mean pla
 electrostatics include it), `"induction iterations"` and `"close pairs"`. A term that a potential lacks the data for has
 no key.
 
+With `--grad`, `"efp"` has a `"gradient"` object with one `[x, y, z]` for each fragment under each key: `"shift"`, dE/dX of
+moving the rigid fragment (Hartree/Bohr); `"turn"`, dE/dw of a right-handed turn about the fixed axes x, y, z through
+`"origin"` (Hartree/radian); and `"origin"`, the mean of the fragment's nuclei (Bohr). The force and the torque are minus the
+first two. `"terms"` has `"shift"` and `"turn"` of `"electrostatic"`, `"polarization"`, `"exchange-repulsion"`,
+`"dispersion"` and `"charge-transfer"`, those that were computed.
+
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and
 `"mp2 total energy"` (the SCF energy plus it; a double hybrid adds `"pt2 correlation energy"`, its weighted part, and its
