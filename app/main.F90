@@ -314,7 +314,7 @@ program trc_main
                        "(grad_qv + grad_nuc + grad_solver) on top; with --rimp2, the RHF + RI-MP2 "// &
                        "gradient, and with a double-hybrid --func (b2plyp, b2gp-plyp, mpw2plyp) its "// &
                        "KS + c RI-MP2 gradient (four-centre or --df reference, restricted, one rank); "// &
-                       "refused for --rimp2/a double hybrid over an unrestricted or --pcm reference; "// &
+                       "refused for --rimp2/a double hybrid over an unrestricted reference; "// &
                        "with --riccsd or --riccsd-t, the RHF + RI-CCSD or RI-CCSD(T) gradient (see --riccsd); "// &
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
@@ -327,8 +327,7 @@ program trc_main
                        "analytic gradient) after the SCF, then harmonic vibrational analysis and RRHO "// &
                        "thermochemistry; with --rimp2 or a double hybrid the RI-MP2 reruns at every "// &
                        "displacement, so it is the correlated total's Hessian (refused where --grad "// &
-                       "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
-                       "validated), checked before any displacement runs; single rank only for now")
+                       "is); with --pcm the cavity moves with the atoms; single rank only for now")
    call r%cli%add_option("hessian-method", "--hessian by fd (finite differences of the gradient, the default) or "// &
                          "analytic (the coupled-perturbed equations: Hartree-Fock, Kohn-Sham, and --rimp2 or a "// &
                          "double hybrid over a closed shell without --df; one rank)", default="fd")
@@ -1147,8 +1146,8 @@ program trc_main
       case default
          call run_die(r, "--opt-init-hessian must be terco or dlfind, got '"//r%opt_init_hessian_arg//"'")
       end select
-      ! trc_run_hessian refuses PCM, and cb_get_hessian would turn that into a
-      ! silent fall-back to DL-FIND's own FD Hessian: refuse up front instead.
+      ! What trc_run_hessian refuses, cb_get_hessian would turn into a silent
+      ! fall-back to DL-FIND's own FD Hessian: refuse up front instead.
       if (r%tddft .and. r%opt_hessian_source_kind == TRC_OPT_HESS_TERCO .and. &
           ((r%opt_target_kind == TRC_OPT_TARGET_SADDLE .and. r%opt_saddle_method_kind == TRC_OPT_SADDLE_PRFO) .or. &
            r%opt_algorithm_kind == TRC_OPT_ALG_NR)) then
@@ -1160,12 +1159,6 @@ program trc_main
            r%opt_algorithm_kind == TRC_OPT_ALG_NR)) then
          call run_die(r, "--opt with --riccsd: terco's own FD Hessian (--opt-init-hessian terco) is not implemented "// &
                   "for RI-CCSD; pass --opt-init-hessian dlfind for a P-RFO or NR search")
-      end if
-      if (len(r%pcm) > 0 .and. r%opt_hessian_source_kind == TRC_OPT_HESS_TERCO .and. &
-          ((r%opt_target_kind == TRC_OPT_TARGET_SADDLE .and. r%opt_saddle_method_kind == TRC_OPT_SADDLE_PRFO) .or. &
-           r%opt_algorithm_kind == TRC_OPT_ALG_NR)) then
-         call run_die(r, "--opt with --pcm: terco's own FD Hessian (--opt-init-hessian terco) is not "// &
-                  "validated with PCM; pass --opt-init-hessian dlfind for a P-RFO or NR search")
       end if
       if (r%cli%is_set("opt-hessian-update")) then
          call r%cli%get("opt-hessian-update", sval, r%err)
@@ -1801,7 +1794,7 @@ program trc_main
    end if
    r%stage = "hessian"
    if (r%hessian .and. r%conv /= 0) then
-      ! trc_run_hessian's own refusals (--pcm, an RI-MP2/double-hybrid
+      ! trc_run_hessian's own refusals (an RI-MP2/double-hybrid
       ! reference outside the RI-MP2 gradient's scope, --df outside its
       ! own scope, more than one rank) come back through `api`, exactly as
       ! --grad's do -- checked

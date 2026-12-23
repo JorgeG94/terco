@@ -43,7 +43,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 43
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -811,7 +811,8 @@ int trc_set_geometry(trc_handle_t handle, const double* xyz);
  * reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
  * RI-MP2 result (ABI 1.15 and 1.34 lifted earlier refusals for double hybrids and spherical
  * bases). PCM: the continuum is rebuilt with the same pcm_* settings, and its gradient terms are
- * added.
+ * added; with RI-MP2 its charges are those of the reference density alone, and it responds in the
+ * Z-vector (ABI 1.43).
  */
 int trc_run_gradient(trc_handle_t handle);
 
@@ -853,7 +854,7 @@ int trc_check_rccsd_gradient(trc_handle_t handle);
  * TRC_OK when nothing known up front refuses it, otherwise the status
  * and message (trc_message) trc_run_rimp2 or trc_run_gradient would
  * give -- no auxiliary basis, l above this build's kernels, a
- * reference outside the gradient's scope (unrestricted, PCM, a
+ * reference outside the gradient's scope (unrestricted, a
  * spin-component-scaled double hybrid, a functional with no CPKS
  * kernel), more than one rank. A geometry optimiser asks this before
  * its first step (trc_opt_run with trc_opt_set_rimp2): a refusal
@@ -919,8 +920,8 @@ int trc_hessian_method(trc_handle_t handle, int* method);
  * then symmetrised. This is 6N displaced SCF+gradient runs, plus one to restore the reference.
  *
  * Refused before any displacement: no converged SCF (TRC_ERR_STATE); several ranks (no rank
- * split yet); anything trc_run_gradient would refuse, via the same check; PCM (its finite
- * difference is not validated); a non-positive step.
+ * split yet); anything trc_run_gradient would refuse, via the same check; a
+ * non-positive step. With PCM the cavity is rebuilt at every displacement.
  *
  * With an RI-MP2 result, every displaced SCF is followed by trc_run_rimp2, so the Hessian is
  * that of E_ref + c E_RI-MP2. (ABI 1.19: this was refused before.)

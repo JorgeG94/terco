@@ -13,6 +13,8 @@ module check_fd_hessian_suite
    !! the electronic energy at the reference geometry agrees with E_ELEC in
    !! the .ref to << 1e-9 Eh.
    !!
+   !! In a continuum: water/6-31G* against pyscf's analytic PCM Hessian, hessian_pcm_water_6-31gs.ref.
+   !!
    !! TOLERANCES. The hessian_tol of each case is roughly 1.5-2x what this
    !! build measures (reported on stdout every run). The only claim this
    !! test makes is "close to the h=0.005 truncation-error floor", a property
@@ -33,7 +35,7 @@ module check_fd_hessian_suite
                                trc_set_force_cartesian, trc_set_method, trc_set_convergence, &
                                trc_set_screening, trc_set_guess, trc_set_verbose, trc_run_scf, &
                                trc_run_hessian, trc_hessian, trc_set_hessian_step, trc_energy, &
-                               trc_iterations, trc_set_pcm, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, &
+                               trc_iterations, trc_set_pcm, trc_set_aux_json, trc_set_rimp2, trc_run_rimp2, TRC_OK, TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, &
                                TRC_GUESS_SAD
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, &
                            ref_read_vector, ref_read_matrix, ref_report
@@ -50,7 +52,8 @@ contains
                   new_unittest("water FD Hessian vs pyscf", test_water), &
                   new_unittest("hcn FD Hessian vs pyscf", test_hcn), &
                   new_unittest("planar nh3 FD Hessian vs pyscf", test_nh3_planar), &
-                  new_unittest("a PCM reference is refused before any SCF", test_refusal) &
+                  new_unittest("C-PCM and IEF-PCM water, FD Hessian vs pyscf", test_pcm), &
+                  new_unittest("an unrestricted RI-MP2 reference is refused before any SCF", test_refusal) &
                   ]
    end subroutine collect_fd_hessian
 
@@ -92,6 +95,62 @@ contains
       call check_case(nfail, "nh3_planar", 4.0e-5_dp, 0.12_dp)
       call verdict(error, nfail, "nh3_planar")
    end subroutine test_nh3_planar
+
+   subroutine test_pcm(error)
+      type(error_type), allocatable, intent(out) :: error
+      integer :: nfail
+      nfail = 0
+      call check_pcm_case(nfail, "cpcm")
+      call check_pcm_case(nfail, "iefpcm")
+      call verdict(error, nfail, "water in a continuum")
+   end subroutine test_pcm
+
+   subroutine check_pcm_case(nfail, model)
+      !! The cavity moves with the atoms, so this covers its response as well as the charges'.
+      integer, intent(inout) :: nfail
+      character(len=*), intent(in) :: model
+      real(dp), parameter :: HESSIAN_TOL = 2.5e-5_dp
+      !! The h = 0.005 truncation error, as for `check_case`.
+      character(len=6), parameter :: MODELS(2) = ["cpcm  ", "iefpcm"]
+      integer :: u, natm, k
+      real(dp) :: z_c(3), coords(3, 3), hess_ref(9, 9), e_ref, worst
+      real(c_double) :: hessbuf(81), e_scf
+      type(c_ptr) :: h
+      integer(c_int) :: rc
+
+      call ref_require('hessian_pcm_water_6-31gs.ref', u)
+      call ref_read_int(u, 'NAT', natm)
+      call ref_read_vector(u, 'Z', 3, z_c)
+      call ref_read_matrix(u, 'COORDS', 3, 3, coords)
+      ! The file is read in order: past the first model's values to the second's.
+      do k = 1, size(MODELS)
+         call ref_read_real(u, 'E_'//trim(MODELS(k)), e_ref)
+         call ref_read_matrix(u, 'HESS_'//trim(MODELS(k)), 9, 9, hess_ref)
+         if (MODELS(k) == model) exit
+      end do
+      call ref_close(u)
+
+      rc = trc_create(h)
+      if (rc == TRC_OK) rc = trc_set_verbose(h, 0_c_int)
+      if (rc == TRC_OK) rc = trc_set_molecule(h, 3_c_int, z_c, reshape(coords, [9]), 0_c_int, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_force_cartesian(h, 1_c_int)
+      if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/6-31gs.json'//c_null_char)
+      if (rc == TRC_OK) rc = trc_set_method(h, ''//c_null_char, 3_c_int)
+      if (rc == TRC_OK) rc = trc_set_pcm(h, model//c_null_char, 78.3553_c_double, 0_c_int, 0.0_c_double)
+      if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-12_c_double, 1.0e-10_c_double, 150_c_int, 10_c_int)
+      if (rc == TRC_OK) rc = trc_set_screening(h, 1.0e-13_c_double)
+      if (rc == TRC_OK) rc = trc_run_scf(h)
+      if (rc == TRC_OK) rc = trc_energy(h, e_scf)
+      call expect(nfail, rc == TRC_OK, model//': run_scf')
+      call ref_report(nfail, abs(real(e_scf, dp) - e_ref) < 1.0e-8_dp, model//': E vs pyscf, Eh', &
+                      abs(real(e_scf, dp) - e_ref))
+      rc = trc_run_hessian(h)
+      if (rc == TRC_OK) rc = trc_hessian(h, hessbuf)
+      call expect(nfail, rc == TRC_OK, model//': run_hessian')
+      worst = maxval(abs(reshape(real(hessbuf, dp), [9, 9]) - hess_ref))
+      call ref_report(nfail, worst < HESSIAN_TOL, model//': FD Hessian vs pyscf analytic, Eh/Bohr^2', worst)
+      rc = trc_destroy(h)
+   end subroutine check_pcm_case
 
    subroutine test_refusal(error)
       type(error_type), allocatable, intent(out) :: error
@@ -224,11 +283,10 @@ contains
 
    subroutine check_refusal(nfail)
       !!
-      !! --hessian's up-front refusal: trc_run_hessian must refuse a PCM
-      !! reference (no cavity or surface-charge derivative exists) BEFORE
-      !! spending any SCF time on a displacement, the same way
-      !! trc_run_gradient already does (gradient_capability_check, shared
-      !! between the two). Checked by requiring TRC_ERR_UNSUPPORTED, the SCF
+      !! --hessian's up-front refusal: trc_run_hessian must refuse an unrestricted
+      !! RI-MP2 reference, which has no gradient, BEFORE spending any SCF time on a
+      !! displacement (gradient_capability_check, shared with trc_run_gradient).
+      !! Checked by requiring TRC_ERR_UNSUPPORTED, the SCF
       !! iteration count unchanged (any displaced or restoring SCF would
       !! overwrite it, and a warm-started one takes far fewer iterations than
       !! the SAD start), and NO Hessian left to read (trc_hessian then reports
@@ -247,22 +305,24 @@ contains
 
       rc = trc_create(h)
       rc = trc_set_verbose(h, 0_c_int)
-      rc = trc_set_molecule(h, 3_c_int, z_c, xyz_c, 0_c_int, 1_c_int)
+      rc = trc_set_molecule(h, 3_c_int, z_c, xyz_c, 1_c_int, 2_c_int)
       rc = trc_set_force_cartesian(h, 1_c_int)
       rc = trc_set_basis_json(h, 'basis_sets/sto-3g.json'//c_null_char)
-      rc = trc_set_method(h, 'pbe'//c_null_char, 2_c_int)
-      call expect(nfail, rc == TRC_OK, 'refusal: set_method (pbe)')
-      rc = trc_set_pcm(h, 'cpcm'//c_null_char, 78.3553_c_double, 0_c_int, 0.0_c_double)
-      call expect(nfail, rc == TRC_OK, 'refusal: set_pcm (cpcm, water)')
+      rc = trc_set_method(h, ''//c_null_char, 2_c_int)
+      rc = trc_set_aux_json(h, 'basis_sets/def2-svp-rifit.json'//c_null_char)
+      call expect(nfail, rc == TRC_OK, 'refusal: set_aux_json')
+      rc = trc_set_rimp2(h, 0_c_int, 0_c_int)
       rc = trc_set_convergence(h, 1.0e-10_c_double, 1.0e-6_c_double, 100_c_int, 10_c_int)
       rc = trc_set_screening(h, 1.0e-12_c_double)
       rc = trc_set_guess(h, TRC_GUESS_SAD, c_null_ptr, 1_c_int)
       rc = trc_run_scf(h)
-      call expect(nfail, rc == TRC_OK, 'refusal: run_scf (the PCM energy runs fine)')
+      call expect(nfail, rc == TRC_OK, 'refusal: run_scf')
+      rc = trc_run_rimp2(h)
+      call expect(nfail, rc == TRC_OK, 'refusal: run_rimp2 (the energy runs fine)')
 
       rc = trc_iterations(h, it_before)
       rc = trc_run_hessian(h)
-      call expect(nfail, rc == TRC_ERR_UNSUPPORTED, 'refusal: trc_run_hessian refuses a PCM reference up front')
+      call expect(nfail, rc == TRC_ERR_UNSUPPORTED, 'refusal: trc_run_hessian refuses an unrestricted RI-MP2 reference up front')
       rc = trc_iterations(h, it_after)
       call expect(nfail, it_after == it_before, 'refusal: no SCF ran before the refusal')
 

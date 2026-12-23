@@ -62,14 +62,11 @@ contains
          ! own rule: restricted exactly when no electron is unpaired.
          have_func = len(r%func) > 0
          if (have_func) have_func = xc_functional_by_name(r%func, func)
-         refusal = rimp2_grad_reference_refusal(have_func, func, merge(1, 2, r%uhf == 0), len(r%pcm) > 0)
+         refusal = rimp2_grad_reference_refusal(have_func, func, merge(1, 2, r%uhf == 0))
          if (len(refusal) > 0) refusal = "--opt: "//refusal
          return
       end if
-      ! --pcm is allowed: the analytic PCM gradient is validated, and each
-      ! step's SCF rebuilds the cavity at that step's geometry. Only terco's
-      ! own FD Hessian (trc_run_hessian) still refuses PCM; main.F90 refuses
-      ! the searches that would ask for it, once --opt-init-hessian is parsed.
+      ! --pcm is allowed: each step's SCF rebuilds the cavity at that step's geometry.
    end function run_opt_capability_check
 
    module function run_opt_geometry_is_linear(natm, z, xyz, err) result(linear)

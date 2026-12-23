@@ -7639,6 +7639,31 @@ def gen_hessian_rhf(case, basname, atoms_ang, cart):
     w.write()
 
 
+def gen_hessian_pcm(basname="6-31gs"):
+    """pyscf's analytic RHF Hessian of water in C-PCM and IEF-PCM water, at the tilted geometry of
+    gen_hessian_rhf's cases, in terco's own basis file."""
+    basfile = TEST / "basis_sets" / f"{basname}.json"
+    mol = gto.M(atom=[("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
+                      ("H", (-0.4200, -0.6300, -0.4800))],
+                basis=bse_json_basis(basfile, {"O": 8, "H": 1}), unit='Angstrom', cart=True, verbose=0)
+    w = RefWriter(f"hessian_pcm_water_{basname}.ref")
+    w.header(f"hessian_pcm water_{basname}", [basfile, ROOT / "test" / "check_fd_hessian_vs_pyscf.F90"])
+    w.int_("NAT", mol.natm)
+    w.vector("Z", np.array([8.0, 1.0, 1.0]))
+    w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)
+    for model, pyscf_method in (("cpcm", "C-PCM"), ("iefpcm", "IEF-PCM")):
+        mf = scf.RHF(mol).PCM()
+        mf.with_solvent.method = pyscf_method
+        mf.with_solvent.eps = PCM_EPS
+        mf, gnorm = _pcm_converge(mf, f"hessian_pcm water {model}")
+        mf.conv_tol_cpscf = 1.0e-9
+        hess = mf.Hessian().kernel().transpose(0, 2, 1, 3).reshape(9, 9)
+        print(f"  hessian_pcm {model}: E {mf.e_tot:.12f} |g| {gnorm:.2e} asymmetry {abs(hess - hess.T).max():.1e}")
+        w.real(f"E_{model}", mf.e_tot)
+        w.matrix(f"HESS_{model}", 0.5 * (hess + hess.T))
+    w.write()
+
+
 def gen_hessian_uhf(case, basname, atoms_ang, charge, spin, cart):
     """check_hessian_uhf.F90: pyscf's analytic UHF Hessian at a fixed
     geometry, in terco's own basis file. pyscf has none for an empty spin
@@ -9557,6 +9582,7 @@ CASES = {
          ("C", (-0.048836927914860, 0.000171974332794, 0.002721376658496)),
          ("N", (-0.011216583188155, 0.002265299995869, 1.197236031527656))],
         [1, 6, 7]),
+    "hessian_pcm_water_6-31gs": lambda: gen_hessian_pcm(),
     "hessian_rhf_water_6-31gs": lambda: gen_hessian_rhf(
         "water_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                              ("H", (-0.4200, -0.6300, -0.4800))], cart=True),

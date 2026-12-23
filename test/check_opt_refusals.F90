@@ -38,10 +38,6 @@ contains
          new_unittest("--opt-zero-modes above 3*natm is refused", test_zero_modes_too_large), &
          new_unittest("a negative --opt-zero-modes is refused", test_zero_modes_negative), &
          new_unittest("an unknown --opt-init-hessian is refused", test_bad_init_hessian), &
-         new_unittest("--pcm with a P-RFO saddle search on terco's own Hessian is refused", &
-                      test_pcm_prfo_terco_hessian), &
-         new_unittest("--pcm with --opt-algorithm nr on terco's own Hessian is refused", &
-                      test_pcm_nr_terco_hessian), &
          new_unittest("an unknown --opt-hessian-update is refused", test_bad_hessian_update), &
          new_unittest("an unknown --opt-linesearch is refused", test_bad_linesearch), &
          new_unittest("a --opt-print-level DL-FIND does not accept is refused", test_bad_print_level), &
@@ -103,8 +99,6 @@ contains
          new_unittest("--opt-constrain across an HDLC residue boundary is refused", &
                       test_constrain_crosses_residue), &
          new_unittest("--opt-constrain touching a --opt-frozen atom is refused", test_constrain_touches_frozen), &
-         new_unittest("a double hybrid over --pcm is refused (no PCM response in the RI-MP2 Z-vector)", &
-                      test_dh_pcm), &
          new_unittest("--rimp2 over an unrestricted reference is refused", test_rimp2_unrestricted), &
          new_unittest("a double hybrid over an unrestricted (UKS) reference is refused", test_dh_unrestricted), &
          new_unittest("none of the refusal cases above started an SCF or left xyz output in test/ itself", &
@@ -165,26 +159,6 @@ contains
       call refuse('water.xyz', '--opt --opt-target saddle --opt-saddle-method prfo --opt-init-hessian bogus', &
                   '--opt-init-hessian must be', error)
    end subroutine test_bad_init_hessian
-
-   subroutine test_pcm_prfo_terco_hessian(error)
-      !! trc_run_hessian refuses PCM; without this refusal cb_get_hessian would
-      !! quietly fall back to DL-FIND's own FD Hessian (app/main.F90).
-      type(error_type), allocatable, intent(out) :: error
-      call refuse('water.xyz', '--pcm cpcm --eps 78.3553 --opt --opt-target saddle --opt-saddle-method prfo', &
-                  'pass --opt-init-hessian dlfind', error)
-   end subroutine test_pcm_prfo_terco_hessian
-
-   subroutine test_pcm_nr_terco_hessian(error)
-      type(error_type), allocatable, intent(out) :: error
-      call refuse('water.xyz', '--pcm cpcm --eps 78.3553 --opt --opt-algorithm nr', &
-                  'pass --opt-init-hessian dlfind', error)
-   end subroutine test_pcm_nr_terco_hessian
-
-   subroutine test_dh_pcm(error)
-      type(error_type), allocatable, intent(out) :: error
-      call refuse('water.xyz', '-f b2plyp --pcm cpcm --eps 78.3553 --opt', &
-                  '--opt: the RI-MP2/double-hybrid gradient over a PCM reference is not implemented', error)
-   end subroutine test_dh_pcm
 
    subroutine test_rimp2_unrestricted(error)
       type(error_type), allocatable, intent(out) :: error

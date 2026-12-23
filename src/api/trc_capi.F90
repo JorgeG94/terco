@@ -254,9 +254,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 43
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.43: trc_run_gradient accepts an RI-MP2 or double-hybrid result over a PCM reference, and
+   !!       trc_run_hessian (finite differences) any PCM reference.
    !! 1.42: analytic HF and Kohn-Sham Hessian: new trc_set_hessian_method and trc_hessian_method. The default
    !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
@@ -284,7 +286,7 @@ module trc_capi
    !! 1.20: BEHAVIOUR CHANGE: the incremental Fock build is on by default. trc_set_incremental(h, 0)
    !!       restores full builds. Energies are unchanged.
    !! 1.19: trc_run_hessian accepts an RI-MP2 or double-hybrid reference.
-   !! 1.17: trc_run_gradient accepts a PCM reference; trc_run_hessian still refuses PCM.
+   !! 1.17: trc_run_gradient accepts a PCM reference; trc_run_hessian did not until 1.43.
 
    ! trc_physical_constant's own selector: which of trc_constants' values
    ! a caller is asking for. Appended at the end, like TRC_GUESS_*, so a
@@ -4574,11 +4576,11 @@ contains
          ! plain functional's E_KS + E_RI-MP2 -- four-centre or --df, plus
          ! the fitted correlation, on any number of ranks (rank 0 computes it). Anything else that reached
          ! RI-MP2 has no correlation gradient yet. The reference's own scope
-         ! (PCM, a spin-component-scaled double hybrid, a KS kernel trc_cpks
+         ! (a spin-component-scaled double hybrid, a KS kernel trc_cpks
          ! lacks, an unrestricted reference) is rimp2_grad_reference_refusal's,
          ! shared with the CLI's up-front --opt/--hessian check so the two
          ! give the same message; what only a finished SCF knows follows.
-         refusal = rimp2_grad_reference_refusal(have_func, func, cx%res%nspin, len_trim(cx%opts%pcm_model) > 0)
+         refusal = rimp2_grad_reference_refusal(have_func, func, cx%res%nspin)
          if (len(refusal) > 0) return
          if (cx%scf_loaded) then
             refusal = RIMP2_LOADED_REFUSAL
@@ -4758,7 +4760,8 @@ contains
       !! reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
       !! RI-MP2 result (ABI 1.15 and 1.34 lifted earlier refusals for double hybrids and spherical
       !! bases). PCM: the continuum is rebuilt with the same pcm_* settings, and its gradient terms are
-      !! added.
+      !! added; with RI-MP2 its charges are those of the reference density alone, and it responds in the
+      !! Z-vector (ABI 1.43).
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx
@@ -5171,7 +5174,7 @@ contains
       !! TRC_OK when nothing known up front refuses it, otherwise the status
       !! and message (trc_message) trc_run_rimp2 or trc_run_gradient would
       !! give -- no auxiliary basis, l above this build's kernels, a
-      !! reference outside the gradient's scope (unrestricted, PCM, a
+      !! reference outside the gradient's scope (unrestricted, a
       !! spin-component-scaled double hybrid, a functional with no CPKS
       !! kernel), more than one rank. A geometry optimiser asks this before
       !! its first step (trc_opt_run with trc_opt_set_rimp2): a refusal
@@ -5236,7 +5239,7 @@ contains
       nalpha = (nelec + cx%multiplicity - 1)/2
       nbeta = nelec - nalpha
       call scf_settings_spin_rule(nalpha, nbeta, cx%opts%unrestricted, cx%opts%frac_occ, cx%opts%nelec_frac, nspin, nocc)
-      refusal = rimp2_grad_reference_refusal(have_func, func, nspin, len_trim(cx%opts%pcm_model) > 0)
+      refusal = rimp2_grad_reference_refusal(have_func, func, nspin)
       if (len(refusal) == 0 .and. have_func) then
          if (func%family == XC_FAMILY_MGGA .and. xc_is_double_hybrid(func)) then
             refusal = "meta-GGA double hybrid ('"//trim(cx%opts%functional)//"') gradient not implemented"
@@ -5532,8 +5535,8 @@ contains
       !! then symmetrised. This is 6N displaced SCF+gradient runs, plus one to restore the reference.
       !!
       !! Refused before any displacement: no converged SCF (TRC_ERR_STATE); several ranks (no rank
-      !! split yet); anything trc_run_gradient would refuse, via the same check; PCM (its finite
-      !! difference is not validated); a non-positive step.
+      !! split yet); anything trc_run_gradient would refuse, via the same check; a
+      !! non-positive step. With PCM the cavity is rebuilt at every displacement.
       !!
       !! With an RI-MP2 result, every displaced SCF is followed by trc_run_rimp2, so the Hessian is
       !! that of E_ref + c E_RI-MP2. (ABI 1.19: this was refused before.)
@@ -5626,13 +5629,6 @@ contains
       call gradient_capability_check(cx, have_func, func, refusal, status)
       if (len(refusal) > 0) then
          cx%message = "trc_run_hessian: "//refusal
-         return
-      end if
-      ! The analytic PCM gradient is validated (pyscf, finite differences);
-      ! a Hessian from finite differences of it is not, so it stays refused.
-      if (len_trim(cx%opts%pcm_model) > 0) then
-         status = TRC_ERR_UNSUPPORTED
-         cx%message = "trc_run_hessian: a PCM Hessian is not validated yet (the PCM gradient is)"
          return
       end if
       ! Each displacement reruns the SCF, which clears the RI-MP2 result, so
@@ -6617,6 +6613,11 @@ contains
       job%opts%eri_threshold = scf_settings_eri_thresh_env(cx%opts%eri_thresh)
       job%opts%decontract = cx%opts%decontract
       job%opts%verbose = cx%opts%verbose
+      job%opts%pcm_model = cx%opts%pcm_model
+      job%opts%pcm_eps = cx%opts%pcm_eps
+      job%opts%pcm_lebedev = cx%opts%pcm_lebedev
+      job%opts%pcm_radii_scale = cx%opts%pcm_radii_scale
+      if (allocated(cx%opts%pcm_radii_override)) job%opts%pcm_radii_override = cx%opts%pcm_radii_override
       if (allocated(cx%grad)) deallocate (cx%grad)
       if (cx%opts%df) then
          ! The --df reference: its Z-vector, potentials and two-electron

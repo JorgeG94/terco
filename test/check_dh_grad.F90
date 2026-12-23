@@ -100,6 +100,8 @@ module check_dh_grad_suite
    real(dp), parameter :: IDENTITY_TOL = 1.0e-9_dp
    real(dp), parameter :: AO_MO_TOL = 1.0e-10_dp
 
+   real(dp), parameter :: WATER_EPS = 78.3553_dp
+
    type :: case_t
       character(len=64) :: name = ""
       character(len=64) :: xyz = ""
@@ -112,6 +114,8 @@ module check_dh_grad_suite
       !! The literal PT2 fraction (c_os = c_ss), never read back from terco's table.
       integer :: nfrozen = 0
       logical :: cart = .false.
+      character(len=8) :: pcm = ""
+      !! The continuum, in water; empty for none.
    end type case_t
 
    type :: system_t
@@ -135,6 +139,10 @@ contains
                   new_unittest("--df: water cc-pVDZ (Cartesian) b2plyp, frozen 1, vs pyscf", test_pyscf_water), &
                   new_unittest("--df: water cc-pVDZ (Cartesian) b2plyp, frozen 1, vs finite differences", &
                                test_fd_df_water_cart), &
+                  new_unittest("--df, IEF-PCM: water cc-pVDZ (Cartesian) b2plyp, frozen 1, vs finite differences", &
+                               test_fd_df_iefpcm), &
+                  new_unittest("exact, C-PCM: water cc-pVDZ (Cartesian) b2plyp, frozen 1, vs finite differences", &
+                               test_fd_exact_cpcm), &
                   new_unittest("--df: the AO fallback of the fitted KS orbital Hessian agrees with the MO one", &
                                test_df_response_ao), &
                   new_unittest("a range-separated KS reference is refused with its reason", test_refuses_rsh), &
@@ -405,6 +413,37 @@ contains
       call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
    end subroutine test_fd_df_water_cart
 
+   subroutine test_fd_df_iefpcm(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      c%name = "water cart --df b2plyp fc1 iefpcm"
+      c%xyz = "water.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      c%jkfit = "basis_sets/cc-pvdz-rifit.json"
+      c%functional = "b2plyp"
+      c%pt2 = 0.27_dp
+      c%nfrozen = 1
+      c%cart = .true.
+      c%pcm = "iefpcm"
+      call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
+   end subroutine test_fd_df_iefpcm
+
+   subroutine test_fd_exact_cpcm(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      c%name = "water cart exact b2plyp fc1 cpcm"
+      c%xyz = "water.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      c%functional = "b2plyp"
+      c%pt2 = 0.27_dp
+      c%nfrozen = 1
+      c%cart = .true.
+      c%pcm = "cpcm"
+      call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
+   end subroutine test_fd_exact_cpcm
+
    subroutine test_fd_df_formamide_sph(error)
       type(error_type), allocatable, intent(out) :: error
       type(case_t) :: c
@@ -602,6 +641,8 @@ contains
       opts%conv_density = 1.0e-10_dp
       opts%conv_diis = 1.0e-10_dp
       opts%max_iteration = 200
+      opts%pcm_model = c%pcm
+      opts%pcm_eps = WATER_EPS
       if (sys%df) then
          call sys%jk%to_device()
          call sys%dfjk%setup(sys%bas, sys%jk, sys%pl, sys%lp, err, nocc_hint=sys%nocc)
@@ -686,6 +727,8 @@ contains
       e_corr = (e_tot - sys%res%energy)/c%pt2
       job%opts%nocc = sys%nocc
       job%opts%nfrozen = c%nfrozen
+      job%opts%pcm_model = c%pcm
+      job%opts%pcm_eps = WATER_EPS
       job%opts%pt2_scale = c%pt2
       job%opts%grid_level = 3
       call check(error, xc_functional_by_name(trim(c%functional), job%opts%func), &
