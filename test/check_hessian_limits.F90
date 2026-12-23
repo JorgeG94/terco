@@ -2,7 +2,8 @@ module check_hessian_limits_suite
    !!
    !! What the analytic Hessians do at their limits, each case against terco's own Hessian of the
    !! same molecule: batches planned from a small device memory (`device_memory_set_cap`; the host
-   !! reports none, so nothing else in CI runs the planner), and the refusal below the reserve.
+   !! reports none, so nothing else in CI runs the planner), the refusal below the reserve, and the
+   !! CPHF's density screen of two spins at a threshold where its trial densities are rescaled.
    !!
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
@@ -13,8 +14,8 @@ module check_hessian_limits_suite
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
-   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, SCF_HESS_MEMORY_SHARE, &
-                           SCF_HESS_MEMORY_RESERVE
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_result_t, trc_scf_hessian_rhf, trc_scf_hessian_uhf, &
+                           SCF_HESS_MEMORY_SHARE, SCF_HESS_MEMORY_RESERVE
    implicit none
    private
    public :: collect_hessian_limits
@@ -27,7 +28,8 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest("RHF: batches planned from a small device memory", test_rhf_planned), &
-                  new_unittest("RHF: a device without room is refused", test_rhf_refused) &
+                  new_unittest("RHF: a device without room is refused", test_rhf_refused), &
+                  new_unittest("UHF: the density screen at a loose threshold", test_uhf_screen) &
                   ]
    end subroutine collect_hessian_limits
 
@@ -82,6 +84,39 @@ contains
       call b%release()
    end subroutine test_rhf_refused
 
+   subroutine test_uhf_screen(error)
+      !! The water cation at an integral threshold of 1e-6, far above the residual target's share
+      !! (trc_cphf's screen_scale): each spin's trial density is divided by a scale and its
+      !! potential multiplied back.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: LOOSE = 1.0e-6_dp
+      type(trc_basis_t) :: b
+      type(trc_scf_result_t) :: scf
+      type(trc_hess_result_t) :: screened, plain
+      type(trc_hess_options_t) :: o
+      type(trc_linalg_t) :: la
+      type(error_t) :: err
+      integer :: n
+      call waters(1, 0.0_dp, "6-31gs", b)
+      call converge(b, scf, 1)
+      n = size(scf%eps, 1) - scf%n_lindep
+      o%eri_thresh = LOOSE
+      call la%init(b%nao)
+      call trc_scf_hessian_uhf(b, la, [5, 4], scf%cmo(:, 1:n, :), scf%eps(1:n, :), o, screened, err)
+      if (.not. err%has_error()) then
+         o%density_screen = .false.
+         call trc_scf_hessian_uhf(b, la, [5, 4], scf%cmo(:, 1:n, :), scf%eps(1:n, :), o, plain, err)
+      end if
+      call la%release()
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      call check(error, screened%max_iterations <= plain%max_iterations + 1, "the screen slows the CPHF: "// &
+                 to_string(screened%max_iterations)//" iterations, "//to_string(plain%max_iterations)//" without")
+      if (allocated(error)) return
+      call same(error, screened, plain, 1.0e-7_dp)
+      call b%release()
+   end subroutine test_uhf_screen
+
    subroutine same(error, a, c, tol)
       type(error_type), allocatable, intent(out) :: error
       type(trc_hess_result_t), intent(in) :: a, c
@@ -113,18 +148,21 @@ contains
       call b%to_device()
    end subroutine waters
 
-   subroutine converge(b, scf)
+   subroutine converge(b, scf, charge)
       type(trc_basis_t), intent(inout) :: b
       type(trc_scf_result_t), intent(out) :: scf
+      integer, intent(in), optional :: charge
       type(trc_scf_options_t) :: o
       integer :: nel
       nel = nint(sum(b%at_z))
+      if (present(charge)) nel = nel - charge
+      o%unrestricted = mod(nel, 2) /= 0
       o%conv_energy = 1.0e-12_dp
       o%conv_density = 1.0e-10_dp
       o%conv_diis = 1.0e-10_dp
       o%eri_thresh = THRESH
       o%max_iteration = 200
-      call trc_scf_run(b, nel/2, nel/2, o, scf)
+      call trc_scf_run(b, nel - nel/2, nel/2, o, scf)
       if (.not. scf%converged) error stop "check_hessian_limits: the SCF did not converge"
    end subroutine converge
 

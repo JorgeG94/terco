@@ -120,8 +120,9 @@ module trc_eri
       !! trial density shrinks towards zero, so a density-keyed screen makes the
       !! operator change from one matvec to the next and the solve cannot converge.
       !! False gives the plain Schwarz screen, which depends on the basis alone.
-      !! The exception is the TDDFT Davidson matvec, whose trial vectors stay at
-      !! unit norm.
+      !! The exceptions are the TDDFT Davidson matvec, whose trial vectors stay at
+      !! unit norm, and the analytic Hessian's CPHF, which scales its trial
+      !! densities (trc_cphf's screen_scale).
       logical :: count_survivors = .false.
       !! `fock_resident` only: also count the quartets that survive
       !! screening, into this%nkept. A full extra pass, so it is opt-in.

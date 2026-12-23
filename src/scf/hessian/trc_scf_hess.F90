@@ -81,6 +81,9 @@ module trc_scf_hess
       integer :: cphf_batch = 0
       !! Densities per pass over the integrals, in the CPHF matvecs and in G[D^x]. 0: up to
       !! CPHF_BATCH_MAX, fewer if the device memory asks for it.
+      logical :: density_screen = .true.
+      !! Screen the integrals of the CPHF matvecs and of G[D^x] by the densities.
+      !! TRC_HESS_DENSITY_SCREEN=0 or 1 overrides it.
       logical :: verbose = .false.
       !! Log the timing table, at PERFORMANCE.
    end type trc_hess_options_t
@@ -254,9 +257,13 @@ contains
       type(trc_eri_t) :: eri
       type(timer_type) :: tc
       real(dp), allocatable :: half(:, :), resp(:, :)
+      character(len=8) :: screen
       integer :: ndof, a0, a1, s
 
       job%opts = opts
+      call get_environment_variable("TRC_HESS_DENSITY_SCREEN", screen)
+      if (screen == "0" .or. screen == "1") job%opts%density_screen = screen == "1"
+      job%cp%density_screen = job%opts%density_screen
       job%nspin = size(orbitals%nocc)
       job%occ = 2.0_dp/job%nspin
       job%nmo = size(orbitals%eps, 1)
@@ -374,6 +381,9 @@ contains
       end do
       call job%pl%release()
       call eri%release()
+      if (opts%verbose) call global_logger%performance("  hessian: at most "//to_string(job%res%max_iterations)// &
+                                                " CPHF iterations, density screen "// &
+                                                trim(merge("on ", "off", job%opts%density_screen)))
       if (opts%verbose) call job%steps%report(sum(job%steps%t), 0, 1)
       res = job%res
    end subroutine hessian_driver
