@@ -97,8 +97,7 @@ contains
       real(dp), intent(in) :: nuclear(:)
          !! Nuclear charges at the points: hydrogen has the smaller cell
       real(dp), intent(in) :: diffuse_switch
-      real(dp), intent(out), contiguous :: moments(:, :)
-         !! (N_MOMENT, points)
+      real(dp), intent(out) :: moments(N_MOMENT, size(points, 2))
       type(error_t), intent(inout) :: error
 
       integer, allocatable :: prim_l(:), prim_ao(:), ao(:)
