@@ -179,6 +179,10 @@ endif()
 #
 terco_add_check(check_xc check_xc.F90)
 target_link_libraries(check_xc PRIVATE test-drive::test-drive)
+# The dispatcher of the second derivatives, meta-GGAs included (reference_xc.dat
+# has none for them).
+terco_add_check(check_xc_fxc check_xc_fxc.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_xc_fxc PRIVATE test-drive::test-drive)
 # becke_partition_derivatives' O(n_atoms^2) production routine against a
 # hand-kept copy of the O(n_atoms^3) implementation it replaced, over
 # every point of a real water and formamide grid, both partition/adjust

@@ -180,7 +180,7 @@ TABLE2E = """
 """
 
 LAUNCH_ARGS = """nout, out_seg, out_iab, out_icd, nseg, sOA, sOB, sPA, sPB, sSA, sSB, sD, &
-                             npair, sp_i, sp_j, pcut, jfac, kfac, nbas, nao, ao_off, sh_at, natm, &
+                             npair, sp_i, sp_j, pcut, jfac, kfac, omega, nbas, nao, ao_off, sh_at, natm, &
                              nqp, qp_z, qp_c, qp_a, qp_px, qp_py, qp_pz, &
                              sq_ax, sq_ay, sq_az, sq_abx, sq_aby, sq_abz, sq_n, dmat"""
 ITEM_ARGS = LAUNCH_ARGS.replace("nout, out_seg, out_iab, out_icd,", "seg, iab, icd,")
@@ -190,7 +190,7 @@ DECLS = """      integer,  intent(in)    :: nseg, npair, nbas, nao, natm, nqp
       integer,  intent(in)    :: sOA(nseg), sOB(nseg), sPA(nseg), sPB(nseg), sSA(nseg), sSB(nseg)
       logical,  intent(in)    :: sD(nseg)
       integer,  intent(in)    :: sp_i(npair), sp_j(npair)
-      real(dp), intent(in)    :: pcut, jfac, kfac
+      real(dp), intent(in)    :: pcut, jfac, kfac, omega
       integer,  intent(in)    :: ao_off(nbas), sh_at(nbas)
       real(dp), intent(in)    :: qp_z(nqp), qp_c(nqp), qp_a(nqp)
       real(dp), intent(in)    :: qp_px(nqp), qp_py(nqp), qp_pz(nqp)
@@ -236,7 +236,7 @@ LOCALS = """      integer :: si, sj, sk, sl, slotab, slotcd, nab, ncd, mu0, nu0,
       integer :: k1, k2, kp, kq, jrt, x, ia, jb, kc, ld, m, i, j, ij, ich, ic, icd0, icd1, k, l
       integer :: ip(3), jp(3), kpw(3, 0:@NFC@ - 1), lpw(3, 0:@ND4@ - 1), ibr(3, @NAB@)
       real(dp) :: ab(3), cd(3), ra(3), rc(3), wq, zeta, eta, zpe, bnd, pref
-      real(dp) :: rp(3), rq(3), pq(3), ai2, aj2, ak2, rho, u2, dinv, c00, cp0
+      real(dp) :: rp(3), rq(3), pq(3), ai2, aj2, ak2, rho, theta, u2, dinv, c00, cp0
       real(dp) :: ru(@NR@), rw(@NR@), h(0:@NA@, 0:@LB@, 0:@NC@, 0:@LD@, 3)
 """
 
@@ -261,9 +261,13 @@ PRIM_OPEN = """         do k1 = 1, nab
                   pq(x) = rp(x) - rq(x)
                end do
                rho = zeta*eta/zpe
-               call roots@NR@(rho*(pq(1)*pq(1) + pq(2)*pq(2) + pq(3)*pq(3)), ru, rw)
+               ! erf(omega r12)/r12: the Gaussian transform stops at u = omega. omega = 0 is 1/r12.
+               theta = 1.0_dp
+               if (omega > 0.0_dp) theta = omega*omega/(rho + omega*omega)
+               pref = pref*sqrt(theta)
+               call roots@NR@(theta*rho*(pq(1)*pq(1) + pq(2)*pq(2) + pq(3)*pq(3)), ru, rw)
                do jrt = 1, @NR@
-                  u2 = ru(jrt)/(1.0_dp - ru(jrt))*rho
+                  u2 = theta*ru(jrt)/(1.0_dp - theta*ru(jrt))*rho
                   dinv = 1.0_dp/(zeta*eta + u2*zpe)
                   do x = 1, 3
                      c00 = rp(x) - ra(x) - u2*eta*dinv*pq(x)

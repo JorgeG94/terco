@@ -2250,6 +2250,9 @@ target_link_libraries(check_hessian_rhf PRIVATE test-drive::test-drive)
 # The unrestricted one (gen_hessian_uhf), open shells and an empty beta channel.
 terco_add_check(check_hessian_uhf check_hessian_uhf.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_uhf PRIVATE test-drive::test-drive)
+# The Kohn-Sham ones (gen_hessian_dft), one functional of each kind on terco's own grid.
+terco_add_check(check_hessian_dft check_hessian_dft.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_dft PRIVATE test-drive::test-drive)
 # The analytic Hessians' memory planning, under a cap on the free memory the
 # device reports (the host has none), against the same Hessian without it.
 terco_add_check(check_hessian_limits check_hessian_limits.F90 NEEDS_BASIS)

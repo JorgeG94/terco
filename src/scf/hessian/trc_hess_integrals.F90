@@ -1,6 +1,6 @@
 module trc_hess_integrals
    !!
-   !! The integral launches of the analytic RHF Hessian, over the generated kernels
+   !! The integral launches of the analytic Hessian, over the generated kernels
    !! (scripts/gen_hess.py). Two jobs, each for one- and two-electron integrals:
    !!
    !!   second derivatives contracted with the density, straight into the Hessian
@@ -33,7 +33,13 @@ module trc_hess_integrals
    private
    public :: hess_integrals_one_electron, hess_integrals_two_electron
    public :: hess_integrals_core_matrices, hess_integrals_fock_matrices
-   public :: TRC_HESS_LMAX, HESS_THRESH_MARGIN
+   public :: TRC_HESS_LMAX, HESS_THRESH_MARGIN, trc_hess_operator_t
+
+   type :: trc_hess_operator_t
+      !! What a two-electron launch is of: F = j J[D] - k K[D]/2 over erf(omega r12)/r12, or
+      !! 1/r12 at omega = 0.
+      real(dp) :: j = 1.0_dp, k = 1.0_dp, omega = 0.0_dp
+   end type trc_hess_operator_t
 
    real(dp), parameter :: HESS_THRESH_MARGIN = 0.1_dp
    !! Multiplies the engine's threshold in the quartet screen and the primitive cut.
@@ -59,8 +65,8 @@ module trc_hess_integrals
       !! The second derivatives into the Hessian; else the derivative Fock matrices.
       integer :: natm = 0, ns = 1, nf = 1
       !! Atoms, atoms with a matrix, and the matrices' order.
-      real(dp) :: jfac = 1.0_dp, kfac = 1.0_dp
-      !! F = jfac J[D] - kfac K[D]/2.
+      real(dp) :: jfac = 1.0_dp, kfac = 1.0_dp, omega = 0.0_dp
+      !! trc_hess_operator_t's.
       real(dp) :: thresh = 0.0_dp, pcut = 0.0_dp
       !! The quartet screen and the primitive cut.
       integer, allocatable :: slot(:)
@@ -72,9 +78,9 @@ module trc_hess_integrals
 
 contains
 
-   subroutine hess_integrals_two_electron(eri, dmat, natm, hess, nkept, exchange_only)
-      !! The two-electron second derivatives at fixed density of
-      !! 1/2 Tr D (J[D] - K[D]/2), or of -1/4 Tr D K[D] with exchange_only, half of them (H = hess + hess^T), added to `hess`.
+   subroutine hess_integrals_two_electron(eri, dmat, natm, hess, nkept, op)
+      !! The two-electron second derivatives at fixed density of 1/2 Tr D F[D], half of them
+      !! (H = hess + hess^T), added to `hess`.
       type(trc_eri_t), intent(inout) :: eri
       real(dp), intent(in) :: dmat(eri%nao_w, eri%nao_w)
       !! The density in the engine's working basis, device-resident.
@@ -82,19 +88,21 @@ contains
       real(dp), intent(inout) :: hess(3, natm, 3, natm)
       !! Device-resident.
       integer(int64), intent(out) :: nkept
-      logical, intent(in) :: exchange_only
+      type(trc_hess_operator_t), intent(in) :: op
       type(quartet_job_t) :: job
       real(dp) :: unused(1, 1, 3, 1)
       job%second = .true.
       job%natm = natm
-      if (exchange_only) job%jfac = 0.0_dp
+      job%jfac = op%j
+      job%kfac = op%k
+      job%omega = op%omega
       allocate (job%slot(natm), source=1)
       call walk_quartets(eri, dmat, job, hess, unused, nkept)
    end subroutine hess_integrals_two_electron
 
-   subroutine hess_integrals_fock_matrices(eri, dmat, natm, slot, ns, fx, nkept, exchange_only)
-      !! The derivative two-electron Fock matrices at fixed density, F^x = J^x[D] - K^x[D]/2,
-      !! or -K^x[D]/2 with exchange_only, half of each (F^x = fx + fx^T), added to `fx` for the atoms with slot(atom) = 1..ns.
+   subroutine hess_integrals_fock_matrices(eri, dmat, natm, slot, ns, fx, nkept, op)
+      !! The derivative two-electron Fock matrices F^x at fixed density, half of each
+      !! (F^x = fx + fx^T), added to `fx` for the atoms with slot(atom) = 1..ns.
       type(trc_eri_t), intent(inout) :: eri
       real(dp), intent(in) :: dmat(eri%nao_w, eri%nao_w)
       integer, intent(in) :: natm, ns
@@ -103,11 +111,13 @@ contains
       real(dp), intent(inout) :: fx(eri%nao_w, eri%nao_w, 3, ns)
       !! Device-resident, in the engine's working basis.
       integer(int64), intent(out) :: nkept
-      logical, intent(in) :: exchange_only
+      type(trc_hess_operator_t), intent(in) :: op
       type(quartet_job_t) :: job
       real(dp) :: unused(3, 1, 3, 1)
       job%natm = natm
-      if (exchange_only) job%jfac = 0.0_dp
+      job%jfac = op%j
+      job%kfac = op%k
+      job%omega = op%omega
       job%ns = ns
       job%nf = eri%nao_w
       allocate (job%slot, source=slot)
@@ -202,7 +212,7 @@ contains
       if (job%second) then
          call hess2_d2_dispatch(key, list%n, list%seg, list%iab, list%icd, plan%nseg, plan%sOA, plan%sOB, &
                                 plan%sPA, plan%sPB, plan%sSA, plan%sSB, plan%sD, &
-                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, &
+                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, job%omega, &
                                 eri%pairs%nbas, eri%nao_w, eri%pairs%ao_off, eri%pairs%sh_at, job%natm, &
                                 eri%quartets%nqp, eri%quartets%z, eri%quartets%c, eri%quartets%a, &
                                 eri%quartets%px, eri%quartets%py, eri%quartets%pz, &
@@ -211,7 +221,7 @@ contains
       else
          call hess2_fx_dispatch(key, list%n, list%seg, list%iab, list%icd, plan%nseg, plan%sOA, plan%sOB, &
                                 plan%sPA, plan%sPB, plan%sSA, plan%sSB, plan%sD, &
-                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, &
+                                eri%bins%npair, eri%bins%sp_i, eri%bins%sp_j, job%pcut, job%jfac, job%kfac, job%omega, &
                                 eri%pairs%nbas, eri%nao_w, eri%pairs%ao_off, eri%pairs%sh_at, job%natm, &
                                 eri%quartets%nqp, eri%quartets%z, eri%quartets%c, eri%quartets%a, &
                                 eri%quartets%px, eri%quartets%py, eri%quartets%pz, &
