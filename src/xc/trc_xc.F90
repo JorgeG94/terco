@@ -32,8 +32,9 @@ module trc_xc
    use trc_basis_types, only: trc_basis_t
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_xc_functional, only: trc_xc_functional_t, xc_eval_point, xc_eval_point_polar, &
-      xc_eval_point_fxc, xc_eval_point_fxc_polar, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, &
+      xc_eval_point_fxc, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, &
       XC_FAMILY_MGGA
+   use trc_xc_functional_fxc, only: xc_eval_point_fxc_polar, XC_NX, XC_NF
    use trc_collocation, only: collocation_shell, NCART_MAX
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use pic_timer, only: timer_type
@@ -80,7 +81,7 @@ module trc_xc
    !! v2rhosigma, v2sigma2.
    integer, parameter :: XC_FXC_NPOLAR = 24
    !! The same of an unrestricted reference (`setup_polar`): grad rho_a(1:3), grad rho_b(1:3), then
-   !! `xc_eval_point_fxc_polar`'s output in libxc's order: vsigma(3), v2rho2(3), v2rhosigma(6), v2sigma2(6).
+   !! `xc_eval_point_fxc_polar`'s output for a GGA, in libxc's order: vsigma(3), v2rho2(3), v2rhosigma(6), v2sigma2(6).
 
    type :: trc_xc_options_t
       !! How trc_xc_rks/trc_xc_uks run; build it with `trc_xc_options`,
@@ -1925,7 +1926,6 @@ contains
       !!     vsigma     -> (f_aa - f_ab/2)/2   (first derivatives in sigma)
       !! and `coefp` takes those in the singlet's columns.
       !$acc routine seq
-      integer, parameter :: NPACK = 6
       integer, intent(in) :: gg, npts, nbatch, nk
       integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
       integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
@@ -1936,7 +1936,7 @@ contains
 
       integer :: ib, nloc, ld, off, u, i
       real(dp) :: x, sigma, rho
-      real(dp) :: vs(3), frr(3), frs(NPACK), fss(NPACK)
+      real(dp) :: xs(XC_NX), v(XC_NX), f(XC_NF)
       real(dp) :: grho(3)
 
       ib = batch_of(gg)
@@ -1954,15 +1954,18 @@ contains
          grho(3) = grho(3) + 2.0_dp*x*gchi(i, 3)
       end do
       sigma = grho(1)**2 + grho(2)**2 + grho(3)**2
-      call xc_eval_point_fxc_polar(nk, kid, coef, 0.5_dp*rho, 0.5_dp*rho, 0.25_dp*sigma, 0.25_dp*sigma, 0.25_dp*sigma, &
-                                   vs, frr, frs, fss)
+      ! x = (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b); meta-GGAs are refused before this.
+      xs(1:2) = 0.5_dp*rho
+      xs(3:5) = 0.25_dp*sigma
+      xs(6:7) = 0.0_dp
+      call xc_eval_point_fxc_polar(nk, kid, coef, xs, v, f)
       coefp(gg, 1) = grho(1)
       coefp(gg, 2) = grho(2)
       coefp(gg, 3) = grho(3)
-      coefp(gg, 4) = 0.5_dp*vs(1) - 0.25_dp*vs(2)
-      coefp(gg, 5) = 0.5_dp*(frr(1) - frr(2))
-      coefp(gg, 6) = 0.25_dp*(frs(1) - frs(3))
-      coefp(gg, XC_FXC_NCOEF) = 0.125_dp*(fss(1) - fss(3))
+      coefp(gg, 4) = 0.5_dp*v(3) - 0.25_dp*v(4)
+      coefp(gg, 5) = 0.5_dp*(f(1) - f(2))
+      coefp(gg, 6) = 0.25_dp*(f(4) - f(6))
+      coefp(gg, XC_FXC_NCOEF) = 0.125_dp*(f(14) - f(16))
    end subroutine xc_fxc_setup_point_body_triplet
 
    subroutine xc_fxc_setup_points_triplet(np, p0, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
@@ -2017,8 +2020,8 @@ contains
       real(dp), intent(inout) :: coefp(npts, XC_FXC_NPOLAR)
 
       integer :: ib, nloc, ld, off, u, i, s
-      real(dp) :: x, s_aa, s_ab, s_bb
-      real(dp) :: rho(2), grho(3, 2), vs(3), frr(3), frs(NPACK), fss(NPACK)
+      real(dp) :: x
+      real(dp) :: rho(2), grho(3, 2), xs(XC_NX), v(XC_NX), f(XC_NF)
 
       ib = batch_of(gg)
       nloc = b_aooff(ib + 1) - b_aooff(ib)
@@ -2038,19 +2041,22 @@ contains
             grho(3, s) = grho(3, s) + 2.0_dp*x*gchi(i, 3)
          end do
       end do
-      s_aa = grho(1, 1)**2 + grho(2, 1)**2 + grho(3, 1)**2
-      s_ab = grho(1, 1)*grho(1, 2) + grho(2, 1)*grho(2, 2) + grho(3, 1)*grho(3, 2)
-      s_bb = grho(1, 2)**2 + grho(2, 2)**2 + grho(3, 2)**2
-      call xc_eval_point_fxc_polar(nk, kid, coef, rho(1), rho(2), s_aa, s_ab, s_bb, vs, frr, frs, fss)
+      ! x = (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b); meta-GGAs are refused before this.
+      xs(1:2) = rho
+      xs(3) = grho(1, 1)**2 + grho(2, 1)**2 + grho(3, 1)**2
+      xs(4) = grho(1, 1)*grho(1, 2) + grho(2, 1)*grho(2, 2) + grho(3, 1)*grho(3, 2)
+      xs(5) = grho(1, 2)**2 + grho(2, 2)**2 + grho(3, 2)**2
+      xs(6:7) = 0.0_dp
+      call xc_eval_point_fxc_polar(nk, kid, coef, xs, v, f)
       do i = 1, 3
          coefp(gg, i) = grho(i, 1)
          coefp(gg, 3 + i) = grho(i, 2)
-         coefp(gg, 6 + i) = vs(i)
-         coefp(gg, 9 + i) = frr(i)
+         coefp(gg, 6 + i) = v(2 + i)
+         coefp(gg, 9 + i) = f(i)
       end do
       do i = 1, NPACK
-         coefp(gg, 12 + i) = frs(i)
-         coefp(gg, 18 + i) = fss(i)
+         coefp(gg, 12 + i) = f(3 + i)
+         coefp(gg, 18 + i) = f(13 + i)
       end do
    end subroutine xc_fxc_setup_point_body_polar
 

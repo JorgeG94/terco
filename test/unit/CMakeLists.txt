@@ -31,6 +31,9 @@ target_link_libraries(check_contract PRIVATE test-drive::test-drive)
 # The McMurchie-Davidson J engine against the Fock build's own J.
 terco_add_check(check_mdj check_mdj.F90 NEEDS_BASIS)
 target_link_libraries(check_mdj PRIVATE test-drive::test-drive)
+# The RI-MP2 Hessian's fitted derivative integrals against differences of trc_df_3c and trc_df_2c.
+terco_add_check(check_df_hess_integrals check_df_hess_integrals.F90 NEEDS_BASIS)
+target_link_libraries(check_df_hess_integrals PRIVATE test-drive::test-drive)
 # The same cases on the gather Hermite kernels. Only a TERCO_MDJ_GATHER_ALL
 # build has them beside the symmetric default, and TRC_MDJ_SYM_LMAX=-1 selects
 # them at run time (trc_mdj's sym_lmax_choice).
@@ -183,6 +186,10 @@ endif()
 #
 terco_add_check(check_xc check_xc.F90)
 target_link_libraries(check_xc PRIVATE test-drive::test-drive)
+# The dispatcher of the second derivatives, meta-GGAs included (reference_xc.dat
+# has none for them).
+terco_add_check(check_xc_fxc check_xc_fxc.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_xc_fxc PRIVATE test-drive::test-drive)
 # becke_partition_derivatives' O(n_atoms^2) production routine against a
 # hand-kept copy of the O(n_atoms^3) implementation it replaced, over
 # every point of a real water and formamide grid, both partition/adjust

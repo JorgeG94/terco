@@ -11,8 +11,8 @@
 !
 ! Fixed-size scratch only: these run inside `do concurrent` item routines,
 ! where automatic-size locals are not allowed (gpu-pitfalls.md). Buffers are
-! sized to the module ceilings, so one routine set serves both the energy (f)
-! and the gradient's raised bra (g).
+! sized to the module ceilings, so one routine set serves the energy (f), the
+! gradient's raised bra (g) and the Hessian's (h).
 !
 module trc_ecp_angular
    use pic_types, only: dp
@@ -21,7 +21,7 @@ module trc_ecp_angular
    implicit none
    private
 
-   public :: ECP_ORB_LMAX, ECP_BRA_LMAX
+   public :: ECP_ORB_LMAX, ECP_BRA_LMAX, ECP_BRA2_LMAX
    public :: CART_POW_Y, CART_POW_Z
    public :: ecp_cache_3dfac, ecp_type2_facs_ang, ecp_type1_rad_ang
    public :: ecp_int_unit_xyz, ecp_ang_nuc_in_cart
@@ -37,6 +37,10 @@ module trc_ecp_angular
    !! gradient reaches it. With a projected channel of l it needs the angular
    !! tables up to ECP_BRA_LMAX + l <= ECP_ANG_LMAX, so l <= 4 (the driver
    !! refuses an h projector with an f basis).
+
+   integer, parameter :: ECP_BRA2_LMAX = ECP_ORB_LMAX + 2
+   !! The same for the Hessian's twice raised shell, h for an f function: what the scratch here and in
+   !! trc_ecp_radial is sized for. Only the Hessian reaches it, with a projected l <= 3 (trc_ecp_hess).
 
    ! Cartesian (ly, lz) powers, lexicographic order, indexed from zero
    ! REGARDLESS of l: the first ncart(l) entries of this SAME array are
@@ -156,14 +160,14 @@ contains
 
    pure subroutine ecp_cache_3dfac(facs, l, r)
       !! Binomial-expansion factors for shifting a Cartesian shell of
-      !! angular momentum `l` (<= ECP_BRA_LMAX) to a new centre: three
+      !! angular momentum `l` (<= ECP_BRA2_LMAX) to a new centre: three
       !! (l+1)x(l+1) blocks (x, y, z), fac(i,j) = binom(i,j) r^(i-j).
       !$acc routine seq
       integer, intent(in) :: l
       real(dp), intent(in) :: r(3)
       real(dp), intent(out) :: facs(0:3*(l + 1)*(l + 1) - 1)
 
-      real(dp) :: xx(0:ECP_BRA_LMAX), yy(0:ECP_BRA_LMAX), zz(0:ECP_BRA_LMAX)
+      real(dp) :: xx(0:ECP_BRA2_LMAX), yy(0:ECP_BRA2_LMAX), zz(0:ECP_BRA2_LMAX)
       real(dp) :: bfac
       integer :: l1, i, j, off, ox, oy, oz
 
@@ -235,8 +239,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 0
@@ -342,8 +346,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 1
@@ -449,8 +453,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 2
@@ -556,8 +560,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 3
@@ -663,8 +667,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 4
@@ -770,8 +774,8 @@ contains
       real(dp) :: unitr(3)
       real(dp) :: omega_nuc(0:CART_CUM - 1)
       real(dp) :: buf(0:(ECP_LMAX + 1)*(ECP_LMAX + 2)/2 - 1)
-      real(dp) :: omega(0:(ECP_BRA_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
-      real(dp) :: fac3d(0:3*(ECP_BRA_LMAX + 1)*(ECP_BRA_LMAX + 1) - 1)
+      real(dp) :: omega(0:(ECP_BRA2_LMAX + ECP_LMAX + 1)*(2*ECP_LMAX + 1) - 1)
+      real(dp) :: fac3d(0:3*(ECP_BRA2_LMAX + 1)*(ECP_BRA2_LMAX + 1) - 1)
       real(dp) :: omega_scratch(0:ECP_ANG_NCART_MAX - 1)
       integer :: li1, dlc, dlambda, dlclmb, nfi
       integer, parameter :: lc = 5

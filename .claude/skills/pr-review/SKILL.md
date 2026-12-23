@@ -59,9 +59,11 @@ standard Fortran.
   - that a coupled-perturbed solve (CPHF, CPKS, the Z-vector) passes
     `density_screen=.false.`, because a density-keyed screen on a trial vector
     that shrinks as the solve converges changes the operator between matvecs.
-    The one exception is the TDDFT Davidson matvec, whose trial vectors are
-    kept at unit norm (`trc_tddft`'s `density_screen`, on by default): check
-    that nothing else screens a response solve.
+    There are two exceptions: the TDDFT Davidson matvec, whose trial vectors
+    are kept at unit norm (`trc_tddft`'s `density_screen`, on by default), and
+    the analytic Hessian's CPHF, whose search directions are rescaled unless
+    the threshold is far below the residual target (`trc_cphf`'s
+    `screen_scale`). Check that nothing else screens a response solve.
 - **SCF.** Convergence tests, DIIS/ADIIS history handling, the linear-
   dependence threshold in canonical orthogonalisation, and incremental Fock
   builds. An incremental build at loose screening drifts, so it needs periodic

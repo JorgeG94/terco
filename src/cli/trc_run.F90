@@ -243,10 +243,11 @@ module trc_run
       ! condensed them from.
       real(dp), allocatable :: fukui_f_plus(:), fukui_f_minus(:), fukui_f_zero(:)
       real(dp), allocatable :: fukui_q_n(:), fukui_q_np1(:), fukui_q_nm1(:)
-      ! --hessian: the FD Hessian (trc_run_hessian/trc_hessian) and the
+      ! --hessian: the Hessian (trc_run_hessian/trc_hessian) and the
       ! vibrational analysis/thermochemistry built on it (trc_vib/
       ! trc_thermo).
       logical :: hessian = .false.
+      character(len=:), allocatable :: hess_method   !! "fd" or "analytic"
       real(dp) :: hess_step = 0.005_dp, temperature_k = 298.15_dp, pressure_atm = 1.0_dp
       integer :: sym_number = 1
       character(len=:), allocatable :: masses_kind   !! "isotope" or "average"

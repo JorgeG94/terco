@@ -38,11 +38,10 @@ of a family.
 Meta-GGA kernels take the kinetic-energy density tau as well, and their
 wrapper has one more rule: after the floors on sigma and tau, sigma is
 capped at 8 rho tau (the Fermi-hole curvature, i.e. von Weizsaecker,
-bound), per spin in the polarised case. For a meta-GGA only the energy
-and first-derivative routines, `exc` and `exc_vxc`, are emitted: the
-second-derivative pair is three quarters of the Maple output (tpss_c's
-`fxc_polar` alone is 3600 lines) and nothing in terco calls it yet, since
-the coupled-perturbed response refuses a meta-GGA. A kernel that needs the
+bound), per spin in the polarised case. Of a meta-GGA's second-derivative
+routines, three quarters of the Maple output, only `vxc_fxc_polar` is emitted
+(tpss_c's is 3600 statements): the analytic Hessian's kernel reads the closed
+shell off it, and nothing calls the other three. A kernel that needs the
 density Laplacian (`needs_laplacian = true`: FT98, the deorbitalised
 SCAN-L/r2SCAN-L, the kinetic PC07s) is refused, because terco does not
 evaluate the Laplacian. Every other meta-GGA ignores its `lapl` argument
@@ -107,9 +106,10 @@ FAMILY_TITLE = {"lda": "LDA", "gga": "GGA", "mgga": "meta-GGA"}
 MGGA_NOTE = [
     "! A meta-GGA also takes the kinetic-energy density tau = 1/2 sum_i",
     "! |grad psi_i|^2 (the total in the unpolarised routines, one per spin in",
-    "! the polarised ones) and returns vtau = d(rho eps)/d tau. Only `exc` and",
-    "! `exc_vxc` are translated, and the Laplacian argument ExchCXX carries",
-    "! (unused by this kernel) is dropped; see tools/exchcxx_to_fortran.py.",
+    "! the polarised ones) and returns vtau = d(rho eps)/d tau. Of the second",
+    "! derivatives only `vxc_fxc_polar` is translated, and the Laplacian argument",
+    "! ExchCXX carries (unused by this kernel) is dropped; see",
+    "! tools/exchcxx_to_fortran.py.",
     "!",
 ]
 
@@ -254,10 +254,11 @@ class Kernel:
 
     def emitted(self) -> list[Function]:
         """The routines the Fortran module carries: all eight for LDA and
-        GGA, `exc` and `exc_vxc` for a meta-GGA (see the module docstring)."""
+        GGA; `exc`, `exc_vxc` and `vxc_fxc_polar` for a meta-GGA (see the
+        module docstring)."""
         if self.family != "mgga":
             return self.functions
-        return [f for f in self.functions if "fxc" not in f.name]
+        return [f for f in self.functions if "fxc" not in f.name or f.name == "eval_vxc_fxc_polar_impl"]
 
 
 _STATIC = re.compile(r"static\s+constexpr\s+(double|bool)\s+(\w+)\s*=\s*([^;]+);")
