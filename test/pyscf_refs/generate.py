@@ -7647,7 +7647,8 @@ def gen_hessian_pcm(basname="6-31gs"):
                       ("H", (-0.4200, -0.6300, -0.4800))],
                 basis=bse_json_basis(basfile, {"O": 8, "H": 1}), unit='Angstrom', cart=True, verbose=0)
     w = RefWriter(f"hessian_pcm_water_{basname}.ref")
-    w.header(f"hessian_pcm water_{basname}", [basfile, ROOT / "test" / "check_fd_hessian_vs_pyscf.F90"])
+    w.header(f"hessian_pcm water_{basname}", [basfile, ROOT / "test" / "check_fd_hessian_vs_pyscf.F90",
+                                                     ROOT / "test" / "check_hessian_pcm.F90"])
     w.int_("NAT", mol.natm)
     w.vector("Z", np.array([8.0, 1.0, 1.0]))
     w.matrix("COORDS", mol.atom_coords().T)           # bohr, (3, natm)

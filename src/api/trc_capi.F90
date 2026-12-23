@@ -5361,8 +5361,8 @@ contains
          why = "no excited states (run the SCF again to drop the TDDFT result)"
       else if (cx%opts%df .and. cx%rimp2_ok) then
          why = "RI-MP2 over a reference with four-centre integrals only, and density fitting is on"
-      else if (len_trim(cx%opts%pcm_model) > 0) then
-         why = "no PCM term"
+      else if (len_trim(cx%opts%pcm_model) > 0 .and. cx%rimp2_ok) then
+         why = "RI-MP2 without a PCM"
       else if (len(trc_ecp_hess_refusal(cx%bb%b, cx%ecp)) > 0) then
          why = trc_ecp_hess_refusal(cx%bb%b, cx%ecp)
       else if (cx%fcomm /= -1) then
@@ -5459,6 +5459,13 @@ contains
       hopts%verbose = cx%opts%verbose
       hopts%eri_thresh = cx%opts%eri_thresh
       hopts%ecp = cx%ecp
+      if (len_trim(cx%opts%pcm_model) > 0) then
+         hopts%continuum%model = trim(cx%opts%pcm_model)
+         hopts%continuum%eps = cx%opts%pcm_eps
+         hopts%continuum%lebedev = cx%opts%pcm_lebedev
+         hopts%continuum%radii_scale = cx%opts%pcm_radii_scale
+         if (allocated(cx%opts%pcm_radii_override)) hopts%continuum%radii_override = cx%opts%pcm_radii_override
+      end if
       orbitals%nocc = [cx%nalpha]
       if (cx%res%nspin == 2) orbitals%nocc = [cx%nalpha, cx%nbeta]
       if (cx%opts%df) then

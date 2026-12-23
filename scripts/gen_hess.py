@@ -614,6 +614,28 @@ ONE_DECLS = """      integer,  intent(in) :: nshell, nao, natm, maxnp
       real(dp), intent(in) :: at_z(natm), at_r(3, natm)
 """
 
+NUCLEAR_AXIS = """
+   pure subroutine nuclear_axis(c00, b10, ab, x0, g)
+      !! 1-D integrals of 1/r_C: g(i, j), i + j to la+lb+2, by the
+      !! vertical recursion and the transfer.
+      !$acc routine seq
+      real(dp), intent(in) :: c00, b10, ab, x0
+      real(dp), intent(out) :: g(0:@NN@, 0:@LBP2@)
+      integer :: i, j
+      g = 0.0_dp
+      g(0, 0) = x0
+      g(1, 0) = c00*x0
+      do i = 2, @NN@
+         g(i, 0) = c00*g(i - 1, 0) + real(i - 1, dp)*b10*g(i - 2, 0)
+      end do
+      do j = 1, @LBP2@
+         do i = 0, @NN@ - j
+            g(i, j) = g(i + 1, j - 1) + ab*g(i, j - 1)
+         end do
+      end do
+   end subroutine nuclear_axis
+"""
+
 ONE_COMMON = """
    pure subroutine overlap_axis(pa, pb, oo2z, x0, s)
       !! 1-D overlaps s(i, j), i to la+2, j to lb+2.
@@ -649,27 +671,7 @@ ONE_COMMON = """
          end do
       end do
    end subroutine kinetic_axis
-
-   pure subroutine nuclear_axis(c00, b10, ab, x0, g)
-      !! 1-D integrals of 1/r_C: g(i, j), i + j to la+lb+2, by the
-      !! vertical recursion and the transfer.
-      !$acc routine seq
-      real(dp), intent(in) :: c00, b10, ab, x0
-      real(dp), intent(out) :: g(0:@NN@, 0:@LBP2@)
-      integer :: i, j
-      g = 0.0_dp
-      g(0, 0) = x0
-      g(1, 0) = c00*x0
-      do i = 2, @NN@
-         g(i, 0) = c00*g(i - 1, 0) + real(i - 1, dp)*b10*g(i - 2, 0)
-      end do
-      do j = 1, @LBP2@
-         do i = 0, @NN@ - j
-            g(i, j) = g(i + 1, j - 1) + ab*g(i, j - 1)
-         end do
-      end do
-   end subroutine nuclear_axis
-"""
+""" + NUCLEAR_AXIS
 
 ONE_LOCALS = """      integer :: ii, jj, ip, jp, ic, x, y, i, j, ia, jb, m, jrt, p, q, iat(3), mu, nu
       integer :: ea(3), eb(3)
@@ -697,6 +699,171 @@ ONE_SETUP = """      do x = 1, 3
       end do
       rab2 = ab(1)*ab(1) + ab(2)*ab(2) + ab(3)*ab(3)
 """
+
+D2_PRIM = """         do jp = 1, sh_np(jj)
+            be = sh_e(jp, jj)
+            do ip = 1, sh_np(ii)
+               al = sh_e(ip, ii)
+               zeta = al + be
+               kab = sh_c(ip, ii)*sh_c(jp, jj)*exp(-al*be/zeta*rab2)
+               a2 = 2.0_dp*al; b2 = 2.0_dp*be
+               do x = 1, 3
+                  rp(x) = (al*ra(x) + be*rb(x))/zeta
+                  pc(x) = rp(x) - @CENTRE@
+               end do
+@ROOTS@               do jrt = 1, @NR2@
+                  do x = 1, 3
+                     call nuclear_axis(rp(x) - ra(x) - ru(jrt)*pc(x), 0.5_dp*(1.0_dp - ru(jrt))/zeta, ab(x), &
+                                       merge(pref*rw(jrt), 1.0_dp, x == 3), g(0, 0, x))
+                     do j = 0, @LB@
+                        rj = real(j, dp)
+                        do i = 0, @LA@
+                           ri = real(i, dp)
+                           f(i, j, 1, x) = g(i, j, x)
+                           f(i, j, 2, x) = a2*g(i + 1, j, x) - ri*g(max(i - 1, 0), j, x)
+                           f(i, j, 3, x) = b2*g(i, j + 1, x) - rj*g(i, max(j - 1, 0), x)
+                           f(i, j, 4, x) = a2*a2*g(i + 2, j, x) - a2*(2.0_dp*ri + 1.0_dp)*g(i, j, x) &
+                                           + ri*(ri - 1.0_dp)*g(max(i - 2, 0), j, x)
+                           f(i, j, 5, x) = b2*(a2*g(i + 1, j + 1, x) - ri*g(max(i - 1, 0), j + 1, x)) &
+                                           - rj*(a2*g(i + 1, max(j - 1, 0), x) - ri*g(max(i - 1, 0), max(j - 1, 0), x))
+                           f(i, j, 6, x) = b2*b2*g(i, j + 2, x) - b2*(2.0_dp*rj + 1.0_dp)*g(i, j, x) &
+                                           + rj*(rj - 1.0_dp)*g(i, max(j - 2, 0), x)
+                        end do
+                     end do
+                  end do
+                  do jb = 0, @NB@ - 1
+                     call cart_pow(@LB@, jb, eb(1), eb(2), eb(3))
+                     do ia = 0, @NFA@ - 1
+                        call cart_pow(@LA@, ia, ea(1), ea(2), ea(3))
+                        gv = db(ia + 1, jb + 1)
+                        do q = 1, 2
+                           do p = 1, 2
+                              m = p + q + 2     ! 4 AA, 5 AB = BA, 6 BB
+                              do y = 1, 3
+                                 do x = 1, 3
+                                    w = gv
+                                    do k = 1, 3
+                                       if (k == x .and. k == y) then
+                                          w = w*f(ea(k), eb(k), m, k)
+                                       else if (k == x) then
+                                          w = w*f(ea(k), eb(k), 1 + p, k)
+                                       else if (k == y) then
+                                          w = w*f(ea(k), eb(k), 1 + q, k)
+                                       else
+                                          w = w*f(ea(k), eb(k), 1, k)
+                                       end if
+                                    end do
+                                    e(x + 3*(p - 1), y + 3*(q - 1)) = e(x + 3*(p - 1), y + 3*(q - 1)) + w
+                                 end do
+                              end do
+                           end do
+                        end do
+                     end do
+                  end do
+               end do
+            end do
+         end do
+"""
+# One charge at @CENTRE@: adds the A and B blocks of its second derivatives, contracted, to e.
+
+D2_SCATTER = """         ! The nucleus: minus the two basis centres, in either index.
+         do q = 1, 6
+            do x = 1, 3
+               e(6 + x, q) = -(e(x, q) + e(3 + x, q))
+               e(q, 6 + x) = e(6 + x, q)
+            end do
+         end do
+         do y = 1, 3
+            do x = 1, 3
+               e(6 + x, 6 + y) = -(e(6 + x, y) + e(6 + x, 3 + y))
+            end do
+         end do
+         iat(3) = ic
+         do q = 1, 9
+            do p = 1, q
+               w = e(p, q)
+               if (p == q) w = 0.5_dp*w
+               i = (p + 2)/3; j = (q + 2)/3
+               x = p - 3*(i - 1); y = q - 3*(j - 1)
+               !$acc atomic update
+               hess(x, iat(i), y, iat(j)) = hess(x, iat(i), y, iat(j)) + w
+            end do
+         end do
+"""
+
+FX_PRIM = """         do jp = 1, sh_np(jj)
+            be = sh_e(jp, jj)
+            do ip = 1, sh_np(ii)
+               al = sh_e(ip, ii)
+               zeta = al + be
+               kab = sh_c(ip, ii)*sh_c(jp, jj)*exp(-al*be/zeta*rab2)
+               a2 = 2.0_dp*al; b2 = 2.0_dp*be
+               do x = 1, 3
+                  rp(x) = (al*ra(x) + be*rb(x))/zeta
+                  pc(x) = rp(x) - @CENTRE@
+               end do
+@ROOTS@               do jrt = 1, @NR1@
+                  do x = 1, 3
+                     call nuclear_axis(rp(x) - ra(x) - ru(jrt)*pc(x), 0.5_dp*(1.0_dp - ru(jrt))/zeta, ab(x), &
+                                       merge(pref*rw(jrt), 1.0_dp, x == 3), g(0, 0, x))
+                  end do
+                  do jb = 0, @NB@ - 1
+                     call cart_pow(@LB@, jb, eb(1), eb(2), eb(3))
+                     do ia = 0, @NFA@ - 1
+                        call cart_pow(@LA@, ia, ea(1), ea(2), ea(3))
+                        v0 = g(ea(1), eb(1), 1); v1 = g(ea(2), eb(2), 2); v2 = g(ea(3), eb(3), 3)
+                        sf(1) = v1*v2; sf(2) = v0*v2; sf(3) = v0*v1
+                        do x = 1, 3
+                           i = ea(x); j = eb(x)
+                           vc(ia + 1, jb + 1, x, 1) = vc(ia + 1, jb + 1, x, 1) &
+                                                      + sf(x)*(a2*g(i + 1, j, x) - real(i, dp)*g(max(i - 1, 0), j, x))
+                           vc(ia + 1, jb + 1, x, 2) = vc(ia + 1, jb + 1, x, 2) &
+                                                      + sf(x)*(b2*g(i, j + 1, x) - real(j, dp)*g(i, max(j - 1, 0), x))
+                        end do
+                     end do
+                  end do
+               end do
+            end do
+         end do
+"""
+# One charge: adds the A and B derivatives of the pair's block to vc.
+
+FX_SCATTER = """         va = va + vc
+         if (isl(3) > 0) then
+            do x = 1, 3
+               do jb = 1, @NB@
+                  do ia = 1, @NFA@
+                     mu = sh_ao(ii) + ia - 1; nu = sh_ao(jj) + jb - 1
+                     fx(mu, nu, x, isl(3)) = fx(mu, nu, x, isl(3)) - wt*(vc(ia, jb, x, 1) + vc(ia, jb, x, 2))
+                  end do
+               end do
+            end do
+         end if
+"""
+
+
+def fill(text: str, centre: str, roots: str) -> str:
+    return text.replace("@CENTRE@", centre).replace("@ROOTS@", roots)
+
+
+def nucleus(text: str, nr: str) -> str:
+    """The charge loop's body for a nucleus, a point charge."""
+    return fill(text, "at_r(x, ic)", f"""\
+               call roots{nr}(zeta*(pc(1)*pc(1) + pc(2)*pc(2) + pc(3)*pc(3)), ru, rw)
+               pref = -at_z(ic)*2.0_dp*PI/zeta*kab
+""")
+
+
+def surface(text: str, nr: str, charge: str) -> str:
+    """The same for a normalised Gaussian charge of exponent pt_e(k)**2, whose potential is
+    erf(pt_e r)/r: the roots and the weights of the point charge's, scaled."""
+    return fill(text, "pt_r(x, k0)", f"""\
+               theta = pt_e(k0)*pt_e(k0)/(pt_e(k0)*pt_e(k0) + zeta)
+               call roots{nr}(theta*zeta*(pc(1)*pc(1) + pc(2)*pc(2) + pc(3)*pc(3)), ru, rw)
+               ru = theta*ru
+               pref = -{charge}2.0_dp*PI/zeta*sqrt(theta)*kab
+""")
+
 
 ONE_D2 = """
    subroutine hess1_@TAG@_d2(""" + ONE_ARGS + """, wmat, dmat, hess)
@@ -794,95 +961,7 @@ ONE_D2 = """
          if (at_z(ic) == 0.0_dp) cycle
          if (ic == iat(1) .and. ic == iat(2)) cycle   ! one centre: no force
          e = 0.0_dp
-         do jp = 1, sh_np(jj)
-            be = sh_e(jp, jj)
-            do ip = 1, sh_np(ii)
-               al = sh_e(ip, ii)
-               zeta = al + be
-               kab = sh_c(ip, ii)*sh_c(jp, jj)*exp(-al*be/zeta*rab2)
-               a2 = 2.0_dp*al; b2 = 2.0_dp*be
-               do x = 1, 3
-                  rp(x) = (al*ra(x) + be*rb(x))/zeta
-                  pc(x) = rp(x) - at_r(x, ic)
-               end do
-               call roots@NR2@(zeta*(pc(1)*pc(1) + pc(2)*pc(2) + pc(3)*pc(3)), ru, rw)
-               pref = -at_z(ic)*2.0_dp*PI/zeta*kab
-               do jrt = 1, @NR2@
-                  do x = 1, 3
-                     call nuclear_axis(rp(x) - ra(x) - ru(jrt)*pc(x), 0.5_dp*(1.0_dp - ru(jrt))/zeta, ab(x), &
-                                       merge(pref*rw(jrt), 1.0_dp, x == 3), g(0, 0, x))
-                     do j = 0, @LB@
-                        rj = real(j, dp)
-                        do i = 0, @LA@
-                           ri = real(i, dp)
-                           f(i, j, 1, x) = g(i, j, x)
-                           f(i, j, 2, x) = a2*g(i + 1, j, x) - ri*g(max(i - 1, 0), j, x)
-                           f(i, j, 3, x) = b2*g(i, j + 1, x) - rj*g(i, max(j - 1, 0), x)
-                           f(i, j, 4, x) = a2*a2*g(i + 2, j, x) - a2*(2.0_dp*ri + 1.0_dp)*g(i, j, x) &
-                                           + ri*(ri - 1.0_dp)*g(max(i - 2, 0), j, x)
-                           f(i, j, 5, x) = b2*(a2*g(i + 1, j + 1, x) - ri*g(max(i - 1, 0), j + 1, x)) &
-                                           - rj*(a2*g(i + 1, max(j - 1, 0), x) - ri*g(max(i - 1, 0), max(j - 1, 0), x))
-                           f(i, j, 6, x) = b2*b2*g(i, j + 2, x) - b2*(2.0_dp*rj + 1.0_dp)*g(i, j, x) &
-                                           + rj*(rj - 1.0_dp)*g(i, max(j - 2, 0), x)
-                        end do
-                     end do
-                  end do
-                  do jb = 0, @NB@ - 1
-                     call cart_pow(@LB@, jb, eb(1), eb(2), eb(3))
-                     do ia = 0, @NFA@ - 1
-                        call cart_pow(@LA@, ia, ea(1), ea(2), ea(3))
-                        gv = db(ia + 1, jb + 1)
-                        do q = 1, 2
-                           do p = 1, 2
-                              m = p + q + 2     ! 4 AA, 5 AB = BA, 6 BB
-                              do y = 1, 3
-                                 do x = 1, 3
-                                    w = gv
-                                    do k = 1, 3
-                                       if (k == x .and. k == y) then
-                                          w = w*f(ea(k), eb(k), m, k)
-                                       else if (k == x) then
-                                          w = w*f(ea(k), eb(k), 1 + p, k)
-                                       else if (k == y) then
-                                          w = w*f(ea(k), eb(k), 1 + q, k)
-                                       else
-                                          w = w*f(ea(k), eb(k), 1, k)
-                                       end if
-                                    end do
-                                    e(x + 3*(p - 1), y + 3*(q - 1)) = e(x + 3*(p - 1), y + 3*(q - 1)) + w
-                                 end do
-                              end do
-                           end do
-                        end do
-                     end do
-                  end do
-               end do
-            end do
-         end do
-         ! The nucleus: minus the two basis centres, in either index.
-         do q = 1, 6
-            do x = 1, 3
-               e(6 + x, q) = -(e(x, q) + e(3 + x, q))
-               e(q, 6 + x) = e(6 + x, q)
-            end do
-         end do
-         do y = 1, 3
-            do x = 1, 3
-               e(6 + x, 6 + y) = -(e(6 + x, y) + e(6 + x, 3 + y))
-            end do
-         end do
-         iat(3) = ic
-         do q = 1, 9
-            do p = 1, q
-               w = e(p, q)
-               if (p == q) w = 0.5_dp*w
-               i = (p + 2)/3; j = (q + 2)/3
-               x = p - 3*(i - 1); y = q - 3*(j - 1)
-               !$acc atomic update
-               hess(x, iat(i), y, iat(j)) = hess(x, iat(i), y, iat(j)) + w
-            end do
-         end do
-      end do
+""" + nucleus(D2_PRIM, "@NR2@") + D2_SCATTER + """      end do
    end subroutine hess1_@TAG@_d2_item
 """
 
@@ -944,54 +1023,7 @@ ONE_FX = """
          isl(3) = slot(ic)
          if (isl(1) == 0 .and. isl(2) == 0 .and. isl(3) == 0) cycle
          vc = 0.0_dp
-         do jp = 1, sh_np(jj)
-            be = sh_e(jp, jj)
-            do ip = 1, sh_np(ii)
-               al = sh_e(ip, ii)
-               zeta = al + be
-               kab = sh_c(ip, ii)*sh_c(jp, jj)*exp(-al*be/zeta*rab2)
-               a2 = 2.0_dp*al; b2 = 2.0_dp*be
-               do x = 1, 3
-                  rp(x) = (al*ra(x) + be*rb(x))/zeta
-                  pc(x) = rp(x) - at_r(x, ic)
-               end do
-               call roots@NR1@(zeta*(pc(1)*pc(1) + pc(2)*pc(2) + pc(3)*pc(3)), ru, rw)
-               pref = -at_z(ic)*2.0_dp*PI/zeta*kab
-               do jrt = 1, @NR1@
-                  do x = 1, 3
-                     call nuclear_axis(rp(x) - ra(x) - ru(jrt)*pc(x), 0.5_dp*(1.0_dp - ru(jrt))/zeta, ab(x), &
-                                       merge(pref*rw(jrt), 1.0_dp, x == 3), g(0, 0, x))
-                  end do
-                  do jb = 0, @NB@ - 1
-                     call cart_pow(@LB@, jb, eb(1), eb(2), eb(3))
-                     do ia = 0, @NFA@ - 1
-                        call cart_pow(@LA@, ia, ea(1), ea(2), ea(3))
-                        v0 = g(ea(1), eb(1), 1); v1 = g(ea(2), eb(2), 2); v2 = g(ea(3), eb(3), 3)
-                        sf(1) = v1*v2; sf(2) = v0*v2; sf(3) = v0*v1
-                        do x = 1, 3
-                           i = ea(x); j = eb(x)
-                           vc(ia + 1, jb + 1, x, 1) = vc(ia + 1, jb + 1, x, 1) &
-                                                      + sf(x)*(a2*g(i + 1, j, x) - real(i, dp)*g(max(i - 1, 0), j, x))
-                           vc(ia + 1, jb + 1, x, 2) = vc(ia + 1, jb + 1, x, 2) &
-                                                      + sf(x)*(b2*g(i, j + 1, x) - real(j, dp)*g(i, max(j - 1, 0), x))
-                        end do
-                     end do
-                  end do
-               end do
-            end do
-         end do
-         va = va + vc
-         if (isl(3) > 0) then
-            do x = 1, 3
-               do jb = 1, @NB@
-                  do ia = 1, @NFA@
-                     mu = sh_ao(ii) + ia - 1; nu = sh_ao(jj) + jb - 1
-                     fx(mu, nu, x, isl(3)) = fx(mu, nu, x, isl(3)) - wt*(vc(ia, jb, x, 1) + vc(ia, jb, x, 2))
-                  end do
-               end do
-            end do
-         end if
-      end do
+""" + nucleus(FX_PRIM, "@NR1@") + FX_SCATTER + """      end do
       do x = 1, 3
          do jb = 1, @NB@
             do ia = 1, @NFA@
@@ -1006,6 +1038,145 @@ ONE_FX = """
       end do
    end subroutine hess1_@TAG@_fx_item
 """
+
+
+POINT_ARGS = """n, idx, nshell, nao, natm, maxnp, sh_np, sh_ao, sh_at, &
+                             sh_e, sh_c, sh_r, npt, pt_r, pt_e, pt_at"""
+POINT_DECLS = """      integer,  intent(in) :: nshell, nao, natm, maxnp, npt
+      integer,  intent(in) :: sh_np(nshell), sh_ao(nshell), sh_at(nshell), pt_at(npt)
+      real(dp), intent(in) :: sh_e(maxnp, nshell), sh_c(maxnp, nshell), sh_r(3, nshell)
+      real(dp), intent(in) :: pt_r(3, npt), pt_e(npt)
+"""
+
+POINT_LOCALS = """      integer :: ip, jp, k0, x, y, i, j, k, ia, jb, m, jrt, p, q, iat(3)
+      integer :: ea(3), eb(3)
+      real(dp) :: al, be, zeta, theta, ab(3), ra(3), rb(3), rp(3), pc(3), rab2, kab, pref, wt, w, a2, b2
+      real(dp) :: g(0:@NN@, 0:@LBP2@, 3)
+"""
+
+POINT_DENSITY = """      ! Off the diagonal the pair stands for both orders.
+      wt = merge(1.0_dp, 2.0_dp, ii == jj)
+      do jb = 1, @NB@
+         do ia = 1, @NFA@
+            db(ia, jb) = wt*dmat(sh_ao(ii) + ia - 1, sh_ao(jj) + jb - 1)
+         end do
+      end do
+      iat(1) = sh_at(ii); iat(2) = sh_at(jj)
+"""
+
+
+def point_kernel(kind: str, extra: str, comment: str, decls: str, item: str) -> str:
+    """A launch over the pairs of a class and its item."""
+    call = POINT_ARGS.replace("n, idx, ", "", 1)
+    return (f"""
+   subroutine hessp_@TAG@_{kind}(""" + POINT_ARGS + f""", {extra})
+{comment}      integer,  intent(in) :: n, idx(2, n)
+""" + POINT_DECLS + decls + f"""      integer :: k
+      do concurrent(k=1:n)
+         call hessp_@TAG@_{kind}_item(idx(1, k), idx(2, k), {call}, &
+                                  {extra})
+      end do
+   end subroutine hessp_@TAG@_{kind}
+
+   pure subroutine hessp_@TAG@_{kind}_item(ii, jj, {call}, &
+                                       {extra})
+      !$acc routine seq
+      integer,  intent(in) :: ii, jj
+""" + POINT_DECLS + decls + POINT_LOCALS + item + f"""   end subroutine hessp_@TAG@_{kind}_item
+""")
+
+
+# The points of an atom are consecutive, so an item gathers an atom's before it writes.
+POINT_D2 = point_kernel("d2", "pt_q, dmat, hess", """      !! Second derivatives of -sum_k pt_q(k) Tr D <erf(pt_e(k) r_k)/r_k>, each point moving with its atom
+      !! pt_at(k), whose points are consecutive. H = hess + hess^T.
+""", """      real(dp), intent(in) :: pt_q(npt), dmat(nao, nao)
+      real(dp), intent(inout) :: hess(3, natm, 3, natm)
+""", """      real(dp) :: db(@NFA@, @NB@), ru(@NR2@), rw(@NR2@)
+      real(dp) :: e(9, 9), gv, ri, rj
+      real(dp) :: f(0:@LA@, 0:@LB@, 6, 3)
+""" + ONE_SETUP + POINT_DENSITY + """      e = 0.0_dp
+      do k0 = 1, npt
+         if (pt_at(k0) /= iat(1) .or. pt_at(k0) /= iat(2)) then
+""" + surface(D2_PRIM, "@NR2@", "pt_q(k0)*") + """         end if
+         if (k0 < npt) then
+            if (pt_at(k0 + 1) == pt_at(k0)) cycle
+         end if
+""" + D2_SCATTER.replace("iat(3) = ic", "iat(3) = pt_at(k0)") + """         e = 0.0_dp
+      end do
+""")
+
+POINT_FX = point_kernel("fx", "pt_q, slot, ns, fx", """      !! First derivatives of the matrix -sum_k pt_q(k) <erf(pt_e(k) r_k)/r_k> at fixed charges, as hess1's fx:
+      !! F^x = fx + fx^T of the atoms with slot(atom) > 0, a pair owning its block of every matrix.
+""", """      real(dp), intent(in) :: pt_q(npt)
+      integer,  intent(in) :: slot(natm), ns
+      real(dp), intent(inout) :: fx(nao, nao, 3, ns)
+""", """      real(dp) :: va(@NFA@, @NB@, 3, 2), vc(@NFA@, @NB@, 3, 2)
+      real(dp) :: ru(@NR1@), rw(@NR1@), sf(3), v0, v1, v2
+      integer :: isl(3), mu, nu
+""" + ONE_SETUP + """      wt = merge(0.5_dp, 1.0_dp, ii == jj)
+      isl(1) = slot(sh_at(ii)); isl(2) = slot(sh_at(jj))
+      va = 0.0_dp; vc = 0.0_dp
+      do k0 = 1, npt
+         isl(3) = slot(pt_at(k0))
+         if (isl(1) > 0 .or. isl(2) > 0 .or. isl(3) > 0) then
+""" + surface(FX_PRIM, "@NR1@", "pt_q(k0)*") + """         end if
+         if (k0 < npt) then
+            if (pt_at(k0 + 1) == pt_at(k0)) cycle
+         end if
+""" + FX_SCATTER + """         vc = 0.0_dp
+      end do
+      do x = 1, 3
+         do jb = 1, @NB@
+            do ia = 1, @NFA@
+               mu = sh_ao(ii) + ia - 1; nu = sh_ao(jj) + jb - 1
+               if (isl(1) > 0) fx(mu, nu, x, isl(1)) = fx(mu, nu, x, isl(1)) + wt*va(ia, jb, x, 1)
+               if (isl(2) > 0) fx(mu, nu, x, isl(2)) = fx(mu, nu, x, isl(2)) + wt*va(ia, jb, x, 2)
+            end do
+         end do
+      end do
+""")
+
+POINT_DV = point_kernel("dv", "dmat, dv", """      !! dv(k, x, atom) += d/dR_x(atom) of the electrons' potential -Tr D <erf(pt_e(k) r_k)/r_k> at the points.
+""", """      real(dp), intent(in) :: dmat(nao, nao)
+      real(dp), intent(inout) :: dv(npt, 3, natm)
+""", """      real(dp) :: db(@NFA@, @NB@), vc(3, 2), ru(@NR1@), rw(@NR1@), sf(3), gv
+""" + ONE_SETUP + POINT_DENSITY + """      do k0 = 1, npt
+         if (pt_at(k0) == iat(1) .and. pt_at(k0) == iat(2)) cycle   ! one centre: no force
+         vc = 0.0_dp
+""" + surface(FX_PRIM, "@NR1@", "").replace("v0 = g(ea(1), eb(1), 1); v1 = g(ea(2), eb(2), 2); v2 = g(ea(3), eb(3), 3)",
+              "gv = db(ia + 1, jb + 1)")
+     .replace("sf(1) = v1*v2; sf(2) = v0*v2; sf(3) = v0*v1", """sf(1) = gv*g(ea(2), eb(2), 2)*g(ea(3), eb(3), 3)
+                        sf(2) = gv*g(ea(1), eb(1), 1)*g(ea(3), eb(3), 3)
+                        sf(3) = gv*g(ea(1), eb(1), 1)*g(ea(2), eb(2), 2)""")
+     .replace("vc(ia + 1, jb + 1, x, ", "vc(x, ") + """         do x = 1, 3
+            !$acc atomic update
+            dv(k0, x, iat(1)) = dv(k0, x, iat(1)) + vc(x, 1)
+            !$acc atomic update
+            dv(k0, x, iat(2)) = dv(k0, x, iat(2)) + vc(x, 2)
+            !$acc atomic update
+            dv(k0, x, pt_at(k0)) = dv(k0, x, pt_at(k0)) - (vc(x, 1) + vc(x, 2))
+         end do
+      end do
+""")
+
+
+def surface_charges(la: int, lb: int, order: int) -> str:
+    """The same derivatives for the Gaussian surface charges of a polarisable continuum."""
+    tag = f"{la}{lb}"
+    nr2, nr1 = (la + lb + 2) // 2 + 1, (la + lb + 1) // 2 + 1
+    kw = dict(TAG=tag, LA=la, LB=lb, LBP2=lb + 2, NN=la + lb + 2, NFA=ncart(la), NB=ncart(lb), NR1=nr1, NR2=nr2)
+    out = sub(HEADER, TITLE=f"Hessian kernels, surface-charge class ({la}|{lb}).", ORDER=order)
+    out += f"module trc_hessp_{tag}\n   use pic_types, only: dp\n"
+    for n in sorted({nr1, nr2}):
+        out += sub(USE_ROOTS, N=n)
+    out += (f"   implicit none\n   private\n   public :: hessp_{tag}_d2, hessp_{tag}_fx, hessp_{tag}_dv\n"
+            "   real(dp), parameter :: PI = 3.14159265358979323846_dp\n\ncontains\n")
+    out += CART_POW
+    for n in sorted({nr1, nr2}):
+        out += sub(ROOTS, N=n)
+    out += sub(NUCLEAR_AXIS, LBP2=lb + 2, NN=la + lb + 2)
+    out += sub(POINT_D2, **kw) + sub(POINT_FX, **kw) + sub(POINT_DV, **kw)
+    return out + f"\nend module trc_hessp_{tag}\n"
 
 
 def one_electron(la: int, lb: int, order: int) -> str:
@@ -1054,9 +1225,11 @@ module trc_hess_kernels
     for c in c1:
         t = "".join(map(str, c))
         out += f"   use trc_hess1_{t}, only: hess1_{t}_d2, hess1_{t}_fx\n"
+        out += f"   use trc_hessp_{t}, only: hessp_{t}_d2, hessp_{t}_fx, hessp_{t}_dv\n"
     out += f"""   implicit none
    private
    public :: hess2_d2_dispatch, hess2_fx_dispatch, hess1_d2_dispatch, hess1_fx_dispatch, TRC_HESS_LMAX
+   public :: hessp_d2_dispatch, hessp_fx_dispatch, hessp_dv_dispatch
 
    integer, parameter :: TRC_HESS_LMAX = {lmax}
    !! Highest shell angular momentum with Hessian kernels in this build.
@@ -1093,12 +1266,29 @@ contains
             out += f"      case ({10 * c[0] + c[1]})\n         call hess1_{t}_{kind}({ONE_ARGS}, {extra})\n"
         out += ('      case default\n         error stop "terco: no Hessian kernel for a one-electron class (internal error)"\n'
                 f"      end select\n   end subroutine hess1_{kind}_dispatch\n")
+    for kind, extra, decl in (
+            ("d2", "pt_q, dmat, hess", "      real(dp), intent(in) :: pt_q(npt), dmat(nao, nao)\n"
+                                       "      real(dp), intent(inout) :: hess(3, natm, 3, natm)\n"),
+            ("fx", "pt_q, slot, ns, fx", "      real(dp), intent(in) :: pt_q(npt)\n"
+                                         "      integer,  intent(in) :: slot(natm), ns\n"
+                                         "      real(dp), intent(inout) :: fx(nao, nao, 3, ns)\n"),
+            ("dv", "dmat, dv", "      real(dp), intent(in) :: dmat(nao, nao)\n"
+                               "      real(dp), intent(inout) :: dv(npt, 3, natm)\n")):
+        out += (f"\n   subroutine hessp_{kind}_dispatch(la, lb, " + POINT_ARGS + f", {extra})\n"
+                f"      !! One (la|lb) class of shell pairs, la >= lb, through its surface-charge `_{kind}` kernel.\n"
+                "      integer,  intent(in) :: la, lb, n, idx(2, n)\n" + POINT_DECLS + decl +
+                "      select case (10*la + lb)\n")
+        for c in c1:
+            t = "".join(map(str, c))
+            out += f"      case ({10 * c[0] + c[1]})\n         call hessp_{t}_{kind}({POINT_ARGS}, {extra})\n"
+        out += ('      case default\n         error stop "terco: no Hessian kernel for a one-electron class (internal error)"\n'
+                f"      end select\n   end subroutine hessp_{kind}_dispatch\n")
     return out + "\nend module trc_hess_kernels\n"
 
 
 def files(lmax: int):
     names = ["trc_hess2_" + "".join(map(str, c)) for c in classes2(lmax)]
-    names += ["trc_hess1_" + "".join(map(str, c)) for c in classes1(lmax)]
+    names += [k + "".join(map(str, c)) for k in ("trc_hess1_", "trc_hessp_") for c in classes1(lmax)]
     return [n + ".F90" for n in names] + ["trc_hess_kernels.F90"]
 
 
@@ -1121,6 +1311,7 @@ def main() -> None:
         (a.out_dir / ("trc_hess2_" + "".join(map(str, c)) + ".F90")).write_text(two_electron(*c, order))
     for c in classes1(lmax):
         (a.out_dir / ("trc_hess1_" + "".join(map(str, c)) + ".F90")).write_text(one_electron(*c, order))
+        (a.out_dir / ("trc_hessp_" + "".join(map(str, c)) + ".F90")).write_text(surface_charges(*c, order))
     (a.out_dir / "trc_hess_kernels.F90").write_text(dispatcher(lmax))
 
 
