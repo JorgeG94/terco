@@ -50,7 +50,7 @@ contains
       testsuite = [new_unittest("--hessian's JSON vs pyscf, water", test_cli), &
                    new_unittest("--hessian with a double hybrid: thermochemistry from the double-hybrid total", &
                                 test_cli_dh), &
-                   new_unittest("--hessian-method analytic vs pyscf, and its refusal of a double hybrid", &
+                   new_unittest("--hessian-method analytic vs pyscf, of a double hybrid, and refusals", &
                                 test_cli_analytic)]
    end subroutine collect_cli_hessian
 
@@ -281,9 +281,12 @@ contains
          call test_failed(error, "--hessian-method analytic with PBE failed, exit code "//to_string(rc))
          return
       end if
-      call execute_command_line(base//" -f b2plyp > "//json_path//".out 2>&1", exitstat=rc, wait=.true.)
-      if (rc == 0) call test_failed(error, "--hessian-method analytic accepted a double hybrid")
-      if (rc == 0) return
+      call execute_command_line(base//" -f b2plyp --aux basis_sets/def2-svp-rifit.json > "//json_path//".out 2>&1", &
+                                exitstat=rc, wait=.true.)
+      if (rc /= 0) then
+         call test_failed(error, "--hessian-method analytic with a double hybrid failed, exit code "//to_string(rc))
+         return
+      end if
       call execute_command_line(base//" --df --jkfit basis_sets/def2-universal-jkfit.json --rimp2 --aux "// &
                                 "basis_sets/def2-svp-rifit.json > "//json_path//".out 2>&1", exitstat=rc, wait=.true.)
       if (rc == 0) call test_failed(error, "--hessian-method analytic accepted RI-MP2 over a density-fitted reference")

@@ -62,7 +62,7 @@ module trc_capi
                              trc_pair_eri_cache_t
    use trc_scf_grad, only: trc_scf_gradient, trc_scf_grad_sym_t, trc_scf_grad_reuse_t
    use trc_rimp2_grad, only: trc_rimp2_gradient, trc_rimp2_grad_t, rimp2_grad_reference_refusal
-   use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t
+   use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t, trc_rimp2_hess_refusal
    use trc_pcm_grad, only: pcm_grad_scf_add
    use trc_scf_settings, only: scf_settings_spin_rule, scf_settings_eri_thresh_env, scf_settings_is_aufbau, ROTATION_SIZE
    use trc_scf_df, only: df_jk_t
@@ -5293,9 +5293,10 @@ contains
       !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
       !! differences of the analytic gradient, for everything that has one; or
       !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
-      !! functional but the double hybrids, restricted or unrestricted, and RI-MP2 over a
-      !! restricted Hartree-Fock reference with four-centre integrals. trc_set_df is covered for
-      !! Hartree-Fock and Kohn-Sham. One rank. Invalidates the last Hessian.
+      !! functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+      !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+      !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+      !! Hartree-Fock and Kohn-Sham without RI-MP2. One rank. Invalidates the last Hessian.
       type(c_ptr), value :: handle
       integer(c_int), value :: method
       integer(c_int) :: status
@@ -5332,18 +5333,19 @@ contains
       type(context_box), intent(in) :: cx
       character(len=:), allocatable :: why
       type(trc_xc_functional_t) :: func
-      logical :: double_hybrid
+      logical :: have_func
       why = ""
-      double_hybrid = .false.
-      if (len_trim(cx%opts%functional) > 0) then
-         if (xc_functional_by_name(cx%opts%functional, func)) double_hybrid = xc_is_double_hybrid(func)
-      end if
-      if (double_hybrid) then
-         why = "no term for a double hybrid's perturbative part"
+      have_func = len_trim(cx%opts%functional) > 0
+      if (have_func) have_func = xc_functional_by_name(cx%opts%functional, func)
+      if (cx%rimp2_ok .and. have_func) why = trc_rimp2_hess_refusal(func)
+      if (len(why) > 0) then
+         continue
+      else if (have_func .and. .not. cx%rimp2_ok .and. xc_is_double_hybrid(func)) then
+         why = "a double hybrid needs its RI-MP2 part (trc_run_rimp2)"
       else if (cx%opts%frac_occ .or. .not. reference_is_aufbau(cx)) then
          why = "integer aufbau occupations only"
-      else if (cx%rimp2_ok .and. (len_trim(cx%opts%functional) > 0 .or. cx%res%nspin /= 1)) then
-         why = "RI-MP2 over a restricted Hartree-Fock reference only (run the SCF again to drop the RI-MP2 result)"
+      else if (cx%rimp2_ok .and. cx%res%nspin /= 1) then
+         why = "RI-MP2 over a closed-shell reference only (run the SCF again to drop the RI-MP2 result)"
       else if (cx%rimp2_ok .and. cx%res%n_lindep > 0) then
          why = "RI-MP2 needs every basis function, and canonical orthogonalisation dropped "// &
                to_string(cx%res%n_lindep)//" (trc_set_lindep)"
@@ -5464,6 +5466,20 @@ contains
          fitted%aux = cx%jb%b
          if (have_func) fitted%func = func
          call trc_scf_hessian_fitted(cx%bb%b, cx%la, cx%dfjk, fitted, cx%kgrid, hopts, hres, err)
+      else if (cx%rimp2_ok) then
+         mp2_opts%eri_thresh = hopts%eri_thresh
+         mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
+         mp2_opts%verbose = hopts%verbose
+         mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)
+         if (have_func) then
+            mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, func%exx, func%exx_lr)
+            mp2_opts%func = func
+            if (xc_is_double_hybrid(func)) mp2_opts%scale = func%pt2_cos
+         end if
+         orbitals%c = cx%res%cmo(:, 1:nmo, :)
+         orbitals%eps = cx%res%eps(1:nmo, :)
+         call trc_rimp2_hessian(cx%bb%b, cx%ab%b, cx%la, orbitals, mp2_opts, mp2_res, err, cx%kgrid)
+         if (.not. err%has_error()) call move_alloc(mp2_res%hess, hres%hess)
       else if (have_func) then
          hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, func%exx, func%exx_lr)
          orbitals%c = cx%res%cmo(:, 1:nmo, :)
@@ -5474,15 +5490,6 @@ contains
          if (cx%res%nspin == 2) then
             call trc_scf_hessian_uhf(cx%bb%b, cx%la, orbitals%nocc, cx%res%cmo(:, 1:nmo, :), cx%res%eps(1:nmo, :), &
                                      hopts, hres, err)
-         else if (cx%rimp2_ok) then
-            mp2_opts%eri_thresh = hopts%eri_thresh
-            mp2_opts%decontract = hopts%decontract
-            mp2_opts%verbose = hopts%verbose
-            mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)
-            orbitals%c = cx%res%cmo(:, 1:nmo, :)
-            orbitals%eps = cx%res%eps(1:nmo, :)
-            call trc_rimp2_hessian(cx%bb%b, cx%ab%b, cx%la, orbitals, mp2_opts, mp2_res, err)
-            if (.not. err%has_error()) call move_alloc(mp2_res%hess, hres%hess)
          else
             call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, &
                                      hres, err)

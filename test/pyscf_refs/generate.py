@@ -7741,6 +7741,92 @@ def gen_hessian_rimp2(case, basname, auxname, atoms_ang, cart, nfrozen):
     w.write()
 
 
+def gen_hessian_dh(case):
+    """check_hessian_dh_analytic.F90: E_KS + c E_RI-MP2 in terco's basis files
+    and on terco's grid, its points and weights fixed. The Kohn-Sham part is
+    pyscf's analytic Hessian, which holds the grid too; the RI-MP2 energy over
+    the Kohn-Sham orbitals has no derivatives in pyscf, so its part is second
+    differences, extrapolated from three steps. An eighth of them
+    for the oxygen, whose core leaves the fixed grid's shells: at the hydrogens'
+    steps its diagonal is still 4e-5 off after the extrapolation, and at an
+    eighth the energies' noise leaves it a few 1e-7."""
+    STEPS = (0.01, 0.02, 0.04)
+    functional = case.split("_")[0]
+    # Any other functional: E_KS + E_RI-MP2, as --rimp2 over it.
+    xc_string, c_pt2, _ = DH_HYB.get(functional, (functional, 1.0, 1.0))
+    run_bin("check_hessian_dh_analytic", ["probe", case])
+    dump = TEST / f"hessian_dh_probe_{case}.bin"
+    r = BinReader(dump)
+    natm, nfrozen, sph = r.i8(), r.i8(), r.i8()
+    zint = np.atleast_1d(r.i8(natm))
+    r0 = r.f8(3 * natm).reshape(3, natm, order='F').T
+    npts = r.i8()
+    points, weights = np.ascontiguousarray(r.f8(3 * npts).reshape(3, npts, order='F').T), r.f8(npts)
+    e_t, ecorr_t = r.f8(2)
+    h_t = r.f8(9 * natm**2).reshape(3 * natm, 3 * natm)
+    r.close()
+    symbols = [_SYMBOL[int(z)] for z in zint]
+    elements = {_SYMBOL[int(z)]: int(z) for z in zint}
+    basfile = TEST / "basis_sets" / ("cc-pvdz.json" if sph else "6-31gs.json")
+    auxfile = TEST / "basis_sets" / ("cc-pvtz-rifit.json" if sph else "cc-pvdz-rifit.json")
+    basis, aux = bse_json_basis(basfile, elements), bse_json_basis(auxfile, elements)
+    n3 = 3 * natm
+
+    def reference(x, dm=None):
+        m = gto.M(atom=list(zip(symbols, r0 + x.reshape(natm, 3))), basis=basis, unit='Bohr', cart=not sph, verbose=0)
+
+        def make_mf():
+            mf = dft.RKS(m)
+            mf.xc = xc_string
+            mf.small_rho_cutoff = 0
+            mf.conv_check = False
+            mf.grids.coords, mf.grids.weights, mf.grids.non0tab = points, weights, None
+            return mf
+        mf, _ = converge_tight(make_mf, dm, f"hessian_dh {case}", conv_tol=1.0e-13, conv_tol_grad=2.0e-11)
+        return mf
+
+    mf0 = reference(np.zeros(n3))
+    dm0 = mf0.make_rdm1()
+    hobj = mf0.Hessian()
+    mf0.conv_tol_cpscf = 1.0e-9
+    hess_ks = hobj.kernel().transpose(0, 2, 1, 3).reshape(n3, n3)
+
+    def correlation(x):
+        mf = reference(x, dm0)
+        pt = mp.dfmp2.DFMP2(mf, frozen=nfrozen)
+        pt.with_df = df.DF(mf.mol, auxbasis=aux)
+        pt.verbose = 0
+        pt.kernel()
+        return pt.e_corr
+
+    scale = np.repeat(np.where(zint > 1, 0.125, 1.0), 3)
+    unit = np.diag(scale)
+    e0 = correlation(np.zeros(n3))
+    levels = []
+    for h in STEPS:
+        hess = np.zeros((n3, n3))
+        for i in range(n3):
+            hess[i, i] = (correlation(h * unit[i]) - 2.0 * e0 + correlation(-h * unit[i])) / h**2
+            for j in range(i):
+                hess[i, j] = sum(si * sj * correlation(h * (si * unit[i] + sj * unit[j]))
+                                 for si in (1, -1) for sj in (1, -1)) / (4.0 * h**2)
+                hess[j, i] = hess[i, j]
+        levels.append(hess / np.outer(scale, scale))
+    first = [(4.0 * levels[k] - levels[k + 1]) / 3.0 for k in range(2)]
+    best = (16.0 * first[0] - first[1]) / 15.0
+    hess = hess_ks + c_pt2 * best
+    print(f"  {case:20s} |dE_SCF| {abs(e_t - mf0.e_tot):.1e}  |dE_corr| {abs(ecorr_t - e0):.1e}  "
+          f"|dH| {np.abs(h_t - hess).max():.1e}")
+    w = RefWriter(f"hessian_dh_{case}.ref")
+    w.header("hessian_dh " + case, [basfile, auxfile, ROOT / "test" / "check_hessian_dh_analytic.F90"])
+    w.comment(f"STEPS {STEPS} Bohr, EXTRAPOLATION {c_pt2 * np.abs(best - first[0]).max():.1e}")
+    w.real("E_SCF", mf0.e_tot)
+    w.real("E_CORR", e0)
+    w.matrix("HESS", hess)
+    w.write()
+    dump.unlink()
+
+
 def gen_hessian_dft(case):
     """check_hessian_dft.F90: pyscf's analytic RKS or UKS Hessian, in terco's
     basis file and on terco's grids, from the probe the binary writes. pyscf,
@@ -9469,6 +9555,9 @@ CASES = {
         "water_cc-pvtz", "cc-pvtz", "cc-pvtz-rifit", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                                                   ("H", (-0.4200, -0.6300, -0.4800))],
         cart=False, nfrozen=1),
+    "hessian_dh_b2plyp_6-31gs": lambda: gen_hessian_dh("b2plyp_6-31gs"),
+    "hessian_dh_mpw2plyp_cc-pvdz": lambda: gen_hessian_dh("mpw2plyp_cc-pvdz"),
+    "hessian_dh_pbe_6-31gs": lambda: gen_hessian_dh("pbe_6-31gs"),
     "hessian_dft_water_svwn": lambda: gen_hessian_dft("water_svwn"),
     "hessian_dft_water_pbe": lambda: gen_hessian_dft("water_pbe"),
     "hessian_dft_water_b3lyp": lambda: gen_hessian_dft("water_b3lyp"),
