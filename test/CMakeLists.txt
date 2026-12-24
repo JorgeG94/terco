@@ -63,6 +63,15 @@ set_target_properties(terco_pyscf_ref_io PROPERTIES Fortran_MODULE_DIRECTORY
                                                      ${CMAKE_BINARY_DIR}/modules)
 
 #
+# metalquicha's fragment potentials against terco's, for the Fortran, C ABI and CLI checks of MAKEFP.
+#
+add_library(terco_makefp_reference STATIC makefp_reference.F90)
+target_compile_definitions(terco_makefp_reference PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(terco_makefp_reference PUBLIC terco_pyscf_ref_io test-drive::test-drive)
+set_target_properties(terco_makefp_reference PROPERTIES Fortran_MODULE_DIRECTORY
+                                                         ${CMAKE_BINARY_DIR}/modules)
+
+#
 # What the RI-CCSD(T) checks share: molecules, tight SCF, MO dipole probes.
 #
 add_library(terco_rccsd_test_support STATIC rccsd_test_support.F90)

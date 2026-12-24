@@ -124,6 +124,12 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 
 | Flag | Meaning |
 |---|---|
+| `--make-efp` | every number of an effective fragment potential (GAMESS MAKEFP) after a closed-shell Hartree-Fock SCF, exact or `--df`, up to f functions; implies `--cart`, and `--gconv` defaults to 1e-7. `terco geom.xyz --make-efp` is a complete command. It writes `geom.efp` into the current directory, a GAMESS MAKEFP file laid out as metalquicha's, prints two tables and puts every number in `--json` under `"makefp"` |
+| `--make-efp-file` | the potential file's name. The default name replaces only a file that terco wrote; a name given here is always replaced |
+| `--make-efp-dispersion` | the dynamic tensors: `all` (the default) or `dipole` (no dipole-quadrupole and quadrupole-quadrupole) |
+| `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
+| `--make-efp-screen-sweeps` | most sweeps of a screening fit (12, as metalquicha; more change the exponents) |
+| `--make-efp-memory` | device memory the response may use, GiB (what is free) |
 | `--tddft` | singlet excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |

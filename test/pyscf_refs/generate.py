@@ -4478,6 +4478,273 @@ def _df_run_td(make_td, rpa_, nroots, label):
     raise ConvergenceError(f"{label}: pyscf's Davidson never converged to the dense lowest {nroots} fitted roots")
 
 
+def gen_imagfreq(molname, basname, fitted):
+    """check_imagfreq.F90: static and imaginary-frequency dipole and quadrupole polarizabilities of an RHF
+    reference, from pyscf integrals and orbitals alone (no terco probe). A and B are built whole from
+    transformed integrals, exact or, with `fitted`, from the three-index tensor of
+    mf.density_fit(def2-universal-jkfit), and each frequency is solved as the coupled 2 n system
+    (A+B) S + v D = g, v S - (A-B) D = 0 by LU: neither the reduction nor the Cholesky factorisations of
+    trc_imagfreq. Everything is a molecular property in the xyz frame, so no AO order enters. ORIGIN is the
+    centre of mass pyscf's own average masses give; the check passes it to terco. Written per frequency (static
+    first, then the 12 nodes): DD (3, 3), DQ (3, 6), QQ (6, 6), traceless quadrupoles in the order
+    xx yy zz xy xz yz; and DD_LIMIT = 4 h (A-B) h, what v^2 DD tends to at high frequency."""
+    from pyscf import lib
+    from pyscf.data import elements as pyscf_elements
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    auxfile = TEST / "basis_sets" / "def2-universal-jkfit.json"
+    inputs = [basfile, TEST / (molname + ".xyz")]
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=True, unit='Angstrom', verbose=0)
+    label = f"imagfreq {molname}/{basname}/{'df' if fitted else 'exact'}"
+
+    def make_mf():
+        m = scf.RHF(mol)
+        return m.density_fit(auxbasis=bse_json_basis(auxfile, elements)) if fitted else m
+
+    mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-13, conv_tol_grad=1.0e-9)
+    c = mf.mo_coeff
+    nmo = c.shape[1]
+    no = mol.nelectron // 2
+    nv = nmo - no
+    n = no * nv
+    if fitted:
+        inputs.append(auxfile)
+        b3 = np.vstack([lib.unpack_tril(block) for block in mf.with_df.loop()])
+        b3 = np.einsum('Lmn,mp,nq->Lpq', b3, c, c, optimize=True)
+        ovov = np.einsum('Lia,Ljb->iajb', b3[:, :no, no:], b3[:, :no, no:], optimize=True)
+        oovv = np.einsum('Lij,Lab->ijab', b3[:, :no, :no], b3[:, no:, no:], optimize=True)
+    else:
+        ao = mol.intor('int2e')
+        co, cv = c[:, :no], c[:, no:]
+        ovov = np.einsum('mnls,mi,na,lj,sb->iajb', ao, co, cv, co, cv, optimize=True)
+        oovv = np.einsum('mnls,mi,nj,la,sb->ijab', ao, co, co, cv, cv, optimize=True)
+    gap = np.diag((mf.mo_energy[None, no:] - mf.mo_energy[:no, None]).ravel())
+    k1 = oovv.transpose(0, 2, 1, 3).reshape(n, n)
+    k2 = ovov.transpose(0, 3, 2, 1).reshape(n, n)
+    apb = gap + 4.0 * ovov.reshape(n, n) - k1 - k2
+    amb = gap - k1 + k2
+
+    mass = np.array([pyscf_elements.MASSES[elements[sym]] for sym, _ in atoms])
+    origin = mass @ mol.atom_coords() / mass.sum()
+    with mol.with_common_orig(origin):
+        r = mol.intor('int1e_r')
+        rr = mol.intor('int1e_rr').reshape(3, 3, mol.nao_nr(), mol.nao_nr())
+    trace = rr[0, 0] + rr[1, 1] + rr[2, 2]
+    quad = [1.5 * rr[i, j] - (0.5 * trace if i == j else 0.0)
+            for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))]
+    h = np.array([(c[:, :no].T @ m @ c[:, no:]).ravel() for m in list(r) + quad]).T
+
+    t, w = np.polynomial.legendre.leggauss(12)
+    freq = np.concatenate(([0.0], 0.3 * (1.0 + t) / (1.0 - t)))
+    weight = 0.6 * w / (1.0 - t) ** 2
+    full = np.zeros((9, 9, len(freq)))
+    eye = np.eye(n)
+    for f, v in enumerate(freq):
+        sol = np.linalg.solve(np.block([[apb, v * eye], [v * eye, -amb]]), np.vstack([-2.0 * h, 0.0 * h]))
+        full[:, :, f] = -2.0 * h.T @ sol[:n]
+
+    ref = RefWriter(f"imagfreq_{molname}_{basname}_{'df' if fitted else 'exact'}.ref")
+    ref.header(label, inputs)
+    ref.real("E_SCF", mf.e_tot)
+    ref.vector("ORIGIN", origin)
+    ref.vector("FREQ", freq[1:])
+    ref.vector("WEIGHT", weight)
+    ref.matrix3("DD", full[:3, :3])
+    ref.matrix3("DQ", full[:3, 3:])
+    ref.matrix3("QQ", full[3:, 3:])
+    ref.matrix("DD_LIMIT", 4.0 * h[:, :3].T @ amb @ h[:, :3])
+    ref.real("GRAD_NORM", grad_norm)
+    ref.end()
+    ref.write()
+    iso = np.einsum('iif->f', full[:3, :3]) / 3.0
+    print(f"  {label}: nao {mol.nao_nr()} nov {n} E {mf.e_tot:.10f} |g| {grad_norm:.1e} alpha(0) {iso[0]:.8f} "
+          f"C6 {3.0 / np.pi * np.sum(weight * iso[1:] ** 2):.6f}")
+
+
+def gen_moments():
+    """check_moments.F90's first and second moments, s to f, about a point that is no centre, against pyscf's
+    int1e_r and int1e_rr. The probe is fixed here and in that program: one uncontracted s, p, d and f shell on
+    each of two centres, their axis in no coordinate direction (contracted shells are renormalised by pyscf and
+    not by the probe).
+    Written: MM (nao, nao, 9) in the order x y z xx yy zz xy xz yz."""
+    coords = [(0.1, -0.3, 0.2), (1.3, 0.6, 0.9)]
+    labels = ['Be', 'Li']
+    bas = {lab: [[l, [0.7 + 0.4 * l + 0.1 * (i + 1), 1.0]] for l in range(4)] for i, lab in enumerate(labels)}
+    mol = gto.M(atom=list(zip(labels, coords)), basis=bas, cart=True, unit='Bohr', spin=None, verbose=0)
+    nao = mol.nao_nr()
+    with mol.with_common_orig((0.3, -0.2, 0.5)):
+        r1 = mol.intor('int1e_r_cart').reshape(3, nao, nao)
+        r2 = mol.intor('int1e_rr_cart').reshape(3, 3, nao, nao)
+    mm = np.array(list(r1) + [r2[i, j] for i, j in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))])
+    perm = ao_permutation([0, 1, 2, 3] * 2)
+    ref = RefWriter("moments.ref")
+    ref.header("check_moments", [TEST / "check_moments.F90"])
+    ref.int_("NAO", nao)
+    ref.matrix3("MM", np.moveaxis(mm[:, perm][:, :, perm], 0, 2))
+    ref.end()
+    ref.write()
+
+
+def _efp_numbers(line):
+    return [float(x) for x in re.findall(r'-?\d*\.\d+(?:E[+-]\d+)?', line)]
+
+
+def _efp_section(lines, title):
+    """The lines of one section of a potential file, between its title and STOP"""
+    at = next(k for k, line in enumerate(lines) if line.strip() == title) + 1
+    end = next(k for k in range(at, len(lines)) if lines[k].strip() == "STOP")
+    return lines[at:end]
+
+
+def _efp_points(lines, title, mark="CT"):
+    """The points and the values under each, of one section with a line per point that starts with `mark`"""
+    where, values = [], []
+    for line in _efp_section(lines, title):
+        if line.startswith(mark):
+            where.append(_efp_numbers(line)[:3])
+            values.append([])
+        else:
+            values[-1] += _efp_numbers(line)
+    return np.array(where), np.array(values)
+
+
+def _efp_cartesian(nine):
+    """xx yy zz yx zx zy xy xz yz, the measuring index first, as a matrix"""
+    a = np.zeros((3, 3))
+    for value, row, column in zip(nine, (0, 1, 2, 1, 2, 2, 0, 0, 1), (0, 1, 2, 0, 0, 1, 1, 2, 2)):
+        a[row, column] = value
+    return a
+
+
+def _efp_tensors(ref, lines):
+    """What a potential file says of its localised orbitals, into `ref` (gen_lmo_response's docstring)"""
+    centroid, static = _efp_points(lines, "POLARIZABLE POINTS")
+    n = len(centroid)
+    _, dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")
+    _, dipquad = _efp_points(lines, "DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")
+    _, quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")
+    at = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS") + 1
+    packed = []
+    while lines[at].strip() != "LMO CENTROIDS":
+        packed += _efp_numbers(lines[at])
+        at += 1
+    fock = np.zeros((n, n))
+    fock[np.tril_indices(n)] = packed
+    fock = fock + np.tril(fock, -1).T
+
+    slots = [1, 6, 12]
+    dyn = np.array([_efp_cartesian(v).ravel(order="F") for v in dynamic]).reshape(12, n, 9)
+    # Three groups of indices as the file runs through them: (a, c, b) of the dipole a and the pair (b, c), and
+    # (a, b, c, d), the last fastest.
+    dq = np.array([v.reshape(3, 3, 3).transpose(0, 2, 1).ravel(order="F") for v in dipquad]).reshape(12, n, 27)
+    qq = np.array([v.reshape(3, 3, 3, 3).ravel(order="F") for v in quadquad]).reshape(12, n, 81)
+    pick = [k - 1 for k in slots]
+    ref.int_("NLMO", n)
+    ref.vector("SLOTS", slots)
+    ref.matrix("CENTROID", centroid.T)
+    ref.matrix("FOCK", fock)
+    ref.matrix3("STATIC", np.moveaxis([_efp_cartesian(v) for v in static], 0, 2))
+    ref.matrix3("DYNAMIC", dyn.transpose(2, 1, 0))
+    ref.matrix3("DIPQUAD", dq[pick].transpose(2, 1, 0))
+    ref.matrix3("QUADQUAD", qq[pick].transpose(2, 1, 0))
+
+
+def gen_lmo_response(molname, basname):
+    """check_lmo_response.F90: per localised orbital, metalquicha's MAKEFP potential. No pyscf: the numbers are
+    those of the file <molname>.efp in the directory TERCO_MQC_EFP names, which metalquicha wrote for an RHF deck
+    with driver "MakeFP" on test/<molname>.xyz, this basis, scf tolerance 1e-13, density_tolerance 1e-11 and
+    gradient_tolerance 1e-10. The file prints ten decimals. Written, orbitals in metalquicha's order and every
+    tensor in Fortran order of its plain Cartesian indices: CENTROID (3, n), FOCK (n, n), STATIC (3, 3, n),
+    DYNAMIC (9, n, 12); and at the frequencies SLOTS, to keep the reference small, DIPQUAD (27, n, k) with the
+    dipole first and QUADQUAD (81, n, k)."""
+    directory = os.environ.get("TERCO_MQC_EFP")
+    if not directory:
+        print("  TERCO_MQC_EFP is not set: no metalquicha potentials to read, the committed reference stays")
+        return
+    lines = (Path(directory) / (molname + ".efp")).read_text().splitlines()
+    ref = RefWriter(f"lmo_response_{molname}_{basname}.ref")
+    ref.header(f"lmo_response {molname}/{basname}", [TEST / "basis_sets" / (basname + ".json"), TEST / (molname + ".xyz")])
+    ref.comment("numbers: metalquicha's MAKEFP potential, not pyscf's")
+    _efp_tensors(ref, lines)
+    ref.end()
+    ref.write()
+
+
+def gen_makefp(molname, basname, reference):
+    """check_makefp.F90 and the C ABI's and CLI's checks: metalquicha's whole MAKEFP potential, `reference` exact or
+    df (def2-universal-jkfit). No pyscf: the numbers are those of <molname>_<basname>_<reference>.efp, and the energy
+    of the .log beside it, in the directory TERCO_MQC_EFP names; decks as for gen_lmo_response, with efp
+    dynamic_tolerance 1e-11, and for df scf density_fitting and that aux_basis. The file prints nine or ten
+    decimals, eight in the orbitals. Written after gen_lmo_response's tensors: POINT (3, k), MASS, CHARGE (nuclear),
+    ELECTRONIC, DIPOLE (3, k), QUADRUPOLE (6, k), OCTUPOLE (10, k), SCREEN2, SCREEN, ORBITALS (nao, n) and CANONICAL
+    (nao, nao) in the file's own (GAMESS's) order and scale of the basis functions, and EPS, the occupied energies."""
+    directory = os.environ.get("TERCO_MQC_EFP")
+    if not directory:
+        print("  TERCO_MQC_EFP is not set: no metalquicha potentials to read, the committed reference stays")
+        return
+    name = f"{molname}_{basname}_{reference}"
+    lines = (Path(directory) / (name + ".efp")).read_text().splitlines()
+    log = (Path(directory) / (name + ".log")).read_text()
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    if not basfile.exists():
+        basfile = ROOT / "basis_sets" / (basname + ".json")
+    inputs = [basfile, TEST / (molname + ".xyz")]
+    if reference == "df":
+        inputs.append(TEST / "basis_sets" / "def2-universal-jkfit.json")
+
+    def table(title):
+        """A section with one record per point, its label dropped and `>` continuing a line"""
+        text = "\n".join(_efp_section(lines, title)).replace(">\n", " ")
+        return np.array([_efp_numbers(record.split(None, 1)[1]) for record in text.splitlines()])
+
+    def orbitals(title):
+        """Coefficients (nao, n): a two-digit orbital, a three-digit line, then five numbers of 15 columns"""
+        rows = {}
+        for line in _efp_section(lines, title):
+            rows.setdefault(int(line[:2]), []).extend(
+                float(line[k:k + 15]) for k in range(5, len(line.rstrip()), 15))
+        return np.array([rows[k] for k in sorted(rows)]).T
+
+    def heading(start):
+        return next(line.strip() for line in lines if line.strip().startswith(start))
+
+    fock = next(k for k, line in enumerate(lines) if line.strip() == "FOCK MATRIX ELEMENTS")
+    wavefunction = lines[:fock] + [" STOP"] + lines[fock:]   # this section has no STOP of its own
+    where = table("COORDINATES (BOHR)")
+    monopoles = table("MONOPOLES")
+    lines, plain = wavefunction, lines
+    lmos = orbitals(heading("PROJECTION WAVEFUNCTION"))
+    lines = plain
+    ctvec = next(k for k, line in enumerate(lines) if line.strip().startswith("CTVEC"))
+    ctfok = next(k for k, line in enumerate(lines) if line.strip() == "CTFOK")
+    lines = lines[:ctfok] + [" STOP"] + lines[ctfok:]
+    canonical = orbitals(lines[ctvec].strip())
+    eps = _efp_numbers(" ".join(_efp_section(lines, "CTFOK")))
+    screens = [[_efp_numbers(line)[1] for line in _efp_section(lines, heading(title))]
+               for title in ("SCREEN2 ", "SCREEN  ")]
+
+    ref = RefWriter(f"makefp_{name}.ref")
+    ref.header(f"makefp {name}", inputs)
+    ref.comment("numbers: metalquicha's MAKEFP potential, not pyscf's")
+    ref.real("E_SCF", re.search(r"RHF energy\s+(-\d+\.\d+)", log).group(1))
+    _efp_tensors(ref, lines)
+    ref.matrix("POINT", where[:, :3].T)
+    ref.vector("MASS", where[:, 3])
+    ref.vector("CHARGE", monopoles[:, 1])
+    ref.vector("ELECTRONIC", monopoles[:, 0])
+    ref.matrix("DIPOLE", table("DIPOLES").T)
+    ref.matrix("QUADRUPOLE", table("QUADRUPOLES").T)
+    ref.matrix("OCTUPOLE", table("OCTUPOLES").T)
+    ref.vector("SCREEN2", screens[0])
+    ref.vector("SCREEN", screens[1])
+    ref.matrix("ORBITALS", lmos)
+    ref.matrix("CANONICAL", canonical)
+    ref.vector("EPS", eps)
+    ref.end()
+    ref.write()
+
+
 def gen_tddft_df(molname, space, funcname):
     """check_tddft_df.F90: TDA and RPA singlets over a density-fitted reference. pyscf runs
     mf.density_fit(auxbasis=def2-universal-jkfit) on terco's own grid (a functional), tightly converged,
@@ -5519,6 +5786,282 @@ def gen_chelpg():
         w.int_(f"NPTS_{ic}", len(pts))
         w.real(f"E_{ic}", mf.e_tot)
         w.vector(f"Q_{ic}", q)
+    w.end()
+    w.write()
+
+
+def gen_dma():
+    """test/check_dma.F90's pyscf side: Stone's distributed multipoles, charge
+    to octupole at atoms and bond midpoints, by metalquicha's rule
+    (mqc_czt_dma) but from libcint's integrals over an UNCONTRACTED molecule:
+    the density goes to the primitive basis, every primitive shell pair to
+    the point(s) nearest its product centre, and int1e_r/rr/rrr are taken
+    about each point in turn. Nothing of terco's enters.
+
+    The occupied orbitals are committed, not the density (nao x nocc numbers
+    instead of nao^2), in terco's AO order (lexicographic components) and
+    normalisation. terco gives x^l unit norm for l >= 2 and pyscf's cart=True
+    gives it 4 pi/(2l + 1), so C_terco = C_pyscf*sqrt(4 pi/(2l + 1)); s and p
+    agree. The Fortran side therefore needs no SCF.
+
+    Cases: water turned out of every coordinate plane (no component vanishes
+    by symmetry) in 6-31G* and in cc-pVTZ (f on oxygen), and an exactly
+    hexagonal benzene, whose opposite carbons put product centres on the ring
+    centre, equally far from six midpoints: shares of 1/6, 1/3 and 1/2.
+
+    TOTAL_i is the contracted molecule's own moments about TOTAL_ORIGIN, the
+    sum rule's right-hand side. All moments are the electrons' alone, negative."""
+    bohr = 0.529177210903  # CODATA 2018, as terco
+    emsley = {"H": 0.32, "C": 0.77, "O": 0.73}  # mqc_atomic_radii, Angstrom
+    tie = 1.0e-6                                 # Bohr^2, mqc_czt_dma's TIE_TOLERANCE
+    # x y z | xx yy zz xy xz yz | xxx yyy zzz xxy xxz xyy yyz xzz yzz xyz in libcint's full tensors
+    quad = [0, 4, 8, 1, 2, 5]
+    octu = [0, 13, 26, 1, 2, 4, 14, 8, 17, 5]
+    origin = np.array([0.7, -1.1, 0.4])
+    water = [("O", (0.054486086163, 0.006956650444, 0.084485894601)),
+             ("H", (-0.644659645693, 0.602673068135, -0.191853863565)),
+             ("H", (0.138790927235, -0.667261150268, -0.592544029482))]
+    hexagon = [(np.cos(np.pi * k / 3), np.sin(np.pi * k / 3), 0.0) for k in range(6)]
+    benzene = ([("C", tuple(1.395 * x for x in h)) for h in hexagon]
+               + [("H", tuple(2.482 * x for x in h)) for h in hexagon])
+    cases = [("water_6-31gs", water, "6-31gs"),
+             ("water_cc-pvtz", water, "cc-pvtz"),
+             ("benzene_sto-3g", benzene, "sto-3g")]
+
+    def moments(mol, dm, point):
+        """The 20 moment integrals' traces with dm about `point`, a (20, nbas, nbas) array over shell pairs."""
+        with mol.with_common_orig(point):
+            ints = [mol.intor("int1e_ovlp")[None], mol.intor("int1e_r"),
+                    mol.intor("int1e_rr")[quad], mol.intor("int1e_rrr")[octu]]
+        per_ao = np.concatenate(ints) * dm
+        edges = mol.ao_loc_nr()[:-1]
+        return np.add.reduceat(np.add.reduceat(per_ao, edges, axis=1), edges, axis=2)
+
+    w = RefWriter("dma.ref")
+    w.header("dma", [TEST / "basis_sets" / (c[2] + ".json") for c in cases])
+    w.int_("NCASE", len(cases))
+    w.vector("TOTAL_ORIGIN", origin)
+    for ic, (name, atoms_angstrom, basname) in enumerate(cases, start=1):
+        atoms = [(sym, tuple(float(x) / bohr for x in r)) for sym, r in atoms_angstrom]
+        elements = {sym: gto.charge(sym) for sym, _ in atoms}
+        bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+        mol = gto.M(atom=atoms, unit="Bohr", basis=bas, cart=True, verbose=0)
+        mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, f"gen_dma {name}")
+        nocc = mol.nelectron // 2
+        dm = np.asarray(mf.make_rdm1())
+        coords = mol.atom_coords()
+
+        points = list(coords)
+        for i in range(1, mol.natm):
+            for j in range(i):
+                reach = emsley[atoms[i][0]] + emsley[atoms[j][0]]
+                if np.linalg.norm(coords[i] - coords[j]) * bohr <= reach:
+                    points.append(0.5 * (coords[i] + coords[j]))
+        points = np.array(points)
+
+        # One shell per primitive. to_uncontracted_cartesian_basis would pick its own normalisation bookkeeping;
+        # the ratio of libcint's stored coefficients is the map whatever the two normalisations are.
+        prim_bas = {}
+        prim_of = []        # (contracted shell, atom, l, coefficient, exponent)
+        for ib in range(mol.nbas):
+            l = mol.bas_angular(ib)
+            for e, c in zip(mol.bas_exp(ib), mol._libcint_ctr_coeff(ib)[:, 0]):
+                prim_of.append((ib, mol.bas_atom(ib), l, c, e))
+        labelled = [(f"{sym}{k}", r) for k, (sym, r) in enumerate(atoms)]
+        for ib, ia, l, c, e in prim_of:
+            prim_bas.setdefault(labelled[ia][0], []).append([l, [e, 1.0]])
+        pmol = gto.M(atom=labelled, unit="Bohr", basis=prim_bas, cart=True, verbose=0)
+        assert pmol.nbas == len(prim_of)
+        t = np.zeros((pmol.nao, mol.nao))
+        for ip, (ib, ia, l, c, e) in enumerate(prim_of):
+            assert (pmol.bas_atom(ip), pmol.bas_angular(ip)) == (ia, l) and abs(pmol.bas_exp(ip)[0] - e) < 1e-12 * e
+            scale = c / pmol._libcint_ctr_coeff(ip)[0, 0]
+            for m in range((l + 1) * (l + 2) // 2):
+                t[pmol.ao_loc_nr()[ip] + m, mol.ao_loc_nr()[ib] + m] = scale
+        dprim = t @ dm @ t.T
+
+        expo = np.array([p[4] for p in prim_of])
+        centre = coords[[p[1] for p in prim_of]]
+        ec = expo[:, None] * centre
+        product = (ec[:, None, :] + ec[None, :, :]) / (expo[:, None] + expo[None, :])[:, :, None]
+        d2 = ((product[:, :, None, :] - points[None, None, :, :]) ** 2).sum(axis=3)
+        owns = (d2 - d2.min(axis=2, keepdims=True)) <= tie
+        # The tolerance must not decide anything by accident: no distance near it.
+        excess = (d2 - d2.min(axis=2, keepdims=True)).ravel()
+        assert not ((excess > 1e-9) & (excess < 1e-4)).any(), f"gen_dma {name}: a near tie"
+        count = owns.sum(axis=2)
+        site = np.array([-(moments(pmol, dprim, points[k]) * (owns[:, :, k] / count)).sum(axis=(1, 2))
+                         for k in range(len(points))]).T
+        total = -moments(mol, dm, origin).sum(axis=(1, 2))
+        assert abs(site[0].sum() + mol.nelectron) < 1e-10
+
+        perm = terco_to_pyscf_perm(atoms, bas)
+        norm = np.concatenate([np.full((l + 1) * (l + 2) // 2, np.sqrt(4 * np.pi / (2 * l + 1)) if l > 1 else 1.0)
+                               for l in (mol.bas_angular(ib) for ib in range(mol.nbas))])
+        cocc = (mf.mo_coeff[:, :nocc] * norm[:, None])[perm]
+        shares = ", ".join(f"{n} pairs over {k}" for k, n in zip(*np.unique(count, return_counts=True)))
+        print(f"  dma {name:16s} E {mf.e_tot:.10f}  nao {mol.nao}  nprim {pmol.nbas}  {shares}")
+        w.comment(f"{name}: primitive shell pairs by number of tied points: {shares}")
+        w.str_(f"NAME_{ic}", name)
+        w.str_(f"BASIS_{ic}", basname)
+        w.int_(f"NATM_{ic}", mol.natm)
+        w.vector(f"Z_{ic}", mol.atom_charges())
+        w.matrix(f"R_{ic}", coords.T)
+        w.int_(f"NAO_{ic}", mol.nao)
+        w.int_(f"NOCC_{ic}", nocc)
+        w.matrix(f"COCC_{ic}", cocc)
+        w.int_(f"NPTS_{ic}", len(points))
+        w.matrix(f"POINTS_{ic}", points.T)
+        w.matrix(f"SITE_{ic}", site)
+        w.vector(f"TOTAL_{ic}", total)
+    w.end()
+    w.write()
+
+
+def gen_esp_damping():
+    """test/check_esp_damping.F90's reference: the electrons' potential from
+    libcint's int1e_grids, and metalquicha's screening grid and fit
+    (mqc_czt_screening) written again in numpy, at one fixed density. Nothing
+    of terco's enters.
+
+    Water/6-31G*, turned out of every coordinate plane. The occupied orbitals
+    are committed, in terco's AO order (lexicographic components) and
+    normalisation: terco gives x^l unit norm for l >= 2 and pyscf's cart=True
+    gives it 4 pi/(2l + 1), so C_terco = C_pyscf*sqrt(4 pi/(2l + 1)).
+
+    The multipoles are metalquicha's own distributed multipoles for this
+    molecule and basis, literal below: the fit only needs a realistic set, and
+    both sides read the same one.
+
+    The grid has some thirty thousand points. What is committed is its point
+    count, its first and second moments, the sum and sum of squares of the
+    potential, and every STRIDE-th point with its potential.
+
+    metalquicha stops after 12 sweeps, converged or not, and here neither fit
+    is: RMS and ALPHA are those, CONV_RMS and CONV_ALPHA the same search run
+    until a sweep gains less than 1e-10 kcal/mol (20 and 48 sweeps)."""
+    bohr = 0.529177210903       # CODATA 2018, as terco
+    kcal = 627.5094740631       # CODATA 2018, as terco
+    radius = {"H": 1.20, "O": 1.40}   # Gavezzotti, Angstrom
+    stride = 211
+    path, basis = TEST / "water_rot.xyz", TEST / "basis_sets" / "6-31gs.json"
+    pairs = [(1, 0), (2, 0), (3, 0), (2, 1), (3, 1)]
+    # charge, X Y Z, XX YY ZZ XY XZ YZ of the electrons at O, H, H and the two midpoints
+    multipoles = np.array([
+        [-8.42594608274760, 0.12668166755448, 0.19748242458943, -0.32457187597323,
+         -4.03257257106455, -4.21548816804139, -4.30571594716828, -0.33533683751707, -0.16629944116868, -0.18335519175509],
+        [-0.35777532289741, -0.00170406366041, 0.00240509391825, -0.00115173762701,
+         -0.17852843487625, -0.17847217044648, -0.17838811522475, 0.00006979452198, -0.00002259779729, -0.00005396200902],
+        [-0.35777532289499, 0.00270382791371, -0.00084657426416, -0.00140976448578,
+         -0.17852217958920, -0.17847936390104, -0.17838717706331, 0.00007236292724, -0.00003079423894, -0.00004833602411],
+        [-0.42925163573174, 0.14059225266029, -0.27649940898307, 0.18012869414978,
+         -0.18266849033889, -0.18949471510749, -0.18200293909829, 0.00410886344077, -0.00544966681253, 0.00267038798754],
+        [-0.42925163572826, -0.29106434827786, 0.04193039164467, 0.20539678319307,
+         -0.19053240240405, -0.18045137957251, -0.18318236259837, 0.00087996182774, 0.00485458857818, -0.00440238670869],
+    ])
+
+    lines = path.read_text().splitlines()
+    atoms = [(ln.split()[0], tuple(float(x) / bohr for x in ln.split()[1:4])) for ln in lines[2:5]]
+    bas = bse_json_basis(basis, {"H": 1, "O": 8})
+    mol = gto.M(atom=atoms, unit="Bohr", basis=bas, cart=True, verbose=0)
+    mf, _ = converge_tight(lambda: scf.RHF(mol), None, "gen_esp_damping")
+    dm = np.asarray(mf.make_rdm1())
+    nocc = mol.nelectron // 2
+    coords = mol.atom_coords()
+    points = np.array([coords[i - 1] if j == 0 else 0.5 * (coords[i - 1] + coords[j - 1]) for i, j in pairs])
+    r_atom = [radius[a[0]] for a in atoms]
+    radii = np.array([r_atom[i - 1] if j == 0 else 0.5 * (r_atom[i - 1] + r_atom[j - 1]) for i, j in pairs]) / bohr
+
+    kept = []
+    for layer in range(25):
+        scale = 0.7 + 0.1 * layer
+        n = int((scale / 0.7) ** 2 * 110.0)
+        place = np.arange(1, n + 1) - 0.5
+        polar, azimuth = np.arccos(1 - 2 * place / n), np.pi * (1 + np.sqrt(5.0)) * place
+        unit = np.stack([np.cos(azimuth) * np.sin(polar), np.sin(azimuth) * np.sin(polar), np.cos(polar)], axis=1)
+        for i in range(len(points)):
+            x = points[i] + radii[i] * scale * unit
+            gap = np.linalg.norm(x[:, None, :] - points[None, :, :], axis=2) - radii[None, :] * scale
+            gap[:, i] = 1.0
+            # No point so close to a sphere that rounding decides it
+            assert np.abs(gap).min() > 1e-9
+            kept.append(x[(gap > 0).all(axis=1)])
+    grid = np.concatenate(kept)
+    v = np.concatenate([-np.einsum("gij,ij->g", mol.intor("int1e_grids", grids=grid[k:k + 500]), dm)
+                        for k in range(0, len(grid), 500)])
+
+    d = grid[:, None, :] - points[None, :, :]
+    r = np.linalg.norm(d, axis=2)
+    q = multipoles[:, 0]
+    tensor = np.zeros((len(points), 3, 3))
+    for c, (a, b) in enumerate([(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]):
+        tensor[:, a, b] = tensor[:, b, a] = multipoles[:, 4 + c]
+    base = (-v + (np.einsum("gka,ka->gk", d, multipoles[:, 1:4]) / r ** 3
+                  + 1.5 * np.einsum("gka,kab,gkb->gk", d, tensor, d) / r ** 5
+                  - 0.5 * np.einsum("kaa->k", tensor) / r ** 3).sum(axis=1))
+
+    def misfit(alpha, arg):
+        return kcal * np.sqrt(np.mean((base + (q / r * (1 - np.exp(-alpha * arg))).sum(axis=1)) ** 2))
+
+    def fit(arg, max_sweeps):
+        """mqc_czt_screening's fit_screening"""
+        alpha = np.array([4.0 if j else 2.0 for _, j in pairs])
+        best = misfit(alpha, arg)
+        for sweep in range(1, max_sweeps + 1):
+            before = best
+            for k in range(len(alpha)):
+                others = alpha.copy()
+                others[k] = 0.0
+                rest = base + (q / r * (1 - np.exp(-others * arg))).sum(axis=1)
+
+                def one(a, rest=rest, k=k):
+                    return kcal * np.sqrt(np.mean((rest + q[k] / r[:, k] * (1 - np.exp(-a * arg[:, k]))) ** 2))
+
+                low, high = 0.5, 10.0
+                for _ in range(30):
+                    mid, trial = low + 0.381966 * (high - low), high - 0.381966 * (high - low)
+                    if one(mid) < one(trial):
+                        high = trial
+                    else:
+                        low = mid
+                value = one(0.5 * (low + high))
+                if value < best:
+                    best, alpha[k] = value, 0.5 * (low + high)
+            if before - best < 1e-10:
+                break
+        return alpha, best, sweep
+
+    w = RefWriter("esp_damping.ref")
+    w.header("esp_damping", [path, basis])
+    w.str_("BASIS", "6-31gs")
+    w.int_("NATM", mol.natm)
+    w.vector("Z", mol.atom_charges())
+    w.matrix("R", coords.T)
+    w.int_("NAO", mol.nao)
+    w.int_("NOCC", nocc)
+    perm = terco_to_pyscf_perm(atoms, bas)
+    norm = np.concatenate([np.full((l + 1) * (l + 2) // 2, np.sqrt(4 * np.pi / (2 * l + 1)) if l > 1 else 1.0)
+                           for l in (mol.bas_angular(ib) for ib in range(mol.nbas))])
+    w.matrix("COCC", (mf.mo_coeff[:, :nocc] * norm[:, None])[perm])
+    w.int_("NCENTRE", len(points))
+    w.matrix("ATOMS", np.array(pairs, dtype=float).T)
+    w.matrix("MULTIPOLES", multipoles.T)
+    w.int_("NGRID", len(grid))
+    w.vector("GRID_SUM", np.concatenate([grid.sum(axis=0), (grid ** 2).sum(axis=0)]))
+    w.vector("V_SUM", [v.sum(), (v ** 2).sum()])
+    w.int_("STRIDE", stride)
+    sample = np.concatenate([grid[::stride], v[::stride, None]], axis=1)
+    w.int_("NSAMPLE", len(sample))
+    w.matrix("SAMPLE", sample.T)
+    for name, arg in (("EXP", r), ("GAUSS", r ** 2)):
+        for tag, max_sweeps in (("", 12), ("CONV_", 100)):
+            alpha, best, sweeps = fit(arg, max_sweeps)
+            assert tag == "" or sweeps < max_sweeps
+            print(f"  esp_damping {tag}{name:5s} rms {best:.10f} kcal/mol  sweeps {sweeps}  alpha",
+                  " ".join(f"{a:.7f}" for a in alpha))
+            w.int_(f"{tag}SWEEPS_{name}", sweeps)
+            w.real(f"{tag}RMS_{name}", best)
+            w.vector(f"{tag}ALPHA_{name}", alpha)
     w.end()
     w.write()
 
@@ -9280,6 +9823,8 @@ CASES = {
     "scf_props": gen_scf_props,
     "hirshfeld": gen_hirshfeld,
     "chelpg": gen_chelpg,
+    "dma": gen_dma,
+    "esp_damping": gen_esp_damping,
     "rccsd_ints": gen_rccsd_ints,
     "uccsd_ints": gen_uccsd_ints,
     "ccsd_grad": gen_ccsd_grad,
@@ -9480,6 +10025,19 @@ CASES = {
     "tddft_sph_formamide_hf": lambda: gen_tddft_sph("formamide", "hf", True),
     "tddft_sph_formamide_pbe": lambda: gen_tddft_sph("formamide", "pbe", False),
     "tddft_sph_formamide_b3lyp": lambda: gen_tddft_sph("formamide", "b3lyp", False),
+    "imagfreq_water_exact": lambda: gen_imagfreq("water", "d-aug-cc-pvdz", False),
+    "imagfreq_formamide_exact": lambda: gen_imagfreq("formamide", "6-31gs", False),
+    "imagfreq_formamide_df": lambda: gen_imagfreq("formamide", "6-31gs", True),
+    "moments": gen_moments,
+    "lmo_response_h2o2": lambda: gen_lmo_response("h2o2_c1", "6-31gs"),
+    "lmo_response_formamide": lambda: gen_lmo_response("formamide", "6-31gs"),
+    "lmo_response_water": lambda: gen_lmo_response("water_rot", "cc-pvdz"),
+    "makefp_formamide_exact": lambda: gen_makefp("formamide", "6-31gs", "exact"),
+    "makefp_formamide_df": lambda: gen_makefp("formamide", "6-31gs", "df"),
+    "makefp_water_exact": lambda: gen_makefp("water_rot", "cc-pvdz", "exact"),
+    "makefp_water_df": lambda: gen_makefp("water_rot", "cc-pvdz", "df"),
+    "makefp_water_f_exact": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "exact"),
+    "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),

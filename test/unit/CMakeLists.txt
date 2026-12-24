@@ -25,6 +25,15 @@ target_link_libraries(check_selftest PRIVATE test-drive::test-drive)
 #
 terco_add_check(check_linalg_mat check_linalg_mat.F90)
 target_link_libraries(check_linalg_mat PRIVATE test-drive::test-drive)
+# The imaginary-frequency response's nodes, dense solver, assembly and memory rule on small model matrices (check_imagfreq_dense.F90's header).
+terco_add_check(check_imagfreq_dense check_imagfreq_dense.F90)
+target_link_libraries(check_imagfreq_dense PRIVATE test-drive::test-drive)
+# The first and second moments behind its drives and the localisation, s to f, against pyscf (check_moments.F90's header).
+terco_add_check(check_moments check_moments.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_moments PRIVATE test-drive::test-drive)
+# Foster-Boys sweeps, orbital order, centroid shifts and memory rule on small model matrices (check_localize.F90's header).
+terco_add_check(check_localize check_localize.F90)
+target_link_libraries(check_localize PRIVATE test-drive::test-drive)
 # trc_contract's reorderings and pairwise contractions against plain loops (see check_contract.F90's header).
 terco_add_check(check_contract check_contract.F90)
 target_link_libraries(check_contract PRIVATE test-drive::test-drive)
@@ -51,6 +60,8 @@ target_link_libraries(check_exchange_screen PRIVATE test-drive::test-drive)
 # The step tables' SI-prefixed counts (2.45 PFLOP, not 2453056.2 GFLOP).
 terco_add_check(check_si check_si.F90)
 target_link_libraries(check_si PRIVATE test-drive::test-drive)
+terco_add_check(check_progress check_progress.F90)
+target_link_libraries(check_progress PRIVATE test-drive::test-drive)
 # The work, rate and per-GPU arithmetic of the multi-rank RI-CCSD(T) report (src/post_hf/ccsd/trc_rccsd_report.F90):
 # the job's work is the sum over every rank, not rank 0's.
 terco_add_check(check_rccsd_report check_rccsd_report.F90)
@@ -764,3 +775,12 @@ target_link_libraries(check_rccsd_triples_response PRIVATE test-drive::test-driv
 # (T) terms, and its memory plan, refusals and int32 guard. The host build runs the same kernels on the host.
 terco_add_check(check_rccsd_triples_reverse check_rccsd_triples_reverse.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive)
+# Distributed multipoles (src/scf/analysis/trc_dma.F90) at fixed orbitals against pyscf (pyscf_refs/dma.ref), with f
+# functions and six-fold ties, plus the sum rule, translation, rotation and the refusals. No SCF, any TERCO_LMAX.
+terco_add_check(check_dma check_dma.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_dma PRIVATE test-drive::test-drive)
+# The electrostatic damping fit of a fragment potential (src/scf/analysis/trc_esp_damping.F90) at fixed orbitals and
+# multipoles against libcint and numpy (pyscf_refs/esp_damping.ref): grid, potential, both fits; the routes against each
+# other, and the refusals. No SCF.
+terco_add_check(check_esp_damping check_esp_damping.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_esp_damping PRIVATE test-drive::test-drive)
