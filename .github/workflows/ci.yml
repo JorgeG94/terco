@@ -584,6 +584,8 @@ jobs:
           # The Rys diagonal Schwarz kernel: no TERCO_LMAX dependence, but
           # still generated and diffed like everything else here.
           python3 scripts/gen_schwarz.py -o src/generated/schwarz/trc_schwarz_rys.F90
+          # The field-derivative exchange kernels: s to d at any TERCO_LMAX.
+          python3 scripts/gen_giao.py -o src/generated/giao
           # The Cartesian component tables and the spherical transform (l up to 4, the shipped set).
           python3 scripts/gen_cartcomp.py
           python3 scripts/gen_sph.py

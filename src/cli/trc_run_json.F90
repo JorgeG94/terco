@@ -2,7 +2,7 @@ submodule (trc_run) trc_run_json
    !! The `--json` summary writer of the `terco` command (bodies of `trc_run`).
    use json_module, only: json_core, json_value
    use pic_strings, only: to_string
-   use trc_app, only: BOHR_PER_ANGSTROM
+   use trc_app, only: BOHR_PER_ANGSTROM, app_element_symbol
    use trc_constants, only: HARTREE_TO_EV
    use trc_efp_gradient, only: EFP_GRAD_ELECTROSTATICS, EFP_GRAD_POLARIZATION, EFP_GRAD_REPULSION, EFP_GRAD_DISPERSION, &
                                EFP_GRAD_TRANSFER
@@ -85,6 +85,7 @@ contains
       end if
       if (r%cc .and. r%cc_ran) call add_ccsd(json, root, r)
       if (r%tddft_ran) call add_tddft(json, root, r)
+      if (r%tddft_ran) call add_excited_states(json, root, r)
       ! The final SCF's frontier orbitals, Eh: the restricted (or alpha) set,
       ! and for an unrestricted run the beta set under its own keys.
       if (r%has_homo(1)) call json%add(root, "homo energy", r%homo(1))
@@ -100,10 +101,13 @@ contains
          call json%add(root, "spin multiplicity", r%spin_multiplicity)
       end if
       if (r%polar_ran) call add_polarizability(json, root, r)
+      if (r%coupling_ran) call add_spin_coupling(json, root, r)
+      if (r%nmr_ran) call add_nmr(json, root, r)
       if (r%makefp_ran) call run_makefp_json(json, root, r)
       if (r%sym_ran) call add_symmetry(json, root, r)
       if (r%grad .and. allocated(r%gradient)) call add_gradient(json, root, r)
       if (r%hessian .and. r%hess_ok) call add_hessian(json, root, r)
+      if (allocated(r%ir_km_mol)) call add_vibrational_intensities(json, root, r)
       if (r%opt) call add_optimization(json, root, r)
       if (allocated(r%hirshfeld_charges) .or. allocated(r%chelpg_charges)) call add_charges(json, root, r)
       if (len(r%fukui) > 0 .and. allocated(r%fukui_f_plus)) call add_fukui(json, root, r)
@@ -401,6 +405,83 @@ contains
       call json%add(root, pobj)
    end subroutine add_polarizability
 
+   subroutine add_spin_coupling(json, root, r)
+      !! The indirect spin-spin couplings, with metalquicha's keys: the terms computed (the Fermi contact only), the
+      !! isotope and g factor of every atom, and the two symmetric matrices, atoms in input order.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: cobj, list, item
+      integer :: i
+      call json%create_object(cobj, "spin_spin_coupling")
+      call json%create_array(list, "terms")
+      call json%add(list, "", "fermi_contact")
+      call json%add(cobj, list)
+      call json%create_array(list, "atoms")
+      do i = 1, r%natm
+         call json%create_object(item, "")
+         call json%add(item, "atom", i)
+         call json%add(item, "element", trim(app_element_symbol(r%z(i))))
+         call json%add(item, "isotope", run_isotope_label(r, i))
+         call json%add(item, "g_factor", r%g_factor(i))
+         call json%add(list, item)
+      end do
+      call json%add(cobj, list)
+      call json%create_array(list, "j_hz")
+      do i = 1, r%natm
+         call json%add(list, "", r%j_hz(:, i))
+      end do
+      call json%add(cobj, list)
+      call json%create_array(list, "reduced_1e19_T2_per_J")
+      do i = 1, r%natm
+         call json%add(list, "", r%k_reduced(:, i))
+      end do
+      call json%add(cobj, list)
+      call json%add(root, cobj)
+   end subroutine add_spin_coupling
+
+   subroutine add_nmr(json, root, r)
+      !! The nuclear magnetic shieldings, ppm, in metalquicha's layout: per atom the invariants, the tensor and its
+      !! diamagnetic and paramagnetic parts, rows the field direction and columns the nuclear moment's.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: obj, atoms, atom
+      integer :: ia
+      call json%create_object(obj, "nmr_shielding")
+      call json%add(obj, "units", "ppm")
+      call json%add(obj, "gauge", "giao")
+      call json%create_array(atoms, "atoms")
+      do ia = 1, size(r%nmr_isotropic)
+         call json%create_object(atom, "")
+         call json%add(atom, "atom", ia)
+         call json%add(atom, "element", trim(app_element_symbol(r%z(ia))))
+         call json%add(atom, "isotropic", r%nmr_isotropic(ia))
+         call json%add(atom, "anisotropy", r%nmr_anisotropy(ia))
+         call add_tensor(json, atom, "tensor", r%nmr_sigma(:, :, ia))
+         call add_tensor(json, atom, "diamagnetic", r%nmr_dia(:, :, ia))
+         call add_tensor(json, atom, "paramagnetic", r%nmr_para(:, :, ia))
+         call json%add(atoms, atom)
+      end do
+      call json%add(obj, atoms)
+      call json%add(root, obj)
+   end subroutine add_nmr
+
+   subroutine add_tensor(json, parent, name, tensor)
+      !! A 3x3 tensor as an array of its rows.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: parent
+      character(len=*), intent(in) :: name
+      real(dp), intent(in) :: tensor(3, 3)
+      type(json_value), pointer :: rows
+      integer :: i
+      call json%create_array(rows, name)
+      do i = 1, 3
+         call json%add(rows, "", tensor(i, :))
+      end do
+      call json%add(parent, rows)
+   end subroutine add_tensor
+
    subroutine add_ccsd(json, root, r)
       !! RI-CCSD(T): the correlation energies, and the totals only when the CCSD converged, so a script that reads a
       !! total cannot take the last iterate of a failed run for an energy ("ri-ccsd converged" says which it was).
@@ -446,10 +527,12 @@ contains
       call json%add(root, "ri-ccsd triples aab", real(r%cc_e_t_spin(3), dp))
       call json%add(root, "ri-ccsd triples abb", real(r%cc_e_t_spin(4), dp))
    end subroutine add_ccsd_open
+
    subroutine add_tddft(json, root, r)
       !! TDDFT/TDHF: the roots' excitation energies (Eh and eV), oscillator strengths, ||Y||^2 (zero for the TDA),
-      !! transition dipoles and dominant orbital pairs, and the target root's total energy, the one --grad and --opt
-      !! differentiate, and `candidates open`, the Ritz pairs the missed-root check left
+      !! transition dipoles, multiplicities (1 or 3; an open shell's roots have none) and dominant orbital pairs, and
+      !! the target root's total energy,
+      !! the one --grad and --opt differentiate, and `candidates open`, the Ritz pairs the missed-root check left
       !! open (0 when none). Arrays are per root, in ascending energy; the root numbers count from 1.
       type(json_core), intent(inout) :: json
       type(json_value), pointer, intent(in) :: root
@@ -458,7 +541,7 @@ contains
       integer :: k
       call json%create_object(obj, "tddft")
       call json%add(obj, "approximation", merge("tda", "rpa", r%tddft_tda))
-      call json%add(obj, "spin", "singlet")
+      call json%add(obj, "spin", r%tddft_spin)
       call json%add(obj, "roots", r%tddft_n)
       call json%add(obj, "candidates open", r%tddft_open)
       call json%add(obj, "target root", r%tddft_root)
@@ -466,10 +549,16 @@ contains
       if (len(r%func) > 0) call json%add(obj, "grid response", r%tddft_grid_response)
       call json%add(obj, "excitation energies", r%tddft_omega)
       call json%add(obj, "excitation energies ev", r%tddft_omega*HARTREE_TO_EV)
+      if (all(r%tddft_spins > 0)) call json%add(obj, "multiplicities", r%tddft_spins)
+      if (allocated(r%tddft_spin_square)) call json%add(obj, "spin squares", r%tddft_spin_square)
       call json%add(obj, "oscillator strengths", r%tddft_osc)
       call json%add(obj, "y norms", r%tddft_ynorm)
       call json%add(obj, "dominant hole", r%tddft_hole)
       call json%add(obj, "dominant particle", r%tddft_particle)
+      if (any(r%tddft_hole_spin > 0)) then
+         call json%add(obj, "dominant hole spin", r%tddft_hole_spin)
+         call json%add(obj, "dominant particle spin", r%tddft_particle_spin)
+      end if
       call json%add(obj, "dominant weight", r%tddft_weight)
       call json%create_array(rows, "transition dipoles")
       do k = 1, r%tddft_n
@@ -478,6 +567,63 @@ contains
       call json%add(obj, rows)
       call json%add(root, obj)
    end subroutine add_tddft
+
+   subroutine add_excited_states(json, root, r)
+      !! The same roots under metalquicha's keys, "excited_states", one object per state, so that its plotting and
+      !! validation scripts read a terco run unchanged. `transition_dipole` is in atomic units, as there.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: obj, states, entry
+      real(dp) :: ground
+      integer :: k
+
+      ground = real(r%tddft_etot, dp) - r%tddft_omega(r%tddft_root)
+      call json%create_object(obj, "excited_states")
+      call json%add(obj, "n_states", r%tddft_n)
+      if (allocated(r%tddft_spin_square)) then
+         call json%add(obj, "method", "sf-tda")
+         call json%add(obj, "spin", "spin-flip")
+      else
+         call json%add(obj, "method", merge("tda", "rpa", r%tddft_tda))
+         call json%add(obj, "spin", r%tddft_spin)
+      end if
+      call json%create_array(states, "states")
+      do k = 1, r%tddft_n
+         call json%create_object(entry, "")
+         call json%add(entry, "state", k)
+         call json%add(entry, "spin", state_spin(r%tddft_spins(k)))
+         call json%add(entry, "excitation_energy_hartree", r%tddft_omega(k))
+         call json%add(entry, "excitation_energy_ev", r%tddft_omega(k)*HARTREE_TO_EV)
+         call json%add(entry, "total_energy_hartree", ground + r%tddft_omega(k))
+         if (allocated(r%tddft_spin_square)) then
+            ! No dipole transition reaches a spin-flipped state, so metalquicha writes neither.
+            call json%add(entry, "spin_square", r%tddft_spin_square(k))
+         else
+            call json%add(entry, "oscillator_strength", r%tddft_osc(k))
+            call json%add(entry, "transition_dipole", r%tddft_dipole(:, k))
+         end if
+         call json%add(states, entry)
+      end do
+      call json%add(obj, states)
+      call json%add(root, obj)
+   end subroutine add_excited_states
+
+   pure function state_spin(code) result(word)
+      !! metalquicha's word for a root's spin, from trc_tddft_spins' code.
+      integer, intent(in) :: code
+      character(len=:), allocatable :: word
+      select case (code)
+      case (3)
+         word = "triplet"
+      case (-1)
+         word = "unrestricted"
+      case (-2)
+         word = "spin-flip"
+      case default
+         word = "singlet"
+      end select
+   end function state_spin
 
    subroutine add_build(json, root)
       !! What this binary was built as, so a benchmark can tell a device
@@ -821,6 +967,30 @@ contains
 
       call json%add(root, tobj)
    end subroutine add_hessian
+
+   subroutine add_vibrational_intensities(json, root, r)
+      !! --ir and --raman: "vibrational_analysis", one entry per mode in the order of "frequencies". The object and its
+      !! keys are metalquicha's, so that its spectrum scripts read this file as they read its own.
+      type(json_core), intent(inout) :: json
+      type(json_value), pointer, intent(in) :: root
+      type(run_t), intent(in) :: r
+      type(json_value), pointer :: vobj, rows
+      integer :: i
+      call json%create_object(vobj, "vibrational_analysis")
+      call json%add(vobj, "n_modes", size(r%freq_cm1))
+      call json%add(vobj, "frequencies_cm1", r%freq_cm1)
+      call json%add(vobj, "ir_intensities_km_mol", r%ir_km_mol)
+      if (allocated(r%raman_a4_amu)) then
+         call json%add(vobj, "raman_activities_A4_amu", r%raman_a4_amu)
+         call json%add(vobj, "raman_depolarization_ratios", r%raman_depol)
+         call json%create_array(rows, "polarizability_bohr3")
+         do i = 1, 3
+            call json%add(rows, "", r%alpha(i, :))
+         end do
+         call json%add(vobj, rows)
+      end if
+      call json%add(root, vobj)
+   end subroutine add_vibrational_intensities
 
    subroutine add_optimization(json, root, r)
       !!

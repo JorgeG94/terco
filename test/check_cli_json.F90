@@ -33,7 +33,7 @@ module check_cli_json_suite
    use testdrive, only: new_unittest, unittest_type, error_type, test_failed, check
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_run_codes, only: RUN_ERROR_CODES, RUN_STAGES
-   use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_int, ref_read_matrix
+   use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_int, ref_read_matrix, ref_read_matrix3
    use rccsd_ref_energies, only: rccsd_refs_t, read_rccsd_refs
    implicit none
    private
@@ -59,6 +59,7 @@ contains
                   new_unittest("an SCF that does not converge: status, table and exit status 2", test_noconv), &
                   new_unittest("RI-MP2: correlation and total energies against pyscf", test_rimp2), &
                   new_unittest("--polarizability against pyscf's CPHF", test_polarizability), &
+                  new_unittest("--nmr against pyscf's shieldings, and its refusals", test_nmr), &
                   new_unittest("--no-grad-grid-response is pyscf's Pulay-only gradient", test_grid_response), &
                   new_unittest("a TOML key reaches --polarizability and --no-grad-grid-response", test_toml_keys), &
                   new_unittest("a refused option writes status error from stage input", test_error_input), &
@@ -528,6 +529,66 @@ contains
       call json%destroy()
    end subroutine test_polarizability
 
+   subroutine test_nmr(error)
+      !! The tensors in metalquicha's layout, against nmr_water_6-31gs_hf.ref; rows are the field's direction.
+      type(error_type), allocatable, intent(out) :: error
+      type(json_file) :: json
+      real(dp), allocatable :: row(:)
+      real(dp) :: e_ref, dia(3, 3, 3), para(3, 3, 3), ref(3, 3, 3), worst
+      character(len=:), allocatable :: atom
+      character(len=*), parameter :: PARTS(3) = [character(len=12) :: 'diamagnetic', 'paramagnetic', 'tensor']
+      character(len=*), parameter :: REFUSED(5) = [character(len=24) :: '--df', '--rimp2', '--uhf 2', '--func r2scan', &
+                                                   '--pcm cpcm --eps 78.3']
+      integer :: rc, u, i, ia, k, natm
+      logical :: found
+      call ref_require('nmr_water_6-31gs_hf.ref', u)
+      call ref_read_int(u, 'NATM', natm)
+      call ref_read_real(u, 'E_SCF', e_ref)
+      call ref_read_matrix3(u, 'DIA', 3, 3, 3, dia)
+      call ref_read_matrix3(u, 'PARA', 3, 3, 3, para)
+      call ref_close(u)
+      call terco('water.xyz -b basis_sets/6-31gs.json --cart --econv 1e-12 --gconv 1e-10 --nmr', 'nmr', rc)
+      call check(error, rc == 0, "the run failed, exit status "//to_string(rc))
+      if (allocated(error)) return
+      call load('nmr', json, error)
+      if (allocated(error)) return
+      call check(error, get_text(json, 'nmr_shielding.units') == 'ppm' .and. &
+                 get_text(json, 'nmr_shielding.gauge') == 'giao', "the units or the gauge are missing")
+      if (allocated(error)) return
+      worst = 0.0_dp
+      do k = 1, size(PARTS)
+         ref = dia + para
+         if (k == 1) ref = dia
+         if (k == 2) ref = para
+         do ia = 1, natm
+            atom = 'nmr_shielding.atoms('//to_string(ia)//').'
+            do i = 1, 3
+               call json%get(atom//trim(PARTS(k))//'('//to_string(i)//')', row, found)
+               call check(error, found .and. size(row) == 3, "no row "//to_string(i)//" of "//atom//trim(PARTS(k)))
+               if (allocated(error)) return
+               worst = max(worst, maxval(abs(row - ref(i, :, ia))))
+            end do
+         end do
+      end do
+      call check(error, worst < 3.0e-5_dp, "the tensors differ from pyscf's by up to "//to_string(worst, "es10.2"))
+      if (allocated(error)) return
+      call check(error, get_text(json, 'nmr_shielding.atoms(1).element') == 'O' .and. &
+                 get_real(json, 'nmr_shielding.atoms(3).atom') == 3.0_dp, "the atoms are not labelled")
+      if (allocated(error)) return
+      call check(error, abs(3.0_dp*get_real(json, 'nmr_shielding.atoms(1).isotropic') - ref(1, 1, 1) - ref(2, 2, 1) - &
+                            ref(3, 3, 1)) < 1.0e-4_dp, "the isotropic value is not a third of the trace")
+      if (allocated(error)) return
+      call json%destroy()
+      do k = 1, size(REFUSED)
+         call terco('water.xyz -b basis_sets/6-31g.json --cart --nmr '//trim(REFUSED(k)), 'nmr_refused', rc)
+         call expect_error(error, 'nmr_refused', rc, 'input', 'unsupported', says='nmr')
+         if (allocated(error)) return
+      end do
+      ! A named group is refused by --symmetry's own check, whose code is the one of a bad option.
+      call terco('water.xyz -b basis_sets/6-31g.json --cart --nmr --symmetry c2v', 'nmr_symmetry', rc)
+      call expect_error(error, 'nmr_symmetry', rc, 'input', 'invalid_input')
+   end subroutine test_nmr
+
    subroutine gradient_error(json, ref, nat, err)
       !! The largest difference between the JSON's gradient (nat rows) and `ref` (3, nat)
       type(json_file), intent(inout) :: json
@@ -626,12 +687,14 @@ contains
       call json%destroy()
    end subroutine test_toml_keys
 
-   subroutine expect_error(error, name, rc, stage, code)
+   subroutine expect_error(error, name, rc, stage, code, says)
       !! The file `name` says status error, from `stage`, with the machine-readable `code`, and a message; the exit
-      !! status is 1. The message is not compared: the code is the interface.
+      !! status is 1. The message is not compared, the code being the interface, but it holds `says` if that is given:
+      !! a message whose length the compiler mispassed is cut to a character or two.
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: name, stage, code
       integer, intent(in) :: rc
+      character(len=*), intent(in), optional :: says
       type(json_file) :: json
       character(len=:), allocatable :: message
       call check(error, rc == 1, "exit status "//to_string(rc)//", not 1")
@@ -647,6 +710,10 @@ contains
       message = get_text(json, 'error.message')
       call check(error, len(message) > 0 .and. message /= '<missing>', "the error has no message")
       if (allocated(error)) return
+      if (present(says)) then
+         call check(error, index(message, says) > 0, "the message does not say '"//says//"': "//message)
+         if (allocated(error)) return
+      end if
       call check(error, get_real(json, 'schema_version') == 1.0_dp, "the error file has no schema_version 1")
       call json%destroy()
    end subroutine expect_error

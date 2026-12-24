@@ -928,6 +928,11 @@ if(TERCO_BUILD_APP)
   endforeach()
   unset(_cli_tddft_probe)
 
+  # --spin-spin-coupling through the CLI and its TOML key: metalquicha's JSON keys and the refusals before the SCF.
+  terco_add_check(check_cli_spin_coupling check_cli_spin_coupling.F90 NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_spin_coupling_probe.json)
+  target_link_libraries(check_cli_spin_coupling PRIVATE test-drive::test-drive)
+
   # --make-efp through the CLI: every field against metalquicha's potential, exact and from a TOML file with --df, the
   # options and the refusals -- see check_cli_makefp.F90's own header.
   set(_cli_makefp_probe ${TERCO_TEST_BINARY_DIR}/cli_makefp_probe.json)
@@ -1069,6 +1074,12 @@ if(TERCO_BUILD_APP)
                   ARGS $<TARGET_FILE:terco_cli> ${_cli_hessian_probe})
   target_link_libraries(check_cli_hessian PRIVATE test-drive::test-drive)
   unset(_cli_hessian_probe)
+
+  # --ir and --raman: the JSON's vibrational_analysis against pyscf's modes and
+  # finite-difference derivatives, and against metalquicha's activities.
+  terco_add_check(check_cli_ir_raman check_cli_ir_raman.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${TERCO_TEST_BINARY_DIR}/cli_ir_raman_probe.json)
+  target_link_libraries(check_cli_ir_raman PRIVATE test-drive::test-drive)
 
   #
   # --opt (DL-FIND). The stub refusal runs in EVERY build (TERCO_BUILD_APP
@@ -1962,6 +1973,17 @@ set_tests_properties(terco/check_capi_polarizability PROPERTIES WORKING_DIRECTOR
                                                   ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
 #
+# trc_check_nmr, trc_run_nmr and trc_nmr_shieldings through the context API,
+# against a reference of check_nmr below.
+add_executable(check_capi_nmr ${TERCO_TEST_SOURCE_DIR}/check_capi_nmr.F90)
+target_compile_definitions(check_capi_nmr PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_nmr PRIVATE ${main_lib} terco_test_basis terco_c_interfaces terco_pyscf_ref_io
+                                             test-drive::test-drive)
+add_test(NAME terco/check_capi_nmr COMMAND check_capi_nmr)
+set_tests_properties(terco/check_capi_nmr PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
+#
 # trc_set_unrestricted, trc_set_level_shift and trc_set_charge, through
 # the context API: forced UHF on a closed shell matches RHF, a level
 # shift only changes the path (not the converged energy), and an
@@ -2347,6 +2369,20 @@ foreach(_t scf_cpks scf_cpks_pbe scf_cpks_b3lyp scf_cpks_formamide_pbe)
 endforeach()
 
 #
+# GIAO nuclear magnetic shieldings (src/scf/response/trc_nmr.F90) against
+# pyscf.prop.nmr's equations on terco's own grid (generate.py's gen_nmr), and
+# once more with the nuclear-moment integrals in many small blocks.
+#
+terco_add_check(check_nmr check_nmr.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+target_link_libraries(check_nmr PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_nmr_blocked COMMAND check_nmr)
+set_tests_properties(
+  terco/check_nmr_blocked PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_NMR_BLOCK=40")
+# Both write the same probe files.
+set_tests_properties(terco/check_nmr terco/check_nmr_blocked PROPERTIES RESOURCE_LOCK nmr_probe)
+
+#
 # Batched coupled-perturbed solves (trc_cphf_cg_t, opts%max_batch): every
 # right-hand side of a group iterates its own CG, the matvecs share one Fock
 # (and f_xc) pass. Against an independent textbook CG on its own matvec (built
@@ -2422,6 +2458,24 @@ endforeach()
 set_tests_properties(terco/check_tddft_grad_formamide_svwn terco/check_tddft_grad_formamide_pbe
                      terco/check_tddft_grad_formamide_b3lyp terco/check_tddft_grad_fd_pbe
                      PROPERTIES LABELS LONG)
+
+#
+# Nuclear derivatives of the dipole and of the static polarizability
+# (src/scf/response/trc_field_derivatives.F90; IR intensities and Raman activities)
+# against finite differences over pyscf's own, HF and all three functional rungs,
+# Cartesian and spherical bases, with the translational sum rules and the refusals.
+#
+foreach(_c h2o2:cc-pvdz:hf water:6-31gs:svwn h2o2:6-31g:pbe water:cc-pvdz:b3lyp)
+  string(REPLACE ":" ";" _cl ${_c})
+  list(GET _cl 0 _mol)
+  list(GET _cl 1 _bas)
+  list(GET _cl 2 _f)
+  terco_add_check(check_field_derivatives_${_f} check_field_derivatives.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS ${_mol}.xyz basis_sets/${_bas}.json field_deriv_${_mol}_${_bas}_${_f}.ref ${_f})
+  target_link_libraries(check_field_derivatives_${_f} PRIVATE test-drive::test-drive)
+  set_target_properties(check_field_derivatives_${_f} PROPERTIES Fortran_MODULE_DIRECTORY
+                        ${TERCO_TEST_BINARY_DIR}/mod_check_field_derivatives_${_f})
+endforeach()
 
 #
 # Full-RPA (TDHF / Casida TDDFT) excited-state nuclear gradients
@@ -2748,6 +2802,99 @@ add_test(NAME terco/check_tddft_df_water_cart_hf_envblocks
 set_tests_properties(terco/check_tddft_df_water_cart_hf_envblocks PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                      SKIP_REGULAR_EXPRESSION "SKIP"
                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_TDDFT_DF_BLOCK=8;TERCO_TDDFT_DF_RESIDENT=0")
+
+# Triplet TDA and RPA roots over exact integrals and over a fit against pyscf's singlet=False, both manifolds in
+# one call, the triplet kernel against differences of the UKS potential, and (extras) the triplet-unstable
+# reference and the refused gradients. See check_tddft_triplet.F90's own header.
+terco_add_check(check_tddft_triplet check_tddft_triplet.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json water cart hf
+                     ${TERCO_TEST_BINARY_DIR}/tddft_triplet_water_cart_hf_probe.bin)
+target_link_libraries(check_tddft_triplet PRIVATE test-drive::test-drive)
+set_tests_properties(terco/check_tddft_triplet PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+foreach(_c "water cart svwn" "water cart pbe" "water cart b3lyp" "formaldehyde sph hf" "formaldehyde sph b3lyp"
+        "water cart hf extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _space)
+  list(GET _c 2 _f)
+  string(REPLACE ";" "_" _t "${_c}")
+  set(_bas basis_sets/6-31gs.json)
+  if(_space STREQUAL "sph")
+    set(_bas basis_sets/cc-pvdz.json)
+  endif()
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+  endif()
+  add_test(NAME terco/check_tddft_triplet_${_t}
+           COMMAND check_tddft_triplet ${_mol}.xyz ${_bas} basis_sets/def2-universal-jkfit.json ${_mol} ${_space} ${_f}
+                   ${TERCO_TEST_BINARY_DIR}/tddft_triplet_${_t}_probe.bin ${_mode})
+  set_tests_properties(terco/check_tddft_triplet_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}"
+                       SKIP_REGULAR_EXPRESSION "SKIP")
+endforeach()
+
+# Unrestricted TDA and RPA roots and the collinear spin-flip TDA against pyscf's dense matrices, the spin-resolved
+# kernel against differences of the UKS potential, and (extras) the closed-shell limit, the one-electron atom, the
+# zero mode of OH, metalquicha's spin-flip pins and the refusals. See check_tddft_open.F90's own header.
+terco_add_check(check_tddft_open check_tddft_open.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS nh2.xyz basis_sets/6-31gs.json nh2 631gs cart hf 1
+                     ${TERCO_TEST_BINARY_DIR}/tddft_open_nh2_631gs_hf_probe.bin)
+target_link_libraries(check_tddft_open PRIVATE test-drive::test-drive)
+foreach(_c "nh2 631gs cart svwn 1" "nh2 631gs cart pbe 1" "nh2 631gs cart b3lyp 1"
+        "ch2_triplet ccpvdz sph hf 2" "ch2_triplet ccpvdz sph pbe 2" "ch2_triplet ccpvdz sph bhhlyp 2"
+        "ch2_triplet daugccpvdz sph b3lyp 2" "nh2 631gs cart hf 1 extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _bastag)
+  list(GET _c 2 _space)
+  list(GET _c 3 _f)
+  list(GET _c 4 _unpaired)
+  set(_t ${_mol}_${_bastag}_${_f})
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+    set(_t extras)
+  endif()
+  set(_bas basis_sets/6-31gs.json)
+  if(_bastag STREQUAL "ccpvdz")
+    set(_bas basis_sets/cc-pvdz.json)
+  elseif(_bastag STREQUAL "daugccpvdz")
+    set(_bas basis_sets/d-aug-cc-pvdz.json)
+  endif()
+  add_test(NAME terco/check_tddft_open_${_t}
+           COMMAND check_tddft_open ${_mol}.xyz ${_bas} ${_mol} ${_bastag} ${_space}
+                   ${_f} ${_unpaired} ${TERCO_TEST_BINARY_DIR}/tddft_open_${_t}_probe.bin ${_mode})
+  set_tests_properties(terco/check_tddft_open_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+endforeach()
+
+# Fermi-contact spin-spin couplings: the reduced couplings against pyscf's formula and dense triplet response, and
+# (extras) metalquicha's pinned water values, the units, the refusals and the C ABI. See check_spin_coupling.F90's
+# own header.
+terco_add_check(check_spin_coupling check_spin_coupling.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/6-31gs.json water cart hf ${TERCO_TEST_BINARY_DIR}/spin_coupling_water_cart_hf.bin)
+target_link_libraries(check_spin_coupling PRIVATE test-drive::test-drive terco_c_interfaces)
+foreach(_c "water cart svwn" "water cart pbe" "formaldehyde sph hf" "formaldehyde sph b3lyp" "water cart hf extras")
+  separate_arguments(_c)
+  list(GET _c 0 _mol)
+  list(GET _c 1 _space)
+  list(GET _c 2 _f)
+  string(REPLACE ";" "_" _t "${_c}")
+  set(_bas basis_sets/6-31gs.json)
+  if(_space STREQUAL "sph")
+    set(_bas basis_sets/cc-pvdz.json)
+  endif()
+  set(_mode anchors)
+  if("extras" IN_LIST _c)
+    set(_mode extras)
+  endif()
+  add_test(NAME terco/check_spin_coupling_${_t}
+           COMMAND check_spin_coupling ${_mol}.xyz ${_bas} ${_mol} ${_space} ${_f}
+                   ${TERCO_TEST_BINARY_DIR}/spin_coupling_${_t}.bin ${_mode})
+  set_tests_properties(terco/check_spin_coupling_${_t} PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+endforeach()
 
 #
 # Static and imaginary-frequency dipole and quadrupole polarizabilities (src/scf/response/trc_imagfreq.F90) against

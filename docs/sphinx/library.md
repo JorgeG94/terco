@@ -81,22 +81,31 @@ rc = trc_fock(heri, hbas, d, g, 1.0d0, 1.0d0, 1, 0.0d0)   ! last: omega, 0 = Cou
 
 ## TDDFT excitation energies and excited-state gradients through the C ABI
 
-Closed-shell singlet TDA/CIS and RPA (TDHF, Casida) excitation energies, and the
-gradient of one root, are in the C ABI since version 1.30, on the converged
-restricted reference of the handle (Cartesian or spherical basis, the latter
+Closed-shell singlet and (since ABI 1.44) triplet TDA/CIS and RPA (TDHF, Casida)
+excitation energies, and the gradient of one singlet root, are in the C ABI since version 1.30, on the converged
+reference of the handle (Cartesian or spherical basis, the latter
 since ABI 1.35, over a `--df` fit since ABI 1.36, energies only; LDA, GGA and global-hybrid functionals). The Fortran entry is `trc_tddft_run_solve` and
 `trc_tddft_run_gradient` (module `trc_tddft_run`); over a `--df` reference it is
 `trc_tddft_run_solve_fitted`, which takes the `df_jk_t` the SCF converged with.
 
+Since ABI 1.45 an unrestricted reference (multiplicity above 1) gives its spin-conserving
+roots with the same calls, and `singlet = -2` the collinear spin-flip TDA with
+`trc_tddft_spin_squares`; energies only, no `--df`. In Fortran set `opts%nbeta`
+to the beta electron count; `opts%spin = TDDFT_SPIN_FLIP` asks for spin flip and
+`res%spin_square` holds <S^2>.
+
 | Call | What it does |
 |---|---|
-| `trc_set_tddft(h, nroots, tda, singlet, target_root, grid_response)` | the roots wanted, TDA (non-zero) or RPA, `singlet` (non-zero; a triplet is `TRC_ERR_UNSUPPORTED`), the root, from 1, that the gradient and `trc_tddft_energy` follow, and the grid response of a Kohn-Sham gradient (non-zero: the exact derivative; zero: Pulay only, as pyscf) |
+| `trc_set_tddft(h, nroots, tda, singlet, target_root, grid_response)` | the roots wanted, TDA (non-zero) or RPA, `singlet` (1; 0 for triplets and 2 for `nroots` of each spin merged by energy, both energies only and since ABI 1.44; -2 for spin flip, ABI 1.43), the root, from 1, that the gradient and `trc_tddft_energy` follow, and the grid response of a Kohn-Sham gradient (non-zero: the exact derivative; zero: Pulay only, as pyscf) |
 | `trc_set_tddft_convergence(h, conv_tol, max_iteration, cpks_tol, cpks_max_iteration, roots_per_sweep)` | the solver and Z-vector settings; each 0 resets that setting to its default (1e-8, 50, 1e-9, 100, 2) |
 | `trc_set_tddft_missed_root_iterations(h, n)` | the iterations after the probe in which candidate Ritz pairs beyond the buffer are still iterated (0, the default since ABI 1.33, 24 before: none is iterated, so fewer matvecs, and the candidates are reported open (`trc_tddft_window_open`); 24 recovers a root the guesses miss, and is what to set before differentiating a followed root with `trc_run_gradient` or `trc_opt_set_tddft` (the CLI does for `--grad`/`--opt`); negative is `TRC_ERR_BADARG`; ABI 1.31) |
 | `trc_set_tddft_density_screen(h, on)` | whether the excited-state matvec screens its integrals by the trial densities (non-zero, the default) or not (zero: the same roots to the integral threshold, a slower run, logged as a warning; the gradient's Z-vector never screens this way; ABI 1.32) |
-| `trc_check_tddft(h, gradient)` | whether the run would be refused for the settings alone (a triplet, an open shell, meta-GGA, range-separated, VV10 or double-hybrid functional, an f basis, PCM, or with `gradient` a `--df` reference), before any SCF |
+| `trc_check_tddft(h, gradient)` | whether the run would be refused for the settings alone (meta-GGA, range-separated, VV10 or double-hybrid functional, an f basis, PCM, an open shell with `--df` or a core potential, spin flip without a high-spin reference, or with `gradient` a triplet, an open shell or a `--df` reference), before any SCF |
 | `trc_run_tddft(h)` | the roots, after `trc_run_scf` |
 | `trc_tddft_nroots(h, &n)`, `trc_tddft_energies(h, n, omega, f, ynorm, dipole)`, `trc_tddft_character(h, n, hole, particle, weight)` (`n` the roots the arrays hold; fewer than solved is `TRC_ERR_BADARG`), `trc_tddft_target_root(h, &root, &nroots)` | the roots: energies in Eh, oscillator strengths, \|\|Y\|\|^2, transition dipoles, and each root's dominant orbital pair (from the HOMO and the LUMO) |
+| `trc_tddft_spins(h, n, spin)` | each root's multiplicity, 1 or 3 (ABI 1.44); -1 for an open shell's roots and -2 for spin-flip ones (ABI 1.43) |
+| `trc_tddft_spin_squares(h, n, s2)` | <S^2> of each spin-flip root; `TRC_ERR_UNSUPPORTED` for the others (ABI 1.45) |
+| `trc_tddft_character_spins(h, n, hole_spin, particle_spin)` | the spins of the dominant pair: 1 alpha, 2 beta, 0 for a closed shell (ABI 1.45) |
 | `trc_tddft_window_open(h, &n)` | the candidate Ritz pairs the missed-root check of the last run left open (0: none; they do not by themselves mean a root is missing; `TRC_ERR_STATE` without a stored result; ABI 1.33) |
 | `trc_tddft_energy(h, &e)` | E_SCF + omega of the target root |
 
@@ -119,6 +128,37 @@ After `trc_run_tddft`, `trc_run_gradient` differentiates the target root's energ
 and `trc_run_hessian` refuses; `trc_energy` stays the ground state's. A later
 `trc_run_scf` drops the roots and the gradient is the SCF's again.
 A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` follows the context's target root through `trc_opt_set_tddft(opts, enable, gap_warn)` (`gap_warn` finite, zero or more; zero switches the gap warning off). `trc_opt_set_tddft_strict(opts, strict)` turns a change of the followed root's dominant orbital pair into a failed evaluation, which is DL-FIND's `error stop` path (the run writes what it can first); without it `trc_opt_result_state_changes` and `trc_opt_result_gap_warnings` count the warnings after the run. A P-RFO or Newton-Raphson search with terco's own Hessian source is refused with `TRC_ERR_UNSUPPORTED`.
+
+## Spin-spin couplings through the C ABI
+
+After a converged closed-shell `trc_run_scf`, `trc_run_spin_coupling` computes the
+Fermi-contact coupling of every pair of nuclei (no spin-dipole or spin-orbit term; ABI
+1.44). `trc_check_spin_coupling` answers before any SCF whether it will be refused.
+
+```c
+double j_hz[NATM * NATM], k[NATM * NATM], g[NATM];
+int mass[NATM];
+if (trc_check_spin_coupling(h) != TRC_OK) { /* trc_message says why */ }
+trc_run_scf(h);
+trc_run_spin_coupling(h);                 /* TRC_ERR_NOCONV: a triplet-unstable reference, named */
+trc_spin_coupling_matrices(h, j_hz, k);   /* Hz; 10^19 T^2/J; symmetric, zero diagonal */
+trc_spin_coupling_isotopes(h, mass, g);   /* the isotopes j_hz belongs to; 0 beyond Cl */
+```
+
+From Fortran, `trc_spin_coupling_run` (module `trc_spin_coupling`) takes the converged
+`trc_scf_result_t`; [Theory](theory.md#spin-spin-couplings-the-fermi-contact-term) has the
+equations.
+
+## Nuclear magnetic shieldings through the C ABI
+
+GIAO shielding tensors of a closed-shell Hartree-Fock, LDA, GGA or global-hybrid SCF (ABI 1.47). The Fortran entry is
+`trc_nmr_run` (module `trc_nmr`).
+
+| Call | What it does |
+|---|---|
+| `trc_check_nmr(h)` | whether the run would be refused for the settings alone (an open shell, `--df`, PCM, an ECP, f shells, a meta-GGA, range-separated, VV10 or double-hybrid functional, more than one rank), before any SCF |
+| `trc_run_nmr(h)` | the shieldings of every atom, after `trc_run_scf` |
+| `trc_nmr_shieldings(h, natm, sigma, diamagnetic, paramagnetic, isotropic, anisotropy)` | the result in ppm: three arrays of 9 `natm`, in C `sigma[9*atom + 3*moment + field]`, and two of `natm` |
 
 ## Imaginary-frequency polarizabilities (Fortran only)
 
@@ -292,6 +332,20 @@ After a converged run `trc_run_hessian` and
 `trc_run_polarizability` refuse. Over MPI ranks (`trc_set_comm`, one rank per device,
 every rank calling `trc_run_rccsd` together) the ladder of every iteration and the (T)
 are shared and every rank returns the same status and energies; see {doc}`theory`.
+
+## Dipole and polarizability derivatives (C ABI)
+
+After a converged `trc_run_scf`, `trc_run_field_derivatives(handle, raman)` (ABI 1.46) computes the nuclear derivatives
+that infrared intensities and Raman activities are projected from: always the dipole's, and with `raman` nonzero the
+static polarizability's too. `trc_dipole_derivatives` then copies out d mu_k / d R (3 x 3 natm, k fastest) and
+`trc_polarizability_derivatives` d alpha_kl / d R (6 x 3 natm, kl = xx, yy, zz, xy, xz, yz), both in atomic units and
+against the coordinates 3 (atom - 1) + xyz. `trc_check_field_derivatives(handle, raman)` gives the refusal
+without running anything, so a caller can ask before the SCF.
+
+They need no Hessian, and the library does not do the projection behind the C ABI: contract them with the Cartesian
+displacements of any program's normal modes. From Fortran, `trc_field_derivatives` holds the derivatives and
+`trc_vib_intensities` the projection (`trc_vib_ir_intensities`, `trc_vib_raman_activities`), which takes modes as
+`trc_vib` returns them.
 
 ## Point-group symmetry (C ABI)
 

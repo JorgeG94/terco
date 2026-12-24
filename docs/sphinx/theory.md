@@ -185,6 +185,41 @@ projected guess, RI-MP2, RI-CCSD, CPHF/CPKS, the Hessian, Fukui indices, restart
 geometry optimiser and more than one MPI rank. `on`/`auto` runs these in C1;
 a named group refuses them.
 
+## Nuclear magnetic shieldings
+
+`--nmr` computes, for a closed-shell reference, the tensor
+
+$$\sigma^A_{xy} = \frac{\partial^2 E}{\partial B_x\,\partial m^A_y}$$
+
+in ppm, a diamagnetic part (the ground-state density with the integrals second order in the field and the moment) and a
+paramagnetic one (the density's response to the field with the moment's integrals), over gauge-including atomic
+orbitals. An integral over a pair of functions is differentiated through the factor
+$G = \tfrac12 (R_i - R_j)\times r$, so the total does not depend on where the molecule sits. The equations are those of
+`pyscf.prop.nmr`.
+
+The first-order Fock matrix is
+
+$$h^x = -\tfrac12 L^x + G(T + V + J - \tfrac{c}{2} K + V_{xc}),$$
+
+with $c$ the fraction of exact exchange and $L$ the angular momentum about the ket's centre. The density's response to
+the field is imaginary, hence antisymmetric: it has no Coulomb and no $V_{xc}$ response, only exchange. The
+occupied-occupied block $-\tfrac12 s^x$ and its exchange image belong to the right-hand side. The three field directions
+share each integral pass, without a density screen. A functional without exact exchange needs no iteration: the response
+is one division by the orbital gaps.
+
+$G(J)$ is the Coulomb potential of the ground-state density contracted with raised shell pairs. $G(K)$ has kernels of
+its own (`scripts/gen_giao.py`). $G(V_{xc})$ takes the pair's factor out of the quadrature: with
+$g = 2 v_\sigma \nabla\rho$,
+
+$$G(V_{xc})^x_{ij} = \tfrac12 \epsilon_{xab} (R_i - R_j)_a \int (v_\rho r_b + g_b)\,\chi_i\chi_j
+ + r_b\, g\cdot\nabla(\chi_i\chi_j),$$
+
+three ordinary exchange-correlation matrices built together. The nuclear-moment integrals are contracted with the
+density as they are formed, so nothing of size (functions squared times atoms) is stored.
+
+Not implemented: open shells, density fitting, meta-GGAs, range separation, VV10, double hybrids, effective core
+potentials, a continuum solvent, f functions and more than one device.
+
 ## RI-CCSD and RI-CCSD(T)
 
 The closed-shell density-fitted coupled-cluster implementation
@@ -485,3 +520,112 @@ Nothing here is a gradient, an open-shell or Kohn-Sham reference, a symmetry-ada
 calculation, a CC2 branch, or a level shift of the denominators (the
 intermediates leave the Fock diagonal out and the update subtracts the same diagonal, so
 a shift would have to enter both).
+
+## Triplet response of a closed shell
+
+An operator that acts on the two spins with opposite signs leaves the total density
+alone. Relative to the singlet, the orbital Hessian of a closed-shell reference loses its
+Coulomb term, keeps the exact exchange, and takes the spin-difference kernel. With
+$c_x$ the exact-exchange fraction, for real orbitals:
+
+$$
+(A+B)^T_{ai,bj} = \delta_{ab}\delta_{ij}(\varepsilon_a-\varepsilon_i)
+  - c_x\,[(ab|ij) + (aj|ib)] + 4\,(ai|f^T|bj), \qquad
+f^T = \tfrac12\,(f_{\alpha\alpha} - f_{\alpha\beta})
+$$
+
+while $A-B$ is the singlet's. $f^T$ is built from the functionals' spin-resolved second
+derivatives at $\rho_\alpha=\rho_\beta=\rho/2$; a gradient-corrected functional also
+contributes through $v_{\sigma_{\alpha\alpha}} - \tfrac12 v_{\sigma_{\alpha\beta}}$. The
+excitation energies (`--tddft-spin triplet`) and the couplings below use the same
+kernel. A negative eigenvalue of $(A+B)^T$ means that an unrestricted determinant lies
+below the closed shell: both report it by name instead of returning a number.
+
+## Open shells and spin flip
+
+For an unrestricted reference the alpha and beta excitations are solved together,
+
+$$
+(A \pm B)_{ai\sigma,bj\tau} = \delta\,(\varepsilon_{a\sigma}-\varepsilon_{i\sigma})
+  + [(ai|bj) + (ai|f^{\sigma\tau}|bj)]\,(1 \pm 1)
+  - c_x\,\delta_{\sigma\tau}\,[(ab|ij) \pm (aj|ib)],
+$$
+
+normalised to $\sum_\sigma \sum_{ai} (X_{ai\sigma}^2 - Y_{ai\sigma}^2) = 1$, which is why the
+transition dipole has no $\sqrt2$. For the closed shell run this way the roots are the singlets and triplets in one list.
+A partly filled degenerate level can be rotated at no cost, so the RPA has a root
+$\omega = 0$ that is not an excitation; it is left out.
+
+Collinear spin flip takes an alpha occupied orbital to a beta virtual one. Neither the Coulomb
+term nor a collinear kernel can change a spin, so
+
+$$
+A_{ai,bj} = \delta_{ab}\delta_{ij}(\varepsilon_a^\beta-\varepsilon_i^\alpha) - c_x\,(ij|ab),
+$$
+
+and without exact exchange the roots are orbital differences. With $O = C_\alpha^T S C_\beta$ and
+$M = (n_\alpha - n_\beta)/2 - 1$,
+
+$$
+\langle S^2\rangle = M(M+1) + \Big(\sum_{ia} O_{ia}X_{ia}\Big)^2 + \|X O_{vv}^T\|^2
+  + \|O_{oo}^T X\|^2 + \|O_{vo}\|^2 .
+$$
+
+## Spin-spin couplings: the Fermi-contact term
+
+The contact field of nucleus $A$ reads the orbitals at the nucleus,
+
+$$
+h^A_{ai} = \frac{4\pi}{3}\,\phi_a(\mathbf R_A)\,\phi_i(\mathbf R_A), \qquad
+K_{AB} = 4\alpha^4 \sum_{ai} h^A_{ai}\,U^B_{ai}, \qquad (A+B)^T U^B = -h^B ,
+$$
+
+one right-hand side per nucleus. Several share each pass over the integrals and the grid, solved by the conjugate-gradient
+solver of the polarizability. In hertz, $J_{AB} = K_{AB}\,\mu_N^2\,g_A g_B/h$. Ramsey's
+paramagnetic and diamagnetic spin-orbit terms and the spin-dipole term are not
+implemented.
+
+
+## Infrared intensities and Raman activities
+
+In the double-harmonic approximation the infrared intensity of a normal mode Q is
+`N_A pi/(3 c^2) |d mu/dQ|^2` and its static Raman activity `45 a'^2 + 7 g'^2`, with a' the isotropic part and g' the
+anisotropy of d alpha/dQ; the depolarisation ratio (plane-polarised light, 90 degrees) is `3 g'^2/(45 a'^2 + 4 g'^2)`.
+Both derivatives come from field responses alone. No nuclear response is solved, so the cost beyond the Hessian does not
+grow with the number of atoms: three right-hand sides for the infrared, six more for the Raman.
+
+### The equations
+
+The energy in a static field F is stationary in the orbitals, so its nuclear gradient differentiates in F by letting the
+densities respond. With D the density, D^k its first response to the field component k (CPHF/CPKS), W^k that of the
+energy-weighted density, h, S and r the one-electron, overlap and dipole integrals, `[A,B]^x` the derivative two-electron
+integrals contracted with A and B (Coulomb minus the exact-exchange fraction), and x a nuclear coordinate:
+
+    d mu_k/dx     = -( Tr D^k h^x - Tr W^k S^x + [D^k,D]^x + Tr D r_k^x + d/dF_k E_xc^x ) + Z delta
+    d alpha_kl/dx = -( Tr D^kl h^x - Tr W^kl S^x + [D^kl,D]^x + [D^k,D^l]^x
+                       + Tr D^k r_l^x + Tr D^l r_k^x + d2/dF_k dF_l E_xc^x )
+
+D^kl is the second-order density. Its occupied-occupied and virtual-virtual blocks follow from products of the
+first-order ones; the virtual-occupied block solves the same response equations with a right-hand side of first-order
+quantities (for a functional with the third derivative of E_xc). This is the approach of D. Rappoport and F. Furche,
+J. Chem. Phys. 126, 201104 (2007), with the second-order response solved instead of eliminated.
+
+### The grid response
+
+For a functional the derivatives include the motion of the quadrature grid with the nuclei, so they are the derivatives
+of terco's own dipole and polarizability, and the translational sum rules (the dipole derivatives of all atoms add up to
+the charge, the polarizability derivatives to zero) hold to round-off. metalquicha uses the same convention. Programs
+that keep only the Pulay terms differ by about 2e-6 e in the dipole derivatives and 1e-5 bohr^2 in the polarizability
+derivatives of water on a level-3 grid; `grid_response = .false.` in `trc_field_deriv_options_t` gives those.
+
+### Validation
+
+`check_field_derivatives` compares with extrapolated finite differences of PySCF's dipole and polarizability for
+Hartree-Fock, SVWN, PBE and B3LYP; `check_cli_ir_raman` compares the intensities with PySCF's analytic normal modes and
+the activities with metalquicha's; `check_dipole_grad` holds the projection to closed forms. The frequencies come
+from the finite-difference Hessian.
+
+### Not in this implementation
+
+Open shells, density fitting, meta-GGA, range-separated and double-hybrid functionals, VV10, solvent models, ECPs and
+frequency-dependent (resonance) Raman are refused by name.

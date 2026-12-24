@@ -122,8 +122,7 @@ contains
       !! generate.py's tddft_s1_min from test/formaldehyde_s1.xyz); pyscf's own excited-state gradient there (the
       !! reference's GRAD_MAX) is below 1e-7 Eh/Bohr, so it is the S1 minimum. The followed state never changes on
       !! the way: no state-change warning is counted, with or without the strict flag, and the strict run ends on the
-      !! same energy. A setup the excited-state gradient refuses (here, a triplet is not reachable: trc_set_tddft
-      !! refuses it) is trc_opt_run's refusal before the first SCF.
+      !! same energy. A setup the excited-state gradient refuses is trc_opt_run's refusal before the first SCF.
       !!
       type(error_type), allocatable, intent(out) :: error
       real(dp), parameter :: E_TOL = 5.0e-8_dp

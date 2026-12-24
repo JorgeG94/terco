@@ -58,6 +58,10 @@ if(TERCO_MDJ_GATHER_ALL)
     terco/check_mdj_gather PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                                       ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_MDJ_SYM_LMAX=-1")
 endif()
+# The magnetic-field derivative integrals over gauge-including orbitals (trc_giao, trc_giao_k), element by element
+# against libcint's (pyscf_refs/giao_ints.ref).
+terco_add_check(check_giao_ints check_giao_ints.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_giao_ints PRIVATE test-drive::test-drive)
 # The exchange-only bin launch's density screens: J blocks do not keep a
 # quartet when jfac = 0, and the exchange tiles (trc_bin_tiles) prune the
 # plan without dropping a quartet the kernels would keep.
@@ -649,6 +653,10 @@ target_link_libraries(check_pcm_cavity PRIVATE test-drive::test-drive)
 #
 terco_add_check(check_vib_thermo_vs_pyscf check_vib_thermo_vs_pyscf.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_vib_thermo_vs_pyscf PRIVATE test-drive::test-drive)
+# The dipole-integral gradient against finite differences, and the IR and Raman
+# intensity formulas on closed forms (check_dipole_grad.F90's header).
+terco_add_check(check_dipole_grad check_dipole_grad.F90 NEEDS_BASIS)
+target_link_libraries(check_dipole_grad PRIVATE test-drive::test-drive)
 #
 # Its solute-surface integrals (gen_1e.py's --pcm kernels) on fixed inputs
 # against pyscf's int3c2e/fakemol path: water/6-31G* (d) at every ceiling,

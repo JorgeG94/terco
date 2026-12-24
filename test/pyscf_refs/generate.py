@@ -3566,6 +3566,185 @@ def gen_cpks():
         _gen_cpks_one(probe, f"cpks_{molname}_{basname}_{funcname}.ref", xyzname, molname, basname, funcname)
 
 
+def _giao_moments(mol, dm, dm10):
+    """The nuclear-moment integrals contracted with the density (the
+    diamagnetic shielding) and with a first-order one of each field direction
+    (the paramagnetic), each (natm, field, moment), atomic units before the
+    squared fine-structure constant: pyscf.prop.nmr.rhf's dia and para."""
+    dia, para = [], []
+    for k in range(mol.natm):
+        with mol.with_rinv_orig(mol.atom_coord(k)):
+            a = np.einsum('kij,ij->k', mol.intor('int1e_giao_a11part', 9), dm).reshape(3, 3)
+            dia.append(a - np.eye(3)*np.trace(a)
+                       + np.einsum('kij,ij->k', mol.intor('int1e_a01gp', 9), dm).reshape(3, 3))
+            para.append(2*np.einsum('xji,yij->xy', dm10, mol.intor('int1e_prinvxp', 3)))
+    return np.array(dia), np.array(para)
+
+
+def _giao_jk(mol, dm):
+    """libcint's int2e_ig1 contracted with a symmetric density: J' and K',
+    each (3, nao, nao), the field direction first."""
+    from pyscf.scf import _vhf
+    return _vhf.direct_mapdm(mol._add_suffix('int2e_ig1'), 'a4ij', ('lk->s1ij', 'jk->s1il'), dm, 3,
+                             mol._atm, mol._bas, mol._env)
+
+
+def gen_giao_ints():
+    """check_giao_ints.F90: the field-derivative integrals of trc_giao and
+    trc_giao_k, element by element. libcint's igovlp, igkin, ignuc and ig1
+    are minus terco's, which differentiates the pair's factor on the bra.
+    Nothing here comes from terco: the file carries the basis as libcint's
+    tables and two random densities."""
+    mol = gto.M(
+        atom=[["O", (0.3, 0.1, -0.2)], ["H1", (0.2, 0.9, 0.5)], ["H2", (-0.6, -0.2, 0.9)]],
+        cart=True, verbose=0, basis={
+            "O": [[0, [1.1, .4], [.3, .7]], [2, [0.8, .6], [.35, .5]]],
+            "H1": [[1, [0.6, 1.]], [2, [.5, 1.]]],
+            "H2": [[0, [0.7, 1.0]], [1, [0.9, 1.0]]]})
+    n = mol.nao
+    rng = np.random.default_rng(3)
+    d = rng.normal(size=(n, n))
+    d = d + d.T
+    dfield = rng.normal(size=(3, n, n))
+    vj, vk = _giao_jk(mol, d)
+    dia, para = _giao_moments(mol, d, dfield)
+
+    w = RefWriter("giao_ints.ref")
+    w.header("giao_ints", [TEST / "check_giao_ints.F90"])
+    w.int_("NATM", mol.natm)
+    w.int_("NBAS", mol.nbas)
+    w.int_("NENV", mol._env.size)
+    w.int_("NAO", n)
+    w.vector("ATM", mol._atm.ravel())
+    w.vector("BAS", mol._bas.ravel())
+    w.vector("ENV", mol._env)
+    w.matrix("D", d)
+    w.matrix3("DFIELD", dfield.transpose(1, 2, 0))
+    for tag, a in (("ANGULAR", mol.intor('int1e_giao_irjxp', 3)), ("OVERLAP", -mol.intor('int1e_igovlp', 3)),
+                   ("KINETIC", -mol.intor('int1e_igkin', 3)), ("NUCLEAR", -mol.intor('int1e_ignuc', 3)),
+                   ("COULOMB", -vj), ("EXCHANGE", vk.transpose(0, 2, 1) - vk), ("DIA", dia), ("PARA", para)):
+        w.matrix3(tag, a.transpose(1, 2, 0))
+    w.end()
+    w.write()
+
+
+def _vxc_giao(mf):
+    """pyscf.prop.nmr.rks's get_vxc_giao (LDA and GGA) over the grid `mf`
+    holds, in one pass: the potential's matrix differentiated through the
+    gauge factors, (3, nao, nao), antisymmetric."""
+    mol, ni, w = mf.mol, mf._numint, mf.grids.weights
+    ao = ni.eval_ao(mol, mf.grids.coords, deriv=1)
+    kind = ni._xc_type(mf.xc)
+    rho = ni.eval_rho(mol, ao if kind == 'GGA' else ao[0], mf.make_rdm1(), xctype=kind)
+    v = ni.eval_xc(mf.xc, rho, 0, deriv=1)[1]
+    ig = mol.eval_gto('GTOval_ig', mf.grids.coords)
+    if kind == 'LDA':
+        m = np.einsum('pi,p,xpj->xij', ao[0], w*v[0], ig, optimize=True)
+    else:
+        wv = np.vstack([w*v[0], 2*w*v[1]*rho[1:]])
+        m = np.einsum('pi,xpj->xij', np.einsum('npi,np->pi', ao, wv), ig, optimize=True)
+        ipig = mol.eval_gto('GTOval_ipig', mf.grids.coords).reshape(3, 3, w.size, -1)
+        m += np.einsum('pi,np,nxpj->xij', ao[0], wv[1:], ipig, optimize=True)
+    return m - m.transpose(0, 2, 1)
+
+
+def _nmr_shielding(mf, hyb, vxc_giao):
+    """The GIAO shielding's diamagnetic and paramagnetic parts in ppm,
+    (natm, field, moment): pyscf.prop.nmr.rhf's equations, with the response
+    solved as one dense linear system instead of iteratively, so that it
+    carries no convergence threshold. `vxc_giao` is None for Hartree-Fock."""
+    from pyscf import ao2mo
+    mol, c, e = mf.mol, mf.mo_coeff, mf.mo_energy
+    nocc = mol.nelectron//2
+    nv = c.shape[1] - nocc
+    o, v = c[:, :nocc], c[:, nocc:]
+    dm = mf.make_rdm1()
+    vj, vk = _giao_jk(mol, dm)
+    h1 = -0.5*mol.intor('int1e_giao_irjxp', 3) - vj + 0.5*hyb*(vk - vk.transpose(0, 2, 1))
+    h1 -= mol.intor_asymmetric('int1e_ignuc', 3) + mol.intor('int1e_igkin', 3)
+    if vxc_giao is not None:
+        h1 -= vxc_giao
+    s1 = -mol.intor_asymmetric('int1e_igovlp', 3)
+    h_mo = np.einsum('pa,xpq,qi->xai', c, h1, o)
+    s_mo = np.einsum('pa,xpq,qi->xai', c, s1, o)
+    u = np.zeros_like(h_mo)
+    u[:, :nocc] = -0.5*s_mo[:, :nocc]
+    b = -(h_mo[:, nocc:] - s_mo[:, nocc:]*e[:nocc])
+    gap = e[nocc:, None] - e[:nocc]
+    if hyb:
+        m = 2*np.einsum('pa,xai,qi->xpq', c, u, o)
+        k = mf.get_k(mol, m, hermi=0) - mf.get_k(mol, m.transpose(0, 2, 1), hermi=0)
+        b += 0.5*hyb*np.einsum('pa,xpq,qi->xai', v, k, o)
+        vvoo = ao2mo.kernel(mol, (v, v, o, o), compact=False).reshape(nv, nv, nocc, nocc)
+        vovo = ao2mo.kernel(mol, (v, o, v, o), compact=False).reshape(nv, nocc, nv, nocc)
+        a = np.diag(gap.ravel()) - hyb*(vvoo.transpose(0, 2, 1, 3)
+                                        - vovo.transpose(0, 3, 2, 1)).reshape(nv*nocc, -1)
+        u[:, nocc:] = np.linalg.solve(a, b.reshape(3, -1).T).T.reshape(b.shape)
+    else:
+        u[:, nocc:] = b/gap
+    dia, para = _giao_moments(mol, dm, 2*np.einsum('pa,xai,qi->xpq', c, u, o))
+    ppm = 7.2973525693e-3**2*1.0e6
+    return ppm*dia, ppm*para
+
+
+def _gen_nmr_one(molname, basname, funcname, cart):
+    """One check_nmr.F90 case. The density functionals use terco's own
+    converged grid, from the probe the check writes, as _gen_cpks_one."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    tag = f"{molname}_{basname}_{funcname}"
+    probe = TEST / f"nmr_{tag}_probe.bin"
+    r = BinReader(probe)
+    natm = r.i8()
+    sigma = r.f8(9*natm).reshape(3, 3, natm, order='F')
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy() if npts else None
+    wts = r.f8(npts) if npts else None
+    r.close()
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+    mol = gto.M(atom=atoms, basis=bas, cart=cart, unit='Angstrom', verbose=0)
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.RHF(mol)
+        m = dft.RKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    mf, grad_norm = converge_tight(make_mf, None, f"nmr {tag}", conv_tol=1.0e-13)
+    if funcname == "hf":
+        dia, para = _nmr_shielding(mf, 1.0, None)
+    else:
+        dia, para = _nmr_shielding(mf, mf._numint.hybrid_coeff(mf.xc), _vxc_giao(mf))
+    dia, para = dia.transpose(1, 2, 0), para.transpose(1, 2, 0)
+    w = RefWriter(f"nmr_{tag}.ref")
+    w.header(f"nmr {tag}", [TEST / "check_nmr.F90", TEST / "basis_sets" / (basname + ".json"), TEST / (molname + ".xyz")])
+    w.int_("NATM", natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix3("DIA", dia)
+    w.matrix3("PARA", para)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {tag}: |d(sigma)|max {np.abs(sigma - dia - para).max():.2e} ppm")
+    probe.unlink()
+
+
+def gen_nmr():
+    """check_nmr.F90 and check_capi_nmr.F90: GIAO nuclear magnetic shieldings
+    of closed-shell Hartree-Fock, LDA, GGA and a global hybrid."""
+    run_bin("check_nmr", ["probe"])
+    for molname, basname, funcname, cart in (
+            ("water", "6-31gs", "hf", True), ("water", "6-31gs", "svwn", True), ("water", "6-31gs", "pbe", True),
+            ("water", "6-31gs", "b3lyp", True), ("formaldehyde", "cc-pvdz", "hf", False),
+            ("formaldehyde", "cc-pvdz", "pbe", False)):
+        _gen_nmr_one(molname, basname, funcname, cart)
+
+
 def _gen_fxc_apply_many_one(probe_relname, ref_relname, xyzname, molname, basname, funcname):
     """One check_fxc_apply_many.F90 case: pyscf's dft.numint.nr_rks_fxc,
     f_xc[dm1] at the reference density dm0, on terco's OWN grid (the
@@ -4920,6 +5099,288 @@ def gen_tddft_df(molname, space, funcname):
           f"TDA |d(omega)| {np.abs(om_tda_t - om_tda).max():.2e} |d(f)| {np.abs(osc_tda_t - osc_tda).max():.2e}  "
           f"RPA |d(omega)| {np.abs(om_rpa_t - om_rpa).max():.2e} |d(f)| {np.abs(osc_rpa_t - osc_rpa).max():.2e} "
           f"|d(YY)| {np.abs(yy_t - yy).max():.2e}")
+    (TEST / probe_rel).unlink()
+
+
+def gen_tddft_triplet(molname, space, funcname):
+    """check_tddft_triplet.F90: the lowest triplet TDA and RPA roots of an RHF/RKS reference on terco's own grid,
+    over exact integrals and over mf.density_fit(auxbasis=def2-universal-jkfit): the eigenvalues of the matrix
+    that pyscf's own response function (gen_vind with td.singlet = False) builds column by column
+    (_df_dense_roots), so no Davidson of either code enters the reference. `space` as gen_tddft_df.
+    Written: E_SCF, E_SCF_DF, OMEGA_TDA, OMEGA_RPA, OMEGA_TDA_DF, OMEGA_RPA_DF."""
+    PYSCF = {"hf": None, "svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    basname = "6-31gs" if space == "cart" else "cc-pvdz"
+    xyzname = molname + ".xyz"
+    probe_rel = f"tddft_triplet_{molname}_{space}_{funcname}_probe.bin"
+    run_bin("check_tddft_triplet", [xyzname, f"basis_sets/{basname}.json", "basis_sets/def2-universal-jkfit.json",
+                                    molname, space, funcname, str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    n, natm, no, nroots = (r.i8() for _ in range(4))
+    tags = tuple(r.str_(16) for _ in range(3))
+    e_t = r.f8(2)
+    om_t = [r.f8(nroots) for _ in range(4)]
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, space, funcname):
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    if len(atoms) != natm:
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: natm mismatch terco {natm} xyz {len(atoms)}")
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    auxfile = TEST / "basis_sets" / "def2-universal-jkfit.json"
+    aux = bse_json_basis(auxfile, elements)
+    charge = sum(elements[sym] for sym, _ in atoms) - 2 * no
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                charge=charge, spin=0, verbose=0)
+    if mol.nao_nr() != n:
+        raise RuntimeError(f"gen_tddft_triplet {probe_rel}: nao mismatch terco {n} pyscf {mol.nao_nr()}")
+    label = f"tddft_triplet {molname}/{basname}/{space}/{funcname}"
+    energies, grads, omegas = [], [], []
+    for fitted in (False, True):
+        def make_mf():
+            if funcname == "hf":
+                m = scf.RHF(mol)
+            else:
+                m = dft.RKS(mol)
+                m.xc = PYSCF[funcname]
+                m.grids.coords = np.ascontiguousarray(pts)
+                m.grids.weights = wts
+                m.grids.non0tab = None
+            return m.density_fit(auxbasis=aux) if fitted else m
+
+        for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8, 3.0e-8):
+            try:
+                mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+                break
+            except ConvergenceError:
+                if conv_tol_grad == 3.0e-8:
+                    raise
+        energies.append(mf.e_tot)
+        grads.append(grad_norm)
+        for rpa_ in (False, True):
+            td = mf.TDA() if not rpa_ else (mf.TDHF() if funcname == "hf" else mf.TDDFT())
+            td.singlet = False
+            omegas.append(_df_dense_roots(td, rpa_, nroots))
+    w = RefWriter(f"tddft_triplet_{molname}_{space}_{funcname}.ref")
+    w.header(f"{label} (triplets, exact and density-fitted)", [TEST / "check_tddft_triplet.F90", basfile, auxfile,
+                                                               TEST / xyzname])
+    w.real("E_SCF", energies[0])
+    w.real("E_SCF_DF", energies[1])
+    for tag, om in zip(("OMEGA_TDA", "OMEGA_RPA", "OMEGA_TDA_DF", "OMEGA_RPA_DF"), omegas):
+        w.vector(tag, om)
+    w.real("GRAD_NORM", max(grads))
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t[0] - energies[0]):.2e} {abs(e_t[1] - energies[1]):.2e}  |d(omega)| "
+          + " ".join(f"{np.abs(a - b).max():.2e}" for a, b in zip(om_t, omegas)))
+    (TEST / probe_rel).unlink()
+
+
+def _open_shell_dense(mf, nroots):
+    """The lowest unrestricted TDA and RPA roots of `mf` (UHF/UKS) with their length-gauge oscillator strengths, from
+    the dense A and B that pyscf's own response function gives column by column (tdscf.uhf.TDHF.gen_vind, which is
+    [[A, B], [-B, -A]] for a pure functional too): no Davidson of either code. RPA roots with |w^2| < 1e-6 Eh^2, the
+    rotations of a degenerate open shell, are left out."""
+    from pyscf.tdscf import uhf as tduhf
+    vind, _ = tduhf.TDHF(mf).gen_vind()
+    na, nb = mf.mol.nelec
+    nmo = mf.mo_energy[0].size
+    nov = na * (nmo - na) + nb * (nmo - nb)
+    m = np.asarray(vind(np.eye(2 * nov)[:nov])).T
+    a, b = m[:nov], -m[nov:]
+    if max(np.abs(a - a.T).max(), np.abs(b - b.T).max()) > 1.0e-7:
+        raise ConvergenceError("pyscf's unrestricted response matrix is not symmetric")
+    a, b = 0.5 * (a + a.T), 0.5 * (b + b.T)
+    ao_r = mf.mol.intor_symmetric("int1e_r", comp=3)
+    dip = np.hstack([np.einsum("xpq,pi,qa->xia", ao_r, c[:, :n], c[:, n:]).reshape(3, -1)
+                     for c, n in zip(mf.mo_coeff, (na, nb))])
+    w, x = np.linalg.eigh(a)
+    tda = (w[:nroots], 2.0 / 3.0 * w[:nroots] * np.sum((dip @ x[:, :nroots]) ** 2, axis=0))
+    s, u = np.linalg.eigh(a - b)
+    if s[0] <= 0.0:
+        raise ConvergenceError("A - B is not positive definite: an unstable reference")
+    half = (u * np.sqrt(s)) @ u.T
+    w2, z = np.linalg.eigh(half @ (a + b) @ half)
+    if w2[0] < -1.0e-6:
+        raise ConvergenceError("a negative RPA w^2: an unstable reference")
+    keep = np.flatnonzero(w2 > 1.0e-6)[:nroots]
+    w = np.sqrt(w2[keep])
+    # X + Y = (A - B)^(1/2) Z / sqrt(w), normalised to X.X - Y.Y = 1.
+    xpy = half @ z[:, keep] / np.sqrt(w)
+    return tda, (w, 2.0 / 3.0 * w * np.sum((dip @ xpy) ** 2, axis=0))
+
+
+def _spin_flip_dense(mf, nroots):
+    """The lowest collinear spin-flip TDA roots (alpha occupied to beta virtual) of the high-spin `mf` and <S^2> of
+    each: the matrix delta_ij delta_ab (e^b_a - e^a_i) - c_x (ij|ab) written out from four-index integrals. <S^2> = <S_z>(<S_z> + 1) + |S+ psi|^2 with S+ applied in the biorthogonal
+    form (metalquicha's formula, which its own determinant expansion confirms)."""
+    from pyscf import ao2mo
+    mol = mf.mol
+    na, nb = mol.nelec
+    (ca, cb), (ea, eb) = mf.mo_coeff, mf.mo_energy
+    co, cv = ca[:, :na], cb[:, nb:]
+    no, nv = co.shape[1], cv.shape[1]
+    cx = 1.0 if not hasattr(mf, "xc") else mf._numint.rsh_and_hybrid_coeff(mf.xc, spin=mol.spin)[2]
+    ijab = ao2mo.general(mol, (co, co, cv, cv), compact=False).reshape(no, no, nv, nv)
+    a = -cx * ijab.transpose(0, 2, 1, 3).reshape(no * nv, no * nv)
+    a[np.diag_indices(no * nv)] += (eb[nb:][None, :] - ea[:na][:, None]).ravel()
+    w, v = np.linalg.eigh(0.5 * (a + a.T))
+    o = ca.T @ mf.get_ovlp() @ cb
+    ms = 0.5 * (na - nb) - 1.0
+    s2 = []
+    for k in range(nroots):
+        x = v[:, k].reshape(no, nv)
+        s2.append(ms * (ms + 1.0) + np.sum(o[:na, nb:] * x) ** 2 + np.sum((x @ o[na:, nb:].T) ** 2)
+                  + np.sum((o[:na, :nb].T @ x) ** 2) + np.sum(o[na:, :nb] ** 2))
+    return w[:nroots], np.array(s2)
+
+
+def gen_tddft_open(molname, bastag, space, funcname, unpaired):
+    """check_tddft_open.F90: excitation energies of a UHF/UKS reference on terco's own grid: the unrestricted TDA and
+    RPA roots with their oscillator strengths (_open_shell_dense), and for a triplet the collinear spin-flip roots and
+    <S^2> (_spin_flip_dense). Written: E_SCF, OMEGA_TDA, OSC_TDA, OMEGA_RPA, OSC_RPA[, OMEGA_FLIP, S2_FLIP]."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP", "bhhlyp": "HYB_GGA_XC_BHANDHLYP"}
+    basname = {"631gs": "6-31gs", "ccpvdz": "cc-pvdz", "daugccpvdz": "d-aug-cc-pvdz"}[bastag]
+    xyzname = molname + ".xyz"
+    probe_rel = f"tddft_open_{molname}_{bastag}_{funcname}_probe.bin"
+    run_bin("check_tddft_open", [xyzname, f"basis_sets/{basname}.json", molname, bastag, space, funcname,
+                                 str(unpaired), str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    n, natm, na, nb, nroots, nflip = (r.i8() for _ in range(6))
+    tags = tuple(r.str_(16) for _ in range(4))
+    e_t = r.f8(1)[0]
+    td_t = [r.f8(nroots) for _ in range(4)]
+    flip_t = [r.f8(nflip) for _ in range(2)] if nflip else []
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, bastag, space, funcname):
+        raise RuntimeError(f"gen_tddft_open {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                spin=unpaired, verbose=0)
+    if (mol.nao_nr(), mol.natm, mol.nelec) != (n, natm, (na, nb)):
+        raise RuntimeError(f"gen_tddft_open {probe_rel}: molecule mismatch")
+    label = f"tddft_open {molname}/{basname}/{space}/{funcname}"
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.UHF(mol)
+        m = dft.UKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8, 3.0e-8):
+        try:
+            mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+            break
+        except ConvergenceError:
+            if conv_tol_grad == 3.0e-8:
+                raise
+    (om_tda, osc_tda), (om_rpa, osc_rpa) = _open_shell_dense(mf, nroots)
+    fields = [("OMEGA_TDA", om_tda), ("OSC_TDA", osc_tda), ("OMEGA_RPA", om_rpa), ("OSC_RPA", osc_rpa)]
+    mine = td_t
+    if nflip:
+        fields += list(zip(("OMEGA_FLIP", "S2_FLIP"), _spin_flip_dense(mf, nflip)))
+        mine = td_t + flip_t
+    w = RefWriter(f"tddft_open_{molname}_{bastag}_{funcname}.ref")
+    w.header(f"{label} (unrestricted roots{', spin flip' if nflip else ''})",
+             [TEST / "check_tddft_open.F90", basfile, TEST / xyzname])
+    w.real("E_SCF", mf.e_tot)
+    for tag, vec in fields:
+        w.vector(tag, vec)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t - mf.e_tot):.2e}  " +
+          "  ".join(f"{tag} {np.abs(a - b).max():.2e}" for a, (tag, b) in zip(mine, fields)))
+    (TEST / probe_rel).unlink()
+
+
+def gen_spin_coupling(molname, space, funcname):
+    """check_spin_coupling.F90: the Fermi-contact reduced coupling of every pair of nuclei, atomic units, by the
+    formula of pyscf.prop.ssc's make_fc (that module is a separate package and is not needed here): the contact
+    integrals h^A_ai = (4 pi/3) phi_a(R_A) phi_i(R_A) from the AO values at the nuclei, the triplet orbital Hessian
+    built column by column from pyscf's own response function (gen_response(singlet=False)) on terco's grid, and
+    K_AB = -4 alpha^4 h^A H^-1 h^B (K is the second derivative of the energy), a dense solve. pyscf.prop.ssc's own numbers for one water molecule, pinned by
+    metalquicha, are check_spin_coupling's extras. Written: E_SCF, K_AU (natm, natm), zero diagonal."""
+    ALPHA = 7.2973525693e-3
+    PYSCF = {"hf": None, "svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    basname = "6-31gs" if space == "cart" else "cc-pvdz"
+    xyzname = molname + ".xyz"
+    probe_rel = f"spin_coupling_{molname}_{space}_{funcname}_probe.bin"
+    run_bin("check_spin_coupling", [xyzname, f"basis_sets/{basname}.json", molname, space, funcname,
+                                    str(TEST / probe_rel)])
+    r = BinReader(TEST / probe_rel)
+    natm, no = r.i8(), r.i8()
+    tags = tuple(r.str_(16) for _ in range(3))
+    e_t = r.f8(1)[0]
+    k_t = r.mat(natm, natm).copy()
+    npts = r.i8()
+    pts = r.mat(3, npts).T.copy()
+    wts = r.f8(npts)
+    r.close()
+    if tags != (molname, space, funcname):
+        raise RuntimeError(f"gen_spin_coupling {probe_rel}: probe tag mismatch")
+    atoms = _xyz_atoms(molname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    basfile = TEST / "basis_sets" / (basname + ".json")
+    mol = gto.M(atom=atoms, basis=bse_json_basis(basfile, elements), cart=(space == "cart"), unit='Angstrom',
+                spin=0, verbose=0)
+    if (mol.natm, mol.nelectron // 2) != (natm, no):
+        raise RuntimeError(f"gen_spin_coupling {probe_rel}: molecule mismatch")
+    label = f"spin_coupling {molname}/{basname}/{space}/{funcname}"
+
+    def make_mf():
+        if funcname == "hf":
+            return scf.RHF(mol)
+        m = dft.RKS(mol)
+        m.xc = PYSCF[funcname]
+        m.grids.coords = np.ascontiguousarray(pts)
+        m.grids.weights = wts
+        m.grids.non0tab = None
+        return m
+
+    for conv_tol_grad in (1.0e-10, 3.0e-10, 1.0e-9, 3.0e-9, 1.0e-8):
+        try:
+            mf, grad_norm = converge_tight(make_mf, None, label, conv_tol=1.0e-14, conv_tol_grad=conv_tol_grad)
+            break
+        except ConvergenceError:
+            if conv_tol_grad == 1.0e-8:
+                raise
+    occ = mf.mo_occ > 0
+    co, cv = mf.mo_coeff[:, occ], mf.mo_coeff[:, ~occ]
+    nv = cv.shape[1]
+    ao = mol.eval_gto("GTOval", mol.atom_coords())
+    h = 4.0 * np.pi / 3.0 * np.einsum("ga,gi->gai", ao @ cv, ao @ co)
+    vresp = mf.gen_response(singlet=False, hermi=1)
+    dm = 2.0 * np.einsum("pa,qi->aipq", cv, co).reshape(nv * no, mol.nao_nr(), mol.nao_nr())
+    v = vresp(dm + dm.transpose(0, 2, 1))
+    hess = np.einsum("pa,npq,qi->nai", cv, v, co, optimize=True).reshape(nv * no, nv * no)
+    hess += np.diag((mf.mo_energy[~occ][:, None] - mf.mo_energy[occ][None, :]).ravel())
+    if np.abs(hess - hess.T).max() > 1.0e-8 or np.linalg.eigvalsh(hess)[0] <= 0.0:
+        raise ConvergenceError(f"{label}: the triplet Hessian is not symmetric positive")
+    hv = h.reshape(natm, -1)
+    k = -4.0 * ALPHA ** 4 * hv @ np.linalg.solve(hess, hv.T)
+    k = 0.5 * (k + k.T)
+    np.fill_diagonal(k, 0.0)
+    w = RefWriter(f"spin_coupling_{molname}_{space}_{funcname}.ref")
+    w.header(f"{label} (Fermi contact, reduced, a.u.)", [TEST / "check_spin_coupling.F90", basfile, TEST / xyzname])
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("K_AU", k)
+    w.real("GRAD_NORM", grad_norm)
+    w.end()
+    w.write()
+    print(f"  {label}: |dE| {abs(e_t - mf.e_tot):.2e}  max|dK|/max|K| {np.abs(k_t - k).max() / np.abs(k).max():.2e}")
     (TEST / probe_rel).unlink()
 
 
@@ -8374,6 +8835,134 @@ def gen_opt_ts(case, atoms_ang, mass_z, charge=0, mult=1, gtol=1.0e-8, maxiter=6
           f"n_imaginary={n_imaginary} lowest_freq={freq_cm1.min():.4f} cm-1")
 
 
+def _field_response(mf):
+    """Dipole (e bohr) and static polarizability (bohr^3) of a converged RHF/RKS: alpha from the
+    dense orbital Hessian solved exactly. pyscf's own Krylov solve stops near a residual of 1e-6,
+    which a finite difference with h = 0.005 would turn into 1e-4."""
+    mol = mf.mol
+    with mol.with_common_orig((0.0, 0.0, 0.0)):
+        rints = mol.intor_symmetric("int1e_r", comp=3)
+    dm = mf.make_rdm1()
+    mu = -np.einsum("xij,ji->x", rints, dm) + mol.atom_charges() @ mol.atom_coords()
+    occ = mf.mo_occ > 0
+    co, cv = mf.mo_coeff[:, occ], mf.mo_coeff[:, ~occ]
+    no, nv = co.shape[1], cv.shape[1]
+    vresp = mf.gen_response(mf.mo_coeff, mf.mo_occ, hermi=1)
+    unit = np.eye(nv * no).reshape(nv * no, nv, no)
+    dms = 2.0 * np.einsum("ua,kai,vi->kuv", cv, unit, co, optimize=True)
+    veff = vresp(dms + dms.transpose(0, 2, 1))
+    amat = np.einsum("ua,kuv,vi->aik", cv, veff, co, optimize=True).reshape(nv * no, nv * no)
+    amat[np.diag_indices(nv * no)] += (mf.mo_energy[~occ][:, None] - mf.mo_energy[occ][None, :]).ravel()
+    rvo = np.einsum("ua,xuv,vi->xai", cv, rints, co, optimize=True).reshape(3, -1)
+    u = -np.linalg.solve(amat, rvo.T).T
+    return mu, -4.0 * rvo @ u.T
+
+
+def _field_derivatives_fd(xyzname, basname, funcname, cart, h=0.005):
+    """The converged mean field at the molecule's geometry with its polarizability, and
+    d(dipole)/dR (3, 3 natm) and d(polarizability)/dR (6, 3 natm; xx, yy, zz, xy, xz, yz) as
+    Richardson-extrapolated central differences (steps h and 2 h, bohr) of pyscf's dipole and exactly
+    solved polarizability, every geometry converged on its own. For a functional the grid (level 3,
+    pyscf's defaults, which terco's own grid follows) is rebuilt at every geometry, so the
+    differences hold the grid response. Last, how far the extrapolation moved the h values."""
+    PYSCF = {"svwn": "LDA_X,LDA_C_VWN", "pbe": "PBE", "b3lyp": "HYB_GGA_XC_B3LYP"}
+    atoms = _xyz_atoms(xyzname)
+    elements = {sym: {'H': 1, 'C': 6, 'N': 7, 'O': 8}[sym] for sym, _ in atoms}
+    bas = bse_json_basis(TEST / "basis_sets" / (basname + ".json"), elements)
+    symbols = [s for s, _ in atoms]
+    coords0 = gto.M(atom=atoms, basis=bas, unit='Angstrom', verbose=0).atom_coords()
+    state = {"dm": None}
+
+    def at(coords):
+        mol = gto.M(atom=list(zip(symbols, coords)), basis=bas, cart=cart, unit='Bohr', verbose=0)
+
+        def make_mf():
+            if funcname == "hf":
+                m = scf.RHF(mol)
+            else:
+                m = dft.RKS(mol)
+                m.xc = PYSCF[funcname]
+                m.grids.level = 3
+            # The extra cycle after convergence may end up to three times above conv_tol_grad,
+            # which converge_tight then refuses.
+            m.conv_check = False
+            return m
+
+        mf, _ = converge_tight(make_mf, state["dm"], f"field derivatives {xyzname}/{basname}/{funcname}",
+                               conv_tol=1.0e-13, conv_tol_grad=1.0e-9)
+        state["dm"] = mf.make_rdm1()
+        return mf, *_field_response(mf)
+
+    mf0, _, alpha0 = at(coords0)
+    packed = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+    ndof = 3 * len(atoms)
+    dmu, dalpha, raw = np.zeros((3, ndof)), np.zeros((6, ndof)), 0.0
+    for j in range(ndof):
+        d = {}
+        for step in (h, 2.0 * h):
+            shift = np.zeros(ndof)
+            shift[j] = step
+            _, mup, ap = at(coords0 + shift.reshape(-1, 3))
+            _, mum, am = at(coords0 - shift.reshape(-1, 3))
+            d[step] = np.concatenate([(mup - mum), [(ap - am)[kl] for kl in packed]]) / (2.0 * step)
+        best = (4.0 * d[h] - d[2.0 * h]) / 3.0
+        raw = max(raw, float(np.abs(best - d[h]).max()))
+        dmu[:, j], dalpha[:, j] = best[:3], best[3:]
+    return mf0, alpha0, dmu, dalpha, raw
+
+
+def gen_field_derivatives(xyzname, basname, funcname, cart):
+    """check_field_derivatives.F90: d(dipole)/dR and d(polarizability)/dR of a closed-shell molecule."""
+    mf, alpha0, dmu, dalpha, raw = _field_derivatives_fd(xyzname, basname, funcname, cart)
+    label = f"field derivatives {xyzname}/{basname}/{funcname}"
+    w = RefWriter(f"field_deriv_{xyzname}_{basname}_{funcname}.ref")
+    w.header(label, [TEST / "basis_sets" / (basname + ".json"), TEST / (xyzname + ".xyz")])
+    w.comment(f"Richardson, h = 0.005 and 0.01 bohr; the extrapolation moved the h = 0.005 values by at most {raw:.1e}")
+    w.int_("NAT", mf.mol.natm)
+    w.real("E_SCF", mf.e_tot)
+    w.matrix("ALPHA", alpha0)
+    w.matrix("DMU", dmu)
+    w.matrix("DALPHA", dalpha)
+    w.end()
+    w.write()
+    print(f"  {label}: E {mf.e_tot:.12f}  max|dmu| {np.abs(dmu).max():.4f}  max|dalpha| {np.abs(dalpha).max():.4f}  "
+          f"sum rules {np.abs(dmu.reshape(3, -1, 3).sum(1)).max():.1e} "
+          f"{np.abs(dalpha.reshape(6, -1, 3).sum(1)).max():.1e}  Richardson moved {raw:.1e}")
+
+
+def gen_ir_raman(xyzname, basname):
+    """check_cli_ir_raman.F90: RHF frequencies, IR intensities (km/mol), Raman activities (A^4/amu)
+    and depolarisation ratios: the modes of pyscf's analytic Hessian (terco's isotope masses), the
+    derivatives of _field_derivatives_fd."""
+    mf, alpha0, dmu, dalpha, raw = _field_derivatives_fd(xyzname, basname, "hf", False)
+    mol = mf.mol
+    mass = np.array([_TRC_ATOMIC_MASS[int(z)] for z in mol.atom_charges()], dtype=np.float64)
+    va = harmonic_analysis(mol, mf.Hessian().kernel(), mass=mass, imaginary_freq=False)
+    # norm_mode is L / sqrt(m), so its projection is d/dQ with Q in sqrt(amu) bohr.
+    modes = np.asarray(va['norm_mode'].real, dtype=np.float64).reshape(-1, 3 * mol.natm)
+    norm = np.sqrt((modes.reshape(-1, mol.natm, 3)**2 * mass[None, :, None]).sum((1, 2)))
+    modes = modes / norm[:, None]
+    bohr, hartree = 0.529177210903e-10, 4.3597447222071e-18
+    km_mol = np.pi * 6.02214076e23 / (3 * 299792458.0**2) * hartree * bohr / 1.66053906660e-27 * 1e-3
+    ir = km_mol * ((modes @ dmu.T)**2).sum(1)
+    xx, yy, zz, xy, xz, yz = (modes @ dalpha.T).T
+    a2 = ((xx + yy + zz) / 3)**2
+    g2 = ((xx - yy)**2 + (yy - zz)**2 + (zz - xx)**2) / 2 + 3 * (xy**2 + xz**2 + yz**2)
+    label = f"ir_raman {xyzname}/{basname}"
+    w = RefWriter(f"ir_raman_{xyzname}_{basname}.ref")
+    w.header(label, [TEST / "basis_sets" / (basname + ".json"), TEST / (xyzname + ".xyz")])
+    w.comment(f"Richardson moved the derivatives by at most {raw:.1e}")
+    w.int_("N_MODES", len(ir))
+    w.vector("FREQ_CM1", np.asarray(va['freq_wavenumber'].real))
+    w.vector("IR_KM_MOL", ir)
+    w.vector("RAMAN_A4_AMU", (45 * a2 + 7 * g2) * 0.529177210903**4)
+    w.vector("DEPOLARIZATION", 3 * g2 / (45 * a2 + 4 * g2))
+    w.matrix("ALPHA", alpha0)
+    w.end()
+    w.write()
+    print(f"  {label}: IR {ir}  Raman {(45 * a2 + 7 * g2) * 0.529177210903**4}")
+
+
 def gen_hessian_rhf(case, basname, atoms_ang, cart):
     """check_hessian_rhf.F90: pyscf's analytic RHF Hessian at a fixed
     geometry, in terco's own basis file. The geometries are tilted off every
@@ -10233,6 +10822,8 @@ CASES = {
     "soscf": gen_soscf,
     "mom_excited": gen_mom_excited,
     "cpks": gen_cpks,
+    "giao_ints": gen_giao_ints,
+    "nmr": gen_nmr,
     "fxc_apply_many": gen_fxc_apply_many,
     "tddft": gen_tddft,
     "rpa": gen_rpa,
@@ -10273,6 +10864,25 @@ CASES = {
     "tddft_df_formamide_sph_hf": lambda: gen_tddft_df("formamide", "sph", "hf"),
     "tddft_df_formamide_sph_pbe": lambda: gen_tddft_df("formamide", "sph", "pbe"),
     "tddft_df_formamide_sph_b3lyp": lambda: gen_tddft_df("formamide", "sph", "b3lyp"),
+    "tddft_triplet_water_cart_hf": lambda: gen_tddft_triplet("water", "cart", "hf"),
+    "tddft_triplet_water_cart_svwn": lambda: gen_tddft_triplet("water", "cart", "svwn"),
+    "tddft_triplet_water_cart_pbe": lambda: gen_tddft_triplet("water", "cart", "pbe"),
+    "tddft_triplet_water_cart_b3lyp": lambda: gen_tddft_triplet("water", "cart", "b3lyp"),
+    "tddft_triplet_formaldehyde_sph_hf": lambda: gen_tddft_triplet("formaldehyde", "sph", "hf"),
+    "tddft_triplet_formaldehyde_sph_b3lyp": lambda: gen_tddft_triplet("formaldehyde", "sph", "b3lyp"),
+    "tddft_open_nh2_631gs_hf": lambda: gen_tddft_open("nh2", "631gs", "cart", "hf", 1),
+    "tddft_open_nh2_631gs_svwn": lambda: gen_tddft_open("nh2", "631gs", "cart", "svwn", 1),
+    "tddft_open_nh2_631gs_pbe": lambda: gen_tddft_open("nh2", "631gs", "cart", "pbe", 1),
+    "tddft_open_nh2_631gs_b3lyp": lambda: gen_tddft_open("nh2", "631gs", "cart", "b3lyp", 1),
+    "tddft_open_ch2_triplet_ccpvdz_hf": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "hf", 2),
+    "tddft_open_ch2_triplet_ccpvdz_pbe": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "pbe", 2),
+    "tddft_open_ch2_triplet_ccpvdz_bhhlyp": lambda: gen_tddft_open("ch2_triplet", "ccpvdz", "sph", "bhhlyp", 2),
+    "tddft_open_ch2_triplet_daugccpvdz_b3lyp": lambda: gen_tddft_open("ch2_triplet", "daugccpvdz", "sph", "b3lyp", 2),
+    "spin_coupling_water_cart_hf": lambda: gen_spin_coupling("water", "cart", "hf"),
+    "spin_coupling_water_cart_svwn": lambda: gen_spin_coupling("water", "cart", "svwn"),
+    "spin_coupling_water_cart_pbe": lambda: gen_spin_coupling("water", "cart", "pbe"),
+    "spin_coupling_formaldehyde_sph_hf": lambda: gen_spin_coupling("formaldehyde", "sph", "hf"),
+    "spin_coupling_formaldehyde_sph_b3lyp": lambda: gen_spin_coupling("formaldehyde", "sph", "b3lyp"),
     "kxc": gen_kxc,
     "rimp2_uhf": gen_rimp2_uhf,
     "scf_df": gen_scf_df,
@@ -10338,6 +10948,12 @@ CASES = {
          ("C", (-0.048836927914860, 0.000171974332794, 0.002721376658496)),
          ("N", (-0.011216583188155, 0.002265299995869, 1.197236031527656))],
         [1, 6, 7]),
+    "field_deriv_h2o2_hf": lambda: gen_field_derivatives("h2o2", "cc-pvdz", "hf", cart=False),
+    "field_deriv_water_svwn": lambda: gen_field_derivatives("water", "6-31gs", "svwn", cart=True),
+    "field_deriv_h2o2_pbe": lambda: gen_field_derivatives("h2o2", "6-31g", "pbe", cart=True),
+    "field_deriv_water_b3lyp": lambda: gen_field_derivatives("water", "cc-pvdz", "b3lyp", cart=False),
+    "ir_raman_water": lambda: gen_ir_raman("water_mqc", "sto-3g"),
+    "ir_raman_ethylene": lambda: gen_ir_raman("c2h4_d2h", "sto-3g"),
     "hessian_rhf_water_6-31gs": lambda: gen_hessian_rhf(
         "water_6-31gs", "6-31gs", [("O", (0.0400, -0.0300, 0.1173)), ("H", (0.3100, 0.7100, -0.4100)),
                              ("H", (-0.4200, -0.6300, -0.4800))], cart=True),

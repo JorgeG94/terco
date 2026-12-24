@@ -26,6 +26,9 @@ program trc_main
                        trc_energy_parts, trc_converged, trc_iterations, trc_rimp2_energy, &
                        trc_set_pcm, trc_pcm_energy, trc_save_scf, trc_load_scf, &
                        trc_run_gradient, trc_gradient, trc_set_gradient_grid_response, trc_run_polarizability, trc_polarizability, &
+                       trc_check_field_derivatives, trc_run_field_derivatives, trc_dipole_derivatives, &
+                       trc_polarizability_derivatives, &
+                       trc_check_nmr, &
                        trc_set_geometry, trc_set_hessian_step, trc_set_hessian_method, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
                        trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, trc_check_makefp, &
@@ -36,6 +39,7 @@ program trc_main
    use trc_xc_functional, only: XC_AVAILABLE_FUNCTIONALS, trc_xc_functional_t, xc_functional_by_name, &
                                 xc_is_double_hybrid
    use trc_vib, only: trc_vibrational_analysis
+   use trc_vib_intensities, only: trc_vib_ir_intensities, trc_vib_raman_activities
    use trc_thermo, only: trc_thermochemistry
    use trc_constants, only: ATM_TO_PA
    use trc_error, only: hess_err_t => error_t
@@ -54,7 +58,7 @@ program trc_main
                    BUILD_CART_ORDER, BUILD_MPI, BUILD_MULTICORE, BUILD_COMMIT, BUILD_COMPILER, &
                    BUILD_COMPILER_VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, &
                        run_note_noconv, run_summary, run_write_json, run_scf_record, run_properties, run_scan_json_arg, &
-                       run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
+                       run_gradient_summary, run_hessian_summary, run_library_message, run_build_masses, run_charges_summary, &
                        run_fukui_summary, &
                        run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz, &
                        run_opt_geometry_is_linear, run_write_labelled_xyz, run_parse_opt_global_options, &
@@ -62,7 +66,9 @@ program trc_main
                        run_check_neb_endpoint, run_write_neb_path_xyz, &
                        run_read_xyz_frames, run_to_lower_alloc, run_frontier, run_parse_charges, &
                        run_cc_parse, run_cc_configure, run_cc_execute, &
+                       run_coupling_parse, run_coupling_check, run_coupling_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
+                       run_nmr_parse, run_nmr_execute, run_nmr_summary, &
                        run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, &
                        run_makefp_write, run_efp, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
@@ -92,7 +98,7 @@ program trc_main
    integer :: iarg, arglen, ncmd
    real(dp), allocatable :: xyz(:, :)
    real(c_double), allocatable :: gradbuf(:), hessbuf(:), chargebuf(:)
-   real(c_double), allocatable :: alphabuf(:)
+   real(c_double), allocatable :: alphabuf(:), derivbuf(:)
    real(c_double), allocatable :: fplusbuf(:), fminusbuf(:), fzerobuf(:), qnbuf(:), qnp1buf(:), qnm1buf(:)
    real(dp), allocatable :: mass(:), displacement(:, :, :)
    type(hess_err_t) :: herr
@@ -261,19 +267,21 @@ program trc_main
                          ": the two frames of a mixed-spin tile); "// &
                          "a budget below one triple of the routine that runs is warned of before the iterations; "// &
                          "no effect on the reference routine")
-   call r%cli%add_flag("tddft", "singlet excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
-                       "--tddft-roots states after the SCF (closed-shell RHF/RKS; LDA, GGA and "// &
+   call r%cli%add_flag("tddft", "excitation energies, oscillator strengths and (RPA) ||Y||^2 of the lowest "// &
+                       "--tddft-roots states after the SCF (RHF/RKS and UHF/UKS; LDA, GGA and "// &
                        "global-hybrid functionals). With --grad the gradient of E_SCF + omega of the root "// &
                        "--tddft-root, with --opt its geometry optimisation (not yet over --df, whose energies "// &
-                       "are the response of the fitted energy). Refused with triplets, UHF/UKS, "// &
+                       "are the response of the fitted energy). --df and the gradient are for closed shells. Refused with "// &
                        "meta-GGAs, range-separated hybrids, VV10, double hybrids, an f basis, --pcm, --rimp2, "// &
                        "--riccsd, --hessian and more than one rank")
-   call r%cli%add_option("tddft-roots", "number of singlet roots wanted (3)")
+   call r%cli%add_option("tddft-roots", "number of roots wanted (3), of each spin with --tddft-spin both")
    call r%cli%add_option("tddft-root", "the root --grad and --opt differentiate, counted from 1 (1); at most "// &
                          "--tddft-roots (give one more to watch the next root's gap while optimising)")
    call r%cli%add_option("tddft-approx", "tda (Tamm-Dancoff; CIS for Hartree-Fock; the default) or rpa (TDHF / "// &
                          "Casida, which also reports ||Y||^2)")
-   call r%cli%add_option("tddft-spin", "singlet (the only one implemented; triplet is refused)")
+   call r%cli%add_option("tddft-spin", "singlet (the default), triplet, both, or flip (spin-flip TDA from a high-spin "// &
+                         "--uhf reference, best with BHHLYP); an open shell's own roots need no option; --grad and "// &
+                         "--opt take singlet only")
    call r%cli%add_option("tddft-tol", "Davidson residual norm of the excitation energies (1e-8)")
    call r%cli%add_option("tddft-iterations", "most Davidson iterations (50)")
    call r%cli%add_option("tddft-missed-root-iterations", "iterations after the probe in which candidate Ritz pairs "// &
@@ -323,6 +331,12 @@ program trc_main
                        "with more than one rank it is computed on rank 0 alone, with a warning")
    call r%cli%add_flag("polarizability", "static dipole polarizability (CPHF, or CPKS for a restricted --func) at the "// &
                        "converged SCF, written to --json under 'polarizability' (the tensor and its isotropic value, a.u.)")
+   call r%cli%add_flag("spin-spin-coupling", "indirect nuclear spin-spin coupling constants at the converged closed-shell "// &
+                       "SCF, the Fermi-contact term only (HF, LDA, GGA, global hybrids; exact integrals), printed in Hz "// &
+                       "and written to --json under 'spin_spin_coupling'")
+   call r%cli%add_flag("nmr", "nuclear magnetic shielding tensors with gauge-including orbitals at the converged "// &
+                       "closed-shell SCF (Hartree-Fock, LDA, GGA and global hybrids; s, p and d shells), written to "// &
+                       "--json under 'nmr_shielding' (ppm)")
    call r%cli%add_flag("make-efp", "every number of an effective fragment potential (GAMESS MAKEFP) from the converged "// &
                        "closed-shell Hartree-Fock SCF, exact or --df: distributed "// &
                        "multipoles, screening exponents, localised orbitals, static and imaginary-frequency "// &
@@ -362,6 +376,10 @@ program trc_main
                        "displacement, so it is the correlated total's Hessian (refused where --grad "// &
                        "is); refused for --pcm (the PCM gradient is analytic, its Hessian is not "// &
                        "validated), checked before any displacement runs; single rank only for now")
+   call r%cli%add_flag("ir", "infrared intensities (km/mol) of the --hessian normal modes, from analytic dipole "// &
+                       "derivatives: closed-shell HF, LDA, GGA or global hybrid, exact integrals; implies --hessian")
+   call r%cli%add_flag("raman", "static Raman activities (A^4/amu) and depolarisation ratios of the --hessian normal "// &
+                       "modes, from analytic polarizability derivatives, with the --ir intensities; implies --hessian")
    call r%cli%add_option("hessian-method", "--hessian by fd (finite differences of the gradient, the default) or "// &
                          "analytic (the coupled-perturbed equations: Hartree-Fock, Kohn-Sham, and --rimp2 or a "// &
                          "double hybrid over a closed shell without --df; one rank)", default="fd")
@@ -769,11 +787,15 @@ program trc_main
    r%df = r%cli%is_set("df")
    r%grad = r%cli%is_set("grad")
    r%polar = r%cli%is_set("polarizability")
+   r%coupling = r%cli%is_set("spin-spin-coupling")
+   r%nmr = r%cli%is_set("nmr")
    if (r%cli%is_set("grad-grid-response") .and. r%cli%is_set("no-grad-grid-response")) then
       call run_die(r, "--grad-grid-response and --no-grad-grid-response contradict each other")
    end if
    r%grad_grid_response = .not. r%cli%is_set("no-grad-grid-response")
-   r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq")
+   r%raman = r%cli%is_set("raman")
+   r%ir = r%raman .or. r%cli%is_set("ir")
+   r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq") .or. r%ir
    ! A fragment potential is Cartesian by convention, whatever the basis file says.
    cart = r%cli%is_set("cart") .or. r%cli%is_set("make-efp")
    if (r%hessian) then
@@ -906,6 +928,8 @@ program trc_main
       if (len(r%sym_fallback) > 0) r%sym_wanted = .false.
    end if
 
+   call run_coupling_parse(r)
+
    if (r%makefp .and. r%sym_wanted .and. .not. r%sym_lenient) then
       call run_die(r, "--make-efp: symmetry is not supported with a fragment potential; use --symmetry off", RUN_CODE_UNSUPPORTED)
    end if
@@ -931,6 +955,8 @@ program trc_main
       end if
       if (len(sval) > 0) call run_die(r, "--polarizability: "//sval, RUN_CODE_UNSUPPORTED)
    end if
+
+   call run_nmr_parse(r)
 
    if (r%rimp2 .or. r%cc) then
       ! RI-MP2 (restricted or unrestricted, UHF/UKS) now follows the
@@ -1555,8 +1581,29 @@ program trc_main
    end if
    if (r%tddft) then
       call run_tddft_configure(r)
-      ! Before any SCF: an f basis, an unrestricted spin state and the gradient's own limits are known now.
+      ! Before any SCF: an f basis, a spin the reference does not have and the gradient's own limits are known now.
       call run_api(r, trc_check_tddft(r%h, merge(1_c_int, 0_c_int, r%grad .or. r%opt)))
+   end if
+
+   ! As --tddft's check: an unrestricted spin state, --df, a core potential and the functional are known now.
+   call run_coupling_check(r)
+
+   if (r%ir) then
+      ! What the IR and Raman derivatives refuse, before any SCF is paid for.
+      r%stage = "input"
+      if (r%rimp2 .or. r%cc) call run_die(r, "--ir/--raman: RI-MP2, double-hybrid and RI-CCSD derivatives are not "// &
+                                          "implemented (HF, LDA, GGA and global hybrids only)", RUN_CODE_UNSUPPORTED)
+      if (trc_check_field_derivatives(r%h, merge(1_c_int, 0_c_int, r%raman)) /= TRC_OK) then
+         call run_die(r, trim(merge("--raman", "--ir   ", r%raman))//": "//run_library_message(r), RUN_CODE_UNSUPPORTED)
+      end if
+   end if
+
+   if (r%nmr) then
+      ! Before any SCF: the basis, an ECP and the functional's kind are known now.
+      r%stage = "input"
+      st = trc_check_nmr(r%h)
+      if (st /= TRC_OK) call run_api(r, st)
+      r%stage = "setup"
    end if
 
    r%stage = merge("optimization", "scf         ", r%opt)
@@ -1857,6 +1904,11 @@ program trc_main
       r%polar_ran = .true.
       deallocate (alphabuf)
    end if
+   if (r%coupling .and. r%conv /= 0) call run_coupling_execute(r)
+   if (r%nmr .and. r%conv /= 0) then
+      r%stage = "nmr"
+      call run_nmr_execute(r)
+   end if
    r%stage = "hessian"
    if (r%hessian .and. r%conv /= 0) then
       ! trc_run_hessian's own refusals (--pcm, an RI-MP2/double-hybrid
@@ -1892,6 +1944,26 @@ program trc_main
                                temperature_k=r%temperature_k, pressure_pa=r%pressure_atm*ATM_TO_PA)
       if (herr%has_error()) call run_die(r, "--hessian: thermochemistry: "//herr%get_message())
       r%hess_ok = .true.
+   end if
+   if (r%ir .and. r%hess_ok) then
+      ! After the Hessian, which leaves the reference SCF converged tightly (the derivatives are first order in its
+      ! error), and on the same modes.
+      r%stage = "ir-raman"
+      call run_api(r, trc_run_field_derivatives(r%h, merge(1_c_int, 0_c_int, r%raman)))
+      allocate (derivbuf(9*r%natm))
+      call run_api(r, trc_dipole_derivatives(r%h, derivbuf))
+      call trc_vib_ir_intensities(reshape(real(derivbuf, dp), [3, 3*r%natm]), displacement, r%ir_km_mol, herr)
+      deallocate (derivbuf)
+      if (r%raman .and. .not. herr%has_error()) then
+         allocate (derivbuf(18*r%natm), alphabuf(9))
+         call run_api(r, trc_polarizability_derivatives(r%h, derivbuf))
+         call trc_vib_raman_activities(reshape(real(derivbuf, dp), [6, 3*r%natm]), displacement, r%raman_a4_amu, &
+                                       r%raman_depol, herr)
+         call run_api(r, trc_polarizability(r%h, alphabuf))
+         r%alpha = reshape(real(alphabuf, dp), [3, 3])
+         deallocate (derivbuf, alphabuf)
+      end if
+      if (herr%has_error()) call run_die(r, "--ir/--raman: "//herr%get_message())
    end if
 
    r%stage = "analysis"
@@ -1939,6 +2011,7 @@ program trc_main
    if (r%rank0 .and. r%sym_ran) call run_symmetry_summary(r)
    if (r%rank0) call run_summary(r)
    if (r%rank0 .and. r%tddft_ran) call run_tddft_summary(r)
+   if (r%rank0 .and. r%nmr_ran) call run_nmr_summary(r)
    if (r%rank0 .and. r%makefp_ran) call run_makefp_summary(r)
    if (r%rank0 .and. allocated(r%gradient)) then
       if (r%grad .and. r%conv /= 0) call run_gradient_summary(r)
