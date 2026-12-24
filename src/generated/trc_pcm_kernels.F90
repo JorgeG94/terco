@@ -25,7 +25,7 @@ module trc_pcm_kernels
    use trc_boys, only: BOYS_MMAX, boys_table, BOYS_NCHEB, BOYS_NGRID, BOYS_TMAX, BOYS_DT, BOYS_DTINV
    implicit none
    private
-   public :: pcm_dispatch, pcm_potential_driver, pcm_fock_driver, pcm_matrix_driver, PCM_LMAX
+   public :: pcm_dispatch, pcm_potential_driver, pcm_fock_driver, pcm_matrix_driver, PCM_LMAX, PCM_PAIR_CHUNK
 
    integer, parameter :: PCM_LMAX = 2
    integer, parameter :: ONE_E_RADIX = 11

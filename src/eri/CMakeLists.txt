@@ -11,6 +11,7 @@ target_sources(
           trc_binkernel.F90   # the shared quartet kernel and the digestion
           trc_grad.F90        # two-electron gradient launch plan, Rys only
           trc_integrals.F90   # the 1e, multipole, PCM and DF integral drivers
+          trc_moments.F90     # first and second moments through f, one generic item
           trc_ecp_angular.F90  # ECP angular factors (type 1 and type 2)
           trc_ecp_radial.F90   # ECP radial factors (type 1 and type 2)
           trc_ecp_grad_types.F90  # the ECP gradient's data
