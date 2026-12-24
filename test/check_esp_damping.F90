@@ -66,6 +66,7 @@ contains
                   new_unittest("both fits match the numpy ones", test_fit), &
                   new_unittest("known exponents come back out", test_recovers), &
                   new_unittest("every route gives the same exponents", test_routes), &
+                  new_unittest("round-off in the potential moves no exponent", test_round_off), &
                   new_unittest("the driver is its three stages, and adds its times", test_driver), &
                   new_unittest("a sphere inside another leaves no points", test_buried), &
                   new_unittest("impossible input is refused", test_refused) &
@@ -262,7 +263,6 @@ contains
          call fit_sample(ref, opts, damping, err)
          call check(error,.not. err%has_error(), err%get_message())
          if (allocated(error)) return
-         ! Not to every digit: near a minimum the last steps compare misfits that differ by their rounding
          call check(error, max(abs(damping%exponential%rms - host%exponential%rms), &
                                abs(damping%gaussian%rms - host%gaussian%rms)) < RMS_TOL, &
                     "the device route's misfit with "//to_string(levels)//" steps per launch is not the host's")
@@ -275,6 +275,43 @@ contains
       end do
       call show("device route against host route", worst)
    end subroutine test_routes
+
+   subroutine test_round_off(error)
+      !! The last bits of the potential, which differ with the number of threads and from run to run on a device, do not
+      !! choose between two exponents. A small charge whose potential is steeper than 1/r close by wants no damping at all,
+      !! so that both exponents go to the bound of 10. The wave is a part of the potential that no exponent describes: the
+      !! misfit is then nearly flat for the Gaussian, and 1e-15 of noise took it to 9.88 while the search compared whole
+      !! misfits.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: NOISE = 1.0e-15_dp
+      real(dp), parameter :: CHARGE = -0.05_dp, NEAREST = 1.75_dp
+      integer, parameter :: N_POINT = 4000, N_TRY = 12
+      type(trc_damping_centres_t) :: centres
+      type(error_t) :: err
+      type(trc_damping_t) :: damping
+      real(dp) :: grid(3, N_POINT), v(N_POINT), shifted(N_POINT), r, worst
+      integer :: g, k
+      centres%points = reshape([0.0_dp, 0.0_dp, 0.0_dp], [3, 1])
+      centres%atoms = reshape([1, 0], [2, 1])
+      centres%electronic = [CHARGE]
+      allocate (centres%dipole(3, 1), centres%quadrupole(6, 1), source=0.0_dp)
+      do g = 1, N_POINT
+         r = NEAREST + 4.0_dp*real(g - 1, dp)/N_POINT
+         grid(:, g) = r*[sin(1.0_dp*g)*cos(0.7_dp*g), sin(1.0_dp*g)*sin(0.7_dp*g), cos(1.0_dp*g)]
+         v(g) = CHARGE/r*(1.0_dp + 0.05_dp*exp(NEAREST - r)) + 0.3_dp*cos(3.0_dp*g)/r**2
+      end do
+      worst = 0.0_dp
+      do k = 1, N_TRY
+         shifted = [(v(g)*(1.0_dp + NOISE*sin(real(k, dp)*real(g, dp)**2)), g=1, N_POINT)]
+         call trc_damping_exponents(centres, grid, shifted, damping, err)
+         call check(error,.not. err%has_error(), err%get_message())
+         if (allocated(error)) return
+         worst = max(worst, 10.0_dp - damping%exponential%alpha(1), 10.0_dp - damping%gaussian%alpha(1))
+      end do
+      call show("distance from the bound with noise in the potential", worst)
+      ! The search ends on a bracket of 5e-6 and gives its middle.
+      call check(error, worst < 5.0e-6_dp, "round-off keeps an exponent off its bound by "//to_text(worst))
+   end subroutine test_round_off
 
    subroutine fit_sample(ref, opts, damping, err)
       !! The fit on the reference's own few points and potential
