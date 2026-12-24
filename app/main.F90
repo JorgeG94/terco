@@ -31,7 +31,7 @@ program trc_main
                        trc_check_nmr, &
                        trc_set_geometry, trc_set_hessian_step, trc_set_hessian_method, trc_run_hessian, &
                        trc_hessian, trc_hirshfeld_charges, trc_chelpg_charges, trc_fukui_scheme, &
-                       trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, &
+                       trc_set_symmetry, trc_set_irrep_nelec, trc_set_symmetry_skeleton, trc_check_tddft, trc_check_makefp, &
                        trc_check_rccsd_gradient, &
                        TRC_OK, TRC_ERR_NOCONV, TRC_GUESS_CORE, TRC_GUESS_GWH, TRC_GUESS_SAD, &
                        TRC_GUESS_SADQ, TRC_GUESS_SAP, TRC_GUESS_MINAO, TRC_HESSIAN_FD, TRC_HESSIAN_ANALYTIC
@@ -69,6 +69,8 @@ program trc_main
                        run_coupling_parse, run_coupling_check, run_coupling_execute, &
                        run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary, &
                        run_nmr_parse, run_nmr_execute, run_nmr_summary, &
+                       run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, &
+                       run_makefp_write, run_efp, &
                        run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported, run_symmetry_summary
    use trc_dlfind_bridge, only: trc_dlfind_available, trc_opt_options_t, trc_opt_result_t, trc_dlfind_optimize, &
                                 TRC_OPT_COORDS_CARTESIAN, TRC_OPT_COORDS_HDLC, TRC_OPT_COORDS_HDLC_TC, &
@@ -113,6 +115,8 @@ program trc_main
       !! Hessian's displaced points -- see the two trc_set_verbose pairs
       !! below.
    logical :: cart
+   real(dp), parameter :: MAKE_EFP_GCONV = 1.0e-7_dp
+      !! The |FDS - SDF| threshold of a --make-efp run without --gconv
    ! --opt
    character(len=:), allocatable :: opt_base, opt_refusal
    integer :: opt_base_slash
@@ -333,6 +337,35 @@ program trc_main
    call r%cli%add_flag("nmr", "nuclear magnetic shielding tensors with gauge-including orbitals at the converged "// &
                        "closed-shell SCF (Hartree-Fock, LDA, GGA and global hybrids; s, p and d shells), written to "// &
                        "--json under 'nmr_shielding' (ppm)")
+   call r%cli%add_flag("make-efp", "every number of an effective fragment potential (GAMESS MAKEFP) from the converged "// &
+                       "closed-shell Hartree-Fock SCF, exact or --df: distributed "// &
+                       "multipoles, screening exponents, localised orbitals, static and imaginary-frequency "// &
+                       "polarizabilities. Implies --cart, and --gconv defaults to 1e-7. The potential is "// &
+                       "written to <geometry>.efp in the current directory, and to --json under 'makefp'")
+   call r%cli%add_option("make-efp-file", "the potential file of --make-efp (default <geometry>.efp in the current "// &
+                         "directory, which replaces only a file terco wrote)")
+   call r%cli%add_option("make-efp-dispersion", "the dynamic tensors of --make-efp: all (dipole-dipole, dipole-quadrupole "// &
+                         "and quadrupole-quadrupole; the default) or dipole")
+   call r%cli%add_option("make-efp-vdw-scale", "innermost layer of --make-efp's screening grid in van der Waals radii (0.7)")
+   call r%cli%add_option("make-efp-screen-sweeps", "most sweeps of a screening fit of --make-efp (12); more change the "// &
+                         "exponents")
+   call r%cli%add_option("make-efp-memory", "device memory the response of --make-efp may use, GiB (default: what is free)")
+   call r%cli%add_option("make-efp-solver", "how --make-efp solves the response: auto (dense if it fits in memory, else "// &
+                         "iterative; the default), dense or iterative")
+   call r%cli%add_option("make-efp-multipoles", "which expansion point --make-efp gives the density to: nearest (each "// &
+                         "primitive pair to the nearest, as GAMESS; the default) or split (diffuse pairs through a grid; "// &
+                         "use it with diffuse functions)")
+   call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
+   call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
+   call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
+                         "separated by commas. The geometry has the fragments one after another, each with the atoms of "// &
+                         "one potential in its order and its rigid geometry. With --grad, also the gradient of moving "// &
+                         "and turning each fragment")
+   call r%cli%add_flag("efp-fit", "place each potential of --efp where it fits a distorted fragment best, instead of "// &
+                       "refusing a geometry that is not its own (up to 0.5 Bohr rms)")
+   call r%cli%add_option("efp-damping", "damping of --efp's induction field, 1/Bohr^2: the a of "// &
+                         "1 - exp(-a r^2)(1 + a r^2), at most 2 (0, none; GAMESS uses 0.6 in clusters)")
+   call r%cli%add_option("efp-memory", "device memory for one block of --efp's orbital matrices, GiB (default: what is free)")
    call r%cli%add_flag("grad-grid-response", "Kohn-Sham --grad with the grid response (the default): the exact "// &
                        "derivative of terco's own energy, whose grid moves with the nuclei")
    call r%cli%add_flag("no-grad-grid-response", "Kohn-Sham --grad without the grid response (Pulay terms only, as "// &
@@ -568,6 +601,8 @@ program trc_main
    ! ---- inputs ----------------------------------------------------------
    call app_read_xyz(r%geom, r%natm, r%z, xyz, r%title, r%err)
    if (r%err%has_error()) call run_die(r, r%err%get_message())
+   if (r%cli%is_set("efp") .or. r%cli%is_set("efp-fit") .or. r%cli%is_set("efp-damping") .or. &
+       r%cli%is_set("efp-memory")) call run_efp(r, xyz)
 
    call r%cli%get("basis", r%basis_arg, r%err)
    call app_resolve_basis(r%basis_arg, r%basis_path, r%err)
@@ -688,6 +723,8 @@ program trc_main
    call run_check(r, "--econv")
    call r%cli%get("gconv", r%gconv, r%err)
    call run_check(r, "--gconv")
+   ! The default is an energy's; the response and the multipoles are first order in the error it leaves in the orbitals.
+   if (r%cli%is_set("make-efp") .and. .not. r%cli%is_set("gconv")) r%gconv = MAKE_EFP_GCONV
    call r%cli%get("diis", r%ndiis, r%err)
    call run_check(r, "--diis")
    if (r%ndiis < 1) call run_die(r, "--diis must be at least 1")
@@ -759,7 +796,8 @@ program trc_main
    r%raman = r%cli%is_set("raman")
    r%ir = r%raman .or. r%cli%is_set("ir")
    r%hessian = r%cli%is_set("hessian") .or. r%cli%is_set("opt-freq") .or. r%ir
-   cart = r%cli%is_set("cart")
+   ! A fragment potential is Cartesian by convention, whatever the basis file says.
+   cart = r%cli%is_set("cart") .or. r%cli%is_set("make-efp")
    if (r%hessian) then
       call r%cli%get("hessian-method", sval, r%err)
       call run_check(r, "--hessian-method")
@@ -815,6 +853,7 @@ program trc_main
    ! Before the symmetry block: its refusal and its fall-back to C1 have to know that RI-CCSD was asked for.
    call run_cc_parse(r, nfrozen)
    call run_tddft_parse(r)
+   call run_makefp_parse(r)
    ! The switch is the Kohn-Sham ground-state gradient's (trc_run_gradient). Hartree-Fock has no grid, the RI-MP2 and
    ! double-hybrid gradient always differentiates it, and the excited-state gradient has --no-tddft-grid-response.
    if (.not. r%grad_grid_response .and. r%rank0) then
@@ -891,6 +930,9 @@ program trc_main
 
    call run_coupling_parse(r)
 
+   if (r%makefp .and. r%sym_wanted .and. .not. r%sym_lenient) then
+      call run_die(r, "--make-efp: symmetry is not supported with a fragment potential; use --symmetry off", RUN_CODE_UNSUPPORTED)
+   end if
    ! --polarizability: what trc_run_polarizability would refuse, said before the SCF rather than after it. The library's
    ! own refusals stay as the backstop (an aufbau-violating reference, a Cartesian-only basis: checked below, once the
    ! basis is loaded).
@@ -1467,6 +1509,9 @@ program trc_main
    ! Before --basis: trc_set_ecp_json refuses once the orbital basis has
    ! loaded, the same ordering trc_set_elements already requires.
    if (len_trim(r%ecp_path) > 0) call run_api(r, trc_set_ecp_json(r%h, app_c_string(r%ecp_path)))
+   ! A potential's orbitals are coefficients of the file's own contractions. The reader drops from a contraction what
+   ! another shell spans, which changes no energy but does change those coefficients (trc_basis_json, `prune_block`).
+   if (r%makefp) call app_set_env("TRC_PRUNE_PRIMITIVES", "0")
    call run_api(r, trc_set_basis_json(r%h, app_c_string(r%basis_path)))
    if (r%polar) then
       ! The response is Cartesian-only (trc_cphf/trc_cpks know nothing of the spherical AO count). Known once the basis
@@ -1526,6 +1571,13 @@ program trc_main
       if (r%cc) call run_cc_configure(r, nfrozen, aux_block)
       ! Before any SCF: the references and basis ceilings the RI-CCSD gradient does not take are known now.
       if (r%cc .and. (r%grad .or. r%opt)) call run_api(r, trc_check_rccsd_gradient(r%h))
+   end if
+   if (r%makefp) then
+      call run_makefp_configure(r)
+      ! What the basis and the electron count refuse (l above f, an ECP, the memory), before the SCF
+      r%stage = "input"
+      call run_api(r, trc_check_makefp(r%h))
+      r%stage = "setup"
    end if
    if (r%tddft) then
       call run_tddft_configure(r)
@@ -1835,6 +1887,12 @@ program trc_main
       if (r%dh) call run_api(r, trc_energy(r%h, r%etot_dh))
       call run_api(r, trc_energy(r%h, r%etot_total))
    end if
+   if (r%makefp .and. r%conv /= 0) then
+      ! Before --polarizability, which releases the SCF's integral engine this one reuses.
+      r%stage = "makefp"
+      call run_makefp_execute(r)
+      if (r%rank0) call run_makefp_write(r)
+   end if
    if (r%polar .and. r%conv /= 0) then
       ! The setups it refuses are refused at input (above); what is left comes back through `api`, like --grad's (a
       ! reference that is not aufbau). After the gradient and RI-MP2: it only reads the SCF.
@@ -1954,6 +2012,7 @@ program trc_main
    if (r%rank0) call run_summary(r)
    if (r%rank0 .and. r%tddft_ran) call run_tddft_summary(r)
    if (r%rank0 .and. r%nmr_ran) call run_nmr_summary(r)
+   if (r%rank0 .and. r%makefp_ran) call run_makefp_summary(r)
    if (r%rank0 .and. allocated(r%gradient)) then
       if (r%grad .and. r%conv /= 0) call run_gradient_summary(r)
    end if

@@ -555,24 +555,33 @@ contains
 #endif
    end subroutine linalg_gemm_batched
 
-   subroutine linalg_potrf(this, n, a, lda)
+   subroutine linalg_potrf(this, n, a, lda, info)
       !! Cholesky factor of a symmetric positive definite A: the lower triangle
       !! is overwritten with L, A = L L^T. The upper triangle is left as it was.
+      !!
+      !! `info` as in `syev`: absent, a matrix that is not positive definite is an
+      !! `error stop`; present, the caller gets the order of the first leading minor
+      !! that is not (0 on success), to report it as its own error.
       class(trc_linalg_t), intent(inout) :: this
       integer, intent(in) :: n, lda
       real(dp), intent(inout) :: a(lda, *)
+      integer, intent(out), optional :: info
 #if defined(TERCO_HIP)
-      integer :: st, lw, info
+      integer :: st, lw, minor
       !$omp target data use_device_addr(a)
       st = hipsolverDpotrf_bufferSize(this%hs, HIP_FILL_LOWER, n, a, lda, lw)
       st = hipsolverDpotrf(this%hs, HIP_FILL_LOWER, n, a, lda, hip_workspace(lw), lw, hip_info_ptr())
       !$omp end target data
       call hip_sync()
       if (st /= 0) error stop "trc_linalg: hipsolverDpotrf failed"
-      info = hip_info_value()
-      if (info /= 0) error stop "trc_linalg: hipsolverDpotrf: matrix not positive definite"
+      minor = hip_info_value()
+      if (present(info)) then
+         info = minor
+      else if (minor /= 0) then
+         error stop "trc_linalg: hipsolverDpotrf: matrix not positive definite"
+      end if
 #elif defined(TRC_DEVICE)
-      integer :: st, lw, info
+      integer :: st, lw, minor
       real(dp), allocatable :: work(:)
       !$acc host_data use_device(a)
       st = cusolverDnDpotrf_bufferSize(this%hs, CUBLAS_FILL_MODE_LOWER, n, a, lda, lw)
@@ -586,10 +595,14 @@ contains
       !$acc end data
       if (st /= 0) error stop "trc_linalg: cusolverDnDpotrf failed"
       !$acc update self(this%devinfo)
-      info = this%devinfo
-      if (info /= 0) error stop "trc_linalg: cusolverDnDpotrf: matrix not positive definite"
+      minor = this%devinfo
+      if (present(info)) then
+         info = minor
+      else if (minor /= 0) then
+         error stop "trc_linalg: cusolverDnDpotrf: matrix not positive definite"
+      end if
 #else
-      integer :: info
+      integer :: minor
       interface
          subroutine dpotrf(uplo, n, a, lda, info)
             import :: dp
@@ -600,8 +613,12 @@ contains
             integer, intent(out) :: info
          end subroutine dpotrf
       end interface
-      call dpotrf("L", n, a, lda, info)
-      if (info /= 0) error stop "trc_linalg: dpotrf: matrix not positive definite"
+      call dpotrf("L", n, a, lda, minor)
+      if (present(info)) then
+         info = minor
+      else if (minor /= 0) then
+         error stop "trc_linalg: dpotrf: matrix not positive definite"
+      end if
 #endif
    end subroutine linalg_potrf
 

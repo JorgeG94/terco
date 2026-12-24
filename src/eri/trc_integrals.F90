@@ -27,12 +27,12 @@ module trc_integrals
    use trc_1e_grad_kernels, only: one_e_grad_driver, ONE_E_GRAD_LMAX
    use trc_mult_kernels, only: mult_driver, mult_dipole_driver, TRC_NMULT, MULT_LMAX
    use trc_df_kernels, only: df_2c_driver, df_3c_driver, DF_LMAX, DF_LMAX_AUX
-   use trc_pcm_kernels, only: pcm_potential_driver, pcm_fock_driver, PCM_LMAX
+   use trc_pcm_kernels, only: pcm_potential_driver, pcm_fock_driver, PCM_LMAX, PCM_PAIR_CHUNK
    use trc_pcm_grad_kernels, only: pcm_grad_driver, PCM_GRAD_LMAX
    implicit none
    private
    public :: trc_1e, trc_1e_gradient, trc_multipoles, trc_dipole_trace, trc_df_2c, trc_df_3c
-   public :: trc_pcm_potential, trc_pcm_fock, PCM_LMAX
+   public :: trc_pcm_potential, trc_pcm_fock, PCM_LMAX, PCM_PAIR_CHUNK
    public :: trc_pcm_gradient, PCM_GRAD_LMAX
    public :: TRC_NMULT, MULT_LMAX, integrals_multipole_lmax_refusal
 
@@ -222,6 +222,9 @@ contains
       !! must have been built from `b`.
       !!
       !! `v(k) = sum_{mu nu} D_mu,nu <mu| erf(zeta_k|r - pts_k|)/|r - pts_k| |nu>`
+      !!
+      !! It allocates 8 npts ceil(npair/PCM_PAIR_CHUNK) bytes on the device for partial sums, 16 GB for a million
+      !! points and half a million pairs: a caller with many points passes them in blocks sized from that.
       type(trc_basis_t), intent(in) :: b
       type(trc_pairlist_t), intent(in) :: p
       integer, intent(in) :: npts

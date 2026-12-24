@@ -150,6 +150,7 @@ module trc_tddft_df
    contains
       procedure :: setup => df_excitation_setup
       procedure :: apply => df_excitation_apply
+      procedure :: mo_integrals => df_excitation_mo_integrals
       procedure :: release => df_excitation_release
       procedure :: restore => df_excitation_restore
       procedure :: report => df_excitation_report
@@ -462,6 +463,58 @@ contains
       end if
       call this%tbl%step_off(lp, ST_DF_REST, tc)
    end subroutine df_excitation_apply
+
+   subroutine df_excitation_mo_integrals(this, lp, coul, exch)
+      !! The two fitted MO integral blocks the orbital Hessian is made of, whole: coul((i, a), (j, b)) = (ia|jb)
+      !! and exch(b, (i, j), a) = (ij|ab), each compound index running its first member fastest. They are what
+      !! `apply` contracts with trial vectors; for a problem small enough to hold nov^2 doubles twice, one GEMM
+      !! and one batched GEMM per chunk replace nov vectors through `apply`, with (nvir + 3 nocc)/2 times fewer
+      !! operations. Both arrays are device-resident; the object must have been set up with exchange.
+      class(df_excitation_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: lp
+      real(dp), intent(inout) :: coul(this%nocc*this%nvir, this%nocc*this%nvir)
+      real(dp), intent(inout) :: exch(this%nvir, this%nocc*this%nocc, this%nvir)
+      integer :: c, p0, np
+
+      if (.not. this%ready) error stop "trc_tddft_df: mo_integrals before setup"
+      if (.not. this%exchange) error stop "trc_tddft_df: mo_integrals needs the exchange blocks"
+      do c = 1, (this%naux + this%qblk - 1)/this%qblk
+         p0 = (c - 1)*this%qblk + 1
+         np = min(this%qblk, this%naux - p0 + 1)
+         if (p0 + np - 1 <= this%nres) then
+            call chunk_integrals(this, lp, this%res, p0, np, coul, exch)
+         else
+            call build_chunk(this, lp, this%slot, p0, np)
+            call chunk_integrals(this, lp, this%slot, p0, np, coul, exch)
+         end if
+      end do
+   end subroutine df_excitation_mo_integrals
+
+   subroutine chunk_integrals(this, lp, blocks, p0, np, coul, exch)
+      !! One chunk's part of `mo_integrals`. The first chunk starts the accumulations (beta = 0), the others add.
+      type(df_excitation_t), intent(in) :: this
+      type(trc_linalg_t), intent(inout) :: lp
+      type(df_blocks_t), intent(in) :: blocks
+      integer, intent(in) :: p0, np
+      real(dp), intent(inout) :: coul(this%nocc*this%nvir, this%nocc*this%nvir)
+      real(dp), intent(inout) :: exch(this%nvir, this%nocc*this%nocc, this%nvir)
+      type(trc_gemm_batch_t) :: gb
+      integer :: no, nv, nov
+      integer(int64) :: first
+      real(dp) :: beta
+
+      no = this%nocc
+      nv = this%nvir
+      nov = no*nv
+      first = merge(0, p0 - 1, blocks%slot)
+      beta = merge(0.0_dp, 1.0_dp, p0 == 1)
+      call lp%gemm("T", "N", nov, nov, np, 1.0_dp, blocks%bov(first*no*nv + 1), np, blocks%bov(first*no*nv + 1), np, &
+                   beta, coul, nov)
+      ! exch(b, ij, a) += sum_Q B_vv(b, Q, a) B_oo(ij, Q), batched over a: B_vv keeps Q between its orbitals.
+      gb = trc_gemm_batch(nv, no*no, np, nv, lda=nv, ldb=no*no, ldc=nv, sa=int(nv, int64)*np, sb=0_int64, &
+                          sc=int(nv, int64)*no*no, transb="T")
+      call lp%gemm_batched(gb, blocks%bvv(first*nv*nv + 1), blocks%boo(first*no*no + 1), exch, beta=beta)
+   end subroutine chunk_integrals
 
    function df_excitation_scratch_bytes(this) result(bytes)
       !! Bytes of the device storage `choose_blocks` budgets, as now allocated: the resident blocks (counted only

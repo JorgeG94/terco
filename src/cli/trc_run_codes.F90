@@ -57,6 +57,8 @@ module trc_run_codes
       run_label_t("polarizability", "the static polarizability (CPHF/CPKS)"), &
       run_label_t("spin_spin_coupling", "the Fermi-contact spin-spin couplings"), &
       run_label_t("nmr", "the nuclear magnetic shieldings"), &
+      run_label_t("makefp", "the effective fragment potential"), &
+      run_label_t("efp", "the interaction energy of effective fragments"), &
       run_label_t("hessian", "the Hessian and the vibrational analysis"), &
       run_label_t("ir-raman", "the IR intensities and Raman activities"), &
       run_label_t("optimization", "the geometry optimiser, with the SCFs it runs"), &

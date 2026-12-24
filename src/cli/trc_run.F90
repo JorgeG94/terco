@@ -23,6 +23,8 @@ module trc_run
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
    use pic_strings, only: to_string
    use trc_app, only: app_f_string, app_element_symbol
+   use trc_efp_energy, only: trc_efp_energy_t
+   use trc_efp_gradient, only: trc_efp_gradient_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
                             RUN_CODE_INVALID_STATE, RUN_CODE_SCF_NOT_CONVERGED, RUN_CODE_LIBRARY_ERROR
    use trc_thermo, only: trc_thermo_result_t
@@ -43,6 +45,8 @@ module trc_run
    public :: run_coupling_parse, run_coupling_check, run_coupling_execute, run_isotope_label
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
    public :: run_nmr_parse, run_nmr_execute, run_nmr_summary
+   public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, run_makefp_write
+   public :: run_efp
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
    public :: run_frontier, run_symmetry_collect, run_symmetry_refusal, run_symmetry_unsupported
    public :: run_symmetry_summary
@@ -79,6 +83,19 @@ module trc_run
    character(len=*), parameter, public :: BUILD_COMPILER = TERCO_BUILD_COMPILER
    character(len=*), parameter, public :: BUILD_COMPILER_VERSION = TERCO_BUILD_COMPILER_VERSION
    character(len=*), parameter, public :: BUILD_TYPE = TERCO_BUILD_TYPE
+
+   type :: run_makefp_t
+      !! The potential `--make-efp` read back from the library: the arrays of the trc_makefp_* getters, flat, in their order
+      integer :: npoint = 0, nlmo = 0, ncore = 0, nocc = 0, nao = 0, nfreq = 0
+      real(c_double), allocatable :: points(:), mass(:), nuclear(:)
+      integer(c_int), allocatable :: atoms(:)
+      real(c_double), allocatable :: electronic(:), dipole(:), quadrupole(:), octupole(:)
+      real(c_double), allocatable :: screen2(:), screen(:)
+      real(c_double) :: rms(2) = 0.0_c_double
+      logical :: fit_converged(2) = .false.
+      real(c_double), allocatable :: centroid(:), orbitals(:), fock(:), canonical(:), canonical_energy(:)
+      real(c_double), allocatable :: frequency(:), weight(:), static_pol(:), dynamic_pol(:), dipquad(:), quadquad(:)
+   end type run_makefp_t
 
    type :: run_t
       !! Every setting and result `trc_main`'s procedures need, passed
@@ -198,10 +215,23 @@ module trc_run
       logical :: nmr_ran = .false.
       real(dp), allocatable :: nmr_sigma(:, :, :), nmr_dia(:, :, :), nmr_para(:, :, :)
       real(dp), allocatable :: nmr_isotropic(:), nmr_anisotropy(:)
+      ! --make-efp (trc_run_fragment.F90): a zero setting is the library's default
+      logical :: makefp = .false.
+      logical :: makefp_quadrupole = .true.    !! --make-efp-dispersion all; false for dipole
+      real(dp) :: makefp_vdw = 0.0_dp          !! --make-efp-vdw-scale
+      integer :: makefp_sweeps = 0             !! --make-efp-screen-sweeps
+      real(dp) :: makefp_memory = 0.0_dp       !! --make-efp-memory, GiB
+      integer :: makefp_solver = 0             !! --make-efp-solver, trc_set_makefp_response's numbers
+      real(dp) :: makefp_tolerance = 0.0_dp    !! --make-efp-tolerance
+      integer :: makefp_iterations = 0         !! --make-efp-iterations
+      real(dp) :: makefp_diffuse_switch = 0.0_dp  !! --make-efp-multipoles: 0 for nearest
+      character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
+      logical :: makefp_ran = .false.
+      type(run_makefp_t) :: fp
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
          !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
-         !! polarizability, nmr, hessian, ir-raman, optimization, analysis or output.
+         !! polarizability, nmr, makefp, hessian, ir-raman, optimization, analysis or output.
       logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
@@ -632,6 +662,74 @@ module trc_run
          type(run_t), intent(in) :: r
       end subroutine run_nmr_summary
 
+      module subroutine run_makefp_parse(r)
+         !! --make-efp and the --make-efp-* options into r%makefp*, refusing what the method does not cover
+         !! (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_parse
+
+      module subroutine run_makefp_configure(r)
+         !! trc_set_makefp (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_configure
+
+      module subroutine run_makefp_execute(r)
+         !! trc_run_makefp and every array it leaves, into r%fp (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_execute
+
+      module subroutine run_makefp_file(r)
+         !! The name of the potential file into r%makefp_file, refusing before any work to replace another program's
+         !! (trc_run_efp_file.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_makefp_file
+
+      module subroutine run_makefp_write(r)
+         !! The potential as a GAMESS MAKEFP file, r%makefp_file (trc_run_efp_file.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_write
+
+      module subroutine run_makefp_summary(r)
+         !! The potential's expansion points and localised orbitals as two tables (trc_run_fragment.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_summary
+
+      module subroutine run_makefp_json(json, root, r)
+         !! Every number of the potential into the "makefp" object of --json (trc_run_fragment.F90): flat arrays, first
+         !! index fastest, as the C interface returns them
+         use json_module, only: json_core, json_value
+         implicit none
+         type(json_core), intent(inout) :: json
+         type(json_value), pointer, intent(in) :: root
+         type(run_t), intent(in) :: r
+      end subroutine run_makefp_json
+
+      module subroutine run_efp(r, xyz)
+         !! --efp: the interaction energy of the geometry's fragments, with --grad its gradient, the report and the
+         !! --json file, without an SCF (trc_run_efp_energy.F90). The process ends there.
+         implicit none
+         type(run_t), intent(inout) :: r
+         real(dp), intent(in) :: xyz(:, :)
+            !! (3, atoms), Bohr
+      end subroutine run_efp
+
+      module subroutine run_write_efp_json(r, energy, gradient, potentials, type_of)
+         !! The whole --json file of an --efp run (trc_run_json.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+         type(trc_efp_energy_t), intent(in) :: energy
+         type(trc_efp_gradient_t), intent(in) :: gradient
+            !! Empty without --grad
+         character(len=*), intent(in) :: potentials(:)
+         integer, intent(in) :: type_of(:)
+      end subroutine run_write_efp_json
+
       module function method(r) result(m)
          implicit none
          type(run_t), intent(in) :: r
@@ -896,6 +994,8 @@ contains
          why = "--spin-spin-coupling"
       else if (r%nmr) then
          why = "--nmr"
+      else if (r%makefp) then
+         why = "--make-efp"
       else if (r%df) then
          why = "--df"
       else if (len(r%pcm) > 0) then

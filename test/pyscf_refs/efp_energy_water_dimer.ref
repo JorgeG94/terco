@@ -1,0 +1,17 @@
+# terco pyscf reference v1
+# case: efp_energy water_dimer
+# generator: test/pyscf_refs/generate.py CASES["efp_energy_dimer"] -> gen_efp_energy
+# pyscf: 2.15.1
+# hash-scheme: case-ast-v1
+# hash: 8a4220de60a31821ec386ed13cb173bab8fdc971a4c96a6f49143ed38042561d
+# files: test/efp/water_dimer.xyz test/efp/water.efp
+# numbers: metalquicha's EFP2 terms, not pyscf's; the damped polarization is gen_efp_energy's own
+ELECTROSTATICS 4.95963877400000010e-03
+POLARIZATION -2.18123536999999994e-04
+REPULSION -1.17285094399999994e-03
+DISPERSION -5.70869872999999980e-04
+TRANSFER 8.17832570000000025e-05
+TOTAL 3.07957767799999990e-03
+DAMPING 1.00000000000000006e-01
+POLARIZATION_DAMPED -1.12344637013732935e-04
+END
