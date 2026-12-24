@@ -42,6 +42,8 @@ add_executable(
   trc_run_json.F90
   trc_run_cc.F90
   trc_run_excited.F90
+  trc_run_coupling.F90
+  trc_run_shielding.F90
   trc_run_fragment.F90
   trc_run_efp_file.F90
   trc_run_efp_energy.F90

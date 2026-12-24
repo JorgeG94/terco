@@ -273,9 +273,12 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
+| `spin_spin_coupling` | the Fermi-contact spin-spin couplings |
+| `nmr` | the nuclear magnetic shieldings |
 | `makefp` | the effective fragment potential |
 | `efp` | the interaction energy of effective fragments |
 | `hessian` | the Hessian and the vibrational analysis |
+| `ir-raman` | the IR intensities and Raman activities |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
 | `output` | writing the summary and the other output files |
@@ -302,6 +305,22 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+`--spin-spin-coupling` adds `"spin_spin_coupling"`: `"terms"` (`["fermi_contact"]`, the only
+one computed), `"atoms"` (each with its `"atom"` index, `"element"`, `"isotope"` and
+`"g_factor"`; an empty isotope beyond Cl), and the symmetric matrices `"j_hz"` (Hz, for
+those isotopes) and `"reduced_1e19_T2_per_J"`, a row per atom.
+
+`--ir` and `--raman` add `"vibrational_analysis"`, with the key names and units metalquicha writes, so its spectrum
+scripts read either program's file: `"n_modes"`, `"frequencies_cm1"` (negative for an imaginary mode) and
+`"ir_intensities_km_mol"`, and with `--raman` also `"raman_activities_A4_amu"`, `"raman_depolarization_ratios"` (0 for
+a mode with no activity) and the `"polarizability_bohr3"` tensor. Every array has one entry per mode, in the order of
+`"frequencies"`.
+
+`--nmr` adds `"nmr_shielding"`: `"units"` (`"ppm"`), `"gauge"` (`"giao"`) and `"atoms"`, one object per atom with
+`"atom"` (from 1), `"element"`, `"isotropic"`, `"anisotropy"` (s3 - (s1 + s2)/2 of the symmetrized tensor, s3 the
+principal value furthest from the isotropic one) and the 3x3 `"tensor"`, `"diamagnetic"` and `"paramagnetic"`, whose rows
+are the direction of the field and columns that of the nuclear moment. The tensor is not symmetric. Only the total is
+independent of the origin (0, 0, 0) its two parts are split at.
 `--make-efp` adds `"makefp"`, every number of the fragment potential in atomic units: the sizes, `"multipoles"` (`"labels"`,
 `"atoms"`, `"points"`, `"masses"`, `"nuclear charges"`, `"electronic charges"`, `"dipoles"`, `"quadrupoles"`,
 `"octupoles"`), `"screening"` (`"screen2"`, `"screen"`, `"rms"`, `"converged"`), `"orbitals"` (`"centroids"`,
@@ -346,7 +365,7 @@ the SUMMARY rows show the same quantities under shorter labels that fit the
 block (`ri-ccsd (t) correction`, `ri-ccsd(t) total`, `ri-ccsd frozen core`, ...; for an open shell
 `ri-ccsd active occ. a`/`b`, `ri-ccsd virtuals a`/`b`, `ri-mp2 opposite spin`, `ri-mp2 same spin` and
 `ri-ccsd (t) aaa` ... `abb`);
-`--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none), and with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
+`--tddft` adds a `"tddft"` object (`"excitation energies"` in Eh and `"excitation energies ev"`, `"oscillator strengths"`, `"y norms"`, `"transition dipoles"`, `"dominant hole"`/`"dominant particle"`/`"dominant weight"` per root, `"target root total energy"`, `"multiplicities"` (1 or 3 per root, closed shells only), `"dominant hole spin"`/`"dominant particle spin"` (1 alpha, 2 beta; open shells only), `"spin squares"` (spin flip only), `"candidates open"`: the Ritz pairs the missed-root check left open, 0 when none) and an `"excited_states"` object, the same roots one object per state under metalquicha's keys; with `--grad` the gradient is of that state (`"gradient of"`); `--opt`/`--hessian` add `"optimization"`/`"vibrational"` blocks. Keys
 whose default is decided from the system (the charge, the guess, ...)
 appear in `"input"` only when the run was given one explicitly.
 `--riccsd --grad` adds the gradient keys, with `"gradient of": "scf energy +

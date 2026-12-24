@@ -1,0 +1,10 @@
+# The Fermi-contact spin-spin couplings of water: check_cli_spin_coupling's TOML input.
+[molecule]
+geometry = "water.xyz"
+
+[basis]
+main = "basis_sets/6-31gs.json"
+cartesian = true
+
+[driver]
+spin_spin_coupling = true

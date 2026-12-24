@@ -21,7 +21,8 @@ module trc_run
                        trc_geometry, trc_symmetry_report_frame, trc_nelec_grid, trc_scf_history_size, trc_scf_history, &
                        trc_scf_events, TRC_SCF_NEVENTS, trc_diagnostics, TRC_NDIAGNOSTICS, TRC_ERR_BADARG, &
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
-   use trc_app, only: app_f_string
+   use pic_strings, only: to_string
+   use trc_app, only: app_f_string, app_element_symbol
    use trc_efp_energy, only: trc_efp_energy_t
    use trc_efp_gradient, only: trc_efp_gradient_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
@@ -32,7 +33,7 @@ module trc_run
    private
    public :: run_t, VERSION, run_die, run_quit, run_check, run_api, run_int_option, run_banner, run_summary, run_write_json, &
              run_note_noconv, run_gradient_summary, run_hessian_summary, run_build_masses, run_charges_summary, &
-             run_fukui_summary
+             run_fukui_summary, run_library_message
    public :: run_opt_capability_check, run_build_opt_residues, run_opt_summary, run_write_opt_xyz, run_write_traj_xyz
    public :: run_parse_opt_global_options
    public :: run_opt_geometry_is_linear, run_write_labelled_xyz, run_to_lower_alloc
@@ -41,7 +42,9 @@ module trc_run
              run_check_neb_endpoint, run_write_neb_path_xyz
    public :: run_read_xyz_frames
    public :: run_cc_parse, run_cc_configure, run_cc_execute
+   public :: run_coupling_parse, run_coupling_check, run_coupling_execute, run_isotope_label
    public :: run_tddft_parse, run_tddft_configure, run_tddft_execute, run_tddft_summary
+   public :: run_nmr_parse, run_nmr_execute, run_nmr_summary
    public :: run_makefp_parse, run_makefp_configure, run_makefp_execute, run_makefp_summary, run_makefp_write
    public :: run_efp
    public :: run_scf_record, run_properties, run_write_error_json, run_scan_json_arg
@@ -157,11 +160,16 @@ module trc_run
       real(dp) :: tddft_gap_warn = 0.005_dp   !! --opt warns when the followed root is this close (Eh) to another; 0 never
       logical :: tddft_strict = .false.        !! --tddft-strict-root: --opt fails when the followed root's dominant pair changes
       logical :: tddft_ran = .false.
-      integer :: tddft_n = 0                    !! roots solved
+      character(len=:), allocatable :: tddft_spin
+      !! --tddft-spin: "singlet" (the default), "triplet", "both" or "flip"; "unrestricted" for an open shell's default
+      integer, allocatable :: tddft_spins(:)    !! (tddft_n) each root's multiplicity, 1 or 3; -1 unrestricted, -2 spin flip
+      integer :: tddft_n = 0                    !! roots solved (twice --tddft-roots with --tddft-spin both)
       integer :: tddft_open = 0                 !! candidate Ritz pairs the missed-root check left open (0: window closed)
       real(dp), allocatable :: tddft_omega(:), tddft_osc(:), tddft_ynorm(:), tddft_weight(:)   !! (tddft_n)
       real(dp), allocatable :: tddft_dipole(:, :)   !! (3, tddft_n)
       integer, allocatable :: tddft_hole(:), tddft_particle(:)   !! dominant orbital pair, from the HOMO / the LUMO
+      integer, allocatable :: tddft_hole_spin(:), tddft_particle_spin(:)   !! its spins: 1 alpha, 2 beta, 0 closed shell
+      real(dp), allocatable :: tddft_spin_square(:)   !! (tddft_n) <S^2>, spin flip only
       real(c_double) :: tddft_etot = 0.0_c_double   !! E_SCF + omega of the target root
       logical :: dh = .false.   !! --func names a double hybrid: rimp2 runs even without --rimp2
       logical :: vv10 = .false.  !! --func has VV10 nonlocal correlation, on its own --nlc-grid
@@ -194,7 +202,19 @@ module trc_run
       ! --polarizability: the static dipole polarizability tensor, a.u. (CPHF, or CPKS with a functional)
       logical :: polar = .false.
       logical :: polar_ran = .false.
+      ! --spin-spin-coupling: the Fermi-contact couplings (trc_run_coupling.F90), in the input's atom order.
+      logical :: coupling = .false.
+      logical :: coupling_ran = .false.
+      real(dp), allocatable :: j_hz(:, :), k_reduced(:, :)
+      integer, allocatable :: isotope(:)
+      !! mass numbers, 0 for an element without one in the table
+      real(dp), allocatable :: g_factor(:)
       real(dp) :: alpha(3, 3) = 0.0_dp
+      ! --nmr (trc_run_shielding.F90): the GIAO shielding tensors, ppm, (field, moment, atom), and their invariants.
+      logical :: nmr = .false.
+      logical :: nmr_ran = .false.
+      real(dp), allocatable :: nmr_sigma(:, :, :), nmr_dia(:, :, :), nmr_para(:, :, :)
+      real(dp), allocatable :: nmr_isotropic(:), nmr_anisotropy(:)
       ! --make-efp (trc_run_fragment.F90): a zero setting is the library's default
       logical :: makefp = .false.
       logical :: makefp_quadrupole = .true.    !! --make-efp-dispersion all; false for dipole
@@ -211,7 +231,7 @@ module trc_run
       logical :: grad_grid_response = .true.   !! Kohn-Sham --grad differentiates the grid too (off with --no-grad-grid-response)
       character(len=24) :: stage = "input"
          !! What the run is doing, for the "stage" of a failure's JSON: input, setup, scf, rimp2, ccsd, tddft, gradient,
-         !! polarizability, makefp, hessian, optimization, analysis or output.
+         !! polarizability, nmr, makefp, hessian, ir-raman, optimization, analysis or output.
       logical :: json_prewritten = .false.   !! the optimiser already wrote a failure block into --json: keep it, add the error
       ! --symmetry: the request (`symmetry` is "off" unless asked; on/auto is
       ! reported in the input frame, C1 where unsupported), and what the SCF reported back
@@ -264,6 +284,10 @@ module trc_run
       real(dp), allocatable :: hess(:, :)            !! (3*natm, 3*natm), Eh/Bohr^2
       real(dp), allocatable :: freq_cm1(:), redmass_amu(:), force_const(:)
       logical :: hess_ok = .false.
+      ! --ir, --raman: the normal modes' infrared intensities and, with --raman, their Raman activities and
+      ! depolarisation ratios (`alpha` is then set too)
+      logical :: ir = .false., raman = .false.
+      real(dp), allocatable :: ir_km_mol(:), raman_a4_amu(:), raman_depol(:)
       logical :: is_linear = .false.
       integer :: n_tr = 0
       type(trc_thermo_result_t) :: thermo
@@ -578,6 +602,24 @@ module trc_run
          type(run_t), intent(inout) :: r
       end subroutine run_cc_execute
 
+      module subroutine run_coupling_parse(r)
+         !! --spin-spin-coupling, refusing before the SCF what the options alone rule out (trc_run_coupling.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_parse
+
+      module subroutine run_coupling_check(r)
+         !! what the library refuses once the basis is loaded, still before the SCF
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_check
+
+      module subroutine run_coupling_execute(r)
+         !! trc_run_spin_coupling and its matrices, into r%j_hz and r%k_reduced, and their report
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_coupling_execute
+
       module subroutine run_tddft_parse(r)
          !! --tddft and the --tddft-* options into r%tddft*, refusing what the method does not cover (trc_run_excited.F90)
          implicit none
@@ -601,6 +643,24 @@ module trc_run
          implicit none
          type(run_t), intent(in) :: r
       end subroutine run_tddft_summary
+
+      module subroutine run_nmr_parse(r)
+         !! --nmr, refused at input for what the options alone already rule out (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_nmr_parse
+
+      module subroutine run_nmr_execute(r)
+         !! trc_run_nmr and the tensors it leaves, into r%nmr_* (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(inout) :: r
+      end subroutine run_nmr_execute
+
+      module subroutine run_nmr_summary(r)
+         !! The table of isotropic shieldings and anisotropies (trc_run_shielding.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+      end subroutine run_nmr_summary
 
       module subroutine run_makefp_parse(r)
          !! --make-efp and the --make-efp-* options into r%makefp*, refusing what the method does not cover
@@ -903,6 +963,15 @@ contains
       end do
    end subroutine run_frontier
 
+   function run_isotope_label(r, ia) result(label)
+      !! The isotope --spin-spin-coupling assumed for an atom, as "13C"; empty for an element without one.
+      type(run_t), intent(in) :: r
+      integer, intent(in) :: ia
+      character(len=:), allocatable :: label
+      label = ""
+      if (r%isotope(ia) > 0) label = to_string(r%isotope(ia))//trim(app_element_symbol(r%z(ia)))
+   end function run_isotope_label
+
    function run_symmetry_unsupported(r) result(why)
       !! What this run asks for that a symmetric SCF does not support yet (the
       !! option's name), or an empty string. An explicit --symmetry refuses it
@@ -921,6 +990,10 @@ contains
          why = "--riccsd / --riccsd-t"
       else if (r%tddft) then
          why = "--tddft"
+      else if (r%coupling) then
+         why = "--spin-spin-coupling"
+      else if (r%nmr) then
+         why = "--nmr"
       else if (r%makefp) then
          why = "--make-efp"
       else if (r%df) then

@@ -1,0 +1,13 @@
+# terco pyscf reference v1
+# case: spin_coupling water/6-31gs/cart/pbe (Fermi contact, reduced, a.u.)
+# generator: test/pyscf_refs/generate.py CASES["spin_coupling_water_cart_pbe"] -> gen_spin_coupling
+# pyscf: 2.14.0
+# hash-scheme: case-ast-v1
+# hash: 0973de819af36576686526f23d020a955827f2cb92fc9f458b61721a048848ff
+# files: test/check_spin_coupling.F90 test/basis_sets/6-31gs.json test/water.xyz
+E_SCF -7.63218452480227683e+01
+K_AU 3 3
+0.00000000000000000e+00 1.76459288579715885e-08 1.76459288579712146e-08 1.76459288579715885e-08 0.00000000000000000e+00 -4.64141329040778141e-10
+1.76459288579712146e-08 -4.64141329040778141e-10 0.00000000000000000e+00
+GRAD_NORM 5.82909987203260874e-11
+END

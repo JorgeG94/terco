@@ -32,7 +32,9 @@ module trc_xc
    use trc_basis_types, only: trc_basis_t
    use trc_xc_batch, only: trc_xc_grid_t
    use trc_xc_functional, only: trc_xc_functional_t, xc_eval_point, xc_eval_point_polar, &
-      xc_eval_point_fxc, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, XC_FAMILY_MGGA
+      xc_eval_point_fxc, xc_eval_point_mgga, xc_eval_point_mgga_polar, XC_MAX_KERNELS, &
+      XC_FAMILY_MGGA
+   use trc_xc_functional_fxc, only: xc_eval_point_fxc_polar, XC_NX, XC_NF
    use trc_collocation, only: collocation_shell, NCART_MAX
    use trc_linalg, only: trc_linalg_t, trc_gemm_batch_t, trc_gemm_batch
    use pic_timer, only: timer_type
@@ -44,6 +46,7 @@ module trc_xc
    public :: trc_xc_rks, trc_xc_uks, trc_xc_fxc_rks, trc_xc_rho, XC_RHO_TOL
    public :: trc_xc_options_t, trc_xc_options, trc_xc_result_t
    public :: XC_NP_PAD, XC_NL_PAD, xc_sort_by_shape
+   public :: XC_BUDGET, xc_screen, xc_zero, xc_collocate, xc_gather, xc_resp_scatter_many
    public :: trc_xc_kernel_points_rks, trc_xc_kernel_points_t
    public :: trc_xc_fxc_cache_t, trc_xc_fxc_rks_apply, trc_xc_fxc_rks_apply_many, trc_xc_fxc_vec_chunk, trc_xc_fxc_vec_bytes
    public :: trc_xc_fxc_rks_apply_many_lent
@@ -76,6 +79,9 @@ module trc_xc
    integer, parameter :: XC_FXC_NCOEF = 7
    !! trc_xc_fxc_cache_t's coefp columns: grad rho(1:3), vsigma, v2rho2,
    !! v2rhosigma, v2sigma2.
+   integer, parameter :: XC_FXC_NPOLAR = 24
+   !! The same of an unrestricted reference (`setup_polar`): grad rho_a(1:3), grad rho_b(1:3), then
+   !! `xc_eval_point_fxc_polar`'s output for a GGA, in libxc's order: vsigma(3), v2rho2(3), v2rhosigma(6), v2sigma2(6).
 
    type :: trc_xc_options_t
       !! How trc_xc_rks/trc_xc_uks run; build it with `trc_xc_options`,
@@ -157,6 +163,14 @@ module trc_xc
       !! npp/nlp/c_off/coefp/rpt (and chi/gchi when nres_chi > 0) are on the
       !! device: false only for an empty grid, which fxc_cache_setup
       !! returns on before mapping anything.
+      logical :: triplet = .false.
+      !! `coefp` holds the spin-difference (triplet) kernel, folded into the singlet's columns
+      !! (`xc_fxc_setup_point_body_triplet`), so every apply routine works on either unchanged. Set it before
+      !! `setup`; `release` clears it.
+      logical :: polar = .false.
+      !! `coefp` holds every spin block of an unrestricted reference's kernel (XC_FXC_NPOLAR columns, `setup_polar`).
+      !! The densities of an apply then come in pairs, alpha of trial vector k at 2 k - 1 and its beta at 2 k, and
+      !! so do the responses.
       integer :: nbatch = 0, nres = 0
       integer, allocatable :: npp(:), nlp(:)
       !! (nbatch): padded point/function counts per batch, as in
@@ -180,6 +194,7 @@ module trc_xc
       !! 1.6 s (phase 35.3 s, 4,400 copies), the same excitation energies.
    contains
       procedure :: setup => fxc_cache_setup
+      procedure :: setup_polar => fxc_cache_setup_polar
       procedure :: release => fxc_cache_release
    end type trc_xc_fxc_cache_t
 
@@ -917,7 +932,7 @@ contains
       call xc_sort_by_shape(nres, npp, nlp, sord)
    end subroutine fxc_resident_order
 
-   recursive subroutine fxc_cache_setup(this, b, xg, func, dmat, la, res_budget, chunk_cap)
+   subroutine fxc_cache_setup(this, b, xg, func, dmat, la, res_budget, chunk_cap)
       !! Collocate every batch once against `dmat` and fill `coefp`, and keep chi/grad-chi resident for as many batches as
       !! fxc_cache_budget_bytes allows (this%nres). Their storage follows the GLOBAL shape order (fxc_resident_order, over
       !! every candidate batch): a strided batched GEMM needs runs of equal padded shape laid out back to back, and only a
@@ -928,6 +943,9 @@ contains
       !! on a small system (too small for any batch leaves nres = 0). `chunk_cap` (doubles) replaces XC_BUDGET as the cap on
       !! one chunk's basis tile, so a test can split the resident region. Absent both, the device budget applies and batch 1
       !! is always kept resident. The built cache does not depend on `chunk_cap`.
+      !!
+      !! With `this%triplet` set beforehand, `coefp` is filled with the kernel of a spin polarisation, (f_aa - f_ab)/2, of the
+      !! closed shell `dmat`: the response of the alpha potential to a trial m = D_a - D_b.
       class(trc_xc_fxc_cache_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_xc_grid_t), intent(in) :: xg
@@ -937,6 +955,36 @@ contains
       integer(int64), intent(in), optional :: res_budget
       integer(int64), intent(in), optional :: chunk_cap
 
+      this%polar = .false.
+      call fxc_cache_build(this, b, xg, func, dmat, la, res_budget, chunk_cap)
+   end subroutine fxc_cache_setup
+
+   subroutine fxc_cache_setup_polar(this, b, xg, func, dmats, la, res_budget)
+      !! `setup` for an unrestricted reference, `dmats` its alpha and beta densities: the spin-resolved kernel
+      !! (`polar`). Applied by the same routines as the restricted one, to pairs of densities.
+      class(trc_xc_fxc_cache_t), intent(inout) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_xc_grid_t), intent(in) :: xg
+      type(trc_xc_functional_t), intent(in) :: func
+      real(dp), intent(in) :: dmats(b%nao, b%nao, 2)
+      type(trc_linalg_t), intent(inout), optional :: la
+      integer(int64), intent(in), optional :: res_budget
+      this%polar = .true.
+      call fxc_cache_build(this, b, xg, func, dmats, la, res_budget)
+   end subroutine fxc_cache_setup_polar
+
+   recursive subroutine fxc_cache_build(this, b, xg, func, dmat, la, res_budget, chunk_cap)
+      !! The body of both setups: the closed shell's total density or, with `polar` set, the alpha and beta ones.
+      class(trc_xc_fxc_cache_t), intent(inout) :: this
+      type(trc_basis_t), intent(in) :: b
+      type(trc_xc_grid_t), intent(in) :: xg
+      type(trc_xc_functional_t), intent(in) :: func
+      real(dp), intent(in) :: dmat(b%nao, b%nao, *)
+      type(trc_linalg_t), intent(inout), optional :: la
+      integer(int64), intent(in), optional :: res_budget
+      integer(int64), intent(in), optional :: chunk_cap
+
+      integer :: s
       integer :: nao
       integer :: b0, b1, ib, nloc, npb, np, p0, npairs, nb, k0, k1, cnt, mp, ml, nwork, k, q0, g
       integer, allocatable :: pr_off(:), ord(:), pb_off(:), wk_off(:), sord(:)
@@ -945,23 +993,30 @@ contains
       type(trc_gemm_batch_t) :: gemm_shape
       integer :: kid(XC_MAX_KERNELS)
       real(dp) :: coef(XC_MAX_KERNELS)
+      logical :: triplet, polar
+      integer :: nd
 
       if (.not. present(la)) then
          block
             type(trc_linalg_t) :: la_local
             call la_local%init(1)
-            call this%setup(b, xg, func, dmat, la_local, res_budget, chunk_cap)
+            call fxc_cache_build(this, b, xg, func, dmat, la_local, res_budget, chunk_cap)
             call la_local%release()
          end block
          return
       end if
 
+      triplet = this%triplet
+      polar = this%polar
       call this%release()
+      this%triplet = triplet
+      this%polar = polar
+      nd = merge(2, 1, polar)
       nao = b%nao
       kid = func%kid
       coef = func%coef
       this%nbatch = xg%nbatch
-      allocate (this%coefp(max(xg%npts, 1), XC_FXC_NCOEF))
+      allocate (this%coefp(max(xg%npts, 1), merge(XC_FXC_NPOLAR, XC_FXC_NCOEF, this%polar)))
       this%coefp = 0.0_dp
       allocate (this%npp(max(xg%nbatch, 1)), this%nlp(max(xg%nbatch, 1)), this%c_off(xg%nbatch + 1))
       this%c_off = -1
@@ -985,6 +1040,8 @@ contains
          resbytes = max(res_budget, 0_int64)
       else
          resbytes = fxc_cache_budget_bytes()
+         ! The spin-resolved kernel's further columns, 136 bytes a point, are not in that budget's reserve.
+         if (this%polar) resbytes = max(resbytes - 8_int64*(XC_FXC_NPOLAR - XC_FXC_NCOEF)*xg%npts, 0_int64)
       end if
       need = 0
       do ib = 1, xg%nbatch
@@ -1022,7 +1079,7 @@ contains
          end do
       end if
 
-      !$acc data copyin(dmat, kid, coef)
+      !$acc data copyin(dmat(:, :, 1:nd), kid, coef)
       !$acc enter data copyin(this%npp, this%nlp, this%c_off, this%rpt) create(this%coefp)
       this%mapped = .true.
       cap = XC_BUDGET
@@ -1033,7 +1090,7 @@ contains
          ! resident sub-chunk below writes and reads only its own slice,
          ! so this is one allocation for the whole setup, not one per
          ! sub-chunk.
-         allocate (xt_res(this%nres_chi, 1))
+         allocate (xt_res(this%nres_chi, nd))
          !$acc enter data create(xt_res)
       end if
       b0 = 1
@@ -1068,12 +1125,12 @@ contains
             nwork = nwork + (xg%b_shoff(ib + 1) - xg%b_shoff(ib))*(xg%b_off(ib + 1) - xg%b_off(ib))
             wk_off(k + 1) = nwork
          end do
-         allocate (dloc(max(npairs, 1), 1))
+         allocate (dloc(max(npairs, 1), nd))
          !$acc enter data create(dloc) copyin(ord, pb_off, wk_off)
          call xc_collocate(nwork, nb, ord, wk_off, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, &
                            xg%npts, xg%r, xg%b_off, xg%b_shoff, size(xg%b_sh), xg%b_sh, xg%b_shao, &
                            this%c_off, this%npp, xg%nbatch, this%nres_chi, this%chi, this%gchi)
-         call xc_gather(npairs, nb, ord, pb_off, 1, nao, dmat, xg%b_aooff, size(xg%b_ao), xg%b_ao, &
+         call xc_gather(npairs, nb, ord, pb_off, nd, nao, dmat, xg%b_aooff, size(xg%b_ao), xg%b_ao, &
                         this%nlp, xg%nbatch, dloc)
          k0 = 1
          do while (k0 <= nb)
@@ -1088,16 +1145,28 @@ contains
             cnt = k1 - k0 + 1
             if (ml > 0) then
                gemm_shape = trc_gemm_batch(mp, ml, ml, cnt)
-               call la%gemm_batched(gemm_shape, this%chi(this%c_off(ib) + 1), dloc(pr_off(ib) + 1, 1), &
-                                    xt_res(this%c_off(ib) + 1, 1))
+               do s = 1, nd
+                  call la%gemm_batched(gemm_shape, this%chi(this%c_off(ib) + 1), dloc(pr_off(ib) + 1, s), &
+                                       xt_res(this%c_off(ib) + 1, s))
+               end do
             end if
             k0 = k1 + 1
          end do
          ! One launch for the chunk: its points are a contiguous slice of rpt.
          q0 = this%rpt_off(b0)
-         call xc_fxc_setup_listed(this%rpt_off(b1 + 1) - q0, q0, xg%npts, size(this%rpt), this%rpt, xg%batch_of, &
-                                  xg%b_off, xg%b_aooff, this%c_off, this%npp, xg%nbatch, func%nk, kid, coef, &
-                                  this%nres_chi, this%chi, this%gchi, xt_res, this%coefp)
+         if (this%polar) then
+            call xc_fxc_setup_listed_polar(this%rpt_off(b1 + 1) - q0, q0, xg%npts, size(this%rpt), this%rpt, &
+                                           xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, this%npp, xg%nbatch, &
+                                           func%nk, kid, coef, this%nres_chi, this%chi, this%gchi, xt_res, this%coefp)
+         else if (this%triplet) then
+            call xc_fxc_setup_listed_triplet(this%rpt_off(b1 + 1) - q0, q0, xg%npts, size(this%rpt), this%rpt, &
+                                             xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, this%npp, xg%nbatch, &
+                                             func%nk, kid, coef, this%nres_chi, this%chi, this%gchi, xt_res, this%coefp)
+         else
+            call xc_fxc_setup_listed(this%rpt_off(b1 + 1) - q0, q0, xg%npts, size(this%rpt), this%rpt, xg%batch_of, &
+                                     xg%b_off, xg%b_aooff, this%c_off, this%npp, xg%nbatch, func%nk, kid, coef, &
+                                     this%nres_chi, this%chi, this%gchi, xt_res, this%coefp)
+         end if
          !$acc exit data delete(dloc, ord, pb_off, wk_off)
          deallocate (dloc, ord, pb_off, wk_off)
          b0 = b1 + 1
@@ -1141,14 +1210,14 @@ contains
                nwork = nwork + (xg%b_shoff(ib + 1) - xg%b_shoff(ib))*(xg%b_off(ib + 1) - xg%b_off(ib))
                wk_off(k + 1) = nwork
             end do
-            allocate (chi(nchi), gchi(nchi, 3), xt(nchi, 1), dloc(max(npairs, 1), 1))
+            allocate (chi(nchi), gchi(nchi, 3), xt(nchi, nd), dloc(max(npairs, 1), nd))
             !$acc enter data create(chi, gchi, xt, dloc) copyin(ord, pb_off, wk_off)
             !$acc update device(this%c_off)
             call xc_zero_grad_only(nchi, chi)
             call xc_collocate(nwork, nb, ord, wk_off, b%maxnp, b%nshell, b%sh_l, b%sh_np, b%sh_e, b%sh_c, b%sh_r, &
                               xg%npts, xg%r, xg%b_off, xg%b_shoff, size(xg%b_sh), xg%b_sh, xg%b_shao, &
                               this%c_off, this%npp, xg%nbatch, nchi, chi, gchi)
-            call xc_gather(npairs, nb, ord, pb_off, 1, nao, dmat, xg%b_aooff, size(xg%b_ao), xg%b_ao, &
+            call xc_gather(npairs, nb, ord, pb_off, nd, nao, dmat, xg%b_aooff, size(xg%b_ao), xg%b_ao, &
                            this%nlp, xg%nbatch, dloc)
             k0 = 1
             do while (k0 <= nb)
@@ -1163,13 +1232,23 @@ contains
                cnt = k1 - k0 + 1
                if (ml > 0) then
                   gemm_shape = trc_gemm_batch(mp, ml, ml, cnt)
-                  call la%gemm_batched(gemm_shape, chi(this%c_off(ib) + 1), dloc(pr_off(ib) + 1, 1), &
-                                       xt(this%c_off(ib) + 1, 1))
+                  do s = 1, nd
+                     call la%gemm_batched(gemm_shape, chi(this%c_off(ib) + 1), dloc(pr_off(ib) + 1, s), &
+                                          xt(this%c_off(ib) + 1, s))
+                  end do
                end if
                k0 = k1 + 1
             end do
-            call xc_fxc_setup_points(np, p0, xg%npts, xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, this%npp, &
-                                     xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, this%coefp)
+            if (this%polar) then
+               call xc_fxc_setup_points_polar(np, p0, xg%npts, xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, &
+                                              this%npp, xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, this%coefp)
+            else if (this%triplet) then
+               call xc_fxc_setup_points_triplet(np, p0, xg%npts, xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, &
+                                                this%npp, xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, this%coefp)
+            else
+               call xc_fxc_setup_points(np, p0, xg%npts, xg%batch_of, xg%b_off, xg%b_aooff, this%c_off, this%npp, &
+                                        xg%nbatch, func%nk, kid, coef, nchi, chi, gchi, xt, this%coefp)
+            end if
             ! Reset to the "not resident" sentinel: this batch's local
             ! offset above has no meaning once this chunk is gone. Before
             ! `ord` is freed: reading it after the deallocate below was a
@@ -1189,7 +1268,7 @@ contains
       ! this%npp, this%nlp, this%c_off, this%coefp, this%rpt (and this%chi/this%gchi,
       ! entered above when nres_chi > 0) stay mapped for
       ! trc_xc_fxc_rks_apply's whole life; fxc_cache_release unmaps them.
-   end subroutine fxc_cache_setup
+   end subroutine fxc_cache_build
 
    recursive subroutine trc_xc_fxc_rks_apply(b, xg, cache, dmat_u, v_resp, budget, la)
       !! v_resp := f_xc[dmat_u] at the reference density `cache` was built
@@ -1415,6 +1494,11 @@ contains
       cap = XC_BUDGET
       if (opts%budget > 0) cap = opts%budget
       nvc = trc_xc_fxc_vec_chunk(b, xg, cache, nvec, opts%budget)
+      if (cache%polar) then
+         if (mod(nvec, 2) /= 0) error stop "trc_xc: an unrestricted kernel takes densities in alpha, beta pairs"
+         ! A trial vector's alpha and beta densities share a pass: the kernel couples them.
+         nvc = max(2, 2*(nvc/2))
+      end if
 
       allocate (pr_off(xg%nbatch + 1))
       !$acc data copyin(dmats_u) copy(v_resp)
@@ -1504,9 +1588,15 @@ contains
             ! slice cache%rpt(q0 + 1 : q0 + np), already on the device.
             q0 = cache%rpt_off(b0)
             np = cache%rpt_off(b1 + 1) - q0
-            call xc_fxc_apply_listed_vb(np, nv, q0, xg%npts, size(cache%rpt), cache%rpt, xg%w, xg%batch_of, xg%b_off, &
-                                        xg%b_aooff, cache%c_off, cache%npp, cache%nlp, xg%nbatch, cache%nres_chi, &
-                                        cache%chi, cache%gchi, xt_res, cache%coefp, zt_res)
+            if (cache%polar) then
+               call xc_fxc_apply_listed_polar(np, nv, q0, xg%npts, size(cache%rpt), cache%rpt, xg%w, xg%batch_of, &
+                                              xg%b_off, xg%b_aooff, cache%c_off, cache%npp, cache%nlp, xg%nbatch, &
+                                              cache%nres_chi, cache%chi, cache%gchi, xt_res, cache%coefp, zt_res)
+            else
+               call xc_fxc_apply_listed_vb(np, nv, q0, xg%npts, size(cache%rpt), cache%rpt, xg%w, xg%batch_of, &
+                                           xg%b_off, xg%b_aooff, cache%c_off, cache%npp, cache%nlp, xg%nbatch, &
+                                           cache%nres_chi, cache%chi, cache%gchi, xt_res, cache%coefp, zt_res)
+            end if
             k0 = 1
             do while (k0 <= nb)
                ib = ord(k0)
@@ -1605,8 +1695,14 @@ contains
                end if
                k0 = k1 + 1
             end do
-            call xc_fxc_apply_points_vb(np, nv, p0, xg%npts, xg%w, xg%batch_of, xg%b_off, xg%b_aooff, c_off_local, &
-                                        cache%npp, cache%nlp, xg%nbatch, nchi, chi, gchi, xt, cache%coefp, zt)
+            if (cache%polar) then
+               call xc_fxc_apply_points_polar(np, nv, p0, xg%npts, xg%w, xg%batch_of, xg%b_off, xg%b_aooff, &
+                                              c_off_local, cache%npp, cache%nlp, xg%nbatch, nchi, chi, gchi, xt, &
+                                              cache%coefp, zt)
+            else
+               call xc_fxc_apply_points_vb(np, nv, p0, xg%npts, xg%w, xg%batch_of, xg%b_off, xg%b_aooff, c_off_local, &
+                                           cache%npp, cache%nlp, xg%nbatch, nchi, chi, gchi, xt, cache%coefp, zt)
+            end if
             k0 = 1
             do while (k0 <= nb)
                ib = ord(k0)
@@ -1687,6 +1783,8 @@ contains
       if (allocated(this%rpt_off)) deallocate (this%rpt_off)
       this%ready = .false.
       this%mapped = .false.
+      this%triplet = .false.
+      this%polar = .false.
       this%nbatch = 0
       this%nres = 0
       this%nres_chi = 0
@@ -1816,6 +1914,189 @@ contains
       end do
    end subroutine xc_fxc_setup_listed
 
+   pure subroutine xc_fxc_setup_point_body_triplet(gg, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                                   nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_point_body` for a trial spin polarisation m = D_a - D_b of the closed shell. With
+      !! rho_a = rho_b = rho/2 the three sigmas are sigma/4, d rho_a = -d rho_b = m/2, d sigma_aa =
+      !! -d sigma_bb = grad rho . grad m / 2 and d sigma_ab = 0, so the alpha potential's response has the
+      !! singlet's form with
+      !!     v2rho2     -> (f_a,a - f_a,b)/2
+      !!     v2rhosigma -> (f_a,aa - f_a,bb)/4
+      !!     v2sigma2   -> (f_aa,aa - f_aa,bb)/8
+      !!     vsigma     -> (f_aa - f_ab/2)/2   (first derivatives in sigma)
+      !! and `coefp` takes those in the singlet's columns.
+      !$acc routine seq
+      integer, intent(in) :: gg, npts, nbatch, nk
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 1)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NCOEF)
+
+      integer :: ib, nloc, ld, off, u, i
+      real(dp) :: x, sigma, rho
+      real(dp) :: xs(XC_NX), v(XC_NX), f(XC_NF)
+      real(dp) :: grho(3)
+
+      ib = batch_of(gg)
+      nloc = b_aooff(ib + 1) - b_aooff(ib)
+      ld = npp(ib)
+      off = c_off(ib) + (gg - b_off(ib)) + 1
+      rho = 0.0_dp
+      grho = 0.0_dp
+      do u = 1, nloc
+         i = off + (u - 1)*ld
+         x = xt(i, 1)
+         rho = rho + x*chi(i)
+         grho(1) = grho(1) + 2.0_dp*x*gchi(i, 1)
+         grho(2) = grho(2) + 2.0_dp*x*gchi(i, 2)
+         grho(3) = grho(3) + 2.0_dp*x*gchi(i, 3)
+      end do
+      sigma = grho(1)**2 + grho(2)**2 + grho(3)**2
+      ! x = (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b); meta-GGAs are refused before this.
+      xs(1:2) = 0.5_dp*rho
+      xs(3:5) = 0.25_dp*sigma
+      xs(6:7) = 0.0_dp
+      call xc_eval_point_fxc_polar(nk, kid, coef, xs, v, f)
+      coefp(gg, 1) = grho(1)
+      coefp(gg, 2) = grho(2)
+      coefp(gg, 3) = grho(3)
+      coefp(gg, 4) = 0.5_dp*v(3) - 0.25_dp*v(4)
+      coefp(gg, 5) = 0.5_dp*(f(1) - f(2))
+      coefp(gg, 6) = 0.25_dp*(f(4) - f(6))
+      coefp(gg, XC_FXC_NCOEF) = 0.125_dp*(f(14) - f(16))
+   end subroutine xc_fxc_setup_point_body_triplet
+
+   subroutine xc_fxc_setup_points_triplet(np, p0, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                          nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_points` with the triplet kernel.
+      integer, intent(in) :: np, p0, npts, nbatch, nk
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 1)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NCOEF)
+      integer :: g
+
+      do concurrent(g=1:np)
+         call xc_fxc_setup_point_body_triplet(p0 + g - 1, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                              nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      end do
+   end subroutine xc_fxc_setup_points_triplet
+
+   subroutine xc_fxc_setup_listed_triplet(nq, q0, npts, nlist, plist, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                          nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_listed` with the triplet kernel.
+      integer, intent(in) :: nq, q0, npts, nlist, nbatch, nk
+      integer, intent(in) :: plist(nlist)
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 1)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NCOEF)
+      integer :: q
+
+      do concurrent(q=1:nq)
+         call xc_fxc_setup_point_body_triplet(plist(q0 + q), npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                              nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      end do
+   end subroutine xc_fxc_setup_listed_triplet
+
+   pure subroutine xc_fxc_setup_point_body_polar(gg, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                                 nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_point_body` at an unrestricted reference, from xt(:, s) = chi D_s: the two density gradients
+      !! and every spin block of the kernel (XC_FXC_NPOLAR's columns).
+      !$acc routine seq
+      integer, parameter :: NPACK = 6
+      integer, intent(in) :: gg, npts, nbatch, nk
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 2)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NPOLAR)
+
+      integer :: ib, nloc, ld, off, u, i, s
+      real(dp) :: x
+      real(dp) :: rho(2), grho(3, 2), xs(XC_NX), v(XC_NX), f(XC_NF)
+
+      ib = batch_of(gg)
+      nloc = b_aooff(ib + 1) - b_aooff(ib)
+      ld = npp(ib)
+      off = c_off(ib) + (gg - b_off(ib)) + 1
+      do s = 1, 2
+         rho(s) = 0.0_dp
+         grho(1, s) = 0.0_dp
+         grho(2, s) = 0.0_dp
+         grho(3, s) = 0.0_dp
+         do u = 1, nloc
+            i = off + (u - 1)*ld
+            x = xt(i, s)
+            rho(s) = rho(s) + x*chi(i)
+            grho(1, s) = grho(1, s) + 2.0_dp*x*gchi(i, 1)
+            grho(2, s) = grho(2, s) + 2.0_dp*x*gchi(i, 2)
+            grho(3, s) = grho(3, s) + 2.0_dp*x*gchi(i, 3)
+         end do
+      end do
+      ! x = (rho_a, rho_b, sigma_aa, sigma_ab, sigma_bb, tau_a, tau_b); meta-GGAs are refused before this.
+      xs(1:2) = rho
+      xs(3) = grho(1, 1)**2 + grho(2, 1)**2 + grho(3, 1)**2
+      xs(4) = grho(1, 1)*grho(1, 2) + grho(2, 1)*grho(2, 2) + grho(3, 1)*grho(3, 2)
+      xs(5) = grho(1, 2)**2 + grho(2, 2)**2 + grho(3, 2)**2
+      xs(6:7) = 0.0_dp
+      call xc_eval_point_fxc_polar(nk, kid, coef, xs, v, f)
+      do i = 1, 3
+         coefp(gg, i) = grho(i, 1)
+         coefp(gg, 3 + i) = grho(i, 2)
+         coefp(gg, 6 + i) = v(2 + i)
+         coefp(gg, 9 + i) = f(i)
+      end do
+      do i = 1, NPACK
+         coefp(gg, 12 + i) = f(3 + i)
+         coefp(gg, 18 + i) = f(13 + i)
+      end do
+   end subroutine xc_fxc_setup_point_body_polar
+
+   subroutine xc_fxc_setup_points_polar(np, p0, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                        nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_points` with every spin block of the kernel.
+      integer, intent(in) :: np, p0, npts, nbatch, nk
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 2)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NPOLAR)
+      integer :: g
+
+      do concurrent(g=1:np)
+         call xc_fxc_setup_point_body_polar(p0 + g - 1, npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                            nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      end do
+   end subroutine xc_fxc_setup_points_polar
+
+   subroutine xc_fxc_setup_listed_polar(nq, q0, npts, nlist, plist, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                        nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      !! `xc_fxc_setup_listed` with every spin block of the kernel.
+      integer, intent(in) :: nq, q0, npts, nlist, nbatch, nk
+      integer, intent(in) :: plist(nlist)
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), kid(XC_MAX_KERNELS)
+      real(dp), intent(in) :: coef(XC_MAX_KERNELS)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi, 2)
+      real(dp), intent(inout) :: coefp(npts, XC_FXC_NPOLAR)
+      integer :: q
+
+      do concurrent(q=1:nq)
+         call xc_fxc_setup_point_body_polar(plist(q0 + q), npts, batch_of, b_off, b_aooff, c_off, npp, nbatch, &
+                                            nk, kid, coef, nchi, chi, gchi, xt, coefp)
+      end do
+   end subroutine xc_fxc_setup_listed_polar
+
    pure subroutine xc_fxc_apply_point_body_vb(gg, nv, npts, w, batch_of, b_off, b_aooff, c_off, npp, nlp, nbatch, &
                                               nchi, chi, gchi, xt, coefp, zt)
       !! zt(:, 1:nv) at point gg from the trial densities' xt = chi D_k and the ground state's coefp
@@ -1917,6 +2198,116 @@ contains
                                          nbatch, nchi, chi, gchi, xt, coefp, zt)
       end do
    end subroutine xc_fxc_apply_listed_vb
+
+   pure subroutine xc_fxc_apply_point_body_polar(gg, nv, npts, w, batch_of, b_off, b_aooff, c_off, npp, nlp, nbatch, &
+                                                 nchi, chi, gchi, xt, coefp, zt)
+      !! `xc_fxc_apply_point_body_vb` for an unrestricted reference: vectors 2 p - 1 and 2 p are the alpha and beta
+      !! densities of trial p, and each spin's potential responds to both. With d sigma_aa = 2 grad rho_a . grad rho'_a,
+      !! d sigma_ab = grad rho_a . grad rho'_b + grad rho_b . grad rho'_a and d sigma_bb likewise, the alpha potential's
+      !! response is d v_a = sum of its row of the kernel and the vector
+      !!     2 d f_aa grad rho_a + d f_ab grad rho_b + 2 f_aa grad rho'_a + f_ab grad rho'_b,
+      !! f_aa, f_ab the derivatives in sigma; beta with the spins exchanged.
+      !$acc routine seq
+      integer, intent(in) :: gg, nv, npts, nbatch
+      real(dp), intent(in) :: w(npts)
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), nlp(nbatch)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi*nv)
+      real(dp), intent(in) :: coefp(npts, XC_FXC_NPOLAR)
+      real(dp), intent(inout) :: zt(nchi*nv)
+
+      integer :: ib, nloc, ld, off, u, p, s, x
+      integer(int64) :: i, j, kstride, base
+      real(dp) :: xu, d_aa, d_ab, d_bb, f_aa, f_ab, f_bb
+      real(dp) :: c(XC_FXC_NPOLAR), rho_u(2), grho_u(3, 2), zg(2), zv(3, 2)
+
+      ib = batch_of(gg)
+      nloc = b_aooff(ib + 1) - b_aooff(ib)
+      ld = npp(ib)
+      kstride = int(ld, int64)*nlp(ib)
+      off = c_off(ib) + (gg - b_off(ib)) + 1
+      base = int(c_off(ib), int64)*nv + (gg - b_off(ib))
+      do x = 1, XC_FXC_NPOLAR
+         c(x) = coefp(gg, x)
+      end do
+      do p = 1, nv/2
+         do s = 1, 2
+            rho_u(s) = 0.0_dp
+            grho_u(1, s) = 0.0_dp
+            grho_u(2, s) = 0.0_dp
+            grho_u(3, s) = 0.0_dp
+            do u = 1, nloc
+               i = off + int(u - 1, int64)*ld
+               j = base + int(u - 1, int64)*ld + int(2*p + s - 3, int64)*kstride + 1
+               xu = xt(j)
+               rho_u(s) = rho_u(s) + xu*chi(i)
+               grho_u(1, s) = grho_u(1, s) + 2.0_dp*xu*gchi(i, 1)
+               grho_u(2, s) = grho_u(2, s) + 2.0_dp*xu*gchi(i, 2)
+               grho_u(3, s) = grho_u(3, s) + 2.0_dp*xu*gchi(i, 3)
+            end do
+         end do
+         d_aa = 2.0_dp*(c(1)*grho_u(1, 1) + c(2)*grho_u(2, 1) + c(3)*grho_u(3, 1))
+         d_ab = c(1)*grho_u(1, 2) + c(2)*grho_u(2, 2) + c(3)*grho_u(3, 2) + &
+                c(4)*grho_u(1, 1) + c(5)*grho_u(2, 1) + c(6)*grho_u(3, 1)
+         d_bb = 2.0_dp*(c(4)*grho_u(1, 2) + c(5)*grho_u(2, 2) + c(6)*grho_u(3, 2))
+         zg(1) = w(gg)*(c(10)*rho_u(1) + c(11)*rho_u(2) + c(13)*d_aa + c(14)*d_ab + c(15)*d_bb)
+         zg(2) = w(gg)*(c(11)*rho_u(1) + c(12)*rho_u(2) + c(16)*d_aa + c(17)*d_ab + c(18)*d_bb)
+         f_aa = c(13)*rho_u(1) + c(16)*rho_u(2) + c(19)*d_aa + c(20)*d_ab + c(21)*d_bb
+         f_ab = c(14)*rho_u(1) + c(17)*rho_u(2) + c(20)*d_aa + c(22)*d_ab + c(23)*d_bb
+         f_bb = c(15)*rho_u(1) + c(18)*rho_u(2) + c(21)*d_aa + c(23)*d_ab + c(24)*d_bb
+         do x = 1, 3
+            zv(x, 1) = w(gg)*(2.0_dp*f_aa*c(x) + f_ab*c(3 + x) + 2.0_dp*c(7)*grho_u(x, 1) + c(8)*grho_u(x, 2))
+            zv(x, 2) = w(gg)*(2.0_dp*f_bb*c(3 + x) + f_ab*c(x) + 2.0_dp*c(9)*grho_u(x, 2) + c(8)*grho_u(x, 1))
+         end do
+         do s = 1, 2
+            do u = 1, nloc
+               i = off + int(u - 1, int64)*ld
+               j = base + int(u - 1, int64)*ld + int(2*p + s - 3, int64)*kstride + 1
+               zt(j) = 0.5_dp*zg(s)*chi(i) + zv(1, s)*gchi(i, 1) + zv(2, s)*gchi(i, 2) + zv(3, s)*gchi(i, 3)
+            end do
+         end do
+      end do
+   end subroutine xc_fxc_apply_point_body_polar
+
+   subroutine xc_fxc_apply_points_polar(np, nv, p0, npts, w, batch_of, b_off, b_aooff, c_off, npp, nlp, nbatch, &
+                                        nchi, chi, gchi, xt, coefp, zt)
+      !! `xc_fxc_apply_points_vb` for alpha, beta pairs.
+      integer, intent(in) :: np, nv, p0, npts, nbatch
+      real(dp), intent(in) :: w(npts)
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), nlp(nbatch)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi*nv)
+      real(dp), intent(in) :: coefp(npts, XC_FXC_NPOLAR)
+      real(dp), intent(inout) :: zt(nchi*nv)
+      integer :: g
+
+      do concurrent(g=1:np)
+         call xc_fxc_apply_point_body_polar(p0 + g - 1, nv, npts, w, batch_of, b_off, b_aooff, c_off, npp, nlp, nbatch, &
+                                            nchi, chi, gchi, xt, coefp, zt)
+      end do
+   end subroutine xc_fxc_apply_points_polar
+
+   subroutine xc_fxc_apply_listed_polar(nq, nv, q0, npts, nlist, plist, w, batch_of, b_off, b_aooff, c_off, npp, nlp, &
+                                        nbatch, nchi, chi, gchi, xt, coefp, zt)
+      !! `xc_fxc_apply_listed_vb` for alpha, beta pairs: one launch for a whole chunk of batches.
+      integer, intent(in) :: nq, nv, q0, npts, nlist, nbatch
+      integer, intent(in) :: plist(nlist)
+      real(dp), intent(in) :: w(npts)
+      integer, intent(in) :: batch_of(npts), b_off(nbatch + 1), b_aooff(nbatch + 1), c_off(nbatch + 1)
+      integer, intent(in) :: npp(nbatch), nlp(nbatch)
+      integer(int64), intent(in) :: nchi
+      real(dp), intent(in) :: chi(nchi), gchi(nchi, 3), xt(nchi*nv)
+      real(dp), intent(in) :: coefp(npts, XC_FXC_NPOLAR)
+      real(dp), intent(inout) :: zt(nchi*nv)
+      integer :: q
+
+      do concurrent(q=1:nq)
+         call xc_fxc_apply_point_body_polar(plist(q0 + q), nv, npts, w, batch_of, b_off, b_aooff, c_off, npp, nlp, &
+                                            nbatch, nchi, chi, gchi, xt, coefp, zt)
+      end do
+   end subroutine xc_fxc_apply_listed_polar
 
    subroutine xc_gather_vb(npairs, nb, ord, pb_off, nv, nao, dmat, b_aooff, nbao, b_ao, nlp, nbatch, dloc)
       !! `xc_gather` for nv densities into the vector-inside layout of `fxc_apply_core`: batch kb's block starts at

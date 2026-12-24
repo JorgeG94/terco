@@ -59,7 +59,7 @@ module trc_mdj
    use pic_profiler, only: profiler_start, profiler_stop
    implicit none
    private
-   public :: trc_mdj_t, mdj_skeleton_bra_available, mdj_chunk_length, mdj_grad_chunk_length, MDJ_LAUNCH_MAX
+   public :: trc_mdj_t, mdj_raised_potential, mdj_skeleton_bra_available, mdj_chunk_length, mdj_grad_chunk_length, MDJ_LAUNCH_MAX
 
    integer, parameter :: MDJ_THREADS_TARGET = 262144
    !! Threads a Hermite launch aims for: past a V100's 80 SMs x 2048 resident
@@ -571,6 +571,39 @@ contains
       !$acc wait
       call profiler_stop("mdj: gradient bra")
    end subroutine mdj_gradient
+
+   subroutine mdj_raised_potential(this, nao, dmat, bra_bound)
+      !! The Hermite potential of a density on every bra primitive pair, one order above
+      !! the pair's own (la + lb + 1), into `gjt`: the gradient's ket and Hermite stages
+      !! alone, for a caller with another bra contraction (trc_giao's field derivative).
+      !! `bra_bound` (nhp_all) is the Coulomb norm of that caller's bra distributions, the
+      !! (P, Q) screen's bra factor. dmat, bra_bound and gjt are on the device.
+      type(trc_mdj_t), intent(inout) :: this
+      integer,  intent(in) :: nao
+      real(dp), intent(in) :: dmat(nao, nao)
+      real(dp), intent(in) :: bra_bound(this%nhp_all)
+      integer :: lp, lq, qfix
+      if (.not. this%gradient_available()) then
+         error stop "terco: the MD J raised potential has no kernels for this pair list (check gradient_available first)"
+      end if
+      call prepare_gradient(this)
+      qfix = qlen_override()
+      call zero_device(this%ngt, this%gjt)
+      call ket_stage(this, nao, dmat)
+      do lp = 0, MDJ_LPMAX
+         if (this%cl_nk(lp) == 0) cycle
+         do lq = 0, MDJ_LPMAX
+            if (this%cl_nk(lq) == 0) cycle
+            call mdjg_hermite(lp + 1, lq, this%cl_nk(lp), this%cl_k0(lp), this%gcl_hb(lp), &
+                              this%cl_nk(lq), this%cl_k0(lq), this%cl_hb(lq), &
+                              mdj_grad_chunk_length(this%cl_nk(lp), this%cl_nk(lq), qfix, 1), &
+                              0, 1, this%nhp_all, &
+                              this%mp_z, this%mp_px, this%mp_py, this%mp_pz, &
+                              bra_bound, this%mp_nq, this%ndt, this%dt, this%ngt, this%gjt, this%cut)
+         end do
+      end do
+      !$acc wait
+   end subroutine mdj_raised_potential
 
    subroutine order_pairs(this, b, bins)
       !! Group the bins' shell pairs into (la, lb) types, ordered by

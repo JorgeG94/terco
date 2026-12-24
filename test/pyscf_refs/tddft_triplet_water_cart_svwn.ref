@@ -1,0 +1,19 @@
+# terco pyscf reference v1
+# case: tddft_triplet water/6-31gs/cart/svwn (triplets, exact and density-fitted)
+# generator: test/pyscf_refs/generate.py CASES["tddft_triplet_water_cart_svwn"] -> gen_tddft_triplet
+# pyscf: 2.14.0
+# hash-scheme: case-ast-v1
+# hash: 82a4b46b052ab11cf3e89b0bb428f39bc910066dd0d678e36cf230a62deb5c1c
+# files: test/check_tddft_triplet.F90 test/basis_sets/6-31gs.json test/basis_sets/def2-universal-jkfit.json test/water.xyz
+E_SCF -7.58443847495180421e+01
+E_SCF_DF -7.58444052875537977e+01
+OMEGA_TDA 3
+2.63058770816979870e-01 3.38473429092416844e-01 3.47929289338092806e-01
+OMEGA_RPA 3
+2.62564160081859010e-01 3.37511021661862587e-01 3.47598827381492781e-01
+OMEGA_TDA_DF 3
+2.63061205876433113e-01 3.38476700651559048e-01 3.47935004170507989e-01
+OMEGA_RPA_DF 3
+2.62566596791901863e-01 3.37514325511976743e-01 3.47604555835488660e-01
+GRAD_NORM 4.47431889326897136e-11
+END
