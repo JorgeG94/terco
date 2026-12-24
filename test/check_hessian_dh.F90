@@ -26,9 +26,11 @@ module check_hessian_dh_suite
    !!    same at the RHF + RI-MP2/def2-SVP minimum (plain --rimp2 --hessian,
    !!    E_RHF + E_os + E_ss).
    !!
+   !!    Both once more in a continuum (RI-MP2 in C-PCM water), whose cavity moves
+   !!    with the atoms in the energies and in the gradients alike.
+   !!
    !! C. What the RI-MP2 gradient refuses, trc_run_hessian still refuses, with
-   !!    the gradient's message: an unrestricted RI-MP2 reference and RI-MP2
-   !!    over PCM.
+   !!    the gradient's message: an unrestricted RI-MP2 reference.
    !!
    !! Water, def2-SVP (spherical) with def2-SVP-RIFIT, frozen 1, grid level 3.
    !!
@@ -90,9 +92,10 @@ contains
                                test_hessian), &
                   new_unittest("RHF + RI-MP2: the FD Hessian matches second differences of the total energy", &
                                test_hessian_rimp2), &
+                  new_unittest("RHF + RI-MP2 in C-PCM water: the FD Hessian matches second differences of the energy", &
+                               test_hessian_rimp2_pcm), &
                   new_unittest("the Hessian over an unrestricted RI-MP2 reference is still refused", &
-                               test_refuses_unrestricted), &
-                  new_unittest("the Hessian over RI-MP2 + PCM is still refused", test_refuses_pcm) &
+                               test_refuses_unrestricted) &
                   ]
    end subroutine collect_hessian_dh
 
@@ -181,19 +184,26 @@ contains
 
    subroutine test_hessian(error)
       type(error_type), allocatable, intent(out) :: error
-      call hessian_case(error, "b2plyp", MIN_ANGSTROM)
+      call hessian_case(error, "b2plyp", MIN_ANGSTROM, .false.)
    end subroutine test_hessian
 
    subroutine test_hessian_rimp2(error)
       !! Plain --rimp2 --hessian: an RHF reference, E_RHF + E_os + E_ss.
       type(error_type), allocatable, intent(out) :: error
-      call hessian_case(error, "", MIN_RIMP2_ANGSTROM)
+      call hessian_case(error, "", MIN_RIMP2_ANGSTROM, .false.)
    end subroutine test_hessian_rimp2
 
-   subroutine hessian_case(error, functional, minimum_angstrom)
+   subroutine test_hessian_rimp2_pcm(error)
+      !! At the minimum of the gas phase, which is close enough to that in water for real modes.
+      type(error_type), allocatable, intent(out) :: error
+      call hessian_case(error, "", MIN_RIMP2_ANGSTROM, .true.)
+   end subroutine test_hessian_rimp2_pcm
+
+   subroutine hessian_case(error, functional, minimum_angstrom, pcm)
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional
       real(dp), intent(in) :: minimum_angstrom(3, 3)
+      logical, intent(in) :: pcm
       type(c_ptr) :: h
       real(dp) :: x0(3, 3), xd(3, 3), e0, e_after, eplus, eminus, fd, worst, asym
       real(dp), allocatable :: hess(:, :), mass(:), freq(:), redmass(:), force_const(:), displacement(:, :, :)
@@ -203,7 +213,7 @@ contains
       logical :: is_linear
       type(error_t) :: verr
       x0 = minimum_angstrom/BOHR_TO_ANGSTROM
-      call water_context(error, h, functional, x0, 0, 1, .false.)
+      call water_context(error, h, functional, x0, 0, 1, pcm)
       if (allocated(error)) return
       call correlated_energy(error, h, x0, e0)
       if (allocated(error)) return
@@ -266,24 +276,18 @@ contains
 
    subroutine test_refuses_unrestricted(error)
       type(error_type), allocatable, intent(out) :: error
-      call expect_hessian_refusal(error, "", 1, 2, .false., "restricted (closed-shell RHF reference) only")
+      call expect_hessian_refusal(error, "", 1, 2, "restricted (closed-shell RHF reference) only")
    end subroutine test_refuses_unrestricted
 
-   subroutine test_refuses_pcm(error)
-      type(error_type), allocatable, intent(out) :: error
-      call expect_hessian_refusal(error, "", 0, 1, .true., "no PCM response in the Z-vector")
-   end subroutine test_refuses_pcm
-
-   subroutine expect_hessian_refusal(error, functional, charge, multiplicity, pcm, expected)
+   subroutine expect_hessian_refusal(error, functional, charge, multiplicity, expected)
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional, expected
       integer, intent(in) :: charge, multiplicity
-      logical, intent(in) :: pcm
       type(c_ptr) :: h
       real(dp) :: x0(3, 3), e
       integer(c_int) :: rc
       x0 = MIN_ANGSTROM/BOHR_TO_ANGSTROM
-      call water_context(error, h, functional, x0, charge, multiplicity, pcm)
+      call water_context(error, h, functional, x0, charge, multiplicity, .false.)
       if (allocated(error)) return
       call correlated_energy(error, h, x0, e)
       if (allocated(error)) return

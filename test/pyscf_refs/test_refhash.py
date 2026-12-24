@@ -61,16 +61,17 @@ class RestaleTests(unittest.TestCase):
         # (opt_ts_hcn), gen_rsh_g (the three rsh_g_* cases), gen_h_scf (the twelve h_* SCF cases), gen_soscf, gen_mom_excited, gen_chelpg, gen_dma, gen_dma_split, gen_esp_damping, gen_imagfreq (the three imagfreq_* cases), gen_scf_props, gen_ecp_scf,
         # gen_fukui_chelpg, gen_ecp_grad, gen_ccsd_grad, gen_ccsd_t_response, gen_ccsd_t_response_deg, gen_sym_scf_cs, gen_sym_c2, gen_sym_c2v, gen_sym_ci, gen_sym_subgroup, gen_sym_d2,
         # gen_sym_c2h, gen_sym_c2h_subgroup, gen_sym_d2h, gen_sym_d2h_subgroup, gen_sym_tops, gen_rccsd_ints, gen_uccsd_ints, and through
-        # _gen_rimp2_one / _gen_scf_df_one / _gen_cphf_one / _gen_cpks_one /
-        # _gen_tddft_one / _gen_tddft_grad_one / _gen_tddft_rpa_grad_one by gen_rimp2 / gen_scf_df / gen_cphf / gen_cphf_uhf / gen_cpks / gen_tddft /
+        # _gen_rimp2_one / _gen_scf_df_one / _gen_cphf_one / _gen_cpks_one / _gen_nmr_one /
+        # _gen_tddft_one / _gen_tddft_grad_one / _gen_tddft_rpa_grad_one by gen_rimp2 / gen_scf_df / gen_cphf / gen_cphf_uhf / gen_cpks / gen_nmr / gen_tddft /
         # gen_rpa / gen_tddft_grad / gen_tddft_rpa_grad, and by gen_tddft_s1_min and gen_tddft_sph (the
-        # six tddft_sph_* cases) and gen_tddft_df (the twelve tddft_df_* cases) directly. Update
+        # six tddft_sph_* cases) and gen_tddft_df (the twelve tddft_df_* cases),
+        # gen_tddft_triplet (the six tddft_triplet_* cases), gen_tddft_open (the eight tddft_open_* cases) and gen_spin_coupling (the five spin_coupling_* cases) directly. Update
         # this set when a new generator starts calling it.
         src = edit_once(SOURCE, "conv_tol_grad=1.0e-8, max_cycle=200,",
                         "conv_tol_grad=1.0e-8, max_cycle=201,")
         self.assertEqual(restaled(src),
                          {"rks", "scf_mgga", "scf_robust", "rimp2", "scf_df", "full_grad",
-                          "rimp2_uhf", "dh", "sph_corr", "cphf", "cphf_uhf", "cpks", "tddft", "tddft_grad", "tddft_s1_min", "tddft_rpa_grad", "rpa",
+                          "rimp2_uhf", "dh", "sph_corr", "cphf", "cphf_uhf", "cpks", "nmr", "tddft", "tddft_grad", "tddft_s1_min", "tddft_rpa_grad", "rpa",
                           "vib_thermo_water", "vib_thermo_hcn", "vib_thermo_nh3_planar",
                           "opt_ts_hcn", "rsh_g_water_wb97x", "rsh_g_nh2_wb97x", "rsh_g_water_wb97xv",
                           "soscf", "mom_excited", "chelpg", "dma", "dma_split", "esp_damping", "imagfreq_water_exact", "imagfreq_formamide_exact", "imagfreq_formamide_df", "scf_props", "ecp_scf", "fukui_chelpg", "ecp_grad", "ccsd_grad", "ccsd_t_response", "ccsd_t_response_deg", "sym_scf_cs", "sym_c2",
@@ -86,6 +87,18 @@ class RestaleTests(unittest.TestCase):
                           "tddft_df_formamide_cart_hf", "tddft_df_formamide_cart_pbe",
                           "tddft_df_formamide_cart_b3lyp", "tddft_df_formamide_sph_hf",
                           "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp",
+                          "tddft_triplet_water_cart_hf", "tddft_triplet_water_cart_svwn",
+                          "tddft_triplet_water_cart_pbe", "tddft_triplet_water_cart_b3lyp",
+                          "tddft_triplet_formaldehyde_sph_hf", "tddft_triplet_formaldehyde_sph_b3lyp",
+                          "tddft_open_nh2_631gs_hf", "tddft_open_nh2_631gs_svwn",
+                          "tddft_open_nh2_631gs_pbe", "tddft_open_nh2_631gs_b3lyp",
+                          "tddft_open_ch2_triplet_ccpvdz_hf", "tddft_open_ch2_triplet_ccpvdz_pbe",
+                          "tddft_open_ch2_triplet_ccpvdz_bhhlyp", "tddft_open_ch2_triplet_daugccpvdz_b3lyp",
+                          "spin_coupling_water_cart_hf", "spin_coupling_water_cart_svwn",
+                          "spin_coupling_water_cart_pbe", "spin_coupling_formaldehyde_sph_hf",
+                          "spin_coupling_formaldehyde_sph_b3lyp",
+                          "field_deriv_h2o2_hf", "field_deriv_water_svwn", "field_deriv_h2o2_pbe",
+                          "field_deriv_water_b3lyp", "ir_raman_water", "ir_raman_ethylene",
                           "hessian_rhf_water_6-31gs", "hessian_rhf_water_cc-pvdz",
                           "hessian_rhf_water_cc-pvtz", "hessian_rhf_water2_6-31gs",
                           "hessian_rimp2_water_6-31gs", "hessian_rimp2_water_cc-pvdz",

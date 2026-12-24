@@ -83,8 +83,8 @@ contains
                   new_unittest("CLI --rimp2 --grad over a UHF reference is refused", test_cli_rimp2_grad_uhf_refused), &
                   new_unittest("CLI -f b2plyp --df --grad JSON gradient matches pyscf", test_cli_dh_grad_df), &
                   new_unittest("CLI -f b2plyp --grad over a UKS reference is refused", test_cli_dh_grad_uks_refused), &
-                  new_unittest("CLI -f b2plyp --pcm --grad is refused", test_cli_dh_grad_pcm_refused), &
-                  new_unittest("CLI --rimp2 --grad over a PCM reference is refused", test_cli_rimp2_grad_pcm_refused) &
+                  new_unittest("CLI -f b2plyp --pcm --grad", test_cli_dh_grad_pcm), &
+                  new_unittest("CLI --rimp2 --pcm --grad", test_cli_rimp2_grad_pcm) &
                   ]
    end subroutine collect_cli_grad_rimp2_tests
 
@@ -220,20 +220,32 @@ contains
                           "an unrestricted (UKS) reference has no correlation gradient")
    end subroutine test_cli_dh_grad_uks_refused
 
-   subroutine test_cli_dh_grad_pcm_refused(error)
+   subroutine test_cli_dh_grad_pcm(error)
       type(error_type), allocatable, intent(out) :: error
-      call expect_refusal(error, ' water.xyz -b basis_sets/6-31g.json -f b2plyp --pcm cpcm --eps 78.3553 --grad', &
-                          '.pcm.out', "over a PCM reference")
-   end subroutine test_cli_dh_grad_pcm_refused
+      call matches_differences(error, ' -f b2plyp', '.dh_pcm.json', &
+                               "double hybrid total: scf energy + pt2 fraction x mp2 correlation", &
+                               [-0.0167372361_dp, -0.0047338162_dp, 0.0083686180_dp])
+   end subroutine test_cli_dh_grad_pcm
 
-   subroutine test_cli_rimp2_grad_pcm_refused(error)
-      !! The RI-MP2 gradient has no PCM response in its Z-vector: a PCM
-      !! reference must stop with a non-zero exit code and say so, not
-      !! return a gradient without the solvent terms.
+   subroutine test_cli_rimp2_grad_pcm(error)
       type(error_type), allocatable, intent(out) :: error
-      call expect_refusal(error, ' water.xyz -b basis_sets/6-31g.json --pcm cpcm --eps 78.3553 --rimp2 --grad', &
-                          '.rimp2_pcm.out', "over a PCM reference")
-   end subroutine test_cli_rimp2_grad_pcm_refused
+      call matches_differences(error, ' --rimp2 --frozen 0', '.rimp2_pcm.json', "scf energy + mp2 correlation", &
+                               [-0.0160579049_dp, -0.0025125236_dp, 0.0080289524_dp])
+   end subroutine test_cli_rimp2_grad_pcm
+
+   subroutine matches_differences(error, method, suffix, of, expected)
+      !! Water in C-PCM water: O z, H y and the other H's z against central differences of the
+      !! energy (what check_rimp2_grad.F90 and check_dh_grad.F90 print for the same cases).
+      type(error_type), allocatable, intent(out) :: error
+      character(*), intent(in) :: method, suffix, of
+      real(dp), intent(in) :: expected(3)
+      real(dp) :: grad(3, 3), worst
+      call cli_gradient(error, ' water.xyz -b basis_sets/cc-pvdz.json --cart --aux basis_sets/cc-pvdz-rifit.json'// &
+                        ' --pcm cpcm --eps 78.3553'//method, g_probe_json//suffix, 3, grad, of)
+      if (allocated(error)) return
+      worst = maxval(abs([grad(3, 1), grad(2, 2), grad(3, 3)] - expected))
+      call check(error, worst, 0.0_dp, thr=TOL, message="worst |CLI - finite difference| = "//to_string(worst, "es10.2"))
+   end subroutine matches_differences
 
    subroutine expect_refusal(error, args, suffix, reason)
       !! The CLI with `args` must exit non-zero and print `reason`.

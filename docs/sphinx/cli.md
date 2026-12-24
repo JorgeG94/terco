@@ -101,11 +101,15 @@ terco water.xyz -b def2-svp -f pbe0 --df --grad   # the DF gradient follows the 
 
 | Flag | Meaning |
 |---|---|
-| `--grad` | analytic nuclear gradient after the SCF |
+| `--grad` | analytic nuclear gradient after the SCF; with `--pcm`, that of the energy in the continuum, also for `--rimp2` and the double hybrids (the charges are those of the reference density) |
 | `--grad-grid-response`, `--no-grad-grid-response` | Kohn-Sham `--grad` with the grid response (the default: the exact derivative of terco's own energy, whose grid moves with the nuclei) or without it (Pulay terms only, pyscf's default; about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; a warning for the RI-MP2/double-hybrid gradient (it always differentiates the grid) and the TDDFT gradient (`--[no-]tddft-grid-response`); with `--opt` or `--hessian` the Pulay-only gradient is not the derivative of the energy, so leave it on there (warned). Giving both is refused |
 | `--polarizability` | static dipole polarizability (CPHF, or CPKS for a restricted `--func`) at the converged SCF, written to `--json` under `"polarizability"` (the 3x3 tensor and its isotropic value, a.u.). Refused at input with a spherical basis (add `--cart`), `--rimp2` or a double hybrid, `--riccsd`, `--df`, `--pcm`, a named `--symmetry` group, an unrestricted functional or more than one rank |
+| `--spin-spin-coupling` | indirect nuclear spin-spin coupling constants at the converged closed-shell SCF, **the Fermi-contact term only**, printed in Hz and written to `--json` as `"spin_spin_coupling"` (see [below](#spin-spin-couplings)) |
+| `--nmr` | nuclear magnetic shielding tensors with gauge-including atomic orbitals (GIAO), closed-shell Hartree-Fock, LDA, GGA and global hybrids, exact integrals, s, p and d shells, Cartesian or spherical; a table of the isotropic shieldings and anisotropies, and the tensors in `--json` under `"nmr_shielding"` (ppm). Refused before the SCF: an open shell, a meta-GGA, range-separated, VV10 or double-hybrid functional, `--rimp2`, `--riccsd`, `--df`, `--pcm`, `--ecp`, f shells, a named `--symmetry` group, more than one rank |
 | `--hessian` | Cartesian Hessian (`--hessian-method`), then harmonic frequencies and RRHO thermochemistry |
-| `--hessian-method` | `fd` (the default): central differences of the analytic gradient, for everything that has one. `analytic`: the coupled-perturbed equations, for Hartree-Fock and every functional, restricted or unrestricted, and for the double hybrids and `--rimp2` over a closed-shell reference (Hartree-Fock, or an LDA or GGA with or without global exact exchange; frozen core included). Hartree-Fock and the functionals take `--df` (what the fitted SCF runs: closed shells, no range separation), RI-MP2 and the double hybrids only four-centre integrals. An effective core potential is covered (with f functions in the basis, projected channels up to f: not Ce or the other lanthanides); no `--pcm`; one rank (shells up to the build's `TERCO_LMAX`, at most f). With `--df` and exact exchange the host holds four (basis x occupied x auxiliary) tensors. With `--rimp2` or a double hybrid the amplitudes, 8 (active occupied x virtual)^2 bytes, stay on the device; a molecule for which they do not fit is refused. The integration grid is held fixed: against `fd`, whose grid moves, water, H2S and HBr frequencies differ by up to 0.3 cm-1 with PBE and 3 cm-1 with r2SCAN at `--grid 3`. It continues the SCF to a commutator of 1e-7 if it stopped above that. `TRC_HESS_ATOM_BATCH` sets how many atoms' derivative Fock matrices are held at once (default: what the device's free memory holds). The coupled-perturbed solve skips integrals by its trial densities as well; `TRC_HESS_DENSITY_SCREEN=0` turns that off |
+| `--ir` | infrared intensities (km/mol) of the harmonic modes; implies `--hessian`. Closed-shell Hartree-Fock and LDA, GGA or global-hybrid Kohn-Sham with exact integrals; anything else (`--uhf`, `--df`, `--pcm`, meta-GGA, range separation, VV10, `--rimp2`, ...) is refused before the SCF |
+| `--raman` | static Raman activities (A^4/amu) and depolarisation ratios as well; implies `--ir`, with the same limits. Both go to `--json` under `"vibrational_analysis"` ({doc}`output`); the equations are in {doc}`theory` |
+| `--hessian-method` | `fd` (the default): central differences of the analytic gradient, for everything that has one, `--pcm` included. `analytic`: the coupled-perturbed equations, for Hartree-Fock and every functional, restricted or unrestricted, and for the double hybrids and `--rimp2` over a closed-shell reference (Hartree-Fock, or an LDA or GGA with or without global exact exchange; frozen core included). Hartree-Fock and the functionals take `--df` (what the fitted SCF runs: closed shells, no range separation), RI-MP2 and the double hybrids only four-centre integrals. An effective core potential is covered (with f functions in the basis, projected channels up to f: not Ce or the other lanthanides), and so is `--pcm`, whose cavity moves with the atoms, for every method above; one rank (shells up to the build's `TERCO_LMAX`, at most f). With `--df` and exact exchange the host holds four (basis x occupied x auxiliary) tensors. With `--rimp2` or a double hybrid the amplitudes, 8 (active occupied x virtual)^2 bytes, stay on the device; a molecule for which they do not fit is refused. The integration grid is held fixed: against `fd`, whose grid moves, water, H2S and HBr frequencies differ by up to 0.3 cm-1 with PBE and 3 cm-1 with r2SCAN at `--grid 3`. It continues the SCF to a commutator of 1e-7 if it stopped above that. `TRC_HESS_ATOM_BATCH` sets how many atoms' derivative Fock matrices are held at once (default: what the device's free memory holds). The coupled-perturbed solve skips integrals by its trial densities as well; `TRC_HESS_DENSITY_SCREEN=0` turns that off |
 | `--step` | `--hessian-method fd`'s displacement, Bohr (0.005) |
 | `--temperature`, `--pressure`, `--symmetry-number`, `--masses` | `--hessian`'s thermochemistry inputs |
 | `--opt` | optimise the geometry with DL-FIND (needs a `-DTERCO_ENABLE_DLFIND=ON` build; see {doc}`install`) |
@@ -138,11 +142,11 @@ terco water.xyz -b def2-svp -f wb97x-v --grad
 | `--efp-fit` | for molecular dynamics snapshots and other geometries that are not exactly rigid: put each potential where its atoms fit the fragment's best (least rms distance, every atom counting the same). The energy is that of the placed potentials, not of the distorted geometry; the largest and mean misfit are printed. More than 0.5 Bohr rms is refused: another conformer, or its mirror image, needs its own `.efp` file, and of several that match the best fit is taken |
 | `--efp-damping` | damping of the induction field, the a of 1 - exp(-a r²)(1 + a r²) in 1/Bohr² (0, none; GAMESS uses 0.6 in clusters) |
 | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free). Smaller blocks give the same energy |
-| `--tddft` | singlet excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (closed-shell RHF/RKS; LDA, GGA and global-hybrid functionals) |
+| `--tddft` | excitation energies, oscillator strengths and (RPA) \|\|Y\|\|^2 after the SCF (RHF/RKS, and UHF/UKS with `--uhf`; LDA, GGA and global-hybrid functionals) |
 | `--tddft-roots` | roots wanted (3) |
 | `--tddft-root` | the root `--grad` and `--opt` follow, from 1 (1) |
 | `--tddft-approx` | `tda` (the default; CIS for Hartree-Fock) or `rpa` (TDHF / Casida) |
-| `--tddft-spin` | `singlet`; `triplet` is refused |
+| `--tddft-spin` | `singlet` (the default), `triplet`, `both`: `--tddft-roots` of each, merged by energy, or `flip`: spin-flip TDA from a `--uhf` high-spin reference. Energies only for the last three. The roots of an open shell need no value |
 | `--tddft-tol`, `--tddft-iterations` | Davidson residual norm (1e-8) and iteration limit (50) |
 | `--tddft-missed-root-iterations` | iterations after the probe that still iterate candidate Ritz pairs, the missed-root guard (0, the default: none is iterated and they are reported open, naming this option; 24 recovers a root the guesses miss, at about twice the wall time on 40 waters; `--grad` and `--opt`, which follow a root by index, use 24 unless this is given) |
 | `--tddft-cpks-tol` | residual norm of the gradient's Z-vector (1e-9) |
@@ -172,16 +176,69 @@ block counts both warnings (`tddft_state_changes`, `tddft_gap_warnings`).
 `--opt-init-hessian terco` with `--opt-algorithm nr` or a P-RFO saddle search is
 refused with `--tddft`: the excited-state gradient has no Hessian to difference.
 
-Refused before the SCF, with the reason: triplets, an open shell, meta-GGAs,
+A triplet has no Coulomb term and the spin-difference exchange-correlation
+kernel; its oscillator strength is zero by spin. If the closed shell is unstable
+against spin polarisation (stretched bonds, diradicals; common for Hartree-Fock)
+the triplet solve stops and says that the reference is triplet-unstable:
+converge an unrestricted reference instead.
+
+With `--uhf` the roots are the spin-conserving ones of the unrestricted
+reference. Alpha and beta excitations mix, so a root has no multiplicity (the
+spin column says `unrestricted`) and its dominant pair names the spins. The RPA
+of a degenerate open shell such as OH has a root at zero, the rotation of the
+hole inside the level; it is dropped and the log says so. An unstable reference
+stops the solve by name.
+
+`--tddft-spin flip` starts from the high-spin state (a triplet, `--uhf 2`) and
+turns one alpha electron into a beta one, which reaches the low-spin states a
+single determinant describes badly: open-shell singlets, diradicals, bond
+breaking. Energies are relative to the high-spin reference and can be negative.
+<S^2> is printed for every root, 0 for a singlet and 2 for the triplet's own
+M = 0 component; values in between are spin-contaminated. The kernel is
+collinear, so only exact exchange couples the excitations. Use a hybrid with
+much of it (BHHLYP, 50%); for a pure functional the roots are orbital-energy
+differences, with a warning.
+
+Refused before the SCF, with the reason: `--grad` or `--opt` of a triplet or an open shell, meta-GGAs,
 range-separated hybrids, VV10, double hybrids, an f basis,
 `--df` with `--grad` or `--opt` (the energies over a fit are implemented, the gradient
-is not yet), `--pcm`, `--rimp2`, `--riccsd`, `--hessian` and more than one rank.
+is not yet) or with an open shell, core potentials with an open shell, `--pcm`, `--rimp2`, `--riccsd`, `--hessian` and more than one rank.
 
 ```sh
 terco water.xyz -b 6-31gs -f pbe --tddft --tddft-roots 4                 # energies
+terco water.xyz -b 6-31gs -f pbe --tddft --tddft-spin both               # singlets and triplets
+terco oh.xyz -b cc-pvdz --uhf 1 --tddft --tddft-approx rpa               # open shell
+terco ch2.xyz -b cc-pvdz -f bhhlyp --uhf 2 --tddft --tddft-spin flip     # spin flip from the triplet
 terco water.xyz -b 6-31g -f pbe --tddft --tddft-root 2 --grad            # gradient of root 2
 terco h2co.xyz -b 6-31g --tddft --tddft-root 1 --opt                     # S1 geometry (CIS)
 ```
+
+## Spin-spin couplings
+
+```sh
+terco water.xyz -b 6-31gs -f b3lyp --spin-spin-coupling --json water.json
+```
+
+`--spin-spin-coupling` (TOML: `[driver] spin_spin_coupling = true`) computes the
+coupling constant J between every pair of nuclei: one triplet coupled-perturbed solve per
+nucleus over the converged closed-shell SCF, for Hartree-Fock and LDA, GGA and
+global-hybrid functionals with exact integrals. Of Ramsey's four contributions it has
+**the Fermi-contact term only**: most of a coupling that involves hydrogen, but the
+missing spin-dipole and spin-orbit terms matter with fluorine or a multiple bond between
+heavy atoms. An open shell, `--df`, `--pcm`, a correlated method, an ECP, a meta-GGA, a
+range-separated hybrid, VV10, a named `--symmetry` group and more than one rank are
+refused before the SCF.
+
+- Use a functional. Hartree-Fock overestimates couplings badly and is often
+  triplet-unstable, in which case the response has no solution and the run stops with
+  that reason.
+- The contact term reads the orbitals at the nucleus, where a standard contracted basis
+  is at its worst. Use a basis made for couplings (pcJ-n, or s functions uncontracted
+  with tight ones added); with a valence basis read the numbers as a pattern, not as
+  widths.
+- J in hertz belongs to a pair of isotopes: the ones an NMR experiment observes (1H, 13C,
+  15N, 17O, 19F, ... through Cl), named in the output. The reduced coupling K, in
+  10^19 T^2/J, belongs to none and is given for every element.
 
 ## Fukui / charge analysis
 

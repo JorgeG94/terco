@@ -1,0 +1,15 @@
+# Collinear spin-flip TDA from the triplet of methylene, against tddft_open_ch2_triplet_ccpvdz_bhhlyp.ref.
+[molecule]
+geometry = "ch2_triplet.xyz"
+unpaired = 2
+
+[basis]
+main = "basis_sets/cc-pvdz.json"
+
+[scf]
+functional = "bhhlyp"
+
+[tddft]
+enabled = true
+roots = 4
+spin = "flip"

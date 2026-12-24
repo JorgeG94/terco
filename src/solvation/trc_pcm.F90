@@ -130,6 +130,9 @@ module trc_pcm
       procedure :: build_operators => pcm_build_operators
       procedure :: solve => pcm_solve
       procedure :: operator => pcm_operator
+      procedure :: charges => pcm_charges
+      procedure :: add_response => pcm_add_response
+      procedure :: is_built => pcm_is_built
       procedure :: release => pcm_release
    end type trc_pcm_t
 
@@ -717,6 +720,50 @@ contains
       !$acc update self(this%q)
       this%q_total = sum(this%q)
    end subroutine pcm_operator
+
+   subroutine pcm_charges(this, la, b, pl, dtot)
+      !! this%v and this%q at the density `dtot`: `operator` without its Fock matrix, on one rank. What
+      !! trc_pcm_grad's pcm_grad_add reads. `dtot` Cartesian, device-resident.
+      class(trc_pcm_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: la   !! the caller's handles, initialised
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in) :: dtot(b%nao, b%nao)
+      integer :: n
+      n = this%surface%n_points
+      call trc_pcm_potential(b, pl, n, this%surface%coords, this%surface%zeta, dtot, this%v)
+      call axpby(n, 1.0_dp, this%v_nuc, -1.0_dp, this%v)
+      call this%solve(la, this%v, this%q)
+   end subroutine pcm_charges
+
+   subroutine pcm_add_response(this, la, b, pl, d, g)
+      !! g += the reaction field of `d` alone: the change of `operator`'s matrix with the density, which is
+      !! linear in it. For the coupled-perturbed equations. `d` is the total (spin-summed) density of a
+      !! perturbation, symmetric, of any sign. Both Cartesian and device-resident; the charges of the
+      !! last `operator` or `charges` are left as they are.
+      class(trc_pcm_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: la   !! the caller's handles, initialised
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in) :: d(b%nao, b%nao)
+      real(dp), intent(inout) :: g(b%nao, b%nao)
+      real(dp), allocatable :: v(:), q(:)
+      integer :: n
+      n = this%surface%n_points
+      allocate (v(n), q(n))
+      !$acc enter data create(v, q)
+      ! The electrons' potential is -v and the Fock matrix takes -q: the two signs cancel.
+      call trc_pcm_potential(b, pl, n, this%surface%coords, this%surface%zeta, d, v)
+      call this%solve(la, v, q)
+      call trc_pcm_fock(b, pl, n, this%surface%coords, this%surface%zeta, q, g)
+      !$acc exit data delete(v, q)
+   end subroutine pcm_add_response
+
+   pure logical function pcm_is_built(this) result(built)
+      !! The cavity, its operators and the nuclear potential are there (`build`)
+      class(trc_pcm_t), intent(in) :: this
+      built = allocated(this%v_nuc)
+   end function pcm_is_built
 
    subroutine pcm_release(this)
       !! Release everything; reusable after another `init`

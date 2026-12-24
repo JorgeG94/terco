@@ -7,9 +7,11 @@ submodule (trc_run) trc_run_excited
    use trc_constants, only: HARTREE_TO_EV
    use trc_capi, only: trc_set_tddft, trc_set_tddft_convergence, trc_set_tddft_missed_root_iterations, &
                        trc_set_tddft_density_screen, trc_run_tddft, trc_tddft_nroots, &
-                       trc_tddft_window_open, trc_tddft_energies, trc_tddft_character, trc_tddft_energy
+                       trc_tddft_window_open, trc_tddft_energies, trc_tddft_spins, trc_tddft_character, trc_tddft_energy, &
+                       trc_tddft_spin_squares, trc_tddft_character_spins
    use trc_scf_settings, only: trc_scf_options_t
-   use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_refusal, trc_tddft_run_pair_label
+   use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_refusal, trc_tddft_run_pair_label, &
+                            TDDFT_SPIN_SINGLET, TDDFT_SPIN_TRIPLET, TDDFT_SPIN_BOTH, TDDFT_SPIN_FLIP
    implicit none
 
    integer(c_int), parameter :: FOLLOWED_ROOT_BUDGET = 24_c_int
@@ -92,11 +94,21 @@ contains
       end if
    end subroutine parse_values
 
+   pure integer function spin_code(word) result(code)
+      !! trc_tddft_run's spin code of a --tddft-spin word.
+      character(len=*), intent(in) :: word
+      code = TDDFT_SPIN_SINGLET
+      if (word == "triplet") code = TDDFT_SPIN_TRIPLET
+      if (word == "both") code = TDDFT_SPIN_BOTH
+      if (word == "flip") code = TDDFT_SPIN_FLIP
+   end function spin_code
+
    subroutine parse_words(r)
-      !! `--tddft-approx` and `--tddft-spin`: the words, and the refusal of the triplet.
+      !! `--tddft-approx` and `--tddft-spin`: the words.
       type(run_t), intent(inout) :: r
       character(len=:), allocatable :: sval
 
+      r%tddft_spin = "singlet"
       if (r%cli%is_set("tddft-approx")) then
          call r%cli%get("tddft-approx", sval, r%err)
          call run_check(r, N_APPROX)
@@ -113,11 +125,19 @@ contains
          call r%cli%get("tddft-spin", sval, r%err)
          call run_check(r, N_SPIN)
          sval = run_to_lower_alloc(trim(sval))
-         if (sval == "triplet") then
-            call run_die(r, N_SPIN//": triplet excitations are not implemented (only singlets, of a closed-shell reference)")
-         else if (sval /= "singlet") then
-            call run_die(r, N_SPIN//" must be singlet, got '"//sval//"'")
+         if (sval /= "singlet" .and. sval /= "triplet" .and. sval /= "both" .and. sval /= "flip") then
+            call run_die(r, N_SPIN//" must be singlet, triplet, both or flip, got '"//sval//"'")
          end if
+         if (sval /= "flip" .and. r%uhf /= 0) then
+            call run_die(r, N_SPIN//" = "//sval//" is for closed-shell references; the roots of an open shell have no "// &
+                         "multiplicity (leave the option out, or take flip for spin-flip states)")
+         end if
+         r%tddft_spin = sval
+      else if (r%uhf /= 0) then
+         r%tddft_spin = "unrestricted"
+      end if
+      if (r%tddft_spin == "flip" .and. r%uhf < 1) then
+         call run_die(r, N_SPIN//" = flip needs a high-spin reference: give the unpaired electrons with --uhf")
       end if
    end subroutine parse_words
 
@@ -131,15 +151,6 @@ contains
       if (r%rimp2) call run_die(r, "--tddft cannot be combined with --rimp2 or a double-hybrid functional: "// &
                                 "there is no excited-state correlation energy here")
       if (r%cc) call run_die(r, "--tddft cannot be combined with --riccsd or --riccsd-t")
-      if (r%uhf /= 0) then
-         if (r%cli%is_set("uhf")) then
-            call run_die(r, "--tddft is closed-shell only; --uhf "//to_string(r%uhf)//" asks for unpaired electrons "// &
-                         "(UHF/UKS excited states are not implemented)")
-         else
-            call run_die(r, "--tddft is closed-shell only; the "//to_string(r%nelec)//" electrons of this molecule "// &
-                         "(charge "//to_string(r%chrg)//") cannot all be paired: check --charge")
-         end if
-      end if
       if (r%hessian) call run_die(r, "--tddft has no Hessian: it cannot be combined with --hessian or --opt-freq")
       if (len(r%pcm) > 0) call run_die(r, "--tddft has no solvent response: it cannot be combined with --pcm")
       if (r%nranks > 1) call run_die(r, "--tddft runs on one rank (the response path is not rank-split)")
@@ -148,16 +159,19 @@ contains
       sopts%functional = r%func
       sopts%df = r%df
       opts%nroots = r%tddft_nroots
+      opts%tda = r%tddft_tda
+      opts%spin = spin_code(r%tddft_spin)
       opts%target_root = r%tddft_root
       ! The energies run over a fit; the gradient (--grad, --opt) does not yet.
-      reason = trc_tddft_run_refusal(sopts, opts, gradient=r%grad .or. r%opt)
+      reason = trc_tddft_run_refusal(sopts, opts, gradient=r%grad .or. r%opt, nspin=merge(2, 1, r%uhf /= 0))
       if (len_trim(reason) > 0) call run_die(r, trim(reason))
    end subroutine refuse_combinations
 
    module subroutine run_tddft_parse(r)
       !! Reads `--tddft` and the `--tddft-*` options. Every combination the method does not cover is refused here,
-      !! before the SCF, with the library's own message where it has one: a triplet, an unrestricted reference, a
-      !! meta-GGA, range-separated or VV10 functional, --pcm, and --df with --grad or --opt.
+      !! before the SCF, with the library's own message where it has one: a meta-GGA,
+      !! range-separated or VV10 functional, --pcm, --df or a triplet with --grad or --opt, and for an open shell
+      !! --grad, --opt, singlets and triplets, and --df.
       type(run_t), intent(inout) :: r
       logical :: any_option
 
@@ -196,8 +210,13 @@ contains
       !! The library's TDDFT settings from the parsed options. The solver settings are passed only when one was
       !! given, so the library's defaults (1e-8, 50 iterations, a Z-vector tolerance of 1e-9) stand otherwise.
       type(run_t), intent(in) :: r
+      integer(c_int) :: manifold
 
-      call run_api(r, trc_set_tddft(r%h, int(r%tddft_nroots, c_int), merge(1_c_int, 0_c_int, r%tddft_tda), 1_c_int, &
+      manifold = 1_c_int
+      if (r%tddft_spin == "triplet") manifold = 0_c_int
+      if (r%tddft_spin == "both") manifold = 2_c_int
+      if (r%tddft_spin == "flip") manifold = -2_c_int
+      call run_api(r, trc_set_tddft(r%h, int(r%tddft_nroots, c_int), merge(1_c_int, 0_c_int, r%tddft_tda), manifold, &
                                     int(r%tddft_root, c_int), merge(1_c_int, 0_c_int, r%tddft_grid_response)))
       if (r%tddft_tol > 0.0_dp .or. r%tddft_iterations > 0 .or. r%tddft_cpks_tol > 0.0_dp .or. r%tddft_sweep > 0) then
          call run_api(r, trc_set_tddft_convergence(r%h, real(r%tddft_tol, c_double), int(r%tddft_iterations, c_int), &
@@ -223,19 +242,30 @@ contains
       !! that did not converge stops the run with the library's message (`run_api`).
       type(run_t), intent(inout) :: r
       integer(c_int) :: nroots, nopen
-      real(c_double), allocatable :: omega(:), oscillator(:), ynorm(:), dipole(:), weight(:)
-      integer(c_int), allocatable :: hole(:), particle(:)
+      real(c_double), allocatable :: omega(:), oscillator(:), ynorm(:), dipole(:), weight(:), spin_square(:)
+      integer(c_int), allocatable :: hole(:), particle(:), spins(:), hole_spin(:), particle_spin(:)
 
       call run_api(r, trc_run_tddft(r%h))
       call run_api(r, trc_tddft_nroots(r%h, nroots))
       allocate (omega(nroots), oscillator(nroots), ynorm(nroots), dipole(3*nroots), weight(nroots))
-      allocate (hole(nroots), particle(nroots))
+      allocate (hole(nroots), particle(nroots), spins(nroots))
       call run_api(r, trc_tddft_energies(r%h, nroots, omega, oscillator, ynorm, dipole))
+      call run_api(r, trc_tddft_spins(r%h, nroots, spins))
       call run_api(r, trc_tddft_character(r%h, nroots, hole, particle, weight))
+      allocate (hole_spin(nroots), particle_spin(nroots))
+      call run_api(r, trc_tddft_character_spins(r%h, nroots, hole_spin, particle_spin))
+      r%tddft_hole_spin = int(hole_spin)
+      r%tddft_particle_spin = int(particle_spin)
+      if (r%tddft_spin == "flip") then
+         allocate (spin_square(nroots))
+         call run_api(r, trc_tddft_spin_squares(r%h, nroots, spin_square))
+         r%tddft_spin_square = real(spin_square, dp)
+      end if
       call run_api(r, trc_tddft_energy(r%h, r%tddft_etot))
       call run_api(r, trc_tddft_window_open(r%h, nopen))
       r%tddft_n = int(nroots)
       r%tddft_open = int(nopen)
+      r%tddft_spins = int(spins)
       r%tddft_omega = real(omega, dp)
       r%tddft_osc = real(oscillator, dp)
       r%tddft_ynorm = real(ynorm, dp)
@@ -252,20 +282,36 @@ contains
    module subroutine run_tddft_summary(r)
       !! The excited states, in the output's own table: the energy in hartree and eV, the oscillator strength, ||Y||^2
       !! (zero for the TDA) and the dominant orbital pair with its share of X^2 - Y^2. The root --grad and --opt
-      !! follow is marked.
+      !! follow is marked. With both manifolds each root's line ends in its spin, and with spin flip, whose roots have no
+      !! oscillator strength, <S^2> takes that column.
       type(run_t), intent(in) :: r
       character(len=1024) :: logline
+      character(len=:), allocatable :: manifold, mark
+      real(dp), allocatable :: shown(:)
+      logical :: flip
       integer :: k
 
+      manifold = r%tddft_spin
+      flip = manifold == "flip"
+      if (manifold == "both") manifold = "singlet and triplet"
+      if (flip) manifold = "spin flip, relative to the reference"
+      mark = "; the root --grad/--opt follow is marked *)"
+      if (r%tddft_spin /= "singlet") mark = ")"
       call global_logger%info("")
-      call global_logger%info("   excited states (singlet, "//merge("TDA", "RPA", r%tddft_tda)//", "// &
-                              to_string(r%tddft_n)//" roots; the root --grad/--opt follow is marked *)")
+      call global_logger%info("   excited states ("//manifold//", "//merge("TDA", "RPA", r%tddft_tda)//", "// &
+                              to_string(r%tddft_n)//" roots"//mark)
       call global_logger%info("   ----------------------------------------------------------------------------------")
-      call global_logger%info("      root   omega (Eh)      omega (eV)         f        ||Y||^2   dominant pair (weight)")
+      call global_logger%info("      root   omega (Eh)      omega (eV)      "//merge("<S^2>", "   f ", flip)// &
+                              "      ||Y||^2   dominant pair (weight)")
+      shown = r%tddft_osc
+      if (flip) shown = r%tddft_spin_square
       do k = 1, r%tddft_n
-         write (logline, "(a,a1,i4,f15.8,f14.6,f12.6,f12.6,3x,a,a,f4.2,a)") "   ", merge("*", " ", k == r%tddft_root), k, &
-            r%tddft_omega(k), r%tddft_omega(k)*HARTREE_TO_EV, r%tddft_osc(k), r%tddft_ynorm(k), &
-            trc_tddft_run_pair_label(r%tddft_hole(k), r%tddft_particle(k)), "  (", r%tddft_weight(k), ")"
+         write (logline, "(a,a1,i4,f15.8,f14.6,f12.6,f12.6,3x,a,a,f4.2,a)") "   ", &
+            merge("*", " ", k == r%tddft_root .and. r%tddft_spin == "singlet"), k, &
+            r%tddft_omega(k), r%tddft_omega(k)*HARTREE_TO_EV, shown(k), r%tddft_ynorm(k), &
+            trc_tddft_run_pair_label(r%tddft_hole(k), r%tddft_particle(k), r%tddft_hole_spin(k), &
+                                     r%tddft_particle_spin(k)), "  (", r%tddft_weight(k), ")"
+         if (r%tddft_spin == "both") logline = trim(logline)//merge("  triplet", "  singlet", r%tddft_spins(k) == 3)
          call global_logger%info(trim(logline))
       end do
       call global_logger%info("   ----------------------------------------------------------------------------------")

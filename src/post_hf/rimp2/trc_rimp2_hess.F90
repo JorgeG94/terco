@@ -52,6 +52,10 @@ module trc_rimp2_hess
    !! derivative f_xc'[D_KS^Y, P] (trc_xc_hess' along_*). c multiplies the result. The integration
    !! grid is held fixed, as in the reference's own Hessian.
    !!
+   !! IN A PCM the reference carries the reaction field of its own density and the amplitudes see it through
+   !! the orbitals only, as in the energy and the gradient. E_pcm is quadratic in the density, so it enters
+   !! where the two-electron terms do: h + G[D_HF], G[X], and along P (trc_scf_hess_pcm's along_*).
+   !!
    !! WORK AND MEMORY. The amplitudes and their derivatives are (nocc nvir)^2 naux per
    !! perturbation, the fitted integrals' transformations nao^2 nocc naux. t is held on the
    !! device, (nocc nvir)^2; its derivative never is, but for a few occupied orbitals at a time.
@@ -83,6 +87,7 @@ module trc_rimp2_hess
                            trc_scf_hessian_ks, scf_hess_expand_orbitals, scf_hess_column_products
    use trc_sph, only: sph_mo_to_cart, sph_metric_cart_to_sph, sph_cols_sph_to_cart_block, sph_fold_cols_cart_to_sph
    use trc_scf_driver, only: trc_grid_cache_t
+   use trc_scf_hess_pcm, only: trc_hess_continuum_t, trc_hess_pcm_t
    use trc_step_table, only: step_table_t
    use trc_xc_functional, only: trc_xc_functional_t, XC_FAMILY_MGGA
    use trc_xc_hess, only: trc_xc_hess_t
@@ -111,6 +116,8 @@ module trc_rimp2_hess
       type(trc_xc_functional_t) :: func
       !! The Kohn-Sham reference's functional, an LDA or GGA with or without global exact exchange:
       !! its own semilocal part and `exx`. Without kernels: Hartree-Fock.
+      type(trc_hess_continuum_t) :: continuum
+      !! The polarisable continuum the SCF ran in, if any.
       real(dp) :: scale = 1.0_dp
       !! c in E = E_ref + c E_RI-MP2, a double hybrid's perturbative fraction.
       logical :: verbose = .false.
@@ -182,6 +189,8 @@ module trc_rimp2_hess
       !! `cp`'s kernel is the functional's trc_xc_hess_t.
       real(dp) :: xc_bytes = 0.0_dp
       !! What its passes take of the device.
+      real(dp) :: pcm_bytes = 0.0_dp
+      !! What the continuum's take, `cp`'s solvent.
       real(dp), allocatable :: dks(:, :, :), prel(:, :, :)
       !! (n, n, 1), Kohn-Sham: the reference's density and P = C D C^T.
       type(trc_ecp_t) :: ecp
@@ -247,6 +256,7 @@ contains
       ref_opts%eri_thresh = opts%eri_thresh
       ref_opts%decontract = opts%decontract
       ref_opts%ecp = opts%ecp
+      ref_opts%continuum = opts%continuum
       ref_opts%conv_residual = opts%conv_residual
       ref_opts%keep_response = .true.
       ref_opts%verbose = opts%verbose
@@ -266,7 +276,8 @@ contains
       call setup(w, b, aux, la, eri, orbitals, opts)
       if (func%nk > 0) call kohn_sham_setup(w, b, la, func, grids)
       w%uvo = reshape(ref%u, [w%nv, w%nocc, w%ndof])
-      call choose_sizes(w, b, eri, opts, error)
+      call continuum_setup(w, b, la, opts, error)
+      if (.not. error%has_error()) call choose_sizes(w, b, eri, opts, error)
       if (.not. error%has_error()) then
          call amplitudes(w, b, aux, la, res%e_corr)
          allocate (half(w%ndof, w%ndof), source=0.0_dp)
@@ -394,7 +405,7 @@ contains
       real(dp) :: n
       n = real(w%n, dp)
       ! t, c, Gamma and one more tensor of their shape.
-      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp)) + w%xc_bytes
+      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp)) + w%xc_bytes + w%pcm_bytes
       ! Three perturbations' tensors and MO matrices, or their derivative Fock matrices.
       per_atom = 3.0_dp*8.0_dp*(3.0_dp*real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp) + real(w%nw, dp)**2)
       if (w%kohn_sham) per_atom = per_atom + 3.0_dp*8.0_dp*n*real(w%m, dp)
@@ -489,6 +500,22 @@ contains
       end select
    end subroutine kohn_sham_setup
 
+   subroutine continuum_setup(w, b, la, opts, error)
+      !! The solvent's cavity and operators, if there is one.
+      type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_rimp2_hess_options_t), intent(in) :: opts
+      type(error_t), intent(inout) :: error
+      if (len_trim(opts%continuum%model) == 0) return
+      allocate (trc_hess_pcm_t :: w%cp%solvent)
+      select type (solvent => w%cp%solvent)
+      type is (trc_hess_pcm_t)
+         call solvent%setup(b, la, opts%continuum, opts%eri_thresh, error)
+         if (.not. error%has_error()) w%pcm_bytes = solvent%along_bytes(b%natm)
+      end select
+   end subroutine continuum_setup
+
    subroutine relaxed_kernel(w, b, la, func)
       !! P, and the functional's derivatives along it.
       type(work_t), intent(inout) :: w
@@ -518,6 +545,12 @@ contains
             call xc%release()
          end select
          !$acc exit data delete(w%dks, w%prel)
+      end if
+      if (allocated(w%cp%solvent)) then
+         select type (solvent => w%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%release()
+         end select
       end if
       !$acc exit data delete(w%c, w%eps, w%cw, w%at_ao, w%at_aux, w%at_auxc)
       !$acc exit data delete(w%jl, w%dj, w%gamma2, w%d0, w%d, w%wmo, w%gp0, w%t1)
@@ -877,6 +910,14 @@ contains
       call scale(int(w%n, int64)**2, -1.0_dp, wao)     ! the kernels' overlap term is -W.S
       call hess_integrals_one_electron(b, w%pl, wao, p, half)
       call trc_ecp_hess_skeleton(b, w%ecp, p, half, error)
+      if (allocated(w%cp%solvent) .and. .not. error%has_error()) then
+         ! `wao` is spent: the reference's density.
+         call la%gemm("N", "T", w%n, w%n, w%nocc, 2.0_dp, w%c, w%n, w%c, w%n, 0.0_dp, wao, w%n)
+         select type (solvent => w%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%along_skeleton(b, la, wao, p, half)
+         end select
+      end if
       !$acc exit data delete(p, wao)
       deallocate (p, wao)
       if (error%has_error()) return
@@ -995,6 +1036,12 @@ contains
          end select
          !$acc exit data delete(spent)
       end if
+      if (allocated(w%cp%solvent)) then
+         select type (solvent => w%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%matrices(b, la, slot, na, fx)
+         end select
+      end if
       do k = 1, bt%ny
          a = (k + 2)/3
          x = k - 3*(a - 1)
@@ -1023,15 +1070,23 @@ contains
          call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 0.0_dp, bt%gxd(1, 1, k))
       end do
       !$acc exit data delete(fx, density)
-      if (w%kohn_sham) then
+      if (w%kohn_sham .or. allocated(w%cp%solvent)) then
          deallocate (fx)
          allocate (fx(w%n, w%n, 3, na))
          !$acc enter data create(fx)
          call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
-         select type (xc => w%cp%kernel)
-         type is (trc_xc_hess_t)
-            call xc%along_matrices(b, la, w%dks, w%prel, slot, fx, half)
-         end select
+         if (w%kohn_sham) then
+            select type (xc => w%cp%kernel)
+            type is (trc_xc_hess_t)
+               call xc%along_matrices(b, la, w%dks, w%prel, slot, fx, half)
+            end select
+         end if
+         if (allocated(w%cp%solvent)) then
+            select type (solvent => w%cp%solvent)
+            type is (trc_hess_pcm_t)
+               call solvent%along_matrices(b, la, slot, na, fx)
+            end select
+         end if
          do k = 1, bt%ny
             a = (k + 2)/3
             call half_to_mo(la, w%n, w%m, w%c, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, bt%gxd(1, 1, k))

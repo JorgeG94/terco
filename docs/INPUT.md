@@ -220,17 +220,18 @@ method = "ri-ccsd(t)"      # frozen core counted by element, cc-pvdz-rifit
 
 ### `[tddft]`
 
-Singlet excitation energies of a closed-shell RHF or RKS reference, and with
+Singlet or triplet excitation energies of a closed-shell RHF or RKS reference, those of an open shell
+(`[molecule] unpaired`), spin-flip states, and with
 `[driver] gradient` or `optimize` the gradient or the geometry optimisation of
-one excited state.
+one singlet excited state.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `enabled` | bool | `--tddft` | run the excitation energies after the SCF; any other key of the table needs it |
-| `roots` | integer | `--tddft-roots` | lowest singlet roots wanted (3) |
+| `roots` | integer | `--tddft-roots` | lowest roots wanted (3), of each spin with `spin = "both"` |
 | `target_root` | integer | `--tddft-root` | the root `--grad` and `--opt` follow, counted from 1 (1); at most `roots` |
 | `approximation` | string | `--tddft-approx` | `tda` (Tamm-Dancoff; CIS for Hartree-Fock; the default) or `rpa` (TDHF / Casida, which also reports \|\|Y\|\|^2) |
-| `spin` | string | `--tddft-spin` | `singlet`; `triplet` is refused |
+| `spin` | string | `--tddft-spin` | `singlet` (the default), `triplet`, `both` (two solves on one reference, the roots merged by energy) or `flip` (spin-flip TDA from a high-spin `unpaired` reference, with <S^2> per root; best with a hybrid of much exact exchange such as BHHLYP). An open shell's own roots have no multiplicity and need no value; `singlet`, `triplet` and `both` are refused for one. All but `singlet` give energies only. A triplet solve of a reference that is unstable against spin polarisation is an error that says so |
 | `energy_tol` | float | `--tddft-tol` | the Davidson residual norm of the excitation energies (1e-8) |
 | `max_iterations` | integer | `--tddft-iterations` | most Davidson iterations (50) |
 | `missed_root_iterations` | integer | `--tddft-missed-root-iterations` | iterations after the probe in which candidate Ritz pairs beyond the buffer are still iterated, the guard against a missed root (0, the default: none is iterated, fewer matvecs, and the candidates are reported open by the window warning, which names this option; 24 was the previous default, is what `--grad` and `--opt` use unless this is given (they follow a root by index), and recovers a root the guesses miss, e.g. the third root of formaldehyde 6-31+G Hartree-Fock, 0.353367 Eh at 0 against 0.348172 at 24 for the TDA, at about twice the wall time on 40 waters PBE0: 233 s against 108 s); negative is refused |
@@ -250,7 +251,12 @@ object with the same quantities as arrays, in ascending energy
 `"dominant weight"`) and `"target root total energy"`, E_SCF plus the target root's
 excitation energy. `"candidates open"` is the number of candidate Ritz pairs the
 missed-root check left open (0 when none; open candidates do not by themselves
-mean a root is missing, see `missed_root_iterations`). `--grad` is then the gradient of that energy
+mean a root is missing, see `missed_root_iterations`). `"multiplicities"` is 1 or 3 per root (a triplet's
+oscillator strength is zero by spin); an open shell has `"dominant hole spin"` and `"dominant particle spin"`
+(1 alpha, 2 beta) instead, and a spin-flip run `"spin squares"`, <S^2> per root. An `"excited_states"` object repeats the roots one object per state
+under the keys of the program metalquicha (`"states"`: `"spin"`, `"excitation_energy_hartree"`,
+`"excitation_energy_ev"`, `"total_energy_hartree"`, `"oscillator_strength"`, `"transition_dipole"`),
+whose plotting scripts then read a terco run. `--grad` is then the gradient of that energy
 (`"gradient of"` says so) and `--opt` optimises it.
 
 **When a root may be missing.** A Davidson solve follows the lowest roots it
@@ -280,8 +286,8 @@ returns 0.348172. For comparison, the Davidson solver of PySCF 2.14.0 returns
 0.353367 there and reports it converged, and GPU4PySCF 1.8.1 returns 0.348172
 for the TDA but misses the third RPA root (0.338715).
 
-A closed-shell reference only: refused, before the SCF and with the reason,
-are triplets, `[molecule] unpaired`, meta-GGA, range-separated and double-hybrid
+Refused, before the SCF and with the reason,
+are a gradient or optimisation of a triplet or an open shell, `[molecule] unpaired` with `--df` or a core potential, meta-GGA, range-separated and double-hybrid
 functionals and VV10, an f basis, `[scf] density_fitted` with a gradient or an
 optimisation (the excitation energies over a fit are implemented, the excited-state
 gradient is not yet), `[solvation]`, `[correlation]`, `[driver]
@@ -345,7 +351,11 @@ table and `[driver] gradient` can be given beside it; the last adds the gradient
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
+| `spin_spin_coupling` | bool | `--spin-spin-coupling` | indirect nuclear spin-spin coupling constants, the Fermi-contact term only (closed-shell HF, LDA, GGA and global hybrids; exact integrals), printed in Hz and written to `--json` as `"spin_spin_coupling"`; refused before the SCF for an open shell, `density_fitted`, PCM, a correlated method, an ECP, a named symmetry group or more than one rank |
+| `nmr` | bool | `--nmr` | GIAO nuclear magnetic shielding tensors of a closed-shell SCF (Hartree-Fock, LDA, GGA, global hybrids), written to `--json` as `"nmr_shielding"` (ppm); refused before the SCF (error code `unsupported`, stage `input`) for an open shell, a meta-GGA, range-separated, VV10 or double-hybrid functional, RI-MP2, RI-CCSD, `density_fitted`, PCM, an ECP, f shells or more than one rank, and (code `invalid_input`) for a named symmetry group |
 | `hessian` | bool | `--hessian` | Hessian (`[hessian] method`), frequencies, thermochemistry |
+| `ir` | bool | `--ir` | infrared intensities; implies `hessian` |
+| `raman` | bool | `--raman` | Raman activities and depolarisation ratios; implies `ir` |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 
 `optimize` and `hessian` together are `--opt-freq`: optimise, then the Hessian
@@ -354,7 +364,7 @@ hybrid, every optimisation step and every Hessian displacement reruns the
 RI-MP2, so both act on the correlated total energy (a double hybrid's
 E_KS + c_os E_os + c_ss E_ss), which is also the energy the thermochemistry
 starts from. What the correlated gradient refuses (an unrestricted
-reference, PCM) is refused: by `optimize` before the first SCF, by a
+reference) is refused: by `optimize` before the first SCF, by a
 `hessian` without `optimize` after the reference SCF, before any
 displacement runs.
 

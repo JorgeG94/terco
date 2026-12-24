@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["tddft"] -> gen_tddft
 # pyscf: 2.14.0
 # hash-scheme: case-ast-v1
-# hash: 4355d03bd6b24dc7c91c29f0668c0d92ef7c03e1a2966df9e01273a63b75bc08
+# hash: 81cf7002b10e6bc163fc45c93aef3edca2f280db1f7eabc04c9cdc14d4043e97
 # files: test/check_tddft.F90 test/basis_sets/6-31gs.json test/tops_ch4.xyz
 E_SCF -4.04441817589107302e+01
 OMEGA 5

@@ -55,7 +55,8 @@ module trc_tddft_grad
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_cphf_solve_rhf
    use trc_cpks, only: trc_cpks_solve_rks
    use trc_scf_grad, only: scf_grad_nuclear_repulsion
-   use trc_tddft, only: trc_tddft_options_t, trc_tddft_result_t, trc_tddft_reference_t, trc_tddft_refuse_reason
+   use trc_tddft, only: trc_tddft_options_t, trc_tddft_result_t, trc_tddft_reference_t, trc_tddft_refuse_reason, &
+                        TDDFT_SPIN_SINGLET
    implicit none
    private
 
@@ -143,7 +144,9 @@ contains
          msg = trc_tddft_refuse_reason(probe)
       end if
       if (len_trim(msg) > 0) return
-      if (.not. td%converged .or. .not. allocated(td%xamp)) then
+      if (td%spin /= TDDFT_SPIN_SINGLET) then
+         msg = "trc_tddft_grad: gradients exist for singlet excited states only (a triplet state is refused)"
+      else if (.not. td%converged .or. .not. allocated(td%xamp)) then
          msg = "trc_tddft_grad: needs the amplitudes of a converged TDA solve"
       else if (size(ref%cmo, 1) /= nao_cart .or. size(ref%cmo, 2) <= ref%nocc .or. size(ref%cmo, 2) > nao_cart) then
          msg = "trc_tddft_grad: the orbitals must be (nao, nmo) in the Cartesian basis the integrals use, " &

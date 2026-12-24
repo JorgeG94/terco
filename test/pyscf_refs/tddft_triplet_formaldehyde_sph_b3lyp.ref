@@ -1,0 +1,19 @@
+# terco pyscf reference v1
+# case: tddft_triplet formaldehyde/cc-pvdz/sph/b3lyp (triplets, exact and density-fitted)
+# generator: test/pyscf_refs/generate.py CASES["tddft_triplet_formaldehyde_sph_b3lyp"] -> gen_tddft_triplet
+# pyscf: 2.14.0
+# hash-scheme: case-ast-v1
+# hash: e19d0ad7dcd50af295e0f442972f0e9ba035026af3257d746463b9f0a6e23296
+# files: test/check_tddft_triplet.F90 test/basis_sets/cc-pvdz.json test/basis_sets/def2-universal-jkfit.json test/formaldehyde.xyz
+E_SCF -1.14507085731891735e+02
+E_SCF_DF -1.14507104498419565e+02
+OMEGA_TDA 3
+1.20968593325847432e-01 2.17249537602907883e-01 2.74694925864535755e-01
+OMEGA_RPA 3
+1.18389288488766314e-01 2.02049966025306754e-01 2.73238526053032338e-01
+OMEGA_TDA_DF 3
+1.20977172126600446e-01 2.17254933736596323e-01 2.74723679811368027e-01
+OMEGA_RPA_DF 3
+1.18398108849793737e-01 2.02055433370596782e-01 2.73267654371086688e-01
+GRAD_NORM 1.92028553069929920e-10
+END
