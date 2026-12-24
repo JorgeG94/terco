@@ -42,8 +42,8 @@ module trc_imagfreq_corrected
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_GENERIC
    use trc_imagfreq_iterative, only: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t, &
-                                     imagfreq_iterative_exact, imagfreq_iterative_fitted, imagfreq_iterative_gram, &
-                                     ST_ITERATIVE_CORRECT
+                                     imagfreq_exact_pass_t, imagfreq_iterative_exact, imagfreq_iterative_fitted, &
+                                     imagfreq_iterative_gram, ST_ITERATIVE_CORRECT
    use trc_linalg, only: trc_linalg_t
    use trc_tddft_df, only: df_excitation_t
    implicit none
@@ -79,9 +79,13 @@ module trc_imagfreq_corrected
 
    type :: low_rank_t
       !! The correction W P^T + P W^T of one operator.
+      logical :: is_plus = .true.
+      !! Of A+B, or of A-B.
       integer :: k = 0
       real(dp) :: reach = 0.0_dp
       !! The largest |(A - M) p| when p joined.
+      real(dp) :: left = 0.0_dp
+      !! What M gets wrong along the shortest direction that joined this round, an estimate of what it gets wrong next.
       real(dp), allocatable :: p(:, :), w(:, :)
       !! (nov, directions) device-resident; the host copies are not kept.
    end type low_rank_t
@@ -165,6 +169,8 @@ contains
       this%applications = 0
       this%applications_minus = 0
       this%applications_fitted = 0
+      this%plus%is_plus = .true.
+      this%minus%is_plus = .false.
       nov = this%it%nov
       most = direction_count(dims)
       allocate (this%plus%p(nov, most), this%plus%w(nov, most), this%minus%p(nov, most), this%minus%w(nov, most))
@@ -292,26 +298,27 @@ contains
       !$acc exit data delete(t)
    end subroutine add_correction
 
-   subroutine exact_in_launches(this, b, eri, la, cmo, plus, k, x, y)
+   subroutine exact_in_launches(this, b, eri, la, cmo, pass, x, y)
       !! y := A x from four-centre integrals
       class(imagfreq_corrected_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, this%it%dims%nocc + this%it%dims%nvir)
-      logical, intent(in) :: plus
-      integer, intent(in) :: k
-      real(dp), intent(in) :: x(this%it%nov, k)
-      real(dp), intent(inout) :: y(this%it%nov, k)
-      integer :: first, now
-      do first = 1, k, this%launch
-         now = min(this%launch, k - first + 1)
-         call imagfreq_iterative_exact(this%it, b, eri, la, cmo, plus, now, x(1, first), y(1, first))
+      type(imagfreq_exact_pass_t), intent(in) :: pass
+      real(dp), intent(in) :: x(this%it%nov, pass%k)
+      real(dp), intent(inout) :: y(this%it%nov, pass%k)
+      type(imagfreq_exact_pass_t) :: now
+      integer :: first
+      now = pass
+      do first = 1, pass%k, this%launch
+         now%k = min(this%launch, pass%k - first + 1)
+         call imagfreq_iterative_exact(this%it, b, eri, la, cmo, now, x(1, first), y(1, first))
       end do
-      if (plus) then
-         this%applications = this%applications + k
+      if (pass%plus) then
+         this%applications = this%applications + pass%k
       else
-         this%applications_minus = this%applications_minus + k
+         this%applications_minus = this%applications_minus + pass%k
       end if
    end subroutine exact_in_launches
 
@@ -332,7 +339,6 @@ contains
       !! What M is estimated to get wrong of the worst system, A+B and A-B
       real(dp) :: found(2)
       !! The same measured, over all systems
-      real(dp) :: left
       integer :: nlate, before
 
       nlate = this%it%nsys - this%it%dims%ndrive
@@ -350,8 +356,8 @@ contains
             return
          end if
          found = 0.0_dp
-         call probe(this, b, eri, la, cmo, dfx, .true., this%plus, this%it%nsys, found(1))
-         if (nlate > 0) call probe(this, b, eri, la, cmo, dfx, .false., this%minus, nlate, found(2))
+         call probe(this, b, eri, la, cmo, dfx, this%plus, found(1))
+         if (nlate > 0) call probe(this, b, eri, la, cmo, dfx, this%minus, found(2))
          this%residual = this%it%residual + norm2(found)
          done = this%residual <= this%goal
          if (done) return
@@ -359,20 +365,28 @@ contains
          ! The measurement sums over the systems and can fail where the estimate passed: the worse operator goes on.
          wrong(merge(1, 2, found(1) >= found(2))) = huge(1.0_dp)
       end if
-      left = 0.0_dp
+      this%plus%left = 0.0_dp
+      this%minus%left = 0.0_dp
       before = this%plus%k + this%minus%k
-      if (.not. wrong(1) < SIDE_SHARE*this%goal) call add_directions(this, b, eri, la, cmo, dfx, .true., this%plus, &
-                                                                     this%it%nsys, left, err)
+      if (.not. wrong(1) < SIDE_SHARE*this%goal) call add_directions(this, b, eri, la, cmo, dfx, this%plus, err)
       if (err%has_error()) return
-      if (.not. wrong(2) < SIDE_SHARE*this%goal) call add_directions(this, b, eri, la, cmo, dfx, .false., this%minus, &
-                                                                     nlate, left, err)
+      if (.not. wrong(2) < SIDE_SHARE*this%goal) call add_directions(this, b, eri, la, cmo, dfx, this%minus, err)
       if (err%has_error()) return
       if (this%plus%k + this%minus%k == before) then
          call err%set(ERROR_GENERIC, "trc_imagfreq: the corrected fit ran out of directions")
          return
       end if
-      this%it%opts%tolerance = max(INNER_LEAST*this%goal, min(INNER_SHARE*left, FIRST_TOLERANCE))
+      this%it%opts%tolerance = max(INNER_LEAST*this%goal, min(INNER_SHARE*max(this%plus%left, this%minus%left), FIRST_TOLERANCE))
    end subroutine correct
+
+   pure function solution_count(this, corr) result(ncol)
+      !! The solutions `corr`'s operator acts on: S of every system for A+B, D of those with v > 0 for A-B
+      class(imagfreq_corrected_t), intent(in) :: this
+      type(low_rank_t), intent(in) :: corr
+      integer :: ncol
+      ncol = this%it%nsys
+      if (.not. corr%is_plus) ncol = ncol - this%it%dims%ndrive
+   end function solution_count
 
    subroutine outside(this, la, corr, ncol, gram)
       !! it%c(:, 1:ncol) := (1 - P P^T) of the solutions A+B acts on (S, `ncol` = nsys) or A-B does (D, those with v > 0),
@@ -436,27 +450,24 @@ contains
       end do
    end function longest_outside
 
-   subroutine add_directions(this, b, eri, la, cmo, dfx, plus, corr, ncol, left, err)
+   subroutine add_directions(this, b, eri, la, cmo, dfx, corr, err)
       !! The longest principal axes of `outside` join the correction, and the products and the projected matrix of the
-      !! space follow. `left` is raised to what M gets wrong along the shortest of them, an estimate of what it gets
-      !! wrong next.
+      !! space follow. `corr` is `this%plus` or `this%minus`.
       class(imagfreq_corrected_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, this%it%dims%nocc + this%it%dims%nvir)
       type(df_excitation_t), intent(inout) :: dfx
-      logical, intent(in) :: plus
       type(low_rank_t), intent(inout) :: corr
-      integer, intent(in) :: ncol
-      real(dp), intent(inout) :: left
       type(error_t), intent(inout) :: err
       real(dp), allocatable :: gram(:, :), level(:), q(:, :), x(:, :), yp(:, :), ym(:, :), t(:, :), h(:, :)
       type(timer_type) :: tc
       integer(default_int) :: info
-      integer :: j, k, n, new, room
+      integer :: j, k, n, ncol, new, room
 
       n = this%it%nov
+      ncol = solution_count(this, corr)
       room = min(DIRECTIONS_PER_ROUND, size(corr%p, 2) - corr%k, ncol)
       if (room < 1) return
       call this%it%tbl%step_on(la, ST_ITERATIVE_CORRECT, tc)
@@ -489,9 +500,9 @@ contains
       call this%it%tbl%step_off(la, ST_ITERATIVE_CORRECT, tc)
       if (.not. err%has_error()) then
          call model_products(this, la, dfx, k, corr%p(1, new), yp, ym)
-         call exact_in_launches(this, b, eri, la, cmo, plus, k, corr%p(1, new), corr%w(1, new))
+         call exact_in_launches(this, b, eri, la, cmo, imagfreq_exact_pass_t(corr%is_plus, k), corr%p(1, new), corr%w(1, new))
          call this%it%tbl%step_on(la, ST_ITERATIVE_CORRECT, tc)
-         if (plus) then
+         if (corr%is_plus) then
             call subtract(n, k, yp, corr%w(1, new))
          else
             call subtract(n, k, ym, corr%w(1, new))
@@ -500,12 +511,12 @@ contains
          do j = 1, k
             corr%reach = max(corr%reach, sqrt(h(j, j)))
          end do
-         left = max(left, corr%reach*sqrt(level(ncol - k + 1)))
+         corr%left = corr%reach*sqrt(level(ncol - k + 1))
          ! w := r - p (p^T r)/2
          call la%gemm("T", "N", k, k, n, 1.0_dp, corr%p(1, new), n, corr%w(1, new), n, 0.0_dp, t, k)
          call la%gemm("N", "N", n, k, k, -0.5_dp, corr%p(1, new), n, t, k, 1.0_dp, corr%w(1, new), n)
          call la%sync()
-         if (plus) then
+         if (corr%is_plus) then
             call correct_space(this, la, k, corr%p(1, new), corr%w(1, new), this%it%ap, this%it%a)
          else
             call correct_space(this, la, k, corr%p(1, new), corr%w(1, new), this%it%am, this%it%b)
@@ -574,7 +585,7 @@ contains
       !$acc exit data delete(q)
    end subroutine orthonormalise
 
-   subroutine probe(this, b, eri, la, cmo, dfx, plus, corr, ncol, found)
+   subroutine probe(this, b, eri, la, cmo, dfx, corr, found)
       !! sqrt(sum over the systems of |(A - M) x|^2), x the columns of `outside`, from random combinations (module header).
       !! The signs are the same in every run.
       class(imagfreq_corrected_t), intent(inout) :: this
@@ -583,16 +594,15 @@ contains
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, this%it%dims%nocc + this%it%dims%nvir)
       type(df_excitation_t), intent(inout) :: dfx
-      logical, intent(in) :: plus
       type(low_rank_t), intent(in) :: corr
-      integer, intent(in) :: ncol
       real(dp), intent(out) :: found
       real(dp), allocatable :: gram(:, :), s(:, :), x(:, :), yp(:, :), ym(:, :), z(:, :)
       real(dp) :: h(PROBES, PROBES)
       real(dp) :: whole
       integer(int64) :: draw
-      integer :: i, j, n
+      integer :: i, j, n, ncol
       n = this%it%nov
+      ncol = solution_count(this, corr)
       allocate (gram(ncol, ncol), s(ncol, PROBES))
       call outside(this, la, corr, ncol, gram)
       whole = 0.0_dp
@@ -615,8 +625,8 @@ contains
       call la%gemm("N", "N", n, PROBES, ncol, 1.0_dp, this%it%c, n, s, ncol, 0.0_dp, x, n)
       call la%sync()
       call model_products(this, la, dfx, PROBES, x, yp, ym)
-      call exact_in_launches(this, b, eri, la, cmo, plus, PROBES, x, z)
-      if (plus) then
+      call exact_in_launches(this, b, eri, la, cmo, imagfreq_exact_pass_t(corr%is_plus, PROBES), x, z)
+      if (corr%is_plus) then
          call subtract(n, PROBES, yp, z)
       else
          call subtract(n, PROBES, ym, z)

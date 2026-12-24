@@ -248,8 +248,15 @@ contains
          if (res%solver == TRC_IMAGFREQ_ITERATIVE) then
             solved = .false.
             if (small_fit_applies(b%nao, b%natm, sopts, opts, res)) then
-               call corrected_response(b, la, scf, scf%cmo(:, :, 1), sopts, opts, res, corrected, solved, ao_moments, &
-                                       pair_eri_cache)
+               call corrected_prepare(b, la, scf, sopts, opts, res, corrected, ao_moments)
+               if (.not. res%err%has_error()) call corrected_iterate(b, la, scf%cmo(:, :, 1), sopts, opts, res, corrected, &
+                                                                     pair_eri_cache)
+               solved = .not. res%err%has_error()
+               if (solved) then
+                  call iterative_collect(la, opts, res, corrected%it)
+               else
+                  call corrected_undo(res, corrected)
+               end if
             end if
             if (.not. (solved .or. res%err%has_error())) then
                call iterative_prepare(b, la, scf, sopts, opts, res, iterative, ao_moments)
@@ -501,22 +508,54 @@ contains
       bytes = imagfreq_corrected_bytes(dims) + 16_int64*nao*(nao + 1_int64)*natm
    end function small_fit_bytes
 
-   subroutine corrected_response(b, la, scf, cmo, sopts, opts, res, corrected, solved, ao_moments, pair_eri_cache)
-      !! The exact response by way of the small fit. `solved` is false, with everything undone and `res%err` clear, when
-      !! that did not work out: the plain solver then starts afresh and its verdict counts.
+   subroutine corrected_prepare(b, la, scf, sopts, opts, res, corrected, ao_moments)
+      !! The exact response by way of the small fit, up to the first vectors: the space, the drives (res%h) and the
+      !! systems.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(trc_scf_result_t), intent(in) :: scf
+      type(trc_scf_options_t), intent(in) :: sopts
+      type(trc_imagfreq_options_t), intent(in) :: opts
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_corrected_t), intent(inout) :: corrected
+      type(trc_ao_moments_t), intent(in), optional :: ao_moments
+      type(imagfreq_iterative_size_t) :: dims
+      type(imagfreq_iterative_options_t) :: plan
+      type(timer_type) :: tc
+      real(dp), allocatable :: de(:, :)
+      integer(int64) :: fit_bytes
+
+      dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1), shared=.true.)
+      fit_bytes = small_fit_bytes(dims, b%nao, b%natm)
+      plan = imagfreq_iterative_options_t(space=imagfreq_iterative_space(dims, device_budget(opts)/2 - fit_bytes, &
+                                                                         BATCH_FITTED), &
+                                          batch=BATCH_FITTED, max_iteration=opts%max_iteration, tolerance=opts%tolerance)
+      call corrected%setup(dims, plan, exact_batch(b%nao))
+      if (opts%verbose) then
+         call global_logger%info("  imagfreq: iterative response, "//to_string(res%nocc)//" occupied x "// &
+                                 to_string(res%nvir)//" virtual = "//to_string(res%nocc*res%nvir)//" pairs, "// &
+                                 to_string(res%ndrive)//" drives, "//to_string(size(res%freq))//" frequencies, exact "// &
+                                 "integrals through a fit of an s and a p function per atom, "// &
+                                 gigabytes(imagfreq_iterative_bytes(dims, plan%space, plan%batch) + fit_bytes)//" GB")
+      end if
+      call corrected%it%tbl%step_on(la, ST_ITERATIVE_DRIVES, tc)
+      call make_drives(b, la, scf%cmo(:, :, 1), scf_settings_eri_thresh_env(sopts%eri_thresh), res, ao_moments)
+      call corrected%it%tbl%step_off(la, ST_ITERATIVE_DRIVES, tc)
+      call energy_differences(scf, res%nocc, res%nvir, de)
+      call corrected%it%begin(la, de, res%h, res%freq, res%err)
+   end subroutine corrected_prepare
+
+   subroutine corrected_iterate(b, la, cmo, sopts, opts, res, corrected, pair_eri_cache)
+      !! Rounds of the fitted and the exact operator until the systems are solved or `res%err` is set. `cmo`, the SCF's
+      !! orbitals, is used where it is when it is on the device already.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, b%nao)
       type(trc_scf_options_t), intent(in) :: sopts
       type(trc_imagfreq_options_t), intent(in) :: opts
       type(trc_imagfreq_result_t), intent(inout) :: res
       type(imagfreq_corrected_t), intent(inout) :: corrected
-      logical, intent(out) :: solved
-      type(trc_ao_moments_t), intent(in), optional :: ao_moments
       type(trc_pair_eri_cache_t), intent(inout), optional :: pair_eri_cache
-      type(imagfreq_iterative_size_t) :: dims
-      type(imagfreq_iterative_options_t) :: plan
       type(trc_eri_t) :: eri
       type(trc_decontract_options_t) :: policy
       type(trc_basis_t) :: aux
@@ -524,62 +563,40 @@ contains
       type(df_jk_t) :: fit
       type(df_excitation_t) :: dfx
       type(df_request_t) :: request
-      type(error_t) :: err
       type(timer_type) :: tc
-      real(dp), allocatable :: de(:, :)
       real(dp) :: thresh, loose, lent_thresh
-      integer(int64) :: limit, pass
+      integer(int64) :: pass
       logical :: reused
 
-      solved = .false.
-      call imagfreq_corrected_fit_basis(b, aux, err)
-      if (err%has_error()) return
-      dims = imagfreq_iterative_size_t(res%nocc, res%nvir, res%ndrive, ubound(res%freq, 1), shared=.true.)
-      limit = device_budget(opts)/2 - small_fit_bytes(dims, b%nao, b%natm)
-      plan = imagfreq_iterative_options_t(space=imagfreq_iterative_space(dims, limit, BATCH_FITTED), batch=BATCH_FITTED, &
-                                          max_iteration=opts%max_iteration, tolerance=opts%tolerance)
-      call corrected%setup(dims, plan, exact_batch(b%nao))
-      if (opts%verbose) then
-         call global_logger%info("  imagfreq: iterative response, "//to_string(res%nocc)//" occupied x "// &
-                                 to_string(res%nvir)//" virtual = "//to_string(res%nocc*res%nvir)//" pairs, "// &
-                                 to_string(res%ndrive)//" drives, "//to_string(size(res%freq))//" frequencies, exact "// &
-                                 "integrals through a fit of "//to_string(aux%nao)//" functions, "// &
-                                 gigabytes(imagfreq_iterative_bytes(dims, plan%space, plan%batch) + &
-                                           small_fit_bytes(dims, b%nao, b%natm))//" GB")
-      end if
+      call imagfreq_corrected_fit_basis(b, aux, res%err)
+      if (res%err%has_error()) return
       thresh = scf_settings_eri_thresh_env(sopts%eri_thresh)
       loose = max(thresh, THRESH_SHARE*opts%tolerance)
-      call corrected%it%tbl%step_on(la, ST_ITERATIVE_DRIVES, tc)
-      call make_drives(b, la, scf%cmo(:, :, 1), thresh, res, ao_moments)
-      call corrected%it%tbl%step_off(la, ST_ITERATIVE_DRIVES, tc)
-      call energy_differences(scf, res%nocc, res%nvir, de)
-      call corrected%it%begin(la, de, res%h, res%freq, err)
-
       !$acc enter data copyin(cmo)
       call corrected%it%tbl%step_on(la, ST_ITERATIVE_FITTED, tc)
       call pl%build(b, thresh)
       call pl%to_device()
-      if (.not. err%has_error()) call fit%setup(b, aux, pl, la, err, nocc_hint=res%nocc)
+      call fit%setup(b, aux, pl, la, res%err, nocc_hint=res%nocc)
       ! The blocks may not take what the exact products allocate later: their matrices and the engine's own.
       pass = 8_int64*exact_batch(b%nao)*(5_int64*b%nao*b%nao + res%nocc*b%nao)
       request = df_request_t(exchange=.true., k2=.true., nvec_max=BATCH_FITTED, &
-                             extra_bytes=fitted_pass_bytes(dims, BATCH_FITTED) + 3*pass)
-      if (.not. err%has_error()) call dfx%setup(fit, la, cmo(:, 1:res%nocc), cmo(:, res%nocc + 1:), request, err)
+                             extra_bytes=fitted_pass_bytes(corrected%it%dims, BATCH_FITTED) + 3*pass)
+      if (.not. res%err%has_error()) call dfx%setup(fit, la, cmo(:, 1:res%nocc), cmo(:, res%nocc + 1:), request, res%err)
       call corrected%it%tbl%step_off(la, ST_ITERATIVE_FITTED, tc)
       reused = .false.
-      if (.not. err%has_error()) then
+      if (.not. res%err%has_error()) then
          policy = decontract_options_for_exchange(sopts%decontract, 1.0_dp, 0.0_dp)
          reused = engine_matches(b, thresh, policy, pair_eri_cache)
          if (reused) then
             lent_thresh = pair_eri_cache%eri%thresh
             pair_eri_cache%eri%thresh = loose
-            call corrected%solve(b, pair_eri_cache%eri, la, cmo, dfx, opts%verbose, err)
+            call corrected%solve(b, pair_eri_cache%eri, la, cmo, dfx, opts%verbose, res%err)
             pair_eri_cache%eri%thresh = lent_thresh
          else
             call corrected%it%tbl%step_on(la, ST_ITERATIVE_ENGINE, tc)
             call eri%build(b, loose, decontract=policy)
             call corrected%it%tbl%step_off(la, ST_ITERATIVE_ENGINE, tc)
-            call corrected%solve(b, eri, la, cmo, dfx, opts%verbose, err)
+            call corrected%solve(b, eri, la, cmo, dfx, opts%verbose, res%err)
             call eri%release()
          end if
       end if
@@ -588,12 +605,7 @@ contains
       call pl%release()
       call aux%release()
       !$acc exit data delete(cmo)
-      if (err%has_error()) then
-         call global_logger%info("  imagfreq: starting over without the small fit ("//err%get_message()//")")
-         call corrected%release()
-         deallocate (res%h)
-         return
-      end if
+      if (res%err%has_error()) return
       res%engine_reused = reused
       res%residual = corrected%residual
       res%fit_rounds = corrected%rounds
@@ -601,9 +613,17 @@ contains
       res%applications = corrected%applications
       res%applications_minus = corrected%applications_minus
       res%restarts = corrected%it%restarts
-      call iterative_collect(la, opts, res, corrected%it)
-      solved = .true.
-   end subroutine corrected_response
+   end subroutine corrected_iterate
+
+   subroutine corrected_undo(res, corrected)
+      !! After a small fit that did not work out: the plain solver starts afresh, and its verdict counts.
+      type(trc_imagfreq_result_t), intent(inout) :: res
+      type(imagfreq_corrected_t), intent(inout) :: corrected
+      call global_logger%info("  imagfreq: starting over without the small fit ("//res%err%get_message()//")")
+      call res%err%clear()
+      call corrected%release()
+      if (allocated(res%h)) deallocate (res%h)
+   end subroutine corrected_undo
 
    subroutine iterative_collect(la, opts, res, iterative)
       !! The amplitudes and the tensors of a finished solve

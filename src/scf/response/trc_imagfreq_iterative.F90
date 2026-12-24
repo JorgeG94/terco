@@ -69,7 +69,7 @@ module trc_imagfreq_iterative
 
    public :: imagfreq_iterative_t, imagfreq_iterative_size_t, imagfreq_iterative_options_t
    public :: imagfreq_iterative_bytes, imagfreq_iterative_min_space, imagfreq_iterative_space
-   public :: imagfreq_iterative_exact, imagfreq_iterative_fitted, imagfreq_iterative_gram
+   public :: imagfreq_exact_pass_t, imagfreq_iterative_exact, imagfreq_iterative_fitted, imagfreq_iterative_gram
    public :: ST_ITERATIVE_DRIVES, ST_ITERATIVE_ENGINE, ST_ITERATIVE_CONTRACT, ST_ITERATIVE_FITTED, ST_ITERATIVE_CORRECT
 
    integer, parameter :: ST_ITERATIVE_DRIVES = 1, ST_ITERATIVE_ENGINE = 2, ST_ITERATIVE_FITTED = 3, ST_JK = 4, ST_K = 5, &
@@ -117,6 +117,14 @@ module trc_imagfreq_iterative
       logical :: verbose = .false.
       !! A line per iteration, and progress lines inside a long one.
    end type imagfreq_iterative_options_t
+
+   type :: imagfreq_exact_pass_t
+      !! Which exact products one pass over the integrals makes.
+      logical :: plus = .true.
+      !! A+B, or A-B.
+      integer :: k = 0
+      !! Vectors.
+   end type imagfreq_exact_pass_t
 
    type :: imagfreq_iterative_t
       !! One solve. Every array is mapped on its own, never the object.
@@ -683,14 +691,14 @@ contains
       this%fresh = 0
       if (this%dims%shared) then
          if (needs_restart(this, 1, this%ncorr)) call restart(this, la)
-         call extend(this, la, this%v, this%m(1), this%ncorr, this%c, KEEP_SHARED, this%fresh(1), err)
+         call extend(this, la, 1, this%v, this%ncorr, this%c, KEEP_SHARED, err)
          this%fresh(2) = this%fresh(1)
       else
          nlate = this%ncorr - this%nsys
          if (needs_restart(this, 1, this%nsys) .or. needs_restart(this, 2, nlate)) call restart(this, la)
-         call extend(this, la, this%v, this%m(1), this%nsys, this%c, KEEP_OWN, this%fresh(1), err)
+         call extend(this, la, 1, this%v, this%nsys, this%c, KEEP_OWN, err)
          if (nlate > 0 .and. .not. err%has_error()) then
-            call extend(this, la, this%u, this%m(2), nlate, this%c(1, this%nsys + 1), KEEP_OWN, this%fresh(2), err)
+            call extend(this, la, 2, this%u, nlate, this%c(1, this%nsys + 1), KEEP_OWN, err)
          end if
       end if
       if (err%has_error()) this%fresh = 0
@@ -706,30 +714,31 @@ contains
       full = this%opts%space < this%nov .and. this%opts%space - this%m(side) < ncol/2
    end function needs_restart
 
-   subroutine extend(this, la, x, m, ncol, c, cut, k, err)
-      !! The principal axes of the `ncol` columns of c outside the span of x(:, 1:m), orthonormal, as x(:, m+1 : m+k).
-      !! c is overwritten.
+   subroutine extend(this, la, side, x, ncol, c, cut, err)
+      !! The principal axes of the `ncol` columns of c outside the span of x, the space of S (`side` 1) or D (2) with its
+      !! m = `this%m(side)` vectors, orthonormal, as the `this%fresh(side)` columns of x after them. c is overwritten.
       class(imagfreq_iterative_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(inout) :: x(this%nov, this%opts%space)
-      integer, intent(in) :: m, ncol
+      integer, intent(in) :: side, ncol
       real(dp), intent(inout) :: c(this%nov, ncol)
       real(dp), intent(in) :: cut
-      integer, intent(out) :: k
       type(error_t), intent(inout) :: err
-      integer :: room
-      room = this%opts%space - m
-      k = 0
-      if (room < 1) return
+      integer :: k, m, room
+      m = this%m(side)
+      this%fresh(side) = 0
+      k = min(this%opts%space - m, ncol)
+      if (k < 1) return
       ! Twice: the second pass takes back what the first lost to cancellation.
       call project_out(this, la, x, m, ncol, c)
       call project_out(this, la, x, m, ncol, c)
-      call principal_axes(this, la, ncol, c, cut, min(room, ncol), x(1, m + 1), k, err)
+      call principal_axes(this, la, ncol, c, cut, x(1, m + 1), k, err)
       if (k == 0 .or. err%has_error()) return
       room = k
       call copy_columns(this%nov, room, x(1, m + 1), c)
       call project_out(this, la, x, m, room, c)
-      call principal_axes(this, la, room, c, 0.0_dp, room, x(1, m + 1), k, err)
+      call principal_axes(this, la, room, c, 0.0_dp, x(1, m + 1), k, err)
+      this%fresh(side) = k
    end subroutine extend
 
    subroutine project_out(this, la, v, m, k, x)
@@ -749,22 +758,23 @@ contains
       call this%tbl%add_flop(ST_ORTHO, 4_int64*this%nov*m*k)
    end subroutine project_out
 
-   subroutine principal_axes(this, la, ncol, c, cut, room, axes, k, err)
-      !! axes(:, 1:k) := the orthonormal principal axes of c, longest first: at most `room`, and none shorter than
-      !! `cut` times the longest or than what rounding leaves of c.
+   subroutine principal_axes(this, la, ncol, c, cut, axes, k, err)
+      !! axes(:, 1:k) := the orthonormal principal axes of c, longest first: at most as many as `k` says on entry, and
+      !! none shorter than `cut` times the longest or than what rounding leaves of c.
       class(imagfreq_iterative_t), intent(inout) :: this
       type(trc_linalg_t), intent(inout) :: la
-      integer, intent(in) :: ncol, room
+      integer, intent(in) :: ncol
       real(dp), intent(in) :: c(this%nov, ncol)
       real(dp), intent(in) :: cut
-      real(dp), intent(inout) :: axes(this%nov, room)
-      integer, intent(out) :: k
+      integer, intent(inout) :: k
+      real(dp), intent(inout) :: axes(this%nov, k)
       type(error_t), intent(inout) :: err
       real(dp), allocatable :: gram(:, :), level(:), q(:, :)
       real(dp), parameter :: FLOOR = 1.0e-28_dp
       !! Squared length below which a direction is nothing: the columns of c are relative to |g|.
       integer(default_int) :: info
-      integer :: j
+      integer :: j, room
+      room = k
       k = 0
       allocate (gram(ncol, ncol), level(ncol))
       call imagfreq_iterative_gram(la, this%nov, ncol, c, gram)
@@ -926,38 +936,38 @@ contains
       call progress%start("  imagfreq:   vectors applied", this%nnew, this%opts%verbose)
       do first = 1, this%fresh(1), this%opts%batch
          k = min(this%opts%batch, this%fresh(1) - first + 1)
-         call imagfreq_iterative_exact(this, b, eri, la, cmo, .true., k, this%v(1, this%m(1) + first), &
+         call imagfreq_iterative_exact(this, b, eri, la, cmo, imagfreq_exact_pass_t(.true., k), this%v(1, this%m(1) + first), &
                                         this%ap(1, this%m(1) + first))
          call progress%update(first + k - 1)
       end do
       do first = 1, this%fresh(2), this%opts%batch
          k = min(this%opts%batch, this%fresh(2) - first + 1)
-         call imagfreq_iterative_exact(this, b, eri, la, cmo, .false., k, this%u(1, this%m(2) + first), &
+         call imagfreq_iterative_exact(this, b, eri, la, cmo, imagfreq_exact_pass_t(.false., k), this%u(1, this%m(2) + first), &
                                         this%am(1, this%m(2) + first))
          call progress%update(this%fresh(1) + first + k - 1)
       end do
       eri%many_chunk = many_chunk
    end subroutine iterative_apply_exact
 
-   subroutine imagfreq_iterative_exact(this, b, eri, la, cmo, plus, k, x, y)
-      !! y := (A+B) x (`plus`) or (A-B) x of k vectors, one launch per integral class. With T = C_occ x C_vir^T, A+B is a
-      !! J and K build (4 J - 2 K, the engine's scales 4 and 4) of its symmetric half and A-B a K build of its
-      !! antisymmetric one: trc_tddft's products, with everything on the device. The density screen is off: the
-      !! operator must not depend on the vector it is applied to.
+   subroutine imagfreq_iterative_exact(this, b, eri, la, cmo, pass, x, y)
+      !! y := (A+B) x (`pass%plus`) or (A-B) x of `pass%k` vectors, one launch per integral class. With
+      !! T = C_occ x C_vir^T, A+B is a J and K build (4 J - 2 K, the engine's scales 4 and 4) of its symmetric half and
+      !! A-B a K build of its antisymmetric one: trc_tddft's products, with everything on the device. The density screen
+      !! is off: the operator must not depend on the vector it is applied to.
       class(imagfreq_iterative_t), intent(inout) :: this
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       real(dp), intent(in) :: cmo(b%nao, this%dims%nocc + this%dims%nvir)
-      logical, intent(in) :: plus
-      integer, intent(in) :: k
-      real(dp), intent(in) :: x(this%nov, k)
-      real(dp), intent(inout) :: y(this%nov, k)
+      type(imagfreq_exact_pass_t), intent(in) :: pass
+      real(dp), intent(in) :: x(this%nov, pass%k)
+      real(dp), intent(inout) :: y(this%nov, pass%k)
       real(dp), allocatable :: half(:, :, :), t(:, :, :), d(:, :, :)
       type(trc_gemm_batch_t) :: gb
       type(timer_type) :: tc
-      integer :: n, no, nv, step
+      integer :: k, n, no, nv, step
 
+      k = pass%k
       n = b%nao
       no = this%dims%nocc
       nv = this%dims%nvir
@@ -968,15 +978,15 @@ contains
       call la%gemm_batched(gb, x, cmo(1, no + 1), half)
       gb = trc_gemm_batch(n, n, no, k, sa=0_int64)
       call la%gemm_batched(gb, cmo, half, t)
-      call half_density(n, k, merge(1.0_dp, -1.0_dp, plus), t, d)
+      call half_density(n, k, merge(1.0_dp, -1.0_dp, pass%plus), t, d)
       call this%tbl%step_off(la, ST_TRANSFORM, tc)
 
-      step = merge(ST_JK, ST_K, plus)
+      step = merge(ST_JK, ST_K, pass%plus)
       call this%tbl%step_on(la, step, tc)
       ! One launch for the pass, not the engine's rule of 24 MB: measured on GH200, see trc_imagfreq's BATCH_EXACT.
       eri%many_chunk = k
-      call eri%fock_folded_many_lent(b, k, d, t, trc_fock_options_t(j_scale=merge(4.0_dp, 0.0_dp, plus), k_scale=4.0_dp, &
-                                                                    density_screen=.false.), antisymmetric=.not. plus)
+      call eri%fock_folded_many_lent(b, k, d, t, trc_fock_options_t(j_scale=merge(4.0_dp, 0.0_dp, pass%plus), k_scale=4.0_dp, &
+                                                                    density_screen=.false.), antisymmetric=.not. pass%plus)
       call this%tbl%step_off(la, step, tc)
 
       call this%tbl%step_on(la, ST_TRANSFORM, tc)
