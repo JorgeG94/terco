@@ -30,6 +30,7 @@ module trc_makefp
    !! normalisation (docs/sphinx/library.md gives the map to a GAMESS file's).
    !!
    use pic_types, only: dp, int64
+   use pic_format, only: to_string_fixed
    use pic_logger, only: global_logger
    use pic_profiler, only: profiler_start, profiler_stop
    use pic_strings, only: to_string
@@ -60,6 +61,10 @@ module trc_makefp
    real(dp), parameter :: PAIR_THRESHOLD = 1.0e-14_dp
       !! The tightest of the stages' own: `trc_localize`'s. `trc_esp_damping` asks for 1e-13.
 
+   real(dp), parameter :: DIFFUSE_EXPONENT = 0.08_dp
+      !! Below this a basis counts as diffuse for the warning. The valence sets from 6-31G* to cc-pVTZ end above 0.09 for
+      !! H to F; 6-31+G* has 0.044 on carbon and gives potentials that are wrong by tens of kcal/mol.
+
    integer, parameter :: ST_CHECK = 1, ST_SHARED = 2, ST_LOCALIZE = 3, ST_MULTIPOLES = 4, ST_RESPONSE = 5, &
                          ST_DISTRIBUTE = 6, ST_SCREENING = 7, ST_COLLECT = 8
    integer, parameter :: MAKEFP_N_STAGE = 8
@@ -80,6 +85,10 @@ module trc_makefp
       !! Imaginary frequencies, hartree. Not allocated: the 12 nodes a potential file is defined with.
       real(dp) :: vdw_scale = 0.7_dp
       !! The screening grid's innermost layer in van der Waals radii.
+      real(dp) :: diffuse_switch = 0.0_dp
+      !! 1/bohr^2. Primitive pairs whose exponents add up to less give their multipoles through a divided grid
+      !! (`trc_dma_grid`); 0 sends every pair to its nearest point, GAMESS's rule. `DMA_DIFFUSE_SWITCH` of trc_dma suits
+      !! diffuse functions, with which GAMESS's rule gives charges of several electrons.
       integer :: screen_sweeps = 12
       !! Most sweeps of a screening fit. More move the exponents: the fit is defined by its stopping point.
       integer :: localize_sweeps = 2000
@@ -257,7 +266,8 @@ contains
          if (pot%err%has_error()) exit stages
 
          call stage_on(la, ST_MULTIPOLES, clock)
-         call trc_dma_multipoles(b, density, sites, multipoles, pot%err)
+         if (.not. opts%diffuse_switch > 0.0_dp) call warn_diffuse(b)
+         call trc_dma_multipoles(b, density, sites, multipoles, pot%err, diffuse_switch=opts%diffuse_switch)
          call stage_off(la, pot, ST_MULTIPOLES, clock)
          if (pot%err%has_error()) exit stages
 
@@ -311,6 +321,21 @@ contains
       end if
       call stage_off(la, pot, ST_COLLECT, clock)
    end subroutine run_stages
+
+   subroutine warn_diffuse(b)
+      !! The nearest-point rule with diffuse functions gives no error and a wrong electrostatic energy: say so
+      type(trc_basis_t), intent(in) :: b
+      real(dp) :: least
+      integer :: i
+      least = huge(1.0_dp)
+      do i = 1, b%nshell
+         least = min(least, minval(b%sh_e(1:b%sh_np(i), i)))
+      end do
+      if (least >= DIFFUSE_EXPONENT) return
+      call global_logger%warning("trc_makefp: the basis has diffuse functions (smallest exponent "// &
+                                 to_string_fixed(least, 4)//"), with which the nearest-point multipoles are unreliable; "// &
+                                 "use the split multipoles (--make-efp-multipoles split, trc_set_makefp_multipoles)")
+   end subroutine warn_diffuse
 
    subroutine collect_points(b, centres, pot)
       !! The expansion points and the multipoles the screening fit had borrowed

@@ -196,6 +196,7 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_set_makefp_multipoles
    public :: trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
              trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
              trc_makefp_quadrupole_tensors
@@ -263,8 +264,8 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_ABI_MINOR = 43
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
-   !! 1.43: effective fragment potential data (trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp,
-   !! trc_makefp_*).
+   !! 1.43: effective fragment potential data (trc_set_makefp, trc_set_makefp_response, trc_set_makefp_multipoles,
+   !! trc_check_makefp, trc_run_makefp, trc_makefp_*).
    !! 1.42: analytic HF and Kohn-Sham Hessian: new trc_set_hessian_method and trc_hessian_method. The default
    !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
@@ -6089,6 +6090,29 @@ contains
       cx%fp_ok = .false.
       status = TRC_OK
    end function trc_set_makefp_response
+
+   function trc_set_makefp_multipoles(handle, diffuse_switch) result(status) bind(c, name="trc_set_makefp_multipoles")
+      !! Where the distributed multipoles of trc_run_makefp come from (ABI 1.42). `diffuse_switch` 0 (the default) gives
+      !! every pair of primitives to the expansion point nearest its centre, as GAMESS does; use it only without diffuse
+      !! functions. A positive value, in 1/Bohr^2, moves the pairs whose exponents add up to less than about that to a grid
+      !! divided between the points, which is stable with diffuse functions: 0.35 is the tested value. TRC_ERR_BADARG for a
+      !! negative one or one above 100. Drops a stored potential.
+      type(c_ptr), value :: handle
+      real(c_double), value :: diffuse_switch
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (.not. (diffuse_switch >= 0.0_c_double .and. diffuse_switch <= 100.0_c_double)) then
+         cx%message = "trc_set_makefp_multipoles: diffuse_switch must be between 0 and 100"
+         return
+      end if
+      cx%fp_opts%diffuse_switch = real(diffuse_switch, dp)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp_multipoles
 
    function trc_check_makefp(handle) result(status) bind(c, name="trc_check_makefp")
       !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:

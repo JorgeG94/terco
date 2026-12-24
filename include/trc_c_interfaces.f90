@@ -1399,6 +1399,18 @@ module trc_c_interfaces
          integer(c_int), value :: max_iteration
       end function trc_set_makefp_response
 
+      integer(c_int) function trc_set_makefp_multipoles(handle, diffuse_switch) bind(c) result(res)
+         !! Where the distributed multipoles of trc_run_makefp come from (ABI 1.42). `diffuse_switch` 0 (the default) gives
+         !! every pair of primitives to the expansion point nearest its centre, as GAMESS does; use it only without diffuse
+         !! functions. A positive value, in 1/Bohr^2, moves the pairs whose exponents add up to less than about that to a grid
+         !! divided between the points, which is stable with diffuse functions: 0.35 is the tested value. TRC_ERR_BADARG for a
+         !! negative one or one above 100. Drops a stored potential.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         real(c_double), value :: diffuse_switch
+      end function trc_set_makefp_multipoles
+
       integer(c_int) function trc_check_makefp(handle) bind(c) result(res)
          !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
          !! TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the

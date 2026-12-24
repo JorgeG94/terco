@@ -11,22 +11,26 @@ module check_dma_suite
    !!  * a tie worked by hand, with points just inside and just outside the
    !!    tolerance;
    !!  * translation changes nothing and rotation turns the tensors, f included;
+   !!  * with a `diffuse_switch` (trc_dma_grid.F90): against pyscf
+   !!    (dma_split.ref) on the same grid to round-off and on a much finer one,
+   !!    f functions and doubly diffuse ones, whole and one point at a time;
    !!  * bond perception, and every refusal.
    !!
    !! The sum rule alone would pass a wrong distribution, and the total alone a
    !! transposed component, so neither replaces the site values.
    !!
-   use pic_types, only: dp
+   use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_basis_types, only: trc_basis_t
    use trc_cart_perm, only: cart_perm_build_ao, cart_perm_powers
    use trc_constants, only: PI
+   use trc_device_memory, only: device_memory_set_cap
    use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_sites, trc_dma_multipoles
    use trc_error, only: error_t
    use trc_step_table, only: step_table_t
-   use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_str, ref_read_vector, ref_read_matrix
+   use pyscf_ref_io, only: ref_require, ref_close, ref_read_int, ref_read_real, ref_read_str, ref_read_vector, ref_read_matrix
    implicit none
    private
    public :: collect_dma_tests
@@ -42,6 +46,11 @@ module check_dma_suite
       !! The moved and the turned molecule. Measured worst: 5.0e-15.
    real(dp), parameter :: CLOSED_FORM_TOL = 1.0e-13_dp
       !! The tie worked by hand, numbers below 4. Measured worst below 1e-15.
+   real(dp), parameter :: SPLIT_TOL = 1.0e-10_dp
+      !! The split multipoles against pyscf's on the same grid.
+   real(dp), parameter :: FINE_TOL = 2.0e-3_dp
+      !! The same against 120 x 974 points: the quadrature error, largest for an octupole of the doubly diffuse basis
+      !! (1.6e-3 in `generate.py`), 2.3e-6 in cc-pVTZ.
    real(dp), parameter :: POINT_TOL = 1.0e-13_dp
       !! Bohr: the points are copies and plain means of the coordinates in the reference.
 
@@ -50,6 +59,8 @@ module check_dma_suite
       integer, allocatable :: z(:)
       real(dp), allocatable :: r(:, :), cocc(:, :), points(:, :), site(:, :), total(:)
       real(dp) :: origin(3) = 0.0_dp
+      real(dp) :: switch = 0.0_dp
+      real(dp), allocatable :: fine(:, :)
    end type case_t
 
 contains
@@ -63,6 +74,9 @@ contains
                   new_unittest("ties share equally, within the tolerance only", test_tie), &
                   new_unittest("translation leaves every multipole alone", test_translation), &
                   new_unittest("rotation turns every multipole, f included", test_rotation), &
+                  new_unittest("split, water/d-aug-cc-pVDZ matches pyscf", test_split_diffuse), &
+                  new_unittest("split, water/cc-pVTZ (f on the grid) matches pyscf", test_split_f), &
+                  new_unittest("split, one point at a time as all at once", test_split_blocks), &
                   new_unittest("the caller's step table accumulates", test_steps), &
                   new_unittest("what is not covered is refused by name", test_refused) &
                   ]
@@ -130,6 +144,81 @@ contains
       call show(trim(ref%name)//" total", worst)
       call check(error, worst < TOTAL_TOL, trim(ref%name)//": the recomposed molecular moments are off by "//to_text(worst))
    end subroutine compare_case
+
+   subroutine test_split_diffuse(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_split(1, error)
+   end subroutine test_split_diffuse
+
+   subroutine test_split_f(error)
+      type(error_type), allocatable, intent(out) :: error
+      call compare_split(2, error)
+   end subroutine test_split_f
+
+   subroutine compare_split(ic, error)
+      !! Site multipoles and recomposed totals of case `ic` of dma_split.ref
+      integer, intent(in) :: ic
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: ref
+      type(trc_basis_t) :: b
+      type(trc_dma_sites_t) :: sites
+      type(trc_dma_t) :: m
+      type(error_t) :: err
+      real(dp), allocatable :: density(:, :), all_moments(:, :)
+      real(dp) :: worst
+
+      call read_case(ic, ref, split=.true.)
+      call case_density(ref, ref%r, b, density, error)
+      if (allocated(error)) return
+      call trc_dma_sites(b, sites, err)
+      call trc_dma_multipoles(b, density, sites, m, err, diffuse_switch=ref%switch)
+      call check(error,.not. err%has_error(), trim(ref%name)//": "//err%get_message())
+      if (allocated(error)) return
+      all_moments = packed(m)
+      worst = maxval(abs(all_moments - ref%site))
+      call show(trim(ref%name)//" split site", worst)
+      call check(error, worst < SPLIT_TOL, trim(ref%name)//": a split multipole is off by "//to_text(worst))
+      if (allocated(error)) return
+      worst = maxval(abs(recomposed(sites%points, all_moments, ref%origin) - ref%total))
+      call show(trim(ref%name)//" split total", worst)
+      call check(error, worst < TOTAL_TOL, trim(ref%name)//": the recomposed molecular moments are off by "//to_text(worst))
+      if (allocated(error)) return
+      worst = maxval(abs(all_moments - ref%fine))
+      call show(trim(ref%name)//" split, finer grid", worst)
+      call check(error, worst < FINE_TOL, trim(ref%name)//": the grid's error is "//to_text(worst))
+   end subroutine compare_split
+
+   subroutine test_split_blocks(error)
+      !! With memory for one expansion point's grid only, and with too little for that
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: ref
+      type(trc_basis_t) :: b
+      type(trc_dma_sites_t) :: sites
+      type(trc_dma_t) :: whole, blocks
+      type(error_t) :: err
+      real(dp), allocatable :: density(:, :)
+      integer(int64), parameter :: ONE_POINT = 16000000_int64, TOO_LITTLE = 2000000_int64
+      real(dp) :: worst
+
+      call read_case(1, ref, split=.true.)
+      call case_density(ref, ref%r, b, density, error)
+      if (allocated(error)) return
+      call trc_dma_sites(b, sites, err)
+      call trc_dma_multipoles(b, density, sites, whole, err, diffuse_switch=ref%switch)
+      call device_memory_set_cap(ONE_POINT)
+      call trc_dma_multipoles(b, density, sites, blocks, err, diffuse_switch=ref%switch)
+      call device_memory_set_cap(0_int64)
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
+      worst = maxval(abs(packed(whole) - packed(blocks)))
+      call show("blocks", worst)
+      call check(error, worst < SITE_TOL, "one point at a time differs by "//to_text(worst))
+      if (allocated(error)) return
+      call device_memory_set_cap(TOO_LITTLE)
+      call trc_dma_multipoles(b, density, sites, blocks, err, diffuse_switch=ref%switch)
+      call device_memory_set_cap(0_int64)
+      call expect(err, "one point's grid", "too little memory", error)
+   end subroutine test_split_blocks
 
    subroutine test_tie(error)
       !! One s Gaussian on the origin with one electron in it. Points at squared distances 4, 4, 4 + 0.5e-6 and
@@ -240,7 +329,7 @@ contains
       if (allocated(error)) return
       call trc_dma_sites(b, sites, err)
       call trc_dma_multipoles(b, density, sites, m, err, steps=steps)
-      call check(error, steps%n == 5 .and. all(steps%t >= 0.0_dp), "the table was not set up")
+      call check(error, steps%n == 6 .and. all(steps%t >= 0.0_dp), "the table was not set up")
       if (allocated(error)) return
       first = steps%t(3)
       call check(error, first > 0.0_dp, "the kernel took no time")
@@ -266,6 +355,9 @@ contains
 
       call trc_dma_multipoles(b, density(:18, :18), sites, m, err)
       call expect(err, "Cartesian functions", "a density of the wrong size", error)
+      if (allocated(error)) return
+      call trc_dma_multipoles(b, density, sites, m, err, diffuse_switch=-0.1_dp)
+      call expect(err, "diffuse_switch", "a negative switch", error)
       if (allocated(error)) return
       call trc_dma_multipoles(b, density, unset, m, err)
       call expect(err, "expansion points are not set", "no points", error)
@@ -301,23 +393,29 @@ contains
       call err%clear()
    end subroutine expect
 
-   subroutine read_case(ic, ref)
-      !! Case `ic`; the ones before it are read past
+   subroutine read_case(ic, ref, split)
+      !! Case `ic` of dma.ref, or of dma_split.ref; the ones before it are read past
       integer, intent(in) :: ic
       type(case_t), intent(out) :: ref
+      logical, intent(in), optional :: split
+      logical :: from_split
       real(dp), allocatable :: z(:)
       character(len=8) :: tag
       integer :: u, k, ncase, nat, nao, nocc, npts
 
-      call ref_require("dma.ref", u)
+      from_split = .false.
+      if (present(split)) from_split = split
+      call ref_require(merge("dma_split.ref", "dma.ref      ", from_split), u)
       call ref_read_int(u, "NCASE", ncase)
       call ref_read_vector(u, "TOTAL_ORIGIN", 3, ref%origin)
       do k = 1, min(ic, ncase)
          tag = "_"//to_string(k)
          call ref_read_str(u, "NAME"//trim(tag), ref%name)
          call ref_read_str(u, "BASIS"//trim(tag), ref%basis)
+         if (from_split) call ref_read_real(u, "SWITCH"//trim(tag), ref%switch)
          call ref_read_int(u, "NATM"//trim(tag), nat)
          if (allocated(z)) deallocate (z, ref%r, ref%cocc, ref%points, ref%site, ref%total)
+         if (allocated(ref%fine)) deallocate (ref%fine)
          allocate (z(nat), ref%r(3, nat))
          call ref_read_vector(u, "Z"//trim(tag), nat, z)
          call ref_read_matrix(u, "R"//trim(tag), 3, nat, ref%r)
@@ -329,6 +427,10 @@ contains
          allocate (ref%points(3, npts), ref%site(N_MOMENT, npts), ref%total(N_MOMENT))
          call ref_read_matrix(u, "POINTS"//trim(tag), 3, npts, ref%points)
          call ref_read_matrix(u, "SITE"//trim(tag), N_MOMENT, npts, ref%site)
+         if (from_split) then
+            allocate (ref%fine(N_MOMENT, npts))
+            call ref_read_matrix(u, "FINE"//trim(tag), N_MOMENT, npts, ref%fine)
+         end if
          call ref_read_vector(u, "TOTAL"//trim(tag), N_MOMENT, ref%total)
       end do
       ref%z = nint(z)

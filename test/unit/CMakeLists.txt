@@ -783,6 +783,7 @@ terco_add_check(check_rccsd_triples_reverse check_rccsd_triples_reverse.F90 NEED
 target_link_libraries(check_rccsd_triples_reverse PRIVATE test-drive::test-drive)
 # Distributed multipoles (src/scf/analysis/trc_dma.F90) at fixed orbitals against pyscf (pyscf_refs/dma.ref), with f
 # functions and six-fold ties, plus the sum rule, translation, rotation and the refusals. No SCF, any TERCO_LMAX.
+# The split of diffuse pairs onto a grid (trc_dma_grid.F90) likewise, against pyscf_refs/dma_split.ref.
 terco_add_check(check_dma check_dma.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_dma PRIVATE test-drive::test-drive)
 # The electrostatic damping fit of a fragment potential (src/scf/analysis/trc_esp_damping.F90) at fixed orbitals and

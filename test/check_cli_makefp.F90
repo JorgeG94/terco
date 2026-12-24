@@ -164,6 +164,18 @@ contains
       call json%get("makefp.screening.screen2", swept, found)
       call json%destroy()
       call check(error, maxval(abs(swept - plain)) > 1.0e-3_dp, "--make-efp-screen-sweeps changes nothing")
+      if (allocated(error)) return
+      call run_cli(error, BASE//" --make-efp-multipoles nearest", ".nearest.json", json)
+      if (allocated(error)) return
+      call json%get("makefp.multipoles.electronic charges", plain, found)
+      call json%destroy()
+      call run_cli(error, BASE//" --make-efp-multipoles split", ".split.json", json)
+      if (allocated(error)) return
+      call json%get("makefp.multipoles.electronic charges", scaled, found)
+      call json%destroy()
+      call check(error, maxval(abs(scaled - plain)) > 1.0e-3_dp, "--make-efp-multipoles split changes nothing")
+      if (allocated(error)) return
+      call check(error, abs(sum(scaled) + 10.0_dp) < 1.0e-9_dp, "the split charges do not add up to water's ten electrons")
    end subroutine test_options
 
    subroutine test_alone(error)
@@ -461,6 +473,8 @@ contains
       call refused(BASE//" --make-efp-iterations 0", "at least 1")
       call refused(GEOMETRY//" --make-efp-solver dense", "need --make-efp")
       call refused(BASE//" --make-efp-dispersion octupole", "must be all or dipole")
+      call refused(BASE//" --make-efp-multipoles stone", "must be nearest or split")
+      call refused(GEOMETRY//" --make-efp-multipoles split", "need --make-efp")
       call refused(BASE//" --make-efp-vdw-scale 0", "must be positive")
       call refused(BASE//" --make-efp-screen-sweeps 0", "at least 1")
       call refused(GEOMETRY//" --make-efp-vdw-scale 0.8", "need --make-efp")

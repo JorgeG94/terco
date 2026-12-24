@@ -19,6 +19,9 @@ module trc_dma
    !! TIE_TOLERANCE of the smallest share it equally. The two exponents decide P, so one contracted shell pair can feed
    !! several points and the rule cannot be applied to shell pairs.
    !!
+   !! That rule fails with diffuse functions. `diffuse_switch` takes the diffuse pairs out of it and gives them to
+   !! `trc_dma_grid`, whose header says why and how; without it the multipoles are GAMESS's.
+   !!
    !! **What is returned**, per point C, in atomic units with r relative to C:
    !!
    !!  * `electronic` = -N_C and `nuclear` = the charge the point carries, kept apart;
@@ -49,30 +52,30 @@ module trc_dma
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
    use trc_basis_types, only: trc_basis_t
-   use trc_cart, only: cart_ncart_of
-   use trc_cart_perm, only: cart_perm_powers
    use trc_constants, only: BOHR_TO_ANGSTROM, PI
    use trc_device_memory, only: device_memory_fits
+   use trc_dma_grid, only: dma_grid_moments, dma_grid_component_powers, DMA_LMAX, N_MOMENT, N_POWER, SHARE_POWER, LN2
    use trc_error, only: error_t, ERROR_VALIDATION
+   use trc_linalg, only: trc_linalg_t
    use trc_step_table, only: step_table_t
    implicit none
    private
 
    public :: trc_dma_sites_t, trc_dma_t
    public :: trc_dma_sites, trc_dma_multipoles
-   public :: DMA_LMAX, N_QUADRUPOLE, N_OCTUPOLE
+   public :: DMA_LMAX, N_QUADRUPOLE, N_OCTUPOLE, DMA_DIFFUSE_SWITCH
 
-   integer, parameter :: DMA_LMAX = 3
-      !! Highest angular momentum, in every build: the item is one generic routine, so TERCO_LMAX does not enter. It is
-      !! metalquicha's ceiling too, and the highest l checked against a reference.
+   ! DMA_LMAX does not depend on TERCO_LMAX: the item is one generic routine. It is metalquicha's ceiling too, and the
+   ! highest l checked against a reference.
    integer, parameter :: N_DIPOLE = 3
    integer, parameter :: N_QUADRUPOLE = 6
    integer, parameter :: N_OCTUPOLE = 10
    integer, parameter :: MAX_ORDER = 3
       !! Highest moment order, the octupole
-   integer, parameter :: N_MOMENT = 1 + N_DIPOLE + N_QUADRUPOLE + N_OCTUPOLE
-   integer, parameter :: N_POWER = (DMA_LMAX + 1)*(DMA_LMAX + 2)*(DMA_LMAX + 3)/6
-      !! Cartesian components of all shells through DMA_LMAX
+
+   real(dp), parameter :: DMA_DIFFUSE_SWITCH = 0.35_dp
+      !! 1/Bohr^2, the `diffuse_switch` to use with diffuse functions: the exponent sum at which a primitive pair is half
+      !! on the grid. `trc_dma_grid` has the measurement.
 
    integer, parameter :: N_LANE = 32
       !! Copies of the result the items spread their atomics over, as the one-electron gradient's
@@ -98,11 +101,11 @@ module trc_dma
       !! no more than the sum of their radii, which decides where the midpoints are: `trc_covalent_radius` (Cordero) with
       !! its 1.3 scale would give other bonds, and so other multipoles.
 
-   integer, parameter :: ST_SETUP = 1, ST_TO_DEVICE = 2, ST_KERNEL = 3, ST_FROM_DEVICE = 4, ST_HOST = 5
-   integer, parameter :: N_STEP = 5
+   integer, parameter :: ST_SETUP = 1, ST_TO_DEVICE = 2, ST_KERNEL = 3, ST_FROM_DEVICE = 4, ST_HOST = 5, ST_GRID = 6
+   integer, parameter :: N_STEP = 6
    character(len=*), parameter :: PREFIX = "dma"
    character(len=*), parameter :: STEP_NAMES(N_STEP) = [character(len=16) :: "setup (host)", "to device", "kernel", &
-                                                        "from device", "reduction (host)"]
+                                                        "from device", "reduction (host)", "diffuse grid"]
 
    type :: trc_dma_sites_t
       !! The expansion points. `trc_dma_sites` fills one; a caller with its own points (or its own nuclear charges, for a
@@ -179,7 +182,7 @@ contains
       end do
    end subroutine trc_dma_sites
 
-   subroutine trc_dma_multipoles(b, density, sites, moments, error, steps)
+   subroutine trc_dma_multipoles(b, density, sites, moments, error, steps, diffuse_switch)
       !! The distributed multipoles of `density` at `sites`
       !!
       !! `density` is the total (both spins), symmetric, in terco's CARTESIAN AO space, (nao, nao), as the other analyses
@@ -192,11 +195,15 @@ contains
       type(error_t), intent(inout) :: error
       type(step_table_t), intent(inout), optional :: steps
          !! Adds this call's times to a table shared by many calls; an empty one is set up here
+      real(dp), intent(in), optional :: diffuse_switch
+         !! 1/Bohr^2; pairs whose exponents add up to less go to the grid. Absent or 0: none, GAMESS's multipoles.
 
       type(step_table_t) :: table
       type(timer_type) :: whole, clock
       real(dp), allocatable :: lanes(:, :, :)
+      real(dp), allocatable :: grid(:, :)
       real(dp) :: total(N_MOMENT)
+      real(dp) :: inverse_switch
       integer(int64) :: n_primitive_pairs
       integer, allocatable :: task_i(:), task_j(:)
       integer :: powers(3, N_POWER)
@@ -204,13 +211,21 @@ contains
 
       if (error%has_error()) return
       call check_input(b, density, sites, error)
+      inverse_switch = 0.0_dp
+      if (present(diffuse_switch)) then
+         if (.not. (diffuse_switch >= 0.0_dp .and. diffuse_switch <= huge(1.0_dp))) then
+            call error%set(ERROR_VALIDATION, "distributed multipoles: diffuse_switch must be zero or positive")
+         else if (diffuse_switch > 0.0_dp) then
+            inverse_switch = 1.0_dp/diffuse_switch
+         end if
+      end if
       if (error%has_error()) return
       call table%init(PREFIX, STEP_NAMES)
       call whole%start()
 
       call step_on(ST_SETUP, clock)
       n_points = size(sites%points, 2)
-      call component_powers(powers)
+      call dma_grid_component_powers(powers)
       call build_tasks(b, task_i, task_j, n_primitive_pairs)
       n_task = size(task_i)
       allocate (lanes(N_MOMENT, n_points, N_LANE), stat=status)
@@ -226,7 +241,15 @@ contains
 
       if (n_task > 0) then
          call dma_launch(n_task, task_i, task_j, b%nshell, b%nao, b%maxnp, b%sh_l, b%sh_np, b%sh_ao, &
-                         b%sh_e, b%sh_c, b%sh_r, powers, n_points, sites%points, density, lanes, table)
+                         b%sh_e, b%sh_c, b%sh_r, powers, n_points, sites%points, density, &
+                         [1.0_dp, merge(-1.0_dp, 0.0_dp, inverse_switch > 0.0_dp), inverse_switch], lanes, table)
+      end if
+      if (inverse_switch > 0.0_dp .and. n_task > 0) then
+         call step_on(ST_GRID, clock)
+         call diffuse_moments(b, density, sites, task_i, task_j, inverse_switch, grid, error)
+         call step_off(table, ST_GRID, clock)
+         if (error%has_error()) return
+         lanes(:, :, 1) = lanes(:, :, 1) + grid
       end if
 
       call step_on(ST_HOST, clock)
@@ -251,6 +274,83 @@ contains
          end do
       end if
    end subroutine trc_dma_multipoles
+
+   subroutine diffuse_moments(b, density, sites, task_i, task_j, inverse_switch, grid, error)
+      !! The diffuse pairs' moments from the grid, with their sums over the molecule put right
+      !!
+      !! The grid misses the sums by about 1e-5 of an electron, which would leave a neutral molecule charged. The same
+      !! launch with one point and the other share gives them exactly.
+      type(trc_basis_t), intent(in) :: b
+      real(dp), intent(in), contiguous :: density(:, :)
+      type(trc_dma_sites_t), intent(in) :: sites
+      integer, intent(in) :: task_i(:), task_j(:)
+      real(dp), intent(in) :: inverse_switch
+      real(dp), allocatable, intent(out) :: grid(:, :)
+      type(error_t), intent(inout) :: error
+
+      type(trc_linalg_t) :: la
+      type(step_table_t) :: unused
+      real(dp) :: lanes(N_MOMENT, 1, N_LANE), exact(N_MOMENT), found(N_MOMENT), centre(3)
+      integer, parameter :: FIRST(0:MAX_ORDER) = [1, 2, 5, 11], LAST(0:MAX_ORDER) = [1, 4, 10, 20]
+      integer :: powers(3, N_POWER)
+      integer :: k, n_points, order
+
+      n_points = size(sites%points, 2)
+      allocate (grid(N_MOMENT, n_points))
+      call la%init(b%nao)
+      call dma_grid_moments(b, la, density, sites%points, sites%nuclear, 1.0_dp/inverse_switch, grid, error)
+      call la%release()
+      if (error%has_error()) return
+
+      call dma_grid_component_powers(powers)
+      centre = sum(sites%points, dim=2)/real(n_points, dp)
+      lanes = 0.0_dp
+      call unused%init(PREFIX, STEP_NAMES)
+      call dma_launch(size(task_i), task_i, task_j, b%nshell, b%nao, b%maxnp, b%sh_l, b%sh_np, b%sh_ao, &
+                      b%sh_e, b%sh_c, b%sh_r, powers, 1, centre, density, [0.0_dp, 1.0_dp, inverse_switch], lanes, unused)
+      exact = sum(lanes(:, 1, :), dim=2)
+      ! One order after the other: what is added to the charges changes the total dipole, and so on.
+      do order = 0, MAX_ORDER
+         found = 0.0_dp
+         do k = 1, n_points
+            found = found + moved_moments(grid(:, k), sites%points(:, k) - centre)
+         end do
+         associate (a => FIRST(order), z => LAST(order))
+            do k = 1, n_points
+               grid(a:z, k) = grid(a:z, k) + (exact(a:z) - found(a:z))/real(n_points, dp)
+            end do
+         end associate
+      end do
+   end subroutine diffuse_moments
+
+   pure function moved_moments(m, d) result(moved)
+      !! Moments about a point at `d`, taken about the origin instead
+      real(dp), intent(in) :: m(N_MOMENT), d(3)
+      real(dp) :: moved(N_MOMENT)
+      integer, parameter :: PAIR(2, N_QUADRUPOLE) = reshape([1, 1, 2, 2, 3, 3, 1, 2, 1, 3, 2, 3], [2, N_QUADRUPOLE])
+      integer, parameter :: TRIPLE(3, N_OCTUPOLE) = reshape([1, 1, 1, 2, 2, 2, 3, 3, 3, 1, 1, 2, 1, 1, 3, 1, 2, 2, &
+                                                             2, 2, 3, 1, 3, 3, 2, 3, 3, 1, 2, 3], [3, N_OCTUPOLE])
+      real(dp) :: second(3, 3)
+      integer :: c, i, j, k
+      do c = 1, N_QUADRUPOLE
+         second(PAIR(1, c), PAIR(2, c)) = m(4 + c)
+         second(PAIR(2, c), PAIR(1, c)) = m(4 + c)
+      end do
+      moved(1) = m(1)
+      moved(2:4) = m(2:4) + m(1)*d
+      do c = 1, N_QUADRUPOLE
+         i = PAIR(1, c)
+         j = PAIR(2, c)
+         moved(4 + c) = m(4 + c) + d(i)*m(1 + j) + d(j)*m(1 + i) + d(i)*d(j)*m(1)
+      end do
+      do c = 1, N_OCTUPOLE
+         i = TRIPLE(1, c)
+         j = TRIPLE(2, c)
+         k = TRIPLE(3, c)
+         moved(10 + c) = m(10 + c) + d(i)*second(j, k) + d(j)*second(i, k) + d(k)*second(i, j) + &
+                         d(i)*d(j)*m(1 + k) + d(i)*d(k)*m(1 + j) + d(j)*d(k)*m(1 + i) + d(i)*d(j)*d(k)*m(1)
+      end do
+   end function moved_moments
 
    subroutine step_on(k, clock)
       !! Open step `k`. Not `step_table_t`'s own: that one synchronises through a linear-algebra handle, and every device
@@ -330,19 +430,6 @@ contains
       end if
    end subroutine check_input
 
-   subroutine component_powers(powers)
-      !! x, y and z powers of the Cartesian components, l = 0 first, in this build's component order
-      integer, intent(out) :: powers(3, N_POWER)
-      integer :: ic, l, n
-      n = 0
-      do l = 0, DMA_LMAX
-         do ic = 0, cart_ncart_of(l) - 1
-            n = n + 1
-            call cart_perm_powers(l, ic, powers(1, n), powers(2, n), powers(3, n))
-         end do
-      end do
-   end subroutine component_powers
-
    subroutine build_tasks(b, task_i, task_j, n_primitive_pairs)
       !! The shell pairs i >= j with a primitive pair inside EXPONENT_CUT, most primitive pairs first
       !!
@@ -389,7 +476,7 @@ contains
    end subroutine build_tasks
 
    subroutine dma_launch(n_task, task_i, task_j, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, &
-                         powers, n_points, points, dmat, lanes, table)
+                         powers, n_points, points, dmat, share, lanes, table)
       !! The one launch. The basis arrays and the density may already be on the device: `copyin` then only counts a
       !! reference, and `exit data` leaves them there.
       integer, intent(in) :: n_task, nshell, nao, maxnp, n_points
@@ -398,30 +485,32 @@ contains
       real(dp), intent(in) :: sh_e(maxnp, nshell), sh_c(maxnp, nshell), sh_r(3, nshell)
       integer, intent(in) :: powers(3, N_POWER)
       real(dp), intent(in) :: points(3, n_points), dmat(nao, nao)
+      real(dp), intent(in) :: share(3)
+         !! A primitive pair counts share(1) + share(2) f, f the grid's share for a switch of 1/share(3)
       real(dp), intent(inout) :: lanes(N_MOMENT, n_points, N_LANE)
       type(step_table_t), intent(inout) :: table
       type(timer_type) :: clock
       integer :: t
 
       call step_on(ST_TO_DEVICE, clock)
-      !$acc enter data copyin(task_i, task_j, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, powers, points, dmat, lanes)
+      !$acc enter data copyin(task_i, task_j, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, powers, points, dmat, share, lanes)
       call step_off(table, ST_TO_DEVICE, clock)
 
       call step_on(ST_KERNEL, clock)
       do concurrent(t=1:n_task)
          call dma_pair_item(TRC_DC_INDEX(t), n_task, task_i, task_j, nshell, nao, maxnp, sh_l, sh_np, sh_ao, &
-                            sh_e, sh_c, sh_r, powers, n_points, points, dmat, lanes)
+                            sh_e, sh_c, sh_r, powers, n_points, points, dmat, share, lanes)
       end do
       call step_off(table, ST_KERNEL, clock)
 
       call step_on(ST_FROM_DEVICE, clock)
       !$acc update self(lanes)
-      !$acc exit data delete(task_i, task_j, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, powers, points, dmat, lanes)
+      !$acc exit data delete(task_i, task_j, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, powers, points, dmat, share, lanes)
       call step_off(table, ST_FROM_DEVICE, clock)
    end subroutine dma_launch
 
    pure subroutine dma_pair_item(t, n_task, task_i, task_j, nshell, nao, maxnp, sh_l, sh_np, sh_ao, sh_e, sh_c, sh_r, &
-                                 powers, n_points, points, dmat, lanes)
+                                 powers, n_points, points, dmat, share, lanes)
       !! One shell pair: every primitive pair's moments about its nearest point(s), into this item's lane
       !$acc routine seq
       integer, intent(in) :: t, n_task, nshell, nao, maxnp, n_points
@@ -429,7 +518,7 @@ contains
       integer, intent(in) :: sh_l(nshell), sh_np(nshell), sh_ao(nshell)
       real(dp), intent(in) :: sh_e(maxnp, nshell), sh_c(maxnp, nshell), sh_r(3, nshell)
       integer, intent(in) :: powers(3, N_POWER)
-      real(dp), intent(in) :: points(3, n_points), dmat(nao, nao)
+      real(dp), intent(in) :: points(3, n_points), dmat(nao, nao), share(3)
       real(dp), intent(inout) :: lanes(N_MOMENT, n_points, N_LANE)
 
       real(dp) :: acc(N_MOMENT)
@@ -483,6 +572,7 @@ contains
                end if
             end do
             factor = degeneracy*sh_c(ki, ish)*sh_c(kj, jsh)*exp(-exponent_arg)*(PI/zeta)*sqrt(PI/zeta)/real(n_tied, dp)
+            factor = factor*(share(1) + share(2)*exp(-LN2*(zeta*share(3))**SHARE_POWER))
 
             do k = first, n_points
                d2 = (p(1) - points(1, k))**2 + (p(2) - points(2, k))**2 + (p(3) - points(3, k))**2
