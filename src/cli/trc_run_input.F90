@@ -67,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 131
+   integer, parameter :: NKEYS = 134
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -138,6 +138,9 @@ module trc_run_input
       run_input_key_t("makefp", "vdw_scale", "make-efp-vdw-scale", KIND_FLOAT), &
       run_input_key_t("makefp", "screen_sweeps", "make-efp-screen-sweeps", KIND_INT), &
       run_input_key_t("makefp", "memory", "make-efp-memory", KIND_FLOAT), &
+      run_input_key_t("makefp", "solver", "make-efp-solver", KIND_STRING), &
+      run_input_key_t("makefp", "tolerance", "make-efp-tolerance", KIND_FLOAT), &
+      run_input_key_t("makefp", "max_iterations", "make-efp-iterations", KIND_INT), &
       run_input_key_t("makefp", "file", "make-efp-file", KIND_PATH), &
       run_input_key_t("efp", "potentials", "efp", KIND_PATH_LIST), &
       run_input_key_t("efp", "fit", "efp-fit", KIND_BOOL), &
@@ -511,18 +514,19 @@ contains
       end do
    end subroutine run_input_echo
 
-   function run_input_first_outside(cli, sections) result(flag)
+   function run_input_first_outside(cli, sections, also) result(flag)
       !! The first option given, with its dashes, whose table is not among `sections`, or an empty string: for a run that
-      !! takes only a few options. The geometry does not count.
+      !! takes only a few options. The geometry does not count, nor does the option `also`, given without dashes.
       type(cli_t), intent(in) :: cli
       character(len=*), intent(in) :: sections(:)
+      character(len=*), intent(in) :: also
       character(len=:), allocatable :: flag
       type(run_input_key_t) :: spec
       integer :: i
       flag = ""
       do i = 1, NKEYS
          spec = RUN_INPUT_KEYS(i)
-         if (len_trim(spec%flag) == 0 .or. any(sections == spec%section)) cycle
+         if (len_trim(spec%flag) == 0 .or. any(sections == spec%section) .or. spec%flag == also) cycle
          if (cli%is_set(trim(spec%flag))) then
             flag = "--"//trim(spec%flag)
          else if (cli%is_set("no-"//trim(spec%flag))) then

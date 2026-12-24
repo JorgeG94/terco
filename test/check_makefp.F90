@@ -7,7 +7,8 @@ module check_makefp_suite
    !!  3. another molecule in between leaves nothing behind: A, B, A gives A's numbers again, and an error in between
    !!     too;
    !!  4. the options: dipole tensors only, a core count, chosen frequencies;
-   !!  5. the refusals, each by name.
+   !!  5. metalquicha's potential again, by way of the iterative response;
+   !!  6. the refusals, each by name.
    !!
    !! Arguments: xyz basis.json aux.json|none reference.ref. Run from test/.
    !!
@@ -21,7 +22,7 @@ module check_makefp_suite
    use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_sites, trc_dma_multipoles
    use trc_error, only: error_t
    use trc_esp_damping, only: trc_damping_centres_t, trc_damping_t, trc_damping_parameters
-   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve
+   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, TRC_IMAGFREQ_ITERATIVE
    use trc_integrals, only: PCM_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_lmo_response, only: trc_lmo_response_options_t, trc_lmo_response_t, trc_lmo_response_run
@@ -66,6 +67,7 @@ contains
                   new_unittest("the stages one by one give the same numbers", test_stages), &
                   new_unittest("another molecule in between leaves nothing behind", test_succession), &
                   new_unittest("options", test_options), &
+                  new_unittest("iterative response vs metalquicha's potential", test_iterative), &
                   new_unittest("refusals", test_refusals) &
                   ]
    end subroutine collect_makefp
@@ -202,11 +204,17 @@ contains
 
    subroutine test_anchor(error)
       type(error_type), allocatable, intent(out) :: error
+      call compare_with_reference(error, potential)
+   end subroutine test_anchor
+
+   subroutine compare_with_reference(error, pot)
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_makefp_t), intent(in) :: pot
       type(makefp_fields_t) :: fields
-      call flatten(potential, fields)
+      call flatten(pot, fields)
       call components_to_unit(base%bas, fields)
       call compare_makefp(error, trim(ref_arg), fields, base%bas%sh_l(1:base%bas%nshell))
-   end subroutine test_anchor
+   end subroutine compare_with_reference
 
    subroutine same(error, a, b, what)
       !! Two potentials of one molecule, each field relative to its largest element
@@ -368,6 +376,30 @@ contains
       real(dp) :: value
       value = (sum(tensors(1, 1, :)) + sum(tensors(2, 2, :)) + sum(tensors(3, 3, :)))/3.0_dp
    end function iso
+
+   subroutine test_iterative(error)
+      !! Every field again, the response solved without its matrices to the default tolerance
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_makefp_options_t) :: opts
+      type(trc_makefp_t) :: pot
+      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      call make(base, opts, pot)
+      call check(error, pot%converged, pot%err%get_message())
+      if (allocated(error)) return
+      call check(error, pot%response_residual > potential%response_residual .and. pot%response_residual <= opts%tolerance, &
+                 "the residual is an iterative solver's: "//to_string(pot%response_residual, "es9.2"))
+      if (allocated(error)) return
+      call compare_with_reference(error, pot)
+      if (allocated(error)) return
+      opts%tolerance = 1.0e-2_dp
+      call make(base, opts, pot)
+      call check(error, pot%response_residual > 1.0e-6_dp, "the tolerance reaches the solver")
+      if (allocated(error)) return
+      opts%max_iteration = 1
+      opts%tolerance = 1.0e-7_dp
+      call make(base, opts, pot)
+      call check(error, index(pot%err%get_message(), "did not converge in 1 iterations") > 0, "the iterations reach the solver")
+   end subroutine test_iterative
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error

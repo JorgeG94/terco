@@ -125,8 +125,10 @@ A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` 
 `trc_imagfreq_solve` (module `trc_imagfreq`) gives the static and imaginary-frequency dipole and quadrupole
 polarizabilities of a converged closed-shell Hartree-Fock reference, exact or `--df`, with the occupied-virtual response
 amplitudes behind them. By default it solves the 12 Gauss-Legendre frequencies of a dispersion potential, whose weights it returns, with the
-origin at the centre of mass. The solver holds dense matrices of (occupied x virtual) pairs, so it is for small molecules: a problem that does not fit in the free
-device memory is refused (`memory_limit` overrides the limit). Kohn-Sham, open-shell, PCM, ECP and spherical-basis
+origin at the centre of mass. A small molecule is solved with dense matrices of (occupied x virtual) pairs. One whose matrices do not fit in the free
+device memory (`memory_limit` overrides it) is solved iteratively, in one space of vectors shared by every drive and frequency, to
+`tolerance`; `solver` insists on either. The dense solver proves the reference stable; the iterative one reports
+an instability only if its space contains it. Kohn-Sham, open-shell, PCM, ECP and spherical-basis
 references are refused.
 
 `trc_localize_boys` (module `trc_localize`) localises the valence occupied orbitals of the same reference by the
@@ -146,6 +148,7 @@ polarizabilities. The methods and the conventions are metalquicha's. No file is 
 | call | meaning |
 |---|---|
 | `trc_set_makefp(h, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib)` | the settings; -1, 1, 0, 0, 0 are the defaults: cores counted by element, all dispersion tensors, 0.7, 12, the free device memory |
+| `trc_set_makefp_response(h, solver, tolerance, max_iteration)` | how the response is solved: 0 dense if it fits in that memory, else iterative (the default), 1 dense, 2 iterative; the iterative solver's relative residual (0 is 1e-7) and most iterations (0 is 60) |
 | `trc_check_makefp(h)` | whether the run would be refused, before any SCF: an open shell, a functional, PCM, a spherical basis, shells above f, an ECP, a ghost atom, an element above krypton, a named symmetry group, more than one rank, too little memory |
 | `trc_run_makefp(h)` | the potential, after `trc_run_scf` |
 | `trc_makefp_dimensions(h, &npoint, &nlmo, &ncore, &nocc, &nao, &nfreq, &quadrupole)` | the sizes of the arrays below |

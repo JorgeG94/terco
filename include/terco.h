@@ -974,6 +974,15 @@ int trc_polarizability(trc_handle_t handle, double* alpha);
 int trc_set_makefp(trc_handle_t handle, int ncore, int quadrupole, double vdw_scale, int screen_sweeps, double memory_mib);
 
 /**
+ * How trc_run_makefp solves the response equations (ABI 1.43). `solver` 0 (the default) holds the dense matrices
+ * when they fit in the memory of trc_set_makefp and is iterative when they do not, 1 is dense, 2 iterative.
+ * `tolerance` is the relative residual the iterative solver stops at, `max_iteration` the iterations after
+ * which it is an error; zero is the default of either, 1e-7 and 60. TRC_ERR_BADARG for another solver, a
+ * negative value or a tolerance of 1 or more. Drops a stored potential.
+ */
+int trc_set_makefp_response(trc_handle_t handle, int solver, double tolerance, int max_iteration);
+
+/**
  * Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
  * TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
  * run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or

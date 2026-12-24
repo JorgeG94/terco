@@ -1385,6 +1385,20 @@ module trc_c_interfaces
          real(c_double), value :: memory_mib
       end function trc_set_makefp
 
+      integer(c_int) function trc_set_makefp_response(handle, solver, tolerance, max_iteration) bind(c) result(res)
+         !! How trc_run_makefp solves the response equations (ABI 1.43). `solver` 0 (the default) holds the dense matrices
+         !! when they fit in the memory of trc_set_makefp and is iterative when they do not, 1 is dense, 2 iterative.
+         !! `tolerance` is the relative residual the iterative solver stops at, `max_iteration` the iterations after
+         !! which it is an error; zero is the default of either, 1e-7 and 60. TRC_ERR_BADARG for another solver, a
+         !! negative value or a tolerance of 1 or more. Drops a stored potential.
+         import :: c_double, c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: solver
+         real(c_double), value :: tolerance
+         integer(c_int), value :: max_iteration
+      end function trc_set_makefp_response
+
       integer(c_int) function trc_check_makefp(handle) bind(c) result(res)
          !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
          !! TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the

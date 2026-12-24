@@ -5,7 +5,8 @@ submodule (trc_run) trc_run_fragment
    use json_module, only: json_core, json_value
    use pic_strings, only: to_string
    use trc_app, only: app_element_symbol
-   use trc_capi, only: trc_set_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, trc_makefp_multipoles, &
+   use trc_capi, only: trc_set_makefp, trc_set_makefp_response, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
+                       trc_makefp_multipoles, &
                        trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
                        trc_makefp_quadrupole_tensors, trc_mo_coefficients, trc_mo_energies
    implicit none
@@ -15,6 +16,11 @@ submodule (trc_run) trc_run_fragment
    character(len=*), parameter :: N_VDW = "--make-efp-vdw-scale ([makefp] vdw_scale)"
    character(len=*), parameter :: N_SWEEPS = "--make-efp-screen-sweeps ([makefp] screen_sweeps)"
    character(len=*), parameter :: N_MEMORY = "--make-efp-memory ([makefp] memory)"
+   character(len=*), parameter :: N_SOLVER = "--make-efp-solver ([makefp] solver)"
+   character(len=*), parameter :: N_TOLERANCE = "--make-efp-tolerance ([makefp] tolerance)"
+   character(len=*), parameter :: N_ITERATIONS = "--make-efp-iterations ([makefp] max_iterations)"
+   character(len=*), parameter :: SOLVERS(0:2) = [character(len=9) :: "auto", "dense", "iterative"]
+   ! In the order of trc_set_makefp_response's numbers
 
 contains
 
@@ -60,6 +66,24 @@ contains
          if (.not. (r%makefp_memory > 0.0_dp .and. r%makefp_memory <= 1.0e6_dp)) call run_die(r, N_MEMORY//" must be "// &
                                                                                         "positive and at most 1e6 GiB")
       end if
+      if (r%cli%is_set("make-efp-solver")) then
+         call r%cli%get("make-efp-solver", sval, r%err)
+         call run_check(r, N_SOLVER)
+         sval = run_to_lower_alloc(trim(sval))
+         r%makefp_solver = findloc(SOLVERS == sval, .true., dim=1) - 1
+         if (r%makefp_solver < 0) call run_die(r, N_SOLVER//" must be auto, dense or iterative, got '"//sval//"'")
+      end if
+      if (r%cli%is_set("make-efp-tolerance")) then
+         call r%cli%get("make-efp-tolerance", r%makefp_tolerance, r%err)
+         call run_check(r, N_TOLERANCE)
+         if (.not. (r%makefp_tolerance > 0.0_dp .and. r%makefp_tolerance < 1.0_dp)) call run_die(r, N_TOLERANCE//" must "// &
+                                                                                         "be between 0 and 1")
+      end if
+      if (r%cli%is_set("make-efp-iterations")) then
+         call r%cli%get("make-efp-iterations", r%makefp_iterations, r%err)
+         call run_check(r, N_ITERATIONS)
+         if (r%makefp_iterations < 1) call run_die(r, N_ITERATIONS//" must be at least 1")
+      end if
    end subroutine parse_values
 
    function combination_refusal(r) result(why)
@@ -97,7 +121,8 @@ contains
       r%makefp = r%cli%is_set("make-efp")
       any_option = r%cli%is_set("make-efp-dispersion") .or. r%cli%is_set("make-efp-vdw-scale") .or. &
                    r%cli%is_set("make-efp-screen-sweeps") .or. r%cli%is_set("make-efp-memory") .or. &
-                   r%cli%is_set("make-efp-file")
+                   r%cli%is_set("make-efp-file") .or. r%cli%is_set("make-efp-solver") .or. &
+                   r%cli%is_set("make-efp-tolerance") .or. r%cli%is_set("make-efp-iterations")
       if (.not. r%makefp) then
          if (any_option) call die_options_alone(r)
          return
@@ -114,6 +139,8 @@ contains
       call run_api(r, trc_set_makefp(r%h, -1_c_int, merge(1_c_int, 0_c_int, r%makefp_quadrupole), &
                                      real(r%makefp_vdw, c_double), int(r%makefp_sweeps, c_int), &
                                      real(r%makefp_memory*1024.0_dp, c_double)))
+      call run_api(r, trc_set_makefp_response(r%h, int(r%makefp_solver, c_int), real(r%makefp_tolerance, c_double), &
+                                              int(r%makefp_iterations, c_int)))
    end subroutine run_makefp_configure
 
    module subroutine run_makefp_execute(r)

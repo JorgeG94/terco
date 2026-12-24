@@ -322,11 +322,14 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
 | `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
 | `memory` | float | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
+| `solver` | string | `--make-efp-solver` | `auto` (the default: dense if it fits in that memory, else iterative), `dense` or `iterative` |
+| `tolerance` | float | `--make-efp-tolerance` | relative residual the iterative response stops at (1e-7) |
+| `max_iterations` | integer | `--make-efp-iterations` | iterations after which the iterative response is an error (60) |
 
 ### `[efp]`
 
-The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry` and the `[output]`
-table can be given beside it.
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry`, the `[output]`
+table and `[driver] gradient` can be given beside it; the last adds the gradient of moving and turning each fragment.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|

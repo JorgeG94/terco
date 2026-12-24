@@ -202,7 +202,7 @@ contains
       real(dp), parameter :: WANTED(3) = [2.5_dp, 1.4_dp, 3.1_dp]
       type(trc_damping_t) :: damping
       type(error_t) :: err
-      real(dp), allocatable :: grid(:, :), v(:)
+      real(dp), allocatable :: grid(:, :), thin(:, :), v(:)
       type(trc_damping_centres_t) :: centres
       real(dp) :: r, worst
       integer :: g, k, kind
@@ -214,8 +214,9 @@ contains
       call trc_damping_grid([8, 1], centres, grid, err)
       call check(error,.not. err%has_error(), err%get_message())
       if (allocated(error)) return
-      ! A thinner grid: any will do here
-      grid = grid(:, ::7)
+      ! A thinner grid: any will do here. Through a second array: nvfortran 26.9 gets `grid = grid(:, ::7)` wrong.
+      thin = grid(:, ::7)
+      call move_alloc(thin, grid)
       allocate (v(size(grid, 2)))
       do kind = DAMP_EXPONENTIAL, DAMP_GAUSSIAN
          v = 0.0_dp

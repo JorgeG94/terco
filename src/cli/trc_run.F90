@@ -23,6 +23,7 @@ module trc_run
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
    use trc_app, only: app_f_string
    use trc_efp_energy, only: trc_efp_energy_t
+   use trc_efp_gradient, only: trc_efp_gradient_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
                             RUN_CODE_INVALID_STATE, RUN_CODE_SCF_NOT_CONVERGED, RUN_CODE_LIBRARY_ERROR
    use trc_thermo, only: trc_thermo_result_t
@@ -200,6 +201,9 @@ module trc_run
       real(dp) :: makefp_vdw = 0.0_dp          !! --make-efp-vdw-scale
       integer :: makefp_sweeps = 0             !! --make-efp-screen-sweeps
       real(dp) :: makefp_memory = 0.0_dp       !! --make-efp-memory, GiB
+      integer :: makefp_solver = 0             !! --make-efp-solver, trc_set_makefp_response's numbers
+      real(dp) :: makefp_tolerance = 0.0_dp    !! --make-efp-tolerance
+      integer :: makefp_iterations = 0         !! --make-efp-iterations
       character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
       logical :: makefp_ran = .false.
       type(run_makefp_t) :: fp
@@ -646,19 +650,21 @@ module trc_run
       end subroutine run_makefp_json
 
       module subroutine run_efp(r, xyz)
-         !! --efp: the interaction energy of the geometry's fragments, its report and its --json file, without an SCF
-         !! (trc_run_efp_energy.F90). The process ends there.
+         !! --efp: the interaction energy of the geometry's fragments, with --grad its gradient, the report and the
+         !! --json file, without an SCF (trc_run_efp_energy.F90). The process ends there.
          implicit none
          type(run_t), intent(inout) :: r
          real(dp), intent(in) :: xyz(:, :)
             !! (3, atoms), Bohr
       end subroutine run_efp
 
-      module subroutine run_write_efp_json(r, energy, potentials, type_of)
+      module subroutine run_write_efp_json(r, energy, gradient, potentials, type_of)
          !! The whole --json file of an --efp run (trc_run_json.F90)
          implicit none
          type(run_t), intent(in) :: r
          type(trc_efp_energy_t), intent(in) :: energy
+         type(trc_efp_gradient_t), intent(in) :: gradient
+            !! Empty without --grad
          character(len=*), intent(in) :: potentials(:)
          integer, intent(in) :: type_of(:)
       end subroutine run_write_efp_json

@@ -175,7 +175,7 @@ contains
       type(trc_pairlist_t) :: pairs, kept
       type(trc_damping_centres_t) :: centres
       type(error_t) :: err
-      real(dp), allocatable :: density(:, :), grid(:, :), v(:), whole(:), zeta(:)
+      real(dp), allocatable :: density(:, :), grid(:, :), thin(:, :), v(:), whole(:), zeta(:)
       real(dp) :: r(3, 9), worst
       integer :: k
       do k = 1, 9
@@ -186,7 +186,9 @@ contains
       ! Of the multipoles only their number matters: this is about the potential.
       centres = centres_of(r, reshape([1, 0, 5, 0, 7, 0], [2, 3]), WATER_MOMENTS(:, 1:3))
       call trc_damping_grid(Z, centres, grid, err)
-      grid = grid(:, ::5)
+      ! Through a second array: nvfortran 26.9 gets `grid = grid(:, ::5)` wrong.
+      thin = grid(:, ::5)
+      call move_alloc(thin, grid)
       call trc_damping_potential(b, density, grid, v, err)
       call check(error,.not. err%has_error(), err%get_message())
       if (allocated(error)) return
