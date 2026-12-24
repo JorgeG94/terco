@@ -34,6 +34,7 @@ contains
                   new_unittest("a known localised basis is recovered", test_known), &
                   new_unittest("stationary, a maximum and orthogonal", test_general), &
                   new_unittest("a flat pair ends", test_flat), &
+                  new_unittest("a slow pair is turned to its end", test_slow), &
                   new_unittest("the sweep limit and a NaN are not convergence", test_failures), &
                   new_unittest("order and core table", test_order), &
                   new_unittest("shift to a centroid vs moved operators", test_shift), &
@@ -184,6 +185,50 @@ contains
       end do
       call check(error, all_converged .and. most == 1, "nothing to rotate, yet up to "//to_string(most)//" sweeps")
    end subroutine test_flat
+
+   subroutine test_slow(error)
+      !! Two lone pairs around an axis that only their coupling to a third orbital holds: each sweep turns them by a
+      !! fraction of what is left, so that the last angle says little about the distance from the maximum. Sweeps with a
+      !! hundredth of the default tolerance must not move a centroid any more.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: HALF = 0.5_dp, COUPLING = 0.3_dp, START = 0.3_dp
+      real(dp) :: dipole(3, 3, 3), before(3, 3), u(3, 3), turn(3, 3), moved
+      type(trc_localize_options_t) :: opts
+      integer :: i, k, sweeps
+      logical :: converged
+      dipole = 0.0_dp
+      dipole(1, 1, 1) = HALF
+      dipole(2, 2, 1) = -HALF
+      dipole(1, 2, 2) = HALF
+      dipole(1, 1, 3) = 1.0_dp
+      dipole(2, 2, 3) = 1.0_dp
+      dipole(3, 3, 3) = -1.0_dp
+      dipole(1, 3, 1) = COUPLING
+      dipole(2, 3, 2) = 0.7_dp*COUPLING
+      dipole(1, 3, 3) = 0.5_dp*COUPLING
+      turn = 0.0_dp
+      turn(1, 1:2) = [cos(START), -sin(START)]
+      turn(2, 1:2) = [sin(START), cos(START)]
+      turn(3, 3) = 1.0_dp
+      do k = 1, 3
+         dipole(2, 1, k) = dipole(1, 2, k)
+         dipole(3, 1:2, k) = dipole(1:2, 3, k)
+         dipole(:, :, k) = matmul(transpose(turn), matmul(dipole(:, :, k), turn))
+      end do
+      call localize_boys_rotate(3, opts, dipole, u, sweeps, converged)
+      call check(error, converged, "converged")
+      if (allocated(error)) return
+      do i = 1, 3
+         before(:, i) = dipole(i, i, :)
+      end do
+      opts%angle_tol = 0.01_dp*opts%angle_tol
+      call localize_boys_rotate(3, opts, dipole, u, sweeps, converged)
+      moved = 0.0_dp
+      do i = 1, 3
+         moved = max(moved, maxval(abs(dipole(i, i, :) - before(:, i))))
+      end do
+      call check(error, converged .and. moved < 1.0e-11_dp, "a centroid still moves by "//to_string(moved, "es10.2"))
+   end subroutine test_slow
 
    subroutine test_failures(error)
       type(error_type), allocatable, intent(out) :: error
