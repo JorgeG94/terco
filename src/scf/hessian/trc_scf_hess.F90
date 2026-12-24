@@ -122,7 +122,7 @@ module trc_scf_hess
       !! Screen the integrals of the CPHF matvecs and of G[D^x] by the densities.
       !! TRC_HESS_DENSITY_SCREEN=0 or 1 overrides it.
       logical :: keep_response = .false.
-      !! Return the CPHF solutions in trc_hess_result_t%u.
+      !! Return the CPHF solutions in trc_hess_result_t%u, and a closed shell's F^x and potentials in %fx and %gx.
       logical :: verbose = .false.
       !! Log the timing table, at PERFORMANCE.
       integer :: df_aux_block = 0, df_occ_block = 0
@@ -155,6 +155,12 @@ module trc_scf_hess
       real(dp), allocatable :: u(:, :)
       !! With keep_response: (rotations, 3 natm) U_ai of dC_i = sum_a C_a U_ai + ..., alpha's
       !! (nvirt, nocc) and then beta's.
+      real(dp), allocatable :: fx(:, :)
+      !! With keep_response and one spin: (orbitals^2, 3 natm) the derivative of the MO Fock matrix at fixed
+      !! coefficients, C^T F^x C over all orbitals.
+      real(dp), allocatable :: gx(:, :)
+      !! The same of the potential of the density's whole derivative, C^T G[D^x + D_U] C. Only where the solve
+      !! ends with those potentials (inner_threshold); otherwise not allocated.
       integer :: atom_batch = 0
       !! The atoms per batch used.
       integer :: max_iterations = 0
@@ -238,6 +244,9 @@ module trc_scf_hess
       !! The first and last atom of the batch at hand.
       type(trc_hess_options_t) :: opts
       type(trc_hess_result_t) :: res
+      real(dp), allocatable :: all_fx(:, :, :), all_gx(:, :, :)
+      !! (nmo, nmo, a batch's perturbations), device: F^x and the last potentials over all orbitals, while
+      !! the result's %fx and %gx are formed.
       type(column_store_t) :: cols
       type(step_table_t) :: steps
    end type hess_job_t
@@ -804,7 +813,17 @@ contains
       allocate (w%fmo(job%nmo, job%nocc, ncol), smo(job%nmo, job%nocc, ncol), source=0.0_dp)
       !$acc enter data copyin(w%fmo, smo)
       job%atoms = [a0, a1]
+      if (job%opts%keep_response .and. job%nspin == 1) then
+         if (.not. allocated(job%res%fx)) allocate (job%res%fx(job%nmo**2, 3*b%natm))
+         allocate (job%all_fx(job%nmo, job%nmo, ncol), source=0.0_dp)
+         !$acc enter data copyin(job%all_fx)
+      end if
       call derivative_matrices(job, b, eri, lp, half, w%fmo, smo, error)
+      if (allocated(job%all_fx)) then
+         !$acc exit data copyout(job%all_fx)
+         job%res%fx(:, k0 + 1:k0 + ncol) = reshape(job%all_fx, [job%nmo**2, ncol])
+         deallocate (job%all_fx)
+      end if
       if (error%has_error()) then
          !$acc exit data delete(w%fmo, smo)
          return
@@ -841,7 +860,18 @@ contains
          call job%steps%step_on(lp, STEP_CPHF, tc)
          call residual(job, ncol, w%fmo, w%gmo, w%u, w%r)
          if (shared) then
+            if (job%opts%keep_response .and. job%nspin == 1 .and. w%inner > thresh .and. .not. job%fitted) then
+               allocate (job%all_gx(job%nmo, job%nmo, ncol))
+               !$acc enter data create(job%all_gx)
+               call clear(size(job%all_gx, kind=int64), job%all_gx)
+            end if
             call solve_shared(job, b, eri, lp, w, error)
+            if (allocated(job%all_gx)) then
+               if (.not. allocated(job%res%gx)) allocate (job%res%gx(job%nmo**2, 3*b%natm))
+               !$acc exit data copyout(job%all_gx)
+               job%res%gx(:, k0 + 1:k0 + ncol) = reshape(job%all_gx, [job%nmo**2, ncol])
+               deallocate (job%all_gx)
+            end if
          else
             call solve_one_by_one(job, b, eri, lp, ncol, w%u, w%r, error)
          end if
@@ -1047,6 +1077,7 @@ contains
          do s = 1, job%nspin
             call fold_to_mo(lp, job%ch(s), 1.0_dp, job%cp%orb(s)%c, fx, fmo)
          end do
+         if (allocated(job%all_fx)) call fold_all(lp, job%cp%orb(1)%c, fx, job%all_fx)
          !$acc exit data delete(fx)
          deallocate (fx)
          allocate (fx(nw, nw, 3, ns))
@@ -1066,6 +1097,7 @@ contains
       do s = 1, job%nspin
          call fold_to_mo(lp, job%ch(s), 1.0_dp, job%ch(s)%cw, fx, fmo)
       end do
+      if (allocated(job%all_fx)) call fold_all(lp, job%ch(1)%cw, fx, job%all_fx)
       call job%steps%step_off(lp, STEP_MO, tc)
       if (size(job%spin) > 0) then
          ! The spin density's exchange, in the same buffer.
@@ -1139,6 +1171,25 @@ contains
       !$acc exit data delete(t)
    end subroutine fold_to_mo
 
+   subroutine fold_all(lp, c, m, f)
+      !! fold_to_mo over every orbital.
+      type(trc_linalg_t), intent(inout) :: lp
+      real(dp), intent(in), contiguous :: c(:, :), m(:, :, :, :)
+      real(dp), intent(inout), contiguous :: f(:, :, :)
+      real(dp), allocatable :: t(:, :)
+      integer :: a, x
+      allocate (t(size(c, 1), size(c, 2)))
+      !$acc enter data create(t)
+      do a = 1, size(m, 4)
+         do x = 1, 3
+            call lp%gemm_mat(m(:, :, x, a), c, t)
+            call lp%gemm_mat(m(:, :, x, a), c, t, transa="T", beta=1.0_dp)
+            call lp%gemm_mat(c, t, f(:, :, 3*(a - 1) + x), transa="T", beta=1.0_dp)
+         end do
+      end do
+      !$acc exit data delete(t)
+   end subroutine fold_all
+
    subroutine overlap_to_mo(orb, o0, b, lp, ds, a0, smo)
       !! C^T S^x C_occ of the atoms from a0 on that `smo` has columns for, one spin's occupied
       !! orbitals. An atom's S^x is its rows of `ds` plus the
@@ -1191,7 +1242,7 @@ contains
    subroutine response_potential(job, b, eri, lp, ncol, gmo, s_oo, u)
       !! gmo(:, i, k) += C^T G[D] C_occ. D sums D^x = -(electrons an orbital) C_o S^x_oo C_o^T, the density the
       !! orthonormality of the moving basis imposes, with `s_oo`, and that of the rotations `u`, if given.
-      !! A density fit takes the first alone.
+      !! A density fit takes the first alone. The same over all orbitals goes to job%all_gx, if allocated.
       type(hess_job_t), intent(inout) :: job
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
@@ -1199,7 +1250,12 @@ contains
       integer, intent(in) :: ncol
       real(dp), intent(inout) :: gmo(job%nmo, job%nocc, ncol)
       real(dp), intent(in), optional :: s_oo(job%noo, ncol), u(job%nov, ncol)
+      real(dp), allocatable :: t(:, :)
       integer :: k0, k, n, s
+      if (allocated(job%all_gx)) then
+         allocate (t(b%nao, job%nmo))
+         !$acc enter data create(t)
+      end if
       do k0 = 0, ncol - 1, job%cp%nb
          n = min(job%cp%nb, ncol - k0)
          do s = 1, job%nspin
@@ -1223,7 +1279,15 @@ contains
                                                 beta=1.0_dp)
             end do
          end do
+         if (.not. allocated(job%all_gx)) cycle
+         do k = 1, n
+            call lp%gemm_mat(job%cp%g(:, :, k, 1), job%cp%orb(1)%c, t)
+            call lp%gemm_mat(job%cp%orb(1)%c, t, job%all_gx(:, :, k0 + k), transa="T", beta=1.0_dp)
+         end do
       end do
+      if (allocated(job%all_gx)) then
+         !$acc exit data delete(t)
+      end if
    end subroutine response_potential
 
    subroutine overlap_density(cp, s, lp, occ, soo, d)
