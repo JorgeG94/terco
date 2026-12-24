@@ -7,6 +7,7 @@ module check_cli_rccsd_opt_suite
    !!     final geometry, which the run computes again after the optimisation, not the SCF's;
    !!   - the gradient reported there is that total's ("gradient of") and is stationary;
    !!   - the energy fell from the start geometry;
+   !!   - the same with --df, whose density fit every step makes twice (for the SCF and for the gradient);
    !!   - a Newton-Raphson search with terco's own Hessian is refused before the SCF.
    !! Water distorted to C1, STO-3G with cc-pVDZ-RIFIT, all electrons correlated.
    !! Arguments: the terco executable and a scratch directory. A test-drive suite.
@@ -32,6 +33,7 @@ contains
       testsuite = [ &
                   new_unittest("--riccsd --opt optimises the RI-CCSD total", test_ccsd), &
                   new_unittest("--riccsd-t --opt optimises the RI-CCSD(T) total", test_ccsd_t), &
+                  new_unittest("--riccsd-t --df --opt optimises it on a density-fitted SCF", test_ccsd_t_df), &
                   new_unittest("--riccsd --opt with terco's own Hessian is refused", test_hessian_refused) &
                   ]
    end subroutine collect_cli_rccsd_opt
@@ -59,6 +61,12 @@ contains
       type(error_type), allocatable, intent(out) :: error
       call optimise(error, '--riccsd-t', 'ccsd_t', "ri-ccsd triples total energy", "scf energy + ri-ccsd(t) correlation")
    end subroutine test_ccsd_t
+
+   subroutine test_ccsd_t_df(error)
+      type(error_type), allocatable, intent(out) :: error
+      call optimise(error, '--riccsd-t --df', 'ccsd_t_df', "ri-ccsd triples total energy", &
+                    "scf energy + ri-ccsd(t) correlation")
+   end subroutine test_ccsd_t_df
 
    subroutine optimise(error, method, name, energy_key, gradient_of)
       type(error_type), allocatable, intent(out) :: error

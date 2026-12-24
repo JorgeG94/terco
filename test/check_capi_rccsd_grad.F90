@@ -4,7 +4,8 @@ module check_capi_rccsd_grad_suite
    !! trc_run_gradient, trc_gradient, and trc_check_rccsd_gradient before them.
    !!
    !! Reference. Water distorted to C1 (test/ccgrad_water.xyz), STO-3G (Cartesian) and cc-pVDZ (spherical), frozen
-   !! core 0 and 1: pyscf's DF-RCCSD gradient (test/pyscf_refs/ccsd_grad_water_*.ref, GRAD) and, with trc_set_rccsd's
+   !! core 0 and 1, on an exact-ERI and on a density-fitted RHF (def2-universal-jkfit): pyscf's DF-RCCSD gradient
+   !! (test/pyscf_refs/ccsd_grad_water_*.ref, GRAD) and, with trc_set_rccsd's
    !! triples, its DF-RCCSD(T) one (GRAD_T), every component. The SCF and the coupled cluster run at the references'
    !! tight thresholds, which also drive the Lambda equations; the Z-vector keeps the library default.
    !! check_rccsd_grad covers the solver below; here the point is what the context passes to it, so the (T) gradient
@@ -13,7 +14,7 @@ module check_capi_rccsd_grad_suite
    !! Also: trc_energy is unchanged by the gradient, and a second call gives the same gradient (the solver restarts
    !! from the amplitudes the run left); every request the gradient does not take is refused, by
    !! trc_check_rccsd_gradient before the SCF and, where an RI-CCSD runs at all, by trc_run_gradient after it, with
-   !! no gradient left behind: PCM, a --df reference, an SCF loaded from a file, an unrestricted reference, and a (T)
+   !! no gradient left behind: PCM, an SCF loaded from a file, an unrestricted reference, and a (T)
    !! that failed after the RI-CCSD converged, each with and without (T). An open shell, a Kohn-Sham reference and an
    !! effective core potential are refused by trc_run_rccsd itself (check_capi_rccsd), so for them only the up-front
    !! check is asked; the open-shell RI-CCSD(T) is check_capi_uccsd's. Over several ranks:
@@ -25,8 +26,8 @@ module check_capi_rccsd_grad_suite
    use pic_types, only: dp
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
-   use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
-                                geometry
+   use ccsd_grad_support, only: NCASE_ALL, CASE_REF, CASE_BASIS, CASE_NFROZEN, CASE_FITTED, ccsd_grad_ref_t, &
+                                read_ccsd_grad_ref, geometry
    use trc_api, only: trc_basis_t, trc_pairlist_t
    use trc_basis_json, only: trc_basis_from_json
    use trc_scf_driver, only: trc_scf_result_t
@@ -70,7 +71,7 @@ contains
                    new_unittest("(T), cc-pVDZ: the C ABI gives the library's gradient", test_t_library), &
                    new_unittest("no (T) gradient after a (T) that failed", test_t_failed), &
                    new_unittest("an unrestricted reference is refused", test_unrestricted), &
-                   new_unittest("PCM and density-fitted references are refused after the RI-CCSD", test_references), &
+                   new_unittest("a PCM reference is refused after the RI-CCSD", test_references), &
                    new_unittest("an SCF loaded from a file is refused", test_loaded), &
                    new_unittest("no Hessian; a dropped result leaves the SCF gradient", test_dropped)]
    end subroutine collect_capi_rccsd_grad
@@ -102,13 +103,15 @@ contains
       call check(error, index(message(h), word) > 0, what//": the message '"//message(h)//"' does not contain '"//word//"'")
    end subroutine expect
 
-   subroutine water(h, basis, nfrozen, rc, triples)
-      !! A handle for the references' water, tightly converged, with no SCF run; RI-CCSD, or RI-CCSD(T) with `triples` 1
+   subroutine water(h, basis, nfrozen, rc, triples, fitted)
+      !! A handle for the references' water, tightly converged, with no SCF run; RI-CCSD, or RI-CCSD(T) with `triples`
+      !! 1; the SCF density-fitted with `fitted`
       type(c_ptr), intent(out) :: h
       character(len=*), intent(in) :: basis
       integer, intent(in) :: nfrozen
       integer(c_int), intent(out) :: rc
       integer, intent(in), optional :: triples
+      logical, intent(in), optional :: fitted
 
       integer(c_int) :: want_t
       integer :: natm
@@ -123,6 +126,10 @@ contains
                                               0_c_int, 1_c_int)
       if (rc == TRC_OK) rc = trc_set_basis_json(h, 'basis_sets/'//trim(basis)//'.json'//c_null_char)
       if (rc == TRC_OK) rc = trc_set_aux_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
+      if (present(fitted)) then
+         if (fitted .and. rc == TRC_OK) rc = trc_set_jkfit_json(h, 'basis_sets/def2-universal-jkfit.json'//c_null_char)
+         if (fitted .and. rc == TRC_OK) rc = trc_set_df(h, 1_c_int)
+      end if
       if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-13_c_double, 1.0e-11_c_double, 100_c_int, 10_c_int)
       if (rc == TRC_OK) rc = trc_set_incremental(h, 0_c_int)
       if (rc == TRC_OK) rc = trc_set_rccsd(h, want_t, int(nfrozen, c_int), 0_c_int)
@@ -152,7 +159,7 @@ contains
       call read_ccsd_grad_ref(trim(CASE_REF(ic)), ref)
       e_total = ref%e_scf + ref%e_ccsd_corr
       if (triples == 1) e_total = ref%e_ccsd_t  ! the references' total, SCF + CCSD + (T)
-      call water(h, CASE_BASIS(ic), CASE_NFROZEN(ic), rc, triples)
+      call water(h, CASE_BASIS(ic), CASE_NFROZEN(ic), rc, triples, CASE_FITTED(ic))
       call check(error, rc == TRC_OK, "setting up the handle failed")
       if (allocated(error)) return
       call check(error, trc_check_rccsd_gradient(h) == TRC_OK, "the up-front check refuses: "//message(h))
@@ -185,7 +192,7 @@ contains
    subroutine test_sto3g(error)
       type(error_type), allocatable, intent(out) :: error
       integer :: ic
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          if (trim(CASE_BASIS(ic)) == "sto-3g") call reference_case(error, ic, 0)
          if (allocated(error)) return
       end do
@@ -194,7 +201,7 @@ contains
    subroutine test_t_sto3g(error)
       type(error_type), allocatable, intent(out) :: error
       integer :: ic
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          if (trim(CASE_BASIS(ic)) == "sto-3g") call reference_case(error, ic, 1)
          if (allocated(error)) return
       end do
@@ -203,7 +210,7 @@ contains
    subroutine test_t_ccpvdz(error)
       type(error_type), allocatable, intent(out) :: error
       integer :: ic
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          if (trim(CASE_BASIS(ic)) == "cc-pvdz") call reference_case(error, ic, 1)
          if (allocated(error)) return
       end do
@@ -291,7 +298,7 @@ contains
    subroutine test_ccpvdz(error)
       type(error_type), allocatable, intent(out) :: error
       integer :: ic
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          if (trim(CASE_BASIS(ic)) == "cc-pvdz") call reference_case(error, ic, 0)
          if (allocated(error)) return
       end do
@@ -333,7 +340,8 @@ contains
       rc = trc_set_pcm(h, c_null_char, 0.0_c_double, 0_c_int, 0.0_c_double)
       rc = trc_set_jkfit_json(h, '../basis_sets/def2-universal-jkfit.json'//c_null_char)
       rc = trc_set_df(h, 1_c_int)
-      call expect(error, "--df", trc_check_rccsd_gradient(h), TRC_ERR_UNSUPPORTED, h, "density-fitted")
+      call check(error, trc_check_rccsd_gradient(h) == TRC_OK, "a density-fitted reference is refused: "//message(h))
+      if (allocated(error)) return
       rc = trc_set_df(h, 0_c_int)
       rc = trc_set_rccsd(h, int(triples, c_int), 5_c_int, 0_c_int)
       call expect(error, "every occupied orbital frozen", trc_check_rccsd_gradient(h), TRC_ERR_UNSUPPORTED, h, &
@@ -440,18 +448,6 @@ contains
       if (allocated(error)) return
       call expect(error, "gradient over PCM", trc_run_gradient(h), TRC_ERR_UNSUPPORTED, h, "PCM")
       call no_gradient(error, "PCM", h)
-      rc = trc_destroy(h)
-      if (allocated(error)) return
-      call water(h, "sto-3g", 0, rc, triples)
-      rc = trc_set_jkfit_json(h, '../basis_sets/def2-universal-jkfit.json'//c_null_char)
-      if (rc == TRC_OK) rc = trc_set_df(h, 1_c_int)
-      if (rc == TRC_OK) rc = trc_set_convergence(h, 1.0e-10_c_double, 1.0e-8_c_double, 100_c_int, 10_c_int)
-      if (rc == TRC_OK) rc = trc_run_scf(h)
-      if (rc == TRC_OK) rc = trc_run_rccsd(h)
-      call check(error, rc == TRC_OK, "RI-CCSD over a --df SCF: "//message(h))
-      if (allocated(error)) return
-      call expect(error, "gradient over --df", trc_run_gradient(h), TRC_ERR_UNSUPPORTED, h, "density-fitted")
-      call no_gradient(error, "--df", h)
       rc = trc_destroy(h)
    end subroutine references_case
 

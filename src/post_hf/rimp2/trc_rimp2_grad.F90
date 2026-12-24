@@ -69,8 +69,9 @@ module trc_rimp2_grad
    public :: trc_rimp2_gradient, trc_rimp2_grad_options_t, trc_rimp2_grad_result_t, trc_rimp2_grad_t
    public :: rimp2_grad_reference_refusal
    public :: rimp2_grad_work_t, rimp2_grad_refusal, rimp2_grad_cartesian_orbitals, rimp2_grad_z_vector, &
-             rimp2_grad_relaxed_densities, rimp2_grad_separable_two_electron
-   ! The line above is the relaxation and assembly the RI-CCSD gradient shares (trc_rccsd_grad).
+             rimp2_grad_relaxed_densities, rimp2_grad_separable_two_electron, rimp2_grad_fitted_two_electron, &
+             rimp2_grad_fitted_refusal
+   ! The two lines above are the relaxation and assembly the RI-CCSD gradient shares (trc_rccsd_grad).
 
    real(dp), parameter :: PAD_EPS = 1.0e6_dp
    !! The orbital energy of a zero-coefficient pad column. This path hands the
@@ -277,7 +278,7 @@ contains
       solvated = len_trim(job%opts%pcm_model) > 0
       why = rimp2_grad_refusal(b, aux, job%opts)
       if (len(why) == 0 .and. (fitted .neqv. present(jkaux))) why = "a fitted reference needs both its fit and its basis"
-      if (len(why) == 0 .and. fitted) why = fitted_reference_refusal(b, jkaux, dfjk)
+      if (len(why) == 0 .and. fitted) why = rimp2_grad_fitted_refusal(b, jkaux, dfjk)
       if (len(why) > 0) then
          job%res%message = "trc_rimp2_gradient: "//why
          return
@@ -374,7 +375,7 @@ contains
       allocate (job%grad(3, b%natm))
       call tbl%step_on(la, ST_GRAD4C, tc)
       if (fitted) then
-         call fitted_two_electron(b, jkaux, pl, dfjk, la, w, job%grad)
+         call rimp2_grad_fitted_two_electron(b, jkaux, pl, dfjk, la, w, job%grad)
       else
          call rimp2_grad_separable_two_electron(b, eri, w, job%grad)
       end if
@@ -417,7 +418,7 @@ contains
       end if
    end subroutine trc_rimp2_gradient
 
-   function fitted_reference_refusal(b, jkaux, dfjk) result(why)
+   function rimp2_grad_fitted_refusal(b, jkaux, dfjk) result(why)
       !! Why `dfjk` over `jkaux` cannot be this basis's --df reference, or "".
       type(trc_basis_t), intent(in) :: b, jkaux
       type(df_jk_t), intent(in) :: dfjk
@@ -438,7 +439,7 @@ contains
       else if (any(jkaux%sh_at == 0)) then
          why = "a jkfit shell sits on no atom: it has nowhere to put its force"
       end if
-   end function fitted_reference_refusal
+   end function rimp2_grad_fitted_refusal
 
    function rimp2_grad_refusal(b, aux, opts) result(why)
       !! Why this gradient cannot run on these inputs, or "".
@@ -847,7 +848,7 @@ contains
       deallocate (density, grad_p)
    end subroutine rimp2_grad_separable_two_electron
 
-   subroutine fitted_two_electron(b, jkaux, pl, dfjk, la, w, grad)
+   subroutine rimp2_grad_fitted_two_electron(b, jkaux, pl, dfjk, la, w, grad)
       !! grad := 1/2 d[Tr D G_fit(D)] + d[Tr P G_fit(D)] = d[Tr (D/2 + P)
       !! G_fit(D)], the --df reference's own fitted two-electron derivative
       !! and its cross term with the relaxed P, in one bilinear pass
@@ -873,7 +874,7 @@ contains
       end if
       w%dhf = w%dhf + w%pao
       !$acc update device(w%dhf)
-   end subroutine fitted_two_electron
+   end subroutine rimp2_grad_fitted_two_electron
 
    subroutine reference_gco(b, la, w, d, gco, eri, pcm, pl)
       !! gco := G[d] C_o for a symmetric, possibly indefinite d, with the

@@ -59,7 +59,7 @@ rely exclusively on do concurrent to do the parallelization of the quartets.
   RI-CCSD(T) energies, for a closed shell on an RHF reference (on one GPU or
   over several with one MPI rank per GPU) or an open shell on a UHF
   reference (one GPU); an analytic gradient for the closed-shell RI-CCSD
-  and RI-CCSD(T), one rank. Validated against PySCF's DF-CCSD(T) and
+  and RI-CCSD(T), one rank, on an exact or density-fitted RHF reference. Validated against PySCF's DF-CCSD(T) and
   DF-UCCSD(T). See {doc}`theory` for the method and its limits, and
   {doc}`cli` for the options.
 - **Excited states**: closed-shell singlet and triplet TDA/CIS and full-RPA

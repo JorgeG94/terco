@@ -91,7 +91,8 @@ module trc_capi
    use trc_rimp2_driver, only: trc_rimp2_run, trc_urimp2_run, trc_rimp2_result_t, rimp2_driver_mo_to_cart, &
                                trc_rimp2_options_t
    use trc_rccsd_driver, only: trc_rccsd_options_t, trc_rccsd_result_t, trc_rccsd_state_t, trc_rccsd_solve
-   use trc_rccsd_grad, only: trc_rccsd_grad_t, trc_rccsd_gradient, rccsd_grad_reference_refusal
+   use trc_rccsd_grad, only: trc_rccsd_grad_t, rccsd_grad_correlation, rccsd_grad_relaxation, &
+                             rccsd_grad_reference_refusal
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_rccsd_triples, only: trc_rccsd_triples_options_t, rccsd_triples_finish, RCCSD_TRIPLES_DEVICE_ABC, &
                                 RCCSD_TRIPLES_DEVICE_IJK
@@ -274,9 +275,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 48
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 49
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.49: the RI-CCSD and RI-CCSD(T) gradients run on a trc_set_df reference; before it they were
+   !!       refused.
    !! 1.48: trc_run_gradient accepts an RI-MP2 or double-hybrid result over a PCM reference, and
    !!       trc_run_hessian any PCM reference, by finite differences or (TRC_HESSIAN_ANALYTIC) analytically.
    !! 1.47: GIAO nuclear magnetic shieldings of a closed-shell SCF: trc_check_nmr, trc_run_nmr,
@@ -4808,7 +4811,8 @@ contains
       !! After a converged trc_run_rccsd this is the gradient of E_RHF + E_RI-CCSD(T), frozen core
       !! included (ABI 1.39 and 1.41). On water/cc-pVDZ it matches pyscf to within 1e-8 Eh/Bohr. It is
       !! refused (TRC_ERR_UNSUPPORTED, see trc_check_rccsd_gradient) for open shell, Kohn-Sham, ECP,
-      !! PCM, --df, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit.
+      !! PCM, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit. A --df
+      !! reference is differentiated with its own fit, made again here (ABI 1.49).
       !!
       !! RI-MP2 and double hybrids: the gradient is that of E_ref + c E_RI-MP2, the energy trc_energy
       !! reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
@@ -5030,7 +5034,7 @@ contains
       else
          ! the library's own wording, so this check and the gradient cannot drift apart
          why = rccsd_grad_reference_refusal(cx%ecp%has_ecp, len_trim(cx%opts%pcm_model) > 0, &
-                                            len_trim(cx%opts%functional) > 0, cx%opts%df)
+                                            len_trim(cx%opts%functional) > 0)
       end if
       if (len(why) == 0 .and. cx%scf_loaded) then
          why = "the RI-CCSD gradient does not take an SCF loaded from a file (a save file does not record whether "// &
@@ -5046,15 +5050,15 @@ contains
       !! TRC_ERR_STATE without a molecule, a basis or an auxiliary basis;
       !! TRC_ERR_UNSUPPORTED for an open shell or
       !! trc_set_unrestricted (with or without (T)), a functional, an effective core potential,
-      !! PCM, density fitting (trc_set_df), an SCF loaded from a file,
+      !! PCM, an SCF loaded from a file,
       !! symmetry with a named group, l above the derivative kernels'
-      !! ceilings, a shell on no atom, a frozen core that leaves no
+      !! ceilings (the jkfit basis included, with trc_set_df), a shell on no atom, a frozen core that leaves no
       !! correlated orbital, more than one rank. Collective over
       !! trc_set_comm's communicator. What only a finished run knows
       !! (convergence, dropped functions, the occupation, degeneracies,
       !! memory) is not checked. A geometry optimiser asks this before its
       !! first step (trc_opt_run with trc_opt_set_rccsd).
-      !! (ABI 1.39; (T) accepted since 1.41.)
+      !! (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.49.)
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx
@@ -5092,6 +5096,12 @@ contains
             why = "a shell sits on no atom (a ghost or probe function): it has nowhere to put its force"
          else if (frozen_core_count(cx%cc_nfrozen, cx) >= nelec/2) then
             why = "the frozen core must leave at least one occupied orbital to correlate"
+         else if (cx%opts%df .and. cx%have_jkfit) then
+            if (maxval(cx%jb%b%sh_l) > min(DF_LMAX_AUX, DFG_LMAX_AUX)) then
+               why = "the jkfit basis is above the density-fitting (derivative) kernels' ceiling (TERCO_DF_LMAX_AUX)"
+            else if (any(cx%jb%b%sh_at == 0)) then
+               why = "a jkfit shell sits on no atom (a ghost or probe function): it has nowhere to put its force"
+            end if
          end if
       end if
       if (len(why) > 0) then
@@ -5126,7 +5136,7 @@ contains
    subroutine rccsd_gradient_run(cx, status)
       !! trc_run_gradient's RI-CCSD branch, on a context gradient_capability_check accepted: the amplitudes again
       !! from the kept host copies (the solver's state was released after trc_run_rccsd), then trc_rccsd_gradient.
-      !! Reads the SCF's orbitals and energies only, not its density fit: a fitted reference is refused.
+      !! The solver and the gradient's first stage read the SCF's orbitals and energies only.
       type(context_box), intent(inout) :: cx
       integer(c_int), intent(out) :: status
       type(trc_pairlist_t) :: pl
@@ -5182,14 +5192,16 @@ contains
    end subroutine rccsd_gradient_run
 
    subroutine rccsd_gradient_differentiate(cx, pl, state, status)
-      !! trc_rccsd_gradient on the converged `state`, into `cx%grad`. The reference's kind is declared from the
-      !! context, which the library cannot read off the orbitals, and (T) from the held result, so that the gradient
-      !! is of the energy trc_energy reports. `canonical_rotations` stays off: the CCSD energy is invariant to the
-      !! active-active rotations it would solve, and the (T) response brings the full oo and vv densities itself
-      !! (trc_rccsd_grad, THE (T) TERMS).
+      !! The gradient's two stages on the converged `state`, into `cx%grad`. The solver's memory is given back
+      !! between them, before the four-centre engine or, with --df, the SCF's fit takes its place: trc_run_rccsd
+      !! released that fit for the solver, so it is made again as the SCF made it, and released after.
+      !! The reference's kind is declared from the context, which the library cannot read off the orbitals, and (T)
+      !! from the held result, so that the gradient is of the energy trc_energy reports. `canonical_rotations` stays
+      !! off: the CCSD energy is invariant to the active-active rotations it would solve, and the (T) response
+      !! brings the full oo and vv densities itself (trc_rccsd_grad, THE (T) TERMS).
       type(context_box), intent(inout) :: cx
       type(trc_pairlist_t), intent(in) :: pl
-      type(trc_rccsd_state_t), intent(in) :: state
+      type(trc_rccsd_state_t), intent(inout) :: state
       integer(c_int), intent(out) :: status
       type(trc_rccsd_grad_t) :: job
 
@@ -5210,7 +5222,23 @@ contains
       job%opts%eri_threshold = scf_settings_eri_thresh_env(cx%opts%eri_thresh)
       job%opts%decontract = cx%opts%decontract
       job%opts%verbose = cx%opts%verbose
-      call trc_rccsd_gradient(cx%bb%b, cx%ab%b, pl, cx%res%cmo(:, :, 1), cx%res%eps(:, 1), state, job, cx%la)
+      call rccsd_grad_correlation(cx%bb%b, cx%ab%b, pl, cx%res%cmo(:, :, 1), cx%res%eps(:, 1), state, job, cx%la)
+      call state%release()
+      if (len_trim(job%res%message) == 0) then
+         if (cx%opts%df) then
+            if (.not. df_fit_ensure(cx, cx%nalpha)) then
+               call job%release()
+               cx%message = "trc_run_gradient: the density fit of the reference: "//cx%message
+               status = TRC_ERR_UNSUPPORTED
+               return
+            end if
+            call rccsd_grad_relaxation(cx%bb%b, pl, job, cx%la, dfjk=cx%dfjk, jkaux=cx%jb%b)
+            call cx%dfjk%release()
+            cx%df_fit_ok = .false.
+         else
+            call rccsd_grad_relaxation(cx%bb%b, pl, job, cx%la)
+         end if
+      end if
       if (.not. job%res%ok) then
          status = merge(TRC_ERR_NOCONV, TRC_ERR_UNSUPPORTED, job%res%unconverged)
          cx%message = "trc_run_gradient: "//trim(job%res%message)

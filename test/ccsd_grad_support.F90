@@ -7,7 +7,8 @@ module ccsd_grad_support
    !! The molecule is test/ccgrad_water.xyz (water distorted to C1), read in Angstrom and converted to Bohr with CODATA
    !! 2018, as terco and the pyscf reference do. The orbital basis is STO-3G or cc-pVDZ, the auxiliary basis
    !! cc-pVDZ-RIFIT in the orbital basis's convention
-   !! (Cartesian with STO-3G, spherical with cc-pVDZ).
+   !! (Cartesian with STO-3G, spherical with cc-pVDZ). The density-fitted RHF cases fit J and K over
+   !! def2-universal-jkfit, in the same convention.
    !!
    use, intrinsic :: iso_c_binding, only: c_int, c_double, c_ptr, c_null_char
    use pic_types, only: dp
@@ -15,19 +16,24 @@ module ccsd_grad_support
    use rccsd_test_support, only: read_xyz_bohr
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_c_interfaces, only: trc_create, trc_destroy, trc_set_molecule, trc_set_basis_json, trc_set_aux_json, &
-                               trc_set_convergence, trc_set_incremental, trc_set_rccsd, trc_set_rccsd_convergence, &
-                               trc_run_scf, trc_run_rccsd, trc_rccsd_energy, trc_energy, TRC_OK
+                               trc_set_jkfit_json, trc_set_df, trc_set_convergence, trc_set_incremental, trc_set_rccsd, &
+                               trc_set_rccsd_convergence, trc_run_scf, trc_run_rccsd, trc_rccsd_energy, trc_energy, TRC_OK
    implicit none
    private
-   public :: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, NPROBE, PROBE_NAME, XYZ
+   public :: NCASE, NCASE_ALL, CASE_REF, CASE_BASIS, CASE_NFROZEN, CASE_FITTED, NPROBE, PROBE_NAME, XYZ
    public :: ccsd_grad_ref_t, read_ccsd_grad_ref, terco_energies, geometry, supported
 
    character(len=*), parameter :: XYZ = "ccgrad_water.xyz"
-   integer, parameter :: NCASE = 4
-   character(len=32), parameter :: CASE_REF(NCASE) = [character(len=32) :: "ccsd_grad_water_sto3g_fc0.ref", &
-      "ccsd_grad_water_sto3g_fc1.ref", "ccsd_grad_water_ccpvdz_fc0.ref", "ccsd_grad_water_ccpvdz_fc1.ref"]
-   character(len=8), parameter :: CASE_BASIS(NCASE) = [character(len=8) :: "sto-3g", "sto-3g", "cc-pvdz", "cc-pvdz"]
-   integer, parameter :: CASE_NFROZEN(NCASE) = [0, 1, 0, 1]
+   integer, parameter :: NCASE = 4      !! the cases on an exact-ERI RHF, first in the tables below
+   integer, parameter :: NCASE_ALL = 8  !! with the same four on a density-fitted RHF
+   character(len=40), parameter :: CASE_REF(NCASE_ALL) = [character(len=40) :: "ccsd_grad_water_sto3g_fc0.ref", &
+      "ccsd_grad_water_sto3g_fc1.ref", "ccsd_grad_water_ccpvdz_fc0.ref", "ccsd_grad_water_ccpvdz_fc1.ref", &
+      "ccsd_grad_water_sto3g_df_fc0.ref", "ccsd_grad_water_sto3g_df_fc1.ref", "ccsd_grad_water_ccpvdz_df_fc0.ref", &
+      "ccsd_grad_water_ccpvdz_df_fc1.ref"]
+   character(len=8), parameter :: CASE_BASIS(NCASE_ALL) = [character(len=8) :: "sto-3g", "sto-3g", "cc-pvdz", &
+      "cc-pvdz", "sto-3g", "sto-3g", "cc-pvdz", "cc-pvdz"]
+   integer, parameter :: CASE_NFROZEN(NCASE_ALL) = [0, 1, 0, 1, 0, 1, 0, 1]
+   logical, parameter :: CASE_FITTED(NCASE_ALL) = [.false., .false., .false., .false., .true., .true., .true., .true.]
 
    integer, parameter :: NPROBE = 10
    character(len=16), parameter :: PROBE_NAME(NPROBE) = [character(len=16) :: "L1_NORM", "L2_NORM", "L1_T1", "L2_T2", &
@@ -88,16 +94,18 @@ contains
       call read_xyz_bohr(XYZ, natm, zint, at_r)
    end subroutine geometry
 
-   subroutine terco_energies(basis, nfrozen, zint, at_r, e_scf, e_corr, e_t, rc, iterations)
-      !! terco's RI-CCSD(T) at the geometry `at_r` (3, natm) in Bohr: exact-ERI RHF to energy 1e-13 and commutator
-      !! 1e-11, full Fock builds, then the coupled-cluster iteration to 1e-13 / 1e-11. e_scf is the SCF energy
-      !! (trc_energy less the correlation), e_corr the CCSD correlation energy and e_t the (T) correction.
+   subroutine terco_energies(basis, nfrozen, zint, at_r, e_scf, e_corr, e_t, rc, iterations, fitted)
+      !! terco's RI-CCSD(T) at the geometry `at_r` (3, natm) in Bohr: RHF, exact-ERI or with `fitted`
+      !! density-fitted, to energy 1e-13 and commutator 1e-11, full Fock builds, then the coupled-cluster iteration
+      !! to 1e-13 / 1e-11. e_scf is the SCF energy (trc_energy less the correlation), e_corr the CCSD correlation
+      !! energy and e_t the (T) correction.
       character(len=*), intent(in) :: basis
       integer, intent(in) :: nfrozen, zint(:)
       real(dp), intent(in) :: at_r(:, :)
       real(dp), intent(out) :: e_scf, e_corr, e_t
       integer, intent(out) :: rc
       integer, intent(out), optional :: iterations
+      logical, intent(in), optional :: fitted
 
       type(c_ptr) :: h
       real(c_double) :: e_mp2, e_ccsd, e_triples, t1, e_total
@@ -114,6 +122,11 @@ contains
       stat = trc_set_molecule(h, int(natm, c_int), real(zint, c_double), reshape(at_r, [3*natm]), 0_c_int, 1_c_int)
       if (stat == TRC_OK) stat = trc_set_basis_json(h, 'basis_sets/'//trim(basis)//'.json'//c_null_char)
       if (stat == TRC_OK) stat = trc_set_aux_json(h, 'basis_sets/cc-pvdz-rifit.json'//c_null_char)
+      if (present(fitted)) then
+         if (fitted .and. stat == TRC_OK) stat = trc_set_jkfit_json(h, 'basis_sets/def2-universal-jkfit.json'// &
+                                                                    c_null_char)
+         if (fitted .and. stat == TRC_OK) stat = trc_set_df(h, 1_c_int)
+      end if
       if (stat == TRC_OK) stat = trc_set_convergence(h, 1.0e-13_c_double, 1.0e-11_c_double, 100_c_int, 10_c_int)
       ! Full Fock builds: an incremental build's screening error sits near these thresholds.
       if (stat == TRC_OK) stat = trc_set_incremental(h, 0_c_int)

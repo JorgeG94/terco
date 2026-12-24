@@ -248,8 +248,8 @@ The limits, stated plainly:
   that leaves a spin without a correlated occupied orbital.
 - **Hartree-Fock reference only.** A Kohn-Sham reference is refused.
 - **Energies and the closed-shell nuclear gradient**, of CCSD and of CCSD(T).
-  The gradient needs an exact-ERI RHF reference and one rank (no PCM, no
-  density-fitted SCF); the open-shell solver has none. There is no
+  The gradient needs an RHF reference, exact-ERI or density-fitted, and one
+  rank (no PCM); the open-shell solver has none. There is no
   optimisation, Hessian or response after a converged
   RI-CCSD (those are refused), and no restart of the RI-CCSD itself.
 - **No point-group symmetry.** A named group (`--symmetry c2v`) is refused;

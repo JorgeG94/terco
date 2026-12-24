@@ -195,7 +195,7 @@ potential. It is refused with `[scf] functional`, `[driver] hessian`, and with `
 "rimp2"` (it reports the RI-MP2 correlation energy itself). `[driver] gradient
 = true` with `method = "ri-ccsd"` or `"ri-ccsd(t)"` is the analytic gradient of
 E_RHF + E_RI-CCSD or E_RHF + E_RI-CCSD(T) (`--grad`; a closed shell only, one
-rank, no `solvation.model`, `scf.density_fitted` or `scf.restart`), and
+rank, no `solvation.model` or `scf.restart`; `scf.density_fitted` is accepted), and
 `[driver] optimize = true` optimises the geometry on it, under the same limits; `amplitude_tol`, `max_iterations`
 and `diis_size` also drive its Lambda equations. A basis in which
 `[basis] linear_dependence` dropped functions is refused after the SCF, because

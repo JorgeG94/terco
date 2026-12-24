@@ -3,7 +3,7 @@ module check_ccsd_grad_ref_suite
    !! The RI-CCSD and RI-CCSD(T) gradient references (test/pyscf_refs/ccsd_grad_water_*.ref, generate.py's
    !! gen_ccsd_grad) against terco's own RI-CCSD(T) energy, before any terco gradient exists: water distorted to C1
    !! (test/ccgrad_water.xyz), STO-3G and cc-pVDZ, frozen core 0 and 1, cc-pVDZ-RIFIT in the orbital basis's
-   !! convention (Cartesian with STO-3G, spherical with cc-pVDZ).
+   !! convention (Cartesian with STO-3G, spherical with cc-pVDZ), each on an exact-ERI and on a density-fitted RHF.
    !!
    !! Per case:
    !!   - terco's SCF, RI-CCSD correlation energy, (T) and the CCSD(T) total against pyscf's DF-RCCSD(T) of the
@@ -20,13 +20,13 @@ module check_ccsd_grad_ref_suite
    use pic_types, only: dp
    use pic_strings, only: to_string
    use testdrive, only: new_unittest, unittest_type, error_type, check
-   use ccsd_grad_support, only: NCASE, CASE_REF, CASE_BASIS, CASE_NFROZEN, ccsd_grad_ref_t, read_ccsd_grad_ref, &
-                                terco_energies, geometry
+   use ccsd_grad_support, only: NCASE_ALL, CASE_REF, CASE_BASIS, CASE_NFROZEN, CASE_FITTED, ccsd_grad_ref_t, &
+                                read_ccsd_grad_ref, terco_energies, geometry
    implicit none
    private
    public :: collect_ccsd_grad_ref
 
-   ! The four energy tolerances are at least ten times the worst difference measured over the four cases on a host build.
+   ! The four energy tolerances are at least ten times the worst difference measured over the exact-ERI cases on a host build.
    real(dp), parameter :: TOL_SCF = 3.0e-12_dp  !! E_SCF; worst measured 2.3e-13
    real(dp), parameter :: TOL_CORR = 7.0e-12_dp  !! E_CCSD correlation; worst measured 4.3e-13
    real(dp), parameter :: TOL_T = 7.0e-13_dp  !! E(T); worst measured 4.4e-14
@@ -39,7 +39,7 @@ contains
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       testsuite = [ &
                   new_unittest("the references reproduce their own energy from the densities", test_self_consistent), &
-                  new_unittest("terco RI-CCSD(T) matches the references: STO-3G and cc-pVDZ, frozen core 0 and 1", &
+                  new_unittest("terco RI-CCSD(T) matches the references: STO-3G and cc-pVDZ, frozen core 0 and 1, both RHF", &
                                test_terco_energies) &
                   ]
    end subroutine collect_ccsd_grad_ref
@@ -53,7 +53,7 @@ contains
       real(dp), allocatable :: at_r(:, :)
 
       call geometry(natm, zint, at_r)
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          call read_ccsd_grad_ref(trim(CASE_REF(ic)), ref)
          call check(error, ref%natm == natm .and. ref%nfrozen == CASE_NFROZEN(ic), trim(CASE_REF(ic))//": header")
          if (allocated(error)) return
@@ -91,9 +91,10 @@ contains
       character(len=:), allocatable :: line
 
       call geometry(natm, zint, at_r)
-      do ic = 1, NCASE
+      do ic = 1, NCASE_ALL
          call read_ccsd_grad_ref(trim(CASE_REF(ic)), ref)
-         call terco_energies(trim(CASE_BASIS(ic)), CASE_NFROZEN(ic), zint, at_r, e_scf, e_corr, e_t, rc, iterations)
+         call terco_energies(trim(CASE_BASIS(ic)), CASE_NFROZEN(ic), zint, at_r, e_scf, e_corr, e_t, rc, iterations, &
+                             CASE_FITTED(ic))
          call check(error, rc == 0, trim(CASE_REF(ic))//": terco's RI-CCSD(T) did not converge, status "//to_string(rc))
          if (allocated(error)) return
          line = "  "//trim(CASE_REF(ic))//": |SCF| "//to_string(abs(e_scf - ref%e_scf), "es9.2")//", |E_CCSD| "// &

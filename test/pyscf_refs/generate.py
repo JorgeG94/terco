@@ -7280,7 +7280,7 @@ def gen_uccsd_ints():
               f"E_CCSD {mycc.e_corr:.12f} E_T {e_t:.12f}")
 
 
-def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples):
+def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples, jk_auxbasis=None):
     """The exact-response RI-CCSD / RI-CCSD(T) analytic gradient, in numpy over pyscf pieces, and the
     sign-independent probes of its Lambda and densities.
 
@@ -7298,6 +7298,10 @@ def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples):
     fit. It is the finite-difference-validated tools/cpu_validation/ri_ccsd_gradient.py of the metalquicha
     reference, with the SCF taken from the caller (converged to a tight gradient) instead of re-run at pyscf's
     default tolerance.
+
+    `jk_auxbasis`: `mf` is a density-fitted RHF over that basis, and E_corr is over its orbitals. Then the
+    reference's gradient is pyscf's df.grad with the auxiliary response, J and K in the response are the fitted
+    ones, and the cross derivative of the reference's Fock matrix with the relaxed density is over the same fit.
 
     Returns (gradient (natm, 3) in Eh/Bohr in the atom order of `mol`, probes dict, checks dict). Every probe is
     invariant to the sign and phase of each orbital: norms, traces and overlaps of full tensors."""
@@ -7407,6 +7411,28 @@ def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples):
     gamma2 = 0.5 * (gamma2 + gamma2.T)
     fock_density = np.einsum("mn,lk->mnlk", p_ao, dm_hf) - 0.5 * np.einsum("ml,nk->mnlk", p_ao, dm_hf)
 
+    def fitted_fock_derivative():
+        # d/dR of sum Gamma_mnlk (mn|lk) over the reference's own fit, Gamma = fock_density at fixed densities
+        jk_mol = df.addons.make_auxmol(mol, jk_auxbasis)
+        n_jk = jk_mol.nao
+        jk_fit = np.linalg.solve(jk_mol.intor("int2c2e"), df.incore.aux_e2(mol, jk_mol, "int3c2e").reshape(n * n, n_jk).T)
+        jk_fit = jk_fit.reshape(n_jk, n, n)
+        sep = 0.25 * (fock_density + fock_density.transpose(1, 0, 2, 3) + fock_density.transpose(0, 1, 3, 2)
+                      + fock_density.transpose(1, 0, 3, 2))
+        sep = sep + sep.transpose(2, 3, 0, 1)
+        sep3 = np.einsum("mnlk,Plk->Pmn", sep, jk_fit)
+        sep2 = np.einsum("Pmn,Qmn->PQ", sep3, jk_fit)
+        jk_ip1 = df.incore.aux_e2(mol, jk_mol, "int3c2e_ip1")
+        jk_ip2 = df.incore.aux_e2(mol, jk_mol, "int3c2e_ip2")
+        jk_v1 = jk_mol.intor("int2c2e_ip1")
+        out = np.zeros((mol.natm, 3))
+        for atom, (ao, jk) in enumerate(zip(mol.aoslice_by_atom(), jk_mol.aoslice_by_atom())):
+            a0, a1, q0, q1 = ao[2], ao[3], jk[2], jk[3]
+            out[atom] -= 2.0 * np.einsum("xmnP,Pmn->x", jk_ip1[:, a0:a1], sep3[:, a0:a1])
+            out[atom] -= np.einsum("xmnP,Pmn->x", jk_ip2[:, :, :, q0:q1], sep3[q0:q1])
+            out[atom] += np.einsum("xPQ,PQ->x", jk_v1[:, q0:q1], sep2[q0:q1])
+        return out
+
     grad_hf = mf.nuc_grad_method()
     grad_hf.verbose = 0
     gradient = grad_hf.kernel().copy()
@@ -7422,15 +7448,18 @@ def _ri_ccsd_response_gradient(mol, mf, mycc, auxbasis, frozen, triples):
         p0, p1 = ao_slices[atom, 2:]
         q0, q1 = aux_slices[atom, 2:]
         g = np.einsum("xmn,mn->x", hcore_deriv(atom), p_ao)
-        g -= np.einsum("xijkl,ijkl->x", e1[:, p0:p1], fock_density[p0:p1])
-        g -= np.einsum("xjikl,ijkl->x", e1[:, p0:p1], fock_density[:, p0:p1])
-        g -= np.einsum("xklij,ijkl->x", e1[:, p0:p1], fock_density[:, :, p0:p1])
-        g -= np.einsum("xlkij,ijkl->x", e1[:, p0:p1], fock_density[:, :, :, p0:p1])
+        if jk_auxbasis is None:
+            g -= np.einsum("xijkl,ijkl->x", e1[:, p0:p1], fock_density[p0:p1])
+            g -= np.einsum("xjikl,ijkl->x", e1[:, p0:p1], fock_density[:, p0:p1])
+            g -= np.einsum("xklij,ijkl->x", e1[:, p0:p1], fock_density[:, :, p0:p1])
+            g -= np.einsum("xlkij,ijkl->x", e1[:, p0:p1], fock_density[:, :, :, p0:p1])
         g -= 2.0 * np.einsum("xmnP,Pmn->x", ip1[:, p0:p1], gamma3[:, p0:p1])
         g -= np.einsum("xmnP,Pmn->x", ip2[:, :, :, q0:q1], gamma3[q0:q1])
         g += np.einsum("xPQ,PQ->x", v1[:, q0:q1], gamma2[q0:q1])
         g += 2.0 * np.einsum("xmn,mn->x", s1[:, p0:p1], w_ao[p0:p1])
         gradient[atom] += g
+    if jk_auxbasis is not None:
+        gradient += fitted_fock_derivative()
     checks["translation"] = abs(gradient.sum(axis=0)).max()
     return gradient, probes, checks
 
@@ -7456,68 +7485,76 @@ def gen_ccsd_grad():
     The gradient is the exact response: what the energy strictly differentiates (the multipliers hold the
     orbitals canonical, f_ai = 0 and, with a frozen core, f_ci = 0; for (T) also the active occupied and virtual
     blocks), by _ri_ccsd_response_gradient, the metalquicha tools/cpu_validation/ri_ccsd_gradient.py. No
-    relaxed-density-only or Z-vector shortcut."""
+    relaxed-density-only or Z-vector shortcut.
+
+    ccsd_grad_water_{sto3g,ccpvdz}_df_fc{0,1}.ref: the same over a density-fitted RHF (terco's
+    def2-universal-jkfit in the orbital basis's convention), energies and gradients both."""
     from pyscf import lib
     from pyscf.cc import dfccsd
     lib.num_threads(1)   # a threaded reduction changes the last digits from run to run: one thread is reproducible
     bohr = 0.529177210903  # CODATA 2018, as terco
     xyz = "ccgrad_water.xyz"
     aux_basis = "cc-pvdz-rifit"
+    jk_basis = TEST / "basis_sets" / "def2-universal-jkfit.json"
     files = [TEST / xyz, TEST / "basis_sets" / "cc-pvdz.json", TEST / "basis_sets" / "sto-3g.json",
-             TEST / "basis_sets" / (aux_basis + ".json"), TEST / "ccsd_grad_support.F90", TEST / "check_ccsd_grad_ref.F90",
-             TEST / "check_ccsd_grad_fd.F90"]
+             TEST / "basis_sets" / (aux_basis + ".json"), jk_basis,
+             TEST / "ccsd_grad_support.F90", TEST / "check_ccsd_grad_ref.F90", TEST / "check_ccsd_grad_fd.F90"]
     lines = (TEST / xyz).read_text().splitlines()
     natm = int(lines[0])
     atoms = [(ln.split()[0], tuple(float(v) / bohr for v in ln.split()[1:4])) for ln in lines[2:2 + natm]]
     elements = {sym: gto.charge(sym) for sym, _ in atoms}
     aux = bse_json_basis(TEST / "basis_sets" / (aux_basis + ".json"), elements)
-    for basis, tag in (("sto-3g", "sto3g"), ("cc-pvdz", "ccpvdz")):
+    jk_aux = bse_json_basis(jk_basis, elements)
+    cases = [(basis, tag, fitted, frozen) for fitted in (False, True)
+             for basis, tag in (("sto-3g", "sto3g"), ("cc-pvdz", "ccpvdz")) for frozen in (0, 1)]
+    for basis, tag, fitted, frozen in cases:
         # terco's auxiliary basis follows the ORBITAL basis's convention (pyscf's auxmol.cart = mol.cart): an
         # untagged JSON such as sto-3g.json is Cartesian, and with it the cc-pVDZ-RIFIT d and f shells. An s,p basis
         # is the same either way, so the pyscf orbital basis is cart=True there to give the fit the same space
         # (spherical aux differs from it by 6.5e-7 in the STO-3G DF-MP2 energy).
         mol = gto.M(atom=atoms, unit="Bohr", cart=(basis == "sto-3g"), verbose=0,
                     basis=bse_json_basis(TEST / "basis_sets" / (basis + ".json"), elements))
-        for frozen in (0, 1):
-            label = f"ccsd_grad {tag} fc{frozen}"
-            mf, _ = converge_tight(lambda mol=mol: scf.RHF(mol), None, label, conv_tol=1.0e-13,
-                                   conv_tol_grad=1.0e-11)
-            w = RefWriter(f"ccsd_grad_water_{tag}_fc{frozen}.ref")
-            w.header("ccsd_grad", files)
-            w.comment(f"{xyz} {basis}/{aux_basis} frozen {frozen}: pyscf DF-RCCSD(T) energies, sign-independent "
-                      f"Lambda and density probes, exact-response gradient (CCSD, then CCSD(T))")
-            results = []
-            for triples in (False, True):
-                mycc = dfccsd.RCCSD(mf, frozen=frozen)
-                mycc.with_df = df.DF(mol, auxbasis=aux)
-                mycc.conv_tol = 1.0e-13
-                mycc.conv_tol_normt = 1.0e-11
-                mycc.max_cycle = 200
-                mycc.kernel()
-                if not mycc.converged:
-                    raise ConvergenceError(f"{label}: pyscf DF-CCSD did not converge")
-                grad, probes, checks = _ri_ccsd_response_gradient(mol, mf, mycc, aux, frozen, triples)
-                if max(checks["energy"], checks["energy_ao_fit"], checks["stationary"]) > 1.0e-9:
-                    raise ConvergenceError(f"{label} triples={triples}: the densities do not reproduce the energy "
-                                           f"or the orbitals are not stationary: {checks}")
-                results.append((mycc, grad, probes))
-                print(f"  {label} (T)={triples}: " + " ".join(f"{k} {v:.1e}" for k, v in checks.items()))
-            ccsd, ccsd_t = results[0][0], results[1][0]
-            w.int_("NATM", natm)
-            w.int_("NO", mol.nelectron // 2 - frozen)
-            w.int_("NV", mol.nao - mol.nelectron // 2)
-            w.int_("NAUX", ccsd.with_df.get_naoaux())
-            w.int_("NFROZEN", frozen)
-            w.real("E_SCF", mf.e_tot)
-            w.real("E_CCSD_CORR", ccsd.e_corr)
-            w.real("E_T", ccsd_t.e_triples)
-            w.real("E_CCSD_T", ccsd_t.e_tot + ccsd_t.e_triples)
-            for (_, grad, probes), suffix in zip(results, ("", "_T")):
-                for key, value in probes.items():
-                    w.real(key + suffix, value)
-                w.matrix("GRAD" + suffix, grad)
-            w.end()
-            w.write()
+        label = f"ccsd_grad {tag}{' df' if fitted else ''} fc{frozen}"
+        build = ((lambda mol=mol: scf.RHF(mol).density_fit(auxbasis=jk_aux)) if fitted else
+                 (lambda mol=mol: scf.RHF(mol)))
+        mf, _ = converge_tight(build, None, label, conv_tol=1.0e-13, conv_tol_grad=1.0e-11)
+        w = RefWriter(f"ccsd_grad_water_{tag}{'_df' if fitted else ''}_fc{frozen}.ref")
+        w.header("ccsd_grad", files)
+        w.comment(f"{xyz} {basis}/{aux_basis}{' on a density-fitted RHF' if fitted else ''} frozen {frozen}: "
+                  f"pyscf DF-RCCSD(T) energies, sign-independent Lambda and density probes, exact-response gradient (CCSD, then CCSD(T))")
+        results = []
+        for triples in (False, True):
+            mycc = dfccsd.RCCSD(mf, frozen=frozen)
+            mycc.with_df = df.DF(mol, auxbasis=aux)
+            mycc.conv_tol = 1.0e-13
+            mycc.conv_tol_normt = 1.0e-11
+            mycc.max_cycle = 200
+            mycc.kernel()
+            if not mycc.converged:
+                raise ConvergenceError(f"{label}: pyscf DF-CCSD did not converge")
+            grad, probes, checks = _ri_ccsd_response_gradient(mol, mf, mycc, aux, frozen, triples,
+                                                              jk_aux if fitted else None)
+            if max(checks["energy"], checks["energy_ao_fit"], checks["stationary"]) > 1.0e-9:
+                raise ConvergenceError(f"{label} triples={triples}: the densities do not reproduce the energy "
+                                       f"or the orbitals are not stationary: {checks}")
+            results.append((mycc, grad, probes))
+            print(f"  {label} (T)={triples}: " + " ".join(f"{k} {v:.1e}" for k, v in checks.items()))
+        ccsd, ccsd_t = results[0][0], results[1][0]
+        w.int_("NATM", natm)
+        w.int_("NO", mol.nelectron // 2 - frozen)
+        w.int_("NV", mol.nao - mol.nelectron // 2)
+        w.int_("NAUX", ccsd.with_df.get_naoaux())
+        w.int_("NFROZEN", frozen)
+        w.real("E_SCF", mf.e_tot)
+        w.real("E_CCSD_CORR", ccsd.e_corr)
+        w.real("E_T", ccsd_t.e_triples)
+        w.real("E_CCSD_T", ccsd_t.e_tot + ccsd_t.e_triples)
+        for (_, grad, probes), suffix in zip(results, ("", "_T")):
+            for key, value in probes.items():
+                w.real(key + suffix, value)
+            w.matrix("GRAD" + suffix, grad)
+        w.end()
+        w.write()
 
 
 def gen_fukui_chelpg():

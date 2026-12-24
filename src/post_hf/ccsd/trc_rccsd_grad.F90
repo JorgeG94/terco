@@ -1,13 +1,21 @@
 module trc_rccsd_grad
    !!
-   !! Analytic nuclear gradient of closed-shell RI-CCSD over an exact-ERI RHF reference, frozen
-   !! core included; with `opts%triples`, of RI-CCSD(T).
+   !! Analytic nuclear gradient of closed-shell RI-CCSD over an RHF reference, exact-ERI or with
+   !! fitted J and K, frozen core included; with `opts%triples`, of RI-CCSD(T).
    !!
    !! Chain, from a converged trc_rccsd_solve: trc_rccsd_lambda (l1, l2); trc_rccsd_density
    !! (gamma and g3 over the active orbitals); trc_rccsd_grad_fitted (the two-electron orbital
    !! Lagrangian Y and the three- and two-centre derivative terms); trc_rimp2_grad (Z-vector,
-   !! relaxed and energy-weighted densities, four-centre derivative), which takes any correlation
-   !! density and Lagrangian in the (dm1mo, imat) form.
+   !! relaxed and energy-weighted densities, the reference's two-electron derivative), which takes
+   !! any correlation density and Lagrangian in the (dm1mo, imat) form.
+   !!
+   !! Two stages. rccsd_grad_correlation does everything that reads the CCSD state and keeps a few
+   !! (nmo, nmo) matrices in the job; rccsd_grad_relaxation does the rest and does not read the state,
+   !! so its device memory can be given back between them. trc_rccsd_gradient is one after the other.
+   !! A fitted reference needs the two calls: the second one takes the SCF's fit, which is best
+   !! built after the state is released. The reference enters only there: G below, and the
+   !! derivative of its two-electron energy, are the fit's own, and the correlation terms are
+   !! the same for both.
    !!
    !! Orbital relaxation: X(t,p) = e_t gamma(t,p) + Y(t,p) + 2 G[gamma](t,p) (p occupied), with
    !! G = J - K/2. The relaxed density makes X symmetric. Virtual-occupied pairs are coupled
@@ -29,12 +37,11 @@ module trc_rccsd_grad
    !! (CCSD(T) with triples). A mismatch (other orbitals, another auxiliary basis, another metric
    !! convention) is refused rather than turned into a gradient.
    !!
-   !! Refusals (`res%message`, `res%ok` false, no gradient): open shell, ECP, PCM, Kohn-Sham or
-   !! density-fitted reference (the caller says which), CCSD refused, unconverged, released or
+   !! Refusals (`res%message`, `res%ok` false, no gradient): open shell, ECP, PCM, Kohn-Sham
+   !! reference (the caller says which), a fitted reference without its fit, CCSD refused, unconverged, released or
    !! run over several ranks, unconverged Lambda, orbitals or auxiliary basis not the CCSD's,
    !! frozen orbital degenerate with a correlated one, basis above the derivative kernels, ghost
-   !! shell, or device memory that does not fit. The CCSD state is read only, and its integrals
-   !! and amplitudes stay resident for the whole gradient. One rank: no MPI call.
+   !! shell, or device memory that does not fit. The CCSD state is read only. One rank: no MPI call.
    use pic_types, only: dp, int64
    use pic_timer, only: timer_type
    use pic_strings, only: to_string
@@ -50,6 +57,7 @@ module trc_rccsd_grad
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
    use trc_df_grad_kernels, only: DFG_LMAX, DFG_LMAX_AUX
    use trc_scf_grad, only: scf_grad_nuclear_repulsion
+   use trc_scf_df, only: df_jk_t
    use trc_rccsd_driver, only: trc_rccsd_state_t
    use trc_rccsd_inter, only: trc_rccsd_amps_t
    use trc_rccsd_triples_response, only: trc_rccsd_triples_response_t
@@ -59,12 +67,13 @@ module trc_rccsd_grad
    use trc_rccsd_grad_fitted, only: trc_rccsd_grad_fitted_t, rccsd_grad_fitted_terms
    use trc_rimp2_grad, only: trc_rimp2_grad_t, trc_rimp2_grad_options_t, rimp2_grad_work_t, rimp2_grad_refusal, &
                              rimp2_grad_cartesian_orbitals, rimp2_grad_z_vector, rimp2_grad_relaxed_densities, &
-                             rimp2_grad_separable_two_electron
+                             rimp2_grad_separable_two_electron, rimp2_grad_fitted_two_electron, &
+                             rimp2_grad_fitted_refusal
    implicit none
    private
 
    public :: trc_rccsd_grad_t, trc_rccsd_grad_options_t, trc_rccsd_grad_result_t, trc_rccsd_gradient
-   public :: rccsd_grad_reference_refusal
+   public :: rccsd_grad_correlation, rccsd_grad_relaxation, rccsd_grad_reference_refusal
 
    real(dp), parameter :: DEG_GAP = 1.0e-7_dp
    !! orbital energies closer than this are degenerate: no rotation of the pair is solved
@@ -78,11 +87,11 @@ module trc_rccsd_grad
 
    integer, parameter :: MESSAGE_LEN = 400
    integer, parameter :: ST_LAMBDA = 1, ST_DENSITY = 2, ST_FIT2 = 3, ST_FIT3 = 4, ST_ZVEC = 5, ST_RELAXED = 6, &
-                         ST_GRAD4C = 7, ST_GRAD1E = 8, ST_TRIPLES = 9, NSTEP = 9
+                         ST_GRAD2E = 7, ST_GRAD1E = 8, ST_TRIPLES = 9, NSTEP = 9
    character(len=24), parameter :: STEP_NAME(NSTEP) = [character(len=24) :: &
                                    "Lambda equations", "unrelaxed densities", "metric, 2c derivative", &
                                    "Lagrangian, 3c deriv.", "Z-vector (CPHF)", "relaxed densities", &
-                                   "2e gradient (4c)", "1e gradient", "(T) response"]
+                                   "2e gradient", "1e gradient", "(T) response"]
 
    type :: trc_rccsd_grad_options_t
       !! Plain values only
@@ -91,7 +100,8 @@ module trc_rccsd_grad
       logical :: has_ecp = .false.           !! the reference carries an ECP: refused
       logical :: has_pcm = .false.           !! the reference is solvated: refused
       logical :: kohn_sham = .false.         !! the reference is a Kohn-Sham one: refused
-      logical :: fitted_reference = .false.  !! the reference SCF fitted J and K: refused
+      logical :: fitted_reference = .false.
+      !! the reference SCF fitted J and K: rccsd_grad_relaxation then needs that fit, and trc_rccsd_gradient refuses
       type(trc_rccsd_lambda_solve_options_t) :: lambda = trc_rccsd_lambda_solve_options_t()  !! the Lambda solve's
       type(trc_rccsd_density_options_t) :: density = trc_rccsd_density_options_t()           !! the density build's
       integer :: aux_block = 0
@@ -131,15 +141,6 @@ module trc_rccsd_grad
       integer :: aux_block_used = 0          !! the largest auxiliary block of the three-index pass
    end type trc_rccsd_grad_result_t
 
-   type :: trc_rccsd_grad_t
-      !! One RI-CCSD gradient: what to compute (`opts`), how it went (`res`) and, when `res%ok`, the gradient
-      type(trc_rccsd_grad_options_t) :: opts
-      type(trc_rccsd_grad_result_t) :: res
-      type(step_table_t) :: steps  !! seconds per stage of the last call
-      real(dp), allocatable :: grad(:, :)
-      !! (3, natm), Eh/Bohr: d(E_RHF + E_RI-CCSD)/dR
-   end type trc_rccsd_grad_t
-
    type :: correlation_t
       !! The correlation densities and the fitted terms, between their build and the relaxation
       type(trc_rccsd_density_t) :: den                          !! consumed by the fitted terms (g3)
@@ -147,13 +148,29 @@ module trc_rccsd_grad
       type(trc_rccsd_grad_fitted_t) :: fit
    end type correlation_t
 
+   type :: trc_rccsd_grad_t
+      !! One RI-CCSD gradient: what to compute (`opts`), how it went (`res`) and, when `res%ok`, the gradient
+      type(trc_rccsd_grad_options_t) :: opts
+      type(trc_rccsd_grad_result_t) :: res
+      type(step_table_t) :: steps  !! seconds per stage of the last call
+      real(dp), allocatable :: grad(:, :)
+      !! (3, natm), Eh/Bohr: d(E_RHF + E_RI-CCSD)/dR
+      type(rimp2_grad_work_t), allocatable, private :: orbitals
+      !! between the two stages only: the orbitals and sizes, the Cartesian coefficients device-resident
+      type(correlation_t), allocatable, private :: correlation  !! between the two stages only, host arrays
+      real(dp), private :: seconds = 0.0_dp  !! what rccsd_grad_correlation took
+   contains
+      procedure :: release => grad_release
+   end type trc_rccsd_grad_t
+
 contains
 
    subroutine trc_rccsd_gradient(b, aux, pl, cmo, eps, cc, job, la)
       !! dE(RHF + RI-CCSD)/dR, Eh/Bohr, into `job%grad`, from the converged `cc` of trc_rccsd_solve. `b`, `aux`,
       !! `pl`, `cmo` and `eps` are the arguments that solve was given (device-resident basis and pair list, the
       !! RHF orbitals in the basis's own space, occupied first). `job%res%ok` false: no gradient, and
-      !! `job%res%message` says why. `la` belongs to the caller.
+      !! `job%res%message` says why. `la` belongs to the caller. Exact-ERI references only: a fitted one takes the
+      !! two stages.
       type(trc_basis_t), intent(in) :: b, aux
       type(trc_pairlist_t), intent(in) :: pl
       real(dp), intent(in), contiguous :: cmo(:, :), eps(:)
@@ -161,15 +178,39 @@ contains
       type(trc_rccsd_grad_t), intent(inout) :: job
       type(trc_linalg_t), intent(inout) :: la
 
-      type(rimp2_grad_work_t) :: w
+      if (job%opts%fitted_reference) then
+         call job%release()
+         job%res = trc_rccsd_grad_result_t()
+         call fail(job, "a density-fitted SCF reference needs its fit: call rccsd_grad_correlation, then "// &
+                   "rccsd_grad_relaxation with it")
+         return
+      end if
+      call rccsd_grad_correlation(b, aux, pl, cmo, eps, cc, job, la)
+      if (len_trim(job%res%message) == 0) call rccsd_grad_relaxation(b, pl, job, la)
+   end subroutine trc_rccsd_gradient
+
+   subroutine rccsd_grad_correlation(b, aux, pl, cmo, eps, cc, job, la)
+      !! The first stage: everything that reads `cc`. Arguments as trc_rccsd_gradient's. An empty
+      !! `job%res%message` means `job` is ready for rccsd_grad_relaxation, and `cc` may be released before it;
+      !! `job%release()` gives the job's device memory back when that call will not follow.
+      type(trc_basis_t), intent(in) :: b, aux
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in), contiguous :: cmo(:, :), eps(:)
+      type(trc_rccsd_state_t), intent(in) :: cc
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_linalg_t), intent(inout) :: la
+
+      type(rimp2_grad_work_t), allocatable :: w
+      type(correlation_t), allocatable :: corr
       type(trc_rimp2_grad_options_t) :: shared
-      type(correlation_t) :: corr
       type(timer_type) :: total
       character(len=:), allocatable :: why
       logical :: unconverged
 
+      call job%release()
       job%res = trc_rccsd_grad_result_t()
       if (allocated(job%grad)) deallocate (job%grad)
+      allocate (w, corr)
       call job%steps%init("rccsd gradient", STEP_NAME)
       why = refusal(b, aux, cmo, eps, cc, job%opts, unconverged)
       if (len(why) > 0) then
@@ -193,14 +234,82 @@ contains
          !$acc exit data delete(w%ccart)
          return
       end if
-      call relax_and_assemble(b, pl, job, la, w, corr)
+      call la%sync()
+      call total%stop()
+      job%seconds = total%get_elapsed_time()
+      ! the component arrays keep their addresses, so w%ccart stays mapped
+      call move_alloc(w, job%orbitals)
+      call move_alloc(corr, job%correlation)
+   end subroutine rccsd_grad_correlation
+
+   subroutine rccsd_grad_relaxation(b, pl, job, la, dfjk, jkaux)
+      !! The second stage, on what rccsd_grad_correlation left in `job`: the orbital response, the reference's own
+      !! terms and the sum, into `job%grad`. With `job%opts%fitted_reference`, `dfjk` is the fit of the SCF that gave
+      !! the orbitals and `jkaux` its basis; otherwise both are absent. `job%res` as trc_rccsd_gradient's.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_linalg_t), intent(inout) :: la
+      type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_basis_t), intent(inout), optional :: jkaux
+
+      type(rimp2_grad_work_t), allocatable :: w
+      type(correlation_t), allocatable :: corr
+      type(timer_type) :: total
+      character(len=:), allocatable :: why
+
+      why = ""
       if (len_trim(job%res%message) > 0) return
+      if (.not. allocated(job%orbitals) .or. .not. allocated(job%correlation)) then
+         why = "rccsd_grad_relaxation needs rccsd_grad_correlation first"
+      else if (job%opts%fitted_reference .and. .not. (present(dfjk) .and. present(jkaux))) then
+         why = "a density-fitted SCF reference needs its fit and its basis"
+      else if (.not. job%opts%fitted_reference .and. (present(dfjk) .or. present(jkaux))) then
+         why = "a fit was given for a reference that is not density-fitted"
+      else if (job%opts%fitted_reference) then
+         why = rimp2_grad_fitted_refusal(b, jkaux, dfjk)
+         if (len(why) == 0 .and. maxval(jkaux%sh_l) > DFG_LMAX_AUX) then
+            why = "the jkfit basis is above the density-fitting derivative kernels' ceiling (gen_df_grad.py)"
+         end if
+      end if
+      if (len(why) > 0) then
+         call job%release()
+         call fail(job, why)
+         return
+      end if
+      call total%start()
+      call move_alloc(job%orbitals, w)
+      call move_alloc(job%correlation, corr)
+      call unrelaxed_density(job, w, corr)
+      allocate (job%grad(3, b%natm))
+      if (job%opts%fitted_reference) then
+         call jkaux%to_device()
+         call relax_fitted(b, jkaux, pl, dfjk, job, la, w)
+      else
+         call relax_exact(b, job, la, w)
+      end if
+      if (len_trim(job%res%message) > 0) return
+      call finish(b, pl, job, la, w, corr)
       job%res%ok = .true.
       if (job%opts%verbose) then
          call la%sync()
-         call job%steps%report(total%get_elapsed_time(), 0, 1)
+         call job%steps%report(job%seconds + total%get_elapsed_time(), 0, 1)
       end if
-   end subroutine trc_rccsd_gradient
+   end subroutine rccsd_grad_relaxation
+
+   subroutine grad_release(this)
+      !! Frees what rccsd_grad_correlation left for the second stage, host and device; the options, the result and
+      !! the gradient stay. Safe at any time.
+      class(trc_rccsd_grad_t), intent(inout) :: this
+
+      if (allocated(this%orbitals)) then
+         if (allocated(this%orbitals%ccart)) then
+            !$acc exit data delete(this%orbitals%ccart)
+         end if
+         deallocate (this%orbitals)
+      end if
+      if (allocated(this%correlation)) deallocate (this%correlation)
+   end subroutine grad_release
 
    subroutine fail(job, why, unconverged)
       !! Leaves `job` without a gradient, with `why` in its message; `unconverged` marks an iteration that did not
@@ -236,14 +345,14 @@ contains
       type(trc_rccsd_grad_options_t), intent(in) :: opts
       character(len=:), allocatable :: why
 
-      why = rccsd_grad_reference_refusal(opts%has_ecp, opts%has_pcm, opts%kohn_sham, opts%fitted_reference)
+      why = rccsd_grad_reference_refusal(opts%has_ecp, opts%has_pcm, opts%kohn_sham)
    end function reference_refusal
 
-   pure function rccsd_grad_reference_refusal(has_ecp, has_pcm, kohn_sham, fitted_reference) result(why)
+   pure function rccsd_grad_reference_refusal(has_ecp, has_pcm, kohn_sham) result(why)
       !! Why the RI-CCSD gradient takes no reference of these kinds, or "". The one place the wording lives:
       !! trc_capi.F90 asks it from the context's settings before any SCF runs, so the check and the gradient give
       !! the same message.
-      logical, intent(in) :: has_ecp, has_pcm, kohn_sham, fitted_reference
+      logical, intent(in) :: has_ecp, has_pcm, kohn_sham
       character(len=:), allocatable :: why
 
       why = ""
@@ -253,8 +362,6 @@ contains
          why = "a PCM reference is not supported by the RI-CCSD gradient (no PCM response in the Z-vector)"
       else if (kohn_sham) then
          why = "a DFT (Kohn-Sham) reference is not supported by the RI-CCSD gradient"
-      else if (fitted_reference) then
-         why = "a density-fitted SCF reference is not supported by the RI-CCSD gradient yet; use the exact-ERI RHF"
       end if
    end function rccsd_grad_reference_refusal
 
@@ -569,15 +676,14 @@ contains
       end do
    end subroutine canonical_block
 
-   subroutine relax_and_assemble(b, pl, job, la, w, corr)
-      !! The Z-vector, the relaxed and energy-weighted densities and the assembly of trc_rimp2_grad's header with
-      !! the CCSD's densities. Leaves nothing of `w` mapped.
+   subroutine relax_exact(b, job, la, w)
+      !! The Z-vector, the relaxed densities and the two-electron derivative of an exact-ERI reference, over one
+      !! four-centre engine. On success `job%grad` holds the last and `w` is as `finish` takes it; on a failure
+      !! nothing of `w` is left mapped.
       type(trc_basis_t), intent(in) :: b
-      type(trc_pairlist_t), intent(in) :: pl
       type(trc_rccsd_grad_t), intent(inout) :: job
       type(trc_linalg_t), intent(inout) :: la
       type(rimp2_grad_work_t), intent(inout) :: w
-      type(correlation_t), intent(in) :: corr
 
       type(trc_eri_t) :: eri
       type(trc_rimp2_grad_t) :: zjob
@@ -585,7 +691,6 @@ contains
       type(error_t) :: status
       integer(int64) :: caller_cap
 
-      call unrelaxed_density(job, w, corr)
       caller_cap = device_memory_cap()
       if (job%opts%relax_free_cap > 0) then
          call device_memory_set_cap(job%opts%relax_free_cap)
@@ -602,27 +707,83 @@ contains
       call job%steps%step_on(la, ST_ZVEC, tc)
       call eri%build(b, job%opts%eri_threshold, &
                      decontract=decontract_options_for_exchange(job%opts%decontract, w%exx, 0.0_dp))
-      zjob%opts%cphf_residual = job%opts%cphf_residual
-      zjob%opts%cphf_max_iteration = job%opts%cphf_max_iteration
-      zjob%opts%verbose = job%opts%verbose
+      call z_vector_options(job, zjob)
       call rimp2_grad_z_vector(b, la, zjob, w, eri=eri)
       call device_memory_set_cap(caller_cap)
       call job%steps%step_off(la, ST_ZVEC, tc)
-      job%res%cphf_iterations = zjob%res%cphf_iterations
-      if (len_trim(zjob%res%message) > 0) then
-         ! z_vector has released what it mapped, w%ccart included
+      if (z_vector_failed(job, zjob)) then
          call eri%release()
-         call fail(job, trim(zjob%res%message), zjob%res%unconverged)
          return
       end if
       call job%steps%step_on(la, ST_RELAXED, tc)
       call rimp2_grad_relaxed_densities(b, la, w, eri=eri)
       call job%steps%step_off(la, ST_RELAXED, tc)
-
-      allocate (job%grad(3, b%natm))
-      call job%steps%step_on(la, ST_GRAD4C, tc)
+      call job%steps%step_on(la, ST_GRAD2E, tc)
       call rimp2_grad_separable_two_electron(b, eri, w, job%grad)
-      call job%steps%step_off(la, ST_GRAD4C, tc)
+      call job%steps%step_off(la, ST_GRAD2E, tc)
+      call eri%release()
+   end subroutine relax_exact
+
+   subroutine relax_fitted(b, jkaux, pl, dfjk, job, la, w)
+      !! As relax_exact for a reference with fitted J and K: the orbital Hessian, the potential of the correlation
+      !! density and the derivative are those of the SCF's own fit, and no four-centre engine is built
+      type(trc_basis_t), intent(in) :: b, jkaux
+      type(trc_pairlist_t), intent(in) :: pl
+      type(df_jk_t), intent(inout) :: dfjk
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_linalg_t), intent(inout) :: la
+      type(rimp2_grad_work_t), intent(inout) :: w
+
+      type(trc_rimp2_grad_t) :: zjob
+      type(timer_type) :: tc
+
+      call job%steps%step_on(la, ST_ZVEC, tc)
+      call z_vector_options(job, zjob)
+      call rimp2_grad_z_vector(b, la, zjob, w, dfjk=dfjk)
+      call job%steps%step_off(la, ST_ZVEC, tc)
+      if (z_vector_failed(job, zjob)) return
+      call job%steps%step_on(la, ST_RELAXED, tc)
+      call rimp2_grad_relaxed_densities(b, la, w, dfjk=dfjk)
+      call job%steps%step_off(la, ST_RELAXED, tc)
+      call job%steps%step_on(la, ST_GRAD2E, tc)
+      call rimp2_grad_fitted_two_electron(b, jkaux, pl, dfjk, la, w, job%grad)
+      call job%steps%step_off(la, ST_GRAD2E, tc)
+   end subroutine relax_fitted
+
+   subroutine z_vector_options(job, zjob)
+      !! The Z-vector's options from this gradient's
+      type(trc_rccsd_grad_t), intent(in) :: job
+      type(trc_rimp2_grad_t), intent(inout) :: zjob
+
+      zjob%opts%cphf_residual = job%opts%cphf_residual
+      zjob%opts%cphf_max_iteration = job%opts%cphf_max_iteration
+      zjob%opts%verbose = job%opts%verbose
+   end subroutine z_vector_options
+
+   function z_vector_failed(job, zjob) result(failed)
+      !! Whether the Z-vector failed, its message then this gradient's; the solver has released what it mapped,
+      !! the orbitals included
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_rimp2_grad_t), intent(in) :: zjob
+      logical :: failed
+
+      job%res%cphf_iterations = zjob%res%cphf_iterations
+      failed = len_trim(zjob%res%message) > 0
+      if (failed) call fail(job, trim(zjob%res%message), zjob%res%unconverged)
+   end function z_vector_failed
+
+   subroutine finish(b, pl, job, la, w, corr)
+      !! Adds the one-electron, nuclear and fitted correlation terms to the two-electron ones in `job%grad`. Leaves
+      !! nothing of `w` mapped.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(trc_rccsd_grad_t), intent(inout) :: job
+      type(trc_linalg_t), intent(inout) :: la
+      type(rimp2_grad_work_t), intent(inout) :: w
+      type(correlation_t), intent(in) :: corr
+
+      type(timer_type) :: tc
+
       call job%steps%step_on(la, ST_GRAD1E, tc)
       !$acc enter data copyin(job%grad)
       call trc_1e_gradient(b, pl, w%wao, w%dhf, job%grad)
@@ -631,8 +792,7 @@ contains
       call job%steps%step_off(la, ST_GRAD1E, tc)
       call scf_grad_nuclear_repulsion(b, job%grad)
       job%grad = job%grad + corr%fit%grad
-      call eri%release()
-   end subroutine relax_and_assemble
+   end subroutine finish
 
    pure function engine_bytes(b) result(bytes)
       !! A bound on the device memory of the four-centre engine's primitive pairs over `b`, from its primitive

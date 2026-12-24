@@ -40,7 +40,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 48
+   integer(c_int), parameter :: TRC_ABI_MINOR = 49
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1179,7 +1179,8 @@ module trc_c_interfaces
          !! After a converged trc_run_rccsd this is the gradient of E_RHF + E_RI-CCSD(T), frozen core
          !! included (ABI 1.39 and 1.41). On water/cc-pVDZ it matches pyscf to within 1e-8 Eh/Bohr. It is
          !! refused (TRC_ERR_UNSUPPORTED, see trc_check_rccsd_gradient) for open shell, Kohn-Sham, ECP,
-         !! PCM, --df, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit.
+         !! PCM, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit. A --df
+         !! reference is differentiated with its own fit, made again here (ABI 1.49).
          !!
          !! RI-MP2 and double hybrids: the gradient is that of E_ref + c E_RI-MP2, the energy trc_energy
          !! reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
@@ -1214,15 +1215,15 @@ module trc_c_interfaces
          !! TRC_ERR_STATE without a molecule, a basis or an auxiliary basis;
          !! TRC_ERR_UNSUPPORTED for an open shell or
          !! trc_set_unrestricted (with or without (T)), a functional, an effective core potential,
-         !! PCM, density fitting (trc_set_df), an SCF loaded from a file,
+         !! PCM, an SCF loaded from a file,
          !! symmetry with a named group, l above the derivative kernels'
-         !! ceilings, a shell on no atom, a frozen core that leaves no
+         !! ceilings (the jkfit basis included, with trc_set_df), a shell on no atom, a frozen core that leaves no
          !! correlated orbital, more than one rank. Collective over
          !! trc_set_comm's communicator. What only a finished run knows
          !! (convergence, dropped functions, the occupation, degeneracies,
          !! memory) is not checked. A geometry optimiser asks this before its
          !! first step (trc_opt_run with trc_opt_set_rccsd).
-         !! (ABI 1.39; (T) accepted since 1.41.)
+         !! (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.49.)
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
