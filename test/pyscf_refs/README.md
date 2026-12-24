@@ -279,6 +279,12 @@ to 1.5e-12, so they hold the general tolerance.
 | (new, PCM) | `pcm_ints_water_631gs.ref`, `pcm_ints_water_ccpvtz.ref` (LMAX=3 build) | `check_pcm_ints.F90` |
 | (new, PCM) | `pcm_scf_main.ref`, `pcm_scf_f.ref` (LMAX=3 build) | `scf_pcm.F90` |
 | (new, CHELPG) | `chelpg.ref` (mqc's grid and fit, pyscf's SCF and `int1e_grids`; no terco binary needed) | `check_chelpg.F90` |
+| (new, moments) | `moments.ref` | `check_moments.F90` |
+| (new, localised orbitals) | `lmo_response_<molecule>_<basis>.ref` (metalquicha's MAKEFP potentials, not pyscf: `TERCO_MQC_EFP` names the directory of its `.efp` files) | `check_lmo_response.F90` |
+| (new, fragment potentials) | `makefp_<molecule>_<basis>_<exact\|df>.ref` (metalquicha's MAKEFP potentials, every field; `TERCO_MQC_EFP` names the directory of its `.efp` files and logs) | `check_makefp.F90`, `check_capi_makefp.F90`, `check_cli_makefp.F90` |
+| (new, fragment interaction) | `efp_energy_<geometry>.ref` (metalquicha's EFP2 terms for the potentials and geometries in `test/efp/`, not pyscf: `TERCO_MQC_EFP` names the directory of its output, `<geometry>.log`; the damped polarization is a dense solve in numpy) | `check_efp_energy.F90`, `check_cli_efp.F90` |
+| (new, distributed multipoles) | `dma.ref` (metalquicha's point rule over an uncontracted pyscf molecule, `int1e_r/rr/rrr`; no terco binary needed) | `check_dma.F90` |
+| (new, damping exponents) | `esp_damping.ref` (mqc's grid and fit in numpy, mqc's multipoles, pyscf's SCF and `int1e_grids`; no terco binary needed) | `check_esp_damping.F90` |
 | (new, TDDFT basis sets) | `tddft_basis_<molecule>_<basis>_<functional>.ref` (TDA and RPA, no f bases: trc_tddft refuses them; pyscf Davidson checked against the dense roots) | `check_tddft_basis.F90` |
 
 Every `terco/*_vs_pyscf_ref`/`*_ref` ctest entry these scripts used to back

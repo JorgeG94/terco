@@ -273,6 +273,8 @@ one. Every real is written at 17 significant digits; a NaN or an infinity is wri
 | `tddft` | the excited states |
 | `gradient` | the analytic gradient |
 | `polarizability` | the static polarizability (CPHF/CPKS) |
+| `makefp` | the effective fragment potential |
+| `efp` | the interaction energy of effective fragments |
 | `hessian` | the Hessian and the vibrational analysis |
 | `optimization` | the geometry optimiser, with the SCFs it runs |
 | `analysis` | the population, charge and Fukui analyses |
@@ -300,6 +302,28 @@ unrestricted run (UHF or UKS) adds `"s squared"` (the determinant's `<S^2>` on t
 `spin_square`) and `"spin multiplicity"` (`sqrt(4 <S^2> + 1)`, not an integer when the determinant is
 spin-contaminated). `--polarizability`
 adds `"polarizability"` with the 3x3 `"tensor"` and the `"isotropic"` value (atomic units).
+`--make-efp` adds `"makefp"`, every number of the fragment potential in atomic units: the sizes, `"multipoles"` (`"labels"`,
+`"atoms"`, `"points"`, `"masses"`, `"nuclear charges"`, `"electronic charges"`, `"dipoles"`, `"quadrupoles"`,
+`"octupoles"`), `"screening"` (`"screen2"`, `"screen"`, `"rms"`, `"converged"`), `"orbitals"` (`"centroids"`,
+`"coefficients"`, `"fock matrix"`, `"canonical coefficients"`, `"canonical energies"`) and `"polarizabilities"` (`"static"`,
+`"imaginary frequencies"`, `"weights"`, `"dynamic"`, `"dipole quadrupole"`, `"quadrupole quadrupole"`). The arrays are flat,
+the first index fastest, in the shapes and component orders {doc}`library` gives for the `trc_makefp_*` calls;
+coefficients have terco's component order and normalisation and belong to the basis as its file has it.
+
+An `--efp` run has no SCF, so its file holds only the common keys and `"efp"` (energies in Hartree): `"fragments"`,
+`"potentials"` (the files), `"potential of fragment"` (for each fragment, which file, from 1), `"placement misfit"` (the
+worst rms distance of a fragment's atoms from its potential's, Bohr), `"mean placement misfit"`,
+`"placed by best fit"` (`--efp-fit`), `"electrostatic energy"`, `"polarization energy"`,
+`"exchange-repulsion energy"`, `"dispersion energy"` with its parts `"dispersion e6"`, `"dispersion e7"` and
+`"dispersion e8"`, `"charge-transfer energy"`, their sum `"interaction energy"`, `"charge penetration"` (whether the
+electrostatics include it), `"induction iterations"` and `"close pairs"`. A term that a potential lacks the data for has
+no key.
+
+With `--grad`, `"efp"` has a `"gradient"` object with one `[x, y, z]` for each fragment under each key: `"shift"`, dE/dX of
+moving the rigid fragment (Hartree/Bohr); `"turn"`, dE/dw of a right-handed turn about the fixed axes x, y, z through
+`"origin"` (Hartree/radian); and `"origin"`, the mean of the fragment's nuclei (Bohr). The force and the torque are minus the
+first two. `"terms"` has `"shift"` and `"turn"` of `"electrostatic"`, `"polarization"`, `"exchange-repulsion"`,
+`"dispersion"` and `"charge-transfer"`, those that were computed.
 
 A `--grad` run adds a `"gradient"` array (and `"gradient grid response"` for the Kohn-Sham ground-state gradient; not written for RI-MP2, double-hybrid or TDDFT gradients, which have their own switch or none); `--rimp2` adds an
 `"mp2 opposite-spin energy"`/`"mp2 same-spin energy"` pair, their sum `"mp2 correlation energy"` and

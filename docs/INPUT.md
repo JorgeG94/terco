@@ -309,13 +309,43 @@ approximation = "tda"
 optimize = true        # the first singlet excited state
 ```
 
+### `[makefp]`
+
+An effective fragment potential after a closed-shell Hartree-Fock SCF, exact or density-fitted. The basis is
+read as Cartesian and `commutator_tol` defaults to 1e-7.
+
+| Key | Type | Flag | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `--make-efp` | compute the potential; any other key of the table needs it |
+| `file` | string | `--make-efp-file` | the potential file (`<geometry>.efp` in the current directory) |
+| `dispersion` | string | `--make-efp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
+| `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
+| `screen_sweeps` | integer | `--make-efp-screen-sweeps` | most sweeps of a screening fit (12) |
+| `memory` | float | `--make-efp-memory` | device memory the response may use, GiB (what is free) |
+| `solver` | string | `--make-efp-solver` | `auto` (the default: dense if it fits in that memory, else iterative), `dense` or `iterative` |
+| `tolerance` | float | `--make-efp-tolerance` | relative residual the iterative response stops at (1e-7) |
+| `max_iterations` | integer | `--make-efp-iterations` | iterations after which the iterative response is an error (60) |
+| `multipoles` | string | `--make-efp-multipoles` | `nearest` (the default) or `split`, for a basis with diffuse functions |
+
+### `[efp]`
+
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF. Only `geometry`, the `[output]`
+table and `[driver] gradient` can be given beside it; the last adds the gradient of moving and turning each fragment.
+
+| Key | Type | Flag | Meaning |
+|---|---|---|---|
+| `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
+| `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
+| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none) |
+| `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
+
 ### `[driver]`
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `gradient` | bool | `--grad` | analytic nuclear gradient |
 | `polarizability` | bool | `--polarizability` | static dipole polarizability (CPHF; CPKS with a restricted functional), written to `--json` as `"polarizability"`; refused at input (error code `unsupported`, stage `input`) with a spherical basis (add `--cart`), RI-MP2 or a double hybrid, RI-CCSD, `density_fitted`, PCM, a named symmetry group, an unrestricted functional or more than one rank |
-| `hessian` | bool | `--hessian` | FD Hessian, frequencies, thermochemistry |
+| `hessian` | bool | `--hessian` | Hessian (`[hessian] method`), frequencies, thermochemistry |
 | `optimize` | bool | `--opt` | geometry optimisation (needs DL-FIND) |
 
 `optimize` and `hessian` together are `--opt-freq`: optimise, then the Hessian
@@ -343,7 +373,8 @@ With RI-CCSD or RI-CCSD(T) `optimize` likewise reruns the method at every step;
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `step` | float | `--step` | displacement, Bohr (0.005) |
+| `method` | string | `--hessian-method` | `fd` (the default), finite differences of the gradient, or `analytic`, the coupled-perturbed equations: Hartree-Fock, every functional but the double hybrids, and RI-MP2 over a restricted Hartree-Fock reference, on one rank, with or without an effective core potential. Hartree-Fock and the functionals take density fitting (`--df`) too, RI-MP2 does not |
+| `step` | float | `--step` | the finite-difference displacement, Bohr (0.005) |
 
 ### `[thermo]`
 

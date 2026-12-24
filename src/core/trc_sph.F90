@@ -72,7 +72,7 @@ module trc_sph
    private
 
    public :: sph_cart_to_sph, sph_sph_to_cart, sph_mo_to_cart, sph_aux3c_to_sph, sph_metric_cart_to_sph
-   public :: sph_cols_sph_to_cart, sph_cols_sph_to_cart_block
+   public :: sph_cols_sph_to_cart, sph_cols_sph_to_cart_block, sph_fold_cols_cart_to_sph
 
 contains
 

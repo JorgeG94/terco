@@ -1,6 +1,6 @@
 module trc_collocation
    !!
-   !! Basis function values and gradients on grid points: every Cartesian component of one shell at
+   !! Basis function values and derivatives on grid points: every Cartesian component of one shell at
    !! one point. libcint computes integrals, not values. Every XC quantity is built from these values,
    !! so they must be exactly the functions the overlap integrals use, or the density and the Fock
    !! matrix end up in different bases without any error.
@@ -21,7 +21,7 @@ module trc_collocation
    implicit none
    private
 
-   public :: collocation_shell, collocation_shell_hessian, NCART_MAX, XC_LMAX, NHESS
+   public :: collocation_shell, collocation_shell_hessian, collocation_shell_third, NCART_MAX, XC_LMAX, NHESS, NTHIRD
 
    ! The ceiling is generous on purpose: the loop is generic in l and a d
    ! shell costs no more than it would with a generated kernel, since the
@@ -31,6 +31,7 @@ module trc_collocation
    !! arrays of the grid kernels are sized by it.
    integer, parameter :: NCART_MAX = (XC_LMAX + 1)*(XC_LMAX + 2)/2
    integer, parameter :: NHESS = 6   !! independent Cartesian second derivatives: xx, xy, xz, yy, yz, zz
+   integer, parameter :: NTHIRD = 10  !! and third ones: xxx, xxy, xxz, xyy, xyz, xzz, yyy, yyz, yzz, zzz
    real(dp), parameter :: COLLOCATE_EXP_MAX = 34.5_dp   !! exp(-34.5) = 1e-15: a primitive past this is skipped
 
    ! CC_NX/CC_NY/CC_NZ/CC_OFF/CC_NCART: the flat (ix,iy,iz) table
@@ -179,5 +180,95 @@ contains
          hchi(6, m) = fzz*rad + 2.0_dp*fz*d(3)*drad + ang*drad + ang*d(3)*d(3)*ddrad
       end do
    end subroutine collocation_shell_hessian
+
+   pure subroutine collocation_shell_third(l, np, e, c, d, hchi, tchi)
+      !! The second and third derivatives of one shell at one point, for the exchange-correlation
+      !! nuclear Hessian. The a-th derivative of x^n exp(-e x^2) is a polynomial in x times the
+      !! exponential, of degree a in (-2 e); a mixed derivative is the product of three such
+      !! polynomials, each power of (-2 e) contracted once over the primitives.
+      !$acc routine seq
+      integer, intent(in) :: l, np
+      real(dp), intent(in) :: e(np), c(np)
+      real(dp), intent(in) :: d(3)   !! r - A, the point relative to the shell centre
+      real(dp), intent(out) :: hchi(NHESS, NCART_MAX), tchi(NTHIRD, NCART_MAX)
+      integer, parameter :: MAXD = 3
+      real(dp) :: pw(-MAXD:XC_LMAX + MAXD, 3), g(0:MAXD, 0:MAXD, 3), rad(0:MAXD)
+      real(dp) :: r2, ex, x
+      integer :: n(3)
+      integer :: p, q, m, i
+
+      r2 = d(1)*d(1) + d(2)*d(2) + d(3)*d(3)
+      do q = 0, MAXD
+         rad(q) = 0.0_dp
+      end do
+      do p = 1, np
+         if (e(p)*r2 > COLLOCATE_EXP_MAX) cycle
+         ex = c(p)*exp(-e(p)*r2)
+         do q = 0, MAXD
+            rad(q) = rad(q) + ex
+            ex = -2.0_dp*e(p)*ex
+         end do
+      end do
+      do i = 1, 3
+         do m = -MAXD, -1
+            pw(m, i) = 0.0_dp
+         end do
+         pw(0, i) = 1.0_dp
+         do m = 1, l + MAXD
+            pw(m, i) = pw(m - 1, i)*d(i)
+         end do
+      end do
+      do m = 1, CC_OFF(l + 1) - CC_OFF(l)
+         n(1) = CC_NX(CC_OFF(l) + m)
+         n(2) = CC_NY(CC_OFF(l) + m)
+         n(3) = CC_NZ(CC_OFF(l) + m)
+         ! g(q, a, i): the coefficient of (-2 e)^q in the a-th derivative along i.
+         do i = 1, 3
+            x = real(n(i), dp)
+            g(0, 0, i) = pw(n(i), i)
+            g(0, 1, i) = x*pw(n(i) - 1, i)
+            g(1, 1, i) = pw(n(i) + 1, i)
+            g(0, 2, i) = x*(x - 1.0_dp)*pw(n(i) - 2, i)
+            g(1, 2, i) = (2.0_dp*x + 1.0_dp)*pw(n(i), i)
+            g(2, 2, i) = pw(n(i) + 2, i)
+            g(0, 3, i) = x*(x - 1.0_dp)*(x - 2.0_dp)*pw(n(i) - 3, i)
+            g(1, 3, i) = 3.0_dp*x*x*pw(n(i) - 1, i)
+            g(2, 3, i) = 3.0_dp*(x + 1.0_dp)*pw(n(i) + 1, i)
+            g(3, 3, i) = pw(n(i) + 3, i)
+         end do
+         hchi(1, m) = mixed(2, 0, 0, g, rad)
+         hchi(2, m) = mixed(1, 1, 0, g, rad)
+         hchi(3, m) = mixed(1, 0, 1, g, rad)
+         hchi(4, m) = mixed(0, 2, 0, g, rad)
+         hchi(5, m) = mixed(0, 1, 1, g, rad)
+         hchi(6, m) = mixed(0, 0, 2, g, rad)
+         tchi(1, m) = mixed(3, 0, 0, g, rad)
+         tchi(2, m) = mixed(2, 1, 0, g, rad)
+         tchi(3, m) = mixed(2, 0, 1, g, rad)
+         tchi(4, m) = mixed(1, 2, 0, g, rad)
+         tchi(5, m) = mixed(1, 1, 1, g, rad)
+         tchi(6, m) = mixed(1, 0, 2, g, rad)
+         tchi(7, m) = mixed(0, 3, 0, g, rad)
+         tchi(8, m) = mixed(0, 2, 1, g, rad)
+         tchi(9, m) = mixed(0, 1, 2, g, rad)
+         tchi(10, m) = mixed(0, 0, 3, g, rad)
+      end do
+   end subroutine collocation_shell_third
+
+   pure real(dp) function mixed(a, b, c, g, rad) result(value)
+      !! The derivative of order a, b, c in x, y, z.
+      !$acc routine seq
+      integer, intent(in) :: a, b, c
+      real(dp), intent(in) :: g(0:3, 0:3, 3), rad(0:3)
+      integer :: i, j, k
+      value = 0.0_dp
+      do k = 0, c
+         do j = 0, b
+            do i = 0, a
+               value = value + g(i, a, 1)*g(j, b, 2)*g(k, c, 3)*rad(i + j + k)
+            end do
+         end do
+      end do
+   end function mixed
 
 end module trc_collocation

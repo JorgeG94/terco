@@ -58,7 +58,7 @@ class RestaleTests(unittest.TestCase):
         # converge_tight is called by gen_rks, gen_scf_mgga, gen_scf_robust, gen_full_grad,
         # gen_rimp2_uhf, gen_dh, gen_sph_corr, gen_vib_thermo (so all three
         # vib_thermo_* cases, which share that one generator), gen_opt_ts
-        # (opt_ts_hcn), gen_rsh_g (the three rsh_g_* cases), gen_h_scf (the twelve h_* SCF cases), gen_soscf, gen_mom_excited, gen_chelpg, gen_scf_props, gen_ecp_scf,
+        # (opt_ts_hcn), gen_rsh_g (the three rsh_g_* cases), gen_h_scf (the twelve h_* SCF cases), gen_soscf, gen_mom_excited, gen_chelpg, gen_dma, gen_dma_split, gen_esp_damping, gen_imagfreq (the three imagfreq_* cases), gen_scf_props, gen_ecp_scf,
         # gen_fukui_chelpg, gen_ecp_grad, gen_ccsd_grad, gen_ccsd_t_response, gen_ccsd_t_response_deg, gen_sym_scf_cs, gen_sym_c2, gen_sym_c2v, gen_sym_ci, gen_sym_subgroup, gen_sym_d2,
         # gen_sym_c2h, gen_sym_c2h_subgroup, gen_sym_d2h, gen_sym_d2h_subgroup, gen_sym_tops, gen_rccsd_ints, gen_uccsd_ints, and through
         # _gen_rimp2_one / _gen_scf_df_one / _gen_cphf_one / _gen_cpks_one /
@@ -73,7 +73,7 @@ class RestaleTests(unittest.TestCase):
                           "rimp2_uhf", "dh", "sph_corr", "cphf", "cphf_uhf", "cpks", "tddft", "tddft_grad", "tddft_s1_min", "tddft_rpa_grad", "rpa",
                           "vib_thermo_water", "vib_thermo_hcn", "vib_thermo_nh3_planar",
                           "opt_ts_hcn", "rsh_g_water_wb97x", "rsh_g_nh2_wb97x", "rsh_g_water_wb97xv",
-                          "soscf", "mom_excited", "chelpg", "scf_props", "ecp_scf", "fukui_chelpg", "ecp_grad", "ccsd_grad", "ccsd_t_response", "ccsd_t_response_deg", "sym_scf_cs", "sym_c2",
+                          "soscf", "mom_excited", "chelpg", "dma", "dma_split", "esp_damping", "imagfreq_water_exact", "imagfreq_formamide_exact", "imagfreq_formamide_df", "scf_props", "ecp_scf", "fukui_chelpg", "ecp_grad", "ccsd_grad", "ccsd_t_response", "ccsd_t_response_deg", "sym_scf_cs", "sym_c2",
                           "sym_c2v", "sym_ci", "sym_subgroup", "sym_d2", "sym_c2h", "sym_c2h_subgroup", "sym_d2h",
                           "sym_d2h_subgroup", "sym_tops", "rccsd_ints", "uccsd_ints",
                           "h_rhf_water_min", "h_rhf_water_min_cart", "h_uhf_hco_min", "h_lda_water_min",
@@ -85,7 +85,25 @@ class RestaleTests(unittest.TestCase):
                           "tddft_df_water_sph_hf", "tddft_df_water_sph_pbe", "tddft_df_water_sph_b3lyp",
                           "tddft_df_formamide_cart_hf", "tddft_df_formamide_cart_pbe",
                           "tddft_df_formamide_cart_b3lyp", "tddft_df_formamide_sph_hf",
-                          "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp"})
+                          "tddft_df_formamide_sph_pbe", "tddft_df_formamide_sph_b3lyp",
+                          "hessian_rhf_water_6-31gs", "hessian_rhf_water_cc-pvdz",
+                          "hessian_rhf_water_cc-pvtz", "hessian_rhf_water2_6-31gs",
+                          "hessian_rimp2_water_6-31gs", "hessian_rimp2_water_cc-pvdz",
+                          "hessian_rimp2_water_cc-pvtz",
+                          "hessian_uhf_water_cation_6-31gs", "hessian_uhf_water_cation_cc-pvtz",
+                          "hessian_uhf_water_triplet_cc-pvdz", "hessian_uhf_h2_cation_cc-pvdz",
+                          "hessian_dh_b2plyp_6-31gs", "hessian_dh_mpw2plyp_cc-pvdz",
+                          "hessian_dh_pbe_6-31gs",
+                          "hessian_dft_water_svwn", "hessian_dft_water_pbe", "hessian_dft_water_b3lyp",
+                          "hessian_dft_water_r2scan", "hessian_dft_water_m062x", "hessian_dft_water_wb97x-v",
+                          "hessian_dft_water_wb97m-v", "hessian_dft_cation_svwn", "hessian_dft_cation_tpss",
+                          "hessian_dft_cation_wb97x", "hessian_dft_triplet_pbe", "hessian_dft_h2p_tpss",
+                          "hessian_dft_h3_wb97x-v", "hessian_dft_cation_m062x",
+                          "hessian_df_6-31gs_hf", "hessian_df_cc-pvdz_hf", "hessian_df_6-31gs_pbe",
+                          "hessian_df_cc-pvdz_pbe", "hessian_df_cc-pvdz_b3lyp", "hessian_df_6-31gs_r2scan",
+                          "hessian_df_cc-pvdz_m062x",
+                          "hessian_ecp_hi_def2-svp", "hessian_ecp_teh2_def2-svp", "hessian_ecp_hi_dimer_def2-svp",
+                          "hessian_ecp_hi_cation_def2-svp", "hessian_ecp_hi_def2-tzvp"})
 
     def test_case_arguments_restale_only_that_case(self):
         src = edit_once(SOURCE, '"basis_sets/cc-pvdz.json", 1e-9),',

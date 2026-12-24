@@ -35,13 +35,15 @@ typedef void* trc_handle_t;
 #define TRC_GUESS_SAP 5
 #define TRC_GUESS_PROJECTED 6
 #define TRC_GUESS_MINAO 7
+#define TRC_HESSIAN_FD 0
+#define TRC_HESSIAN_ANALYTIC 1
 #define TRC_AO_NORM_SHELL 0
 #define TRC_AO_NORM_UNIT 1
 #define TRC_TIMING_NAME_MAX 64
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 42
+#define TRC_ABI_MINOR 49
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -804,7 +806,7 @@ int trc_set_geometry(trc_handle_t handle, const double* xyz);
  * included (ABI 1.39 and 1.41). On water/cc-pVDZ it matches pyscf to within 1e-8 Eh/Bohr. It is
  * refused (TRC_ERR_UNSUPPORTED, see trc_check_rccsd_gradient) for open shell, Kohn-Sham, ECP,
  * PCM, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit. A --df
- * reference is differentiated with its own fit, made again here (ABI 1.42).
+ * reference is differentiated with its own fit, made again here (ABI 1.49).
  *
  * RI-MP2 and double hybrids: the gradient is that of E_ref + c E_RI-MP2, the energy trc_energy
  * reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
@@ -841,7 +843,7 @@ int trc_gradient(trc_handle_t handle, double* grad);
  * (convergence, dropped functions, the occupation, degeneracies,
  * memory) is not checked. A geometry optimiser asks this before its
  * first step (trc_opt_run with trc_opt_set_rccsd).
- * (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.42.)
+ * (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.49.)
  */
 int trc_check_rccsd_gradient(trc_handle_t handle);
 
@@ -881,6 +883,35 @@ int trc_set_hessian_step(trc_handle_t handle, double step);
 int trc_hessian_step(trc_handle_t handle, double* step);
 
 /**
+ * How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+ * differences of the analytic gradient, for everything that has one; or
+ * TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
+ * functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+ * four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+ * exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+ * Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+ * functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+ * Hessian.
+ */
+int trc_set_hessian_method(trc_handle_t handle, int method);
+
+/**
+ * The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+ */
+int trc_hessian_method(trc_handle_t handle, int* method);
+
+/**
+ * The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+ * TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
+ * not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+ * for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
+ * integration grid is held fixed, as in most programs: the frequencies differ from the
+ * finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+ * that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+ * from its own density: that replaces the energy, orbitals and density and drops the stored
+ * gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+ * The rest of this comment is about the default, TRC_HESSIAN_FD.
+ *
  * Finite-difference Cartesian Hessian from the analytic gradient, central differences at
  * trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
  *
@@ -931,6 +962,119 @@ int trc_run_polarizability(trc_handle_t handle);
  * computed, a.u., column-major (3, 3).
  */
 int trc_polarizability(trc_handle_t handle, double* alpha);
+
+/**
+ * What trc_run_makefp computes (ABI 1.43). A context that never calls this has the defaults, which are
+ * GAMESS's and metalquicha's: `ncore` -1, the core orbitals that get no localised orbital, counted by element;
+ * `quadrupole` 1, the dipole-quadrupole and quadrupole-quadrupole tensors beside the dipole ones; `vdw_scale` 0.7,
+ * the innermost layer of the screening grid in van der Waals radii; `screen_sweeps` 12, the most sweeps of a
+ * screening fit (more change the exponents). `memory_mib` 0 lets the response use the free device memory, a
+ * positive value caps it. A zero `vdw_scale` or `screen_sweeps` is the default; a negative one is TRC_ERR_BADARG.
+ * Drops a stored potential.
+ */
+int trc_set_makefp(trc_handle_t handle, int ncore, int quadrupole, double vdw_scale, int screen_sweeps, double memory_mib);
+
+/**
+ * How trc_run_makefp solves the response equations (ABI 1.43). `solver` 0 (the default) holds the dense matrices
+ * when they fit in the memory of trc_set_makefp and is iterative when they do not, 1 is dense, 2 iterative.
+ * `tolerance` is the relative residual the iterative solver stops at, `max_iteration` the iterations after
+ * which it is an error; zero is the default of either, 1e-7 and 60. TRC_ERR_BADARG for another solver, a
+ * negative value or a tolerance of 1 or more. Drops a stored potential.
+ */
+int trc_set_makefp_response(trc_handle_t handle, int solver, double tolerance, int max_iteration);
+
+/**
+ * Where the distributed multipoles of trc_run_makefp come from (ABI 1.42). `diffuse_switch` 0 (the default) gives
+ * every pair of primitives to the expansion point nearest its centre, as GAMESS does; use it only without diffuse
+ * functions. A positive value, in 1/Bohr^2, moves the pairs whose exponents add up to less than about that to a grid
+ * divided between the points, which is stable with diffuse functions: 0.35 is the tested value. TRC_ERR_BADARG for a
+ * negative one or one above 100. Drops a stored potential.
+ */
+int trc_set_makefp_multipoles(trc_handle_t handle, double diffuse_switch);
+
+/**
+ * Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
+ * TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
+ * run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or
+ * above the build's TERCO_LMAX), an effective core potential, a ghost atom, an element above krypton, no valence
+ * orbital left, a response over the memory limit, a named symmetry group, more than one rank. (ABI 1.43.)
+ */
+int trc_check_makefp(trc_handle_t handle);
+
+/**
+ * Every number of an effective fragment potential (GAMESS MAKEFP) of the converged closed-shell Hartree-Fock SCF
+ * this context holds, exact or density-fitted (trc_set_df): distributed multipoles, screening exponents,
+ * localised orbitals and their static and imaginary-frequency polarizabilities. No file is written. Settings:
+ * trc_set_makefp. Results: trc_makefp_dimensions, then trc_makefp_points, _multipoles, _screening, _orbitals,
+ * _polarizabilities and _quadrupole_tensors. The charge-transfer data are the SCF's own: trc_mo_coefficients and
+ * trc_mo_energies. Stage times: trc_timing, "makefp.*". The SCF's integral engine is reused while the context
+ * still holds it. A later trc_run_scf or a changed setting drops the potential. (ABI 1.43.)
+ *
+ * Refused: TRC_ERR_STATE with no converged SCF or a dropped density fit; TRC_ERR_UNSUPPORTED for the
+ * trc_check_makefp list, a non-aufbau reference and functions dropped for linear dependence. TRC_ERR_NOCONV when
+ * the localisation does not converge or the reference is not a minimum.
+ */
+int trc_run_makefp(trc_handle_t handle);
+
+/**
+ * The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all
+ * doubly occupied orbitals (nocc = ncore + nlmo), basis functions, imaginary frequencies, and whether the
+ * quadrupole tensors were made (1) or not (0). TRC_ERR_STATE without a potential. (ABI 1.43.)
+ */
+int trc_makefp_dimensions(trc_handle_t handle, int* npoint, int* nlmo, int* ncore, int* nocc, int* nao, int* nfreq, int* quadrupole);
+
+/**
+ * The expansion points, the atoms in input order and then the midpoints of the bonds: `points` (3, npoint) in
+ * Bohr; `atoms` (2, npoint), 1-based, (i, 0) for atom i and (i, j) with i > j for the midpoint of atoms i and j;
+ * `mass` (npoint) in amu and `nuclear` (npoint) the nuclear charge, both zero at a midpoint. `npoint` is what the
+ * caller's arrays hold: fewer than trc_makefp_dimensions says is TRC_ERR_BADARG, and nothing is written. The
+ * same holds for every size argument of the getters below. (ABI 1.43.)
+ */
+int trc_makefp_points(trc_handle_t handle, int npoint, double* points, int* atoms, double* mass, double* nuclear);
+
+/**
+ * The electrons' multipoles at the expansion points, atomic units, positions from the point, raw (not
+ * traceless), with the electron's sign: `electronic` (npoint) is minus the electrons there; `dipole` (3, npoint)
+ * x y z; `quadrupole` (6, npoint) xx yy zz xy xz yz; `octupole` (10, npoint) xxx yyy zzz xxy xxz xyy yyz xzz yzz
+ * xyz. The nuclear charges are trc_makefp_points's. (ABI 1.43.)
+ */
+int trc_makefp_multipoles(trc_handle_t handle, int npoint, double* electronic, double* dipole, double* quadrupole, double* octupole);
+
+/**
+ * The charge-penetration exponents at the expansion points: `screen2` (npoint) of 1 - exp(-a r), 1/Bohr, and
+ * `screen` (npoint) of 1 - exp(-a r^2), 1/Bohr^2 (a potential file's SCREEN2 and SCREEN, whose first column is 1).
+ * `rms` (2) are the two fits' misfits in kcal/mol per unit charge and `converged` (2) whether each stopped before
+ * its last allowed sweep, screen2's first; not converged is the usual case and no error. (ABI 1.43.)
+ */
+int trc_makefp_screening(trc_handle_t handle, int npoint, double* screen2, double* screen, double* rms, int* converged);
+
+/**
+ * The localised valence orbitals, in ascending order of their Fock matrix element: `centroid` (3, nlmo) in Bohr;
+ * `coefficients` (nao, nlmo), AO index first; `fock` (nlmo, nlmo), hartree. The coefficients follow
+ * trc_cart_order and trc_set_ao_norm exactly as trc_mo_coefficients does: with TRC_AO_NORM_UNIT they are those of
+ * a GAMESS file but for the order of the components within a shell. The largest coefficient of each orbital is
+ * positive. They belong to the basis this context holds: trc_set_basis_json drops from a general contraction
+ * (cc-pVXZ) what another shell spans, so its coefficients are not the file's unless TRC_PRUNE_PRIMITIVES=0 is
+ * in the environment; the other trc_set_basis_* entries keep what they are given. (ABI 1.43.)
+ */
+int trc_makefp_orbitals(trc_handle_t handle, int nao, int nlmo, double* centroid, double* coefficients, double* fock);
+
+/**
+ * The dipole polarizabilities per localised orbital, Bohr^3: `static_pol` (3, 3, nlmo) and `dynamic_pol`
+ * (3, 3, nlmo, nfreq) at the imaginary frequencies `frequency` (nfreq), hartree, ascending, with the weights
+ * `weight` (nfreq) of the integral over them. Column-major; the measuring operator's index is the first, the
+ * field's the second (a single orbital's tensor is not symmetric). (ABI 1.43.)
+ */
+int trc_makefp_polarizabilities(trc_handle_t handle, int nlmo, int nfreq, double* frequency, double* weight, double* static_pol, double* dynamic_pol);
+
+/**
+ * The higher dispersion tensors per localised orbital and imaginary frequency, about the orbital's centroid,
+ * column-major. `dipquad` (3, 3, 3, nlmo, nfreq), Bohr^4: element (a, b, c) is the traceless quadrupole (b, c) that
+ * a dipole field a induces. `quadquad` (3, 3, 3, 3, nlmo, nfreq), Bohr^5: (a, b) induced by the field gradient
+ * (c, d), with the factor 1/3 of a potential file. TRC_ERR_STATE when trc_set_makefp switched them off.
+ * (ABI 1.43.)
+ */
+int trc_makefp_quadrupole_tensors(trc_handle_t handle, int nlmo, int nfreq, double* dipquad, double* quadquad);
 
 /**
  * What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -1644,7 +1788,7 @@ int trc_timing_count(trc_handle_t handle, int* n);
  * "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
  * with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
  * with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
- * stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+ * stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*, makefp.*). TRC_ERR_STATE before
  * any SCF. Timers stop after a synchronous device call or an explicit device wait.
  */
 int trc_timing(trc_handle_t handle, int index, char* name, int name_len, double* value);

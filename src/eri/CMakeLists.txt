@@ -11,11 +11,17 @@ target_sources(
           trc_binkernel.F90   # the shared quartet kernel and the digestion
           trc_grad.F90        # two-electron gradient launch plan, Rys only
           trc_integrals.F90   # the 1e, multipole, PCM and DF integral drivers
+          trc_moments.F90     # first and second moments through f, one generic item
           trc_ecp_angular.F90  # ECP angular factors (type 1 and type 2)
           trc_ecp_radial.F90   # ECP radial factors (type 1 and type 2)
           trc_ecp_grad_types.F90  # the ECP gradient's data
           trc_ecp_gbra.F90      # the ECP gradient's kernels for a g derivative bra
           trc_ecp.F90           # the scalar ECP one-electron matrix
+          trc_ecp_hess_types.F90  # the ECP Hessian's data
+          trc_ecp_hess_f.F90    # its kernels, by block size: f and below,
+          trc_ecp_hess_g.F90    # a g bra,
+          trc_ecp_hess_h.F90    # an h bra or a g ket
+          trc_ecp_hess.F90      # the ECP's terms of the analytic Hessian
           trc_mdj.F90        # the McMurchie-Davidson J engine (no quartets)
           trc_mdg.F90        # MD exchange for the g classes above TERCO_RYS_G_LTOT
           trc_eri.F90        # the four-centre Fock builds

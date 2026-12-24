@@ -111,16 +111,6 @@ if(TERCO_ENABLE_MPI)
                                                            TIMEOUT 600)
 endif()
 
-# The makeEFP pathway on top of a complete RHF (demo_makefp.F90's own header).
-add_executable(demo_makefp demo_makefp.F90)
-target_compile_definitions(demo_makefp PRIVATE ${TERCO_TEST_DEFS})
-target_link_libraries(demo_makefp PRIVATE ${main_lib} terco_test_basis LAPACK::LAPACK)
-target_include_directories(demo_makefp PRIVATE ${CMAKE_BINARY_DIR}/modules)
-add_test(NAME terco/demo_makefp COMMAND demo_makefp water.xyz)
-set_tests_properties(
-  terco/demo_makefp PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_DIR}
-                               ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
-
 # Benchmarks are built but not registered as tests: a timing is not a pass.
 add_executable(bench_binwater bench_binwater.F90)
 target_compile_definitions(bench_binwater PRIVATE ${TERCO_TEST_DEFS})
@@ -153,6 +143,17 @@ target_link_libraries(bench_sph PRIVATE ${main_lib} terco_test_basis)
 add_executable(bench_grad_1e bench_grad_1e.F90)
 target_compile_definitions(bench_grad_1e PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(bench_grad_1e PRIVATE ${main_lib} terco_test_basis)
+# The distributed multipoles' own time, step by step -- see bench_dma.F90's
+# own header. Not a pass/fail, like its siblings.
+add_executable(bench_dma bench_dma.F90)
+target_compile_definitions(bench_dma PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(bench_dma PRIVATE ${main_lib} terco_test_basis)
+# The electrostatic damping fit's own time, step by step and route by route --
+# see bench_esp_damping.F90's own header. Not a pass/fail, like its siblings.
+add_executable(bench_esp_damping bench_esp_damping.F90)
+target_compile_definitions(bench_esp_damping PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(bench_esp_damping PRIVATE ${main_lib} terco_test_basis)
+target_include_directories(bench_esp_damping PRIVATE ${CMAKE_BINARY_DIR}/modules)
 # Warm-start iteration counts, density vs orbital-projection -- see
 # bench_warmstart.F90's own header. Not a pass/fail, like its siblings.
 add_executable(bench_warmstart bench_warmstart.F90)
@@ -166,6 +167,15 @@ target_link_libraries(bench_schwarz PRIVATE ${main_lib} terco_test_basis)
 add_executable(time_tddft_grad time_tddft_grad.F90)
 target_compile_definitions(time_tddft_grad PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_tddft_grad PRIVATE ${main_lib} terco_test_basis)
+# Wall time of the static and imaginary-frequency polarizabilities, the Boys localisation and the distribution over the
+# localised orbitals (bench_imagfreq.F90's own header). Not a pass/fail.
+add_executable(bench_imagfreq bench_imagfreq.F90)
+target_compile_definitions(bench_imagfreq PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(bench_imagfreq PRIVATE ${main_lib} terco_test_basis)
+# Wall time of the EFP2 interaction energy of a cube of fragments, stage by stage (bench_efp.F90's own header). Not a
+# pass/fail.
+add_executable(bench_efp bench_efp.F90)
+target_link_libraries(bench_efp PRIVATE ${main_lib})
 # Wall time of eri%gradient_pairs against eri%gradient (time_grad_pairs.F90's
 # own header). Not a pass/fail.
 add_executable(time_grad_pairs time_grad_pairs.F90)
@@ -181,7 +191,7 @@ add_executable(time_rccsd_triples_reverse time_rccsd_triples_reverse.F90)
 target_compile_definitions(time_rccsd_triples_reverse PRIVATE ${TERCO_TEST_DEFS})
 target_link_libraries(time_rccsd_triples_reverse PRIVATE ${main_lib})
 target_include_directories(time_rccsd_triples_reverse PRIVATE ${CMAKE_BINARY_DIR}/modules)
-foreach(b time_tddft_grad time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz)
+foreach(b time_tddft_grad bench_imagfreq bench_efp time_cpks_batched time_grad_pairs bench_binwater bench_many bench_xc bench_gc bench_sph bench_grad_1e bench_warmstart bench_schwarz bench_dma)
   target_include_directories(${b} PRIVATE ${CMAKE_BINARY_DIR}/modules)
 endforeach()
 

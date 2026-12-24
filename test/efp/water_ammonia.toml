@@ -1,0 +1,7 @@
+# check_cli_efp.F90: the interaction energy of fragments from an input file. Paths are relative to this file.
+[molecule]
+geometry = "water_ammonia.xyz"
+
+[efp]
+potentials = ["water.efp", "ammonia.efp"]
+damping = 0.1

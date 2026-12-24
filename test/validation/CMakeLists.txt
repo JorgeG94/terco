@@ -928,6 +928,22 @@ if(TERCO_BUILD_APP)
   endforeach()
   unset(_cli_tddft_probe)
 
+  # --make-efp through the CLI: every field against metalquicha's potential, exact and from a TOML file with --df, the
+  # options and the refusals -- see check_cli_makefp.F90's own header.
+  set(_cli_makefp_probe ${TERCO_TEST_BINARY_DIR}/cli_makefp_probe.json)
+  terco_add_check(check_cli_makefp check_cli_makefp.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_makefp_probe})
+  target_link_libraries(check_cli_makefp PRIVATE terco_makefp_reference)
+  unset(_cli_makefp_probe)
+
+  # --efp through the CLI: the interaction energy of fragments against metalquicha's, from the command line, from a TOML
+  # file and from a potential --make-efp just wrote -- see check_cli_efp.F90's own header.
+  set(_cli_efp_probe ${TERCO_TEST_BINARY_DIR}/cli_efp_probe.json)
+  terco_add_check(check_cli_efp check_cli_efp.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                  ARGS $<TARGET_FILE:terco_cli> ${_cli_efp_probe})
+  target_link_libraries(check_cli_efp PRIVATE test-drive::test-drive)
+  unset(_cli_efp_probe)
+
   # trc_main's own CLI-string lowercasing (--func, --guess, ...) --
   # see check_cli_lowercase.F90's own header for the nvfortran miscompile
   # this guards against.
@@ -1359,6 +1375,17 @@ target_link_libraries(check_hirshfeld PRIVATE test-drive::test-drive)
 # own header.
 terco_add_check(check_chelpg check_chelpg.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(check_chelpg PRIVATE test-drive::test-drive terco_c_interfaces)
+
+# Distributed multipoles (trc_dma) after terco's own SCF: against GAMESS's
+# MAKEFP for water and HCN, and the sum rule after a spherical SCF -- see the
+# file's own header. The pyscf reference, f functions and ties: check_dma.
+terco_add_check(check_dma_scf check_dma_scf.F90)
+target_link_libraries(check_dma_scf PRIVATE test-drive::test-drive)
+# Electrostatic damping exponents (trc_esp_damping) after terco's own SCF:
+# metalquicha's own fit for methanol, GAMESS's for water, and the pair screen
+# of the potential -- see the file's own header.
+terco_add_check(check_esp_damping_scf check_esp_damping_scf.F90 NEEDS_BASIS)
+target_link_libraries(check_esp_damping_scf PRIVATE test-drive::test-drive)
 
 # Hirshfeld-condensed Fukui indices (trc_capi's trc_fukui_hirshfeld) against
 # metalquicha's own fukui_indices at its own test_fukui case, and the
@@ -2011,6 +2038,16 @@ set_tests_properties(terco/check_capi_tddft terco/check_capi_tddft_pbe
                      PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR} ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
 #
+# The C ABI's fragment potential (trc_run_makefp and its getters) through the generated interface module, against
+# metalquicha's, with the state it keeps and the refusals. See check_capi_makefp.F90's own header.
+add_executable(check_capi_makefp ${TERCO_TEST_SOURCE_DIR}/check_capi_makefp.F90)
+target_compile_definitions(check_capi_makefp PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_makefp PRIVATE ${main_lib} terco_test_basis terco_makefp_reference terco_c_interfaces)
+add_test(NAME terco/check_capi_makefp COMMAND check_capi_makefp)
+set_tests_properties(terco/check_capi_makefp PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                        ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_PRUNE_PRIMITIVES=0")
+
+#
 # trc_timing / trc_timing_count through the C ABI: the status before any SCF,
 # an enumeration that ends by its count, a short name buffer refused rather
 # than cut, and the RI-MP2 timings not outliving their run. See
@@ -2241,6 +2278,49 @@ foreach(_t scf_cphf scf_cphf_ccpvdz scf_cphf_formamide scf_cphf_formamide_ccpvdz
 endforeach()
 terco_add_check(scf_cphf_uhf scf_cphf_uhf.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
 target_link_libraries(scf_cphf_uhf PRIVATE test-drive::test-drive)
+
+# The analytic RHF Hessian (src/scf/hessian), through its Fortran entry:
+# against pyscf (gen_hessian_rhf), batched against whole, screened against
+# tighter. check_capi_hessian_rhf drives it through the C ABI.
+terco_add_check(check_hessian_rhf check_hessian_rhf.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_rhf PRIVATE test-drive::test-drive)
+# The unrestricted one (gen_hessian_uhf), open shells and an empty beta channel.
+terco_add_check(check_hessian_uhf check_hessian_uhf.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_uhf PRIVATE test-drive::test-drive)
+# RHF + RI-MP2 (gen_hessian_rimp2), the Fortran entry and the C ABI.
+terco_add_check(check_hessian_rimp2 check_hessian_rimp2.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_rimp2 PRIVATE terco_c_interfaces test-drive::test-drive)
+# The Kohn-Sham ones (gen_hessian_dft), one functional of each kind on terco's own grid.
+terco_add_check(check_hessian_dft check_hessian_dft.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_dft PRIVATE test-drive::test-drive)
+# A double hybrid's (gen_hessian_dh), on terco's own grid, and the C ABI.
+terco_add_check(check_hessian_dh_analytic check_hessian_dh_analytic.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_dh_analytic PRIVATE terco_c_interfaces test-drive::test-drive)
+# Over a density-fitted reference (gen_hessian_df), Hartree-Fock and Kohn-Sham.
+terco_add_check(check_hessian_df check_hessian_df.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_df PRIVATE terco_c_interfaces test-drive::test-drive)
+# Over an effective core potential (gen_hessian_ecp): its integrals and whole
+# Hessians, and, through the C ABI, the methods that share them.
+terco_add_check(check_hessian_ecp check_hessian_ecp.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_ecp PRIVATE terco_c_interfaces test-drive::test-drive)
+add_test(NAME terco/check_hessian_ecp_capi COMMAND check_hessian_ecp capi)
+set_tests_properties(terco/check_hessian_ecp_capi PROPERTIES
+  WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+# The analytic Hessians' memory planning, under a cap on the free memory the
+# device reports (the host has none), against the same Hessian without it.
+terco_add_check(check_hessian_limits check_hessian_limits.F90 NEEDS_BASIS)
+target_link_libraries(check_hessian_limits PRIVATE test-drive::test-drive)
+# glibc fills what it allocates with a pattern (doubles of 32.5): an array read
+# before it is written changes the numbers here as it can on a device.
+set_property(TEST terco/check_hessian_limits APPEND PROPERTY ENVIRONMENT "MALLOC_PERTURB_=191")
+add_executable(check_capi_hessian_rhf ${TERCO_TEST_SOURCE_DIR}/check_capi_hessian_rhf.F90)
+target_compile_definitions(check_capi_hessian_rhf PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_hessian_rhf PRIVATE ${main_lib} terco_c_interfaces terco_pyscf_ref_io
+                                                      test-drive::test-drive)
+add_test(NAME terco/check_capi_hessian_rhf COMMAND check_capi_hessian_rhf)
+set_tests_properties(terco/check_capi_hessian_rhf PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                  ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
 
 #
 # Coupled-perturbed KS (src/scf/response/trc_cpks.F90): the static dipole
@@ -2668,6 +2748,82 @@ add_test(NAME terco/check_tddft_df_water_cart_hf_envblocks
 set_tests_properties(terco/check_tddft_df_water_cart_hf_envblocks PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                      SKIP_REGULAR_EXPRESSION "SKIP"
                      ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TERCO_TDDFT_DF_BLOCK=8;TERCO_TDDFT_DF_RESIDENT=0")
+
+#
+# Static and imaginary-frequency dipole and quadrupole polarizabilities (src/scf/response/trc_imagfreq.F90) against
+# pyscf integrals and a dense solution of the coupled equations (generate.py's imagfreq_* cases): water in a doubly
+# augmented basis, formamide with exact and with fitted integrals, and an unstable reference that must be refused.
+# One executable; see check_imagfreq.F90's own header.
+#
+terco_add_check(check_imagfreq check_imagfreq.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water.xyz basis_sets/d-aug-cc-pvdz.json none imagfreq_water_d-aug-cc-pvdz_exact.ref)
+target_link_libraries(check_imagfreq PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_imagfreq_formamide
+         COMMAND check_imagfreq formamide.xyz basis_sets/6-31gs.json none imagfreq_formamide_6-31gs_exact.ref)
+add_test(NAME terco/check_imagfreq_formamide_df
+         COMMAND check_imagfreq formamide.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json
+                 imagfreq_formamide_6-31gs_df.ref)
+add_test(NAME terco/check_imagfreq_unstable
+         COMMAND check_imagfreq o2.xyz basis_sets/6-31gs.json none none unstable)
+set_tests_properties(terco/check_imagfreq_formamide terco/check_imagfreq_formamide_df terco/check_imagfreq_unstable
+                     PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+set_tests_properties(terco/check_imagfreq_formamide_df PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+#
+# Foster-Boys orbitals (src/scf/analysis/trc_localize.F90) and the polarizabilities distributed over them
+# (src/scf/response/trc_lmo_response.F90) against metalquicha's MAKEFP potentials (generate.py's lmo_response_* cases):
+# H2O2 without symmetry, planar formamide, and water in a general orientation, whose equivalent bonds and lone
+# pairs test the order. With a fit, and for benzene, whose single orbitals are not unique, only what must hold without
+# a reference. One executable; see check_lmo_response.F90's own header.
+#
+terco_add_check(check_lmo_response check_lmo_response.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS h2o2_c1.xyz basis_sets/6-31gs.json none lmo_response_h2o2_c1_6-31gs.ref)
+target_link_libraries(check_lmo_response PRIVATE test-drive::test-drive)
+add_test(NAME terco/check_lmo_response_formamide
+         COMMAND check_lmo_response formamide.xyz basis_sets/6-31gs.json none lmo_response_formamide_6-31gs.ref)
+add_test(NAME terco/check_lmo_response_water
+         COMMAND check_lmo_response water_rot.xyz basis_sets/cc-pvdz.json none lmo_response_water_rot_cc-pvdz.ref)
+add_test(NAME terco/check_lmo_response_formamide_df
+         COMMAND check_lmo_response formamide.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json none)
+add_test(NAME terco/check_lmo_response_benzene
+         COMMAND check_lmo_response benzene.xyz basis_sets/6-31gs.json basis_sets/def2-universal-jkfit.json symmetric)
+set_tests_properties(terco/check_lmo_response_formamide terco/check_lmo_response_water
+                     terco/check_lmo_response_formamide_df terco/check_lmo_response_benzene
+                     PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER}")
+set_tests_properties(terco/check_lmo_response_formamide_df terco/check_lmo_response_benzene
+                     PROPERTIES SKIP_REGULAR_EXPRESSION "SKIP")
+
+#
+# A whole fragment potential in one call (src/scf/response/trc_makefp.F90) against metalquicha's, field by field
+# (generate.py's makefp_* cases), exact and density-fitted; the largest basis has f functions and needs TERCO_LMAX=3.
+# One executable; see check_makefp.F90's own header.
+#
+set(_jkfit basis_sets/def2-universal-jkfit.json)
+terco_add_check(check_makefp check_makefp.F90 NEEDS_BASIS NEEDS_PYSCF_REF
+                ARGS water_rot.xyz basis_sets/cc-pvdz.json none makefp_water_rot_cc-pvdz_exact.ref)
+target_link_libraries(check_makefp PRIVATE terco_makefp_reference)
+# The reference's coefficients belong to the contractions as the file has them.
+set_property(TEST terco/check_makefp APPEND PROPERTY ENVIRONMENT "TRC_PRUNE_PRIMITIVES=0")
+add_test(NAME terco/check_makefp_df
+         COMMAND check_makefp water_rot.xyz basis_sets/cc-pvdz.json ${_jkfit} makefp_water_rot_cc-pvdz_df.ref)
+add_test(NAME terco/check_makefp_formamide
+         COMMAND check_makefp formamide.xyz basis_sets/6-31gs.json none makefp_formamide_6-31gs_exact.ref)
+add_test(NAME terco/check_makefp_formamide_df
+         COMMAND check_makefp formamide.xyz basis_sets/6-31gs.json ${_jkfit} makefp_formamide_6-31gs_df.ref)
+set(_big "6-311++g(3df,3pd)")
+add_test(NAME terco/check_makefp_f
+         COMMAND check_makefp water_rot.xyz ../basis_sets/${_big}.json none makefp_water_rot_${_big}_exact.ref)
+add_test(NAME terco/check_makefp_f_df
+         COMMAND check_makefp water_rot.xyz ../basis_sets/${_big}.json ${_jkfit} makefp_water_rot_${_big}_df.ref)
+set_tests_properties(terco/check_makefp_df terco/check_makefp_formamide terco/check_makefp_formamide_df
+                     terco/check_makefp_f terco/check_makefp_f_df
+                     PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TERCO_CART_ORDER=${TERCO_CART_ORDER};TRC_PRUNE_PRIMITIVES=0"
+                     SKIP_REGULAR_EXPRESSION "SKIP")
+unset(_jkfit)
+unset(_big)
 
 #
 # The third functional derivative contracted with two densities

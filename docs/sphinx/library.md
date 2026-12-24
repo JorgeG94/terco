@@ -120,6 +120,60 @@ and `trc_run_hessian` refuses; `trc_energy` stays the ground state's. A later
 `trc_run_scf` drops the roots and the gradient is the SCF's again.
 A later `trc_run_rimp2` or `trc_run_rccsd` also drops the roots. `libterco_opt` follows the context's target root through `trc_opt_set_tddft(opts, enable, gap_warn)` (`gap_warn` finite, zero or more; zero switches the gap warning off). `trc_opt_set_tddft_strict(opts, strict)` turns a change of the followed root's dominant orbital pair into a failed evaluation, which is DL-FIND's `error stop` path (the run writes what it can first); without it `trc_opt_result_state_changes` and `trc_opt_result_gap_warnings` count the warnings after the run. A P-RFO or Newton-Raphson search with terco's own Hessian source is refused with `TRC_ERR_UNSUPPORTED`.
 
+## Imaginary-frequency polarizabilities (Fortran only)
+
+`trc_imagfreq_solve` (module `trc_imagfreq`) gives the static and imaginary-frequency dipole and quadrupole
+polarizabilities of a converged closed-shell Hartree-Fock reference, exact or `--df`, with the occupied-virtual response
+amplitudes behind them. By default it solves the 12 Gauss-Legendre frequencies of a dispersion potential, whose weights it returns, with the
+origin at the centre of mass. A small molecule is solved with dense matrices of (occupied x virtual) pairs. One whose matrices do not fit in the free
+device memory (`memory_limit` overrides it) is solved iteratively, in one space of vectors shared by every drive and frequency, to
+`tolerance`; `solver` insists on either. The dense solver proves the reference stable; the iterative one reports
+an instability only if its space contains it. Kohn-Sham, open-shell, PCM, ECP and spherical-basis
+references are refused.
+
+`trc_localize_boys` (module `trc_localize`) localises the valence occupied orbitals of the same reference by the
+Foster-Boys criterion and returns the rotation, the coefficients, the centroids and the Fock matrix between the
+localised orbitals. `trc_lmo_response_run` (module `trc_lmo_response`) distributes the response over them: a static and a
+dynamic dipole polarizability, a dipole-quadrupole and a quadrupole-quadrupole tensor per orbital, at its centroid, in
+the conventions of a MAKEFP potential as metalquicha writes it. Both take shells up to f. Reaching the sweep limit is an
+error.
+
+## Effective fragment potentials
+
+`trc_run_makefp` (since ABI 1.43; in Fortran `trc_makefp_run`, module `trc_makefp`) makes every number of a GAMESS MAKEFP
+potential from the context's converged closed-shell Hartree-Fock SCF, exact or `--df`, in a Cartesian basis up to f: the
+localised orbitals, the distributed multipoles, the screening exponents and the static and imaginary-frequency
+polarizabilities. The methods and the conventions are metalquicha's. No file is written.
+
+| call | meaning |
+|---|---|
+| `trc_set_makefp(h, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib)` | the settings; -1, 1, 0, 0, 0 are the defaults: cores counted by element, all dispersion tensors, 0.7, 12, the free device memory |
+| `trc_set_makefp_response(h, solver, tolerance, max_iteration)` | how the response is solved: 0 dense if it fits in that memory, else iterative (the default), 1 dense, 2 iterative; the iterative solver's relative residual (0 is 1e-7) and most iterations (0 is 60) |
+| `trc_set_makefp_multipoles(h, diffuse_switch)` | 0 (the default) gives each pair of primitives to its nearest expansion point, as GAMESS; a positive value in 1/Bohr^2 sends the pairs with a smaller exponent sum through a divided grid, needed with diffuse functions (0.35) |
+| `trc_check_makefp(h)` | whether the run would be refused, before any SCF: an open shell, a functional, PCM, a spherical basis, shells above f, an ECP, a ghost atom, an element above krypton, a named symmetry group, more than one rank, too little memory |
+| `trc_run_makefp(h)` | the potential, after `trc_run_scf` |
+| `trc_makefp_dimensions(h, &npoint, &nlmo, &ncore, &nocc, &nao, &nfreq, &quadrupole)` | the sizes of the arrays below |
+| `trc_makefp_points(h, npoint, points, atoms, mass, nuclear)` | atoms, then bond midpoints, Bohr |
+| `trc_makefp_multipoles(h, npoint, electronic, dipole, quadrupole, octupole)` | the electrons' alone, negative charge, not traceless; xx yy zz xy xz yz and xxx yyy zzz xxy xxz xyy yyz xzz yzz xyz |
+| `trc_makefp_screening(h, npoint, screen2, screen, rms, converged)` | the exponents of 1 - exp(-a r) and 1 - exp(-a r^2) |
+| `trc_makefp_orbitals(h, nao, nlmo, centroid, coefficients, fock)` | the localised valence orbitals |
+| `trc_makefp_polarizabilities(h, nlmo, nfreq, frequency, weight, static_pol, dynamic_pol)` | (3, 3, nlmo) and (3, 3, nlmo, nfreq), the measuring index first |
+| `trc_makefp_quadrupole_tensors(h, nlmo, nfreq, dipquad, quadquad)` | (3, 3, 3, nlmo, nfreq), the dipole first, and (3, 3, 3, 3, nlmo, nfreq) |
+
+Arrays are column-major, in atomic units. The canonical orbitals and energies of a potential's charge-transfer sections
+are `trc_mo_coefficients` and `trc_mo_energies`. `trc_timing` lists the time per stage as `makefp.*`.
+
+**Orbital coefficients in a potential file.** After `trc_set_ao_norm(h, TRC_AO_NORM_UNIT)` the coefficients of
+`trc_makefp_orbitals` and `trc_mo_coefficients` are a GAMESS file's up to the order of the components in a shell: s and p
+as they are, d as xx yy zz xy xz yz, f as xxx yyy zzz xxy xxz xyy yyz xzz yzz xyz. In terco's lexicographic order
+(`trc_cart_order`) these are the components 1 4 6 2 3 5 and 1 7 10 2 3 4 8 6 9 5 of the shell. The coefficients belong to
+the contractions the context holds. `trc_set_basis_json` drops from a general contraction (cc-pVXZ) what another shell
+spans already; `TRC_PRUNE_PRIMITIVES=0` in the environment keeps the file's (`--make-efp` sets it). Bases handed over as
+arrays are not touched.
+
+**Comparing two potentials.** Localised orbitals are defined up to order and sign: match them by centroid. An exponent near
+10 is undetermined, the misfit being flat there; compare the damping, not the number.
+
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28
@@ -204,7 +258,7 @@ trc_run_gradient(h);
 trc_gradient(h, grad);
 ```
 
-It takes an RHF reference on one rank, exact-ERI or, since ABI 1.42, density-fitted
+It takes an RHF reference on one rank, exact-ERI or, since ABI 1.49, density-fitted
 (`trc_set_df`; the gradient is then of the fitted SCF's energy plus the
 correlation, and makes the SCF's fit again after the solver's memory is
 released). `TRC_ERR_UNSUPPORTED`, with the
@@ -321,4 +375,5 @@ trc_diagnostics(h, diag);
 | `trc_scf_events(h, events)` | 1.37 | `TRC_SCF_NEVENTS` (10) integers: incremental Fock builds, GDM steps, rejected GDM trials, GDM's off-aufbau virtuals at the end, GDM declined at the handover for MOM, the level-shift stall guard dropped the shift, the iteration the second-order phase took over after (0 never), the most orbitals MOM held above aufbau, functions dropped as linearly dependent, the symmetric run declined to C1. After `trc_load_scf` all are 0 but the linear-dependence count |
 | `trc_diagnostics(h, values)` | 1.37 | `TRC_NDIAGNOSTICS` (8) integers, 0 where the run had no such thing: Kohn-Sham grid points, VV10 grid points, the skeleton symmetric build was used, atoms inequivalent under the group, RI-MP2/RI-CCSD auxiliary functions, density-fitting J/K auxiliary functions, Fock builds of the main loop, an effective core potential is attached |
 | `trc_nelec_grid(h, &nelec)` | 1.37 | the electron count the Kohn-Sham grid integrated the converged density to (within the quadrature error of the molecule's count; 0 for Hartree-Fock); a loaded result reports the count stored in the file |
+| `trc_set_hessian_method(h, method)`, `trc_hessian_method(h, &method)` | 1.42 | what `trc_run_hessian` computes: `TRC_HESSIAN_FD` (0, the default), differences of the gradient, or `TRC_HESSIAN_ANALYTIC` (1), Hartree-Fock and every functional, with four-centre or, for a closed shell, density-fitted integrals (`trc_set_df`), and the double hybrids and RI-MP2 over a closed-shell reference with four-centre integrals, all of them with or without an effective core potential, on one rank and the integration grid held fixed; anything else is `TRC_ERR_UNSUPPORTED`. The analytic one continues an SCF whose commutator is above 1e-7 (the default `conv_diis` allows 1e-5), which replaces its energy, orbitals and density and drops the stored gradient |
 | `trc_set_gradient_grid_response(h, flag)` | 1.37 | whether the Kohn-Sham ground-state gradient (`trc_run_gradient`, and the Hessian from it) differentiates the grid: non-zero, the default, is the exact derivative of terco's energy; zero gives the Pulay terms only, pyscf's default (about 1e-5 Eh/Bohr away on water PBE). No effect for Hartree-Fock; the RI-MP2 and TDDFT gradients keep their own settings. Drops the stored gradient |

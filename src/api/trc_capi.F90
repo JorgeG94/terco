@@ -62,6 +62,7 @@ module trc_capi
                              trc_pair_eri_cache_t
    use trc_scf_grad, only: trc_scf_gradient, trc_scf_grad_sym_t, trc_scf_grad_reuse_t
    use trc_rimp2_grad, only: trc_rimp2_gradient, trc_rimp2_grad_t, rimp2_grad_reference_refusal
+   use trc_rimp2_hess, only: trc_rimp2_hessian, trc_rimp2_hess_options_t, trc_rimp2_hess_result_t, trc_rimp2_hess_refusal
    use trc_pcm_grad, only: pcm_grad_scf_add
    use trc_scf_settings, only: scf_settings_spin_rule, scf_settings_eri_thresh_env, scf_settings_is_aufbau, ROTATION_SIZE
    use trc_scf_df, only: df_jk_t
@@ -69,6 +70,7 @@ module trc_capi
    use trc_basis_json, only: trc_basis_from_json, trc_basis_json_overrides
    use trc_ecp_types, only: trc_ecp_t, trc_ecp_without_atoms
    use trc_ecp, only: trc_ecp_gradient_refusal
+   use trc_ecp_hess, only: trc_ecp_hess_refusal
    use trc_ecp_json, only: trc_ecp_from_json
    use trc_sad, only: trc_sad_build, trc_sadq_build
    use trc_sap, only: trc_sap_build
@@ -78,6 +80,9 @@ module trc_capi
                                 XC_AVAILABLE_FUNCTIONALS, XC_FAMILY_MGGA
    use trc_tables, only: TRC_ERI_LMAX => LMAX
    use trc_df_kernels, only: DF_LMAX, DF_LMAX_AUX
+   use trc_scf_hess, only: trc_hess_options_t, trc_hess_orbitals_t, trc_hess_result_t, trc_scf_hessian_rhf, &
+                           trc_scf_hessian_uhf, trc_scf_hessian_ks, trc_scf_hessian_fitted, trc_hess_fitted_t
+   use trc_hess_integrals, only: TRC_HESS_LMAX
    use pic_mpi_lib, only: comm_t, comm_from_handle, bcast
    use pic_logger, only: global_logger
    use pic_strings, only: to_string
@@ -108,6 +113,9 @@ module trc_capi
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
+   use trc_imagfreq, only: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+   use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal, MAKEFP_N_STAGE, &
+                         MAKEFP_STAGES
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
    use trc_cpks, only: trc_scf_polarizability_rks
    use trc_tddft_run, only: trc_tddft_run_options_t, trc_tddft_run_result_t, trc_tddft_run_solve, &
@@ -169,6 +177,7 @@ module trc_capi
              trc_symmetry_detected, trc_symmetry_residual, trc_symmetry_frame, trc_symmetry_nirrep, &
              trc_symmetry_irrep_name, trc_symmetry_irrep_dim, trc_mo_irreps, &
              trc_geometry
+   public :: trc_set_hessian_method, trc_hessian_method
    public :: trc_set_hessian_step, trc_hessian_step, trc_run_hessian, trc_hessian, trc_check_rimp2_gradient
    public :: trc_check_rccsd_gradient
    public :: trc_check_gradient_upfront
@@ -188,6 +197,10 @@ module trc_capi
    public :: trc_functional_info, trc_functional_list
    public :: trc_abi_version
    public :: trc_run_polarizability, trc_polarizability
+   public :: trc_set_makefp_multipoles
+   public :: trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
+             trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
+             trc_makefp_quadrupole_tensors
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -219,6 +232,8 @@ module trc_capi
    !! needs the same iteration count as the plain density warm start at every step size.
    !!
    !! Values 0-3 are unchanged, so existing callers keep working.
+   ! What trc_run_hessian computes (trc_set_hessian_method).
+   integer(c_int), parameter, public :: TRC_HESSIAN_FD = 0, TRC_HESSIAN_ANALYTIC = 1
    ! AO normalisation kinds, re-exported from trc_ao_norm (renamed on import so this c_int
    ! redeclaration does not clash). See "AO NORMALISATION" above.
    integer(c_int), parameter, public :: TRC_AO_NORM_SHELL = ao_norm_shell_
@@ -247,11 +262,15 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 42
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 49
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
-   !! 1.42: the RI-CCSD and RI-CCSD(T) gradients run on a trc_set_df reference; before it they were
+   !! 1.49: the RI-CCSD and RI-CCSD(T) gradients run on a trc_set_df reference; before it they were
    !!       refused.
+   !! 1.43: effective fragment potential data (trc_set_makefp, trc_set_makefp_response, trc_set_makefp_multipoles,
+   !! trc_check_makefp, trc_run_makefp, trc_makefp_*).
+   !! 1.42: analytic HF and Kohn-Sham Hessian: new trc_set_hessian_method and trc_hessian_method. The default
+   !!       stays the finite difference.
    !! 1.41: analytic closed-shell RI-CCSD(T) gradient, after a converged trc_run_rccsd with (T).
    !! 1.40: trc_run_rccsd accepts an unrestricted (UHF) reference; new trc_rccsd_spin_energies
    !!       and trc_rccsd_spin_dimensions. The open-shell result has no gradient yet.
@@ -448,6 +467,10 @@ module trc_capi
       ! CPKS (RKS). Cleared by invalidate_runs, same as grad_ok.
       real(dp) :: alpha(3, 3) = 0.0_dp
       logical :: polar_ok = .false.
+      ! trc_run_makefp's settings and the last potential, host arrays only.
+      type(trc_makefp_options_t) :: fp_opts
+      type(trc_makefp_t) :: fp
+      logical :: fp_ok = .false.
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -485,6 +508,7 @@ module trc_capi
       ! as `grad_ok`: a Hessian at a geometry/density this context no
       ! longer holds is not a Hessian of anything.
       real(dp) :: hess_step = 0.005_dp
+      integer(c_int) :: hess_method = TRC_HESSIAN_FD
       real(dp), allocatable :: hess(:, :)
       logical :: hess_ok = .false.
       ! SYMMETRY (trc_sym_run). `sym_req` is what trc_set_symmetry/
@@ -1865,6 +1889,7 @@ contains
       cx%tddft_ok = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%fp_ok = .false.
       cx%hess_ok = .false.
       cx%rimp2_timed = .false.
       call cx%kgrid%release()
@@ -3722,6 +3747,7 @@ contains
       cx%scf_loaded = .false.
       call drop_ccsd_amplitudes(cx)
       cx%tddft_ok = .false.
+      cx%fp_ok = .false.
       cx%rimp2_timed = .false.   ! trc_timing must not report the previous run's rimp2.*
       cx%grad_ok = .false.
       cx%sym_active = .false.
@@ -4745,7 +4771,7 @@ contains
       !! included (ABI 1.39 and 1.41). On water/cc-pVDZ it matches pyscf to within 1e-8 Eh/Bohr. It is
       !! refused (TRC_ERR_UNSUPPORTED, see trc_check_rccsd_gradient) for open shell, Kohn-Sham, ECP,
       !! PCM, an SCF loaded from file, ghost atoms, several ranks, or memory that does not fit. A --df
-      !! reference is differentiated with its own fit, made again here (ABI 1.42).
+      !! reference is differentiated with its own fit, made again here (ABI 1.49).
       !!
       !! RI-MP2 and double hybrids: the gradient is that of E_ref + c E_RI-MP2, the energy trc_energy
       !! reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
@@ -4990,7 +5016,7 @@ contains
       !! (convergence, dropped functions, the occupation, degeneracies,
       !! memory) is not checked. A geometry optimiser asks this before its
       !! first step (trc_opt_run with trc_opt_set_rccsd).
-      !! (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.42.)
+      !! (ABI 1.39; (T) accepted since 1.41; trc_set_df accepted since 1.49.)
       type(c_ptr), value :: handle
       integer(c_int) :: status
       type(context_box), pointer :: cx
@@ -5307,7 +5333,240 @@ contains
       status = TRC_OK
    end function trc_hessian_step
 
+   function trc_set_hessian_method(handle, method) result(status) bind(c, name="trc_set_hessian_method")
+      !! How trc_run_hessian computes the Hessian: TRC_HESSIAN_FD (0, the default), central
+      !! differences of the analytic gradient, for everything that has one; or
+      !! TRC_HESSIAN_ANALYTIC (1), the coupled-perturbed equations, for Hartree-Fock and every
+      !! functional, restricted or unrestricted, and RI-MP2 over a closed-shell reference with
+      !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
+      !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
+      !! Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
+      !! functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
+      !! Hessian.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: method
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (method /= TRC_HESSIAN_FD .and. method /= TRC_HESSIAN_ANALYTIC) then
+         call refuse(cx, "trc_set_hessian_method: 0 (finite differences) or 1 (analytic), got "//to_string(int(method)))
+         return
+      end if
+      cx%hess_method = method
+      cx%hess_ok = .false.
+      status = TRC_OK
+   end function trc_set_hessian_method
+
+   function trc_hessian_method(handle, method) result(status) bind(c, name="trc_hessian_method")
+      !! The method trc_run_hessian would use (or last used), trc_set_hessian_method's.
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: method
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      method = TRC_HESSIAN_FD
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      method = cx%hess_method
+      status = TRC_OK
+   end function trc_hessian_method
+
+   function hessian_analytic_refusal(cx) result(why)
+      !! What the analytic Hessian (trc_scf_hess) does not cover, or an empty string.
+      type(context_box), intent(in) :: cx
+      character(len=:), allocatable :: why
+      type(trc_xc_functional_t) :: func
+      logical :: have_func
+      why = ""
+      have_func = len_trim(cx%opts%functional) > 0
+      if (have_func) have_func = xc_functional_by_name(cx%opts%functional, func)
+      if (cx%rimp2_ok .and. have_func) why = trc_rimp2_hess_refusal(func)
+      if (len(why) > 0) then
+         continue
+      else if (have_func .and. .not. cx%rimp2_ok .and. xc_is_double_hybrid(func)) then
+         why = "a double hybrid needs its RI-MP2 part (trc_run_rimp2)"
+      else if (cx%opts%frac_occ .or. .not. reference_is_aufbau(cx)) then
+         why = "integer aufbau occupations only"
+      else if (cx%rimp2_ok .and. cx%res%nspin /= 1) then
+         why = "RI-MP2 over a closed-shell reference only (run the SCF again to drop the RI-MP2 result)"
+      else if (cx%rimp2_ok .and. cx%res%n_lindep > 0) then
+         why = "RI-MP2 needs every basis function, and canonical orthogonalisation dropped "// &
+               to_string(cx%res%n_lindep)//" (trc_set_lindep)"
+      else if (ccsd_energy_held(cx)) then
+         why = "no "//ccsd_method_name(cx)//" term (run the SCF again to drop the result)"
+      else if (cx%tddft_ok) then
+         why = "no excited states (run the SCF again to drop the TDDFT result)"
+      else if (cx%opts%df .and. cx%rimp2_ok) then
+         why = "RI-MP2 over a reference with four-centre integrals only, and density fitting is on"
+      else if (len_trim(cx%opts%pcm_model) > 0) then
+         why = "no PCM term"
+      else if (len(trc_ecp_hess_refusal(cx%bb%b, cx%ecp)) > 0) then
+         why = trc_ecp_hess_refusal(cx%bb%b, cx%ecp)
+      else if (cx%fcomm /= -1) then
+         why = "one rank only"
+      else if (any(cx%bb%b%sh_at(1:cx%bb%b%nshell) == 0)) then
+         why = "every shell must sit on an atom"
+      else if (maxval(cx%bb%b%sh_l) > TRC_HESS_LMAX) then
+         why = "this build has kernels up to l = "//to_string(TRC_HESS_LMAX)//", and the basis has l = "// &
+               to_string(maxval(cx%bb%b%sh_l))
+      end if
+      if (len(why) > 0) why = "the analytic Hessian covers less than the finite-difference one: "//why
+   end function hessian_analytic_refusal
+
+   subroutine hessian_analytic(handle, cx, status)
+      !! trc_run_hessian under TRC_HESSIAN_ANALYTIC. The Hessian's error is linear in what is
+      !! left of the commutator FDS - SDF, so an SCF that stopped above HESSIAN_CONV_DIIS is
+      !! first continued from its own density; the context then holds the tighter result. So is one
+      !! whose integration grid the context no longer holds.
+      type(c_ptr), intent(in) :: handle
+      type(context_box), intent(inout) :: cx
+      integer(c_int), intent(out) :: status
+      real(dp), parameter :: HESSIAN_CONV_DIIS = 1.0e-7_dp
+      character(len=:), allocatable :: refusal
+      type(trc_hess_options_t) :: hopts
+      type(trc_hess_result_t) :: hres
+      type(trc_hess_orbitals_t) :: orbitals
+      type(trc_hess_fitted_t) :: fitted
+      type(trc_rimp2_hess_options_t) :: mp2_opts
+      type(trc_rimp2_hess_result_t) :: mp2_res
+      type(trc_xc_functional_t) :: func
+      type(error_t) :: err
+      type(timer_type) :: wall
+      real(dp), allocatable :: dguess(:, :, :)
+      real(dp) :: conv_diis, commutator
+      integer :: guess_kind, nmo
+      logical :: have_func, grids_held, correlated
+      cx%hess_ok = .false.
+      if (symmetry_wanted(cx)) then
+         if (.not. sym_lenient(cx)) then
+            cx%message = "trc_run_hessian: symmetry is not supported with the analytic Hessian yet; use symmetry = off"
+            status = TRC_ERR_UNSUPPORTED
+            return
+         end if
+         call sym_to_c1(handle, cx, "the analytic Hessian", .true.)
+      end if
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_hessian: run a converged SCF first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      refusal = hessian_analytic_refusal(cx)
+      if (len(refusal) > 0) then
+         cx%message = "trc_run_hessian: "//refusal
+         return
+      end if
+
+      ! A result read from a file has no history: its commutator is unknown.
+      commutator = huge(1.0_dp)
+      if (cx%res%n_history > 0) commutator = cx%res%hist_commutator(cx%res%n_history)
+      have_func = len_trim(cx%opts%functional) > 0
+      if (have_func) have_func = xc_functional_by_name(cx%opts%functional, func)
+      grids_held = .true.
+      if (have_func) grids_held = kgrid_matches(cx) .and. (func%nlc_b == 0.0_dp .or. (cx%kgrid%nlc_built .and. &
+                                                                       cx%kgrid_nlc_level == cx%opts%nlc_grid_level))
+      if (.not. commutator <= HESSIAN_CONV_DIIS .or. .not. grids_held) then
+         call global_logger%info("trc_run_hessian: continuing the SCF to |FDS-SDF| "// &
+                                 to_string(HESSIAN_CONV_DIIS, "es7.1")//" for the analytic Hessian")
+         conv_diis = cx%opts%conv_diis
+         guess_kind = cx%guess_kind
+         if (allocated(cx%dguess)) call move_alloc(cx%dguess, dguess)
+         cx%opts%conv_diis = min(conv_diis, HESSIAN_CONV_DIIS)
+         cx%guess_kind = TRC_GUESS_GIVEN
+         cx%dguess = cx%res%dmat
+         correlated = cx%rimp2_ok
+         status = trc_run_scf(handle)
+         ! The SCF dropped the RI-MP2 result, which says whose Hessian this is.
+         if (status == TRC_OK .and. correlated) status = trc_run_rimp2(handle)
+         cx%opts%conv_diis = conv_diis
+         cx%guess_kind = guess_kind
+         if (allocated(cx%dguess)) deallocate (cx%dguess)
+         if (allocated(dguess)) call move_alloc(dguess, cx%dguess)
+         if (status /= TRC_OK) then
+            cx%message = "trc_run_hessian: the SCF did not reach the convergence the analytic Hessian needs: "// &
+                         trim(cx%message)
+            return
+         end if
+      end if
+
+      call wall%start()
+      ! The SCF's own engine would sit on the device beside the Hessian's; a gradient rebuilds it.
+      call cx%peri%release()
+      nmo = size(cx%res%eps, 1) - cx%res%n_lindep
+      hopts%verbose = cx%opts%verbose
+      hopts%eri_thresh = cx%opts%eri_thresh
+      hopts%ecp = cx%ecp
+      orbitals%nocc = [cx%nalpha]
+      if (cx%res%nspin == 2) orbitals%nocc = [cx%nalpha, cx%nbeta]
+      if (cx%opts%df) then
+         if (.not. cx%df_fit_ok) then
+            cx%message = "trc_run_hessian: the analytic Hessian of a --df result needs the density fit the SCF ran with"
+            status = TRC_ERR_STATE
+            return
+         end if
+         fitted%nocc = orbitals%nocc
+         fitted%c = cx%res%cmo(:, 1:nmo, :)
+         fitted%eps = cx%res%eps(1:nmo, :)
+         fitted%aux = cx%jb%b
+         if (have_func) fitted%func = func
+         call trc_scf_hessian_fitted(cx%bb%b, cx%la, cx%dfjk, fitted, cx%kgrid, hopts, hres, err)
+      else if (cx%rimp2_ok) then
+         mp2_opts%eri_thresh = hopts%eri_thresh
+         mp2_opts%ecp = cx%ecp
+         mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
+         mp2_opts%verbose = hopts%verbose
+         mp2_opts%nfrozen = frozen_core_count(cx%nfrozen, cx)
+         if (have_func) then
+            mp2_opts%decontract = decontract_options_for_exchange(cx%opts%decontract, func%exx, func%exx_lr)
+            mp2_opts%func = func
+            if (xc_is_double_hybrid(func)) mp2_opts%scale = func%pt2_cos
+         end if
+         orbitals%c = cx%res%cmo(:, 1:nmo, :)
+         orbitals%eps = cx%res%eps(1:nmo, :)
+         call trc_rimp2_hessian(cx%bb%b, cx%ab%b, cx%la, orbitals, mp2_opts, mp2_res, err, cx%kgrid)
+         if (.not. err%has_error()) call move_alloc(mp2_res%hess, hres%hess)
+      else if (have_func) then
+         hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, func%exx, func%exx_lr)
+         orbitals%c = cx%res%cmo(:, 1:nmo, :)
+         orbitals%eps = cx%res%eps(1:nmo, :)
+         call trc_scf_hessian_ks(cx%bb%b, cx%la, orbitals, func, cx%kgrid, hopts, hres, err)
+      else
+         hopts%decontract = decontract_options_for_exchange(cx%opts%decontract, 1.0_dp, 0.0_dp)
+         if (cx%res%nspin == 2) then
+            call trc_scf_hessian_uhf(cx%bb%b, cx%la, orbitals%nocc, cx%res%cmo(:, 1:nmo, :), cx%res%eps(1:nmo, :), &
+                                     hopts, hres, err)
+         else
+            call trc_scf_hessian_rhf(cx%bb%b, cx%la, cx%nalpha, cx%res%cmo(:, 1:nmo, 1), cx%res%eps(1:nmo, 1), hopts, &
+                                     hres, err)
+         end if
+      end if
+      if (err%has_error()) then
+         cx%message = "trc_run_hessian: "//err%get_message()
+         ! Not covered, or no room on the device; otherwise a CPHF that did not converge.
+         status = merge(TRC_ERR_UNSUPPORTED, TRC_ERR_NOCONV, err%get_code() == ERROR_VALIDATION)
+         return
+      end if
+      call move_alloc(hres%hess, cx%hess)
+      cx%hess_ok = .true.
+      call global_logger%info("trc_run_hessian: total time "//to_string(real(wall%get_elapsed_time(), dp), "f0.3")//" s")
+      status = TRC_OK
+   end subroutine hessian_analytic
+
    function trc_run_hessian(handle) result(status) bind(c, name="trc_run_hessian")
+      !! The Cartesian Hessian at the converged SCF, by the method trc_set_hessian_method chose.
+      !! TRC_HESSIAN_ANALYTIC solves the coupled-perturbed equations (one rank; what it does
+      !! not cover is TRC_ERR_UNSUPPORTED, never a silent fallback; so is a device without room
+      !! for it, and a CPHF that stops short is TRC_ERR_NOCONV). A functional's
+      !! integration grid is held fixed, as in most programs: the frequencies differ from the
+      !! finite difference's, whose grid moves, by what the grid leaves unconverged. An SCF
+      !! that stopped above a commutator of 1e-7, as the default conv_diis allows, is first continued
+      !! from its own density: that replaces the energy, orbitals and density and drops the stored
+      !! gradient. If it does not converge the status is trc_run_scf's and the context holds that run.
+      !! The rest of this comment is about the default, TRC_HESSIAN_FD.
+      !!
       !! Finite-difference Cartesian Hessian from the analytic gradient, central differences at
       !! trc_set_hessian_step's h (default 0.005 Bohr) around the converged SCF:
       !!
@@ -5368,6 +5627,10 @@ contains
       status = TRC_ERR_NULL
       if (.not. c_associated(handle)) return
       call c_f_pointer(handle, cx)
+      if (cx%hess_method == TRC_HESSIAN_ANALYTIC) then
+         call hessian_analytic(handle, cx, status)
+         return
+      end if
       if (symmetry_wanted(cx)) then
          if (sym_lenient(cx)) then
             call sym_to_c1(handle, cx, "the finite-difference Hessian", .true.)
@@ -5789,6 +6052,397 @@ contains
       status = TRC_OK
    end function trc_polarizability
 
+   function trc_set_makefp(handle, ncore, quadrupole, vdw_scale, screen_sweeps, memory_mib) result(status) &
+      bind(c, name="trc_set_makefp")
+      !! What trc_run_makefp computes (ABI 1.43). A context that never calls this has the defaults, which are
+      !! GAMESS's and metalquicha's: `ncore` -1, the core orbitals that get no localised orbital, counted by element;
+      !! `quadrupole` 1, the dipole-quadrupole and quadrupole-quadrupole tensors beside the dipole ones; `vdw_scale` 0.7,
+      !! the innermost layer of the screening grid in van der Waals radii; `screen_sweeps` 12, the most sweeps of a
+      !! screening fit (more change the exponents). `memory_mib` 0 lets the response use the free device memory, a
+      !! positive value caps it. A zero `vdw_scale` or `screen_sweeps` is the default; a negative one is TRC_ERR_BADARG.
+      !! Drops a stored potential.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: ncore, quadrupole, screen_sweeps
+      real(c_double), value :: vdw_scale, memory_mib
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_makefp_options_t) :: defaults
+      real(dp), parameter :: MIB = 1048576.0_dp
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (ncore < -1 .or. screen_sweeps < 0 .or. &
+          .not. (vdw_scale >= 0.0_c_double .and. vdw_scale <= 100.0_c_double) .or. &
+          .not. (memory_mib >= 0.0_c_double .and. memory_mib <= 1.0e9_c_double)) then
+         cx%message = "trc_set_makefp: ncore must be -1 or more, screen_sweeps not negative, vdw_scale between 0 and "// &
+                      "100 and memory_mib between 0 and 1e9"
+         return
+      end if
+      cx%fp_opts%ncore = int(ncore)
+      cx%fp_opts%quadrupole = quadrupole /= 0_c_int
+      cx%fp_opts%vdw_scale = merge(real(vdw_scale, dp), defaults%vdw_scale, vdw_scale > 0.0_c_double)
+      cx%fp_opts%screen_sweeps = merge(int(screen_sweeps), defaults%screen_sweeps, screen_sweeps > 0)
+      cx%fp_opts%memory_limit = int(real(memory_mib, dp)*MIB, int64)
+      if (memory_mib > 0.0_c_double) cx%fp_opts%memory_limit = max(1_int64, cx%fp_opts%memory_limit)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp
+
+   function trc_set_makefp_response(handle, solver, tolerance, max_iteration) result(status) &
+      bind(c, name="trc_set_makefp_response")
+      !! How trc_run_makefp solves the response equations (ABI 1.43). `solver` 0 (the default) holds the dense matrices
+      !! when they fit in the memory of trc_set_makefp and is iterative when they do not, 1 is dense, 2 iterative.
+      !! `tolerance` is the relative residual the iterative solver stops at, `max_iteration` the iterations after
+      !! which it is an error; zero is the default of either, 1e-7 and 60. TRC_ERR_BADARG for another solver, a
+      !! negative value or a tolerance of 1 or more. Drops a stored potential.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: solver, max_iteration
+      real(c_double), value :: tolerance
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_makefp_options_t) :: defaults
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (.not. any(int(solver) == [TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE]) .or. &
+          max_iteration < 0 .or. .not. (tolerance >= 0.0_c_double .and. tolerance < 1.0_c_double)) then
+         cx%message = "trc_set_makefp_response: solver must be 0, 1 or 2, tolerance from 0 to below 1 and max_iteration "// &
+                      "not negative"
+         return
+      end if
+      cx%fp_opts%solver = int(solver)
+      cx%fp_opts%tolerance = merge(real(tolerance, dp), defaults%tolerance, tolerance > 0.0_c_double)
+      cx%fp_opts%max_iteration = merge(int(max_iteration), defaults%max_iteration, max_iteration > 0)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp_response
+
+   function trc_set_makefp_multipoles(handle, diffuse_switch) result(status) bind(c, name="trc_set_makefp_multipoles")
+      !! Where the distributed multipoles of trc_run_makefp come from (ABI 1.42). `diffuse_switch` 0 (the default) gives
+      !! every pair of primitives to the expansion point nearest its centre, as GAMESS does; use it only without diffuse
+      !! functions. A positive value, in 1/Bohr^2, moves the pairs whose exponents add up to less than about that to a grid
+      !! divided between the points, which is stable with diffuse functions: 0.35 is the tested value. TRC_ERR_BADARG for a
+      !! negative one or one above 100. Drops a stored potential.
+      type(c_ptr), value :: handle
+      real(c_double), value :: diffuse_switch
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (.not. (diffuse_switch >= 0.0_c_double .and. diffuse_switch <= 100.0_c_double)) then
+         cx%message = "trc_set_makefp_multipoles: diffuse_switch must be between 0 and 100"
+         return
+      end if
+      cx%fp_opts%diffuse_switch = real(diffuse_switch, dp)
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp_multipoles
+
+   function trc_check_makefp(handle) result(status) bind(c, name="trc_check_makefp")
+      !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:
+      !! TRC_OK, TRC_ERR_STATE without a molecule or a basis, or TRC_ERR_UNSUPPORTED with the message (trc_message) the
+      !! run would give: an open shell, a functional, a continuum solvent, a spherical basis, shells above f (or
+      !! above the build's TERCO_LMAX), an effective core potential, a ghost atom, an element above krypton, no valence
+      !! orbital left, a response over the memory limit, a named symmetry group, more than one rank. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      character(len=:), allocatable :: refusal
+      integer :: nelec, nalpha
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. (cx%have_mol .and. cx%have_basis)) then
+         cx%message = "trc_check_makefp: set the molecule and the basis first"
+         return
+      end if
+      status = TRC_ERR_UNSUPPORTED
+      if (symmetry_wanted(cx) .and. .not. sym_lenient(cx)) then
+         cx%message = "trc_makefp: symmetry is not supported with a fragment potential; use symmetry = off"
+         return
+      end if
+      if (cx%fcomm /= -1) then
+         cx%message = "trc_makefp: the response path is not rank-split; run it on a single rank"
+         return
+      end if
+      nelec = nint(sum(cx%at_z)) - cx%charge
+      nalpha = (nelec + cx%multiplicity - 1)/2
+      refusal = trc_makefp_refusal(cx%bb%b, cx%opts, nalpha, nelec - nalpha, cx%fp_opts)
+      if (len(refusal) > 0) then
+         cx%message = refusal
+         return
+      end if
+      status = TRC_OK
+   end function trc_check_makefp
+
+   function trc_run_makefp(handle) result(status) bind(c, name="trc_run_makefp")
+      !! Every number of an effective fragment potential (GAMESS MAKEFP) of the converged closed-shell Hartree-Fock SCF
+      !! this context holds, exact or density-fitted (trc_set_df): distributed multipoles, screening exponents,
+      !! localised orbitals and their static and imaginary-frequency polarizabilities. No file is written. Settings:
+      !! trc_set_makefp. Results: trc_makefp_dimensions, then trc_makefp_points, _multipoles, _screening, _orbitals,
+      !! _polarizabilities and _quadrupole_tensors. The charge-transfer data are the SCF's own: trc_mo_coefficients and
+      !! trc_mo_energies. Stage times: trc_timing, "makefp.*". The SCF's integral engine is reused while the context
+      !! still holds it. A later trc_run_scf or a changed setting drops the potential. (ABI 1.43.)
+      !!
+      !! Refused: TRC_ERR_STATE with no converged SCF or a dropped density fit; TRC_ERR_UNSUPPORTED for the
+      !! trc_check_makefp list, a non-aufbau reference and functions dropped for linear dependence. TRC_ERR_NOCONV when
+      !! the localisation does not converge or the reference is not a minimum.
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      cx%fp_ok = .false.
+      if (symmetry_wanted(cx)) then
+         if (sym_lenient(cx)) call sym_to_c1(handle, cx, "a fragment potential", .true.)
+      end if
+      status = TRC_ERR_STATE
+      if (.not. cx%scf_ok .or. .not. cx%res%converged) then
+         cx%message = "trc_run_makefp: run a converged SCF first"
+         return
+      end if
+      if (cx%opts%df .and. .not. cx%df_fit_ok) then
+         cx%message = "trc_run_makefp: the density fit of the SCF is gone; run the SCF again"
+         return
+      end if
+      status = trc_check_makefp(handle)
+      if (status /= TRC_OK) return
+      if (.not. reference_is_aufbau(cx)) then
+         cx%message = "trc_run_makefp: the response needs an aufbau reference (this SCF holds a non-aufbau occupation)"
+         status = TRC_ERR_UNSUPPORTED
+         return
+      end if
+      cx%fp_opts%verbose = cx%opts%verbose
+      if (cx%opts%df) then
+         call trc_makefp_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%fp_opts, cx%fp, dfjk=cx%dfjk)
+      else
+         call trc_makefp_run(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%fp_opts, cx%fp, pair_eri_cache=cx%peri)
+      end if
+      if (.not. cx%fp%converged) then
+         cx%message = "trc_run_makefp: "//cx%fp%err%get_message()
+         status = tddft_failure_status(cx%fp%err)
+         return
+      end if
+      cx%fp_ok = .true.
+      status = TRC_OK
+   end function trc_run_makefp
+
+   function trc_makefp_dimensions(handle, npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole) result(status) &
+      bind(c, name="trc_makefp_dimensions")
+      !! The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all
+      !! doubly occupied orbitals (nocc = ncore + nlmo), basis functions, imaginary frequencies, and whether the
+      !! quadrupole tensors were made (1) or not (0). TRC_ERR_STATE without a potential. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), intent(out) :: npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      npoint = 0
+      nlmo = 0
+      ncore = 0
+      nocc = 0
+      nao = 0
+      nfreq = 0
+      quadrupole = 0
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fp_ok) return
+      npoint = int(cx%fp%npoint, c_int)
+      nlmo = int(cx%fp%nlmo, c_int)
+      ncore = int(cx%fp%ncore, c_int)
+      nocc = int(cx%fp%nocc, c_int)
+      nao = int(cx%fp%nao, c_int)
+      nfreq = int(cx%fp%nfreq, c_int)
+      if (allocated(cx%fp%quadquad)) quadrupole = 1
+      status = TRC_OK
+   end function trc_makefp_dimensions
+
+   function trc_makefp_points(handle, npoint, points, atoms, mass, nuclear) result(status) &
+      bind(c, name="trc_makefp_points")
+      !! The expansion points, the atoms in input order and then the midpoints of the bonds: `points` (3, npoint) in
+      !! Bohr; `atoms` (2, npoint), 1-based, (i, 0) for atom i and (i, j) with i > j for the midpoint of atoms i and j;
+      !! `mass` (npoint) in amu and `nuclear` (npoint) the nuclear charge, both zero at a midpoint. `npoint` is what the
+      !! caller's arrays hold: fewer than trc_makefp_dimensions says is TRC_ERR_BADARG, and nothing is written. The
+      !! same holds for every size argument of the getters below. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: points(*), mass(*), nuclear(*)
+      integer(c_int), intent(out) :: atoms(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_points", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      points(1:3*n) = real(reshape(cx%fp%points, [3*n]), c_double)
+      atoms(1:2*n) = int(reshape(cx%fp%atoms, [2*n]), c_int)
+      mass(1:n) = real(cx%fp%mass, c_double)
+      nuclear(1:n) = real(cx%fp%nuclear, c_double)
+   end function trc_makefp_points
+
+   function trc_makefp_multipoles(handle, npoint, electronic, dipole, quadrupole, octupole) result(status) &
+      bind(c, name="trc_makefp_multipoles")
+      !! The electrons' multipoles at the expansion points, atomic units, positions from the point, raw (not
+      !! traceless), with the electron's sign: `electronic` (npoint) is minus the electrons there; `dipole` (3, npoint)
+      !! x y z; `quadrupole` (6, npoint) xx yy zz xy xz yz; `octupole` (10, npoint) xxx yyy zzz xxy xxz xyy yyz xzz yzz
+      !! xyz. The nuclear charges are trc_makefp_points's. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: electronic(*), dipole(*), quadrupole(*), octupole(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_multipoles", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      electronic(1:n) = real(cx%fp%electronic, c_double)
+      dipole(1:3*n) = real(reshape(cx%fp%dipole, [3*n]), c_double)
+      quadrupole(1:6*n) = real(reshape(cx%fp%quadrupole, [6*n]), c_double)
+      octupole(1:10*n) = real(reshape(cx%fp%octupole, [10*n]), c_double)
+   end function trc_makefp_multipoles
+
+   function trc_makefp_screening(handle, npoint, screen2, screen, rms, converged) result(status) &
+      bind(c, name="trc_makefp_screening")
+      !! The charge-penetration exponents at the expansion points: `screen2` (npoint) of 1 - exp(-a r), 1/Bohr, and
+      !! `screen` (npoint) of 1 - exp(-a r^2), 1/Bohr^2 (a potential file's SCREEN2 and SCREEN, whose first column is 1).
+      !! `rms` (2) are the two fits' misfits in kcal/mol per unit charge and `converged` (2) whether each stopped before
+      !! its last allowed sweep, screen2's first; not converged is the usual case and no error. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: npoint
+      real(c_double), intent(out) :: screen2(*), screen(*), rms(*)
+      integer(c_int), intent(out) :: converged(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      call makefp_sizes(handle, "trc_makefp_screening", cx, status, npoint=npoint)
+      if (status /= TRC_OK) return
+      n = cx%fp%npoint
+      screen2(1:n) = real(cx%fp%screen2, c_double)
+      screen(1:n) = real(cx%fp%screen, c_double)
+      rms(1:2) = real(cx%fp%screen_rms, c_double)
+      converged(1:2) = merge(1_c_int, 0_c_int, cx%fp%screen_converged)
+   end function trc_makefp_screening
+
+   function trc_makefp_orbitals(handle, nao, nlmo, centroid, coefficients, fock) result(status) &
+      bind(c, name="trc_makefp_orbitals")
+      !! The localised valence orbitals, in ascending order of their Fock matrix element: `centroid` (3, nlmo) in Bohr;
+      !! `coefficients` (nao, nlmo), AO index first; `fock` (nlmo, nlmo), hartree. The coefficients follow
+      !! trc_cart_order and trc_set_ao_norm exactly as trc_mo_coefficients does: with TRC_AO_NORM_UNIT they are those of
+      !! a GAMESS file but for the order of the components within a shell. The largest coefficient of each orbital is
+      !! positive. They belong to the basis this context holds: trc_set_basis_json drops from a general contraction
+      !! (cc-pVXZ) what another shell spans, so its coefficients are not the file's unless TRC_PRUNE_PRIMITIVES=0 is
+      !! in the environment; the other trc_set_basis_* entries keep what they are given. (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nao, nlmo
+      real(c_double), intent(out) :: centroid(*), coefficients(*), fock(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      real(dp), allocatable :: c(:, :), nrm(:)
+      integer :: n, m
+      call makefp_sizes(handle, "trc_makefp_orbitals", cx, status, nao=nao, nlmo=nlmo)
+      if (status /= TRC_OK) return
+      n = cx%fp%nao
+      m = cx%fp%nlmo
+      c = cx%fp%orbitals
+      if (cx%bb%ao_norm_kind == TRC_AO_NORM_UNIT) then
+         allocate (nrm(n))
+         call ao_norm_vector(cx%bb%b%nshell, cx%bb%b%sh_l, cx%bb%b%sh_ao, n, cx%bb%ao_norm_kind, nrm)
+         call ao_norm_scale_contra_row(nrm, c)
+      end if
+      centroid(1:3*m) = real(reshape(cx%fp%centroid, [3*m]), c_double)
+      coefficients(1:n*m) = real(reshape(c, [n*m]), c_double)
+      fock(1:m*m) = real(reshape(cx%fp%fock, [m*m]), c_double)
+   end function trc_makefp_orbitals
+
+   function trc_makefp_polarizabilities(handle, nlmo, nfreq, frequency, weight, static_pol, dynamic_pol) result(status) &
+      bind(c, name="trc_makefp_polarizabilities")
+      !! The dipole polarizabilities per localised orbital, Bohr^3: `static_pol` (3, 3, nlmo) and `dynamic_pol`
+      !! (3, 3, nlmo, nfreq) at the imaginary frequencies `frequency` (nfreq), hartree, ascending, with the weights
+      !! `weight` (nfreq) of the integral over them. Column-major; the measuring operator's index is the first, the
+      !! field's the second (a single orbital's tensor is not symmetric). (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nlmo, nfreq
+      real(c_double), intent(out) :: frequency(*), weight(*), static_pol(*), dynamic_pol(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: m, f
+      call makefp_sizes(handle, "trc_makefp_polarizabilities", cx, status, nlmo=nlmo, nfreq=nfreq)
+      if (status /= TRC_OK) return
+      m = cx%fp%nlmo
+      f = cx%fp%nfreq
+      frequency(1:f) = real(cx%fp%freq, c_double)
+      weight(1:f) = real(cx%fp%weight, c_double)
+      static_pol(1:9*m) = real(reshape(cx%fp%static_pol, [9*m]), c_double)
+      dynamic_pol(1:9*m*f) = real(reshape(cx%fp%dynamic_pol, [9*m*f]), c_double)
+   end function trc_makefp_polarizabilities
+
+   function trc_makefp_quadrupole_tensors(handle, nlmo, nfreq, dipquad, quadquad) result(status) &
+      bind(c, name="trc_makefp_quadrupole_tensors")
+      !! The higher dispersion tensors per localised orbital and imaginary frequency, about the orbital's centroid,
+      !! column-major. `dipquad` (3, 3, 3, nlmo, nfreq), Bohr^4: element (a, b, c) is the traceless quadrupole (b, c) that
+      !! a dipole field a induces. `quadquad` (3, 3, 3, 3, nlmo, nfreq), Bohr^5: (a, b) induced by the field gradient
+      !! (c, d), with the factor 1/3 of a potential file. TRC_ERR_STATE when trc_set_makefp switched them off.
+      !! (ABI 1.43.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nlmo, nfreq
+      real(c_double), intent(out) :: dipquad(*), quadquad(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: nt
+      call makefp_sizes(handle, "trc_makefp_quadrupole_tensors", cx, status, nlmo=nlmo, nfreq=nfreq)
+      if (status /= TRC_OK) return
+      if (.not. allocated(cx%fp%quadquad)) then
+         cx%message = "trc_makefp_quadrupole_tensors: trc_set_makefp switched the quadrupole tensors off"
+         status = TRC_ERR_STATE
+         return
+      end if
+      nt = cx%fp%nlmo*cx%fp%nfreq
+      dipquad(1:27*nt) = real(reshape(cx%fp%dipquad, [27*nt]), c_double)
+      quadquad(1:81*nt) = real(reshape(cx%fp%quadquad, [81*nt]), c_double)
+   end function trc_makefp_quadrupole_tensors
+
+   subroutine makefp_sizes(handle, who, cx, status, npoint, nao, nlmo, nfreq)
+      !! What every trc_makefp_* getter checks first: the handle, a potential, and the sizes the caller gave
+      type(c_ptr), intent(in) :: handle
+      character(len=*), intent(in) :: who
+      type(context_box), pointer, intent(out) :: cx
+      integer(c_int), intent(out) :: status
+      integer(c_int), intent(in), optional :: npoint, nao, nlmo, nfreq
+      nullify (cx)
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%fp_ok) then
+         cx%message = who//": there is no fragment potential (trc_run_makefp)"
+         return
+      end if
+      status = TRC_OK
+      if (present(npoint)) call check("expansion points", npoint, cx%fp%npoint)
+      if (present(nao)) call check("basis functions", nao, cx%fp%nao)
+      if (present(nlmo)) call check("localised orbitals", nlmo, cx%fp%nlmo)
+      if (present(nfreq)) call check("imaginary frequencies", nfreq, cx%fp%nfreq)
+
+   contains
+
+      subroutine check(what, given, needed)
+         character(len=*), intent(in) :: what
+         integer(c_int), intent(in) :: given
+         integer, intent(in) :: needed
+         if (status /= TRC_OK .or. int(given) >= needed) return
+         status = TRC_ERR_BADARG
+         cx%message = who//": the arrays hold "//to_string(int(given))//" "//what//", the potential has "//to_string(needed)
+      end subroutine check
+
+   end subroutine makefp_sizes
+
    function trc_set_tddft(handle, nroots, tda, singlet, target_root, grid_response) result(status) &
       bind(c, name="trc_set_tddft")
       !! What trc_run_tddft computes: the lowest `nroots` roots (at least 1),
@@ -5922,14 +6576,14 @@ contains
       status = TRC_OK
    end function trc_set_tddft_density_screen
 
-   logical function tddft_grid_reusable(cx) result(reusable)
+   logical function kgrid_matches(cx) result(reusable)
       !! The SCF's own grid and partition, kept in `cx%kgrid`, still match the
       !! settings the response must use (the list trc_run_gradient checks).
       type(context_box), intent(in) :: cx
       reusable = len_trim(cx%opts%functional) > 0 .and. cx%kgrid%grid_built .and. &
                  cx%kgrid_level == cx%opts%grid_level .and. cx%kgrid_max_pts == cx%opts%grid_max_pts .and. &
                  cx%kgrid_rho_tol == cx%opts%rho_tol .and. all(cx%kgrid_rotation == cx%opts%grid_rotation)
-   end function tddft_grid_reusable
+   end function kgrid_matches
 
    function tddft_context_refusal(cx, who) result(refusal)
       !! What a TDDFT call refuses about the context itself, once an SCF is held.
@@ -6074,12 +6728,12 @@ contains
       cx%td_opts%verbose = cx%opts%verbose
       ! The response builds its own engine (as trc_run_polarizability does), so the SCF's would only sit beside it.
       call cx%peri%release()
-      if (cx%opts%df .and. tddft_grid_reusable(cx)) then
+      if (cx%opts%df .and. kgrid_matches(cx)) then
          req = trc_tddft_run_request_t(cx%nalpha, cx%opts, cx%td_opts)
          call trc_tddft_run_solve_fitted_grid(cx%bb%b, cx%la, cx%res, req, cx%td, cx%dfjk, cx%kgrid)
       else if (cx%opts%df) then
          call trc_tddft_run_solve_fitted(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%td_opts, cx%td, cx%dfjk)
-      else if (tddft_grid_reusable(cx)) then
+      else if (kgrid_matches(cx)) then
          call trc_tddft_run_solve(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%td_opts, cx%td, cx%kgrid)
       else
          call trc_tddft_run_solve(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, cx%td_opts, cx%td)
@@ -6116,7 +6770,7 @@ contains
       opts = cx%td_opts
       opts%verbose = cx%opts%verbose
       call cx%peri%release()
-      if (tddft_grid_reusable(cx)) then
+      if (kgrid_matches(cx)) then
          call trc_tddft_run_gradient(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%td, cx%kgrid)
       else
          call trc_tddft_run_gradient(cx%bb%b, cx%la, cx%res, cx%nalpha, cx%opts, opts, cx%td)
@@ -7430,6 +8084,7 @@ contains
       cx%rimp2_timed = .false.
       cx%grad_ok = .false.
       cx%polar_ok = .false.
+      cx%fp_ok = .false.
       ! A loaded result has no grid of its own -- any grid `trc_run_scf`
       ! kept on this handle belongs to a DIFFERENT (possibly stale) run,
       ! so `trc_run_gradient` must rebuild (this function's own header,
@@ -9156,7 +9811,7 @@ contains
       !! "rimp2.step.cholesky"), and `value` gets seconds, or a count when the last component starts
       !! with "n_". A buffer of TRC_TIMING_NAME_MAX chars always suffices. A shorter one is refused
       !! with TRC_ERR_BADARG, never truncated. An index out of range is TRC_ERR_BADARG too. Only the
-      !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*). TRC_ERR_STATE before
+      !! stages the run had are listed (scf.*, dft.*, dfjk.*, pcm.*, rimp2.*, makefp.*). TRC_ERR_STATE before
       !! any SCF. Timers stop after a synchronous device call or an explicit device wait.
       type(c_ptr), value :: handle
       integer(c_int), value :: index, name_len
@@ -9258,6 +9913,12 @@ contains
          call add_timing("tddft.total", sum(cx%td%td%step_t))
          do k = 1, size(cx%td%td%step_t)
             call add_timing("tddft.step."//trim(timing_key(cx%td%td%step_names(k))), cx%td%td%step_t(k))
+         end do
+      end if
+      if (cx%fp_ok) then
+         call add_timing("makefp.total", cx%fp%seconds)
+         do k = 1, MAKEFP_N_STAGE
+            call add_timing("makefp.stage."//trim(timing_key(MAKEFP_STAGES(k))), cx%fp%stage_seconds(k))
          end do
       end if
       if (cx%rimp2_ok .and. cx%rimp2_timed) then

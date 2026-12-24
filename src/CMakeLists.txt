@@ -675,6 +675,41 @@ terco_generate(
   ${_s}/gen_rys_grad.py ${_s}/rys_inline.py ${_s}/gen_rys_dispatch.py
   ${_s}/gen_rys_grad_dispatch.py ${_s}/cartorder.py)
 
+# --- Analytic Hessian ---------------------------------------------------------
+#
+# Second derivatives and derivative Fock matrices (scripts/gen_hess.py), one
+# module per canonical class: the launch plan forms no other. Loops of constant
+# extent, not unrolled text, so a file is a few hundred lines at any l. Stops
+# at f like the gradient.
+set(_hess_dir "${CMAKE_BINARY_DIR}/generated_hess")
+set(_hess_stage "${CMAKE_BINARY_DIR}/stage/generated_hess")
+macro(_terco_gen_hess)
+  terco_gen("gen_hess.py" ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/gen_hess.py
+            --lmax ${TERCO_LMAX} ${_order_flag} -o ${_hess_stage})
+endmacro()
+terco_generate("Hessian kernels" _terco_gen_hess "${_hess_stage}" "${_hess_dir}" ON ON ${_s}/gen_hess.py)
+file(GLOB _hess_sources "${_hess_dir}/*.F90")
+list(LENGTH _hess_sources _nhess)
+message(STATUS "terco: ${_nhess} Hessian kernel modules in ${_hess_dir}")
+target_sources(${main_lib} PRIVATE ${_hess_sources})
+# The RI-MP2 Hessian's three- and two-centre kernels (scripts/gen_df_hess.py),
+# at the density-fitting ceilings, the orbital one no higher than the
+# four-centre kernels': the Hessian needs both, over the same shell pairs.
+set(_df_hess_lmax ${TERCO_LMAX})
+if(NOT "${TERCO_DF_LMAX}" STREQUAL "" AND TERCO_DF_LMAX LESS TERCO_LMAX)
+  set(_df_hess_lmax ${TERCO_DF_LMAX})
+endif()
+set(_df_hess_dir "${CMAKE_BINARY_DIR}/generated_df_hess")
+set(_df_hess_stage "${CMAKE_BINARY_DIR}/stage/generated_df_hess")
+macro(_terco_gen_df_hess)
+  terco_gen("gen_df_hess.py" ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/scripts/gen_df_hess.py
+            --lmax ${_df_hess_lmax} --lmax-aux ${TERCO_DF_LMAX_AUX} ${_order_flag} -o ${_df_hess_stage})
+endmacro()
+terco_generate("RI-MP2 Hessian kernels" _terco_gen_df_hess "${_df_hess_stage}" "${_df_hess_dir}" ON ON
+               ${_s}/gen_df_hess.py ${_s}/gen_hess.py)
+file(GLOB _df_hess_sources "${_df_hess_dir}/*.F90")
+target_sources(${main_lib} PRIVATE ${_df_hess_sources})
+
 # --- McMurchie-Davidson J engine ----------------------------------------------
 #
 # Generated into the build tree at every TERCO_LMAX, like the Rys kernels:

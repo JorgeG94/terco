@@ -1,0 +1,45 @@
+name: lint
+
+# The fortitude lint and the architecture rules. Its own workflow so that it
+# keeps running while the rest of CI is paused.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  fortitude:
+    name: fortitude lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      # Rules, excludes and per-file ignores live in fpm.toml's
+      # [extra.fortitude.check]. Pinned, so a new fortitude release cannot
+      # turn main red with no code change; bump it on purpose.
+      - name: Install fortitude
+        run: pip install fortitude-lint==0.9.2
+
+      - name: fortitude check
+        run: fortitude check --output-format github
+
+      # Architecture rules from docs/CODE_STRUCTURE.md. Fails only on
+      # violations that are not in tools/arch_baseline.json, or whose
+      # measure (length, argument count) grew.
+      - name: Architecture check
+        run: |
+          pip install pytest
+          python3 -m pytest -q tools/test_archcheck.py
+          python3 tools/archcheck.py
