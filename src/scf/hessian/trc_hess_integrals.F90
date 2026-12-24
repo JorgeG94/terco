@@ -27,12 +27,15 @@ module trc_hess_integrals
    use trc_bins, only: trc_bin_plan_t
    use trc_eri, only: trc_eri_t
    use trc_hess_kernels, only: hess2_d2_dispatch, hess2_fx_dispatch, hess1_d2_dispatch, hess1_fx_dispatch, &
+                               hessp_d2_dispatch, hessp_fx_dispatch, hessp_dv_dispatch, &
                                TRC_HESS_LMAX
+   use trc_pcm, only: pcm_surface_t
    use trc_rys_select, only: rys_select_tables_init
    implicit none
    private
    public :: hess_integrals_one_electron, hess_integrals_two_electron
    public :: hess_integrals_core_matrices, hess_integrals_fock_matrices
+   public :: hess_integrals_point_second, hess_integrals_point_matrices, hess_integrals_point_potential
    public :: hess_integrals_pair_classes, hess_integrals_pair_class
    public :: TRC_HESS_LMAX, HESS_THRESH_MARGIN, trc_hess_operator_t
 
@@ -444,6 +447,80 @@ contains
       end do
       !$acc exit data delete(pairs, slot)
    end subroutine hess_integrals_core_matrices
+
+   subroutine hess_integrals_point_second(b, pl, surface, pt_q, dmat, hess)
+      !! Second derivatives of -sum_k pt_q(k) Tr D <erf(zeta_k r_k)/r_k> at fixed D and charges, half of them,
+      !! added to `hess`. A point moves with its parent atom, whose points are consecutive.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(pcm_surface_t), intent(in) :: surface
+      real(dp), intent(in) :: pt_q(surface%n_points), dmat(b%nao, b%nao)
+      real(dp), intent(inout) :: hess(3, b%natm, 3, b%natm)
+      integer, allocatable :: pairs(:, :), off(:, :)
+      integer :: la, lb, pair_class
+      call hess_integrals_pair_classes(b, pl, pairs, off)
+      !$acc enter data copyin(pairs)
+      do la = 0, TRC_HESS_LMAX
+         do lb = 0, la
+            pair_class = hess_integrals_pair_class(la, lb)
+            if (off(2, pair_class) == 0) cycle
+            call hessp_d2_dispatch(la, lb, off(2, pair_class), pairs(1, off(1, pair_class) + 1), &
+                                   b%nshell, b%nao, b%natm, b%maxnp, b%sh_np, b%sh_ao, b%sh_at, b%sh_e, b%sh_c, &
+                                   b%sh_r, surface%n_points, surface%coords, surface%zeta, surface%parent, pt_q, dmat, hess)
+         end do
+      end do
+      !$acc exit data delete(pairs)
+   end subroutine hess_integrals_point_second
+
+   subroutine hess_integrals_point_matrices(b, pl, surface, pt_q, slot, ns, fx)
+      !! First derivatives of the matrix -sum_k pt_q(k) <erf(zeta_k r_k)/r_k> at fixed charges, half of each,
+      !! added to the batch's `fx`.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(pcm_surface_t), intent(in) :: surface
+      real(dp), intent(in) :: pt_q(surface%n_points)
+      integer, intent(in) :: ns
+      integer, intent(in) :: slot(b%natm)
+      !! Host, as in hess_integrals_fock_matrices.
+      real(dp), intent(inout) :: fx(b%nao, b%nao, 3, ns)
+      integer, allocatable :: pairs(:, :), off(:, :)
+      integer :: la, lb, pair_class
+      call hess_integrals_pair_classes(b, pl, pairs, off)
+      !$acc enter data copyin(pairs, slot)
+      do la = 0, TRC_HESS_LMAX
+         do lb = 0, la
+            pair_class = hess_integrals_pair_class(la, lb)
+            if (off(2, pair_class) == 0) cycle
+            call hessp_fx_dispatch(la, lb, off(2, pair_class), pairs(1, off(1, pair_class) + 1), &
+                                   b%nshell, b%nao, b%natm, b%maxnp, b%sh_np, b%sh_ao, b%sh_at, b%sh_e, b%sh_c, &
+                                   b%sh_r, surface%n_points, surface%coords, surface%zeta, surface%parent, pt_q, slot, ns, fx)
+         end do
+      end do
+      !$acc exit data delete(pairs, slot)
+   end subroutine hess_integrals_point_matrices
+
+   subroutine hess_integrals_point_potential(b, pl, surface, dmat, dv)
+      !! dv(k, x, atom) += the derivatives of the electrons' potential -Tr D <erf(zeta_k r_k)/r_k>.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      type(pcm_surface_t), intent(in) :: surface
+      real(dp), intent(in) :: dmat(b%nao, b%nao)
+      real(dp), intent(inout) :: dv(surface%n_points, 3, b%natm)
+      integer, allocatable :: pairs(:, :), off(:, :)
+      integer :: la, lb, pair_class
+      call hess_integrals_pair_classes(b, pl, pairs, off)
+      !$acc enter data copyin(pairs)
+      do la = 0, TRC_HESS_LMAX
+         do lb = 0, la
+            pair_class = hess_integrals_pair_class(la, lb)
+            if (off(2, pair_class) == 0) cycle
+            call hessp_dv_dispatch(la, lb, off(2, pair_class), pairs(1, off(1, pair_class) + 1), &
+                                   b%nshell, b%nao, b%natm, b%maxnp, b%sh_np, b%sh_ao, b%sh_at, b%sh_e, b%sh_c, &
+                                   b%sh_r, surface%n_points, surface%coords, surface%zeta, surface%parent, dmat, dv)
+         end do
+      end do
+      !$acc exit data delete(pairs)
+   end subroutine hess_integrals_point_potential
 
    pure integer function hess_integrals_pair_class(la, lb) result(c)
       !! The class (la|lb), la >= lb, in hess_integrals_pair_classes' numbering.

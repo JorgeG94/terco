@@ -685,7 +685,7 @@ contains
       !! TRC_ERR_STATE when an evaluation failed outright (the message is
       !! on result_handle either way, trc_opt_result_message). With
       !! trc_opt_set_rimp2, a setup the RI-MP2 gradient refuses (an
-      !! unrestricted reference, PCM, no auxiliary basis, ...) is refused
+      !! unrestricted reference, no auxiliary basis, ...) is refused
       !! BEFORE the first SCF, with trc_check_rimp2_gradient's own status
       !! (TRC_ERR_UNSUPPORTED or TRC_ERR_STATE) and message, and likewise
       !! with trc_opt_set_rccsd and trc_check_rccsd_gradient -- but see

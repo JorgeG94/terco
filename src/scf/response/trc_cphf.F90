@@ -105,6 +105,8 @@ module trc_cphf
       type(trc_cphf_exchange_t) :: exchange
       class(trc_cphf_kernel_t), allocatable :: kernel
       !! A functional's part, if any.
+      class(trc_cphf_kernel_t), allocatable :: solvent
+      !! A continuum's, if any.
       type(trc_cphf_fit_t), allocatable :: fit
       !! Fitted integrals, borrowed from the SCF, its `k_scale` set: a closed shell without long-range
       !! exchange. `build` then reads the densities from fit%y too, d = y C_o^T + C_o y^T, and the
@@ -851,6 +853,7 @@ contains
          end do
       end if
       if (allocated(this%kernel)) call this%kernel%add(b, lp, n, this%d, this%g)
+      if (allocated(this%solvent)) call this%solvent%add(b, lp, n, this%d, this%g)
    end subroutine potential_build
 
    subroutine exchange_pass(this, b, eri, n, s, j_scale)

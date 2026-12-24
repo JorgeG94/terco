@@ -7,7 +7,9 @@
 !
 ! Both contract the (npair x npts) integral tensor as it is made and never
 ! store it: a cavity has 10^3 to 10^5 points, and the tensor at that size
-! is the whole memory budget of the device several times over.
+! is the whole memory budget of the device several times over. The third,
+! pcm_matrix_driver, stores a block of its points, for the equations that
+! contract it with hundreds of densities (trc_pcm_batch).
 !
 ! The primitive-pair data is the pair list's own (trc_pairlist_t's pp_*),
 ! so the products, P and K_ab are formed once per geometry rather than once
@@ -204,4 +206,54 @@
          end do
       end if
    end subroutine pcm_fock_item
+
+   subroutine pcm_matrix_driver(nshell, sh_l, sh_r, npair, npp, p_i, p_j, pp_off, pp_n, pp_z, pp_k, pp_p, pp_a, &
+                                npts, pts, zk, off, nf, k0, nk, x)
+      !! `x(off(ij) + a, k) = <mu| erf(zeta|r - C|)/|r - C| |nu>`, the block of shell pair ij at point k0 + k,
+      !! the bra function fastest. Every item owns its block.
+      integer,  intent(in)    :: nshell, npair, npp, npts
+      integer,  intent(in)    :: sh_l(nshell)
+      real(dp), intent(in)    :: sh_r(3, nshell)
+      integer,  intent(in)    :: p_i(npair), p_j(npair), pp_off(npair), pp_n(npair)
+      real(dp), intent(in)    :: pp_z(npp), pp_k(npp), pp_p(3, npp), pp_a(3, npp)
+      real(dp), intent(in)    :: pts(3, npts), zk(npts)
+      integer,  intent(in)    :: off(npair)      !! functions before the pair's
+      integer,  intent(in)    :: nf              !! functions of all pairs
+      integer,  intent(in)    :: k0, nk
+      real(dp), intent(inout) :: x(nf, nk)
+      integer :: t
+      ! One flat index, the pair fastest; the caller keeps npair*nk within default integers.
+      do concurrent(t = 1:npair*nk)
+         call pcm_matrix_item(TRC_DC_INDEX(t), nshell, sh_l, sh_r, npair, npp, p_i, p_j, pp_off, &
+                              pp_n, pp_z, pp_k, pp_p, pp_a, npts, pts, zk, off, nf, k0, nk, x)
+      end do
+   end subroutine pcm_matrix_driver
+
+   pure subroutine pcm_matrix_item(t, nshell, sh_l, sh_r, npair, npp, p_i, p_j, pp_off, pp_n, pp_z, pp_k, &
+                                   pp_p, pp_a, npts, pts, zk, off, nf, k0, nk, x)
+      !$acc routine seq
+      integer,  intent(in)    :: t, nshell, npair, npp, npts, nf, k0, nk
+      integer,  intent(in)    :: sh_l(nshell)
+      real(dp), intent(in)    :: sh_r(3, nshell)
+      integer,  intent(in)    :: p_i(npair), p_j(npair), pp_off(npair), pp_n(npair), off(npair)
+      real(dp), intent(in)    :: pp_z(npp), pp_k(npp), pp_p(3, npp), pp_a(3, npp)
+      real(dp), intent(in)    :: pts(3, npts), zk(npts)
+      real(dp), intent(inout) :: x(nf, nk)
+      integer  :: ij, k, ii, jj, li, lj, nab, a, o, n
+      real(dp) :: block(NBLK_MAX), one(1)
+      one(1) = 1.0_dp
+      k = (t - 1)/npair + 1
+      ij = t - (k - 1)*npair
+      ii = p_i(ij); jj = p_j(ij)
+      li = sh_l(ii); lj = sh_l(jj)
+      nab = ((li + 1)*(li + 2)/2)*((lj + 1)*(lj + 2)/2)
+      o = pp_off(ij); n = pp_n(ij)
+      call pcm_dispatch(li, lj, n, pp_z(o + 1:o + n), pp_k(o + 1:o + n), &
+                        pp_p(:, o + 1:o + n), pp_a(:, o + 1:o + n), &
+                        sh_r(1, ii) - sh_r(1, jj), sh_r(2, ii) - sh_r(2, jj), sh_r(3, ii) - sh_r(3, jj), &
+                        1, 1, 1, pts(:, k0 + k:k0 + k), zk(k0 + k:k0 + k), one, block)
+      do a = 1, nab
+         x(off(ij) + a, k) = block(a)
+      end do
+   end subroutine pcm_matrix_item
 #endif

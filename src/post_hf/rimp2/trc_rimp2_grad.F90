@@ -22,6 +22,10 @@ module trc_rimp2_grad
    !! XC gradient joins the derivative, d/dR Tr(P V_xc[D]) is added, and c scales
    !! every correlation quantity where it is formed.
    !!
+   !! Continuum (`opts%pcm_model`): E = E_ref,PCM[D] + c E_RI-MP2 over the solvated orbitals, the charges
+   !! those of the reference density alone. V_pcm[X], the reaction field of X, joins G(X) everywhere above
+   !! (pcm_add_response), and d/dR (E_pcm[D] + Tr P V_pcm[D]) the derivative (pcm_grad_relaxed_add).
+   !!
    !! Device memory is checked before any stage maps data (stage_bytes), so a
    !! refusal reports no energy. Scope: restricted, one rank, full-rank orbitals,
    !! frozen core. KS references must be LDA/GGA, global or pure hybrid.
@@ -39,8 +43,12 @@ module trc_rimp2_grad
    use trc_linalg, only: trc_linalg_t
    use trc_sph, only: sph_mo_to_cart
    use trc_step_table, only: step_table_t
-   use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_cphf_solve_rhf, trc_cphf_solve_rhf_fitted
+   use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_cphf_cg_t, trc_cphf_solve_rhf, &
+                       trc_cphf_solve_rhf_fitted, cphf_add_diag, cphf_axpy_matrix, cphf_zero_matrix
    use trc_cpks, only: trc_cpks_solve_rks, trc_cpks_fitted_t, cpks_refuse_reason
+   use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_DEFAULT_LEBEDEV
+   use trc_pcm_grad, only: pcm_grad_relaxed_add
+   use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
    use trc_scf_df, only: df_jk_t
    use trc_xc_functional, only: trc_xc_functional_t
    use trc_xc_batch, only: trc_xc_grid_t
@@ -73,11 +81,11 @@ module trc_rimp2_grad
    !! preconditioner finite.
 
    integer, parameter :: ST_ORB = 1, ST_CORR = 2, ST_ZVEC = 3, ST_DENSITY = 4, ST_GRAD4C = 5, ST_GRAD1E = 6, &
-                         ST_XC = 7, ST_KSGRID = 8, ST_ECP = 9, NSTEP = 9
-   character(len=20), parameter :: STEP_NAME(NSTEP) = [character(len=20) :: &
+                         ST_XC = 7, ST_KSGRID = 8, ST_ECP = 9, ST_PCM = 10, NSTEP = 10
+   character(len=22), parameter :: STEP_NAME(NSTEP) = [character(len=22) :: &
                                    "orbitals, pairs, ERI", "correlation (fitted)", "Z-vector (CPHF)", &
                                    "relaxed densities", "2e gradient", "1e gradient", "XC (KS reference)", &
-                                   "KS grid (rebuilt)", "ECP gradient"]
+                                   "KS grid (rebuilt)", "ECP gradient", "PCM (cavity, gradient)"]
 
    type :: trc_rimp2_grad_options_t
       !! The RI-MP2 gradient's knobs. Plain values only, but for `ecp`.
@@ -127,6 +135,13 @@ module trc_rimp2_grad
       !! screen its SCF converged with.
       integer :: grid_max_pts = 512
       real(dp) :: rho_tol = XC_GRAD_RHO_TOL
+      character(len=16) :: pcm_model = ""
+      !! The reference's continuum, "cpcm" or "iefpcm", empty for none, and its settings: the SCF's own
+      !! (trc_scf_options_t), so that the cavity built here is the one it converged in.
+      real(dp) :: pcm_eps = 0.0_dp
+      integer :: pcm_lebedev = PCM_DEFAULT_LEBEDEV
+      real(dp) :: pcm_radii_scale = PCM_DEFAULT_RADII_SCALE
+      real(dp), allocatable :: pcm_radii_override(:)
    end type trc_rimp2_grad_options_t
 
    type :: trc_rimp2_grad_result_t
@@ -184,10 +199,10 @@ module trc_rimp2_grad
 
 contains
 
-   pure function rimp2_grad_reference_refusal(have_func, func, nspin, have_pcm) result(refusal)
+   pure function rimp2_grad_reference_refusal(have_func, func, nspin) result(refusal)
       !! Why the RI-MP2/double-hybrid gradient cannot run over this
       !! reference, or "" when it can: the part of the scope above that is
-      !! known before any SCF runs (the functional, the spin and PCM).
+      !! known before any SCF runs (the functional and the spin).
       !! trc_capi.F90's gradient_capability_check asks this first and then
       !! adds what only a finished SCF knows (the --df fit, the ranks, the
       !! dropped functions); the CLI asks it before --opt/--hessian starts,
@@ -198,16 +213,9 @@ contains
          !! read only when `have_func`
       integer, intent(in) :: nspin
          !! 1 restricted (nalpha == nbeta), 2 unrestricted
-      logical, intent(in) :: have_pcm
       character(len=:), allocatable :: refusal
       refusal = ""
-      ! PCM first: the Z-vector and densities carry no PCM response, so a
-      ! PCM reference is refused here even where the SCF-level PCM gradient
-      ! is supported.
-      if (have_pcm) then
-         refusal = "the RI-MP2/double-hybrid gradient over a PCM reference is not implemented "// &
-                   "(no PCM response in the Z-vector)"
-      else if (have_func) then
+      if (have_func) then
          if (func%pt2_cos /= func%pt2_css) then
             refusal = "a spin-component-scaled double hybrid ('"//trim(func%name)//"', c_os /= "// &
                       "c_ss) has no gradient yet -- the RI-MP2 gradient scales one correlation energy"
@@ -245,12 +253,13 @@ contains
       type(rimp2_grad_work_t) :: w
       type(trc_pairlist_t) :: pl
       type(trc_eri_t) :: eri
+      type(trc_pcm_t) :: pcm
       type(trc_rimp2_relax_t) :: relax
       type(trc_rimp2_options_t) :: ropts
       type(step_table_t) :: tbl
       type(timer_type) :: tc, tall
       character(len=:), allocatable :: why
-      logical :: fitted
+      logical :: fitted, solvated
       type(error_t) :: eerr
 
       if (.not. present(la)) then
@@ -265,6 +274,7 @@ contains
       job%res = trc_rimp2_grad_result_t()
       if (allocated(job%grad)) deallocate (job%grad)
       fitted = present(dfjk)
+      solvated = len_trim(job%opts%pcm_model) > 0
       why = rimp2_grad_refusal(b, aux, job%opts)
       if (len(why) == 0 .and. (fitted .neqv. present(jkaux))) why = "a fitted reference needs both its fit and its basis"
       if (len(why) == 0 .and. fitted) why = fitted_reference_refusal(b, jkaux, dfjk)
@@ -296,13 +306,25 @@ contains
          call tbl%step_off(la, ST_KSGRID, tc)
       end if
 
+      if (solvated) then
+         call tbl%step_on(la, ST_PCM, tc)
+         call build_continuum(b, la, job%opts, pcm, eerr)
+         call tbl%step_off(la, ST_PCM, tc)
+         if (eerr%has_error()) then
+            job%res%message = "trc_rimp2_gradient: "//eerr%get_message()
+            !$acc exit data delete(w%ccart)
+            call release_all(pl, eri, pcm, fitted, w)
+            return
+         end if
+      end if
+
       ! The Z-vector's memory depends only on the sizes and the engine, and relax%build frees what it maps, so
       ! ask now and refuse before the correlation stage rather than after it.
       if (.not. fitted) then
          if (.not. z_vector_fits(eerr, w, eri)) then
             job%res%message = "trc_rimp2_gradient: "//eerr%get_message()
             !$acc exit data delete(w%ccart)
-            call release_all(pl, eri, fitted, w)
+            call release_all(pl, eri, pcm, fitted, w)
             return
          end if
       end if
@@ -318,7 +340,7 @@ contains
       if (len_trim(relax%message) > 0) then
          job%res%message = "trc_rimp2_gradient: "//trim(relax%message)
          !$acc exit data delete(w%ccart)
-         call release_all(pl, eri, fitted, w)
+         call release_all(pl, eri, pcm, fitted, w)
          return
       end if
       job%res%e_corr = relax%e_corr
@@ -330,21 +352,21 @@ contains
       call tbl%step_on(la, ST_ZVEC, tc)
       call unrelaxed_density(relax, w)
       if (fitted) then
-         call rimp2_grad_z_vector(b, la, job, w, dfjk=dfjk)
+         call rimp2_grad_z_vector(b, la, job, w, dfjk=dfjk, pcm=pcm, pl=pl)
       else
-         call rimp2_grad_z_vector(b, la, job, w, eri=eri)
+         call rimp2_grad_z_vector(b, la, job, w, eri=eri, pcm=pcm, pl=pl)
       end if
       call tbl%step_off(la, ST_ZVEC, tc)
       if (len_trim(job%res%message) > 0) then
          job%res%message = "trc_rimp2_gradient: "//job%res%message
-         call release_all(pl, eri, fitted, w)
+         call release_all(pl, eri, pcm, fitted, w)
          return
       end if
       call tbl%step_on(la, ST_DENSITY, tc)
       if (fitted) then
-         call rimp2_grad_relaxed_densities(b, la, w, dfjk=dfjk)
+         call rimp2_grad_relaxed_densities(b, la, w, dfjk=dfjk, pcm=pcm, pl=pl)
       else
-         call rimp2_grad_relaxed_densities(b, la, w, eri=eri)
+         call rimp2_grad_relaxed_densities(b, la, w, eri=eri, pcm=pcm, pl=pl)
       end if
       call tbl%step_off(la, ST_DENSITY, tc)
 
@@ -366,6 +388,11 @@ contains
          call kohn_sham_xc_gradient(b, la, job%opts, w, job%grad)
          call tbl%step_off(la, ST_XC, tc)
       end if
+      if (solvated) then
+         call tbl%step_on(la, ST_PCM, tc)
+         call pcm_grad_relaxed_add(pcm, la, b, pl, w%dhf, w%pao, job%grad)
+         call tbl%step_off(la, ST_PCM, tc)
+      end if
       !$acc update self(job%grad)
       ! The ECP term adds into the host `grad` just fetched, with the relaxed
       ! D + P that `w%dhf` holds, still mapped.
@@ -377,12 +404,12 @@ contains
       !$acc exit data delete(job%grad, w%ccart, w%pao, w%wao, w%dhf)
       if (eerr%has_error()) then
          job%res%message = "trc_rimp2_gradient: "//eerr%get_message()
-         call release_all(pl, eri, fitted, w)
+         call release_all(pl, eri, pcm, fitted, w)
          return
       end if
       call scf_grad_nuclear_repulsion(b, job%grad)
       job%grad = job%grad + w%scale*relax%grad
-      call release_all(pl, eri, fitted, w)
+      call release_all(pl, eri, pcm, fitted, w)
       job%res%ok = .true.
       if (job%opts%verbose) then
          call la%sync()
@@ -506,12 +533,13 @@ contains
       end do
    end subroutine unrelaxed_density
 
-   subroutine rimp2_grad_z_vector(b, la, job, w, eri, dfjk)
+   subroutine rimp2_grad_z_vector(b, la, job, w, eri, dfjk, pcm, pl)
       !! Solves (e_a - e_i) z_ai + [A z]_ai = -X_ai for the virtual-occupied
       !! block of the relaxed density, with X = 2 C_v^T G[P] C_o + imat^T - imat
       !! (mqc's right-hand side), and adds z and z^T into w%dm1mo. G and A are the
       !! reference's own operator: exact RHF or fitted (trc_cphf_solve_rhf[_fitted]),
-      !! or the KS operator (trc_cpks_solve_rks, trc_cpks_fitted_t). Sets
+      !! or the KS operator (trc_cpks_solve_rks, trc_cpks_fitted_t). With a continuum (`pcm`
+      !! built, over the pair list `pl`) solve_solvated adds V_pcm to either. Sets
       !! job%res%message on non-convergence or insufficient device memory. Either
       !! way nothing of `w` is left mapped.
       type(trc_basis_t), intent(in) :: b
@@ -520,13 +548,18 @@ contains
       type(rimp2_grad_work_t), intent(inout) :: w
       type(trc_eri_t), intent(inout), optional :: eri
       type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_pcm_t), intent(inout), optional :: pcm
+      type(trc_pairlist_t), intent(in), optional :: pl
       real(dp), allocatable :: half(:, :), xvo(:, :), cpad(:, :), epad(:), bvec(:, :, :), u(:, :, :)
       type(trc_cpks_fitted_t) :: cpks
       type(trc_cphf_options_t) :: copts
       type(trc_cphf_result_t) :: cres
       type(error_t) :: status
       integer :: n, nmo, nocc, nv, nvp, i, a
+      logical :: solvated
 
+      solvated = .false.
+      if (present(pcm)) solvated = pcm%is_built()
       n = w%n
       nmo = w%nmo
       nocc = w%nocc
@@ -555,9 +588,13 @@ contains
             call cpks%kernel%setup(b, w%xg, w%func, w%dref, w%ccart, nocc, la)
             call cpks%kernel%add_general(b, w%xg, la, w%pao, xvo, w%goo)
          end if
+         if (solvated) then
+            call solvent_gco(b, la, w%ccart(:, 1:nocc), w%pao, half, pcm, pl)
+            call la%gemm_mat(w%ccart(:, nocc + 1:nmo), half, xvo, transa="T", beta=1.0_dp)
+         end if
          call scale_copy_rect(nv, nocc, 2.0_dp, xvo)
       else
-         call reference_gco(b, la, w, w%pao, half, eri)
+         call reference_gco(b, la, w, w%pao, half, eri, pcm, pl)
          call la%gemm_mat(w%ccart(:, nocc + 1:nmo), half, xvo, transa="T", alpha=2.0_dp)
       end if
       !$acc update self(xvo)
@@ -575,7 +612,9 @@ contains
          allocate (bvec(nv, nocc, 1), u(nv, nocc, 1))
          bvec(:, :, 1) = xvo
          !$acc enter data copyin(bvec) create(u)
-         if (w%kohn_sham) then
+         if (solvated) then
+            call solve_solvated()
+         else if (w%kohn_sham) then
             cpks%opts = copts
             call cpks%solve(b, w%xg, dfjk, la, bvec, u)
             cres%converged = cpks%res%converged
@@ -597,6 +636,11 @@ contains
          end block
          call cpks%rot%release_keeping(w%scratch)
          call cpks%kernel%release()
+      else if (solvated) then
+         allocate (bvec(nv, nocc, 1), u(nv, nocc, 1))
+         bvec(:, :, 1) = xvo
+         !$acc enter data copyin(bvec) create(u)
+         call solve_solvated()
       else
          ! C padded to (n, n): the nmo real orbitals, then zero-coefficient pad
          ! virtuals (PAD_EPS's own comment).
@@ -636,6 +680,42 @@ contains
       end if
       w%dm1mo(nocc + 1:nmo, 1:nocc) = w%dm1mo(nocc + 1:nmo, 1:nocc) + u(1:nv, :, 1)
       w%dm1mo(1:nocc, nocc + 1:nmo) = w%dm1mo(1:nocc, nocc + 1:nmo) + transpose(u(1:nv, :, 1))
+
+   contains
+
+      subroutine solve_solvated()
+         !! The other solvers' CG with V_pcm in the matvec: A p = 2 C_v^T (G + V_pcm)[D_p] C_o + (e_a - e_i) p,
+         !! D_p = C_v p C_o^T + transpose.
+         type(trc_cphf_cg_t) :: cg
+         real(dp), allocatable :: trial(:, :), trial_t(:, :), gco(:, :)
+         call cg%init(nv, nocc, 1, w%eps, copts)
+         allocate (trial(n, n), trial_t(n, n), gco(n, nocc), cres%iterations(1))
+         !$acc enter data create(trial, trial_t, gco)
+         call cg%begin(la, 1, bvec, u, 1, 1)
+         do while (cg%na > 0)
+            call la%gemm_mat(w%ccart(:, nocc + 1:nmo), cg%p(:, :, 1), gco)
+            call la%gemm_mat(gco, w%ccart(:, 1:nocc), trial, transb="T")
+            call la%transpose(n, n, trial, n, trial_t, n)
+            call cphf_axpy_matrix(n, n, 1.0_dp, trial_t, trial)
+            if (present(dfjk)) then
+               call cpks%rot%apply(dfjk, la, cg%p(:, :, 1), cg%ap(:, :, 1))
+               if (w%kohn_sham) call cpks%kernel%add_rotation(b, w%xg, la, cg%p(:, :, 1), au=cg%ap(:, :, 1))
+               call solvent_gco(b, la, w%ccart(:, 1:nocc), trial, gco, pcm, pl)
+            else
+               call cphf_zero_matrix(nv, nocc, cg%ap(:, :, 1))
+               call reference_gco(b, la, w, trial, gco, eri, pcm, pl)
+            end if
+            call la%gemm_mat(w%ccart(:, nocc + 1:nmo), gco, cg%ap(:, :, 1), transa="T", alpha=2.0_dp, beta=1.0_dp)
+            call cphf_add_diag(nv, nocc, cg%diagv, cg%p(:, :, 1), cg%ap(:, :, 1))
+            call cg%advance(la, 1, u)
+         end do
+         cres%converged = .true.
+         cres%message = ""
+         call cg%report(cres, "cphf", copts%verbose)
+         call cg%release()
+         !$acc exit data delete(trial, trial_t, gco)
+      end subroutine solve_solvated
+
    end subroutine rimp2_grad_z_vector
 
    function z_vector_fits(status, w, eri) result(fits)
@@ -676,7 +756,7 @@ contains
       bytes = max(solve, relaxed, derivative)
    end function stage_bytes
 
-   subroutine rimp2_grad_relaxed_densities(b, la, w, eri, dfjk)
+   subroutine rimp2_grad_relaxed_densities(b, la, w, eri, dfjk, pcm, pl)
       !! w%pao := P = C dm1mo C^T (relaxed), w%dhf := D_HF and w%wao := W,
       !! the total energy-weighted density of this module's header, G the
       !! reference's own operator (`eri`, or with `dfjk` the C_o^T G[P] C_o
@@ -686,6 +766,8 @@ contains
       type(rimp2_grad_work_t), intent(inout) :: w
       type(trc_eri_t), intent(inout), optional :: eri
       type(df_jk_t), intent(inout), optional :: dfjk
+      type(trc_pcm_t), intent(inout), optional :: pcm
+      type(trc_pairlist_t), intent(in), optional :: pl
       real(dp), allocatable :: zw(:, :), im1(:, :), im1_t(:, :), gp(:, :), half(:, :), small(:, :), work(:, :)
       integer :: n, nmo, nocc, p, q, i
 
@@ -724,8 +806,14 @@ contains
          ! C_o^T G[P] C_o from the Z-vector step (z_vector's own comment).
          call scale_copy(nocc, 2.0_dp, w%goo, small)
          !$acc exit data delete(w%goo)
+         if (present(pcm)) then
+            if (pcm%is_built()) then
+               call solvent_gco(b, la, w%ccart(:, 1:nocc), w%pao, half, pcm, pl)
+               call la%gemm_mat(w%ccart(:, 1:nocc), half, small, transa="T", alpha=2.0_dp, beta=1.0_dp)
+            end if
+         end if
       else
-         call reference_gco(b, la, w, w%pao, half, eri)
+         call reference_gco(b, la, w, w%pao, half, eri, pcm, pl)
          call la%gemm_mat(w%ccart(:, 1:nocc), half, small, transa="T", alpha=2.0_dp)
       end if
       call ao_from_mo(la, n, nocc, w%ccart, small, gp)
@@ -787,17 +875,19 @@ contains
       !$acc update device(w%dhf)
    end subroutine fitted_two_electron
 
-   subroutine reference_gco(b, la, w, d, gco, eri)
+   subroutine reference_gco(b, la, w, d, gco, eri, pcm, pl)
       !! gco := G[d] C_o for a symmetric, possibly indefinite d, with the
       !! exact integrals (no density screen: d is not the SCF's density): G =
       !! J - K/2, or a KS reference's J - (a_x/2) K + f_xc (f_xc at D, on the
-      !! reference's grid). Every array device-resident.
+      !! reference's grid); plus V_pcm[d] with a continuum. Every array device-resident.
       type(trc_basis_t), intent(in) :: b
       type(trc_linalg_t), intent(inout) :: la
       type(rimp2_grad_work_t), intent(in) :: w
       real(dp), intent(in) :: d(:, :)
       real(dp), intent(inout) :: gco(:, :)
       type(trc_eri_t), intent(inout) :: eri
+      type(trc_pcm_t), intent(inout), optional :: pcm
+      type(trc_pairlist_t), intent(in), optional :: pl
       real(dp), allocatable :: g(:, :), vresp(:, :)
       allocate (g(w%n, w%n))
       !$acc enter data create(g)
@@ -810,10 +900,47 @@ contains
          !$acc exit data delete(vresp)
          deallocate (vresp)
       end if
+      if (present(pcm)) then
+         if (pcm%is_built()) call pcm%add_response(la, b, pl, d, g)
+      end if
       call la%gemm_mat(g, w%ccart(:, 1:w%nocc), gco)
       !$acc exit data delete(g)
       deallocate (g)
    end subroutine reference_gco
+
+   subroutine solvent_gco(b, la, cocc, d, gco, pcm, pl)
+      !! gco := V_pcm[d] C_o for a symmetric d: what a fitted reference's G, made of MO blocks, does not
+      !! carry. Every array device-resident.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: cocc(:, :), d(:, :)
+      real(dp), intent(inout) :: gco(:, :)
+      type(trc_pcm_t), intent(inout) :: pcm
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), allocatable :: g(:, :)
+      allocate (g(b%nao, b%nao))
+      !$acc enter data create(g)
+      call cphf_zero_matrix(b%nao, b%nao, g)
+      call pcm%add_response(la, b, pl, d, g)
+      call la%gemm_mat(g, cocc, gco)
+      !$acc exit data delete(g)
+   end subroutine solvent_gco
+
+   subroutine build_continuum(b, la, opts, pcm, error)
+      !! The reference's cavity and factored operators, at the SCF's settings.
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_rimp2_grad_options_t), intent(in) :: opts
+      type(trc_pcm_t), intent(inout) :: pcm
+      type(error_t), intent(inout) :: error
+      call pcm%init(pcm_model_from_name(opts%pcm_model), opts%pcm_eps, error)
+      if (error%has_error()) return
+      if (allocated(opts%pcm_radii_override)) then
+         call pcm%build(la, b, opts%pcm_lebedev, opts%pcm_radii_scale, error, radii_override=opts%pcm_radii_override)
+      else
+         call pcm%build(la, b, opts%pcm_lebedev, opts%pcm_radii_scale, error)
+      end if
+   end subroutine build_continuum
 
    subroutine kohn_sham_setup(b, la, opts, w)
       !! The KS reference's grid -- the SCF's, rebuilt at its level from the
@@ -879,14 +1006,16 @@ contains
       end if
    end subroutine kohn_sham_xc_gradient
 
-   subroutine release_all(pl, eri, fitted, w)
-      !! The pair list, the four-centre engine when it was built, and a KS
+   subroutine release_all(pl, eri, pcm, fitted, w)
+      !! The pair list, the continuum, the four-centre engine when it was built, and a KS
       !! reference's grid.
       type(trc_pairlist_t), intent(inout) :: pl
       type(trc_eri_t), intent(inout) :: eri
+      type(trc_pcm_t), intent(inout) :: pcm
       logical, intent(in) :: fitted
       type(rimp2_grad_work_t), intent(inout) :: w
       if (.not. fitted) call eri%release()
+      call pcm%release()
       call pl%release()
       if (w%kohn_sham) then
          call w%xg%release()

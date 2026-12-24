@@ -40,7 +40,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 47
+   integer(c_int), parameter :: TRC_ABI_MINOR = 48
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1185,7 +1185,8 @@ module trc_c_interfaces
          !! reports. A --df reference differentiates the fitted SCF. A later trc_run_scf clears the
          !! RI-MP2 result (ABI 1.15 and 1.34 lifted earlier refusals for double hybrids and spherical
          !! bases). PCM: the continuum is rebuilt with the same pcm_* settings, and its gradient terms are
-         !! added.
+         !! added; with RI-MP2 its charges are those of the reference density alone, and it responds in the
+         !! Z-vector (ABI 1.48).
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
@@ -1234,7 +1235,7 @@ module trc_c_interfaces
          !! TRC_OK when nothing known up front refuses it, otherwise the status
          !! and message (trc_message) trc_run_rimp2 or trc_run_gradient would
          !! give -- no auxiliary basis, l above this build's kernels, a
-         !! reference outside the gradient's scope (unrestricted, PCM, a
+         !! reference outside the gradient's scope (unrestricted, a
          !! spin-component-scaled double hybrid, a functional with no CPKS
          !! kernel), more than one rank. A geometry optimiser asks this before
          !! its first step (trc_opt_run with trc_opt_set_rimp2): a refusal
@@ -1278,8 +1279,8 @@ module trc_c_interfaces
          !! four-centre integrals: Hartree-Fock, or an LDA or GGA with or without global exact
          !! exchange, the double hybrids among them (after trc_run_rimp2). trc_set_df is covered for
          !! Hartree-Fock and Kohn-Sham without RI-MP2. An effective core potential is covered for basis
-         !! functions up to f, over f ones with projected channels up to f. One rank. Invalidates the last
-         !! Hessian.
+         !! functions up to f, over f ones with projected channels up to f; a PCM for all of these (ABI 1.48).
+         !! One rank. Invalidates the last Hessian.
          import :: c_int, c_ptr
          implicit none
          type(c_ptr), value :: handle
@@ -1314,8 +1315,8 @@ module trc_c_interfaces
          !! then symmetrised. This is 6N displaced SCF+gradient runs, plus one to restore the reference.
          !!
          !! Refused before any displacement: no converged SCF (TRC_ERR_STATE); several ranks (no rank
-         !! split yet); anything trc_run_gradient would refuse, via the same check; PCM (its finite
-         !! difference is not validated); a non-positive step.
+         !! split yet); anything trc_run_gradient would refuse, via the same check; a
+         !! non-positive step. With PCM the cavity is rebuilt at every displacement.
          !!
          !! With an RI-MP2 result, every displaced SCF is followed by trc_run_rimp2, so the Hessian is
          !! that of E_ref + c E_RI-MP2. (ABI 1.19: this was refused before.)

@@ -39,7 +39,7 @@ module trc_pcm_grad
    use trc_sph, only: sph_sph_to_cart
    implicit none
    private
-   public :: pcm_grad_add, pcm_grad_scf_add
+   public :: pcm_grad_add, pcm_grad_scf_add, pcm_grad_relaxed_add
 
 contains
 
@@ -110,6 +110,59 @@ contains
       call trc_pcm_gradient(b, pl, this%surface%coords, this%surface%zeta, &
                             this%surface%parent, this%q, dtot, grad)
    end subroutine pcm_grad_add
+
+   subroutine pcm_grad_relaxed_add(this, la, b, pl, total, relaxed, grad)
+      !! grad += d/dR of E_pcm[D] + Tr P V_pcm[D] at fixed D and P, for a correlated gradient: `relaxed` is
+      !! P, the relaxed correlation density, and `total` D + P, D the reference's own. V_pcm is dE_pcm/dD, so
+      !! this is f(0) + f'(0) of the ordinary gradient f(t) at D + t P. The potential is linear in the density
+      !! and the energy quadratic in the potential, so f is a quadratic in t and
+      !! f'(0) = (f(1) - f(-1))/2 has no error. Every array Cartesian and device-resident. Leaves the charges
+      !! of D - P in `this`.
+      class(trc_pcm_t), intent(inout) :: this
+      type(trc_linalg_t), intent(inout) :: la
+      type(trc_basis_t), intent(in) :: b
+      type(trc_pairlist_t), intent(in) :: pl
+      real(dp), intent(in) :: total(b%nao, b%nao), relaxed(b%nao, b%nao)
+      real(dp), intent(inout) :: grad(3, b%natm)
+      real(dp), parameter :: T(3) = [1.0_dp, 0.0_dp, -1.0_dp], WEIGHT(3) = [0.5_dp, 1.0_dp, -0.5_dp]
+      real(dp), allocatable :: density(:, :), part(:, :)
+      integer :: k
+
+      allocate (density(b%nao, b%nao), part(3, b%natm))
+      !$acc enter data create(density, part)
+      do k = 1, size(T)
+         call pcm_grad_combine(b%nao*b%nao, 1.0_dp, total, T(k) - 1.0_dp, relaxed, density)
+         call this%charges(la, b, pl, density)
+         call pcm_grad_combine(3*b%natm, 0.0_dp, grad, 0.0_dp, grad, part)
+         call pcm_grad_add(this, la, b, pl, density, part)
+         call pcm_grad_accumulate(3*b%natm, WEIGHT(k), part, grad)
+      end do
+      !$acc exit data delete(density, part)
+   end subroutine pcm_grad_relaxed_add
+
+   subroutine pcm_grad_combine(n, alpha, x, beta, y, z)
+      !! z := alpha x + beta y, on the device
+      integer, intent(in) :: n
+      real(dp), intent(in) :: alpha, beta
+      real(dp), intent(in) :: x(n), y(n)
+      real(dp), intent(inout) :: z(n)
+      integer :: i
+      do concurrent(i = 1:n)
+         z(i) = alpha*x(i) + beta*y(i)
+      end do
+   end subroutine pcm_grad_combine
+
+   subroutine pcm_grad_accumulate(n, alpha, x, y)
+      !! y := y + alpha x, on the device
+      integer, intent(in) :: n
+      real(dp), intent(in) :: alpha
+      real(dp), intent(in) :: x(n)
+      real(dp), intent(inout) :: y(n)
+      integer :: i
+      do concurrent(i = 1:n)
+         y(i) = y(i) + alpha*x(i)
+      end do
+   end subroutine pcm_grad_accumulate
 
    subroutine pcm_grad_scf_add(b, lp, nocc, cmo, eps, thresh, pcm, grad)
        !! Wrapper around `pcm_grad_add` for a caller that has only the converged orbitals

@@ -98,6 +98,8 @@ module check_rimp2_grad_suite
    !! 1e-7; its measured agreement is a few times 1e-9).
    real(dp), parameter :: BILINEAR_TOL = 1.0e-11_dp
 
+   real(dp), parameter :: WATER_EPS = 78.3553_dp
+
    type :: case_t
       character(len=64) :: name = ""
       character(len=64) :: xyz = ""
@@ -107,6 +109,8 @@ module check_rimp2_grad_suite
       !! The --df reference's fitting set; empty for the exact reference.
       integer :: nfrozen = 0
       logical :: cart = .false.
+      character(len=8) :: pcm = ""
+      !! The continuum, in water; empty for none.
       character(len=4) :: jk_space = ""
       !! "cart" or "sph" forces the --df fitting set's AO space on its own,
       !! independent of `cart`; empty follows `cart`.
@@ -140,6 +144,9 @@ contains
                   new_unittest("--df: formamide cc-pVDZ (sph), universal-jkfit, frozen 3, vs finite differences", &
                                test_fd_df_formamide_sph), &
                   new_unittest("--df: water cc-pVDZ (Cartesian) vs finite differences", test_fd_df_water_cart), &
+                  new_unittest("IEF-PCM: formamide cc-pVDZ (sph), frozen 3, vs finite differences", test_fd_iefpcm), &
+                  new_unittest("C-PCM: water cc-pVDZ (Cartesian) vs finite differences", test_fd_cpcm), &
+                  new_unittest("--df, IEF-PCM: water cc-pVDZ (Cartesian) vs finite differences", test_fd_df_iefpcm), &
                   new_unittest("--df: the bilinear derivative at X = D/2 is the SCF's own", test_bilinear_identity), &
                   new_unittest("--df: the same, water spherical orbitals and fitting set", test_bilinear_identity_sph), &
                   new_unittest("--df: the same, water spherical orbitals, Cartesian fitting set", &
@@ -551,6 +558,45 @@ contains
       call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
    end subroutine test_fd_water_cart_fc1
 
+   subroutine test_fd_iefpcm(error)
+      !! In a continuum: its response in the Z-vector and its derivative at D and P.
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      c%name = "formamide sph fc3 iefpcm"
+      c%xyz = "formamide.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      c%nfrozen = 3
+      c%pcm = "iefpcm"
+      ! C y, N x, an amide H y.
+      call against_fd(error, c, reshape([2, 1, 1, 3, 2, 5], [2, 3]))
+   end subroutine test_fd_iefpcm
+
+   subroutine test_fd_cpcm(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      c%name = "water cart cpcm"
+      c%xyz = "water.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      c%cart = .true.
+      c%pcm = "cpcm"
+      call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
+   end subroutine test_fd_cpcm
+
+   subroutine test_fd_df_iefpcm(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(case_t) :: c
+      c%name = "water cart --df iefpcm"
+      c%xyz = "water.xyz"
+      c%basis = "basis_sets/cc-pvdz.json"
+      c%aux = "basis_sets/cc-pvdz-rifit.json"
+      c%jkfit = "basis_sets/cc-pvdz-rifit.json"
+      c%cart = .true.
+      c%pcm = "iefpcm"
+      call against_fd(error, c, reshape([3, 1, 2, 2, 3, 3], [2, 3]))
+   end subroutine test_fd_df_iefpcm
+
    subroutine against_fd(error, c, comps)
       !! `comps(:, k)` = (component, atom) of the k-th differenced coordinate.
       type(error_type), allocatable, intent(out) :: error
@@ -626,6 +672,8 @@ contains
       opts%conv_density = 1.0e-11_dp
       opts%conv_diis = 1.0e-10_dp
       opts%max_iteration = 200
+      opts%pcm_model = c%pcm
+      opts%pcm_eps = WATER_EPS
       if (sys%df) then
          call sys%jk%to_device()
          call sys%dfjk%setup(sys%bas, sys%jk, sys%pl, sys%lp, err, nocc_hint=sys%nocc)
@@ -710,6 +758,8 @@ contains
       e_corr = e_tot - sys%res%energy
       job%opts%nocc = sys%nocc
       job%opts%nfrozen = c%nfrozen
+      job%opts%pcm_model = c%pcm
+      job%opts%pcm_eps = WATER_EPS
       if (present(force_ao)) job%opts%df_response_ao = force_ao
       if (sys%df) then
          call trc_rimp2_gradient(sys%bas, sys%aux, sys%res%cmo(:, :, 1), sys%res%eps(:, 1), job, sys%lp, &

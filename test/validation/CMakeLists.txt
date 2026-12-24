@@ -2321,6 +2321,9 @@ target_link_libraries(check_hessian_dh_analytic PRIVATE terco_c_interfaces test-
 # Over a density-fitted reference (gen_hessian_df), Hartree-Fock and Kohn-Sham.
 terco_add_check(check_hessian_df check_hessian_df.F90 NEEDS_PYSCF_REF)
 target_link_libraries(check_hessian_df PRIVATE terco_c_interfaces test-drive::test-drive)
+# In a polarisable continuum (gen_hessian_pcm), and against differences of the gradient.
+terco_add_check(check_hessian_pcm check_hessian_pcm.F90 NEEDS_PYSCF_REF)
+target_link_libraries(check_hessian_pcm PRIVATE terco_c_interfaces test-drive::test-drive)
 # Over an effective core potential (gen_hessian_ecp): its integrals and whole
 # Hessians, and, through the C ABI, the methods that share them.
 terco_add_check(check_hessian_ecp check_hessian_ecp.F90 NEEDS_PYSCF_REF)

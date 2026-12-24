@@ -44,6 +44,9 @@ module trc_scf_hess
    !! over erf(omega r12)/r12, and the functional adds its second derivatives to the skeleton, to
    !! F^x and to G[D^x] (trc_xc_hess).
    !!
+   !! In a polarisable continuum the solvation energy adds to the skeleton, to F^x and to G[X]
+   !! (trc_scf_hess_pcm).
+   !!
    !! Density-fitted: the two-electron skeleton and F^x come from trc_df_hess, G[X] from trc_cphf_fit. The
    !! rest is the same.
    !!
@@ -70,6 +73,7 @@ module trc_scf_hess
    use trc_eri, only: trc_eri_t, trc_fock_options_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
    use trc_scf_context, only: trc_grid_cache_t
+   use trc_scf_hess_pcm, only: trc_hess_continuum_t, trc_hess_pcm_t
    use trc_hess_integrals, only: trc_hess_operator_t, hess_integrals_one_electron, hess_integrals_two_electron, &
                                  hess_integrals_core_matrices, hess_integrals_fock_matrices, TRC_HESS_LMAX
    use trc_linalg, only: trc_linalg_t
@@ -93,6 +97,8 @@ module trc_scf_hess
       !! The SCF's split policy for general contractions.
       type(trc_ecp_t) :: ecp
       !! The effective core potential in the SCF's core Hamiltonian, if any.
+      type(trc_hess_continuum_t) :: continuum
+      !! The polarisable continuum the SCF ran in, if any.
       real(dp) :: conv_residual = 1.0e-5_dp
       !! The CPHF residual norm each perturbation is solved to; the Hessian's error is
       !! quadratic in it (module header).
@@ -178,7 +184,7 @@ module trc_scf_hess
 
    integer, parameter :: STEP_SETUP = 1, STEP_D2_1E = 2, STEP_D2_2E = 3, STEP_FX_1E = 4, STEP_FX_2E = 5, &
                          STEP_MO = 6, STEP_G = 7, STEP_CPHF = 8, STEP_ASSEMBLE = 9, STEP_D2_XC = 10, STEP_FX_XC = 11, &
-                         STEP_ECP = 12
+                         STEP_ECP = 12, STEP_PCM = 13
 
    type :: column_store_t
       !! What every perturbation leaves on the host, one column each.
@@ -409,7 +415,7 @@ contains
       ndof = 3*b%natm
 
       call job%steps%init("hessian", [character(len=20) :: "setup", "1e d2", "2e d2", "1e F^x, S^x", "2e F^x", &
-                                      "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x", "ecp"])
+                                      "MO transform", "G[D^x]", "CPHF", "assembly", "xc d2", "xc F^x", "ecp", "pcm d2, F^x"])
       if (job%opts%verbose) call global_logger%info("  hessian: analytic "// &
                                                 merge("R", "U", job%nspin == 1)//merge("HF", "KS", func%nk == 0)//", "// &
                                                 to_string(ndof)//" perturbations, "//to_string(b%nao)// &
@@ -459,7 +465,16 @@ contains
          end select
       end if
       call job%steps%step_off(lp, STEP_SETUP, tc)
-      if (job%fitted) then
+      if (len_trim(job%opts%continuum%model) > 0) allocate (trc_hess_pcm_t :: job%cp%solvent)
+      if (allocated(job%cp%solvent)) then
+         call job%steps%step_on(lp, STEP_PCM, tc)
+         select type (solvent => job%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%setup(b, lp, job%opts%continuum, job%opts%eri_thresh, error)
+         end select
+         call job%steps%step_off(lp, STEP_PCM, tc)
+      end if
+      if (job%fitted .and. .not. error%has_error()) then
          job%cp%fit%k_scale = job%cp%exchange%full
          job%cp%fit%aux_block = job%opts%df_aux_block
          job%df%aux_block = job%opts%df_aux_block
@@ -509,6 +524,12 @@ contains
          select type (xc => job%cp%kernel)
          type is (trc_xc_hess_t)
             call xc%release()
+         end select
+      end if
+      if (allocated(job%cp%solvent)) then
+         select type (solvent => job%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%release()
          end select
       end if
       !$acc exit data delete(job%dw, job%mw, job%dc, half)
@@ -668,6 +689,14 @@ contains
          call job%steps%step_on(lp, STEP_ECP, tc)
          call trc_ecp_hess_skeleton(b, job%opts%ecp, dc, half, error)
          call job%steps%step_off(lp, STEP_ECP, tc)
+      end if
+      if (allocated(job%cp%solvent)) then
+         call job%steps%step_on(lp, STEP_PCM, tc)
+         select type (solvent => job%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%skeleton(b, lp, dc, half)
+         end select
+         call job%steps%step_off(lp, STEP_PCM, tc)
       end if
       !$acc exit data delete(dc, w, ce)
       if (error%has_error()) return
@@ -990,6 +1019,14 @@ contains
             !$acc exit data delete(fx, ds)
             return
          end if
+      end if
+      if (allocated(job%cp%solvent)) then
+         call job%steps%step_on(lp, STEP_PCM, tc)
+         select type (solvent => job%cp%solvent)
+         type is (trc_hess_pcm_t)
+            call solvent%matrices(b, lp, slot, ns, fx)
+         end select
+         call job%steps%step_off(lp, STEP_PCM, tc)
       end if
       call job%steps%step_on(lp, STEP_MO, tc)
       do s = 1, job%nspin
