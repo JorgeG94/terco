@@ -28,6 +28,12 @@ module trc_esp_damping
    !! steps with the others held, and kept if the misfit fell. At most 12 sweeps, or until one gains less than 1e-10
    !! kcal/mol. All of this is metalquicha's, so that the two codes give the same numbers.
    !!
+   !! **Which of two exponents fits better** is all the search asks, and it is answered from the sum over the grid of
+   !! r_b^2 - r_a^2 = (r_b - r_a)(r_b + r_a), where r_b - r_a holds only the centre's own damping, never by subtracting two
+   !! misfits. Close to a minimum those agree to the last bits: noise of 1e-15 in the potential, all that a second thread
+   !! or an atomic update makes, then moved an exponent of water by 3e-6, and one on a bond midpoint, where the misfit is
+   !! flat up to the bound, from 9.99999 to 9.9976.
+   !!
    !! **Twelve sweeps are not enough.** They leave the Gaussian fit of water/6-31G* at 1.2367 kcal/mol, with exponents of
    !! 1.35 and 1.00 on its two equivalent hydrogens; 48 sweeps reach the minimum, 1.1957, and 1.75 on both (the
    !! exponential fit moves by 1e-7 kcal/mol). `max_sweeps` allows them, `converged` says whether a fit got there.
@@ -37,7 +43,7 @@ module trc_esp_damping
    !!
    !! **Launches.** The grid is three, the potential one per block of points. The fit makes, per centre and sweep, one that
    !! folds the other centres into a residual, one per `probe_levels` golden-section steps and two to finish. A launch
-   !! that takes L steps evaluates the 2(2^L - 1) exponents those steps could ask for, so that the host waits for the
+   !! that takes L steps compares the 2^L - 1 pairs of exponents those steps could ask for, so that the host waits for the
    !! device 30/L times and not 30. Each item sums a run of the grid's points into a slot of its own and the host adds the
    !! slots in order: no atomics, and the same sum in every run, so a flat exponent does not wander from run to run.
    !!
@@ -87,7 +93,7 @@ module trc_esp_damping
       !! The `do concurrent` loops. In a host build they run on the host too, which is how the tests compare the two.
 
    integer, parameter :: DAMP_MAX_LEVELS = 5
-      !! Most golden-section steps one launch may take: 62 exponents for 5 steps
+      !! Most golden-section steps one launch may take: 31 pairs of exponents for 5 steps
 
    ! The grid (metalquicha's VDWSCL, VDWINC, layer count and innermost points; GAMESS's defaults)
    real(dp), parameter :: VDW_SCALE = 0.7_dp
@@ -137,9 +143,9 @@ module trc_esp_damping
    integer, parameter :: CHUNK_MIN = 64
    integer, parameter :: N_CHUNK_MAX = 4096
       !! A probe's sum over the grid is cut into at most this many runs, of at least CHUNK_MIN points. More runs are more
-      !! parallel items and more slots to bring back: 14 exponents x 4096 slots are 0.46 MB.
+      !! parallel items and more slots to bring back: 7 pairs x 4096 slots are 0.23 MB.
    integer, parameter :: DEVICE_LEVELS = 3
-      !! Golden-section steps per launch on the device: 14 exponents, 2.3 times the arithmetic of one step at a time for a
+      !! Golden-section steps per launch on the device: 7 pairs of exponents, 2.3 times the arithmetic of one step at a time for a
       !! third of the launches. An estimate, not a measurement: `probe_levels` is there to time it.
    integer, parameter :: DEVICE_MIN_POINTS = 2000
       !! Two exponentials a point on one core against the latency of a launch and a transfer, some 30 microseconds. An
@@ -964,9 +970,9 @@ contains
 
       real(dp), allocatable :: points(:, :), electronic(:), alpha(:)
       real(dp), allocatable :: total(:), rest(:), monopole(:), argument(:), slots(:)
-      real(dp) :: values(0:2*(2**DAMP_MAX_LEVELS - 1))
-      real(dp) :: best, before, low, high, mid, trial
-      integer :: chunk, n_chunk, k, kind, level, n, n_level, n_probe, node, step, sweep
+      real(dp) :: rises(2**DAMP_MAX_LEVELS - 1)
+      real(dp) :: best, before, low, high, mid, trial, misfit, rise
+      integer :: chunk, n_chunk, k, kind, level, n, n_level, n_pair, node, step, sweep
       logical :: on_device
       type(trc_progress_t) :: progress
 
@@ -979,7 +985,7 @@ contains
       allocate (points(3, n), source=centres%points)
       allocate (electronic(n), source=centres%electronic)
       allocate (alpha(n), source=merge(ALPHA_MIDPOINT, ALPHA_ATOM, centres%atoms(2, :) > 0))
-      allocate (total(npt), rest(npt), monopole(npt), argument(npt), slots(n_chunk*2*(2**plan%levels - 1)))
+      allocate (total(npt), rest(npt), monopole(npt), argument(npt), slots(n_chunk*max(2, 2**plan%levels - 1)))
       if (on_device) then
          !$acc enter data copyin(points, electronic, alpha) create(total, rest, monopole, argument, slots)
       end if
@@ -1007,14 +1013,14 @@ contains
             step = 0
             search: do while (step < MAX_STEPS .and. high - low >= ALPHA_TOL)
                n_level = min(plan%levels, MAX_STEPS - step)
-               n_probe = 2*(2**n_level - 1)
-               call probe(on_device, 1, n_probe, low, high, chunk, n_chunk, npt, rest, monopole, argument, slots, values)
+               n_pair = 2**n_level - 1
+               call probe(on_device, n_pair, low, high, chunk, n_chunk, npt, rest, monopole, argument, slots, rises)
                ! Down the tree of brackets the launch evaluated, one golden-section step a level
                node = 1
                do level = 1, n_level
                   if (high - low < ALPHA_TOL) exit
                   call golden_points(low, high, mid, trial)
-                  if (values(2*node - 1) < values(2*node)) then
+                  if (rises(node) > 0.0_dp) then
                      high = trial
                      node = 2*node
                   else
@@ -1024,10 +1030,11 @@ contains
                end do
                step = step + n_level
             end do search
-            call probe(on_device, 0, 1, low, high, chunk, n_chunk, npt, rest, monopole, argument, slots, values)
-            if (values(0) < best) then
-               best = values(0)
-               alpha(k) = 0.5_dp*(low + high)
+            trial = 0.5_dp*(low + high)
+            call settle(on_device, alpha(k), trial, chunk, n_chunk, npt, rest, monopole, argument, slots, misfit, rise)
+            if (rise < 0.0_dp) then
+               best = misfit
+               alpha(k) = trial
                call join_centre(on_device, alpha(k), npt, rest, monopole, argument, total)
             end if
             call progress%update((sweep - 1)*n + k)
@@ -1061,21 +1068,17 @@ contains
       trial = high - GOLDEN*(high - low)
    end subroutine golden_points
 
-   pure function probe_exponent(p, low, high) result(alpha)
-      !! Exponent `p` of the tree of brackets that starts at [low, high]; p = 0 is the bracket's middle
+   pure subroutine probe_pair(node, low, high, mid, trial)
+      !! The two exponents that node `node` of the tree of brackets that starts at [low, high] compares
       !!
       !! Node 1 is the bracket itself, node 2i the bracket after a step from node i that lowered its top, 2i + 1 after one
-      !! that raised its bottom, and node i compares the exponents 2i - 1 and 2i. The bits of the node under its leading
-      !! one are therefore the way to it.
+      !! that raised its bottom. The bits of a node under its leading one are therefore the way to it.
       !$acc routine seq
-      integer, intent(in) :: p
+      integer, intent(in) :: node
       real(dp), intent(in) :: low, high
-      real(dp) :: alpha
-      real(dp) :: bottom, top, mid, trial
-      integer :: bit, node
-      alpha = 0.5_dp*(low + high)
-      if (p == 0) return
-      node = (p + 1)/2
+      real(dp), intent(out) :: mid, trial
+      real(dp) :: bottom, top
+      integer :: bit
       bottom = low
       top = high
       call golden_points(bottom, top, mid, trial)
@@ -1088,68 +1091,124 @@ contains
          end if
          call golden_points(bottom, top, mid, trial)
       end do
-      alpha = trial
-      if (btest(p, 0)) alpha = mid
-   end function probe_exponent
+   end subroutine probe_pair
 
-   subroutine probe(on_device, first, n_probe, low, high, chunk, n_chunk, npt, rest, monopole, argument, slots, values)
-      !! The misfit, kcal/mol, at the exponents `first` ... `first + n_probe - 1` of the bracket's tree
+   subroutine probe(on_device, n_pair, low, high, chunk, n_chunk, npt, rest, monopole, argument, slots, rises)
+      !! For nodes 1 ... `n_pair` of the bracket's tree, how much the sum of squares rises from the lower to the higher
+      !! exponent
       logical, intent(in) :: on_device
-      integer, intent(in) :: first, n_probe, chunk, n_chunk, npt
+      integer, intent(in) :: n_pair, chunk, n_chunk, npt
       real(dp), intent(in) :: low, high
       real(dp), intent(in) :: rest(npt), monopole(npt), argument(npt)
-      real(dp), intent(inout) :: slots(n_probe*n_chunk)
-      real(dp), intent(inout) :: values(0:*)
-      integer :: t, n_item
+      real(dp), intent(inout) :: slots(n_pair*n_chunk)
+      real(dp), intent(inout) :: rises(n_pair)
+      integer :: c, t, n_item
 
-      n_item = n_probe*n_chunk
+      n_item = n_pair*n_chunk
       if (on_device) then
          do concurrent(t=1:n_item)
-            slots(t) = probe_item(TRC_DC_INDEX(t), first, n_probe, low, high, chunk, npt, rest, monopole, argument)
+            slots(t) = probe_item(TRC_DC_INDEX(t), n_pair, low, high, chunk, npt, rest, monopole, argument)
          end do
          !$acc update self(slots(1:n_item))
       else
          do t = 1, n_item
-            slots(t) = probe_item(t, first, n_probe, low, high, chunk, npt, rest, monopole, argument)
+            slots(t) = probe_item(t, n_pair, low, high, chunk, npt, rest, monopole, argument)
          end do
       end if
-      call add_slots(first, n_probe, n_chunk, npt, slots, values)
+      rises = 0.0_dp
+      do c = 0, n_chunk - 1
+         rises = rises + slots(c*n_pair + 1:(c + 1)*n_pair)
+      end do
    end subroutine probe
 
-   pure subroutine add_slots(first, n_probe, n_chunk, npt, slots, values)
-      !! The runs' sums added in order, and the root mean square of each exponent
-      integer, intent(in) :: first, n_probe, n_chunk, npt
-      real(dp), intent(in) :: slots(n_probe, n_chunk)
-      real(dp), intent(inout) :: values(0:*)
-      integer :: c, p
-      values(first:first + n_probe - 1) = 0.0_dp
+   pure function root_mean_square(n_chunk, npt, slots) result(rms)
+      !! The runs' sums of squares added in order, as a misfit in kcal/mol
+      integer, intent(in) :: n_chunk, npt
+      real(dp), intent(in) :: slots(n_chunk)
+      real(dp) :: rms
+      integer :: c
+      rms = 0.0_dp
       do c = 1, n_chunk
-         do p = 1, n_probe
-            values(first + p - 1) = values(first + p - 1) + slots(p, c)
-         end do
+         rms = rms + slots(c)
       end do
-      do p = first, first + n_probe - 1
-         values(p) = HARTREE_TO_KCALMOL*sqrt(values(p)/real(npt, dp))
-      end do
-   end subroutine add_slots
+      rms = HARTREE_TO_KCALMOL*sqrt(rms/real(npt, dp))
+   end function root_mean_square
 
-   pure function probe_item(t, first, n_probe, low, high, chunk, npt, rest, monopole, argument) result(s)
-      !! One exponent's sum of squared residuals over one run of points; the exponent is the fast index
+   pure function probe_item(t, n_pair, low, high, chunk, npt, rest, monopole, argument) result(rise)
+      !! One pair's rise over one run of points; the pair is the fast index
       !$acc routine seq
-      integer, intent(in) :: t, first, n_probe, chunk, npt
+      integer, intent(in) :: t, n_pair, chunk, npt
       real(dp), intent(in) :: low, high
       real(dp), intent(in) :: rest(npt), monopole(npt), argument(npt)
+      real(dp) :: rise
+      real(dp) :: mid, trial
+      integer :: c
+      c = (t - 1)/n_pair
+      call probe_pair(t - c*n_pair, low, high, mid, trial)
+      rise = run_rise(c + 1, mid, trial, chunk, npt, rest, monopole, argument)
+   end function probe_item
+
+   pure function run_rise(c, from, to, chunk, npt, rest, monopole, argument) result(rise)
+      !! The sum over run `c` of the squared residual at exponent `to` minus the one at `from`, as a product
+      !$acc routine seq
+      integer, intent(in) :: c, chunk, npt
+      real(dp), intent(in) :: from, to
+      real(dp), intent(in) :: rest(npt), monopole(npt), argument(npt)
+      real(dp) :: rise
+      real(dp) :: decay_from, decay_to
+      integer :: g
+      rise = 0.0_dp
+      do g = (c - 1)*chunk + 1, min(c*chunk, npt)
+         decay_from = exp(-from*argument(g))
+         decay_to = exp(-to*argument(g))
+         rise = rise + monopole(g)*(decay_from - decay_to)* &
+                (2.0_dp*rest(g) + monopole(g)*(2.0_dp - decay_from - decay_to))
+      end do
+   end function run_rise
+
+   subroutine settle(on_device, from, to, chunk, n_chunk, npt, rest, monopole, argument, slots, misfit, rise)
+      !! The misfit at exponent `to`, kcal/mol, and how much the sum of squares rises on the way there from `from`
+      logical, intent(in) :: on_device
+      real(dp), intent(in) :: from, to
+      integer, intent(in) :: chunk, n_chunk, npt
+      real(dp), intent(in) :: rest(npt), monopole(npt), argument(npt)
+      real(dp), intent(inout) :: slots(n_chunk, 2)
+      real(dp), intent(out) :: misfit, rise
+      integer :: t
+      if (on_device) then
+         do concurrent(t=1:n_chunk)
+            slots(t, 1) = run_squares(TRC_DC_INDEX(t), to, chunk, npt, rest, monopole, argument)
+            slots(t, 2) = run_rise(TRC_DC_INDEX(t), from, to, chunk, npt, rest, monopole, argument)
+         end do
+         !$acc update self(slots(1:n_chunk, 1:2))
+      else
+         do t = 1, n_chunk
+            slots(t, 1) = run_squares(t, to, chunk, npt, rest, monopole, argument)
+            slots(t, 2) = run_rise(t, from, to, chunk, npt, rest, monopole, argument)
+         end do
+      end if
+      misfit = root_mean_square(n_chunk, npt, slots(:, 1))
+      rise = 0.0_dp
+      do t = 1, n_chunk
+         rise = rise + slots(t, 2)
+      end do
+   end subroutine settle
+
+   pure function run_squares(c, alpha, chunk, npt, rest, monopole, argument) result(s)
+      !! The sum over run `c` of the squared residual at exponent `alpha`
+      !$acc routine seq
+      integer, intent(in) :: c, chunk, npt
+      real(dp), intent(in) :: alpha
+      real(dp), intent(in) :: rest(npt), monopole(npt), argument(npt)
       real(dp) :: s
-      real(dp) :: alpha, residual
-      integer :: c, g
-      c = (t - 1)/n_probe
-      alpha = probe_exponent(first + t - 1 - c*n_probe, low, high)
+      real(dp) :: residual
+      integer :: g
       s = 0.0_dp
-      do g = c*chunk + 1, min((c + 1)*chunk, npt)
+      do g = (c - 1)*chunk + 1, min(c*chunk, npt)
          residual = rest(g) + monopole(g)*(1.0_dp - exp(-alpha*argument(g)))
          s = s + residual*residual
       end do
-   end function probe_item
+   end function run_squares
 
    subroutine sum_squares(on_device, chunk, n_chunk, npt, total, slots, rms)
       !! The misfit of a residual that is complete
@@ -1158,7 +1217,6 @@ contains
       real(dp), intent(in) :: total(npt)
       real(dp), intent(inout) :: slots(n_chunk)
       real(dp), intent(out) :: rms
-      real(dp) :: values(0:0)
       integer :: t
       if (on_device) then
          do concurrent(t=1:n_chunk)
@@ -1170,8 +1228,7 @@ contains
             slots(t) = square_item(t, chunk, npt, total)
          end do
       end if
-      call add_slots(0, 1, n_chunk, npt, slots, values)
-      rms = values(0)
+      rms = root_mean_square(n_chunk, npt, slots)
    end subroutine sum_squares
 
    pure function square_item(t, chunk, npt, total) result(s)
