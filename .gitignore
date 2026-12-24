@@ -83,7 +83,7 @@ __pycache__/
 #   keep    reference*.dat   recorded libfint integrals, the oracles
 #           *.xyz            geometries
 #   ignore  *.bin            multipole dumps, rewritten on every run
-#           *.efp            the fragment potential demo_makefp writes
+#           *.efp            the fragment potential --make-efp writes
 #           *_opt.xyz        check_opt_vs_mqc/check_opt_vs_pyscf's --opt
 #           *_traj.xyz       output, written beside the input geometry
 #                            they ran terco_cli on (water.xyz, hcn.xyz)

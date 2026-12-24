@@ -24,7 +24,7 @@ module trc_imagfreq
    !! quadrupole-quadrupole block by three on top of this.
    !!
    !! Frequencies: by default the 12 Gauss-Legendre nodes t mapped to v = 0.3 (1+t)/(1-t), with the weights of
-   !! the integral over v from 0 to infinity (trc_imagfreq_nodes). Slot 0 of every result is the static one, always
+   !! the integral over v from 0 to infinity (casimir_nodes). Slot 0 of every result is the static one, always
    !! solved because its matrix is the stability test of the reference.
    !!
    !! Method: the dense matrices A+B and A-B (trc_imagfreq_dense). It suits small molecules: memory grows as
@@ -47,7 +47,8 @@ module trc_imagfreq
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
-   use trc_constants, only: PI, trc_atomic_mass_average
+   use trc_casimir, only: casimir_nodes, CASIMIR_N
+   use trc_constants, only: trc_atomic_mass_average
    use trc_decontract, only: trc_decontract_options_t, decontract_options_for_exchange, decontract_options_equal
    use trc_device_memory, only: device_memory_free_bytes
    use trc_eri, only: trc_eri_t
@@ -63,7 +64,7 @@ module trc_imagfreq
    private
 
    public :: trc_imagfreq_options_t, trc_imagfreq_result_t
-   public :: trc_imagfreq_solve, trc_imagfreq_nodes, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
+   public :: trc_imagfreq_solve, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
    public :: trc_imagfreq_refusal, trc_imagfreq_memory_refusal, trc_imagfreq_centre
    public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE
 
@@ -72,10 +73,6 @@ module trc_imagfreq
    integer, parameter :: TRC_IMAGFREQ_DENSE = 1
    !! The dense matrices, one Cholesky factorisation per frequency.
 
-   integer, parameter :: N_NODES = 12
-   !! Default frequencies, the number a fragment potential file carries.
-   real(dp), parameter :: NODE_SCALE = 0.3_dp
-   !! The v0 of the default frequencies, hartree.
    integer(int64), parameter :: FALLBACK_DEVICE_BYTES = 32000000000_int64
    integer(int64), parameter :: FALLBACK_RESIDENT_BYTES = 4000000000_int64
    !! When the free device memory is unknown (a host build): a 32 GB card less 4 GB for what the SCF and the
@@ -354,42 +351,12 @@ contains
       end do
    end function trc_imagfreq_max_pairs
 
-   pure subroutine trc_imagfreq_nodes(n, freq, weight)
-      !! `n` imaginary frequencies, ascending, and the weights of the integral over [0, infinity): Gauss-Legendre
-      !! t in (-1, 1) with v = v0 (1+t)/(1-t) and dv/dt = 2 v0/(1-t)^2, v0 = 0.3 hartree.
-      integer, intent(in) :: n
-      real(dp), intent(out) :: freq(n), weight(n)
-      integer, parameter :: NEWTON_STEPS = 20
-      !! From this start Newton converges quadratically; six steps reach round-off for any n used here.
-      real(dp) :: t, dt, p0, p1, p2, dp1
-      integer :: k, j, it
-
-      do k = 1, n
-         t = -cos(PI*(k - 0.25_dp)/(n + 0.5_dp))
-         do it = 1, NEWTON_STEPS
-            p0 = 1.0_dp
-            p1 = t
-            do j = 2, n
-               p2 = ((2*j - 1)*t*p1 - (j - 1)*p0)/j
-               p0 = p1
-               p1 = p2
-            end do
-            dp1 = n*(t*p1 - p0)/(t*t - 1.0_dp)
-            dt = p1/dp1
-            t = t - dt
-            if (abs(dt) <= 2.0_dp*epsilon(t)) exit
-         end do
-         freq(k) = NODE_SCALE*(1.0_dp + t)/(1.0_dp - t)
-         weight(k) = 2.0_dp/((1.0_dp - t*t)*dp1**2)*2.0_dp*NODE_SCALE/(1.0_dp - t)**2
-      end do
-   end subroutine trc_imagfreq_nodes
-
    subroutine set_frequencies(opts, res)
       !! Slot 0 static, then the caller's frequencies (no weights) or the default nodes.
       type(trc_imagfreq_options_t), intent(in) :: opts
       type(trc_imagfreq_result_t), intent(inout) :: res
       integer :: nf
-      nf = N_NODES
+      nf = CASIMIR_N
       if (allocated(opts%freq)) nf = size(opts%freq)
       allocate (res%freq(0:nf), res%weight(0:nf))
       res%freq = 0.0_dp
@@ -397,7 +364,7 @@ contains
       if (allocated(opts%freq)) then
          if (nf > 0) res%freq(1:nf) = opts%freq
       else
-         call trc_imagfreq_nodes(nf, res%freq(1:nf), res%weight(1:nf))
+         call casimir_nodes(nf, res%freq(1:nf), res%weight(1:nf))
       end if
    end subroutine set_frequencies
 

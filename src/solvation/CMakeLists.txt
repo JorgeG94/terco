@@ -5,3 +5,5 @@ target_sources(
           trc_pcm.F90         # the polarisable continuum: cavity, charges, operator
           trc_pcm_grad.F90    # the PCM analytic gradient: grad_qv + grad_nuc + grad_solver
 )
+
+add_subdirectory(efp)

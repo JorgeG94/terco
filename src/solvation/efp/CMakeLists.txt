@@ -1,0 +1,11 @@
+target_sources(
+  ${main_lib}
+  PRIVATE
+          trc_efp_potential.F90   # one effective fragment potential in memory
+          trc_efp_read.F90        # a potential from a GAMESS MAKEFP (.efp) file
+          trc_efp_system.F90      # many placed fragments as flat device arrays
+          trc_efp_multipole.F90   # electrostatics and the induced dipoles
+          trc_efp_integrals.F90   # overlap, kinetic and multipole-potential blocks of close fragment pairs
+          trc_efp_pair.F90        # exchange repulsion, dispersion and charge transfer
+          trc_efp_energy.F90      # the interaction energy: every term, timed
+)
