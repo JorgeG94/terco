@@ -27,7 +27,9 @@ module trc_efp_quantum
    !! this damping it did not improve the fit.
    !!
    !! **Two empirical numbers**, a1 and a2, the same for every molecule. They were fitted to CCSD(T)-level interaction
-   !! energies of small dimers in def2-TZVPD, without a counterpoise correction, and with potentials of --make-efp-shift
+   !! energies of 131 small dimers (hydrogen-bonded, polar, dispersive and aromatic contacts of protein fragments, formic
+   !! acid with formamide and formamidine; none of the S22 or S66 sets) with a mean absolute error of 0.15 kcal/mol, in
+   !! def2-TZVPD, without a counterpoise correction, and with potentials of --make-efp-shift
    !! exact. With another basis or GAMESS's shift they are not the best ones.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
@@ -53,8 +55,8 @@ module trc_efp_quantum
 
    type :: trc_efp_quantum_parameters_t
       !! Fitted as the module header says
-      real(dp) :: a1 = 0.934_dp
-      real(dp) :: a2 = 0.561_dp
+      real(dp) :: a1 = 1.064_dp
+      real(dp) :: a2 = -0.862_dp
          !! Bohr
    end type trc_efp_quantum_parameters_t
 
@@ -406,9 +408,9 @@ contains
       end do
       c6 = 3.0_dp/PI*c6
       c8 = 15.0_dp/PI*c8
-      r0 = radius(2)
-      ! An orbital's quadrupole response can be negative; a ratio without a root counts as none.
-      if (c6 > 0.0_dp .and. c8 > 0.0_dp) r0 = r0 + radius(1)*sqrt(c8/c6)
+      r0 = 0.0_dp
+      ! An orbital's quadrupole response can be negative; without a root of the ratio nothing is damped.
+      if (c6 > 0.0_dp .and. c8 > 0.0_dp) r0 = max(radius(1)*sqrt(c8/c6) + radius(2), 0.0_dp)
       r02 = r0*r0
       r06 = r02*r02*r02
       r6 = r2*r2*r2

@@ -235,7 +235,7 @@ contains
    subroutine test_quantum(error)
       !! --efp-quantum: the terms are in the JSON and add up; a TOML file asks for the same
       type(error_type), allocatable, intent(out) :: error
-      character(len=26), parameter :: TERM(6) = [character(len=26) :: "first-order energy", "relaxation energy", &
+      character(len=32), parameter :: TERM(6) = [character(len=32) :: "first-order energy", "relaxation energy", &
                                                  "far electrostatic energy", "many-body induction energy", &
                                                  "correlation electrostatic energy", "dispersion energy"]
       character(len=*), parameter :: FIT = "basis_sets/def2-universal-jkfit.json"
