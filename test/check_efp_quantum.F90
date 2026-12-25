@@ -24,6 +24,7 @@ module check_efp_quantum_suite
 
    character(len=*), parameter :: REF = "efp_quantum_water_ammonia.ref"
    integer, parameter :: PAIRS(2, 3) = reshape([1, 2, 1, 3, 3, 5], [2, 3])
+   integer, parameter :: FAR_PAIRS(2, 3) = reshape([1, 6, 2, 6, 4, 6], [2, 3])
       !! Those of the reference: a hydrogen bond to ammonia and two waters near water
 
 contains
@@ -57,11 +58,10 @@ contains
       call check(error,.not. err%has_error(), "the potentials do not load: "//err%get_message())
    end subroutine load
 
-   subroutine pair_energies(error, options, frozen, relaxed, correlation)
+   subroutine pair_energies(error, options, frozen, relaxed)
       type(error_type), allocatable, intent(out) :: error
       type(efp_quantum_pair_options_t), intent(in) :: options
       real(dp), intent(out) :: frozen(:), relaxed(:)
-      real(dp), intent(out), optional :: correlation(:)
       type(trc_efp_potential_t), allocatable :: potentials(:)
       type(trc_efp_system_t) :: system
       type(error_t) :: err
@@ -70,7 +70,7 @@ contains
       call load(error, potentials, type_of, r)
       if (allocated(error)) return
       call trc_efp_system_build(potentials, type_of, r, system, err)
-      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS, options, frozen, relaxed, err, correlation)
+      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS, options, frozen, relaxed, err)
       call check(error,.not. err%has_error(), err%get_message())
       call system%release()
    end subroutine pair_energies
@@ -126,29 +126,49 @@ contains
    end subroutine test_fitted
 
    subroutine test_correlation(error)
+      !! Pairs ten Angstrom and more apart, where the change of the multipoles is the change of the densities
       type(error_type), allocatable, intent(out) :: error
-      type(efp_quantum_pair_options_t) :: options
-      real(dp) :: frozen(3), relaxed(3), change(3), want(3)
-      integer :: u, turn
+      type(trc_efp_potential_t), allocatable :: potentials(:)
+      type(trc_efp_quantum_options_t) :: options
+      type(trc_efp_quantum_energy_t) :: energy
+      type(error_t) :: err
+      integer, allocatable :: type_of(:), at(:)
+      real(dp), allocatable :: r(:, :)
+      real(dp) :: unused(3), want(3)
+      integer :: u, turn, k, f, n
       call ref_require(REF, u)
-      call ref_read_vector(u, "FROZEN", 3, frozen)
-      call ref_read_vector(u, "RELAXED", 3, relaxed)
+      call ref_read_vector(u, "FROZEN", 3, unused)
+      call ref_read_vector(u, "RELAXED", 3, unused)
       call ref_read_vector(u, "CORRELATION", 3, want)
       call ref_close(u)
-      options%grid_level = 3
-      do turn = 1, 2
-         call pair_energies(error, options, frozen, relaxed, change)
-         if (allocated(error)) return
-         ! The two programs' grids, and then the fitting error too
-         call check(error, maxval(abs(change - want)) < merge(3.0e-7_dp, 3.0e-6_dp, turn == 1), "correlation "// &
-                    to_string(maxval(abs(change - want)), "es10.2"))
-         if (allocated(error)) return
-         options%fitting_basis = "basis_sets/def2-universal-jkfit.json"
-      end do
-      options%functional = ""
-      call pair_energies(error, options, frozen, relaxed, change)
+      call load(error, potentials, type_of, r)
       if (allocated(error)) return
-      call check(error, maxval(abs(change)) < 1.0e-6_dp, "Hartree-Fock densities have no change")
+      allocate (at(size(type_of) + 1))
+      at(1) = 0
+      do f = 1, size(type_of)
+         at(f + 1) = at(f) + potentials(type_of(f))%n_atoms
+      end do
+      options%timings = .false.
+      options%close_ratio = 0.0_dp
+      do turn = 1, 2
+         if (turn == 2) options%pair%fitting_basis = "basis_sets/def2-universal-jkfit.json"
+         do k = 1, size(want)
+            associate (a => FAR_PAIRS(1, k), b => FAR_PAIRS(2, k))
+               n = at(a + 1) - at(a)
+               call trc_efp_quantum_compute(potentials, type_of([a, b]), &
+                                            reshape([r(:, at(a) + 1:at(a + 1)), r(:, at(b) + 1:at(b + 1))], &
+                                                    [3, n + at(b + 1) - at(b)]), energy, err, options)
+            end associate
+            call check(error,.not. err%has_error(), err%get_message())
+            if (allocated(error)) return
+            call check(error, abs(energy%correlation - want(k)) < 0.02_dp*maxval(abs(want)), "correlation "// &
+                       to_string(energy%correlation, "es12.4")//to_string(want(k), "es12.4"))
+            if (allocated(error)) return
+         end do
+      end do
+      options%pair%functional = ""
+      call trc_efp_quantum_compute(potentials, type_of, r, energy, err, options)
+      call check(error, energy%correlation == 0.0_dp, "a correction without a functional")
    end subroutine test_correlation
 
    subroutine whole(error, options, energy, efp2)

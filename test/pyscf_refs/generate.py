@@ -4973,11 +4973,11 @@ def _efp_basis(lines, first):
     return basis
 
 
-def gen_efp_quantum(name, potentials, pairs):
+def gen_efp_quantum(name, potentials, pairs, far):
     """check_efp_quantum.F90: the Hartree-Fock interaction energy of the fragment `pairs` of test/efp/<name>.xyz (from 1), of
-    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; the change of the
-    frozen densities' electrostatic energy from Hartree-Fock's to PBE0's (CORRELATION); and the damped dispersion
-    of all fragments, summed here from the potential files' tensors:
+    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; for the pairs
+    `far`, which do not overlap, the change of the densities' electrostatic energy from Hartree-Fock's to PBE0's
+    (CORRELATION); and the damped dispersion of all fragments, summed here from the potential files' tensors:
         E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2."""
     geometry = TEST / "efp" / (name + ".xyz")
     rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
@@ -5037,7 +5037,7 @@ def gen_efp_quantum(name, potentials, pairs):
         assert mf.converged
         return mf
 
-    single = {f: run([f]) for f in sorted({p - 1 for pair in pairs for p in pair})}
+    single = {f: run([f]) for f in sorted({p - 1 for pair in pairs + far for p in pair})}
     frozen, relaxed = [], []
     for a, b in pairs:
         both = run([a - 1, b - 1])
@@ -5070,7 +5070,7 @@ def gen_efp_quantum(name, potentials, pairs):
     changed = {f: correlated(mf.mol) for f, mf in single.items()}
     correlation = [electrostatic(single[a - 1].mol, single[b - 1].mol, changed[a - 1], changed[b - 1]) -
                    electrostatic(single[a - 1].mol, single[b - 1].mol, single[a - 1].make_rdm1(), single[b - 1].make_rdm1())
-                   for a, b in pairs]
+                   for a, b in far]
     ref = RefWriter(f"efp_quantum_{name}.ref")
     ref.header(f"efp_quantum {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
     ref.vector("FROZEN", frozen)
@@ -11048,7 +11048,7 @@ CASES = {
     "efp_energy_dimer": lambda: gen_efp_energy("water_dimer", ["water"] * 2),
     "efp_energy_mixed": lambda: gen_efp_energy("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"]),
     "efp_quantum_mixed": lambda: gen_efp_quantum("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"],
-                                                 [(1, 2), (1, 3), (3, 5)]),
+                                                 [(1, 2), (1, 3), (3, 5)], [(1, 6), (2, 6), (4, 6)]),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),

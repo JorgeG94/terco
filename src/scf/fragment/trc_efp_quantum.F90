@@ -4,7 +4,7 @@ module trc_efp_quantum
    !! The interaction energy of rigid fragments with the close pairs from Hartree-Fock theory in place of EFP2's expansions:
    !!
    !!     E = sum_close [ E_HF(AB) - E_HF(A) - E_HF(B) ] + sum_far E_multipole(AB)
-   !!       + sum_close [ E_es(rho_A', rho_B') - E_es(rho_A, rho_B) ] + E_dispersion
+   !!       + sum_all [ E_multipole(M_A', M_B') - E_multipole(M_A, M_B) ] + E_dispersion
    !!       + [ E_pol(all) - sum_close E_pol(AB) ]
    !!
    !! The fragments, their placement, orbitals, multipoles and response tensors are those of the EFP2 energy
@@ -15,9 +15,9 @@ module trc_efp_quantum
    !! Hartree-Fock energy of a close pair, started from the frozen fragment orbitals, has none of them, and a few Fock
    !! builds a pair give it (`trc_efp_quantum_pair`).
    !!
-   !! **Correlation** changes the fragments' own densities, and with them the electrostatics of a pair, by as much as the
-   !! dispersion's error: Hartree-Fock makes a carbonyl too polar. The second line has that change, from the frozen
-   !! densities of PBE0, for close pairs. Far pairs keep the potentials' multipoles.
+   !! **Correlation** changes the fragments' own charge distributions, and with them the electrostatics of a pair: by 1
+   !! kcal/mol for the formic acid dimer, since Hartree-Fock makes a carbonyl too polar. The second line has that change
+   !! for all pairs, M being the potentials' multipoles and M' those of the fragments' PBE0 densities.
    !!
    !! **Far pairs** interact by their multipoles, dispersion and the induced dipoles; a pair is close when the shortest
    !! distance between its atoms is below `close_ratio` times the sum of their van der Waals radii.
@@ -39,7 +39,7 @@ module trc_efp_quantum
    use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_field, efp_multipole_induction, &
                                 efp_multipole_tile, efp_induction_t
    use trc_efp_potential, only: trc_efp_potential_t
-   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_options_t
+   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_multipoles, efp_quantum_pair_options_t
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_CENTRE, N_OP, N_DY, OP_CENTRE, DY_ISO, &
                              DY_ISO_QQ, DY_POL
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -80,7 +80,7 @@ module trc_efp_quantum
       real(dp) :: many_body = 0.0_dp
          !! The induced dipoles' energy beyond that of the close pairs
       real(dp) :: correlation = 0.0_dp
-         !! The change of the close pairs' electrostatics by the correlation within the fragments
+         !! The change of the electrostatics by the correlation within the fragments
       real(dp) :: dispersion = 0.0_dp
          !! The sum of the next two
       real(dp) :: dispersion_e6 = 0.0_dp, dispersion_e8 = 0.0_dp
@@ -90,9 +90,10 @@ module trc_efp_quantum
          !! Of the placement, Bohr rms
    end type trc_efp_quantum_energy_t
 
-   integer, parameter :: ST_PLACE = 1, ST_FAR = 2, ST_DISPERSION = 3, ST_PAIRS = 4, ST_PAIR_FAR = 5, N_STEP = 5
+   integer, parameter :: ST_PLACE = 1, ST_FAR = 2, ST_DISPERSION = 3, ST_PAIRS = 4, ST_PAIR_FAR = 5, ST_CORRELATION = 6, N_STEP = 6
    character(len=*), parameter :: STEP_NAMES(N_STEP) = [character(len=24) :: "placement", "multipoles, all", "dispersion", &
-                                                        "SCF of close pairs", "multipoles, close pairs"]
+                                                        "SCF of close pairs", "multipoles, close pairs", &
+                                                        "correlated multipoles"]
    integer, parameter :: P_E6 = 1, P_E8 = 2, N_PART = 2
 
 contains
@@ -112,7 +113,7 @@ contains
       type(step_table_t) :: steps
       type(timer_type) :: whole, clock
       integer, allocatable :: pairs(:, :)
-      real(dp), allocatable :: frozen(:), relaxed(:), correlation(:)
+      real(dp), allocatable :: frozen(:), relaxed(:)
       integer :: level
 
       if (error%has_error()) return
@@ -132,13 +133,17 @@ contains
          energy%mean_misfit = system%mean_misfit
          call close_pairs(potentials, system, opts%close_ratio, pairs)
          energy%close_pairs = size(pairs, 2)
-         allocate (frozen(size(pairs, 2)), relaxed(size(pairs, 2)), correlation(size(pairs, 2)))
+         allocate (frozen(size(pairs, 2)), relaxed(size(pairs, 2)))
          call steps%step_on(lp, ST_PAIRS, clock)
-         call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, frozen, relaxed, error, correlation)
+         call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, frozen, relaxed, error)
          call steps%step_off(lp, ST_PAIRS, clock)
          energy%first_order = sum(frozen)
          energy%relaxation = sum(relaxed) - energy%first_order
-         energy%correlation = sum(correlation)
+         call steps%step_on(lp, ST_CORRELATION, clock)
+         if (.not. error%has_error() .and. len_trim(opts%pair%functional) > 0) then
+            call electrostatic_change(potentials, type_of, coordinates, system, opts, energy%correlation, error)
+         end if
+         call steps%step_off(lp, ST_CORRELATION, clock)
          call steps%step_on(lp, ST_DISPERSION, clock)
          if (.not. error%has_error()) call dispersion(system, opts%parameters, energy)
          call steps%step_off(lp, ST_DISPERSION, clock)
@@ -167,6 +172,34 @@ contains
       call system%release()
       call lp%release()
    end subroutine trc_efp_quantum_compute
+
+   subroutine electrostatic_change(potentials, type_of, coordinates, system, options, change, error)
+      !! The multipoles' energy with the correlated fragments' multipoles less that with the potentials' own, of all pairs
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(in) :: coordinates(:, :)
+      type(trc_efp_system_t), intent(inout) :: system
+      type(trc_efp_quantum_options_t), intent(in) :: options
+      real(dp), intent(out) :: change
+      type(error_t), intent(inout) :: error
+      type(trc_efp_potential_t), allocatable :: corrected(:)
+      type(trc_efp_system_t) :: other
+      logical :: screened
+
+      change = 0.0_dp
+      call efp_quantum_pair_multipoles(potentials, options%pair, corrected, error)
+      if (error%has_error()) return
+      call trc_efp_system_build(corrected, type_of, coordinates, other, error, options%best_fit)
+      if (.not. error%has_error()) then
+         ! The screening exponents belong to the potentials' own multipoles: neither energy has the penetration.
+         other%has_screen = .false.
+         screened = system%has_screen
+         system%has_screen = .false.
+         change = efp_multipole_electrostatics(other) - efp_multipole_electrostatics(system)
+         system%has_screen = screened
+      end if
+      call other%release()
+   end subroutine electrostatic_change
 
    subroutine close_pairs(potentials, system, ratio, pairs)
       !! The fragment pairs whose nearest atoms are within `ratio` times the sum of their van der Waals radii

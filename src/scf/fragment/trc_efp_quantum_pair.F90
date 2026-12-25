@@ -8,16 +8,14 @@ module trc_efp_quantum_pair
    !!                                       first-order electrostatics and exchange, to all orders in the overlap)
    !!     relaxed = E_HF(AB) - E_A - E_B    after the orbitals have relaxed: induction, its exchange, charge transfer
    !!
-   !! and, on request, how much correlation changes the electrostatic energy between the frozen fragments,
-   !!
-   !!     correlation = E_es[rho_A', rho_B'] - E_es[rho_A, rho_B]
-   !!
-   !! with rho the frozen Hartree-Fock densities and rho' those of a hybrid functional, one Kohn-Sham SCF a fragment.
-   !! Hartree-Fock makes polar bonds, a carbonyl's above all, too polar: the change is +1.1 kcal/mol for the formic acid
-   !! dimer with PBE0.
-   !!
    !! Nothing is expanded in multipoles or in powers of the overlap, so both hold at any distance. Neither is corrected for
    !! basis set superposition.
+   !!
+   !! **Correlation within a fragment** changes its charge distribution: Hartree-Fock makes a carbonyl too polar.
+   !! `efp_quantum_pair_multipoles` adds to a potential's multipoles their change from the Hartree-Fock density to a hybrid
+   !! functional's, from one Kohn-Sham SCF a potential. It is the multipoles that are changed and not the densities of the
+   !! pairs, because at contact the change of the charge penetration comes with one of the exchange, which is not known:
+   !! with the densities themselves the error of contacts between nonpolar groups grew.
    !!
    !! **Cost.** The frozen determinant is a good start: the SCF needs a few Fock builds (3 for a water dimer to 0.01
    !! kcal/mol, 5 for the formic acid dimer), against about a dozen from atomic densities. Its energy error is of second
@@ -30,9 +28,8 @@ module trc_efp_quantum_pair
    use trc_basis_json, only: trc_basis_from_json
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_efp_potential, only: trc_efp_potential_t
-   use trc_efp_system, only: trc_efp_system_t, FR_TYPE, FR_NAO, FR_NOCC, FR_CENTRE
-   use trc_chelpg, only: trc_chelpg_potential
-   use trc_eri, only: trc_eri_t, trc_fock_options_t
+   use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_NAO, FR_NOCC, FR_CENTRE
+   use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_multipoles, DMA_DIFFUSE_SWITCH
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
    use trc_scf_df, only: df_jk_t
@@ -43,6 +40,7 @@ module trc_efp_quantum_pair
 
    public :: efp_quantum_pair_options_t
    public :: efp_quantum_pair_energies
+   public :: efp_quantum_pair_multipoles
 
    type :: efp_quantum_pair_options_t
       character(len=:), allocatable :: fitting_basis
@@ -53,7 +51,7 @@ module trc_efp_quantum_pair
          !! The pairs' SCF; the fragments' own is converged as usual. At these the formic acid dimer is within 1e-3 kcal/mol
          !! of convergence.
       character(len=16) :: functional = "pbe0"
-         !! Of the fragments' correlated densities
+         !! Of `efp_quantum_pair_multipoles`
       integer :: grid_level = 2
    end type efp_quantum_pair_options_t
 
@@ -64,26 +62,19 @@ module trc_efp_quantum_pair
       type(trc_scf_result_t) :: res
    end type fragments_job_t
 
-   type :: density_t
-      !! A placed fragment's electrons, (nao, nao), in its own basis functions
-      real(dp), allocatable :: frozen(:, :), correlated(:, :)
-   end type density_t
-
 contains
 
-   subroutine efp_quantum_pair_energies(potentials, system, pairs, options, frozen, relaxed, error, correlation)
-      !! `frozen(k)`, `relaxed(k)` and `correlation(k)`, Hartree, of the fragments `pairs(:, k)`
+   subroutine efp_quantum_pair_energies(potentials, system, pairs, options, frozen, relaxed, error)
+      !! `frozen(k)` and `relaxed(k)`, Hartree, of the fragments `pairs(:, k)`
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(trc_efp_system_t), intent(inout) :: system
       integer, intent(in) :: pairs(:, :)
       type(efp_quantum_pair_options_t), intent(in) :: options
       real(dp), intent(out) :: frozen(:), relaxed(:)
       type(error_t), intent(inout) :: error
-      real(dp), intent(out), optional :: correlation(:)
 
       type(trc_linalg_t) :: la
       type(fragments_job_t) :: job
-      type(density_t), allocatable :: density(:)
       real(dp), allocatable :: own(:)
       real(dp) :: separate
       logical, allocatable :: known(:)
@@ -91,13 +82,11 @@ contains
 
       frozen = 0.0_dp
       relaxed = 0.0_dp
-      if (present(correlation)) correlation = 0.0_dp
       call check_potentials(potentials, error)
       if (error%has_error() .or. size(pairs, 2) == 0) return
       !$acc update self(system%orbitals)
       allocate (own(size(potentials)), source=0.0_dp)
       allocate (known(size(potentials)), source=.false.)
-      allocate (density(system%n_fragments))
       call la%init(1)
       do k = 1, size(pairs, 2)
          separate = 0.0_dp
@@ -111,14 +100,6 @@ contains
                call release_job(job)
             end if
             separate = separate + own(t)
-            if (present(correlation) .and. .not. allocated(density(f)%frozen) .and. .not. error%has_error()) then
-               call fragments_scf(potentials, system, [f], options, options%functional, job, la, error)
-               if (.not. error%has_error()) then
-                  density(f)%correlated = job%res%dmat(:, :, 1)
-                  density(f)%frozen = frozen_density(system, f)
-               end if
-               call release_job(job)
-            end if
             if (error%has_error()) exit
          end do
          if (error%has_error()) exit
@@ -127,9 +108,6 @@ contains
             ! The energy of an iteration is that of the density it starts from: the frozen determinant's is in the first row.
             frozen(k) = job%res%hist_energy(1) - separate
             relaxed(k) = job%res%energy - separate
-            if (present(correlation)) then
-               call electrostatic_change(potentials, system, pairs(:, k), density, job, la, correlation(k), error)
-            end if
          end if
          call release_job(job)
          if (error%has_error()) exit
@@ -208,6 +186,54 @@ contains
       call job%basis%release()
    end subroutine release_job
 
+   subroutine efp_quantum_pair_multipoles(potentials, options, corrected, error)
+      !! `corrected(t)` is `potentials(t)` with the multipoles changed by those of rho' - rho at the same points
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      type(efp_quantum_pair_options_t), intent(in) :: options
+      type(trc_efp_potential_t), allocatable, intent(out) :: corrected(:)
+      type(error_t), intent(inout) :: error
+
+      type(trc_linalg_t) :: la
+      type(trc_efp_system_t) :: alone
+      type(fragments_job_t) :: job
+      type(trc_dma_sites_t) :: sites
+      type(trc_dma_t) :: before, after
+      integer :: t
+
+      call check_potentials(potentials, error)
+      if (error%has_error()) return
+      corrected = potentials
+      call la%init(1)
+      do t = 1, size(potentials)
+         associate (p => potentials(t))
+            ! At the potential's own geometry nothing is turned.
+            call trc_efp_system_build([p], [1], p%points(:, :p%n_atoms), alone, error)
+            if (.not. error%has_error()) then
+               !$acc update self(alone%orbitals)
+               call fragments_scf([p], alone, [1], options, options%functional, job, la, error)
+            end if
+            if (.not. error%has_error()) then
+               sites%points = p%points
+               sites%nuclear = p%nuclear
+               call trc_dma_multipoles(job%basis, frozen_density(alone, 1), sites, before, error, &
+                                       diffuse_switch=DMA_DIFFUSE_SWITCH)
+               call trc_dma_multipoles(job%basis, job%res%dmat(:, :, 1), sites, after, error, &
+                                       diffuse_switch=DMA_DIFFUSE_SWITCH)
+            end if
+            if (.not. error%has_error()) then
+               corrected(t)%electronic = p%electronic + (after%electronic - before%electronic)
+               corrected(t)%dipole = p%dipole + (after%dipole - before%dipole)
+               corrected(t)%quadrupole = p%quadrupole + (after%quadrupole - before%quadrupole)
+               corrected(t)%octupole = p%octupole + (after%octupole - before%octupole)
+            end if
+            call release_job(job)
+            call alone%release()
+         end associate
+         if (error%has_error()) exit
+      end do
+      call la%release()
+   end subroutine efp_quantum_pair_multipoles
+
    function frozen_density(system, f) result(density)
       type(trc_efp_system_t), intent(in) :: system
       integer, intent(in) :: f
@@ -223,82 +249,6 @@ contains
          end associate
       end do
    end function frozen_density
-
-   subroutine electrostatic_change(potentials, system, pair, density, job, la, change, error)
-      !! With d = rho' - rho: the nuclei of each fragment in the potential of the other's d, and of the electrons
-      !! J(rho_A', rho_B') - J(rho_A, rho_B) = J(d_A, rho_B') + J(rho_A, d_B)
-      type(trc_efp_potential_t), intent(in) :: potentials(:)
-      type(trc_efp_system_t), intent(in) :: system
-      integer, intent(in) :: pair(2)
-      type(density_t), intent(in) :: density(:)
-      type(fragments_job_t), intent(inout) :: job
-         !! Of the pair
-      type(trc_linalg_t), intent(inout) :: la
-      real(dp), intent(out) :: change
-      type(error_t), intent(inout) :: error
-
-      type(trc_eri_t) :: eri
-      type(trc_scf_options_t) :: defaults
-      real(dp), allocatable :: d(:, :), g(:, :)
-      integer :: n_a, n, turn
-
-      change = 0.0_dp
-      do turn = 1, 2
-         change = change + nuclei_in_change(potentials, system, pair(turn), pair(3 - turn), density(pair(turn)), error)
-         if (error%has_error()) return
-      end do
-      n_a = system%fragment(FR_NAO, pair(1))
-      n = job%basis%nao
-      if (.not. job%fit%is_ready()) call eri%build(job%basis, defaults%eri_thresh)
-      allocate (d(n, n), g(n, n))
-      !$acc enter data create(d, g)
-      do turn = 1, 2
-         d = 0.0_dp
-         if (turn == 1) then
-            d(n_a + 1:, n_a + 1:) = density(pair(2))%correlated
-         else
-            d(:n_a, :n_a) = density(pair(1))%frozen
-         end if
-         !$acc update device(d)
-         if (job%fit%is_ready()) then
-            call job%fit%build(la, d, g, 1.0_dp, 0.0_dp)
-         else
-            ! No density screen: the result is contracted with another density.
-            call eri%fock_resident(job%basis, d, g, trc_fock_options_t(j_scale=1.0_dp, k_scale=0.0_dp, density_screen=.false.))
-         end if
-         !$acc update self(g)
-         if (turn == 1) then
-            change = change + sum(g(:n_a, :n_a)*(density(pair(1))%correlated - density(pair(1))%frozen))
-         else
-            change = change + sum(g(n_a + 1:, n_a + 1:)*(density(pair(2))%correlated - density(pair(2))%frozen))
-         end if
-      end do
-      !$acc exit data delete(d, g)
-      if (.not. job%fit%is_ready()) call eri%release()
-   end subroutine electrostatic_change
-
-   function nuclei_in_change(potentials, system, source, target, density, error) result(energy)
-      !! The nuclei of the fragment `target` in the potential of the change of `source`'s density
-      type(trc_efp_potential_t), intent(in) :: potentials(:)
-      type(trc_efp_system_t), intent(in) :: system
-      integer, intent(in) :: source, target
-      type(density_t), intent(in) :: density
-      type(error_t), intent(inout) :: error
-      real(dp) :: energy
-      type(trc_basis_t) :: basis
-      real(dp), allocatable :: before(:), after(:), nuclei(:, :)
-
-      energy = 0.0_dp
-      associate (p => potentials(system%fragment(FR_TYPE, target)), row => system%fragment(FR_CENTRE, target))
-         nuclei = system%centre(:, row + 1:row + p%n_atoms)
-         call fragments_basis(potentials, system, [source], basis)
-         ! Each holds the potential of the source's nuclei too, which the difference takes out.
-         call trc_chelpg_potential(basis, density%frozen, nuclei, before, error)
-         call trc_chelpg_potential(basis, density%correlated, nuclei, after, error)
-         if (.not. error%has_error()) energy = sum(p%element*(after - before))
-      end associate
-      call basis%release()
-   end function nuclei_in_change
 
    subroutine density_fit(basis, path, threshold, nocc, la, fit, error)
       type(trc_basis_t), intent(in) :: basis
