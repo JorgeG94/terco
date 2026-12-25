@@ -67,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 142
+   integer, parameter :: NKEYS = 143
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -149,6 +149,7 @@ module trc_run_input
       run_input_key_t("efp", "damping", "efp-damping", KIND_FLOAT), &
       run_input_key_t("efp", "memory", "efp-memory", KIND_FLOAT), &
       run_input_key_t("efp", "quantum", "efp-quantum", KIND_BOOL), &
+      run_input_key_t("efp", "density", "efp-density", KIND_BOOL), &
       run_input_key_t("efp", "fitting_basis", "efp-fitting-basis", KIND_PATH), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &

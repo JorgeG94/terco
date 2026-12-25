@@ -25,12 +25,13 @@ module trc_efp_density
    use trc_cart, only: cart_ncart_of
    use trc_cart_perm, only: cart_perm_powers
    use trc_constants, only: PI
+   use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_system, only: efp_system_superpose
    use trc_error, only: error_t, ERROR_VALIDATION
    implicit none
    private
 
-   public :: efp_density_t, efp_density_system_t
+   public :: efp_density_t, efp_density_system_t, efp_charges_t
    public :: efp_density_from_fit, efp_density_charges
    public :: efp_density_place
    public :: efp_density_energies
@@ -59,6 +60,14 @@ module trc_efp_density
       real(dp) :: misfit = 0.0_dp
          !! Hartree/e, the root mean square error of the potential outside the molecule (`trc_efp_density_fit`)
    end type efp_density_t
+
+   type :: efp_charges_t
+      !! What the electrostatics of `trc_efp_energy` take from one density of every potential's molecule, in place of the
+      !! potentials' own multipoles and screening
+      type(trc_efp_potential_t), allocatable :: potentials(:)
+         !! With that density's multipoles, for fragments far apart
+      type(efp_density_t), allocatable :: densities(:)
+   end type efp_charges_t
 
    type :: efp_density_system_t
       !! Many placed fragments, on the device between `efp_density_place` and `release`

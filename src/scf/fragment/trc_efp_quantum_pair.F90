@@ -31,7 +31,7 @@ module trc_efp_quantum_pair
    use trc_batch, only: common_fac_sp
    use trc_basis_json, only: trc_basis_from_json
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
-   use trc_efp_density, only: efp_density_t
+   use trc_efp_density, only: efp_charges_t
    use trc_efp_density_fit, only: efp_density_fit, efp_density_fit_options_t
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_NAO, FR_NOCC, FR_CENTRE
@@ -47,7 +47,6 @@ module trc_efp_quantum_pair
    public :: efp_quantum_pair_options_t
    public :: efp_quantum_pair_energies
    public :: efp_quantum_pair_correlate
-   public :: efp_quantum_pair_densities
 
    integer, parameter, public :: PAIR_FROZEN = 1, PAIR_RELAXED = 2, PAIR_CHANGE = 3, N_PAIR_ENERGY = 3
       !! What `efp_quantum_pair_energies` gives of a pair
@@ -64,7 +63,7 @@ module trc_efp_quantum_pair
          !! Of `efp_quantum_pair_correlate`
       integer :: grid_level = 2
       type(efp_density_fit_options_t) :: density
-         !! Of `efp_quantum_pair_densities`
+         !! Of the densities `efp_quantum_pair_correlate` fits
    end type efp_quantum_pair_options_t
 
    type :: fragments_job_t
@@ -245,24 +244,34 @@ contains
       call job%basis%release()
    end subroutine release_job
 
-   subroutine efp_quantum_pair_correlate(potentials, options, corrected, error)
+   subroutine efp_quantum_pair_correlate(potentials, options, corrected, error, charges)
       !! `corrected(t)` is `potentials(t)` with the occupied orbitals of the functional and the multipoles changed by those
-      !! of its density less the Hartree-Fock one at the same points
+      !! of its density less the Hartree-Fock one at the same points. Without a functional nothing is changed.
+      !! `charges` are these multipoles and the density itself as Gaussians (`trc_efp_density_fit`), from the same SCF;
+      !! they need `options%fitting_basis`.
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(efp_quantum_pair_options_t), intent(in) :: options
       type(trc_efp_potential_t), allocatable, intent(out) :: corrected(:)
       type(error_t), intent(inout) :: error
+      type(efp_charges_t), intent(out), optional :: charges
 
       type(trc_linalg_t) :: la
       type(trc_efp_system_t) :: alone
       type(fragments_job_t) :: job
+      type(trc_basis_t) :: aux
+      real(dp), allocatable :: frozen(:, :), density(:, :)
       type(trc_dma_sites_t) :: sites
       type(trc_dma_t) :: before, after
       integer :: t
 
       call check_potentials(potentials, error)
       if (error%has_error()) return
+      if (present(charges) .and. .not. allocated(options%fitting_basis)) then
+         call error%set(ERROR_VALIDATION, "fragment densities: they need a Coulomb fitting basis")
+         return
+      end if
       corrected = potentials
+      if (present(charges)) allocate (charges%densities(size(potentials)))
       call la%init(1)
       do t = 1, size(potentials)
          associate (p => potentials(t))
@@ -275,75 +284,56 @@ contains
             if (.not. error%has_error()) then
                sites%points = p%points
                sites%nuclear = p%nuclear
-               call trc_dma_multipoles(job%basis, frozen_density(alone, 1), sites, before, error, &
+               frozen = frozen_density(alone, 1)
+               density = frozen
+               if (len_trim(options%functional) > 0) density = job%res%dmat(:, :, 1)
+               call trc_dma_multipoles(job%basis, frozen, sites, before, error, &
                                        diffuse_switch=DMA_DIFFUSE_SWITCH)
-               call trc_dma_multipoles(job%basis, job%res%dmat(:, :, 1), sites, after, error, &
+               call trc_dma_multipoles(job%basis, density, sites, after, error, &
                                        diffuse_switch=DMA_DIFFUSE_SWITCH)
             end if
-            if (.not. error%has_error()) then
+            if (.not. error%has_error() .and. len_trim(options%functional) > 0) then
                corrected(t)%electronic = p%electronic + (after%electronic - before%electronic)
                corrected(t)%dipole = p%dipole + (after%dipole - before%dipole)
                corrected(t)%quadrupole = p%quadrupole + (after%quadrupole - before%quadrupole)
                corrected(t)%octupole = p%octupole + (after%octupole - before%octupole)
                corrected(t)%canonical(:, :p%n_occ) = job%res%cmo(:, :p%n_occ, 1)
             end if
+            if (present(charges)) then
+               if (.not. error%has_error()) call trc_basis_from_json(options%fitting_basis, job%basis%natm, &
+                                                                     job%basis%at_elem, job%basis%at_r, aux, error, &
+                                                                     force_cart=.true.)
+               if (.not. error%has_error()) then
+                  call aux%to_device()
+                  call efp_density_fit(job%basis, density, job%fit, aux, la, charges%densities(t), error, options%density)
+                  call aux%release()
+               end if
+            end if
             call release_job(job)
             call alone%release()
          end associate
          if (error%has_error()) exit
       end do
+      if (present(charges)) charges%potentials = [(multipoles_only(corrected(t)), t=1, size(corrected))]
       call la%release()
    end subroutine efp_quantum_pair_correlate
 
-   subroutine efp_quantum_pair_densities(potentials, options, densities, error)
-      !! The charge distribution of each potential's molecule as Gaussians (`trc_efp_density_fit`), from one SCF each with
-      !! `options%functional`, or of the potential's own orbitals without one. Needs `options%fitting_basis`.
-      type(trc_efp_potential_t), intent(in) :: potentials(:)
-      type(efp_quantum_pair_options_t), intent(in) :: options
-      type(efp_density_t), allocatable, intent(out) :: densities(:)
-      type(error_t), intent(inout) :: error
-
-      type(trc_linalg_t) :: la
-      type(trc_efp_system_t) :: alone
-      type(fragments_job_t) :: job
-      type(trc_basis_t) :: aux
-      integer :: t
-
-      call check_potentials(potentials, error)
-      if (error%has_error()) return
-      if (.not. allocated(options%fitting_basis)) then
-         call error%set(ERROR_VALIDATION, "fragment densities: they need a Coulomb fitting basis")
-         return
-      end if
-      allocate (densities(size(potentials)))
-      call la%init(1)
-      do t = 1, size(potentials)
-         associate (p => potentials(t))
-            call trc_efp_system_build([p], [1], p%points(:, :p%n_atoms), alone, error)
-            if (.not. error%has_error()) then
-               !$acc update self(alone%orbitals)
-               call fragments_scf([p], alone, [1], options, options%functional, job, la, error)
-            end if
-            if (.not. error%has_error()) call trc_basis_from_json(options%fitting_basis, job%basis%natm, job%basis%at_elem, &
-                                                                  job%basis%at_r, aux, error, force_cart=.true.)
-            if (.not. error%has_error()) then
-               call aux%to_device()
-               if (len_trim(options%functional) > 0) then
-                  call efp_density_fit(job%basis, job%res%dmat(:, :, 1), job%fit, aux, la, densities(t), error, &
-                                       options%density)
-               else
-                  call efp_density_fit(job%basis, frozen_density(alone, 1), job%fit, aux, la, densities(t), error, &
-                                       options%density)
-               end if
-               call aux%release()
-            end if
-            call release_job(job)
-            call alone%release()
-         end associate
-         if (error%has_error()) exit
-      end do
-      call la%release()
-   end subroutine efp_quantum_pair_densities
+   pure function multipoles_only(potential) result(bare)
+      !! A potential without orbitals and response, so that placing it takes no memory for them
+      type(trc_efp_potential_t), intent(in) :: potential
+      type(trc_efp_potential_t) :: bare
+      bare%name = potential%name
+      bare%n_atoms = potential%n_atoms
+      bare%n_points = potential%n_points
+      bare%element = potential%element
+      bare%valence = potential%valence
+      bare%points = potential%points
+      bare%electronic = potential%electronic
+      bare%nuclear = potential%nuclear
+      bare%dipole = potential%dipole
+      bare%quadrupole = potential%quadrupole
+      bare%octupole = potential%octupole
+   end function multipoles_only
 
    function frozen_density(system, f) result(density)
       type(trc_efp_system_t), intent(in) :: system

@@ -16,14 +16,15 @@ module trc_efp_multipole
    use pic_logger, only: logger => global_logger
    use pic_strings, only: to_string
    use trc_efp_potential, only: N_QUADRUPOLE, N_OCTUPOLE
-   use trc_efp_system, only: trc_efp_system_t, N_PT, N_OP, PT_X, PT_Q, PT_QE, PT_QN, PT_ALPHA, PT_D, PT_QUAD, PT_OCT, &
-                             OP_X, OP_POL
+   use trc_efp_system, only: trc_efp_system_t, N_PT, N_OP, N_FR, FR_POINT, FR_NPOINT, PT_X, PT_Q, PT_QE, PT_QN, &
+                             PT_ALPHA, PT_D, PT_QUAD, PT_OCT, OP_X, OP_POL
    use trc_error, only: error_t, ERROR_GENERIC
    use trc_linalg, only: trc_linalg_t
    implicit none
    private
 
    public :: efp_multipole_electrostatics
+   public :: efp_multipole_pairs
    public :: efp_multipole_field
    public :: efp_multipole_induction
    public :: efp_multipole_tile
@@ -119,6 +120,66 @@ contains
       !$acc atomic update
       part(a) = part(a) + energy
    end subroutine electrostatics_item
+
+   function efp_multipole_pairs(system, pairs) result(energy)
+      !! The part of `efp_multipole_electrostatics`, without the charge penetration, that is between the fragments
+      !! `pairs(:, k)`, over all k
+      type(trc_efp_system_t), intent(in) :: system
+      integer, intent(in) :: pairs(:, :)
+      real(dp) :: energy
+      integer, allocatable :: task(:, :)
+      real(dp), allocatable :: part(:)
+      integer :: k, i, n
+
+      energy = 0.0_dp
+      n = sum(system%fragment(FR_NPOINT, pairs(1, :)))
+      if (n == 0) return
+      allocate (task(2, n), part(n))
+      n = 0
+      do k = 1, size(pairs, 2)
+         associate (row => system%fragment(:, pairs(1, k)))
+            do i = 1, row(FR_NPOINT)
+               task(:, n + i) = [row(FR_POINT) + i, pairs(2, k)]
+            end do
+            n = n + row(FR_NPOINT)
+         end associate
+      end do
+      call pairs_launch(n, task, system%n_fragments, system%fragment, system%n_points, system%points, part)
+      energy = sum(part)
+   end function efp_multipole_pairs
+
+   subroutine pairs_launch(n_task, task, n_fragments, fragment, n, points, part)
+      integer, intent(in) :: n_task, n_fragments, n
+      integer, intent(in) :: task(2, n_task), fragment(N_FR, n_fragments)
+      real(dp), intent(in) :: points(N_PT, n)
+      real(dp), intent(out) :: part(n_task)
+      integer :: t
+      !$acc enter data copyin(task) create(part)
+      do concurrent(t=1:n_task)
+         call pairs_item(TRC_DC_INDEX(t), n_task, task, n_fragments, fragment, n, points, part)
+      end do
+      !$acc update self(part)
+      !$acc exit data delete(task, part)
+   end subroutine pairs_launch
+
+   pure subroutine pairs_item(t, n_task, task, n_fragments, fragment, n, points, part)
+      !! A point with all points of another fragment
+      !$acc routine seq
+      integer, intent(in) :: t, n_task, n_fragments, n
+      integer, intent(in) :: task(2, n_task), fragment(N_FR, n_fragments)
+      real(dp), intent(in) :: points(N_PT, n)
+      real(dp), intent(inout) :: part(n_task)
+      real(dp) :: energy, pair
+      integer :: a, b, first
+      a = task(1, t)
+      first = fragment(FR_POINT, task(2, t))
+      energy = 0.0_dp
+      do b = first + 1, first + fragment(FR_NPOINT, task(2, t))
+         call point_pair(points(1, a), points(1, b), .false., pair)
+         energy = energy + pair
+      end do
+      part(t) = energy
+   end subroutine pairs_item
 
    pure subroutine point_pair(a, b, screened, e)
       !! Two expansion points. `r` runs from a to b, and the antisymmetry of the odd ranks is the sign of `r`.

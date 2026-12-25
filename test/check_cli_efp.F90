@@ -42,6 +42,7 @@ contains
                   new_unittest("CLI --efp-fit accepts a distorted fragment", test_fit), &
                   new_unittest("CLI --efp --grad", test_gradient), &
                   new_unittest("CLI --efp-quantum", test_quantum), &
+                  new_unittest("CLI --efp-density", test_density), &
                   new_unittest("CLI --efp refusals", test_refusals) &
                   ]
    end subroutine collect_cli_efp
@@ -272,6 +273,50 @@ contains
       call check(error, abs(again - total) < 1.0e-10_dp, "from the TOML file")
    end subroutine test_quantum
 
+   subroutine test_density(error)
+      !! --efp-density changes the electrostatic energy and nothing else; a TOML file asks for the same
+      type(error_type), allocatable, intent(out) :: error
+      character(len=32), parameter :: OTHER(4) = [character(len=32) :: "polarization energy", "exchange-repulsion energy", &
+                                                  "dispersion energy", "charge-transfer energy"]
+      character(len=*), parameter :: DIMER = "efp/water_dimer.xyz --efp efp/water.efp"
+      character(len=*), parameter :: FIT = "basis_sets/def2-universal-jkfit.json"
+      type(json_file) :: plain, json
+      character(len=:), allocatable :: file
+      real(dp) :: before(2), after(2), again, a, b
+      integer :: k, rc, near
+      logical :: found, density
+
+      call run_cli(error, DIMER, ".plain.json", plain)
+      if (.not. allocated(error)) call run_cli(error, DIMER//" --efp-density --efp-fitting-basis "//FIT, ".density.json", json)
+      if (allocated(error)) return
+      do k = 1, size(OTHER)
+         call plain%get("efp."//trim(OTHER(k)), a, found)
+         if (found) call json%get("efp."//trim(OTHER(k)), b, found)
+         if (.not. allocated(error)) call check(error, found .and. abs(a - b) < 1.0e-14_dp, trim(OTHER(k))//" changed")
+      end do
+      call plain%get("efp.electrostatic energy", before(1), found)
+      call plain%get("efp.interaction energy", before(2), found)
+      call json%get("efp.electrostatic energy", after(1), found)
+      call json%get("efp.interaction energy", after(2), found)
+      call json%get("efp.density pairs", near, found)
+      call json%get("efp.electrostatics of densities", density, found)
+      call plain%destroy()
+      call json%destroy()
+      if (allocated(error)) return
+      call check(error, found .and. density .and. near == 1 .and. abs(after(1) - before(1)) > 1.0e-5_dp .and. &
+                 abs((after(2) - before(2)) - (after(1) - before(1))) < 1.0e-14_dp, "the electrostatics are not the densities'")
+      if (allocated(error)) return
+      file = trim(probe)//".density.toml"
+      call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\ndensity = true\n"// &
+                                "fitting_basis = ""%s""\n' $PWD/efp/water_dimer.xyz $PWD/efp/water.efp $PWD/"//FIT//" > "// &
+                                file, exitstat=rc)
+      call run_cli(error, file, ".density.toml.json", json)
+      if (allocated(error)) return
+      call json%get("efp.interaction energy", again, found)
+      call json%destroy()
+      call check(error, abs(again - after(2)) < 1.0e-10_dp, "from the TOML file")
+   end subroutine test_density
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       call refused(MIXED//" --basis sto-3g", "--basis has no meaning here")
@@ -284,7 +329,11 @@ contains
       call refused("efp/water_dimer.xyz --efp-damping 0.6", "need --efp")
       call refused("efp/water_dimer.xyz --efp-quantum", "need --efp")
       call refused(MIXED//" --efp-quantum --grad", "no gradient of this energy")
-      call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-quantum")
+      call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-quantum or --efp-density")
+      call refused(MIXED//" --efp-density", "needs a fitting basis")
+      call refused(MIXED//" --efp-density --grad", "no gradient of this energy")
+      call refused(MIXED//" --efp-density --efp-quantum", "give one of them")
+      call refused("efp/water_dimer.xyz --efp-density", "need --efp")
       call refused("efp/water_dimer.xyz --efp efp/water.efp --efp-quantum --efp-fitting-basis efp/none.json", "none.json")
       call refused("efp/water_dimer.xyz --efp-fit", "need --efp")
       call refused("efp/water_dimer.xyz --efp efp/water.efp,", "empty file name")
