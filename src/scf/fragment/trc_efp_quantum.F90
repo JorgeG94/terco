@@ -31,6 +31,11 @@ module trc_efp_quantum
    !! acid with formamide and formamidine; none of the S22 or S66 sets) with a mean absolute error of 0.15 kcal/mol, in
    !! def2-TZVPD, without a counterpoise correction, and with potentials of --make-efp-shift
    !! exact. With another basis or GAMESS's shift they are not the best ones.
+   !!
+   !! **Accuracy**, mean absolute error against CCSD(T) at the basis set limit, kcal/mol: 0.26 for the 20 S22 dimers without
+   !! linear molecules (EFP2 with the same multipoles 0.86), 0.22 for 59 of S66. The worst are the stacked adenine-thymine
+   !! dimer (-1.5) and the hydrogen-bonded uracil dimer (-0.8 to -1.1), bound too strongly. In a ring of four waters the
+   !! induced dipoles give two thirds of the many-body Hartree-Fock energy.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
