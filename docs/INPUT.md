@@ -331,6 +331,7 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 | `solver` | string | `--make-efp-solver` | `auto` (the default: dense if it fits in that memory, else iterative), `dense` or `iterative` |
 | `tolerance` | float | `--make-efp-tolerance` | relative residual the iterative response stops at (1e-7) |
 | `max_iterations` | integer | `--make-efp-iterations` | iterations after which the iterative response is an error (60) |
+| `shift` | string | `--make-efp-shift` | `gamess` (the default) or `exact`, the quadrupole tensors that depend on no origin |
 | `multipoles` | string | `--make-efp-multipoles` | `nearest` (the default) or `split`, for a basis with diffuse functions |
 
 ### `[efp]`
@@ -344,6 +345,8 @@ table and `[driver] gradient` can be given beside it; the last adds the gradient
 | `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
 | `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none) |
 | `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
+| `quantum` | bool | `--efp-quantum` | Hartree-Fock theory for the close pairs and a fitted dispersion in place of EFP2's terms; no gradient |
+| `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON) of its Fock builds; without it the integrals are computed directly |
 
 ### `[driver]`
 

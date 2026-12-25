@@ -41,6 +41,7 @@ contains
                   new_unittest("CLI --make-efp, then --efp on its file", test_chain), &
                   new_unittest("CLI --efp-fit accepts a distorted fragment", test_fit), &
                   new_unittest("CLI --efp --grad", test_gradient), &
+                  new_unittest("CLI --efp-quantum", test_quantum), &
                   new_unittest("CLI --efp refusals", test_refusals) &
                   ]
    end subroutine collect_cli_efp
@@ -231,6 +232,46 @@ contains
 
    end subroutine test_gradient
 
+   subroutine test_quantum(error)
+      !! --efp-quantum: the terms are in the JSON and add up; a TOML file asks for the same
+      type(error_type), allocatable, intent(out) :: error
+      character(len=26), parameter :: TERM(6) = [character(len=26) :: "first-order energy", "relaxation energy", &
+                                                 "far electrostatic energy", "many-body induction energy", &
+                                                 "scaled first-order energy", "dispersion energy"]
+      character(len=*), parameter :: FIT = "basis_sets/def2-universal-jkfit.json"
+      type(json_file) :: json
+      character(len=:), allocatable :: file
+      real(dp) :: total, again, v, terms
+      integer :: k, rc, near
+      logical :: found
+
+      call run_cli(error, "efp/water_dimer.xyz --efp efp/water.efp --efp-quantum --efp-fitting-basis "//FIT, ".quantum.json", &
+                   json)
+      if (allocated(error)) return
+      terms = 0.0_dp
+      do k = 1, size(TERM)
+         call json%get("efp."//trim(TERM(k)), v, found)
+         if (.not. allocated(error)) call check(error, found, "no "//trim(TERM(k)))
+         terms = terms + v
+      end do
+      call json%get("efp.interaction energy", total, found)
+      call json%get("efp.close pairs", near, found)
+      call json%destroy()
+      if (allocated(error)) return
+      call check(error, near == 1 .and. abs(total - terms) < 1.0e-14_dp .and. abs(total) > 1.0e-3_dp, &
+                 "the terms do not add up")
+      if (allocated(error)) return
+      file = trim(probe)//".quantum.toml"
+      call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\nquantum = true\n"// &
+                                "fitting_basis = ""%s""\n' $PWD/efp/water_dimer.xyz $PWD/efp/water.efp $PWD/"//FIT//" > "// &
+                                file, exitstat=rc)
+      call run_cli(error, file, ".quantum.toml.json", json)
+      if (allocated(error)) return
+      call json%get("efp.interaction energy", again, found)
+      call json%destroy()
+      call check(error, abs(again - total) < 1.0e-10_dp, "from the TOML file")
+   end subroutine test_quantum
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       call refused(MIXED//" --basis sto-3g", "--basis has no meaning here")
@@ -240,6 +281,10 @@ contains
       call refused(MIXED//" --efp-damping 3", "must be between 0 (none) and 2")
       call refused(MIXED//" --efp-memory 1e-6", "device memory")
       call refused("efp/water_dimer.xyz --efp-damping 0.6", "need --efp")
+      call refused("efp/water_dimer.xyz --efp-quantum", "need --efp")
+      call refused(MIXED//" --efp-quantum --grad", "no gradient of this energy")
+      call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-quantum")
+      call refused("efp/water_dimer.xyz --efp efp/water.efp --efp-quantum --efp-fitting-basis efp/none.json", "none.json")
       call refused("efp/water_dimer.xyz --efp-fit", "need --efp")
       call refused("efp/water_dimer.xyz --efp efp/water.efp,", "empty file name")
       call refused("efp/water_dimer.xyz --efp efp/none.efp", "efp/none.efp")

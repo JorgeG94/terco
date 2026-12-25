@@ -4952,6 +4952,111 @@ def gen_efp_energy(name, potentials):
     ref.write()
 
 
+def _efp_basis(lines, first):
+    """The PROJECTION BASIS SET of a potential file as pyscf shells per atom, for the atoms from number `first` on"""
+    basis, atom, shell = {}, first - 1, None
+    for line in _efp_section(lines, "PROJECTION BASIS SET"):
+        words = line.split()
+        if not words:
+            continue
+        if words[0][0] == "A":
+            atom += 1
+            basis[atom] = []
+        elif words[0].isalpha():
+            shell = [[l] for l in ((0, 1) if words[0] == "L" else ("SPDF".index(words[0]),))]
+            basis[atom] += shell
+        else:
+            for k, target in enumerate(shell):
+                l, exponent = target[0], float(words[1])
+                # pyscf's coefficients are of normalised primitives, the file's are not
+                target.append([exponent, float(words[2 + k]) / gto.gto_norm(l, exponent)])
+    return basis
+
+
+def gen_efp_quantum(name, potentials, pairs):
+    """check_efp_quantum.F90: the Hartree-Fock interaction energy of the fragment `pairs` of test/efp/<name>.xyz (from 1), of
+    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; and the damped
+    dispersion of all fragments, summed here from the potential files' tensors:
+        E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2."""
+    geometry = TEST / "efp" / (name + ".xyz")
+    rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
+    symbols = [row[0] for row in rows]
+    atoms = np.array([[float(x) for x in row[1:4]] for row in rows]) / 0.529177210903
+    centres, alphas, quads, owner, members, basis, first = [], [], [], [], [], {}, 0
+    for f, potential in enumerate(potentials):
+        lines = (TEST / "efp" / (potential + ".efp")).read_text().splitlines()
+        own = np.array([[float(x) for x in line.split()[1:5]] for line in _efp_section(lines, "COORDINATES (BOHR)")
+                        if float(line.split()[5]) > 0.0])[:, :3]
+        members.append(list(range(first, first + len(own))))
+        basis.update(_efp_basis(lines, first))
+        placed = atoms[members[-1]]
+        first += len(own)
+        u, _, vt = np.linalg.svd((own - own.mean(0)).T @ (placed - placed.mean(0)))
+        turn = (u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt).T
+        where, dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")
+        _, quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")
+        n = len(dynamic) // 12
+        d = np.eye(3)
+        average = 0.5 * (np.einsum('ik,jl->ijkl', d, d) + np.einsum('il,jk->ijkl', d, d)) - np.einsum('ij,kl->ijkl', d, d) / 3.0
+        for j in range(n):
+            owner.append(f)
+            centres.append(turn @ (where[j] - own.mean(0)) + placed.mean(0))
+            alphas.append([turn @ _efp_cartesian(dynamic[j + n * k]) @ turn.T for k in range(12)])
+            quads.append([np.sum(quadquad[j + n * k].reshape(3, 3, 3, 3) * average) / 5.0 for k in range(12)])
+    t, w = np.polynomial.legendre.leggauss(12)
+    weight = 0.6 * w / (1.0 - t) ** 2
+    # The files run from the smallest frequency or from the largest: the polarizability falls with it.
+    if np.trace(alphas[0][0]) < np.trace(alphas[0][-1]):
+        weight = weight[::-1]
+    a1, a2 = 0.9, 0.5
+    e6 = e8 = 0.0
+    for i in range(len(owner)):
+        for j in range(i):
+            if owner[i] == owner[j]:
+                continue
+            r = centres[i] - centres[j]
+            n = np.linalg.norm(r)
+            field = 3.0 * np.outer(r, r) / n**5 - np.eye(3) / n**3
+            iso = [np.trace(a, axis1=1, axis2=2) / 3.0 for a in (np.array(alphas[i]), np.array(alphas[j]))]
+            c6 = 3.0 / np.pi * np.sum(weight * iso[0] * iso[1])
+            c8 = 15.0 / np.pi * np.sum(weight * (iso[0] * quads[j] + iso[1] * quads[i]))
+            r0 = a1 * np.sqrt(c8 / c6) + a2
+            trace = [np.trace(alphas[i][k] @ field @ alphas[j][k] @ field) for k in range(12)]
+            e6 -= np.sum(weight * trace) / (2.0 * np.pi) * n**6 / (n**6 + r0**6)
+            e8 -= c8 / (n**8 + r0**8)
+
+    def run(which):
+        names = [(symbols[k] + str(k + 1), k) for f in which for k in members[f]]
+        mol = gto.M(atom=[(label, atoms[k]) for label, k in names], unit="Bohr", cart=True, verbose=0,
+                    basis={label: basis[k] for label, k in names})
+        mf = scf.RHF(mol)
+        mf.conv_tol = 1e-12
+        mf.conv_tol_grad = 1e-8
+        mf.kernel()
+        assert mf.converged
+        return mf
+
+    single = {f: run([f]) for f in sorted({p - 1 for pair in pairs for p in pair})}
+    frozen, relaxed = [], []
+    for a, b in pairs:
+        both = run([a - 1, b - 1])
+        occupied = scipy.linalg.block_diag(*[single[f].mo_coeff[:, single[f].mo_occ > 0] for f in (a - 1, b - 1)])
+        density = 2.0 * occupied @ np.linalg.solve(occupied.T @ both.get_ovlp() @ occupied, occupied.T)
+        separate = single[a - 1].e_tot + single[b - 1].e_tot
+        frozen.append(both.energy_tot(density) - separate)
+        relaxed.append(both.e_tot - separate)
+    ref = RefWriter(f"efp_quantum_{name}.ref")
+    ref.header(f"efp_quantum {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
+    ref.vector("FROZEN", frozen)
+    ref.vector("RELAXED", relaxed)
+    ref.real("A1", a1)
+    ref.real("A2", a2)
+    ref.real("DISPERSION_E6", e6)
+    ref.real("DISPERSION_E8", e8)
+    ref.end()
+    ref.write()
+
+
 def _efp_polarization(potentials, atoms, damping):
     """-1/2 sum mu . F of fragments superposed on `atoms` (Bohr), by one dense solve"""
     points, sites, first = [], [], 0
@@ -10915,6 +11020,8 @@ CASES = {
     "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
     "efp_energy_dimer": lambda: gen_efp_energy("water_dimer", ["water"] * 2),
     "efp_energy_mixed": lambda: gen_efp_energy("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"]),
+    "efp_quantum_mixed": lambda: gen_efp_quantum("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"],
+                                                 [(1, 2), (1, 3), (3, 5)]),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),
