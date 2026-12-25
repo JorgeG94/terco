@@ -14,7 +14,8 @@ module check_efp_quantum_suite
    use trc_efp_energy, only: trc_efp_energy_t, trc_efp_energy_options_t, trc_efp_energy_compute
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_quantum, only: trc_efp_quantum_energy_t, trc_efp_quantum_options_t, trc_efp_quantum_compute
-   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_options_t
+   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_correlate, &
+                                    efp_quantum_pair_options_t, PAIR_FROZEN, PAIR_RELAXED, PAIR_CHANGE, N_PAIR_ENERGY
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, efp_system_assign
    use trc_error, only: error_t
@@ -41,6 +42,7 @@ contains
                   new_unittest("density-fitted pairs", test_fitted), &
                   new_unittest("damped dispersion vs a sum over the files' tensors", test_dispersion), &
                   new_unittest("the correlation's change of the electrostatics, against pyscf", test_correlation), &
+                  new_unittest("the correlation's change of close pairs' first-order energy, against pyscf", test_change), &
                   new_unittest("induced dipoles and quadrupoles vs a dense solve from the files' tensors", test_induction), &
                   new_unittest("without close pairs the multipoles are EFP2's", test_far), &
                   new_unittest("the terms of a cluster add up", test_cluster), &
@@ -73,23 +75,28 @@ contains
       type(error_t) :: err
       integer, allocatable :: type_of(:)
       real(dp), allocatable :: r(:, :)
+      real(dp) :: energy(N_PAIR_ENERGY, 3)
+      energy = 0.0_dp
       call load(error, potentials, type_of, r)
       if (allocated(error)) return
       call trc_efp_system_build(potentials, type_of, r, system, err)
       if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS(:, FIRST:), options, &
-                                                                       frozen(FIRST:), relaxed(FIRST:), err)
+                                                                energy(:, FIRST:), err)
+      frozen = energy(PAIR_FROZEN, :)
+      relaxed = energy(PAIR_RELAXED, :)
       call check(error,.not. err%has_error(), err%get_message())
       call system%release()
    end subroutine pair_energies
 
    subroutine reference(frozen, relaxed, dispersion, a)
       real(dp), intent(out) :: frozen(3), relaxed(3), dispersion(2), a(2)
-      real(dp) :: correlation(3)
+      real(dp) :: correlation(3), change(3)
       integer :: u
       call ref_require(REF, u)
       call ref_read_vector(u, "FROZEN", 3, frozen)
       call ref_read_vector(u, "RELAXED", 3, relaxed)
       call ref_read_vector(u, "CORRELATION", 3, correlation)
+      call ref_read_vector(u, "CHANGE", 3, change)
       call ref_read_real(u, "A1", a(1))
       call ref_read_real(u, "A2", a(2))
       call ref_read_real(u, "DISPERSION_E6", dispersion(1))
@@ -132,6 +139,46 @@ contains
       if (allocated(error)) return
       call check(error, maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))) > 1.0e-8_dp, "the fitting basis was not used")
    end subroutine test_fitted
+
+   subroutine test_change(error)
+      !! The frozen determinants of close pairs with the functional's orbitals less those with the potentials' own, also
+      !! as the energy of a whole system reports it
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_efp_potential_t), allocatable :: potentials(:), corrected(:)
+      type(trc_efp_system_t) :: system, correlated
+      type(efp_quantum_pair_options_t) :: options
+      type(error_t) :: err
+      integer, allocatable :: type_of(:)
+      real(dp), allocatable :: r(:, :)
+      real(dp) :: unused(3), want(3), change(3), energy(N_PAIR_ENERGY, 3)
+      integer :: u, turn
+      call ref_require(REF, u)
+      call ref_read_vector(u, "FROZEN", 3, unused)
+      call ref_read_vector(u, "RELAXED", 3, unused)
+      call ref_read_vector(u, "CORRELATION", 3, unused)
+      call ref_read_vector(u, "CHANGE", 3, want)
+      call ref_close(u)
+      call load(error, potentials, type_of, r)
+      if (allocated(error)) return
+      energy = 0.0_dp
+      do turn = 1, 2
+         if (turn == 2) options%fitting_basis = "basis_sets/def2-universal-jkfit.json"
+         call efp_quantum_pair_correlate(potentials, options, corrected, err)
+         if (.not. err%has_error()) call trc_efp_system_build(potentials, type_of, r, system, err)
+         if (.not. err%has_error()) call trc_efp_system_build(corrected, type_of, r, correlated, err)
+         if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS(:, FIRST:), options, &
+                                                                   energy(:, FIRST:), err, correlated)
+         change = energy(PAIR_CHANGE, :)
+         call correlated%release()
+         call system%release()
+         call check(error,.not. err%has_error(), err%get_message())
+         if (allocated(error)) return
+         ! The two programs' grids are left, 1e-6 Hartree of 2e-4
+         call check(error, maxval(abs(change(FIRST:) - want(FIRST:))) < 2.0e-6_dp, "change of the frozen energy "// &
+                    to_string(maxval(abs(change(FIRST:) - want(FIRST:))), "es10.2"))
+         if (allocated(error)) return
+      end do
+   end subroutine test_change
 
    subroutine test_correlation(error)
       !! Pairs ten Angstrom and more apart, where the change of the multipoles is the change of the densities
@@ -229,6 +276,7 @@ contains
       call ref_read_vector(u, "FROZEN", 3, unused)
       call ref_read_vector(u, "RELAXED", 3, unused)
       call ref_read_vector(u, "CORRELATION", 3, unused)
+      call ref_read_vector(u, "CHANGE", 3, unused)
       call ref_read_real(u, "A1", want)
       call ref_read_real(u, "A2", want)
       call ref_read_real(u, "DISPERSION_E6", want)

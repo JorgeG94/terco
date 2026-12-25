@@ -11,11 +11,15 @@ module trc_efp_quantum_pair
    !! Nothing is expanded in multipoles or in powers of the overlap, so both hold at any distance. Neither is corrected for
    !! basis set superposition.
    !!
-   !! **Correlation within a fragment** changes its charge distribution: Hartree-Fock makes a carbonyl too polar.
-   !! `efp_quantum_pair_multipoles` adds to a potential's multipoles their change from the Hartree-Fock density to a hybrid
-   !! functional's, from one Kohn-Sham SCF a potential. It is the multipoles that are changed and not the densities of the
-   !! pairs, because at contact the change of the charge penetration comes with one of the exchange, which is not known:
-   !! with the densities themselves the error of contacts between nonpolar groups grew.
+   !! **Correlation within a fragment** changes its charge distribution, and with it the electrostatics and the exchange
+   !! repulsion: Hartree-Fock makes a carbonyl too polar and its molecules too small. `efp_quantum_pair_correlate` gives
+   !! potentials the occupied orbitals of a hybrid functional, from one Kohn-Sham SCF each, and adds to their multipoles
+   !! the change from the Hartree-Fock density to that functional's. The frozen energy of a pair with these orbitals less that
+   !! with the potentials' own (both the energy of a determinant, without a functional) is the change of the first-order
+   !! energy, for the third Fock matrix of its kind and no SCF. For water-hydrazine, a hydroxylamine dimer and hydrogen
+   !! peroxide-formaldehyde with bonds of 1.75 to 1.9 Angstrom it is 1.05, 1.70 and 2.17 kcal/mol; the correlation of
+   !! the electrostatics, the exchange and the induction in SAPT2+(3) is 1.38, 2.23 and 2.93, that of the electrostatics
+   !! alone 0.17, -0.19 and 0.73.
    !!
    !! **Cost.** The frozen determinant is a good start: the SCF needs a few Fock builds (3 for a water dimer to 0.01
    !! kcal/mol, 5 for the formic acid dimer), against about a dozen from atomic densities. Its energy error is of second
@@ -40,7 +44,10 @@ module trc_efp_quantum_pair
 
    public :: efp_quantum_pair_options_t
    public :: efp_quantum_pair_energies
-   public :: efp_quantum_pair_multipoles
+   public :: efp_quantum_pair_correlate
+
+   integer, parameter, public :: PAIR_FROZEN = 1, PAIR_RELAXED = 2, PAIR_CHANGE = 3, N_PAIR_ENERGY = 3
+      !! What `efp_quantum_pair_energies` gives of a pair
 
    type :: efp_quantum_pair_options_t
       character(len=:), allocatable :: fitting_basis
@@ -51,7 +58,7 @@ module trc_efp_quantum_pair
          !! The pairs' SCF; the fragments' own is converged as usual. At these the formic acid dimer is within 1e-3 kcal/mol
          !! of convergence.
       character(len=16) :: functional = "pbe0"
-         !! Of `efp_quantum_pair_multipoles`
+         !! Of `efp_quantum_pair_correlate`
       integer :: grid_level = 2
    end type efp_quantum_pair_options_t
 
@@ -64,50 +71,65 @@ module trc_efp_quantum_pair
 
 contains
 
-   subroutine efp_quantum_pair_energies(potentials, system, pairs, options, frozen, relaxed, error)
-      !! `frozen(k)` and `relaxed(k)`, Hartree, of the fragments `pairs(:, k)`
+   subroutine efp_quantum_pair_energies(potentials, system, pairs, options, energy, error, correlated)
+      !! The energies, Hartree, of the fragments `pairs(:, k)`: frozen, relaxed, and the frozen energy with the occupied
+      !! orbitals of `correlated` less that with the potentials' own
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(trc_efp_system_t), intent(inout) :: system
       integer, intent(in) :: pairs(:, :)
       type(efp_quantum_pair_options_t), intent(in) :: options
-      real(dp), intent(out) :: frozen(:), relaxed(:)
+      real(dp), intent(out) :: energy(:, :)
+         !! (N_PAIR_ENERGY, pairs)
       type(error_t), intent(inout) :: error
+      type(trc_efp_system_t), intent(inout), optional :: correlated
+         !! The same fragments with other occupied orbitals; without them the change is zero
 
       type(trc_linalg_t) :: la
       type(fragments_job_t) :: job
-      real(dp), allocatable :: own(:)
-      real(dp) :: separate
+      real(dp), allocatable :: own(:), own_correlated(:)
+      real(dp) :: separate, separate_correlated, first
       logical, allocatable :: known(:)
       integer :: k, side, f, t
 
-      frozen = 0.0_dp
-      relaxed = 0.0_dp
+      energy = 0.0_dp
       call check_potentials(potentials, error)
       if (error%has_error() .or. size(pairs, 2) == 0) return
       !$acc update self(system%orbitals)
-      allocate (own(size(potentials)), source=0.0_dp)
+      if (present(correlated)) then
+         !$acc update self(correlated%orbitals)
+      end if
+      allocate (own(size(potentials)), own_correlated(size(potentials)), source=0.0_dp)
       allocate (known(size(potentials)), source=.false.)
       call la%init(1)
       do k = 1, size(pairs, 2)
          separate = 0.0_dp
+         separate_correlated = 0.0_dp
          do side = 1, 2
             f = pairs(side, k)
             t = system%fragment(FR_TYPE, f)
             if (.not. known(t)) then
                call fragments_scf(potentials, system, [f], options, "", job, la, error)
                own(t) = job%res%energy
+               if (present(correlated) .and. .not. error%has_error()) then
+                  call determinant_energy(correlated, [f], options, job, la, own_correlated(t), error)
+               end if
                known(t) = .true.
                call release_job(job)
             end if
             separate = separate + own(t)
+            separate_correlated = separate_correlated + own_correlated(t)
             if (error%has_error()) exit
          end do
          if (error%has_error()) exit
          call fragments_scf(potentials, system, pairs(:, k), options, "", job, la, error)
          if (.not. error%has_error()) then
             ! The energy of an iteration is that of the density it starts from: the frozen determinant's is in the first row.
-            frozen(k) = job%res%hist_energy(1) - separate
-            relaxed(k) = job%res%energy - separate
+            energy(PAIR_FROZEN, k) = job%res%hist_energy(1) - separate
+            energy(PAIR_RELAXED, k) = job%res%energy - separate
+            if (present(correlated)) then
+               call determinant_energy(correlated, pairs(:, k), options, job, la, first, error)
+               energy(PAIR_CHANGE, k) = first - separate_correlated - energy(PAIR_FROZEN, k)
+            end if
          end if
          call release_job(job)
          if (error%has_error()) exit
@@ -180,14 +202,47 @@ contains
       end if
    end subroutine fragments_scf
 
+   subroutine determinant_energy(system, members, options, job, la, energy, error)
+      !! The Hartree-Fock energy of the determinant of the members' orbitals, made orthogonal, without relaxing it. `job` is
+      !! the finished one of the same members, whose basis and fit are used again.
+      type(trc_efp_system_t), intent(in) :: system
+      integer, intent(in) :: members(:)
+      type(efp_quantum_pair_options_t), intent(in) :: options
+      type(fragments_job_t), intent(inout) :: job
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(out) :: energy
+      type(error_t), intent(inout) :: error
+      type(trc_scf_options_t) :: scf
+      type(trc_scf_guess_t) :: guess
+      type(trc_scf_result_t) :: res
+      integer :: nocc
+      energy = 0.0_dp
+      call fragments_orbitals(system, members, job%basis%nao, guess%orbitals, nocc)
+      scf%verbose = .false.
+      scf%max_iteration = 1
+      scf%df = allocated(options%fitting_basis)
+      if (scf%df) then
+         scf%incremental = .false.
+         call trc_scf_run(job%basis, nocc, nocc, scf, res, guess=guess, la=la, scf_dfjk=job%fit)
+      else
+         call trc_scf_run(job%basis, nocc, nocc, scf, res, guess=guess, la=la)
+      end if
+      if (res%n_history >= 1) energy = res%hist_energy(1)
+      if (res%n_history < 1 .or. .not. abs(energy) < huge(1.0_dp)) then
+         call error%set(ERROR_VALIDATION, "quantum fragment pairs: no energy of the correlated orbitals of fragment "// &
+                        to_string(members(1))//" "//trim(res%message))
+      end if
+   end subroutine determinant_energy
+
    subroutine release_job(job)
       type(fragments_job_t), intent(inout) :: job
       call job%fit%release()
       call job%basis%release()
    end subroutine release_job
 
-   subroutine efp_quantum_pair_multipoles(potentials, options, corrected, error)
-      !! `corrected(t)` is `potentials(t)` with the multipoles changed by those of rho' - rho at the same points
+   subroutine efp_quantum_pair_correlate(potentials, options, corrected, error)
+      !! `corrected(t)` is `potentials(t)` with the occupied orbitals of the functional and the multipoles changed by those
+      !! of its density less the Hartree-Fock one at the same points
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(efp_quantum_pair_options_t), intent(in) :: options
       type(trc_efp_potential_t), allocatable, intent(out) :: corrected(:)
@@ -225,6 +280,7 @@ contains
                corrected(t)%dipole = p%dipole + (after%dipole - before%dipole)
                corrected(t)%quadrupole = p%quadrupole + (after%quadrupole - before%quadrupole)
                corrected(t)%octupole = p%octupole + (after%octupole - before%octupole)
+               corrected(t)%canonical(:, :p%n_occ) = job%res%cmo(:, :p%n_occ, 1)
             end if
             call release_job(job)
             call alone%release()
@@ -232,7 +288,7 @@ contains
          if (error%has_error()) exit
       end do
       call la%release()
-   end subroutine efp_quantum_pair_multipoles
+   end subroutine efp_quantum_pair_correlate
 
    function frozen_density(system, f) result(density)
       type(trc_efp_system_t), intent(in) :: system

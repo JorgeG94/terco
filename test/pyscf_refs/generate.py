@@ -4978,7 +4978,8 @@ def gen_efp_quantum(name, potentials, pairs, far):
     """check_efp_quantum.F90: the Hartree-Fock interaction energy of the fragment `pairs` of test/efp/<name>.xyz (from 1), of
     their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; for the pairs
     `far`, which do not overlap, the change of the densities' electrostatic energy from Hartree-Fock's to PBE0's
-    (CORRELATION); and the damped dispersion of all fragments, summed here from the potential files' tensors:
+    (CORRELATION); for `pairs`, the change of the frozen energy with PBE0's orbitals (CHANGE); and the damped dispersion of
+    all fragments, summed here from the potential files' tensors:
         E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2.
     INDUCTION is the energy of the dipoles and quadrupoles induced in all fragments (trc_efp_response.F90), from the files'
     tensors too, with every derivative of 1/r written out as a tensor and one dense linear system."""
@@ -5057,7 +5058,7 @@ def gen_efp_quantum(name, potentials, pairs, far):
         mf.conv_tol_grad = 1e-7
         mf.kernel()
         assert mf.converged
-        return mf.make_rdm1()
+        return mf
 
     def electrostatic(a, b, density_a, density_b):
         """The energy of the charge distributions of the molecules a and b in each other's field"""
@@ -5071,14 +5072,26 @@ def gen_efp_quantum(name, potentials, pairs, far):
         return energy + np.sum(j * density_a)
 
     changed = {f: correlated(mf.mol) for f, mf in single.items()}
-    correlation = [electrostatic(single[a - 1].mol, single[b - 1].mol, changed[a - 1], changed[b - 1]) -
+    correlation = [electrostatic(single[a - 1].mol, single[b - 1].mol, changed[a - 1].make_rdm1(), changed[b - 1].make_rdm1()) -
                    electrostatic(single[a - 1].mol, single[b - 1].mol, single[a - 1].make_rdm1(), single[b - 1].make_rdm1())
                    for a, b in far]
+
+    def determinant(mf, occupied):
+        """The Hartree-Fock energy of the determinant of these orbitals, made orthogonal"""
+        return mf.energy_tot(2.0 * occupied @ np.linalg.solve(occupied.T @ mf.get_ovlp() @ occupied, occupied.T))
+
+    change = []
+    for k, (a, b) in enumerate(pairs):
+        orbitals = [changed[f].mo_coeff[:, changed[f].mo_occ > 0] for f in (a - 1, b - 1)]
+        both = scf.RHF(gto.conc_mol(single[a - 1].mol, single[b - 1].mol))
+        change.append(determinant(both, scipy.linalg.block_diag(*orbitals)) - frozen[k] -
+                      sum(determinant(single[f], c) for f, c in zip((a - 1, b - 1), orbitals)))
     ref = RefWriter(f"efp_quantum_{name}.ref")
     ref.header(f"efp_quantum {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
     ref.vector("FROZEN", frozen)
     ref.vector("RELAXED", relaxed)
     ref.vector("CORRELATION", correlation)
+    ref.vector("CHANGE", change)
     ref.real("A1", a1)
     ref.real("A2", a2)
     ref.real("DISPERSION_E6", e6)

@@ -54,7 +54,8 @@ module trc_efp_quantum
    use trc_constants, only: PI
    use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_tile
    use trc_efp_potential, only: trc_efp_potential_t
-   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_multipoles, efp_quantum_pair_options_t
+   use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_correlate, efp_quantum_pair_options_t, &
+                                    PAIR_FROZEN, PAIR_RELAXED, PAIR_CHANGE, N_PAIR_ENERGY
    use trc_efp_response, only: efp_response_induction
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_CENTRE, N_OP, N_DY, OP_CENTRE, DY_ISO, &
                              DY_ISO_QQ, DY_POL
@@ -127,13 +128,15 @@ contains
       type(trc_efp_quantum_options_t), intent(in), optional :: options
 
       type(trc_efp_quantum_options_t) :: opts
-      type(trc_efp_system_t) :: system
+      type(trc_efp_potential_t), allocatable :: corrected(:)
+      type(trc_efp_system_t) :: system, correlated
       type(trc_linalg_t) :: lp
       type(step_table_t) :: steps
       type(timer_type) :: whole, clock
       integer, allocatable :: pairs(:, :)
-      real(dp), allocatable :: frozen(:), relaxed(:)
+      real(dp), allocatable :: pair(:, :)
       integer :: level
+      logical :: correlate
 
       if (error%has_error()) return
       if (present(options)) opts = options
@@ -154,17 +157,27 @@ contains
          energy%mean_misfit = system%mean_misfit
          call close_pairs(potentials, system, opts%close_ratio, pairs)
          energy%close_pairs = size(pairs, 2)
-         allocate (frozen(size(pairs, 2)), relaxed(size(pairs, 2)))
-         call steps%step_on(lp, ST_PAIRS, clock)
-         call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, frozen, relaxed, error)
-         call steps%step_off(lp, ST_PAIRS, clock)
-         energy%first_order = sum(frozen)
-         energy%relaxation = sum(relaxed) - energy%first_order
+         allocate (pair(N_PAIR_ENERGY, size(pairs, 2)), source=0.0_dp)
+         correlate = len_trim(opts%pair%functional) > 0
          call steps%step_on(lp, ST_CORRELATION, clock)
-         if (.not. error%has_error() .and. len_trim(opts%pair%functional) > 0) then
-            call electrostatic_change(potentials, type_of, coordinates, system, opts, energy%correlation, error)
+         if (correlate) then
+            call efp_quantum_pair_correlate(potentials, opts%pair, corrected, error)
+            if (.not. error%has_error()) call trc_efp_system_build(corrected, type_of, coordinates, correlated, error, &
+                                                                   opts%best_fit)
          end if
          call steps%step_off(lp, ST_CORRELATION, clock)
+         call steps%step_on(lp, ST_PAIRS, clock)
+         if (.not. error%has_error()) then
+            if (correlate) then
+               call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, pair, error, correlated)
+            else
+               call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, pair, error)
+            end if
+         end if
+         call steps%step_off(lp, ST_PAIRS, clock)
+         energy%first_order = sum(pair(PAIR_FROZEN, :))
+         energy%relaxation = sum(pair(PAIR_RELAXED, :)) - energy%first_order
+         energy%correlation = sum(pair(PAIR_CHANGE, :))
          call steps%step_on(lp, ST_DISPERSION, clock)
          if (.not. error%has_error()) call dispersion(system, opts%parameters, energy)
          call steps%step_off(lp, ST_DISPERSION, clock)
@@ -172,9 +185,11 @@ contains
          if (.not. error%has_error() .and. .not. (system%n_fragments == 2 .and. size(pairs, 2) == 1)) then
             call steps%step_on(lp, ST_FAR, clock)
             call multipoles(system, lp, opts, energy%far_electrostatics, energy%many_body, error)
+            if (correlate .and. .not. error%has_error()) energy%correlation = energy%correlation + &
+                                                                              electrostatic_change(system, correlated)
             call steps%step_off(lp, ST_FAR, clock)
             call steps%step_on(lp, ST_PAIR_FAR, clock)
-            call take_off_pairs(potentials, system, lp, opts, pairs, energy, error)
+            call take_off_pairs(potentials, corrected, system, lp, opts, pairs, energy, error)
             call steps%step_off(lp, ST_PAIR_FAR, clock)
          end if
       end if
@@ -190,37 +205,23 @@ contains
                                  to_string(energy%close_pairs)//" close pairs")
          call steps%report(whole%get_elapsed_time(), 0, 1)
       end if
+      call correlated%release()
       call system%release()
       call lp%release()
    end subroutine trc_efp_quantum_compute
 
-   subroutine electrostatic_change(potentials, type_of, coordinates, system, options, change, error)
+   function electrostatic_change(system, correlated) result(change)
       !! The multipoles' energy with the correlated fragments' multipoles less that with the potentials' own, of all pairs
-      type(trc_efp_potential_t), intent(in) :: potentials(:)
-      integer, intent(in) :: type_of(:)
-      real(dp), intent(in) :: coordinates(:, :)
-      type(trc_efp_system_t), intent(inout) :: system
-      type(trc_efp_quantum_options_t), intent(in) :: options
-      real(dp), intent(out) :: change
-      type(error_t), intent(inout) :: error
-      type(trc_efp_potential_t), allocatable :: corrected(:)
-      type(trc_efp_system_t) :: other
+      type(trc_efp_system_t), intent(inout) :: system, correlated
+      real(dp) :: change
       logical :: screened
-
-      change = 0.0_dp
-      call efp_quantum_pair_multipoles(potentials, options%pair, corrected, error)
-      if (error%has_error()) return
-      call trc_efp_system_build(corrected, type_of, coordinates, other, error, options%best_fit)
-      if (.not. error%has_error()) then
-         ! The screening exponents belong to the potentials' own multipoles: neither energy has the penetration.
-         other%has_screen = .false.
-         screened = system%has_screen
-         system%has_screen = .false.
-         change = efp_multipole_electrostatics(other) - efp_multipole_electrostatics(system)
-         system%has_screen = screened
-      end if
-      call other%release()
-   end subroutine electrostatic_change
+      ! The screening exponents belong to the potentials' own multipoles: neither energy has the penetration.
+      correlated%has_screen = .false.
+      screened = system%has_screen
+      system%has_screen = .false.
+      change = efp_multipole_electrostatics(correlated) - efp_multipole_electrostatics(system)
+      system%has_screen = screened
+   end function electrostatic_change
 
    subroutine close_pairs(potentials, system, ratio, pairs)
       !! The fragment pairs whose nearest atoms are within `ratio` times the sum of their van der Waals radii
@@ -280,16 +281,18 @@ contains
                                   options%induction_iterations, polarization, error)
    end subroutine multipoles
 
-   subroutine take_off_pairs(potentials, system, lp, options, pairs, energy, error)
+   subroutine take_off_pairs(potentials, corrected, system, lp, options, pairs, energy, error)
       !! The Hartree-Fock energies of the close pairs hold these pairs' electrostatics and induction already
       type(trc_efp_potential_t), intent(in) :: potentials(:)
+      type(trc_efp_potential_t), allocatable, intent(in) :: corrected(:)
+         !! Those with the correlated multipoles, if there are any
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
       type(trc_efp_quantum_options_t), intent(in) :: options
       integer, intent(in) :: pairs(:, :)
       type(trc_efp_quantum_energy_t), intent(inout) :: energy
       type(error_t), intent(inout) :: error
-      type(trc_efp_system_t) :: two
+      type(trc_efp_system_t) :: two, two_correlated
       real(dp), allocatable :: nuclei(:, :)
       real(dp) :: electrostatics, polarization
       integer :: types(2)
@@ -306,12 +309,17 @@ contains
          nuclei(:, :n_a) = system%centre(:, first_a + 1:first_a + n_a)
          nuclei(:, n_a + 1:) = system%centre(:, first_b + 1:first_b + n_b)
          call trc_efp_system_build(potentials, types, nuclei, two, error)
+         if (allocated(corrected) .and. .not. error%has_error()) then
+            call trc_efp_system_build(corrected, types, nuclei, two_correlated, error)
+         end if
          deallocate (nuclei)
          if (.not. error%has_error()) then
             call multipoles(two, lp, options, electrostatics, polarization, error)
             energy%far_electrostatics = energy%far_electrostatics - electrostatics
             energy%many_body = energy%many_body - polarization
+            if (allocated(corrected)) energy%correlation = energy%correlation - electrostatic_change(two, two_correlated)
          end if
+         call two_correlated%release()
          call two%release()
       end do
    end subroutine take_off_pairs
