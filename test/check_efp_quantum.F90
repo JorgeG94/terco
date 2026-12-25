@@ -8,7 +8,7 @@ module check_efp_quantum_suite
    use, intrinsic :: iso_fortran_env, only: error_unit
    use pic_strings, only: to_string
    use pic_types, only: dp
-   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use testdrive, only: new_unittest, unittest_type, error_type, check, skip_test
    use pyscf_ref_io, only: ref_require, ref_read_vector, ref_read_real, ref_close
    use trc_efp_energy, only: trc_efp_energy_t, trc_efp_energy_options_t, trc_efp_energy_compute
    use trc_efp_potential, only: trc_efp_potential_t
@@ -25,7 +25,11 @@ module check_efp_quantum_suite
    character(len=*), parameter :: REF = "efp_quantum_water_ammonia.ref"
    integer, parameter :: PAIRS(2, 3) = reshape([1, 2, 1, 3, 3, 5], [2, 3])
    integer, parameter :: FAR_PAIRS(2, 3) = reshape([1, 6, 2, 6, 4, 6], [2, 3])
-      !! Those of the reference: a hydrogen bond to ammonia and two waters near water
+      !! Those of the reference: a hydrogen bond to ammonia and two waters near water; and with water 6 a water and two
+      !! ammonias
+   integer, parameter :: FIRST = merge(1, 2, TRC_LMAX >= 3)
+   integer, parameter :: LAST_FAR = merge(3, 1, TRC_LMAX >= 3)
+      !! Ammonia's basis has an f shell, so a build without f functions has the pairs of waters only
 
 contains
 
@@ -70,7 +74,8 @@ contains
       call load(error, potentials, type_of, r)
       if (allocated(error)) return
       call trc_efp_system_build(potentials, type_of, r, system, err)
-      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS, options, frozen, relaxed, err)
+      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS(:, FIRST:), options, &
+                                                                       frozen(FIRST:), relaxed(FIRST:), err)
       call check(error,.not. err%has_error(), err%get_message())
       call system%release()
    end subroutine pair_energies
@@ -97,17 +102,17 @@ contains
       call pair_energies(error, efp_quantum_pair_options_t(conv_energy=1.0e-9_dp, conv_diis=1.0e-6_dp), frozen, relaxed)
       if (allocated(error)) return
       ! The files' eight decimals and those of the geometry are what is left.
-      call check(error, maxval(abs(frozen - want_frozen)) < 2.0e-7_dp, "frozen "// &
-                 to_string(maxval(abs(frozen - want_frozen)), "es10.2"))
+      call check(error, maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))) < 2.0e-7_dp, "frozen "// &
+                 to_string(maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))), "es10.2"))
       if (allocated(error)) return
-      call check(error, maxval(abs(relaxed - want_relaxed)) < 2.0e-7_dp, "relaxed "// &
-                 to_string(maxval(abs(relaxed - want_relaxed)), "es10.2"))
+      call check(error, maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))) < 2.0e-7_dp, "relaxed "// &
+                 to_string(maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))), "es10.2"))
       if (allocated(error)) return
       call pair_energies(error, efp_quantum_pair_options_t(), frozen, relaxed)
       if (allocated(error)) return
       ! 0.01 kcal/mol, what the default thresholds are for
-      call check(error, maxval(abs(relaxed - want_relaxed)) < 1.6e-5_dp, "relaxed, default thresholds "// &
-                 to_string(maxval(abs(relaxed - want_relaxed)), "es10.2"))
+      call check(error, maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))) < 1.6e-5_dp, "relaxed, default thresholds "// &
+                 to_string(maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))), "es10.2"))
    end subroutine test_pairs
 
    subroutine test_fitted(error)
@@ -118,11 +123,12 @@ contains
       options%fitting_basis = "basis_sets/def2-universal-jkfit.json"
       call pair_energies(error, options, frozen, relaxed)
       if (allocated(error)) return
-      call check(error, maxval(abs(frozen - want_frozen)) < 5.0e-5_dp .and. maxval(abs(relaxed - want_relaxed)) < 5.0e-5_dp, &
-                 "fitted "//to_string(maxval(abs(frozen - want_frozen)), "es10.2")// &
-                 to_string(maxval(abs(relaxed - want_relaxed)), "es10.2"))
+      call check(error, maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))) < 5.0e-5_dp .and. &
+                 maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))) < 5.0e-5_dp, &
+                 "fitted "//to_string(maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))), "es10.2")// &
+                 to_string(maxval(abs(relaxed(FIRST:) - want_relaxed(FIRST:))), "es10.2"))
       if (allocated(error)) return
-      call check(error, maxval(abs(frozen - want_frozen)) > 1.0e-8_dp, "the fitting basis was not used")
+      call check(error, maxval(abs(frozen(FIRST:) - want_frozen(FIRST:))) > 1.0e-8_dp, "the fitting basis was not used")
    end subroutine test_fitted
 
    subroutine test_correlation(error)
@@ -152,10 +158,10 @@ contains
       options%close_ratio = 0.0_dp
       do turn = 1, 2
          if (turn == 2) options%pair%fitting_basis = "basis_sets/def2-universal-jkfit.json"
-         do k = 1, size(want)
+         do k = 1, LAST_FAR
             associate (a => FAR_PAIRS(1, k), b => FAR_PAIRS(2, k))
                n = at(a + 1) - at(a)
-               call trc_efp_quantum_compute(potentials, type_of([a, b]), &
+               call trc_efp_quantum_compute(potentials(:maxval(type_of([a, b]))), type_of([a, b]), &
                                             reshape([r(:, at(a) + 1:at(a + 1)), r(:, at(b) + 1:at(b + 1))], &
                                                     [3, n + at(b + 1) - at(b)]), energy, err, options)
             end associate
@@ -199,6 +205,7 @@ contains
       real(dp) :: frozen(3), relaxed(3), want(2), a(2)
       call reference(frozen, relaxed, want, a)
       options%close_ratio = 0.0_dp
+      options%pair%functional = ""
       options%timings = .false.
       options%parameters%a1 = a(1)
       options%parameters%a2 = a(2)
@@ -215,6 +222,7 @@ contains
       type(trc_efp_quantum_energy_t) :: energy
       type(trc_efp_energy_t) :: efp2
       options%close_ratio = 0.0_dp
+      options%pair%functional = ""
       options%timings = .false.
       call whole(error, options, energy, efp2)
       if (allocated(error)) return
@@ -233,6 +241,10 @@ contains
       type(trc_efp_quantum_energy_t) :: energy
       type(trc_efp_energy_t) :: efp2
       real(dp) :: frozen(3), relaxed(3), want(2), a(2)
+      if (FIRST > 1) then
+         call skip_test(error, "the ammonias need f functions")
+         return
+      end if
       call reference(frozen, relaxed, want, a)
       options%timings = .false.
       call whole(error, options, energy, efp2)
