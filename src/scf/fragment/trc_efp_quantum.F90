@@ -4,8 +4,8 @@ module trc_efp_quantum
    !! The interaction energy of rigid fragments with the close pairs from Hartree-Fock theory in place of EFP2's expansions:
    !!
    !!     E = sum_close [ E_HF(AB) - E_HF(A) - E_HF(B) ] + sum_far E_multipole(AB)
-   !!       + s sum [ first-order energy of the frozen fragments ]
-   !!       + E_dispersion + [ E_pol(all) - sum_close E_pol(AB) ]
+   !!       + sum_close [ E_es(rho_A', rho_B') - E_es(rho_A, rho_B) ] + E_dispersion
+   !!       + [ E_pol(all) - sum_close E_pol(AB) ]
    !!
    !! The fragments, their placement, orbitals, multipoles and response tensors are those of the EFP2 energy
    !! (`trc_efp_energy`), from the same potential files. The form is that of the effective fragment molecular orbital
@@ -15,6 +15,10 @@ module trc_efp_quantum
    !! Hartree-Fock energy of a close pair, started from the frozen fragment orbitals, has none of them, and a few Fock
    !! builds a pair give it (`trc_efp_quantum_pair`).
    !!
+   !! **Correlation** changes the fragments' own densities, and with them the electrostatics of a pair, by as much as the
+   !! dispersion's error: Hartree-Fock makes a carbonyl too polar. The second line has that change, from the frozen
+   !! densities of PBE0, for close pairs. Far pairs keep the potentials' multipoles.
+   !!
    !! **Far pairs** interact by their multipoles, dispersion and the induced dipoles; a pair is close when the shortest
    !! distance between its atoms is below `close_ratio` times the sum of their van der Waals radii.
    !!
@@ -22,10 +26,9 @@ module trc_efp_quantum
    !! the rational form of Becke and Johnson, R^-n -> 1/(R^n + R0^n) with R0 = a1 sqrt(C8/C6) + a2. E7 is left out: with
    !! this damping it did not improve the fit.
    !!
-   !! **Four empirical numbers**, the same for every molecule: a1, a2, the scale of E8 and s, the correlation's change of
-   !! the first-order energy, which Hartree-Fock monomers overestimate. They were fitted to CCSD(T)-level interaction
-   !! energies of small dimers (`FIT` below) in def2-TZVPD, without a counterpoise correction, and with potentials of
-   !! --make-efp-shift exact. With another basis or GAMESS's shift they are not the best ones.
+   !! **Two empirical numbers**, a1 and a2, the same for every molecule. They were fitted to CCSD(T)-level interaction
+   !! energies of small dimers in def2-TZVPD, without a counterpoise correction, and with potentials of --make-efp-shift
+   !! exact. With another basis or GAMESS's shift they are not the best ones.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
@@ -49,12 +52,10 @@ module trc_efp_quantum
    public :: trc_efp_quantum_compute
 
    type :: trc_efp_quantum_parameters_t
-      !! `FIT`: the values fitted as the module header says
+      !! Fitted as the module header says
       real(dp) :: a1 = 0.934_dp
       real(dp) :: a2 = 0.561_dp
          !! Bohr
-      real(dp) :: s8 = 1.133_dp
-      real(dp) :: first_order = -0.151_dp
    end type trc_efp_quantum_parameters_t
 
    type :: trc_efp_quantum_options_t
@@ -79,7 +80,7 @@ module trc_efp_quantum
       real(dp) :: many_body = 0.0_dp
          !! The induced dipoles' energy beyond that of the close pairs
       real(dp) :: correlation = 0.0_dp
-         !! The scaled first-order energy
+         !! The change of the close pairs' electrostatics by the correlation within the fragments
       real(dp) :: dispersion = 0.0_dp
          !! The sum of the next two
       real(dp) :: dispersion_e6 = 0.0_dp, dispersion_e8 = 0.0_dp
@@ -111,7 +112,7 @@ contains
       type(step_table_t) :: steps
       type(timer_type) :: whole, clock
       integer, allocatable :: pairs(:, :)
-      real(dp), allocatable :: frozen(:), relaxed(:)
+      real(dp), allocatable :: frozen(:), relaxed(:), correlation(:)
       integer :: level
 
       if (error%has_error()) return
@@ -131,12 +132,13 @@ contains
          energy%mean_misfit = system%mean_misfit
          call close_pairs(potentials, system, opts%close_ratio, pairs)
          energy%close_pairs = size(pairs, 2)
-         allocate (frozen(size(pairs, 2)), relaxed(size(pairs, 2)))
+         allocate (frozen(size(pairs, 2)), relaxed(size(pairs, 2)), correlation(size(pairs, 2)))
          call steps%step_on(lp, ST_PAIRS, clock)
-         call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, frozen, relaxed, error)
+         call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, frozen, relaxed, error, correlation)
          call steps%step_off(lp, ST_PAIRS, clock)
          energy%first_order = sum(frozen)
          energy%relaxation = sum(relaxed) - energy%first_order
+         energy%correlation = sum(correlation)
          call steps%step_on(lp, ST_DISPERSION, clock)
          if (.not. error%has_error()) call dispersion(system, opts%parameters, energy)
          call steps%step_off(lp, ST_DISPERSION, clock)
@@ -150,7 +152,6 @@ contains
             call steps%step_off(lp, ST_PAIR_FAR, clock)
          end if
       end if
-      energy%correlation = opts%parameters%first_order*(energy%first_order + energy%far_electrostatics)
       energy%total = energy%first_order + energy%relaxation + energy%far_electrostatics + energy%many_body + &
                      energy%correlation + energy%dispersion
       if (.not. error%has_error() .and. .not. abs(energy%total) < huge(1.0_dp)) then
@@ -281,7 +282,7 @@ contains
       call dispersion_launch(n*((n/2 + tile - 1)/tile), tile, n, system%lmo, system%dynamic, system%lmo_owner, &
                              [parameters%a1, parameters%a2], part)
       energy%dispersion_e6 = sum(part(P_E6, :))
-      energy%dispersion_e8 = parameters%s8*sum(part(P_E8, :))
+      energy%dispersion_e8 = sum(part(P_E8, :))
       energy%dispersion = energy%dispersion_e6 + energy%dispersion_e8
    end subroutine dispersion
 

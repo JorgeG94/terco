@@ -340,7 +340,7 @@ no key.
 
 With `--efp-quantum` the terms are others: `"first-order energy"` (of the close pairs' frozen orbitals), `"relaxation energy"`
 (the rest of their Hartree-Fock interaction energy), `"far electrostatic energy"`, `"many-body induction energy"`,
-`"scaled first-order energy"` and `"dispersion energy"` with its parts `"dispersion e6"` and `"dispersion e8"`. They add up
+`"correlation electrostatic energy"` (the change of the close pairs' electrostatics from Hartree-Fock to PBE0 densities of the fragments) and `"dispersion energy"` with its parts `"dispersion e6"` and `"dispersion e8"`. They add up
 to `"interaction energy"`.
 
 With `--grad`, `"efp"` has a `"gradient"` object with one `[x, y, z]` for each fragment under each key: `"shift"`, dE/dX of

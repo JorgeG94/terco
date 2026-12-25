@@ -110,7 +110,7 @@ contains
       call report_line("relaxation", energy%relaxation)
       call report_line("far electrostatics", energy%far_electrostatics)
       call report_line("many-body induction", energy%many_body)
-      call report_line("scaled first order", energy%correlation)
+      call report_line("correlation, electrost.", energy%correlation)
       call report_line("dispersion", energy%dispersion)
       call report_line("  E6", energy%dispersion_e6)
       call report_line("  E8", energy%dispersion_e8)

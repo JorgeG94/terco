@@ -4975,8 +4975,9 @@ def _efp_basis(lines, first):
 
 def gen_efp_quantum(name, potentials, pairs):
     """check_efp_quantum.F90: the Hartree-Fock interaction energy of the fragment `pairs` of test/efp/<name>.xyz (from 1), of
-    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; and the damped
-    dispersion of all fragments, summed here from the potential files' tensors:
+    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; the change of the
+    frozen densities' electrostatic energy from Hartree-Fock's to PBE0's (CORRELATION); and the damped dispersion
+    of all fragments, summed here from the potential files' tensors:
         E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2."""
     geometry = TEST / "efp" / (name + ".xyz")
     rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
@@ -5045,10 +5046,36 @@ def gen_efp_quantum(name, potentials, pairs):
         separate = single[a - 1].e_tot + single[b - 1].e_tot
         frozen.append(both.energy_tot(density) - separate)
         relaxed.append(both.e_tot - separate)
+
+    def correlated(mol):
+        mf = dft.RKS(mol, xc="pbe0")
+        mf.grids.level = 5
+        mf.conv_tol = 1e-12
+        mf.conv_tol_grad = 1e-7
+        mf.kernel()
+        assert mf.converged
+        return mf.make_rdm1()
+
+    def electrostatic(a, b, density_a, density_b):
+        """The energy of the charge distributions of the molecules a and b in each other's field"""
+        energy = 0.0
+        for mol, density, other in ((a, density_a, b), (b, density_b, a)):
+            for charge, r in zip(other.atom_charges(), other.atom_coords()):
+                with mol.with_rinv_origin(r):
+                    energy -= charge * np.sum(density * mol.intor("int1e_rinv"))
+                energy += 0.5 * charge * np.sum(mol.atom_charges() / np.linalg.norm(mol.atom_coords() - r, axis=1))
+        j = scf.jk.get_jk((a, a, b, b), density_b, scripts="ijkl,lk->ij", intor="int2e")
+        return energy + np.sum(j * density_a)
+
+    changed = {f: correlated(mf.mol) for f, mf in single.items()}
+    correlation = [electrostatic(single[a - 1].mol, single[b - 1].mol, changed[a - 1], changed[b - 1]) -
+                   electrostatic(single[a - 1].mol, single[b - 1].mol, single[a - 1].make_rdm1(), single[b - 1].make_rdm1())
+                   for a, b in pairs]
     ref = RefWriter(f"efp_quantum_{name}.ref")
     ref.header(f"efp_quantum {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
     ref.vector("FROZEN", frozen)
     ref.vector("RELAXED", relaxed)
+    ref.vector("CORRELATION", correlation)
     ref.real("A1", a1)
     ref.real("A2", a2)
     ref.real("DISPERSION_E6", e6)

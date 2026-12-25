@@ -34,6 +34,7 @@ contains
                   new_unittest("frozen and relaxed Hartree-Fock pairs vs pyscf", test_pairs), &
                   new_unittest("density-fitted pairs", test_fitted), &
                   new_unittest("damped dispersion vs a sum over the files' tensors", test_dispersion), &
+                  new_unittest("the correlation's change of the electrostatics, against pyscf", test_correlation), &
                   new_unittest("without close pairs the multipoles are EFP2's", test_far), &
                   new_unittest("the terms of a cluster add up", test_cluster), &
                   new_unittest("refusals", test_refusals) &
@@ -56,10 +57,11 @@ contains
       call check(error,.not. err%has_error(), "the potentials do not load: "//err%get_message())
    end subroutine load
 
-   subroutine pair_energies(error, options, frozen, relaxed)
+   subroutine pair_energies(error, options, frozen, relaxed, correlation)
       type(error_type), allocatable, intent(out) :: error
       type(efp_quantum_pair_options_t), intent(in) :: options
       real(dp), intent(out) :: frozen(:), relaxed(:)
+      real(dp), intent(out), optional :: correlation(:)
       type(trc_efp_potential_t), allocatable :: potentials(:)
       type(trc_efp_system_t) :: system
       type(error_t) :: err
@@ -68,17 +70,19 @@ contains
       call load(error, potentials, type_of, r)
       if (allocated(error)) return
       call trc_efp_system_build(potentials, type_of, r, system, err)
-      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS, options, frozen, relaxed, err)
+      if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS, options, frozen, relaxed, err, correlation)
       call check(error,.not. err%has_error(), err%get_message())
       call system%release()
    end subroutine pair_energies
 
    subroutine reference(frozen, relaxed, dispersion, a)
       real(dp), intent(out) :: frozen(3), relaxed(3), dispersion(2), a(2)
+      real(dp) :: correlation(3)
       integer :: u
       call ref_require(REF, u)
       call ref_read_vector(u, "FROZEN", 3, frozen)
       call ref_read_vector(u, "RELAXED", 3, relaxed)
+      call ref_read_vector(u, "CORRELATION", 3, correlation)
       call ref_read_real(u, "A1", a(1))
       call ref_read_real(u, "A2", a(2))
       call ref_read_real(u, "DISPERSION_E6", dispersion(1))
@@ -121,6 +125,32 @@ contains
       call check(error, maxval(abs(frozen - want_frozen)) > 1.0e-8_dp, "the fitting basis was not used")
    end subroutine test_fitted
 
+   subroutine test_correlation(error)
+      type(error_type), allocatable, intent(out) :: error
+      type(efp_quantum_pair_options_t) :: options
+      real(dp) :: frozen(3), relaxed(3), change(3), want(3)
+      integer :: u, turn
+      call ref_require(REF, u)
+      call ref_read_vector(u, "FROZEN", 3, frozen)
+      call ref_read_vector(u, "RELAXED", 3, relaxed)
+      call ref_read_vector(u, "CORRELATION", 3, want)
+      call ref_close(u)
+      options%grid_level = 3
+      do turn = 1, 2
+         call pair_energies(error, options, frozen, relaxed, change)
+         if (allocated(error)) return
+         ! The two programs' grids, and then the fitting error too
+         call check(error, maxval(abs(change - want)) < merge(3.0e-7_dp, 3.0e-6_dp, turn == 1), "correlation "// &
+                    to_string(maxval(abs(change - want)), "es10.2"))
+         if (allocated(error)) return
+         options%fitting_basis = "basis_sets/def2-universal-jkfit.json"
+      end do
+      options%functional = ""
+      call pair_energies(error, options, frozen, relaxed, change)
+      if (allocated(error)) return
+      call check(error, maxval(abs(change)) < 1.0e-6_dp, "Hartree-Fock densities have no change")
+   end subroutine test_correlation
+
    subroutine whole(error, options, energy, efp2)
       !! Both energies of the six fragments, with the same induction
       type(error_type), allocatable, intent(out) :: error
@@ -152,7 +182,6 @@ contains
       options%timings = .false.
       options%parameters%a1 = a(1)
       options%parameters%a2 = a(2)
-      options%parameters%s8 = 1.0_dp
       call whole(error, options, energy, efp2)
       if (allocated(error)) return
       call check(error, abs(energy%dispersion_e6 - want(1)) < 1.0e-9_dp .and. abs(energy%dispersion_e8 - want(2)) < 1.0e-9_dp, &
@@ -192,8 +221,8 @@ contains
       if (allocated(error)) return
       call check(error, abs(energy%total - (energy%first_order + energy%relaxation + energy%far_electrostatics + &
                                             energy%many_body + energy%dispersion_e6 + energy%dispersion_e8 + &
-                                            options%parameters%first_order* &
-                                            (energy%first_order + energy%far_electrostatics))) < 1.0e-14_dp, "the total")
+                                            energy%correlation)) < 1.0e-14_dp .and. abs(energy%correlation) > 1.0e-6_dp, &
+                 "the total")
       if (allocated(error)) return
       ! What is left of the multipoles once the nine pairs are taken off is that of the far water and of one pair more.
       call check(error, abs(energy%far_electrostatics) < 5.0e-4_dp .and. abs(energy%far_electrostatics) > 1.0e-8_dp .and. &

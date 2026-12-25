@@ -168,7 +168,7 @@ contains
       call json%add(obj, "relaxation energy", energy%relaxation)
       call json%add(obj, "far electrostatic energy", energy%far_electrostatics)
       call json%add(obj, "many-body induction energy", energy%many_body)
-      call json%add(obj, "scaled first-order energy", energy%correlation)
+      call json%add(obj, "correlation electrostatic energy", energy%correlation)
       call json%add(obj, "dispersion energy", energy%dispersion)
       call json%add(obj, "dispersion e6", energy%dispersion_e6)
       call json%add(obj, "dispersion e8", energy%dispersion_e8)
