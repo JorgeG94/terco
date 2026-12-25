@@ -70,16 +70,12 @@ contains
       type(trc_efp_energy_options_t), intent(in) :: shared
          !! The options both energies have
       character(len=*), intent(in) :: files(:)
-      real(dp), parameter :: CLUSTER_DAMPING = 0.6_dp
-         !! GAMESS's for clusters: undamped dipoles of many close fragments can polarise each other without bound
       type(trc_efp_quantum_options_t) :: options
       type(trc_efp_quantum_energy_t) :: energy
       type(mass_error_t) :: error
 
       options%best_fit = shared%best_fit
       options%timings = shared%timings
-      options%induction = shared%induction
-      if (.not. r%cli%is_set("efp-damping")) options%induction%damping = CLUSTER_DAMPING
       if (r%cli%is_set("efp-fitting-basis")) then
          call r%cli%get("efp-fitting-basis", options%pair%fitting_basis, r%err)
          call run_check(r, N_FITTING)
@@ -152,6 +148,9 @@ contains
          call run_die(r, N_FITTING//" needs --efp-quantum")
       end if
       options%best_fit = r%cli%is_set("efp-fit")
+      if (r%cli%is_set("efp-damping") .and. r%cli%is_set("efp-quantum")) then
+         call run_die(r, N_DAMPING//" is EFP2's: --efp-quantum has a damping of its own")
+      end if
       if (r%cli%is_set("efp-damping")) then
          call r%cli%get("efp-damping", options%induction%damping, r%err)
          call run_check(r, N_DAMPING)

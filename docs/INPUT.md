@@ -343,7 +343,7 @@ table and `[driver] gradient` can be given beside it; the last adds the gradient
 |---|---|---|---|
 | `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
 | `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
-| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none) |
+| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none); not with `quantum` |
 | `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
 | `quantum` | bool | `--efp-quantum` | Hartree-Fock theory for the close pairs and a fitted dispersion in place of EFP2's terms; no gradient |
 | `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON) of its Fock builds; without it the integrals are computed directly |

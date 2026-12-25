@@ -39,6 +39,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -4978,7 +4979,9 @@ def gen_efp_quantum(name, potentials, pairs, far):
     their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; for the pairs
     `far`, which do not overlap, the change of the densities' electrostatic energy from Hartree-Fock's to PBE0's
     (CORRELATION); and the damped dispersion of all fragments, summed here from the potential files' tensors:
-        E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2."""
+        E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2.
+    INDUCTION is the energy of the dipoles and quadrupoles induced in all fragments (trc_efp_response.F90), from the files'
+    tensors too, with every derivative of 1/r written out as a tensor and one dense linear system."""
     geometry = TEST / "efp" / (name + ".xyz")
     rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
     symbols = [row[0] for row in rows]
@@ -5080,8 +5083,83 @@ def gen_efp_quantum(name, potentials, pairs, far):
     ref.real("A2", a2)
     ref.real("DISPERSION_E6", e6)
     ref.real("DISPERSION_E8", e8)
+    ref.real("INDUCTION_DAMPING", 1.5)
+    ref.real("INDUCTION", _efp_induction(potentials, atoms, 1.5))
     ref.end()
     ref.write()
+
+
+def _inverse_distance_tensors(r):
+    """The derivatives of 1/|r| of rank 1 to 4"""
+    n, d = np.linalg.norm(r), np.eye(3)
+    rr, dd = np.outer(r, r), np.einsum('ij,kl->ijkl', d, d)
+    one = np.einsum('i,jk->ijk', r, d)
+    three = one + one.transpose(1, 0, 2) + one.transpose(1, 2, 0)
+    two = np.einsum('ij,kl->ijkl', rr, d)
+    six = sum(two.transpose(p) for p in ((0, 1, 2, 3), (0, 2, 1, 3), (0, 2, 3, 1), (2, 0, 1, 3), (2, 0, 3, 1), (2, 3, 0, 1)))
+    pairs = dd + dd.transpose(0, 2, 1, 3) + dd.transpose(0, 2, 3, 1)
+    return (-r / n**3, 3.0 * rr / n**5 - d / n**3, -15.0 * np.einsum('ij,k->ijk', rr, r) / n**7 + 3.0 * three / n**5,
+            105.0 * np.einsum('ij,kl->ijkl', rr, rr) / n**9 - 15.0 * six / n**7 + 3.0 * pairs / n**5)
+
+
+def _efp_induction(potentials, atoms, damping):
+    """-1/2 sum (mu . F + Theta : G) of fragments superposed on `atoms` (Bohr): the moments the field F and its gradient G
+    induce, mu = alpha F + A : G / 3 and Theta = F . A / 3 + C G / 3, A and the isotropic C at the lowest frequency of the
+    files, by one dense solve. A derivative of 1/r of rank n is times 1 - exp(-u) sum_(k <= n) u^k/k!, u = damping r/s, s the
+    cube root of the orbital's mean polarizability (of two orbitals: the geometric mean)."""
+    points, sites, first = [], [], 0
+    identity = np.eye(3)
+    average = 0.5 * (np.einsum('ik,jl->ijkl', identity, identity) + np.einsum('il,jk->ijkl', identity, identity)) \
+        - np.einsum('ij,kl->ijkl', identity, identity) / 3.0
+    for f, name in enumerate(potentials):
+        lines = (TEST / "efp" / (name + ".efp")).read_text().splitlines()
+
+        def rows(title):
+            text = "\n".join(_efp_section(lines, title)).replace(">\n", " ")
+            return np.array([[float(x) for x in record.split()[1:]] for record in text.splitlines()])
+        where = rows("COORDINATES (BOHR)")
+        n = int(np.count_nonzero(where[:, 4]))
+        own, placed = where[:n, :3], atoms[first:first + n]
+        first += n
+        u, _, vt = np.linalg.svd((own - own.mean(0)).T @ (placed - placed.mean(0)))
+        turn = (u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt).T
+        for x, q, d, (xx, yy, zz, xy, xz, yz) in zip(where[:, :3], rows("MONOPOLES"), rows("DIPOLES"), rows("QUADRUPOLES")):
+            second = turn @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ turn.T
+            points.append((f, turn @ (x - own.mean(0)) + placed.mean(0), q.sum(), turn @ d, second))
+        centres, static = _efp_points(lines, "POLARIZABLE POINTS")
+        dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")[1]
+        n = len(centres)
+        lowest = n * int(np.argmax([sum(dynamic[k * n:(k + 1) * n, :3].ravel()) for k in range(len(dynamic) // n)]))
+        dipquad = _efp_points(lines, "DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")[1][lowest:lowest + n]
+        quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")[1][lowest:lowest + n]
+        for x, alpha, a, c in zip(centres, static, dipquad, quadquad):
+            response = np.zeros((12, 12))
+            response[:3, :3] = turn @ _efp_cartesian(alpha) @ turn.T
+            response[:3, 3:] = np.einsum('ai,bj,ck,ijk->abc', turn, turn, turn, a.reshape(3, 3, 3)).reshape(3, 9) / 3.0
+            response[3:, :3] = response[:3, 3:].T
+            response[3:, 3:] = np.sum(c.reshape(3, 3, 3, 3) * average) / 5.0 * average.reshape(9, 9) / 3.0
+            sites.append((f, turn @ (x - own.mean(0)) + placed.mean(0), response, np.trace(response[:3, :3]) / 3.0))
+
+    def damped(r, size):
+        u = damping * np.linalg.norm(r) / size
+        return [t * (1.0 - np.exp(-u) * sum(u**k / math.factorial(k) for k in range(rank + 2)))
+                for rank, t in enumerate(_inverse_distance_tensors(r))]
+
+    n = len(sites)
+    outer, matrix = np.zeros((n, 12)), np.eye(12 * n)
+    for i, (fi, xi, response, alpha) in enumerate(sites):
+        for fk, xk, q, d, second in points:
+            if fk != fi:
+                t1, t2, t3, t4 = damped(xi - xk, alpha ** (1.0 / 3.0))
+                outer[i, :3] += -q * t1 + t2 @ d - 0.5 * np.einsum('ijk,jk->i', t3, second)
+                outer[i, 3:] += (-q * t2 + t3 @ d - 0.5 * np.einsum('ijkl,kl->ij', t4, second)).reshape(9)
+        for j, (fj, xj, _, other) in enumerate(sites):
+            if fj != fi:
+                _, t2, t3, t4 = damped(xi - xj, (alpha * other) ** (1.0 / 6.0))
+                coupling = np.block([[t2, -t3.reshape(3, 9)], [t3.reshape(9, 3), -t4.reshape(9, 9)]])
+                matrix[12 * i:12 * i + 12, 12 * j:12 * j + 12] = -response @ coupling
+    moments = np.linalg.solve(matrix, np.concatenate([site[2] @ f for site, f in zip(sites, outer)]))
+    return -0.5 * moments @ outer.reshape(-1)
 
 
 def _efp_polarization(potentials, atoms, damping):

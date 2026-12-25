@@ -3,8 +3,9 @@ module check_efp_quantum_suite
    !!
    !! Against pyscf (test/pyscf_refs/efp_quantum_water_ammonia.ref, gen_efp_quantum of generate.py): the frozen and the relaxed
    !! interaction energy of three pairs of test/efp/water_ammonia.xyz, in the potentials' own basis; and the damped
-   !! dispersion of all six fragments against a sum over the files' tensors in Python. The rest is held to what it must
-   !! be: with no close pair the multipole terms are EFP2's, and the close pairs' share is taken off them once.
+   !! dispersion and the induction of all six fragments against sums over the files' tensors in Python. The rest is held to
+   !! what it must be: with no close pair the multipole terms are EFP2's (once the induction has no quadrupoles and no
+   !! damping), and the close pairs' share is taken off them once.
    use, intrinsic :: iso_fortran_env, only: error_unit
    use pic_strings, only: to_string
    use pic_types, only: dp
@@ -40,6 +41,7 @@ contains
                   new_unittest("density-fitted pairs", test_fitted), &
                   new_unittest("damped dispersion vs a sum over the files' tensors", test_dispersion), &
                   new_unittest("the correlation's change of the electrostatics, against pyscf", test_correlation), &
+                  new_unittest("induced dipoles and quadrupoles vs a dense solve from the files' tensors", test_induction), &
                   new_unittest("without close pairs the multipoles are EFP2's", test_far), &
                   new_unittest("the terms of a cluster add up", test_cluster), &
                   new_unittest("refusals", test_refusals) &
@@ -178,7 +180,7 @@ contains
    end subroutine test_correlation
 
    subroutine whole(error, options, energy, efp2)
-      !! Both energies of the six fragments, with the same induction
+      !! Both energies of the six fragments
       type(error_type), allocatable, intent(out) :: error
       type(trc_efp_quantum_options_t), intent(in) :: options
       type(trc_efp_quantum_energy_t), intent(out) :: energy
@@ -190,7 +192,6 @@ contains
       real(dp), allocatable :: r(:, :)
       call load(error, potentials, type_of, r)
       if (allocated(error)) return
-      plain%induction = options%induction
       plain%timings = .false.
       call trc_efp_quantum_compute(potentials, type_of, r, energy, err, options)
       if (.not. err%has_error()) call trc_efp_energy_compute(potentials, type_of, r, efp2, err, plain)
@@ -216,22 +217,66 @@ contains
                  to_string(energy%dispersion_e8 - want(2), "es10.2"))
    end subroutine test_dispersion
 
-   subroutine test_far(error)
+   subroutine test_induction(error)
+      !! All six fragments, none a close pair, against a dense solve in Python
       type(error_type), allocatable, intent(out) :: error
       type(trc_efp_quantum_options_t) :: options
       type(trc_efp_quantum_energy_t) :: energy
       type(trc_efp_energy_t) :: efp2
+      real(dp) :: unused(3), want
+      integer :: u
+      call ref_require(REF, u)
+      call ref_read_vector(u, "FROZEN", 3, unused)
+      call ref_read_vector(u, "RELAXED", 3, unused)
+      call ref_read_vector(u, "CORRELATION", 3, unused)
+      call ref_read_real(u, "A1", want)
+      call ref_read_real(u, "A2", want)
+      call ref_read_real(u, "DISPERSION_E6", want)
+      call ref_read_real(u, "DISPERSION_E8", want)
+      call ref_read_real(u, "INDUCTION_DAMPING", options%parameters%induction)
+      call ref_read_real(u, "INDUCTION", want)
+      call ref_close(u)
       options%close_ratio = 0.0_dp
       options%pair%functional = ""
       options%timings = .false.
       call whole(error, options, energy, efp2)
       if (allocated(error)) return
+      call check(error, abs(energy%many_body - want) < 1.0e-9_dp .and. abs(want) > 1.0e-4_dp, "induction "// &
+                 to_string(energy%many_body, "es20.12")//to_string(want, "es20.12"))
+   end subroutine test_induction
+
+   subroutine test_far(error)
+      !! Without quadrupole responses and damping the induction is EFP2's too
+      type(error_type), allocatable, intent(out) :: error
+      type(trc_efp_potential_t), allocatable :: potentials(:)
+      type(trc_efp_quantum_options_t) :: options
+      type(trc_efp_quantum_energy_t) :: energy
+      type(trc_efp_energy_t) :: efp2
+      type(error_t) :: err
+      integer, allocatable :: type_of(:)
+      real(dp), allocatable :: r(:, :)
+      integer :: k
+      options%close_ratio = 0.0_dp
+      options%pair%functional = ""
+      options%parameters%induction = 0.0_dp
+      options%timings = .false.
+      call load(error, potentials, type_of, r)
+      if (allocated(error)) return
+      do k = 1, size(potentials)
+         potentials(k)%dipquad = 0.0_dp
+         potentials(k)%quadquad = 0.0_dp
+      end do
+      call trc_efp_quantum_compute(potentials, type_of, r, energy, err, options)
+      if (.not. err%has_error()) call trc_efp_energy_compute(potentials, type_of, r, efp2, err, &
+                                                             trc_efp_energy_options_t(timings=.false.))
+      call check(error,.not. err%has_error(), err%get_message())
+      if (allocated(error)) return
       call check(error, energy%close_pairs == 0 .and. abs(energy%first_order) + abs(energy%relaxation) == 0.0_dp, &
                  "there are close pairs")
       if (allocated(error)) return
       call check(error, abs(energy%far_electrostatics - efp2%electrostatics) < 1.0e-14_dp .and. &
-                 abs(energy%many_body - efp2%polarization) < 1.0e-14_dp .and. abs(efp2%polarization) > 1.0e-4_dp, &
-                 "the multipoles differ")
+                 abs(energy%many_body - efp2%polarization) < 1.0e-11_dp .and. abs(efp2%polarization) > 1.0e-4_dp, &
+                 "the multipoles differ "//to_string(energy%many_body - efp2%polarization, "es10.2"))
    end subroutine test_far
 
    subroutine test_cluster(error)
@@ -249,7 +294,8 @@ contains
       options%timings = .false.
       call whole(error, options, energy, efp2)
       if (allocated(error)) return
-      call check(error, energy%close_pairs, 9, "close pairs of the five fragments that are together, two of which are 2.06 radii apart")
+      call check(error, energy%close_pairs, 9, &
+                 "close pairs of the five fragments that are together, two of which are 2.06 radii apart")
       if (allocated(error)) return
       call check(error, abs(energy%total - (energy%first_order + energy%relaxation + energy%far_electrostatics + &
                                             energy%many_body + energy%dispersion_e6 + energy%dispersion_e8 + &

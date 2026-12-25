@@ -19,14 +19,17 @@ module trc_efp_quantum
    !! kcal/mol for the formic acid dimer, since Hartree-Fock makes a carbonyl too polar. The second line has that change
    !! for all pairs, M being the potentials' multipoles and M' those of the fragments' PBE0 densities.
    !!
-   !! **Far pairs** interact by their multipoles, dispersion and the induced dipoles; a pair is close when the shortest
+   !! **Far pairs** interact by their multipoles, dispersion and the induced moments; a pair is close when the shortest
    !! distance between its atoms is below `close_ratio` times the sum of their van der Waals radii.
    !!
    !! **Dispersion.** E6 with the full (not the averaged) tensors of every orbital pair and an isotropic E8, both damped in
    !! the rational form of Becke and Johnson, R^-n -> 1/(R^n + R0^n) with R0 = a1 sqrt(C8/C6) + a2. E7 is left out: with
    !! this damping it did not improve the fit.
    !!
-   !! **Two empirical numbers**, a1 and a2, the same for every molecule. They were fitted to CCSD(T)-level interaction
+   !! **Many-body induction** is that of dipoles and quadrupoles, damped (`trc_efp_response`); a dimer has none.
+   !!
+   !! **Three empirical numbers**, the same for every molecule. The damping of the induction was fitted to many-body
+   !! Hartree-Fock energies of 22 clusters; a1 and a2 were fitted to CCSD(T)-level interaction
    !! energies of 131 small dimers (hydrogen-bonded, polar, dispersive and aromatic contacts of protein fragments, formic
    !! acid with formamide and formamidine; none of the S22 or S66 sets) with a mean absolute error of 0.15 kcal/mol, in
    !! def2-TZVPD, without a counterpoise correction, and with potentials of --make-efp-shift
@@ -34,8 +37,9 @@ module trc_efp_quantum
    !!
    !! **Accuracy**, mean absolute error against CCSD(T) at the basis set limit, kcal/mol: 0.26 for the 20 S22 dimers without
    !! linear molecules (EFP2 with the same multipoles 0.86), 0.22 for 59 of S66. The worst are the stacked adenine-thymine
-   !! dimer (-1.5) and the hydrogen-bonded uracil dimer (-0.8 to -1.1), bound too strongly. In a ring of four waters the
-   !! induced dipoles give two thirds of the many-body Hartree-Fock energy.
+   !! dimer (-1.5) and the hydrogen-bonded uracil dimer (-0.8 to -1.1), bound too strongly. The
+   !! many-body part is off by 0.1 to 0.2 on average for three to six molecules (`trc_efp_response`), 0.6 at worst. It
+   !! needs potentials with diffuse functions: a 6-31G* water has little more than half the polarisability.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
@@ -43,10 +47,10 @@ module trc_efp_quantum
    use trc_casimir, only: casimir_nodes, CASIMIR_N
    use trc_chelpg, only: trc_chelpg_vdw_radius
    use trc_constants, only: PI
-   use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_field, efp_multipole_induction, &
-                                efp_multipole_tile, efp_induction_t
+   use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_tile
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_multipoles, efp_quantum_pair_options_t
+   use trc_efp_response, only: efp_response_induction
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_CENTRE, N_OP, N_DY, OP_CENTRE, DY_ISO, &
                              DY_ISO_QQ, DY_POL
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -63,13 +67,16 @@ module trc_efp_quantum
       real(dp) :: a1 = 1.064_dp
       real(dp) :: a2 = -0.862_dp
          !! Bohr
+      real(dp) :: induction = 1.7_dp
+         !! The b of `trc_efp_response`; zero is no damping
    end type trc_efp_quantum_parameters_t
 
    type :: trc_efp_quantum_options_t
       type(efp_quantum_pair_options_t) :: pair
       type(trc_efp_quantum_parameters_t) :: parameters
-      type(efp_induction_t) :: induction
-         !! Of the induced dipoles behind the many-body and the far-pair term
+      real(dp) :: induction_tolerance = 1.0e-10_dp
+         !! Atomic units, on the last change of the induced moments
+      integer :: induction_iterations = 200
       real(dp) :: close_ratio = 2.0_dp
       logical :: best_fit = .false.
          !! As for `trc_efp_energy_compute`
@@ -85,7 +92,7 @@ module trc_efp_quantum
          !! The rest of the close pairs' Hartree-Fock interaction energy
       real(dp) :: far_electrostatics = 0.0_dp
       real(dp) :: many_body = 0.0_dp
-         !! The induced dipoles' energy beyond that of the close pairs
+         !! The induced moments' energy beyond that of the close pairs
       real(dp) :: correlation = 0.0_dp
          !! The change of the electrostatics by the correlation within the fragments
       real(dp) :: dispersion = 0.0_dp
@@ -131,9 +138,11 @@ contains
       call steps%step_on(lp, ST_PLACE, clock)
       call trc_efp_system_build(potentials, type_of, coordinates, system, error, opts%best_fit)
       call steps%step_off(lp, ST_PLACE, clock)
-      if (.not. error%has_error() .and. .not. (system%has_static .and. system%has_dispersion .and. system%has_quadquad)) then
+      if (.not. error%has_error() .and. .not. (system%has_static .and. system%has_dispersion .and. &
+                                              system%has_dipquad .and. system%has_quadquad)) then
          call error%set(ERROR_VALIDATION, "quantum fragment pairs: a potential lacks its static or dynamic polarizabilities "// &
-                        "(POLARIZABLE POINTS, DYNAMIC POLARIZABLE POINTS, LMOQQPOL DYNAMIC POLARIZABLE POINTS)")
+                        "(POLARIZABLE POINTS, DYNAMIC POLARIZABLE POINTS, DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS, "// &
+                        "LMOQQPOL DYNAMIC POLARIZABLE POINTS)")
       end if
       if (.not. error%has_error() .and. system%n_fragments > 1) then
          energy%worst_misfit = system%worst_misfit
@@ -157,10 +166,10 @@ contains
          ! Of two fragments that are a close pair nothing is left for the multipoles.
          if (.not. error%has_error() .and. .not. (system%n_fragments == 2 .and. size(pairs, 2) == 1)) then
             call steps%step_on(lp, ST_FAR, clock)
-            call multipoles(system, lp, opts%induction, energy%far_electrostatics, energy%many_body, error)
+            call multipoles(system, lp, opts, energy%far_electrostatics, energy%many_body, error)
             call steps%step_off(lp, ST_FAR, clock)
             call steps%step_on(lp, ST_PAIR_FAR, clock)
-            call take_off_pairs(potentials, system, lp, opts%induction, pairs, energy, error)
+            call take_off_pairs(potentials, system, lp, opts, pairs, energy, error)
             call steps%step_off(lp, ST_PAIR_FAR, clock)
          end if
       end if
@@ -255,28 +264,23 @@ contains
       if (radius <= 0.0_dp) radius = UNKNOWN
    end function radius_of
 
-   subroutine multipoles(system, lp, induction, electrostatics, polarization, error)
+   subroutine multipoles(system, lp, options, electrostatics, polarization, error)
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
-      type(efp_induction_t), intent(in) :: induction
+      type(trc_efp_quantum_options_t), intent(in) :: options
       real(dp), intent(out) :: electrostatics, polarization
       type(error_t), intent(inout) :: error
-      real(dp), allocatable :: field(:, :), dipole(:, :)
-      integer :: iterations
       electrostatics = efp_multipole_electrostatics(system)
-      allocate (field(3, system%n_lmo), dipole(3, system%n_lmo))
-      !$acc enter data create(field, dipole)
-      call efp_multipole_field(system, induction%damping, field)
-      call efp_multipole_induction(system, lp, induction, field, dipole, polarization, iterations, error)
-      !$acc exit data delete(field, dipole)
+      call efp_response_induction(system, lp, options%parameters%induction, options%induction_tolerance, &
+                                  options%induction_iterations, polarization, error)
    end subroutine multipoles
 
-   subroutine take_off_pairs(potentials, system, lp, induction, pairs, energy, error)
+   subroutine take_off_pairs(potentials, system, lp, options, pairs, energy, error)
       !! The Hartree-Fock energies of the close pairs hold these pairs' electrostatics and induction already
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
-      type(efp_induction_t), intent(in) :: induction
+      type(trc_efp_quantum_options_t), intent(in) :: options
       integer, intent(in) :: pairs(:, :)
       type(trc_efp_quantum_energy_t), intent(inout) :: energy
       type(error_t), intent(inout) :: error
@@ -299,7 +303,7 @@ contains
          call trc_efp_system_build(potentials, types, nuclei, two, error)
          deallocate (nuclei)
          if (.not. error%has_error()) then
-            call multipoles(two, lp, induction, electrostatics, polarization, error)
+            call multipoles(two, lp, options, electrostatics, polarization, error)
             energy%far_electrostatics = energy%far_electrostatics - electrostatics
             energy%many_body = energy%many_body - polarization
          end if

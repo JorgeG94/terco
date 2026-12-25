@@ -279,6 +279,7 @@ contains
       call refused(MIXED//" --hessian --grad", "--hessian has no meaning here")
       call refused(MIXED//" --make-efp", "--make-efp has no meaning here")
       call refused(MIXED//" --efp-damping 3", "must be between 0 (none) and 2")
+      call refused(MIXED//" --efp-damping 0.6 --efp-quantum", "has a damping of its own")
       call refused(MIXED//" --efp-memory 1e-6", "device memory")
       call refused("efp/water_dimer.xyz --efp-damping 0.6", "need --efp")
       call refused("efp/water_dimer.xyz --efp-quantum", "need --efp")

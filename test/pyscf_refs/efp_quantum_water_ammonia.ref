@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["efp_quantum_mixed"] -> gen_efp_quantum
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: f604ddefd9b6efe85ffa83fc2af7eba083f89ef8bb864d9b7d60134ce7a120c2
+# hash: a41e03347c4b8ca7d3ca152fe11294ef901fc217a1fc90a6951116b2b035e14e
 # files: test/efp/water_ammonia.xyz test/efp/ammonia.efp test/efp/water.efp
 FROZEN 3
 1.76024585098844000e-03 2.57016011616428841e-03 1.31529865672064261e-03
@@ -15,4 +15,6 @@ A1 9.00000000000000022e-01
 A2 5.00000000000000000e-01
 DISPERSION_E6 -1.63028109322973049e-03
 DISPERSION_E8 -3.02545447142296752e-04
+INDUCTION_DAMPING 1.50000000000000000e+00
+INDUCTION -1.00477054158500220e-03
 END
