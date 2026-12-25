@@ -17,7 +17,10 @@ module trc_efp_quantum
    !!
    !! **Correlation** changes the fragments' own charge distributions, and with them the electrostatics of a pair: by 1
    !! kcal/mol for the formic acid dimer, since Hartree-Fock makes a carbonyl too polar. The second line has that change
-   !! for all pairs, M being the potentials' multipoles and M' those of the fragments' PBE0 densities.
+   !! for all pairs, M being the potentials' multipoles and M' those of the fragments' PBE0 densities. The exchange
+   !! repulsion changes as well, which this leaves out: `correlate_exchange` takes the change of the pair's whole
+   !! first-order energy instead (`trc_efp_quantum_pair`). That is off, since it does not fit CCSD(T) better: with a1 and a2
+   !! refitted to 112 dimers the error left out in cross-validation is 0.23 kcal/mol, 0.20 with the multipoles.
    !!
    !! **Far pairs** interact by their multipoles, dispersion and the induced moments; a pair is close when the shortest
    !! distance between its atoms is below `close_ratio` times the sum of their van der Waals radii.
@@ -44,7 +47,10 @@ module trc_efp_quantum
    !! Clusters with short hydrogen bonds are bound too strongly: 13 of three to six molecules (water, ammonia, formamide,
    !! formic acid) by 5% on average against CCSD(T), 0.1 to 3 kcal/mol. Most of it is the pairs' dispersion and correlation,
    !! and it grows as the bonds shorten: 0.02 kcal/mol for the three pairs of a water trimer with bonds of 2.0 Angstrom, 0.4
-   !! with 1.9.
+   !! with 1.9. For 31 hydrogen-bonded dimers with bonds of 1.75 and 2.05 Angstrom the energy is too low by 0.5 kcal/mol on
+   !! average, 1.4 at worst. Refitting a1 and a2 with these included (0.748, 0.718) takes that to 0.1, but strengthens
+   !! every dispersion energy: the error of S22 goes from 0.26 to 0.50 and that of S66 from 0.22 to 0.29, stacked
+   !! aromatic dimers most. So the damping is not what is missing at short hydrogen bonds, and a1 and a2 stay.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
@@ -84,6 +90,9 @@ module trc_efp_quantum
          !! Atomic units, on the last change of the induced moments
       integer :: induction_iterations = 200
       real(dp) :: close_ratio = 2.0_dp
+      logical :: correlate_exchange = .false.
+         !! Take the correlation of close pairs from their whole first-order energy, not from their multipoles alone. The
+         !! damping parameters are not made for it.
       logical :: best_fit = .false.
          !! As for `trc_efp_energy_compute`
       logical :: timings = .true.
@@ -136,7 +145,7 @@ contains
       integer, allocatable :: pairs(:, :)
       real(dp), allocatable :: pair(:, :)
       integer :: level
-      logical :: correlate
+      logical :: correlate, exchange
 
       if (error%has_error()) return
       if (present(options)) opts = options
@@ -159,6 +168,7 @@ contains
          energy%close_pairs = size(pairs, 2)
          allocate (pair(N_PAIR_ENERGY, size(pairs, 2)), source=0.0_dp)
          correlate = len_trim(opts%pair%functional) > 0
+         exchange = correlate .and. opts%correlate_exchange
          call steps%step_on(lp, ST_CORRELATION, clock)
          if (correlate) then
             call efp_quantum_pair_correlate(potentials, opts%pair, corrected, error)
@@ -168,7 +178,7 @@ contains
          call steps%step_off(lp, ST_CORRELATION, clock)
          call steps%step_on(lp, ST_PAIRS, clock)
          if (.not. error%has_error()) then
-            if (correlate) then
+            if (exchange) then
                call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, pair, error, correlated)
             else
                call efp_quantum_pair_energies(potentials, system, pairs, opts%pair, pair, error)
@@ -181,12 +191,15 @@ contains
          call steps%step_on(lp, ST_DISPERSION, clock)
          if (.not. error%has_error()) call dispersion(system, opts%parameters, energy)
          call steps%step_off(lp, ST_DISPERSION, clock)
+         if (correlate .and. .not. exchange .and. .not. error%has_error()) then
+            energy%correlation = electrostatic_change(system, correlated)
+         end if
          ! Of two fragments that are a close pair nothing is left for the multipoles.
          if (.not. error%has_error() .and. .not. (system%n_fragments == 2 .and. size(pairs, 2) == 1)) then
             call steps%step_on(lp, ST_FAR, clock)
             call multipoles(system, lp, opts, energy%far_electrostatics, energy%many_body, error)
-            if (correlate .and. .not. error%has_error()) energy%correlation = energy%correlation + &
-                                                                              electrostatic_change(system, correlated)
+            if (exchange .and. .not. error%has_error()) energy%correlation = energy%correlation + &
+                                                                             electrostatic_change(system, correlated)
             call steps%step_off(lp, ST_FAR, clock)
             call steps%step_on(lp, ST_PAIR_FAR, clock)
             call take_off_pairs(potentials, corrected, system, lp, opts, pairs, energy, error)
@@ -285,7 +298,7 @@ contains
       !! The Hartree-Fock energies of the close pairs hold these pairs' electrostatics and induction already
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(trc_efp_potential_t), allocatable, intent(in) :: corrected(:)
-         !! Those with the correlated multipoles, if there are any
+         !! Those with the correlated multipoles; used with `correlate_exchange`
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
       type(trc_efp_quantum_options_t), intent(in) :: options
@@ -297,7 +310,9 @@ contains
       real(dp) :: electrostatics, polarization
       integer :: types(2)
       integer :: k, first_a, first_b, n_a, n_b
+      logical :: exchange
 
+      exchange = options%correlate_exchange .and. allocated(corrected)
       do k = 1, size(pairs, 2)
          if (error%has_error()) return
          types = system%fragment(FR_TYPE, pairs(:, k))
@@ -309,7 +324,7 @@ contains
          nuclei(:, :n_a) = system%centre(:, first_a + 1:first_a + n_a)
          nuclei(:, n_a + 1:) = system%centre(:, first_b + 1:first_b + n_b)
          call trc_efp_system_build(potentials, types, nuclei, two, error)
-         if (allocated(corrected) .and. .not. error%has_error()) then
+         if (exchange .and. .not. error%has_error()) then
             call trc_efp_system_build(corrected, types, nuclei, two_correlated, error)
          end if
          deallocate (nuclei)
@@ -317,7 +332,7 @@ contains
             call multipoles(two, lp, options, electrostatics, polarization, error)
             energy%far_electrostatics = energy%far_electrostatics - electrostatics
             energy%many_body = energy%many_body - polarization
-            if (allocated(corrected)) energy%correlation = energy%correlation - electrostatic_change(two, two_correlated)
+            if (exchange) energy%correlation = energy%correlation - electrostatic_change(two, two_correlated)
          end if
          call two_correlated%release()
          call two%release()

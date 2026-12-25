@@ -30,6 +30,7 @@ module check_efp_quantum_suite
       !! Those of the reference: a hydrogen bond to ammonia and two waters near water; and with water 6 a water and two
       !! ammonias
    integer, parameter :: FIRST = merge(1, 2, TRC_LMAX >= 3)
+   integer, parameter :: LAST_TYPE = merge(2, 1, TRC_LMAX >= 3)
    integer, parameter :: LAST_FAR = merge(3, 1, TRC_LMAX >= 3)
       !! Ammonia's basis has an f shell, so a build without f functions has the pairs of waters only
 
@@ -141,13 +142,16 @@ contains
    end subroutine test_fitted
 
    subroutine test_change(error)
-      !! The frozen determinants of close pairs with the functional's orbitals less those with the potentials' own, also
-      !! as the energy of a whole system reports it
+      !! The frozen determinants of close pairs with the functional's orbitals less those with the potentials' own; and
+      !! as the energy of a dimer has it, only when asked for
       type(error_type), allocatable, intent(out) :: error
-      type(trc_efp_potential_t), allocatable :: potentials(:), corrected(:)
+      type(trc_efp_potential_t), allocatable :: potentials(:), corrected(:), some(:)
       type(trc_efp_system_t) :: system, correlated
       type(efp_quantum_pair_options_t) :: options
+      type(trc_efp_quantum_options_t) :: whole
+      type(trc_efp_quantum_energy_t) :: total
       type(error_t) :: err
+      integer, parameter :: WATERS = 2
       integer, allocatable :: type_of(:)
       real(dp), allocatable :: r(:, :)
       real(dp) :: unused(3), want(3), change(3), energy(N_PAIR_ENERGY, 3)
@@ -163,7 +167,9 @@ contains
       energy = 0.0_dp
       do turn = 1, 2
          if (turn == 2) options%fitting_basis = "basis_sets/def2-universal-jkfit.json"
-         call efp_quantum_pair_correlate(potentials, options, corrected, err)
+         call efp_quantum_pair_correlate(potentials(:LAST_TYPE), options, some, err)
+         corrected = potentials
+         if (.not. err%has_error()) corrected(:LAST_TYPE) = some
          if (.not. err%has_error()) call trc_efp_system_build(potentials, type_of, r, system, err)
          if (.not. err%has_error()) call trc_efp_system_build(corrected, type_of, r, correlated, err)
          if (.not. err%has_error()) call efp_quantum_pair_energies(potentials, system, PAIRS(:, FIRST:), options, &
@@ -176,6 +182,17 @@ contains
          ! The two programs' grids are left, 1e-6 Hartree of 2e-4
          call check(error, maxval(abs(change(FIRST:) - want(FIRST:))) < 2.0e-6_dp, "change of the frozen energy "// &
                     to_string(maxval(abs(change(FIRST:) - want(FIRST:))), "es10.2"))
+         if (allocated(error)) return
+      end do
+      ! The pair of waters, atoms 1 to 3 and 8 to 10 of the file
+      whole%timings = .false.
+      do turn = 1, 2
+         whole%correlate_exchange = turn == 1
+         call trc_efp_quantum_compute(potentials(:1), [1, 1], reshape([r(:, 1:3), r(:, 8:10)], [3, 6]), total, err, whole)
+         call check(error,.not. err%has_error(), err%get_message())
+         if (allocated(error)) return
+         call check(error, (abs(total%correlation - want(WATERS)) < 2.0e-6_dp) .eqv. whole%correlate_exchange, &
+                    "correlation of a dimer "//to_string(total%correlation, "es12.4")//to_string(want(WATERS), "es12.4"))
          if (allocated(error)) return
       end do
    end subroutine test_change
