@@ -40,6 +40,11 @@ module trc_efp_quantum
    !! dimer (-1.5) and the hydrogen-bonded uracil dimer (-0.8 to -1.1), bound too strongly. The
    !! many-body part is off by 0.1 to 0.2 on average for three to six molecules (`trc_efp_response`), 0.6 at worst. It
    !! needs potentials with diffuse functions: a 6-31G* water has little more than half the polarisability.
+   !!
+   !! Clusters with short hydrogen bonds are bound too strongly: 13 of three to six molecules (water, ammonia, formamide,
+   !! formic acid) by 5% on average against CCSD(T), 0.1 to 3 kcal/mol. Most of it is the pairs' dispersion and correlation,
+   !! and it grows as the bonds shorten: 0.02 kcal/mol for the three pairs of a water trimer with bonds of 2.0 Angstrom, 0.4
+   !! with 1.9.
    use pic_types, only: dp
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
