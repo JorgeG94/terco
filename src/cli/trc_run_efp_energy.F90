@@ -12,6 +12,7 @@ submodule (trc_run) trc_run_efp_energy
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: efp_system_assign
+   use trc_app, only: app_resolve_basis
    use trc_run_input, only: run_input_first_outside
    implicit none
 
@@ -46,6 +47,7 @@ contains
       end do
       call efp_system_assign(potentials, r%z, xyz, type_of, error, options%best_fit)
       if (error%has_error()) call run_die(r, error%get_message())
+      if (options%refined .or. r%cli%is_set("efp-quantum")) call warn_of_other_potentials(files)
       r%stage = "efp"
       if (r%cli%is_set("efp-quantum")) then
          call run_quantum(r, potentials, type_of, xyz, options, files)
@@ -81,13 +83,44 @@ contains
       type(trc_efp_potential_t), allocatable :: corrected(:)
       type(efp_charges_t) :: charges
 
-      call r%cli%get("efp-fitting-basis", scf%fitting_basis, r%err)
-      call run_check(r, N_FITTING)
+      call fitting_basis(r, scf%fitting_basis)
       scf%exchange = options%refined
       call efp_quantum_pair_correlate(potentials, scf, corrected, error, charges)
       if (error%has_error()) return
       call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options, charges)
    end subroutine density_energy
+
+   subroutine fitting_basis(r, path)
+      !! The file of --efp-fitting-basis or its default, --jkfit's
+      type(run_t), intent(inout) :: r
+      character(len=:), allocatable, intent(out) :: path
+      character(len=:), allocatable :: name
+
+      name = "def2-universal-jkfit"
+      if (r%cli%is_set("efp-fitting-basis")) call r%cli%get("efp-fitting-basis", name, r%err)
+      call run_check(r, N_FITTING)
+      call app_resolve_basis(name, path, r%err)
+      if (r%err%has_error()) call run_die(r, N_FITTING//": "//r%err%get_message())
+   end subroutine fitting_basis
+
+   subroutine warn_of_other_potentials(files)
+      !! Say which potentials are not what the energies with fitted numbers were fitted with. The second line of a file of
+      !! terco's says how its tensors were shifted, the fourth names the basis.
+      character(len=*), intent(in) :: files(:)
+      character(len=512) :: line(4)
+      integer :: k, u, ios
+
+      do k = 1, size(files)
+         line = ""
+         open (newunit=u, file=trim(files(k)), status="old", action="read", iostat=ios)
+         if (ios /= 0) cycle
+         read (u, "(a)", iostat=ios) line
+         close (u)
+         if (index(line(2), "SHIFT EXACT") > 0 .and. index(line(4), "BASIS SET=def2-tzvpd") > 0) cycle
+         call global_logger%warning("terco: "//trim(files(k))//" was not made with --make-efp3 (def2-TZVPD, "// &
+                                    "--make-efp-shift exact), for which this energy was fitted: expect larger errors")
+      end do
+   end subroutine warn_of_other_potentials
 
    subroutine run_quantum(r, potentials, type_of, xyz, shared, files)
       !! --efp-quantum: the close pairs from Hartree-Fock theory (`trc_efp_quantum`)
@@ -105,8 +138,7 @@ contains
       options%best_fit = shared%best_fit
       options%timings = shared%timings
       if (r%cli%is_set("efp-fitting-basis")) then
-         call r%cli%get("efp-fitting-basis", options%pair%fitting_basis, r%err)
-         call run_check(r, N_FITTING)
+         call fitting_basis(r, options%pair%fitting_basis)
       end if
       call trc_efp_quantum_compute(potentials, type_of, xyz, energy, error, options)
       if (error%has_error()) call run_die(r, error%get_message())
@@ -186,12 +218,6 @@ contains
       if (options%refined .and. r%cli%is_set("grad")) then
          call run_die(r, "--efp-refined: there is no gradient of this energy; leave out --grad or --efp-refined", &
                       RUN_CODE_UNSUPPORTED)
-      end if
-      if (options%refined .and. .not. r%cli%is_set("efp-fitting-basis")) then
-         call run_die(r, "--efp-refined needs a fitting basis for the densities: "//N_FITTING)
-      end if
-      if (r%cli%is_set("efp-density") .and. .not. r%cli%is_set("efp-fitting-basis")) then
-         call run_die(r, "--efp-density needs a fitting basis for the densities: "//N_FITTING)
       end if
       if (r%cli%is_set("efp-fitting-basis") .and. .not. (r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-density") &
                                                          .or. options%refined)) then

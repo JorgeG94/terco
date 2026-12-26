@@ -49,7 +49,7 @@ program trc_main
    use trc_app, only: app_read_xyz, app_resolve_basis, app_c_string, app_set_env, app_help_for_topic, app_set_log_level
    use pic_strings, only: to_string
    use pic_string_type, only: string_type, assignment(=)
-   use trc_run_input, only: run_input_is_toml, run_input_args
+   use trc_run_input, only: run_input_is_toml, run_input_args, run_input_shortcuts
    use trc_sym_run, only: trc_sym_request_t, sym_run_parse_request, SYM_OFF, SYM_EXPLICIT
    use trc_error, only: sym_err_t => error_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT_FILE, RUN_CODE_INVALID_OPTION, RUN_CODE_NO_GEOMETRY, &
@@ -95,7 +95,7 @@ program trc_main
    logical :: json_missing
    type(string_type), allocatable :: cli_args(:), cli_grown(:)
    character(len=:), allocatable :: input_message
-   integer :: iarg, arglen, ncmd
+   integer :: iarg, first_arg, arglen, ncmd
    real(dp), allocatable :: xyz(:, :)
    real(c_double), allocatable :: gradbuf(:), hessbuf(:), chargebuf(:)
    real(c_double), allocatable :: alphabuf(:), derivbuf(:)
@@ -343,6 +343,8 @@ program trc_main
                        "multipoles, screening exponents, localised orbitals, static and imaginary-frequency "// &
                        "polarizabilities. Implies --cart, and --gconv defaults to 1e-7. The potential is "// &
                        "written to <geometry>.efp in the current directory, and to --json under 'makefp'")
+   call r%cli%add_flag("make-efp3", "the potential that --efp3 needs: --make-efp with --basis def2-tzvpd --df "// &
+                       "--make-efp-multipoles split --make-efp-shift exact; a basis, multipoles or shift given beside it wins")
    call r%cli%add_option("make-efp-file", "the potential file of --make-efp (default <geometry>.efp in the current "// &
                          "directory, which replaces only a file terco wrote)")
    call r%cli%add_option("make-efp-dispersion", "the dynamic tensors of --make-efp: all (dipole-dipole, dipole-quadrupole "// &
@@ -361,19 +363,21 @@ program trc_main
    call r%cli%add_flag("efp-quantum", "with --efp: Hartree-Fock theory for the close fragment pairs, started from the "// &
                        "potentials' orbitals, and a fitted dispersion, in place of EFP2's terms; more accurate and dearer")
    call r%cli%add_flag("efp-density", "with --efp: the electrostatics of the molecules' PBE0 charge densities in place of "// &
-                       "multipoles and their screening, from one SCF for each potential; needs --efp-fitting-basis")
+                       "multipoles and their screening, from one SCF for each potential")
    call r%cli%add_flag("efp-refined", "with --efp: PBE0 densities and orbitals of the molecules, damped induced dipoles "// &
                        "and quadrupoles and a fitted dispersion in place of EFP2's terms; no SCF of a pair, one for each "// &
-                       "potential; needs --efp-fitting-basis and potentials made with --make-efp-shift exact")
+                       "potential; for potentials of --make-efp3")
    call r%cli%add_option("efp-fitting-basis", "Coulomb-exchange fitting basis (Basis Set Exchange JSON): for the densities "// &
-                         "of --efp-density and --efp-refined, and for the Fock builds of --efp-quantum (which without it "// &
-                         "computes the integrals directly)")
+                         "of --efp-density and --efp-refined (def2-universal-jkfit), and for the Fock builds "// &
+                         "of --efp-quantum (which without it computes the integrals directly)")
    call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
    call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
                          "separated by commas. The geometry has the fragments one after another, each with the atoms of "// &
                          "one potential in its order and its rigid geometry. With --grad, also the gradient of moving "// &
                          "and turning each fragment")
+   call r%cli%add_option("efp3", "the refined fragment energy, more accurate than --efp and still without an SCF of any "// &
+                         "pair, from potential files of --make-efp3: short for --efp files --efp-refined")
    call r%cli%add_flag("efp-fit", "place each potential of --efp where it fits a distorted fragment best, instead of "// &
                        "refusing a geometry that is not its own (up to 0.5 Bohr rms)")
    call r%cli%add_option("efp-damping", "damping of --efp's induction field, 1/Bohr^2: the a of "// &
@@ -558,20 +562,23 @@ program trc_main
    if (run_input_is_toml(sval)) then
       call run_input_args(sval, cli_args, input_message)
       if (len(input_message) > 0) call run_die(r, input_message, RUN_CODE_INVALID_INPUT_FILE)
-      do iarg = 2, ncmd
-         call get_command_argument(iarg, length=arglen)
-         deallocate (sval)
-         allocate (character(len=arglen) :: sval)
-         call get_command_argument(iarg, sval)
-         allocate (cli_grown(size(cli_args) + 1))
-         cli_grown(1:size(cli_args)) = cli_args
-         cli_grown(size(cli_grown)) = sval
-         call move_alloc(cli_grown, cli_args)
-      end do
-      call r%cli%parse_args(cli_args, r%err)
+      first_arg = 2
    else
-      call r%cli%parse(r%err)
+      allocate (cli_args(0))
+      first_arg = 1
    end if
+   do iarg = first_arg, ncmd
+      call get_command_argument(iarg, length=arglen)
+      deallocate (sval)
+      allocate (character(len=arglen) :: sval)
+      call get_command_argument(iarg, sval)
+      allocate (cli_grown(size(cli_args) + 1))
+      cli_grown(1:size(cli_args)) = cli_args
+      cli_grown(size(cli_grown)) = sval
+      call move_alloc(cli_grown, cli_args)
+   end do
+   call run_input_shortcuts(cli_args)
+   call r%cli%parse_args(cli_args, r%err)
    if (r%err%has_error()) call run_die(r, r%err%get_message()//new_line("a")//"try 'terco --help'", RUN_CODE_INVALID_OPTION)
    if (r%cli%is_set("json")) call r%cli%get("json", r%json, r%err)
    if (r%cli%help_requested()) then

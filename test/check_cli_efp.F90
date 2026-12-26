@@ -332,7 +332,7 @@ contains
                                                  "H 1.680398 -0.373741 0.758561"]
       type(json_file) :: json
       character(len=:), allocatable :: stem, method
-      real(dp) :: total, again, terms, value
+      real(dp) :: total, again, terms, value, efp2(2)
       integer :: k, side, rc, u
       logical :: found
 
@@ -348,10 +348,20 @@ contains
          write (u, "(a)") (trim(DIMER(k)), k=1, merge(6, 3, side == 0))
          close (u)
       end do
-      call execute_command_line(trim(cli_exe)//" "//stem//"1.xyz -b ../basis_sets/def2-tzvpd.json --df --jkfit "//FIT// &
-                                " --make-efp --make-efp-shift exact --make-efp-multipoles split --make-efp-file "//stem// &
-                                "1.efp > "//stem//".out 2>&1", exitstat=rc)
-      call check(error, rc == 0, "--make-efp failed (see "//stem//".out)")
+      ! --make-efp3 and what it stands for write the same potential; an option given beside it wins.
+      call make(" -b ../basis_sets/def2-tzvpd.json --df --jkfit "//FIT//" --make-efp --make-efp-shift exact "// &
+                "--make-efp-multipoles split", "1")
+      call make(" --make-efp3", "2")
+      call make(" --make-efp3 --make-efp-shift gamess", "3")
+      if (allocated(error)) return
+      ! EFP2's terms use all that the options change: the multipoles, and the tensors in E7 and E8.
+      do k = 1, 2
+         call run_cli(error, stem//"0.xyz --efp-fit --efp "//stem//to_string(k)//".efp", ".efp2.json", json)
+         if (allocated(error)) return
+         call json%get("efp.interaction energy", efp2(k), found)
+         call json%destroy()
+      end do
+      call check(error, abs(efp2(2) - efp2(1)) < 1.0e-8_dp, "--make-efp3 is not the potential of its options")
       if (allocated(error)) return
       call run_cli(error, stem//"0.xyz --efp "//stem//"1.efp --efp-fit --efp-refined --efp-fitting-basis "//FIT, &
                    ".refined.json", json)
@@ -370,15 +380,46 @@ contains
       if (allocated(error)) return
       call check(error, abs(KCAL*total - CCSDT) < 0.1_dp, "the energy is "//to_string(KCAL*total, "f8.3")//" kcal/mol")
       if (allocated(error)) return
+      call run_cli(error, "--efp3 "//stem//"2.efp "//stem//"0.xyz --efp-fit", ".efp3.json", json)
+      if (allocated(error)) return
+      call json%get("method", method, found)
+      call json%get("efp.interaction energy", again, found)
+      call json%destroy()
+      call check(error, method == "EFP refined" .and. abs(again - total) < 1.0e-8_dp, "--efp3")
+      if (allocated(error)) return
+      call warned("1", .false.)
+      call warned("3", .true.)
+      if (allocated(error)) return
 
       call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\n"// &
-                                "fit = true\nrefined = true\nfitting_basis = ""%s""\n' $(realpath "//stem//"0.xyz "// &
-                                stem//"1.efp "//FIT//") > "//stem//".toml", exitstat=rc)
+                                "fit = true\nrefined = true\n' $(realpath "//stem//"0.xyz "// &
+                                stem//"1.efp) > "//stem//".toml", exitstat=rc)
       call run_cli(error, stem//".toml", ".refined.toml.json", json)
       if (allocated(error)) return
       call json%get("efp.interaction energy", again, found)
       call json%destroy()
       call check(error, abs(again - total) < 1.0e-10_dp, "from the TOML file")
+
+   contains
+
+      subroutine make(options, name)
+         character(len=*), intent(in) :: options, name
+         if (allocated(error)) return
+         call execute_command_line(trim(cli_exe)//" "//stem//"1.xyz"//options//" --make-efp-file "//stem//name//".efp > "// &
+                                   stem//".out 2>&1", exitstat=rc)
+         call check(error, rc == 0, options//" failed (see "//stem//".out)")
+      end subroutine make
+
+      subroutine warned(name, expected)
+         !! Whether --efp3 says that a potential is not of --make-efp3
+         character(len=*), intent(in) :: name
+         logical, intent(in) :: expected
+         if (allocated(error)) return
+         call execute_command_line(trim(cli_exe)//" "//stem//"0.xyz --efp-fit --efp3 "//stem//name//".efp 2>&1 | "// &
+                                   "grep -q 'was not made with --make-efp3'", exitstat=rc)
+         call check(error, (rc == 0) .eqv. expected, "the warning about potential "//name)
+      end subroutine warned
+
    end subroutine test_refined
 
    subroutine test_refusals(error)
@@ -394,12 +435,12 @@ contains
       call refused("efp/water_dimer.xyz --efp-quantum", "need --efp")
       call refused(MIXED//" --efp-quantum --grad", "no gradient of this energy")
       call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-refined, --efp-density or --efp-quantum")
-      call refused(MIXED//" --efp-density", "needs a fitting basis")
       call refused(MIXED//" --efp-density --grad", "no gradient of this energy")
       call refused(MIXED//" --efp-density --efp-quantum", "give one of them")
       call refused("efp/water_dimer.xyz --efp-density", "need --efp")
       call refused("efp/water_dimer.xyz --efp-refined", "need --efp")
-      call refused(MIXED//" --efp-refined", "needs a fitting basis")
+      call refused("efp/water_dimer.xyz --efp3 efp/none.efp", "efp/none.efp")
+      call refused("efp/water_dimer.xyz --efp3", "--efp3")
       call refused(MIXED//" --efp-refined --grad", "no gradient of this energy")
       call refused(MIXED//" --efp-refined --efp-density", "give one of them")
       call refused(MIXED//" --efp-refined --efp-fitting-basis efp/none.json --efp-damping 0.6", &
