@@ -33,6 +33,7 @@ module trc_efp_quantum_pair
    use trc_basis_types, only: trc_basis_t, trc_pairlist_t
    use trc_efp_density, only: efp_charges_t
    use trc_efp_density_fit, only: efp_density_fit, efp_density_fit_options_t
+   use trc_efp_exchange_orbitals, only: efp_exchange_orbitals
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_NAO, FR_NOCC, FR_CENTRE
    use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_multipoles, DMA_DIFFUSE_SWITCH
@@ -64,6 +65,8 @@ module trc_efp_quantum_pair
       integer :: grid_level = 2
       type(efp_density_fit_options_t) :: density
          !! Of the densities `efp_quantum_pair_correlate` fits
+      logical :: exchange = .false.
+         !! Have `efp_quantum_pair_correlate` fill `efp_charges_t%exchange` too
    end type efp_quantum_pair_options_t
 
    type :: fragments_job_t
@@ -248,7 +251,7 @@ contains
       !! `corrected(t)` is `potentials(t)` with the occupied orbitals of the functional and the multipoles changed by those
       !! of its density less the Hartree-Fock one at the same points. Without a functional nothing is changed.
       !! `charges` are these multipoles and the density itself as Gaussians (`trc_efp_density_fit`), from the same SCF;
-      !! they need `options%fitting_basis`.
+      !! they need `options%fitting_basis`. With `options%exchange` they have the localised orbitals as well.
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       type(efp_quantum_pair_options_t), intent(in) :: options
       type(trc_efp_potential_t), allocatable, intent(out) :: corrected(:)
@@ -271,7 +274,10 @@ contains
          return
       end if
       corrected = potentials
-      if (present(charges)) allocate (charges%densities(size(potentials)))
+      if (present(charges)) then
+         allocate (charges%densities(size(potentials)))
+         if (options%exchange) allocate (charges%exchange(size(potentials)))
+      end if
       call la%init(1)
       do t = 1, size(potentials)
          associate (p => potentials(t))
@@ -307,6 +313,9 @@ contains
                   call aux%to_device()
                   call efp_density_fit(job%basis, density, job%fit, aux, la, charges%densities(t), error, options%density)
                   call aux%release()
+               end if
+               if (options%exchange .and. .not. error%has_error()) then
+                  call efp_exchange_orbitals(p, job%basis, job%res, job%fit, la, charges%exchange(t), error)
                end if
             end if
             call release_job(job)

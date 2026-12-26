@@ -15,14 +15,14 @@ module trc_run_input
    use pic_types, only: dp, int64
    use pic_strings, only: to_string
    use pic_ascii, only: to_lower
-   use pic_string_type, only: string_type, assignment(=)
+   use pic_string_type, only: string_type, assignment(=), char
    use pic_cli, only: cli_t
    use json_module, only: json_core, json_value
    use tomlf, only: toml_table, toml_array, toml_key, toml_error, toml_context, toml_load, get_value, len
    implicit none
    private
 
-   public :: run_input_is_toml, run_input_args, run_input_echo, run_input_first_outside
+   public :: run_input_is_toml, run_input_args, run_input_shortcuts, run_input_echo, run_input_first_outside
 
    integer, parameter :: KIND_STRING = 1
       !! A string, passed through.
@@ -67,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 143
+   integer, parameter :: NKEYS = 145
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -134,6 +134,7 @@ module trc_run_input
       run_input_key_t("tddft", "gap_warning", "tddft-gap-warn", KIND_FLOAT), &
       run_input_key_t("tddft", "strict_root", "tddft-strict-root", KIND_BOOL), &
       run_input_key_t("makefp", "enabled", "make-efp", KIND_BOOL), &
+      run_input_key_t("makefp", "efp3", "make-efp3", KIND_BOOL), &
       run_input_key_t("makefp", "dispersion", "make-efp-dispersion", KIND_STRING), &
       run_input_key_t("makefp", "vdw_scale", "make-efp-vdw-scale", KIND_FLOAT), &
       run_input_key_t("makefp", "screen_sweeps", "make-efp-screen-sweeps", KIND_INT), &
@@ -150,7 +151,8 @@ module trc_run_input
       run_input_key_t("efp", "memory", "efp-memory", KIND_FLOAT), &
       run_input_key_t("efp", "quantum", "efp-quantum", KIND_BOOL), &
       run_input_key_t("efp", "density", "efp-density", KIND_BOOL), &
-      run_input_key_t("efp", "fitting_basis", "efp-fitting-basis", KIND_PATH), &
+      run_input_key_t("efp", "refined", "efp-refined", KIND_BOOL), &
+      run_input_key_t("efp", "fitting_basis", "efp-fitting-basis", KIND_FILE_OR_NAME), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &
       run_input_key_t("driver", "spin_spin_coupling", "spin-spin-coupling", KIND_BOOL), &
@@ -522,6 +524,44 @@ contains
          end select
       end do
    end subroutine run_input_echo
+
+   subroutine run_input_shortcuts(args)
+      !! Put what `--make-efp3` and `--efp3 files` stand for in front of the arguments. An option's last value counts, so
+      !! one that the user gives too, or the input file, wins.
+      type(string_type), allocatable, intent(inout) :: args(:)
+      integer, parameter :: N_MADE = 5
+      character(len=*), parameter :: MAKE(N_MADE) = [character(len=27) :: "--make-efp", "--basis=def2-tzvpd", "--df", &
+                                                "--make-efp-multipoles=split", "--make-efp-shift=exact"]
+         ! What the numbers of trc_efp_refined_t were fitted with
+      character(len=*), parameter :: NAME = "--efp3"
+      type(string_type), allocatable :: all(:)
+      character(len=:), allocatable :: arg, files
+      integer :: i, n, n_make, n_use
+
+      files = ""
+      n_make = 0
+      do i = 1, size(args)
+         arg = char(args(i))
+         if (arg == "--make-efp3") n_make = N_MADE
+         if (arg == NAME .and. i < size(args)) files = char(args(i + 1))
+         if (index(arg, NAME//"=") == 1) files = arg(len(NAME) + 2:)
+      end do
+      n_use = merge(2, 0, len(files) > 0)
+      n = n_make + n_use
+      if (n == 0) return
+      allocate (all(n + size(args)))
+      do i = 1, n_make
+         all(i) = trim(MAKE(i))
+      end do
+      if (n_use > 0) then
+         all(n_make + 1) = "--efp="//files
+         all(n_make + 2) = "--efp-refined"
+      end if
+      do i = 1, size(args)
+         all(n + i) = args(i)
+      end do
+      call move_alloc(all, args)
+   end subroutine run_input_shortcuts
 
    function run_input_first_outside(cli, sections, also) result(flag)
       !! The first option given, with its dashes, whose table is not among `sections`, or an empty string: for a run that

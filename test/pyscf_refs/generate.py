@@ -5106,6 +5106,86 @@ def gen_efp_quantum(name, potentials, pairs, far):
     ref.write()
 
 
+def gen_efp_exchange(name, potentials, pairs):
+    """check_efp_refined.F90: the two parts of the refined exchange repulsion of the fragment `pairs` of test/efp/<name>.xyz
+    (from 1) in the potentials' own Cartesian basis. With i and j the Boys-localised valence orbitals of the two molecules
+    and F the Hartree-Fock operator of a molecule's own density,
+        LINEAR = sum -2 S (<i|F_A|j> + <i|F_B|j> - 2 T) + 2 S^2 (V_B(i) + V_A(j) - 1/R), <i|F_A|j> = <S_A^-1 F_A i|j>,
+        LOGARITHMIC = sum 4 sqrt(-2 ln|S|/pi) S^2/R,
+    V the potential energy of an electron at an orbital's centroid from the other molecule's valence charges and orbital
+    centroids. From PBE0 and from Hartree-Fock orbitals; J and K are fitted, as terco's are."""
+    from pyscf import lo
+    fitting = TEST / "basis_sets" / "def2-universal-jkfit.json"
+    geometry = TEST / "efp" / (name + ".xyz")
+    rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
+    atoms = np.array([[float(x) for x in row[1:4]] for row in rows]) / 0.529177210903
+    first, molecules = 0, []
+    for potential in potentials:
+        lines = (TEST / "efp" / (potential + ".efp")).read_text().splitlines()
+        shells = _efp_basis(lines, first)
+        names = [(rows[k][0] + str(k + 1), k) for k in sorted(shells)]
+        molecules.append(gto.M(atom=[(label, atoms[k]) for label, k in names], unit="Bohr", cart=True, verbose=0,
+                               basis={label: shells[k] for label, k in names}))
+        first += len(shells)
+
+    def monomer(mol, functional):
+        functions = bse_json_basis(fitting, {mol.atom_pure_symbol(k): mol.atom_charge(k) for k in range(mol.natm)})
+        auxiliary = {mol.atom_symbol(k): functions[mol.atom_pure_symbol(k)] for k in range(mol.natm)}
+        plain = scf.RHF(mol).density_fit(auxbasis=auxiliary)
+        mf = plain
+        if functional:
+            mf = dft.RKS(mol, xc=functional).density_fit(auxbasis=auxiliary)
+            mf.grids.level = 5
+        mf.conv_tol = 1e-12
+        mf.conv_tol_grad = 1e-7
+        mf.kernel()
+        assert mf.converged
+        core = sum(0 if z < 3 else 1 if z < 11 else 5 for z in mol.atom_charges())
+        # From random starts, and the best of them: pyscf also stops at stationary points that are not the maximum.
+        valence = mf.mo_coeff[:, core:mol.nelectron // 2]
+        found, position = [], mol.intor("int1e_r")
+        for seed in range(6):
+            turn = np.linalg.qr(np.random.default_rng(seed).standard_normal((valence.shape[1],) * 2))[0]
+            boys = lo.Boys(mol, valence @ turn)
+            boys.init_guess = None
+            boys.conv_tol = 1e-13
+            boys.conv_tol_grad = 1e-8
+            boys.max_cycle = 300
+            trial = boys.kernel()
+            found.append((np.sum(np.einsum("xmn,mi,ni->ix", position, trial, trial)**2), trial))
+        assert sorted(value for value, _ in found)[-1] - sorted(value for value, _ in found)[-3] < 1e-8
+        orbitals = max(found, key=lambda one: one[0])[1]
+        j, k = plain.get_jk(mol, mf.make_rdm1())
+        operator = plain.get_hcore() + j - 0.5 * k
+        centroids = np.einsum("xmn,mi,ni->ix", position, orbitals, orbitals)
+        valence_charge = [z - 2 * (0 if z < 3 else 1 if z < 11 else 5) for z in mol.atom_charges()]
+        return mol, orbitals, np.linalg.solve(mol.intor("int1e_ovlp"), operator @ orbitals), centroids, valence_charge
+
+    def potential_energy(points, other):
+        mol, _, _, centroids, charge = other
+        return np.array([2.0 * np.sum(1.0 / np.linalg.norm(centroids - r, axis=1)) -
+                         np.sum(charge / np.linalg.norm(mol.atom_coords() - r, axis=1)) for r in points])
+
+    def parts(a, b):
+        s_ao, t_ao = (gto.intor_cross(kind, a[0], b[0]) for kind in ("int1e_ovlp", "int1e_kin"))
+        s, t = a[1].T @ s_ao @ b[1], a[1].T @ t_ao @ b[1]
+        fock = a[2].T @ s_ao @ b[1] + a[1].T @ s_ao @ b[2]
+        r = np.linalg.norm(a[3][:, None] - b[3], axis=2)
+        v = potential_energy(a[3], b)[:, None] + potential_energy(b[3], a) - 1.0 / r
+        return (np.sum(-2.0 * s * (fock - 2.0 * t) + 2.0 * s**2 * v),
+                np.sum(4.0 * np.sqrt(-2.0 * np.log(np.abs(s)) / np.pi) * s**2 / r))
+
+    ref = RefWriter(f"efp_exchange_{name}.ref")
+    ref.header(f"efp_exchange {name}", [geometry, fitting] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
+    for tag, functional in (("PBE0", "pbe0"), ("HF", "")):
+        state = {f: monomer(molecules[f - 1], functional) for f in sorted({f for pair in pairs for f in pair})}
+        values = np.array([parts(state[a], state[b]) for a, b in pairs])
+        ref.vector("LINEAR_" + tag, values[:, 0])
+        ref.vector("LOGARITHMIC_" + tag, values[:, 1])
+    ref.end()
+    ref.write()
+
+
 def _inverse_distance_tensors(r):
     """The derivatives of 1/|r| of rank 1 to 4"""
     n, d = np.linalg.norm(r), np.eye(3)
@@ -11142,6 +11222,9 @@ CASES = {
     "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
     "efp_energy_dimer": lambda: gen_efp_energy("water_dimer", ["water"] * 2),
     "efp_energy_mixed": lambda: gen_efp_energy("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"]),
+    "efp_exchange_mixed": lambda: gen_efp_exchange("water_ammonia",
+                                                   ["water", "ammonia", "water", "ammonia", "water", "water"],
+                                                   [(1, 2), (1, 3), (3, 5)]),
     "efp_quantum_mixed": lambda: gen_efp_quantum("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"],
                                                  [(1, 2), (1, 3), (3, 5)], [(1, 6), (2, 6), (4, 6)]),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),

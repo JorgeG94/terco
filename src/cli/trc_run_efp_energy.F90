@@ -12,6 +12,7 @@ submodule (trc_run) trc_run_efp_energy
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: efp_system_assign
+   use trc_app, only: app_resolve_basis
    use trc_run_input, only: run_input_first_outside
    implicit none
 
@@ -46,12 +47,13 @@ contains
       end do
       call efp_system_assign(potentials, r%z, xyz, type_of, error, options%best_fit)
       if (error%has_error()) call run_die(r, error%get_message())
+      if (options%refined .or. r%cli%is_set("efp-quantum")) call warn_of_other_potentials(files)
       r%stage = "efp"
       if (r%cli%is_set("efp-quantum")) then
          call run_quantum(r, potentials, type_of, xyz, options, files)
          call run_quit(r, 0)
       end if
-      if (r%cli%is_set("efp-density")) then
+      if (r%cli%is_set("efp-density") .or. options%refined) then
          call density_energy(r, potentials, type_of, xyz, options, energy, error)
       else
          call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
@@ -68,7 +70,8 @@ contains
    end subroutine run_efp
 
    subroutine density_energy(r, potentials, type_of, xyz, options, energy, error)
-      !! --efp-density: EFP2 with the electrostatics of the molecules' PBE0 densities, from one SCF for each potential
+      !! --efp-density: EFP2 with the electrostatics of the molecules' PBE0 densities, from one SCF for each potential;
+      !! --efp-refined: the refined energy, which takes the orbitals of the same SCF too
       type(run_t), intent(inout) :: r
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       integer, intent(in) :: type_of(:)
@@ -80,12 +83,44 @@ contains
       type(trc_efp_potential_t), allocatable :: corrected(:)
       type(efp_charges_t) :: charges
 
-      call r%cli%get("efp-fitting-basis", scf%fitting_basis, r%err)
-      call run_check(r, N_FITTING)
+      call fitting_basis(r, scf%fitting_basis)
+      scf%exchange = options%refined
       call efp_quantum_pair_correlate(potentials, scf, corrected, error, charges)
       if (error%has_error()) return
       call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options, charges)
    end subroutine density_energy
+
+   subroutine fitting_basis(r, path)
+      !! The file of --efp-fitting-basis or its default, --jkfit's
+      type(run_t), intent(inout) :: r
+      character(len=:), allocatable, intent(out) :: path
+      character(len=:), allocatable :: name
+
+      name = "def2-universal-jkfit"
+      if (r%cli%is_set("efp-fitting-basis")) call r%cli%get("efp-fitting-basis", name, r%err)
+      call run_check(r, N_FITTING)
+      call app_resolve_basis(name, path, r%err)
+      if (r%err%has_error()) call run_die(r, N_FITTING//": "//r%err%get_message())
+   end subroutine fitting_basis
+
+   subroutine warn_of_other_potentials(files)
+      !! Say which potentials are not what the energies with fitted numbers were fitted with. The second line of a file of
+      !! terco's says how its tensors were shifted, the fourth names the basis.
+      character(len=*), intent(in) :: files(:)
+      character(len=512) :: line(4)
+      integer :: k, u, ios
+
+      do k = 1, size(files)
+         line = ""
+         open (newunit=u, file=trim(files(k)), status="old", action="read", iostat=ios)
+         if (ios /= 0) cycle
+         read (u, "(a)", iostat=ios) line
+         close (u)
+         if (index(line(2), "SHIFT EXACT") > 0 .and. index(line(4), "BASIS SET=def2-tzvpd") > 0) cycle
+         call global_logger%warning("terco: "//trim(files(k))//" was not made with --make-efp3 (def2-TZVPD, "// &
+                                    "--make-efp-shift exact), for which this energy was fitted: expect larger errors")
+      end do
+   end subroutine warn_of_other_potentials
 
    subroutine run_quantum(r, potentials, type_of, xyz, shared, files)
       !! --efp-quantum: the close pairs from Hartree-Fock theory (`trc_efp_quantum`)
@@ -103,8 +138,7 @@ contains
       options%best_fit = shared%best_fit
       options%timings = shared%timings
       if (r%cli%is_set("efp-fitting-basis")) then
-         call r%cli%get("efp-fitting-basis", options%pair%fitting_basis, r%err)
-         call run_check(r, N_FITTING)
+         call fitting_basis(r, options%pair%fitting_basis)
       end if
       call trc_efp_quantum_compute(potentials, type_of, xyz, energy, error, options)
       if (error%has_error()) call run_die(r, error%get_message())
@@ -177,15 +211,21 @@ contains
          call run_die(r, "--efp-density: there is no gradient of this energy; leave out --grad or --efp-density", &
                       RUN_CODE_UNSUPPORTED)
       end if
-      if (r%cli%is_set("efp-density") .and. .not. r%cli%is_set("efp-fitting-basis")) then
-         call run_die(r, "--efp-density needs a fitting basis for the densities: "//N_FITTING)
+      options%refined = r%cli%is_set("efp-refined")
+      if (options%refined .and. (r%cli%is_set("efp-density") .or. r%cli%is_set("efp-quantum"))) then
+         call run_die(r, "--efp-refined, --efp-density and --efp-quantum are different energies: give one of them")
       end if
-      if (r%cli%is_set("efp-fitting-basis") .and. .not. (r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-density"))) then
-         call run_die(r, N_FITTING//" needs --efp-quantum or --efp-density")
+      if (options%refined .and. r%cli%is_set("grad")) then
+         call run_die(r, "--efp-refined: there is no gradient of this energy; leave out --grad or --efp-refined", &
+                      RUN_CODE_UNSUPPORTED)
+      end if
+      if (r%cli%is_set("efp-fitting-basis") .and. .not. (r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-density") &
+                                                         .or. options%refined)) then
+         call run_die(r, N_FITTING//" needs --efp-refined, --efp-density or --efp-quantum")
       end if
       options%best_fit = r%cli%is_set("efp-fit")
-      if (r%cli%is_set("efp-damping") .and. r%cli%is_set("efp-quantum")) then
-         call run_die(r, N_DAMPING//" is EFP2's: --efp-quantum has a damping of its own")
+      if (r%cli%is_set("efp-damping") .and. (r%cli%is_set("efp-quantum") .or. options%refined)) then
+         call run_die(r, N_DAMPING//" is EFP2's: --efp-refined and --efp-quantum have a damping of their own")
       end if
       if (r%cli%is_set("efp-damping")) then
          call r%cli%get("efp-damping", options%induction%damping, r%err)
@@ -251,18 +291,20 @@ contains
          call global_logger%info(trim(buffer))
       end if
       if (energy%has_density) then
-         call global_logger%info("     electrostatics of PBE0 densities (--efp-density), "//to_string(energy%density_pairs)// &
+         call global_logger%info("     electrostatics of PBE0 densities, "//to_string(energy%density_pairs)// &
                                  " pair(s) beyond multipoles")
       end if
       call global_logger%info(RULE)
-      call global_logger%info("   EFP2 interaction energy               Hartree         kcal/mol")
+      buffer = "   EFP2 interaction energy               Hartree         kcal/mol"
+      if (energy%is_refined) buffer = "   refined EFP energy                    Hartree         kcal/mol"
+      call global_logger%info(trim(buffer))
       call global_logger%info(RULE)
       call line("electrostatics", energy%electrostatics, .true.)
       call line("polarization", energy%polarization, energy%has_polarization)
       call line("exchange repulsion", energy%exchange_repulsion, energy%has_repulsion)
       call line("dispersion", energy%dispersion, energy%has_e6)
       call line("  E6", energy%dispersion_e6, energy%has_e6)
-      call line("  E7", energy%dispersion_e7, energy%has_e7)
+      if (.not. energy%is_refined) call line("  E7", energy%dispersion_e7, energy%has_e7)
       call line("  E8", energy%dispersion_e8, energy%has_e8)
       call line("charge transfer", energy%charge_transfer, energy%has_transfer)
       call global_logger%info(RULE)
@@ -275,7 +317,7 @@ contains
       call note(energy%has_repulsion, "exchange repulsion (PROJECTION BASIS SET, PROJECTION WAVEFUNCTION, FOCK MATRIX "// &
                 "ELEMENTS, LMO CENTROIDS)")
       call note(energy%has_e6, "dispersion (DYNAMIC POLARIZABLE POINTS and what exchange repulsion needs)")
-      call note(energy%has_e7 .or. .not. energy%has_e6, "E7 (DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS)")
+      call note(energy%has_e7 .or. .not. energy%has_e6 .or. energy%is_refined, "E7 (DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS)")
       call note(energy%has_e8 .or. .not. energy%has_e6, "E8 (LMOQQPOL DYNAMIC POLARIZABLE POINTS)")
       call note(energy%has_transfer, "charge transfer (CTVEC, CTFOK)")
       if (len(missing) > 0) call global_logger%warning("terco: left out, because a potential has no data for it: "//missing)

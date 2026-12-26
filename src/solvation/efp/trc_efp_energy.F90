@@ -20,6 +20,28 @@ module trc_efp_energy
    !! dispersion-bound 0.53 and 0.49, mixed 0.81 and 0.38). Of hydrogen bonds of 1.75 Angstrom, 16 dimers, it is 1.50 and
    !! 1.68, nearly all too strong: with the electrostatics right the error is that of the other terms.
    !!
+   !! **The refined energy** (`trc_efp_energy_options_t%refined`) keeps the sums over pairs and the one many-body term of EFP2
+   !! and changes what is summed. With S = <i|j>, the localised valence orbitals and the density of each molecule from PBE0
+   !! and the polarisabilities of its potential,
+   !!
+   !!     electrostatics      of the densities
+   !!     exchange repulsion  EX = c1 L - c2 G        L and G as in `efp_pair_operator_exchange`
+   !!     polarisation        of dipoles and quadrupoles, damped (`trc_efp_response`)
+   !!     dispersion          E6 with the whole tensors + c6 E8, damped by the distance (`efp_pair_damped_dispersion`)
+   !!     charge transfer     c4 CT - c3 EX           CT is EFP2's, from the potential's Hartree-Fock orbitals
+   !!
+   !! EFP2's exchange repulsion between Hartree-Fock orbitals is too weak when a hydrogen bond is short, 14.9 kcal/mol
+   !! for hydrogen peroxide and water at 1.75 Angstrom where SAPT(DFT) has 15.9, as this has. The induction that comes with
+   !! the overlap follows the exchange, as in SAPT its exchange-induction does.
+   !!
+   !! The seven numbers c1 to c4, c6 and the radii of the damping (`trc_efp_refined_t`) were fitted together to the CCSD(T)
+   !! energies of 172 dimers of small molecules (32 of them made for it, the others from the A24, HBC6, HSG, BBI and SSI
+   !! sets) and, for 51 of these, to the terms of SAPT(DFT), all with potentials in def2-TZVPD whose quadrupole tensors do not
+   !! depend on the origin (`--make-efp-shift exact`). Mean absolute errors, kcal/mol, of the dimers above, which are not in the
+   !! fit, from EFP2 and from this: S22 0.86 and 0.61, S66 0.67 and 0.32 (hydrogen-bonded 0.70 and 0.40, dispersion-bound
+   !! 0.53 and 0.33, mixed 0.81 and 0.17). Of 13 clusters of 3 to 6 molecules: 1.42 and 0.84. The worst are the cyclic
+   !! dimers of formic and acetic acid, 3.3 and 2.9 too weak, and the stacked adenine-thymine, 2.2 too strong.
+   !!
    !! **Memory.** The orbital matrices of the close pairs take the most, 0.6 MB for two waters with 83 functions each. They
    !! are made in blocks of pairs that fit a share of the free device memory (`memory_bytes` sets the size by hand).
    use pic_types, only: dp, int64
@@ -32,9 +54,10 @@ module trc_efp_energy
                                 efp_integrals_own_pairs, WANT_LMO, WANT_TRANSFER, WANT_SELF
    use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_pairs, efp_multipole_field, &
                                 efp_multipole_induction, efp_induction_t
-   use trc_efp_pair, only: efp_pair_dispersion, efp_pair_overlap_terms, efp_pair_transfer, E_REPULSION, E_DISP6, E_DISP7, &
-                           E_DISP8, N_TERM
+   use trc_efp_pair, only: efp_pair_dispersion, efp_pair_overlap_terms, efp_pair_transfer, efp_pair_damped_dispersion, &
+                           efp_pair_operator_exchange, E_REPULSION, E_DISP6, E_DISP7, E_DISP8, N_TERM
    use trc_efp_potential, only: trc_efp_potential_t
+   use trc_efp_response, only: efp_response_induction
    use trc_efp_slopes, only: efp_slopes_pair_words
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE
    use trc_error, only: error_t, ERROR_VALIDATION
@@ -43,9 +66,29 @@ module trc_efp_energy
    implicit none
    private
 
-   public :: trc_efp_energy_t, trc_efp_energy_options_t
+   public :: trc_efp_energy_t, trc_efp_energy_options_t, trc_efp_refined_t
    public :: trc_efp_energy_compute
    public :: efp_energy_choose_block
+
+   type :: trc_efp_refined_t
+      !! The numbers of the refined energy, fitted as the module header says
+      real(dp) :: exchange_linear = 0.5796_dp
+         !! c1
+      real(dp) :: exchange_logarithmic = 0.2377_dp
+         !! c2
+      real(dp) :: exchange_induction = 0.1088_dp
+         !! c3
+      real(dp) :: transfer = 0.4070_dp
+         !! c4
+      real(dp) :: dispersion_e8 = 1.6434_dp
+         !! c6
+      real(dp) :: dispersion_radius(2) = [0.8900_dp, 0.2564_dp]
+         !! Of `efp_pair_damped_dispersion`; the second in Bohr
+      real(dp) :: induction_damping = 1.7_dp
+         !! The b of `trc_efp_response`, made for clusters with `trc_efp_quantum` and not fitted here
+      real(dp) :: induction_tolerance = 1.0e-10_dp
+         !! Atomic units, on the last change of the induced moments
+   end type trc_efp_refined_t
 
    type :: trc_efp_energy_options_t
       type(efp_induction_t) :: induction
@@ -58,6 +101,10 @@ module trc_efp_energy
       logical :: best_fit = .false.
          !! Put each potential where it fits a distorted fragment best, instead of refusing one that is not its potential's
          !! geometry. The energy is that of the placed potentials.
+      logical :: refined = .false.
+         !! The refined energy; needs `efp_charges_t` with `exchange` and potentials with every tensor. Of `induction`
+         !! only the number of sweeps counts then.
+      type(trc_efp_refined_t) :: refinement
       integer(int64) :: memory_bytes = 0_int64
          !! Device memory for one block of close pairs; zero takes a share of what is free
       logical :: timings = .true.
@@ -79,6 +126,8 @@ module trc_efp_energy
          !! The terms the potentials have data for
       logical :: has_density = .false.
          !! The electrostatics are those of charge densities
+      logical :: is_refined = .false.
+         !! `charge_transfer` then includes the induction that comes with the overlap, and there is no E7
       integer :: induction_iterations = 0
       integer :: close_pairs = 0
       integer :: density_pairs = 0
@@ -111,7 +160,7 @@ contains
       type(error_t), intent(inout) :: error
       type(trc_efp_energy_options_t), intent(in), optional :: options
       type(efp_charges_t), intent(in), optional :: charges
-         !! Take the electrostatics from these. In the order of `potentials`
+         !! Take the electrostatics from these, and the refined energy's orbitals. In the order of `potentials`
 
       type(trc_efp_energy_options_t) :: opts
       type(trc_efp_system_t) :: system
@@ -124,6 +173,8 @@ contains
       if (present(options)) opts = options
       call whole%start()
       call steps%init("efp", STEP_NAMES)
+      if (opts%refined) call check_refined(potentials, error, charges)
+      if (error%has_error()) return
       call lp%init(1)
       call steps%step_on(lp, ST_PLACE, clock)
       call trc_efp_system_build(potentials, type_of, coordinates, system, error, opts%best_fit)
@@ -139,6 +190,8 @@ contains
          energy%has_e7 = energy%has_e6 .and. system%has_dipquad
          energy%has_e8 = energy%has_e6 .and. system%has_quadquad
          energy%has_transfer = system%has_transfer
+         energy%is_refined = opts%refined
+         if (opts%refined) energy%has_e7 = .false.
       end if
       if (.not. error%has_error() .and. system%n_fragments > 1) then
          call steps%step_on(lp, ST_ELECTRO, clock)
@@ -150,6 +203,9 @@ contains
          call steps%step_off(lp, ST_ELECTRO, clock)
          if (.not. error%has_error()) call polarization(system, lp, opts, steps, energy, error)
          if (.not. error%has_error()) call pair_terms(system, lp, opts, steps, energy, error)
+         if (opts%refined .and. .not. error%has_error()) then
+            call refined_exchange(charges%exchange, type_of, coordinates, lp, opts, steps, energy, error)
+         end if
       end if
       energy%dispersion = energy%dispersion_e6 + energy%dispersion_e7 + energy%dispersion_e8
       energy%total = energy%electrostatics + energy%polarization + energy%exchange_repulsion + energy%dispersion + &
@@ -169,6 +225,29 @@ contains
       call system%release()
       call lp%release()
    end subroutine trc_efp_energy_compute
+
+   subroutine check_refined(potentials, error, charges)
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      type(error_t), intent(inout) :: error
+      type(efp_charges_t), intent(in), optional :: charges
+      logical :: have
+      integer :: t
+      have = present(charges)
+      if (have) have = allocated(charges%exchange)
+      if (.not. have) then
+         call error%set(ERROR_VALIDATION, "fragment interaction: the refined energy needs the orbitals and densities of the "// &
+                        "molecules (efp_quantum_pair_correlate)")
+         return
+      end if
+      do t = 1, size(potentials)
+         associate (p => potentials(t))
+            if (p%has_static .and. p%has_dynamic .and. p%has_dipquad .and. p%has_quadquad .and. p%has_transfer) cycle
+            call error%set(ERROR_VALIDATION, "fragment interaction: the refined energy needs the static, dynamic and "// &
+                           "quadrupole polarisabilities and the canonical orbitals, and potential '"//p%name//"' lacks some")
+            return
+         end associate
+      end do
+   end subroutine check_refined
 
    subroutine density_electrostatics(system, charges, type_of, coordinates, opts, energy, error)
       !! The multipoles of all pairs, with those of the overlapping pairs taken off again and their densities in their place
@@ -218,6 +297,14 @@ contains
       type(timer_type) :: clock
 
       if (.not. system%has_static) return
+      if (opts%refined) then
+         call steps%step_on(lp, ST_INDUCTION, clock)
+         call efp_response_induction(system, lp, opts%refinement%induction_damping, &
+                                     opts%refinement%induction_tolerance, opts%induction%max_iterations, &
+                                     energy%polarization, error)
+         call steps%step_off(lp, ST_INDUCTION, clock)
+         return
+      end if
       allocate (field(3, system%n_lmo), dipole(3, system%n_lmo))
       !$acc enter data create(field, dipole)
       call steps%step_on(lp, ST_FIELD, clock)
@@ -231,7 +318,8 @@ contains
    end subroutine polarization
 
    subroutine pair_terms(system, lp, opts, steps, energy, error)
-      !! The dispersion of all pairs, then the close pairs block by block
+      !! The dispersion of all pairs, then the close pairs block by block. Of the refined energy's exchange repulsion nothing
+      !! is here (`refined_exchange`).
       type(trc_efp_system_t), intent(in) :: system
       type(trc_linalg_t), intent(in) :: lp
       type(trc_efp_energy_options_t), intent(in) :: opts
@@ -250,7 +338,12 @@ contains
       terms = 0.0_dp
       if (energy%has_e6) then
          call steps%step_on(lp, ST_DISPERSION, clock)
-         call efp_pair_dispersion(system, terms)
+         if (opts%refined) then
+            call efp_pair_damped_dispersion(system, opts%refinement%dispersion_radius, terms(E_DISP6), terms(E_DISP8))
+            terms(E_DISP8) = opts%refinement%dispersion_e8*terms(E_DISP8)
+         else
+            call efp_pair_dispersion(system, terms)
+         end if
          call steps%step_off(lp, ST_DISPERSION, clock)
       end if
       call steps%step_on(lp, ST_CLOSE, clock)
@@ -259,7 +352,7 @@ contains
       if (error%has_error()) return
       energy%close_pairs = size(pairs, 2)
       want = 0
-      if (system%has_overlap) want = want + WANT_LMO
+      if (.not. opts%refined .and. system%has_overlap) want = want + WANT_LMO
       if (system%has_transfer) want = want + WANT_TRANSFER
 
       if (system%has_transfer .and. size(pairs, 2) > 0) call own_kinetic(system, lp, steps, own, own_group, error)
@@ -274,7 +367,7 @@ contains
          call steps%step_off(lp, ST_PLAN, clock)
          if (error%has_error()) exit
          call orbital_matrices(system, lp, steps, block)
-         if (system%has_overlap) then
+         if (iand(want, WANT_LMO) /= 0) then
             call steps%step_on(lp, ST_REPULSION, clock)
             call efp_pair_overlap_terms(system, block, energy%has_e6, part)
             call steps%step_off(lp, ST_REPULSION, clock)
@@ -295,6 +388,55 @@ contains
       if (energy%has_e7) energy%dispersion_e7 = terms(E_DISP7)
       if (energy%has_e8) energy%dispersion_e8 = terms(E_DISP8)
    end subroutine pair_terms
+
+   subroutine refined_exchange(potentials, type_of, coordinates, lp, opts, steps, energy, error)
+      !! The exchange repulsion of the refined energy, and its share in the induction
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+         !! `efp_charges_t%exchange`
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(in) :: coordinates(:, :)
+      type(trc_linalg_t), intent(in) :: lp
+      type(trc_efp_energy_options_t), intent(in) :: opts
+      type(step_table_t), intent(inout) :: steps
+      type(trc_efp_energy_t), intent(inout) :: energy
+      type(error_t), intent(inout) :: error
+
+      type(trc_efp_system_t) :: system
+      type(efp_pair_block_t) :: block
+      type(timer_type) :: clock
+      integer, allocatable :: pairs(:, :)
+      real(dp) :: linear, logarithmic
+      integer :: first, last
+
+      call steps%step_on(lp, ST_PLACE, clock)
+      call trc_efp_system_build(potentials, type_of, coordinates, system, error, opts%best_fit)
+      call steps%step_off(lp, ST_PLACE, clock)
+      if (.not. error%has_error()) then
+         call steps%step_on(lp, ST_CLOSE, clock)
+         call efp_integrals_close_pairs(system, opts%overlap_cut, pairs, error)
+         call steps%step_off(lp, ST_CLOSE, clock)
+         last = 0
+         do while (last < size(pairs, 2) .and. .not. error%has_error())
+            first = last + 1
+            call efp_energy_choose_block(system, pairs, WANT_LMO, .false., opts%memory_bytes, first, last, error)
+            if (error%has_error()) exit
+            call steps%step_on(lp, ST_PLAN, clock)
+            call block%plan(system, pairs(:, first:last), WANT_LMO, error)
+            call steps%step_off(lp, ST_PLAN, clock)
+            if (error%has_error()) exit
+            call orbital_matrices(system, lp, steps, block)
+            call steps%step_on(lp, ST_REPULSION, clock)
+            call efp_pair_operator_exchange(system, block, linear, logarithmic)
+            call steps%step_off(lp, ST_REPULSION, clock)
+            energy%exchange_repulsion = energy%exchange_repulsion + opts%refinement%exchange_linear*linear - &
+                                        opts%refinement%exchange_logarithmic*logarithmic
+         end do
+      end if
+      energy%charge_transfer = opts%refinement%transfer*energy%charge_transfer - &
+                               opts%refinement%exchange_induction*energy%exchange_repulsion
+      call block%release()
+      call system%release()
+   end subroutine refined_exchange
 
    subroutine orbital_matrices(system, lp, steps, block)
       type(trc_efp_system_t), intent(in) :: system

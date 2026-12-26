@@ -1,0 +1,16 @@
+# terco pyscf reference v1
+# case: efp_exchange water_ammonia
+# generator: test/pyscf_refs/generate.py CASES["efp_exchange_mixed"] -> gen_efp_exchange
+# pyscf: 2.15.1
+# hash-scheme: case-ast-v1
+# hash: fa568eaa0edc7ca8e7aa6f20aa2bd30a6488e717d2e05a31c95b4c1cf564b329
+# files: test/efp/water_ammonia.xyz test/basis_sets/def2-universal-jkfit.json test/efp/ammonia.efp test/efp/water.efp
+LINEAR_PBE0 3
+1.26705010506305573e-03 5.79770947857592288e-05 5.92396799435271563e-06
+LOGARITHMIC_PBE0 3
+1.35940059535838128e-03 3.65390955044801432e-04 9.10825236900992673e-05
+LINEAR_HF 3
+1.13243498043767298e-03 2.71952459213067963e-05 6.70316493158817078e-06
+LOGARITHMIC_HF 3
+1.15564665316600802e-03 3.30035869906104189e-04 6.99880047496371339e-05
+END
