@@ -27,17 +27,13 @@ jobs:
           sudo apt-get install -y nvhpc-${{ matrix.version }} liblapack-dev libblas-dev ninja-build
           echo "$(ls -d /opt/nvidia/hpc_sdk/Linux_x86_64/2*/compilers/bin)" >> "$GITHUB_PATH"
       - name: Small programs
-        run: |
-          for f in cross shape; do for o in -O0 "-fast -O3"; do nvfortran $o dbg/$f.f90 -o $f.x && echo "##### $f $o" && ./$f.x; done; done
+        run: for o in "-O0" "-fast -O3" "-O0 -Mallocatable=03"; do echo "##### realloc $o"; nvfortran $o dbg/realloc.f90 -o r.x && ./r.x; done
       - name: Build
         run: |
-          nvfortran --version
           cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -DCMAKE_Fortran_COMPILER=nvfortran -DCMAKE_C_COMPILER=gcc -S . -B build
-          cmake --build build --parallel 4 --target check_efp_gradient check_esp_damping > build.log 2>&1 || { tail -60 build.log; exit 1; }
+          FC=nvfortran bash dbg/small.sh build
       - name: Trace
         run: |
           cd test
-          ../build/test/check_efp_gradient > g.log 2>&1 || true
-          grep -E 'DBG|Starting|Message' g.log
-          ../build/test/check_esp_damping > d.log 2>&1 || true
-          grep -E 'DBG|Starting|Message' d.log
+          ../build/efpgrad > g.log 2>&1 || true
+          grep -aE 'DBG|Starting|Message' g.log | head -3000

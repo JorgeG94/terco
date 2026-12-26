@@ -251,12 +251,12 @@ end module check_efp_gradient_suite
 program check_efp_gradient
    use, intrinsic :: iso_fortran_env, only: error_unit
    use testdrive, only: run_testsuite
-   use trc_api, only: trc_bind_device
+   
    use check_efp_gradient_suite, only: collect_efp_gradient
    implicit none
    integer :: stat, dev
 
-   dev = trc_bind_device(0)
+   dev = 0
    stat = 0
    call run_testsuite(collect_efp_gradient, error_unit, stat, parallel=.false.)
    if (stat > 0) then

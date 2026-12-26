@@ -22,6 +22,7 @@ module trc_efp_gradient
    use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_CENTRE
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
+   use dbg_trace, only: tr
    use trc_step_table, only: step_table_t
    implicit none
    private
@@ -209,6 +210,35 @@ contains
          call block%overlaps(system)
          call block%potentials(system)
          call block%to_orbitals(system)
+         write (0, '(a)') 'DBG call'
+         call tr('system.fragment', size(system%fragment, kind=8), system%fragment)
+         call tr('system.type_row', size(system%type_row, kind=8), system%type_row)
+         call tr('system.orbital_at', size(system%orbital_at, kind=8), system%orbital_at)
+         call tr('system.points', size(system%points, kind=8), system%points)
+         call tr('system.point_owner', size(system%point_owner, kind=8), system%point_owner)
+         call tr('system.lmo_owner', size(system%lmo_owner, kind=8), system%lmo_owner)
+         call tr('system.lmo', size(system%lmo, kind=8), system%lmo)
+         call tr('system.dynamic', size(system%dynamic, kind=8), system%dynamic)
+         call tr('system.orbitals', size(system%orbitals, kind=8), system%orbitals)
+         call tr('system.centre', size(system%centre, kind=8), system%centre)
+         call tr('system.shell', size(system%shell, kind=8), system%shell)
+         call tr('system.shell_e', size(system%shell_e, kind=8), system%shell_e)
+         call tr('system.shell_c', size(system%shell_c, kind=8), system%shell_c)
+         call tr('system.fock', size(system%fock, kind=8), system%fock)
+         call tr('system.energy', size(system%energy, kind=8), system%energy)
+         call tr('block.pair', size(block%pair, kind=8), block%pair)
+         call tr('block.pair_group', size(block%pair_group, kind=8), block%pair_group)
+         call tr('block.group', size(block%group, kind=8), block%group)
+         call tr('block.job', size(block%job, kind=8), block%job)
+         call tr('block.transform', size(block%transform, kind=8), block%transform)
+         call tr('block.mo', size(block%mo, kind=8), block%mo)
+         call tr('own.mo', size(own%mo, kind=8), own%mo)
+         call tr('slopes.layout', size(slopes%layout, kind=8), slopes%layout)
+         call tr('slopes.job', size(slopes%job, kind=8), slopes%job)
+         call tr('slopes.back', size(slopes%back, kind=8), slopes%back)
+         call tr('hermite', size(slopes%hermite, kind=8), slopes%hermite)
+         call tr('power', size(slopes%power, kind=8), slopes%power)
+         write (0, '(a,3es24.15)') 'DBG origin', gradient%origin
          call steps%step_off(lp, ST_MATRICES, clock)
          call steps%step_on(lp, ST_WEIGHTS, clock)
          if (system%has_overlap) call efp_pair_grad_overlap(system, block, has_dispersion, gradient%origin, slopes)
@@ -218,7 +248,11 @@ contains
          call slopes%back_transform(system, block)
          call steps%step_off(lp, ST_BACK, clock)
          call steps%step_on(lp, ST_OVERLAP, clock)
+         call tr('slopes.weight', size(slopes%weight, kind=8), slopes%weight)
+         call tr('slopes.density', size(slopes%density, kind=8), slopes%density)
+         write (0, '(a,6es24.15)') 'DBG feel0', slopes%feel
          call slopes%overlaps(system, block, gradient%origin)
+         write (0, '(a,6es24.15)') 'DBG feel1', slopes%feel
          call steps%step_off(lp, ST_OVERLAP, clock)
          call steps%step_on(lp, ST_POTENTIAL, clock)
          call slopes%potentials(system, block, gradient%origin)

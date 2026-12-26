@@ -1,6 +1,7 @@
 target_sources(
   ${main_lib}
   PRIVATE
+          ${CMAKE_SOURCE_DIR}/dbg/trace.F90
           trc_efp_potential.F90   # one effective fragment potential in memory
           trc_efp_read.F90        # a potential from a GAMESS MAKEFP (.efp) file
           trc_efp_system.F90      # many placed fragments as flat device arrays
