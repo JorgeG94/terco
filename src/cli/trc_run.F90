@@ -23,6 +23,7 @@ module trc_run
                        TRC_ERR_UNSUPPORTED, TRC_ERR_STATE, TRC_ERR_NOCONV
    use pic_strings, only: to_string
    use trc_app, only: app_f_string, app_element_symbol
+   use trc_efp_quantum, only: trc_efp_quantum_energy_t
    use trc_efp_energy, only: trc_efp_energy_t
    use trc_efp_gradient, only: trc_efp_gradient_t
    use trc_run_codes, only: RUN_CODE_INVALID_INPUT, RUN_CODE_RUN_FAILED, RUN_CODE_BAD_ARGUMENT, RUN_CODE_UNSUPPORTED, &
@@ -224,6 +225,7 @@ module trc_run
       integer :: makefp_solver = 0             !! --make-efp-solver, trc_set_makefp_response's numbers
       real(dp) :: makefp_tolerance = 0.0_dp    !! --make-efp-tolerance
       integer :: makefp_iterations = 0         !! --make-efp-iterations
+      logical :: makefp_exact_shift = .false.  !! --make-efp-shift exact
       real(dp) :: makefp_diffuse_switch = 0.0_dp  !! --make-efp-multipoles: 0 for nearest
       character(len=:), allocatable :: makefp_file   !! --make-efp-file, or <geometry>.efp
       logical :: makefp_ran = .false.
@@ -729,6 +731,15 @@ module trc_run
          character(len=*), intent(in) :: potentials(:)
          integer, intent(in) :: type_of(:)
       end subroutine run_write_efp_json
+
+      module subroutine run_write_efp_quantum_json(r, energy, potentials, type_of)
+         !! The whole --json file of an --efp-quantum run (trc_run_json.F90)
+         implicit none
+         type(run_t), intent(in) :: r
+         type(trc_efp_quantum_energy_t), intent(in) :: energy
+         character(len=*), intent(in) :: potentials(:)
+         integer, intent(in) :: type_of(:)
+      end subroutine run_write_efp_quantum_json
 
       module function method(r) result(m)
          implicit none

@@ -207,7 +207,7 @@ module trc_capi
    public :: trc_check_spin_coupling, trc_run_spin_coupling, trc_spin_coupling_matrices, trc_spin_coupling_isotopes
    public :: trc_check_field_derivatives, trc_run_field_derivatives, trc_dipole_derivatives, trc_polarizability_derivatives
    public :: trc_check_nmr, trc_run_nmr, trc_nmr_shieldings
-   public :: trc_set_makefp_multipoles
+   public :: trc_set_makefp_multipoles, trc_set_makefp_shift
    public :: trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
              trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
              trc_makefp_quadrupole_tensors
@@ -275,7 +275,7 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 49
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 50
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
    !! 1.49: the RI-CCSD and RI-CCSD(T) gradients run on a trc_set_df reference; before it they were
@@ -6634,6 +6634,28 @@ contains
       cx%fp_ok = .false.
       status = TRC_OK
    end function trc_set_makefp_multipoles
+
+   function trc_set_makefp_shift(handle, exact) result(status) bind(c, name="trc_set_makefp_shift")
+      !! Which quadrupole tensors trc_run_makefp distributes (ABI 1.50): `exact` 0 (the default) moves them to the orbitals'
+      !! centroids in the convention of GAMESS's files, which depends a little on the centre of mass; 1 by the exact
+      !! transformation, which depends on no origin. The dipole tensors are the same. TRC_ERR_BADARG for another value. Drops a
+      !! stored potential.
+      type(c_ptr), value :: handle
+      integer(c_int), value :: exact
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (exact /= 0 .and. exact /= 1) then
+         cx%message = "trc_set_makefp_shift: exact must be 0 or 1"
+         return
+      end if
+      cx%fp_opts%exact_shift = exact == 1
+      cx%fp_ok = .false.
+      status = TRC_OK
+   end function trc_set_makefp_shift
 
    function trc_check_makefp(handle) result(status) bind(c, name="trc_check_makefp")
       !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:

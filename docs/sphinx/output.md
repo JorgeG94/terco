@@ -338,6 +338,11 @@ worst rms distance of a fragment's atoms from its potential's, Bohr), `"mean pla
 electrostatics include it), `"induction iterations"` and `"close pairs"`. A term that a potential lacks the data for has
 no key.
 
+With `--efp-quantum` the terms are others: `"first-order energy"` (of the close pairs' frozen orbitals), `"relaxation energy"`
+(the rest of their Hartree-Fock interaction energy), `"far electrostatic energy"`, `"many-body induction energy"`,
+`"correlation electrostatic energy"` (the change of the electrostatics, of all pairs, from the multipoles of Hartree-Fock to those of PBE0 densities) and `"dispersion energy"` with its parts `"dispersion e6"` and `"dispersion e8"`. They add up
+to `"interaction energy"`.
+
 With `--grad`, `"efp"` has a `"gradient"` object with one `[x, y, z]` for each fragment under each key: `"shift"`, dE/dX of
 moving the rigid fragment (Hartree/Bohr); `"turn"`, dE/dw of a right-handed turn about the fixed axes x, y, z through
 `"origin"` (Hartree/radian); and `"origin"`, the mean of the fragment's nuclei (Bohr). The force and the torque are minus the

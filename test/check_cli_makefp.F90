@@ -137,7 +137,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(json_file) :: json
       character(len=*), parameter :: BASE = "water_rot.xyz -b basis_sets/6-31gs.json --cart --make-efp"
-      real(dp), allocatable :: plain(:), scaled(:), swept(:)
+      real(dp), allocatable :: tensors(:), exact(:), plain(:), scaled(:), swept(:)
       real(dp) :: total, stages
       logical :: found
       call run_cli(error, BASE, ".plain.json", json)
@@ -158,6 +158,16 @@ contains
       call json%info("makefp.polarizabilities.quadrupole quadrupole", found=found)
       call json%destroy()
       call check(error,.not. found, "--make-efp-dispersion dipole still makes quadrupole tensors")
+      if (allocated(error)) return
+      call run_cli(error, BASE//" --make-efp-shift gamess", ".gamess.json", json)
+      if (allocated(error)) return
+      call json%get("makefp.polarizabilities.quadrupole quadrupole", tensors, found)
+      call json%destroy()
+      call run_cli(error, BASE//" --make-efp-shift exact", ".exact.json", json)
+      if (allocated(error)) return
+      call json%get("makefp.polarizabilities.quadrupole quadrupole", exact, found)
+      call json%destroy()
+      call check(error, maxval(abs(exact - tensors)) > 1.0e-3_dp, "--make-efp-shift exact changes nothing")
       if (allocated(error)) return
       call run_cli(error, BASE//" --make-efp-screen-sweeps 3", ".sweeps.json", json)
       if (allocated(error)) return
@@ -475,6 +485,7 @@ contains
       call refused(BASE//" --make-efp-dispersion octupole", "must be all or dipole")
       call refused(BASE//" --make-efp-multipoles stone", "must be nearest or split")
       call refused(GEOMETRY//" --make-efp-multipoles split", "need --make-efp")
+      call refused(BASE//" --make-efp-shift stone", "must be gamess or exact")
       call refused(BASE//" --make-efp-vdw-scale 0", "must be positive")
       call refused(BASE//" --make-efp-screen-sweeps 0", "at least 1")
       call refused(GEOMETRY//" --make-efp-vdw-scale 0.8", "need --make-efp")

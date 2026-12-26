@@ -89,6 +89,8 @@ module trc_makefp
       !! 1/bohr^2. Primitive pairs whose exponents add up to less give their multipoles through a divided grid
       !! (`trc_dma_grid`); 0 sends every pair to its nearest point, GAMESS's rule. `DMA_DIFFUSE_SWITCH` of trc_dma suits
       !! diffuse functions, with which GAMESS's rule gives charges of several electrons.
+      logical :: exact_shift = .false.
+      !! The quadrupole tensors that do not depend on the drives' origin (`trc_lmo_response`), not a file's convention.
       integer :: screen_sweeps = 12
       !! Most sweeps of a screening fit. More move the exponents: the fit is defined by its stopping point.
       integer :: localize_sweeps = 2000
@@ -280,7 +282,8 @@ contains
          call stage_on(la, ST_DISTRIBUTE, clock)
          call trc_lmo_response_run(la, lmo, response, &
                                    trc_lmo_response_options_t(memory_limit=opts%memory_limit, &
-                                                              host_max_pairs=opts%host_max_pairs, verbose=opts%verbose), &
+                                                              host_max_pairs=opts%host_max_pairs, &
+                                                              exact_shift=opts%exact_shift, verbose=opts%verbose), &
                                    tensors)
          call response%release_device()
          call stage_off(la, pot, ST_DISTRIBUTE, clock)
