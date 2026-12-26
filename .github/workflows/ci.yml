@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['26-11']
+        version: ['26-11', '26-9']
     steps:
       - uses: actions/checkout@v4
       - name: Install
@@ -27,13 +27,9 @@ jobs:
           sudo apt-get install -y nvhpc-${{ matrix.version }} liblapack-dev libblas-dev ninja-build
           echo "$(ls -d /opt/nvidia/hpc_sdk/Linux_x86_64/2*/compilers/bin)" >> "$GITHUB_PATH"
       - name: Small programs
-        run: for o in "-O0" "-fast -O3" "-O0 -Mallocatable=03"; do echo "##### realloc $o"; nvfortran $o dbg/realloc.f90 -o r.x && ./r.x; done
-      - name: Build
         run: |
-          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -DCMAKE_Fortran_COMPILER=nvfortran -DCMAKE_C_COMPILER=gcc -S . -B build
-          FC=nvfortran bash dbg/small.sh build
-      - name: Trace
-        run: |
-          cd test
-          ../build/efpgrad > g.log 2>&1 || true
-          grep -aE 'DBG|Starting|Message' g.log | head -3000
+          nvfortran -O0 dbg/c_subroutine.f90 -o ref.x && ./ref.x | tee ref.txt
+          for f in plain temps bounds elements first_only second_only subroutine; do for o in "-O0" "-O1" "-O1 -fPIC" "-O2" "-O2 -Mnovect" "-O3" "-fast -O3" "-fast -O3 -fPIC -Mnovect"; do
+            nvfortran $o dbg/c_$f.f90 -o r.x && ./r.x > r.txt; echo "##### $f $o: $(cmp -s ref.txt r.txt && echo same || echo DIFFERENT)"
+          done; done
+          nvfortran -O1 dbg/c_plain.f90 -o r.x && ./r.x | diff ref.txt - || true
