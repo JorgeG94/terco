@@ -146,6 +146,8 @@ contains
       if (energy%has_transfer) call json%add(obj, "charge-transfer energy", energy%charge_transfer)
       call json%add(obj, "interaction energy", energy%total)
       call json%add(obj, "charge penetration", energy%has_penetration)
+      call json%add(obj, "electrostatics of densities", energy%has_density)
+      if (energy%has_density) call json%add(obj, "density pairs", energy%density_pairs)
       call json%add(obj, "induction iterations", energy%induction_iterations)
       call json%add(obj, "close pairs", energy%close_pairs)
       if (allocated(gradient%shift)) call add_efp_gradient(json, obj, energy, gradient)

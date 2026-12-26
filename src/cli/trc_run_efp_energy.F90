@@ -4,9 +4,11 @@ submodule (trc_run) trc_run_efp_energy
    use pic_strings, only: to_string
    use pic_types, only: int64
    use trc_constants, only: HARTREE_TO_KCALMOL
+   use trc_efp_density, only: efp_charges_t
    use trc_efp_energy, only: trc_efp_energy_options_t, trc_efp_energy_compute
    use trc_efp_gradient, only: trc_efp_gradient_compute
    use trc_efp_quantum, only: trc_efp_quantum_options_t, trc_efp_quantum_energy_t, trc_efp_quantum_compute
+   use trc_efp_quantum_pair, only: efp_quantum_pair_correlate, efp_quantum_pair_options_t
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: efp_system_assign
@@ -49,7 +51,11 @@ contains
          call run_quantum(r, potentials, type_of, xyz, options, files)
          call run_quit(r, 0)
       end if
-      call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
+      if (r%cli%is_set("efp-density")) then
+         call density_energy(r, potentials, type_of, xyz, options, energy, error)
+      else
+         call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
+      end if
       if (error%has_error()) call run_die(r, error%get_message())
       if (r%cli%is_set("grad")) then
          call trc_efp_gradient_compute(potentials, type_of, xyz, gradient, error, options)
@@ -60,6 +66,26 @@ contains
       if (len(r%json) > 0) call run_write_efp_json(r, energy, gradient, files, type_of)
       call run_quit(r, 0)
    end subroutine run_efp
+
+   subroutine density_energy(r, potentials, type_of, xyz, options, energy, error)
+      !! --efp-density: EFP2 with the electrostatics of the molecules' PBE0 densities, from one SCF for each potential
+      type(run_t), intent(inout) :: r
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(in) :: xyz(:, :)
+      type(trc_efp_energy_options_t), intent(in) :: options
+      type(trc_efp_energy_t), intent(out) :: energy
+      type(mass_error_t), intent(inout) :: error
+      type(efp_quantum_pair_options_t) :: scf
+      type(trc_efp_potential_t), allocatable :: corrected(:)
+      type(efp_charges_t) :: charges
+
+      call r%cli%get("efp-fitting-basis", scf%fitting_basis, r%err)
+      call run_check(r, N_FITTING)
+      call efp_quantum_pair_correlate(potentials, scf, corrected, error, charges)
+      if (error%has_error()) return
+      call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options, charges)
+   end subroutine density_energy
 
    subroutine run_quantum(r, potentials, type_of, xyz, shared, files)
       !! --efp-quantum: the close pairs from Hartree-Fock theory (`trc_efp_quantum`)
@@ -144,8 +170,18 @@ contains
          call run_die(r, "--efp-quantum: there is no gradient of this energy; leave out --grad or --efp-quantum", &
                       RUN_CODE_UNSUPPORTED)
       end if
-      if (r%cli%is_set("efp-fitting-basis") .and. .not. r%cli%is_set("efp-quantum")) then
-         call run_die(r, N_FITTING//" needs --efp-quantum")
+      if (r%cli%is_set("efp-density") .and. r%cli%is_set("efp-quantum")) then
+         call run_die(r, "--efp-density and --efp-quantum are two different energies: give one of them")
+      end if
+      if (r%cli%is_set("efp-density") .and. r%cli%is_set("grad")) then
+         call run_die(r, "--efp-density: there is no gradient of this energy; leave out --grad or --efp-density", &
+                      RUN_CODE_UNSUPPORTED)
+      end if
+      if (r%cli%is_set("efp-density") .and. .not. r%cli%is_set("efp-fitting-basis")) then
+         call run_die(r, "--efp-density needs a fitting basis for the densities: "//N_FITTING)
+      end if
+      if (r%cli%is_set("efp-fitting-basis") .and. .not. (r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-density"))) then
+         call run_die(r, N_FITTING//" needs --efp-quantum or --efp-density")
       end if
       options%best_fit = r%cli%is_set("efp-fit")
       if (r%cli%is_set("efp-damping") .and. r%cli%is_set("efp-quantum")) then
@@ -213,6 +249,10 @@ contains
       if (best_fit) then
          write (buffer, "(a,es9.2,a)") "     placed by best fit (--efp-fit), mean misfit    ", energy%mean_misfit, " Bohr rms"
          call global_logger%info(trim(buffer))
+      end if
+      if (energy%has_density) then
+         call global_logger%info("     electrostatics of PBE0 densities (--efp-density), "//to_string(energy%density_pairs)// &
+                                 " pair(s) beyond multipoles")
       end if
       call global_logger%info(RULE)
       call global_logger%info("   EFP2 interaction energy               Hartree         kcal/mol")
