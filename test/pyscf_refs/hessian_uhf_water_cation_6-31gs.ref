@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_uhf_water_cation_6-31gs"] -> gen_hessian_uhf
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 1daab7392adff2b3e04d00223c9d43dbd55e940c1eaa4965485c7d045e5c7b0a
+# hash: 106c53bd0087b90f8668c8df80d32b0960630766144bbc65beb45ddace952c6f
 # files: test/basis_sets/6-31gs.json test/check_hessian_uhf.F90
 # GRAD_NORM 5.298e-11
 NAT 3

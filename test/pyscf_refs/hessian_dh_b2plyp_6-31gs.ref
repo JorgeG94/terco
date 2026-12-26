@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_dh_b2plyp_6-31gs"] -> gen_hessian_dh
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 3e98c4e54a06a2edb5b2d4856ba18692ef81cc8c29f5d00a78f2dda4e0c7ed6b
+# hash: 6c45d1e1d9e69ebdc6c281dece58a6c5d7c38d6476b037647e1091c1cb4841a9
 # files: test/basis_sets/6-31gs.json test/basis_sets/cc-pvdz-rifit.json test/check_hessian_dh_analytic.F90
 # STEPS (0.01, 0.02, 0.04) Bohr, EXTRAPOLATION 2.8e-08
 E_SCF -7.62814487263299270e+01

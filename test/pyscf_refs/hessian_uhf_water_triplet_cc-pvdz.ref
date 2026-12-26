@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_uhf_water_triplet_cc-pvdz"] -> gen_hessian_uhf
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: e01edcac38ea68e3ff3078e46106cd83430d627541e8a0c5ead9a47073a3f16b
+# hash: 515856e4c3b76796b001f390fa0efd8c10a49af34695615145f3b1d8ee32a319
 # files: test/basis_sets/cc-pvdz.json test/check_hessian_uhf.F90
 # GRAD_NORM 7.317e-11
 NAT 3

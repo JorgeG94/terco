@@ -76,6 +76,7 @@ contains
       real(dp) :: e_ref
       type(trc_basis_t) :: b
       type(trc_scf_result_t) :: scf
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: hr
       character(len=:), allocatable :: msg
       call read_case(case_name, z, r, e_ref, href)
@@ -85,7 +86,7 @@ contains
       call check(error, abs(scf%energy - e_ref) < 1.0e-9_dp, "E_RHF is not pyscf's: "// &
                  to_string(abs(scf%energy - e_ref), "es10.2"))
       if (allocated(error)) return
-      call hessian(b, scf, 1.0e-13_dp, trc_hess_options_t(), h, hr, msg)
+      call hessian(b, scf, 1.0e-13_dp, defaults, h, hr, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       print '(a,es10.2,a,i0,a)', "  "//case_name//": worst |H - H_pyscf| ", maxval(abs(h - href)), &
@@ -132,6 +133,7 @@ contains
       real(dp), allocatable :: h(:, :), h1(:, :)
       type(trc_basis_t) :: b
       type(trc_scf_result_t) :: scf
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: loose, tight
       character(len=:), allocatable :: msg
       do i = 1, NW
@@ -140,10 +142,10 @@ contains
          r(1, 3*i - 2:3*i) = r(1, 3*i - 2:3*i) + 8.0_dp*ANG*(i - 1)
       end do
       call converge(z, r, "6-31gs", .true., 1.0e-14_dp, b, scf)
-      call hessian(b, scf, 1.0e-10_dp, trc_hess_options_t(), h, loose, msg)
+      call hessian(b, scf, 1.0e-10_dp, defaults, h, loose, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
-      call hessian(b, scf, 1.0e-14_dp, trc_hess_options_t(), h1, tight, msg)
+      call hessian(b, scf, 1.0e-14_dp, defaults, h1, tight, msg)
       print '(a,es10.2,a,i0,a,i0)', "  four waters: screening error ", maxval(abs(h - h1)), &
          " Eh/Bohr^2; second-derivative quartets ", loose%nkept_d2, " of ", tight%nkept_d2
       call check(error, all(abs(h - h1) < 1.0e-7_dp), "screening error "//to_string(maxval(abs(h - h1)), "es10.2"))
