@@ -22,7 +22,7 @@ module check_makefp_suite
    use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_sites, trc_dma_multipoles
    use trc_error, only: error_t
    use trc_esp_damping, only: trc_damping_centres_t, trc_damping_t, trc_damping_parameters
-   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, TRC_IMAGFREQ_ITERATIVE
+   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, TRC_IMAGFREQ_USE_ITERATIVE
    use trc_integrals, only: PCM_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_lmo_response, only: trc_lmo_response_options_t, trc_lmo_response_t, trc_lmo_response_run
@@ -382,7 +382,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_makefp_options_t) :: opts
       type(trc_makefp_t) :: pot
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call make(base, opts, pot)
       call check(error, pot%converged, pot%err%get_message())
       if (allocated(error)) return
