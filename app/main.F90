@@ -362,9 +362,12 @@ program trc_main
                        "potentials' orbitals, and a fitted dispersion, in place of EFP2's terms; more accurate and dearer")
    call r%cli%add_flag("efp-density", "with --efp: the electrostatics of the molecules' PBE0 charge densities in place of "// &
                        "multipoles and their screening, from one SCF for each potential; needs --efp-fitting-basis")
+   call r%cli%add_flag("efp-refined", "with --efp: PBE0 densities and orbitals of the molecules, damped induced dipoles "// &
+                       "and quadrupoles and a fitted dispersion in place of EFP2's terms; no SCF of a pair, one for each "// &
+                       "potential; needs --efp-fitting-basis and potentials made with --make-efp-shift exact")
    call r%cli%add_option("efp-fitting-basis", "Coulomb-exchange fitting basis (Basis Set Exchange JSON): for the densities "// &
-                         "of --efp-density, and for the Fock builds of --efp-quantum (which without it computes the "// &
-                         "integrals directly)")
+                         "of --efp-density and --efp-refined, and for the Fock builds of --efp-quantum (which without it "// &
+                         "computes the integrals directly)")
    call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
    call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
@@ -612,6 +615,7 @@ program trc_main
    if (r%err%has_error()) call run_die(r, r%err%get_message())
    if (r%cli%is_set("efp") .or. r%cli%is_set("efp-fit") .or. r%cli%is_set("efp-damping") .or. &
        r%cli%is_set("efp-memory") .or. r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-density") .or. &
+       r%cli%is_set("efp-refined") .or. &
        r%cli%is_set("efp-fitting-basis")) call run_efp(r, xyz)
 
    call r%cli%get("basis", r%basis_arg, r%err)

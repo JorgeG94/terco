@@ -130,7 +130,7 @@ contains
       type(json_core) :: json
       type(json_value), pointer :: root, obj
 
-      call start_efp_json(r, "EFP2", potentials, type_of, json, root, obj)
+      call start_efp_json(r, trim(merge("EFP refined", "EFP2       ", energy%is_refined)), potentials, type_of, json, root, obj)
       call json%add(obj, "placement misfit", energy%worst_misfit)
       call json%add(obj, "mean placement misfit", energy%mean_misfit)
       call json%add(obj, "placed by best fit", r%cli%is_set("efp-fit"))

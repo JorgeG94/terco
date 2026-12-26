@@ -9,13 +9,15 @@ module check_cli_efp_suite
    !!  4. `--efp-fit` on a distorted fragment, which is refused without it;
    !!  5. `--grad`: the shift of a fragment against differences of the energies of moved geometries, the balance of the
    !!     turns, the terms against the total, and the same from [driver] gradient;
-   !!  6. what is refused, with the reason.
+   !!  6. `--efp-refined`: a water dimer from potentials `--make-efp` writes, in the basis it was fitted in, against
+   !!     CCSD(T) (needs f functions), and the same from a TOML file;
+   !!  7. what is refused, with the reason.
    !! Arguments: the terco executable and a scratch path for its --json output. Run from test/.
    !!
    use pic_types, only: dp
    use pic_strings, only: to_string
    use json_module, only: json_file
-   use testdrive, only: new_unittest, unittest_type, error_type, check
+   use testdrive, only: new_unittest, unittest_type, error_type, check, skip_test
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_real
    implicit none
    private
@@ -43,6 +45,7 @@ contains
                   new_unittest("CLI --efp --grad", test_gradient), &
                   new_unittest("CLI --efp-quantum", test_quantum), &
                   new_unittest("CLI --efp-density", test_density), &
+                  new_unittest("CLI --efp-refined", test_refined), &
                   new_unittest("CLI --efp refusals", test_refusals) &
                   ]
    end subroutine collect_cli_efp
@@ -317,6 +320,67 @@ contains
       call check(error, abs(again - after(2)) < 1.0e-10_dp, "from the TOML file")
    end subroutine test_density
 
+   subroutine test_refined(error)
+      !! The S22 water dimer, -4.99 kcal/mol by CCSD(T) at the basis set limit: EFP2 is not within the bound, 0.25
+      !! kcal/mol, so an energy that lost a term or a parameter fails
+      type(error_type), allocatable, intent(out) :: error
+      character(len=*), parameter :: FIT = "basis_sets/def2-universal-jkfit.json"
+      real(dp), parameter :: CCSDT = -4.989_dp, KCAL = 627.5094740631_dp
+      character(len=*), parameter :: DIMER(6) = [character(len=48) :: "O -1.551007 -0.114520 0.000000", &
+                                                 "H -1.934259 0.762503 0.000000", "H -0.599677 0.040712 0.000000", &
+                                                 "O 1.350625 0.111469 0.000000", "H 1.680398 -0.373741 -0.758561", &
+                                                 "H 1.680398 -0.373741 0.758561"]
+      type(json_file) :: json
+      character(len=:), allocatable :: stem, method
+      real(dp) :: total, again, terms, value
+      integer :: k, side, rc, u
+      logical :: found
+
+      if (TRC_LMAX < 3) then
+         call skip_test(error, "def2-TZVPD has f functions")
+         return
+      end if
+      stem = trim(probe)//".s22"
+      ! One potential serves both waters, whose geometries differ by 0.01 Angstrom.
+      do side = 0, 1
+         open (newunit=u, file=stem//to_string(side)//".xyz", status="replace", action="write")
+         write (u, "(i0, /, a)") merge(6, 3, side == 0), "S22 water dimer, or one water of it"
+         write (u, "(a)") (trim(DIMER(k)), k=1, merge(6, 3, side == 0))
+         close (u)
+      end do
+      call execute_command_line(trim(cli_exe)//" "//stem//"1.xyz -b ../basis_sets/def2-tzvpd.json --df --jkfit "//FIT// &
+                                " --make-efp --make-efp-shift exact --make-efp-multipoles split --make-efp-file "//stem// &
+                                "1.efp > "//stem//".out 2>&1", exitstat=rc)
+      call check(error, rc == 0, "--make-efp failed (see "//stem//".out)")
+      if (allocated(error)) return
+      call run_cli(error, stem//"0.xyz --efp "//stem//"1.efp --efp-fit --efp-refined --efp-fitting-basis "//FIT, &
+                   ".refined.json", json)
+      if (allocated(error)) return
+      call json%get("method", method, found)
+      call json%get("efp.interaction energy", total, found)
+      terms = 0.0_dp
+      do k = 1, NT - 1
+         call json%get("efp."//trim(KEY(k)), value, found)
+         if (.not. allocated(error)) call check(error, found, "the JSON has no efp."//trim(KEY(k)))
+         terms = terms + value
+      end do
+      call json%destroy()
+      if (allocated(error)) return
+      call check(error, method == "EFP refined" .and. abs(terms - total) < 1.0e-14_dp, "the terms do not add up")
+      if (allocated(error)) return
+      call check(error, abs(KCAL*total - CCSDT) < 0.25_dp, "the energy is "//to_string(KCAL*total, "f8.3")//" kcal/mol")
+      if (allocated(error)) return
+
+      call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\n"// &
+                                "fit = true\nrefined = true\nfitting_basis = ""%s""\n' $(realpath "//stem//"0.xyz "// &
+                                stem//"1.efp "//FIT//") > "//stem//".toml", exitstat=rc)
+      call run_cli(error, stem//".toml", ".refined.toml.json", json)
+      if (allocated(error)) return
+      call json%get("efp.interaction energy", again, found)
+      call json%destroy()
+      call check(error, abs(again - total) < 1.0e-10_dp, "from the TOML file")
+   end subroutine test_refined
+
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error
       call refused(MIXED//" --basis sto-3g", "--basis has no meaning here")
@@ -324,16 +388,22 @@ contains
       call refused(MIXED//" --hessian --grad", "--hessian has no meaning here")
       call refused(MIXED//" --make-efp", "--make-efp has no meaning here")
       call refused(MIXED//" --efp-damping 3", "must be between 0 (none) and 2")
-      call refused(MIXED//" --efp-damping 0.6 --efp-quantum", "has a damping of its own")
+      call refused(MIXED//" --efp-damping 0.6 --efp-quantum", "have a damping of their own")
       call refused(MIXED//" --efp-memory 1e-6", "device memory")
       call refused("efp/water_dimer.xyz --efp-damping 0.6", "need --efp")
       call refused("efp/water_dimer.xyz --efp-quantum", "need --efp")
       call refused(MIXED//" --efp-quantum --grad", "no gradient of this energy")
-      call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-quantum or --efp-density")
+      call refused(MIXED//" --efp-fitting-basis efp/none.json", "needs --efp-refined, --efp-density or --efp-quantum")
       call refused(MIXED//" --efp-density", "needs a fitting basis")
       call refused(MIXED//" --efp-density --grad", "no gradient of this energy")
       call refused(MIXED//" --efp-density --efp-quantum", "give one of them")
       call refused("efp/water_dimer.xyz --efp-density", "need --efp")
+      call refused("efp/water_dimer.xyz --efp-refined", "need --efp")
+      call refused(MIXED//" --efp-refined", "needs a fitting basis")
+      call refused(MIXED//" --efp-refined --grad", "no gradient of this energy")
+      call refused(MIXED//" --efp-refined --efp-density", "give one of them")
+      call refused(MIXED//" --efp-refined --efp-fitting-basis efp/none.json --efp-damping 0.6", &
+                   "have a damping of their own")
       call refused("efp/water_dimer.xyz --efp efp/water.efp --efp-quantum --efp-fitting-basis efp/none.json", "none.json")
       call refused("efp/water_dimer.xyz --efp-fit", "need --efp")
       call refused("efp/water_dimer.xyz --efp efp/water.efp,", "empty file name")

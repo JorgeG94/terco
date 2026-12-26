@@ -336,18 +336,19 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 
 ### `[efp]`
 
-The EFP2 interaction energy of rigid fragments from their potentials, without an SCF (`density` and `quantum` add some). Only `geometry`, the `[output]`
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF (`refined`, `density` and `quantum` add some). Only `geometry`, the `[output]`
 table and `[driver] gradient` can be given beside it; the last adds the gradient of moving and turning each fragment.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
 | `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
-| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none); not with `quantum` |
+| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none); not with `quantum` or `refined` |
 | `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
 | `quantum` | bool | `--efp-quantum` | Hartree-Fock theory for the close pairs and a fitted dispersion in place of EFP2's terms; no gradient |
 | `density` | bool | `--efp-density` | electrostatics of the molecules' PBE0 charge densities in place of multipoles and their screening; needs `fitting_basis`, not with `quantum`; no gradient |
-| `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON) for `density`, and for the Fock builds of `quantum`, which without it computes the integrals directly |
+| `refined` | bool | `--efp-refined` | terms from the molecules' PBE0 densities and orbitals, damped induction and a fitted dispersion in place of EFP2's, with no SCF of a pair; needs `fitting_basis` and potentials made with `shift = "exact"`; not with `density` or `quantum`; no gradient |
+| `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON) for `density` and `refined`, and for the Fock builds of `quantum`, which without it computes the integrals directly |
 
 ### `[driver]`
 

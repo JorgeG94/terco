@@ -6,7 +6,7 @@ target_sources(
           trc_efp_system.F90      # many placed fragments as flat device arrays
           trc_efp_multipole.F90   # electrostatics and the induced dipoles
           trc_efp_density.F90     # electrostatics of fragments with fitted charge densities
-          trc_efp_response.F90    # the induced dipoles and quadrupoles, damped, of --efp-quantum
+          trc_efp_response.F90    # the induced dipoles and quadrupoles, damped, of --efp-quantum and --efp-refined
           trc_efp_multipole_grad.F90 # what those two terms exert on the points
           trc_efp_integrals.F90   # overlap, kinetic and multipole-potential blocks of close fragment pairs
           trc_efp_slopes.F90      # what a pair feels through those matrices, given the energy's derivatives with respect to them
