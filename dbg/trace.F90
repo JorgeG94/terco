@@ -1,9 +1,6 @@
 module dbg_trace
    use pic_types, only: dp, int64
    implicit none
-   interface tr
-      module procedure trr, tri, trl
-   end interface
 contains
    subroutine trr(name, n, a)
       character(*), intent(in) :: name
