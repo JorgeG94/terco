@@ -487,8 +487,6 @@ contains
       complete = allocated(centres%electronic) .and. allocated(centres%dipole) .and. allocated(centres%quadrupole)
       if (complete) complete = size(centres%electronic) == n .and. all(shape(centres%dipole) == [3, n]) .and. &
                                all(shape(centres%quadrupole) == [N_QUADRUPOLE, n])
-      write (0, *) 'DBG complete', complete, n, 'dip', shape(centres%dipole), 'quad', shape(centres%quadrupole), 'all', &
-         all(shape(centres%quadrupole) == [N_QUADRUPOLE, n])
       if (.not. complete) then
          call error%set(ERROR_VALIDATION, "damping: need electronic(n), dipole(3, n) and quadrupole(6, n) for the "// &
                         to_string(n)//" centres")

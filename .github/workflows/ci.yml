@@ -11,7 +11,7 @@ jobs:
   bisect:
     name: nvhpc ${{ matrix.version }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 200
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
@@ -28,11 +28,26 @@ jobs:
           echo "$(ls -d /opt/nvidia/hpc_sdk/Linux_x86_64/2*/compilers/bin)" >> "$GITHUB_PATH"
       - name: Small programs
         run: |
-          for f in c_plain min; do
-            nvfortran -O0 dbg/$f.f90 -o ref.x && ./ref.x > ref.txt
-            for o in "-O1 -Mnovect" "-Mnovect" "-O2 -Mnovect" "-O2 -Mvect=nosimd" "-O2 -Mvect=noassoc" "-O2 -Mnovect -Mnounroll" "-O2 -Mnounroll" "-O2 -Mnovect -Mnolre" "-O2 -Mnovect -Mnopre" "-O2 -Mnovect -Mnoinline" "-O2 -Mnovect -Mnoautoinline" "-O2 -Mnovect -tp=px" "-O2 -Mnovect -Mnofma" "-O2 -Mnovect -Mnoflushz" "-O2 -Mnovect -Kieee" "-fast -O3 -Mnovect"; do
-              nvfortran $o dbg/$f.f90 -o r.x && ./r.x > r.txt; echo "##### $f $o"; diff ref.txt r.txt || true
-            done
+          for o in -O0 "-fast -O3"; do echo "##### realloc2 $o"; nvfortran $o dbg/realloc2.f90 -o r.x && ./r.x; done
+      - name: Build and test
+        run: |
+          for f in "-Mnovect" "-Mnovect -Mnounroll" "-Mnounroll"; do
+            cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF "-DDBG_NV=${f// /;}" -DCMAKE_Fortran_COMPILER=nvfortran -DCMAKE_C_COMPILER=gcc -S . -B "b${f// /}" > cfg.log 2>&1 || { tail cfg.log; exit 1; }
+            /usr/bin/time -f "build %e s" cmake --build "b${f// /}" --parallel 4 --target check_efp_gradient check_makefp check_rccsd_run > build.log 2>&1 || { tail -40 build.log; exit 1; }
+            echo "##### $f"; tail -1 build.log
+            (cd test; ../"b${f// /}"/test/check_efp_gradient 2>&1 | grep -aE 'FAILED|PASSED|Message' | cut -c1-150)
           done
-          nvfortran -O2 -Mnovect -Minfo=all -c dbg/min.f90 2>&1 | head -80
-          nvfortran -O2 -Mnovect -Minfo=all -c dbg/c_plain.f90 2>&1 | head -60
+  intel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: fortran-lang/setup-fortran@v1.11.0
+        with:
+          compiler: intel
+          version: '2025.0'
+      - run: sudo apt-get update && sudo apt-get install -y liblapack-dev libblas-dev ninja-build
+      - name: Build and test
+        run: |
+          cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -DTERCO_ENABLE_GPU=OFF -S . -B build > cfg.log 2>&1 || { tail cfg.log; exit 1; }
+          cmake --build build --parallel 4 --target check_moments > build.log 2>&1 || { tail -40 build.log; exit 1; }
+          cd test; for i in 1 2 3; do echo "##### run $i"; ../build/test/check_moments 2>&1 | grep -aE 'DBG|FAILED|PASSED|Message' || true; done

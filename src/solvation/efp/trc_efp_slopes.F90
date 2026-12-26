@@ -331,15 +331,7 @@ contains
       real(dp) :: arm(3), a(N_FEEL), b(N_FEEL)
       integer :: q, k
       !$acc update self(this%feel)
-      write (0, '(a,2es25.16)') 'DBG weight ', sum(this%weight), sum(abs(this%weight))
-      write (0, '(a,2es25.16)') 'DBG density', sum(this%density), sum(abs(this%density))
-      write (0, '(a,3es25.16)') 'DBG origin ', origin
       do q = 1, this%n_pairs
-         write (0, '(a,3i4)') 'DBG pair', q, pair(:, q)
-         do k = 1, N_PULL
-            write (0, '(a,i2,6es24.15)') 'DBG feel A', k, this%feel(:, k, 1, q)
-            write (0, '(a,i2,6es24.15)') 'DBG feel B', k, this%feel(:, k, 2, q)
-         end do
          arm = origin(:, pair(1, q)) - origin(:, pair(2, q))
          do k = 1, N_PULL
             a = this%feel(:, k, 1, q)
@@ -348,8 +340,6 @@ contains
             a(4:) = a(4:) - b(4:) + cross(arm, b(:3))
             b(:3) = -a(:3)
             b(4:) = -a(4:) - cross(arm, a(:3))
-            write (0, '(a,i2,6es24.15)') 'DBG out  A', k, a
-            write (0, '(a,i2,6es24.15)') 'DBG out  B', k, b
             gradient(:, pair(1, q), k) = gradient(:, pair(1, q), k) + a
             gradient(:, pair(2, q), k) = gradient(:, pair(2, q), k) + b
          end do

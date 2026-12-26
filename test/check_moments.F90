@@ -83,6 +83,7 @@ contains
       worst = maxval(abs(mm - ref))
       call check(error, worst < TOL, "moments vs pyscf: "//to_string(worst, "es10.2"))
       if (allocated(error)) return
+      write (*, *) 'DBG first', maxval(abs(first - mm(:, :, 1:3))), maxval(abs(mm(:, :, 1:3))), worst
       call check(error, maxval(abs(first - mm(:, :, 1:3))) <= 0.0_dp, "three components are the first three of nine")
    end subroutine test_reference
 
