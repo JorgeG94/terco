@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ['26-11', '26-9']
+        version: ['26-11']
     steps:
       - uses: actions/checkout@v4
       - name: Install
@@ -28,8 +28,11 @@ jobs:
           echo "$(ls -d /opt/nvidia/hpc_sdk/Linux_x86_64/2*/compilers/bin)" >> "$GITHUB_PATH"
       - name: Small programs
         run: |
-          nvfortran -O0 dbg/c_subroutine.f90 -o ref.x && ./ref.x | tee ref.txt
-          for f in plain temps bounds elements first_only second_only subroutine; do for o in "-O0" "-O1" "-O1 -fPIC" "-O2" "-O2 -Mnovect" "-O3" "-fast -O3" "-fast -O3 -fPIC -Mnovect"; do
-            nvfortran $o dbg/c_$f.f90 -o r.x && ./r.x > r.txt; echo "##### $f $o: $(cmp -s ref.txt r.txt && echo same || echo DIFFERENT)"
-          done; done
-          nvfortran -O1 dbg/c_plain.f90 -o r.x && ./r.x | diff ref.txt - || true
+          for f in c_plain min; do
+            nvfortran -O0 dbg/$f.f90 -o ref.x && ./ref.x > ref.txt
+            for o in "-O1 -Mnovect" "-Mnovect" "-O2 -Mnovect" "-O2 -Mvect=nosimd" "-O2 -Mvect=noassoc" "-O2 -Mnovect -Mnounroll" "-O2 -Mnounroll" "-O2 -Mnovect -Mnolre" "-O2 -Mnovect -Mnopre" "-O2 -Mnovect -Mnoinline" "-O2 -Mnovect -Mnoautoinline" "-O2 -Mnovect -tp=px" "-O2 -Mnovect -Mnofma" "-O2 -Mnovect -Mnoflushz" "-O2 -Mnovect -Kieee" "-fast -O3 -Mnovect"; do
+              nvfortran $o dbg/$f.f90 -o r.x && ./r.x > r.txt; echo "##### $f $o"; diff ref.txt r.txt || true
+            done
+          done
+          nvfortran -O2 -Mnovect -Minfo=all -c dbg/min.f90 2>&1 | head -80
+          nvfortran -O2 -Mnovect -Minfo=all -c dbg/c_plain.f90 2>&1 | head -60
