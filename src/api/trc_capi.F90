@@ -113,7 +113,7 @@ module trc_capi
    use trc_fukui, only: trc_fukui_indices
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
-   use trc_imagfreq, only: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+   use trc_imagfreq, only: TRC_IMAGFREQ_USE_AUTO, TRC_IMAGFREQ_USE_DENSE, TRC_IMAGFREQ_USE_ITERATIVE
    use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal, MAKEFP_N_STAGE, &
                          MAKEFP_STAGES
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
@@ -6599,7 +6599,7 @@ contains
       if (.not. c_associated(handle)) return
       call c_f_pointer(handle, cx)
       status = TRC_ERR_BADARG
-      if (.not. any(int(solver) == [TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE]) .or. &
+      if (.not. any(int(solver) == [TRC_IMAGFREQ_USE_AUTO, TRC_IMAGFREQ_USE_DENSE, TRC_IMAGFREQ_USE_ITERATIVE]) .or. &
           max_iteration < 0 .or. .not. (tolerance >= 0.0_c_double .and. tolerance < 1.0_c_double)) then
          cx%message = "trc_set_makefp_response: solver must be 0, 1 or 2, tolerance from 0 to below 1 and max_iteration "// &
                       "not negative"

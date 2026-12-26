@@ -148,6 +148,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: system, functional
       type(run_t) :: r
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: hr
       character(len=:), allocatable :: msg
       real(dp), allocatable :: href(:, :)
@@ -165,7 +166,7 @@ contains
       call check(error, abs(r%scf%energy - e_ref) < 1.0e-8_dp, "the energy is not pyscf's: "// &
                  to_string(abs(r%scf%energy - e_ref), "es10.2"))
       if (allocated(error)) return
-      call hessian(r, trc_hess_options_t(), hr, msg)
+      call hessian(r, defaults, hr, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       worst = maxval(abs(hr%hess - href))
@@ -224,12 +225,13 @@ contains
    subroutine test_refusal(error)
       type(error_type), allocatable, intent(out) :: error
       type(run_t) :: r
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: hr
       character(len=:), allocatable :: msg
       logical :: ok
       call converge("water", "svwn", r)
       ok = xc_functional_by_name("b2plyp", r%func)
-      call hessian(r, trc_hess_options_t(), hr, msg)
+      call hessian(r, defaults, hr, msg)
       call check(error, ok .and. index(msg, "double hybrid") > 0, "a double hybrid's Hessian was not refused: "//msg)
       if (allocated(error)) return
       call check(error, .not. allocated(hr%hess), "a refused Hessian returned numbers")
@@ -334,6 +336,7 @@ contains
    subroutine probe(case_name)
       character(len=*), intent(in) :: case_name
       type(run_t) :: r
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: hr
       character(len=:), allocatable :: msg
       integer :: u, k
@@ -348,7 +351,7 @@ contains
       else
          write (u) 0_int64
       end if
-      call hessian(r, trc_hess_options_t(), hr, msg)
+      call hessian(r, defaults, hr, msg)
       if (len(msg) > 0) print '(a)', "  "//case_name//": "//msg
       write (u) r%scf%energy
       if (allocated(hr%hess)) write (u) hr%hess

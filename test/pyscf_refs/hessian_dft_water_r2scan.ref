@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_dft_water_r2scan"] -> gen_hessian_dft
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 49cd2cec7618143f3df4bbee8318efe3248056cd91a9df33ae685e8d059b49b9
+# hash: b569b85327845d9366d5ad5de7828000f7b9093d6b0007d12fc0b0d74e83915b
 # files: test/basis_sets/6-31gs.json test/check_hessian_dft.F90
 # 2326 grid points, GRAD_NORM 4.949e-12, asymmetry 1.2e-11
 E_SCF -7.63810444047934709e+01

@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_uhf_h2_cation_cc-pvdz"] -> gen_hessian_uhf
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 45ce333c555b03d06183f1d3f448ebaa8557039b3c85b4b2723117417d3c5166
+# hash: a2039187b558d366a9255fac793ef1986439b623c7bdd4d465779e0b6819939d
 # files: test/basis_sets/cc-pvdz.json test/check_hessian_uhf.F90
 # GRAD_NORM 1.662e-15
 NAT 2

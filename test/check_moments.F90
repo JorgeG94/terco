@@ -17,6 +17,8 @@ module check_moments_suite
    integer, parameter :: NATM = 2, NSH = NATM*(MOMENTS_LMAX + 1)
    real(dp), parameter :: TOL = 1.0e-13_dp
    !! Absolute; the elements are of order one. 2e-15 measured on the host.
+   real(dp), parameter :: SAME = 1.0e-15_dp
+      !! Between two calls, absolute. Zero with gfortran, flang and nvfortran; 2.8e-17 with ifx 2025.0, elements up to 2.5.
 
 contains
 
@@ -83,7 +85,8 @@ contains
       worst = maxval(abs(mm - ref))
       call check(error, worst < TOL, "moments vs pyscf: "//to_string(worst, "es10.2"))
       if (allocated(error)) return
-      call check(error, maxval(abs(first - mm(:, :, 1:3))) <= 0.0_dp, "three components are the first three of nine")
+      worst = maxval(abs(first - mm(:, :, 1:3)))
+      call check(error, worst < SAME, "three components are the first three of nine: differ by "//to_string(worst, "es10.2"))
    end subroutine test_reference
 
    subroutine test_refusal(error)

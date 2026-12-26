@@ -81,13 +81,14 @@ contains
       type(case_t) :: c
       type(trc_basis_t) :: b, aux
       type(trc_scf_result_t) :: scf
+      type(trc_rimp2_hess_options_t) :: defaults
       type(trc_rimp2_hess_result_t) :: res
       character(len=:), allocatable :: msg
       call read_case(name, c)
       call converge(c, b, aux, scf)
       call check(error, scf%converged, "the SCF did not converge")
       if (allocated(error)) return
-      call hessian(c, b, aux, scf, trc_rimp2_hess_options_t(), res, msg)
+      call hessian(c, b, aux, scf, defaults, res, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       print '(a,es9.2,a,es9.2)', "  "//name//": worst |H - H_pyscf| ", maxval(abs(res%hess - c%hess)), &
@@ -163,6 +164,7 @@ contains
       type(case_t) :: c
       type(trc_basis_t) :: b, aux
       type(trc_scf_result_t) :: scf
+      type(trc_rimp2_hess_options_t) :: defaults
       type(trc_rimp2_hess_result_t) :: res
       character(len=:), allocatable :: msg
       type(c_ptr) :: h
@@ -185,7 +187,7 @@ contains
       ! A core with nothing left to correlate, through the Fortran entry
       call converge(c, b, aux, scf)
       c%nfrozen = 5
-      call hessian(c, b, aux, scf, trc_rimp2_hess_options_t(), res, msg)
+      call hessian(c, b, aux, scf, defaults, res, msg)
       call check(error, index(msg, "frozen core") > 0 .and. .not. allocated(res%hess), "every orbital frozen: "//msg)
       call aux%release()
       call b%release()

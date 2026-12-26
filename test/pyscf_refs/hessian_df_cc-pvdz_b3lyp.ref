@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_df_cc-pvdz_b3lyp"] -> gen_hessian_df
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 7159b9597bada2c4a371fdb49c2abdddb39dd32ef0dc2a75b4049c4850a6b25f
+# hash: a0c4065844558c7f4a2c1b5dbc835a4055021ca555e49baf7a31ed8a55032230
 # files: test/basis_sets/cc-pvdz.json test/basis_sets/def2-universal-jkfit.json test/check_hessian_df.F90
 # 2326 grid points, GRAD_NORM 1.994e-10, asymmetry 1.8e-11
 E_SCF -7.64212493927647500e+01

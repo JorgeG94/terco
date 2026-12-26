@@ -22,12 +22,14 @@ module check_makefp_suite
    use trc_dma, only: trc_dma_sites_t, trc_dma_t, trc_dma_sites, trc_dma_multipoles
    use trc_error, only: error_t
    use trc_esp_damping, only: trc_damping_centres_t, trc_damping_t, trc_damping_parameters
-   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, TRC_IMAGFREQ_ITERATIVE
+   use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, trc_imagfreq_centre, &
+                           TRC_IMAGFREQ_USE_ITERATIVE
    use trc_integrals, only: PCM_LMAX
    use trc_linalg, only: trc_linalg_t
    use trc_lmo_response, only: trc_lmo_response_options_t, trc_lmo_response_t, trc_lmo_response_run
    use trc_localize, only: trc_localize_options_t, trc_lmo_t, trc_localize_boys
    use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal
+   use trc_moments, only: trc_ao_moments_t
    use trc_scf_context, only: trc_pair_eri_cache_t
    use trc_scf_df, only: df_jk_t
    use trc_scf_driver, only: trc_scf_options_t, trc_scf_result_t, trc_scf_run
@@ -42,6 +44,8 @@ module check_makefp_suite
 
    real(dp), parameter :: TOL_ROUTE = 1.0e-10_dp
    !! Relative to a field's largest element, for the same numbers made along another route.
+   real(dp), parameter :: PAIR_THRESHOLD = 1.0e-14_dp
+   !! trc_makefp's own
 
    type :: molecule_t
       !! A converged SCF with everything a potential borrows from it
@@ -260,18 +264,30 @@ contains
       type(trc_makefp_t) :: alone
       type(trc_dma_sites_t) :: sites
       type(trc_dma_t) :: multipoles
+      type(trc_pairlist_t) :: pairs
+      type(trc_ao_moments_t) :: moments
       type(trc_lmo_t) :: lmo
       type(trc_imagfreq_result_t) :: response
       type(trc_lmo_response_t) :: tensors
       type(trc_damping_centres_t) :: centres
       type(trc_damping_t) :: damping
       type(error_t) :: err
+      real(dp) :: origin(3)
       associate (m => base)
          call trc_dma_sites(m%bas, sites, err)
          call stop_on(err)
          call trc_dma_multipoles(m%bas, m%scf%dmat(:, :, 1), sites, multipoles, err)
          call stop_on(err)
-         call trc_localize_boys(m%bas, m%la, m%scf, m%nocc, trc_localize_options_t(), lmo)
+         ! The moments about trc_makefp_run's origin: a molecule with a soft rotation of its orbitals (formamide,
+         ! 50 sweeps) stops within 4e-9 of the maximum, at a place that the dipoles' round-off decides.
+         call trc_imagfreq_centre(m%bas, origin, err)
+         call stop_on(err)
+         call pairs%build(m%bas, PAIR_THRESHOLD)
+         call pairs%to_device()
+         call moments%build(m%bas, pairs, origin)
+         call trc_localize_boys(m%bas, m%la, m%scf, m%nocc, trc_localize_options_t(), lmo, moments)
+         call moments%release()
+         call pairs%release()
          call stop_on(lmo%err)
          if (m%sopts%df) then
             call trc_imagfreq_solve(m%bas, m%la, m%scf, m%nocc, m%sopts, trc_imagfreq_options_t(), response, m%dfjk)
@@ -382,7 +398,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_makefp_options_t) :: opts
       type(trc_makefp_t) :: pot
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call make(base, opts, pot)
       call check(error, pot%converged, pot%err%get_message())
       if (allocated(error)) return

@@ -83,6 +83,7 @@ contains
       type(case_t) :: ref
       type(trc_basis_t) :: b
       type(trc_scf_result_t) :: scf
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: hr
       character(len=:), allocatable :: msg
       call read_case(case_name, ref)
@@ -92,7 +93,7 @@ contains
       call check(error, abs(scf%energy - ref%energy) < 1.0e-9_dp, "E_UHF is not pyscf's: "// &
                  to_string(abs(scf%energy - ref%energy), "es10.2"))
       if (allocated(error)) return
-      call hessian(b, ref, scf, 1.0e-13_dp, trc_hess_options_t(), hr, msg)
+      call hessian(b, ref, scf, 1.0e-13_dp, defaults, hr, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       print '(a,es10.2,a,i0,a)', "  "//case_name//": worst |H - H_pyscf| ", maxval(abs(hr%hess - ref%h)), &
@@ -133,6 +134,7 @@ contains
       type(case_t) :: ref
       type(trc_basis_t) :: b
       type(trc_scf_result_t) :: scf
+      type(trc_hess_options_t) :: defaults
       type(trc_hess_result_t) :: loose, tight
       character(len=:), allocatable :: msg
       real(dp) :: diff
@@ -145,10 +147,10 @@ contains
       call converge(ref, "6-31gs", .true., 1.0e-14_dp, b, scf)
       call check(error, scf%converged, "the SCF did not converge")
       if (allocated(error)) return
-      call hessian(b, ref, scf, 1.0e-10_dp, trc_hess_options_t(), loose, msg)
+      call hessian(b, ref, scf, 1.0e-10_dp, defaults, loose, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
-      call hessian(b, ref, scf, 1.0e-14_dp, trc_hess_options_t(), tight, msg)
+      call hessian(b, ref, scf, 1.0e-14_dp, defaults, tight, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       diff = maxval(abs(loose%hess - tight%hess))
