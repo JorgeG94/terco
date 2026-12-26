@@ -225,6 +225,7 @@ contains
          call steps%step_off(lp, ST_POTENTIAL, clock)
          call steps%step_on(lp, ST_COLLECT, clock)
          call slopes%collect(block%pair, gradient%origin, feel(:, :, EFP_GRAD_REPULSION:EFP_GRAD_TRANSFER))
+         write (0, '(a,6es24.15)') 'DBG total', feel(:, :, EFP_GRAD_REPULSION:EFP_GRAD_TRANSFER)
          call steps%step_off(lp, ST_COLLECT, clock)
          ! Freed before the next block asks how much memory there is
          call slopes%release()
