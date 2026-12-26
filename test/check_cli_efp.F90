@@ -321,7 +321,7 @@ contains
    end subroutine test_density
 
    subroutine test_refined(error)
-      !! The S22 water dimer, -4.99 kcal/mol by CCSD(T) at the basis set limit: EFP2 is not within the bound, 0.25
+      !! The S22 water dimer, -4.99 kcal/mol by CCSD(T) at the basis set limit: EFP2 is off by twice the bound, 0.1
       !! kcal/mol, so an energy that lost a term or a parameter fails
       type(error_type), allocatable, intent(out) :: error
       character(len=*), parameter :: FIT = "basis_sets/def2-universal-jkfit.json"
@@ -368,7 +368,7 @@ contains
       if (allocated(error)) return
       call check(error, method == "EFP refined" .and. abs(terms - total) < 1.0e-14_dp, "the terms do not add up")
       if (allocated(error)) return
-      call check(error, abs(KCAL*total - CCSDT) < 0.25_dp, "the energy is "//to_string(KCAL*total, "f8.3")//" kcal/mol")
+      call check(error, abs(KCAL*total - CCSDT) < 0.1_dp, "the energy is "//to_string(KCAL*total, "f8.3")//" kcal/mol")
       if (allocated(error)) return
 
       call execute_command_line("printf '[molecule]\ngeometry = ""%s""\n[efp]\npotentials = [""%s""]\n"// &
