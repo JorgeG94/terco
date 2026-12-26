@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["moments"] -> gen_moments
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: f102af165747c64c61da9fc9351422cee17c333703018662d5aa380511309240
+# hash: 886bbf204f8658c6ad0e65e1f353f6ec3f80039a825449c7be472bf1d0b944e0
 # files: test/check_moments.F90
 NAO 40
 MM 40 40 9
