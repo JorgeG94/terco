@@ -14,4 +14,5 @@ target_sources(
           trc_efp_pair_grad.F90   # those derivatives, and the slopes of the dispersion and of the centroids
           trc_efp_energy.F90      # the interaction energy: every term, timed
           trc_efp_gradient.F90    # its gradient: a shift and a turn of every fragment
+          trc_efp_session.F90     # both, for one geometry after another without sending the potentials again
 )

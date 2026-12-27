@@ -68,7 +68,9 @@ module trc_efp_energy
 
    public :: trc_efp_energy_t, trc_efp_energy_options_t, trc_efp_refined_t
    public :: trc_efp_energy_compute
+   public :: trc_efp_energy_at
    public :: efp_energy_choose_block
+   public :: efp_energy_describe, efp_energy_dispersion, efp_energy_finish
 
    type :: trc_efp_refined_t
       !! The numbers of the refined energy, fitted as the module header says
@@ -167,7 +169,6 @@ contains
       type(trc_linalg_t) :: lp
       type(step_table_t) :: steps
       type(timer_type) :: whole, clock
-      integer :: level
 
       if (error%has_error()) return
       if (present(options)) opts = options
@@ -180,16 +181,9 @@ contains
       call trc_efp_system_build(potentials, type_of, coordinates, system, error, opts%best_fit)
       call steps%step_off(lp, ST_PLACE, clock)
       if (.not. error%has_error()) then
-         energy%worst_misfit = system%worst_misfit
-         energy%mean_misfit = system%mean_misfit
+         call efp_energy_describe(system, energy)
          energy%has_density = present(charges)
-         energy%has_penetration = system%has_screen .or. energy%has_density
-         energy%has_polarization = system%has_static
-         energy%has_repulsion = system%has_overlap
-         energy%has_e6 = system%has_dispersion .and. system%has_overlap
-         energy%has_e7 = energy%has_e6 .and. system%has_dipquad
-         energy%has_e8 = energy%has_e6 .and. system%has_quadquad
-         energy%has_transfer = system%has_transfer
+         energy%has_penetration = energy%has_penetration .or. energy%has_density
          energy%is_refined = opts%refined
          if (opts%refined) energy%has_e7 = .false.
       end if
@@ -207,6 +201,101 @@ contains
             call refined_exchange(charges%exchange, type_of, coordinates, lp, opts, steps, energy, error)
          end if
       end if
+      call efp_energy_finish(energy, error)
+      if (.not. error%has_error()) call report(system, opts, energy, steps, whole%get_elapsed_time())
+      call system%release()
+      call lp%release()
+   end subroutine trc_efp_energy_compute
+
+   subroutine trc_efp_energy_at(system, lp, opts, energy, error, placement)
+      !! The EFP2 energy of a system that is placed already: what `trc_efp_energy_compute` gives without charges
+      type(trc_efp_system_t), intent(in) :: system
+      type(trc_linalg_t), intent(in) :: lp
+      type(trc_efp_energy_options_t), intent(in) :: opts
+         !! `refined` needs charges and is an error
+      type(trc_efp_energy_t), intent(out) :: energy
+      type(error_t), intent(inout) :: error
+      real(dp), intent(in), optional :: placement
+         !! Seconds the placement took, for the step table
+
+      type(step_table_t) :: steps
+      type(timer_type) :: whole, clock
+
+      if (error%has_error()) return
+      if (opts%refined) then
+         call error%set(ERROR_VALIDATION, "fragment interaction: the refined energy needs the densities of the molecules")
+         return
+      end if
+      call whole%start()
+      call steps%init("efp", STEP_NAMES)
+      call efp_energy_describe(system, energy)
+      if (system%n_fragments > 1) then
+         call steps%step_on(lp, ST_ELECTRO, clock)
+         energy%electrostatics = efp_multipole_electrostatics(system)
+         call steps%step_off(lp, ST_ELECTRO, clock)
+         call polarization(system, lp, opts, steps, energy, error)
+         if (.not. error%has_error()) call pair_terms(system, lp, opts, steps, energy, error)
+      end if
+      call efp_energy_finish(energy, error)
+      if (error%has_error()) return
+      if (present(placement)) then
+         call steps%add_time(ST_PLACE, placement)
+         call report(system, opts, energy, steps, whole%get_elapsed_time() + placement)
+      else
+         call report(system, opts, energy, steps, whole%get_elapsed_time())
+      end if
+   end subroutine trc_efp_energy_at
+
+   subroutine report(system, opts, energy, steps, seconds)
+      !! The step table, when the logger shows performance lines
+      type(trc_efp_system_t), intent(in) :: system
+      type(trc_efp_energy_options_t), intent(in) :: opts
+      type(trc_efp_energy_t), intent(in) :: energy
+      type(step_table_t), intent(in) :: steps
+      real(dp), intent(in) :: seconds
+      integer :: level
+
+      call logger%configuration(level=level)
+      if (.not. opts%timings .or. level < performance_level) return
+      call logger%performance("  efp: "//to_string(system%n_fragments)//" fragments, "//to_string(system%n_points)// &
+                              " multipole points, "//to_string(system%n_lmo)//" localised orbitals, "// &
+                              to_string(energy%close_pairs)//" close pairs in "//to_string(energy%blocks)//" block(s)")
+      call steps%report(seconds, 0, 1)
+   end subroutine report
+
+   subroutine efp_energy_describe(system, energy)
+      !! Which terms of EFP2 the potentials have data for, and how well they fit
+      type(trc_efp_system_t), intent(in) :: system
+      type(trc_efp_energy_t), intent(inout) :: energy
+
+      energy%worst_misfit = system%worst_misfit
+      energy%mean_misfit = system%mean_misfit
+      energy%has_penetration = system%has_screen
+      energy%has_polarization = system%has_static
+      energy%has_repulsion = system%has_overlap
+      energy%has_e6 = system%has_dispersion .and. system%has_overlap
+      energy%has_e7 = energy%has_e6 .and. system%has_dipquad
+      energy%has_e8 = energy%has_e6 .and. system%has_quadquad
+      energy%has_transfer = system%has_transfer
+   end subroutine efp_energy_describe
+
+   subroutine efp_energy_dispersion(terms, energy)
+      !! Take the exchange repulsion and the dispersion from the sums over pairs
+      real(dp), intent(in) :: terms(N_TERM)
+      type(trc_efp_energy_t), intent(inout) :: energy
+
+      energy%exchange_repulsion = terms(E_REPULSION)
+      energy%dispersion_e6 = terms(E_DISP6)
+      ! With a tensor missing in one potential, the pairs of the others still have a value here.
+      if (energy%has_e7) energy%dispersion_e7 = terms(E_DISP7)
+      if (energy%has_e8) energy%dispersion_e8 = terms(E_DISP8)
+   end subroutine efp_energy_dispersion
+
+   subroutine efp_energy_finish(energy, error)
+      !! The sums, and an error for an energy that is not a number
+      type(trc_efp_energy_t), intent(inout) :: energy
+      type(error_t), intent(inout) :: error
+
       energy%dispersion = energy%dispersion_e6 + energy%dispersion_e7 + energy%dispersion_e8
       energy%total = energy%electrostatics + energy%polarization + energy%exchange_repulsion + energy%dispersion + &
                      energy%charge_transfer
@@ -215,16 +304,7 @@ contains
          call error%set(ERROR_VALIDATION, "fragment interaction: the energy is not a number; two fragments may be in the "// &
                         "same place")
       end if
-      call logger%configuration(level=level)
-      if (opts%timings .and. level >= performance_level .and. .not. error%has_error()) then
-         call logger%performance("  efp: "//to_string(system%n_fragments)//" fragments, "//to_string(system%n_points)// &
-                                 " multipole points, "//to_string(system%n_lmo)//" localised orbitals, "// &
-                                 to_string(energy%close_pairs)//" close pairs in "//to_string(energy%blocks)//" block(s)")
-         call steps%report(whole%get_elapsed_time(), 0, 1)
-      end if
-      call system%release()
-      call lp%release()
-   end subroutine trc_efp_energy_compute
+   end subroutine efp_energy_finish
 
    subroutine check_refined(potentials, error, charges)
       type(trc_efp_potential_t), intent(in) :: potentials(:)
@@ -382,11 +462,7 @@ contains
       end do
       call block%release()
       call own%release()
-      energy%exchange_repulsion = terms(E_REPULSION)
-      energy%dispersion_e6 = terms(E_DISP6)
-      ! With a tensor missing in one potential, the pairs of the others still have a value here.
-      if (energy%has_e7) energy%dispersion_e7 = terms(E_DISP7)
-      if (energy%has_e8) energy%dispersion_e8 = terms(E_DISP8)
+      call efp_energy_dispersion(terms, energy)
    end subroutine pair_terms
 
    subroutine refined_exchange(potentials, type_of, coordinates, lp, opts, steps, energy, error)

@@ -1,6 +1,7 @@
 program bench_efp
-   !! Wall time of the EFP2 interaction energy (trc_efp_energy_compute) of a cube of fragments and of its gradient
-   !! (trc_efp_gradient_compute), stage by stage.
+   !! Wall time of the EFP2 interaction energy (trc_efp_energy_compute) of a cube of fragments, of its gradient
+   !! (trc_efp_gradient_compute), and of a step of a trajectory (trc_efp_session: both, the fragments kept on the device),
+   !! stage by stage.
    !!
    !! Usage: bench_efp repeats n spacing potential.efp [potential.efp ...]
    !!
@@ -16,6 +17,7 @@ program bench_efp
    use trc_efp_gradient, only: trc_efp_gradient_t, trc_efp_gradient_compute, N_EFP_GRAD
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
+   use trc_efp_session, only: trc_efp_session_t
    use trc_error, only: error_t
    implicit none
 
@@ -24,6 +26,7 @@ program bench_efp
    type(trc_efp_potential_t), allocatable :: potentials(:)
    type(trc_efp_energy_t) :: energy
    type(trc_efp_gradient_t) :: gradient
+   type(trc_efp_session_t) :: session
    type(error_t) :: error
    type(timer_type) :: clock
    character(len=1024) :: arg
@@ -101,6 +104,31 @@ program bench_efp
    write (line, "(a,5f20.12)") "bench_efp: rms turn  ", [(norm2(gradient%turn(:, k, :))/sqrt(real(3*n**3, dp)), &
                                                           k=1, N_EFP_GRAD)]
    call global_logger%info(trim(line))
+
+   do k = 1, size(potentials)
+      call get_command_argument(FIRST_FILE - 1 + k, arg)
+      call session%add_potential(trim(arg), error)
+   end do
+   call session%set_fragments(type_of, error)
+   best = huge(1.0_dp)
+   total = 0.0_dp
+   do k = 0, repeats
+      call clock%start()
+      call session%run(r, .true., error)
+      call clock%stop()
+      if (error%has_error()) call stop_with(error%get_message())
+      wall = clock%get_elapsed_time()
+      if (k == 0) cycle
+      best = min(best, wall)
+      total = total + wall
+   end do
+   write (line, "(a,i0,a,f10.4,a,f10.4,a)") "bench_efp: ", n**3, " fragments, trajectory step best ", best, " s, mean ", &
+      total/repeats, " s"
+   call global_logger%info(trim(line))
+   write (line, "(a,2es10.2)") "bench_efp: energy and gradient from those above ", session%energy%total - energy%total, &
+      maxval(abs(session%gradient%shift - gradient%shift))
+   call global_logger%info(trim(line))
+   call session%release()
 
 contains
 

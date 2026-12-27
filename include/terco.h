@@ -43,7 +43,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 50
+#define TRC_ABI_MINOR 51
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1135,6 +1135,68 @@ int trc_check_makefp(trc_handle_t handle);
  * the localisation does not converge or the reference is not a minimum.
  */
 int trc_run_makefp(trc_handle_t handle);
+
+/**
+ * Read an effective fragment potential from a GAMESS MAKEFP file (.efp), for trc_run_efp. The first one added is
+ * potential 1. No molecule or basis is needed, and none is touched. Drops the fragments (trc_efp_set_fragments) and
+ * the last trc_run_efp result. A file that cannot be read is TRC_ERR_BADARG and changes nothing. (ABI 1.51.)
+ */
+int trc_efp_add_potential(trc_handle_t handle, const char* path);
+
+/**
+ * Which fragments trc_run_efp has: fragment i is a copy of potential `potential(i)`, counted from 1 in the order of
+ * trc_efp_add_potential. Drops the last trc_run_efp result. TRC_ERR_BADARG for no fragments or a potential that is
+ * not there, and then the fragments stay what they were. (ABI 1.51.)
+ */
+int trc_efp_set_fragments(trc_handle_t handle, int nfragment, const int* potential);
+
+/**
+ * How trc_run_efp computes. A context that never calls this has the defaults. `damping` 0 (the default) damps no
+ * induction; a positive value, 1/Bohr^2, is the a of 1 - exp(-a r^2)(1 + a r^2) on every field between two fragments
+ * (GAMESS: 0.6). `tolerance`, e Bohr, on the last change of all induced dipoles, 0 for the default 1e-12;
+ * `max_iteration` the sweeps after which not converging is an error, 0 for 200. `overlap_cut`: a pair of fragments
+ * whose orbitals cannot overlap by more has no exchange repulsion, charge transfer or dispersion damping; negative
+ * for the default 1e-6, 0 for no cut. `best_fit` 0 refuses a fragment that is not its potential's rigid geometry, 1
+ * puts the potential where it fits best. `memory_mib` caps the device memory of one block of close pairs, 0 for a
+ * share of what is free. Drops the last result. TRC_ERR_BADARG for another value. (ABI 1.51.)
+ */
+int trc_set_efp(trc_handle_t handle, double damping, double tolerance, int max_iteration, double overlap_cut, int best_fit, double memory_mib);
+
+/**
+ * The EFP2 interaction energy of the fragments at one geometry, and with `want_gradient` 1 its gradient. `xyz`
+ * (3, natm), Bohr, has the atoms of the fragments one after another, each in its potential's order. Results:
+ * trc_efp_energies and trc_efp_fragment_gradient.
+ *
+ * Made to be called for every step of a trajectory: the first call puts the potentials and the fragments on the
+ * device, and the next ones send only the new positions. The result depends on the arguments alone, not on the calls
+ * before. All of it is on one device; there is no division over ranks.
+ *
+ * TRC_ERR_STATE without fragments, TRC_ERR_BADARG for a `natm` or a geometry that is not the fragments',
+ * TRC_ERR_NOCONV when the induced dipoles do not converge. An error leaves no result; the fragments stay. (ABI 1.51.)
+ */
+int trc_run_efp(trc_handle_t handle, int natm, const double* xyz, int want_gradient);
+
+/**
+ * `energies` (6), Hartree, of the last trc_run_efp: electrostatics, polarization, exchange repulsion, dispersion,
+ * charge transfer and their sum. A term the potentials have no data for is zero. TRC_ERR_STATE without a result.
+ * (ABI 1.51.)
+ */
+int trc_efp_energies(trc_handle_t handle, double* energies);
+
+/**
+ * The gradient of the last trc_run_efp with want_gradient, for moving each rigid fragment. `shift` (3, nfragment) is
+ * dE/dX, Hartree/Bohr; `turn` (3, nfragment) is dE/dw, Hartree/radian, for a right-handed turn v -> v + w x v about
+ * `origin` (3, nfragment), Bohr, the mean of the fragment's nuclei, with the axes fixed in space. The force and the
+ * torque are minus these. About another point p the turn is turn + (origin - p) x shift. TRC_ERR_STATE without a
+ * gradient, TRC_ERR_BADARG for another `nfragment`; nothing is written then. (ABI 1.51.)
+ */
+int trc_efp_fragment_gradient(trc_handle_t handle, int nfragment, double* shift, double* turn, double* origin);
+
+/**
+ * Drop the potentials, the fragments and the last result, and free their memory. The settings of trc_set_efp stay.
+ * trc_destroy does this too. (ABI 1.51.)
+ */
+int trc_efp_clear(trc_handle_t handle);
 
 /**
  * The sizes the trc_makefp_* getters need: expansion points, localised orbitals, core orbitals left out, all

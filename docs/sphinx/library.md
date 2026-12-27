@@ -215,6 +215,26 @@ arrays are not touched.
 **Comparing two potentials.** Localised orbitals are defined up to order and sign: match them by centroid. An exponent near
 10 is undetermined, the misfit being flat there; compare the damping, not the number.
 
+## The energy and gradient of effective fragments through the C ABI
+
+`trc_run_efp` (since ABI 1.51; in Fortran `trc_efp_session_t`, module `trc_efp_session`) is what `--efp` computes, the
+EFP2 interaction energy of rigid fragments, and its gradient. It is made for a trajectory: the potentials and the fragments
+stay on the device, and a call sends only the new positions. The context needs no molecule and no basis.
+
+| Call | Gives |
+|---|---|
+| `trc_efp_add_potential(h, "water.efp")` | reads a MAKEFP file; the first one is potential 1 |
+| `trc_efp_set_fragments(h, nfragment, potential)` | the potential of each fragment |
+| `trc_set_efp(h, damping, tolerance, max_iteration, overlap_cut, best_fit, memory_mib)` | optional settings; 0, 0, 0, -1, 0, 0 are the defaults |
+| `trc_run_efp(h, natm, xyz, want_gradient)` | one geometry: the atoms of the fragments one after another, Bohr, each in its potential's order |
+| `trc_efp_energies(h, energies)` | electrostatics, polarization, exchange repulsion, dispersion, charge transfer, total |
+| `trc_efp_fragment_gradient(h, nfragment, shift, turn, origin)` | dE/dX and dE/dw of each fragment, (3, nfragment) each, and the point it is turned about |
+| `trc_efp_clear(h)` | drops the potentials and fragments; `trc_destroy` does too |
+
+`shift` and `turn` are derivatives; the force and the torque are minus them. `turn` is about the mean of the fragment's
+nuclei; about another point p, such as the centre of mass, it is turn + (origin - p) x shift. `trc_set_verbose(h, 1)`
+prints the time per stage of every call.
+
 ## RI-CCSD and RI-CCSD(T) through the C ABI
 
 Closed-shell RI-CCSD, and (T) on request, are in the C ABI since version 1.28

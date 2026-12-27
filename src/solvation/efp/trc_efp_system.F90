@@ -4,17 +4,20 @@
 ! The placement (the frame of three atoms, the rotation of each tensor and of the orbitals) is metalquicha's
 ! (mqc_czt_efp_rotate, MIT). There a rotated copy of the whole potential is made for each fragment on the host; here the
 ! potentials are mapped once and one launch each places the points, the orbitals' tensors and the orbital coefficients.
+! A trajectory maps them once for all its steps: `trc_efp_system_prepare`, then `trc_efp_system_move` for every geometry,
+! which sends the device a rotation, a shift and the nuclei of each fragment and nothing else.
 #include "inc/trc_dc_index.inc"
 
 module trc_efp_system
    !! A set of fragments ready for the interaction energy: a few unique potentials, and for each fragment which one it is and
    !! the rotation and shift that carry the potential's own atoms onto the fragment's.
    !!
-   !! Everything an energy kernel reads is here, in the laboratory frame, on the device from `trc_efp_system_build` until
-   !! `release`. Quantities that a rotation leaves alone (exponents, Fock matrices, orbital energies) are kept per potential.
+   !! Everything an energy kernel reads is here, in the laboratory frame, on the device from `trc_efp_system_build` (or
+   !! `trc_efp_system_prepare`, with its values from `trc_efp_system_move`) until `release`. Quantities that a rotation leaves
+   !! alone (exponents, Fock matrices, orbital energies) are kept per potential.
    !!
-   !! **Memory.** For each fragment 8 (28 points + 472 orbitals + nao (localised + canonical orbitals)) bytes, 74 kB for a
-   !! water with 83 functions, of which 58 kB are the orbital coefficients.
+   !! **Memory.** For each fragment 8 (28 points + 472 orbitals + nao (localised + canonical orbitals) + 400) bytes, 77 kB
+   !! for a water with 83 functions, of which 58 kB are the orbital coefficients and 3 kB the rotation of its shells.
    use pic_types, only: dp, default_int, int64
    use pic_lapack_interfaces, only: pic_syev
    use, intrinsic :: ieee_arithmetic, only: ieee_value, ieee_quiet_nan
@@ -31,6 +34,8 @@ module trc_efp_system
 
    public :: trc_efp_system_t
    public :: trc_efp_system_build
+   public :: trc_efp_system_prepare
+   public :: trc_efp_system_move
    public :: efp_system_superpose
    public :: efp_system_assign
 
@@ -61,6 +66,10 @@ module trc_efp_system
 
    real(dp), parameter :: FIT_TOLERANCE = 0.5_dp
       !! The same for a best fit. Thermal distortions of a small molecule are a few tenths; another conformer is more.
+
+   type :: name_t
+      character(len=:), allocatable :: text
+   end type name_t
 
    type :: trc_efp_system_t
       integer :: n_fragments = 0, n_types = 0
@@ -101,16 +110,32 @@ module trc_efp_system
          !! (max_prim | max_prim | N_BD, n_shells)
       real(dp), allocatable :: fock(:), energy(:)
          !! Per potential, at `type_row`: Fock matrix of the localised orbitals, occupied orbital energies
+
+      ! What `trc_efp_system_move` places: the potentials in their own frames, laid out as the placed arrays are
+      logical :: best_fit = .false.
+      type(name_t), allocatable :: name(:)
+         !! Of each potential, for messages
+      real(dp), allocatable :: own_centre(:, :)
+         !! (3, atoms of all potentials), on the host only
+      integer, allocatable :: own_centre_at(:)
+         !! Atoms before each potential's, and all of them last; on the host only
+      real(dp), allocatable :: own_points(:, :), own_lmo(:, :), own_dynamic(:, :, :), own_orbitals(:)
+      integer, allocatable :: own_point_at(:), own_lmo_at(:)
+      integer(int64), allocatable :: own_orbital_at(:)
+      integer, allocatable :: orbital_owner(:)
+         !! The fragment of each orbital column, localised and canonical
+      integer, allocatable :: orbital_first(:)
+         !! Orbital columns before each fragment's
+      integer, allocatable :: power(:, :, :)
+         !! (3, EFP_MAX_CART, 0:EFP_LMAX) of each Cartesian component
+      real(dp), allocatable :: motion(:, :)
+         !! (N_MOTION, n_fragments)
+      real(dp), allocatable :: turn(:, :, :, :)
+         !! (EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, n_fragments) the rotation of a shell of each l; its values are on the
+         !! device only
    contains
       procedure :: release => efp_system_release
    end type trc_efp_system_t
-
-   type :: packed_t
-      !! The potentials in their own frames, laid out as the placed arrays are
-      real(dp), allocatable :: points(:, :), lmo(:, :), dynamic(:, :, :), orbitals(:)
-      integer, allocatable :: point_at(:), lmo_at(:)
-      integer(int64), allocatable :: orbital_at(:)
-   end type packed_t
 
 contains
 
@@ -121,10 +146,15 @@ contains
       !$acc exit data delete(this%fragment, this%type_row, this%orbital_at, this%points, this%point_owner)
       !$acc exit data delete(this%lmo_owner, this%lmo, this%dynamic, this%orbitals, this%centre)
       !$acc exit data delete(this%shell, this%shell_e, this%shell_c, this%shell_bound, this%fock, this%energy)
+      !$acc exit data delete(this%own_points, this%own_lmo, this%own_dynamic, this%own_orbitals, this%own_point_at)
+      !$acc exit data delete(this%own_lmo_at, this%own_orbital_at, this%orbital_owner, this%orbital_first, this%power)
+      !$acc exit data delete(this%motion, this%turn)
       this%mapped = .false.
       deallocate (this%fragment, this%type_row, this%orbital_at, this%points, this%point_owner, this%lmo_owner, this%lmo, &
                   this%dynamic, this%orbitals, this%centre, this%shell, this%shell_e, this%shell_c, this%shell_bound, &
-                  this%fock, this%energy)
+                  this%fock, this%energy, this%name, this%own_centre, this%own_centre_at, this%own_points, this%own_lmo, &
+                  this%own_dynamic, this%own_orbitals, this%own_point_at, this%own_lmo_at, this%own_orbital_at, &
+                  this%orbital_owner, this%orbital_first, this%power, this%motion, this%turn)
       this%n_fragments = 0
    end subroutine efp_system_release
 
@@ -262,51 +292,42 @@ contains
       logical, intent(in), optional :: best_fit
          !! See `efp_system_superpose`; false by default
 
-      type(packed_t) :: packed
-      real(dp), allocatable :: motion(:, :), turn(:, :, :, :)
-      real(dp) :: misfit, tolerance
-      real(dp) :: rotation(3, 3), shift(3)
+      call trc_efp_system_prepare(potentials, type_of, system, error, best_fit)
+      if (error%has_error()) return
+      call trc_efp_system_move(system, coordinates, error)
+      if (error%has_error()) call system%release()
+   end subroutine trc_efp_system_build
+
+   subroutine trc_efp_system_prepare(potentials, type_of, system, error, best_fit)
+      !! Everything about the fragments but where they are: the potentials on the device, and room for the placed arrays,
+      !! which have no values until `trc_efp_system_move`
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      type(trc_efp_system_t), intent(out) :: system
+      type(error_t), intent(inout) :: error
+      logical, intent(in), optional :: best_fit
+         !! See `efp_system_superpose`; false by default
+
       integer(int64) :: n_orbital, bytes
-      integer :: f, t, at, k
-      logical :: fit
+      integer :: f, t, n
 
       if (error%has_error()) return
-      call check_input(potentials, type_of, coordinates, error)
+      call check_input(potentials, type_of, error)
       if (error%has_error()) return
-      fit = .false.
-      if (present(best_fit)) fit = best_fit
-      tolerance = merge(FIT_TOLERANCE, PLACEMENT_TOLERANCE, fit)
+      if (present(best_fit)) system%best_fit = best_fit
       system%n_fragments = size(type_of)
       system%n_types = size(potentials)
-      call pack_potentials(potentials, packed, system)
+      call pack_potentials(potentials, system)
 
       allocate (system%fragment(N_FR, system%n_fragments), system%orbital_at(2, system%n_fragments))
-      allocate (motion(N_MOTION, system%n_fragments), turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, system%n_fragments))
-      allocate (system%centre(3, size(coordinates, 2)))
-      at = 0
+      allocate (system%orbital_first(system%n_fragments))
       n_orbital = 0
+      n = 0
       do f = 1, system%n_fragments
          t = type_of(f)
          associate (p => potentials(t), row => system%fragment(:, f))
-            call efp_system_superpose(p%points(:, :p%n_atoms), coordinates(:, at + 1:at + p%n_atoms), fit, rotation, &
-                                      shift, misfit, error)
-            if (error%has_error()) return
-            ! True for a NaN as well
-            if (.not. misfit <= tolerance) then
-               call error%set(ERROR_VALIDATION, "fragment placement: fragment "//to_string(f)//" is "// &
-                              to_string_fixed(misfit, 5)//" Bohr rms from the geometry of potential '"//p%name// &
-                              "' (at most "//to_string_fixed(tolerance, 5)//"): "//misfit_hint(fit))
-               return
-            end if
-            system%worst_misfit = max(system%worst_misfit, misfit)
-            system%mean_misfit = system%mean_misfit + misfit/real(system%n_fragments, dp)
-            do k = 1, p%n_atoms
-               system%centre(:, at + k) = matmul(rotation, p%points(:, k)) + shift
-            end do
-            motion(:, f) = [rotation, shift]
-            call cartesian_turns(rotation, turn(:, :, :, f))
             row(FR_TYPE) = t
-            row(FR_CENTRE) = at
+            row(FR_CENTRE) = system%n_centres
             row(FR_POINT) = system%n_points
             row(FR_NPOINT) = p%n_points
             row(FR_LMO) = system%n_lmo
@@ -320,19 +341,116 @@ contains
             n_orbital = n_orbital + int(p%nao, int64)*(p%n_lmo + p%n_mo)
             system%n_points = system%n_points + p%n_points
             system%n_lmo = system%n_lmo + p%n_lmo
-            at = at + p%n_atoms
+            system%n_centres = system%n_centres + p%n_atoms
+            system%orbital_first(f) = n
+            n = n + p%n_lmo + p%n_mo
          end associate
       end do
-      system%n_centres = at
 
-      bytes = 8_int64*(int(N_PT + 1, int64)*system%n_points + int(N_OP + N_DY*CASIMIR_N + 1, int64)*system%n_lmo + n_orbital)
+      bytes = 8_int64*(int(N_PT + 1, int64)*system%n_points + int(N_OP + N_DY*CASIMIR_N + 1, int64)*system%n_lmo + &
+                       n_orbital + int(EFP_MAX_CART**2*(EFP_LMAX + 1), int64)*system%n_fragments)
       if (.not. device_memory_fits(error, "fragment interaction: placing "//to_string(system%n_fragments)//" fragments", &
                                    bytes, hint="use fewer fragments or smaller projection bases")) return
       allocate (system%points(N_PT, system%n_points), system%point_owner(system%n_points))
       allocate (system%lmo(N_OP, system%n_lmo), system%lmo_owner(system%n_lmo))
       allocate (system%dynamic(N_DY, CASIMIR_N, system%n_lmo), system%orbitals(max(1_int64, n_orbital)))
-      call place(system, packed, motion, turn)
-   end subroutine trc_efp_system_build
+      allocate (system%orbital_owner(max(1, n)), source=0)
+      allocate (system%centre(3, system%n_centres), source=0.0_dp)
+      allocate (system%motion(N_MOTION, system%n_fragments), source=0.0_dp)
+      allocate (system%turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, system%n_fragments))
+      do f = 1, system%n_fragments
+         associate (row => system%fragment(:, f), first => system%orbital_first(f))
+            system%point_owner(row(FR_POINT) + 1:row(FR_POINT) + row(FR_NPOINT)) = f
+            system%lmo_owner(row(FR_LMO) + 1:row(FR_LMO) + row(FR_NLMO)) = f
+            system%orbital_owner(first + 1:first + row(FR_NLMO) + row(FR_NMO)) = f
+         end associate
+      end do
+      call map_system(system)
+   end subroutine trc_efp_system_prepare
+
+   subroutine map_system(system)
+      type(trc_efp_system_t), intent(inout) :: system
+
+      !$acc enter data copyin(system%fragment, system%type_row, system%orbital_at, system%point_owner)
+      !$acc enter data copyin(system%lmo_owner, system%centre)
+      !$acc enter data copyin(system%shell, system%shell_e, system%shell_c, system%shell_bound, system%fock, system%energy)
+      !$acc enter data copyin(system%own_points, system%own_lmo, system%own_dynamic, system%own_orbitals)
+      !$acc enter data copyin(system%own_point_at, system%own_lmo_at, system%own_orbital_at, system%orbital_owner)
+      !$acc enter data copyin(system%orbital_first, system%power, system%motion)
+      !$acc enter data create(system%points, system%lmo, system%dynamic, system%orbitals, system%turn)
+      system%mapped = .true.
+   end subroutine map_system
+
+   subroutine trc_efp_system_move(system, coordinates, error)
+      !! Put the fragments of a prepared system at `coordinates`, as `trc_efp_system_build` does. After an error the
+      !! fragments are where they were.
+      type(trc_efp_system_t), intent(inout) :: system
+      real(dp), intent(in) :: coordinates(:, :)
+         !! (3, atoms of all fragments), Bohr
+      type(error_t), intent(inout) :: error
+
+      real(dp), allocatable :: motion(:, :)
+      real(dp) :: misfit, tolerance, worst, mean
+      real(dp) :: rotation(3, 3), shift(3)
+      integer :: f, t, at, k, first, last
+
+      if (error%has_error()) return
+      if (.not. system%mapped) then
+         call error%set(ERROR_VALIDATION, "fragment interaction: no fragments")
+         return
+      end if
+      if (size(coordinates, 1) /= 3 .or. size(coordinates, 2) /= system%n_centres) then
+         call error%set(ERROR_VALIDATION, "fragment interaction: the fragments have "//to_string(system%n_centres)// &
+                        " atoms, and "//to_string(size(coordinates, 2))//" positions are given")
+         return
+      end if
+      tolerance = merge(FIT_TOLERANCE, PLACEMENT_TOLERANCE, system%best_fit)
+      worst = 0.0_dp
+      mean = 0.0_dp
+      allocate (motion(N_MOTION, system%n_fragments))
+      do f = 1, system%n_fragments
+         t = system%fragment(FR_TYPE, f)
+         at = system%fragment(FR_CENTRE, f)
+         first = system%own_centre_at(t) + 1
+         last = system%own_centre_at(t + 1)
+         call efp_system_superpose(system%own_centre(:, first:last), coordinates(:, at + 1:at + last - first + 1), &
+                                   system%best_fit, rotation, shift, misfit, error)
+         if (error%has_error()) return
+         ! True for a NaN as well
+         if (.not. misfit <= tolerance) then
+            call error%set(ERROR_VALIDATION, "fragment placement: fragment "//to_string(f)//" is "// &
+                           to_string_fixed(misfit, 5)//" Bohr rms from the geometry of potential '"//system%name(t)%text// &
+                           "' (at most "//to_string_fixed(tolerance, 5)//"): "//misfit_hint(system%best_fit))
+            return
+         end if
+         worst = max(worst, misfit)
+         mean = mean + misfit/real(system%n_fragments, dp)
+         motion(:, f) = [rotation, shift]
+      end do
+      system%motion = motion
+      system%worst_misfit = worst
+      system%mean_misfit = mean
+      do f = 1, system%n_fragments
+         t = system%fragment(FR_TYPE, f)
+         at = system%fragment(FR_CENTRE, f)
+         do k = 1, system%own_centre_at(t + 1) - system%own_centre_at(t)
+            call move(system%motion(:, f), system%own_centre(:, system%own_centre_at(t) + k), system%centre(:, at + k))
+         end do
+      end do
+      !$acc update device(system%motion, system%centre)
+      call place_rows(system%n_fragments, system%fragment, system%n_types, system%own_point_at, system%own_lmo_at, &
+                      system%motion, size(system%own_points, 2), system%own_points, size(system%own_lmo, 2), &
+                      system%own_lmo, system%own_dynamic, system%n_points, system%point_owner, system%points, &
+                      system%n_lmo, system%lmo_owner, system%lmo, system%dynamic)
+      k = system%orbital_first(system%n_fragments) + system%fragment(FR_NLMO, system%n_fragments) + &
+          system%fragment(FR_NMO, system%n_fragments)
+      if (k > 0) then
+         call place_orbitals(k, system%orbital_owner, system%orbital_first, system%n_fragments, system%fragment, &
+                             system%orbital_at, system%n_types, system%own_orbital_at, size(system%shell, 2), system%shell, &
+                             system%motion, system%power, system%turn, size(system%own_orbitals, kind=int64), &
+                             system%own_orbitals, size(system%orbitals, kind=int64), system%orbitals)
+      end if
+   end subroutine trc_efp_system_move
 
    subroutine efp_system_assign(potentials, element, coordinates, type_of, error, best_fit)
       !! Cut a list of atoms into fragments. The next fragment is the potential whose elements the next atoms have, in its
@@ -386,12 +504,11 @@ contains
       call move_alloc(found, type_of)
    end subroutine efp_system_assign
 
-   subroutine check_input(potentials, type_of, coordinates, error)
+   subroutine check_input(potentials, type_of, error)
       type(trc_efp_potential_t), intent(in) :: potentials(:)
       integer, intent(in) :: type_of(:)
-      real(dp), intent(in) :: coordinates(:, :)
       type(error_t), intent(inout) :: error
-      integer :: f, atoms
+      integer :: f
 
       if (size(type_of) < 1) then
          call error%set(ERROR_VALIDATION, "fragment interaction: no fragments")
@@ -412,14 +529,6 @@ contains
             return
          end if
       end do
-      atoms = 0
-      do f = 1, size(type_of)
-         atoms = atoms + potentials(type_of(f))%n_atoms
-      end do
-      if (size(coordinates, 1) /= 3 .or. size(coordinates, 2) /= atoms) then
-         call error%set(ERROR_VALIDATION, "fragment interaction: the fragments have "//to_string(atoms)// &
-                        " atoms, and "//to_string(size(coordinates, 2))//" positions are given")
-      end if
    end subroutine check_input
 
    pure function packed_shells_before(potentials, t) result(n)
@@ -429,13 +538,12 @@ contains
       n = sum(potentials(:t - 1)%n_shells)
    end function packed_shells_before
 
-   subroutine pack_potentials(potentials, packed, system)
+   subroutine pack_potentials(potentials, system)
       !! The potentials' own rows, and the part of the system that no placement changes
       type(trc_efp_potential_t), intent(in) :: potentials(:)
-      type(packed_t), intent(out) :: packed
       type(trc_efp_system_t), intent(inout) :: system
       integer(int64) :: n_orbital
-      integer :: t, k, n_fock, n_energy, s, next
+      integer :: t, k, l, n_fock, n_energy, s, next
 
       system%n_shells = sum(potentials%n_shells)
       system%has_screen = all(potentials%has_screen)
@@ -450,10 +558,10 @@ contains
          if (potentials(t)%n_shells > 0) system%max_prim = max(system%max_prim, maxval(potentials(t)%sh_np))
       end do
 
-      allocate (packed%points(N_PT, sum(potentials%n_points)), source=0.0_dp)
-      allocate (packed%lmo(N_OP, sum(potentials%n_lmo)), source=0.0_dp)
-      allocate (packed%dynamic(N_DY, CASIMIR_N, sum(potentials%n_lmo)), source=0.0_dp)
-      allocate (packed%point_at(size(potentials)), packed%lmo_at(size(potentials)), packed%orbital_at(size(potentials)))
+      allocate (system%own_points(N_PT, sum(potentials%n_points)), source=0.0_dp)
+      allocate (system%own_lmo(N_OP, sum(potentials%n_lmo)), source=0.0_dp)
+      allocate (system%own_dynamic(N_DY, CASIMIR_N, sum(potentials%n_lmo)), source=0.0_dp)
+      allocate (system%own_point_at(size(potentials)), system%own_lmo_at(size(potentials)), system%own_orbital_at(size(potentials)))
       allocate (system%type_row(N_TY, size(potentials)))
       allocate (system%fock(max(1, sum(potentials%n_lmo**2))), system%energy(max(1, sum(potentials%n_occ))), source=0.0_dp)
       allocate (system%shell(N_SH, max(1, system%n_shells)), source=0)
@@ -464,7 +572,17 @@ contains
       do t = 1, size(potentials)
          n_orbital = n_orbital + int(potentials(t)%nao, int64)*(potentials(t)%n_lmo + potentials(t)%n_mo)
       end do
-      allocate (packed%orbitals(max(1_int64, n_orbital)), source=0.0_dp)
+      allocate (system%own_orbitals(max(1_int64, n_orbital)), source=0.0_dp)
+
+      allocate (system%name(size(potentials)), system%own_centre_at(size(potentials) + 1))
+      system%own_centre_at(1) = 0
+      allocate (system%own_centre(3, sum(potentials%n_atoms)))
+      allocate (system%power(3, EFP_MAX_CART, 0:EFP_LMAX), source=0)
+      do l = 0, EFP_LMAX
+         do k = 1, cart_ncart_of(l)
+            call cart_perm_powers(l, k - 1, system%power(1, k, l), system%power(2, k, l), system%power(3, k, l))
+         end do
+      end do
 
       n_orbital = 0
       n_fock = 0
@@ -472,23 +590,26 @@ contains
       s = 0
       do t = 1, size(potentials)
          associate (p => potentials(t))
-            packed%point_at(t) = sum(potentials(:t - 1)%n_points)
-            packed%lmo_at(t) = sum(potentials(:t - 1)%n_lmo)
-            packed%orbital_at(t) = n_orbital
+            system%own_point_at(t) = sum(potentials(:t - 1)%n_points)
+            system%own_lmo_at(t) = sum(potentials(:t - 1)%n_lmo)
+            system%own_orbital_at(t) = n_orbital
             system%type_row(:, t) = [n_fock, n_energy]
-            call pack_points(p, packed%points(:, packed%point_at(t) + 1:packed%point_at(t) + p%n_points))
-            call pack_lmo(p, packed%lmo(:, packed%lmo_at(t) + 1:packed%lmo_at(t) + p%n_lmo), &
-                          packed%dynamic(:, :, packed%lmo_at(t) + 1:packed%lmo_at(t) + p%n_lmo))
+            system%name(t)%text = trim(p%name)
+            system%own_centre_at(t + 1) = system%own_centre_at(t) + p%n_atoms
+            system%own_centre(:, system%own_centre_at(t) + 1:system%own_centre_at(t + 1)) = p%points(:, :p%n_atoms)
+            call pack_points(p, system%own_points(:, system%own_point_at(t) + 1:system%own_point_at(t) + p%n_points))
+            call pack_lmo(p, system%own_lmo(:, system%own_lmo_at(t) + 1:system%own_lmo_at(t) + p%n_lmo), &
+                          system%own_dynamic(:, :, system%own_lmo_at(t) + 1:system%own_lmo_at(t) + p%n_lmo))
             do k = 1, p%n_lmo
                if (p%has_overlap) then
-                  packed%orbitals(n_orbital + 1:n_orbital + p%nao) = p%orbitals(:, k)
+                  system%own_orbitals(n_orbital + 1:n_orbital + p%nao) = p%orbitals(:, k)
                   system%fock(n_fock + 1:n_fock + p%n_lmo) = p%fock(:, k)
                end if
                n_orbital = n_orbital + p%nao
                n_fock = n_fock + p%n_lmo
             end do
             do k = 1, p%n_mo
-               if (p%has_transfer) packed%orbitals(n_orbital + 1:n_orbital + p%nao) = p%canonical(:, k)
+               if (p%has_transfer) system%own_orbitals(n_orbital + 1:n_orbital + p%nao) = p%canonical(:, k)
                n_orbital = n_orbital + p%nao
             end do
             if (p%has_transfer) system%energy(n_energy + 1:n_energy + p%n_occ) = p%energy
@@ -587,91 +708,52 @@ contains
       end do
    end subroutine pack_shells
 
-   subroutine cartesian_turns(rotation, turn)
+   pure subroutine shell_turn_item(f, n_fragments, motion, power, turn)
       !! For each l the matrix D of a rotated shell, c' = D c: function p, evaluated at R^T r, is sum_q D(q, p) f_q(r)
       !!
       !! Each factor x, y or z of f_p becomes a linear form in r; their product is expanded one factor at a time. All
       !! components of a shell have one normalisation, so there are no other factors.
-      real(dp), intent(in) :: rotation(3, 3)
-      real(dp), intent(out) :: turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX)
-      real(dp) :: poly(0:EFP_LMAX, 0:EFP_LMAX), raised(0:EFP_LMAX, 0:EFP_LMAX)
+      !$acc routine seq
+      integer, intent(in) :: f, n_fragments
+      real(dp), intent(in) :: motion(N_MOTION, n_fragments)
+      integer, intent(in) :: power(3, EFP_MAX_CART, 0:EFP_LMAX)
+      real(dp), intent(inout) :: turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, n_fragments)
+      real(dp) :: poly(0:EFP_LMAX, 0:EFP_LMAX)
          !! The coefficient of x^i y^j z^(degree - i - j)
-      integer :: l, p, q, axis, k, degree, px, py, pz, i, j
-      integer :: power(3)
+      real(dp) :: raised
+      integer :: l, p, q, axis, k, degree, i, j, nc
 
-      turn = 0.0_dp
       do l = 0, EFP_LMAX
-         do p = 1, cart_ncart_of(l)
-            call cart_perm_powers(l, p - 1, power(1), power(2), power(3))
-            poly = 0.0_dp
+         nc = (l + 1)*(l + 2)/2
+         do p = 1, nc
+            do j = 0, EFP_LMAX
+               do i = 0, EFP_LMAX
+                  poly(i, j) = 0.0_dp
+               end do
+            end do
             poly(0, 0) = 1.0_dp
             degree = 0
             do axis = 1, 3
-               do k = 1, power(axis)
-                  raised = 0.0_dp
-                  do j = 0, degree
-                     do i = 0, degree - j
-                        raised(i + 1, j) = raised(i + 1, j) + rotation(1, axis)*poly(i, j)
-                        raised(i, j + 1) = raised(i, j + 1) + rotation(2, axis)*poly(i, j)
-                        raised(i, j) = raised(i, j) + rotation(3, axis)*poly(i, j)
+               do k = 1, power(axis, p, l)
+                  degree = degree + 1
+                  ! From the top down, so that every coefficient is read before it is replaced
+                  do j = degree, 0, -1
+                     do i = degree - j, 0, -1
+                        raised = 0.0_dp
+                        if (i > 0) raised = raised + motion(3*axis - 2, f)*poly(i - 1, j)
+                        if (j > 0) raised = raised + motion(3*axis - 1, f)*poly(i, j - 1)
+                        if (i + j < degree) raised = raised + motion(3*axis, f)*poly(i, j)
+                        poly(i, j) = raised
                      end do
                   end do
-                  poly = raised
-                  degree = degree + 1
                end do
             end do
-            do q = 1, cart_ncart_of(l)
-               call cart_perm_powers(l, q - 1, px, py, pz)
-               turn(q, p, l) = poly(px, py)
+            do q = 1, nc
+               turn(q, p, l, f) = poly(power(1, q, l), power(2, q, l))
             end do
          end do
       end do
-   end subroutine cartesian_turns
-
-   subroutine place(system, packed, motion, turn)
-      !! Map the system and fill the placed arrays on the device
-      type(trc_efp_system_t), intent(inout) :: system
-      type(packed_t), intent(in) :: packed
-      real(dp), intent(in) :: motion(:, :), turn(:, :, :, :)
-      integer, allocatable :: orbital_owner(:)
-         !! The fragment of each orbital column, localised and canonical
-      integer, allocatable :: orbital_first(:)
-         !! Orbital columns before each fragment's
-      integer :: f, n
-
-      allocate (orbital_first(system%n_fragments))
-      n = 0
-      do f = 1, system%n_fragments
-         associate (row => system%fragment(:, f))
-            system%point_owner(row(FR_POINT) + 1:row(FR_POINT) + row(FR_NPOINT)) = f
-            system%lmo_owner(row(FR_LMO) + 1:row(FR_LMO) + row(FR_NLMO)) = f
-            orbital_first(f) = n
-            n = n + row(FR_NLMO) + row(FR_NMO)
-         end associate
-      end do
-      allocate (orbital_owner(n))
-      do f = 1, system%n_fragments
-         associate (row => system%fragment(:, f))
-            orbital_owner(orbital_first(f) + 1:orbital_first(f) + row(FR_NLMO) + row(FR_NMO)) = f
-         end associate
-      end do
-
-      !$acc enter data copyin(system%fragment, system%type_row, system%orbital_at, system%point_owner)
-      !$acc enter data copyin(system%lmo_owner, system%centre)
-      !$acc enter data copyin(system%shell, system%shell_e, system%shell_c, system%shell_bound, system%fock, system%energy)
-      !$acc enter data create(system%points, system%lmo, system%dynamic, system%orbitals)
-      system%mapped = .true.
-      call place_rows(system%n_fragments, system%fragment, size(packed%point_at), packed%point_at, packed%lmo_at, motion, &
-                      size(packed%points, 2), packed%points, size(packed%lmo, 2), packed%lmo, packed%dynamic, &
-                      system%n_points, system%point_owner, system%points, system%n_lmo, system%lmo_owner, system%lmo, &
-                      system%dynamic)
-      if (n > 0) then
-         call place_orbitals(n, orbital_owner, orbital_first, system%n_fragments, system%fragment, system%orbital_at, &
-                             size(packed%orbital_at), packed%orbital_at, size(system%shell, 2), system%shell, turn, &
-                             size(packed%orbitals, kind=int64), packed%orbitals, size(system%orbitals, kind=int64), &
-                             system%orbitals)
-      end if
-   end subroutine place
+   end subroutine shell_turn_item
 
    subroutine place_rows(n_fragments, fragment, n_types, point_at, lmo_at, motion, n_own_points, own_points, n_own_lmo, &
                          own_lmo, own_dynamic, n_points, point_owner, points, n_lmo, lmo_owner, lmo, dynamic)
@@ -685,7 +767,6 @@ contains
       real(dp), intent(inout) :: points(N_PT, n_points), lmo(N_OP, n_lmo), dynamic(N_DY, CASIMIR_N, n_lmo)
       integer :: i
 
-      !$acc enter data copyin(point_at, lmo_at, motion, own_points, own_lmo, own_dynamic)
       do concurrent(i=1:n_points)
          call place_point_item(TRC_DC_INDEX(i), n_fragments, fragment, n_types, point_at, motion, n_own_points, own_points, &
                                n_points, point_owner, points)
@@ -694,7 +775,6 @@ contains
          call place_lmo_item(TRC_DC_INDEX(i), n_fragments, fragment, n_types, lmo_at, motion, n_own_lmo, own_lmo, &
                              own_dynamic, n_lmo, lmo_owner, lmo, dynamic)
       end do
-      !$acc exit data delete(point_at, lmo_at, motion, own_points, own_lmo, own_dynamic)
    end subroutine place_rows
 
    pure subroutine move(motion, own, placed)
@@ -857,23 +937,26 @@ contains
       end do
    end subroutine place_lmo_item
 
-   subroutine place_orbitals(n, owner, first, n_fragments, fragment, orbital_at, n_types, own_at, n_shells, shell, turn, &
-                             n_own, own, n_placed, placed)
-      !! One launch, an item for each orbital
+   subroutine place_orbitals(n, owner, first, n_fragments, fragment, orbital_at, n_types, own_at, n_shells, shell, motion, &
+                             power, turn, n_own, own, n_placed, placed)
+      !! One launch for the rotation of each fragment's shells, then an item for each orbital
       integer, intent(in) :: n, n_fragments, n_types, n_shells
       integer(int64), intent(in) :: n_own, n_placed
       integer, intent(in) :: owner(n), first(n_fragments), fragment(N_FR, n_fragments), shell(N_SH, n_shells)
       integer(int64), intent(in) :: orbital_at(2, n_fragments), own_at(n_types)
-      real(dp), intent(in) :: turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, n_fragments), own(n_own)
+      real(dp), intent(in) :: motion(N_MOTION, n_fragments), own(n_own)
+      integer, intent(in) :: power(3, EFP_MAX_CART, 0:EFP_LMAX)
+      real(dp), intent(inout) :: turn(EFP_MAX_CART, EFP_MAX_CART, 0:EFP_LMAX, n_fragments)
       real(dp), intent(inout) :: placed(n_placed)
       integer :: i
 
-      !$acc enter data copyin(owner, first, own_at, turn, own)
+      do concurrent(i=1:n_fragments)
+         call shell_turn_item(TRC_DC_INDEX(i), n_fragments, motion, power, turn)
+      end do
       do concurrent(i=1:n)
          call place_orbital_item(TRC_DC_INDEX(i), n, owner, first, n_fragments, fragment, orbital_at, n_types, own_at, &
                                  n_shells, shell, turn, n_own, own, n_placed, placed)
       end do
-      !$acc exit data delete(owner, first, own_at, turn, own)
    end subroutine place_orbitals
 
    pure subroutine place_orbital_item(i, n, owner, first, n_fragments, fragment, orbital_at, n_types, own_at, n_shells, &

@@ -114,6 +114,8 @@ module trc_capi
    use trc_pcm, only: trc_pcm_t, pcm_model_from_name, PCM_MODEL_NONE, PCM_DEFAULT_LEBEDEV, PCM_XI_ORDERS
    use trc_pcm_radii, only: PCM_DEFAULT_RADII_SCALE
    use trc_imagfreq, only: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+   use trc_efp_energy, only: trc_efp_energy_options_t
+   use trc_efp_session, only: trc_efp_session_t
    use trc_makefp, only: trc_makefp_options_t, trc_makefp_t, trc_makefp_run, trc_makefp_refusal, MAKEFP_N_STAGE, &
                          MAKEFP_STAGES
    use trc_cphf, only: trc_cphf_options_t, trc_cphf_result_t, trc_scf_polarizability
@@ -211,6 +213,8 @@ module trc_capi
    public :: trc_set_makefp, trc_set_makefp_response, trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, trc_makefp_points, &
              trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
              trc_makefp_quadrupole_tensors
+   public :: trc_efp_add_potential, trc_efp_set_fragments, trc_set_efp, trc_run_efp, trc_efp_energies, &
+             trc_efp_fragment_gradient, trc_efp_clear
    public :: trc_diagnostics, trc_nelec_grid, trc_scf_history_size, trc_scf_history, trc_scf_events, trc_set_gradient_grid_response
    public :: trc_nmo, trc_mo_occupations
    public :: trc_hirshfeld_charges
@@ -275,9 +279,11 @@ module trc_capi
    integer(c_int), parameter, public :: TRC_NDIAGNOSTICS = 8
    !! trc_diagnostics: the length of its `values` array.
    integer(c_int), parameter, public :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter, public :: TRC_ABI_MINOR = 50
+   integer(c_int), parameter, public :: TRC_ABI_MINOR = 51
    !! Changelog, newest first. Most entries are additive; the ones that change behaviour are
    !! marked.
+   !! 1.51: the EFP2 interaction energy and gradient of fragments, made for a trajectory: trc_efp_add_potential,
+   !!       trc_efp_set_fragments, trc_set_efp, trc_run_efp, trc_efp_energies, trc_efp_fragment_gradient, trc_efp_clear.
    !! 1.49: the RI-CCSD and RI-CCSD(T) gradients run on a trc_set_df reference; before it they were
    !!       refused.
    !! 1.48: trc_run_gradient accepts an RI-MP2 or double-hybrid result over a PCM reference, and
@@ -508,6 +514,9 @@ module trc_capi
       type(trc_makefp_options_t) :: fp_opts
       type(trc_makefp_t) :: fp
       logical :: fp_ok = .false.
+      ! trc_run_efp's potentials, fragments and last result, on the device from its first call on. It has nothing to do
+      ! with the molecule and basis above.
+      type(trc_efp_session_t) :: efp
       ! trc_set_gradient_grid_response: whether the Kohn-Sham ground-state gradient
       ! differentiates the grid (the default), or only the Pulay terms.
       logical :: grad_grid_response = .true.
@@ -1761,6 +1770,7 @@ contains
       if (cx%have_aux) call cx%ab%b%release()
       if (cx%have_jkfit) call cx%jb%b%release()
       call cx%ecp%release()
+      call cx%efp%release()
       deallocate (cx)
       status = TRC_OK
    end function trc_destroy
@@ -6747,6 +6757,214 @@ contains
       cx%fp_ok = .true.
       status = TRC_OK
    end function trc_run_makefp
+
+   function trc_efp_add_potential(handle, path) result(status) bind(c, name="trc_efp_add_potential")
+      !! Read an effective fragment potential from a GAMESS MAKEFP file (.efp), for trc_run_efp. The first one added is
+      !! potential 1. No molecule or basis is needed, and none is touched. Drops the fragments (trc_efp_set_fragments) and
+      !! the last trc_run_efp result. A file that cannot be read is TRC_ERR_BADARG and changes nothing. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      character(kind=c_char), intent(in) :: path(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(error_t) :: err
+      character(len=1024) :: fpath
+      integer :: i
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      fpath = ""
+      do i = 1, len(fpath) + 1
+         if (path(i) == c_null_char) exit
+         if (i > len(fpath)) then
+            call refuse(cx, "trc_efp_add_potential: the path is longer than 1024 characters")
+            return
+         end if
+         fpath(i:i) = path(i)
+      end do
+      call cx%efp%add_potential(trim(fpath), err)
+      if (err%has_error()) then
+         call refuse(cx, "trc_efp_add_potential: "//err%get_message())
+         return
+      end if
+      status = TRC_OK
+   end function trc_efp_add_potential
+
+   function trc_efp_set_fragments(handle, nfragment, potential) result(status) bind(c, name="trc_efp_set_fragments")
+      !! Which fragments trc_run_efp has: fragment i is a copy of potential `potential(i)`, counted from 1 in the order of
+      !! trc_efp_add_potential. Drops the last trc_run_efp result. TRC_ERR_BADARG for no fragments or a potential that is
+      !! not there, and then the fragments stay what they were. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nfragment
+      integer(c_int), intent(in) :: potential(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(error_t) :: err
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      call cx%efp%set_fragments(int(potential(1:max(0, int(nfragment)))), err)
+      if (err%has_error()) then
+         call refuse(cx, "trc_efp_set_fragments: "//err%get_message())
+         return
+      end if
+      status = TRC_OK
+   end function trc_efp_set_fragments
+
+   function trc_set_efp(handle, damping, tolerance, max_iteration, overlap_cut, best_fit, memory_mib) result(status) &
+      bind(c, name="trc_set_efp")
+      !! How trc_run_efp computes. A context that never calls this has the defaults. `damping` 0 (the default) damps no
+      !! induction; a positive value, 1/Bohr^2, is the a of 1 - exp(-a r^2)(1 + a r^2) on every field between two fragments
+      !! (GAMESS: 0.6). `tolerance`, e Bohr, on the last change of all induced dipoles, 0 for the default 1e-12;
+      !! `max_iteration` the sweeps after which not converging is an error, 0 for 200. `overlap_cut`: a pair of fragments
+      !! whose orbitals cannot overlap by more has no exchange repulsion, charge transfer or dispersion damping; negative
+      !! for the default 1e-6, 0 for no cut. `best_fit` 0 refuses a fragment that is not its potential's rigid geometry, 1
+      !! puts the potential where it fits best. `memory_mib` caps the device memory of one block of close pairs, 0 for a
+      !! share of what is free. Drops the last result. TRC_ERR_BADARG for another value. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      real(c_double), value :: damping, tolerance, overlap_cut, memory_mib
+      integer(c_int), value :: max_iteration, best_fit
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(trc_efp_energy_options_t) :: options
+      real(dp), parameter :: MIB = 1048576.0_dp
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_BADARG
+      if (.not. (damping >= 0.0_c_double .and. damping <= 100.0_c_double) .or. &
+          .not. (tolerance >= 0.0_c_double .and. tolerance < 1.0_c_double) .or. max_iteration < 0 .or. &
+          .not. overlap_cut < 1.0_c_double .or. (best_fit /= 0 .and. best_fit /= 1) .or. &
+          .not. (memory_mib >= 0.0_c_double .and. memory_mib <= 1.0e9_c_double)) then
+         call refuse(cx, "trc_set_efp: damping must be between 0 and 100, tolerance from 0 to below 1, max_iteration not "// &
+                     "negative, overlap_cut below 1, best_fit 0 or 1 and memory_mib between 0 and 1e9")
+         return
+      end if
+      options%induction%damping = real(damping, dp)
+      if (tolerance > 0.0_c_double) options%induction%tolerance = real(tolerance, dp)
+      if (max_iteration > 0) options%induction%max_iterations = int(max_iteration)
+      if (overlap_cut >= 0.0_c_double) options%overlap_cut = real(overlap_cut, dp)
+      options%best_fit = best_fit == 1
+      options%memory_bytes = int(real(memory_mib, dp)*MIB, int64)
+      if (memory_mib > 0.0_c_double) options%memory_bytes = max(1_int64, options%memory_bytes)
+      call cx%efp%set_options(options)
+      status = TRC_OK
+   end function trc_set_efp
+
+   function trc_run_efp(handle, natm, xyz, want_gradient) result(status) bind(c, name="trc_run_efp")
+      !! The EFP2 interaction energy of the fragments at one geometry, and with `want_gradient` 1 its gradient. `xyz`
+      !! (3, natm), Bohr, has the atoms of the fragments one after another, each in its potential's order. Results:
+      !! trc_efp_energies and trc_efp_fragment_gradient.
+      !!
+      !! Made to be called for every step of a trajectory: the first call puts the potentials and the fragments on the
+      !! device, and the next ones send only the new positions. The result depends on the arguments alone, not on the calls
+      !! before. All of it is on one device; there is no division over ranks.
+      !!
+      !! TRC_ERR_STATE without fragments, TRC_ERR_BADARG for a `natm` or a geometry that is not the fragments',
+      !! TRC_ERR_NOCONV when the induced dipoles do not converge. An error leaves no result; the fragments stay. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: natm, want_gradient
+      real(c_double), intent(in) :: xyz(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      type(error_t) :: err
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. allocated(cx%efp%type_of)) then
+         call refuse(cx, "trc_run_efp: add potentials and set the fragments first (trc_efp_add_potential, "// &
+                     "trc_efp_set_fragments)")
+         return
+      end if
+      ! Before `xyz` is read: a wrong natm must not run off its end.
+      status = TRC_ERR_BADARG
+      n = sum(cx%efp%potentials(cx%efp%type_of)%n_atoms)
+      if (natm /= n) then
+         call refuse(cx, "trc_run_efp: the fragments have "//trim(itoa(n))//" atoms, and natm is "//trim(itoa(int(natm))))
+         return
+      end if
+      cx%efp%timings = cx%opts%verbose
+      call cx%efp%run(real(reshape(xyz(1:3*n), [3, n]), dp), want_gradient /= 0, err)
+      if (err%has_error()) then
+         call refuse(cx, "trc_run_efp: "//err%get_message())
+         if (err%get_code() /= ERROR_VALIDATION) status = TRC_ERR_NOCONV
+         return
+      end if
+      status = TRC_OK
+   end function trc_run_efp
+
+   function trc_efp_energies(handle, energies) result(status) bind(c, name="trc_efp_energies")
+      !! `energies` (6), Hartree, of the last trc_run_efp: electrostatics, polarization, exchange repulsion, dispersion,
+      !! charge transfer and their sum. A term the potentials have no data for is zero. TRC_ERR_STATE without a result.
+      !! (ABI 1.51.)
+      type(c_ptr), value :: handle
+      real(c_double), intent(out) :: energies(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%efp%has_energy) then
+         call refuse(cx, "trc_efp_energies: no result; call trc_run_efp first")
+         return
+      end if
+      associate (e => cx%efp%energy)
+         energies(1:6) = real([e%electrostatics, e%polarization, e%exchange_repulsion, e%dispersion, e%charge_transfer, &
+                               e%total], c_double)
+      end associate
+      status = TRC_OK
+   end function trc_efp_energies
+
+   function trc_efp_fragment_gradient(handle, nfragment, shift, turn, origin) result(status) &
+      bind(c, name="trc_efp_fragment_gradient")
+      !! The gradient of the last trc_run_efp with want_gradient, for moving each rigid fragment. `shift` (3, nfragment) is
+      !! dE/dX, Hartree/Bohr; `turn` (3, nfragment) is dE/dw, Hartree/radian, for a right-handed turn v -> v + w x v about
+      !! `origin` (3, nfragment), Bohr, the mean of the fragment's nuclei, with the axes fixed in space. The force and the
+      !! torque are minus these. About another point p the turn is turn + (origin - p) x shift. TRC_ERR_STATE without a
+      !! gradient, TRC_ERR_BADARG for another `nfragment`; nothing is written then. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      integer(c_int), value :: nfragment
+      real(c_double), intent(out) :: shift(*), turn(*), origin(*)
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      integer :: n
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      status = TRC_ERR_STATE
+      if (.not. cx%efp%has_gradient) then
+         call refuse(cx, "trc_efp_fragment_gradient: no gradient; call trc_run_efp with want_gradient 1 first")
+         return
+      end if
+      status = TRC_ERR_BADARG
+      n = size(cx%efp%type_of)
+      if (nfragment /= n) then
+         call refuse(cx, "trc_efp_fragment_gradient: there are "//trim(itoa(n))//" fragments, and nfragment is "// &
+                     trim(itoa(int(nfragment))))
+         return
+      end if
+      shift(1:3*n) = real(reshape(sum(cx%efp%gradient%shift, dim=2), [3*n]), c_double)
+      turn(1:3*n) = real(reshape(sum(cx%efp%gradient%turn, dim=2), [3*n]), c_double)
+      origin(1:3*n) = real(reshape(cx%efp%gradient%origin, [3*n]), c_double)
+      status = TRC_OK
+   end function trc_efp_fragment_gradient
+
+   function trc_efp_clear(handle) result(status) bind(c, name="trc_efp_clear")
+      !! Drop the potentials, the fragments and the last result, and free their memory. The settings of trc_set_efp stay.
+      !! trc_destroy does this too. (ABI 1.51.)
+      type(c_ptr), value :: handle
+      integer(c_int) :: status
+      type(context_box), pointer :: cx
+      status = TRC_ERR_NULL
+      if (.not. c_associated(handle)) return
+      call c_f_pointer(handle, cx)
+      call cx%efp%release()
+      status = TRC_OK
+   end function trc_efp_clear
 
    function trc_makefp_dimensions(handle, npoint, nlmo, ncore, nocc, nao, nfreq, quadrupole) result(status) &
       bind(c, name="trc_makefp_dimensions")

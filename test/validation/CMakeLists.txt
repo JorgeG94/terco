@@ -2079,6 +2079,14 @@ add_test(NAME terco/check_capi_makefp COMMAND check_capi_makefp)
 set_tests_properties(terco/check_capi_makefp PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
                                                         ENVIRONMENT "CUDA_VISIBLE_DEVICES=0;TRC_PRUNE_PRIMITIVES=0")
 
+# The C ABI's EFP2 energy and gradient (trc_run_efp), called as a trajectory does. See check_capi_efp.F90's own header.
+add_executable(check_capi_efp ${TERCO_TEST_SOURCE_DIR}/check_capi_efp.F90)
+target_compile_definitions(check_capi_efp PRIVATE ${TERCO_TEST_DEFS})
+target_link_libraries(check_capi_efp PRIVATE ${main_lib} terco_test_basis terco_c_interfaces test-drive::test-drive)
+add_test(NAME terco/check_capi_efp COMMAND check_capi_efp)
+set_tests_properties(terco/check_capi_efp PROPERTIES WORKING_DIRECTORY ${TERCO_TEST_SOURCE_DIR}
+                                                     ENVIRONMENT "CUDA_VISIBLE_DEVICES=0")
+
 #
 # trc_timing / trc_timing_count through the C ABI: the status before any SCF,
 # an enumeration that ends by its count, a short name buffer refused rather
