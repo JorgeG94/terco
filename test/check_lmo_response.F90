@@ -9,7 +9,8 @@ module check_lmo_response_suite
    !!  3. the orbitals: orthonormal, their centroids those of the AO coefficients, F the canonical energies rotated;
    !!  4. the host route, batches of frequencies down to one, and the memory limit at the exact byte;
    !!  5. the molecule turned and moved: the same orbitals in the same order, tensors turned with it;
-   !!  6. a sweep limit is an error, and the refusals.
+   !!  6. a sweep limit is an error, and the refusals;
+   !!  7. the drives about another origin give the same tensors at the centroids.
    !! `none` in place of the reference leaves out 1. `symmetric` leaves out 1 and 5: benzene has equivalent Kekule
    !! solutions, so its single orbitals are not defined.
    !!
@@ -73,8 +74,8 @@ contains
    subroutine collect_lmo_response(testsuite)
       type(unittest_type), allocatable, intent(out) :: testsuite(:)
       integer :: n
-      n = 6
-      if (trim(ref_arg) == "none") n = 5
+      n = 7
+      if (trim(ref_arg) == "none") n = 6
       if (trim(ref_arg) == "symmetric") n = 4
       ! One by one: nvfortran 26.9 crashes on `testsuite = [testsuite, new_unittest(...)]`.
       allocate (testsuite(n))
@@ -83,7 +84,8 @@ contains
       testsuite(3) = new_unittest("host route, batches and memory limit", test_routes)
       testsuite(4) = new_unittest("refusals and the sweep limit", test_refusals)
       if (n >= 5) testsuite(5) = new_unittest("molecule turned and moved", test_turned)
-      if (n >= 6) testsuite(6) = new_unittest("vs metalquicha's potential", test_anchor)
+      if (n >= 6) testsuite(6) = new_unittest("drives about another origin", test_origin)
+      if (n >= 7) testsuite(7) = new_unittest("vs metalquicha's potential", test_anchor)
    end subroutine collect_lmo_response
 
    function lmo_response_setup() result(skip)
@@ -120,11 +122,13 @@ contains
       error stop 1
    end subroutine stop_on
 
-   subroutine compute(r, verbose, it)
-      !! SCF, response, localisation and distribution for the nuclei at `r`; `it%bas` stays on the device
+   subroutine compute(r, verbose, it, origin)
+      !! SCF, response, localisation and distribution for the nuclei at `r`; `it%bas` stays on the device.
+      !! `origin`: that of the drives, in place of the centre of mass
       real(dp), intent(in) :: r(:, :)
       logical, intent(in) :: verbose
       type(reference_t), intent(inout) :: it
+      real(dp), intent(in), optional :: origin(3)
       type(trc_basis_t) :: aux
       type(trc_pairlist_t) :: pl
       type(df_jk_t) :: dfjk
@@ -138,6 +142,7 @@ contains
       sopts%conv_density = 1.0e-10_dp
       sopts%conv_diis = 1.0e-10_dp
       sopts%max_iteration = 200
+      if (present(origin)) iopts%origin = origin
       call trc_basis_from_json(trim(basis_arg), size(zint), zint, r, it%bas, err, force_cart=.true.)
       call stop_on(err)
       call it%bas%to_device()
@@ -389,6 +394,22 @@ contains
       if (allocated(error)) return
       call check(error, abs(it%lmo%spread - base%lmo%spread) < 1.0e-8_dp, "spread")
    end subroutine test_turned
+
+   subroutine test_origin(error)
+      !! An orbital's tensors about its centroid do not depend on where the drives' quadrupoles were taken. One orbital's
+      !! polarizabilities are not symmetric, and a shift that forgets it fails here.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: AWAY(3) = [1.2_dp, -0.8_dp, 1.9_dp]
+      type(reference_t) :: it
+      real(dp) :: worst(2)
+      call compute(at_r, .false., it, base%res%origin + AWAY)
+      call it%bas%release()
+      worst = [maxval(abs(it%res%dipquad - base%res%dipquad)), maxval(abs(it%res%quadquad - base%res%quadquad))]
+      call global_logger%info("lmo response, drives about another origin: dq "//to_string(worst(1), "es8.1")//", qq "// &
+                              to_string(worst(2), "es8.1"))
+      call check(error, maxval(worst) < TOL_TURNED, "largest difference with another origin: "// &
+                 to_string(maxval(worst), "es10.2"))
+   end subroutine test_origin
 
    pure function rotation(a, b, c) result(t)
       real(dp), intent(in) :: a, b, c

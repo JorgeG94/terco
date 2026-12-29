@@ -131,7 +131,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       type(trc_efp_energy_t) :: energy
       ! Ten decimals, from the test_mqc_czt_efp_energy of metalquicha
-      real(dp), parameter :: E6 = -0.0005163981_dp, E7 = 0.0000598618_dp, E8 = -0.0001143337_dp, PRINTED = 1.0e-9_dp
+      real(dp), parameter :: E6 = -0.0005163981_dp, E7 = 0.0000590211_dp, E8 = -0.0001145306_dp, PRINTED = 1.0e-9_dp
       call energy_of(error, DIMER, energy)
       if (.not. allocated(error)) call against_reference(error, DIMER, energy)
       if (.not. allocated(error)) call check(error, energy%dispersion_e6, E6, thr=PRINTED, message="E6")

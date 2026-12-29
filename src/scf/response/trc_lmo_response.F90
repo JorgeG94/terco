@@ -17,24 +17,18 @@ module trc_lmo_response
    !! orbital does not commute with the response; only the sum is. Nothing here is symmetrised.
    !! The cores respond (the amplitudes hold every occupied orbital) and are then dropped, as GAMESS and metalquicha do.
    !!
-   !! **The shift to the centroids** is metalquicha's (`dipole_quadrupole_block`, `qq_shift`). With R the centroid from
-   !! the drives' origin, the traceless quadrupole about it is Q + M mu + constant,
+   !! **The shift to the centroids.** With R the centroid from the drives' origin, the traceless quadrupole about it is
+   !! Q + M mu + constant,
    !!
    !!     M(bc, d) = -(3/2) (R_b delta_cd + R_c delta_bd) + delta_bc R_d,
    !!
-   !! and with A = <<mu; mu>>, D = <<Q; mu>> and C = <<Q; Q>> of one orbital, measuring operator first,
+   !! and with A = <<mu; mu>>, D = <<Q; mu>>, E = <<mu; Q>> and C = <<Q; Q>> of one orbital, measuring operator first,
    !!
-   !!     dipquad(a, bc) = D(bc, a) - (3/2) (R_b A(c, a) + R_c A(a, b)) + delta_bc sum_d R_d A(a, d)
-   !!     quadquad(bc, de) = [C + D M^T + M D^T + M A M^T](bc, de)/3
+   !!     dipquad(a, bc) = [D + M A](bc, a)
+   !!     quadquad(bc, de) = [C + D M^T + M E + M A M^T](bc, de)/3
    !!
-   !! `dipquad` is GAMESS's. The `quadquad` GAMESS writes per orbital is not this one: for water the elements differ
-   !! by up to 0.16 of 0.8, and only the sum over the orbitals, symmetrised between the two pairs, agrees (1e-4, the
-   !! file's own convergence).
-   !!
-   !! Two details are the convention of the files and not what substituting Q + M mu gives, for one orbital's A is not
-   !! symmetric: the R_c and delta_bc terms of `dipquad` read A transposed, and `quadquad` has D^T where <<mu; Q>> would
-   !! stand. So these tensors depend, a little, on the origin of the drives, that is on the masses behind the centre
-   !! of mass.
+   !! For one orbital A is not symmetric and E is not D^T. The original GAMESS treats them as if they were, so the
+   !! files it writes with DISP7 or DISP8 hold other tensors, with a trace, and give other E7 and E8.
    !!
    !! **Launches.** Two sets of GEMMs (U^T h once, U^T S for all drives and a batch of frequencies) and one `do concurrent`
    !! over (k, m, j, frequency), each writing one element. The shifts are a few thousand operations per orbital
@@ -351,11 +345,12 @@ contains
                                                                        [N_PAIR, N_QUAD_DRIVE])
       real(dp), parameter :: EXPAND(N_PAIR, N_QUAD_DRIVE) = real(UNIT_PAIRS, dp)
       !! The nine pairs xx xy xz yx yy yz zx zy zz from the drives Q_xx Q_yy Q_xy Q_xz Q_yz; Q_zz = -Q_xx - Q_yy.
-      real(dp) :: dd(3, 3), qd(N_PAIR, 3), qq(N_PAIR, N_PAIR), map(N_PAIR, 3)
+      real(dp) :: dd(3, 3), qd(N_PAIR, 3), dq(3, N_PAIR), qq(N_PAIR, N_PAIR), map(N_PAIR, 3)
       integer :: a, b, c, d, e, bc
 
       dd = share(1:3, 1:3)
       qd = matmul(EXPAND, share(4:8, 1:3))
+      dq = matmul(share(1:3, 4:8), transpose(EXPAND))
       qq = matmul(EXPAND, matmul(share(4:8, 4:8), transpose(EXPAND)))
 
       map = 0.0_dp
@@ -368,14 +363,14 @@ contains
          end do
       end do
 
-      qq = qq + matmul(qd, transpose(map)) + matmul(map, transpose(qd)) + matmul(map, matmul(dd, transpose(map)))
+      qq = qq + matmul(qd, transpose(map)) + matmul(map, dq) + matmul(map, matmul(dd, transpose(map)))
+      qd = qd + matmul(map, dd)
 
       do c = 1, 3
          do b = 1, 3
             bc = 3*(b - 1) + c
             do a = 1, 3
-               dipquad(a, b, c) = qd(bc, a) - 1.5_dp*(r(b)*dd(c, a) + dd(a, b)*r(c))
-               if (b == c) dipquad(a, b, c) = dipquad(a, b, c) + dot_product(r, dd(a, :))
+               dipquad(a, b, c) = qd(bc, a)
             end do
             do e = 1, 3
                do d = 1, 3
