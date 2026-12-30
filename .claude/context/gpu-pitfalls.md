@@ -89,6 +89,20 @@ the same history. This file adds the debugging side.
   the `value` dummies, 0 without). There is no small reproducer yet. Do not
   use `value` dummies in item routines; `TRC_DC_INDEX` is the cure for the
   ifx defect above, not a `value` dummy.
+- **nvfortran 26.9 and 26.11 HOST build, `-Mnovect` at `-O2` and above: short
+  unrolled loops.** The torques of the EFP2 gradient (`slopes_collect` in
+  `src/solvation/efp/trc_efp_slopes.F90`) came out wrong by 6e-4 with the
+  forces right. It reproduces in 40 lines, for the function, subroutine and
+  temporary-variable forms alike, and a `write` in the loop hides it. Clean
+  with `-Mnounroll`, or without `-Mnovect`, so host builds pass both
+  `-Mnovect` and `-Mnounroll` (`cmake/CMakeLists.txt`). A device build passes
+  neither.
+- **nvfortran 26.11: `x%a = y%a(1:5, :)` keeps the old shape of an allocated
+  `x%a`.** The standard asks for a reallocation. Only a section of the
+  component of the same name does this, at every optimisation level and with
+  parentheses around it too; an assignment from a plain array or a whole
+  component, or to an unallocated component, is right. Deallocate the left
+  side first.
 - **nvfortran 26.5 (not 26.9), `-O3`, Volta: one generated Hermite item of an h build
   (`TERCO_LMAX=5`, `[10|8]` batch 3 of 18, `mdj_s_item_108_b3`).** Symptom:
   `CUDA_ERROR_ILLEGAL_ADDRESS` in that item as soon as a primitive quartet

@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_dft_cation_tpss"] -> gen_hessian_dft
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: f630fc237e01a908c970880f7bb78f339fddf5c83f23a7d322174c835a0ee61d
+# hash: 1d7d5c0ffca768f43e01c3b514daa436f9f70c3c3a004543015558ae4f2cbc33
 # files: test/basis_sets/6-31gs.json test/check_hessian_dft.F90
 # 2326 grid points, GRAD_NORM 1.068e-11, asymmetry 8.8e-12
 E_SCF -7.59690775289581666e+01

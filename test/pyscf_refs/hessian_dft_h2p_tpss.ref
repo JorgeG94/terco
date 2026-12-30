@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_dft_h2p_tpss"] -> gen_hessian_dft
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: 9242036b944cc05099fb3232ae73c158f36613773061764833acecbe2dd06a3d
+# hash: c53018089a18317ef273d2fc433989e55ea22155e0fd82dd8a8629e914b767df
 # files: test/basis_sets/cc-pvdz.json test/check_hessian_dft.F90
 # 1240 grid points, GRAD_NORM 6.785e-12, asymmetry 1.2e-10
 E_SCF -6.08652911082265380e-01
