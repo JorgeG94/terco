@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_df_6-31gs_r2scan"] -> gen_hessian_df
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: dab1719ab7e11d48457eff899d9eec6250ced2943103af35c1c3f27e5a8f440e
+# hash: f1b113883f234a15d720e4b5c5f1c48abca9bcdcf6e42b0206e4ae5192a39a92
 # files: test/basis_sets/6-31gs.json test/basis_sets/def2-svp-rifit.json test/check_hessian_df.F90
 # 2326 grid points, GRAD_NORM 4.783e-11, asymmetry 1.3e-11
 E_SCF -7.63812744496203919e+01

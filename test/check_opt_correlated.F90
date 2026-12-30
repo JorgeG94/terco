@@ -69,8 +69,8 @@ contains
                   new_unittest("--opt RI-MP2/def2-SVP: the RHF + RI-MP2 total at every step", test_rimp2), &
                   new_unittest("trc_opt_run refuses an unrestricted RI-MP2 setup before its first step", &
                                test_refuses_unrestricted), &
-                  new_unittest("trc_opt_run refuses a double hybrid over PCM before its first step", &
-                               test_refuses_pcm), &
+                  new_unittest("--opt b2plyp/def2-SVP in C-PCM water: the double-hybrid total at every step", &
+                               test_dh_pcm), &
                   new_unittest("trc_opt_run refuses a correlated run with no auxiliary basis", test_refuses_no_aux), &
                   new_unittest("--opt RI-CCSD/def2-SVP: the RHF + RI-CCSD total at every step", test_ccsd), &
                   new_unittest("--opt RI-CCSD(T)/def2-SVP: the RHF + RI-CCSD(T) total at every step", test_ccsd_t), &
@@ -126,11 +126,11 @@ contains
                           "restricted (closed-shell RHF reference) only")
    end subroutine test_refuses_unrestricted
 
-   subroutine test_refuses_pcm(error)
+   subroutine test_dh_pcm(error)
+      !! The cavity follows the atoms, so every step makes it again; the correlation's gradient has the reaction field.
       type(error_type), allocatable, intent(out) :: error
-      call expect_refused(error, "b2plyp", 0, 1, .true., .true., TRC_ERR_UNSUPPORTED, &
-                          "no PCM response in the Z-vector")
-   end subroutine test_refuses_pcm
+      call run_case(error, "b2plyp", RIMP2, pcm=.true.)
+   end subroutine test_dh_pcm
 
    subroutine test_refuses_no_aux(error)
       type(error_type), allocatable, intent(out) :: error
@@ -240,19 +240,20 @@ contains
       call check(error, rc == TRC_OK, "context setup failed: "//message_of(h))
    end subroutine water_context
 
-   subroutine single_point(error, functional, method, xyz, energy, gmax)
+   subroutine single_point(error, functional, method, xyz, energy, gmax, pcm)
       !! A fresh handle's SCF + correlation total and max |gradient| at `xyz`.
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional
       integer, intent(in) :: method
       real(dp), intent(in) :: xyz(3, 3)
       real(dp), intent(out) :: energy, gmax
+      logical, intent(in), optional :: pcm
       type(c_ptr) :: h
       integer(c_int) :: rc
       real(c_double) :: e, gbuf(9)
       energy = 0.0_dp
       gmax = huge(1.0_dp)
-      call water_context(error, h, functional, xyz, method)
+      call water_context(error, h, functional, xyz, method, pcm=pcm)
       if (allocated(error)) return
       rc = trc_run_scf(h)
       if (rc == TRC_OK) then
@@ -273,10 +274,11 @@ contains
       rc = trc_destroy(h)
    end subroutine single_point
 
-   subroutine run_case(error, functional, method)
+   subroutine run_case(error, functional, method, pcm)
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: functional
       integer, intent(in) :: method
+      logical, intent(in), optional :: pcm
       type(c_ptr) :: h, opts, res
       integer :: natm
       integer, allocatable :: z(:)
@@ -289,7 +291,7 @@ contains
 
       call read_xyz("water.xyz", natm, z, r)
       x0 = r
-      call water_context(error, h, functional, x0, method)
+      call water_context(error, h, functional, x0, method, pcm=pcm)
       if (allocated(error)) return
       rc = trc_opt_options_create(opts)
       if (rc == TRC_OK) rc = trc_opt_set_gtol(opts, real(GTOL, c_double))
@@ -327,7 +329,7 @@ contains
       call check(error, maxval(abs(traj_xyz(1:9) - reshape(real(x0, c_double), [9]))) <= 1.0e-12_c_double, &
                  "the trajectory's first frame is not the start geometry")
       if (allocated(error)) return
-      call single_point(error, functional, method, x0, e_start, g_start)
+      call single_point(error, functional, method, x0, e_start, g_start, pcm)
       if (allocated(error)) return
       write (output_unit, "(a,es22.14,a,es22.14,a,es10.3,a,es10.3)") "  start: optimiser ", traj_e(1), &
          "  single point ", e_start, "  diff ", abs(traj_e(1) - e_start), "  max|g| ", g_start
@@ -336,7 +338,7 @@ contains
                  ", single point "//real_text(e_start))
       if (allocated(error)) return
 
-      call single_point(error, functional, method, xfinal, e_final, g_final)
+      call single_point(error, functional, method, xfinal, e_final, g_final, pcm)
       if (allocated(error)) return
       write (output_unit, "(a,es22.14,a,es22.14,a,es10.3,a,es10.3)") "  final: optimiser ", e_opt, &
          "  single point ", e_final, "  diff ", abs(e_opt - e_final), "  max|g| ", g_final

@@ -72,15 +72,15 @@ module trc_imagfreq
    public :: trc_imagfreq_options_t, trc_imagfreq_result_t
    public :: trc_imagfreq_solve, trc_imagfreq_memory_bytes, trc_imagfreq_max_pairs
    public :: trc_imagfreq_refusal, trc_imagfreq_memory_refusal, trc_imagfreq_centre
-   public :: TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE
+   public :: TRC_IMAGFREQ_USE_AUTO, TRC_IMAGFREQ_USE_DENSE, TRC_IMAGFREQ_USE_ITERATIVE
    public :: trc_imagfreq_iterative_bytes
    public :: TRC_SMALL_FIT_AUTO, TRC_SMALL_FIT_OFF, TRC_SMALL_FIT_ON
 
-   integer, parameter :: TRC_IMAGFREQ_AUTO = 0
+   integer, parameter :: TRC_IMAGFREQ_USE_AUTO = 0
    !! Dense if it fits in memory, iterative if not.
-   integer, parameter :: TRC_IMAGFREQ_DENSE = 1
+   integer, parameter :: TRC_IMAGFREQ_USE_DENSE = 1
    !! The dense matrices, one Cholesky factorisation per frequency.
-   integer, parameter :: TRC_IMAGFREQ_ITERATIVE = 2
+   integer, parameter :: TRC_IMAGFREQ_USE_ITERATIVE = 2
    !! Applications of the operator in one space shared by every drive and frequency.
    integer, parameter :: TRC_SMALL_FIT_AUTO = 0
    !! `trc_imagfreq_options_t%small_fit`: from `SMALL_FIT_PAIRS` pairs on, when it fits in memory.
@@ -114,7 +114,7 @@ module trc_imagfreq
 
    type :: trc_imagfreq_options_t
       !! What to compute and how.
-      integer :: solver = TRC_IMAGFREQ_AUTO
+      integer :: solver = TRC_IMAGFREQ_USE_AUTO
       real(dp), allocatable :: freq(:)
       !! Imaginary frequencies v >= 0 in hartree. Not allocated: the 12 default nodes. Size 0: static only.
       logical :: quadrupole = .true.
@@ -171,7 +171,7 @@ module trc_imagfreq
       !! (6, 6, 0:nfreq) quadrupole-quadrupole, bohr^5, without a GAMESS file's factor 1/3.
       real(dp) :: residual = 0.0_dp
       !! The largest residual of the equations relative to their right-hand side.
-      integer :: solver = TRC_IMAGFREQ_DENSE
+      integer :: solver = TRC_IMAGFREQ_USE_DENSE
       !! The solver that ran.
       integer :: iterations = 0, applications = 0, restarts = 0
       !! Of the iterative solver: applications counts the vectors A+B was applied to.
@@ -245,7 +245,7 @@ contains
       end if
       res%solver = chosen_solver(nocc, res%nvir, opts)
       if (.not. res%err%has_error()) then
-         if (res%solver == TRC_IMAGFREQ_ITERATIVE) then
+         if (res%solver == TRC_IMAGFREQ_USE_ITERATIVE) then
             solved = .false.
             if (small_fit_applies(b%nao, b%natm, sopts, opts, res)) then
                call corrected_prepare(b, la, scf, sopts, opts, res, corrected, ao_moments)
@@ -284,7 +284,7 @@ contains
          call global_logger%info("  imagfreq: largest relative residual "//to_string(res%residual, "es9.2"))
          if (res%fit_rounds > 0) then
             call corrected%it%tbl%report(res%seconds, 0, 1)
-         else if (res%solver == TRC_IMAGFREQ_ITERATIVE) then
+         else if (res%solver == TRC_IMAGFREQ_USE_ITERATIVE) then
             call iterative%tbl%report(res%seconds, 0, 1)
          else
             call dense%tbl%report(res%seconds, 0, 1)
@@ -746,9 +746,9 @@ contains
       type(trc_imagfreq_options_t), intent(in) :: opts
       integer :: solver
       solver = opts%solver
-      if (solver /= TRC_IMAGFREQ_AUTO) return
-      solver = TRC_IMAGFREQ_DENSE
-      if (trc_imagfreq_memory_bytes(nocc, nvir, drive_count(opts)) > device_budget(opts)) solver = TRC_IMAGFREQ_ITERATIVE
+      if (solver /= TRC_IMAGFREQ_USE_AUTO) return
+      solver = TRC_IMAGFREQ_USE_DENSE
+      if (trc_imagfreq_memory_bytes(nocc, nvir, drive_count(opts)) > device_budget(opts)) solver = TRC_IMAGFREQ_USE_ITERATIVE
    end function chosen_solver
 
    pure function drive_count(opts) result(ndrive)
@@ -965,7 +965,7 @@ contains
       integer(int64) :: limit, needed
       msg = ""
       limit = device_budget(opts)
-      if (chosen_solver(nocc, nvir, opts) == TRC_IMAGFREQ_ITERATIVE) then
+      if (chosen_solver(nocc, nvir, opts) == TRC_IMAGFREQ_USE_ITERATIVE) then
          needed = trc_imagfreq_iterative_bytes(nocc, nvir, opts)
          if (needed <= limit) return
          msg = "trc_imagfreq: the iterative response of "//to_string(nocc)//" occupied and "//to_string(nvir)// &
@@ -1023,7 +1023,7 @@ contains
       type(trc_imagfreq_options_t), intent(in) :: opts
       character(len=:), allocatable :: msg
       msg = ""
-      if (.not. any(opts%solver == [TRC_IMAGFREQ_AUTO, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE])) then
+      if (.not. any(opts%solver == [TRC_IMAGFREQ_USE_AUTO, TRC_IMAGFREQ_USE_DENSE, TRC_IMAGFREQ_USE_ITERATIVE])) then
          msg = "trc_imagfreq: unknown solver "//to_string(opts%solver)
       else if (.not. (opts%tolerance > 0.0_dp .and. opts%tolerance < 1.0_dp)) then
          msg = "trc_imagfreq: the tolerance must be between 0 and 1"

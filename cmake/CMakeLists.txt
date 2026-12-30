@@ -41,7 +41,7 @@ elseif(TERCO_ENABLE_MULTICORE)
   # Thread count: OMP_NUM_THREADS / ACC_NUM_CORES.
   #
   set(TERCO_FLAGS "-stdpar=multicore -acc=multicore -Mpreprocess -traceback")
-  set(TERCO_HOST_NVHPC_OPTIONS "-Mnovect" PARENT_SCOPE)
+  set(TERCO_HOST_NVHPC_OPTIONS "-Mnovect;-Mnounroll" PARENT_SCOPE)
 else()
   #
   # Host build. No `-acc`, so every OpenACC directive is an inert comment, and
@@ -60,10 +60,14 @@ else()
     # gfortran clean at every level). The device build compiles those loops
     # for the GPU and is unaffected, and this host build exists to check
     # numbers, not to be fast.
+    # -Mnounroll: with -Mnovect alone, 26.9 and 26.11 get short unrolled
+    # loops wrong at -O2 and above. The torques slopes_collect adds up in
+    # trc_efp_slopes.F90 were off by 6e-4 Hartree/radian; without unrolling
+    # they match finite differences.
     set(TERCO_FLAGS "-Mpreprocess -traceback")
     # As a target option, not here: CMake's own Release flags (-fast -O3)
     # come after these and -fast switches the vectoriser back on.
-    set(TERCO_HOST_NVHPC_OPTIONS "-Mnovect" PARENT_SCOPE)
+    set(TERCO_HOST_NVHPC_OPTIONS "-Mnovect;-Mnounroll" PARENT_SCOPE)
   elseif(CMAKE_Fortran_COMPILER_ID MATCHES "GNU")
     set(TERCO_FLAGS "-cpp -ffree-line-length-none -fbacktrace")
   elseif(CMAKE_Fortran_COMPILER_ID MATCHES "Intel|IntelLLVM")

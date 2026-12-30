@@ -3,7 +3,7 @@
 # generator: test/pyscf_refs/generate.py CASES["hessian_rhf_water_cc-pvtz"] -> gen_hessian_rhf
 # pyscf: 2.15.1
 # hash-scheme: case-ast-v1
-# hash: e8bff4a6e0f1b4a067575b4680cdf4f2809c0c6efd9e19663c3c6c88c499c035
+# hash: 63b0dd0ac821e519a9ff7fda072d09aac1b247ec7b8312a6b1a9a82f442552fa
 # files: test/basis_sets/cc-pvtz.json test/check_hessian_rhf.F90
 # GRAD_NORM 2.612e-12
 NAT 3

@@ -97,6 +97,7 @@ contains
       type(error_type), allocatable, intent(out) :: error
       character(len=*), intent(in) :: name
       type(run_t) :: r
+      type(trc_rimp2_hess_options_t) :: defaults
       type(trc_rimp2_hess_result_t) :: res
       character(len=:), allocatable :: msg
       real(dp) :: href(9, 9), e_scf, e_corr, worst, oxygen
@@ -104,7 +105,7 @@ contains
       call converge(name, r)
       call check(error, r%scf%converged, "the SCF did not converge")
       if (allocated(error)) return
-      call hessian(r, trc_rimp2_hess_options_t(), res, msg)
+      call hessian(r, defaults, res, msg)
       call check(error, len(msg) == 0, msg)
       if (allocated(error)) return
       print '(a,es9.2)', "  "//name//": asymmetry ", res%asymmetry
@@ -300,11 +301,12 @@ contains
    subroutine probe(case_name)
       character(len=*), intent(in) :: case_name
       type(run_t) :: r
+      type(trc_rimp2_hess_options_t) :: defaults
       type(trc_rimp2_hess_result_t) :: res
       character(len=:), allocatable :: msg
       integer :: u
       call converge(case_name, r)
-      call hessian(r, trc_rimp2_hess_options_t(), res, msg)
+      call hessian(r, defaults, res, msg)
       if (len(msg) > 0) error stop "check_hessian_dh_analytic: the probe has no Hessian"
       open (newunit=u, file="hessian_dh_probe_"//case_name//".bin", access="stream", form="unformatted", status="replace")
       write (u) int(r%b%natm, int64), int(r%nfrozen, int64), merge(1_int64, 0_int64, r%b%spherical)

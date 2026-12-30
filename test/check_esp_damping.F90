@@ -416,6 +416,8 @@ contains
       call expect(err, "Cartesian functions", "a density of the wrong size", error)
       if (allocated(error)) return
       broken = ref%centres
+      ! nvfortran 26.11 keeps an allocated component's old shape when it is assigned a section of the same component
+      deallocate (broken%quadrupole)
       broken%quadrupole = ref%centres%quadrupole(1:5, :)
       call trc_damping_parameters(b, density, broken, damping, err)
       call expect(err, "quadrupole(6, n)", "a traceless quadrupole", error)

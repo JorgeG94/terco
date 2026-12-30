@@ -35,7 +35,7 @@ module check_imagfreq_suite
    use trc_tddft_df, only: tddft_df_set_blocks
    use trc_df_kernels, only: DF_LMAX_AUX
    use trc_imagfreq, only: trc_imagfreq_options_t, trc_imagfreq_result_t, trc_imagfreq_solve, trc_imagfreq_memory_bytes, &
-                           trc_imagfreq_iterative_bytes, TRC_IMAGFREQ_DENSE, TRC_IMAGFREQ_ITERATIVE, TRC_SMALL_FIT_ON
+                           trc_imagfreq_iterative_bytes, TRC_IMAGFREQ_USE_DENSE, TRC_IMAGFREQ_USE_ITERATIVE, TRC_SMALL_FIT_ON
    use trc_test_basis, only: read_xyz
    use trc_basis_json, only: trc_basis_from_json
    use pyscf_ref_io, only: ref_require, ref_close, ref_read_real, ref_read_vector, ref_read_matrix, ref_read_matrix3
@@ -330,7 +330,7 @@ contains
       character(len=*), intent(in) :: what
       real(dp) :: d
       integer :: f
-      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_ITERATIVE, what//": "//res%err%get_message())
+      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_USE_ITERATIVE, what//": "//res%err%get_message())
       if (allocated(error)) return
       d = 0.0_dp
       do f = 0, ubound(dense%freq, 1)
@@ -350,7 +350,7 @@ contains
       real(dp) :: d
       integer :: f
       opts%origin = origin
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call solve(opts, res)
       call compare_amplitudes(error, res, base, TOL_ITER, "iterative")
       if (allocated(error)) return
@@ -381,9 +381,9 @@ contains
       opts%quadrupole = .false.
       opts%freq = [0.2_dp, 0.0_dp, 1.5_dp]
       call solve(opts, dense)
-      call check(error, dense%converged .and. dense%solver == TRC_IMAGFREQ_DENSE, "the dense solve")
+      call check(error, dense%converged .and. dense%solver == TRC_IMAGFREQ_USE_DENSE, "the dense solve")
       if (allocated(error)) return
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       opts%max_space = 1
       call solve(opts, res)
       call compare_amplitudes(error, res, dense, TOL_ITER, "iterative in 63 vectors")
@@ -398,7 +398,7 @@ contains
       type(trc_imagfreq_result_t) :: res
       if (.not. sopts%df) return
       opts%origin = origin
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call tddft_df_set_blocks(32, 0)
       call solve(opts, res)
       call tddft_df_set_blocks(0, -1)
@@ -418,7 +418,7 @@ contains
       call trc_scf_run(bas, nocc, nocc, sopts, own, la=la, pair_eri_cache=cache)
       before = cache%eri%thresh
       opts%origin = origin
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call trc_imagfreq_solve(bas, la, scf, nocc, sopts, opts, res, pair_eri_cache=cache)
       after = cache%eri%thresh
       call cache%release()
@@ -441,7 +441,7 @@ contains
       real(dp) :: after
       if (sopts%df) return
       opts%origin = origin
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       opts%small_fit = TRC_SMALL_FIT_ON
       call solve(opts, res)
       call compare_amplitudes(error, res, base, TOL_ITER, "small fit")
@@ -468,9 +468,9 @@ contains
       if (allocated(error)) return
 
       allocate (opts%freq(0))
-      opts%solver = TRC_IMAGFREQ_DENSE
+      opts%solver = TRC_IMAGFREQ_USE_DENSE
       call solve(opts, dense)
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call solve(opts, res)
       call compare_amplitudes(error, res, dense, TOL_ITER, "small fit, static only")
       if (allocated(error)) return
@@ -490,7 +490,7 @@ contains
       opts%origin = origin
       opts%quadrupole = .false.
       opts%freq = [0.3_dp]
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       opts%max_iteration = 2
       call solve(opts, res)
       call expect_refusal(error, res, "did not converge in 2 iterations")
@@ -511,7 +511,7 @@ contains
       if (allocated(error)) return
       opts%memory_limit = opts%memory_limit + 1
       call solve(opts, res)
-      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_ITERATIVE, "a solve of exactly the limit runs: "// &
+      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_USE_ITERATIVE, "a solve of exactly the limit runs: "// &
                  res%err%get_message())
    end subroutine test_iterative_limits
 
@@ -599,18 +599,18 @@ contains
       opts%freq = [0.1_dp]
       need = trc_imagfreq_memory_bytes(nocc, bas%nao - nocc, 8)
       opts%memory_limit = need - 1
-      opts%solver = TRC_IMAGFREQ_DENSE
+      opts%solver = TRC_IMAGFREQ_USE_DENSE
       call solve(opts, res)
       call expect_refusal(error, res, "against a limit of")
       if (allocated(error)) return
       opts%solver = 0
       call solve(opts, res)
-      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_ITERATIVE, "a byte short of dense is iterative: "// &
+      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_USE_ITERATIVE, "a byte short of dense is iterative: "// &
                  res%err%get_message())
       if (allocated(error)) return
       opts%memory_limit = need
       call solve(opts, res)
-      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_DENSE, "a solve of exactly the limit is dense: "// &
+      call check(error, res%converged .and. res%solver == TRC_IMAGFREQ_USE_DENSE, "a solve of exactly the limit is dense: "// &
                  res%err%get_message())
    end subroutine test_refusals
 
@@ -622,7 +622,7 @@ contains
       call global_logger%info("imagfreq unstable reference: "//res%err%get_message())
       call expect_refusal(error, res, "A-B is not positive definite")
       if (allocated(error)) return
-      opts%solver = TRC_IMAGFREQ_ITERATIVE
+      opts%solver = TRC_IMAGFREQ_USE_ITERATIVE
       call solve(opts, res)
       call global_logger%info("imagfreq unstable reference, iterative: "//res%err%get_message())
       call expect_refusal(error, res, "A-B is not positive definite")
