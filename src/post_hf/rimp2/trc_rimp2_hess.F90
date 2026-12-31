@@ -58,9 +58,12 @@ module trc_rimp2_hess
    !!
    !! WORK AND MEMORY. The amplitudes and their derivatives are (nocc nvir)^2 naux per
    !! perturbation, the fitted integrals' transformations nao^2 nocc naux. t is held on the
-   !! device, (nocc nvir)^2; its derivative never is, but for a few occupied orbitals at a time.
-   !! Perturbations run in batches of atoms, three (nocc nvir, naux) tensors each. Five nmo^2
-   !! matrices per perturbation stay on the host for the last contraction. One rank.
+   !! device, (nocc nvir)^2, with u = 2 t - t^T(ab) and one perturbation's u^Y when there is room:
+   !! u^Y is symmetric, so half of its products are formed (whole_response). Else u^Y is formed a few
+   !! occupied orbitals at a time, all of it (grouped_response).
+   !! Perturbations run in batches of atoms, one (nocc nvir, naux) tensor each. The derivative
+   !! integrals at fixed density are formed before them, once: a quartet's atoms may lie in as many as
+   !! four batches. Seven nmo^2 matrices per perturbation stay on the host. One rank.
    !!
    use pic_types, only: dp, int64
    use pic_logger, only: global_logger
@@ -73,7 +76,7 @@ module trc_rimp2_hess
    use trc_device_memory, only: device_memory_free_bytes, device_memory_fits
    use trc_df_hess_integrals, only: df_hess_integrals_3c_first, df_hess_integrals_3c_second, &
                                     df_hess_integrals_2c_first, df_hess_integrals_2c_second, DFH_LMAX, DFH_LMAX_AUX
-   use trc_ecp_hess, only: trc_ecp_hess_skeleton, trc_ecp_hess_matrices, trc_ecp_hess_bytes
+   use trc_ecp_hess, only: trc_ecp_hess_skeleton, trc_ecp_hess_bytes
    use trc_ecp_types, only: trc_ecp_t
    use trc_eri, only: trc_eri_t
    use trc_error, only: error_t, ERROR_VALIDATION, ERROR_GENERIC
@@ -160,15 +163,19 @@ module trc_rimp2_hess
       integer :: n = 0, nw = 0, m = 0, nocc = 0, nf = 0, no = 0, nv = 0, nov = 0, nx = 0, nxc = 0, natm = 0, ndof = 0
       !! Cartesian functions, the engine's, orbitals; occupied, frozen, active, virtual; active times
       !! virtual; fitting functions, Cartesian ones; atoms, perturbations.
-      integer :: ng = 1, nblk = 1, na = 1, nfock = 1
+      integer :: ng = 1, nblk = 1, na = 1, nfock = 1, nskel = 1
       !! Occupied orbitals per group, auxiliary functions per block, atoms per batch, densities per
-      !! Fock pass.
+      !! Fock pass, atoms per pass of the derivative integrals at fixed density.
+      logical :: whole = .false.
+      !! u and one u^Y are held whole.
       real(dp), allocatable :: c(:, :), cw(:, :), eps(:)
       !! Orbitals over the Cartesian and over the engine's functions.
       real(dp), allocatable :: jl(:, :), dj(:, :, :)
       !! The metric's Cholesky factor, and d(P|Q)/dR(P).
       real(dp), allocatable :: cfit(:, :), gam(:, :), t(:, :)
       !! c and Gamma, (a + (i - 1) nv, P), and t, symmetric.
+      real(dp), allocatable :: u(:, :)
+      !! 2 t(b j, a i) - t(a j, b i), symmetric, if `whole`.
       real(dp), allocatable :: gamma2(:, :)
       real(dp), allocatable :: d0(:, :), d(:, :), wmo(:, :), gp0(:, :), t1(:, :)
       !! (m, m): d0, D, W, gp(I, Gamma) and T(D).
@@ -178,6 +185,10 @@ module trc_rimp2_hess
       !! Host, (virtual, occupied, perturbations): the reference Hessian's CPHF solutions.
       real(dp), allocatable :: col_u(:, :), col_g(:, :), col_a(:, :), col_f(:, :), col_d(:, :)
       !! Host, (m^2, perturbations): U; dG; 2 (F D + S W) + 4 G^X[D] (occupied); F^X; d0^X.
+      real(dp), allocatable :: col_s(:, :), col_gxd(:, :)
+      !! Host, (m^2, perturbations): S^X and G^X[D] at fixed coefficients.
+      real(dp), allocatable :: gx(:, :)
+      !! Host, (m^2, perturbations): G[D_HF^X] over all orbitals, if the reference Hessian had it.
       real(dp), allocatable :: fitted(:, :)
       !! Host: 4 Gamma_ao^Y.(mu nu|P)^X - 2 gamma^Y.J^X, X the row.
       type(trc_pairlist_t) :: pl
@@ -207,8 +218,8 @@ module trc_rimp2_hess
       !! U, C U, the whole derivative of the MO Fock matrix, d0^Y.
       real(dp), allocatable :: kd(:, :, :)
       !! f_xc'[D_KS^Y, P] over all orbitals, Kohn-Sham only.
-      real(dp), allocatable :: di(:, :, :), dc(:, :, :), dgam(:, :, :)
-      !! (ia|P)^Y less half of c J^Y, c^Y and Gamma^Y.
+      real(dp), allocatable :: ov(:, :, :)
+      !! (nov, nx, perturbations): (ia|P)^Y, then Gamma^Y in its place.
       real(dp), allocatable :: ro(:, :, :), rv(:, :, :)
       !! gp(I, Gamma)^Y with its first index over the functions: active and virtual columns.
    end type batch_t
@@ -234,7 +245,7 @@ contains
       type(trc_hess_options_t) :: ref_opts
       type(trc_hess_result_t) :: ref
       type(trc_eri_t) :: eri
-      character(len=:), allocatable :: why
+      character(len=:), allocatable :: why, held
       real(dp), allocatable :: half(:, :), corr(:, :)
       integer :: a0
 
@@ -276,6 +287,8 @@ contains
       call setup(w, b, aux, la, eri, orbitals, opts)
       if (func%nk > 0) call kohn_sham_setup(w, b, la, func, grids)
       w%uvo = reshape(ref%u, [w%nv, w%nocc, w%ndof])
+      call move_alloc(ref%fx, w%col_f)
+      if (allocated(ref%gx)) call move_alloc(ref%gx, w%gx)
       call continuum_setup(w, b, la, opts, error)
       if (.not. error%has_error()) call choose_sizes(w, b, eri, opts, error)
       if (.not. error%has_error()) then
@@ -294,14 +307,27 @@ contains
       end if
       if (.not. error%has_error()) then
          allocate (w%col_u(w%m**2, w%ndof), w%col_g(w%m**2, w%ndof), w%col_a(w%m**2, w%ndof), &
-                   w%col_f(w%m**2, w%ndof), w%col_d(w%m**2, w%ndof))
+                   w%col_d(w%m**2, w%ndof))
+         allocate (w%col_s(w%m**2, w%ndof), w%col_gxd(w%m**2, w%ndof))
          allocate (w%fitted(w%ndof, w%ndof), source=0.0_dp)
+         held = to_string(w%ng)
+         if (w%whole) held = "all"
          if (opts%verbose) call global_logger%info("  rimp2 hessian: "//to_string(w%na)//" atoms per batch, "// &
-                                                   to_string(w%ng)//" occupied orbitals per group, "// &
+                                                   held//" occupied orbitals per group, "// &
                                                    to_string(w%nblk)//" auxiliary functions per block")
+         do a0 = 0, w%natm - 1, w%nskel
+            call derivative_matrices(w, b, eri, la, a0, half)
+         end do
+         if (w%whole) then
+            allocate (w%u(w%nov, w%nov))
+            !$acc enter data create(w%u)
+            call spin_adapt(w%no, w%nv, w%nov, w%t, w%u)
+         end if
+         ! The densities of the passes below are the responses themselves, not search directions: what
+         ! the screen skips is an error of the integral threshold's size in the potential.
+         w%cp%density_screen = .true.
          do a0 = 0, w%natm - 1, w%na
-            call perturb_batch(w, b, aux, eri, la, a0, half, error)
-            if (error%has_error()) exit
+            call perturb_batch(w, b, aux, eri, la, a0)
          end do
          !$acc exit data copyout(half)
       end if
@@ -397,19 +423,22 @@ contains
       w%ndof = 3*b%natm
    end subroutine dimensions
 
-   pure subroutine needs(w, resident, per_atom, per_group, per_aux)
+   pure subroutine needs(w, whole, resident, per_atom, per_group, per_aux)
       !! Device bytes: what stays, and what each atom, occupied orbital of a group and auxiliary
       !! function of a block adds.
       type(work_t), intent(in) :: w
+      logical, intent(in) :: whole
+      !! u and one u^Y are held whole, not in groups.
       real(dp), intent(out) :: resident, per_atom, per_group, per_aux
       real(dp) :: n
       n = real(w%n, dp)
-      ! t, c, Gamma and one more tensor of their shape.
-      resident = 8.0_dp*(real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp)) + w%xc_bytes + w%pcm_bytes
-      ! Three perturbations' tensors and MO matrices, or their derivative Fock matrices.
-      per_atom = 3.0_dp*8.0_dp*(3.0_dp*real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp) + real(w%nw, dp)**2)
+      ! t (and u, u^Y), c, Gamma and two more tensors of their shape.
+      resident = 8.0_dp*(merge(3.0_dp, 1.0_dp, whole)*real(w%nov, dp)**2 + 4.0_dp*real(w%nov, dp)*real(w%nx, dp)) &
+                 + w%xc_bytes + w%pcm_bytes
+      ! Three perturbations' tensors and MO matrices.
+      per_atom = 3.0_dp*8.0_dp*(real(w%nov, dp)*real(w%nx, dp) + 8.0_dp*n*real(w%m, dp))
       if (w%kohn_sham) per_atom = per_atom + 3.0_dp*8.0_dp*n*real(w%m, dp)
-      per_group = 3.0_dp*8.0_dp*real(w%nov, dp)*real(w%nv, dp)
+      per_group = merge(1.0_dp, 3.0_dp, whole)*8.0_dp*real(w%nov, dp)*real(w%nv, dp)
       ! (mu nu|P), its three derivatives and one atom's, the derivative density, and the half-transformed ones.
       per_aux = 8.0_dp*(6.0_dp*n*n + 7.0_dp*n*real(w%no, dp))
    end subroutine needs
@@ -419,7 +448,7 @@ contains
       type(work_t), intent(in) :: w
       type(error_t), intent(inout) :: error
       real(dp) :: resident, per_atom, per_group, per_aux
-      call needs(w, resident, per_atom, per_group, per_aux)
+      call needs(w, .false., resident, per_atom, per_group, per_aux)
       fits = device_memory_fits(error, "the analytic RI-MP2 Hessian (its amplitudes, "//to_string(w%nov)// &
                                 " squared, stay on the device)", &
                                 int(resident + per_atom + per_group + 32.0_dp*per_aux, int64), &
@@ -536,6 +565,10 @@ contains
          !$acc exit data delete(w%cfit, w%gam, w%t)
          deallocate (w%cfit, w%gam, w%t)
       end if
+      if (allocated(w%u)) then
+         !$acc exit data delete(w%u)
+         deallocate (w%u)
+      end if
       if (allocated(w%cp%orb)) then
          !$acc exit data delete(w%cp%orb(1)%c)
       end if
@@ -567,7 +600,7 @@ contains
       type(trc_eri_t), intent(in) :: eri
       type(trc_rimp2_hess_options_t), intent(in) :: opts
       type(error_t), intent(inout) :: error
-      real(dp) :: free, resident, per_atom, per_group, per_aux, n, fock
+      real(dp) :: free, resident, per_atom, per_group, per_aux, n, fock, transient
       character(len=16) :: value
       integer :: asked, stat, length
       asked = opts%atom_batch
@@ -582,7 +615,7 @@ contains
          end if
       end if
       n = real(w%n, dp)
-      call needs(w, resident, per_atom, per_group, per_aux)
+      call needs(w, .false., resident, per_atom, per_group, per_aux)
       fock = 8.0_dp*(2.0_dp*n*n + 2.5_dp*real(eri%nao_w, dp)**2)
       if (.not. fits_device(w, error)) return
       free = real(device_memory_free_bytes(), dp)
@@ -591,7 +624,15 @@ contains
       else
          free = MEMORY_SHARE*free - real(trc_ecp_hess_bytes(b, w%ecp, 2), dp)
       end if
+      if (opts%group_size <= 0) then
+         call needs(w, .true., resident, per_atom, per_group, per_aux)
+         w%whole = free >= resident + per_atom + per_group + 32.0_dp*per_aux
+         if (.not. w%whole) call needs(w, .false., resident, per_atom, per_group, per_aux)
+      end if
       free = max(0.0_dp, free - resident)
+      ! The batches' tensors are not there yet.
+      w%nskel = max(1, int(min(real(w%natm, dp), free/(24.0_dp*(real(w%nw, dp)**2 + 3.0_dp*real(w%m, dp)**2)))))
+      if (asked > 0) w%nskel = min(asked, w%natm)
       w%ng = max(1, min(GROUP_MAX, w%no, int(0.25_dp*free/per_group)))
       if (opts%group_size > 0) w%ng = min(opts%group_size, w%no)
       free = max(0.0_dp, free - per_group*w%ng)
@@ -600,7 +641,9 @@ contains
       free = max(0.0_dp, free - per_aux*w%nblk)
       w%na = max(1, int(min(real(w%natm, dp), free/per_atom)))
       if (asked > 0) w%na = min(asked, w%natm)
-      w%nfock = max(1, int(min(real(min(FOCK_BATCH_MAX, 3*w%na), dp), (per_aux*w%nblk + per_group*w%ng)/fock)))
+      ! What the Fock passes may use: arrays that live only between them.
+      transient = per_aux*w%nblk + merge(8.0_dp*real(w%nov, dp)**2, per_group*w%ng, w%whole)
+      w%nfock = max(1, int(min(real(min(FOCK_BATCH_MAX, 3*w%na), dp), transient/fock)))
    end subroutine choose_sizes
 
    subroutine amplitudes(w, b, aux, la, e_corr)
@@ -833,9 +876,8 @@ contains
       call w%steps%step_off(la, ST_ZVEC, tc)
    end subroutine relaxation
 
-   subroutine potential_mo(w, b, eri, la, nd, dmo, gmo, kmo)
-      !! gmo(:, :, k) = C^T G[C dmo(:, :, k) C^T] C for `nd` symmetric MO densities, and with
-      !! `kmo`, of a Kohn-Sham reference, the same of f_xc'[., P].
+   subroutine potential_mo(w, b, eri, la, nd, dmo, gmo)
+      !! gmo(:, :, k) = C^T G[C dmo(:, :, k) C^T] C for `nd` symmetric MO densities.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
@@ -843,35 +885,69 @@ contains
       integer, intent(in) :: nd
       real(dp), intent(in) :: dmo(w%m, w%m, nd)
       real(dp), intent(inout) :: gmo(w%m, w%m, nd)
-      real(dp), intent(inout), optional :: kmo(w%m, w%m, nd)
-      real(dp), allocatable :: half(:, :)
-      integer :: k0, k, nk
-      allocate (half(w%n, w%m))
-      !$acc enter data create(half)
+      integer :: k0, nk
       do k0 = 0, nd - 1, w%cp%nb
          nk = min(w%cp%nb, nd - k0)
-         do k = 1, nk
-            call la%gemm("N", "N", w%n, w%m, w%m, 1.0_dp, w%c, w%n, dmo(1, 1, k0 + k), w%m, 0.0_dp, half, w%n)
-            call la%gemm("N", "T", w%n, w%n, w%m, 1.0_dp, half, w%n, w%c, w%n, 0.0_dp, w%cp%d(1, 1, k, 1), w%n)
-         end do
+         call densities_to_ao(w, la, nk, dmo(1, 1, k0 + 1))
          call w%cp%build(b, eri, la, nk)
-         do k = 1, nk
-            call la%gemm("N", "N", w%n, w%m, w%n, 1.0_dp, w%cp%g(1, 1, k, 1), w%n, w%c, w%n, 0.0_dp, half, w%n)
-            call la%gemm("T", "N", w%m, w%m, w%n, 1.0_dp, w%c, w%n, half, w%n, 0.0_dp, gmo(1, 1, k0 + k), w%m)
-         end do
-         if (.not. present(kmo)) cycle
+         call potentials_to_mo(w, la, nk, gmo(1, 1, k0 + 1))
+      end do
+   end subroutine potential_mo
+
+   subroutine kernel_response_mo(w, b, la, nd, dmo, kmo)
+      !! kmo(:, :, k) = C^T f_xc'[C dmo(:, :, k) C^T, P] C, of a Kohn-Sham reference.
+      type(work_t), intent(inout) :: w
+      type(trc_basis_t), intent(in) :: b
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: nd
+      real(dp), intent(in) :: dmo(w%m, w%m, nd)
+      real(dp), intent(inout) :: kmo(w%m, w%m, nd)
+      integer :: k0, nk
+      do k0 = 0, nd - 1, w%cp%nb
+         nk = min(w%cp%nb, nd - k0)
+         call densities_to_ao(w, la, nk, dmo(1, 1, k0 + 1))
          call rimp2_relax_zero_vector(int(w%n, int64)**2*nk, w%cp%g)
          select type (xc => w%cp%kernel)
          type is (trc_xc_hess_t)
             call xc%along_add(b, la, nk, w%cp%d, w%cp%g)
          end select
-         do k = 1, nk
-            call la%gemm("N", "N", w%n, w%m, w%n, 1.0_dp, w%cp%g(1, 1, k, 1), w%n, w%c, w%n, 0.0_dp, half, w%n)
-            call la%gemm("T", "N", w%m, w%m, w%n, 1.0_dp, w%c, w%n, half, w%n, 0.0_dp, kmo(1, 1, k0 + k), w%m)
-         end do
+         call potentials_to_mo(w, la, nk, kmo(1, 1, k0 + 1))
+      end do
+   end subroutine kernel_response_mo
+
+   subroutine densities_to_ao(w, la, nk, dmo)
+      !! The first `nk` of cp%d from MO densities.
+      type(work_t), intent(inout) :: w
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: nk
+      real(dp), intent(in) :: dmo(w%m, w%m, nk)
+      real(dp), allocatable :: half(:, :)
+      integer :: k
+      allocate (half(w%n, w%m))
+      !$acc enter data create(half)
+      do k = 1, nk
+         call la%gemm("N", "N", w%n, w%m, w%m, 1.0_dp, w%c, w%n, dmo(1, 1, k), w%m, 0.0_dp, half, w%n)
+         call la%gemm("N", "T", w%n, w%n, w%m, 1.0_dp, half, w%n, w%c, w%n, 0.0_dp, w%cp%d(1, 1, k, 1), w%n)
       end do
       !$acc exit data delete(half)
-   end subroutine potential_mo
+   end subroutine densities_to_ao
+
+   subroutine potentials_to_mo(w, la, nk, gmo)
+      !! The first `nk` of cp%g over the orbitals.
+      type(work_t), intent(inout) :: w
+      type(trc_linalg_t), intent(inout) :: la
+      integer, intent(in) :: nk
+      real(dp), intent(inout) :: gmo(w%m, w%m, nk)
+      real(dp), allocatable :: half(:, :)
+      integer :: k
+      allocate (half(w%n, w%m))
+      !$acc enter data create(half)
+      do k = 1, nk
+         call la%gemm("N", "N", w%n, w%m, w%n, 1.0_dp, w%cp%g(1, 1, k, 1), w%n, w%c, w%n, 0.0_dp, half, w%n)
+         call la%gemm("T", "N", w%m, w%m, w%n, 1.0_dp, w%c, w%n, half, w%n, 0.0_dp, gmo(1, 1, k), w%m)
+      end do
+      !$acc exit data delete(half)
+   end subroutine potentials_to_mo
 
    subroutine ao_density(la, n, m, c, dmo, dao)
       !! dao = C dmo C^T
@@ -942,7 +1018,7 @@ contains
       call w%steps%step_off(la, ST_D2_REF, tc)
    end subroutine reference_skeleton
 
-   subroutine perturb_batch(w, b, aux, eri, la, a0, half, error)
+   subroutine perturb_batch(w, b, aux, eri, la, a0)
       !! The perturbations of the batch of atoms after a0: every response, and the columns the assembly
       !! reads.
       type(work_t), intent(inout) :: w
@@ -950,20 +1026,17 @@ contains
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
       integer, intent(in) :: a0
-      real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
-      type(error_t), intent(inout) :: error
       type(batch_t) :: bt
-      integer :: ny
+      integer :: ny, k0
       ny = 3*min(w%na, w%natm - a0)
+      k0 = 3*a0
       bt%a0 = a0
       bt%ny = ny
       allocate (bt%f(w%m, w%m, ny), bt%s(w%m, w%m, ny), bt%gxd(w%m, w%m, ny))
-      !$acc enter data create(bt%f, bt%s, bt%gxd)
-      call derivative_matrices(w, b, eri, la, bt, half, error)
-      if (error%has_error()) then
-         !$acc exit data delete(bt%f, bt%s, bt%gxd)
-         return
-      end if
+      bt%f = reshape(w%col_f(:, k0 + 1:k0 + ny), shape(bt%f))
+      bt%s = reshape(w%col_s(:, k0 + 1:k0 + ny), shape(bt%s))
+      bt%gxd = reshape(w%col_gxd(:, k0 + 1:k0 + ny), shape(bt%gxd))
+      !$acc enter data copyin(bt%f, bt%s, bt%gxd)
 
       allocate (bt%u(w%m, w%m, ny), bt%cy(w%n, w%m, ny), bt%df(w%m, w%m, ny), bt%dd0(w%m, w%m, ny))
       !$acc enter data create(bt%u, bt%cy, bt%df, bt%dd0)
@@ -973,18 +1046,15 @@ contains
       end if
       call orbital_response(w, b, eri, la, bt)
 
-      allocate (bt%di(w%nov, w%nx, ny), bt%dc(w%nov, w%nx, ny), bt%dgam(w%nov, w%nx, ny))
-      !$acc enter data create(bt%di, bt%dc, bt%dgam)
+      allocate (bt%ov(w%nov, w%nx, ny))
+      !$acc enter data create(bt%ov)
       call integral_response(w, b, aux, la, bt)
       call amplitude_response(w, la, bt)
-      call two_index_response(w, la, bt)
-      !$acc exit data delete(bt%di, bt%dc)
-      deallocate (bt%di, bt%dc)
       allocate (bt%ro(w%n, w%no, ny), bt%rv(w%n, w%nv, ny))
       !$acc enter data create(bt%ro, bt%rv)
       call lagrangian_response(w, b, aux, la, bt)
-      !$acc exit data delete(bt%dgam)
-      deallocate (bt%dgam)
+      !$acc exit data delete(bt%ov)
+      deallocate (bt%ov)
 
       call store_columns(w, b, eri, la, bt)
       !$acc exit data delete(bt%f, bt%s, bt%gxd, bt%u, bt%cy, bt%df, bt%dd0, bt%ro, bt%rv)
@@ -993,62 +1063,43 @@ contains
       end if
    end subroutine perturb_batch
 
-   subroutine derivative_matrices(w, b, eri, la, bt, half, error)
-      !! F^Y = h^Y + G^Y[D_HF], S^Y and G^Y[P], C^T M C over all orbitals. Kohn-Sham: with V_xc^Y and
-      !! its derivative along P, and the rest of E_xc^XY's into `half`.
+   subroutine derivative_matrices(w, b, eri, la, a0, half)
+      !! S^Y and G^Y[P] of the `nskel` atoms after a0, C^T M C over all orbitals, to the host's columns.
+      !! F^Y = h^Y + G^Y[D_HF] is the reference Hessian's. Kohn-Sham: G^Y[P] with V_xc^Y's derivative
+      !! along P, and the rest of E_xc^XY's into `half`.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b
       type(trc_eri_t), intent(inout) :: eri
       type(trc_linalg_t), intent(inout) :: la
-      type(batch_t), intent(inout) :: bt
+      integer, intent(in) :: a0
       real(dp), intent(inout) :: half(3*w%natm, 3*w%natm)
-      type(error_t), intent(inout) :: error
       type(timer_type) :: tc
-      real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :), density(:, :), row(:, :), spent(:, :)
+      real(dp), allocatable :: s(:, :, :), gxd(:, :, :)
+      real(dp), allocatable :: fx(:, :, :, :), ds(:, :, :), density(:, :), row(:, :)
       integer :: slot(w%natm)
-      integer :: a, x, k, na
+      integer :: a, k, na, ny, col
       integer(int64) :: nkept
       call w%steps%step_on(la, ST_FX, tc)
-      na = bt%ny/3
+      na = min(w%nskel, w%natm - a0)
+      ny = 3*na
+      allocate (s(w%m, w%m, ny), gxd(w%m, w%m, ny))
+      !$acc enter data create(s, gxd)
       slot = 0
       do a = 1, na
-         slot(bt%a0 + a) = a
+         slot(a0 + a) = a
       end do
       allocate (fx(w%n, w%n, 3, na), ds(w%n, w%n, 3), row(w%n, w%n))
       !$acc enter data create(fx, ds, row)
       call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
       ! ds too: the kernels write it only for the pairs in the list.
       call rimp2_relax_zero_vector(size(ds, kind=int64), ds)
+      ! For S^Y: the reference's F^Y has this h^Y.
       call hess_integrals_core_matrices(b, w%pl, slot, na, fx, ds)
-      call trc_ecp_hess_matrices(b, w%ecp, slot, na, fx, error)
-      if (error%has_error()) then
-         !$acc exit data delete(fx, ds, row)
-         return
-      end if
-      if (w%kohn_sham) then
-         ! The reference's own Hessian has what this adds to its second derivatives.
-         allocate (spent(3*w%natm, 3*w%natm))
-         !$acc enter data create(spent)
-         call rimp2_relax_zero_vector(size(spent, kind=int64), spent)
-         select type (xc => w%cp%kernel)
-         type is (trc_xc_hess_t)
-            call xc%matrices(b, la, w%dks, slot, 1, fx, spent)
-         end select
-         !$acc exit data delete(spent)
-      end if
-      if (allocated(w%cp%solvent)) then
-         select type (solvent => w%cp%solvent)
-         type is (trc_hess_pcm_t)
-            call solvent%matrices(b, la, slot, na, fx)
-         end select
-      end if
-      do k = 1, bt%ny
+      do k = 1, ny
          a = (k + 2)/3
-         x = k - 3*(a - 1)
-         call half_to_mo(la, w%n, w%m, w%c, fx(1, 1, x, a), 0.0_dp, bt%f(1, 1, k))
          ! An atom's S^Y is its rows of ds plus the transpose.
-         call atom_rows(w%n, bt%a0 + a, w%at_ao, ds(1, 1, x), row)
-         call half_to_mo(la, w%n, w%m, w%c, row, 0.0_dp, bt%s(1, 1, k))
+         call atom_rows(w%n, a0 + a, w%at_ao, ds(1, 1, k - 3*(a - 1)), row)
+         call half_to_mo(la, w%n, w%m, w%c, row, 0.0_dp, s(1, 1, k))
       end do
       !$acc exit data delete(fx, ds, row)
       deallocate (fx, ds, row)
@@ -1056,18 +1107,11 @@ contains
       allocate (fx(w%nw, w%nw, 3, na), density(w%nw, w%nw))
       !$acc enter data create(fx, density)
       call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
-      call la%gemm("N", "T", w%nw, w%nw, w%nocc, 2.0_dp, w%cw, w%nw, w%cw, w%nw, 0.0_dp, density, w%nw)
-      call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, w%op)
-      do k = 1, bt%ny
-         a = (k + 2)/3
-         call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, bt%f(1, 1, k))
-      end do
-      call rimp2_relax_zero_vector(size(fx, kind=int64), fx)
       call ao_density(la, w%nw, w%m, w%cw, w%d, density)
       call hess_integrals_fock_matrices(eri, density, w%natm, slot, na, fx, nkept, w%op)
-      do k = 1, bt%ny
+      do k = 1, ny
          a = (k + 2)/3
-         call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 0.0_dp, bt%gxd(1, 1, k))
+         call half_to_mo(la, w%nw, w%m, w%cw, fx(1, 1, k - 3*(a - 1), a), 0.0_dp, gxd(1, 1, k))
       end do
       !$acc exit data delete(fx, density)
       if (w%kohn_sham .or. allocated(w%cp%solvent)) then
@@ -1087,12 +1131,19 @@ contains
                call solvent%along_matrices(b, la, slot, na, fx)
             end select
          end if
-         do k = 1, bt%ny
+         do k = 1, ny
             a = (k + 2)/3
-            call half_to_mo(la, w%n, w%m, w%c, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, bt%gxd(1, 1, k))
+            call half_to_mo(la, w%n, w%m, w%c, fx(1, 1, k - 3*(a - 1), a), 1.0_dp, gxd(1, 1, k))
          end do
          !$acc exit data delete(fx)
       end if
+      !$acc update self(s, gxd)
+      do k = 1, ny
+         col = 3*a0 + k
+         w%col_s(:, col) = reshape(s(:, :, k), [w%m**2])
+         w%col_gxd(:, col) = reshape(gxd(:, :, k), [w%m**2])
+      end do
+      !$acc exit data delete(s, gxd)
       call w%steps%step_off(la, ST_FX, tc)
    end subroutine derivative_matrices
 
@@ -1130,13 +1181,16 @@ contains
       do k = 1, bt%ny
          call reference_density(w%m, w%nocc, w%nv, uvo(1, 1, k), bt%s(1, 1, k), bt%u(1, 1, k))
       end do
-      call w%cp%init(eri, w%n, min(w%nfock, bt%ny))
-      if (w%kohn_sham) then
-         call potential_mo(w, b, eri, la, bt%ny, bt%u, g, bt%kd)
-      else
-         call potential_mo(w, b, eri, la, bt%ny, bt%u, g)
+      if (allocated(w%gx)) then
+         g = reshape(w%gx(:, 3*bt%a0 + 1:3*bt%a0 + bt%ny), shape(g))
+         !$acc update device(g)
       end if
-      call w%cp%release()
+      if (w%kohn_sham .or. .not. allocated(w%gx)) then
+         call w%cp%init(eri, w%n, min(w%nfock, bt%ny))
+         if (.not. allocated(w%gx)) call potential_mo(w, b, eri, la, bt%ny, bt%u, g)
+         if (w%kohn_sham) call kernel_response_mo(w, b, la, bt%ny, bt%u, bt%kd)
+         call w%cp%release()
+      end if
       do k = 1, bt%ny
          call rotation_matrix(w%m, w%nf, w%nocc, w%nv, w%eps, uvo(1, 1, k), bt%s(1, 1, k), bt%f(1, 1, k), g(1, 1, k), &
                               bt%u(1, 1, k))
@@ -1148,8 +1202,7 @@ contains
    end subroutine orbital_response
 
    subroutine integral_response(w, b, aux, la, bt)
-      !! dc = (dI - c J^Y) J^-1, and dI less half of c J^Y in bt%di; dI the whole derivative of
-      !! (ia|P), dI = C_v^T (T^Y C_o + T C_o^Y) + C_v^Y^T T C_o.
+      !! The whole derivative of (ia|P), C_v^T (T^Y C_o + T C_o^Y) + C_v^Y^T T C_o, in bt%ov.
       type(work_t), intent(inout) :: w
       type(trc_basis_t), intent(in) :: b, aux
       type(trc_linalg_t), intent(inout) :: la
@@ -1157,7 +1210,6 @@ contains
       type(trc_basis_t) :: part
       type(timer_type) :: tc
       real(dp), allocatable :: tens(:, :, :), da(:, :, :, :), dt(:, :, :), h0(:, :, :), h(:, :, :), q(:, :, :)
-      real(dp), allocatable :: djy(:, :), cj(:, :)
       integer :: s0, s1, p0, np, k, a, x
 
       s0 = 1
@@ -1183,7 +1235,7 @@ contains
                call la%gemm("T", "N", n*np, no, n, 1.0_dp, tens, n, bt%cy(1, o1, k), n, 1.0_dp, h, n*np)
                call la%gemm("T", "N", nv, np*no, n, 1.0_dp, w%c(1, v1), n, h, n, 0.0_dp, q, nv)
                call la%gemm("T", "N", nv, np*no, n, 1.0_dp, bt%cy(1, v1, k), n, h0, n, 1.0_dp, q, nv)
-               call store_block(w, aux, part, la, s0, np, q, bt%di(1, 1, k))
+               call store_block(w, aux, part, la, s0, np, q, bt%ov(1, 1, k))
             end do
          end associate
          call w%steps%step_off(la, ST_TRANS, tc)
@@ -1192,101 +1244,142 @@ contains
          call part%release()
          s0 = s1 + 1
       end do
-
-      call w%steps%step_on(la, ST_TRANS, tc)
-      allocate (djy(w%nx, w%nx), cj(w%nov, w%nx))
-      !$acc enter data create(djy, cj)
-      do k = 1, bt%ny
-         a = bt%a0 + (k + 2)/3
-         x = k - 3*((k + 2)/3 - 1)
-         call atom_metric(w%nx, a, w%at_aux, w%dj(1, 1, x), djy)
-         call la%gemm("N", "N", w%nov, w%nx, w%nx, 1.0_dp, w%cfit, w%nov, djy, w%nx, 0.0_dp, cj, w%nov)
-         call combine(int(w%nov, int64)*w%nx, 1.0_dp, bt%di(1, 1, k), -1.0_dp, cj, bt%dc(1, 1, k))
-         call solve_metric(w, la, w%nov, bt%dc(1, 1, k))
-         call axpy(int(w%nov, int64)*w%nx, -0.5_dp, cj, bt%di(1, 1, k))
-      end do
-      !$acc exit data delete(djy, cj)
-      call w%steps%step_off(la, ST_TRANS, tc)
    end subroutine integral_response
 
    subroutine amplitude_response(w, la, bt)
-      !! d0^Y and Gamma^Y = u^Y c + u c^Y, a group of occupied orbitals at a time:
+      !! d0^Y and Gamma^Y = u^Y c + u c^Y, the latter over (ia|P)^Y in bt%ov, and -2 gamma^Y.J^X for
+      !! every X, gamma^Y = Gamma^Y^T c + Gamma^T c^Y. With X = (ia|P)^Y - c J^Y/2,
       !!
-      !!   D t^Y = (ia|jb)^Y + F^Y_ac t_icjb + F^Y_bc t_iajc - F^Y_ik t_kajb - F^Y_jk t_iakb,
-      !!   (ia|jb)^Y = X c^T + c X^T,  X = (ia|P)^Y - c J^Y/2.
-      !!
-      !! The group is the column index (a, i) of t(b j, a i).
+      !!   c^Y = ((ia|P)^Y - c J^Y) J^-1,   (ia|jb)^Y = X c^T + c X^T,
+      !!   D t^Y = (ia|jb)^Y + F^Y_ac t_icjb + F^Y_bc t_iajc - F^Y_ik t_kajb - F^Y_jk t_iakb.
       type(work_t), intent(inout) :: w
       type(trc_linalg_t), intent(inout) :: la
       type(batch_t), intent(inout) :: bt
       type(timer_type) :: tc
-      type(trc_gemm_batch_t) :: shape_a, shape_j
-      real(dp), allocatable :: ug(:, :), dt(:, :), du(:, :), moo(:, :, :), mvv(:, :, :)
-      integer :: i0, ni, row, k, i, col
+      real(dp), allocatable :: djy(:, :), cj(:, :), dc(:, :), moo(:, :), mvv(:, :), dg(:, :), contracted(:, :), du(:, :)
+      integer(int64) :: ntensor
+      integer :: k, a, x
+      associate (no => w%no, nv => w%nv, nov => w%nov, nx => w%nx)
+         ntensor = int(nov, int64)*nx
+         allocate (djy(nx, nx), cj(nov, nx), dc(nov, nx), moo(no, no), mvv(nv, nv), dg(nx, nx), contracted(3, w%natm))
+         !$acc enter data create(djy, cj, dc, moo, mvv, dg, contracted)
+         if (w%whole) then
+            allocate (du(nov, nov))
+            !$acc enter data create(du)
+         end if
+         do k = 1, bt%ny
+            a = bt%a0 + (k + 2)/3
+            x = k - 3*((k + 2)/3 - 1)
+            call w%steps%step_on(la, ST_TRANS, tc)
+            call atom_metric(nx, a, w%at_aux, w%dj(1, 1, x), djy)
+            call la%gemm("N", "N", nov, nx, nx, 1.0_dp, w%cfit, nov, djy, nx, 0.0_dp, cj, nov)
+            call combine(ntensor, 1.0_dp, bt%ov(1, 1, k), -1.0_dp, cj, dc)
+            call solve_metric(w, la, nov, dc)
+            call axpy(ntensor, -0.5_dp, cj, bt%ov(1, 1, k))
+            call w%steps%step_off(la, ST_TRANS, tc)
+            if (w%whole) then
+               call whole_response(w, la, bt%df(1, 1, k), dc, bt%ov(1, 1, k), du, moo, mvv)
+            else
+               ! `cj` is spent: Gamma^Y, while X is still read.
+               call grouped_response(w, la, bt%df(1, 1, k), dc, bt%ov(1, 1, k), cj, moo, mvv)
+               call copy_big(ntensor, cj, bt%ov(1, 1, k))
+            end if
+            ! t.u is stationary in the order of its factors: t^Y.u = t.u^Y, hence twice.
+            call correlation_blocks(w%m, w%nf, no, nv, 2.0_dp, moo, mvv, bt%dd0(1, 1, k))
+            call w%steps%step_on(la, ST_DGAM, tc)
+            call la%gemm("T", "N", nx, nx, nov, 1.0_dp, bt%ov(1, 1, k), nov, w%cfit, nov, 0.0_dp, dg, nx)
+            call la%gemm("T", "N", nx, nx, nov, 1.0_dp, w%gam, nov, dc, nov, 1.0_dp, dg, nx)
+            call contract_metric(nx, w%natm, w%at_aux, dg, w%dj, contracted)
+            !$acc update self(contracted)
+            w%fitted(:, 3*bt%a0 + k) = w%fitted(:, 3*bt%a0 + k) - 2.0_dp*reshape(contracted, [w%ndof])
+            call w%steps%step_off(la, ST_DGAM, tc)
+         end do
+         if (w%whole) then
+            !$acc exit data delete(du)
+         end if
+         !$acc exit data delete(djy, cj, dc, moo, mvv, dg, contracted)
+      end associate
+   end subroutine amplitude_response
+
+   subroutine whole_response(w, la, df, dc, ov, du, moo, mvv)
+      !! One perturbation's t.u^Y blocks and Gamma^Y, u^Y held whole in `du`. The four terms of
+      !! D t^Y and the two of (ia|jb)^Y are pairs of transposes, so
+      !!
+      !!   D t^Y = Z + Z^T,   Z(b j, a i) = sum_P X(b j, P) c(a i, P) + F^Y_bc t(c j, a i) - t(b j, a k) F^Y_ki,
+      !!
+      !! three GEMMs where the groups need six.
+      type(work_t), intent(inout) :: w
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: df(w%m, w%m), dc(w%nov, w%nx)
+      real(dp), intent(inout) :: ov(w%nov, w%nx)
+      !! X on entry, Gamma^Y on return.
+      real(dp), intent(inout) :: du(w%nov, w%nov), moo(w%no, w%no), mvv(w%nv, w%nv)
+      type(timer_type) :: tc
       associate (no => w%no, nv => w%nv, nov => w%nov, nx => w%nx, m => w%m, o1 => w%nf + 1, v1 => w%nocc + 1)
-         allocate (ug(nov, nv*w%ng), dt(nov, nv*w%ng), du(nov, nv*w%ng), moo(no, no, bt%ny), mvv(nv, nv, bt%ny))
-         !$acc enter data create(ug, dt, du, moo, mvv)
+         call w%steps%step_on(la, ST_DK, tc)
+         call la%gemm("N", "T", nov, nov, nx, 1.0_dp, ov, nov, w%cfit, nov, 0.0_dp, du, nov)
+         call w%steps%step_off(la, ST_DK, tc)
+         call w%steps%step_on(la, ST_DT, tc)
+         call la%gemm("N", "N", nv, no*nov, nv, 1.0_dp, df(v1, v1), m, w%t, nv, 1.0_dp, du, nv)
+         call la%gemm("N", "N", nov*nv, no, no, -1.0_dp, w%t, nov*nv, df(o1, o1), m, 1.0_dp, du, nov*nv)
+         call symmetric_response(no, nv, m, w%nf, w%eps, du)
+         call la%gemm("T", "N", no, no, nov*nv, 1.0_dp, w%t, nov*nv, du, nov*nv, 0.0_dp, moo, no)
+         ! Of either symmetric tensor's two virtual indices, the first is the one a GEMM can leave out.
+         call la%gemm("N", "T", nv, nv, no*nov, 1.0_dp, w%t, nv, du, nv, 0.0_dp, mvv, nv)
+         call w%steps%step_off(la, ST_DT, tc)
+         call w%steps%step_on(la, ST_DGAM, tc)
+         call la%gemm("N", "N", nov, nx, nov, 1.0_dp, du, nov, w%cfit, nov, 0.0_dp, ov, nov)
+         call la%gemm("N", "N", nov, nx, nov, 1.0_dp, w%u, nov, dc, nov, 1.0_dp, ov, nov)
+         call w%steps%step_off(la, ST_DGAM, tc)
+      end associate
+   end subroutine whole_response
+
+   subroutine grouped_response(w, la, df, dc, ov, dgam, moo, mvv)
+      !! The same with u^Y formed for a group of occupied orbitals at a time, the column index (a, i)
+      !! of t(b j, a i), where the device cannot hold it whole.
+      type(work_t), intent(inout) :: w
+      type(trc_linalg_t), intent(inout) :: la
+      real(dp), intent(in) :: df(w%m, w%m), dc(w%nov, w%nx), ov(w%nov, w%nx)
+      real(dp), intent(inout) :: dgam(w%nov, w%nx), moo(w%no, w%no), mvv(w%nv, w%nv)
+      type(timer_type) :: tc
+      type(trc_gemm_batch_t) :: shape_a, shape_j
+      real(dp), allocatable :: ug(:, :), dt(:, :), du(:, :)
+      integer :: i0, ni, row, i, col
+      associate (no => w%no, nv => w%nv, nov => w%nov, nx => w%nx, m => w%m, o1 => w%nf + 1, v1 => w%nocc + 1)
+         allocate (ug(nov, nv*w%ng), dt(nov, nv*w%ng), du(nov, nv*w%ng))
+         !$acc enter data create(ug, dt, du)
          call rimp2_relax_zero_vector(size(mvv, kind=int64), mvv)
          do i0 = 1, no, w%ng
             ni = min(w%ng, no - i0 + 1)
             row = (i0 - 1)*nv + 1
             shape_a = trc_gemm_batch(nov, nv, nv, ni, ldb=m, sb=0_int64, transb="T")
             shape_j = trc_gemm_batch(nv, no, no, nv*ni, ldb=m, sb=0_int64)
-            call spin_adapt(no, nv, nv*ni, w%t(1, row), ug)
-            do k = 1, bt%ny
-               call w%steps%step_on(la, ST_DK, tc)
-               call la%gemm("N", "T", nov, nv*ni, nx, 1.0_dp, bt%di(1, 1, k), nov, w%cfit(row, 1), nov, 0.0_dp, dt, nov)
-               call la%gemm("N", "T", nov, nv*ni, nx, 1.0_dp, w%cfit, nov, bt%di(row, 1, k), nov, 1.0_dp, dt, nov)
-               call w%steps%step_off(la, ST_DK, tc)
-               call w%steps%step_on(la, ST_DT, tc)
-               call la%gemm_batched(shape_a, w%t(1, row), bt%df(v1, v1, k), dt, beta=1.0_dp)
-               call la%gemm("N", "N", nv, no*nv*ni, nv, 1.0_dp, bt%df(v1, v1, k), m, w%t(1, row), nv, 1.0_dp, dt, nv)
-               call la%gemm("N", "N", nov*nv, ni, no, -1.0_dp, w%t, nov*nv, bt%df(o1, w%nf + i0, k), m, 1.0_dp, dt, nov*nv)
-               call la%gemm_batched(shape_j, w%t(1, row), bt%df(o1, o1, k), dt, alpha=-1.0_dp, beta=1.0_dp)
-               call divide(no, nv, m, w%nf, i0, ni, w%eps, dt)
-               call spin_adapt(no, nv, nv*ni, dt, du)
-               call la%gemm("T", "N", no, ni, nov*nv, 1.0_dp, w%t, nov*nv, du, nov*nv, 0.0_dp, moo(1, i0, k), no)
-               do i = 1, ni
-                  col = (i - 1)*nv
-                  call la%gemm("T", "N", nv, nv, nov, 1.0_dp, w%t(1, row + col), nov, du(1, col + 1), nov, 1.0_dp, &
-                               mvv(1, 1, k), nv)
-               end do
-               call w%steps%step_off(la, ST_DT, tc)
-               call w%steps%step_on(la, ST_DGAM, tc)
-               call la%gemm("T", "N", nv*ni, nx, nov, 1.0_dp, du, nov, w%cfit, nov, 0.0_dp, bt%dgam(row, 1, k), nov)
-               call la%gemm("T", "N", nv*ni, nx, nov, 1.0_dp, ug, nov, bt%dc(1, 1, k), nov, 1.0_dp, bt%dgam(row, 1, k), nov)
-               call w%steps%step_off(la, ST_DGAM, tc)
+            call w%steps%step_on(la, ST_DK, tc)
+            call la%gemm("N", "T", nov, nv*ni, nx, 1.0_dp, ov, nov, w%cfit(row, 1), nov, 0.0_dp, dt, nov)
+            call la%gemm("N", "T", nov, nv*ni, nx, 1.0_dp, w%cfit, nov, ov(row, 1), nov, 1.0_dp, dt, nov)
+            call w%steps%step_off(la, ST_DK, tc)
+            call w%steps%step_on(la, ST_DT, tc)
+            call la%gemm_batched(shape_a, w%t(1, row), df(v1, v1), dt, beta=1.0_dp)
+            call la%gemm("N", "N", nv, no*nv*ni, nv, 1.0_dp, df(v1, v1), m, w%t(1, row), nv, 1.0_dp, dt, nv)
+            call la%gemm("N", "N", nov*nv, ni, no, -1.0_dp, w%t, nov*nv, df(o1, w%nf + i0), m, 1.0_dp, dt, nov*nv)
+            call la%gemm_batched(shape_j, w%t(1, row), df(o1, o1), dt, alpha=-1.0_dp, beta=1.0_dp)
+            call divide(no, nv, m, w%nf, i0, ni, w%eps, dt)
+            call spin_adapt(no, nv, nv*ni, dt, du)
+            call la%gemm("T", "N", no, ni, nov*nv, 1.0_dp, w%t, nov*nv, du, nov*nv, 0.0_dp, moo(1, i0), no)
+            do i = 1, ni
+               col = (i - 1)*nv
+               call la%gemm("T", "N", nv, nv, nov, 1.0_dp, w%t(1, row + col), nov, du(1, col + 1), nov, 1.0_dp, mvv, nv)
             end do
+            call w%steps%step_off(la, ST_DT, tc)
+            call w%steps%step_on(la, ST_DGAM, tc)
+            call spin_adapt(no, nv, nv*ni, w%t(1, row), ug)
+            call la%gemm("T", "N", nv*ni, nx, nov, 1.0_dp, du, nov, w%cfit, nov, 0.0_dp, dgam(row, 1), nov)
+            call la%gemm("T", "N", nv*ni, nx, nov, 1.0_dp, ug, nov, dc, nov, 1.0_dp, dgam(row, 1), nov)
+            call w%steps%step_off(la, ST_DGAM, tc)
          end do
-         ! t.u is stationary in the order of its factors: t^Y.u = t.u^Y, hence twice.
-         do k = 1, bt%ny
-            call correlation_blocks(m, w%nf, no, nv, 2.0_dp, moo(1, 1, k), mvv(1, 1, k), bt%dd0(1, 1, k))
-         end do
-         !$acc exit data delete(ug, dt, du, moo, mvv)
+         !$acc exit data delete(ug, dt, du)
       end associate
-   end subroutine amplitude_response
-
-   subroutine two_index_response(w, la, bt)
-      !! -2 gamma^Y.J^X for every X, gamma^Y = Gamma^Y^T c + Gamma^T c^Y.
-      type(work_t), intent(inout) :: w
-      type(trc_linalg_t), intent(inout) :: la
-      type(batch_t), intent(in) :: bt
-      type(timer_type) :: tc
-      real(dp), allocatable :: dg(:, :), contracted(:, :)
-      integer :: k
-      call w%steps%step_on(la, ST_DGAM, tc)
-      allocate (dg(w%nx, w%nx), contracted(3, w%natm))
-      !$acc enter data create(dg, contracted)
-      do k = 1, bt%ny
-         call la%gemm("T", "N", w%nx, w%nx, w%nov, 1.0_dp, bt%dgam(1, 1, k), w%nov, w%cfit, w%nov, 0.0_dp, dg, w%nx)
-         call la%gemm("T", "N", w%nx, w%nx, w%nov, 1.0_dp, w%gam, w%nov, bt%dc(1, 1, k), w%nov, 1.0_dp, dg, w%nx)
-         call contract_metric(w%nx, w%natm, w%at_aux, dg, w%dj, contracted)
-         !$acc update self(contracted)
-         w%fitted(:, 3*bt%a0 + k) = w%fitted(:, 3*bt%a0 + k) - 2.0_dp*reshape(contracted, [w%ndof])
-      end do
-      !$acc exit data delete(dg, contracted)
-      call w%steps%step_off(la, ST_DGAM, tc)
-   end subroutine two_index_response
+   end subroutine grouped_response
 
    subroutine lagrangian_response(w, b, aux, la, bt)
       !! gp(I, Gamma)^Y with its first index over the functions, and 4 Gamma_ao^Y.(mu nu|P)^X for
@@ -1329,7 +1422,7 @@ contains
                a = bt%a0 + (k + 2)/3
                x = k - 3*((k + 2)/3 - 1)
                call atom_derivative(n, np, a, w%at_ao, w%at_auxc(p0), da(1, 1, 1, x), dt)
-               call load_block(w, aux, s0, s1, np, bt%dgam(1, 1, k), gy)
+               call load_block(w, aux, s0, s1, np, bt%ov(1, 1, k), gy)
                call la%gemm("N", "N", n, np*no, nv, 1.0_dp, bt%cy(1, v1, k), n, gr, nv, 0.0_dp, g, n)
                call la%gemm("N", "N", n, np*no, nv, 1.0_dp, w%c(1, v1), n, gy, nv, 1.0_dp, g, n)
                call la%gemm("N", "N", n, no, n*np, 1.0_dp, dt, n, g0, n*np, 1.0_dp, bt%ro(1, 1, k), n)
@@ -1403,13 +1496,12 @@ contains
             call axpy(int(m, int64)*w%nocc, 4.0_dp, bt%gxd(1, 1, k), density(1, 1, k))
          end associate
       end do
-      !$acc update self(bt%u, bt%f, bt%dd0, g, density)
+      !$acc update self(bt%u, bt%dd0, g, density)
       do k = 1, bt%ny
          col = 3*bt%a0 + k
          w%col_u(:, col) = reshape(bt%u(:, :, k), [m2])
          w%col_g(:, col) = reshape(g(:, :, k), [m2])
          w%col_a(:, col) = reshape(density(:, :, k), [m2])
-         w%col_f(:, col) = reshape(bt%f(:, :, k), [m2])
          w%col_d(:, col) = reshape(bt%dd0(:, :, k), [m2])
       end do
       !$acc exit data delete(density, g, dgp)
@@ -1542,6 +1634,35 @@ contains
          t(b, j, a, i) = t(b, j, a, i)/(eps(nf + i0 + i - 1) + eps(nf + j) - eps(nf + no + a) - eps(nf + no + b))
       end do
    end subroutine divide
+
+   subroutine symmetric_response(no, nv, m, nf, eps, z)
+      !! z := 2 y(b j, a i) - y(a j, b i), y = (z + z^T)/(e_i + e_j - e_a - e_b), in place. An iteration owns
+      !! the four elements that {a, b} and {i, j} reach: y takes one value on each transposed pair of them.
+      integer, intent(in) :: no, nv, m, nf
+      real(dp), intent(in) :: eps(m)
+      real(dp), intent(inout) :: z(nv, no, nv, no)
+      integer(int64) :: s, nov8
+      integer :: a, b, i, j, bj, ai
+      real(dp) :: y, yx, denominator
+      nov8 = int(no, int64)*nv
+      do concurrent(s=0:nov8*nov8 - 1) local(a, b, i, j, bj, ai, y, yx, denominator)
+         ai = int(s/nov8)
+         bj = int(s - ai*nov8)
+         i = ai/nv + 1
+         a = ai - (i - 1)*nv + 1
+         j = bj/nv + 1
+         b = bj - (j - 1)*nv + 1
+         if (j <= i .and. b <= a) then
+            denominator = eps(nf + i) + eps(nf + j) - eps(nf + no + a) - eps(nf + no + b)
+            y = (z(b, j, a, i) + z(a, i, b, j))/denominator
+            yx = (z(a, j, b, i) + z(b, i, a, j))/denominator
+            z(b, j, a, i) = 2.0_dp*y - yx
+            z(a, i, b, j) = 2.0_dp*y - yx
+            z(a, j, b, i) = 2.0_dp*yx - y
+            z(b, i, a, j) = 2.0_dp*yx - y
+         end if
+      end do
+   end subroutine symmetric_response
 
    subroutine correlation_blocks(m, nf, no, nv, factor, moo, mvv, d)
       !! d = factor (-(moo + moo^T) + (mvv + mvv^T)) in the active and the virtual block.
