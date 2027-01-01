@@ -19,8 +19,8 @@ module trc_localize
    !! **Convergence.** Every pair's angle below `angle_tol`, or below what round-off in the dipole matrices lets one
    !! compute: a pair the sum does not depend on (two lone pairs around an axis) has no angle, and rotating it by noise
    !! would never end. Reaching `max_sweeps` is an error, not a result. The limit is high because the count is: sweeps are
-   !! cheap once most pairs are still, and heavy lone pairs turn slowly about their axis (450 sweeps for CHFClN, 10 to
-   !! 60 for first-row molecules).
+   !! cheap once most pairs are still, and heavy lone pairs turn slowly about their axis (620 sweeps for CHFClN, 20 to
+   !! 80 for first-row molecules).
    !!
    !! **Memory.** 72 (nao^2 + nao nlmo + nlmo^2) device bytes for the moments, 0.4 GB for 250 atoms in 6-31G(d)
    !! (nao = 2125) and 3.6 GB with nao = 6875; checked against the free memory.
@@ -68,8 +68,10 @@ module trc_localize
       integer :: ncore = -1
       !! Core orbitals left out, lowest first; -1 takes `localize_core_orbitals` of every atom.
       integer :: max_sweeps = 2000
-      real(dp) :: angle_tol = 1.0e-10_dp
+      real(dp) :: angle_tol = 1.0e-13_dp
       !! Radians. On the angle, not on the functional: near the maximum the functional's error is the angle's squared.
+      !! What is left to turn is many times the last angle, because slow pairs shrink it by little per sweep: at 1e-10
+      !! formamide's centroids depended on the starting orbitals by 3e-9 Bohr, at 1e-13 by 4e-12, for a third more sweeps.
       logical :: verbose = .false.
       !! Log a summary and a table of the time per step.
    end type trc_localize_options_t
