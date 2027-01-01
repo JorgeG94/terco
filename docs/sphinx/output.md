@@ -335,9 +335,12 @@ worst rms distance of a fragment's atoms from its potential's, Bohr), `"mean pla
 `"placed by best fit"` (`--efp-fit`), `"electrostatic energy"`, `"polarization energy"`,
 `"exchange-repulsion energy"`, `"dispersion energy"` with its parts `"dispersion e6"`, `"dispersion e7"` and
 `"dispersion e8"`, `"charge-transfer energy"`, their sum `"interaction energy"`, `"charge penetration"` (whether the
-electrostatics include it), `"electrostatics of densities"` (whether they are `--efp-density`'s) and then `"density pairs"`
+electrostatics include it), `"electrostatics of densities"` (whether they are `--efp-density`'s or `--efp-refined`'s) and then `"density pairs"`
 (the pairs beyond multipoles), `"induction iterations"` and `"close pairs"`. A term that a potential lacks the data for has
 no key.
+
+With `--efp-refined`, whose `"method"` is `"EFP refined"`, there is no `"dispersion e7"`, and `"charge-transfer energy"`
+includes the induction that comes with the overlap of the orbitals.
 
 With `--efp-quantum` the terms are others: `"first-order energy"` (of the close pairs' frozen orbitals), `"relaxation energy"`
 (the rest of their Hartree-Fock interaction energy), `"far electrostatic energy"`, `"many-body induction energy"`,

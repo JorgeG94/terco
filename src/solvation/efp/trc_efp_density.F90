@@ -62,11 +62,14 @@ module trc_efp_density
    end type efp_density_t
 
    type :: efp_charges_t
-      !! What the electrostatics of `trc_efp_energy` take from one density of every potential's molecule, in place of the
-      !! potentials' own multipoles and screening
+      !! What `trc_efp_energy` takes from an SCF of every potential's molecule: for the electrostatics its density, in place of
+      !! the potentials' own multipoles and screening, and for the refined energy its orbitals
       type(trc_efp_potential_t), allocatable :: potentials(:)
          !! With that density's multipoles, for fragments far apart
       type(efp_density_t), allocatable :: densities(:)
+      type(trc_efp_potential_t), allocatable :: exchange(:)
+         !! Only the basis, the valence charges and 2 n localised functions for n valence orbitals: these, then what the
+         !! molecule's Hartree-Fock operator makes of each (`efp_pair_operator_exchange`)
    end type efp_charges_t
 
    type :: efp_density_system_t

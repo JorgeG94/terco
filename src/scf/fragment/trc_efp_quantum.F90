@@ -55,16 +55,14 @@ module trc_efp_quantum
    use pic_logger, only: logger => global_logger, performance_level
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
-   use trc_casimir, only: casimir_nodes, CASIMIR_N
    use trc_chelpg, only: trc_chelpg_vdw_radius
-   use trc_constants, only: PI
-   use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_tile
+   use trc_efp_multipole, only: efp_multipole_electrostatics
+   use trc_efp_pair, only: efp_pair_damped_dispersion
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_quantum_pair, only: efp_quantum_pair_energies, efp_quantum_pair_correlate, efp_quantum_pair_options_t, &
                                     PAIR_FROZEN, PAIR_RELAXED, PAIR_CHANGE, N_PAIR_ENERGY
    use trc_efp_response, only: efp_response_induction
-   use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_CENTRE, N_OP, N_DY, OP_CENTRE, DY_ISO, &
-                             DY_ISO_QQ, DY_POL
+   use trc_efp_system, only: trc_efp_system_t, trc_efp_system_build, FR_TYPE, FR_CENTRE
    use trc_error, only: error_t, ERROR_VALIDATION
    use trc_linalg, only: trc_linalg_t
    use trc_step_table, only: step_table_t
@@ -123,7 +121,6 @@ module trc_efp_quantum
    character(len=*), parameter :: STEP_NAMES(N_STEP) = [character(len=24) :: "placement", "multipoles, all", "dispersion", &
                                                         "SCF of close pairs", "multipoles, close pairs", &
                                                         "correlated multipoles"]
-   integer, parameter :: P_E6 = 1, P_E8 = 2, N_PART = 2
 
 contains
 
@@ -345,114 +342,8 @@ contains
       type(trc_efp_system_t), intent(in) :: system
       type(trc_efp_quantum_parameters_t), intent(in) :: parameters
       type(trc_efp_quantum_energy_t), intent(inout) :: energy
-      real(dp), allocatable :: part(:, :)
-      integer :: tile, n
-      n = system%n_lmo
-      if (n < 2) return
-      tile = efp_multipole_tile(n, n/2)
-      allocate (part(N_PART, n), source=0.0_dp)
-      call dispersion_launch(n*((n/2 + tile - 1)/tile), tile, n, system%lmo, system%dynamic, system%lmo_owner, &
-                             [parameters%a1, parameters%a2], part)
-      energy%dispersion_e6 = sum(part(P_E6, :))
-      energy%dispersion_e8 = sum(part(P_E8, :))
+      call efp_pair_damped_dispersion(system, [parameters%a1, parameters%a2], energy%dispersion_e6, energy%dispersion_e8)
       energy%dispersion = energy%dispersion_e6 + energy%dispersion_e8
    end subroutine dispersion
-
-   subroutine dispersion_launch(n_task, tile, n, lmo, dynamic, owner, radius, part)
-      !! One item for an orbital and a run of partners
-      integer, intent(in) :: n_task, tile, n
-      real(dp), intent(in) :: lmo(N_OP, n), dynamic(N_DY, CASIMIR_N, n)
-      integer, intent(in) :: owner(n)
-      real(dp), intent(in) :: radius(2)
-         !! a1 and a2
-      real(dp), intent(inout) :: part(N_PART, n)
-      real(dp) :: node(CASIMIR_N), weight(CASIMIR_N)
-      integer :: t
-      call casimir_nodes(CASIMIR_N, node, weight)
-      !$acc enter data copyin(part, weight, radius)
-      do concurrent(t=1:n_task)
-         call dispersion_item(TRC_DC_INDEX(t), tile, n, lmo, dynamic, owner, weight, radius, part)
-      end do
-      !$acc update self(part)
-      !$acc exit data delete(part, weight, radius)
-   end subroutine dispersion_launch
-
-   pure subroutine dispersion_item(t, tile, n, lmo, dynamic, owner, weight, radius, part)
-      !! Orbital a with a run of the n/2 behind it, cyclically: every pair once
-      !$acc routine seq
-      integer, intent(in) :: t, tile, n
-      real(dp), intent(in) :: lmo(N_OP, n), dynamic(N_DY, CASIMIR_N, n), weight(CASIMIR_N), radius(2)
-      integer, intent(in) :: owner(n)
-      real(dp), intent(inout) :: part(N_PART, n)
-      real(dp) :: e6, e8, pair6, pair8
-      integer :: a, b, k, first, last
-
-      a = mod(t - 1, n) + 1
-      first = ((t - 1)/n)*tile + 1
-      last = min(first + tile - 1, n/2)
-      if (mod(n, 2) == 0 .and. a > n/2) last = min(last, n/2 - 1)
-      e6 = 0.0_dp
-      e8 = 0.0_dp
-      do k = first, last
-         b = mod(a + k - 1, n) + 1
-         if (owner(a) == owner(b)) cycle
-         call damped_pair(lmo(OP_CENTRE, a), lmo(OP_CENTRE, b), dynamic(1, 1, a), dynamic(1, 1, b), weight, radius, &
-                          pair6, pair8)
-         e6 = e6 + pair6
-         e8 = e8 + pair8
-      end do
-      !$acc atomic update
-      part(P_E6, a) = part(P_E6, a) + e6
-      !$acc atomic update
-      part(P_E8, a) = part(P_E8, a) + e8
-   end subroutine dispersion_item
-
-   pure subroutine damped_pair(ra, rb, a, b, weight, radius, e6, e8)
-      !! E6 = -(1/2 pi) sum_k w_k tr[alpha^A(k) T alpha^B(k) T], T = grad grad (1/R), and E8 = -C8/R^8 with
-      !! C8 = (15/pi) sum_k w_k (a_i q_j + a_j q_i), each times R^n/(R^n + R0^n). R0 is from the isotropic coefficients.
-      !$acc routine seq
-      real(dp), intent(in) :: ra(3), rb(3), a(N_DY, CASIMIR_N), b(N_DY, CASIMIR_N), weight(CASIMIR_N), radius(2)
-      real(dp), intent(out) :: e6, e8
-      real(dp) :: r(3), u(3, 3), v(3, 3)
-      real(dp) :: r2, r6, r0, r02, r06, c6, c8, trace, ar, br
-      integer :: k, i, j
-
-      r2 = 0.0_dp
-      do i = 1, 3
-         r(i) = ra(i) - rb(i)
-         r2 = r2 + r(i)*r(i)
-      end do
-      c6 = 0.0_dp
-      c8 = 0.0_dp
-      trace = 0.0_dp
-      do k = 1, CASIMIR_N
-         c6 = c6 + weight(k)*a(DY_ISO, k)*b(DY_ISO, k)
-         c8 = c8 + weight(k)*(a(DY_ISO, k)*b(DY_ISO_QQ, k) + b(DY_ISO, k)*a(DY_ISO_QQ, k))
-         ! u = R^5 alpha^A T and v = R^5 alpha^B T, with R^5 T = 3 r r^T - r2
-         do i = 1, 3
-            ar = a(DY_POL - 1 + i, k)*r(1) + a(DY_POL + 2 + i, k)*r(2) + a(DY_POL + 5 + i, k)*r(3)
-            br = b(DY_POL - 1 + i, k)*r(1) + b(DY_POL + 2 + i, k)*r(2) + b(DY_POL + 5 + i, k)*r(3)
-            do j = 1, 3
-               u(i, j) = 3.0_dp*ar*r(j) - r2*a(DY_POL - 1 + i + 3*(j - 1), k)
-               v(i, j) = 3.0_dp*br*r(j) - r2*b(DY_POL - 1 + i + 3*(j - 1), k)
-            end do
-         end do
-         do j = 1, 3
-            do i = 1, 3
-               trace = trace + weight(k)*u(i, j)*v(j, i)
-            end do
-         end do
-      end do
-      c6 = 3.0_dp/PI*c6
-      c8 = 15.0_dp/PI*c8
-      r0 = 0.0_dp
-      ! An orbital's quadrupole response can be negative; without a root of the ratio nothing is damped.
-      if (c6 > 0.0_dp .and. c8 > 0.0_dp) r0 = max(radius(1)*sqrt(c8/c6) + radius(2), 0.0_dp)
-      r02 = r0*r0
-      r06 = r02*r02*r02
-      r6 = r2*r2*r2
-      e6 = -trace/(2.0_dp*PI*r2*r2*(r6 + r06))
-      e8 = -c8/(r6*r2 + r06*r02)
-   end subroutine damped_pair
 
 end module trc_efp_quantum

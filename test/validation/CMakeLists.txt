@@ -947,6 +947,9 @@ if(TERCO_BUILD_APP)
   # The electrostatics of fitted fragment densities against pyscf's exact ones (check_efp_density.F90's header).
   terco_add_check(check_efp_density check_efp_density.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
   target_link_libraries(check_efp_density PRIVATE test-drive::test-drive terco_test_basis)
+  # The refined energy of fragments: its exchange repulsion against pyscf (check_efp_refined.F90's header).
+  terco_add_check(check_efp_refined check_efp_refined.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+  target_link_libraries(check_efp_refined PRIVATE test-drive::test-drive terco_test_basis)
 
   # --efp through the CLI: the interaction energy of fragments against metalquicha's, from the command line, from a TOML
   # file and from a potential --make-efp just wrote -- see check_cli_efp.F90's own header.

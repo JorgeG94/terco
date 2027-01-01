@@ -322,7 +322,8 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
-| `enabled` | bool | `--make-efp` | compute the potential; any other key of the table needs it |
+| `enabled` | bool | `--make-efp` | compute the potential; any other key of the table needs it, or `efp3` |
+| `efp3` | bool | `--make-efp3` | the potential for `[efp] refined`: `enabled` with the basis def2-TZVPD, a density-fitted SCF, `multipoles = "split"` and `shift = "exact"`; another basis, multipoles or shift given beside it wins |
 | `file` | string | `--make-efp-file` | the potential file (`<geometry>.efp` in the current directory) |
 | `dispersion` | string | `--make-efp-dispersion` | `all` (the default) or `dipole`: which dynamic tensors |
 | `vdw_scale` | float | `--make-efp-vdw-scale` | innermost layer of the screening grid, in van der Waals radii (0.7) |
@@ -336,18 +337,19 @@ read as Cartesian and `commutator_tol` defaults to 1e-7.
 
 ### `[efp]`
 
-The EFP2 interaction energy of rigid fragments from their potentials, without an SCF (`density` and `quantum` add some). Only `geometry`, the `[output]`
+The EFP2 interaction energy of rigid fragments from their potentials, without an SCF (`refined`, `density` and `quantum` add some). Only `geometry`, the `[output]`
 table and `[driver] gradient` can be given beside it; the last adds the gradient of moving and turning each fragment.
 
 | Key | Type | Flag | Meaning |
 |---|---|---|---|
 | `potentials` | array of strings | `--efp` | the potential files, relative to the TOML file; on the command line, separated by commas |
 | `fit` | bool | `--efp-fit` | place each potential where it fits a distorted fragment best, instead of refusing it |
-| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none); not with `quantum` |
+| `damping` | float | `--efp-damping` | damping of the induction field, 1/Bohr² (0, none); not with `quantum` or `refined` |
 | `memory` | float | `--efp-memory` | device memory for one block of orbital matrices, GiB (a share of what is free) |
 | `quantum` | bool | `--efp-quantum` | Hartree-Fock theory for the close pairs and a fitted dispersion in place of EFP2's terms; no gradient |
-| `density` | bool | `--efp-density` | electrostatics of the molecules' PBE0 charge densities in place of multipoles and their screening; needs `fitting_basis`, not with `quantum`; no gradient |
-| `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON) for `density`, and for the Fock builds of `quantum`, which without it computes the integrals directly |
+| `density` | bool | `--efp-density` | electrostatics of the molecules' PBE0 charge densities in place of multipoles and their screening; not with `quantum`; no gradient |
+| `refined` | bool | `--efp-refined` (`--efp3 files` is `--efp files --efp-refined`) | terms from the molecules' PBE0 densities and orbitals, damped induction and a fitted dispersion in place of EFP2's, with no SCF of a pair; for potentials of `[makefp] efp3`; not with `density` or `quantum`; no gradient |
+| `fitting_basis` | string | `--efp-fitting-basis` | the Coulomb-exchange fitting basis (JSON, or a name) for `density` and `refined` (def2-universal-jkfit), and for the Fock builds of `quantum`, which without it computes the integrals directly |
 
 ### `[driver]`
 
