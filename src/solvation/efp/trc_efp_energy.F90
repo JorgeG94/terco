@@ -9,6 +9,17 @@ module trc_efp_energy
    !! **Missing data.** A term that some potential lacks the data for is left out, for all fragments, and
    !! `trc_efp_energy_t%has_` says so.
    !!
+   !! **Electrostatics from densities.** Given `efp_charges_t` (`efp_quantum_pair_correlate` makes it), the electrostatic
+   !! energy is that of the fragments' charge densities, fitted with Gaussians (`trc_efp_density`): the potentials'
+   !! multipoles and their SCREEN2 exponents are not used in it. Fragments too far apart to overlap interact by the
+   !! multipoles of the same densities, which cost less: at the default `density_cut` that changes the energy of 64 waters by
+   !! 0.001 of 95 kcal/mol. Still only sums over pairs, with no SCF of a pair.
+   !!
+   !! Mean absolute errors against CCSD(T), kcal/mol, in def2-TZVPD with an induction damping of 0.6, from SCREEN2 and
+   !! from densities: 0.86 and 0.61 for 20 S22 dimers, 0.67 and 0.55 for 59 of S66 (hydrogen-bonded 0.70 and 0.71,
+   !! dispersion-bound 0.53 and 0.49, mixed 0.81 and 0.38). Of hydrogen bonds of 1.75 Angstrom, 16 dimers, it is 1.50 and
+   !! 1.68, nearly all too strong: with the electrostatics right the error is that of the other terms.
+   !!
    !! **Memory.** The orbital matrices of the close pairs take the most, 0.6 MB for two waters with 83 functions each. They
    !! are made in blocks of pairs that fit a share of the free device memory (`memory_bytes` sets the size by hand).
    use pic_types, only: dp, int64
@@ -16,10 +27,11 @@ module trc_efp_energy
    use pic_strings, only: to_string
    use pic_timer, only: timer_type
    use trc_device_memory, only: device_memory_free_bytes
+   use trc_efp_density, only: efp_charges_t, efp_density_system_t, efp_density_place, efp_density_energies
    use trc_efp_integrals, only: efp_pair_block_t, efp_integrals_close_pairs, efp_integrals_pair_words, &
                                 efp_integrals_own_pairs, WANT_LMO, WANT_TRANSFER, WANT_SELF
-   use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_field, efp_multipole_induction, &
-                                efp_induction_t
+   use trc_efp_multipole, only: efp_multipole_electrostatics, efp_multipole_pairs, efp_multipole_field, &
+                                efp_multipole_induction, efp_induction_t
    use trc_efp_pair, only: efp_pair_dispersion, efp_pair_overlap_terms, efp_pair_transfer, E_REPULSION, E_DISP6, E_DISP7, &
                            E_DISP8, N_TERM
    use trc_efp_potential, only: trc_efp_potential_t
@@ -41,6 +53,8 @@ module trc_efp_energy
       real(dp) :: overlap_cut = 1.0e-6_dp
          !! A fragment pair whose orbitals cannot overlap by more has no exchange repulsion, charge transfer or damping. The
          !! energy left out is of second order in it: under 1e-12 a pair, water in cc-pVDZ and 6-311++G(3df,3pd).
+      real(dp) :: density_cut = 1.0e-6_dp
+         !! With `efp_charges_t`: a pair whose orbitals cannot overlap by more has the energy of its multipoles
       logical :: best_fit = .false.
          !! Put each potential where it fits a distorted fragment best, instead of refusing one that is not its potential's
          !! geometry. The energy is that of the placed potentials.
@@ -63,8 +77,12 @@ module trc_efp_energy
       logical :: has_penetration = .false., has_polarization = .false., has_repulsion = .false., has_e6 = .false., &
                  has_e7 = .false., has_e8 = .false., has_transfer = .false.
          !! The terms the potentials have data for
+      logical :: has_density = .false.
+         !! The electrostatics are those of charge densities
       integer :: induction_iterations = 0
       integer :: close_pairs = 0
+      integer :: density_pairs = 0
+         !! Pairs whose electrostatic energy is that of their densities, not of multipoles
       integer :: blocks = 0
          !! Blocks the close pairs were computed in
       real(dp) :: worst_misfit = 0.0_dp
@@ -82,7 +100,7 @@ module trc_efp_energy
 
 contains
 
-   subroutine trc_efp_energy_compute(potentials, type_of, coordinates, energy, error, options)
+   subroutine trc_efp_energy_compute(potentials, type_of, coordinates, energy, error, options, charges)
       !! Fragment f is `potentials(type_of(f))`; `coordinates`, (3, atoms) in Bohr, has the atoms of the fragments one after
       !! another. Each fragment must be its potential's own geometry, moved rigidly, unless
       !! `options%best_fit`.
@@ -92,6 +110,8 @@ contains
       type(trc_efp_energy_t), intent(out) :: energy
       type(error_t), intent(inout) :: error
       type(trc_efp_energy_options_t), intent(in), optional :: options
+      type(efp_charges_t), intent(in), optional :: charges
+         !! Take the electrostatics from these. In the order of `potentials`
 
       type(trc_efp_energy_options_t) :: opts
       type(trc_efp_system_t) :: system
@@ -111,7 +131,8 @@ contains
       if (.not. error%has_error()) then
          energy%worst_misfit = system%worst_misfit
          energy%mean_misfit = system%mean_misfit
-         energy%has_penetration = system%has_screen
+         energy%has_density = present(charges)
+         energy%has_penetration = system%has_screen .or. energy%has_density
          energy%has_polarization = system%has_static
          energy%has_repulsion = system%has_overlap
          energy%has_e6 = system%has_dispersion .and. system%has_overlap
@@ -121,9 +142,13 @@ contains
       end if
       if (.not. error%has_error() .and. system%n_fragments > 1) then
          call steps%step_on(lp, ST_ELECTRO, clock)
-         energy%electrostatics = efp_multipole_electrostatics(system)
+         if (present(charges)) then
+            call density_electrostatics(system, charges, type_of, coordinates, opts, energy, error)
+         else
+            energy%electrostatics = efp_multipole_electrostatics(system)
+         end if
          call steps%step_off(lp, ST_ELECTRO, clock)
-         call polarization(system, lp, opts, steps, energy, error)
+         if (.not. error%has_error()) call polarization(system, lp, opts, steps, energy, error)
          if (.not. error%has_error()) call pair_terms(system, lp, opts, steps, energy, error)
       end if
       energy%dispersion = energy%dispersion_e6 + energy%dispersion_e7 + energy%dispersion_e8
@@ -144,6 +169,43 @@ contains
       call system%release()
       call lp%release()
    end subroutine trc_efp_energy_compute
+
+   subroutine density_electrostatics(system, charges, type_of, coordinates, opts, energy, error)
+      !! The multipoles of all pairs, with those of the overlapping pairs taken off again and their densities in their place
+      type(trc_efp_system_t), intent(in) :: system
+      type(efp_charges_t), intent(in) :: charges
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(in) :: coordinates(:, :)
+      type(trc_efp_energy_options_t), intent(in) :: opts
+      type(trc_efp_energy_t), intent(inout) :: energy
+      type(error_t), intent(inout) :: error
+      type(trc_efp_system_t) :: multipoles
+      type(efp_density_system_t) :: placed
+      integer, allocatable :: pairs(:, :)
+      real(dp), allocatable :: pair(:)
+
+      if (.not. system%has_overlap) then
+         call error%set(ERROR_VALIDATION, "fragment interaction: the electrostatics of densities need the orbitals of every "// &
+                        "potential")
+         return
+      end if
+      call efp_integrals_close_pairs(system, opts%density_cut, pairs, error)
+      if (error%has_error()) return
+      energy%density_pairs = size(pairs, 2)
+      call trc_efp_system_build(charges%potentials, type_of, coordinates, multipoles, error, opts%best_fit)
+      if (.not. error%has_error()) then
+         multipoles%has_screen = .false.
+         energy%electrostatics = efp_multipole_electrostatics(multipoles) - efp_multipole_pairs(multipoles, pairs)
+      end if
+      call multipoles%release()
+      call efp_density_place(charges%densities, type_of, coordinates, placed, error, opts%best_fit)
+      if (.not. error%has_error()) then
+         allocate (pair(size(pairs, 2)))
+         call efp_density_energies(placed, pairs, pair)
+         energy%electrostatics = energy%electrostatics + sum(pair)
+      end if
+      call placed%release()
+   end subroutine density_electrostatics
 
    subroutine polarization(system, lp, opts, steps, energy, error)
       type(trc_efp_system_t), intent(in) :: system

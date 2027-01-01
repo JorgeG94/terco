@@ -4981,7 +4981,8 @@ def gen_efp_quantum(name, potentials, pairs, far):
     (CORRELATION); for `pairs`, the change of the frozen energy with PBE0's orbitals (CHANGE); and the damped dispersion of
     all fragments, summed here from the potential files' tensors:
         E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2.
-    INDUCTION is the energy of the dipoles and quadrupoles induced in all fragments (trc_efp_response.F90), from the files'
+    ELECTROSTATICS is that of the Hartree-Fock charge distributions of `pairs` and `far`, exact, and ELECTROSTATICS_PBE0 of
+    PBE0's (check_efp_density.F90). INDUCTION is the energy of the dipoles and quadrupoles induced in all fragments (trc_efp_response.F90), from the files'
     tensors too, with every derivative of 1/r written out as a tensor and one dense linear system."""
     geometry = TEST / "efp" / (name + ".xyz")
     rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
@@ -5098,6 +5099,9 @@ def gen_efp_quantum(name, potentials, pairs, far):
     ref.real("DISPERSION_E8", e8)
     ref.real("INDUCTION_DAMPING", 1.5)
     ref.real("INDUCTION", _efp_induction(potentials, atoms, 1.5))
+    for tag, state in (("ELECTROSTATICS", single), ("ELECTROSTATICS_PBE0", changed)):
+        ref.vector(tag, [electrostatic(single[a - 1].mol, single[b - 1].mol, state[a - 1].make_rdm1(), state[b - 1].make_rdm1())
+                         for a, b in pairs + far])
     ref.end()
     ref.write()
 
