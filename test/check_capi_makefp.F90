@@ -27,6 +27,7 @@ module check_capi_makefp_suite
                                trc_set_ao_norm, trc_set_symmetry, trc_run_scf, trc_run_polarizability, trc_energy, &
                                trc_message, trc_mo_coefficients, trc_mo_energies, trc_timing, trc_timing_count, &
                                trc_set_makefp, trc_set_makefp_response, trc_set_makefp_multipoles, &
+                               trc_set_makefp_shift, &
                                trc_check_makefp, trc_run_makefp, trc_makefp_dimensions, &
                                trc_makefp_points, trc_makefp_multipoles, trc_makefp_screening, trc_makefp_orbitals, &
                                trc_makefp_polarizabilities, trc_makefp_quadrupole_tensors, TRC_TIMING_NAME_MAX, &
@@ -367,7 +368,8 @@ contains
       end if
       if (.not. allocated(error)) then
          call check(error, trc_set_makefp_multipoles(handle, -0.35_c_double) == TRC_ERR_BADARG &
-                    .and. trc_set_makefp_multipoles(handle, 101.0_c_double) == TRC_ERR_BADARG, "diffuse switch out of range")
+                    .and. trc_set_makefp_multipoles(handle, 101.0_c_double) == TRC_ERR_BADARG .and. &
+                    trc_set_makefp_shift(handle, 2_c_int) == TRC_ERR_BADARG, "diffuse switch or shift out of range")
       end if
       rc = trc_destroy(handle)
 

@@ -6,6 +6,7 @@ submodule (trc_run) trc_run_fragment
    use pic_strings, only: to_string
    use trc_app, only: app_element_symbol
    use trc_capi, only: trc_set_makefp, trc_set_makefp_response, trc_set_makefp_multipoles, trc_run_makefp, &
+                       trc_set_makefp_shift, &
                        trc_makefp_dimensions, trc_makefp_points, trc_makefp_multipoles, &
                        trc_makefp_screening, trc_makefp_orbitals, trc_makefp_polarizabilities, &
                        trc_makefp_quadrupole_tensors, trc_mo_coefficients, trc_mo_energies
@@ -20,6 +21,7 @@ submodule (trc_run) trc_run_fragment
    character(len=*), parameter :: N_SOLVER = "--make-efp-solver ([makefp] solver)"
    character(len=*), parameter :: N_TOLERANCE = "--make-efp-tolerance ([makefp] tolerance)"
    character(len=*), parameter :: N_ITERATIONS = "--make-efp-iterations ([makefp] max_iterations)"
+   character(len=*), parameter :: N_SHIFT = "--make-efp-shift ([makefp] shift)"
    character(len=*), parameter :: N_MULTIPOLES = "--make-efp-multipoles ([makefp] multipoles)"
    character(len=*), parameter :: SOLVERS(0:2) = [character(len=9) :: "auto", "dense", "iterative"]
    ! In the order of trc_set_makefp_response's numbers
@@ -85,6 +87,15 @@ contains
             call run_die(r, N_MULTIPOLES//" must be nearest or split, got '"//sval//"'")
          end if
       end if
+      if (r%cli%is_set("make-efp-shift")) then
+         call r%cli%get("make-efp-shift", sval, r%err)
+         call run_check(r, N_SHIFT)
+         sval = run_to_lower_alloc(trim(sval))
+         r%makefp_exact_shift = sval == "exact"
+         if (sval /= "exact" .and. sval /= "gamess") then
+            call run_die(r, N_SHIFT//" must be gamess or exact, got '"//sval//"'")
+         end if
+      end if
       if (r%cli%is_set("make-efp-tolerance")) then
          call r%cli%get("make-efp-tolerance", r%makefp_tolerance, r%err)
          call run_check(r, N_TOLERANCE)
@@ -135,7 +146,7 @@ contains
                    r%cli%is_set("make-efp-screen-sweeps") .or. r%cli%is_set("make-efp-memory") .or. &
                    r%cli%is_set("make-efp-file") .or. r%cli%is_set("make-efp-solver") .or. &
                    r%cli%is_set("make-efp-tolerance") .or. r%cli%is_set("make-efp-iterations") .or. &
-                   r%cli%is_set("make-efp-multipoles")
+                   r%cli%is_set("make-efp-multipoles") .or. r%cli%is_set("make-efp-shift")
       if (.not. r%makefp) then
          if (any_option) call die_options_alone(r)
          return
@@ -154,6 +165,7 @@ contains
                                      real(r%makefp_memory*1024.0_dp, c_double)))
       call run_api(r, trc_set_makefp_response(r%h, int(r%makefp_solver, c_int), real(r%makefp_tolerance, c_double), &
                                               int(r%makefp_iterations, c_int)))
+      call run_api(r, trc_set_makefp_shift(r%h, merge(1_c_int, 0_c_int, r%makefp_exact_shift)))
       call run_api(r, trc_set_makefp_multipoles(r%h, real(r%makefp_diffuse_switch, c_double)))
    end subroutine run_makefp_configure
 

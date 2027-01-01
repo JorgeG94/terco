@@ -38,6 +38,7 @@ contains
                   new_unittest("the sweep limit and a NaN are not convergence", test_failures), &
                   new_unittest("order and core table", test_order), &
                   new_unittest("shift to a centroid vs moved operators", test_shift), &
+                  new_unittest("exact shift vs moved drives and responses", test_exact_shift), &
                   new_unittest("memory formula and refusals", test_refusals) &
                   ]
    end subroutine collect_localize
@@ -282,8 +283,8 @@ contains
          moved(:, 3 + k) = h(:, 3 + k) - 1.5_dp*(R(FIRST(k))*h(:, SECOND(k)) + R(SECOND(k))*h(:, FIRST(k)))
          if (FIRST(k) == SECOND(k)) moved(:, 3 + k) = moved(:, 3 + k) + matmul(h(:, 1:3), R)
       end do
-      call lmo_response_shift(R, -2.0_dp*matmul(transpose(h), h), dq, qq)
-      call lmo_response_shift(ZERO, -2.0_dp*matmul(transpose(moved), moved), dq_ref, qq_ref)
+      call lmo_response_shift(R, -2.0_dp*matmul(transpose(h), h), dq, qq, .false.)
+      call lmo_response_shift(ZERO, -2.0_dp*matmul(transpose(moved), moved), dq_ref, qq_ref, .false.)
       call check(error, maxval(abs(dq - dq_ref)) < 1.0e-12_dp*maxval(abs(dq_ref)), "dipole-quadrupole "// &
                  to_string(maxval(abs(dq - dq_ref)), "es10.2"))
       if (allocated(error)) return
@@ -294,6 +295,42 @@ contains
       call check(error, abs(qq_ref(1, 2, 2, 3) + 2.0_dp/3.0_dp*sum(moved(:, 6)*moved(:, 8))) < 1.0e-12_dp .and. &
                  maxval(abs(dq(:, 1, 1) + dq(:, 2, 2) + dq(:, 3, 3))) < 1.0e-12_dp, "factor 1/3 and zero trace")
    end subroutine test_shift
+
+   subroutine test_exact_shift(error)
+      !! An orbital's share is not symmetric: its response is not its drive. The exact shift must still be that of drives
+      !! and responses about the new point, which the files' convention misses.
+      type(error_type), allocatable, intent(out) :: error
+      real(dp), parameter :: R(3) = [0.7_dp, -1.3_dp, 0.4_dp], ZERO(3) = 0.0_dp
+      real(dp) :: h(11, 8), s(11, 8), dq(3, 3, 3), qq(3, 3, 3, 3), dq_ref(3, 3, 3), qq_ref(3, 3, 3, 3)
+      integer :: a, k
+      do k = 1, 8
+         do a = 1, 11
+            h(a, k) = pseudo(a, k, 3)
+            s(a, k) = pseudo(a, k, 5)
+         end do
+      end do
+      call lmo_response_shift(ZERO, -2.0_dp*matmul(transpose(about(h)), about(s)), dq_ref, qq_ref, .true.)
+      call lmo_response_shift(R, -2.0_dp*matmul(transpose(h), s), dq, qq, .true.)
+      call check(error, maxval(abs(dq - dq_ref)) < 1.0e-12_dp*maxval(abs(dq_ref)) .and. &
+                 maxval(abs(qq - qq_ref)) < 1.0e-12_dp*maxval(abs(qq_ref)), "exact shift "// &
+                 to_string(maxval(abs(dq - dq_ref)), "es10.2")//to_string(maxval(abs(qq - qq_ref)), "es10.2"))
+      if (allocated(error)) return
+      call lmo_response_shift(R, -2.0_dp*matmul(transpose(h), s), dq, qq, .false.)
+      call check(error, maxval(abs(qq - qq_ref)) > 1.0e-3_dp*maxval(abs(qq_ref)), "the files' convention is another one")
+   contains
+      pure function about(x) result(y)
+         !! The drives x about R
+         real(dp), intent(in) :: x(11, 8)
+         real(dp) :: y(11, 8)
+         integer, parameter :: FIRST(5) = [1, 2, 1, 1, 2], SECOND(5) = [1, 2, 2, 3, 3]
+         integer :: m
+         y = x
+         do m = 1, 5
+            y(:, 3 + m) = x(:, 3 + m) - 1.5_dp*(R(FIRST(m))*x(:, SECOND(m)) + R(SECOND(m))*x(:, FIRST(m)))
+            if (FIRST(m) == SECOND(m)) y(:, 3 + m) = y(:, 3 + m) + matmul(x(:, 1:3), R)
+         end do
+      end function about
+   end subroutine test_exact_shift
 
    subroutine test_refusals(error)
       type(error_type), allocatable, intent(out) :: error

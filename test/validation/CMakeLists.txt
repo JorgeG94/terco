@@ -941,6 +941,10 @@ if(TERCO_BUILD_APP)
   target_link_libraries(check_cli_makefp PRIVATE terco_makefp_reference)
   unset(_cli_makefp_probe)
 
+  # The fragment interaction energy with Hartree-Fock close pairs against pyscf (check_efp_quantum.F90's header).
+  terco_add_check(check_efp_quantum check_efp_quantum.F90 NEEDS_BASIS NEEDS_PYSCF_REF)
+  target_link_libraries(check_efp_quantum PRIVATE test-drive::test-drive terco_test_basis)
+
   # --efp through the CLI: the interaction energy of fragments against metalquicha's, from the command line, from a TOML
   # file and from a potential --make-efp just wrote -- see check_cli_efp.F90's own header.
   set(_cli_efp_probe ${TERCO_TEST_BINARY_DIR}/cli_efp_probe.json)

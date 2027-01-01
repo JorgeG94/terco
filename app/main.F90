@@ -356,6 +356,12 @@ program trc_main
    call r%cli%add_option("make-efp-multipoles", "which expansion point --make-efp gives the density to: nearest (each "// &
                          "primitive pair to the nearest, as GAMESS; the default) or split (diffuse pairs through a grid; "// &
                          "use it with diffuse functions)")
+   call r%cli%add_option("make-efp-shift", "how --make-efp moves the quadrupole tensors to the orbitals' centroids: gamess "// &
+                         "(as GAMESS files have them; the default) or exact (independent of the origin)")
+   call r%cli%add_flag("efp-quantum", "with --efp: Hartree-Fock theory for the close fragment pairs, started from the "// &
+                       "potentials' orbitals, and a fitted dispersion, in place of EFP2's terms; more accurate and dearer")
+   call r%cli%add_option("efp-fitting-basis", "Coulomb-exchange fitting basis for the Fock builds of --efp-quantum "// &
+                         "(Basis Set Exchange JSON; without it the integrals are computed directly)")
    call r%cli%add_option("make-efp-tolerance", "relative residual the iterative response of --make-efp stops at (1e-7)")
    call r%cli%add_option("make-efp-iterations", "most iterations of the iterative response of --make-efp (60)")
    call r%cli%add_option("efp", "the EFP2 interaction energy of fragments, without an SCF: the potential files (.efp), "// &
@@ -602,7 +608,7 @@ program trc_main
    call app_read_xyz(r%geom, r%natm, r%z, xyz, r%title, r%err)
    if (r%err%has_error()) call run_die(r, r%err%get_message())
    if (r%cli%is_set("efp") .or. r%cli%is_set("efp-fit") .or. r%cli%is_set("efp-damping") .or. &
-       r%cli%is_set("efp-memory")) call run_efp(r, xyz)
+       r%cli%is_set("efp-memory") .or. r%cli%is_set("efp-quantum") .or. r%cli%is_set("efp-fitting-basis")) call run_efp(r, xyz)
 
    call r%cli%get("basis", r%basis_arg, r%err)
    call app_resolve_basis(r%basis_arg, r%basis_path, r%err)

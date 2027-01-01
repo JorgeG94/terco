@@ -6,6 +6,7 @@ submodule (trc_run) trc_run_efp_energy
    use trc_constants, only: HARTREE_TO_KCALMOL
    use trc_efp_energy, only: trc_efp_energy_options_t, trc_efp_energy_compute
    use trc_efp_gradient, only: trc_efp_gradient_compute
+   use trc_efp_quantum, only: trc_efp_quantum_options_t, trc_efp_quantum_energy_t, trc_efp_quantum_compute
    use trc_efp_potential, only: trc_efp_potential_t
    use trc_efp_read, only: trc_efp_read_file
    use trc_efp_system, only: efp_system_assign
@@ -15,6 +16,7 @@ submodule (trc_run) trc_run_efp_energy
    ! An option as the user met it: the flag, and the TOML key that gives the same setting.
    character(len=*), parameter :: N_POTENTIALS = "--efp ([efp] potentials)"
    character(len=*), parameter :: N_DAMPING = "--efp-damping ([efp] damping)"
+   character(len=*), parameter :: N_FITTING = "--efp-fitting-basis ([efp] fitting_basis)"
    character(len=*), parameter :: N_MEMORY = "--efp-memory ([efp] memory)"
    real(dp), parameter :: BYTES_PER_GIB = 1073741824.0_dp
 
@@ -43,6 +45,10 @@ contains
       call efp_system_assign(potentials, r%z, xyz, type_of, error, options%best_fit)
       if (error%has_error()) call run_die(r, error%get_message())
       r%stage = "efp"
+      if (r%cli%is_set("efp-quantum")) then
+         call run_quantum(r, potentials, type_of, xyz, options, files)
+         call run_quit(r, 0)
+      end if
       call trc_efp_energy_compute(potentials, type_of, xyz, energy, error, options)
       if (error%has_error()) call run_die(r, error%get_message())
       if (r%cli%is_set("grad")) then
@@ -54,6 +60,68 @@ contains
       if (len(r%json) > 0) call run_write_efp_json(r, energy, gradient, files, type_of)
       call run_quit(r, 0)
    end subroutine run_efp
+
+   subroutine run_quantum(r, potentials, type_of, xyz, shared, files)
+      !! --efp-quantum: the close pairs from Hartree-Fock theory (`trc_efp_quantum`)
+      type(run_t), intent(inout) :: r
+      type(trc_efp_potential_t), intent(in) :: potentials(:)
+      integer, intent(in) :: type_of(:)
+      real(dp), intent(in) :: xyz(:, :)
+      type(trc_efp_energy_options_t), intent(in) :: shared
+         !! The options both energies have
+      character(len=*), intent(in) :: files(:)
+      type(trc_efp_quantum_options_t) :: options
+      type(trc_efp_quantum_energy_t) :: energy
+      type(mass_error_t) :: error
+
+      options%best_fit = shared%best_fit
+      options%timings = shared%timings
+      if (r%cli%is_set("efp-fitting-basis")) then
+         call r%cli%get("efp-fitting-basis", options%pair%fitting_basis, r%err)
+         call run_check(r, N_FITTING)
+      end if
+      call trc_efp_quantum_compute(potentials, type_of, xyz, energy, error, options)
+      if (error%has_error()) call run_die(r, error%get_message())
+      call report_quantum(files, type_of, energy)
+      if (len(r%json) > 0) call run_write_efp_quantum_json(r, energy, files, type_of)
+   end subroutine run_quantum
+
+   subroutine report_quantum(files, type_of, energy)
+      character(len=*), intent(in) :: files(:)
+      integer, intent(in) :: type_of(:)
+      type(trc_efp_quantum_energy_t), intent(in) :: energy
+      character(len=*), parameter :: RULE = "   "//repeat("-", 62)
+      integer :: k
+
+      call global_logger%info("")
+      call global_logger%info("   effective fragments: "//to_string(size(type_of))//", of which "// &
+                              to_string(energy%close_pairs)//" pairs are close and treated by Hartree-Fock theory")
+      do k = 1, size(files)
+         call global_logger%info("     "//to_string(count(type_of == k))//" x "//trim(files(k)))
+      end do
+      call global_logger%info(RULE)
+      call global_logger%info("   fragment interaction energy           Hartree         kcal/mol")
+      call global_logger%info(RULE)
+      call report_line("first order, frozen", energy%first_order)
+      call report_line("relaxation", energy%relaxation)
+      call report_line("far electrostatics", energy%far_electrostatics)
+      call report_line("many-body induction", energy%many_body)
+      call report_line("correlation, electrost.", energy%correlation)
+      call report_line("dispersion", energy%dispersion)
+      call report_line("  E6", energy%dispersion_e6)
+      call report_line("  E8", energy%dispersion_e8)
+      call global_logger%info(RULE)
+      call report_line("total", energy%total)
+      call global_logger%info(RULE)
+   end subroutine report_quantum
+
+   subroutine report_line(name, value)
+      character(len=*), intent(in) :: name
+      real(dp), intent(in) :: value
+      character(len=100) :: buffer
+      write (buffer, "(3x,a24,f24.12,f15.6)") name//repeat(" ", 24), value, value*HARTREE_TO_KCALMOL
+      call global_logger%info(trim(buffer))
+   end subroutine report_line
 
    subroutine parse_options(r, options)
       !! The options and what they cannot be combined with
@@ -72,7 +140,17 @@ contains
                       RUN_CODE_UNSUPPORTED)
       end if
       if (r%nranks > 1) call run_die(r, "--efp: the energy is not rank-split; run it on a single rank", RUN_CODE_UNSUPPORTED)
+      if (r%cli%is_set("efp-quantum") .and. r%cli%is_set("grad")) then
+         call run_die(r, "--efp-quantum: there is no gradient of this energy; leave out --grad or --efp-quantum", &
+                      RUN_CODE_UNSUPPORTED)
+      end if
+      if (r%cli%is_set("efp-fitting-basis") .and. .not. r%cli%is_set("efp-quantum")) then
+         call run_die(r, N_FITTING//" needs --efp-quantum")
+      end if
       options%best_fit = r%cli%is_set("efp-fit")
+      if (r%cli%is_set("efp-damping") .and. r%cli%is_set("efp-quantum")) then
+         call run_die(r, N_DAMPING//" is EFP2's: --efp-quantum has a damping of its own")
+      end if
       if (r%cli%is_set("efp-damping")) then
          call r%cli%get("efp-damping", options%induction%damping, r%err)
          call run_check(r, N_DAMPING)

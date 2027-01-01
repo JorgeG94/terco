@@ -67,7 +67,7 @@ module trc_run_input
       integer :: kind
    end type run_input_key_t
 
-   integer, parameter :: NKEYS = 139
+   integer, parameter :: NKEYS = 142
    type(run_input_key_t), parameter :: RUN_INPUT_KEYS(NKEYS) = [ &
       run_input_key_t("molecule", "geometry", "", KIND_PATH), &
       run_input_key_t("molecule", "charge", "chrg", KIND_INT), &
@@ -142,11 +142,14 @@ module trc_run_input
       run_input_key_t("makefp", "tolerance", "make-efp-tolerance", KIND_FLOAT), &
       run_input_key_t("makefp", "max_iterations", "make-efp-iterations", KIND_INT), &
       run_input_key_t("makefp", "multipoles", "make-efp-multipoles", KIND_STRING), &
+      run_input_key_t("makefp", "shift", "make-efp-shift", KIND_STRING), &
       run_input_key_t("makefp", "file", "make-efp-file", KIND_PATH), &
       run_input_key_t("efp", "potentials", "efp", KIND_PATH_LIST), &
       run_input_key_t("efp", "fit", "efp-fit", KIND_BOOL), &
       run_input_key_t("efp", "damping", "efp-damping", KIND_FLOAT), &
       run_input_key_t("efp", "memory", "efp-memory", KIND_FLOAT), &
+      run_input_key_t("efp", "quantum", "efp-quantum", KIND_BOOL), &
+      run_input_key_t("efp", "fitting_basis", "efp-fitting-basis", KIND_PATH), &
       run_input_key_t("driver", "gradient", "grad", KIND_BOOL), &
       run_input_key_t("driver", "polarizability", "polarizability", KIND_BOOL), &
       run_input_key_t("driver", "spin_spin_coupling", "spin-spin-coupling", KIND_BOOL), &

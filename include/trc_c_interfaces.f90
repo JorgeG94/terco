@@ -40,7 +40,7 @@ module trc_c_interfaces
    integer(c_int), parameter :: TRC_SCF_NEVENTS = 10
    integer(c_int), parameter :: TRC_NDIAGNOSTICS = 8
    integer(c_int), parameter :: TRC_ABI_MAJOR = 1
-   integer(c_int), parameter :: TRC_ABI_MINOR = 49
+   integer(c_int), parameter :: TRC_ABI_MINOR = 50
    integer(c_int), parameter :: TRC_CONST_BOHR_TO_ANGSTROM = 0
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_EV = 1
    integer(c_int), parameter :: TRC_CONST_HARTREE_TO_KCALMOL = 2
@@ -1560,6 +1560,17 @@ module trc_c_interfaces
          type(c_ptr), value :: handle
          real(c_double), value :: diffuse_switch
       end function trc_set_makefp_multipoles
+
+      integer(c_int) function trc_set_makefp_shift(handle, exact) bind(c) result(res)
+         !! Which quadrupole tensors trc_run_makefp distributes (ABI 1.50): `exact` 0 (the default) moves them to the orbitals'
+         !! centroids in the convention of GAMESS's files, which depends a little on the centre of mass; 1 by the exact
+         !! transformation, which depends on no origin. The dipole tensors are the same. TRC_ERR_BADARG for another value. Drops a
+         !! stored potential.
+         import :: c_int, c_ptr
+         implicit none
+         type(c_ptr), value :: handle
+         integer(c_int), value :: exact
+      end function trc_set_makefp_shift
 
       integer(c_int) function trc_check_makefp(handle) bind(c) result(res)
          !! Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:

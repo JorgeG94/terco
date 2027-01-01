@@ -43,7 +43,7 @@ typedef void* trc_handle_t;
 #define TRC_SCF_NEVENTS 10
 #define TRC_NDIAGNOSTICS 8
 #define TRC_ABI_MAJOR 1
-#define TRC_ABI_MINOR 49
+#define TRC_ABI_MINOR 50
 #define TRC_CONST_BOHR_TO_ANGSTROM 0
 #define TRC_CONST_HARTREE_TO_EV 1
 #define TRC_CONST_HARTREE_TO_KCALMOL 2
@@ -1103,6 +1103,14 @@ int trc_set_makefp_response(trc_handle_t handle, int solver, double tolerance, i
  * negative one or one above 100. Drops a stored potential.
  */
 int trc_set_makefp_multipoles(trc_handle_t handle, double diffuse_switch);
+
+/**
+ * Which quadrupole tensors trc_run_makefp distributes (ABI 1.50): `exact` 0 (the default) moves them to the orbitals'
+ * centroids in the convention of GAMESS's files, which depends a little on the centre of mass; 1 by the exact
+ * transformation, which depends on no origin. The dipole tensors are the same. TRC_ERR_BADARG for another value. Drops a
+ * stored potential.
+ */
+int trc_set_makefp_shift(trc_handle_t handle, int exact);
 
 /**
  * Whether trc_run_makefp will be refused for this context's CURRENT settings, answered before any SCF runs:

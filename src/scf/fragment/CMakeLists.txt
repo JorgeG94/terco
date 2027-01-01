@@ -1,0 +1,6 @@
+target_sources(
+  ${main_lib}
+  PRIVATE
+          trc_efp_quantum_pair.F90 # the Hartree-Fock interaction energy of a close fragment pair, from the frozen orbitals
+          trc_efp_quantum.F90      # the energy of fragments with such pairs, a fitted dispersion and many-body induction
+)

@@ -34,7 +34,12 @@ module trc_lmo_response
    !! Two details are the convention of the files and not what substituting Q + M mu gives, for one orbital's A is not
    !! symmetric: the R_c and delta_bc terms of `dipquad` read A transposed, and `quadquad` has D^T where <<mu; Q>> would
    !! stand. So these tensors depend, a little, on the origin of the drives, that is on the masses behind the centre
-   !! of mass.
+   !! of mass. The error of an orbital grows with its distance from there. `exact_shift` substitutes instead, with
+   !! B = <<mu; Q>>,
+   !!
+   !!     dipquad(a, bc) = [D + M A](bc, a),    quadquad(bc, de) = [C + D M^T + M B + M A M^T](bc, de)/3,
+   !!
+   !! which no choice of the origin changes. The sum over the orbitals about one point is the same in both.
    !!
    !! **Launches.** Two sets of GEMMs (U^T h once, U^T S for all drives and a batch of frequencies) and one `do concurrent`
    !! over (k, m, j, frequency), each writing one element. The shifts are a few thousand operations per orbital
@@ -79,6 +84,8 @@ module trc_lmo_response
       integer :: host_max_pairs = 0
       !! Contract on the host when nocc nvir is at most this, as trc_imagfreq's option of that name; 0 keeps it on the
       !! device. Provisional: the crossover has not been measured on a GPU. Results agree to round-off either way.
+      logical :: exact_shift = .false.
+      !! The quadrupole tensors that do not depend on the drives' origin, in place of the files' convention (module header)
       logical :: verbose = .false.
       !! Log a summary and a table of the time per step.
    end type trc_lmo_response_options_t
@@ -183,7 +190,7 @@ contains
 
       call table%step_on(la, ST_HOST, clock)
       call core_share(ext, lmo%ncore, response%h, response%s, res%core)
-      call shifted_tensors(nf, res)
+      call shifted_tensors(nf, opts%exact_shift, res)
       call table%step_off(la, ST_HOST, clock)
       res%seconds = whole%get_elapsed_time()
       if (opts%verbose) then
@@ -319,9 +326,10 @@ contains
       end do
    end subroutine core_share
 
-   subroutine shifted_tensors(nf, res)
+   subroutine shifted_tensors(nf, exact, res)
       !! The potential's tensors from `res%share`
       integer, intent(in) :: nf
+      logical, intent(in) :: exact
       type(trc_lmo_response_t), intent(inout) :: res
       integer :: j, f
       allocate (res%static_pol(3, 3, res%nlmo), res%dynamic_pol(3, 3, res%nlmo, nf))
@@ -332,17 +340,19 @@ contains
       do f = 1, nf
          do j = 1, res%nlmo
             call lmo_response_shift(res%centroid(:, j) - res%origin, res%share(:, :, j, f), &
-                                    res%dipquad(:, :, :, j, f), res%quadquad(:, :, :, :, j, f))
+                                    res%dipquad(:, :, :, j, f), res%quadquad(:, :, :, :, j, f), exact)
          end do
       end do
    end subroutine shifted_tensors
 
-   pure subroutine lmo_response_shift(r, share, dipquad, quadquad)
+   pure subroutine lmo_response_shift(r, share, dipquad, quadquad, exact)
       !! One orbital's dipole-quadrupole and quadrupole-quadrupole tensors about a point `r` from the origin of `share`
       !! (module header)
       real(dp), intent(in) :: r(3)
       real(dp), intent(in) :: share(N_DRIVE, N_DRIVE)
       real(dp), intent(out) :: dipquad(3, 3, 3), quadquad(3, 3, 3, 3)
+      logical, intent(in) :: exact
+         !! `exact_shift` of the options
       integer, parameter :: UNIT_PAIRS(N_PAIR, N_QUAD_DRIVE) = reshape([1, 0, 0, 0, 0, 0, 0, 0, -1, &
                                                                         0, 0, 0, 0, 1, 0, 0, 0, -1, &
                                                                         0, 1, 0, 1, 0, 0, 0, 0, 0, &
@@ -351,7 +361,7 @@ contains
                                                                        [N_PAIR, N_QUAD_DRIVE])
       real(dp), parameter :: EXPAND(N_PAIR, N_QUAD_DRIVE) = real(UNIT_PAIRS, dp)
       !! The nine pairs xx xy xz yx yy yz zx zy zz from the drives Q_xx Q_yy Q_xy Q_xz Q_yz; Q_zz = -Q_xx - Q_yy.
-      real(dp) :: dd(3, 3), qd(N_PAIR, 3), qq(N_PAIR, N_PAIR), map(N_PAIR, 3)
+      real(dp) :: dd(3, 3), qd(N_PAIR, 3), dq(3, N_PAIR), qq(N_PAIR, N_PAIR), map(N_PAIR, 3)
       integer :: a, b, c, d, e, bc
 
       dd = share(1:3, 1:3)
@@ -368,13 +378,18 @@ contains
          end do
       end do
 
-      qq = qq + matmul(qd, transpose(map)) + matmul(map, transpose(qd)) + matmul(map, matmul(dd, transpose(map)))
+      dq = transpose(qd)
+      if (exact) dq = matmul(share(1:3, 4:8), transpose(EXPAND))
+      qq = qq + matmul(qd, transpose(map)) + matmul(map, dq) + matmul(map, matmul(dd, transpose(map)))
+      if (exact) qd = qd + matmul(map, dd)
 
       do c = 1, 3
          do b = 1, 3
             bc = 3*(b - 1) + c
             do a = 1, 3
-               dipquad(a, b, c) = qd(bc, a) - 1.5_dp*(r(b)*dd(c, a) + dd(a, b)*r(c))
+               dipquad(a, b, c) = qd(bc, a)
+               if (exact) cycle
+               dipquad(a, b, c) = dipquad(a, b, c) - 1.5_dp*(r(b)*dd(c, a) + dd(a, b)*r(c))
                if (b == c) dipquad(a, b, c) = dipquad(a, b, c) + dot_product(r, dd(a, :))
             end do
             do e = 1, 3

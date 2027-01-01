@@ -39,6 +39,7 @@ from __future__ import annotations
 import ast
 import inspect
 import json
+import math
 import os
 import re
 import subprocess
@@ -4950,6 +4951,228 @@ def gen_efp_energy(name, potentials):
     ref.real("POLARIZATION_DAMPED", _efp_polarization(potentials, atoms / 0.529177210903, damping))
     ref.end()
     ref.write()
+
+
+def _efp_basis(lines, first):
+    """The PROJECTION BASIS SET of a potential file as pyscf shells per atom, for the atoms from number `first` on"""
+    basis, atom, shell = {}, first - 1, None
+    for line in _efp_section(lines, "PROJECTION BASIS SET"):
+        words = line.split()
+        if not words:
+            continue
+        if words[0][0] == "A":
+            atom += 1
+            basis[atom] = []
+        elif words[0].isalpha():
+            shell = [[l] for l in ((0, 1) if words[0] == "L" else ("SPDF".index(words[0]),))]
+            basis[atom] += shell
+        else:
+            for k, target in enumerate(shell):
+                l, exponent = target[0], float(words[1])
+                # pyscf's coefficients are of normalised primitives, the file's are not
+                target.append([exponent, float(words[2 + k]) / gto.gto_norm(l, exponent)])
+    return basis
+
+
+def gen_efp_quantum(name, potentials, pairs, far):
+    """check_efp_quantum.F90: the Hartree-Fock interaction energy of the fragment `pairs` of test/efp/<name>.xyz (from 1), of
+    their frozen orbitals (made orthogonal) and relaxed, by pyscf in the potentials' own Cartesian basis; for the pairs
+    `far`, which do not overlap, the change of the densities' electrostatic energy from Hartree-Fock's to PBE0's
+    (CORRELATION); for `pairs`, the change of the frozen energy with PBE0's orbitals (CHANGE); and the damped dispersion of
+    all fragments, summed here from the potential files' tensors:
+        E6 = -1/(2 pi) sum_k w_k tr[alpha^A T alpha^B T] R^6/(R^6 + R0^6), E8 = -C8/(R^8 + R0^8), R0 = a1 sqrt(C8/C6) + a2.
+    INDUCTION is the energy of the dipoles and quadrupoles induced in all fragments (trc_efp_response.F90), from the files'
+    tensors too, with every derivative of 1/r written out as a tensor and one dense linear system."""
+    geometry = TEST / "efp" / (name + ".xyz")
+    rows = [line.split() for line in geometry.read_text().splitlines()[2:]]
+    symbols = [row[0] for row in rows]
+    atoms = np.array([[float(x) for x in row[1:4]] for row in rows]) / 0.529177210903
+    centres, alphas, quads, owner, members, basis, first = [], [], [], [], [], {}, 0
+    for f, potential in enumerate(potentials):
+        lines = (TEST / "efp" / (potential + ".efp")).read_text().splitlines()
+        own = np.array([[float(x) for x in line.split()[1:5]] for line in _efp_section(lines, "COORDINATES (BOHR)")
+                        if float(line.split()[5]) > 0.0])[:, :3]
+        members.append(list(range(first, first + len(own))))
+        basis.update(_efp_basis(lines, first))
+        placed = atoms[members[-1]]
+        first += len(own)
+        u, _, vt = np.linalg.svd((own - own.mean(0)).T @ (placed - placed.mean(0)))
+        turn = (u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt).T
+        where, dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")
+        _, quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")
+        n = len(dynamic) // 12
+        d = np.eye(3)
+        average = 0.5 * (np.einsum('ik,jl->ijkl', d, d) + np.einsum('il,jk->ijkl', d, d)) - np.einsum('ij,kl->ijkl', d, d) / 3.0
+        for j in range(n):
+            owner.append(f)
+            centres.append(turn @ (where[j] - own.mean(0)) + placed.mean(0))
+            alphas.append([turn @ _efp_cartesian(dynamic[j + n * k]) @ turn.T for k in range(12)])
+            quads.append([np.sum(quadquad[j + n * k].reshape(3, 3, 3, 3) * average) / 5.0 for k in range(12)])
+    t, w = np.polynomial.legendre.leggauss(12)
+    weight = 0.6 * w / (1.0 - t) ** 2
+    # The files run from the smallest frequency or from the largest: the polarizability falls with it.
+    if np.trace(alphas[0][0]) < np.trace(alphas[0][-1]):
+        weight = weight[::-1]
+    a1, a2 = 0.9, 0.5
+    e6 = e8 = 0.0
+    for i in range(len(owner)):
+        for j in range(i):
+            if owner[i] == owner[j]:
+                continue
+            r = centres[i] - centres[j]
+            n = np.linalg.norm(r)
+            field = 3.0 * np.outer(r, r) / n**5 - np.eye(3) / n**3
+            iso = [np.trace(a, axis1=1, axis2=2) / 3.0 for a in (np.array(alphas[i]), np.array(alphas[j]))]
+            c6 = 3.0 / np.pi * np.sum(weight * iso[0] * iso[1])
+            c8 = 15.0 / np.pi * np.sum(weight * (iso[0] * quads[j] + iso[1] * quads[i]))
+            r0 = a1 * np.sqrt(c8 / c6) + a2
+            trace = [np.trace(alphas[i][k] @ field @ alphas[j][k] @ field) for k in range(12)]
+            e6 -= np.sum(weight * trace) / (2.0 * np.pi) * n**6 / (n**6 + r0**6)
+            e8 -= c8 / (n**8 + r0**8)
+
+    def run(which):
+        names = [(symbols[k] + str(k + 1), k) for f in which for k in members[f]]
+        mol = gto.M(atom=[(label, atoms[k]) for label, k in names], unit="Bohr", cart=True, verbose=0,
+                    basis={label: basis[k] for label, k in names})
+        mf = scf.RHF(mol)
+        mf.conv_tol = 1e-12
+        mf.conv_tol_grad = 1e-8
+        mf.kernel()
+        assert mf.converged
+        return mf
+
+    single = {f: run([f]) for f in sorted({p - 1 for pair in pairs + far for p in pair})}
+    frozen, relaxed = [], []
+    for a, b in pairs:
+        both = run([a - 1, b - 1])
+        occupied = scipy.linalg.block_diag(*[single[f].mo_coeff[:, single[f].mo_occ > 0] for f in (a - 1, b - 1)])
+        density = 2.0 * occupied @ np.linalg.solve(occupied.T @ both.get_ovlp() @ occupied, occupied.T)
+        separate = single[a - 1].e_tot + single[b - 1].e_tot
+        frozen.append(both.energy_tot(density) - separate)
+        relaxed.append(both.e_tot - separate)
+
+    def correlated(mol):
+        mf = dft.RKS(mol, xc="pbe0")
+        mf.grids.level = 5
+        mf.conv_tol = 1e-12
+        mf.conv_tol_grad = 1e-7
+        mf.kernel()
+        assert mf.converged
+        return mf
+
+    def electrostatic(a, b, density_a, density_b):
+        """The energy of the charge distributions of the molecules a and b in each other's field"""
+        energy = 0.0
+        for mol, density, other in ((a, density_a, b), (b, density_b, a)):
+            for charge, r in zip(other.atom_charges(), other.atom_coords()):
+                with mol.with_rinv_origin(r):
+                    energy -= charge * np.sum(density * mol.intor("int1e_rinv"))
+                energy += 0.5 * charge * np.sum(mol.atom_charges() / np.linalg.norm(mol.atom_coords() - r, axis=1))
+        j = scf.jk.get_jk((a, a, b, b), density_b, scripts="ijkl,lk->ij", intor="int2e")
+        return energy + np.sum(j * density_a)
+
+    changed = {f: correlated(mf.mol) for f, mf in single.items()}
+    correlation = [electrostatic(single[a - 1].mol, single[b - 1].mol, changed[a - 1].make_rdm1(), changed[b - 1].make_rdm1()) -
+                   electrostatic(single[a - 1].mol, single[b - 1].mol, single[a - 1].make_rdm1(), single[b - 1].make_rdm1())
+                   for a, b in far]
+
+    def determinant(mf, occupied):
+        """The Hartree-Fock energy of the determinant of these orbitals, made orthogonal"""
+        return mf.energy_tot(2.0 * occupied @ np.linalg.solve(occupied.T @ mf.get_ovlp() @ occupied, occupied.T))
+
+    change = []
+    for k, (a, b) in enumerate(pairs):
+        orbitals = [changed[f].mo_coeff[:, changed[f].mo_occ > 0] for f in (a - 1, b - 1)]
+        both = scf.RHF(gto.conc_mol(single[a - 1].mol, single[b - 1].mol))
+        change.append(determinant(both, scipy.linalg.block_diag(*orbitals)) - frozen[k] -
+                      sum(determinant(single[f], c) for f, c in zip((a - 1, b - 1), orbitals)))
+    ref = RefWriter(f"efp_quantum_{name}.ref")
+    ref.header(f"efp_quantum {name}", [geometry] + [TEST / "efp" / (p + ".efp") for p in sorted(set(potentials))])
+    ref.vector("FROZEN", frozen)
+    ref.vector("RELAXED", relaxed)
+    ref.vector("CORRELATION", correlation)
+    ref.vector("CHANGE", change)
+    ref.real("A1", a1)
+    ref.real("A2", a2)
+    ref.real("DISPERSION_E6", e6)
+    ref.real("DISPERSION_E8", e8)
+    ref.real("INDUCTION_DAMPING", 1.5)
+    ref.real("INDUCTION", _efp_induction(potentials, atoms, 1.5))
+    ref.end()
+    ref.write()
+
+
+def _inverse_distance_tensors(r):
+    """The derivatives of 1/|r| of rank 1 to 4"""
+    n, d = np.linalg.norm(r), np.eye(3)
+    rr, dd = np.outer(r, r), np.einsum('ij,kl->ijkl', d, d)
+    one = np.einsum('i,jk->ijk', r, d)
+    three = one + one.transpose(1, 0, 2) + one.transpose(1, 2, 0)
+    two = np.einsum('ij,kl->ijkl', rr, d)
+    six = sum(two.transpose(p) for p in ((0, 1, 2, 3), (0, 2, 1, 3), (0, 2, 3, 1), (2, 0, 1, 3), (2, 0, 3, 1), (2, 3, 0, 1)))
+    pairs = dd + dd.transpose(0, 2, 1, 3) + dd.transpose(0, 2, 3, 1)
+    return (-r / n**3, 3.0 * rr / n**5 - d / n**3, -15.0 * np.einsum('ij,k->ijk', rr, r) / n**7 + 3.0 * three / n**5,
+            105.0 * np.einsum('ij,kl->ijkl', rr, rr) / n**9 - 15.0 * six / n**7 + 3.0 * pairs / n**5)
+
+
+def _efp_induction(potentials, atoms, damping):
+    """-1/2 sum (mu . F + Theta : G) of fragments superposed on `atoms` (Bohr): the moments the field F and its gradient G
+    induce, mu = alpha F + A : G / 3 and Theta = F . A / 3 + C G / 3, A and the isotropic C at the lowest frequency of the
+    files, by one dense solve. A derivative of 1/r of rank n is times 1 - exp(-u) sum_(k <= n) u^k/k!, u = damping r/s, s the
+    cube root of the orbital's mean polarizability (of two orbitals: the geometric mean)."""
+    points, sites, first = [], [], 0
+    identity = np.eye(3)
+    average = 0.5 * (np.einsum('ik,jl->ijkl', identity, identity) + np.einsum('il,jk->ijkl', identity, identity)) \
+        - np.einsum('ij,kl->ijkl', identity, identity) / 3.0
+    for f, name in enumerate(potentials):
+        lines = (TEST / "efp" / (name + ".efp")).read_text().splitlines()
+
+        def rows(title):
+            text = "\n".join(_efp_section(lines, title)).replace(">\n", " ")
+            return np.array([[float(x) for x in record.split()[1:]] for record in text.splitlines()])
+        where = rows("COORDINATES (BOHR)")
+        n = int(np.count_nonzero(where[:, 4]))
+        own, placed = where[:n, :3], atoms[first:first + n]
+        first += n
+        u, _, vt = np.linalg.svd((own - own.mean(0)).T @ (placed - placed.mean(0)))
+        turn = (u @ np.diag([1.0, 1.0, np.sign(np.linalg.det(u @ vt))]) @ vt).T
+        for x, q, d, (xx, yy, zz, xy, xz, yz) in zip(where[:, :3], rows("MONOPOLES"), rows("DIPOLES"), rows("QUADRUPOLES")):
+            second = turn @ np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]]) @ turn.T
+            points.append((f, turn @ (x - own.mean(0)) + placed.mean(0), q.sum(), turn @ d, second))
+        centres, static = _efp_points(lines, "POLARIZABLE POINTS")
+        dynamic = _efp_points(lines, "DYNAMIC POLARIZABLE POINTS")[1]
+        n = len(centres)
+        lowest = n * int(np.argmax([sum(dynamic[k * n:(k + 1) * n, :3].ravel()) for k in range(len(dynamic) // n)]))
+        dipquad = _efp_points(lines, "DIPOLE-QUADRUPOLE DYNAMIC POLARIZABLE POINTS")[1][lowest:lowest + n]
+        quadquad = _efp_points(lines, "LMOQQPOL DYNAMIC POLARIZABLE POINTS")[1][lowest:lowest + n]
+        for x, alpha, a, c in zip(centres, static, dipquad, quadquad):
+            response = np.zeros((12, 12))
+            response[:3, :3] = turn @ _efp_cartesian(alpha) @ turn.T
+            response[:3, 3:] = np.einsum('ai,bj,ck,ijk->abc', turn, turn, turn, a.reshape(3, 3, 3)).reshape(3, 9) / 3.0
+            response[3:, :3] = response[:3, 3:].T
+            response[3:, 3:] = np.sum(c.reshape(3, 3, 3, 3) * average) / 5.0 * average.reshape(9, 9) / 3.0
+            sites.append((f, turn @ (x - own.mean(0)) + placed.mean(0), response, np.trace(response[:3, :3]) / 3.0))
+
+    def damped(r, size):
+        u = damping * np.linalg.norm(r) / size
+        return [t * (1.0 - np.exp(-u) * sum(u**k / math.factorial(k) for k in range(rank + 2)))
+                for rank, t in enumerate(_inverse_distance_tensors(r))]
+
+    n = len(sites)
+    outer, matrix = np.zeros((n, 12)), np.eye(12 * n)
+    for i, (fi, xi, response, alpha) in enumerate(sites):
+        for fk, xk, q, d, second in points:
+            if fk != fi:
+                t1, t2, t3, t4 = damped(xi - xk, alpha ** (1.0 / 3.0))
+                outer[i, :3] += -q * t1 + t2 @ d - 0.5 * np.einsum('ijk,jk->i', t3, second)
+                outer[i, 3:] += (-q * t2 + t3 @ d - 0.5 * np.einsum('ijkl,kl->ij', t4, second)).reshape(9)
+        for j, (fj, xj, _, other) in enumerate(sites):
+            if fj != fi:
+                _, t2, t3, t4 = damped(xi - xj, (alpha * other) ** (1.0 / 6.0))
+                coupling = np.block([[t2, -t3.reshape(3, 9)], [t3.reshape(9, 3), -t4.reshape(9, 9)]])
+                matrix[12 * i:12 * i + 12, 12 * j:12 * j + 12] = -response @ coupling
+    moments = np.linalg.solve(matrix, np.concatenate([site[2] @ f for site, f in zip(sites, outer)]))
+    return -0.5 * moments @ outer.reshape(-1)
 
 
 def _efp_polarization(potentials, atoms, damping):
@@ -10915,6 +11138,8 @@ CASES = {
     "makefp_water_f_df": lambda: gen_makefp("water_rot", "6-311++g(3df,3pd)", "df"),
     "efp_energy_dimer": lambda: gen_efp_energy("water_dimer", ["water"] * 2),
     "efp_energy_mixed": lambda: gen_efp_energy("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"]),
+    "efp_quantum_mixed": lambda: gen_efp_quantum("water_ammonia", ["water", "ammonia", "water", "ammonia", "water", "water"],
+                                                 [(1, 2), (1, 3), (3, 5)], [(1, 6), (2, 6), (4, 6)]),
     "tddft_df_water_cart_hf": lambda: gen_tddft_df("water", "cart", "hf"),
     "tddft_df_water_cart_pbe": lambda: gen_tddft_df("water", "cart", "pbe"),
     "tddft_df_water_cart_b3lyp": lambda: gen_tddft_df("water", "cart", "b3lyp"),
